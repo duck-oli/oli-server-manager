@@ -49,10 +49,14 @@ async fn main() -> Result<()> {
         http: Http::new(&paths)?,
         requests: Mutex::default(),
     };
-    let bytes = bundle(&fetch).await?;
-    write_atomic(&assets.join("catalog.json"), &bytes)?;
+    // An error here, naming the kind and version at fault, writes nothing.
+    let made = bundle(&fetch).await?;
+    write_atomic(&assets.join("catalog.json"), &made.bytes)?;
 
-    println!("catalog.json: {} bytes", bytes.len());
+    println!("catalog.json: {} bytes", made.bytes.len());
+    for (kind, version) in &made.left_out {
+        println!("left out {kind} {version}: it has no build yet");
+    }
     for (host, count) in fetch.requests.lock().expect("counter").iter() {
         println!("{count:4} requests to {host}");
     }

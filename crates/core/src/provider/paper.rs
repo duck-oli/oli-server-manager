@@ -195,14 +195,22 @@ impl Provider for Paper {
         let versions: Vec<GraphVersion> = entries(GRAPHQL, graph.data.project.versions.nodes)?;
         let mut all = HashMap::new();
         for version in versions {
+            let listed = version.builds.nodes.len();
             let mut builds: Vec<GraphBuild> = fitting(version.builds.nodes);
-            builds.sort_by_key(|b| Reverse(b.number));
-            if !builds.is_empty() {
-                let builds = builds.into_iter().map(|b| build_of(b.number, b.channel));
-                all.insert(version.key, builds.collect());
+            // Rows of which none fits say nothing, which is not the same as
+            // there being no builds.
+            if builds.is_empty() && listed > 0 {
+                continue;
             }
+            builds.sort_by_key(|b| Reverse(b.number));
+            let builds = builds.into_iter().map(|b| build_of(b.number, b.channel));
+            all.insert(version.key, builds.collect());
         }
         Ok(Some(all))
+    }
+
+    fn all_builds_newest_only(&self) -> bool {
+        true
     }
 
     async fn plan(&self, f: &dyn Fetch, game: &str, build: &str) -> Result<InstallPlan> {

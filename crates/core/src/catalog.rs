@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -87,9 +88,13 @@ pub struct Cached<T> {
 
 #[derive(Clone)]
 struct Builds {
-    /// Shared: every Fabric version has the same builds.
+    /// Shared: every Fabric version has the same builds. Empty when the source
+    /// answered that nothing can be installed.
     items: Arc<Vec<Build>>,
     fetched_at: SystemTime,
+    /// The number of the request it came by; a later request has a higher one.
+    /// 0 when read from a file.
+    order: u64,
 }
 
 /// One kind's versions and the builds read for them.
@@ -98,20 +103,50 @@ struct List {
     versions: Vec<GameVersion>,
     /// When the versions were read.
     fetched_at: SystemTime,
+    /// As `Builds::order`, for the versions.
+    order: u64,
     /// By game version.
     builds: HashMap<String, Builds>,
 }
 
+impl List {
+    /// Takes over one version's builds, unless those it has came by a later
+    /// request: the only way an answer gets into a list.
+    fn take(&mut self, game: String, items: Arc<Vec<Build>>, order: u64, at: SystemTime) -> bool {
+        if self.builds.get(&game).is_some_and(|old| old.order > order) {
+            return false;
+        }
+        let builds = Builds {
+            items,
+            fetched_at: at,
+            order,
+        };
+        self.builds.insert(game, builds);
+        true
+    }
+}
+
+/// Writes one list to disk.
+type Writer = Arc<dyn Fn(&str, &List) -> Result<()> + Send + Sync>;
+
 pub struct Catalog {
-    dir: PathBuf,
     fetch: Arc<dyn Fetch>,
     /// Held only to copy from or into, never while waiting.
     lists: Mutex<HashMap<Key, List>>,
-    /// One save at a time, so that an older copy cannot be written last.
-    saving: Mutex<()>,
+    /// Numbers the requests in the order they start.
+    requests: AtomicU64,
+    /// Tests replace it.
+    write: Writer,
+    /// Held by the one write in progress.
+    saving: Arc<tokio::sync::Mutex<()>>,
     /// Held while `refresh_all` runs.
     refreshing: tokio::sync::Mutex<()>,
     changed: watch::Sender<u64>,
+}
+
+/// The number of the request about to start.
+fn next(requests: &AtomicU64) -> u64 {
+    requests.fetch_add(1, Ordering::SeqCst) + 1
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -119,8 +154,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Catalog {
-    /// The lists saved on this PC, else those that come with the app; of two
-    /// the newer. Asks no one.
+    /// The lists saved on this PC and those that come with the app. Of a saved
+    /// and a bundled list the newer one counts, because after an app update the
+    /// bundled list knows versions the old copy does not; a build list only the
+    /// other one has, or has newer, is kept. Asks no one.
     pub fn open(paths: &Paths, fetch: Arc<dyn Fetch>) -> Arc<Catalog> {
         let dir = paths.cache.join("catalog");
         let mut bundled: HashMap<String, Value> =
@@ -137,11 +174,13 @@ impl Catalog {
                 Some((key, list))
             })
             .collect();
+        let write: Writer = Arc::new(move |name: &str, list: &List| write_list(&dir, name, list));
         Arc::new(Catalog {
-            dir,
             fetch,
             lists: Mutex::new(lists),
-            saving: Mutex::new(()),
+            requests: AtomicU64::new(0),
+            write,
+            saving: Arc::default(),
             refreshing: tokio::sync::Mutex::new(()),
             changed: watch::Sender::new(0),
         })
@@ -165,7 +204,9 @@ impl Catalog {
         }
     }
 
-    /// Newest first. `None`: the builds of this version were never read.
+    /// Newest first. Empty when the source answered that nothing can be
+    /// installed, which `default_build` does not take. `None`: the builds of
+    /// this version were never read.
     pub fn builds(
         &self,
         kind: ServerKind,
@@ -180,39 +221,45 @@ impl Catalog {
         })
     }
 
-    /// Reads one version's builds from its source.
+    /// Reads one version's builds from its source and returns once they are
+    /// saved. `Error::NoBuild` empties the list; any other error leaves it.
+    /// An answer to a request that a later one has overtaken changes nothing.
     pub async fn refresh_builds(
         &self,
         kind: ServerKind,
         loader: Option<ArclightLoader>,
         game: &str,
     ) -> Result<()> {
+        let order = next(&self.requests);
         let at = SystemTime::now();
-        let builds = provider(kind, loader)
-            .builds(self.fetch.as_ref(), game)
-            .await?;
+        let source = provider(kind, loader);
+        let (builds, answer) = match source.builds(self.fetch.as_ref(), game).await {
+            Ok(builds) => (builds, Ok(())),
+            Err(error @ Error::NoBuild(_)) => (Vec::new(), Err(error)),
+            Err(error) => return Err(error),
+        };
         let key = key(kind, loader);
-        if let Some(list) = lock(&self.lists).get_mut(&key) {
-            let builds = Builds {
-                items: Arc::new(builds),
-                fetched_at: at,
-            };
-            list.builds.insert(game.to_string(), builds);
+        let taken = lock(&self.lists)
+            .get_mut(&key)
+            .is_some_and(|list| list.take(game.to_string(), Arc::new(builds), order, at));
+        if taken {
+            self.publish(key).await;
         }
-        self.save(key);
-        Ok(())
+        answer
     }
 
-    /// Renews every list, side by side. A list whose source fails or says
-    /// nothing stays as it is. While one call runs, another asks nothing and
-    /// returns when that one is done.
+    /// Renews every list, side by side, and returns once they are saved. A list
+    /// whose source fails or says nothing stays as it is. Each address is asked
+    /// once, whether it answers or not. While one call runs, another asks
+    /// nothing and returns when that one is done.
     pub async fn refresh_all(&self) {
         let Ok(_running) = self.refreshing.try_lock() else {
             let _ = self.refreshing.lock().await;
             return;
         };
         let once = Once::new(self.fetch.as_ref());
-        join_all(KEYS.map(|key| self.refresh_list(&once, key))).await;
+        let order = next(&self.requests);
+        join_all(KEYS.map(|key| self.refresh_list(&once, key, order))).await;
     }
 
     /// Bumps after every update.
@@ -220,105 +267,127 @@ impl Catalog {
         self.changed.subscribe()
     }
 
-    async fn refresh_list(&self, f: &dyn Fetch, key: Key) {
+    async fn refresh_list(&self, f: &dyn Fetch, key: Key, order: u64) {
         let started = SystemTime::now();
         let known: HashSet<String> = lock(&self.lists)
             .get(&key)
             .map(|list| list.builds.keys().cloned().collect())
             .unwrap_or_default();
         let kind = name(key).unwrap_or_default();
-        match read_source(f, key, &known).await {
-            Ok(fresh) => {
-                if let Some(error) = fresh.failed {
+        match read_source(f, key, &known, &self.requests, order).await {
+            Ok(mut fresh) => {
+                if let Some(error) = fresh.failed.take() {
                     tracing::warn!(kind, %error, "cannot read all build lists");
                 }
-                self.apply(key, fresh.versions, fresh.builds, started);
+                self.apply(key, fresh, order, started);
+                self.publish(key).await;
             }
             Err(error) => tracing::warn!(kind, %error, "cannot read the version list"),
         }
     }
 
-    /// Takes over what a refresh that began at `at` read.
-    fn apply(
-        &self,
-        key: Key,
-        versions: Vec<GameVersion>,
-        builds: HashMap<String, Vec<Build>>,
-        at: SystemTime,
-    ) {
-        {
-            let mut lists = lock(&self.lists);
-            let list = lists.entry(key).or_insert_with(|| List {
-                versions: Vec::new(),
-                fetched_at: at,
-                builds: HashMap::new(),
-            });
-            list.versions = versions;
-            list.fetched_at = at;
-            let now = SystemTime::now();
-            let mut last: Option<Arc<Vec<Build>>> = None;
-            for (game, items) in builds {
-                // A list `refresh_builds` read after this refresh began is the
-                // newer one. A time still to come is a clock that was wrong.
-                let newer = list
-                    .builds
-                    .get(&game)
-                    .is_some_and(|old| old.fetched_at > at && old.fetched_at <= now);
-                if items.is_empty() || newer {
-                    continue;
-                }
-                let items = match &last {
-                    Some(same) if **same == items => same.clone(),
-                    _ => Arc::new(items),
-                };
-                last = Some(items.clone());
-                let builds = Builds {
-                    items,
-                    fetched_at: at,
-                };
-                list.builds.insert(game, builds);
-            }
-            let listed: HashSet<&str> = list.versions.iter().map(|v| v.id.as_str()).collect();
-            list.builds.retain(|game, _| listed.contains(game.as_str()));
+    /// Takes over what a refresh read that began at `at` as request `order`.
+    fn apply(&self, key: Key, fresh: Fresh, order: u64, at: SystemTime) {
+        let mut lists = lock(&self.lists);
+        let list = lists.entry(key).or_insert_with(|| List {
+            versions: Vec::new(),
+            fetched_at: at,
+            order,
+            builds: HashMap::new(),
+        });
+        let mut last: Option<Arc<Vec<Build>>> = None;
+        for (game, (order, items)) in fresh.builds {
+            let items = match list.builds.get(&game) {
+                Some(old) if fresh.newest_only && !items.is_empty() => joined(items, &old.items),
+                _ => items,
+            };
+            let items = match &last {
+                Some(same) if **same == items => same.clone(),
+                _ => Arc::new(items),
+            };
+            last = Some(items.clone());
+            list.take(game, items, order, at);
         }
-        self.save(key);
+        if list.order > order {
+            return;
+        }
+        list.versions = fresh.versions;
+        list.fetched_at = at;
+        list.order = order;
+        let listed: HashSet<&str> = list.versions.iter().map(|v| v.id.as_str()).collect();
+        // What a later request brought is not for this older list to drop.
+        list.builds
+            .retain(|game, builds| listed.contains(game.as_str()) || builds.order > order);
     }
 
-    /// Writes a list to disk and tells whoever watches. A list that cannot be
-    /// written is still shown until the app closes.
-    fn save(&self, key: Key) {
-        let Some(name) = name(key) else { return };
-        {
-            let _saving = lock(&self.saving);
-            let saved = lock(&self.lists).get(&key).map(encode);
-            if let Some(saved) = saved
-                && let Err(error) = write(&self.dir, name, &saved)
-            {
-                // The kind of failure only: the path holds the user's name.
-                let reason = match &error {
-                    Error::Io { source, .. } => Some(source.kind()),
-                    _ => None,
-                };
-                tracing::warn!(kind = name, ?reason, "cannot save a version list");
-            }
-        }
+    /// Tells whoever watches, then writes the list to disk on a blocking
+    /// thread. A list that cannot be written is still shown until the app
+    /// closes.
+    async fn publish(&self, key: Key) {
         self.changed.send_modify(|count| *count += 1);
+        let Some(name) = name(key) else { return };
+        // The write holds the turn, and goes on even if this call is dropped.
+        // The copy is taken in turn, so what is written last was copied last.
+        let turn = self.saving.clone().lock_owned().await;
+        let Some(list) = lock(&self.lists).get(&key).cloned() else {
+            return;
+        };
+        let write = self.write.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            write(name, &list)
+        })
+        .await;
+        let reason = match written {
+            Ok(Ok(())) => return,
+            // The kind of failure only: the path holds the user's name.
+            Ok(Err(Error::Io { source, .. })) => Some(source.kind()),
+            _ => None,
+        };
+        tracing::warn!(kind = name, ?reason, "cannot save a version list");
     }
+}
+
+/// `fresh`, which holds only the newest builds, followed by the known ones
+/// older than all of them. Both are newest first.
+fn joined(mut fresh: Vec<Build>, known: &[Build]) -> Vec<Build> {
+    let oldest = fresh
+        .last()
+        .and_then(|last| known.iter().position(|b| b.id == last.id));
+    // A known list without the oldest fresh build ends before it.
+    let older = oldest.map_or(known, |at| &known[at + 1..]);
+    let listed: HashSet<&str> = fresh.iter().map(|b| b.id.as_str()).collect();
+    let older: Vec<Build> = older
+        .iter()
+        .filter(|b| !listed.contains(b.id.as_str()))
+        .cloned()
+        .collect();
+    fresh.extend(older);
+    fresh
 }
 
 /// What one kind's source says now.
 struct Fresh {
     /// Never empty.
     versions: Vec<GameVersion>,
-    /// Those that could be read.
-    builds: HashMap<String, Vec<Build>>,
+    /// Those that could be read, each with the number of its request.
+    builds: HashMap<String, (u64, Vec<Build>)>,
+    /// Whether the build lists leave out older builds.
+    newest_only: bool,
     /// The first build list that could not be read.
     failed: Option<Error>,
 }
 
-/// Reads a kind's source. `known` are the versions there is a build list of,
-/// which matters only for a source that is asked version by version.
-async fn read_source(f: &dyn Fetch, key: Key, known: &HashSet<String>) -> Result<Fresh> {
+/// Reads a kind's source as request `order`; requests it has to make version
+/// by version are numbered from `requests`. `known` are the versions there is a
+/// build list of, which matters only for such a source.
+async fn read_source(
+    f: &dyn Fetch,
+    key: Key,
+    known: &HashSet<String>,
+    requests: &AtomicU64,
+    order: u64,
+) -> Result<Fresh> {
     let provider = provider(key.0, key.1);
     let versions = provider.versions(f).await?;
     if versions.is_empty() {
@@ -328,13 +397,17 @@ async fn read_source(f: &dyn Fetch, key: Key, known: &HashSet<String>) -> Result
         });
     }
     let (builds, failed) = match provider.all_builds(f).await {
-        Ok(Some(builds)) => (builds, None),
-        Ok(None) => each_version(f, provider.as_ref(), &versions, known).await,
+        Ok(Some(all)) => {
+            let all = all.into_iter().map(|(game, items)| (game, (order, items)));
+            (all.collect(), None)
+        }
+        Ok(None) => each_version(f, provider.as_ref(), &versions, known, requests).await,
         Err(error) => (HashMap::new(), Some(error)),
     };
     Ok(Fresh {
         versions,
         builds,
+        newest_only: provider.all_builds_newest_only(),
         failed,
     })
 }
@@ -346,7 +419,8 @@ async fn each_version(
     provider: &dyn Provider,
     versions: &[GameVersion],
     known: &HashSet<String>,
-) -> (HashMap<String, Vec<Build>>, Option<Error>) {
+    requests: &AtomicU64,
+) -> (HashMap<String, (u64, Vec<Build>)>, Option<Error>) {
     // Collected first: a lazy iterator of borrowing closures held across an
     // await keeps the future from being `Send`.
     let wanted: Vec<String> = versions
@@ -358,8 +432,9 @@ async fn each_version(
     let asked: Vec<_> = wanted
         .into_iter()
         .map(|game| async move {
+            let order = next(requests);
             let builds = provider.builds(f, &game).await;
-            (game, builds)
+            (game, order, builds)
         })
         .collect();
     let answers: Vec<_> = stream::iter(asked)
@@ -368,13 +443,15 @@ async fn each_version(
         .await;
     let mut all = HashMap::new();
     let mut failed = None;
-    for (game, builds) in answers {
+    for (game, order, builds) in answers {
         match builds {
             Ok(builds) => {
-                all.insert(game, builds);
+                all.insert(game, (order, builds));
             }
             // Nothing to install is an answer, not a failure.
-            Err(Error::NoBuild(_)) => {}
+            Err(Error::NoBuild(_)) => {
+                all.insert(game, (order, Vec::new()));
+            }
             Err(error) => {
                 failed.get_or_insert(error);
             }
@@ -383,10 +460,14 @@ async fn each_version(
     (all, failed)
 }
 
-/// Asks each address once, however many lists are made from it.
+/// What one address answered, or how asking it failed, once that is known.
+type Answer = Arc<OnceCell<Result<Vec<u8>>>>;
+
+/// Asks each address once, however many lists are made from it, and gives
+/// everyone who asks the same answer or failure.
 struct Once<'a> {
     fetch: &'a dyn Fetch,
-    answers: Mutex<HashMap<String, Arc<OnceCell<Vec<u8>>>>>,
+    answers: Mutex<HashMap<String, Answer>>,
 }
 
 impl<'a> Once<'a> {
@@ -398,6 +479,16 @@ impl<'a> Once<'a> {
     }
 }
 
+/// The same failure once more, for the next who asked.
+fn again(error: &Error) -> Error {
+    match error {
+        Error::HttpStatus(status) => Error::HttpStatus(*status),
+        Error::Request(reason) => Error::Request(reason.clone()),
+        // A request has no other way to fail.
+        _ => Error::Offline,
+    }
+}
+
 #[async_trait]
 impl Fetch for Once<'_> {
     async fn get(&self, url: &str) -> Result<Vec<u8>> {
@@ -405,7 +496,10 @@ impl Fetch for Once<'_> {
             .entry(url.to_string())
             .or_default()
             .clone();
-        cell.get_or_try_init(|| self.fetch.get(url)).await.cloned()
+        match cell.get_or_init(|| self.fetch.get(url)).await {
+            Ok(body) => Ok(body.clone()),
+            Err(error) => Err(again(error)),
+        }
     }
 
     async fn post_json(&self, url: &str, body: &Value) -> Result<Vec<u8>> {
@@ -487,9 +581,6 @@ fn decode(value: Value) -> Option<List> {
         .lists
         .into_iter()
         .map(|list| {
-            if list.is_empty() {
-                return None;
-            }
             let builds = list.into_iter().map(|(id, flags)| {
                 (!id.is_empty() && flags <= TEST | RECOMMENDED).then_some(Build {
                     id,
@@ -511,6 +602,7 @@ fn decode(value: Value) -> Option<List> {
             let builds = Builds {
                 items: lists.get(index)?.clone(),
                 fetched_at: time(fetched_at)?,
+                order: 0,
             };
             Some((game, builds))
         })
@@ -523,6 +615,7 @@ fn decode(value: Value) -> Option<List> {
     Some(List {
         versions,
         fetched_at: time(saved.fetched_at)?,
+        order: 0,
         builds,
     })
 }
@@ -564,9 +657,9 @@ fn read(dir: &Path, name: &str) -> Option<List> {
     list
 }
 
-fn write(dir: &Path, name: &str, saved: &Saved) -> Result<()> {
+fn write_list(dir: &Path, name: &str, list: &List) -> Result<()> {
     let path = file(dir, name);
-    let bytes = serde_json::to_vec(saved).map_err(|source| Error::Json {
+    let bytes = serde_json::to_vec(&encode(list)).map_err(|source| Error::Json {
         path: path.clone(),
         source,
     })?;
@@ -592,34 +685,208 @@ fn trimmed(builds: Vec<Build>) -> Vec<Build> {
         .collect()
 }
 
-/// The bytes of the bundled file, read from every source. All of them or
-/// nothing: a list missing here would be missing from a first launch offline.
-pub async fn bundle(fetch: &dyn Fetch) -> Result<Vec<u8>> {
+/// The versions a first launch puts before the user: the newest one and the
+/// newest stable one.
+fn offered_first(versions: &[GameVersion]) -> impl Iterator<Item = &GameVersion> {
+    let stable = versions.iter().find(|v| v.stable);
+    versions.first().into_iter().chain(stable)
+}
+
+/// Whether `bytes` can be the bundled file: every list is there, and the
+/// versions a first launch offers have a build.
+pub fn check(bytes: &[u8]) -> Result<()> {
+    let mut lists: HashMap<String, Value> = serde_json::from_slice(bytes).unwrap_or_default();
+    for key in KEYS {
+        let Some(kind) = name(key) else { continue };
+        let refuse = |reason: String| Error::BadBundle { kind, reason };
+        let list = lists
+            .remove(kind)
+            .and_then(decode)
+            .ok_or_else(|| refuse("no list".to_string()))?;
+        let without = offered_first(&list.versions)
+            .find(|v| list.builds.get(&v.id).is_none_or(|b| b.items.is_empty()));
+        if let Some(version) = without {
+            return Err(refuse(format!("no build for {}", version.id)));
+        }
+    }
+    Ok(())
+}
+
+/// The bundled file, and what was left out of it.
+#[derive(Debug)]
+pub struct Bundle {
+    pub bytes: Vec<u8>,
+    /// Kind and version of those that had only just come out, without a build.
+    pub left_out: Vec<(&'static str, String)>,
+}
+
+/// Makes the bundled file from every source. All of it or nothing: a list
+/// missing here would be missing from a first launch offline. What comes out
+/// passes `check`.
+pub async fn bundle(fetch: &dyn Fetch) -> Result<Bundle> {
     let once = Once::new(fetch);
+    let requests = AtomicU64::new(0);
     let mut lists = BTreeMap::new();
+    let mut left_out = Vec::new();
     for key in KEYS {
         let Some(name) = name(key) else { continue };
         let at = SystemTime::now();
-        let fresh = read_source(&once, key, &HashSet::new()).await?;
+        let fresh = read_source(&once, key, &HashSet::new(), &requests, 0).await?;
         if let Some(error) = fresh.failed {
             return Err(error);
         }
-        let builds = fresh.builds.into_iter().map(|(game, builds)| {
+        let builds = fresh.builds.into_iter().map(|(game, (order, builds))| {
             let builds = Builds {
                 items: Arc::new(trimmed(builds)),
                 fetched_at: at,
+                order,
             };
             (game, builds)
         });
-        let list = List {
+        let mut list = List {
             builds: builds.collect(),
             versions: fresh.versions,
             fetched_at: at,
+            order: 0,
         };
+        // A version its source says has no build is not offered as the first
+        // choice. One no answer came for stays, and `check` refuses it.
+        loop {
+            let without = offered_first(&list.versions)
+                .find(|v| list.builds.get(&v.id).is_some_and(|b| b.items.is_empty()))
+                .map(|v| v.id.clone());
+            let Some(id) = without else { break };
+            list.versions.retain(|v| v.id != id);
+            list.builds.remove(&id);
+            left_out.push((name, id));
+        }
         lists.insert(name, encode(&list));
     }
-    serde_json::to_vec(&lists).map_err(|source| Error::Json {
+    let bytes = serde_json::to_vec(&lists).map_err(|source| Error::Json {
         path: PathBuf::from("catalog.json"),
         source,
-    })
+    })?;
+    check(&bytes)?;
+    Ok(Bundle { bytes, left_out })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+    use super::*;
+
+    /// Answers Paper's builds with one build, numbered by the request.
+    #[derive(Default)]
+    struct Numbered(AtomicU64);
+
+    #[async_trait]
+    impl Fetch for Numbered {
+        async fn get(&self, _: &str) -> Result<Vec<u8>> {
+            let id = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            let sha256 = "0".repeat(64);
+            let build = serde_json::json!({"id": id, "channel": "STABLE", "downloads": {
+                "server:default": {"name": "a.jar", "size": 1, "url": "https://x/a.jar",
+                    "checksums": {"sha256": sha256}},
+            }});
+            Ok(serde_json::json!([build]).to_string().into_bytes())
+        }
+
+        async fn post_json(&self, _: &str, _: &Value) -> Result<Vec<u8>> {
+            Err(Error::Offline)
+        }
+    }
+
+    const GAME: &str = "26.4.1";
+
+    /// A catalog whose saves report the Paper build they were given and then
+    /// wait to be let go.
+    struct Stuck {
+        /// Holds the folder the catalog was opened in.
+        _dir: tempfile::TempDir,
+        catalog: Arc<Catalog>,
+        starts: UnboundedReceiver<String>,
+        release: mpsc::Sender<()>,
+    }
+
+    fn stuck() -> Stuck {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let mut catalog = Catalog::open(&paths, Arc::new(Numbered::default()));
+        let (started, starts) = unbounded_channel();
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        Arc::get_mut(&mut catalog).unwrap().write = Arc::new(move |_: &str, list: &List| {
+            started.send(list.builds[GAME].items[0].id.clone()).unwrap();
+            let wait = lock(&released).recv_timeout(Duration::from_secs(5));
+            wait.expect("the save is let go");
+            Ok(())
+        });
+        Stuck {
+            _dir: dir,
+            catalog,
+            starts,
+            release,
+        }
+    }
+
+    fn refresh(catalog: &Arc<Catalog>) -> tokio::task::JoinHandle<Result<()>> {
+        let catalog = catalog.clone();
+        tokio::spawn(async move { catalog.refresh_builds(ServerKind::Paper, None, GAME).await })
+    }
+
+    fn newest(catalog: &Catalog) -> String {
+        let builds = catalog.builds(ServerKind::Paper, None, GAME).unwrap();
+        builds.items[0].id.clone()
+    }
+
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // One thread runs the test and the refresh: a save on it would stop both.
+    #[tokio::test]
+    async fn lists_can_be_read_while_a_save_is_stuck() {
+        let Stuck {
+            _dir,
+            catalog,
+            mut starts,
+            release,
+        } = stuck();
+        let changed = catalog.changed();
+        let first = refresh(&catalog);
+        assert_eq!(starts.recv().await.unwrap(), "1");
+        assert!(changed.has_changed().unwrap());
+        assert!(!catalog.versions(ServerKind::Paper, None).items.is_empty());
+        assert_eq!(newest(&catalog), "1");
+        // It returns only once the list is saved.
+        settle().await;
+        assert!(!first.is_finished());
+        release.send(()).unwrap();
+        first.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_older_copy_is_never_written_last() {
+        let Stuck {
+            _dir,
+            catalog,
+            mut starts,
+            release,
+        } = stuck();
+        let first = refresh(&catalog);
+        assert_eq!(starts.recv().await.unwrap(), "1");
+        // Giving up on the call does not give up its write.
+        first.abort();
+        let second = refresh(&catalog);
+        settle().await;
+        assert_eq!(newest(&catalog), "2");
+        assert!(starts.try_recv().is_err(), "a second write began");
+        release.send(()).unwrap();
+        assert_eq!(starts.recv().await.unwrap(), "2");
+        release.send(()).unwrap();
+        second.await.unwrap().unwrap();
+    }
 }

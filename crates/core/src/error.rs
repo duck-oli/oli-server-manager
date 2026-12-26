@@ -70,6 +70,9 @@ pub enum Error {
     /// An answer from outside lacks what it should hold, or holds something else.
     #[error("cannot understand the answer from {url}: {reason}")]
     BadAnswer { url: String, reason: String },
+    /// A list made to come with the app is not fit to.
+    #[error("the list of {kind} cannot come with the app: {reason}")]
+    BadBundle { kind: &'static str, reason: String },
     /// Arclight was asked for without saying which mod loader.
     #[error("Arclight needs a mod loader")]
     MissingLoader,

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use mcsm_core::catalog::{Catalog, bundle};
+use mcsm_core::catalog::{Catalog, bundle, check};
 use mcsm_core::http::Fetch;
 use mcsm_core::model::{ArclightLoader, ServerKind};
 use mcsm_core::paths::Paths;
@@ -16,6 +16,7 @@ use mcsm_core::provider::{Channel, GameVersion, default_build, provider};
 use mcsm_core::{Error, Result};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::sync::oneshot;
 
 const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 const PAPER: &str = "https://fill.papermc.io/v3/projects/paper";
@@ -53,6 +54,9 @@ enum Otherwise {
     Silence,
 }
 
+/// An answer that is still on its way.
+type Held = oneshot::Receiver<Result<Vec<u8>>>;
+
 struct Source {
     answers: HashMap<String, Vec<u8>>,
     otherwise: Otherwise,
@@ -61,6 +65,9 @@ struct Source {
     asked: Mutex<Vec<String>>,
     /// The bodies that were posted.
     posted: Mutex<Vec<Value>>,
+    /// Answers that come when the test sends them, taken in this order by the
+    /// requests for their address.
+    held: Mutex<Vec<(String, Held)>>,
     /// Requests for one Purpur version that are in flight, and the most there
     /// were.
     running: AtomicUsize,
@@ -80,6 +87,7 @@ impl Source {
             broken: Vec::new(),
             asked: Mutex::new(Vec::new()),
             posted: Mutex::new(Vec::new()),
+            held: Mutex::new(Vec::new()),
             running: AtomicUsize::new(0),
             most_at_once: AtomicUsize::new(0),
         }
@@ -150,6 +158,25 @@ impl Source {
         self
     }
 
+    /// Holds back the answer to the next request for `url` that has none held.
+    fn hold(&self, url: &str) -> oneshot::Sender<Result<Vec<u8>>> {
+        let (send, receive) = oneshot::channel();
+        self.held.lock().unwrap().push((url.to_string(), receive));
+        send
+    }
+
+    /// Waits until `url` was asked `count` times.
+    async fn until_asked(&self, url: &str, count: usize) {
+        let asked = || self.asked().iter().filter(|a| *a == url).count();
+        let wait = async {
+            while asked() < count {
+                tokio::task::yield_now().await;
+            }
+        };
+        let wait = tokio::time::timeout(Duration::from_secs(5), wait);
+        wait.await.unwrap_or_else(|_| panic!("{url} was not asked"));
+    }
+
     fn asked(&self) -> Vec<String> {
         self.asked.lock().unwrap().clone()
     }
@@ -164,6 +191,14 @@ impl Source {
                 tokio::task::yield_now().await;
             }
             self.running.fetch_sub(1, Ordering::SeqCst);
+        }
+        let held = {
+            let mut held = self.held.lock().unwrap();
+            let next = held.iter().position(|(address, _)| address == url);
+            next.map(|index| held.remove(index).1)
+        };
+        if let Some(answer) = held {
+            return answer.await.expect("a held answer");
         }
         if self.broken.iter().any(|prefix| url.starts_with(prefix)) {
             return Err(Error::HttpStatus(500));
@@ -330,6 +365,12 @@ async fn refreshed_builds_agree_with_the_provider() {
             .builds(source.as_ref(), &newest)
             .await
             .unwrap_or_else(|error| panic!("{kind:?} {loader:?} {newest}: {error}"));
+        // Paper's refresh reads the newest builds only, so older known ones
+        // stay behind them.
+        let listed = match kind {
+            ServerKind::Paper => &listed[..asked.len()],
+            _ => &listed[..],
+        };
         assert_eq!(listed, asked, "{kind:?} {loader:?} {newest}");
     }
 }
@@ -369,13 +410,17 @@ async fn one_failure_does_not_stop_others() {
         .into();
     let purpur_builds = catalog.builds(ServerKind::Purpur, None, "26.4.1");
     catalog.refresh_all().await;
+    let fixtures = Source::fixtures();
     for ((kind, loader), before) in LISTS.into_iter().zip(before) {
         let after = catalog.versions(kind, loader);
         if kind == ServerKind::Purpur {
             assert_eq!(after, before);
-        } else {
-            assert!(after.fetched_at > before.fetched_at, "{kind:?} {loader:?}");
+            continue;
         }
+        assert!(after.fetched_at > before.fetched_at, "{kind:?} {loader:?}");
+        let listed = provider(kind, loader).versions(&fixtures).await.unwrap();
+        assert_ne!(listed, before.items, "{kind:?} {loader:?}");
+        assert_eq!(after.items, listed, "{kind:?} {loader:?}");
     }
     assert_eq!(
         catalog.builds(ServerKind::Purpur, None, "26.4.1"),
@@ -487,7 +532,6 @@ fn damaged_disk_copy_falls_back() {
         saved_paper(2, later).to_string(),
         with("versions", json!([])),
         with("versions", json!([["", true]])),
-        with("lists", json!([[]])),
         with("lists", json!([[["", 0]]])),
         with("lists", json!([[["7", 9]]])),
         with("builds", json!({"9.9.9": [1, later]})),
@@ -669,7 +713,7 @@ async fn bundle_keeps_the_newest_builds_and_the_ones_to_take() {
     let source = whole()
         .with(&format!("{FABRIC}/loader"), &json!(fabric).to_string())
         .with(&format!("{QUILT}/loader"), &json!(quilt).to_string());
-    let bytes = bundle(&source).await.unwrap();
+    let bytes = bundle(&source).await.unwrap().bytes;
     let saved: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(saved.as_object().unwrap().len(), LISTS.len());
     let builds = |kind: &str| -> Vec<String> {
@@ -706,4 +750,310 @@ async fn bundle_fails_when_any_list_cannot_be_read() {
             "{url}: {result:?}"
         );
     }
+}
+
+/// Paper's builds of one version as its own endpoint lists them, all stable.
+fn paper_builds(ids: &[u32]) -> Vec<u8> {
+    let builds: Vec<Value> = ids
+        .iter()
+        .map(|id| {
+            json!({"id": id, "channel": "STABLE", "downloads": {"server:default": {
+                "name": "a.jar", "size": 1, "url": "https://x/a.jar",
+                "checksums": {"sha256": "0".repeat(64)},
+            }}})
+        })
+        .collect();
+    json!(builds).to_string().into_bytes()
+}
+
+/// Paper's GraphQL answer about one version, newest build last.
+fn paper_graph(game: &str, ids: &[u32]) -> String {
+    let builds: Vec<Value> = ids
+        .iter()
+        .map(|id| json!({"number": id, "channel": "STABLE"}))
+        .collect();
+    let node = json!({"key": game, "builds": {"nodes": builds}});
+    json!({"data": {"project": {"versions": {"nodes": [node]}}}}).to_string()
+}
+
+const PAPER_BUILDS: &str = "https://fill.papermc.io/v3/projects/paper/versions/26.4.1/builds";
+
+fn start_refresh_builds(
+    catalog: &Arc<Catalog>,
+    kind: ServerKind,
+    game: &'static str,
+) -> tokio::task::JoinHandle<Result<()>> {
+    let catalog = catalog.clone();
+    tokio::spawn(async move { catalog.refresh_builds(kind, None, game).await })
+}
+
+#[tokio::test]
+async fn an_earlier_request_that_ends_last_changes_nothing() {
+    let (_dir, paths) = setup();
+    let source = Arc::new(Source::fixtures());
+    let catalog = Catalog::open(&paths, source.clone());
+    let (first, second) = (source.hold(PAPER_BUILDS), source.hold(PAPER_BUILDS));
+    let earlier = start_refresh_builds(&catalog, ServerKind::Paper, "26.4.1");
+    source.until_asked(PAPER_BUILDS, 1).await;
+    let later = start_refresh_builds(&catalog, ServerKind::Paper, "26.4.1");
+    source.until_asked(PAPER_BUILDS, 2).await;
+    second.send(Ok(paper_builds(&[2]))).unwrap();
+    later.await.unwrap().unwrap();
+    let changed = catalog.changed();
+    first.send(Ok(paper_builds(&[1]))).unwrap();
+    earlier.await.unwrap().unwrap();
+    assert_eq!(build_ids(&catalog, ServerKind::Paper, "26.4.1"), ["2"]);
+    assert!(!changed.has_changed().unwrap());
+    let again = Catalog::open(&paths, offline());
+    assert_eq!(build_ids(&again, ServerKind::Paper, "26.4.1"), ["2"]);
+}
+
+#[tokio::test]
+async fn a_refresh_of_one_version_that_began_before_a_refresh_of_all_changes_nothing() {
+    let (_dir, paths) = setup();
+    let graph = paper_graph("26.4.1", &[95]);
+    let source = Arc::new(Source::fixtures().with(GRAPHQL, &graph));
+    let catalog = Catalog::open(&paths, source.clone());
+    let held = source.hold(PAPER_BUILDS);
+    let one = start_refresh_builds(&catalog, ServerKind::Paper, "26.4.1");
+    source.until_asked(PAPER_BUILDS, 1).await;
+    catalog.refresh_all().await;
+    let all = catalog.builds(ServerKind::Paper, None, "26.4.1");
+    assert_eq!(all.as_ref().unwrap().items[0].id, "95");
+    held.send(Ok(paper_builds(&[1]))).unwrap();
+    one.await.unwrap().unwrap();
+    assert_eq!(catalog.builds(ServerKind::Paper, None, "26.4.1"), all);
+    let again = Catalog::open(&paths, offline());
+    assert_eq!(build_ids(&again, ServerKind::Paper, "26.4.1")[0], "95");
+}
+
+#[tokio::test]
+async fn a_refresh_of_all_that_began_before_a_refresh_of_one_version_keeps_the_latter() {
+    let (_dir, paths) = setup();
+    let source = Arc::new(Source::fixtures().with(PAPER_BUILDS, "[]"));
+    let catalog = Catalog::open(&paths, source.clone());
+    let held = source.hold(GRAPHQL);
+    let all = tokio::spawn({
+        let catalog = catalog.clone();
+        async move { catalog.refresh_all().await }
+    });
+    source.until_asked(GRAPHQL, 1).await;
+    let one = source.hold(PAPER_BUILDS);
+    let targeted = start_refresh_builds(&catalog, ServerKind::Paper, "26.4.1");
+    source.until_asked(PAPER_BUILDS, 1).await;
+    one.send(Ok(paper_builds(&[99]))).unwrap();
+    targeted.await.unwrap().unwrap();
+    held.send(Ok(paper_graph("26.4.1", &[95]).into_bytes()))
+        .unwrap();
+    all.await.unwrap();
+    assert_eq!(build_ids(&catalog, ServerKind::Paper, "26.4.1"), ["99"]);
+}
+
+/// A Purpur answer in which every build failed.
+const NO_PURPUR_BUILD: &str =
+    r#"{"builds":{"all":[{"build":"1","result":"FAILURE","metadata":{}}]}}"#;
+
+fn purpur_version(game: &str) -> String {
+    format!("{PURPUR}/{game}?detailed=true")
+}
+
+#[tokio::test]
+async fn a_version_with_nothing_to_install_loses_its_builds() {
+    let (_dir, paths) = setup();
+    let source = Source::fixtures().with(&purpur_version("26.4.1"), NO_PURPUR_BUILD);
+    let catalog = Catalog::open(&paths, Arc::new(source));
+    assert!(!build_ids(&catalog, ServerKind::Purpur, "26.4.1").is_empty());
+    catalog.refresh_all().await;
+    assert!(build_ids(&catalog, ServerKind::Purpur, "26.4.1").is_empty());
+    let again = Catalog::open(&paths, offline());
+    assert!(build_ids(&again, ServerKind::Purpur, "26.4.1").is_empty());
+}
+
+#[tokio::test]
+async fn a_version_that_could_not_be_asked_keeps_its_builds() {
+    let (_dir, paths) = setup();
+    let source = Source::fixtures().broken("https://api.purpurmc.org/v2/purpur/26.4.1?");
+    let catalog = Catalog::open(&paths, Arc::new(source));
+    let builds = catalog.builds(ServerKind::Purpur, None, "26.4.1");
+    catalog.refresh_all().await;
+    assert_eq!(catalog.builds(ServerKind::Purpur, None, "26.4.1"), builds);
+}
+
+#[tokio::test]
+async fn refresh_builds_drops_builds_only_when_the_source_says_there_are_none() {
+    let (_dir, paths) = setup();
+    let url = purpur_version("26.4.1");
+    let source = Arc::new(Source::fixtures().with(&url, NO_PURPUR_BUILD));
+    let catalog = Catalog::open(&paths, source.clone());
+    let builds = catalog.builds(ServerKind::Purpur, None, "26.4.1");
+
+    let held = source.hold(&url);
+    held.send(Err(Error::Offline)).unwrap();
+    let failed = catalog
+        .refresh_builds(ServerKind::Purpur, None, "26.4.1")
+        .await;
+    assert!(matches!(failed, Err(Error::Offline)), "{failed:?}");
+    assert_eq!(catalog.builds(ServerKind::Purpur, None, "26.4.1"), builds);
+
+    let changed = catalog.changed();
+    let none = catalog
+        .refresh_builds(ServerKind::Purpur, None, "26.4.1")
+        .await;
+    assert!(matches!(none, Err(Error::NoBuild(_))), "{none:?}");
+    assert!(changed.has_changed().unwrap());
+    assert!(build_ids(&catalog, ServerKind::Purpur, "26.4.1").is_empty());
+    let again = Catalog::open(&paths, offline());
+    assert!(build_ids(&again, ServerKind::Purpur, "26.4.1").is_empty());
+}
+
+#[tokio::test]
+async fn a_version_paper_lists_without_builds_loses_them() {
+    let (_dir, paths) = setup();
+    let source = Source::fixtures().with(GRAPHQL, &paper_graph("26.4.1", &[]));
+    let catalog = Catalog::open(&paths, Arc::new(source));
+    catalog.refresh_all().await;
+    assert!(build_ids(&catalog, ServerKind::Paper, "26.4.1").is_empty());
+}
+
+#[tokio::test]
+async fn a_refresh_of_the_newest_builds_keeps_the_older_known_ones() {
+    let (_dir, paths) = setup();
+    let source = Source::fixtures().with(GRAPHQL, &paper_graph("26.4.1", &[89, 91]));
+    let catalog = Catalog::open(&paths, Arc::new(source));
+    let before = catalog.builds(ServerKind::Paper, None, "26.4.1").unwrap();
+    assert_eq!(
+        (before.items[0].id.as_str(), before.items[0].channel),
+        ("90", Channel::Test)
+    );
+    catalog.refresh_all().await;
+    let after = build_ids(&catalog, ServerKind::Paper, "26.4.1");
+    // The fresh ones, then those known to be older than all of them. Build 90
+    // is not older than 89, and the source no longer lists it.
+    let older: Vec<&str> = before
+        .items
+        .iter()
+        .map(|b| b.id.as_str())
+        .skip_while(|id| *id != "89")
+        .skip(1)
+        .collect();
+    assert!(older.len() > 10);
+    assert_eq!(after, [vec!["91", "89"], older].concat());
+    // The fresh entry wins: 89 was a beta in the bundled list.
+    let builds = catalog.builds(ServerKind::Paper, None, "26.4.1").unwrap();
+    assert_eq!(builds.items[1].channel, Channel::Stable);
+    let again = Catalog::open(&paths, offline());
+    assert_eq!(build_ids(&again, ServerKind::Paper, "26.4.1"), after);
+}
+
+#[tokio::test]
+async fn a_failed_answer_is_shared_within_a_refresh() {
+    let (_dir, paths) = setup();
+    let source = Arc::new(Source::fixtures().broken(ARCLIGHT));
+    let catalog = Catalog::open(&paths, source.clone());
+    catalog.refresh_all().await;
+    let asked = source.asked().into_iter();
+    assert_eq!(asked.filter(|url| url == ARCLIGHT).count(), 1);
+}
+
+fn bundled_json() -> Value {
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/catalog.json");
+    serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
+}
+
+#[track_caller]
+fn assert_refused<T: std::fmt::Debug>(result: Result<T>, kind: &str, reason: &str) {
+    match result {
+        Err(Error::BadBundle {
+            kind: refused,
+            reason: why,
+        }) => assert_eq!((refused, why.as_str()), (kind, reason)),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn the_bundled_file_can_come_with_the_app() {
+    check(bundled_json().to_string().as_bytes()).unwrap();
+}
+
+#[test]
+fn the_check_names_the_kind_and_the_version_that_is_missing() {
+    let refused = |change: &dyn Fn(&mut Value)| {
+        let mut lists = bundled_json();
+        change(&mut lists);
+        check(lists.to_string().as_bytes())
+    };
+    let newest = bundled_json()["paper"]["versions"][0][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let missing = format!("no build for {newest}");
+
+    assert_refused(check(b"{}"), "vanilla", "no list");
+    let without_quilt = refused(&|lists| {
+        lists.as_object_mut().unwrap().remove("quilt");
+    });
+    assert_refused(without_quilt, "quilt", "no list");
+    let without_builds = refused(&|lists| {
+        let builds = lists["paper"]["builds"].as_object_mut().unwrap();
+        builds.remove(&newest);
+    });
+    assert_refused(without_builds, "paper", &missing);
+    let with_none = refused(&|lists| {
+        let paper = &mut lists["paper"];
+        let empty = paper["lists"].as_array().unwrap().len();
+        paper["lists"].as_array_mut().unwrap().push(json!([]));
+        paper["builds"][&newest][0] = json!(empty);
+    });
+    assert_refused(with_none, "paper", &missing);
+    // A trial version in front, with builds, does not stand in for the newest
+    // stable one.
+    let stable_without = refused(&|lists| {
+        let paper = &mut lists["paper"];
+        let entry = paper["builds"][&newest].clone();
+        paper["builds"]["99-rc-1"] = entry;
+        let versions = paper["versions"].as_array_mut().unwrap();
+        versions.insert(0, json!(["99-rc-1", false]));
+        paper["builds"].as_object_mut().unwrap().remove(&newest);
+    });
+    assert_refused(stable_without, "paper", &missing);
+}
+
+/// `whole`, with a Paper version that only just came out.
+fn whole_with_new_paper(graph: &str) -> Source {
+    whole()
+        .with(PAPER, r#"{"versions":{"26.5":["26.5"],"26.4":["26.4.1"]}}"#)
+        .with(GRAPHQL, graph)
+}
+
+#[tokio::test]
+async fn bundle_leaves_out_a_new_version_that_has_no_build_yet() {
+    let graph = json!({"data": {"project": {"versions": {"nodes": [
+        {"key": "26.4.1", "builds": {"nodes": [{"number": 90, "channel": "BETA"}]}},
+        {"key": "26.5", "builds": {"nodes": []}},
+    ]}}}});
+    let source = whole_with_new_paper(&graph.to_string())
+        .with(PURPUR, r#"{"versions":["1.21.1","26.4.1","26.5"]}"#)
+        .with(&purpur_version("26.5"), NO_PURPUR_BUILD);
+    let made = bundle(&source).await.unwrap();
+    assert_eq!(
+        made.left_out,
+        [
+            ("paper", "26.5".to_string()),
+            ("purpur", "26.5".to_string())
+        ]
+    );
+    let saved: Value = serde_json::from_slice(&made.bytes).unwrap();
+    assert_eq!(saved["paper"]["versions"], json!([["26.4.1", true]]));
+    assert_eq!(
+        saved["purpur"]["versions"],
+        json!([["26.4.1", true], ["1.21.1", true]])
+    );
+}
+
+#[tokio::test]
+async fn bundle_makes_nothing_when_a_new_version_got_no_list() {
+    // The GraphQL answer does not have the new version at all.
+    let source = whole_with_new_paper(&paper_graph("26.4.1", &[90]));
+    assert_refused(bundle(&source).await, "paper", "no build for 26.5");
 }

@@ -83,10 +83,15 @@ pub trait Provider: Send + Sync {
     /// Newest first, never empty on `Ok`.
     async fn builds(&self, f: &dyn Fetch, game: &str) -> Result<Vec<Build>>;
     /// The builds of every version at once, by game version, in as few requests
-    /// as possible. A version may be left out, and a source may cut off its
-    /// oldest builds. `None`: the source has to be asked version by version.
+    /// as possible. A version may be left out; an empty list says that nothing
+    /// can be installed for it. `None`: the source has to be asked version by
+    /// version.
     async fn all_builds(&self, _f: &dyn Fetch) -> Result<Option<HashMap<String, Vec<Build>>>> {
         Ok(None)
+    }
+    /// Whether `all_builds` gives only the newest builds of a version.
+    fn all_builds_newest_only(&self) -> bool {
+        false
     }
     async fn plan(&self, f: &dyn Fetch, game: &str, build: &str) -> Result<InstallPlan>;
 }
