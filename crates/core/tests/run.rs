@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 use mcsm_core::catalog::Catalog;
 use mcsm_core::config::discover;
 use mcsm_core::http::Http;
+use mcsm_core::import::{ImportRequest, import};
 use mcsm_core::java::JavaStore;
 use mcsm_core::jobs::Jobs;
 use mcsm_core::metrics::{FolderSize, MarkKind, Overview};
@@ -28,6 +29,7 @@ use mcsm_core::{CoreCtx, Error, Result};
 use tempfile::TempDir;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -464,14 +466,21 @@ fn command_line_for_jar_and_arg_files() -> Result<()> {
             "libraries/net/neoforged/win_args.txt".to_string(),
         ],
     };
+    // The memory comes after the file that may name one of its own.
     assert_eq!(
         command_line(&server, None)?,
-        with(&[
-            "-XX:+UseZGC",
-            "@user_jvm_args.txt",
-            "@libraries/net/neoforged/win_args.txt",
-            "nogui"
-        ])
+        [
+            &fixed[2..],
+            &[
+                "@user_jvm_args.txt",
+                "-Xms4096M",
+                "-Xmx4096M",
+                "-XX:+UseZGC",
+                "@libraries/net/neoforged/win_args.txt",
+                "nogui"
+            ]
+        ]
+        .concat()
     );
     Ok(())
 }
@@ -1773,6 +1782,63 @@ async fn the_folder_of_an_orphan_is_not_listed_again() {
     std::fs::write(dir.join("end-of-test"), "").unwrap();
     gone(&world).await;
     add(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_folder_whose_server_still_runs_is_not_adopted() {
+    let mut world = World::new().await;
+    let dir = world.add("a", "");
+    world.run("a").await;
+    // The list is lost, and the server runs on.
+    std::fs::write(world.paths.state.join("servers.json"), "[]").unwrap();
+    world.start_app_anew();
+    let before = std::fs::read(dir.join("server.json")).unwrap();
+
+    // Listing it again goes through `adopt`.
+    let refused = world.ctx.store.relist(&dir);
+    assert!(
+        matches!(refused, Err(Error::AlreadyRunning(_))),
+        "{refused:?}"
+    );
+    assert_eq!(std::fs::read(dir.join("server.json")).unwrap(), before);
+    assert_eq!(world.ctx.store.servers(), []);
+
+    // Nor is anything added or written where it runs, or before that is known:
+    // no Java is asked for.
+    std::fs::remove_file(dir.join("server.json")).unwrap();
+    let asked = world.http.received_requests().await.unwrap().len();
+    let req = ImportRequest {
+        dir: dir.clone(),
+        name: "a".to_string(),
+        kind: ServerKind::Paper,
+        loader: None,
+        game: "26.4.1".to_string(),
+        build: None,
+        memory_mb: 1024,
+        java: JavaChoice::Auto,
+        launch: LaunchSpec::Jar {
+            file: "server.jar".to_string(),
+        },
+        eula_accepted: true,
+    };
+    let (tx, mut progress) = tokio::sync::mpsc::unbounded_channel();
+    let added = import(&world.ctx, req, tx, CancellationToken::new()).await;
+    assert!(matches!(added, Err(Error::AlreadyRunning(_))), "{added:?}");
+    assert!(progress.try_recv().is_err());
+    assert_eq!(world.http.received_requests().await.unwrap().len(), asked);
+    assert!(!dir.join("server.json").exists());
+    std::fs::write(dir.join("server.json"), &before).unwrap();
+
+    // A copy of the folder is another server, with an id of its own.
+    let copy = world.paths.servers.join("copy");
+    std::fs::create_dir(&copy).unwrap();
+    std::fs::write(copy.join("server.json"), &before).unwrap();
+    let copied = world.ctx.store.relist(&copy).unwrap();
+    assert_ne!(copied.config.id, "a");
+
+    std::fs::write(dir.join("end-of-test"), "").unwrap();
+    gone(&world).await;
+    assert_eq!(world.ctx.store.relist(&dir).unwrap().config.id, "a");
 }
 
 #[tokio::test]

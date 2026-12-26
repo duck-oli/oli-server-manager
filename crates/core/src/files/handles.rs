@@ -257,7 +257,7 @@ pub(super) fn long_name(path: &Path) -> Result<PathBuf> {
 }
 
 /// Renames, never over something that is there. Both are full `\\?\` paths.
-pub(super) fn move_new(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn move_new(from: &Path, to: &Path) -> Result<()> {
     let (old, new) = (wide(from), wide(to));
     // SAFETY: both end in a zero and outlive the call.
     if unsafe { MoveFileExW(old.as_ptr(), new.as_ptr(), 0) } != 0 {

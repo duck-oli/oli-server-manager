@@ -195,9 +195,18 @@ pub enum Error {
     /// made of its folder, which is removed at the next start.
     #[error("a program that sets the server up may still be running")]
     StillRunning,
-    /// An installer ended well but left no server that can be started.
-    #[error("the installer left nothing to start")]
+    /// An installer ended well but left no server that can be started, or what
+    /// a folder that is added is to be started with is not there.
+    #[error("there is nothing to start")]
     NothingToStart,
+    /// A folder that is to be added holds neither a jar nor a
+    /// `server.properties`.
+    #[error("{0} holds no server")]
+    NotAServer(PathBuf),
+    /// A drive, a folder of the user, of Windows or of the app, or one that
+    /// holds such a one: trashing the server would take all of it.
+    #[error("{0} cannot be a server folder")]
+    UnsuitableFolder(PathBuf),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

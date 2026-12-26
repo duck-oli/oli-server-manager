@@ -31,7 +31,8 @@ use crate::model::{JavaChoice, Server};
 use crate::net_agent::{NetAgent, NoNet};
 use crate::{CoreCtx, Error, Result};
 
-use preflight::{AtStart, Inspected, can_start_in, inspect, is_free};
+pub(crate) use preflight::can_start_in;
+use preflight::{AtStart, Inspected, inspect, is_free};
 use process::{Process, time, warn};
 use slot::{Claim, Preparation, Shared, Slot};
 
