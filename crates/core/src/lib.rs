@@ -6,6 +6,7 @@ pub const APP_ID: &str = "mc-server-manager";
 pub const APP_NAME: &str = "서버 구동기";
 
 pub mod catalog;
+pub mod config;
 pub mod error;
 pub mod http;
 pub mod java;

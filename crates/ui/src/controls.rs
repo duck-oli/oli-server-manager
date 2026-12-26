@@ -1,0 +1,1233 @@
+use std::rc::Rc;
+
+use gpui_kit::{
+    AnyElement, AnyView, App, ClickEvent, Div, ElementId, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, Orientation, ParentElement, Pixels,
+    RenderOnce, Rgba, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    TestSupportExt as _, Toggled, Window,
+    base::{
+        Button, Selectable, Slider, SliderIndicator, SliderThumb, SliderTrack, Switch,
+        TestTextExt as _, Transition, transition,
+    },
+    component::tooltip::Tooltip,
+    div,
+    prelude::FluentBuilder as _,
+    relative,
+};
+
+pub use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
+
+use crate::{
+    icons::{IconName, icon},
+    tokens::{
+        self, StyledText as _, TextStyle, color, motion, radius,
+        size::{self, FOCUS_GAP, FOCUS_LINE},
+        text,
+    },
+};
+
+pub(crate) type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+pub(crate) type SwitchHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+pub(crate) type SelectHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
+/// Group of a control whose icon changes with the control under the mouse.
+pub(crate) const HOVER: &str = "control";
+
+pub(crate) fn keyed_focus(id: &ElementId, window: &mut Window, cx: &mut App) -> FocusHandle {
+    window
+        .use_keyed_state((id.clone(), "focus"), cx, |_, cx| cx.focus_handle())
+        .read(cx)
+        .clone()
+}
+
+/// The line around a control that the keyboard reached. The control has to be
+/// `relative`.
+pub(crate) fn focus_mark(focus: &FocusHandle, radius: Pixels, window: &Window) -> Option<Div> {
+    let outside = FOCUS_LINE + FOCUS_GAP;
+    (focus.is_focused(window) && window.last_input_was_keyboard()).then(|| {
+        div()
+            .absolute()
+            .top(-outside)
+            .right(-outside)
+            .bottom(-outside)
+            .left(-outside)
+            .rounded(radius + outside)
+            .border(FOCUS_LINE)
+            .border_color(color::BAR)
+    })
+}
+
+pub(crate) fn tip(name: SharedString, window: &mut Window, cx: &mut App) -> AnyView {
+    Tooltip::new(name)
+        .border_0()
+        .shadow(Vec::new())
+        .rounded(radius::BADGE)
+        .bg(color::RAISED)
+        .text_color(color::TEXT)
+        .px(size::TOOLTIP_PAD_X)
+        .py(size::TOOLTIP_PAD_Y)
+        .text(text::CAPTION)
+        .build(window, cx)
+}
+
+// Buttons
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BtnStyle {
+    /// At most one per screen.
+    Primary,
+    Secondary,
+    /// Only for deleting what cannot be brought back.
+    Danger,
+}
+
+#[derive(IntoElement)]
+pub struct Btn {
+    id: ElementId,
+    label: SharedString,
+    style: BtnStyle,
+    icon: Option<IconName>,
+    small: bool,
+    on_raised: bool,
+    disabled: bool,
+    selected: bool,
+    focus: Option<FocusHandle>,
+    on_click: Option<ClickHandler>,
+}
+
+pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, style: BtnStyle) -> Btn {
+    Btn {
+        id: id.into(),
+        label: label.into(),
+        style,
+        icon: None,
+        small: false,
+        on_raised: false,
+        disabled: false,
+        selected: false,
+        focus: None,
+        on_click: None,
+    }
+}
+
+impl Btn {
+    pub fn icon(mut self, icon: IconName) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    /// For a button inside a notice.
+    pub fn small(mut self) -> Self {
+        self.small = true;
+        self
+    }
+
+    /// For a secondary button in a popup, which has the button's own color.
+    pub fn on_raised(mut self) -> Self {
+        self.on_raised = true;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Lets the caller move the focus to the button.
+    pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl Selectable for Btn {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+}
+
+impl RenderOnce for Btn {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focus = self
+            .focus
+            .unwrap_or_else(|| keyed_focus(&self.id, window, cx));
+        let (background, hover, front, style) = match self.style {
+            BtnStyle::Primary => (
+                color::ACCENT,
+                color::ACCENT_HOVER,
+                color::ON_ACCENT,
+                text::HEADING,
+            ),
+            BtnStyle::Secondary if self.on_raised => {
+                (color::OVER, color::OVER, color::TEXT, text::LABEL)
+            }
+            BtnStyle::Secondary => (color::RAISED, color::OVER, color::TEXT, text::LABEL),
+            BtnStyle::Danger => (color::FAIL_BG, color::FAIL_BG, color::FAIL, text::LABEL),
+        };
+        let (height, padding, corner) = if self.small {
+            (size::CONTROL_SMALL, size::CONTROL_SMALL_PAD, radius::BADGE)
+        } else {
+            (size::CONTROL, size::CONTROL_PAD, radius::CONTROL)
+        };
+
+        Button::new(self.id)
+            .track_focus(&focus)
+            .accessibility_label(self.label.clone())
+            .disabled(self.disabled)
+            .relative()
+            .flex_none()
+            .h(height)
+            .px(padding)
+            .gap(size::CONTROL_GAP)
+            .rounded(corner)
+            .bg(if self.selected { hover } else { background })
+            .text(style)
+            .text_color(front)
+            .whitespace_nowrap()
+            .hover(move |style| style.bg(hover))
+            .map(|this| {
+                if self.disabled {
+                    this.opacity(tokens::DISABLED_OPACITY)
+                } else {
+                    this.cursor_pointer()
+                }
+            })
+            .children(self.icon.map(|name| icon(name, size::ICON, front)))
+            .child(self.label.clone().test_text(self.label))
+            .children(focus_mark(&focus, corner, window))
+            .when_some(self.on_click, |this, handler| {
+                this.on_click(move |event, window, cx| handler(event, window, cx))
+            })
+    }
+}
+
+#[derive(IntoElement)]
+pub struct IconBtn {
+    id: ElementId,
+    icon: IconName,
+    name: SharedString,
+    side: Pixels,
+    icon_size: Pixels,
+    disabled: bool,
+    selected: bool,
+    on_click: Option<ClickHandler>,
+}
+
+/// A button without a visible label. `name` is read aloud and shown under the
+/// mouse.
+pub fn icon_button(id: impl Into<ElementId>, icon: IconName, name: &str) -> IconBtn {
+    IconBtn {
+        id: id.into(),
+        icon,
+        name: SharedString::new(name),
+        side: size::ICON_BUTTON,
+        icon_size: size::ICON,
+        disabled: false,
+        selected: false,
+        on_click: None,
+    }
+}
+
+impl IconBtn {
+    /// For a title or a row of a list.
+    pub fn small(mut self) -> Self {
+        self.side = size::ICON_BUTTON_SMALL;
+        self
+    }
+
+    /// For the server rail.
+    pub fn large(mut self) -> Self {
+        self.side = size::ICON_BUTTON_LARGE;
+        self.icon_size = size::NAV_ICON;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl Selectable for IconBtn {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+}
+
+impl RenderOnce for IconBtn {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focus = keyed_focus(&self.id, window, cx);
+        let name = self.name.clone();
+        let front = if self.selected {
+            color::TEXT
+        } else {
+            color::DIM
+        };
+        Button::new(self.id)
+            .track_focus(&focus)
+            .accessibility_label(self.name)
+            .tooltip(move |window, cx| tip(name.clone(), window, cx))
+            .disabled(self.disabled)
+            .group(HOVER)
+            .relative()
+            .flex_none()
+            .size(self.side)
+            .rounded(radius::CONTROL)
+            .when(self.selected, |this| this.bg(color::RAISED))
+            .hover(|style| style.bg(color::RAISED))
+            .child(
+                icon(self.icon, self.icon_size, front).when(!self.disabled, |icon| {
+                    icon.group_hover(HOVER, |style| style.text_color(color::TEXT))
+                }),
+            )
+            .map(|this| {
+                if self.disabled {
+                    this.opacity(tokens::DISABLED_OPACITY)
+                } else {
+                    this.cursor_pointer()
+                }
+            })
+            .children(focus_mark(&focus, radius::CONTROL, window))
+            .when_some(self.on_click, |this, handler| {
+                this.on_click(move |event, window, cx| handler(event, window, cx))
+            })
+    }
+}
+
+// The menu
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Badge {
+    /// Something the user has not seen yet.
+    New(u32),
+    /// Just how many there are.
+    Count(u32),
+}
+
+impl Badge {
+    fn spoken(self) -> String {
+        match self {
+            Self::New(count) => format!("새 항목 {count}개"),
+            Self::Count(count) => format!("{count}개"),
+        }
+    }
+}
+
+/// The column of menu items. It changes its width when it is folded.
+#[derive(IntoElement)]
+pub struct NavMenu {
+    id: ElementId,
+    folded: bool,
+    children: Vec<AnyElement>,
+}
+
+pub fn nav_menu(id: impl Into<ElementId>, folded: bool) -> NavMenu {
+    NavMenu {
+        id: id.into(),
+        folded,
+        children: Vec::new(),
+    }
+}
+
+impl ParentElement for NavMenu {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for NavMenu {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let width = transition(
+            (self.id.clone(), "width"),
+            if self.folded {
+                size::NAV_FOLDED
+            } else {
+                size::NAV
+            },
+            Transition::new(motion::FOLD),
+            window,
+            cx,
+        );
+        div()
+            .id(self.id)
+            .test_support()
+            .role(Role::Navigation)
+            .w(width)
+            .h_full()
+            .flex_none()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap(size::NAV_ITEM_GAP)
+            .px(size::NAV_PAD_X)
+            .py(size::NAV_PAD_Y)
+            .rounded_tl(radius::NAV)
+            .bg(color::NAV)
+            .children(self.children)
+    }
+}
+
+#[derive(IntoElement)]
+pub struct NavItem {
+    id: ElementId,
+    icon: IconName,
+    label: SharedString,
+    selected: bool,
+    badge: Option<Badge>,
+    folded: bool,
+    on_click: Option<ClickHandler>,
+}
+
+/// One line of the menu. Folded, only the icon stays and the label moves to
+/// the tooltip.
+pub fn nav_item(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    label: impl Into<SharedString>,
+    selected: bool,
+    badge: Option<Badge>,
+    folded: bool,
+) -> NavItem {
+    NavItem {
+        id: id.into(),
+        icon,
+        label: label.into(),
+        selected,
+        badge,
+        folded,
+        on_click: None,
+    }
+}
+
+impl NavItem {
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Rc::new(handler));
+        self
+    }
+
+    fn badge(badge: Badge, folded: bool, selected: bool) -> Div {
+        let (count, background, front, dot) = match badge {
+            Badge::New(count) => (count, color::ACCENT, color::ON_ACCENT, color::BAR),
+            Badge::Count(count) if selected => (count, color::OVER, color::TEXT, color::FAINT),
+            Badge::Count(count) => (count, color::RAISED, color::TEXT, color::FAINT),
+        };
+        if folded {
+            return div()
+                .absolute()
+                .top(size::NAV_DOT_TOP)
+                .right(size::NAV_DOT_RIGHT)
+                .size(size::DOT)
+                .rounded(radius::ROUND)
+                .bg(dot);
+        }
+        div()
+            .flex_none()
+            .min_w(size::BADGE_MIN)
+            .px(size::BADGE_PAD_X)
+            .py(size::BADGE_PAD_Y)
+            .flex()
+            .justify_center()
+            .rounded(radius::BADGE)
+            .bg(background)
+            .text(text::BADGE)
+            .text_color(front)
+            .child(count.to_string())
+    }
+}
+
+impl RenderOnce for NavItem {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focus = keyed_focus(&self.id, window, cx);
+        let front = if self.selected {
+            color::TEXT
+        } else {
+            color::DIM
+        };
+        let name = self.label.clone();
+        Button::new(self.id)
+            .track_focus(&focus)
+            .accessibility_label(self.label.clone())
+            .aria_selected(self.selected)
+            .when_some(self.badge, |this, badge| {
+                this.aria_description(badge.spoken())
+            })
+            .when(self.folded, |this| {
+                this.tooltip(move |window, cx| tip(name.clone(), window, cx))
+            })
+            .group(HOVER)
+            .relative()
+            .flex_none()
+            .w_full()
+            .h(size::NAV_ITEM)
+            .px(size::NAV_ITEM_PAD)
+            .gap(size::NAV_ICON_GAP)
+            .justify_start()
+            .rounded(radius::CONTROL)
+            .cursor_pointer()
+            .text(text::LABEL)
+            .text_color(front)
+            .map(|this| {
+                if self.selected {
+                    this.bg(color::RAISED)
+                } else {
+                    this.hover(|style| style.bg(color::RAIL).text_color(color::TEXT))
+                }
+            })
+            .child(
+                icon(self.icon, size::NAV_ICON, front)
+                    .group_hover(HOVER, |style| style.text_color(color::TEXT)),
+            )
+            .when(!self.folded, |this| {
+                this.child(div().flex_1().min_w_0().truncate().child(self.label))
+            })
+            .children(
+                self.badge
+                    .map(|badge| NavItem::badge(badge, self.folded, self.selected)),
+            )
+            .children(focus_mark(&focus, radius::CONTROL, window))
+            .when_some(self.on_click, |this, handler| {
+                this.on_click(move |event, window, cx| handler(event, window, cx))
+            })
+    }
+}
+
+// Choices
+
+/// An element that can still be styled. Its type differs in tests.
+trait Part: StatefulInteractiveElement + ParentElement + Styled + IntoElement {}
+
+impl<T: StatefulInteractiveElement + ParentElement + Styled + IntoElement> Part for T {}
+
+/// Where a row of choices is: the chosen one, which is also the only one that
+/// can have the focus. Because the whole row has a single focus handle, the
+/// focus cannot be somewhere else than the choice, whoever changes it.
+///
+/// The rows of `gpui-kit` give every choice its own focus and move on from
+/// the focused one, so a choice changed by the caller leaves the focus behind.
+#[derive(Clone)]
+struct Place {
+    focus: FocusHandle,
+    /// What the caller says, which can be past the end of a list that got
+    /// shorter.
+    selected: usize,
+    /// The same within the list. `None` if the list is empty.
+    current: Option<usize>,
+    count: usize,
+    on_select: Option<SelectHandler>,
+}
+
+impl Place {
+    fn new(
+        id: &ElementId,
+        selected: usize,
+        count: usize,
+        on_select: Option<SelectHandler>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        Self {
+            focus: keyed_focus(id, window, cx).tab_index(0).tab_stop(true),
+            selected,
+            current: count.checked_sub(1).map(|last| selected.min(last)),
+            count,
+            on_select,
+        }
+    }
+
+    fn select(&self, ix: usize, window: &mut Window, cx: &mut App) {
+        if let Some(handler) = &self.on_select {
+            handler(ix, window, cx);
+        }
+    }
+
+    /// The element around the choices, which answers their keys.
+    fn row(&self, id: ElementId, role: Role) -> impl Part + use<> {
+        let place = self.clone();
+        div().id(id).test_support().role(role).on_key_down(
+            move |event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let key = event.keystroke.key.as_str();
+                if let Some(ix) = place.after(key, role) {
+                    cx.stop_propagation();
+                    if ix != place.selected {
+                        place.select(ix, window, cx);
+                    }
+                }
+            },
+        )
+    }
+
+    /// Where a key leads. The ends are joined.
+    fn after(&self, key: &str, role: Role) -> Option<usize> {
+        let current = self.current?;
+        let last = self.count - 1;
+        let tabs = role == Role::TabList;
+        match key {
+            "up" | "down" if tabs => None,
+            "left" | "up" => Some(current.checked_sub(1).unwrap_or(last)),
+            "right" | "down" => Some(if current == last { 0 } else { current + 1 }),
+            "home" if tabs => Some(0),
+            "end" if tabs => Some(last),
+            _ => None,
+        }
+    }
+
+    fn choice(
+        &self,
+        id: ElementId,
+        ix: usize,
+        role: Role,
+        name: SharedString,
+    ) -> impl Part + use<> {
+        let is_current = self.current == Some(ix);
+        let place = self.clone();
+        div()
+            .id(id)
+            .test_support()
+            .role(role)
+            .aria_label(name)
+            .aria_selected(is_current)
+            .aria_position_in_set(ix + 1)
+            .aria_size_of_set(self.count)
+            .when(is_current, |this| this.track_focus(&self.focus))
+            // A dialog takes an Enter that nobody claims as its answer.
+            .on_key_down(|event, window, _| {
+                let keystroke = &event.keystroke;
+                if keystroke.key == "enter" && !keystroke.modifiers.modified() {
+                    window.prevent_default();
+                }
+            })
+            .on_click(move |_, window, cx| {
+                window.focus(&place.focus, cx);
+                // Asking again for the open tab is told to the caller; a
+                // radio that is on stays on.
+                if role == Role::Tab || ix != place.selected {
+                    place.select(ix, window, cx);
+                }
+            })
+    }
+
+    fn radio(&self, id: ElementId, ix: usize, name: SharedString) -> impl Part + use<> {
+        // Screen readers read one or the other state.
+        self.choice(id, ix, Role::RadioButton, name)
+            .aria_toggled(if self.current == Some(ix) {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+    }
+
+    fn mark(&self, ix: usize, radius: Pixels, window: &Window) -> Option<Div> {
+        (self.current == Some(ix))
+            .then(|| focus_mark(&self.focus, radius, window))
+            .flatten()
+    }
+}
+
+#[derive(IntoElement)]
+pub struct Segmented {
+    id: ElementId,
+    options: Vec<SharedString>,
+    selected: usize,
+    on_select: Option<SelectHandler>,
+}
+
+/// Two or three choices side by side.
+pub fn segmented(id: impl Into<ElementId>, options: &[&str], selected: usize) -> Segmented {
+    Segmented {
+        id: id.into(),
+        options: options.iter().map(SharedString::new).collect(),
+        selected,
+        on_select: None,
+    }
+}
+
+impl Segmented {
+    pub fn on_select(mut self, handler: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
+        self.on_select = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for Segmented {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let place = Place::new(
+            &self.id,
+            self.selected,
+            self.options.len(),
+            self.on_select,
+            window,
+            cx,
+        );
+        let options: Vec<_> = self
+            .options
+            .into_iter()
+            .enumerate()
+            .map(|(ix, label)| {
+                let id = ElementId::from((self.id.clone(), ix.to_string()));
+                let selected = place.current == Some(ix);
+                place
+                    .radio(id, ix, label.clone())
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .h(size::CONTROL_SMALL)
+                    .px(size::CONTROL_SMALL_PAD)
+                    .rounded(radius::BADGE)
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .text(text::LABEL)
+                    .map(|this| {
+                        if selected {
+                            this.bg(color::RAISED).text_color(color::TEXT)
+                        } else {
+                            this.text_color(color::DIM)
+                                .hover(|style| style.text_color(color::TEXT))
+                        }
+                    })
+                    .child(label.clone().test_text(label))
+                    .children(place.mark(ix, radius::BADGE, window))
+            })
+            .collect();
+        place
+            .row(self.id, Role::RadioGroup)
+            .aria_orientation(Orientation::Horizontal)
+            .flex()
+            .flex_none()
+            .p(size::SEGMENTED_PAD)
+            .gap(size::SEGMENTED_GAP)
+            .rounded(radius::CONTROL)
+            .bg(color::MAIN)
+            .children(options)
+    }
+}
+
+#[derive(IntoElement)]
+pub struct RadioRows {
+    id: ElementId,
+    rows: Vec<(SharedString, SharedString)>,
+    selected: usize,
+    on_select: Option<SelectHandler>,
+}
+
+/// Choices with what each one leads to: `(label, help)`. Goes in a card.
+pub fn radio_rows(id: impl Into<ElementId>, rows: &[(&str, &str)], selected: usize) -> RadioRows {
+    RadioRows {
+        id: id.into(),
+        rows: rows
+            .iter()
+            .map(|(label, help)| (SharedString::new(label), SharedString::new(help)))
+            .collect(),
+        selected,
+        on_select: None,
+    }
+}
+
+impl RadioRows {
+    pub fn on_select(mut self, handler: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
+        self.on_select = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for RadioRows {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let place = Place::new(
+            &self.id,
+            self.selected,
+            self.rows.len(),
+            self.on_select,
+            window,
+            cx,
+        );
+        let rows: Vec<_> = self
+            .rows
+            .into_iter()
+            .enumerate()
+            .map(|(ix, (label, help))| {
+                let id = ElementId::from((self.id.clone(), ix.to_string()));
+                let selected = place.current == Some(ix);
+                let mark = div()
+                    .mt(size::RADIO_TOP)
+                    .size(size::RADIO)
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(radius::ROUND)
+                    .bg(if selected {
+                        color::ACCENT
+                    } else {
+                        color::RAISED
+                    })
+                    .when(selected, |this| {
+                        this.child(
+                            div()
+                                .size(size::RADIO_DOT)
+                                .rounded(radius::ROUND)
+                                .bg(color::ON_ACCENT),
+                        )
+                    });
+                place
+                    .radio(id, ix, label.clone())
+                    .aria_description(help.clone())
+                    .relative()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .gap(size::RADIO_TEXT_GAP)
+                    .px(size::RADIO_ROW_PAD_X)
+                    .py(size::RADIO_ROW_PAD_Y)
+                    .rounded(radius::CONTROL)
+                    .cursor_pointer()
+                    .bg(if selected { color::RAISED } else { color::MAIN })
+                    .child(mark)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text(text::LABEL).child(label))
+                            .child(div().text(text::CAPTION).text_color(color::DIM).child(help)),
+                    )
+                    .children(place.mark(ix, radius::CONTROL, window))
+            })
+            .collect();
+        place
+            .row(self.id, Role::RadioGroup)
+            .aria_orientation(Orientation::Vertical)
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(size::RADIO_ROW_GAP)
+            .children(rows)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabItem {
+    pub label: SharedString,
+    /// Shown under the mouse, such as the name of the file.
+    pub tooltip: Option<SharedString>,
+}
+
+impl TabItem {
+    pub fn new(label: impl Into<SharedString>) -> Self {
+        Self {
+            label: label.into(),
+            tooltip: None,
+        }
+    }
+
+    pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tooltip.into());
+        self
+    }
+}
+
+#[derive(IntoElement)]
+pub struct TabRow {
+    id: ElementId,
+    items: Vec<TabItem>,
+    selected: usize,
+    on_select: Option<SelectHandler>,
+}
+
+/// Four or more choices, or a number of them that changes. The arrow keys
+/// choose right away.
+pub fn tabs(id: impl Into<ElementId>, items: &[TabItem], selected: usize) -> TabRow {
+    TabRow {
+        id: id.into(),
+        items: items.to_vec(),
+        selected,
+        on_select: None,
+    }
+}
+
+impl TabRow {
+    pub fn on_select(mut self, handler: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
+        self.on_select = Some(Rc::new(handler));
+        self
+    }
+}
+
+struct TabScroll {
+    handle: ScrollHandle,
+    shown: Option<usize>,
+}
+
+impl RenderOnce for TabRow {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let place = Place::new(
+            &self.id,
+            self.selected,
+            self.items.len(),
+            self.on_select,
+            window,
+            cx,
+        );
+        let scroll: Entity<TabScroll> =
+            window.use_keyed_state((self.id.clone(), "scroll"), cx, |_, _| TabScroll {
+                handle: ScrollHandle::new(),
+                shown: None,
+            });
+        // Bring a newly chosen tab into view, but leave the row where the
+        // user scrolled it.
+        let handle = scroll.update(cx, |scroll, _| {
+            if scroll.shown != place.current {
+                scroll.shown = place.current;
+                if let Some(ix) = place.current {
+                    scroll.handle.scroll_to_item(ix);
+                }
+            }
+            scroll.handle.clone()
+        });
+
+        let row = self.items.into_iter().enumerate().map(|(ix, item)| {
+            let is_selected = place.current == Some(ix);
+            place
+                .choice(ix.into(), ix, Role::Tab, item.label.clone())
+                .when_some(item.tooltip, |this, tooltip| {
+                    this.tooltip(move |window, cx| tip(tooltip.clone(), window, cx))
+                })
+                .flex_none()
+                .flex()
+                .items_center()
+                .h(size::TAB)
+                // The row clips what is outside a tab, so the focus mark goes
+                // inside; its place is always kept.
+                .border(FOCUS_LINE)
+                .border_color(color::CLEAR)
+                .focus_visible(|style| style.border_color(color::BAR))
+                .px(size::TAB_PAD - FOCUS_LINE)
+                .rounded(radius::CONTROL)
+                .cursor_pointer()
+                .whitespace_nowrap()
+                .text(text::LABEL)
+                .map(|this| {
+                    if is_selected {
+                        this.bg(color::RAISED).text_color(color::TEXT)
+                    } else {
+                        this.text_color(color::DIM)
+                            .hover(|style| style.text_color(color::TEXT))
+                    }
+                })
+                .child(item.label.clone().test_text(item.label))
+        });
+
+        place
+            .row(self.id, Role::TabList)
+            .aria_orientation(Orientation::Horizontal)
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .id("scroll")
+                    .w_full()
+                    .flex()
+                    .gap(size::TAB_GAP)
+                    .overflow_x_scroll()
+                    .track_scroll(&handle)
+                    .children(row),
+            )
+    }
+}
+
+#[derive(IntoElement)]
+pub struct Breadcrumb {
+    id: ElementId,
+    parts: Vec<SharedString>,
+    on_select: Option<SelectHandler>,
+}
+
+/// The place in the server folder, outermost first.
+pub fn breadcrumb(id: impl Into<ElementId>, parts: &[SharedString]) -> Breadcrumb {
+    Breadcrumb {
+        id: id.into(),
+        parts: parts.to_vec(),
+        on_select: None,
+    }
+}
+
+impl Breadcrumb {
+    pub fn on_select(mut self, handler: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
+        self.on_select = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for Breadcrumb {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let last = self.parts.len().saturating_sub(1);
+        let mut row = div()
+            .id(self.id.clone())
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(size::CRUMB_GAP)
+            .text(text::LABEL);
+        for (ix, part) in self.parts.into_iter().enumerate() {
+            if ix > 0 {
+                row = row.child(div().flex_none().text_color(color::FAINT).child("/"));
+            }
+            let focus = keyed_focus(
+                &ElementId::from((self.id.clone(), ix.to_string())),
+                window,
+                cx,
+            );
+            let front = if ix == last { color::TEXT } else { color::DIM };
+            row = row.child(
+                Button::new(ix)
+                    .track_focus(&focus)
+                    .accessibility_label(part.clone())
+                    .relative()
+                    .min_w_0()
+                    .px(size::CRUMB_PAD_X)
+                    .py(size::CRUMB_PAD_Y)
+                    .rounded(radius::BADGE)
+                    .cursor_pointer()
+                    .text(text::LABEL)
+                    .text_color(front)
+                    .hover(|style| style.bg(color::CARD).text_color(color::TEXT))
+                    .child(div().min_w_0().truncate().child(part))
+                    .children(focus_mark(&focus, radius::BADGE, window))
+                    .when_some(self.on_select.clone(), |this, handler| {
+                        this.on_click(move |_, window, cx| handler(ix, window, cx))
+                    }),
+            );
+        }
+        row
+    }
+}
+
+// Small parts
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dot {
+    Run,
+    Wait,
+    Fail,
+    Off,
+    /// Something finished that the user has not looked at.
+    New,
+}
+
+/// Color alone does not tell the state: write it next to the dot, or put it
+/// in the tooltip.
+pub fn status_dot(kind: Dot) -> impl IntoElement {
+    div()
+        .size(size::DOT)
+        .flex_none()
+        .rounded(radius::ROUND)
+        .bg(match kind {
+            Dot::Run => color::RUN,
+            Dot::Wait => color::WAIT,
+            Dot::Fail => color::FAIL,
+            Dot::Off => color::FAINT,
+            Dot::New => color::BAR,
+        })
+}
+
+/// Never put a card in a card.
+pub fn card() -> Div {
+    div().min_w_0().rounded(radius::CARD).bg(color::CARD)
+}
+
+// Switch and slider
+
+#[derive(IntoElement)]
+pub struct Toggle {
+    id: ElementId,
+    name: SharedString,
+    on: bool,
+    disabled: bool,
+    on_change: Option<SwitchHandler>,
+}
+
+/// `name` is read aloud; write it next to the switch as well.
+pub fn switch(id: impl Into<ElementId>, name: impl Into<SharedString>, on: bool) -> Toggle {
+    Toggle {
+        id: id.into(),
+        name: name.into(),
+        on,
+        disabled: false,
+        on_change: None,
+    }
+}
+
+impl Toggle {
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn on_change(mut self, handler: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self {
+        self.on_change = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for Toggle {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focus = keyed_focus(&self.id, window, cx);
+        let (track, thumb, target) = if self.on {
+            (
+                color::ACCENT,
+                color::ON_ACCENT,
+                size::SWITCH_WIDTH - size::SWITCH_THUMB - size::SWITCH_INSET,
+            )
+        } else {
+            (color::RAISED, color::DIM, size::SWITCH_INSET)
+        };
+        let left = transition(
+            (self.id.clone(), "thumb"),
+            target,
+            Transition::new(motion::QUICK),
+            window,
+            cx,
+        );
+        Switch::new(self.id)
+            .checked(self.on)
+            .disabled(self.disabled)
+            .accessibility_label(self.name)
+            .track_focus(&focus)
+            .relative()
+            .flex_none()
+            .w(size::SWITCH_WIDTH)
+            .h(size::SWITCH_HEIGHT)
+            .rounded(radius::ROUND)
+            .bg(track)
+            .map(|this| {
+                if self.disabled {
+                    this.opacity(tokens::DISABLED_OPACITY)
+                } else {
+                    this.cursor_pointer()
+                }
+            })
+            .child(
+                div()
+                    .absolute()
+                    .top(size::SWITCH_INSET)
+                    .left(left)
+                    .size(size::SWITCH_THUMB)
+                    .rounded(radius::ROUND)
+                    .bg(thumb),
+            )
+            .children(focus_mark(&focus, size::SWITCH_HEIGHT / 2., window))
+            .when_some(self.on_change, |this, handler| {
+                this.on_change(move |next, _, window, cx| handler(next, window, cx))
+            })
+    }
+}
+
+#[derive(IntoElement)]
+pub struct SlideBar {
+    state: Entity<SliderState>,
+    name: SharedString,
+    disabled: bool,
+}
+
+/// `state` holds the limits and the value. Write the value next to it.
+pub fn slider(state: &Entity<SliderState>, name: impl Into<SharedString>) -> SlideBar {
+    SlideBar {
+        state: state.clone(),
+        name: name.into(),
+        disabled: false,
+    }
+}
+
+impl SlideBar {
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+}
+
+impl RenderOnce for SlideBar {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focus = keyed_focus(&("slider", self.state.entity_id()).into(), window, cx);
+        let filled = relative(self.state.read(cx).percentage().end);
+        let half = size::SLIDER_THUMB / 2.;
+        Slider::new(&self.state)
+            .disabled(self.disabled)
+            .accessibility_label(self.name)
+            // Unlike the other controls, this one leaves the tab order to us.
+            .track_focus(&focus.clone().tab_index(0).tab_stop(!self.disabled))
+            .w_full()
+            .when(self.disabled, |this| this.opacity(tokens::DISABLED_OPACITY))
+            .child(
+                SliderTrack::new(&self.state)
+                    .disabled(self.disabled)
+                    .w_full()
+                    .h(size::SLIDER_HEIGHT)
+                    .flex()
+                    .items_center()
+                    .when(!self.disabled, |this| this.cursor_pointer())
+                    .child(
+                        SliderIndicator::new(&self.state)
+                            .relative()
+                            .w_full()
+                            .h(size::BAR)
+                            .rounded(radius::BAR)
+                            .bg(color::RAISED)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .h_full()
+                                    .w(filled)
+                                    .rounded(radius::BAR)
+                                    .bg(color::BAR),
+                            )
+                            .child(
+                                SliderThumb::new(&self.state)
+                                    .disabled(self.disabled)
+                                    .absolute()
+                                    .left(filled)
+                                    .ml(-half)
+                                    .top(size::BAR / 2. - half)
+                                    .size(size::SLIDER_THUMB)
+                                    .rounded(radius::ROUND)
+                                    .bg(color::TEXT)
+                                    .children(focus_mark(&focus, half, window)),
+                            ),
+                    ),
+            )
+    }
+}
+
+/// Text of a style in one color, for the places that need nothing else.
+pub fn label(content: impl Into<SharedString>, style: TextStyle, color: Rgba) -> Div {
+    div().text(style).text_color(color).child(content.into())
+}
