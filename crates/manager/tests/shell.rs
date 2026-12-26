@@ -1589,6 +1589,48 @@ fn the_shell_takes_no_orders_once_the_end_is_decided(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_end_names_the_settings_when_a_later_download_is_not_waited_for(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::new());
+    run.set_jobs(cx, vec![downloading(1, "겨울 서버")]);
+    run.close(cx);
+    run.backend.hold_saves();
+    update(&run, cx, |model, cx| model.toggle_fold(cx));
+    let done = job(1, "겨울 서버", JobState::Done);
+    run.set_jobs(cx, vec![done, downloading(2, "봄 서버")]);
+    assert_eq!(run.desktop.quits.get(), 0);
+    update(&run, cx, |model, cx| model.show_window(cx));
+    assert!(run.shows(cx, "설정을 저장하는 중"), "{:?}", run.names(cx));
+}
+
+#[gpui_kit::test]
+fn the_end_names_the_settings_when_windows_does_not_wait_for_a_download(cx: &mut TestAppContext) {
+    let run = launch(cx, three());
+    run.set_jobs(cx, vec![downloading(1, "겨울 서버")]);
+    run.backend.hold_saves();
+    update(&run, cx, |model, cx| model.toggle_fold(cx));
+    run.set_state(cx, OAK, running());
+    update(&run, cx, |model, cx| model.session_ending(cx));
+    run.set_state(cx, OAK, RunState::Stopped);
+    assert_eq!(run.desktop.quits.get(), 0);
+    assert!(run.shows(cx, "설정을 저장하는 중"), "{:?}", run.names(cx));
+}
+
+#[gpui_kit::test]
+fn the_end_names_the_download_it_waits_for(cx: &mut TestAppContext) {
+    let run = launch(cx, three());
+    run.set_jobs(cx, vec![downloading(1, "겨울 서버")]);
+    update(&run, cx, |model, cx| model.quit_from_tray(cx));
+    let asked = number_of_question(&run, cx);
+    update(&run, cx, |model, cx| model.answer(asked, true, cx));
+    assert_eq!(run.desktop.quits.get(), 0);
+    assert!(
+        run.shows(cx, "받던 파일을 정리하는 중"),
+        "{:?}",
+        run.names(cx)
+    );
+}
+
+#[gpui_kit::test]
 fn a_start_does_not_slip_into_the_end(cx: &mut TestAppContext) {
     let run = ending(cx);
     update(&run, cx, |model, cx| model.start(OAK, false, cx));

@@ -254,15 +254,13 @@ fn icon_of(dir: &Path) -> Option<Arc<[u8]>> {
 
 type OpenFiles = Mutex<HashMap<String, Arc<CoreFiles>>>;
 
-/// Makes the files of this server, or of all, be opened anew when they are used
-/// next: what is listed now may be another folder that looks the same. Does not
-/// wait for what is under way in them.
-fn open_anew(files: &OpenFiles, id: Option<&str>) {
+/// Makes the files of this server be opened anew when they are used next: what
+/// is listed now may be another folder that looks the same. Does not wait for
+/// what is under way in them.
+fn open_anew(files: &OpenFiles, id: &str) {
     let files = files.lock().unwrap_or_else(PoisonError::into_inner);
-    for (of, files) in files.iter() {
-        if id.is_none_or(|id| id == of) {
-            files.anew.fetch_add(1, Ordering::SeqCst);
-        }
+    if let Some(files) = files.get(id) {
+        files.anew.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -523,15 +521,13 @@ impl Backend for CoreBackend {
         result(&self.runtime, move || {
             let listed = store.relist(&dir);
             if let Ok(server) = &listed {
-                open_anew(&files, Some(&server.config.id));
+                open_anew(&files, &server.config.id);
             }
             listed
         })
     }
 
     fn import(&self, request: ImportRequest) -> u64 {
-        // Which id it gets is only known when the job is done.
-        open_anew(&self.files, None);
         let _runtime = self.runtime.enter();
         self.ctx.jobs.start_import(self.ctx.clone(), request)
     }
@@ -623,9 +619,9 @@ impl Backend for CoreBackend {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
         let files = self.files.clone();
         result(&self.runtime, move || {
-            let done = store.forget(&id);
-            open_anew(&files, Some(&id));
-            done
+            store.forget(&id)?;
+            open_anew(&files, &id);
+            Ok(())
         })
     }
 
@@ -633,9 +629,9 @@ impl Backend for CoreBackend {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
         let files = self.files.clone();
         result(&self.runtime, move || {
-            let done = store.trash(&id);
-            open_anew(&files, Some(&id));
-            done
+            store.trash(&id)?;
+            open_anew(&files, &id);
+            Ok(())
         })
     }
 
@@ -949,7 +945,7 @@ mod tests {
 
     #[test]
     fn files_are_opened_anew_once_a_server_was_listed_or_unlisted() {
-        for how in ["forget", "trash", "relist", "import"] {
+        for how in ["forget", "trash", "relist"] {
             let (temp, _runtime, backend) = core();
             let dir = temp.path().join("a");
             add(&backend, &dir, "a");
@@ -985,31 +981,11 @@ mod tests {
                     replace();
                     add(&backend, &dir, "a");
                 }
-                "relist" => {
+                _ => {
                     backend.ctx.store.forget("a").unwrap();
                     replace();
                     std::fs::write(dir.join("server.json"), &config).unwrap();
                     gpui_kit::block_on(backend.relist(dir.clone())).unwrap();
-                }
-                _ => {
-                    backend.ctx.store.forget("a").unwrap();
-                    replace();
-                    add(&backend, &dir, "a");
-                    // One of a folder that is not there, which fails.
-                    backend.import(ImportRequest {
-                        dir: temp.path().join("none"),
-                        name: "b".into(),
-                        kind: ServerKind::Paper,
-                        loader: None,
-                        game: "26.4.1".into(),
-                        build: None,
-                        memory_mb: 1024,
-                        java: mcsm_core::model::JavaChoice::Auto,
-                        launch: LaunchSpec::Jar {
-                            file: "s.jar".into(),
-                        },
-                        eula_accepted: false,
-                    });
                 }
             }
             let now = names();
@@ -1019,6 +995,86 @@ mod tests {
                 "{how}: {now:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_server_keeps_its_files_where_nothing_was_listed_or_unlisted() {
+        for how in ["import", "forget", "trash"] {
+            let (temp, _runtime, backend) = core();
+            let dir = temp.path().join("a");
+            add(&backend, &dir, "a");
+            let files = backend.files("a");
+            let list = || gpui_kit::block_on(files.list(RelPath::root()));
+            list().unwrap();
+
+            // Another folder takes its place without the list knowing. Files
+            // that were kept still notice; files opened anew would not.
+            let config = std::fs::read(dir.join("server.json")).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            if how != "import" {
+                // The list cannot be written, so it fails to be unlisted. The
+                // folder is gone, so nothing goes to the Recycle Bin.
+                let saved = temp.path().join("local");
+                let list_file = find(&saved, "servers.json").unwrap();
+                std::fs::remove_file(&list_file).unwrap();
+                std::fs::create_dir(&list_file).unwrap();
+                let done = match how {
+                    "forget" => gpui_kit::block_on(backend.forget("a")),
+                    _ => gpui_kit::block_on(backend.trash("a")),
+                };
+                assert!(done.is_err(), "{how}: {done:?}");
+            }
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("server.json"), &config).unwrap();
+            let kept = |when: &str| {
+                let listed = list();
+                assert!(
+                    matches!(listed, Err(Error::RootChanged(_))),
+                    "{how}, {when}: {listed:?}"
+                );
+            };
+            if how == "import" {
+                // One of a folder that is not there, which fails.
+                let id = backend.import(ImportRequest {
+                    dir: temp.path().join("none"),
+                    name: "b".into(),
+                    kind: ServerKind::Paper,
+                    loader: None,
+                    game: "26.4.1".into(),
+                    build: None,
+                    memory_mb: 1024,
+                    java: mcsm_core::model::JavaChoice::Auto,
+                    launch: LaunchSpec::Jar {
+                        file: "s.jar".into(),
+                    },
+                    eula_accepted: false,
+                });
+                kept("while it runs");
+                let mut jobs = backend.jobs();
+                gpui_kit::block_on(jobs.wait_for(|jobs| {
+                    jobs.iter().any(|job| {
+                        job.id == id && matches!(job.state, mcsm_core::jobs::JobState::Failed(_))
+                    })
+                }))
+                .unwrap();
+            }
+            kept("after it failed");
+        }
+    }
+
+    /// The file of this name somewhere under `dir`.
+    fn find(dir: &Path, name: &str) -> Option<PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = find(&path, name) {
+                    return Some(found);
+                }
+            } else if entry.file_name() == name {
+                return Some(path);
+            }
+        }
+        None
     }
 
     #[test]

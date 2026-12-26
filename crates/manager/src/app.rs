@@ -396,9 +396,15 @@ impl AppModel {
         self.quit_asked || self.session || self.intent == Intent::Quit
     }
 
-    /// Whether something is being downloaded.
-    pub fn downloading(&self) -> bool {
-        self.active_jobs() > 0
+    /// Whether a download holds up the end of the app.
+    pub fn held_by_downloads(&self) -> bool {
+        match self.intent {
+            // Windows does not wait for downloads; the next start cleans up
+            // after them.
+            _ if self.session => false,
+            Intent::QuitAfterDownloads => self.awaits_downloads(),
+            Intent::Run | Intent::Quit => self.active_jobs() > 0,
+        }
     }
 
     /// A state as the screens show it: a server that is being prepared counts
@@ -788,16 +794,7 @@ impl AppModel {
     }
 
     fn in_the_way(&self) -> bool {
-        if !self.live().is_empty() {
-            return true;
-        }
-        match self.intent {
-            // Windows does not wait for downloads; the next start cleans up
-            // after them.
-            _ if self.session => false,
-            Intent::QuitAfterDownloads => self.awaits_downloads(),
-            Intent::Run | Intent::Quit => self.active_jobs() > 0,
-        }
+        !self.live().is_empty() || self.held_by_downloads()
     }
 
     /// Whether a download the close of the window waits for goes on.

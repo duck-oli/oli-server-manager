@@ -674,7 +674,7 @@ impl Shell {
                 "다 꺼지면 구동기가 끝납니다.",
             )
         } else {
-            let what = if model.downloading() {
+            let what = if model.held_by_downloads() {
                 "받던 파일을 정리하는 중"
             } else {
                 "설정을 저장하는 중"
