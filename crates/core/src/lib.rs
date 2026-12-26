@@ -18,6 +18,7 @@ pub mod job;
 pub mod jobs;
 pub mod metrics;
 pub mod model;
+pub mod net_agent;
 mod output;
 pub mod paths;
 pub mod ping;

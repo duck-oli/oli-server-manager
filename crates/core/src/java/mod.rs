@@ -446,6 +446,21 @@ pub fn resolve(choice: &JavaChoice, default: JavaVendor, major: u32) -> Option<J
 /// The major version of the Java at `java_exe`, which has to be the full path of
 /// a program. It is run with `-version`.
 pub async fn probe(java_exe: &Path) -> Result<u32> {
+    let mut command = std::process::Command::new(java_exe);
+    command.arg("-version");
+    ask_version(java_exe, command).await
+}
+
+/// Whether the Java at `java_exe` starts with this option, as a server would.
+pub(crate) async fn starts_with(java_exe: &Path, option: &str) -> bool {
+    let mut command = std::process::Command::new(java_exe);
+    own_environment(&mut command, java_exe);
+    command.args([option, "-version"]);
+    ask_version(java_exe, command).await.is_ok()
+}
+
+/// Runs `command`, which has the Java at `java_exe` tell its version.
+async fn ask_version(java_exe: &Path, command: std::process::Command) -> Result<u32> {
     let failed = |source| Error::Io {
         path: java_exe.to_path_buf(),
         source,
@@ -458,8 +473,7 @@ pub async fn probe(java_exe: &Path) -> Result<u32> {
     if !(java_exe.is_absolute() && program) {
         return Err(failed(io::ErrorKind::InvalidInput.into()));
     }
-    let mut child = tokio::process::Command::new(java_exe)
-        .arg("-version")
+    let mut child = tokio::process::Command::from(command)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

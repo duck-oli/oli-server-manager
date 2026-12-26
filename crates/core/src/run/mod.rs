@@ -9,6 +9,7 @@ mod console;
 mod counter;
 mod log;
 mod meter;
+mod net;
 mod preflight;
 mod process;
 mod slot;
@@ -27,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 use crate::java::{JavaNeed, own_environment, resolve};
 use crate::metrics::{self, Overview};
 use crate::model::{JavaChoice, Server};
+use crate::net_agent::NetAgent;
 use crate::{CoreCtx, Error, Result};
 
 use preflight::{AtStart, Inspected, can_start_in, inspect, is_free};
@@ -171,11 +173,11 @@ impl Supervisor {
         (self.shared.on_step)(Step::Preparing);
         let server = preparation.reserve(&self.ctx.store)?;
         let cancel = preparation.cancel.clone();
-        let (command, settings) = cancel
+        let (command, settings, net) = cancel
             .run_until_cancelled(self.prepare(&server, ignore_low_memory, &cancel))
             .await
             .ok_or(Error::Cancelled)??;
-        preparation.launch(command, &server.dir, settings, ignore_low_memory)?;
+        preparation.launch(command, &server.dir, settings, net, ignore_low_memory)?;
         Ok(())
     }
 
@@ -356,19 +358,20 @@ impl Supervisor {
             .clone()
     }
 
-    /// Checks a server and gets its Java. Gives what starts it and the settings it
-    /// starts with.
+    /// Checks a server and gets its Java. Gives what starts it, the settings it
+    /// starts with and what will hear of its network, if that can be measured.
     async fn prepare(
         &self,
         server: &Server,
         ignore_low_memory: bool,
         cancel: &CancellationToken,
-    ) -> Result<(Command, AtStart), StartError> {
+    ) -> Result<(Command, AtStart, Option<NetAgent>), StartError> {
         let config = &server.config;
         if !can_start_in(&server.dir) {
             return Err(Error::PathTooLong(server.dir.clone()).into());
         }
-        let args = command_line(config, None)?;
+        // What is wrong with it is told before anything is downloaded.
+        command_line(config, None)?;
         let mut settings = self.check(server, ignore_low_memory).await?;
 
         let default = self.ctx.store.settings().java_vendor;
@@ -394,10 +397,11 @@ impl Supervisor {
                 }
             }
         };
+        let (net, option) = net::equip(&self.ctx.paths, server, &exe).await.unzip();
         let mut command = Command::new(&exe);
         own_environment(&mut command, &exe);
-        command.args(args);
-        Ok((command, settings))
+        command.args(command_line(config, option.as_deref())?);
+        Ok((command, settings, net))
     }
 
     /// Finds everything that is in the way of a start, and keeps the port from the

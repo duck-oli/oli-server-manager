@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
 use crate::config::world_path;
+use crate::net_agent::NetState;
 use crate::ping::Players;
 
 /// How many minutes are kept.
@@ -16,7 +17,7 @@ const MINUTE: Duration = Duration::from_secs(60);
 /// How many marks are kept at most.
 const MAX_MARKS: usize = 200;
 
-/// What a server sends and receives, in bytes a second.
+/// What a server sends and receives: bytes, or bytes a second.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Net {
     pub up: u64,
@@ -29,7 +30,8 @@ pub struct Usage {
     /// Of the whole PC, 0 to 100.
     pub cpu: f32,
     pub memory_mb: u32,
-    /// `None` if it cannot be told.
+    /// In bytes a second, on average since the last look. `None` if it cannot be
+    /// told.
     pub net: Option<Net>,
 }
 
@@ -82,6 +84,8 @@ pub struct Overview {
     /// The oldest first.
     pub marks: Vec<Mark>,
     pub players: Players,
+    /// What it sends and receives, since it started and lately.
+    pub net: NetState,
 }
 
 impl Default for Overview {
@@ -92,6 +96,7 @@ impl Default for Overview {
             history: [None; MINUTES],
             marks: Vec::new(),
             players: Players::default(),
+            net: NetState::default(),
         }
     }
 }

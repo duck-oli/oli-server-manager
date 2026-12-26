@@ -20,6 +20,7 @@ use super::preflight::AtStart;
 use super::process::{Process, awake, processors};
 use super::slot::{Shared, Slot};
 use crate::metrics::{FolderSize, History, MarkKind, Overview, Space, Usage, cpu_share};
+use crate::net_agent::{Counted, NetAgent, NetState, rate_between};
 use crate::ping::{Players, ping};
 
 /// How many names are kept, whatever the log says.
@@ -58,6 +59,8 @@ struct Run {
     dir: PathBuf,
     settings: AtStart,
     attendance: Attendance,
+    /// What hears of its network, if anything does.
+    net: Option<NetAgent>,
 }
 
 /// Who is on a server, out of its log and its answers.
@@ -135,7 +138,13 @@ impl Meter {
     }
 
     /// A process of the server has been started in `dir`.
-    pub(super) fn begin(&self, process: &Arc<Process>, dir: &Path, settings: AtStart) {
+    pub(super) fn begin(
+        &self,
+        process: &Arc<Process>,
+        dir: &Path,
+        settings: AtStart,
+        net: Option<NetAgent>,
+    ) {
         let mut state = self.lock();
         state.usage = None;
         state.counted.get_or_insert_with(Instant::now);
@@ -144,6 +153,7 @@ impl Meter {
             dir: dir.to_path_buf(),
             attendance: Attendance::new(settings.max_players),
             settings,
+            net,
         });
         self.publish(&state);
         self.wake(state);
@@ -155,13 +165,29 @@ impl Meter {
         if state.run_of(process).is_none() {
             return;
         }
-        state.run = None;
+        let run = state.run.take();
         state.usage = None;
         if crashed {
             state.history.mark(Instant::now(), MarkKind::Crashed);
         }
         self.publish(&state);
         self.wake(state);
+        drop(run);
+    }
+
+    /// What was last heard of the network of the process.
+    fn counted_net(&self, process: &Arc<Process>) -> Option<Counted> {
+        let mut state = self.lock();
+        state.run_of(process)?.net.as_ref()?.last()
+    }
+
+    /// No one is to hear of the network any more, and nothing looks. The process goes
+    /// on.
+    fn close(&self) {
+        let mut state = self.lock();
+        let net = state.run.as_mut().and_then(|run| run.net.take());
+        self.wake(state);
+        drop(net);
     }
 
     /// The process printed this.
@@ -293,6 +319,10 @@ impl Meter {
             history: state.history.minutes(now),
             marks: state.history.marks(now),
             players: run.map_or_else(Players::default, |run| run.attendance.players()),
+            net: run.map_or(NetState::Waiting, |run| match &run.net {
+                Some(net) => *net.state().borrow(),
+                None => NetState::Unsupported,
+            }),
         };
         self.overview.send_if_modified(|told| {
             let is_new = *told != overview;
@@ -380,7 +410,7 @@ fn keep_looking(slot: &Arc<Slot>) {
             target.as_ref().is_some_and(same)
         });
         if let Some((process, ..)) = &target
-            && let Some(look) = Look::at(process)
+            && let Some(look) = Look::at(process, meter.counted_net(process))
         {
             match &last {
                 Some((_, before)) => {
@@ -425,14 +455,16 @@ struct Look {
     computed: u64,
     memory: u64,
     at: u64,
+    net: Option<Counted>,
 }
 
 impl Look {
-    fn at(process: &Process) -> Option<Look> {
+    fn at(process: &Process, net: Option<Counted>) -> Option<Look> {
         Some(Look {
             computed: process.computed().ok()?,
             memory: process.memory().ok()?,
             at: awake()?,
+            net,
         })
     }
 
@@ -443,7 +475,7 @@ impl Look {
         Some(Usage {
             cpu: cpu_share(busy, elapsed, processors())?,
             memory_mb: u32::try_from(self.memory / (1024 * 1024)).unwrap_or(u32::MAX),
-            net: None,
+            net: rate_between(before.net, self.net, Instant::now()),
         })
     }
 }
@@ -475,7 +507,7 @@ pub(super) fn close<'a>(shared: &Shared, slots: impl Iterator<Item = &'a Arc<Slo
     shared.over.store(true, Ordering::SeqCst);
     shared.counter.close();
     for slot in slots {
-        slot.meter.wake(slot.meter.lock());
+        slot.meter.close();
     }
 }
 
@@ -561,12 +593,12 @@ mod tests {
     #[test]
     fn a_process_that_computes_shows_it() {
         let process = Process::open(std::process::id(), false).unwrap().unwrap();
-        let before = Look::at(&process).unwrap();
+        let before = Look::at(&process, None).unwrap();
         assert_eq!(before.since(&before), None);
         let start = Instant::now();
         // Windows counts in steps, so once around may not be enough.
         let usage = loop {
-            let usage = Look::at(&process).unwrap().since(&before);
+            let usage = Look::at(&process, None).unwrap().since(&before);
             if let Some(usage) = usage.filter(|usage| usage.cpu > 0.0) {
                 break usage;
             }

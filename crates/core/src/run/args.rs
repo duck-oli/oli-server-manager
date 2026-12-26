@@ -69,6 +69,14 @@ pub(super) fn arg_files(args: &[String]) -> impl Iterator<Item = &str> {
     args.iter().filter_map(|arg| arg.strip_prefix('@'))
 }
 
+/// Whether options, one or a whole file of them, use an archive of classes. With an
+/// agent Java does without it and complains in the console.
+pub(super) fn has_archive(options: &str) -> bool {
+    ["-XX:AOT", "-Xshare", "SharedArchive", "-XX:ArchiveClasses"]
+        .iter()
+        .any(|name| options.contains(name))
+}
+
 fn launch_file(file: &str) -> Result<String> {
     // Java reads a name that starts so as something else.
     if file.starts_with(['-', '@']) {

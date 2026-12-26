@@ -16,6 +16,8 @@ pub struct Paths {
     pub cache: PathBuf,
     pub tmp: PathBuf,
     pub logs: PathBuf,
+    /// What is given to the Java of a server beside the server.
+    pub agent: PathBuf,
     /// The app's own records, such as the server list and settings.
     pub state: PathBuf,
 }
@@ -44,6 +46,7 @@ impl Paths {
             cache: app.join("cache"),
             tmp: app.join("tmp"),
             logs: app.join("logs"),
+            agent: app.join("agent"),
             state: app.join("state"),
         }
     }

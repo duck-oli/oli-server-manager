@@ -17,6 +17,8 @@
 //! - `--close-input` closes its console and goes on.
 //! - `--close-on-stop` closes its console when told to stop, and goes on.
 //! - `--stop-code <code>` ends with this code when told to stop.
+//! - `-version` prints what Java prints for it, and nothing else is done. With an
+//!   agent it fails if there is a file `refuses-agents` beside the program.
 //!
 //! On its console, besides `stop`:
 //!
@@ -63,6 +65,15 @@ fn main() {
     };
     let number = |name: &str| value(name).map(|text| text.parse::<i32>().unwrap());
 
+    if has("-version") {
+        let exe = std::env::current_exe().unwrap();
+        let agent = args.iter().any(|arg| arg.starts_with("-javaagent:"));
+        if agent && exe.with_file_name("refuses-agents").exists() {
+            exit(1);
+        }
+        eprintln!("openjdk version \"25.0.1\"");
+        exit(0);
+    }
     if has("--left-behind") {
         left_behind();
     }

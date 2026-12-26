@@ -31,6 +31,7 @@ use super::preflight::AtStart;
 use super::process::{Process, Record, Records, time, warn};
 use super::{FreeDisk, Options, RunState, Step};
 use crate::model::Server;
+use crate::net_agent::NetAgent;
 use crate::output::Lines;
 use crate::store::{Reservation, Store};
 use crate::{Error, Result};
@@ -562,12 +563,13 @@ impl Preparation {
     }
 
     /// Starts the server's process, which `command` describes, in `dir`, where its
-    /// settings are these.
+    /// settings are these. `net` hears of its network.
     pub(super) fn launch(
         &mut self,
         mut command: Command,
         dir: &Path,
         settings: AtStart,
+        net: Option<NetAgent>,
         ignore_low_memory: bool,
     ) -> Result<()> {
         let slot = &self.slot;
@@ -637,7 +639,7 @@ impl Preparation {
             recorded = false;
         }
         // Before anything it prints is read.
-        slot.meter.begin(&process, dir, settings);
+        slot.meter.begin(&process, dir, settings, net);
         // The threads are there and wait, so none of these can be refused.
         let _ = writer.send((keyboard, process.clone()));
         let _ = out.send((screen, process.clone()));
