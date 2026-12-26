@@ -2,6 +2,7 @@
 //! jar per mod loader, and the jar's name says which is which.
 
 use std::cmp::Reverse;
+use std::collections::HashSet;
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -107,7 +108,12 @@ impl Arclight {
                 })
             })
             .collect();
-        jars.retain(|jar| jar.loader == loader);
+        // A release published while the pages are read pushes the others along,
+        // so one file can arrive on two pages.
+        let mut listed = HashSet::new();
+        jars.retain(|jar| {
+            jar.loader == loader && listed.insert((jar.game.clone(), jar.build.clone()))
+        });
         if jars.is_empty() {
             return Err(bad_answer(RELEASES, "no server for this mod loader"));
         }

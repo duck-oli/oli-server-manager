@@ -22,17 +22,22 @@ struct Project {
     versions: HashMap<String, Vec<String>>,
 }
 
+/// A part of a family name: digits only, where `parse` alone would take a sign.
+fn number(part: &str) -> Option<u32> {
+    let digits = part.bytes().all(|b| b.is_ascii_digit());
+    part.parse().ok().filter(|_| digits)
+}
+
 /// Every version id, newest family first.
 fn newest_first(project: Project) -> Result<Vec<String>> {
     let mut families = project
         .versions
         .into_iter()
         .map(|(family, ids)| {
-            let numbers: std::result::Result<Vec<u32>, _> =
-                family.split('.').map(str::parse).collect();
+            let numbers: Option<Vec<u32>> = family.split('.').map(number).collect();
             match numbers {
-                Ok(numbers) => Ok((numbers, ids)),
-                Err(_) => Err(bad_answer(PROJECT, format!("unknown family {family:?}"))),
+                Some(numbers) => Ok((numbers, ids)),
+                None => Err(bad_answer(PROJECT, format!("unknown family {family:?}"))),
             }
         })
         .collect::<Result<Vec<_>>>()?;

@@ -292,7 +292,8 @@ async fn paper_sorts_families_by_number_whatever_order_they_come_in() {
 
 #[tokio::test]
 async fn paper_family_that_is_not_a_number_is_a_bad_answer() {
-    for family in ["beta", "1.21-pre", "26.", ""] {
+    // A sign is not part of a version number, though `parse` accepts one.
+    for family in ["beta", "1.21-pre", "26.", "", "+26.4", "26.+4"] {
         let body = format!(r#"{{"versions":{{"26.4":["26.4.1"],"{family}":["x"]}}}}"#);
         let f = FixtureFetch::new().with(PAPER, &body);
         let result = provider(ServerKind::Paper, None).versions(&f).await;
@@ -687,6 +688,19 @@ async fn arclight_page_that_fails_is_not_left_out() {
     let f = FixtureFetch::new().with(ARCLIGHT, &full_page(30));
     let result = arclight(ArclightLoader::Forge).versions(&f).await;
     assert!(matches!(result, Err(Error::HttpStatus(404))), "{result:?}");
+}
+
+#[tokio::test]
+async fn arclight_lists_a_build_once_when_pages_shift() {
+    // A release published between the two requests pushes the last release of
+    // the first page onto the second.
+    let f = FixtureFetch::new().with(ARCLIGHT, &full_page(30)).with(
+        &format!("{ARCLIGHT}&page=2"),
+        &arclight_page(["30.99".to_string(), "1.14".to_string()]),
+    );
+    let forge = arclight(ArclightLoader::Forge);
+    assert_eq!(build_ids(&forge.builds(&f, "30.99").await.unwrap()), ["1"]);
+    assert_eq!(forge.versions(&f).await.unwrap().len(), 101);
 }
 
 // The rest
