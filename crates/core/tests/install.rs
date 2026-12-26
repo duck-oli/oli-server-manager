@@ -883,16 +883,15 @@ async fn spigot_hash_difference_is_a_warning() {
     let Hash::Sha256(right) = sha256(b"built") else {
         unreachable!()
     };
-    // BuildTools itself has no checksum.
-    let not_verified = InstallWarning::NotVerified;
+    // BuildTools itself has no checksum: what counts is the jar it built.
     for (name, sha, expected) in [
         (
             "a",
             Some("0".repeat(64)),
-            vec![not_verified, InstallWarning::SpigotHashDiffers],
+            vec![InstallWarning::SpigotHashDiffers],
         ),
-        ("b", Some(right.to_uppercase()), vec![not_verified]),
-        ("c", None, vec![not_verified]),
+        ("b", Some(right.to_uppercase()), vec![]),
+        ("c", None, vec![InstallWarning::NotVerified]),
     ] {
         let fake = world.build_tools(&built, sha).await;
         let (result, progress) = world.install(&fake, request(name)).await;
@@ -1174,6 +1173,7 @@ fn job(done: u64, total: Option<u64>, state: JobState) -> JobView {
         total,
         state,
         server_id: None,
+        warnings: Vec::new(),
     }
 }
 
@@ -1345,4 +1345,123 @@ async fn jobs_that_are_dropped_stop() {
     until(|| !is_held(&held)).await;
     until(|| world.installing().is_empty()).await;
     world.assert_nothing_in(&world.paths.servers);
+}
+
+#[tokio::test]
+async fn a_job_keeps_its_warnings() {
+    let world = World::new().await;
+    world.java("adoptium-21-jre");
+    let mut fake = world.jar().await;
+    // Mojang cannot be asked, and the file has no checksum.
+    fake.plan.java_major = 21;
+    fake.plan.artifact.hash = None;
+    let jobs = jobs_of(&fake);
+    let id = jobs.start_install(world.ctx.clone(), request("a"));
+    assert!(matches!(ended(&jobs, id).await, JobState::Done));
+    assert_eq!(
+        jobs.watch().borrow()[0].warnings,
+        [
+            InstallWarning::JavaFromOtherVendor(JavaVendor::Adoptium),
+            InstallWarning::NotVerified
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_job_keeps_the_last_lines_of_its_tool() {
+    let world = World::new().await;
+    let long = format!("say={}", "x".repeat(5000));
+    let fake = world.installer(&["print=300", &long, "exit=1"]).await;
+    let jobs = jobs_of(&fake);
+    let log = Log::default();
+    let id = {
+        let _guard = log.capture();
+        let id = jobs.start_install(world.ctx.clone(), request("a"));
+        assert!(matches!(ended(&jobs, id).await, JobState::Failed(_)));
+        id
+    };
+
+    let output = jobs.output(id);
+    assert_eq!(output.len(), 200);
+    assert_eq!(output[0], "line 102");
+    assert_eq!(output[198], "line 300");
+    assert_eq!(output[199], "x".repeat(4096));
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(!log.contains("line 3") && !log.contains("xxx"), "{log}");
+
+    // Every job has its own.
+    let other = jobs.start_install(world.ctx.clone(), request("b"));
+    assert_eq!(jobs.output(other), [""; 0]);
+    ended(&jobs, other).await;
+    assert_eq!(jobs.output(99), [""; 0]);
+    jobs.clear_finished();
+    assert_eq!(jobs.output(id), [""; 0]);
+}
+
+/// What the app would write to its log on this thread.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        let writer = self.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::set_default(subscriber)
+    }
+}
+
+/// Waits, only by watching, until a job printed `line`. Returns how often the
+/// watcher was woken meanwhile, and for how long it waited.
+async fn watch_for(jobs: &Jobs, id: u64, line: &str) -> (u32, Duration) {
+    let mut views = jobs.watch();
+    let start = std::time::Instant::now();
+    let mut woken = 0;
+    let waiting = async {
+        while jobs.output(id).last().map(String::as_str) != Some(line) {
+            views.changed().await.unwrap();
+            woken += 1;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("never told of the line");
+    (woken, start.elapsed())
+}
+
+#[tokio::test]
+async fn new_lines_wake_watchers_now_and_then() {
+    let world = World::new().await;
+    let mut orders = vec!["say=begin", "sleep=600"];
+    for _ in 0..60 {
+        orders.extend(["say=more", "sleep=15"]);
+    }
+    // Right behind one another, and then nothing: the last one is told of too.
+    orders.extend(["say=almost", "say=last", "wait"]);
+    let fake = world.installer(&orders).await;
+    let jobs = jobs_of(&fake);
+    let id = jobs.start_install(world.ctx.clone(), request("a"));
+    watch_for(&jobs, id, "begin").await;
+
+    let (woken, took) = watch_for(&jobs, id, "last").await;
+
+    let most = took.as_millis() / 250 + 1;
+    assert!(u128::from(woken) <= most, "{woken} times in {took:?}");
+    assert!(woken >= 3, "{woken} times in {took:?}");
+    jobs.cancel(id);
+    ended(&jobs, id).await;
 }

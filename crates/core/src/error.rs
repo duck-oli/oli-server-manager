@@ -91,6 +91,10 @@ pub enum Error {
     /// Nothing can be made in the folder chosen for new servers.
     #[error("cannot write to the folder {0}")]
     FolderNotWritable(PathBuf),
+    /// A folder shared by all accounts of the PC cannot be trusted: another
+    /// account owns it or may change it, or it is a link.
+    #[error("other accounts of this PC may be able to change {0}")]
+    UnsafeFolder(PathBuf),
     /// The program that sets up a server ended with an error.
     #[error("the installer failed with code {code}")]
     InstallerFailed {

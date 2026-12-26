@@ -1,12 +1,14 @@
 //! Everything the app downloads for the user, as a list the screen can watch.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::install::{InstallRequest, Progress, Step, Tools, install_from};
+use crate::install::{InstallRequest, InstallWarning, Progress, Step, Tools, install_from};
 use crate::model::{ArclightLoader, Server, ServerKind};
 use crate::provider::{Provider, provider};
 use crate::{CoreCtx, Error, Result};
@@ -31,8 +33,16 @@ pub struct JobView {
     pub state: JobState,
     /// The server that was made, once the job is done.
     pub server_id: Option<String>,
+    /// In the order they came, each kind once.
+    pub warnings: Vec<InstallWarning>,
 }
 
+/// How many of the last lines of a tool are kept for the screen.
+const OUTPUT_LINES: usize = 200;
+/// Shortest time between two wakings of the watchers for new lines.
+const OUTPUT_WAKE: Duration = Duration::from_millis(250);
+
+type Lines = Arc<Mutex<VecDeque<String>>>;
 type Views = watch::Sender<Vec<JobView>>;
 type Providers = Arc<dyn Fn(ServerKind, Option<ArclightLoader>) -> Box<dyn Provider> + Send + Sync>;
 
@@ -57,6 +67,7 @@ struct Job {
     tools: Tools,
     req: InstallRequest,
     cancel: CancellationToken,
+    output: Lines,
 }
 
 impl Default for Jobs {
@@ -98,6 +109,7 @@ impl Jobs {
 
     fn start(&self, tools: Tools, req: InstallRequest) -> u64 {
         let cancel = self.stop.child_token();
+        let output = Lines::default();
         let id = {
             let mut kept = self.lock();
             kept.last_id += 1;
@@ -106,6 +118,7 @@ impl Jobs {
                 tools: tools.clone(),
                 req: req.clone(),
                 cancel: cancel.clone(),
+                output: output.clone(),
             };
             kept.jobs.insert(id, job);
             // In here too, so that the list is in the order of the ids.
@@ -118,6 +131,7 @@ impl Jobs {
                     total: None,
                     state: JobState::Active,
                     server_id: None,
+                    warnings: Vec::new(),
                 });
             });
             id
@@ -125,6 +139,9 @@ impl Jobs {
         let entry = Entry {
             views: self.views.clone(),
             id,
+            output,
+            woken: None,
+            unseen: false,
             settled: false,
         };
         let provider = (self.providers)(req.kind, req.loader);
@@ -132,9 +149,21 @@ impl Jobs {
         id
     }
 
-    /// The list of jobs, oldest first, and every change to it.
+    /// The list of jobs, oldest first, and every change to it. New lines of
+    /// `output` are a change too, but are told of only every now and then.
     pub fn watch(&self) -> watch::Receiver<Vec<JobView>> {
         self.views.subscribe()
+    }
+
+    /// The last lines the tool of a job printed. Empty for an id that is not in
+    /// the list. For the screen only: they can hold the user's name.
+    pub fn output(&self, id: u64) -> Vec<String> {
+        let kept = self.lock();
+        let Some(job) = kept.jobs.get(&id) else {
+            return Vec::new();
+        };
+        let lines = job.output.lock().unwrap_or_else(PoisonError::into_inner);
+        lines.iter().cloned().collect()
     }
 
     /// Asks a job to stop. It counts as active until it has cleaned up.
@@ -209,6 +238,7 @@ async fn run(
             tokio::select! {
                 biased;
                 Some(progress) = rx.recv() => entry.progress(progress),
+                () = tokio::time::sleep_until(entry.wake_at()), if entry.unseen => entry.wake(),
                 result = &mut work => break result,
             }
         }
@@ -223,11 +253,16 @@ async fn run(
 struct Entry {
     views: Arc<Views>,
     id: u64,
+    output: Lines,
+    /// When the watchers were last woken for lines.
+    woken: Option<Instant>,
+    /// Whether there are lines they were not woken for yet.
+    unseen: bool,
     settled: bool,
 }
 
 impl Entry {
-    fn progress(&self, progress: Progress) {
+    fn progress(&mut self, progress: Progress) {
         match progress {
             Progress::Step(step) => self.update(|job| job.step = step),
             Progress::Bytes { done, total } => self.update(|job| {
@@ -240,9 +275,45 @@ impl Entry {
                     ?warning,
                     "a server is installed with a warning"
                 );
+                let kind = std::mem::discriminant(&warning);
+                self.update(|job| {
+                    if !job
+                        .warnings
+                        .iter()
+                        .any(|w| std::mem::discriminant(w) == kind)
+                    {
+                        job.warnings.push(warning);
+                    }
+                });
             }
-            Progress::Log(_) => {}
+            Progress::Log(line) => {
+                self.keep(line);
+                self.unseen = true;
+                if self.wake_at() <= Instant::now() {
+                    self.wake();
+                }
+            }
         }
+    }
+
+    fn keep(&self, line: String) {
+        let mut lines = self.output.lock().unwrap_or_else(PoisonError::into_inner);
+        if lines.len() == OUTPUT_LINES {
+            lines.pop_front();
+        }
+        lines.push_back(line);
+    }
+
+    /// When the watchers may be woken for lines again.
+    fn wake_at(&self) -> Instant {
+        self.woken
+            .map_or_else(Instant::now, |woken| woken + OUTPUT_WAKE)
+    }
+
+    fn wake(&mut self) {
+        self.woken = Some(Instant::now());
+        self.unseen = false;
+        self.update(|_| {});
     }
 
     fn end(&mut self, result: Result<Server>) {

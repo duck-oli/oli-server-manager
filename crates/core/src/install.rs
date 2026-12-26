@@ -1,6 +1,7 @@
 //! Installing a server: everything is made in a folder of its own beside the
 //! other servers, which gets its name only once the server is whole.
 
+mod private;
 mod stage;
 mod tool;
 mod workshop;
@@ -29,7 +30,7 @@ use crate::store::{Store, write_atomic, write_config};
 use crate::{CoreCtx, Error, Result};
 
 use stage::{Stage, remove_patiently};
-use workshop::Workshop;
+use workshop::{Site, Workshop};
 
 pub use stage::clean_leftovers;
 pub use workshop::build_dir;
@@ -87,7 +88,8 @@ pub enum InstallWarning {
     SpigotHashDiffers,
     /// The vendor chosen does not have the Java, so this one's was taken.
     JavaFromOtherVendor(JavaVendor),
-    /// The publisher gives no checksum for the file.
+    /// The publisher gives no checksum for the file or, with Spigot, for the jar
+    /// that was built here.
     NotVerified,
 }
 
@@ -309,7 +311,9 @@ impl Install<'_> {
         };
 
         self.step(Step::Download);
-        if plan.artifact.hash.is_none() {
+        // With BuildTools the jar it builds is what counts.
+        let builds = matches!(plan.method, Method::BuildTools { .. });
+        if plan.artifact.hash.is_none() && !builds {
             self.warn(InstallWarning::NotVerified);
         }
         for (index, file) in files.into_iter().enumerate() {
@@ -399,7 +403,7 @@ impl Install<'_> {
         if !is_file_name(rev) || !is_file_name(&jar) || rev.starts_with('-') {
             return Err(Error::UnknownVersion(rev.to_string()));
         }
-        let workshop = Workshop::open(self.build_dir(rev)?).await?;
+        let workshop = Workshop::open(self.site(rev)?).await?;
         let (from, to) = (dir.join(file), workshop.dir().join(file));
         std::fs::copy(&from, &to).map_err(|source| file_error(&to, source))?;
         let args = [
@@ -421,26 +425,28 @@ impl Install<'_> {
         if !built.is_file() {
             return Err(Error::NothingToStart);
         }
-        if let Some(expected) = sha256 {
-            let hashing = tokio::task::spawn_blocking(move || {
-                sha256_of(&built).map_err(|source| file_error(&built, source))
-            });
-            let found = hashing
-                .await
-                .map_err(|error| file_error(Path::new(&jar), io::Error::other(error)))??;
-            if !found.eq_ignore_ascii_case(expected) {
-                self.warn(InstallWarning::SpigotHashDiffers);
-            }
+        let Some(expected) = sha256 else {
+            self.warn(InstallWarning::NotVerified);
+            return Ok(LaunchSpec::Jar { file: jar });
+        };
+        let hashing = tokio::task::spawn_blocking(move || {
+            sha256_of(&built).map_err(|source| file_error(&built, source))
+        });
+        let found = hashing
+            .await
+            .map_err(|error| file_error(Path::new(&jar), io::Error::other(error)))??;
+        if !found.eq_ignore_ascii_case(expected) {
+            self.warn(InstallWarning::SpigotHashDiffers);
         }
         Ok(LaunchSpec::Jar { file: jar })
     }
 
-    fn build_dir(&self, rev: &str) -> Result<PathBuf> {
+    fn site(&self, rev: &str) -> Result<Site> {
         // `<local>/<APP_ID>/state`
         let state = &self.tools.paths.state;
         let local = state.ancestors().nth(2).unwrap_or(state);
         let shared = std::env::var_os("ProgramData").ok_or(Error::MissingEnv("ProgramData"))?;
-        Ok(build_dir(local, Path::new(&shared), rev))
+        Ok(Site::choose(local, Path::new(&shared), rev))
     }
 
     fn step(&self, step: Step) {
@@ -584,7 +590,9 @@ pub fn log4j_fix(kind: ServerKind, game: &str) -> Option<Log4jFix> {
 
 /// The release a version is, or was a trial of, as three numbers.
 fn log4j_era(game: &str) -> Option<(u32, u32, u32)> {
-    // Weekly trials such as `21w40a` name no release.
+    // Weekly trials such as `21w40a` name no release. The weeks at which one
+    // release's trials end and the next one's begin are not from Mojang, whose
+    // advice names releases only.
     if let Some((year, rest)) = game.split_once('w')
         && let Ok(year @ 10..=99) = year.parse::<u32>()
         && let Some(Ok(week)) = rest.get(..2).map(str::parse::<u32>)
