@@ -900,6 +900,46 @@ async fn a_server_that_closed_its_input_says_so() {
     assert_eq!(world.now("a"), RunState::Stopped);
 }
 
+/// Without waiting whether the server is ending: that wait is held open here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_that_is_refused_is_overdue_in_the_same_call() {
+    for how in ["typed", "stop", "stop_all"] {
+        let (world, gate) = World::held_at(Step::InputClosed).await;
+        world.add("a", "--close-input");
+        world.run("a").await;
+        world
+            .line("a", "[12:00:00] [Server thread/INFO]: closed")
+            .await;
+        let _ = world.supervisor.send("a", "list");
+        gate.wait();
+
+        let supervisor = world.supervisor.clone();
+        let mut stopping = Box::pin(async move {
+            match how {
+                "typed" => {
+                    let typed = supervisor.send("a", "stop");
+                    assert!(matches!(typed, Err(Error::ConsoleClosed(_))), "{typed:?}");
+                }
+                "stop" => supervisor.stop("a").await.unwrap(),
+                _ => supervisor.stop_all().await,
+            }
+        });
+        let first =
+            std::future::poll_fn(|context| std::task::Poll::Ready(stopping.as_mut().poll(context)))
+                .await;
+        let state = world.now("a");
+        assert!(
+            matches!(state, RunState::Stopping { overdue: true, .. }),
+            "{how}: {state:?}"
+        );
+        gate.open();
+        world.supervisor.kill("a").unwrap();
+        if first.is_pending() {
+            stopping.await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_stop_is_overdue_as_soon_as_nothing_can_be_typed() {
     let world = World::with_stop_limit(20 * PATIENCE).await;
@@ -940,13 +980,10 @@ async fn a_write_that_hangs_ends_with_the_server() {
     world.supervisor.send("a", "leave").unwrap();
     file(&dir.join("left")).await;
     world.supervisor.send("a", "exit-when go").unwrap();
-    // Each is more than the pipe holds, so the first one hangs.
-    let long = "x".repeat(60_000);
-    let mut sent = 0;
-    while world.supervisor.send("a", &long).is_ok() {
-        sent += 1;
-        assert!(sent < 1000, "there is no limit");
-    }
+    // More than the pipe holds, and all that is read of it is one byte, which
+    // shows that the write has begun.
+    world.supervisor.send("a", &"x".repeat(60_000)).unwrap();
+    file(&dir.join("typing")).await;
     std::fs::write(dir.join("go"), "").unwrap();
     world.until("a", |state| *state == RunState::Stopped).await;
     // The write was broken off, and did not wait for the other program to read.

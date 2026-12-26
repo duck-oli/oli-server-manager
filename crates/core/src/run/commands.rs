@@ -111,8 +111,8 @@ impl Commands {
     }
 
     /// Writes the commands as they come, until the server has ended or closed its
-    /// input.
-    pub(super) fn write_to(&self, mut pipe: impl Write) {
+    /// input. `true` if it did that.
+    pub(super) fn write_to(&self, mut pipe: impl Write) -> bool {
         while let Some(mut line) = self.next() {
             line.push('\n');
             let written = pipe.write_all(line.as_bytes());
@@ -126,9 +126,10 @@ impl Commands {
             }
             self.changed.notify_all();
             if queue.broken {
-                break;
+                return true;
             }
         }
+        false
     }
 
     fn next(&self) -> Option<String> {
@@ -225,7 +226,7 @@ mod tests {
         let commands = Commands::default();
         commands.push("a".to_string()).unwrap();
         commands.push("b".to_string()).unwrap();
-        commands.write_to(Broken);
+        assert!(commands.write_to(Broken));
         assert_eq!(commands.settle(Duration::ZERO), Err(Refused::Closed));
         assert_eq!(commands.push("c".to_string()), Err(Refused::Closed));
         assert_eq!(commands.stop(StopCommand::Plain), Err(Refused::Closed));

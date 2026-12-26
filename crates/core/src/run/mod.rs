@@ -102,6 +102,8 @@ pub enum Step {
     Launching,
     /// A process was found to be the orphan that is to be ended.
     OrphanFound,
+    /// Writing to the server failed, and it may turn out to be ending.
+    InputClosed,
     /// The process has ended, and the state does not say so yet.
     Ended,
 }

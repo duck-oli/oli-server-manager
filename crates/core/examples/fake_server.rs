@@ -29,15 +29,17 @@
 //! - `leave` starts a program that keeps the console open and prints nothing. It is
 //!   there once there is a file `left`. When a file `speak` appears it tries the
 //!   console and writes to `spoke` what came of it, once no more can be typed.
-//! - `exit-when <file>` reads no more and ends with code 0 once there is a file.
+//! - `exit-when <file>` waits until more is being typed, tells so with a file
+//!   `typing`, reads no more and ends with code 0 once there is a file.
 //! - `report` leaves a crash report, `exit <code>` ends.
 //!
 //! In the current folder it writes to `runs.txt` when it starts and ends. It ends
 //! by itself when a file `end-of-test` appears there, and after two minutes at the
 //! latest, so that no test leaves one running.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, Read, Write};
+use std::mem::ManuallyDrop;
 use std::net::TcpListener;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
@@ -132,6 +134,11 @@ fn main() {
                 wait_for("left");
             }
             "exit-when" => {
+                // Past the lock and the buffer that this loop reads with.
+                // SAFETY: the handle stays open, since the file is never dropped.
+                let input = unsafe { File::from_raw_handle(std::io::stdin().as_raw_handle()) };
+                ManuallyDrop::new(input).read_exact(&mut [0]).unwrap();
+                std::fs::write("typing", "").unwrap();
                 wait_for(what);
                 end(0);
             }

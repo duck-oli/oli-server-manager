@@ -2,7 +2,7 @@
 //! of the ones that belong to servers.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::Child;
@@ -142,10 +142,9 @@ impl Process {
 fn serves(listener: IpAddr, wanted: IpAddr) -> bool {
     // An address of the old family can be written as one of the new.
     let (listener, wanted) = (listener.to_canonical(), wanted.to_canonical());
-    listener == wanted
-        // Java listens there for both families.
-        || listener == Ipv6Addr::UNSPECIFIED
-        || (listener == Ipv4Addr::UNSPECIFIED && wanted.is_ipv4())
+    // Windows lists one that listens for both families, as Java does, for each of
+    // them. So one that is listed as `::` only does not serve IPv4.
+    listener == wanted || (listener.is_unspecified() && listener.is_ipv4() == wanted.is_ipv4())
 }
 
 /// Where something listens for TCP, with the process that does.
@@ -370,7 +369,10 @@ pub(super) fn warn(error: &Error, what: &str) {
 mod tests {
     use std::io::{BufRead, BufReader, Read};
     use std::net::TcpListener;
+    use std::os::windows::io::AsRawSocket;
     use std::process::{Command, Stdio};
+
+    use windows_sys::Win32::Networking::WinSock::{IPPROTO_IPV6, IPV6_V6ONLY, setsockopt};
 
     use super::*;
 
@@ -418,8 +420,9 @@ mod tests {
             .unwrap();
         // It ends when this is dropped, also when this test fails.
         let stdin = child.stdin.take();
-        let printed = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut printed = BufReader::new(child.stdout.take().unwrap()).lines();
         let address: SocketAddr = printed
+            .by_ref()
             .map(|line| line.unwrap())
             .find_map(|line| Some(line.split_once("listens at ")?.1.parse().unwrap()))
             .unwrap();
@@ -427,6 +430,8 @@ mod tests {
         assert!(other.listens_at(address));
         assert!(!process.listens_at(address));
         drop(stdin);
+        // To the end: it cannot finish if no one takes what it still prints.
+        printed.for_each(drop);
         child.wait().unwrap();
     }
 
@@ -443,6 +448,49 @@ mod tests {
         let _ = std::io::stdin().read(&mut [0]);
     }
 
+    /// How Windows lists a socket for both families, as Java opens it, and one for
+    /// IPv6 alone.
+    #[tokio::test]
+    async fn a_listener_for_both_families_is_listed_for_each() {
+        let process = Process::open(std::process::id(), false).unwrap().unwrap();
+        for both in [true, false] {
+            let socket = tokio::net::TcpSocket::new_v6().unwrap();
+            let only_new = i32::from(!both);
+            // SAFETY: the socket is open, and the value is as large as is said.
+            let set = unsafe {
+                setsockopt(
+                    socket.as_raw_socket() as usize,
+                    IPPROTO_IPV6,
+                    IPV6_V6ONLY,
+                    (&raw const only_new).cast(),
+                    size_of_val(&only_new) as i32,
+                )
+            };
+            assert_eq!(set, 0);
+            socket.bind("[::]:0".parse().unwrap()).unwrap();
+            let listener = socket.listen(1).unwrap();
+            let port = listener.local_addr().unwrap().port();
+
+            let mut listed: Vec<String> = listeners()
+                .into_iter()
+                .filter(|(address, pid)| address.port() == port && *pid == process.pid)
+                .map(|(address, _)| address.ip().to_string())
+                .collect();
+            listed.sort();
+            let expected: &[&str] = if both { &["0.0.0.0", "::"] } else { &["::"] };
+            assert_eq!(listed, expected);
+            for (ip, serves) in [
+                ("0.0.0.0", both),
+                ("127.0.0.1", both),
+                ("::", true),
+                ("::1", true),
+            ] {
+                let address = SocketAddr::new(ip.parse().unwrap(), port);
+                assert_eq!(process.listens_at(address), serves, "{address}, {both}");
+            }
+        }
+    }
+
     #[test]
     fn a_listener_has_to_serve_the_address() {
         for (listener, wanted, expected) in [
@@ -453,9 +501,10 @@ mod tests {
             ("0.0.0.0", "127.0.0.1", true),
             ("0.0.0.0", "::1", false),
             ("0.0.0.0", "::", false),
-            // As Java listens.
-            ("::", "0.0.0.0", true),
-            ("::", "127.0.0.1", true),
+            // Listening there for both families shows as `0.0.0.0` too.
+            ("::", "0.0.0.0", false),
+            ("::", "127.0.0.1", false),
+            ("::", "::", true),
             ("::", "::1", true),
             ("::ffff:127.0.0.1", "127.0.0.1", true),
             ("::1", "::", false),

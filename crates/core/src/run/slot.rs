@@ -129,8 +129,6 @@ struct Live {
     asked: Option<Instant>,
     /// Whether that was with `stop`, which every server knows.
     told: bool,
-    /// Whether nothing can be typed to it any more.
-    deaf: bool,
     killed: bool,
     ignore_low_memory: bool,
     _reservation: Option<Reservation<Arc<Store>>>,
@@ -188,10 +186,10 @@ impl Slot {
                 over.clone()
             }
             Phase::Live(live) => {
-                if self.ask_to_stop(live, StopCommand::Plain) {
-                    // If the server does not read it, the user is told that this
-                    // takes long, and can kill it.
-                    let _ = live.commands.stop(StopCommand::Plain);
+                if !live.told {
+                    // If the server has closed its input, the state says so, and
+                    // the user can kill it.
+                    let _ = self.ask_to_stop(live, StopCommand::Plain);
                 }
                 live.ended.clone()
             }
@@ -226,8 +224,7 @@ impl Slot {
         // On the screen first, so that the answer comes after it.
         if let Some(stop) = StopCommand::of(command) {
             self.console.typed(command.to_string());
-            self.ask_to_stop(live, stop);
-            commands.stop(stop).map_err(refused)?;
+            self.ask_to_stop(live, stop).map_err(refused)?;
         } else {
             commands.room(command.len()).map_err(refused)?;
             self.console.typed(command.to_string());
@@ -237,48 +234,62 @@ impl Slot {
         commands.settle(WRITE_WAIT).map_err(refused)
     }
 
-    /// Notes that the server is to stop. `false` if that was so already. After a
-    /// `/stop`, which older servers do not know, a plain `stop` counts anew.
+    /// Tells the server to stop and notes it. After a `/stop`, which older servers
+    /// do not know, a plain `stop` counts anew. If it cannot be told any more, that
+    /// is overdue at once.
     ///
     /// Once the process has ended this changes nothing: how it ended is not to be
     /// taken for what was asked too late.
-    fn ask_to_stop(&self, live: &mut Live, command: StopCommand) -> bool {
-        let plain = command == StopCommand::Plain;
-        if live.process.has_ended() || live.told || (live.asked.is_some() && !plain) {
-            return false;
+    fn ask_to_stop(&self, live: &mut Live, command: StopCommand) -> Result<(), Refused> {
+        if live.process.has_ended() {
+            return Ok(());
         }
-        live.told = plain;
-        live.asked = Some(Instant::now());
-        self.set(RunState::Stopping {
-            since: SystemTime::now(),
-            overdue: live.deaf,
-        });
-        true
+        let told = live.commands.stop(command);
+        let plain = command == StopCommand::Plain;
+        if !live.told && (live.asked.is_none() || plain) {
+            live.told = plain;
+            live.asked = Some(Instant::now());
+            self.set(RunState::Stopping {
+                since: SystemTime::now(),
+                overdue: told.is_err(),
+            });
+        } else if told.is_err() {
+            self.set_overdue();
+        }
+        told
+    }
+
+    /// Says that a stop is overdue, if one was asked. The lock on the phase has to
+    /// be held.
+    fn set_overdue(&self) {
+        let state = self.state.borrow().clone();
+        if let RunState::Stopping {
+            since,
+            overdue: false,
+        } = state
+        {
+            self.set(RunState::Stopping {
+                since,
+                overdue: true,
+            });
+        }
     }
 
     /// Writes what is typed to the server until it has ended. If it closes its
     /// input before, a stop does not reach it, or may not have.
     fn write(&self, pipe: PipeWriter, process: &Arc<Process>, commands: &Commands) {
-        commands.write_to(pipe);
+        if !commands.write_to(pipe) {
+            return;
+        }
+        (self.shared.on_step)(Step::InputClosed);
         // One that is ending closes its input a moment before it has ended.
         if process.wait(Some(ENDING_WAIT)) {
             return;
         }
-        let mut phase = self.lock();
-        let Phase::Live(live) = &mut *phase else {
-            return;
-        };
-        if !Arc::ptr_eq(&live.process, process) {
-            return;
-        }
-        live.deaf = true;
-        tracing::warn!(server = %self.id, "the server has closed its input");
-        let state = self.state.borrow().clone();
-        if let RunState::Stopping { since, .. } = state {
-            self.set(RunState::Stopping {
-                since,
-                overdue: true,
-            });
+        let phase = self.lock();
+        if is_of(&phase, process) {
+            tracing::warn!(server = %self.id, "the server has closed its input");
+            self.set_overdue();
         }
     }
 
@@ -629,7 +640,6 @@ impl Preparation {
             ended,
             asked: None,
             told: false,
-            deaf: false,
             killed: false,
             ignore_low_memory,
             _reservation: self.reservation.take(),
