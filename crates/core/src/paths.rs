@@ -1,0 +1,166 @@
+//! Where the app keeps things, and how folder names are made.
+
+use std::path::{Path, PathBuf};
+
+use crate::{APP_ID, Error, Result};
+
+/// Longest folder name made from a server name, in characters. Server folders
+/// hold deep library trees, so a long name can push files past Windows' limit.
+const MAX_DIR_NAME: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paths {
+    /// Default parent of new server folders.
+    pub servers: PathBuf,
+    pub java: PathBuf,
+    pub cache: PathBuf,
+    pub tmp: PathBuf,
+    pub logs: PathBuf,
+    /// The app's own records, such as the server list and settings.
+    pub state: PathBuf,
+}
+
+impl Paths {
+    /// The folders of the signed-in user.
+    pub fn detect() -> Result<Paths> {
+        let var = |name: &'static str| {
+            std::env::var_os(name)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .ok_or(Error::MissingEnv(name))
+        };
+        Ok(Paths::with_roots(
+            &var("USERPROFILE")?,
+            &var("LOCALAPPDATA")?,
+        ))
+    }
+
+    /// Paths under a given profile folder and local app data folder.
+    pub fn with_roots(home: &Path, local: &Path) -> Paths {
+        let app = local.join(APP_ID);
+        Paths {
+            servers: home.join("MinecraftServers"),
+            java: app.join("java"),
+            cache: app.join("cache"),
+            tmp: app.join("tmp"),
+            logs: app.join("logs"),
+            state: app.join("state"),
+        }
+    }
+}
+
+/// Turns a server's display name into a folder name Windows accepts.
+///
+/// `taken` says whether a name is in use; a number is added until it is not.
+pub fn dir_name(display: &str, taken: &dyn Fn(&str) -> bool) -> String {
+    let safe: String = display
+        .trim_start()
+        .chars()
+        .take(MAX_DIR_NAME)
+        .map(|c| {
+            if c.is_control() || r#"<>:"/\|?*"#.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    // Windows silently drops trailing dots and spaces.
+    let mut name = safe
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_string();
+    if name.is_empty() {
+        name = "server".to_string();
+    }
+    let stem_len = name.find('.').unwrap_or(name.len());
+    if is_device(&name[..stem_len]) {
+        name.insert(stem_len, '_');
+    }
+
+    if !taken(&name) {
+        return name;
+    }
+    let mut number = 2u32;
+    loop {
+        let candidate = format!("{name} ({number})");
+        if !taken(&candidate) {
+            return candidate;
+        }
+        number += 1;
+    }
+}
+
+/// Whether Windows reads this name, before any extension, as a device.
+fn is_device(stem: &str) -> bool {
+    let stem = stem.trim_end().to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let port = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    port.is_some_and(|number| {
+        let mut chars = number.chars();
+        matches!(chars.next(), Some('0'..='9' | '¹' | '²' | '³')) && chars.next().is_none()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    #[test]
+    fn dir_name_is_safe_on_windows() {
+        let free = |_: &str| false;
+        assert_eq!(dir_name("참나무 마을", &free), "참나무 마을");
+        assert_eq!(dir_name("우리 서버?", &free), "우리 서버_");
+        assert_eq!(dir_name("a/b:c", &free), "a_b_c");
+        assert_eq!(dir_name("CON", &free), "CON_");
+        assert_eq!(dir_name("끝. ", &free), "끝");
+        assert_eq!(dir_name("???", &free), "___");
+        assert_eq!(dir_name("  ", &free), "server");
+    }
+
+    #[test]
+    fn dir_name_avoids_taken_names_ignoring_case() {
+        let taken = |n: &str| ["survival", "survival (2)"].contains(&n.to_lowercase().as_str());
+        assert_eq!(dir_name("Survival", &taken), "Survival (3)");
+    }
+
+    #[test]
+    fn dir_name_cannot_be_a_device_or_leave_the_folder() {
+        let free = |_: &str| false;
+        assert_eq!(dir_name("..", &free), "server");
+        assert_eq!(dir_name("..\\..", &free), ".._");
+        assert_eq!(dir_name("con.world", &free), "con_.world");
+        assert_eq!(dir_name("lpt1", &free), "lpt1_");
+        assert_eq!(dir_name("COM10", &free), "COM10");
+    }
+
+    #[test]
+    fn dir_name_is_short_enough_for_a_folder() {
+        let free = |_: &str| false;
+        assert_eq!(dir_name(&"가".repeat(300), &free), "가".repeat(64));
+        // A cut must not leave the trailing dot Windows would drop.
+        let cut_at_dot = format!("{}.b", "a".repeat(63));
+        assert_eq!(dir_name(&cut_at_dot, &free), "a".repeat(63));
+    }
+
+    #[test]
+    fn default_paths() {
+        let p = Paths::with_roots(
+            Path::new("C:/Users/u"),
+            Path::new("C:/Users/u/AppData/Local"),
+        );
+        assert_eq!(p.servers, Path::new("C:/Users/u/MinecraftServers"));
+        assert_eq!(
+            p.java,
+            Path::new("C:/Users/u/AppData/Local/mc-server-manager/java")
+        );
+    }
+}

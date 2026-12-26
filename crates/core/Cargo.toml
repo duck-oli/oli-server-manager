@@ -1,0 +1,12 @@
+[package]
+name = "mcsm-core"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+trash.workspace = true
