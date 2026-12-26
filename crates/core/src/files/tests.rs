@@ -1,13 +1,16 @@
 use std::fs::{File, OpenOptions};
-use std::os::windows::fs::OpenOptionsExt;
+use std::io::ErrorKind;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::sync::{Arc, Mutex};
 
 use tempfile::TempDir;
-use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+use trash::TrashItem;
+use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_TEMPORARY, FILE_SHARE_READ};
 
-use super::bin::refusal;
+use super::bin::{now, refusal};
 use super::*;
 use crate::Error;
+use crate::http::handle;
 use crate::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
 
 /// A Recycle Bin that keeps things in a folder of the test.
@@ -16,16 +19,22 @@ struct Fake(Arc<Mutex<Held>>);
 
 struct Held {
     folder: PathBuf,
-    /// Where each thing was and where it is kept.
-    items: Vec<(PathBuf, PathBuf)>,
+    /// Where each thing was, where it is kept, and when it came.
+    items: Vec<(PathBuf, PathBuf, i64)>,
     count: usize,
+    /// How often the bin was looked into.
+    listings: usize,
+    /// Whether it can be looked into.
+    lists: bool,
+    /// Items it shows besides what it keeps.
+    others: Vec<TrashItem>,
     /// Names that are refused, and how.
     refuses: Vec<(String, Refused)>,
     restores: bool,
     asked: usize,
-    /// Written the next time something is recycled, as another program
-    /// might meanwhile.
-    meanwhile: Option<PathBuf>,
+    /// Run when something of this name is recycled, as another program might
+    /// meanwhile.
+    meanwhile: Option<(String, Box<dyn FnOnce() + Send>)>,
 }
 
 impl Fake {
@@ -37,13 +46,17 @@ impl Fake {
         self.held().refuses.push((name.into(), how));
     }
 
+    fn meanwhile(&self, name: &str, happens: impl FnOnce() + Send + 'static) {
+        self.held().meanwhile = Some((name.into(), Box::new(happens)));
+    }
+
     /// The names of what is in the bin.
     fn names(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .held()
             .items
             .iter()
-            .map(|(was, _)| was.file_name().unwrap().to_string_lossy().into_owned())
+            .map(|(was, ..)| was.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         names.sort();
         names
@@ -51,28 +64,39 @@ impl Fake {
 }
 
 impl RecycleBin for Fake {
-    fn recycle(&self, path: &Path) -> std::result::Result<Recycled, Refused> {
+    fn recycle(&self, path: &Path) -> std::result::Result<(), Refused> {
         let mut held = self.held();
         held.asked += 1;
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if held.meanwhile.as_ref().is_some_and(|(at, _)| *at == name)
+            && let Some((_, happens)) = held.meanwhile.take()
+        {
+            happens();
+        }
         if let Some((_, how)) = held.refuses.iter().find(|(refused, _)| *refused == name) {
             return Err(how.clone());
-        }
-        if let Some(appears) = held.meanwhile.take() {
-            std::fs::write(appears, "theirs").unwrap();
         }
         held.count += 1;
         let kept = held.folder.join(held.count.to_string());
         std::fs::rename(path, &kept).map_err(|error| Refused::Other(error.to_string()))?;
-        held.items.push((path.to_path_buf(), kept));
-        Ok(Recycled {
-            was: path.to_path_buf(),
-            since: 0,
-            until: 0,
-        })
+        held.items.push((path.to_path_buf(), kept, now()));
+        Ok(())
     }
 
-    fn restore(&self, item: &Recycled) -> std::result::Result<(), String> {
+    fn items(&self) -> std::result::Result<Vec<TrashItem>, String> {
+        let mut held = self.held();
+        held.listings += 1;
+        if !held.lists {
+            return Err("cannot look".into());
+        }
+        let kept = held
+            .items
+            .iter()
+            .map(|(was, kept, when)| item(was, kept, *when));
+        Ok(kept.chain(held.others.iter().cloned()).collect())
+    }
+
+    fn restore(&self, item: &TrashItem) -> std::result::Result<(), String> {
         let mut held = self.held();
         if !held.restores {
             return Err("locked".into());
@@ -80,10 +104,21 @@ impl RecycleBin for Fake {
         let at = held
             .items
             .iter()
-            .rposition(|(was, _)| *was == item.was)
+            .position(|(_, kept, _)| kept.as_os_str() == item.id)
             .ok_or("not in the bin")?;
-        let (was, kept) = held.items.remove(at);
-        std::fs::rename(kept, was).map_err(|error| error.to_string())
+        let (_, kept, _) = held.items.remove(at);
+        std::fs::rename(kept, item.original_path()).map_err(|error| error.to_string())
+    }
+}
+
+/// An item as the shell shows one, with the place it was in spelled plainly.
+fn item(was: &Path, kept: &Path, when: i64) -> TrashItem {
+    let parent = was.parent().unwrap().to_str().unwrap();
+    TrashItem {
+        id: kept.as_os_str().to_os_string(),
+        name: was.file_name().unwrap().to_os_string(),
+        original_parent: parent.strip_prefix(r"\\?\").unwrap_or(parent).into(),
+        time_deleted: when,
     }
 }
 
@@ -108,6 +143,9 @@ impl Sandbox {
             restores: true,
             asked: 0,
             meanwhile: None,
+            listings: 0,
+            lists: true,
+            others: Vec::new(),
         })));
         Sandbox { tmp, dir, bin }
     }
@@ -401,7 +439,10 @@ fn only_what_was_checked_is_replaced() {
     sandbox.put("server/a", "old");
     sandbox.put("from/a", "new");
     sandbox.put("from/b", "new");
-    sandbox.bin.held().meanwhile = Some(sandbox.dir.join("b"));
+    let appears = sandbox.dir.join("b");
+    sandbox
+        .bin
+        .meanwhile("a", move || std::fs::write(appears, "theirs").unwrap());
     let sources = ["a", "b"].map(|name| sandbox.tmp.path().join("from").join(name));
     let result = sandbox
         .files(false)
@@ -636,20 +677,6 @@ fn deleting_for_good_keeps_the_guards() {
 }
 
 #[test]
-fn a_write_checks_the_file_right_before_the_swap() {
-    let sandbox = Sandbox::new();
-    let path = sandbox.put("server/a.txt", "read");
-    let files = sandbox.files(false);
-    let read = files.read_text(&rel("a.txt")).unwrap();
-    let result = files.write_text_with(&rel("a.txt"), &read, "mine", || {
-        std::fs::write(&path, "theirs").unwrap();
-    });
-    assert!(matches!(result, Err(Error::ChangedOnDisk(_))), "{result:?}");
-    assert_eq!(sandbox.read("server/a.txt").as_deref(), Some("theirs"));
-    assert_eq!(sandbox.names("server"), ["a.txt"]);
-}
-
-#[test]
 fn search_gives_up_after_looking_at_enough() {
     let sandbox = Sandbox::new();
     for name in ["a1", "a2", "a3", "d/a4"] {
@@ -659,4 +686,494 @@ fn search_gives_up_after_looking_at_enough() {
     assert_eq!(files.search_within("a", 10, 100).len(), 4);
     assert_eq!(files.search_within("a", 10, 2).len(), 2);
     assert_eq!(files.search_within("a", 10, 4).len(), 3);
+}
+
+/// Puts another file where `path` is, as a program that saves by replacing does.
+fn another_file(path: &Path, text: &str) {
+    std::fs::remove_file(path).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn root_changed<T: std::fmt::Debug>(result: Result<T>) {
+    assert!(matches!(result, Err(Error::RootChanged(_))), "{result:?}");
+}
+
+#[test]
+fn a_server_folder_behind_a_link_is_the_one_it_led_to() {
+    let sandbox = Sandbox::new();
+    sandbox.put("real/a.txt", "real");
+    sandbox.put("outside/a.txt", "outside");
+    std::fs::remove_dir(&sandbox.dir).unwrap();
+    sandbox.junction("server", "real");
+    let files = sandbox.files(false);
+    let read = files.read_text(&rel("a.txt")).unwrap();
+    assert_eq!(read.text, "real");
+
+    // The link now leads elsewhere.
+    std::fs::remove_dir(&sandbox.dir).unwrap();
+    sandbox.junction("server", "outside");
+    files.write_text(&rel("a.txt"), &read, "mine").unwrap();
+    files.create_dir(&rel("new")).unwrap();
+    assert_eq!(sandbox.read("real/a.txt").as_deref(), Some("mine"));
+    assert_eq!(sandbox.names("real"), ["a.txt", "new"]);
+    assert_eq!(sandbox.names("outside"), ["a.txt"]);
+    assert_eq!(sandbox.read("outside/a.txt").as_deref(), Some("outside"));
+}
+
+#[test]
+fn another_folder_in_the_place_of_the_server_folder_is_refused() {
+    let sandbox = Sandbox::new();
+    sandbox.put("server/a.txt", "a");
+    sandbox.put("server/b.txt", "b");
+    sandbox.put("outside/a.txt", "a");
+    sandbox.put("outside/b.txt", "b");
+    let files = sandbox.files(false);
+    let read = files.read_text(&rel("a.txt")).unwrap();
+    let undo = files.trash(&[rel("b.txt")], true).unwrap();
+    let source = sandbox.put("from/c.txt", "c");
+    let moved = sandbox.tmp.path().join("moved");
+    std::fs::rename(&sandbox.dir, &moved).unwrap();
+
+    // First a link to another folder, then a folder like it: an exchanged drive.
+    for link in [true, false] {
+        if link {
+            sandbox.junction("server", "outside");
+        } else {
+            std::fs::remove_dir(&sandbox.dir).unwrap();
+            std::fs::rename(sandbox.tmp.path().join("outside"), &sandbox.dir).unwrap();
+        }
+        root_changed(files.list(&RelPath::root()));
+        root_changed(files.read_text(&rel("a.txt")));
+        root_changed(files.write_text(&rel("a.txt"), &read, "mine"));
+        root_changed(files.create_dir(&rel("new")));
+        root_changed(files.rename(&rel("a.txt"), "z.txt"));
+        root_changed(files.trash(&[rel("a.txt")], true));
+        root_changed(files.delete_for_good(&[rel("a.txt")], true));
+        root_changed(files.undo(undo.clone()));
+        let sources = std::slice::from_ref(&source);
+        root_changed(files.import(sources, &RelPath::root(), OnConflict::Replace));
+        assert!(files.search("txt", 10).is_empty());
+        assert_eq!(sandbox.names("server"), ["a.txt", "b.txt"]);
+        assert_eq!(sandbox.read("server/a.txt").as_deref(), Some("a"));
+    }
+
+    // The folder itself, back again.
+    std::fs::remove_dir_all(&sandbox.dir).unwrap();
+    std::fs::rename(&moved, &sandbox.dir).unwrap();
+    files.undo(undo).unwrap();
+    assert_eq!(sandbox.names("server"), ["a.txt", "b.txt"]);
+}
+
+#[test]
+fn what_is_wrong_at_opening_comes_from_the_first_call() {
+    let sandbox = Sandbox::new();
+    std::fs::remove_dir(&sandbox.dir).unwrap();
+    let files = sandbox.files(false);
+    let missing = |result: Result<Vec<FileEntry>>| {
+        assert!(
+            matches!(&result, Err(Error::Io { source, .. }) if source.kind() == ErrorKind::NotFound),
+            "{result:?}"
+        );
+    };
+    missing(files.list(&RelPath::root()));
+    // It stays the answer: this never stood for the folder made later.
+    std::fs::create_dir(&sandbox.dir).unwrap();
+    missing(files.list(&RelPath::root()));
+}
+
+#[test]
+fn what_is_deleted_for_good_is_what_the_bin_was_asked_about() {
+    let sandbox = Sandbox::new();
+    let path = sandbox.put("server/a", "asked about");
+    let files = sandbox.files(false);
+    let exchanged = path.clone();
+    sandbox
+        .bin
+        .meanwhile("a", move || another_file(&exchanged, "another"));
+    refused(&sandbox, &files, "a");
+    not_refused(files.delete_for_good(&[rel("a")], true), "a");
+    assert_eq!(sandbox.read("server/a").as_deref(), Some("another"));
+}
+
+#[test]
+fn what_takes_a_place_before_the_deletion_stays() {
+    let sandbox = Sandbox::new();
+    let file = sandbox.put("server/b", "asked about");
+    sandbox.put("server/a/old.txt", "x");
+    sandbox.put("server/c/old.txt", "x");
+    let files = sandbox.files(false);
+    for name in ["a", "b", "c"] {
+        refused(&sandbox, &files, name);
+    }
+    let result = files.delete_for_good_with(&[rel("a"), rel("b"), rel("c")], true, || {
+        another_file(&file, "another");
+    });
+    assert!(
+        matches!(
+            &result,
+            Err(Error::NotDeleted { names, source })
+                if *names == ["b", "c"] && matches!(**source, Error::Changed { .. })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(sandbox.read("server/b").as_deref(), Some("another"));
+
+    // A folder too.
+    let folder = sandbox.dir.join("c");
+    let result = files.delete_for_good_with(&[rel("c")], true, || {
+        std::fs::rename(&folder, sandbox.dir.join("aside")).unwrap();
+        sandbox.put("server/c/new.txt", "new");
+    });
+    assert!(
+        matches!(result, Err(Error::NotDeleted { .. })),
+        "{result:?}"
+    );
+    assert_eq!(sandbox.names("server/c"), ["new.txt"]);
+}
+
+#[test]
+fn the_yes_covers_what_the_folder_holds_by_then() {
+    let sandbox = Sandbox::new();
+    sandbox.put("server/logs/old.log", "x");
+    let files = sandbox.files(false);
+    refused(&sandbox, &files, "logs");
+    sandbox.put("server/logs/new.log", "written meanwhile");
+    files.delete_for_good(&[rel("logs")], true).unwrap();
+    assert!(sandbox.names("server").is_empty());
+}
+
+#[test]
+fn a_short_name_is_guarded_and_replaced_as_the_long_one() {
+    let sandbox = Sandbox::new();
+    sandbox.put("server/libraries/a.jar", "old");
+    sandbox.put("server/server.json", "old");
+    sandbox.put("server/My Long World/level.dat", "old");
+    sandbox.put("server/a long mod name.jar", "old");
+    // Where the drive makes no short names there is nothing to try.
+    if !sandbox.dir.join("LIBRAR~1").is_dir() {
+        return;
+    }
+    sandbox.put("from/LIBRAR~1/a.jar", "new");
+    sandbox.put("from/SERVER~1.JSO", "new");
+    sandbox.put("from/MYLONG~1/level.dat", "new");
+    sandbox.put("from/ALONGM~1.JAR", "new");
+    let from = |name: &str| sandbox.tmp.path().join("from").join(name);
+    let locked = |result: Result<Imported>, why: LockReason| {
+        assert!(
+            matches!(&result, Err(Error::Locked { reason, .. }) if *reason == why),
+            "{result:?}"
+        );
+    };
+    let import = |files: &ServerFiles, name: &str| {
+        files.import(&[from(name)], &RelPath::root(), OnConflict::Replace)
+    };
+    let running = sandbox.files(true);
+    locked(import(&running, "LIBRAR~1"), LockReason::NeededToStart);
+    locked(import(&running, "MYLONG~1"), LockReason::WorldInUse);
+    let stopped = sandbox.files(false);
+    locked(import(&stopped, "SERVER~1.JSO"), LockReason::ManagerFile);
+    assert_eq!(sandbox.bin.held().asked, 0);
+
+    // What is replaced keeps its long name.
+    let done = import(&stopped, "ALONGM~1.JAR").unwrap();
+    assert_eq!(
+        done,
+        Imported::Done {
+            added: vec![rel("a long mod name.jar")],
+            skipped: Vec::new(),
+        }
+    );
+    assert_eq!(sandbox.bin.names(), ["a long mod name.jar"]);
+    assert_eq!(
+        sandbox.read("server/a long mod name.jar").as_deref(),
+        Some("new")
+    );
+}
+
+#[test]
+fn what_takes_the_place_of_a_checked_item_is_not_trashed() {
+    let sandbox = Sandbox::new();
+    sandbox.put("server/a", "a");
+    let second = sandbox.put("server/b", "checked");
+    let files = sandbox.files(false);
+    sandbox
+        .bin
+        .meanwhile("a", move || another_file(&second, "another"));
+    let result = files.trash(&[rel("a"), rel("b")], false);
+    assert!(
+        matches!(&result, Err(Error::Changed { name }) if name == "b"),
+        "{result:?}"
+    );
+    assert_eq!(sandbox.read("server/a").as_deref(), Some("a"));
+    assert_eq!(sandbox.read("server/b").as_deref(), Some("another"));
+    assert!(sandbox.bin.names().is_empty());
+}
+
+#[test]
+fn what_takes_the_place_of_a_checked_destination_is_not_replaced() {
+    let sandbox = Sandbox::new();
+    sandbox.put("server/a", "old a");
+    let second = sandbox.put("server/b", "checked");
+    let sources = ["a", "b"].map(|name| sandbox.put(&format!("from/{name}"), "new"));
+    let files = sandbox.files(false);
+    sandbox
+        .bin
+        .meanwhile("a", move || another_file(&second, "another"));
+    let result = files.import(&sources, &RelPath::root(), OnConflict::Replace);
+    assert!(
+        matches!(&result, Err(Error::Changed { name }) if name == "b"),
+        "{result:?}"
+    );
+    assert_eq!(sandbox.read("server/a").as_deref(), Some("old a"));
+    assert_eq!(sandbox.read("server/b").as_deref(), Some("another"));
+    assert_eq!(sandbox.names("server"), ["a", "b"]);
+}
+
+#[test]
+fn a_failed_import_takes_back_only_what_it_published() {
+    let sandbox = Sandbox::new();
+    sandbox.put("server/a", "old a");
+    sandbox.put("server/c", "old c");
+    let sources = ["a", "b", "c"].map(|name| sandbox.put(&format!("from/{name}"), "new"));
+    let files = sandbox.files(false);
+    // While `c` is trashed, another program saves over the published `a`.
+    let published = sandbox.dir.join("a");
+    sandbox
+        .bin
+        .meanwhile("c", move || another_file(&published, "another"));
+    sandbox.bin.refuse("c", Refused::InUse);
+    let result = files.import(&sources, &RelPath::root(), OnConflict::Replace);
+    assert!(
+        matches!(
+            &result,
+            Err(Error::NotTakenBack { names, in_bin, source })
+                if *names == ["a"] && *in_bin == ["a"] && matches!(**source, Error::InUse { .. })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(sandbox.read("server/a").as_deref(), Some("another"));
+    assert_eq!(sandbox.read("server/c").as_deref(), Some("old c"));
+    assert_eq!(sandbox.names("server"), ["a", "c"]);
+    assert_eq!(sandbox.bin.names(), ["a"]);
+}
+
+#[test]
+fn what_others_put_into_an_import_is_not_taken_back() {
+    let sandbox = Sandbox::new();
+    sandbox.put("server/c", "old c");
+    sandbox.put("from/clean/a.txt", "new");
+    sandbox.put("from/joined/a.txt", "new");
+    sandbox.put("from/written", "new");
+    sandbox.put("from/c", "new");
+    let files = sandbox.files(false);
+    // While `c` is trashed, others add to one published folder and write into a
+    // published file, which stays the same file.
+    let added = sandbox.dir.join("joined/theirs.txt");
+    let written = sandbox.dir.join("written");
+    sandbox.bin.meanwhile("c", move || {
+        std::fs::write(added, "theirs").unwrap();
+        std::fs::write(written, "written by another").unwrap();
+    });
+    sandbox.bin.refuse("c", Refused::InUse);
+    let sources =
+        ["clean", "joined", "written", "c"].map(|name| sandbox.tmp.path().join("from").join(name));
+    let result = files.import(&sources, &RelPath::root(), OnConflict::Replace);
+    assert!(
+        matches!(
+            &result,
+            Err(Error::NotTakenBack { names, in_bin, .. })
+                if *names == ["written", "joined"] && in_bin.is_empty()
+        ),
+        "{result:?}"
+    );
+    assert_eq!(sandbox.names("server"), ["c", "joined", "written"]);
+    assert_eq!(sandbox.names("server/joined"), ["a.txt", "theirs.txt"]);
+    assert_eq!(
+        sandbox.read("server/written").as_deref(),
+        Some("written by another")
+    );
+}
+
+#[test]
+fn an_undo_is_for_the_folder_it_came_from() {
+    let sandbox = Sandbox::new();
+    let other = Sandbox::new();
+    sandbox.put("server/a", "a");
+    let undo = sandbox.files(false).trash(&[rel("a")], false).unwrap();
+    let result = other.files(false).undo(undo.clone());
+    assert!(matches!(result, Err(Error::OtherFolder)), "{result:?}");
+    assert!(sandbox.names("server").is_empty());
+    // The same folder opened anew is the same.
+    sandbox.files(true).undo(undo).unwrap();
+    assert_eq!(sandbox.read("server/a").as_deref(), Some("a"));
+}
+
+#[test]
+fn an_undo_brings_back_the_very_items_it_trashed() {
+    let sandbox = Sandbox::new();
+    let files = sandbox.files(false);
+    sandbox.put("server/a", "one");
+    let first = files.trash(&[rel("a")], false).unwrap();
+    sandbox.put("server/a", "two");
+    let second = files.trash(&[rel("a")], false).unwrap();
+    files.undo(first).unwrap();
+    assert_eq!(sandbox.read("server/a").as_deref(), Some("one"));
+    std::fs::remove_file(sandbox.dir.join("a")).unwrap();
+    files.undo(second).unwrap();
+    assert_eq!(sandbox.read("server/a").as_deref(), Some("two"));
+}
+
+#[test]
+fn nothing_is_restored_outside_the_server_folder() {
+    let mut sandbox = Sandbox::new();
+    sandbox.put("server/a", "a");
+    let undo = sandbox.files(false).trash(&[rel("a")], false).unwrap();
+    // The server folder is moved, and opened where it is now.
+    let moved = sandbox.tmp.path().join("moved");
+    std::fs::rename(&sandbox.dir, &moved).unwrap();
+    sandbox.dir = moved;
+    // Something else now has the old path, where the bin would put it back.
+    let old = sandbox.tmp.path().join("server");
+    std::fs::create_dir(&old).unwrap();
+    let result = sandbox.files(false).undo(undo);
+    assert!(
+        matches!(&result, Err(Error::LeftInRecycleBin { names }) if *names == ["a"]),
+        "{result:?}"
+    );
+    assert!(sandbox.names("server").is_empty());
+}
+
+#[test]
+fn what_is_left_in_the_bin_is_named_by_its_path() {
+    let sandbox = Sandbox::new();
+    sandbox.put("server/one/x", "1");
+    sandbox.put("server/two/x", "2");
+    let files = sandbox.files(false);
+    let undo = files.trash(&[rel("one/x"), rel("two/x")], false).unwrap();
+    sandbox.bin.held().restores = false;
+    let result = files.undo(undo);
+    assert!(
+        matches!(&result, Err(Error::LeftInRecycleBin { names }) if *names == ["two/x", "one/x"]),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn the_bin_is_looked_into_once_for_a_trashing() {
+    let sandbox = Sandbox::new();
+    for name in ["a", "b", "c"] {
+        sandbox.put(&format!("server/{name}"), name);
+    }
+    let files = sandbox.files(false);
+    let undo = files.trash(&[rel("a"), rel("b"), rel("c")], false).unwrap();
+    assert_eq!(sandbox.bin.held().listings, 1);
+    files.undo(undo).unwrap();
+    assert_eq!(sandbox.bin.held().listings, 1);
+    assert_eq!(sandbox.names("server"), ["a", "b", "c"]);
+}
+
+#[test]
+fn what_cannot_be_told_apart_in_the_bin_stays_there() {
+    let sandbox = Sandbox::new();
+    sandbox.put("server/a", "a");
+    sandbox.put("server/b", "b");
+    let files = sandbox.files(false);
+    // Something else trashed `a` from the same place in the same second.
+    let root = std::fs::canonicalize(&sandbox.dir).unwrap();
+    let other = item(
+        &root.join("a"),
+        &sandbox.tmp.path().join("elsewhere"),
+        now(),
+    );
+    sandbox.bin.held().others.push(other);
+    let undo = files.trash(&[rel("a"), rel("b")], false).unwrap();
+    let result = files.undo(undo);
+    assert!(
+        matches!(&result, Err(Error::LeftInRecycleBin { names }) if *names == ["a"]),
+        "{result:?}"
+    );
+    assert_eq!(sandbox.names("server"), ["b"]);
+    assert_eq!(sandbox.bin.names(), ["a"]);
+}
+
+#[test]
+fn a_bin_that_cannot_be_looked_into_still_takes_things() {
+    let sandbox = Sandbox::new();
+    sandbox.put("server/a", "a");
+    sandbox.bin.held().lists = false;
+    let files = sandbox.files(false);
+    let undo = files.trash(&[rel("a")], false).unwrap();
+    assert!(sandbox.names("server").is_empty());
+    let result = files.undo(undo);
+    assert!(
+        matches!(&result, Err(Error::LeftInRecycleBin { names }) if *names == ["a"]),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_file_system_that_cannot_replace_an_open_file_is_still_saved_to() {
+    let sandbox = Sandbox::new();
+    let path = sandbox.put("server/a.txt", "read");
+    let mut files = sandbox.files(false);
+    files.swap = |_, _| Err(ErrorKind::Unsupported.into());
+    let read = files.read_text(&rel("a.txt")).unwrap();
+    files.write_text(&rel("a.txt"), &read, "mine").unwrap();
+    assert_eq!(sandbox.read("server/a.txt").as_deref(), Some("mine"));
+    assert_eq!(sandbox.names("server"), ["a.txt"]);
+    let attributes = path.metadata().unwrap().file_attributes();
+    assert_eq!(attributes & FILE_ATTRIBUTE_TEMPORARY, 0);
+}
+
+#[test]
+fn others_cannot_write_while_a_file_is_saved() {
+    let sandbox = Sandbox::new();
+    let path = sandbox.put("server/a.txt", "read");
+    let mut files = sandbox.files(false);
+    // This drive replaces the open file itself, without falling back.
+    files.swap = |file, to| {
+        let done = handle::rename(file, to);
+        assert!(done.is_ok(), "{done:?}");
+        done
+    };
+    let read = files.read_text(&rel("a.txt")).unwrap();
+    files
+        .write_text_with(&rel("a.txt"), &read, "mine", || {
+            let written = std::fs::write(&path, "theirs");
+            assert!(written.is_err(), "written between the check and the swap");
+        })
+        .unwrap();
+    assert_eq!(sandbox.read("server/a.txt").as_deref(), Some("mine"));
+    assert_eq!(sandbox.names("server"), ["a.txt"]);
+    // No mark of a temporary file stays on it.
+    let attributes = path.metadata().unwrap().file_attributes();
+    assert_eq!(attributes & FILE_ATTRIBUTE_TEMPORARY, 0);
+}
+
+#[test]
+fn a_file_deep_in_folders_is_saved() {
+    let sandbox = Sandbox::new();
+    let name = format!("{}/{}/a.txt", "a".repeat(130), "b".repeat(130));
+    let path = sandbox.put(&format!("server/{name}"), "old");
+    assert!(path.as_os_str().len() > 260);
+    let files = sandbox.files(false);
+    let read = files.read_text(&rel(&name)).unwrap();
+    files.write_text(&rel(&name), &read, "new").unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "new");
+}
+
+#[test]
+fn search_does_not_go_through_a_folder_that_became_a_link() {
+    let sandbox = Sandbox::new();
+    sandbox.put("server/a/b/inside.txt", "x");
+    sandbox.put("outside/b/secret.txt", "x");
+    let files = sandbox.files(false);
+    let found = files.search_with("t", 10, 100, |at| {
+        if at.as_str() == "a/b" {
+            std::fs::rename(sandbox.dir.join("a"), sandbox.tmp.path().join("aside")).unwrap();
+            sandbox.junction("server/a", "outside");
+        }
+    });
+    let names: Vec<&str> = found.iter().map(|(_, entry)| entry.name.as_str()).collect();
+    assert!(names.is_empty(), "{names:?}");
 }

@@ -763,6 +763,11 @@ pub(crate) fn world(server_dir: &Path) -> Option<String> {
         .and_then(|properties| properties.get("level-name"))
         .filter(|name| !name.is_empty())
         .unwrap_or("world");
+    world_path(name)
+}
+
+/// `name` as a place below the server folder, or `None` if it would leave it.
+pub(crate) fn world_path(name: &str) -> Option<String> {
     if name.starts_with(['/', '\\']) {
         return None;
     }

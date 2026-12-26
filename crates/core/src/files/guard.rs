@@ -35,10 +35,18 @@ pub(super) struct Guards {
 }
 
 impl Guards {
-    /// What is guarded in the server folder `dir` now.
-    pub(super) fn read(dir: &Path, running: bool, launch: &[Vec<String>]) -> Guards {
+    /// What is guarded in the server folder `dir` now. `started` is the world a
+    /// running server was started with, if that is known.
+    pub(super) fn read(
+        dir: &Path,
+        running: bool,
+        launch: &[Vec<String>],
+        started: Option<&str>,
+    ) -> Guards {
+        let parts = |name: &str| name.split('/').map(str::to_lowercase).collect::<Vec<_>>();
         let name = config::world(dir).unwrap_or_else(|| "world".to_string());
-        let mut named = vec![name.split('/').map(str::to_lowercase).collect::<Vec<_>>()];
+        let mut named = vec![parts(&name)];
+        named.extend(started.map(parts));
         // A folder that is a world counts whatever the settings say by now: a
         // running server may have been started with another name.
         if let Ok(entries) = std::fs::read_dir(dir) {

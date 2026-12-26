@@ -121,6 +121,24 @@ pub enum Error {
     /// The Recycle Bin cannot take it, and nothing is deleted for good.
     #[error("the Recycle Bin cannot take {name}")]
     NoRecycleBin { name: String },
+    /// The server folder is no longer the one that was opened.
+    #[error("{0} is not the folder that was opened")]
+    RootChanged(PathBuf),
+    /// Something else is at a place than what was checked or made there.
+    #[error("{name} was replaced by something else meanwhile")]
+    Changed { name: String },
+    /// An `Undo` for what was trashed from another folder.
+    #[error("these were trashed from another folder")]
+    OtherFolder,
+    /// A failed import could not take back all it had put there. `names` now
+    /// hold something else, which was left; `in_bin` are old contents that stay
+    /// in the Recycle Bin.
+    #[error("could not take back {}", names.join(", "))]
+    NotTakenBack {
+        names: Vec<String>,
+        in_bin: Vec<String>,
+        source: Box<Error>,
+    },
     /// Deleting for good is only for what the Recycle Bin refused.
     #[error("{name} was not refused by the Recycle Bin")]
     BinWouldTake { name: String },

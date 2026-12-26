@@ -1,5 +1,8 @@
 //! The server folder, looked at and changed from the app.
 //!
+//! The server folder is the very one that was there when `ServerFiles` was
+//! opened; should something else take its place, everything is refused.
+//!
 //! Nothing is reached through a link or another reparse point: every folder on
 //! the way to a place is checked and then held open while the place is worked
 //! on, so that none of them can be turned into a link meanwhile. What is
@@ -14,24 +17,29 @@ mod tests;
 mod text;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::Metadata;
+use std::ffi::OsString;
+use std::fs::{File, Metadata};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use encoding_rs::EUC_KR;
+use trash::TrashItem;
 
-use self::bin::{RecycleBin, Recycled, Refused, WindowsBin};
+use self::bin::{RecycleBin, Refused, WindowsBin, moved_item, now};
 use self::guard::{Guards, unlocked};
 use self::handles::{
-    Identity, Place, copy, erase, failed, held_by_another, hold, identity, is_link, long_name,
-    move_new, name_of, read_bounded,
+    Identity, Place, Root, copy, erase, failed, held_by_another, hold, identity, is_link,
+    long_name, look, move_new, name_of, open_unwritable, read_bounded, read_start, stage_movable,
+    take_back,
 };
 use self::text::{BOM, decode, digest, starts_as_text};
+use crate::config;
+use crate::http::handle;
 use crate::model::{LaunchSpec, Server};
 use crate::paths::is_file_name;
-use crate::store::{folder_key, stage};
+use crate::store::{folder_key, persist};
 use crate::{Error, Result};
 
 pub use self::guard::{Guard, LockReason};
@@ -140,13 +148,29 @@ pub enum Imported {
 /// What one call to [`ServerFiles::trash`] moved.
 #[derive(Debug, Clone)]
 pub struct Undo {
+    /// The server folder these came from.
+    root: Identity,
     items: Vec<Trashed>,
 }
 
 #[derive(Debug, Clone)]
 struct Trashed {
+    /// Where it was, by the names on disk.
     at: RelPath,
-    recycled: Recycled,
+    was: PathBuf,
+    /// Seconds since 1970 just before and just after it was moved.
+    since: i64,
+    until: i64,
+    /// Its item in the bin, when that could be told for certain.
+    item: Option<TrashItem>,
+}
+
+/// Something a removal is to take, as it was checked.
+struct Chosen<'a> {
+    /// The names below the server folder, in lowercase.
+    key: Vec<String>,
+    at: &'a RelPath,
+    id: Identity,
 }
 
 /// Something `import` is to copy.
@@ -154,22 +178,41 @@ struct Incoming {
     source: PathBuf,
     /// The name it gets.
     name: String,
-    /// Something of that name was there when the guards were checked.
-    replaces: bool,
+    /// What it replaces, as it was when the guards were checked.
+    replaces: Option<Identity>,
+}
+
+/// The server folder, checked to be the one that was opened, and held.
+struct Entered<'a> {
+    root: &'a Root,
+    _held: File,
 }
 
 pub struct ServerFiles {
     dir: PathBuf,
+    /// What `dir` led to when this was opened.
+    root: std::io::Result<Root>,
     running: bool,
     /// The files the server is started with, as lowercase names.
     launch: Vec<Vec<String>>,
+    /// The world the running server was started with.
+    started: Option<String>,
     bin: Box<dyn RecycleBin>,
     /// What the bin would not take, by place.
     refused: Mutex<HashMap<Vec<String>, Identity>>,
+    /// Items seen in the bin before, which no later call can have put there.
+    known: Mutex<HashSet<OsString>>,
+    /// Puts a file in the place of one that is open. Tests replace it.
+    swap: fn(&File, &Path) -> std::io::Result<()>,
 }
 
 impl ServerFiles {
     /// `running` decides what is locked, so it is opened anew when that changes.
+    ///
+    /// The folder may lie behind a link. Where it really is, and which folder
+    /// that is, are settled here for good: every call is refused with
+    /// [`Error::RootChanged`] once something else is there. What goes wrong here
+    /// comes out of the first call.
     pub fn open(server: &Server, running: bool) -> ServerFiles {
         let files = match &server.config.launch {
             LaunchSpec::Jar { file } => std::slice::from_ref(file),
@@ -186,18 +229,31 @@ impl ServerFiles {
             .collect();
         ServerFiles {
             dir: server.dir.clone(),
+            root: Root::find(&server.dir),
             running,
             launch,
+            started: None,
             bin: Box::new(WindowsBin),
             refused: Mutex::default(),
+            known: Mutex::default(),
+            swap: handle::rename,
         }
+    }
+
+    /// Adds the world a running server was started with, which may no longer be
+    /// the one the settings name. It is guarded like that one. A name that
+    /// leaves the server folder is ignored.
+    pub fn with_world(mut self, level_name: &str) -> ServerFiles {
+        self.started = config::world_path(level_name);
+        self
     }
 
     /// Folders first, then names ignoring case.
     pub fn list(&self, dir: &RelPath) -> Result<Vec<FileEntry>> {
+        let entered = self.enter()?;
         let place = self.place(dir)?;
         let _held = hold(&place.path)?;
-        let guards = self.guards();
+        let guards = self.guards(&entered);
         let mut found = Vec::new();
         let read = std::fs::read_dir(&place.path).map_err(|error| failed(&place.path, error))?;
         for entry in read {
@@ -228,20 +284,41 @@ impl ServerFiles {
     }
 
     fn search_within(&self, query: &str, limit: usize, most: usize) -> Vec<(RelPath, FileEntry)> {
+        self.search_with(query, limit, most, |_| {})
+    }
+
+    /// `before_folder` runs before each folder is gone to, so that a test can
+    /// change the way there.
+    fn search_with(
+        &self,
+        query: &str,
+        limit: usize,
+        most: usize,
+        mut before_folder: impl FnMut(&RelPath),
+    ) -> Vec<(RelPath, FileEntry)> {
         let mut found = Vec::new();
         let query = query.to_lowercase();
         if query.is_empty() || limit == 0 {
             return found;
         }
-        let Ok(root) = self.place(&RelPath::root()) else {
+        let Ok(entered) = self.enter() else {
             return found;
         };
-        let guards = self.guards();
+        let guards = self.guards(&entered);
         let mut left = most;
-        let mut folders = VecDeque::from([(root.path, RelPath::root(), root.key)]);
-        while let Some((folder, at, key)) = folders.pop_front() {
-            // A folder that cannot be read, or became a link, is passed over.
-            let (Ok(_held), Ok(entries)) = (hold(&folder), std::fs::read_dir(&folder)) else {
+        let mut folders = VecDeque::from([RelPath::root()]);
+        while let Some(at) = folders.pop_front() {
+            before_folder(&at);
+            // By its path below the server folder again, through the same
+            // checks: a folder on the way may have become a link meanwhile. One
+            // that cannot be held, or read, is passed over.
+            let Ok(place) = self.place(&at) else {
+                continue;
+            };
+            let Ok(_held) = hold(&place.path) else {
+                continue;
+            };
+            let Ok(entries) = std::fs::read_dir(&place.path) else {
                 continue;
             };
             for entry in entries {
@@ -254,7 +331,7 @@ impl ServerFiles {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 // What no path can name could not be opened from the result.
                 let Ok(at) = at.join(&name) else { continue };
-                let mut key = key.clone();
+                let mut key = place.key.clone();
                 key.push(name.to_lowercase());
                 if key.last().is_some_and(|name| name.contains(&query)) {
                     let described = describe(&guards, &entry.path(), &key, name, &meta);
@@ -264,7 +341,7 @@ impl ServerFiles {
                     }
                 }
                 if !is_link(&meta) && meta.is_dir() {
-                    folders.push_back((entry.path(), at, key));
+                    folders.push_back(at);
                 }
             }
         }
@@ -273,8 +350,9 @@ impl ServerFiles {
 
     /// Makes one folder. The folder it goes into must be there.
     pub fn create_dir(&self, at: &RelPath) -> Result<()> {
+        let entered = self.enter()?;
         let place = self.place(at)?;
-        self.guards().not_the_apps(&place.key, at.name())?;
+        self.guards(&entered).not_the_apps(&place.key, at.name())?;
         if place.meta.is_some() {
             return Err(Error::Exists {
                 name: at.name().to_string(),
@@ -293,9 +371,10 @@ impl ServerFiles {
         if *from == RelPath::root() {
             return Err(Error::RootFolder);
         }
+        let entered = self.enter()?;
         let place = self.place(from)?;
         place.existing()?;
-        let guards = self.guards();
+        let guards = self.guards(&entered);
         unlocked(guards.at(&place.key, place.folder()), from.name())?;
         // The new name must not be one that is the app's.
         let mut key = place.key.clone();
@@ -307,26 +386,41 @@ impl ServerFiles {
     }
 
     /// Moves entries to the Recycle Bin; of a link only the link goes. All of
-    /// them are checked before the first is moved. When one cannot be moved,
-    /// those moved before it are brought back and the error is returned. Any
-    /// that cannot be brought back stay in the bin and are named by
-    /// [`Error::LeftInRecycleBin`] instead.
+    /// them are checked before the first is moved. When one cannot be moved, or
+    /// something else has taken its place, those moved before it are brought
+    /// back and the error is returned. Any that cannot be brought back stay in
+    /// the bin and are named by [`Error::LeftInRecycleBin`] instead.
     pub fn trash(&self, paths: &[RelPath], confirmed: bool) -> Result<Undo> {
-        let chosen = self.removable(paths, confirmed)?;
+        let entered = self.enter()?;
+        let chosen = self.removable(&entered, paths, confirmed)?;
         let mut moved = Vec::with_capacity(chosen.len());
-        for (_, at) in chosen {
-            match self.recycle(at) {
-                Ok(item) => moved.push(item),
+        let mut failure = None;
+        for item in chosen {
+            match self.recycle(item.at, item.id) {
+                Ok(trashed) => moved.push(trashed),
                 Err(error) => {
                     if matches!(error, Error::NoRecycleBin { .. }) {
-                        self.remember_refused(at);
+                        // What was there before the shell was asked.
+                        self.refused().insert(item.key, item.id);
                     }
-                    self.bring_back(moved)?;
-                    return Err(error);
+                    failure = Some(error);
+                    break;
                 }
             }
         }
-        Ok(Undo { items: moved })
+        self.identify(&mut moved);
+        if let Some(error) = failure {
+            let left = self.bring_back(moved);
+            return Err(if left.is_empty() {
+                error
+            } else {
+                Error::LeftInRecycleBin { names: left }
+            });
+        }
+        Ok(Undo {
+            root: entered.root.id,
+            items: moved,
+        })
     }
 
     /// Deletes for good what [`ServerFiles::trash`] answered
@@ -335,7 +429,10 @@ impl ServerFiles {
     ///
     /// It takes only what the bin refused through this very `ServerFiles`,
     /// while the same file or folder is at that place; for anything else it is
-    /// [`Error::BinWouldTake`] and nothing is touched. `trash` tries no more
+    /// [`Error::BinWouldTake`] and nothing is touched. As in Explorer, the yes
+    /// for a folder covers the folder with all it holds at the moment of
+    /// deleting, also what was put into it since. What has to match is the
+    /// folder itself, or the file. `trash` tries no more
     /// after the first refusal, so of several paths each is trashed on its own
     /// to learn which are refused.
     ///
@@ -353,42 +450,50 @@ impl ServerFiles {
         confirmed: bool,
         before_delete: impl FnOnce(),
     ) -> Result<()> {
-        let chosen = self.removable(paths, confirmed)?;
-        for (key, at) in &chosen {
-            let now = identity(&self.place(at)?.path)?;
-            if self.refused().get(key) != Some(&now) {
+        let entered = self.enter()?;
+        let chosen = self.removable(&entered, paths, confirmed)?;
+        for item in &chosen {
+            if self.refused().get(&item.key) != Some(&item.id) {
                 return Err(Error::BinWouldTake {
-                    name: at.name().to_string(),
+                    name: item.at.name().to_string(),
                 });
             }
         }
         // Nothing is deleted while something among them is in use.
-        for (_, at) in &chosen {
-            erase(&self.place(at)?.path, false)?;
+        for item in &chosen {
+            erase(&self.place(item.at)?.path, item.id, false)?;
         }
         before_delete();
-        for (index, (key, at)) in chosen.iter().enumerate() {
-            let done = self.place(at).and_then(|place| erase(&place.path, true));
+        for (index, item) in chosen.iter().enumerate() {
+            let done = self
+                .place(item.at)
+                .and_then(|place| erase(&place.path, item.id, true));
             if let Err(error) = done {
                 let left = chosen[index..].iter();
                 return Err(Error::NotDeleted {
-                    names: left.map(|(_, at)| at.as_str().to_string()).collect(),
+                    names: left.map(|item| item.at.as_str().to_string()).collect(),
                     source: Box::new(error),
                 });
             }
-            self.refused().remove(key);
+            self.refused().remove(&item.key);
         }
         Ok(())
     }
 
-    /// Brings back what was trashed. When something is where one of them was,
-    /// nothing is brought back.
+    /// Brings back what was trashed, into the server folder it came from: any
+    /// other is [`Error::OtherFolder`]. When something is where one of them was,
+    /// nothing is brought back. What cannot be told apart in the bin stays there
+    /// and is named by [`Error::LeftInRecycleBin`].
     pub fn undo(&self, u: Undo) -> Result<()> {
-        for item in &u.items {
-            match self.place(&item.at) {
+        let entered = self.enter()?;
+        if u.root != entered.root.id {
+            return Err(Error::OtherFolder);
+        }
+        for trashed in u.items.iter().filter(|trashed| trashed.item.is_some()) {
+            match self.place(&trashed.at) {
                 Ok(place) if place.meta.is_some() => {
                     return Err(Error::Exists {
-                        name: item.at.name().to_string(),
+                        name: trashed.at.name().to_string(),
                     });
                 }
                 Ok(_) => {}
@@ -397,13 +502,24 @@ impl ServerFiles {
                 Err(error) => return Err(error),
             }
         }
-        self.bring_back(u.items)
+        let left = self.bring_back(u.items);
+        if left.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::LeftInRecycleBin { names: left })
+        }
     }
 
     /// Copies files and folders from anywhere into a folder of the server. Links
     /// inside a copied folder are left out. Everything is checked before the
     /// first write, and copied under other names before anything is replaced, so
     /// that a failed call leaves the folder as it was.
+    ///
+    /// A name that is taken is the one the thing there has on disk, also when a
+    /// source is named by its short form. Something else than was checked is not
+    /// replaced. A failed call takes back only what it put there: what was
+    /// exchanged, added to or written since stays and is named by
+    /// [`Error::NotTakenBack`].
     ///
     /// `server.json` is never replaced. Replacing a world of a stopped server is
     /// asked about by the screen, going by [`FileEntry::guard`].
@@ -413,9 +529,10 @@ impl ServerFiles {
         into: &RelPath,
         on_conflict: OnConflict,
     ) -> Result<Imported> {
+        let entered = self.enter()?;
         let place = self.place(into)?;
         let _held = hold(&place.path)?;
-        let guards = self.guards();
+        let guards = self.guards(&entered);
         let real_into = folder_key(&place.path);
 
         let mut incoming = Vec::with_capacity(sources.len());
@@ -442,9 +559,15 @@ impl ServerFiles {
                 }
             }
 
-            let on_disk = std::fs::symlink_metadata(place.path.join(&name)).is_ok();
+            let mut existing = look(&place.path, &name)?;
+            // A short name stands for the long one, which is what is there.
+            if let Some(found) = &existing
+                && found.name.to_lowercase() != name.to_lowercase()
+            {
+                name.clone_from(&found.name);
+            }
             let twin = !taken.insert(name.to_lowercase());
-            if on_disk || twin {
+            if existing.is_some() || twin {
                 match on_conflict {
                     OnConflict::Ask => {
                         conflicts.push(name);
@@ -459,25 +582,21 @@ impl ServerFiles {
                                 || std::fs::symlink_metadata(place.path.join(candidate)).is_ok()
                         });
                         taken.insert(name.to_lowercase());
+                        existing = None;
                     }
                 }
             }
             let mut key = place.key.clone();
             key.push(name.to_lowercase());
-            let replaced = std::fs::symlink_metadata(place.path.join(&name)).ok();
-            let folder = replaced
-                .as_ref()
-                .filter(|meta| !is_link(meta) && meta.is_dir())
-                .map(|_| place.path.join(&name));
-            let guard = guards.at(&key, folder.as_deref());
-            // `server.json` is not written even where there is none.
-            if replaced.is_some() || guard == Guard::Locked(LockReason::ManagerFile) {
-                unlocked(guard, &name)?;
+            match &existing {
+                Some(found) => unlocked(guards.at(&key, found.folder.as_deref()), &name)?,
+                // `server.json` is not written even where there is none.
+                None => guards.not_the_apps(&key, &name)?,
             }
             incoming.push(Incoming {
                 source,
                 name,
-                replaces: replaced.is_some(),
+                replaces: existing.map(|found| found.id),
             });
         }
         if !conflicts.is_empty() {
@@ -494,46 +613,64 @@ impl ServerFiles {
                 source,
             })?;
         let mut skipped = Vec::new();
+        let mut made = Vec::with_capacity(incoming.len());
         for (index, item) in incoming.iter().enumerate() {
-            copy(
+            made.push(copy(
                 &item.source,
                 &staging.path().join(index.to_string()),
                 &mut skipped,
-            )?;
+            )?);
         }
 
         let mut added = Vec::with_capacity(incoming.len());
         let mut placed = Vec::new();
         let mut replaced = Vec::new();
-        for (index, item) in incoming.iter().enumerate() {
+        for ((index, item), copied) in incoming.iter().enumerate().zip(made) {
             let staged = staging.path().join(index.to_string());
             let to = place.path.join(&item.name);
             let step = (|| {
                 let at = into.join(&item.name)?;
+                // Which one is put there, to take back that one and no other.
+                let ours = identity(&staged)?;
                 // What has appeared since the check is not replaced: the rename
                 // below refuses it.
-                if item.replaces && std::fs::symlink_metadata(&to).is_ok() {
-                    replaced.push(self.recycle(&at)?);
+                if let Some(checked) = item.replaces
+                    && std::fs::symlink_metadata(&to).is_ok()
+                {
+                    replaced.push(self.recycle(&at, checked)?);
                 }
                 move_new(&staged, &to)?;
-                Ok(at)
+                Ok((at, ours))
             })();
             match step {
-                Ok(at) => {
-                    added.push(at);
-                    placed.push((staged, to));
+                Ok((at, ours)) => {
+                    added.push(at.clone());
+                    placed.push((at, staged, to, ours, copied));
                 }
                 Err(error) => {
                     // The new ones go back into the stage, the old ones out of
                     // the bin.
-                    for (staged, to) in placed.into_iter().rev() {
-                        if move_new(&to, &staged).is_err() {
-                            let name = name_of(&to);
+                    let mut kept = Vec::new();
+                    for (at, staged, to, ours, copied) in placed.into_iter().rev() {
+                        if take_back(&to, &staged, ours, &copied).is_err() {
+                            let name = at.name();
                             tracing::warn!(file = %name, "cannot take back an imported file");
+                            kept.push(at.as_str().to_string());
                         }
                     }
-                    self.bring_back(replaced)?;
-                    return Err(error);
+                    self.identify(&mut replaced);
+                    let in_bin = self.bring_back(replaced);
+                    return Err(if !kept.is_empty() {
+                        Error::NotTakenBack {
+                            names: kept,
+                            in_bin,
+                            source: Box::new(error),
+                        }
+                    } else if !in_bin.is_empty() {
+                        Error::LeftInRecycleBin { names: in_bin }
+                    } else {
+                        error
+                    });
                 }
             }
         }
@@ -564,24 +701,27 @@ impl ServerFiles {
 
     /// Replaces the text of a file in the encoding and line endings of
     /// `original`, unless the file is no longer what was read. No backup is
-    /// kept. For a CP949 file that cannot hold the text this is
+    /// kept. Nobody can write to the file between that comparison and the
+    /// replacement, where the file system can replace an open file. For a CP949
+    /// file that cannot hold the text this is
     /// [`Error::NeedsUtf8`]; with the encoding of `original` changed to
     /// [`TextEncoding::Utf8`] it is written as UTF-8.
     pub fn write_text(&self, p: &RelPath, original: &TextFile, text: &str) -> Result<TextFile> {
         self.write_text_with(p, original, text, || {})
     }
 
-    /// `before_swap` runs between writing the temporary file and putting it in
-    /// place, so that a test can write to the file there.
+    /// `after_compare` runs between comparing the file and replacing it, so that
+    /// a test can try to write to it there.
     fn write_text_with(
         &self,
         p: &RelPath,
         original: &TextFile,
         text: &str,
-        before_swap: impl FnOnce(),
+        after_compare: impl FnOnce(),
     ) -> Result<TextFile> {
+        let entered = self.enter()?;
         let place = self.place(p)?;
-        unlocked(self.guards().at(&place.key, None), p.name())?;
+        unlocked(self.guards(&entered).at(&place.key, None), p.name())?;
         let name = || p.name().to_string();
 
         let text = if original.crlf {
@@ -616,37 +756,45 @@ impl ServerFiles {
             digest: digest(&bytes),
         };
 
-        let unchanged = || match read_bounded(&place.path) {
+        let changed = || Error::ChangedOnDisk(place.path.clone());
+        let compare = |read: Result<Vec<u8>>| match read {
             Ok(now) if digest(&now) == original.digest => Ok(()),
-            Ok(_) => Err(Error::ChangedOnDisk(place.path.clone())),
-            Err(Error::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
-                Err(Error::ChangedOnDisk(place.path.clone()))
-            }
+            Ok(_) => Err(changed()),
+            Err(Error::Io { source, .. }) if source.kind() == ErrorKind::NotFound => Err(changed()),
             Err(error) => Err(error),
         };
         if written.digest == original.digest {
-            unchanged()?;
+            compare(read_bounded(&place.path))?;
             return Ok(written);
         }
-        let replacement = stage(&place.path, &bytes)?;
-        before_swap();
-        // A program that writes in the instant between this check and the swap
-        // is still overwritten. That window is microseconds.
-        unchanged()?;
-        replacement
-            .persist(&place.path)
-            .map_err(|error| failed(&place.path, error.error))?;
+        let replacement = stage_movable(&place.path, &bytes)?;
+        let held = open_unwritable(&place.path).map_err(|error| match error.kind() {
+            ErrorKind::NotFound => changed(),
+            _ => failed(&place.path, error),
+        })?;
+        compare(read_start(&held, &place.path))?;
+        after_compare();
+        // Replaced while the handle still keeps writers out. A program that
+        // replaces the file itself in this instant is still overwritten.
+        if (self.swap)(replacement.as_file(), &place.path).is_ok() {
+            return Ok(written);
+        }
+        // This file system cannot replace an open file: as close as it gets.
+        drop(held);
+        compare(read_bounded(&place.path))?;
+        persist(replacement, &place.path).map_err(|error| failed(&place.path, error))?;
         Ok(written)
     }
 
-    /// What a removal of `paths` takes, after checking all of them: each with
-    /// its place in lowercase, and without what another of them holds.
+    /// What a removal of `paths` takes, after checking all of them, without
+    /// what another of them holds.
     fn removable<'a>(
         &self,
+        entered: &Entered,
         paths: &'a [RelPath],
         confirmed: bool,
-    ) -> Result<Vec<(Vec<String>, &'a RelPath)>> {
-        let guards = self.guards();
+    ) -> Result<Vec<Chosen<'a>>> {
+        let guards = self.guards(entered);
         let mut chosen = Vec::with_capacity(paths.len());
         for at in paths {
             if *at == RelPath::root() {
@@ -663,23 +811,18 @@ impl ServerFiles {
             if !meta.is_dir() && held_by_another(&place.path) {
                 return Err(Error::InUse { name: name() });
             }
-            chosen.push((place.key, at));
+            let id = identity(&place.path)?;
+            chosen.push(Chosen {
+                key: place.key,
+                at,
+                id,
+            });
         }
         // What is inside another chosen folder goes with it. Sorted, it follows
         // that folder.
-        chosen.sort_by(|a, b| a.0.cmp(&b.0));
-        chosen.dedup_by(|inner, outer| inner.0.starts_with(&outer.0));
+        chosen.sort_by(|a, b| a.key.cmp(&b.key));
+        chosen.dedup_by(|inner, outer| inner.key.starts_with(&outer.key));
         Ok(chosen)
-    }
-
-    /// Notes that the bin would not take what is at `at`. If it cannot be told
-    /// what that is, nothing is noted, and it cannot be deleted for good.
-    fn remember_refused(&self, at: &RelPath) {
-        if let Ok(place) = self.place(at)
-            && let Ok(identity) = identity(&place.path)
-        {
-            self.refused().insert(place.key, identity);
-        }
     }
 
     fn refused(&self) -> MutexGuard<'_, HashMap<Vec<String>, Identity>> {
@@ -687,15 +830,35 @@ impl ServerFiles {
         self.refused.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn guards(&self) -> Guards {
-        Guards::read(&self.dir, self.running, &self.launch)
+    /// Opens the server folder and checks that it is the one of `open`.
+    fn enter(&self) -> Result<Entered<'_>> {
+        let root = self.root.as_ref().map_err(|error| {
+            // The same error again, which cannot be cloned.
+            let again = error
+                .raw_os_error()
+                .map_or_else(|| error.kind().into(), std::io::Error::from_raw_os_error);
+            failed(&self.dir, again)
+        })?;
+        Ok(Entered {
+            root,
+            _held: root.enter()?,
+        })
+    }
+
+    fn guards(&self, entered: &Entered) -> Guards {
+        Guards::read(
+            &entered.root.path,
+            self.running,
+            &self.launch,
+            self.started.as_deref(),
+        )
     }
 
     /// Goes to a place, checking each folder on the way and holding it.
     fn place(&self, at: &RelPath) -> Result<Place> {
-        let mut path =
-            std::fs::canonicalize(&self.dir).map_err(|error| failed(&self.dir, error))?;
-        let mut held = Vec::new();
+        let entered = self.enter()?;
+        let mut path = entered.root.path.clone();
+        let mut held = vec![entered._held];
         for part in at.parts() {
             held.push(hold(&path)?);
             path.push(part);
@@ -711,28 +874,34 @@ impl ServerFiles {
             _ => long_name(&path)?,
         };
         let parts = at.parts().count();
-        let mut key: Vec<String> = path
+        let mut names: Vec<String> = path
             .components()
             .rev()
             .take(parts)
-            .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
             .collect();
-        key.reverse();
+        names.reverse();
         Ok(Place {
             path,
-            key,
+            key: names.iter().map(|name| name.to_lowercase()).collect(),
+            names,
             meta,
             _held: held,
         })
     }
 
-    /// Moves one entry to the Recycle Bin.
-    fn recycle(&self, at: &RelPath) -> Result<Trashed> {
+    /// Moves one entry to the Recycle Bin, if it is still what was `checked`.
+    fn recycle(&self, at: &RelPath, checked: Identity) -> Result<Trashed> {
         let place = self.place(at)?;
         place.existing()?;
         let name = || at.name().to_string();
-        let recycled = self
-            .bin
+        // Compared as late as it can be. The shell takes only a path, so what is
+        // put there in the moment before it opens the path itself goes instead.
+        if identity(&place.path)? != checked {
+            return Err(Error::Changed { name: name() });
+        }
+        let since = now();
+        self.bin
             .recycle(&place.path)
             .map_err(|refused| match refused {
                 Refused::NoBin => Error::NoRecycleBin { name: name() },
@@ -743,32 +912,60 @@ impl ServerFiles {
                 },
             })?;
         Ok(Trashed {
-            at: at.clone(),
-            recycled,
+            at: RelPath(place.names.join("/")),
+            was: place.path,
+            since,
+            until: now(),
+            item: None,
         })
     }
 
-    /// Takes entries out of the Recycle Bin, the last one moved first.
-    fn bring_back(&self, items: Vec<Trashed>) -> Result<()> {
-        let mut left = Vec::new();
-        for item in items.into_iter().rev() {
-            if self.restore(&item).is_err() {
-                let name = item.at.name().to_string();
-                tracing::warn!(file = %name, "cannot bring back from the Recycle Bin");
-                left.push(name);
-            }
+    /// Finds which item of the bin each of `moved` became, with one look into
+    /// the bin. What cannot be told stays unknown.
+    fn identify(&self, moved: &mut [Trashed]) {
+        if moved.is_empty() {
+            return;
         }
-        if left.is_empty() {
-            Ok(())
-        } else {
-            Err(Error::LeftInRecycleBin { names: left })
+        let Ok(listed) = self.bin.items() else {
+            tracing::warn!("cannot list the Recycle Bin");
+            return;
+        };
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        for trashed in moved {
+            trashed.item = moved_item(&listed, &known, &trashed.was, trashed.since, trashed.until);
         }
+        known.extend(listed.into_iter().map(|item| item.id));
     }
 
-    fn restore(&self, item: &Trashed) -> Result<()> {
+    /// Takes entries out of the Recycle Bin, the last one moved first, and
+    /// returns the paths of those that stay in it.
+    fn bring_back(&self, items: Vec<Trashed>) -> Vec<String> {
+        let mut left = Vec::new();
+        for trashed in items.into_iter().rev() {
+            if self.restore(&trashed).is_err() {
+                let name = trashed.at.name();
+                tracing::warn!(file = %name, "cannot bring back from the Recycle Bin");
+                left.push(trashed.at.as_str().to_string());
+            }
+        }
+        left
+    }
+
+    fn restore(&self, trashed: &Trashed) -> Result<()> {
+        let stays = || Error::LeftInRecycleBin {
+            names: vec![trashed.at.as_str().to_string()],
+        };
+        let item = trashed.item.as_ref().ok_or_else(stays)?;
+        // The shell puts it back where it was, which has to be its place in this
+        // folder. Checked before anything is made here.
+        let mut here = self.enter()?.root.path.clone();
+        here.extend(trashed.at.parts());
+        if folder_key(&item.original_path()) != folder_key(&here) {
+            return Err(stays());
+        }
         // The folders it was in may be gone too.
         let mut folders: Vec<RelPath> =
-            std::iter::successors(item.at.parent(), RelPath::parent).collect();
+            std::iter::successors(trashed.at.parent(), RelPath::parent).collect();
         folders.pop();
         for folder in folders.iter().rev() {
             let place = self.place(folder)?;
@@ -776,18 +973,18 @@ impl ServerFiles {
                 std::fs::create_dir(&place.path).map_err(|error| failed(&place.path, error))?;
             }
         }
-        let place = self.place(&item.at)?;
+        let place = self.place(&trashed.at)?;
         if place.meta.is_some() {
             return Err(Error::Exists {
-                name: item.at.name().to_string(),
+                name: trashed.at.name().to_string(),
             });
         }
-        self.bin
-            .restore(&item.recycled)
-            .map_err(|reason| Error::Trash {
-                path: place.path.clone(),
-                reason,
-            })
+        // The shell, too, takes only paths: what appears here in the moment
+        // before it moves the item may be written over.
+        self.bin.restore(item).map_err(|reason| Error::Trash {
+            path: place.path.clone(),
+            reason,
+        })
     }
 }
 

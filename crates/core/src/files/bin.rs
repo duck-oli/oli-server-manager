@@ -1,23 +1,21 @@
 //! The Recycle Bin, and why the shell may refuse it.
 
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use trash::TrashItem;
 
 use crate::store::folder_key;
 
 /// Where trashed things go. Tests replace it.
 pub(super) trait RecycleBin: Send + Sync {
-    fn recycle(&self, path: &Path) -> std::result::Result<Recycled, Refused>;
-    fn restore(&self, item: &Recycled) -> std::result::Result<(), String>;
-}
-
-/// What it takes to find a trashed thing again.
-#[derive(Debug, Clone)]
-pub(super) struct Recycled {
-    pub(super) was: PathBuf,
-    /// Seconds since 1970 just before and just after it was moved.
-    pub(super) since: i64,
-    pub(super) until: i64,
+    fn recycle(&self, path: &Path) -> std::result::Result<(), Refused>;
+    /// Everything that is in the bin.
+    fn items(&self) -> std::result::Result<Vec<TrashItem>, String>;
+    /// Puts an item back where it was.
+    fn restore(&self, item: &TrashItem) -> std::result::Result<(), String>;
 }
 
 #[derive(Debug, Clone)]
@@ -30,32 +28,43 @@ pub(super) enum Refused {
 pub(super) struct WindowsBin;
 
 impl RecycleBin for WindowsBin {
-    fn recycle(&self, path: &Path) -> std::result::Result<Recycled, Refused> {
-        let since = now();
+    fn recycle(&self, path: &Path) -> std::result::Result<(), Refused> {
         // The crate only ever recycles: what cannot go to the bin stays.
         trash::delete(path).map_err(|error| match error {
             trash::Error::Os { code, description } => refusal(code, description),
             other => Refused::Other(other.to_string()),
-        })?;
-        Ok(Recycled {
-            was: path.to_path_buf(),
-            since,
-            until: now(),
         })
     }
 
-    fn restore(&self, item: &Recycled) -> std::result::Result<(), String> {
-        let wanted = folder_key(&item.was);
-        // The shell may round the time it notes.
-        let when = item.since - 2..=item.until + 2;
-        let found = trash::os_limited::list()
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .filter(|found| when.contains(&found.time_deleted))
-            .filter(|found| folder_key(&found.original_path()) == wanted)
-            .max_by_key(|found| found.time_deleted)
-            .ok_or("it is not in the Recycle Bin any more")?;
-        trash::os_limited::restore_all([found]).map_err(|error| error.to_string())
+    fn items(&self) -> std::result::Result<Vec<TrashItem>, String> {
+        trash::os_limited::list().map_err(|error| error.to_string())
+    }
+
+    fn restore(&self, item: &TrashItem) -> std::result::Result<(), String> {
+        trash::os_limited::restore_all([item.clone()]).map_err(|error| error.to_string())
+    }
+}
+
+/// The item of `listed` that was moved from `was` between `since` and `until`,
+/// if it can be told for certain: exactly one that is not `known` from before.
+pub(super) fn moved_item(
+    listed: &[TrashItem],
+    known: &HashSet<OsString>,
+    was: &Path,
+    since: i64,
+    until: i64,
+) -> Option<TrashItem> {
+    let wanted = folder_key(was);
+    // The shell notes whole seconds, by a clock that may lag ours by a tick.
+    let when = since - 1..=until + 1;
+    let mut found = listed.iter().filter(|item| {
+        !known.contains(&item.id)
+            && when.contains(&item.time_deleted)
+            && folder_key(&item.original_path()) == wanted
+    });
+    match (found.next(), found.next()) {
+        (Some(one), None) => Some(one.clone()),
+        _ => None,
     }
 }
 

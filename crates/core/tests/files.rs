@@ -302,6 +302,36 @@ fn a_world_stays_locked_when_the_setting_names_another() {
 }
 
 #[test]
+fn the_world_a_server_was_started_with_stays_locked() {
+    let (_tmp, server) = server();
+    put(&server.dir, "server.properties", "level-name=maps/main\n");
+    for name in [
+        "maps/main/level.dat",
+        "maps/main_nether/a.mca",
+        "maps/a.txt",
+    ] {
+        put(&server.dir, name, "x");
+    }
+    let running = ServerFiles::open(&server, true).with_world("maps/main");
+    // The setting changes while the server still has the world open.
+    put(&server.dir, "server.properties", "level-name=other\n");
+    let locked = Guard::Locked(LockReason::WorldInUse);
+    assert_eq!(entry(&running, "", "maps").guard, locked);
+    assert_eq!(entry(&running, "maps", "main").guard, locked);
+    assert_eq!(entry(&running, "maps", "main_nether").guard, locked);
+    assert_eq!(entry(&running, "maps", "a.txt").guard, Guard::Free);
+    for path in ["maps", "maps/main/level.dat"] {
+        assert!(
+            matches!(running.trash(&[rel(path)], true), Err(Error::Locked { .. })),
+            "{path}"
+        );
+    }
+    // A name that leaves the folder is ignored, as in the settings.
+    let other = ServerFiles::open(&server, true).with_world("../maps/main");
+    assert_eq!(entry(&other, "maps", "main").guard, Guard::Free);
+}
+
+#[test]
 fn launch_files_are_locked() {
     let (_tmp, mut server) = server();
     server.config.launch = LaunchSpec::ArgFiles {
@@ -883,6 +913,22 @@ fn trash_and_undo() {
     junction(&server.dir.join("folder/inside"), &outside);
     junction(&server.dir.join("link"), &outside);
     let files = ServerFiles::open(&server, false);
+
+    // One path twice within a second: each `Undo` keeps its own item.
+    put(&server.dir, "twice.txt", "one");
+    let first = files.trash(&[rel("twice.txt")], false).unwrap();
+    put(&server.dir, "twice.txt", "two");
+    let second = files.trash(&[rel("twice.txt")], false).unwrap();
+    let first_back = files.undo(first);
+    let one = std::fs::read_to_string(server.dir.join("twice.txt"));
+    let _ = std::fs::remove_file(server.dir.join("twice.txt"));
+    files.undo(second).unwrap();
+    first_back.unwrap();
+    assert_eq!(one.unwrap(), "one");
+    assert_eq!(
+        std::fs::read_to_string(server.dir.join("twice.txt")).unwrap(),
+        "two"
+    );
 
     let paths = [
         rel("a.txt"),
