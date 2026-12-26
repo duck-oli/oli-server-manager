@@ -7,7 +7,7 @@
 mod adoptium;
 mod mojang;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -92,6 +92,11 @@ enum Source {
     Adoptium(Artifact),
 }
 
+/// The Java folder and what is in it.
+///
+/// One store owns its folder: calls for one Java share a download only within
+/// one store, and two stores would get in each other's way. The app runs once
+/// and keeps a single store.
 #[derive(Debug)]
 pub struct JavaStore {
     root: PathBuf,
@@ -134,6 +139,8 @@ impl JavaStore {
 
     /// `find`, downloading the Java first if it is not there. Where `vendor` has
     /// no such major version the other one is taken, which the answer says.
+    /// Where `vendor` cannot be asked, a Java to run with is also taken from the
+    /// other one, but only one that is installed already.
     ///
     /// Calls for one Java at the same time share one download and its result.
     /// Cancelling one of them leaves the others to go on.
@@ -162,12 +169,21 @@ impl JavaStore {
             if let Some(java) = self.find(vendor, major, need) {
                 return Ok(java);
             }
-            let package = cancel
+            let asked = cancel
                 .run_until_cancelled(self.package(http, vendor, major, need))
                 .await
-                .ok_or(Error::Cancelled)??;
-            let Some(package) = package else {
-                continue;
+                .ok_or(Error::Cancelled)?;
+            let package = match asked {
+                Ok(Some(package)) => package,
+                Ok(None) => continue,
+                // Only running has another vendor to turn to. Nothing is
+                // downloaded from it: the network may be all that failed.
+                Err(error) => {
+                    return vendors
+                        .iter()
+                        .find_map(|&other| self.find(other, major, need))
+                        .ok_or(error);
+                }
             };
             self.install(http, &package, &progress, cancel).await?;
             return self
@@ -284,10 +300,7 @@ impl JavaStore {
                 &zip.url,
             ),
         };
-        if cancel.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        stage.publish(url).await
+        stage.publish(url, cancel).await
     }
 }
 
@@ -363,10 +376,13 @@ async fn head(pipe: Option<impl AsyncRead + Unpin>) -> Vec<u8> {
 }
 
 /// The major version in what `java -version` prints: 8 for `1.8.0_513`, 25 for
-/// `25.0.5`.
+/// `25.0.5`. Only the line Java begins with `java version` or `openjdk version`
+/// is read: other programs have version lines too.
 pub fn parse_major(version_output: &str) -> Option<u32> {
     version_output.lines().find_map(|line| {
-        let (_, rest) = line.split_once(" version \"")?;
+        let rest = ["java version \"", "openjdk version \""]
+            .iter()
+            .find_map(|start| line.strip_prefix(start))?;
         let (version, _) = rest.split_once('"')?;
         let mut numbers = version.split(|c: char| !c.is_ascii_digit());
         match numbers.next()?.parse().ok()? {
@@ -403,6 +419,60 @@ fn relative(name: &str) -> Option<PathBuf> {
     name.split('/')
         .map(|part| is_file_name(part).then_some(part))
         .collect()
+}
+
+/// A path as Windows compares it: in upper case, character by character. A
+/// character whose upper case is more than one stays as it is.
+fn windows_name(path: &Path) -> PathBuf {
+    let upper = |c: char| {
+        let mut upper = c.to_uppercase();
+        match (upper.next(), upper.next()) {
+            (Some(upper), None) => upper,
+            _ => c,
+        }
+    };
+    path.to_string_lossy()
+        .chars()
+        .map(upper)
+        .collect::<String>()
+        .into()
+}
+
+/// Everything the paths of a list put somewhere: the entries themselves and the
+/// folders they are in.
+struct Places(HashSet<PathBuf>);
+
+impl Places {
+    /// Takes each path with whether it is a file. `Err` with one that would land
+    /// on another: two entries of one name, or an entry inside a file.
+    fn of<'a>(entries: impl Iterator<Item = (&'a Path, bool)>) -> Result<Places, &'a Path> {
+        let entries: Vec<_> = entries
+            .map(|(path, file)| (path, windows_name(path), file))
+            .collect();
+        let mut taken = HashSet::new();
+        let mut files = HashSet::new();
+        for (path, name, file) in &entries {
+            if !taken.insert(name.clone()) {
+                return Err(path);
+            }
+            if *file {
+                files.insert(name.as_path());
+            }
+        }
+        for (path, name, _) in &entries {
+            for folder in name.ancestors().skip(1) {
+                if files.contains(folder) {
+                    return Err(path);
+                }
+                taken.insert(folder.to_path_buf());
+            }
+        }
+        Ok(Places(taken))
+    }
+
+    fn holds(&self, path: &Path) -> bool {
+        self.0.contains(&windows_name(path))
+    }
 }
 
 fn file_error(path: &Path, source: io::Error) -> Error {
@@ -456,9 +526,9 @@ impl Stage {
         Ok(stage)
     }
 
-    /// Gives the Java its name, replacing a broken one. `url` is where it came
-    /// from.
-    async fn publish(&self, url: &str) -> Result<()> {
+    /// Gives the Java its name, replacing a broken one, unless cancelled first.
+    /// `url` is where it came from.
+    async fn publish(&self, url: &str, cancel: &CancellationToken) -> Result<()> {
         if !java_exe(&self.home).is_file() {
             return Err(Error::BadAnswer {
                 url: url.to_string(),
@@ -468,12 +538,18 @@ impl Stage {
         remove(&self.target)?;
         let mut tries = 1;
         loop {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
             match std::fs::rename(&self.home, &self.target) {
                 Err(error)
                     if error.kind() == io::ErrorKind::PermissionDenied && tries < RENAME_TRIES =>
                 {
                     tries += 1;
-                    tokio::time::sleep(RENAME_WAIT).await;
+                    // Cut short by a cancel, which is seen above.
+                    cancel
+                        .run_until_cancelled(tokio::time::sleep(RENAME_WAIT))
+                        .await;
                 }
                 result => return result.map_err(|source| file_error(&self.target, source)),
             }

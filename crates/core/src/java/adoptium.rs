@@ -9,7 +9,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use zip::ZipArchive;
 
-use super::{Stage, file_error, onward, relative};
+use super::{Places, Stage, file_error, onward, relative};
 use crate::http::{Artifact, Hash, Http};
 use crate::provider::{bad_answer, checksum, file_name};
 use crate::{Error, Result};
@@ -96,6 +96,7 @@ fn unpack(zip: &Path, into: &Path, url: &str, limit: u64, stop: &CancellationTok
     // Every name is checked before anything is written.
     let mut top = None;
     let mut entries = Vec::new();
+    let mut names = Vec::new();
     let mut declared = 0u64;
     for index in 0..archive.len() {
         let entry = archive.by_index_raw(index).map_err(broken)?;
@@ -118,12 +119,16 @@ fn unpack(zip: &Path, into: &Path, url: &str, limit: u64, stop: &CancellationTok
             }
             return Err(unusable());
         }
+        names.push((rest.clone(), !folder));
         // Not made: what it points to is not checked.
         if !entry.is_symlink() {
             declared = declared.saturating_add(entry.size());
             entries.push((index, rest, folder));
         }
     }
+
+    Places::of(names.iter().map(|(path, file)| (path.as_path(), *file)))
+        .map_err(|path| bad_answer(url, format!("two entries for {}", path.display())))?;
 
     let too_large = || bad_answer(url, "unpacks to too much");
     if declared > limit {
@@ -173,6 +178,24 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     use super::*;
+
+    #[test]
+    fn a_zip_with_two_entries_for_one_file_writes_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("java.zip");
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for name in ["jdk/first", "jdk/lib/a", "jdk/LIB/A"] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        }
+        std::fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
+        let into = temp.path().join("out");
+        std::fs::create_dir(&into).unwrap();
+
+        let result = unpack(&path, &into, "url", 1000, &CancellationToken::new());
+
+        assert!(matches!(result, Err(Error::BadAnswer { .. })), "{result:?}");
+        assert_eq!(std::fs::read_dir(into).unwrap().count(), 0);
+    }
 
     #[test]
     fn a_zip_cannot_unpack_past_the_limit() {

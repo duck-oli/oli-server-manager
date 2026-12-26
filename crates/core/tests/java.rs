@@ -4,6 +4,7 @@
 use std::io::{Cursor, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,7 +18,8 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -270,6 +272,10 @@ impl Reports {
         self.0.lock().unwrap().clone()
     }
 
+    async fn wait(&self) {
+        until(|| !self.all().is_empty()).await;
+    }
+
     /// The full size from the first report to the last, never going back, and
     /// all of it in the end.
     fn assert_counts_up_to(&self, total: u64) {
@@ -348,6 +354,23 @@ fn parse_major_reads_both_version_styles() {
     assert_eq!(parse_major(noisy), Some(17));
 }
 
+#[test]
+fn parse_major_takes_only_a_line_java_begins() {
+    assert_eq!(parse_major(r#"Python version "3.12.0""#), None);
+    assert_eq!(parse_major(r#"the java version "8" is needed"#), None);
+    let other = concat!(
+        "Picked up JAVA_TOOL_OPTIONS: -Dfile.encoding=UTF-8\r\n",
+        "Python version \"3.12.0\"\r\n",
+    );
+    assert_eq!(parse_major(other), None);
+    // The options themselves can hold such text.
+    let java = concat!(
+        "Picked up JAVA_TOOL_OPTIONS: -Dnote=\"old version \"9\"\"\r\n",
+        "java version \"1.8.0_513\"\r\n",
+    );
+    assert_eq!(parse_major(java), Some(8));
+}
+
 #[tokio::test]
 async fn mojang_files_are_installed() {
     let world = World::new().await;
@@ -402,6 +425,9 @@ async fn a_changed_mojang_manifest_is_refused() {
     assert_eq!(world.java_folder(), [""; 0]);
 }
 
+/// No file of the list is written when a path in it is refused. The list itself
+/// is saved in the `.tmp` folder first, to be checked against its checksum, and
+/// is removed with that folder.
 #[tokio::test]
 async fn mojang_paths_cannot_escape() {
     for bad in [
@@ -444,6 +470,104 @@ async fn mojang_paths_cannot_escape() {
             Vec::<PathBuf>::new(),
             "{bad}"
         );
+    }
+}
+
+/// The saved manifest's shape, with a small served file at each of `files`.
+async fn listed(world: &World, files: &[&str], folders: &[&str]) {
+    let mut entries = serde_json::Map::new();
+    for folder in folders {
+        entries.insert(folder.to_string(), json!({ "type": "directory" }));
+    }
+    for (index, name) in files.iter().enumerate() {
+        let at = format!("/files/{index}");
+        let body = format!("file {index}").into_bytes();
+        let raw = world.raw(&at, &body);
+        world.bytes(&at, &body).await;
+        let entry = json!({ "type": "file", "downloads": { "raw": raw } });
+        entries.insert(name.to_string(), entry);
+    }
+    let manifest = json!({ "files": entries }).to_string();
+    world
+        .mojang("java-runtime-epsilon", manifest.as_bytes())
+        .await;
+}
+
+#[tokio::test]
+async fn mojang_paths_cannot_land_on_one_another() {
+    let cases: [(&[&str], &[&str]); 11] = [
+        // One path to Windows.
+        (&["release", "RELEASE"], &[]),
+        (&["lib/a", "LIB/A"], &[]),
+        (&["lib/\u{e4}", "lib/\u{c4}"], &[]),
+        (&["release"], &["Release"]),
+        (&[], &["lib", "Lib"]),
+        // Inside a file.
+        (&["release", "release/notes"], &[]),
+        (&["Release", "release/a/notes"], &[]),
+        (&["release"], &["RELEASE/folder"]),
+        // Where another file is downloaded to before it gets its name.
+        (&["release", "release.part"], &[]),
+        (&["lib/a.jar", "LIB/A.JAR.PART"], &[]),
+        (&["release", "release.part/notes"], &[]),
+    ];
+    for (files, folders) in cases {
+        let world = World::new().await;
+        let mut all = vec!["bin/java.exe"];
+        all.extend(files);
+        listed(&world, &all, folders).await;
+
+        let result = world.ensure(Mojang, 25, Run).await;
+
+        assert!(
+            matches!(result, Err(Error::BadAnswer { .. })),
+            "{files:?} {folders:?}: {result:?}"
+        );
+        assert_eq!(world.requests_for("/files/").await, 0, "{files:?}");
+        assert_eq!(world.java_folder(), [""; 0], "{files:?}");
+    }
+}
+
+/// Names that only look alike are different files.
+#[tokio::test]
+async fn mojang_names_that_merely_resemble_are_taken() {
+    let world = World::new().await;
+    let files = [
+        "bin/java.exe",
+        "only.part",
+        "release",
+        "release.partial",
+        "lib/release.part",
+        "release-notes/a",
+    ];
+    listed(&world, &files, &["bin", "lib"]).await;
+
+    world.ensure(Mojang, 25, Run).await.unwrap();
+}
+
+#[tokio::test]
+async fn zip_names_cannot_land_on_one_another() {
+    for (first, second) in [
+        ("jdk-25/bin/a.dll", "jdk-25/BIN/A.DLL"),
+        ("jdk-25/release", "jdk-25/release/notes"),
+        ("jdk-25/Release/notes", "jdk-25/release"),
+        ("jdk-25/lib/", "jdk-25/LIB"),
+    ] {
+        let world = World::new().await;
+        let zip = zip_of(&[
+            ("jdk-25/bin/java.exe", b"a java"),
+            (first, b"first"),
+            (second, b"second"),
+        ]);
+        world.adoptium(25, "jre", &zip).await;
+
+        let result = world.ensure(Adoptium, 25, Run).await;
+
+        assert!(
+            matches!(result, Err(Error::BadAnswer { .. })),
+            "{first} {second}: {result:?}"
+        );
+        assert_eq!(world.java_folder(), [""; 0], "{first} {second}");
     }
 }
 
@@ -564,6 +688,101 @@ async fn a_major_neither_has_is_an_error() {
         "{result:?}"
     );
     assert_eq!(world.java_folder(), [""; 0]);
+}
+
+#[tokio::test]
+async fn an_installed_java_stands_in_for_a_vendor_that_cannot_be_asked() {
+    for answer in [
+        ResponseTemplate::new(500),
+        ResponseTemplate::new(404),
+        ResponseTemplate::new(200).set_body_string("not a list"),
+    ] {
+        let world = World::new().await;
+        world.installed("adoptium-21-jdk");
+        world.get("/all.json", answer).await;
+
+        let java = world.ensure(Mojang, 21, Run).await.unwrap();
+
+        assert_eq!(java.vendor, Adoptium);
+        assert_eq!(java.exe, world.java_exe("adoptium-21-jdk"));
+        assert_eq!(world.requests().await, ["/all.json"]);
+    }
+
+    // The same the other way round.
+    let world = World::new().await;
+    world.installed("mojang-21-jre");
+    let at = "/adoptium/v3/assets/latest/21/hotspot";
+    world.get(at, ResponseTemplate::new(500)).await;
+    let java = world.ensure(Adoptium, 21, Run).await.unwrap();
+    assert_eq!(java.vendor, Mojang);
+    assert_eq!(world.requests().await, [at]);
+}
+
+#[tokio::test]
+async fn an_installed_java_stands_in_when_there_is_no_network() {
+    let world = World::new().await;
+    world.installed("adoptium-11-jre");
+    // A port nothing listens on any more.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let store = JavaStore::new(&world.paths).with_sources(
+        &format!("http://{closed}/all.json"),
+        &format!("http://{closed}/adoptium"),
+    );
+    let cancel = CancellationToken::new();
+
+    let java = store
+        .ensure(&world.http, Mojang, 11, Run, &|_, _| {}, &cancel)
+        .await
+        .unwrap();
+
+    assert_eq!(java.exe, world.java_exe("adoptium-11-jre"));
+}
+
+#[tokio::test]
+async fn a_network_failure_downloads_nothing_from_the_other_vendor() {
+    let world = World::new().await;
+    world.get("/all.json", ResponseTemplate::new(500)).await;
+    world.adoptium(25, "jre", &java_zip("jdk-25")).await;
+    // Another major, and a Java that does not do for building.
+    world.installed("adoptium-21-jre");
+
+    let result = world.ensure(Mojang, 25, Run).await;
+
+    assert!(matches!(result, Err(Error::HttpStatus(500))), "{result:?}");
+    assert_eq!(world.requests().await, ["/all.json"]);
+
+    world.installed("mojang-17-jre");
+    let at = "/adoptium/v3/assets/latest/17/hotspot";
+    world.get(at, ResponseTemplate::new(500)).await;
+    let result = world.ensure(Adoptium, 17, Build).await;
+    assert!(matches!(result, Err(Error::HttpStatus(500))), "{result:?}");
+}
+
+#[tokio::test]
+async fn cancel_while_asking_is_not_answered_with_another_java() {
+    let world = World::new().await;
+    world.installed("adoptium-25-jre");
+    world
+        .get(
+            "/all.json",
+            ResponseTemplate::new(200).set_delay(Duration::from_secs(30)),
+        )
+        .await;
+    let cancel = CancellationToken::new();
+    let ensure = world
+        .store
+        .ensure(&world.http, Mojang, 25, Run, &|_, _| {}, &cancel);
+    let stop = async {
+        world.wait_for("all.json", 1).await;
+        cancel.cancel();
+    };
+
+    let (result, ()) = tokio::join!(ensure, stop);
+
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
 }
 
 #[tokio::test]
@@ -754,6 +973,48 @@ async fn publishing_waits_for_a_scanner_to_let_go() {
 }
 
 #[tokio::test]
+async fn cancel_while_publishing_is_held_up_leaves_nothing() {
+    let world = World::new().await;
+    world.mojang_files("java-runtime-epsilon", None).await;
+    let home = world.paths.java.join("mojang-25-jre.tmp/home");
+    let cancel = CancellationToken::new();
+    let let_go = Arc::new(AtomicBool::new(false));
+    let scanner = Mutex::new(None);
+    // Once everything is downloaded, a file in the new folder is held open. It
+    // may be deleted meanwhile, but its folder cannot be renamed.
+    let on = |done: u64, total: Option<u64>| {
+        let mut scanner = scanner.lock().unwrap();
+        if scanner.is_some() || Some(done) != total {
+            return;
+        }
+        std::fs::write(home.join("held"), b"held").unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 4) // others may read and delete
+            .open(home.join("held"))
+            .unwrap();
+        let (cancel, let_go) = (cancel.clone(), let_go.clone());
+        *scanner = Some(std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            cancel.cancel();
+            std::thread::sleep(Duration::from_millis(700));
+            let_go.store(true, Ordering::SeqCst);
+            drop(file);
+        }));
+    };
+
+    let result = world
+        .store
+        .ensure(&world.http, Mojang, 25, Run, &on, &cancel)
+        .await;
+
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    assert!(!let_go.load(Ordering::SeqCst), "waited for the scanner");
+    assert_eq!(world.java_folder(), [""; 0]);
+    scanner.lock().unwrap().take().unwrap().join().unwrap();
+}
+
+#[tokio::test]
 async fn unzip_strips_top_folder_and_rejects_escape() {
     let world = World::new().await;
     world.adoptium(25, "jre", &java_zip("jdk-25")).await;
@@ -885,35 +1146,111 @@ async fn cancel_while_asking_ends_the_wait() {
     assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
 }
 
+/// A server that sends half of `body` and then waits for the gate to open.
+struct Gate {
+    url: String,
+    open: watch::Sender<bool>,
+    requests: Arc<AtomicUsize>,
+}
+
+impl Gate {
+    async fn serve(body: Vec<u8>) -> Gate {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/java.zip", listener.local_addr().unwrap());
+        let (open, opened) = watch::channel(false);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = requests.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                counted.fetch_add(1, Ordering::SeqCst);
+                let (body, mut opened) = (body.clone(), opened.clone());
+                tokio::spawn(async move {
+                    read_request(&mut socket).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let (first, rest) = body.split_at(body.len() / 2);
+                    // A caller that gave up has hung up: nothing to report.
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(first).await;
+                    let _ = socket.flush().await;
+                    if opened.wait_for(|open| *open).await.is_ok() {
+                        let _ = socket.write_all(rest).await;
+                        let _ = socket.shutdown().await;
+                    }
+                });
+            }
+        });
+        Gate {
+            url,
+            open,
+            requests,
+        }
+    }
+
+    fn open(&self) {
+        self.open.send_replace(true);
+    }
+
+    async fn wait_for_requests(&self, count: usize) {
+        until(|| self.requests.load(Ordering::SeqCst) >= count).await;
+    }
+}
+
+/// Returns once `done` holds. It fails the test rather than wait for good.
+async fn until(done: impl Fn() -> bool) {
+    for _ in 0..1000 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("it never happened");
+}
+
+/// Java 25 of Adoptium, its package served through a gate. `body` is what the
+/// server sends; `zip` is what was promised.
+async fn gated_package(world: &World, zip: &[u8], body: &[u8]) -> Gate {
+    let gate = Gate::serve(body.to_vec()).await;
+    let mut answer = world.asset("25_jre", zip);
+    answer[0]["binary"]["package"]["link"] = json!(gate.url);
+    world.assets(25, "jre", &answer).await;
+    gate
+}
+
+// In these, a caller's `on` hearing anything while the gate is shut says that
+// its download is under way. For a second caller that can only be the first
+// one's download, so it is waiting for that.
+
 #[tokio::test]
 async fn same_java_is_downloaded_once() {
     let world = World::new().await;
     let zip = java_zip("jdk-25");
-    world.assets(25, "jre", &world.asset("25_jre", &zip)).await;
-    world
-        .get(
-            "/zip/25_jre.zip",
-            ResponseTemplate::new(200)
-                .set_body_bytes(zip.clone())
-                .set_delay(Duration::from_millis(300)),
-        )
-        .await;
-    let first = Reports::default();
-    let second = Reports::default();
+    let gate = gated_package(&world, &zip, &zip).await;
+    let (first, second) = (Reports::default(), Reports::default());
     let (on_first, on_second) = (first.on(), second.on());
     let cancel = CancellationToken::new();
 
-    let (a, b) = tokio::join!(
+    let a = world
+        .store
+        .ensure(&world.http, Adoptium, 25, Run, &on_first, &cancel);
+    let b = async {
+        first.wait().await;
         world
             .store
-            .ensure(&world.http, Adoptium, 25, Run, &on_first, &cancel),
-        world
-            .store
-            .ensure(&world.http, Adoptium, 25, Run, &on_second, &cancel),
-    );
+            .ensure(&world.http, Adoptium, 25, Run, &on_second, &cancel)
+            .await
+    };
+    let release = async {
+        second.wait().await;
+        gate.open();
+    };
+    let (a, b, ()) = tokio::join!(a, b, release);
 
     assert_eq!(a.unwrap().exe, b.unwrap().exe);
-    assert_eq!(world.requests_for("/zip/").await, 1);
+    assert_eq!(gate.requests.load(Ordering::SeqCst), 1);
     first.assert_counts_up_to(zip.len() as u64);
     second.assert_counts_up_to(zip.len() as u64);
 }
@@ -921,22 +1258,28 @@ async fn same_java_is_downloaded_once() {
 #[tokio::test]
 async fn both_callers_get_the_same_failure() {
     let world = World::new().await;
-    world
-        .assets(25, "jre", &world.asset("25_jre", &java_zip("jdk-25")))
-        .await;
-    world
-        .get(
-            "/zip/25_jre.zip",
-            ResponseTemplate::new(200)
-                .set_body_bytes(b"something else".to_vec())
-                .set_delay(Duration::from_millis(300)),
-        )
-        .await;
+    let zip = java_zip("jdk-25");
+    // As long as promised, and not it.
+    let gate = gated_package(&world, &zip, &vec![0; zip.len()]).await;
+    let (first, second) = (Reports::default(), Reports::default());
+    let (on_first, on_second) = (first.on(), second.on());
+    let cancel = CancellationToken::new();
 
-    let (a, b) = tokio::join!(
-        world.ensure(Adoptium, 25, Run),
-        world.ensure(Adoptium, 25, Run)
-    );
+    let a = world
+        .store
+        .ensure(&world.http, Adoptium, 25, Run, &on_first, &cancel);
+    let b = async {
+        first.wait().await;
+        world
+            .store
+            .ensure(&world.http, Adoptium, 25, Run, &on_second, &cancel)
+            .await
+    };
+    let release = async {
+        second.wait().await;
+        gate.open();
+    };
+    let (a, b, ()) = tokio::join!(a, b, release);
 
     for result in [a, b] {
         assert!(
@@ -944,96 +1287,125 @@ async fn both_callers_get_the_same_failure() {
             "{result:?}"
         );
     }
-    assert_eq!(world.requests_for("/zip/").await, 1);
+    assert_eq!(gate.requests.load(Ordering::SeqCst), 1);
     assert_eq!(world.java_folder(), [""; 0]);
-}
-
-/// The package of Java 25, served after a moment.
-async fn slow_package(world: &World) {
-    let zip = java_zip("jdk-25");
-    world.assets(25, "jre", &world.asset("25_jre", &zip)).await;
-    world
-        .get(
-            "/zip/25_jre.zip",
-            ResponseTemplate::new(200)
-                .set_body_bytes(zip)
-                .set_delay(Duration::from_millis(500)),
-        )
-        .await;
 }
 
 #[tokio::test]
 async fn a_cancelled_first_caller_does_not_fail_the_second() {
     let world = World::new().await;
-    slow_package(&world).await;
-    let cancel = CancellationToken::new();
+    let zip = java_zip("jdk-25");
+    let gate = gated_package(&world, &zip, &zip).await;
+    let (first, second) = (Reports::default(), Reports::default());
+    let (on_first, on_second) = (first.on(), second.on());
+    let (cancel, kept) = (CancellationToken::new(), CancellationToken::new());
 
-    let first = world
+    let a = world
         .store
-        .ensure(&world.http, Adoptium, 25, Run, &|_, _| {}, &cancel);
-    let second = async {
-        world.wait_for("/zip/", 1).await;
-        world.ensure(Adoptium, 25, Run).await
+        .ensure(&world.http, Adoptium, 25, Run, &on_first, &cancel);
+    let b = async {
+        first.wait().await;
+        world
+            .store
+            .ensure(&world.http, Adoptium, 25, Run, &on_second, &kept)
+            .await
     };
     let stop = async {
-        world.wait_for("/assets/", 2).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        second.wait().await;
         cancel.cancel();
+        // The second caller's own download.
+        gate.wait_for_requests(2).await;
+        gate.open();
     };
-    let (first, second, ()) = tokio::join!(first, second, stop);
+    let (a, b, ()) = tokio::join!(a, b, stop);
 
-    assert!(matches!(first, Err(Error::Cancelled)), "{first:?}");
-    assert_eq!(second.unwrap().exe, world.java_exe("adoptium-25-jre"));
+    assert!(matches!(a, Err(Error::Cancelled)), "{a:?}");
+    assert_eq!(b.unwrap().exe, world.java_exe("adoptium-25-jre"));
     assert_eq!(world.java_folder(), ["adoptium-25-jre"]);
+    second.assert_counts_up_to(zip.len() as u64);
 }
 
 #[tokio::test]
 async fn a_dropped_first_caller_does_not_fail_the_second() {
     let world = World::new().await;
-    slow_package(&world).await;
+    let zip = java_zip("jdk-25");
+    let gate = gated_package(&world, &zip, &zip).await;
+    let (first, second) = (Reports::default(), Reports::default());
+    let (on_first, on_second) = (first.on(), second.on());
+    let cancel = CancellationToken::new();
 
-    let first = async {
+    let a = async {
         tokio::select! {
-            result = world.ensure(Adoptium, 25, Run) => panic!("finished: {result:?}"),
-            () = async {
-                world.wait_for("/assets/", 2).await;
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            } => {}
+            result = world
+                .store
+                .ensure(&world.http, Adoptium, 25, Run, &on_first, &cancel) =>
+            {
+                panic!("finished: {result:?}")
+            }
+            () = second.wait() => {}
         }
     };
-    let second = async {
-        world.wait_for("/zip/", 1).await;
-        world.ensure(Adoptium, 25, Run).await
+    let b = async {
+        first.wait().await;
+        world
+            .store
+            .ensure(&world.http, Adoptium, 25, Run, &on_second, &cancel)
+            .await
     };
-    let ((), second) = tokio::join!(first, second);
+    let release = async {
+        gate.wait_for_requests(2).await;
+        gate.open();
+    };
+    let ((), b, ()) = tokio::join!(a, b, release);
 
-    assert_eq!(second.unwrap().exe, world.java_exe("adoptium-25-jre"));
+    assert_eq!(b.unwrap().exe, world.java_exe("adoptium-25-jre"));
     assert_eq!(world.java_folder(), ["adoptium-25-jre"]);
 }
 
 #[tokio::test]
 async fn a_cancelled_waiter_leaves_the_download_alone() {
     let world = World::new().await;
-    slow_package(&world).await;
-    let cancel = CancellationToken::new();
+    let zip = java_zip("jdk-25");
+    let gate = gated_package(&world, &zip, &zip).await;
+    let (first, second) = (Reports::default(), Reports::default());
+    let (on_first, on_second) = (first.on(), second.on());
+    let (kept, cancel) = (CancellationToken::new(), CancellationToken::new());
 
-    let second = async {
-        world.wait_for("/zip/", 1).await;
-        world
+    let a = world
+        .store
+        .ensure(&world.http, Adoptium, 25, Run, &on_first, &kept);
+    let b = async {
+        first.wait().await;
+        let result = world
             .store
-            .ensure(&world.http, Adoptium, 25, Run, &|_, _| {}, &cancel)
-            .await
+            .ensure(&world.http, Adoptium, 25, Run, &on_second, &cancel)
+            .await;
+        // The first caller's download is still waiting at the gate.
+        gate.open();
+        result
     };
     let stop = async {
-        world.wait_for("/assets/", 2).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        second.wait().await;
         cancel.cancel();
     };
-    let (first, second, ()) = tokio::join!(world.ensure(Adoptium, 25, Run), second, stop);
+    let (a, b, ()) = tokio::join!(a, b, stop);
 
-    assert!(matches!(second, Err(Error::Cancelled)), "{second:?}");
-    first.unwrap();
-    assert_eq!(world.requests_for("/zip/").await, 1);
+    assert!(matches!(b, Err(Error::Cancelled)), "{b:?}");
+    a.unwrap();
+    assert_eq!(gate.requests.load(Ordering::SeqCst), 1);
+}
+
+/// Reads to the end of a request's headers.
+async fn read_request(socket: &mut TcpStream) {
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 1024];
+    while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+        let read = socket.read(&mut buffer).await.unwrap_or(0);
+        if read == 0 {
+            return;
+        }
+        request.extend_from_slice(&buffer[..read]);
+    }
 }
 
 /// Serves `body`: at first three quarters of it before hanging up, then all of
@@ -1045,15 +1417,7 @@ async fn breaking_server(body: Vec<u8>) -> String {
         let mut first = true;
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut buffer = [0u8; 1024];
-            while !request.windows(4).any(|end| end == b"\r\n\r\n") {
-                let read = socket.read(&mut buffer).await.unwrap();
-                if read == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buffer[..read]);
-            }
+            read_request(&mut socket).await;
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()

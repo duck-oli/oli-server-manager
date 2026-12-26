@@ -1,7 +1,7 @@
 //! Mojang's runtimes: a list of components, each with a list of its files.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -10,8 +10,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use super::{Stage, file_error, lock, onward, relative};
-use crate::http::{Artifact, Hash, Http};
+use super::{Places, Stage, file_error, lock, onward, relative};
+use crate::http::{Artifact, Hash, Http, part_name};
 use crate::provider::{bad_answer, checksum};
 use crate::{Error, Result};
 
@@ -140,9 +140,29 @@ fn tree(url: &str, body: &[u8]) -> Result<Tree> {
         files: Vec::new(),
         total: 0,
     };
+    let mut entries = Vec::new();
     for (name, entry) in manifest.files {
         let path =
             relative(&name).ok_or_else(|| bad_answer(url, format!("unusable path {name:?}")))?;
+        entries.push((path, name, entry));
+    }
+
+    // Each file has to stay what was verified: nothing else of the list may be
+    // written over it, or over the file it is downloaded to first.
+    let clash = |path: &Path| bad_answer(url, format!("two entries for {}", path.display()));
+    let places = Places::of(
+        entries
+            .iter()
+            .map(|(path, _, entry)| (path.as_path(), matches!(entry, Entry::File { .. }))),
+    )
+    .map_err(clash)?;
+    for (path, _, entry) in &entries {
+        if matches!(entry, Entry::File { .. }) && places.holds(&part_name(path)) {
+            return Err(clash(&part_name(path)));
+        }
+    }
+
+    for (path, name, entry) in entries {
         match entry {
             Entry::File { downloads } => {
                 tree.total = tree.total.saturating_add(downloads.raw.size);
@@ -166,7 +186,8 @@ pub(super) async fn install(
     let list = stage.tmp.join("manifest.json");
     http.download(manifest, &list, &|_, _| {}, cancel).await?;
     let body = std::fs::read(&list).map_err(|source| file_error(&list, source))?;
-    // The whole list is checked before anything of it is written.
+    // The whole list is checked before any file of it is made. Only the list
+    // itself is on disk by now, where its checksum was checked.
     let tree = tree(&manifest.url, &body)?;
 
     let folders = tree
