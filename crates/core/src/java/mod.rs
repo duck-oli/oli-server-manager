@@ -38,6 +38,13 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// again. Virus scanners hold new programs open for a while.
 const RENAME_TRIES: u32 = 50;
 const RENAME_WAIT: Duration = Duration::from_millis(100);
+/// What the PC's own Java is set up with, which is not for ours.
+const FOREIGN: [&str; 4] = [
+    "CLASSPATH",
+    "JAVA_TOOL_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "_JAVA_OPTIONS",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JavaNeed {
@@ -86,10 +93,31 @@ struct Package {
 }
 
 enum Source {
-    /// The list of Mojang's files.
-    Mojang(Artifact),
+    /// The list of Mojang's files, and what is in it once it was read.
+    Mojang(Artifact, Option<mojang::Tree>),
     /// Adoptium's zip.
     Adoptium(Artifact),
+}
+
+/// How a need is met.
+enum Choice {
+    Installed(JavaHome),
+    Download(JavaVendor, Package),
+}
+
+/// A Java that `JavaStore::prepare` found or asked its publisher about.
+pub struct Prepared {
+    choice: Choice,
+    major: u32,
+    need: JavaNeed,
+    size: u64,
+}
+
+impl Prepared {
+    /// How much there is to download: 0 if the Java is installed.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
 }
 
 /// The Java folder and what is in it.
@@ -156,6 +184,68 @@ impl JavaStore {
         on: &(dyn Fn(u64, Option<u64>) + Send + Sync),
         cancel: &CancellationToken,
     ) -> Result<JavaHome> {
+        let choice = self.choose(http, vendor, major, need, cancel).await?;
+        self.meet(http, &choice, major, need, on, cancel).await
+    }
+
+    /// The first half of `ensure`: finds the Java or asks its publisher, and
+    /// learns how much there is to download.
+    pub async fn prepare(
+        &self,
+        http: &Http,
+        vendor: JavaVendor,
+        major: u32,
+        need: JavaNeed,
+        cancel: &CancellationToken,
+    ) -> Result<Prepared> {
+        let mut choice = self.choose(http, vendor, major, need, cancel).await?;
+        let size = match &mut choice {
+            Choice::Installed(_) => 0,
+            Choice::Download(_, package) => match &mut package.source {
+                Source::Mojang(manifest, known) => {
+                    let failed = |source| file_error(&self.root, source);
+                    std::fs::create_dir_all(&self.root).map_err(failed)?;
+                    let folder = tempfile::tempdir_in(&self.root).map_err(failed)?;
+                    let tree = mojang::read(http, manifest, folder.path(), cancel).await?;
+                    known.insert(tree).total
+                }
+                Source::Adoptium(zip) => zip.size.unwrap_or(0),
+            },
+        };
+        Ok(Prepared {
+            choice,
+            major,
+            need,
+            size,
+        })
+    }
+
+    /// The other half of `ensure`: downloads what `prepare` found, without
+    /// asking the publisher again. `on` is told what `ensure` tells it.
+    pub async fn fetch(
+        &self,
+        http: &Http,
+        prepared: &Prepared,
+        on: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+        cancel: &CancellationToken,
+    ) -> Result<JavaHome> {
+        let Prepared {
+            choice,
+            major,
+            need,
+            ..
+        } = prepared;
+        self.meet(http, choice, *major, *need, on, cancel).await
+    }
+
+    async fn choose(
+        &self,
+        http: &Http,
+        vendor: JavaVendor,
+        major: u32,
+        need: JavaNeed,
+        cancel: &CancellationToken,
+    ) -> Result<Choice> {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -164,18 +254,17 @@ impl JavaStore {
             (JavaNeed::Run, JavaVendor::Mojang) => &[JavaVendor::Mojang, JavaVendor::Adoptium],
             (JavaNeed::Run, JavaVendor::Adoptium) => &[JavaVendor::Adoptium, JavaVendor::Mojang],
         };
-        let progress = Progress::new(on);
         for &vendor in vendors {
             if let Some(java) = self.find(vendor, major, need) {
-                return Ok(java);
+                return Ok(Choice::Installed(java));
             }
             let asked = cancel
                 .run_until_cancelled(self.package(http, vendor, major, need))
                 .await
                 .ok_or(Error::Cancelled)?;
-            let package = match asked {
-                Ok(Some(package)) => package,
-                Ok(None) => continue,
+            match asked {
+                Ok(Some(package)) => return Ok(Choice::Download(vendor, package)),
+                Ok(None) => {}
                 // An installed Java of these vendors will do, and nothing is
                 // downloaded: the network may be all that failed. It may be one
                 // another call finished meanwhile, `vendor`'s own or, to build
@@ -185,15 +274,32 @@ impl JavaStore {
                     return vendors
                         .iter()
                         .find_map(|&other| self.find(other, major, need))
+                        .map(Choice::Installed)
                         .ok_or(error);
                 }
-            };
-            self.install(http, &package, &progress, cancel).await?;
-            return self
-                .find(vendor, major, need)
-                .ok_or(Error::NoJava { major });
+            }
         }
         Err(Error::NoJava { major })
+    }
+
+    async fn meet(
+        &self,
+        http: &Http,
+        choice: &Choice,
+        major: u32,
+        need: JavaNeed,
+        on: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+        cancel: &CancellationToken,
+    ) -> Result<JavaHome> {
+        match choice {
+            Choice::Installed(java) => Ok(java.clone()),
+            Choice::Download(vendor, package) => {
+                self.install(http, package, &Progress::new(on), cancel)
+                    .await?;
+                self.find(*vendor, major, need)
+                    .ok_or(Error::NoJava { major })
+            }
+        }
     }
 
     /// What `vendor` has to download for the need, or `None` if it has no such
@@ -211,7 +317,7 @@ impl JavaStore {
                 let manifest = mojang::manifest(&self.mojang_list, &list, major)?;
                 Ok(manifest.map(|manifest| Package {
                     folder: folder(vendor, major, Image::Jre),
-                    source: Source::Mojang(manifest),
+                    source: Source::Mojang(manifest, None),
                 }))
             }
             JavaVendor::Adoptium => {
@@ -294,8 +400,16 @@ impl JavaStore {
     ) -> Result<()> {
         let stage = Stage::new(&self.root, &package.folder, lead.clone())?;
         let (stage, url) = match &package.source {
-            Source::Mojang(manifest) => {
-                mojang::install(http, manifest, &stage, on, cancel).await?;
+            Source::Mojang(manifest, known) => {
+                let read;
+                let tree = match known {
+                    Some(tree) => tree,
+                    None => {
+                        read = mojang::read(http, manifest, &stage.tmp, cancel).await?;
+                        &read
+                    }
+                };
+                mojang::install(http, tree, &stage, on, cancel).await?;
                 (stage, &manifest.url)
             }
             Source::Adoptium(zip) => (
@@ -305,6 +419,17 @@ impl JavaStore {
         };
         stage.publish(url, cancel).await
     }
+}
+
+/// Keeps the settings of the PC's own Java from `command`, which runs `java_exe`.
+pub(crate) fn own_environment(command: &mut std::process::Command, java_exe: &Path) {
+    for name in FOREIGN {
+        command.env_remove(name);
+    }
+    match java_exe.parent().and_then(Path::parent) {
+        Some(home) => command.env("JAVA_HOME", home),
+        None => command.env_remove("JAVA_HOME"),
+    };
 }
 
 /// The vendor a server's choice stands for. `None` for a Java the user picked.

@@ -14,6 +14,8 @@ use sha2::Sha256;
 use sha2::digest::DynDigest;
 use tokio_util::sync::CancellationToken;
 
+pub(crate) use handle::{full_name, long_path};
+
 use crate::paths::Paths;
 use crate::{APP_ID, Error, Result};
 
@@ -26,6 +28,10 @@ const RETRY_DELAYS: [Duration; 3] = [
 /// Longest silence accepted while connecting or reading. A whole download may
 /// take any time.
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the size of a file may take to learn: without it the progress shows
+/// no full size, and nothing else is lost.
+const SIZE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// What the rest of the core needs for small requests, so tests can fake it.
 #[async_trait]
 pub trait Fetch: Send + Sync {
@@ -125,6 +131,18 @@ impl Http {
         }
         part.publish(dest)
             .map_err(|source| write_error(dest, a.size, source))
+    }
+
+    /// The size of a file before it is downloaded, if the publisher tells.
+    pub async fn size(&self, a: &Artifact) -> Option<u64> {
+        if a.size.is_some() {
+            return a.size;
+        }
+        let request = self.client.head(&a.url).timeout(SIZE_TIMEOUT);
+        let response = self.send(request).await.ok()?;
+        // Not `content_length()`, which is that of the empty body.
+        let length = response.headers().get(reqwest::header::CONTENT_LENGTH)?;
+        length.to_str().ok()?.parse().ok()
     }
 
     /// Fills `part` with one answer and checks it against the artifact.

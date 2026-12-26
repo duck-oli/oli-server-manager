@@ -1,12 +1,13 @@
 //! Renaming and deleting a file through the handle that has it open, so that it
 //! happens to that very file, whatever its path names by then.
 
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
-use std::path::{Component, Path, Prefix};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use windows_sys::Win32::Foundation::{
     ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, GENERIC_WRITE,
@@ -165,9 +166,16 @@ unsafe fn set<T>(
     }
 }
 
+/// `full_name` as a path, for libraries that hand paths to Windows as they are.
+pub(crate) fn long_path(path: &Path) -> io::Result<PathBuf> {
+    let mut name = full_name(path)?;
+    name.pop();
+    Ok(OsString::from_wide(&name).into())
+}
+
 /// The absolute `\\?\` spelling of a path, which Windows takes at any length,
 /// ready for Windows: UTF-16 with a closing zero.
-fn full_name(path: &Path) -> io::Result<Vec<u16>> {
+pub(crate) fn full_name(path: &Path) -> io::Result<Vec<u16>> {
     let full = std::path::absolute(path)?;
     // How much of the plain spelling the long prefix replaces.
     let (prefix, replaced) = match full.components().next() {

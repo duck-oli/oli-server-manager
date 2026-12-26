@@ -18,7 +18,7 @@ use std::sync::{Mutex, PoisonError};
 
 use crate::model::ServerKind;
 use crate::paths::is_file_name;
-use crate::store::stage;
+use crate::store::{persist, stage};
 use crate::{Error, Result};
 
 pub use properties::{Properties, load, save_changes};
@@ -954,14 +954,14 @@ fn rewrite<T>(
         if read_file(dir, relative)? != before {
             continue;
         }
-        replacement.persist(file).map_err(|error| Error::Io {
+        persist(replacement, file).map_err(|source| Error::Io {
             path: file.to_path_buf(),
-            source: error.error,
+            source,
         })?;
         // The changes are saved by now. If the backup cannot be written, the
         // older one stays.
         let failed = match previous {
-            Some(Ok(previous)) => previous.persist(&backup).err().map(|e| e.error.kind()),
+            Some(Ok(previous)) => persist(previous, &backup).err().map(|error| error.kind()),
             Some(Err(Error::Io { source, .. })) => Some(source.kind()),
             Some(Err(_)) => Some(ErrorKind::Other),
             None => None,

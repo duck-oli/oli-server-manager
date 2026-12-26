@@ -1,14 +1,16 @@
 //! The server list, each server's `server.json`, and the app settings.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
+use crate::http::long_path;
 use crate::model::{JavaVendor, Server, ServerConfig};
 use crate::paths::{Paths, simplified};
 use crate::{Error, Result};
@@ -65,40 +67,71 @@ struct Entry {
 struct State {
     entries: Vec<Entry>,
     settings: AppSettings,
-    /// Ids of the servers being moved to the Recycle Bin.
-    busy: HashSet<String>,
+    /// The servers that something is done with now, by id.
+    busy: HashMap<String, Use>,
+}
+
+/// What a server is reserved for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Use {
+    /// It is being moved to the Recycle Bin.
+    Recycling,
+    /// It runs, or is about to.
+    Running,
 }
 
 impl State {
-    /// Where a server is in the list, if it may be changed now.
+    /// Where a server is in the list, if its settings may be changed now. Those of
+    /// a running one may: they count from its next start on.
     fn changeable(&self, id: &str) -> Result<usize> {
         let index = self
             .entries
             .iter()
             .position(|entry| entry.id == id)
             .ok_or_else(|| Error::UnknownServer(id.to_string()))?;
-        if self.busy.contains(id) {
+        if self.busy.get(id) == Some(&Use::Recycling) {
             return Err(Error::Busy(id.to_string()));
+        }
+        Ok(index)
+    }
+
+    /// Where a server is in the list, if nothing is done with it now.
+    fn idle(&self, id: &str) -> Result<usize> {
+        let index = self.changeable(id)?;
+        if self.busy.contains_key(id) {
+            return Err(Error::AlreadyRunning(id.to_string()));
         }
         Ok(index)
     }
 }
 
-/// Keeps a listed server from being changed until dropped, also by a panic.
-struct Reservation<'a> {
-    store: &'a Store,
-    id: &'a str,
+/// Keeps a listed server for one use until dropped, also by a panic.
+pub(crate) struct Reservation<S: Deref<Target = Store>> {
+    store: S,
+    id: String,
 }
 
-impl Drop for Reservation<'_> {
+impl<S: Deref<Target = Store>> Drop for Reservation<S> {
     fn drop(&mut self) {
-        self.store.lock().busy.remove(self.id);
+        self.store.lock().busy.remove(&self.id);
     }
 }
 
 /// Folders made for a server that is not listed yet, deepest first. Dropping
 /// removes those still empty.
-struct NewFolders(Vec<PathBuf>);
+pub(crate) struct NewFolders(Vec<PathBuf>);
+
+impl NewFolders {
+    /// Those that making `dir`, an absolute path without `..`, will make.
+    pub(crate) fn of(dir: &Path) -> NewFolders {
+        NewFolders(
+            dir.ancestors()
+                .take_while(|folder| is_missing(folder))
+                .map(Path::to_path_buf)
+                .collect(),
+        )
+    }
+}
 
 impl Drop for NewFolders {
     fn drop(&mut self) {
@@ -141,7 +174,7 @@ impl Store {
             state: Mutex::new(State {
                 entries,
                 settings,
-                busy: HashSet::new(),
+                busy: HashMap::new(),
             }),
             recycle: Box::new(|dir| trash::delete(dir).map_err(|error| error.to_string())),
         })
@@ -164,39 +197,11 @@ impl Store {
 
         // `..` is resolved first, so only folders really needed are made.
         let dir = std::path::absolute(dir).map_err(io_error(dir))?;
-        let mut made = NewFolders(
-            dir.ancestors()
-                .take_while(|folder| is_missing(folder))
-                .map(Path::to_path_buf)
-                .collect(),
-        );
+        let mut made = NewFolders::of(&dir);
         std::fs::create_dir_all(&dir).map_err(io_error(&dir))?;
         let dir = simplified(std::fs::canonicalize(&dir).map_err(io_error(&dir))?);
 
-        let new = folder_key(&dir);
-        for entry in &state.entries {
-            // The saved path can depend on a junction outside the resolved folder.
-            let saved = std::path::absolute(&entry.dir);
-            let saved = saved.as_deref().unwrap_or(&entry.dir);
-            let resolved = std::fs::canonicalize(&entry.dir);
-            let locations = [
-                folder_key(saved),
-                folder_key(resolved.as_deref().unwrap_or(saved)),
-            ];
-            if locations.contains(&new) {
-                return Err(Error::AlreadyListed(dir.display().to_string()));
-            }
-            // Recycling the outer folder would take the other server with it.
-            if locations
-                .iter()
-                .any(|listed| new.starts_with(listed) || listed.starts_with(&new))
-            {
-                return Err(Error::Nested {
-                    dir,
-                    listed: entry.dir.clone(),
-                });
-            }
-        }
+        check_folder(&state.entries, &dir)?;
 
         let file = dir.join(SERVER_FILE);
         match std::fs::symlink_metadata(&file) {
@@ -218,6 +223,34 @@ impl Store {
         Ok(())
     }
 
+    /// Lists a folder whose `server.json` is there already, under its resolved
+    /// path. What `add` refuses is refused here too, and no file but the list
+    /// is written.
+    pub(crate) fn adopt(&self, dir: &Path) -> Result<Server> {
+        let mut state = self.lock();
+        let dir = simplified(std::fs::canonicalize(dir).map_err(io_error(dir))?);
+        let file = dir.join(SERVER_FILE);
+        let config: ServerConfig =
+            read_json(&file)?.ok_or_else(|| io_error(&file)(ErrorKind::NotFound.into()))?;
+        if state.entries.iter().any(|entry| entry.id == config.id) {
+            return Err(Error::AlreadyListed(config.id));
+        }
+        check_folder(&state.entries, &dir)?;
+        let mut entries = state.entries.clone();
+        entries.push(Entry {
+            id: config.id.clone(),
+            dir: dir.clone(),
+        });
+        self.save_list(&mut state, entries)?;
+        Ok(Server { dir, config })
+    }
+
+    /// Whether a server could be listed at `dir`, a resolved path that need not
+    /// exist: `AlreadyListed` or `Nested` if not.
+    pub(crate) fn check_folder(&self, dir: &Path) -> Result<()> {
+        check_folder(&self.lock().entries, dir)
+    }
+
     /// Rewrites the `server.json` of the server with the same id.
     pub fn update(&self, config: &ServerConfig) -> Result<()> {
         let state = self.lock();
@@ -228,7 +261,7 @@ impl Store {
     /// Removes a server from the list and leaves its files alone.
     pub fn forget(&self, id: &str) -> Result<()> {
         let mut state = self.lock();
-        let index = state.changeable(id)?;
+        let index = state.idle(id)?;
         self.unlist(&mut state, index)
     }
 
@@ -236,7 +269,7 @@ impl Store {
     /// The server stays listed if the folder cannot be moved. A folder that is
     /// gone already is only unlisted, so a half-finished call can be retried.
     pub fn trash(&self, id: &str) -> Result<()> {
-        let (dir, _reservation) = self.reserve(id)?;
+        let (Entry { dir, .. }, _reservation) = Store::reserve(self, id, Use::Recycling)?;
         // Not under the lock: moving a large world takes a while.
         if folder_exists(&dir)? {
             (self.recycle)(&dir).map_err(|reason| Error::Trash { path: dir, reason })?;
@@ -250,12 +283,27 @@ impl Store {
         self.unlist(&mut state, index)
     }
 
-    fn reserve<'a>(&'a self, id: &'a str) -> Result<(PathBuf, Reservation<'a>)> {
-        let mut state = self.lock();
-        let index = state.changeable(id)?;
-        state.busy.insert(id.to_string());
-        let dir = state.entries[index].dir.clone();
-        Ok((dir, Reservation { store: self, id }))
+    /// Reads a server that is to run and keeps it for that: until the reservation
+    /// is dropped it can be neither reserved again nor removed.
+    pub(crate) fn reserve_run(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> Result<(Server, Reservation<Arc<Store>>)> {
+        let (entry, reservation) = Store::reserve(self.clone(), id, Use::Running)?;
+        Ok((read_server(entry)?, reservation))
+    }
+
+    fn reserve<S: Deref<Target = Store>>(
+        store: S,
+        id: &str,
+        what: Use,
+    ) -> Result<(Entry, Reservation<S>)> {
+        let mut state = store.lock();
+        let entry = state.idle(id).map(|index| state.entries[index].clone())?;
+        state.busy.insert(id.to_string(), what);
+        drop(state);
+        let id = id.to_string();
+        Ok((entry, Reservation { store, id }))
     }
 
     fn unlist(&self, state: &mut State, index: usize) -> Result<()> {
@@ -289,12 +337,52 @@ impl Store {
     }
 }
 
+/// Refuses a folder that is listed, lies in a listed one or holds one. `dir` is a
+/// resolved path.
+fn check_folder(entries: &[Entry], dir: &Path) -> Result<()> {
+    let new = folder_key(dir);
+    for entry in entries {
+        // The saved path can depend on a junction outside the resolved folder.
+        let saved = std::path::absolute(&entry.dir);
+        let saved = saved.as_deref().unwrap_or(&entry.dir);
+        let resolved = std::fs::canonicalize(&entry.dir);
+        let locations = [
+            folder_key(saved),
+            folder_key(resolved.as_deref().unwrap_or(saved)),
+        ];
+        if locations.contains(&new) {
+            return Err(Error::AlreadyListed(dir.display().to_string()));
+        }
+        // Recycling the outer folder would take the other server with it.
+        if locations
+            .iter()
+            .any(|listed| new.starts_with(listed) || listed.starts_with(&new))
+        {
+            return Err(Error::Nested {
+                dir: dir.to_path_buf(),
+                listed: entry.dir.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Writes the `server.json` of a folder that is not listed yet.
+pub(crate) fn write_config(dir: &Path, config: &ServerConfig) -> Result<()> {
+    write_json(&dir.join(SERVER_FILE), config)
+}
+
 /// Replaces a file in one step, so a crash leaves the old or the new contents.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    stage(path, bytes)?
-        .persist(path)
-        .map_err(|error| io_error(path)(error.error))?;
-    Ok(())
+    persist(stage(path, bytes)?, path).map_err(io_error(path))
+}
+
+/// Puts a file made by `stage` in the place of `path`.
+pub(crate) fn persist(temp: NamedTempFile, path: &Path) -> std::io::Result<()> {
+    // `tempfile` gives Windows the path as it is, however long.
+    temp.persist(long_path(path)?)
+        .map(drop)
+        .map_err(|error| error.error)
 }
 
 /// Writes `bytes` to a temporary file beside `path`, ready to be persisted
@@ -305,6 +393,7 @@ pub(crate) fn stage(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
+    let folder = long_path(folder).map_err(failed)?;
     let mut temp = NamedTempFile::new_in(folder).map_err(failed)?;
     temp.write_all(bytes).map_err(failed)?;
     temp.as_file().sync_all().map_err(failed)?;
@@ -312,7 +401,7 @@ pub(crate) fn stage(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
 }
 
 /// `None` when the file does not exist.
-fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -326,7 +415,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
         })
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(value).map_err(|source| Error::Json {
         path: path.to_path_buf(),
         source,
@@ -335,24 +424,27 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 }
 
 fn load(entry: Entry) -> Listed {
-    let file = entry.dir.join(SERVER_FILE);
-    let reason = match read_json::<ServerConfig>(&file) {
-        Ok(Some(mut config)) => {
-            // The list decides the id, so update, forget and trash find it.
-            config.id = entry.id;
-            return Listed::Ok(Server {
-                dir: entry.dir,
-                config,
-            });
-        }
-        Ok(None) => format!("{} is missing", file.display()),
-        Err(error) => error.to_string(),
-    };
-    Listed::Broken {
-        id: entry.id,
-        dir: entry.dir,
-        reason,
+    let Entry { id, dir } = entry.clone();
+    match read_server(entry) {
+        Ok(server) => Listed::Ok(server),
+        Err(error) => Listed::Broken {
+            id,
+            dir,
+            reason: error.to_string(),
+        },
     }
+}
+
+fn read_server(entry: Entry) -> Result<Server> {
+    let file = entry.dir.join(SERVER_FILE);
+    let mut config: ServerConfig =
+        read_json(&file)?.ok_or_else(|| io_error(&file)(ErrorKind::NotFound.into()))?;
+    // The list decides the id, so update, forget and trash find it.
+    config.id = entry.id;
+    Ok(Server {
+        dir: entry.dir,
+        config,
+    })
 }
 
 fn io_error(path: &Path) -> impl Fn(std::io::Error) -> Error + Copy {
@@ -574,6 +666,46 @@ mod tests {
     }
 
     #[test]
+    fn adopt_lists_a_folder_with_its_own_server_json() {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        let dir = resolved(&tmp).join("a");
+        std::fs::create_dir(&dir).unwrap();
+        assert!(matches!(store.adopt(&dir), Err(Error::Io { .. })));
+        write_config(&dir, &config("a")).unwrap();
+        let before = std::fs::read(dir.join("server.json")).unwrap();
+
+        let server = store.adopt(&dir).unwrap();
+
+        assert_eq!((server.dir, server.config), (dir.clone(), config("a")));
+        assert_eq!(std::fs::read(dir.join("server.json")).unwrap(), before);
+        assert_eq!(listed_ok(&Store::open(&paths).unwrap())[0].0, dir);
+    }
+
+    #[test]
+    fn adopt_refuses_what_add_refuses() {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        let listed = resolved(&tmp).join("outer").join("a");
+        store.add(&listed, &config("a")).unwrap();
+        let with_config = |dir: &Path, id: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            write_config(dir, &config(id)).unwrap();
+            store.adopt(dir)
+        };
+
+        let same_id = with_config(&tmp.path().join("b"), "a");
+        assert!(matches!(same_id, Err(Error::AlreadyListed(_))));
+        let same_dir = with_config(&listed, "b");
+        assert!(matches!(same_dir, Err(Error::AlreadyListed(_))));
+        let inside = with_config(&listed.join("sub"), "b");
+        assert!(matches!(inside, Err(Error::Nested { .. })));
+        let outside = with_config(&tmp.path().join("outer"), "b");
+        assert!(matches!(outside, Err(Error::Nested { .. })));
+        assert_eq!(store.servers().len(), 1);
+    }
+
+    #[test]
     fn update_rewrites_server_json() {
         let (tmp, paths) = sandbox();
         let store = Store::open(&paths).unwrap();
@@ -651,6 +783,7 @@ mod tests {
                 .recv_timeout(Duration::from_secs(5))
                 .map_err(|_| "the reader was blocked".into())
         });
+        let store = Arc::new(store);
         let dir = tmp.path().join("a");
         store.add(&dir, &config("a")).unwrap();
 
@@ -661,6 +794,7 @@ mod tests {
             assert!(matches!(store.forget("a"), Err(Error::Busy(_))));
             assert!(matches!(store.update(&config("a")), Err(Error::Busy(_))));
             assert!(matches!(store.trash("a"), Err(Error::Busy(_))));
+            assert!(matches!(store.reserve_run("a"), Err(Error::Busy(_))));
             let same_id = store.add(&tmp.path().join("b"), &config("a"));
             assert!(matches!(same_id, Err(Error::AlreadyListed(_))));
             let same_folder = store.add(&dir, &config("b"));
@@ -685,6 +819,38 @@ mod tests {
         let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.trash("a")));
         assert!(crashed.is_err());
         store.update(&config("a")).unwrap();
+        store.forget("a").unwrap();
+    }
+
+    #[test]
+    fn a_server_reserved_to_run_can_be_changed_but_not_removed() {
+        let (tmp, paths) = sandbox();
+        let mut store = Store::open(&paths).unwrap();
+        let calls = fake_recycle_bin(&mut store, true);
+        let store = Arc::new(store);
+        let dir = tmp.path().join("a");
+        store.add(&dir, &config("a")).unwrap();
+
+        let (server, reservation) = store.reserve_run("a").unwrap();
+        assert_eq!(server.config, config("a"));
+        for refused in [
+            store.forget("a"),
+            store.trash("a"),
+            store.reserve_run("a").map(drop),
+        ] {
+            assert!(
+                matches!(refused, Err(Error::AlreadyRunning(_))),
+                "{refused:?}"
+            );
+        }
+        store.update(&config("a")).unwrap();
+        assert!(calls.lock().unwrap().is_empty());
+        drop(reservation);
+
+        // One that cannot be read is not kept.
+        std::fs::write(dir.join("server.json"), "{").unwrap();
+        let broken = store.reserve_run("a").map(drop);
+        assert!(matches!(broken, Err(Error::Json { .. })), "{broken:?}");
         store.forget("a").unwrap();
     }
 
@@ -1031,6 +1197,20 @@ mod tests {
             assert!(
                 matches!(Store::open(&paths), Err(Error::Json { .. })),
                 "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_atomic_takes_long_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("a".repeat(120)).join("b".repeat(120));
+        std::fs::create_dir_all(&dir).unwrap();
+        for text in ["first", "second"] {
+            write_atomic(&dir.join("server.json"), text.as_bytes()).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(dir.join("server.json")).unwrap(),
+                text
             );
         }
     }

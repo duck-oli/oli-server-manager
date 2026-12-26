@@ -1,0 +1,349 @@
+//! Running servers: starting, stopping and watching them.
+//!
+//! No server is ever ended by the app on its own. Only `kill` and `kill_orphan` do
+//! that, and what they end is the process that was meant.
+
+mod args;
+mod console;
+mod preflight;
+mod process;
+mod slot;
+
+use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
+
+use futures_util::future::join_all;
+use tokio::sync::{broadcast, watch};
+use tokio_util::sync::CancellationToken;
+
+use crate::java::{JavaNeed, own_environment, resolve};
+use crate::model::{JavaChoice, Server};
+use crate::{CoreCtx, Error, Result};
+
+use preflight::{Inspected, can_start_in, inspect, is_free};
+use process::{Process, Record, Records, time};
+use slot::{Claim, Preparation, Shared, Slot};
+
+pub use args::{command_line, split_args};
+pub use console::{ConsoleLine, Level};
+pub use preflight::Problem;
+
+const RECORD: &str = "run.json";
+const STOP_LIMIT: Duration = Duration::from_secs(60);
+/// How long a process that was ended from outside is waited for.
+const KILL_LIMIT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunState {
+    Stopped,
+    /// The process runs, but no one can join yet.
+    Starting {
+        since: SystemTime,
+    },
+    Running {
+        since: SystemTime,
+    },
+    Stopping {
+        since: SystemTime,
+        /// It takes longer than it should. The server is left to go on, and the
+        /// user may `kill` it.
+        overdue: bool,
+    },
+    Crashed {
+        code: Option<i32>,
+        /// What the server wrote about it, for the screen only: the path can hold
+        /// the user's name.
+        report: Option<PathBuf>,
+    },
+}
+
+/// Why a server was not started. Its state stays as it was.
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    /// What the user can do something about, all of it at once.
+    #[error("the server cannot be started as it is")]
+    Problems(Vec<Problem>),
+    #[error(transparent)]
+    Other(#[from] Error),
+}
+
+/// A server that an earlier run of the app started and that still runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Orphan {
+    pub server_id: String,
+    pub pid: u32,
+    pub started: SystemTime,
+}
+
+/// What tests replace.
+#[derive(Clone)]
+pub struct Options {
+    /// After how long a server that is to stop counts as overdue.
+    pub stop_limit: Duration,
+    /// The free memory of the PC in MB, `None` if it cannot be told.
+    pub free_memory_mb: Arc<dyn Fn() -> Option<u32> + Send + Sync>,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            stop_limit: STOP_LIMIT,
+            free_memory_mb: Arc::new(preflight::free_memory_mb),
+        }
+    }
+}
+
+/// Starts the servers and watches them. Dropping it leaves them running.
+///
+/// One supervisor has all servers of the app, whose record it alone writes.
+pub struct Supervisor {
+    ctx: CoreCtx,
+    free_memory_mb: Arc<dyn Fn() -> Option<u32> + Send + Sync>,
+    shared: Arc<Shared>,
+    slots: Mutex<HashMap<String, Arc<Slot>>>,
+}
+
+impl Supervisor {
+    pub fn new(ctx: CoreCtx) -> Arc<Supervisor> {
+        Supervisor::with_options(ctx, Options::default())
+    }
+
+    pub fn with_options(ctx: CoreCtx, options: Options) -> Arc<Supervisor> {
+        let records = Records::new(ctx.paths.state.join(RECORD));
+        Arc::new(Supervisor {
+            ctx,
+            free_memory_mb: options.free_memory_mb,
+            shared: Arc::new(Shared::new(records, options.stop_limit)),
+            slots: Mutex::default(),
+        })
+    }
+
+    /// Starts a server unless something is in the way, and returns once it is
+    /// `Starting`. That can take long: a Java that is missing is downloaded.
+    /// Until then `stop` and `kill`, and dropping this, give the start up.
+    pub async fn start(&self, id: &str, ignore_low_memory: bool) -> Result<(), StartError> {
+        let (server, reservation) = self.ctx.store.reserve_run(id)?;
+        let mut preparation = Preparation::new(self.slot(id), reservation);
+        let cancel = preparation.cancel.clone();
+        let (command, address) = cancel
+            .run_until_cancelled(self.prepare(&server, ignore_low_memory, &cancel))
+            .await
+            .ok_or(Error::Cancelled)??;
+        preparation.launch(command, &server.dir, address, ignore_low_memory)?;
+        Ok(())
+    }
+
+    /// Tells a server to stop and returns when its process has ended, however long
+    /// that takes. Letting go of this changes nothing for the server.
+    pub async fn stop(&self, id: &str) -> Result<()> {
+        self.slot(id).stop().await;
+        Ok(())
+    }
+
+    /// Stops a server, if it runs, and starts it. Too little memory that was
+    /// accepted for the run before is accepted again.
+    pub async fn restart(&self, id: &str) -> Result<(), StartError> {
+        let slot = self.slot(id);
+        let ignore_low_memory = slot.ignores_low_memory();
+        slot.stop().await;
+        self.start(id, ignore_low_memory).await
+    }
+
+    /// Ends a server at once, without letting it save. Its state changes as soon as
+    /// the process is gone.
+    pub fn kill(&self, id: &str) -> Result<()> {
+        self.slot(id).kill()
+    }
+
+    /// Types one line into the console of a server.
+    pub fn send(&self, id: &str, command: &str) -> Result<()> {
+        if command.chars().any(char::is_control) {
+            return Err(Error::BadValue {
+                key: "command".to_string(),
+                reason: "it has a line break or a control character",
+            });
+        }
+        self.slot(id).send(command)
+    }
+
+    pub fn state(&self, id: &str) -> watch::Receiver<RunState> {
+        self.slot(id).state()
+    }
+
+    /// The last lines of a server's console, and those to come. Someone who does
+    /// not keep up with them gets `Lagged` and can call this again.
+    pub fn console(&self, id: &str) -> (Vec<ConsoleLine>, broadcast::Receiver<ConsoleLine>) {
+        self.slot(id).console.read()
+    }
+
+    /// The ids of the servers that have a process, sorted.
+    pub fn running(&self) -> Vec<String> {
+        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        let live = slots.iter().filter(|(_, slot)| slot.is_live());
+        let mut ids: Vec<String> = live.map(|(id, _)| id.clone()).collect();
+        ids.sort();
+        ids
+    }
+
+    /// Stops all servers side by side, also those that are about to be started,
+    /// and returns when all have ended. None is killed.
+    pub async fn stop_all(&self) {
+        let slots: Vec<Arc<Slot>> = {
+            let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            slots.values().cloned().collect()
+        };
+        join_all(slots.iter().map(|slot| slot.stop())).await;
+    }
+
+    /// The servers that were left running when the app went away without stopping
+    /// them.
+    pub fn orphans(&self) -> Vec<Orphan> {
+        let left = self.left().into_iter();
+        left.map(|record| Orphan {
+            started: time(record.started),
+            server_id: record.server_id,
+            pid: record.pid,
+        })
+        .collect()
+    }
+
+    /// Ends the process of an orphan at once, without letting it save. If it has
+    /// ended already nothing happens, whoever has its number now.
+    pub fn kill_orphan(&self, o: &Orphan) -> Result<()> {
+        let failed = |source| Error::Io {
+            path: PathBuf::from("java.exe"),
+            source,
+        };
+        let Some(process) = Process::open(o.pid, true).map_err(failed)? else {
+            return Ok(());
+        };
+        let record = Record::of(&o.server_id, &process).map_err(failed)?;
+        if time(record.started) != o.started {
+            return Ok(());
+        }
+        if self.slot(&o.server_id).has(&record) {
+            return Err(Error::AlreadyRunning(o.server_id.clone()));
+        }
+        process.kill().map_err(failed)?;
+        if !process.wait(Some(KILL_LIMIT)) {
+            return Err(failed(io::ErrorKind::TimedOut.into()));
+        }
+        tracing::info!(server = %o.server_id, "ended a server that was left running");
+        self.shared.records.remove(&record);
+        Ok(())
+    }
+
+    /// The recorded processes that still run and are not watched.
+    fn left(&self) -> Vec<Record> {
+        let mut records = self.shared.records.alive();
+        records.retain(|record| !self.slot(&record.server_id).has(record));
+        records
+    }
+
+    fn slot(&self, id: &str) -> Arc<Slot> {
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        slots
+            .entry(id.to_string())
+            .or_insert_with(|| Arc::new(Slot::new(id, self.shared.clone())))
+            .clone()
+    }
+
+    /// Checks a server and gets its Java. Gives what starts it and where it will
+    /// listen.
+    async fn prepare(
+        &self,
+        server: &Server,
+        ignore_low_memory: bool,
+        cancel: &CancellationToken,
+    ) -> Result<(Command, Option<SocketAddr>), StartError> {
+        let config = &server.config;
+        if !can_start_in(&server.dir) {
+            return Err(Error::PathTooLong(server.dir.clone()).into());
+        }
+        let args = command_line(config, None)?;
+        // Two processes in one folder would damage the world.
+        if self.left().iter().any(|left| left.server_id == config.id) {
+            return Err(Error::AlreadyRunning(config.id.clone()).into());
+        }
+        let mut address = self.check(server, ignore_low_memory).await?;
+
+        let default = self.ctx.store.settings().java_vendor;
+        let exe = match (
+            &config.java,
+            resolve(&config.java, default, config.java_major),
+        ) {
+            (JavaChoice::Custom { path }, _) => path.clone(),
+            (_, vendor) => {
+                let vendor = vendor.unwrap_or(default);
+                let (java, major) = (&self.ctx.java, config.java_major);
+                match java.find(vendor, major, JavaNeed::Run) {
+                    Some(java) => java.exe,
+                    None => {
+                        let http = &self.ctx.http;
+                        let java = java
+                            .ensure(http, vendor, major, JavaNeed::Run, &|_, _| {}, cancel)
+                            .await?;
+                        // Much can have changed since.
+                        address = self.check(server, ignore_low_memory).await?;
+                        java.exe
+                    }
+                }
+            }
+        };
+        let mut command = Command::new(&exe);
+        own_environment(&mut command, &exe);
+        command.args(args);
+        Ok((command, address))
+    }
+
+    /// Finds everything that is in the way of a start, and keeps the port from the
+    /// other servers. Gives where the server will listen.
+    async fn check(
+        &self,
+        server: &Server,
+        ignore_low_memory: bool,
+    ) -> Result<Option<SocketAddr>, StartError> {
+        let config = &server.config;
+        let looked_at = server.clone();
+        let inspected = tokio::task::spawn_blocking(move || inspect(&looked_at)).await;
+        let Inspected {
+            mut problems,
+            address,
+        } = inspected.map_err(|error| Error::Io {
+            path: PathBuf::new(),
+            source: io::Error::other(error),
+        })??;
+
+        // A place that was noted before may not be the one it will use.
+        self.shared.release(&config.id);
+        if let Some(address) = address {
+            let port = address.port();
+            let claim = Claim {
+                name: config.name.clone(),
+                address,
+            };
+            match self.shared.claim(&config.id, claim) {
+                Err(server) => problems.push(Problem::PortUsedBy { port, server }),
+                Ok(()) if !is_free(address) => problems.push(Problem::PortBusy { port }),
+                Ok(()) => {}
+            }
+        }
+        let need_mb = config.memory_mb;
+        if !ignore_low_memory
+            && let Some(free_mb) = (self.free_memory_mb)()
+            && free_mb < need_mb
+        {
+            problems.push(Problem::LowMemory { need_mb, free_mb });
+        }
+        if problems.is_empty() {
+            Ok(address)
+        } else {
+            Err(StartError::Problems(problems))
+        }
+    }
+}

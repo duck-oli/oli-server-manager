@@ -46,6 +46,12 @@ pub enum Error {
     /// The server is being moved to the Recycle Bin.
     #[error("server {0} is being moved to the Recycle Bin")]
     Busy(String),
+    /// The server runs, or is about to, so it can be neither started nor removed.
+    #[error("server {0} is running")]
+    AlreadyRunning(String),
+    /// There is no process of the server to talk to or to end.
+    #[error("server {0} is not running")]
+    NotRunning(String),
     /// The folder could not be moved to the Recycle Bin.
     #[error("cannot move {path} to the Recycle Bin: {reason}")]
     Trash { path: PathBuf, reason: String },
@@ -140,6 +146,30 @@ pub enum Error {
     /// A folder cannot be copied into itself.
     #[error("{name} cannot be copied into itself")]
     IntoItself { name: String },
+    /// A server cannot be made without the user's own yes to the EULA.
+    #[error("the Minecraft EULA was not accepted")]
+    EulaNotAccepted,
+    /// Nothing can be made in the folder chosen for new servers.
+    #[error("cannot write to the folder {0}")]
+    FolderNotWritable(PathBuf),
+    /// A server in this folder would have a path Windows cannot start programs in.
+    #[error("the path of the folder {0} is too long")]
+    PathTooLong(PathBuf),
+    /// A folder shared by all accounts of the PC cannot be trusted: another
+    /// account owns it or may change it, or it is a link.
+    #[error("other accounts of this PC may be able to change {0}")]
+    UnsafeFolder(PathBuf),
+    /// The program that sets up a server ended with an error.
+    #[error("the installer failed with code {code}")]
+    InstallerFailed {
+        code: i32,
+        /// The last lines it printed, for the screen only: they can hold the
+        /// user's name.
+        tail: Vec<String>,
+    },
+    /// An installer ended well but left no server that can be started.
+    #[error("the installer left nothing to start")]
+    NothingToStart,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
