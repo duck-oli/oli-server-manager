@@ -1,0 +1,132 @@
+use gpui_kit::{
+    Bounds, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Role, SharedString,
+    Size, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, WindowBounds,
+    WindowControlArea, WindowOptions, component::TitleBar, div, prelude::FluentBuilder as _,
+};
+
+use crate::{
+    icons::{WINDOW_CLOSE, WINDOW_MAXIMIZE, WINDOW_MINIMIZE, WINDOW_RESTORE, svg_icon},
+    tokens::{StyledText as _, color, size, text},
+};
+
+const GROUP: &str = "window-button";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowButtons {
+    All,
+    /// For a window of fixed size.
+    NoMaximize,
+}
+
+/// Options for a window that draws [`title_bar`] itself.
+pub fn window_options(bounds: Bounds<Pixels>, min_size: Option<Size<Pixels>>) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: min_size,
+        ..TitleBar::window_options()
+    }
+}
+
+/// The app's own title bar. It has no background: put it on the color that
+/// it should continue.
+pub fn title_bar(
+    title: SharedString,
+    controls: WindowButtons,
+    window: &Window,
+) -> impl IntoElement + use<> {
+    title_bar_in(
+        title,
+        controls,
+        window.is_maximized(),
+        window.is_window_active(),
+    )
+}
+
+/// [`title_bar`] for a window in a given state.
+///
+/// Windows itself moves the window, answers a double click and shows the
+/// snap layouts, because every part names its control area.
+#[doc(hidden)]
+pub fn title_bar_in(
+    title: SharedString,
+    controls: WindowButtons,
+    maximized: bool,
+    active: bool,
+) -> impl IntoElement + use<> {
+    let button = |id: &'static str, name: &'static str, icon, area| {
+        let close = area == WindowControlArea::Close;
+        let (hover, mark) = if close {
+            (color::CLOSE, color::ON_ACCENT)
+        } else {
+            (color::OVER, color::TEXT)
+        };
+        div()
+            .id(id)
+            .test_support()
+            .role(Role::Button)
+            .aria_label(name)
+            .group(GROUP)
+            .window_control_area(area)
+            .w(size::WINDOW_BUTTON)
+            .h_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(move |style| style.bg(hover))
+            .child(
+                svg_icon(
+                    icon,
+                    size::WINDOW_ICON,
+                    if active { color::TEXT } else { color::FAINT },
+                )
+                .group_hover(GROUP, move |style| style.text_color(mark)),
+            )
+    };
+    let (zoom_name, zoom_icon) = if maximized {
+        ("이전 크기로 복원", WINDOW_RESTORE)
+    } else {
+        ("최대화", WINDOW_MAXIMIZE)
+    };
+
+    div()
+        .id("title-bar")
+        .test_support()
+        .w_full()
+        .h(size::TITLE_BAR)
+        .flex_none()
+        .flex()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .pl(size::TITLE_BAR_PAD)
+                .flex()
+                .items_center()
+                .window_control_area(WindowControlArea::Drag)
+                .text(text::CAPTION)
+                .text_color(if active { color::DIM } else { color::FAINT })
+                .child(div().truncate().child(title)),
+        )
+        .child(button(
+            "window-minimize",
+            "최소화",
+            WINDOW_MINIMIZE,
+            WindowControlArea::Min,
+        ))
+        .when(controls == WindowButtons::All, |bar| {
+            bar.child(button(
+                "window-maximize",
+                zoom_name,
+                zoom_icon,
+                WindowControlArea::Max,
+            ))
+        })
+        .child(button(
+            "window-close",
+            "닫기",
+            WINDOW_CLOSE,
+            WindowControlArea::Close,
+        ))
+}

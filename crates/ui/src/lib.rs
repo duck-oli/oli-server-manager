@@ -1,0 +1,37 @@
+//! Colors, fonts and controls of `DESIGN.md`, on top of `gpui-kit`.
+//!
+//! Screens use the names in [`tokens`] and the controls below; they never
+//! write a color, a text size or a corner radius themselves.
+
+use gpui_kit::App;
+
+pub mod bar;
+pub mod controls;
+pub mod fields;
+pub mod fonts;
+pub mod icons;
+pub mod overlay;
+pub mod ring;
+pub mod theme;
+pub mod title_bar;
+pub mod tokens;
+
+pub use bar::{progress_bar, split_bar};
+pub use controls::{
+    Badge, BtnStyle, Dot, SliderState, TabItem, breadcrumb, button, card, icon_button, nav_item,
+    nav_menu, radio_rows, segmented, slider, status_dot, switch, tabs,
+};
+pub use fields::{InputState, Surface, number_input, select, text_input};
+pub use icons::{IconName, assets, icon};
+pub use overlay::{dialog, popover, toast};
+pub use ring::{RingArc, RingState, progress_ring, ring_arc};
+pub use title_bar::{WindowButtons, title_bar, title_bar_in, window_options};
+
+/// Starts `gpui-kit` with the app's colors and fonts. Call it once, before
+/// the first window.
+pub fn init(cx: &mut App) {
+    gpui_kit::init(cx);
+    fonts::load(cx);
+    theme::apply(cx);
+    overlay::init(cx);
+}

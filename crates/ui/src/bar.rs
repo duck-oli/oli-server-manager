@@ -1,0 +1,200 @@
+use gpui_kit::{
+    App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, Rgba,
+    Role, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
+    base::{Progress, Transition, transition},
+    div,
+    prelude::FluentBuilder as _,
+    relative,
+};
+
+use crate::tokens::{StyledText as _, color, motion, radius, size, text};
+
+/// Between 0 and 1. Nothing done of nothing (NaN) is 0.
+pub(crate) fn part_of_one(fraction: f32) -> f32 {
+    if fraction.is_nan() {
+        0.
+    } else {
+        fraction.clamp(0., 1.)
+    }
+}
+
+#[derive(IntoElement)]
+pub struct ProgressBar {
+    id: ElementId,
+    fraction: f32,
+    name: SharedString,
+    empty: Rgba,
+}
+
+/// How full something is, from 0 to 1. `name` is read aloud and holds both
+/// numbers, such as "접속자 4 / 20"; show them next to the bar as well.
+pub fn progress_bar(fraction: f32, name: SharedString) -> ProgressBar {
+    ProgressBar {
+        id: "progress-bar".into(),
+        fraction,
+        name,
+        empty: color::RAISED,
+    }
+}
+
+impl ProgressBar {
+    /// Needed when a parent holds more than one bar.
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = id.into();
+        self
+    }
+
+    /// For a bar in a popup, whose background is that of the empty part.
+    pub fn on_raised(mut self) -> Self {
+        self.empty = color::OVER;
+        self
+    }
+}
+
+impl RenderOnce for ProgressBar {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let fraction = part_of_one(self.fraction);
+        let shown = transition(
+            (self.id.clone(), "fill"),
+            fraction,
+            Transition::new(motion::QUICK).ease(|t| t),
+            window,
+            cx,
+        );
+        Progress::new(self.id)
+            .value(fraction * 100.)
+            .accessibility_label(self.name)
+            .w_full()
+            .h(size::BAR)
+            .flex_none()
+            .rounded(radius::BAR)
+            .bg(self.empty)
+            .when(shown > 0., |this| {
+                this.child(
+                    div()
+                        .h_full()
+                        .w(relative(shown))
+                        .rounded(radius::BAR)
+                        .bg(color::BAR),
+                )
+            })
+    }
+}
+
+type Piece = (u64, SharedString);
+
+/// Largest first. What does not get a color of its own is added up at the
+/// end.
+#[doc(hidden)]
+pub fn split_pieces(parts: &[Piece]) -> Vec<Piece> {
+    let mut pieces = parts.to_vec();
+    pieces.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+    let last = color::SPLIT.len() - 1;
+    if pieces.len() > color::SPLIT.len() {
+        let rest = pieces.split_off(last);
+        let bytes = rest.iter().map(|(bytes, _)| bytes).sum();
+        pieces.push((bytes, "나머지".into()));
+    }
+    pieces
+}
+
+/// Bytes as "310 MB" or "1.9 GB".
+pub fn format_size(bytes: u64) -> String {
+    const MB: f64 = 1024. * 1024.;
+    let mb = bytes as f64 / MB;
+    if bytes > 0 && mb < 1. {
+        "1 MB 미만".into()
+    } else if mb.round() < 1024. {
+        format!("{mb:.0} MB")
+    } else {
+        format!("{:.1} GB", mb / 1024.)
+    }
+}
+
+#[derive(IntoElement)]
+pub struct SplitBar {
+    pieces: Vec<Piece>,
+}
+
+/// What a folder's size is made of: a bar, and below it every part with its
+/// name and size. `parts` are bytes and names in any order.
+pub fn split_bar(parts: &[(u64, SharedString)]) -> SplitBar {
+    SplitBar {
+        pieces: split_pieces(parts),
+    }
+}
+
+impl RenderOnce for SplitBar {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let total: u64 = self.pieces.iter().map(|(bytes, _)| bytes).sum();
+        let name = self
+            .pieces
+            .iter()
+            .map(|(bytes, name)| format!("{name} {}", format_size(*bytes)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let filled = self.pieces.iter().filter(|(bytes, _)| *bytes > 0).count();
+
+        div()
+            .w_full()
+            .child(
+                div()
+                    .id("split-bar")
+                    .test_support()
+                    .role(Role::Image)
+                    .aria_label(name)
+                    .w_full()
+                    .h(size::SPLIT)
+                    .flex()
+                    .gap(size::SPLIT_GAP)
+                    .children(self.pieces.iter().take(filled).enumerate().map(
+                        |(ix, (bytes, _))| {
+                            div()
+                                .id(("split-piece", ix))
+                                .test_support()
+                                .h_full()
+                                .flex_basis(gpui_kit::Pixels::ZERO)
+                                .flex_grow((*bytes as f64 / total as f64) as f32)
+                                .min_w(size::SPLIT_MIN)
+                                .bg(color::SPLIT[ix])
+                                .when(ix == 0, |this| this.rounded_l(radius::SPLIT))
+                                .when(ix + 1 == filled, |this| this.rounded_r(radius::SPLIT))
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .mt(size::SPLIT_LIST_TOP)
+                    .flex()
+                    .flex_col()
+                    .gap(size::SPLIT_LIST_GAP)
+                    .text(text::BODY)
+                    .children(
+                        self.pieces
+                            .into_iter()
+                            .enumerate()
+                            .map(|(ix, (bytes, name))| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(size::CONTROL_GAP)
+                                    .child(
+                                        div()
+                                            .size(size::DOT)
+                                            .flex_none()
+                                            .rounded(radius::ROUND)
+                                            .bg(color::SPLIT[ix]),
+                                    )
+                                    .child(div().flex_1().min_w_0().truncate().child(name))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .tabular()
+                                            .text_color(color::DIM)
+                                            .child(format_size(bytes)),
+                                    )
+                            }),
+                    ),
+            )
+    }
+}
