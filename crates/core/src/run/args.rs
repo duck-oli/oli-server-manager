@@ -29,7 +29,8 @@ pub fn command_line(cfg: &ServerConfig, agent: Option<&str>) -> Result<Vec<Strin
     let mut launch = launch_args(&cfg.launch)?;
     // Argument files before the one with the program, such as Forge's
     // `user_jvm_args.txt`, may name a memory of their own: ours comes after them,
-    // so that it counts. A jar is started from two words, which stay together.
+    // so that it counts. So do all the other options that are set in this app, on
+    // purpose. A jar is started from two words, which stay together.
     let first = match &cfg.launch {
         LaunchSpec::ArgFiles { files } => files.len().saturating_sub(1),
         LaunchSpec::Jar { .. } => 0,

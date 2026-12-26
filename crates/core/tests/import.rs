@@ -457,6 +457,14 @@ fn assert_only_new(dir: &Path, before: &Snapshot, new: &[&str]) {
     assert_eq!(added, new);
 }
 
+/// The folder as a share of this PC names it, where Windows lets a test read it
+/// so.
+fn share(dir: &Path) -> Option<PathBuf> {
+    let text = dir.to_str().unwrap();
+    let share = PathBuf::from(format!(r"\\localhost\{}${}", &text[..1], &text[2..]));
+    share.is_dir().then_some(share)
+}
+
 fn junction(link: &Path, to: &Path) {
     // `mklink` takes a `/` for the start of an option.
     let plain = |path: &Path| path.components().collect::<PathBuf>();
@@ -466,6 +474,23 @@ fn junction(link: &Path, to: &Path) {
         .output()
         .unwrap();
     assert!(made.status.success(), "{made:?}");
+}
+
+/// How often the server was asked for `wanted`.
+async fn asked_for(server: &MockServer, wanted: &str) -> usize {
+    let requests = server.received_requests().await.unwrap();
+    requests.iter().filter(|r| r.url.path() == wanted).count()
+}
+
+/// Waits, for a while, until the server is asked for `wanted` once more.
+async fn asked_again(server: &MockServer, wanted: &str, before: usize) {
+    for _ in 0..2000 {
+        if asked_for(server, wanted).await > before {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("no request for {wanted} came");
 }
 
 async fn until(mut done: impl FnMut() -> bool) {
@@ -1092,9 +1117,7 @@ async fn unsuitable_folders_are_refused() {
 
     // As a share of this PC, where Windows lets the test read it so.
     let desktop = home.join("Desktop");
-    let text = desktop.to_str().unwrap();
-    let share = PathBuf::from(format!(r"\\localhost\{}${}", &text[..1], &text[2..]));
-    if share.is_dir() {
+    if let Some(share) = share(&desktop) {
         let found = inspect(&paths, &world.ctx.store, &share);
         assert!(
             matches!(found, Err(Error::UnsuitableFolder(_))),
@@ -1263,14 +1286,9 @@ async fn failed_import_leaves_the_folder_alone() {
     std::fs::rename(&other_java, world.paths.java.join("aside")).unwrap();
     let cancel = CancellationToken::new();
     let (tx, _rx) = mpsc::unbounded_channel();
+    let before_asked = asked_for(&world.server, "/all.json").await;
     let asked = async {
-        let start = world.server.received_requests().await.unwrap().len();
-        loop {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            if world.server.received_requests().await.unwrap().len() > start {
-                break;
-            }
-        }
+        asked_again(&world.server, "/all.json", before_asked).await;
         cancel.cancel();
     };
     let running = import(&world.ctx, req.clone(), tx, cancel.clone());
@@ -1365,6 +1383,39 @@ async fn java_comes_from_the_jar_or_the_version() {
     );
     let mut req = request(&dir, jar_launch("fabric-server-launch.jar"));
     req.kind = ServerKind::Fabric;
+    let added = world.import(req).await.0.unwrap();
+    assert_eq!(added.config.java_major, 17);
+}
+
+/// A jar in a folder below is not one that is offered, and is still read.
+#[tokio::test]
+async fn java_comes_from_the_launch_jar_wherever_it_is() {
+    let world = World::new().await;
+    let jar = paperclip("paper", GAME, 17);
+    let dir = world.folder("below", &[("bin/server.jar", &jar)]);
+
+    let added = world
+        .import(request(&dir, jar_launch("bin/server.jar")))
+        .await
+        .0
+        .unwrap();
+
+    assert_eq!(added.config.java_major, 17);
+}
+
+#[tokio::test]
+async fn arclight_keeps_the_java_of_its_jar() {
+    let world = World::new().await;
+    let arclight = jar(
+        "io.izzel.arclight.server.Launcher",
+        &[("Implementation-Version", "arclight-26.4.1-1.0.0")],
+        &[("version.json", &version_json(GAME, 17))],
+    );
+    let dir = world.folder("a", &[("arclight.jar", &arclight)]);
+
+    assert_eq!(world.found(&dir).java_major, Some(17));
+    let mut req = request(&dir, jar_launch("arclight.jar"));
+    req.kind = ServerKind::Arclight;
     let added = world.import(req).await.0.unwrap();
     assert_eq!(added.config.java_major, 17);
 }
@@ -1547,4 +1598,166 @@ async fn an_import_is_a_job() {
     assert!(matches!(view.state, JobState::Cancelled), "{view:?}");
     assert!(!other.join("server.json").exists());
     assert_eq!(world.listed().len(), 1);
+}
+
+#[tokio::test]
+async fn a_share_of_a_listed_folder_is_that_folder() {
+    let world = World::new().await;
+    let (dir, req) = paper_folder(&world, "outer/server");
+    let Some(shared) = share(&dir) else { return };
+
+    // Listed by one spelling and asked for by the other, and the other way round.
+    for (listed, other) in [(&dir, &shared), (&shared, &dir)] {
+        let mut first = req.clone();
+        first.dir = listed.clone();
+        let added = world.import(first).await.0.unwrap();
+        let written = std::fs::read(dir.join("server.json")).unwrap();
+
+        let found = world.inspect(other);
+        assert!(matches!(found, Err(Error::AlreadyListed(_))), "{found:?}");
+        let mut again = req.clone();
+        again.dir = other.clone();
+        let refused = world.import(again).await.0;
+        assert!(
+            matches!(refused, Err(Error::AlreadyListed(_))),
+            "{refused:?}"
+        );
+        let refused = world.ctx.store.relist(other);
+        assert!(
+            matches!(refused, Err(Error::AlreadyListed(_))),
+            "{refused:?}"
+        );
+        let refused = world.ctx.store.add(other, &added.config);
+        assert!(
+            matches!(refused, Err(Error::AlreadyListed(_))),
+            "{refused:?}"
+        );
+        assert_eq!(std::fs::read(dir.join("server.json")).unwrap(), written);
+
+        // What is in it, and what holds it.
+        for near in [other.join("inner"), other.parent().unwrap().to_path_buf()] {
+            put(&near, &[("server.properties", b"")]);
+            let found = world.inspect(&near);
+            assert!(
+                matches!(found, Err(Error::Nested { .. })),
+                "{near:?}: {found:?}"
+            );
+            std::fs::remove_file(near.join("server.properties")).unwrap();
+        }
+        assert_eq!(world.listed().len(), 1);
+        world.ctx.store.forget(&added.config.id).unwrap();
+        std::fs::remove_file(dir.join("server.json")).unwrap();
+    }
+}
+
+/// Nothing is known of what such a `server.json` says, so it is neither taken for
+/// ours nor put aside as broken.
+#[tokio::test]
+async fn a_saved_config_that_cannot_be_read_is_left_alone() {
+    let world = World::new().await;
+    let outside = world.folder("outside", &[]);
+    for case in ["large", "held", "folder", "link"] {
+        let (dir, req) = paper_folder(&world, case);
+        // Would be written before the list.
+        std::fs::write(dir.join("eula.txt"), "eula=false\n").unwrap();
+        let file = dir.join("server.json");
+        let mut held = None;
+        match case {
+            "large" | "held" => {
+                let mut saved = serde_json::to_value(ServerConfig {
+                    schema: 1,
+                    id: "saved".to_string(),
+                    name: "a".to_string(),
+                    kind: ServerKind::Paper,
+                    loader: None,
+                    game: GAME.to_string(),
+                    build: "91".to_string(),
+                    java: JavaChoice::Auto,
+                    java_major: 25,
+                    memory_mb: 4096,
+                    jvm_args: String::new(),
+                    launch: jar_launch("paper.jar"),
+                    color: 0,
+                    settings_ready: false,
+                })
+                .unwrap();
+                if case == "large" {
+                    saved["later"] = "a".repeat(2 << 20).into();
+                }
+                std::fs::write(&file, saved.to_string()).unwrap();
+            }
+            "folder" => std::fs::create_dir(&file).unwrap(),
+            _ => junction(&file, &outside),
+        }
+        let before = snapshot(&dir);
+        if case == "held" {
+            use std::os::windows::fs::OpenOptionsExt;
+            let options = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&file);
+            held = Some(options.unwrap());
+        }
+
+        let found = world.inspect(&dir);
+        assert!(found.is_err(), "{case}: {found:?}");
+        let added = world.import(req).await.0;
+        assert!(added.is_err(), "{case}: {added:?}");
+        let relisted = world.ctx.store.relist(&dir);
+        assert!(relisted.is_err(), "{case}: {relisted:?}");
+
+        drop(held);
+        assert_eq!(snapshot(&dir), before, "{case}");
+        assert_eq!(world.listed(), [], "{case}");
+    }
+}
+
+/// The libraries of a build that was taken out, or a script of someone's own,
+/// must not come before a server that is there.
+#[tokio::test]
+async fn an_argument_file_that_says_nothing_comes_last() {
+    let world = World::new().await;
+    let long = "neoforged ".repeat(200_000);
+    for (name, content) in [("empty", ""), ("other", "-jar app.jar"), ("long", &long)] {
+        let library = "net/neoforged/neoforge/21.1.268";
+        let (dir, args) = forge_like(&world, name, library, content);
+        put(&dir, &[("server.jar", &vanilla(GAME, 25))]);
+
+        let found = world.found(&dir);
+
+        assert_eq!(found.kind, Some(ServerKind::Vanilla), "{name}: {found:?}");
+        assert_eq!(
+            found.launch,
+            [jar_launch("server.jar"), arg_launch(&args)],
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn relist_refuses_a_folder_too_long_to_start_in() {
+    let world = World::new().await;
+    let (dir, req) = paper_folder(&world, "a");
+    world.import(req).await.0.unwrap();
+    let saved = std::fs::read(dir.join("server.json")).unwrap();
+    let mut long = world.root();
+    while long.as_os_str().len() < 260 {
+        long.push("d".repeat(60));
+    }
+    let long = PathBuf::from(format!(r"\\?\{}", long.display()));
+    put(&long, &[("server.json", &saved)]);
+
+    // A copy, whose id would be written anew.
+    let copied = world.ctx.store.relist(&long);
+    assert!(matches!(copied, Err(Error::PathTooLong(_))), "{copied:?}");
+    // And one that would only be listed.
+    world
+        .ctx
+        .store
+        .forget(&world.listed()[0].config.id)
+        .unwrap();
+    let listed = world.ctx.store.relist(&long);
+    assert!(matches!(listed, Err(Error::PathTooLong(_))), "{listed:?}");
+    assert_eq!(std::fs::read(long.join("server.json")).unwrap(), saved);
+    assert_eq!(world.listed(), []);
 }

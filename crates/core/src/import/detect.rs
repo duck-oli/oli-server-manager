@@ -4,12 +4,14 @@
 //!
 //! The marks are those of the publishers' own files.
 
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fs::{File, Metadata, OpenOptions};
-use std::io::{self, Read, Seek};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use serde_json::Value;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -19,10 +21,10 @@ use zip::ZipArchive;
 
 use crate::config::Properties;
 use crate::files::handles::is_link;
-use crate::install::{detect_launch, relative};
+use crate::install::{relative, script_args};
 use crate::model::{ArclightLoader, LaunchSpec, ServerKind};
 use crate::paths::is_file_name;
-use crate::provider::{LaunchDetect, neoforge_game};
+use crate::provider::neoforge_game;
 
 /// The largest text read from a folder or a jar, such as a `version.json` or a
 /// file of arguments.
@@ -37,6 +39,8 @@ const MAX_ENTRIES: usize = 100_000;
 const MAX_LISTED: usize = 4096;
 /// The most jars that are looked into.
 const MAX_JARS: usize = 64;
+/// The most that is read of all the jars of a folder together.
+const JAR_BUDGET: u64 = 2 << 30;
 /// The longest version or build that is taken from a file.
 const MAX_VERSION: usize = 64;
 /// Where Forge and NeoForge put the arguments of each of their builds.
@@ -46,6 +50,26 @@ const LIBRARIES: [(&str, ServerKind); 3] = [
     ("libraries/net/neoforged/forge", ServerKind::NeoForge),
     ("libraries/net/minecraftforge/forge", ServerKind::Forge),
 ];
+
+/// What may still be read of the jars of one folder.
+#[derive(Clone)]
+pub(super) struct Budget(Rc<Cell<u64>>);
+
+impl Budget {
+    fn new(bytes: u64) -> Budget {
+        Budget(Rc::new(Cell::new(bytes)))
+    }
+
+    fn left(&self) -> u64 {
+        self.0.get()
+    }
+}
+
+impl Default for Budget {
+    fn default() -> Budget {
+        Budget::new(JAR_BUDGET)
+    }
+}
 
 /// How likely something is the server of its folder, the most likely first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -151,16 +175,25 @@ fn open(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// All of `from`, or `None` if it is longer than `limit` or cannot be read.
-fn read_up_to(from: impl Read, limit: u64) -> Option<Vec<u8>> {
+/// All of `from`, if it is no longer than `limit`.
+fn read_up_to(from: impl Read, limit: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    from.take(limit + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 <= limit).then_some(bytes)
+    from.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    Ok(bytes)
+}
+
+/// All of the file at `path`, itself and not what a link there leads to, if it is
+/// no longer than `limit`.
+pub(super) fn read_whole(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    read_up_to(open(path)?, limit)
 }
 
 /// The file at `relative` below `root`, if it is one of at most `limit` bytes.
 pub(super) fn read_small(root: &Path, relative: &str, limit: u64) -> Option<Vec<u8>> {
-    read_up_to(open(&plain_file(root, relative)?).ok()?, limit)
+    read_whole(&plain_file(root, relative)?, limit).ok()
 }
 
 /// The names in the folder at `relative` below `root`, sorted.
@@ -213,13 +246,48 @@ fn claims_too_many(mut file: impl Read, length: u64) -> io::Result<bool> {
     }
 }
 
-type Jar = ZipArchive<File>;
+/// A jar's file, of which no more is read than the budget has.
+struct Metered {
+    file: File,
+    budget: Budget,
+}
 
-/// `None` for what is no zip, or not one to look into.
-fn open_jar(path: &Path) -> Option<Jar> {
-    let mut file = open(path).ok()?;
+impl Read for Metered {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let left = self.budget.left();
+        if left == 0 && !buffer.is_empty() {
+            return Err(io::Error::other("enough was read of the jars"));
+        }
+        let most = buffer
+            .len()
+            .min(usize::try_from(left).unwrap_or(usize::MAX));
+        let read = self.file.read(&mut buffer[..most])?;
+        self.budget.0.set(left - read as u64);
+        Ok(read)
+    }
+}
+
+impl Seek for Metered {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.file.seek(to)
+    }
+}
+
+type Jar = ZipArchive<Metered>;
+
+/// `None` for what is no zip, or not one to look into. One that is longer than
+/// what may still be read is not: all of it is read here.
+fn open_jar(path: &Path, budget: &Budget) -> Option<Jar> {
+    let file = open(path).ok()?;
     let length = file.metadata().ok()?.len();
-    if length > MAX_JAR || claims_too_many(&mut file, length).ok()? {
+    if length > MAX_JAR || length > budget.left() {
+        return None;
+    }
+    let mut file = Metered {
+        file,
+        budget: budget.clone(),
+    };
+    if claims_too_many(&mut file, length).ok()? {
         return None;
     }
     file.rewind().ok()?;
@@ -229,7 +297,7 @@ fn open_jar(path: &Path) -> Option<Jar> {
 /// The text of an entry that is not too long.
 fn entry_text(jar: &mut Jar, name: &str) -> Option<String> {
     let entry = jar.by_name(name).ok()?;
-    let bytes = read_up_to(entry, MAX_TEXT)?;
+    let bytes = read_up_to(entry, MAX_TEXT).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -341,7 +409,9 @@ fn classify(dir: &Path, name: &str, jar: &mut Jar) -> Option<Facts> {
     ];
 
     let facts = match main {
-        "io.izzel.arclight.server.Launcher" => arclight(jar, attribute("Implementation-Version")),
+        "io.izzel.arclight.server.Launcher" => {
+            arclight(jar, attribute("Implementation-Version"), java)
+        }
         "net.fabricmc.installer.ServerLauncher" => {
             let install = entry_text(jar, "install.properties")
                 .map(|text| Properties::parse(text.as_bytes()));
@@ -455,7 +525,7 @@ fn forge_jar(
 
 /// Which loader an Arclight jar is for is told by the services it offers. Its
 /// installer's notes name all loaders alike.
-fn arclight(jar: &mut Jar, implementation: Option<&str>) -> Facts {
+fn arclight(jar: &mut Jar, implementation: Option<&str>, java: Option<u32>) -> Facts {
     let loaders = [
         ("net.neoforged.", "neoforge", ArclightLoader::NeoForge),
         ("net.minecraftforge.", "forge", ArclightLoader::Forge),
@@ -485,7 +555,7 @@ fn arclight(jar: &mut Jar, implementation: Option<&str>) -> Facts {
         loader,
         game,
         build,
-        java: None,
+        java,
     }
 }
 
@@ -595,10 +665,8 @@ fn arg_facts(dir: &Path, files: &[String]) -> Facts {
         let (_, kind) = LIBRARIES.into_iter().find(|(known, _)| *known == root)?;
         (name == "win_args.txt").then_some((file, root, kind, build))
     });
-    let mut facts = Facts {
-        rank: Rank::ArgFiles,
-        ..Facts::unknown()
-    };
+    // Unless they say what they are of, it is not known to be a server.
+    let mut facts = Facts::unknown();
     let Some((file, root, kind, build)) = build else {
         return facts;
     };
@@ -611,6 +679,7 @@ fn arg_facts(dir: &Path, files: &[String]) -> Facts {
     if !agrees {
         return facts;
     }
+    facts.rank = Rank::ArgFiles;
     facts.kind = Some(kind);
     if root.ends_with("/neoforge") {
         facts.game = neoforge_game(build);
@@ -642,8 +711,13 @@ fn arg_candidates(dir: &Path) -> Vec<Candidate> {
             found.push(candidate);
         }
     };
-    if read_small(dir, "run.bat", MAX_SCRIPT).is_some()
-        && let Ok(LaunchSpec::ArgFiles { files }) = detect_launch(dir, &LaunchDetect::ForgeLike)
+    let script = read_small(dir, "run.bat", MAX_SCRIPT).unwrap_or_default();
+    let script = String::from_utf8_lossy(&script);
+    let named: Option<Vec<String>> = script_args(&script).and_then(|files| {
+        let files = files.into_iter();
+        files.map(|file| relative(file, "run.bat").ok()).collect()
+    });
+    if let Some(files) = named
         && startable(dir, &files)
     {
         add(&mut found, files, true);
@@ -677,7 +751,7 @@ fn numbers(version: &Option<String>) -> Vec<u64> {
 
 /// Everything in the server folder `dir` that could be started, the most likely
 /// first.
-pub(super) fn scan(dir: &Path) -> Vec<Candidate> {
+pub(super) fn scan(dir: &Path, budget: &Budget) -> Vec<Candidate> {
     let mut found = arg_candidates(dir);
     let jars = names(dir, "")
         .into_iter()
@@ -690,8 +764,12 @@ pub(super) fn scan(dir: &Path) -> Vec<Candidate> {
         .filter_map(|name| Some((plain_file(dir, &name)?, name)))
         .take(MAX_JARS);
     for (path, name) in jars {
-        let facts = match open_jar(&path) {
-            Some(mut jar) => classify(dir, &name, &mut jar),
+        let facts = match open_jar(&path, budget) {
+            Some(mut jar) => match classify(dir, &name, &mut jar) {
+                // What was cut short says nothing for sure.
+                _ if budget.left() == 0 => Some(Facts::unknown()),
+                facts => facts,
+            },
             // A damaged jar is one that nothing is known of.
             None => Some(Facts::unknown()),
         };
@@ -729,6 +807,12 @@ pub(super) fn scan(dir: &Path) -> Vec<Candidate> {
     found
 }
 
+/// The Java that the jar at `file` below `dir` names itself.
+pub(super) fn jar_java(dir: &Path, file: &str, budget: &Budget) -> Option<u32> {
+    let mut jar = open_jar(&plain_file(dir, file)?, budget)?;
+    version_json(&entry_text(&mut jar, "version.json")?).1
+}
+
 /// The Java that the jars in `dir` name for starting `chosen`, one of `found`,
 /// for this game version: its own, else that of Mojang's jar of the version.
 pub(super) fn java_of(
@@ -736,6 +820,7 @@ pub(super) fn java_of(
     found: &[Candidate],
     chosen: Option<&Candidate>,
     game: Option<&str>,
+    budget: &Budget,
 ) -> Option<u32> {
     if let Some(java) = chosen.and_then(|chosen| chosen.java) {
         return Some(java);
@@ -759,8 +844,46 @@ pub(super) fn java_of(
         format!("server-{game}.jar"),
     ]
     .into_iter()
-    .find_map(|name| {
-        let mut jar = open_jar(&plain_file(dir, &format!("{folder}/{name}"))?)?;
-        version_json(&entry_text(&mut jar, "version.json")?).1
-    })
+    .find_map(|name| jar_java(dir, &format!("{folder}/{name}"), budget))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Write};
+
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    use super::*;
+
+    /// Mojang's server before 1.18, large, so that about its length is read of it.
+    fn large_vanilla() -> Vec<u8> {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zip.start_file("META-INF/MANIFEST.MF", stored).unwrap();
+        zip.write_all(b"Main-Class: net.minecraft.server.MinecraftServer\r\n")
+            .unwrap();
+        zip.start_file("padding", stored).unwrap();
+        zip.write_all(&vec![0; 1 << 20]).unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn all_jars_of_a_folder_share_one_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let jar = large_vanilla();
+        for name in ["a.jar", "b.jar", "c.jar"] {
+            std::fs::write(dir.path().join(name), &jar).unwrap();
+        }
+        let kinds = |budget: u64| -> Vec<Option<ServerKind>> {
+            let found = scan(dir.path(), &Budget::new(budget));
+            found.iter().map(|candidate| candidate.kind).collect()
+        };
+        let vanilla = Some(ServerKind::Vanilla);
+        let one_and_a_half = jar.len() as u64 * 3 / 2;
+
+        assert_eq!(kinds(JAR_BUDGET), [vanilla; 3]);
+        // Those that there is nothing left for are offered all the same.
+        assert_eq!(kinds(one_and_a_half), [vanilla, None, None]);
+    }
 }

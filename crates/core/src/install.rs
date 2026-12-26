@@ -744,16 +744,7 @@ fn arg_files(dir: &Path) -> Result<Option<Vec<String>>> {
         Err(source) => return Err(file_error(&script, source)),
     };
     let text = String::from_utf8_lossy(&text);
-    let files = text
-        .lines()
-        .filter(|line| line.trim_start().starts_with("java "))
-        .map(|line| {
-            line.split_whitespace()
-                .filter_map(|word| word.strip_prefix('@'))
-                .collect::<Vec<_>>()
-        })
-        .rfind(|files| !files.is_empty());
-    files
+    script_args(&text)
         .map(|files| {
             files
                 .into_iter()
@@ -761,6 +752,18 @@ fn arg_files(dir: &Path) -> Result<Option<Vec<String>>> {
                 .collect()
         })
         .transpose()
+}
+
+/// What the last `java` command of a script names as files of arguments.
+pub(crate) fn script_args(text: &str) -> Option<Vec<&str>> {
+    text.lines()
+        .filter(|line| line.trim_start().starts_with("java "))
+        .map(|line| {
+            line.split_whitespace()
+                .filter_map(|word| word.strip_prefix('@'))
+                .collect::<Vec<_>>()
+        })
+        .rfind(|files| !files.is_empty())
 }
 
 /// The jar older versions of Forge are started from.
