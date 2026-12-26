@@ -27,7 +27,13 @@ public final class NetServer {
     /** Some servers name a class of their own for this, which works only at first. */
     public static final class Logs extends java.util.logging.LogManager { }
 
+    /** Longer than any test takes. */
+    private static final long LIFETIME_MS = 300_000;
+
     public static void main(String[] arguments) throws Exception {
+        Thread guard = new Thread(NetServer::endWithTheTest);
+        guard.setDaemon(true);
+        guard.start();
         System.setProperty("java.util.logging.manager", Logs.class.getName());
         System.out.println("logs " + java.util.logging.LogManager.getLogManager().getClass());
         InetAddress here = InetAddress.getByName("127.0.0.1");
@@ -53,6 +59,19 @@ public final class NetServer {
                 System.out.println("file done");
             }
         }
+    }
+
+    /** Ends this when the test says so, or if there is no test to say it any more. */
+    private static void endWithTheTest() {
+        long end = System.nanoTime() + LIFETIME_MS * 1_000_000;
+        while (!new File("end-of-test").exists() && System.nanoTime() < end) {
+            try {
+                Thread.sleep(50);
+            } catch (InterruptedException ignored) {
+                // It goes on.
+            }
+        }
+        Runtime.getRuntime().halt(99);
     }
 
     private interface Work {

@@ -244,13 +244,24 @@ impl Drop for World {
             let _ = std::fs::write(dir.join("end-of-test"), "");
         }
         let start = Instant::now();
+        // Also those with a real Java, before the folders they use go.
+        while !self.supervisor.running().is_empty() {
+            if start.elapsed() > PATIENCE {
+                assert!(std::thread::panicking(), "a server is still running");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let exe = java_exe(&self.paths);
         // The file of a running program cannot be removed. Not the real ones.
         while exe.starts_with(self.dir.path()) && exe.exists() {
             if std::fs::remove_file(&exe).is_ok() {
                 break;
             }
-            assert!(start.elapsed() < PATIENCE, "a fake server is still running");
+            if start.elapsed() > PATIENCE {
+                assert!(std::thread::panicking(), "a fake server is still running");
+                return;
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }

@@ -20,7 +20,7 @@ use super::preflight::AtStart;
 use super::process::{Process, awake, processors};
 use super::slot::{Shared, Slot};
 use crate::metrics::{FolderSize, History, MarkKind, Overview, Space, Usage, cpu_share};
-use crate::net_agent::{Counted, NetAgent, NetState, NoNet, rate_between};
+use crate::net_agent::{Counted, NetAgent, NetState, NoNet, rate_since};
 use crate::ping::{Players, ping};
 
 /// How many names are kept, whatever the log says.
@@ -138,6 +138,11 @@ impl Meter {
     }
 
     /// A process of the server has been started in `dir`.
+    ///
+    /// The history goes on: it is of the server, not of a process. The minute in which
+    /// one ended and the next began has the average of both, of the network as of the
+    /// processor and the memory, and the end is marked if it was a crash. What is said
+    /// of the network now is of the new process alone.
     pub(super) fn begin(
         &self,
         process: &Arc<Process>,
@@ -411,17 +416,23 @@ fn keep_looking(slot: &Arc<Slot>) {
             target.as_ref().is_some_and(same)
         });
         if let Some((process, ..)) = &target
-            && let Some(look) = Look::at(process, meter.counted_net(process))
+            && let Some(mut look) = Look::at(process)
         {
+            let counted = meter.counted_net(process);
             match &last {
                 Some((_, before)) => {
                     // Else Windows' clock has not gone on yet.
-                    if let Some(usage) = look.since(before) {
+                    if let Some(mut usage) = look.since(before) {
+                        look.net = before.net;
+                        usage.net = rate_since(&mut look.net, counted, Instant::now());
                         meter.used(process, usage);
                         last = Some((process.clone(), look));
                     }
                 }
-                None => last = Some((process.clone(), look)),
+                None => {
+                    look.net = counted;
+                    last = Some((process.clone(), look));
+                }
             }
         }
         if meter.is_count_due(shared.count_interval) {
@@ -456,27 +467,28 @@ struct Look {
     computed: u64,
     memory: u64,
     at: u64,
+    /// Up to which report the network has been told of.
     net: Option<Counted>,
 }
 
 impl Look {
-    fn at(process: &Process, net: Option<Counted>) -> Option<Look> {
+    fn at(process: &Process) -> Option<Look> {
         Some(Look {
             computed: process.computed().ok()?,
             memory: process.memory().ok()?,
             at: awake()?,
-            net,
+            net: None,
         })
     }
 
-    /// `None` if no time has passed.
+    /// Without the network. `None` if no time has passed.
     fn since(&self, before: &Look) -> Option<Usage> {
         let busy = self.computed.saturating_sub(before.computed);
         let elapsed = self.at.saturating_sub(before.at);
         Some(Usage {
             cpu: cpu_share(busy, elapsed, processors())?,
             memory_mb: u32::try_from(self.memory / (1024 * 1024)).unwrap_or(u32::MAX),
-            net: rate_between(before.net, self.net, Instant::now()),
+            net: None,
         })
     }
 }
@@ -594,12 +606,12 @@ mod tests {
     #[test]
     fn a_process_that_computes_shows_it() {
         let process = Process::open(std::process::id(), false).unwrap().unwrap();
-        let before = Look::at(&process, None).unwrap();
+        let before = Look::at(&process).unwrap();
         assert_eq!(before.since(&before), None);
         let start = Instant::now();
         // Windows counts in steps, so once around may not be enough.
         let usage = loop {
-            let usage = Look::at(&process, None).unwrap().since(&before);
+            let usage = Look::at(&process).unwrap().since(&before);
             if let Some(usage) = usage.filter(|usage| usage.cpu > 0.0) {
                 break usage;
             }

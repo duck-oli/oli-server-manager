@@ -36,7 +36,7 @@ const TICKS: u64 = 10_000_000;
 /// An open process. Its number cannot go to another one meanwhile. Dropping this
 /// leaves the process alone.
 #[derive(Debug)]
-pub(super) struct Process {
+pub(crate) struct Process {
     handle: OwnedHandle,
     pid: u32,
 }
@@ -52,7 +52,7 @@ impl From<Child> for Process {
 
 impl Process {
     /// `None` if there is no such process.
-    pub(super) fn open(pid: u32, to_end: bool) -> io::Result<Option<Process>> {
+    pub(crate) fn open(pid: u32, to_end: bool) -> io::Result<Option<Process>> {
         let mut access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
         if to_end {
             access |= PROCESS_TERMINATE;
@@ -72,8 +72,12 @@ impl Process {
         Ok(Some(Process { handle, pid }))
     }
 
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+
     /// When it was started, as Windows counts.
-    pub(super) fn started(&self) -> io::Result<u64> {
+    pub(crate) fn started(&self) -> io::Result<u64> {
         self.times().map(|[started, ..]| started)
     }
 
@@ -118,7 +122,7 @@ impl Process {
         unsafe { WaitForSingleObject(self.handle.as_raw_handle(), limit) == WAIT_OBJECT_0 }
     }
 
-    pub(super) fn has_ended(&self) -> bool {
+    pub(crate) fn has_ended(&self) -> bool {
         self.wait(Some(Duration::ZERO))
     }
 

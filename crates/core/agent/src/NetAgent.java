@@ -30,25 +30,29 @@ import jdk.jfr.consumer.RecordingFile;
  *
  * <p>The bytes come from the flight recorder of Java, which notes each read and
  * write of a socket. Every two seconds, or ten in an old Java, the sums since the
- * start go to 127.0.0.1 in one packet: {@code <token> <sent> <received>}. If they
- * cannot be told it is {@code <token> unsupported} and why: {@code java},
- * {@code options} or {@code failed}. Nothing else is read, and nothing is received.
+ * start go to 127.0.0.1 in one packet: {@code <token> <sent> <received>}. Once some
+ * were or may have been lost, {@code partial} follows, with how often that was. If
+ * nothing can be told it is {@code <token> unsupported} and why: {@code java},
+ * {@code options} or {@code failed}, which can pass. Nothing else is read, and nothing
+ * is received.
  *
  * <p>The server comes first: whatever fails here ends in here, prints nothing and
  * leaves the server alone. For that no method of this class itself may name a class
  * of the recorder in its parameters: Java would refuse to start where there is none.
  *
- * <p>Its argument is {@code <port>,<token>,<folder>}, where the folder is for the
- * files of the recorder. It has to be all ASCII, for which it may start from the
- * server's own: Java garbles anything else here, and the recorder would write nothing
- * without saying so. Without an argument the agent does nothing, which shows that a
- * Java starts with it.
+ * <p>Its argument is {@code <port>,<token>,<folder>}, where the folder is there and
+ * takes all files of the recorder: there are no others anywhere. It has to be all
+ * ASCII, for which it may start from the server's own: Java garbles anything else
+ * here, and the recorder would write nothing without saying so. Without an argument
+ * the agent does nothing, which shows that a Java starts with it.
  */
 public final class NetAgent implements Runnable {
     static final String READ = "jdk.SocketRead";
     static final String WRITE = "jdk.SocketWrite";
     /** Comes every second, which shows that the recorder does record. */
     static final String BEAT = "jdk.CPULoad";
+    /** Says that events were thrown away, as when there are too many at once. */
+    static final String LOSS = "jdk.DataLoss";
     static final Duration BEAT_INTERVAL = Duration.ofSeconds(1);
 
     /** How old the last beat may be for the sums to be told. */
@@ -64,6 +68,8 @@ public final class NetAgent implements Runnable {
 
     private static final AtomicLong SENT = new AtomicLong();
     private static final AtomicLong RECEIVED = new AtomicLong();
+    /** How often bytes were or may have been lost. */
+    static final AtomicLong GAPS = new AtomicLong();
     private static volatile boolean beats;
     private static volatile long lastBeat;
 
@@ -112,11 +118,15 @@ public final class NetAgent implements Runnable {
     @Override
     public void run() {
         try (DatagramSocket socket = new DatagramSocket(new InetSocketAddress(local(), 0))) {
-            String problem = problem();
-            if (problem == null && !measure(socket)) {
-                problem = "failed";
-            }
-            if (problem != null) {
+            String problem = "failed";
+            try {
+                problem = problem();
+                if (problem == null) {
+                    problem = "failed";
+                    measure(socket);
+                }
+            } finally {
+                // Whether it has never worked or does no more.
                 send(socket, "unsupported " + problem);
             }
         } catch (Throwable ignored) {
@@ -133,13 +143,15 @@ public final class NetAgent implements Runnable {
         socket.send(new DatagramPacket(bytes, bytes.length, local(), port));
     }
 
-    /** Counts until that breaks off. {@code false} if it has never worked. */
-    private boolean measure(DatagramSocket socket) {
+    /** Counts until that breaks off for good. */
+    private void measure(DatagramSocket socket) {
         Source source = null;
         int starts = 0;
         long begun = 0;
+        boolean isFirst = true;
+        boolean isKept = false;
         while (true) {
-            boolean hasRoom = room() >= LEAST_ROOM;
+            boolean hasRoom = folder.toFile().getUsableSpace() >= LEAST_ROOM;
             if (source != null && !(hasRoom && source.goesOn() && !isDead(begun))) {
                 source.end();
                 source = null;
@@ -149,25 +161,50 @@ public final class NetAgent implements Runnable {
             if (source == null && hasRoom) {
                 // One that never worked will not the next time.
                 if (starts == MAX_STARTS || (starts > 0 && !beats)) {
-                    return beats;
+                    return;
                 }
                 starts++;
+                if (!isFirst) {
+                    // What came before it is not counted.
+                    GAPS.incrementAndGet();
+                }
                 begun = System.nanoTime();
                 source = begin();
                 if (source == null) {
-                    return beats;
+                    return;
                 }
             }
-            if (source != null && hasBeat(begun) && System.nanoTime() - lastBeat < FRESH_NS) {
+            isFirst = false;
+            if (source == null) {
+                trySend(socket, "unsupported failed");
+            } else if (hasBeat(begun) && System.nanoTime() - lastBeat < FRESH_NS) {
+                if (!isKept && !Recorder.isInFolder()) {
+                    source.end();
+                    return;
+                }
+                isKept = true;
                 starts = 0;
-                try {
-                    send(socket, SENT.get() + " " + RECEIVED.get());
-                } catch (IOException ignored) {
-                    // The next one tells it all.
-                }
+                long gaps = GAPS.get();
+                trySend(socket, SENT.get() + " " + RECEIVED.get()
+                        + (gaps > 0 ? " partial " + gaps : ""));
             }
+            pause(source == null ? 2000 : source.interval());
+        }
+    }
+
+    private void trySend(DatagramSocket socket, String what) {
+        try {
+            send(socket, what);
+        } catch (IOException ignored) {
+            // The next one tells it all.
+        }
+    }
+
+    static void pause(long millis) {
+        long end = System.nanoTime() + millis * 1_000_000;
+        for (long left; (left = end - System.nanoTime()) > 0; ) {
             try {
-                Thread.sleep(source == null ? 2000 : source.interval());
+                Thread.sleep(left / 1_000_000 + 1);
             } catch (InterruptedException ignored) {
                 // Meant for someone else.
             }
@@ -186,6 +223,7 @@ public final class NetAgent implements Runnable {
     /**
      * Why nothing can be counted, {@code null} if it can. A recording of the user's is
      * in the way: settings are common to all, and theirs would fill with every packet.
+     * So are settings of their own, as they may say where the files go.
      */
     private String problem() {
         try {
@@ -194,13 +232,12 @@ public final class NetAgent implements Runnable {
             return "java";
         }
         try {
-            boolean isSetUp = false;
             // Theirs may begin only after this.
             for (String option : ManagementFactory.getRuntimeMXBean().getInputArguments()) {
-                if (option.startsWith("-XX:StartFlightRecording")) {
+                if (option.startsWith("-XX:StartFlightRecording")
+                        || option.startsWith("-XX:FlightRecorderOptions")) {
                     return "options";
                 }
-                isSetUp |= option.startsWith("-XX:FlightRecorderOptions");
             }
             if (!Recorder.isAvailable()) {
                 return "java";
@@ -208,19 +245,11 @@ public final class NetAgent implements Runnable {
             if (Recorder.isTaken()) {
                 return "options";
             }
-            if (!isSetUp) {
-                Recorder.setUp(folder, instrumentation);
-            }
+            Recorder.keepIn(folder, instrumentation);
             return null;
         } catch (Throwable ignored) {
             return "failed";
         }
-    }
-
-    /** The room there is where the recorder may write. */
-    private long room() {
-        File usual = new File(System.getProperty("java.io.tmpdir"));
-        return Math.min(folder.toFile().getUsableSpace(), usual.getUsableSpace());
     }
 
     /** Begins to count the best way this Java knows, {@code null} if there is none. */
@@ -262,42 +291,18 @@ public final class NetAgent implements Runnable {
                     && !FlightRecorder.getFlightRecorder().getRecordings().isEmpty();
         }
 
-        /** Adds what an event says. The bytes are negative at the end of a stream. */
-        static void count(RecordedEvent event) {
-            String name = event.getEventType().getName();
-            if (name.equals(READ)) {
-                RECEIVED.addAndGet(Math.max(0, event.getLong("bytesRead")));
-            } else if (name.equals(WRITE)) {
-                SENT.addAndGet(Math.max(0, event.getLong("bytesWritten")));
-            } else if (name.equals(BEAT)) {
-                lastBeat = System.nanoTime();
-                beats = true;
-            }
-        }
+        /** Where the recorder keeps its files. */
+        private static Path own;
 
         /**
          * Has the recorder keep small files in {@code folder}. Java has no proper way
          * to choose that at run time without starting much that is the server's to
-         * start, its logging among it. If this one is gone, they are in the temporary
-         * folder.
+         * start, its logging among it. Fails if this one is gone, before anything is
+         * written elsewhere.
          */
-        static void setUp(Path folder, Instrumentation instrumentation) {
-            try {
-                open(Class.forName(PACKAGE + ".Repository"), instrumentation);
-                Class<?> options = Class.forName(PACKAGE + ".Options");
-                invoke(options.getDeclaredMethod("setMaxChunkSize", long.class), null, CHUNK_BYTES);
-            } catch (Throwable ignored) {
-                // They are larger.
-            }
-            try {
-                keepIn(folder);
-            } catch (Throwable ignored) {
-                // See above.
-            }
-        }
-
-        private static void keepIn(Path folder) throws Exception {
+        static void keepIn(Path folder, Instrumentation instrumentation) throws Exception {
             Class<?> type = Class.forName(PACKAGE + ".Repository");
+            open(type, instrumentation);
             Object repository = invoke(type.getDeclaredMethod("getRepository"), null);
             Class<?> pathType = null;
             for (Method method : type.getDeclaredMethods()) {
@@ -306,21 +311,53 @@ public final class NetAgent implements Runnable {
                     invoke(method, repository, as(pathType, folder));
                 }
             }
-            // It has found a name with the number of this process, and would go by the
-            // full path of that. The folder is made and named here in its place.
-            Field chosen = type.getDeclaredField("repository");
-            chosen.setAccessible(true);
-            Path name = Paths.get(chosen.get(repository).toString()).getFileName();
-            Path own = Files.createDirectories(folder.resolve(name));
+            // It would go by the full path of a folder with a name of its own, which
+            // need not be all ASCII. That one is made and named here in its place.
+            own = Files.createDirectory(folder.resolve("recorder"));
             Object wrapped = as(pathType, own);
-            chosen.set(repository, wrapped);
-            Polling.folder = own;
-            // Removed when the server ends in order, as far as nothing is open.
-            Field cleaned = type.getDeclaredField("cleanupDirectories");
-            cleaned.setAccessible(true);
-            @SuppressWarnings("unchecked")
-            Collection<Object> folders = (Collection<Object>) cleaned.get(repository);
-            folders.add(wrapped);
+            chosen().set(repository, wrapped);
+            if (!own.toString().equals(place())) {
+                throw new IOException("not kept");
+            }
+            try {
+                Class<?> options = Class.forName(PACKAGE + ".Options");
+                invoke(options.getDeclaredMethod("setMaxChunkSize", long.class), null, CHUNK_BYTES);
+            } catch (Throwable ignored) {
+                // They are larger.
+            }
+            try {
+                // Removed when the server ends in order, as far as nothing is open.
+                Field cleaned = type.getDeclaredField("cleanupDirectories");
+                cleaned.setAccessible(true);
+                @SuppressWarnings("unchecked")
+                Collection<Object> folders = (Collection<Object>) cleaned.get(repository);
+                folders.add(wrapped);
+            } catch (Throwable ignored) {
+                // The manager removes it at the next start.
+            }
+        }
+
+        private static Field chosen() throws Exception {
+            Field chosen = Class.forName(PACKAGE + ".Repository").getDeclaredField("repository");
+            chosen.setAccessible(true);
+            return chosen;
+        }
+
+        /** Where the recorder says its files go. */
+        private static String place() throws Exception {
+            Class<?> type = Class.forName(PACKAGE + ".Repository");
+            Object repository = invoke(type.getDeclaredMethod("getRepository"), null);
+            return String.valueOf(chosen().get(repository));
+        }
+
+        /** Whether the files of a recording that runs are where they are to be. */
+        static boolean isInFolder() {
+            String[] files = own.toFile().list((folder, name) -> name.endsWith(".jfr"));
+            try {
+                return own.toString().equals(place()) && files != null && files.length > 0;
+            } catch (Exception gone) {
+                return false;
+            }
         }
 
         private static Object invoke(Method method, Object of, Object... arguments)
@@ -360,6 +397,45 @@ public final class NetAgent implements Runnable {
         }
     }
 
+    /** What some events say, before it counts. */
+    static final class Sums {
+        private long sent;
+        private long received;
+        private boolean beat;
+        private boolean loss;
+
+        /** Adds an event. Its bytes are negative at the end of a stream. */
+        void add(RecordedEvent event) {
+            String name = event.getEventType().getName();
+            if (name.equals(READ)) {
+                received += Math.max(0, event.getLong("bytesRead"));
+            } else if (name.equals(WRITE)) {
+                sent += Math.max(0, event.getLong("bytesWritten"));
+            } else if (name.equals(BEAT)) {
+                beat = true;
+            } else if (name.equals(LOSS)) {
+                loss = true;
+            }
+        }
+
+        /** Lets it count and begins anew. */
+        void take() {
+            SENT.addAndGet(sent);
+            RECEIVED.addAndGet(received);
+            if (loss) {
+                GAPS.incrementAndGet();
+            }
+            if (beat) {
+                lastBeat = System.nanoTime();
+                beats = true;
+            }
+            sent = 0;
+            received = 0;
+            beat = false;
+            loss = false;
+        }
+    }
+
     /**
      * For Java that cannot stream events: one recording after the other, each
      * written to a file and read when it has ended.
@@ -367,8 +443,6 @@ public final class NetAgent implements Runnable {
     static final class Polling implements Source {
         /** How far the times of events may be off. */
         private static final long MARGIN_MS = 20;
-        /** Where the recorder's own files are, if that is known. */
-        static volatile Path folder;
 
         private Recording recording = record();
         /** What ended before is in the recording before this one. */
@@ -376,11 +450,17 @@ public final class NetAgent implements Runnable {
 
         private static Recording record() {
             Recording recording = new Recording();
-            recording.enable(READ).withThreshold(Duration.ZERO).withoutStackTrace();
-            recording.enable(WRITE).withThreshold(Duration.ZERO).withoutStackTrace();
-            recording.enable(BEAT).withPeriod(BEAT_INTERVAL);
-            recording.start();
-            return recording;
+            try {
+                recording.enable(READ).withThreshold(Duration.ZERO).withoutStackTrace();
+                recording.enable(WRITE).withThreshold(Duration.ZERO).withoutStackTrace();
+                recording.enable(BEAT).withPeriod(BEAT_INTERVAL);
+                recording.enable(LOSS);
+                recording.start();
+                return recording;
+            } catch (Throwable failed) {
+                recording.close();
+                throw failed;
+            }
         }
 
         /**
@@ -400,14 +480,19 @@ public final class NetAgent implements Runnable {
                 // Both run for a moment, so that nothing is missed. What happens then
                 // is in both, and belongs to the one its end is in.
                 recording = record();
-                Thread.sleep(MARGIN_MS);
+                pause(MARGIN_MS);
                 Instant until = Instant.now();
-                Thread.sleep(MARGIN_MS);
+                pause(MARGIN_MS);
                 old.stop();
-                read(old, from, until);
+                // All of it or nothing.
+                Sums sums = read(old, from, until);
                 from = until;
+                sums.take();
             } catch (Throwable ignored) {
-                // What the recording had is lost, or still to come.
+                if (old != recording) {
+                    // What only the old one had is lost.
+                    GAPS.incrementAndGet();
+                }
             } finally {
                 if (old != recording) {
                     old.close();
@@ -416,27 +501,27 @@ public final class NetAgent implements Runnable {
             return true;
         }
 
-        private static void read(Recording recording, Instant from, Instant until)
+        private static Sums read(Recording recording, Instant from, Instant until)
                 throws IOException {
+            Sums sums = new Sums();
             // Beside the recorder's files, so that it goes with them.
-            Path file = folder == null
-                    ? Files.createTempFile("net-agent", ".jfr")
-                    : folder.resolve("net-agent.jfr");
+            Path file = Recorder.own.resolve("net-agent.dump");
             try {
                 recording.dump(file);
                 if (Files.size(file) == 0) {
-                    // Nothing was recorded. Java would not close such a file again.
-                    return;
+                    // Java would not close such a file again.
+                    throw new IOException("nothing was recorded");
                 }
                 try (RecordingFile events = new RecordingFile(file)) {
                     while (events.hasMoreEvents()) {
                         RecordedEvent event = events.readEvent();
                         Instant end = event.getEndTime();
                         if (!end.isBefore(from) && end.isBefore(until)) {
-                            Recorder.count(event);
+                            sums.add(event);
                         }
                     }
                 }
+                return sums;
             } finally {
                 Files.deleteIfExists(file);
             }

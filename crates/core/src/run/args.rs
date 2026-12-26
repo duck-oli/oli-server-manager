@@ -1,5 +1,7 @@
 //! What Java is told when it starts a server.
 
+use std::path::Path;
+
 use crate::install::{Log4jFix, log4j_fix, relative};
 use crate::model::{LaunchSpec, ServerConfig};
 use crate::provider::bad_answer;
@@ -83,6 +85,23 @@ pub(super) fn exclude_agents(options: &str) -> bool {
     names.iter().any(|name| options.contains(name))
 }
 
+/// The longest command line Windows takes, in UTF-16 units, the zero at its end
+/// included.
+const MAX_LINE: usize = 32_767;
+
+/// Whether Windows surely takes these arguments for `exe`. Counts what quoting may add
+/// at most: a pair of quotes for each, and a backslash before each of its quotes and
+/// backslashes.
+pub(super) fn fits_windows(exe: &Path, args: &[String]) -> bool {
+    let length = |text: &str| {
+        let doubled = text.bytes().filter(|byte| matches!(byte, b'"' | b'\\'));
+        // With the space or zero that follows.
+        text.encode_utf16().count() + doubled.count() + 3
+    };
+    let exe = length(&exe.to_string_lossy());
+    exe + args.iter().map(|arg| length(arg)).sum::<usize>() <= MAX_LINE
+}
+
 fn launch_file(file: &str) -> Result<String> {
     // Java reads a name that starts so as something else.
     if file.starts_with(['-', '@']) {
@@ -116,4 +135,25 @@ pub fn split_args(s: &str) -> Result<Vec<String>> {
     // Java would take an empty one for the name of the program.
     args.retain(|arg| !arg.is_empty());
     Ok(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_count_for_the_length_of_the_line() {
+        let exe = Path::new("java.exe");
+        // `"java.exe" ` and `"..."` with the zero.
+        let room = MAX_LINE - 11 - 3;
+        let fits = |arg: String| fits_windows(exe, &[arg]);
+        assert!(fits("x".repeat(room)));
+        assert!(!fits("x".repeat(room + 1)));
+        assert!(fits("가".repeat(room)));
+        assert!(!fits("😀".repeat(room / 2 + 1)));
+        for doubled in ["\\", "\""] {
+            assert!(fits(doubled.repeat(room / 2)));
+            assert!(!fits(doubled.repeat(room / 2 + 1)));
+        }
+    }
 }

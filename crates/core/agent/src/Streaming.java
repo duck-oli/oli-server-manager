@@ -1,5 +1,6 @@
 import java.time.Duration;
 
+import jdk.jfr.consumer.RecordedEvent;
 import jdk.jfr.consumer.RecordingStream;
 
 /**
@@ -8,6 +9,7 @@ import jdk.jfr.consumer.RecordingStream;
  */
 final class Streaming implements NetAgent.Source {
     private final RecordingStream stream = new RecordingStream();
+    private final NetAgent.Sums sums = new NetAgent.Sums();
     private volatile boolean closed;
 
     Streaming() {
@@ -18,15 +20,17 @@ final class Streaming implements NetAgent.Source {
                         .withoutStackTrace()
                         // Newer versions leave out most of them otherwise.
                         .with("throttle", "off");
-                stream.onEvent(name, NetAgent.Recorder::count);
+                stream.onEvent(name, this::count);
             }
             stream.enable(NetAgent.BEAT).withPeriod(NetAgent.BEAT_INTERVAL);
-            stream.onEvent(NetAgent.BEAT, NetAgent.Recorder::count);
+            stream.onEvent(NetAgent.BEAT, this::count);
+            stream.enable(NetAgent.LOSS);
+            stream.onEvent(NetAgent.LOSS, this::count);
             stream.setReuse(true);
             stream.setOrdered(false);
             stream.setMaxAge(Duration.ofSeconds(5));
-            // Else it prints them.
-            stream.onError(ignored -> { });
+            // Else it prints them. Something was not read then.
+            stream.onError(ignored -> NetAgent.GAPS.incrementAndGet());
             // One that the stream starts itself would keep the server from ending.
             Thread thread = new Thread(this::read, "net-agent-events");
             thread.setDaemon(true);
@@ -35,6 +39,12 @@ final class Streaming implements NetAgent.Source {
             stream.close();
             throw failed;
         }
+    }
+
+    /** In one thread, that of the stream. */
+    private void count(RecordedEvent event) {
+        sums.add(event);
+        sums.take();
     }
 
     private void read() {

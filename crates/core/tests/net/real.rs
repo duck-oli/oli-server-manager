@@ -8,12 +8,12 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use mcsm_core::http::Http;
 use mcsm_core::java::{JavaHome, JavaNeed, JavaStore};
-use mcsm_core::metrics::Net;
+use mcsm_core::metrics::{Net, Overview};
 use mcsm_core::model::JavaVendor;
 use mcsm_core::net_agent::{NetState, NoNet};
 use mcsm_core::paths::Paths;
@@ -130,9 +130,14 @@ async fn traffic(world: &World) {
     tokio::task::spawn_blocking(work).await.unwrap();
 }
 
+/// The sums, which have to be all there was.
 fn total(state: NetState) -> Net {
     match state {
-        NetState::Measuring { total, .. } => total,
+        NetState::Measuring {
+            total,
+            complete: true,
+            ..
+        } => total,
         other => panic!("{other:?}"),
     }
 }
@@ -190,7 +195,7 @@ async fn counts_with(vendor: JavaVendor, major: u32, name: &str, outside: bool) 
     assert_eq!(total(ready.net), Net::default());
 
     traffic(&world).await;
-    let most = |now: &mcsm_core::metrics::Overview| {
+    let most = |now: &Overview| {
         let total = total(now.net);
         is_near(total.up, SENT) && is_near(total.down, RECEIVED)
     };
@@ -212,21 +217,19 @@ async fn counts_with(vendor: JavaVendor, major: u32, name: &str, outside: bool) 
     let (files, bytes) = kept(&folder);
     println!("{vendor:?} {major} in {name:?}: {counted:?}, keeps {bytes} bytes in {files} files");
     assert!(most(&end), "{counted:?}");
-    assert_eq!(end.usage.unwrap().net, Some(Net::default()));
+    // The last look that had a new report found no traffic.
+    let idle = |now: &Overview| now.usage.unwrap().net == Some(Net::default());
+    world.seen("a", idle).await;
     assert!(files > 0 && bytes < 64 * 1024 * 1024);
 
     // The server saw nothing of it.
     let lines = world.lines("a");
-    let expected = [
-        "class path server.jar",
-        "logs class NetServer$Logs",
-        "ports ",
-        "[12:00:00] ",
-        "file 50000000",
-        "file done",
-    ];
-    let known = |line: &&String| expected.iter().any(|start| line.starts_with(start));
-    assert!(lines.iter().all(|line| known(&line)), "{lines:?}");
+    assert_eq!(lines.len(), 6, "{lines:?}");
+    assert_eq!(lines[0], "logs class NetServer$Logs");
+    assert_eq!(lines[1], "class path server.jar");
+    assert!(lines[2].starts_with("ports "));
+    assert!(lines[3].contains("Done"));
+    assert_eq!(lines[4..], ["file 50000000", "file done"]);
 
     // It ends when its own threads have, and not later than without an agent.
     let start = Instant::now();
@@ -250,6 +253,7 @@ async fn counts_with(vendor: JavaVendor, major: u32, name: &str, outside: bool) 
         let entries = std::fs::read_dir(&folder).unwrap().flatten();
         entries.map(|entry| entry.file_name()).collect()
     };
+    // The one before has ended, and its folder went with this start.
     let old = folders();
     assert_eq!(old.len(), 1);
     if outside {
@@ -329,6 +333,157 @@ async fn mojang_8_is_unsupported() {
     assert_eq!(*world.supervisor.state("a").borrow(), RunState::Stopped);
 }
 
+/// The one folder of a start there is.
+fn start_folder(world: &World) -> PathBuf {
+    let parent = world.paths.tmp.join("net-agent");
+    let mut entries = std::fs::read_dir(parent).unwrap().flatten();
+    let folder = entries.next().unwrap().path();
+    assert!(entries.next().is_none());
+    folder
+}
+
+async fn whole(world: &World) {
+    world
+        .seen("a", |now| {
+            matches!(now.net, NetState::Measuring { complete: true, .. })
+        })
+        .await;
+}
+
+/// Waits until sums are told that are not all there was, and then for a rate.
+async fn partial(world: &World) {
+    let state = |now: &Overview| match now.net {
+        NetState::Measuring { rate, complete, .. } => Some((rate, complete)),
+        _ => None,
+    };
+    let lost = |now: &Overview| state(now).is_some_and(|(_, complete)| !complete);
+    let first = world.seen("a", lost).await;
+    assert_eq!(state(&first), Some((None, false)));
+    // The next interval is whole, and the sums are not for that.
+    let told = |now: &Overview| state(now).is_some_and(|(rate, _)| rate.is_some());
+    assert!(lost(&world.seen("a", told).await));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads Java"]
+async fn a_window_that_was_lost_shows() {
+    let javas = Javas::new();
+    let java = javas.get(JavaVendor::Adoptium, 8, JavaNeed::Run).await;
+    let (world, _) = javas.world("plain", false, &java, "").await;
+    world.run("a").await;
+    whole(&world).await;
+    // Java cannot write the window there.
+    let taken = start_folder(&world).join("recorder/net-agent.dump");
+    std::fs::create_dir(&taken).unwrap();
+    std::fs::write(taken.join("a"), "").unwrap();
+    traffic(&world).await;
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let _ = std::fs::remove_dir_all(&taken);
+    partial(&world).await;
+    // None of that window is in the sums.
+    let NetState::Measuring { total, .. } = world.seen("a", |_| true).await.net else {
+        panic!("it stopped");
+    };
+    println!("{total:?} after a window was lost");
+    assert!(total.up < u64::from(SENT) && total.down < u64::from(RECEIVED));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads Java"]
+async fn a_recording_that_was_ended_shows() {
+    let javas = Javas::new();
+    let java = javas.get(JavaVendor::Adoptium, 25, JavaNeed::Run).await;
+    let (world, dir) = javas.world("plain", false, &java, "").await;
+    world.run("a").await;
+    whole(&world).await;
+    let mark = std::fs::read(start_folder(&world).join("mc-server-manager.json")).unwrap();
+    let mark: serde_json::Value = serde_json::from_slice(&mark).unwrap();
+    let pid = mark["server"]["pid"].to_string();
+    let check = javas
+        .tool("jcmd.exe")
+        .await
+        .args([&pid, "JFR.check"])
+        .output();
+    let check = String::from_utf8_lossy(&check.unwrap().stdout).into_owned();
+    let number = check
+        .split("Recording ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{check}"));
+    let number = number.split(':').next().unwrap();
+    let mut jcmd = javas.tool("jcmd.exe").await;
+    let stop = format!("name={number}");
+    println!("{}", done(jcmd.args([pid.as_str(), "JFR.stop", &stop])));
+    // It may also be a pause of Java, so it is given a minute.
+    let waits = |now: &Overview| now.net == NetState::Waiting;
+    world.seen("a", waits).await;
+    partial(&world).await;
+    drop(dir);
+}
+
+/// Neither starts a recording, and nothing is written elsewhere.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads Java"]
+async fn a_recorder_that_cannot_be_kept_in_its_folder_is_not_used() {
+    let javas = Javas::new();
+    let jar = javas.server_jar().await;
+    for (major, own, expected) in [
+        (8, "", "unsupported failed"),
+        (25, "", "unsupported failed"),
+        (
+            8,
+            "-XX:FlightRecorderOptions=stackdepth=32",
+            "unsupported options",
+        ),
+        (
+            25,
+            "-XX:FlightRecorderOptions=stackdepth=32",
+            "unsupported options",
+        ),
+    ] {
+        let java = javas.get(JavaVendor::Adoptium, major, JavaNeed::Run).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        std::fs::write(path("server.jar"), &jar).unwrap();
+        std::fs::write(path("net-agent-1.jar"), crate::JAR).unwrap();
+        std::fs::create_dir(path("tmp")).unwrap();
+        // A file where the folder is to be, or one that would do.
+        if own.is_empty() {
+            std::fs::write(path("folder"), "").unwrap();
+        } else {
+            std::fs::create_dir(path("folder")).unwrap();
+        }
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(PATIENCE)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let mut command = Command::new(&java.exe);
+        command.current_dir(dir.path());
+        command.arg(format!("-javaagent:net-agent-1.jar={port},t0k,folder"));
+        command.arg("-Djava.io.tmpdir=tmp");
+        if !own.is_empty() {
+            command.arg(own);
+        }
+        command.args(["-jar", "server.jar"]);
+        command.stdin(Stdio::piped()).stdout(Stdio::null());
+        let _server = Server(command.spawn().unwrap());
+        let mut packet = [0; 200];
+        let length = socket.recv(&mut packet).unwrap();
+        let said = std::str::from_utf8(&packet[..length]).unwrap();
+        assert_eq!(said, format!("t0k {expected}"), "{major} {own}");
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(std::fs::read_dir(path("tmp")).unwrap().count(), 0);
+    }
+}
+
+/// Ended and waited for when the test is over.
+struct Server(std::process::Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "downloads Java"]
 async fn a_recording_of_the_user_goes_on_untouched() {
@@ -341,6 +496,8 @@ async fn a_recording_of_the_user_goes_on_untouched() {
         .seen("a", |now| now.net == NetState::Unsupported(NoNet::Options))
         .await;
     traffic(&world).await;
+    // What shows that it records comes once a second.
+    tokio::time::sleep(Duration::from_secs(3)).await;
     world.supervisor.stop("a").await.unwrap();
     let mut jfr = javas.tool("jfr.exe").await;
     let summary = done(jfr.arg("summary").arg(dir.join("mine.jfr")));

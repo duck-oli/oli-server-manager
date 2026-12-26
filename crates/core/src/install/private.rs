@@ -92,7 +92,7 @@ pub(crate) fn make_closed(root: &Path, dir: &Path) -> Result<Vec<File>> {
 }
 
 /// Creates a private folder where nothing is.
-pub(super) fn make_new(dir: &Path) -> io::Result<()> {
+pub(crate) fn make_new(dir: &Path) -> io::Result<()> {
     let user = User::current()?;
     let access = Descriptor::parse(&private_to(&user)?)?;
     create(dir, &access)
@@ -323,7 +323,7 @@ fn check(done: windows_sys::core::BOOL) -> io::Result<()> {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
 
     use super::*;
@@ -362,7 +362,7 @@ pub(super) mod tests {
         create(path, &Descriptor::parse(&access).unwrap()).unwrap();
     }
 
-    pub(in crate::install) fn junction(link: &Path, to: &Path) {
+    pub(crate) fn junction(link: &Path, to: &Path) {
         let made = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
             .args([link, to])
