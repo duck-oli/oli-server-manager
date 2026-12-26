@@ -1057,3 +1057,27 @@ async fn bundle_makes_nothing_when_a_new_version_got_no_list() {
     let source = whole_with_new_paper(&paper_graph("26.4.1", &[90]));
     assert_refused(bundle(&source).await, "paper", "no build for 26.5");
 }
+
+#[tokio::test]
+async fn a_late_answer_does_not_bring_back_a_version_the_list_dropped() {
+    let (_dir, paths) = setup();
+    let source = Source::fixtures()
+        .with(PAPER, r#"{"versions":{"26.5":["26.5"]}}"#)
+        .with(GRAPHQL, &paper_graph("26.5", &[1]));
+    let source = Arc::new(source);
+    let catalog = Catalog::open(&paths, source.clone());
+    let held = source.hold(PAPER_BUILDS);
+    let one = start_refresh_builds(&catalog, ServerKind::Paper, "26.4.1");
+    source.until_asked(PAPER_BUILDS, 1).await;
+    catalog.refresh_all().await;
+    assert!(catalog.builds(ServerKind::Paper, None, "26.4.1").is_none());
+    let saved = std::fs::read(disk_file(&paths, "paper")).unwrap();
+    let changed = catalog.changed();
+    held.send(Ok(paper_builds(&[90]))).unwrap();
+    one.await.unwrap().unwrap();
+    assert!(catalog.builds(ServerKind::Paper, None, "26.4.1").is_none());
+    assert!(!changed.has_changed().unwrap());
+    assert_eq!(std::fs::read(disk_file(&paths, "paper")).unwrap(), saved);
+    let again = Catalog::open(&paths, offline());
+    assert!(again.builds(ServerKind::Paper, None, "26.4.1").is_none());
+}

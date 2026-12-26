@@ -5,6 +5,7 @@
 //! loader of Arclight, is a list of its own that is renewed and saved on its
 //! own, so one publisher that cannot be reached holds up no other.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -110,10 +111,13 @@ struct List {
 }
 
 impl List {
-    /// Takes over one version's builds, unless those it has came by a later
-    /// request: the only way an answer gets into a list.
+    /// Takes over one version's builds, unless a later request brought those it
+    /// has, or a version list without that version: the only way an answer gets
+    /// into a list.
     fn take(&mut self, game: String, items: Arc<Vec<Build>>, order: u64, at: SystemTime) -> bool {
-        if self.builds.get(&game).is_some_and(|old| old.order > order) {
+        let overtaken = self.builds.get(&game).is_some_and(|old| old.order > order);
+        let dropped = self.order > order && !self.versions.iter().any(|v| v.id == game);
+        if overtaken || dropped {
             return false;
         }
         let builds = Builds {
@@ -297,9 +301,11 @@ impl Catalog {
         });
         let mut last: Option<Arc<Vec<Build>>> = None;
         for (game, (order, items)) in fresh.builds {
-            let items = match list.builds.get(&game) {
-                Some(old) if fresh.newest_only && !items.is_empty() => joined(items, &old.items),
-                _ => items,
+            let items = if fresh.newest_only && !items.is_empty() {
+                let known = list.builds.get(&game).map(|old| old.items.as_slice());
+                joined(items, known.unwrap_or_default())
+            } else {
+                items
             };
             let items = match &last {
                 Some(same) if **same == items => same.clone(),
@@ -348,21 +354,25 @@ impl Catalog {
     }
 }
 
-/// `fresh`, which holds only the newest builds, followed by the known ones
-/// older than all of them. Both are newest first.
+/// The number of a build that is numbered, as Paper's are.
+fn number(build: &Build) -> Option<u64> {
+    let digits = build.id.bytes().all(|b| b.is_ascii_digit());
+    build.id.parse().ok().filter(|_| digits)
+}
+
+/// `fresh`, which holds only the newest builds, and the known ones numbered
+/// below all of them: newest first, each id once, the fresh entry winning.
 fn joined(mut fresh: Vec<Build>, known: &[Build]) -> Vec<Build> {
-    let oldest = fresh
-        .last()
-        .and_then(|last| known.iter().position(|b| b.id == last.id));
-    // A known list without the oldest fresh build ends before it.
-    let older = oldest.map_or(known, |at| &known[at + 1..]);
-    let listed: HashSet<&str> = fresh.iter().map(|b| b.id.as_str()).collect();
-    let older: Vec<Build> = older
+    let oldest = fresh.iter().filter_map(number).min();
+    // A known build without a number cannot be placed, and is left out.
+    let older = known
         .iter()
-        .filter(|b| !listed.contains(b.id.as_str()))
-        .cloned()
-        .collect();
-    fresh.extend(older);
+        .filter(|b| number(b).is_some_and(|n| oldest.is_some_and(|oldest| n < oldest)));
+    fresh.extend(older.cloned());
+    // The fresh ones are in front, so theirs is the entry that stays.
+    let mut listed = HashSet::new();
+    fresh.retain(|b| listed.insert(b.id.clone()));
+    fresh.sort_by_key(|b| Reverse(number(b)));
     fresh
 }
 
@@ -888,5 +898,101 @@ mod tests {
         assert_eq!(starts.recv().await.unwrap(), "2");
         release.send(()).unwrap();
         second.await.unwrap().unwrap();
+    }
+
+    fn builds(ids: &[&str], channel: Channel) -> Vec<Build> {
+        ids.iter()
+            .map(|id| Build {
+                id: id.to_string(),
+                channel,
+                recommended: false,
+            })
+            .collect()
+    }
+
+    /// Ids and channels of fresh stable builds joined with known test ones.
+    fn join(fresh: &[&str], known: &[&str]) -> Vec<(String, Channel)> {
+        let known = builds(known, Channel::Test);
+        joined(builds(fresh, Channel::Stable), &known)
+            .into_iter()
+            .map(|b| (b.id, b.channel))
+            .collect()
+    }
+
+    fn expected(ids: &[(&str, Channel)]) -> Vec<(String, Channel)> {
+        ids.iter()
+            .map(|(id, channel)| (id.to_string(), *channel))
+            .collect()
+    }
+
+    use Channel::{Stable, Test};
+
+    #[test]
+    fn joining_keeps_the_known_builds_numbered_below_the_fresh_ones() {
+        assert_eq!(
+            join(&["91", "87"], &["90", "88", "86"]),
+            expected(&[("91", Stable), ("87", Stable), ("86", Test)])
+        );
+        // Numbers, not text: 9 is below 10.
+        assert_eq!(
+            join(&["11", "10"], &["9"]),
+            expected(&[("11", Stable), ("10", Stable), ("9", Test)])
+        );
+        // Wherever the known list has them.
+        assert_eq!(
+            join(&["91", "87"], &["85", "90", "86"]),
+            expected(&[("91", Stable), ("87", Stable), ("86", Test), ("85", Test)])
+        );
+    }
+
+    #[test]
+    fn joining_lists_each_build_once_and_the_fresh_entry_wins() {
+        assert_eq!(
+            join(&["91", "91", "87"], &["87", "86", "86"]),
+            expected(&[("91", Stable), ("87", Stable), ("86", Test)])
+        );
+        assert_eq!(
+            join(&["91", "87", "91"], &[]),
+            expected(&[("91", Stable), ("87", Stable)])
+        );
+    }
+
+    #[test]
+    fn joining_leaves_out_a_known_build_that_has_no_number() {
+        assert_eq!(
+            join(&["91", "87"], &["x", "+5", "", "86"]),
+            expected(&[("91", Stable), ("87", Stable), ("86", Test)])
+        );
+    }
+
+    // Two refreshes of all never run at once, so only this shows that their
+    // version by version answers are held to the same rule.
+    #[test]
+    fn an_older_answer_of_a_refresh_of_all_does_not_bring_a_version_back() {
+        let Stuck { _dir, catalog, .. } = stuck();
+        let paper = (ServerKind::Paper, None);
+        let fresh = |versions: &[&str], answered: &[&str], order: u64| Fresh {
+            versions: versions
+                .iter()
+                .map(|id| GameVersion {
+                    id: id.to_string(),
+                    stable: true,
+                })
+                .collect(),
+            builds: answered
+                .iter()
+                .map(|game| (game.to_string(), (order, builds(&["1"], Stable))))
+                .collect(),
+            newest_only: false,
+            failed: None,
+        };
+        let now = SystemTime::now();
+        catalog.apply(paper, fresh(&["26.5"], &[], 5), 5, now);
+        let older = fresh(&["26.5", GAME], &["26.5", GAME], 4);
+        catalog.apply(paper, older, 3, now);
+        let of = |game| catalog.builds(ServerKind::Paper, None, game);
+        assert!(of(GAME).is_none());
+        // The version the newer list has is answered all the same.
+        assert!(of("26.5").is_some());
     }
 }
