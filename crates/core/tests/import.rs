@@ -2,7 +2,7 @@
 //! with the names that the publishers' files have; nothing is ever started.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Cursor, Write};
+use std::io::{Cursor, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -1717,8 +1717,13 @@ async fn a_saved_config_that_cannot_be_read_is_left_alone() {
 #[tokio::test]
 async fn an_argument_file_that_says_nothing_comes_last() {
     let world = World::new().await;
-    let long = "neoforged ".repeat(200_000);
-    for (name, content) in [("empty", ""), ("other", "-jar app.jar"), ("long", &long)] {
+    let long = "-p libraries/net/neoforged/a.jar\n".repeat(40_000);
+    for (name, content) in [
+        ("empty", ""),
+        ("other", "-jar app.jar"),
+        ("note", "-Dnotes=notneoforged"),
+        ("long", &long),
+    ] {
         let library = "net/neoforged/neoforge/21.1.268";
         let (dir, args) = forge_like(&world, name, library, content);
         put(&dir, &[("server.jar", &vanilla(GAME, 25))]);
@@ -1760,4 +1765,48 @@ async fn relist_refuses_a_folder_too_long_to_start_in() {
     assert!(matches!(listed, Err(Error::PathTooLong(_))), "{listed:?}");
     assert_eq!(std::fs::read(long.join("server.json")).unwrap(), saved);
     assert_eq!(world.listed(), []);
+}
+
+/// A compact `server.json` grows when it is written anew.
+#[tokio::test]
+async fn relist_writes_nothing_it_could_not_read_again() {
+    let world = World::new().await;
+    let (dir, req) = paper_folder(&world, "a");
+    let original = world.import(req).await.0.unwrap();
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("server.json")).unwrap()).unwrap();
+    saved["later"] = vec![0; 200_000].into();
+    let compact = saved.to_string().into_bytes();
+    let copy = world.folder("copy", &[("server.json", &compact)]);
+
+    let refused = world.ctx.store.relist(&copy);
+
+    assert!(
+        matches!(&refused, Err(Error::Io { source, .. }) if source.kind() == ErrorKind::FileTooLarge),
+        "{:?}",
+        refused.map(|server| server.config.id)
+    );
+    assert!(std::fs::read(copy.join("server.json")).unwrap() == compact);
+    assert_eq!(world.listed(), std::slice::from_ref(&original));
+    // As it is, with nothing to write, it can be listed.
+    world.ctx.store.forget(&original.config.id).unwrap();
+    world.ctx.store.relist(&copy).unwrap();
+}
+
+#[tokio::test]
+async fn an_import_writes_nothing_when_its_config_would_be_too_large() {
+    let world = World::new().await;
+    let (dir, mut req) = paper_folder(&world, "a");
+    std::fs::write(dir.join("eula.txt"), "eula=false\n").unwrap();
+    req.name = "a".repeat(2 << 20);
+    let before = snapshot(&dir);
+
+    let added = world.import(req).await.0;
+
+    assert!(
+        matches!(&added, Err(Error::Io { source, .. }) if source.kind() == ErrorKind::FileTooLarge),
+        "{:?}",
+        added.map(|server| server.config.id)
+    );
+    assert_eq!(snapshot(&dir), before);
 }

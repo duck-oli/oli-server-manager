@@ -21,7 +21,9 @@ use crate::java::{JavaNeed, probe, resolve};
 use crate::model::{ArclightLoader, JavaChoice, LaunchSpec, Server, ServerConfig, ServerKind};
 use crate::paths::{Paths, simplified};
 use crate::run::can_start_in;
-use crate::store::{Place, SERVER_FILE, Store, stage, write_atomic_if};
+use crate::store::{
+    MAX_CONFIG, Relation, SERVER_FILE, Store, config_bytes, find_related, stage, write_atomic_if,
+};
 use crate::{CoreCtx, Error, Result};
 
 const EULA_FILE: &str = "eula.txt";
@@ -107,8 +109,9 @@ pub fn inspect(paths: &Paths, store: &Store, dir: &Path) -> Result<Folder> {
 }
 
 /// Adds the server in a folder to the list, where it is. Failing or being
-/// cancelled leaves the folder as it was. Cancelling counts until the server is
-/// listed.
+/// cancelled leaves the folder as it was. Cancelling counts until the list is
+/// saved: a cancel that comes while that is done is too late, and the server is
+/// listed then.
 ///
 /// `tx` holds what was not received yet, so it has to be read while this runs.
 pub async fn import(
@@ -311,25 +314,11 @@ impl Import<'_> {
         let _listing = store.listing();
         self.wanted()?;
         // Java and the network took a while: all is looked at again.
-        if identity(&dir)? != folder {
-            let name = dir.file_name().unwrap_or_default();
-            return Err(Error::Changed {
-                name: name.to_string_lossy().into_owned(),
-            });
-        }
         let launch = self.check(&dir)?;
         let eula = Eula::of(&dir)?;
         // Only the user's own yes is ever written.
         if !eula.accepted() && !self.req.eula_accepted {
             return Err(Error::EulaNotAccepted);
-        }
-
-        let mut changes = Changes::default();
-        if let Some((name, bytes)) = log4j {
-            changes.create(dir.join(name), bytes)?;
-        }
-        if !eula.accepted() {
-            eula.accept(&dir, &mut changes)?;
         }
 
         let settings = detect::read_small(&dir, PROPERTIES_FILE, detect::MAX_TEXT);
@@ -354,15 +343,28 @@ impl Import<'_> {
             settings_ready: entries >= ENOUGH,
         };
         let file = dir.join(SERVER_FILE);
+        let bytes = config_bytes(&file, &config)?;
+        // Last of all before the first write: the checks above can take a while,
+        // such as for a listed folder on a network.
+        if identity(&dir)? != folder {
+            let name = dir.file_name().unwrap_or_default();
+            return Err(Error::Changed {
+                name: name.to_string_lossy().into_owned(),
+            });
+        }
+
+        let mut changes = Changes::default();
+        if let Some((name, bytes)) = log4j {
+            changes.create(dir.join(name), bytes)?;
+        }
+        if !eula.accepted() {
+            eula.accept(&dir, &mut changes)?;
+        }
         match saved(&dir)? {
             Saved::Ours(_) => return Err(Error::ConfigExists(dir)),
             Saved::Broken => changes.set_aside(&dir)?,
             Saved::None => {}
         }
-        let bytes = serde_json::to_vec_pretty(&config).map_err(|source| Error::Json {
-            path: file.clone(),
-            source,
-        })?;
         changes.create(file, bytes)?;
         let server = store.adopt_unless(&dir, || self.wanted())?;
         changes.keep();
@@ -390,26 +392,26 @@ fn folder(dir: &Path) -> Result<PathBuf> {
 pub(crate) fn check_suitable(paths: &Paths, servers_dir: &Path, dir: &Path) -> Result<()> {
     let app = paths.state.parent().unwrap_or(&paths.state);
     let own = [&paths.state, &paths.servers].map(PathBuf::as_path);
-    let mut folders = paths
+    let folders = paths
         .protected
         .folders
         .iter()
         .map(PathBuf::as_path)
         .chain(own)
         .chain([servers_dir]);
-    let mut trees = paths
+    let trees = paths
         .protected
         .trees
         .iter()
         .map(PathBuf::as_path)
         .chain([app]);
-    let chosen = Place::of(dir);
-    let holds = |folder: &Path| chosen.holds(&Place::of(folder));
+    let mut others: Vec<&Path> = folders.collect();
+    let first_tree = others.len();
+    others.extend(trees);
+    // Only a tree is also refused for what lies in it.
+    let refused = |at, relation| at >= first_tree || relation != Relation::Around;
     // A drive or a share has nothing above it.
-    if dir.parent().is_none()
-        || folders.any(holds)
-        || trees.any(|tree| holds(tree) || Place::of(tree).holds(&chosen))
-    {
+    if dir.parent().is_none() || find_related(dir, &others, usize::MAX, refused).is_some() {
         return Err(Error::UnsuitableFolder(dir.to_path_buf()));
     }
     Ok(())
@@ -424,7 +426,7 @@ pub(crate) fn read_config(dir: &Path) -> Result<Option<Vec<u8>>> {
     match std::fs::symlink_metadata(&file) {
         Ok(found) if is_link(&found) => Err(Error::Link { name: name() }),
         Ok(found) if found.is_dir() => Err(Error::Exists { name: name() }),
-        Ok(_) => detect::read_whole(&file, detect::MAX_TEXT)
+        Ok(_) => detect::read_whole(&file, MAX_CONFIG)
             .map(Some)
             .map_err(|source| failed(&file, source)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
@@ -999,6 +1001,51 @@ mod tests {
             assert_eq!(tools.store.servers(), listed, "{case}");
         }
         assert!(missed.is_empty(), "{missed:#?}");
+    }
+
+    /// The checks can take a while, such as for a listed folder on a network.
+    #[tokio::test]
+    async fn a_folder_swapped_during_the_checks_is_not_written_to() {
+        let root = tempfile::tempdir().unwrap();
+        let tools = tools(root.path());
+        let dir = simplified(std::fs::canonicalize(root.path()).unwrap()).join("server");
+        server_folder(&dir);
+        let req = request(&dir, "bin/server.jar");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let import = Import {
+            tools: &tools,
+            req: &req,
+            tx: &tx,
+            cancel: &cancel,
+        };
+        let ready = import.prepare(None).await.unwrap();
+        tools.store.save_settings(&tools.store.settings()).unwrap();
+        let settings = tools.paths.state.join("settings.json");
+
+        let added = std::thread::scope(|scope| {
+            // While another program has the settings open, saving them waits,
+            // and keeps the lock that the checks need.
+            let held = std::fs::File::open(&settings).unwrap();
+            let saving = scope.spawn(|| tools.store.save_settings(&tools.store.settings()));
+            std::thread::sleep(Duration::from_millis(100));
+            let writing = scope.spawn(|| import.write(ready));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!writing.is_finished());
+            std::fs::rename(&dir, root.path().join("aside")).unwrap();
+            server_folder(&dir);
+            drop(held);
+            saving.join().unwrap().unwrap();
+            writing.join().unwrap()
+        });
+
+        assert!(
+            matches!(added, Err(Error::Changed { .. })),
+            "{:?}",
+            added.map(|server| server.dir)
+        );
+        assert!(!dir.join(SERVER_FILE).exists());
+        assert_eq!(tools.store.servers(), []);
     }
 
     #[tokio::test]
