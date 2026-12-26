@@ -23,24 +23,22 @@ struct Project {
     versions: HashMap<String, Value>,
 }
 
-/// Every version id, newest family first.
-fn newest_first(project: Project) -> Result<Vec<String>> {
-    let mut families = project
+/// Every version id, newest family first. A family whose name is not a version
+/// number cannot be placed and is skipped, as any other broken entry is.
+fn newest_first(project: Project) -> Vec<String> {
+    let mut families: Vec<(Vec<u32>, Vec<String>)> = project
         .versions
         .into_iter()
-        .map(|(family, ids)| match dotted(&family) {
-            Some(numbers) => {
-                let ids = match ids {
-                    Value::Array(ids) => fitting::<String>(ids),
-                    _ => Vec::new(),
-                };
-                Ok((numbers, ids))
-            }
-            None => Err(bad_answer(PROJECT, format!("unknown family {family:?}"))),
+        .filter_map(|(family, ids)| {
+            let ids = match ids {
+                Value::Array(ids) => fitting::<String>(ids),
+                _ => Vec::new(),
+            };
+            Some((dotted(&family)?, ids))
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect();
     families.sort_by(|a, b| b.0.cmp(&a.0));
-    Ok(families.into_iter().flat_map(|(_, ids)| ids).collect())
+    families.into_iter().flat_map(|(_, ids)| ids).collect()
 }
 
 #[derive(Deserialize)]
@@ -120,7 +118,7 @@ pub(super) struct Paper;
 #[async_trait]
 impl Provider for Paper {
     async fn versions(&self, f: &dyn Fetch) -> Result<Vec<GameVersion>> {
-        let ids = newest_first(get_json(f, PROJECT).await?)?;
+        let ids = newest_first(get_json(f, PROJECT).await?);
         if ids.is_empty() {
             return Err(bad_answer(PROJECT, "no versions"));
         }

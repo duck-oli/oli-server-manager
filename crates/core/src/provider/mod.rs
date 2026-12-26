@@ -13,6 +13,7 @@ mod spigot;
 mod vanilla;
 
 use async_trait::async_trait;
+use reqwest::Url;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -218,9 +219,17 @@ fn checksum(url: &str, hex: String, digits: usize) -> Result<String> {
     }
 }
 
-/// An address to go on to, which has to be an encrypted one.
+/// An address to go on to, which has to be an encrypted one that names a host
+/// and carries no sign-in.
 fn https(url: &str, address: String) -> Result<String> {
-    if address.starts_with("https://") {
+    // The parser alone would take `https:host` too.
+    let usable = address.starts_with("https://")
+        && Url::parse(&address).is_ok_and(|parsed| {
+            parsed.host_str().is_some_and(|host| !host.is_empty())
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+        });
+    if usable {
         Ok(address)
     } else {
         Err(bad_answer(url, format!("unusable address {address:?}")))

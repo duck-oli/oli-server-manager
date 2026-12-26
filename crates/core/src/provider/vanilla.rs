@@ -5,15 +5,15 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{
-    Build, Channel, GameVersion, InstallPlan, Method, Provider, bad_answer, checksum, entries,
-    get_json, https,
+    Build, Channel, GameVersion, InstallPlan, Method, Provider, bad_answer, checksum, dotted,
+    entries, get_json, https,
 };
 use crate::http::{Artifact, Fetch, Hash};
 use crate::{Error, Result};
 
 const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 /// The first release Mojang has a server jar for.
-const FIRST_SERVER: &str = "1.2.5";
+const FIRST_SERVER: [u32; 3] = [1, 2, 5];
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -72,8 +72,12 @@ async fn manifest(f: &dyn Fetch) -> Result<Vec<Entry>> {
 /// before the first one with a server.
 async fn server_versions(f: &dyn Fetch) -> Result<Vec<Entry>> {
     let mut versions = manifest(f).await?;
-    if let Some(first) = versions.iter().position(|v| v.id == FIRST_SERVER) {
-        versions.truncate(first + 1);
+    // The list ends before the newest release that is too old, so snapshots
+    // between releases stay, and no single row decides where that is.
+    let too_old =
+        |v: &Entry| v.is_release() && dotted(&v.id).is_some_and(|n| n[..] < FIRST_SERVER[..]);
+    if let Some(end) = versions.iter().position(too_old) {
+        versions.truncate(end);
     }
     versions.retain(|v| v.kind != "old_alpha" && v.kind != "old_beta");
     if versions.is_empty() {

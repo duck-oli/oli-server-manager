@@ -250,6 +250,29 @@ async fn vanilla_rejects_what_it_does_not_have() {
 }
 
 #[tokio::test]
+async fn vanilla_cuts_old_versions_without_the_row_of_the_first_server() {
+    let row = |id: &str, kind: &str| {
+        format!(r#"{{"id":"{id}","type":"{kind}","url":"https://x/{id}.json"}}"#)
+    };
+    // The 1.2.5 row is broken: it has no address.
+    let body = format!(
+        r#"{{"versions":[{},{},{},{{"id":"1.2.5","type":"release"}},{},{},{}]}}"#,
+        row("1.3", "release"),
+        row("12w30a", "snapshot"),
+        row("12w15a", "snapshot"),
+        row("1.2.4", "release"),
+        row("11w50a", "snapshot"),
+        row("1.0", "release"),
+    );
+    let f = FixtureFetch::new().with(MANIFEST, &body);
+    let versions = provider(ServerKind::Vanilla, None)
+        .versions(&f)
+        .await
+        .unwrap();
+    assert_eq!(ids(&versions), ["1.3", "12w30a", "12w15a"]);
+}
+
+#[tokio::test]
 async fn java_version_comes_from_mojang() {
     let f = FixtureFetch::new();
     assert_eq!(mojang_java(&f, "1.12.2").await.unwrap(), 8);
@@ -349,16 +372,19 @@ async fn paper_sorts_families_by_number_whatever_order_they_come_in() {
 }
 
 #[tokio::test]
-async fn paper_family_that_is_not_a_number_is_a_bad_answer() {
+async fn paper_skips_a_family_that_is_not_a_number() {
+    let paper = provider(ServerKind::Paper, None);
     // A sign is not part of a version number, though `parse` accepts one.
     for family in ["beta", "1.21-pre", "26.", "", "+26.4", "26.+4"] {
         let body = format!(r#"{{"versions":{{"26.4":["26.4.1"],"{family}":["x"]}}}}"#);
         let f = FixtureFetch::new().with(PAPER, &body);
-        let result = provider(ServerKind::Paper, None).versions(&f).await;
-        assert!(
-            matches!(result, Err(Error::BadAnswer { .. })),
-            "{family:?}: {result:?}"
-        );
+        let versions = paper.versions(&f).await.unwrap();
+        assert_eq!(ids(&versions), ["26.4.1"], "{family:?}");
+
+        // With no other family there is nothing to list.
+        let body = format!(r#"{{"versions":{{"{family}":["x"]}}}}"#);
+        let f = FixtureFetch::new().with(PAPER, &body);
+        assert_bad_answer(paper.versions(&f).await);
     }
 }
 
@@ -1658,6 +1684,10 @@ async fn fabric_passes_over_an_installer_it_cannot_use() {
         ("http://x/fabric-installer-3.0.0.jar", true),
         ("https://x/CON.jar", true),
         ("https://x/", false),
+        ("https://[invalid]/installer.jar", true),
+        ("https://user@x/fabric-installer-3.0.0.jar", true),
+        ("https://:secret@x/fabric-installer-3.0.0.jar", true),
+        ("https:///", true),
     ] {
         let body = format!(
             r#"[{{"url":"{preferred}","stable":true}},{{"url":"{FABRIC_INSTALLER}","stable":{next_is_stable}}}]"#
@@ -1687,6 +1717,12 @@ async fn quilt_passes_over_an_installer_it_cannot_use() {
         ("https://x/quilt-installer-0.16.0.jar", "12"),
         ("http://x/quilt-installer-0.16.0.jar", sha1.as_str()),
         ("https://x/CON.jar", sha1.as_str()),
+        ("https://[invalid]/installer.jar", sha1.as_str()),
+        ("https://user@x/quilt-installer-0.16.0.jar", sha1.as_str()),
+        (
+            "https://:secret@x/quilt-installer-0.16.0.jar",
+            sha1.as_str(),
+        ),
     ] {
         let body = format!(
             "[{},{}]",
