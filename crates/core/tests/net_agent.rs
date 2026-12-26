@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use mcsm_core::metrics::Net;
 use mcsm_core::model::JavaChoice;
-use mcsm_core::net_agent::{AgentReport, NetAgent, NetState, parse_packet};
+use mcsm_core::net_agent::{AgentReport, NetAgent, NetState, NoNet, parse_packet};
 use mcsm_core::paths::Paths;
 use net::world::{PATIENCE, World, config, java_exe};
 
@@ -32,10 +32,16 @@ fn packets_need_the_token() {
     );
     assert_eq!(parse_packet("t0k", b"other 1500 320"), None);
     assert_eq!(parse_packet("t0k", b"t0k -1 x"), None);
-    assert_eq!(
-        parse_packet("t0k", b"t0k unsupported"),
-        Some(AgentReport::Unsupported)
-    );
+    for (word, why) in [
+        ("java", NoNet::Java),
+        ("options", NoNet::Options),
+        ("failed", NoNet::Failed),
+    ] {
+        assert_eq!(
+            parse_packet("t0k", format!("t0k unsupported {word}").as_bytes()),
+            Some(AgentReport::Unsupported(why))
+        );
+    }
 }
 
 #[test]
@@ -54,7 +60,10 @@ fn packets_are_exact() {
         "t0k  1 2",
         "t0k +1 2",
         "t0k 1 18446744073709551616",
+        "t0k unsupported",
+        "t0k unsupported ",
         "t0k unsupported 1",
+        "t0k unsupported Java",
         "t0k1 2",
         "T0K 1 2",
     ] {
@@ -63,6 +72,11 @@ fn packets_are_exact() {
     let long = format!("t0k {}1 2", "0".repeat(100));
     assert_eq!(parse_packet("t0k", long.as_bytes()), None);
     assert_eq!(parse_packet("t0k", b"t0k \xff 2"), None);
+}
+
+/// The option for a server where the app makes them.
+fn option(agent: &NetAgent, paths: &Paths) -> Option<String> {
+    agent.jvm_arg(paths, &paths.servers.join("a"), None)
 }
 
 /// The port and the token in an `-javaagent` option.
@@ -97,7 +111,7 @@ async fn an_agent_is_heard_with_its_token_only() {
     let paths = paths(dir.path());
     let [one, other] = [(); 2].map(|()| NetAgent::listen().unwrap());
     let [(port, token), (other_port, other_token)] =
-        [&one, &other].map(|agent| told(&agent.jvm_arg(&paths).unwrap()));
+        [&one, &other].map(|agent| told(&option(agent, &paths).unwrap()));
     assert_ne!(port, other_port);
     assert_ne!(token, other_token);
     assert_eq!(token.len(), 32);
@@ -123,15 +137,15 @@ async fn an_agent_is_heard_with_its_token_only() {
     );
     assert_eq!(*other.state().borrow(), NetState::Waiting);
 
-    send(other_port, &format!("{other_token} unsupported"));
-    measured(&other, |state| *state == NetState::Unsupported).await;
+    send(other_port, &format!("{other_token} unsupported java"));
+    measured(&other, |state| *state == NetState::Unsupported(NoNet::Java)).await;
 }
 
 #[tokio::test]
 async fn letting_go_of_an_agent_frees_its_port() {
     let dir = tempfile::tempdir().unwrap();
     let agent = NetAgent::listen().unwrap();
-    let (port, _) = told(&agent.jvm_arg(&paths(dir.path())).unwrap());
+    let (port, _) = told(&option(&agent, &paths(dir.path())).unwrap());
     assert!(UdpSocket::bind(("127.0.0.1", port)).is_err());
     let mut state = agent.state();
     drop(agent);
@@ -151,7 +165,7 @@ fn the_jar_is_written_anew_when_it_differs() {
     // As it can be on a Korean PC.
     let paths = paths(&dir.path().join("홍 길동"));
     let jar = || -> std::path::PathBuf {
-        let option = NetAgent::listen().unwrap().jvm_arg(&paths);
+        let option = option(&NetAgent::listen().unwrap(), &paths);
         // Only where Java 8 can read it.
         let Some(option) = option else {
             return std::path::PathBuf::new();
@@ -178,7 +192,7 @@ fn the_jar_is_written_anew_when_it_differs() {
 
     // While an agent is to use it, no one takes it away.
     let agent = NetAgent::listen().unwrap();
-    agent.jvm_arg(&paths).unwrap();
+    option(&agent, &paths).unwrap();
     assert!(std::fs::remove_file(&file).is_err());
     assert!(std::fs::write(&file, "x").is_err());
     drop(agent);
@@ -195,18 +209,18 @@ fn a_path_some_java_cannot_open_gets_no_agent() {
     let rare = if is_utf8 { "c;d" } else { "하나 ᚠᛇᚻ" };
     for name in ["a=b", "a;b", rare] {
         assert_eq!(
-            agent.jvm_arg(&paths(&dir.path().join(name))),
+            option(&agent, &paths(&dir.path().join(name))),
             None,
             "{name}"
         );
     }
     let long = dir.path().join("a".repeat(150)).join("b".repeat(100));
-    assert_eq!(agent.jvm_arg(&paths(&long)), None);
+    assert_eq!(option(&agent, &paths(&long)), None);
     // Nothing can be written there.
     let taken = paths(dir.path());
     std::fs::create_dir_all(dir.path().join("local").join(mcsm_core::APP_ID)).unwrap();
     std::fs::write(&taken.agent, "").unwrap();
-    assert_eq!(agent.jvm_arg(&taken), None);
+    assert_eq!(option(&agent, &taken), None);
 }
 
 /// Whoever changes the sources has to build the jar again: the names tell the most
@@ -288,16 +302,21 @@ async fn missing_jar_still_starts() {
     let args = world.args("a").await;
     assert!(!args.iter().any(|arg| arg.starts_with("-javaagent")));
     let seen = world.seen("a", |now| now.usage.is_some()).await;
-    assert_eq!(seen.net, NetState::Unsupported);
+    assert_eq!(seen.net, NetState::Unsupported(NoNet::Failed));
     assert_eq!(seen.usage.unwrap().net, None);
 }
 
 #[tokio::test]
 async fn options_that_do_not_go_with_an_agent_get_none() {
     let world = World::new();
-    for (n, own) in ["-XX:AOTCache=a.aot", "-Xshare:auto", "@mine.txt"]
-        .iter()
-        .enumerate()
+    for (n, own) in [
+        "-XX:AOTCache=a.aot",
+        "-Xshare:auto",
+        "--limit-modules java.base",
+        "@mine.txt",
+    ]
+    .iter()
+    .enumerate()
     {
         let id = format!("s{n}");
         let dir = world.add(&id, own);
@@ -309,7 +328,7 @@ async fn options_that_do_not_go_with_an_agent_get_none() {
             "{own}"
         );
         let seen = world.seen(&id, |_| true).await;
-        assert_eq!(seen.net, NetState::Unsupported);
+        assert_eq!(seen.net, NetState::Unsupported(NoNet::Options));
     }
 }
 
@@ -330,6 +349,13 @@ async fn a_chosen_java_that_fails_with_the_agent_gets_none() {
         let args = world.args(id).await;
         let has = args.iter().any(|arg| arg.starts_with("-javaagent"));
         assert_eq!(has, !refuses);
+        let net = world.seen(id, |_| true).await.net;
+        let expected = if refuses {
+            NetState::Unsupported(NoNet::Java)
+        } else {
+            NetState::Waiting
+        };
+        assert_eq!(net, expected);
     }
 }
 
@@ -389,6 +415,89 @@ async fn nothing_listens_without_a_server_or_the_supervisor() {
     world.renew();
     until(|| is_free(ports[1])).await;
     assert!(world.is_running());
+}
+
+/// The folder the agent of a running server was given.
+async fn folder_of(world: &World, id: &str) -> String {
+    let args = world.args(id).await;
+    let option = args.iter().find(|arg| arg.starts_with("-javaagent:"));
+    let (_, argument) = option.unwrap().split_once(".jar=").unwrap();
+    argument.splitn(3, ',').nth(2).unwrap().to_string()
+}
+
+/// The recorder of Java writes only where the path it is given is all ASCII.
+#[tokio::test]
+async fn the_recorder_gets_a_folder_it_can_write_to() {
+    let folder = |world: &World| world.paths.tmp.join("net-agent");
+    let world = World::new();
+    world.add("a", "");
+    world.run("a").await;
+    assert_eq!(Path::new(&folder_of(&world, "a").await), folder(&world));
+    assert_eq!(std::fs::read_dir(&world.program_data).unwrap().count(), 0);
+    drop(world);
+
+    if !has_korean_paths() {
+        eprintln!("this Windows has no Korean code page");
+        return;
+    }
+    let world = World::fake_in("홍 길동");
+    let dir = world.add("a", "");
+    world.run("a").await;
+    let relative = folder_of(&world, "a").await;
+    assert!(relative.is_ascii(), "{relative}");
+    let reached = std::fs::canonicalize(dir.join(&relative)).unwrap();
+    assert_eq!(reached, std::fs::canonicalize(folder(&world)).unwrap());
+    assert_eq!(std::fs::read_dir(&world.program_data).unwrap().count(), 0);
+
+    // Outside of the user's folder no path to it is all ASCII.
+    let elsewhere = world.dir.path().join("elsewhere");
+    world.add_in(&elsewhere, &config("b", ""));
+    world.run("b").await;
+    let shared = world.program_data.join(mcsm_core::APP_ID).join("net-agent");
+    assert_eq!(Path::new(&folder_of(&world, "b").await), shared);
+    // It is held until the server has ended.
+    let moved = world.program_data.join("moved");
+    assert!(std::fs::rename(&shared, &moved).is_err());
+    world.supervisor.stop("b").await.unwrap();
+    std::fs::rename(&shared, &moved).unwrap();
+    std::fs::rename(&moved, &shared).unwrap();
+
+    // It is cleaned with the next start, whichever server that is of.
+    let left = shared.join("2026_12_27_01_02_03_4001");
+    std::fs::create_dir(&left).unwrap();
+    std::fs::write(left.join("a.jfr"), "x").unwrap();
+    world.supervisor.stop("a").await.unwrap();
+    world.run("a").await;
+    assert!(!left.exists());
+}
+
+#[tokio::test]
+async fn a_shared_folder_that_is_not_private_is_not_used() {
+    if !has_korean_paths() {
+        return;
+    }
+    let world = World::fake_in("홍 길동");
+    // As anyone could make it: it takes over what others may do from above.
+    let shared = world.program_data.join(mcsm_core::APP_ID).join("net-agent");
+    let left = shared.join("2026_12_27_01_02_03_4001");
+    std::fs::create_dir_all(&left).unwrap();
+    let everyone = std::process::Command::new("icacls")
+        .arg(world.program_data.join(mcsm_core::APP_ID))
+        .args(["/grant", "*S-1-1-0:(OI)(CI)F"])
+        .output()
+        .unwrap();
+    assert!(everyone.status.success());
+    world.add_in(&world.dir.path().join("elsewhere"), &config("b", ""));
+    world.run("b").await;
+    let seen = world.seen("b", |now| now.usage.is_some()).await;
+    assert_eq!(seen.net, NetState::Unsupported(NoNet::Failed));
+    // Nothing in it is touched either.
+    assert!(left.exists());
+}
+
+fn has_korean_paths() -> bool {
+    // SAFETY: takes nothing.
+    [949, 65001].contains(&unsafe { windows_sys::Win32::Globalization::GetACP() })
 }
 
 #[tokio::test]

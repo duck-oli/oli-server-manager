@@ -29,18 +29,20 @@ import jdk.jfr.consumer.RecordingFile;
  * manager that started the server.
  *
  * <p>The bytes come from the flight recorder of Java, which notes each read and
- * write of a socket. Every two seconds the sums since the start go to 127.0.0.1 in
- * one packet: {@code <token> <sent> <received>}, or {@code <token> unsupported} if
- * they cannot be told here. Nothing else is read, and nothing is received.
+ * write of a socket. Every two seconds, or ten in an old Java, the sums since the
+ * start go to 127.0.0.1 in one packet: {@code <token> <sent> <received>}. If they
+ * cannot be told it is {@code <token> unsupported} and why: {@code java},
+ * {@code options} or {@code failed}. Nothing else is read, and nothing is received.
  *
  * <p>The server comes first: whatever fails here ends in here, prints nothing and
  * leaves the server alone. For that no method of this class itself may name a class
  * of the recorder in its parameters: Java would refuse to start where there is none.
  *
  * <p>Its argument is {@code <port>,<token>,<folder>}, where the folder is for the
- * files of the recorder, as the hexadecimal digits of its name in UTF-8: Java garbles
- * all but ASCII here. Without an argument it does nothing, which shows that a Java
- * starts with it.
+ * files of the recorder. It has to be all ASCII, for which it may start from the
+ * server's own: Java garbles anything else here, and the recorder would write nothing
+ * without saying so. Without an argument the agent does nothing, which shows that a
+ * Java starts with it.
  */
 public final class NetAgent implements Runnable {
     static final String READ = "jdk.SocketRead";
@@ -49,16 +51,15 @@ public final class NetAgent implements Runnable {
     static final String BEAT = "jdk.CPULoad";
     static final Duration BEAT_INTERVAL = Duration.ofSeconds(1);
 
-    private static final long INTERVAL_MS = 2000;
-    /** How long there may be no beat. */
-    private static final long SILENCE_NS = 8_000_000_000L;
-    /** How long the first one may take, while the server starts. */
-    private static final long FIRST_NS = 60_000_000_000L;
+    /** How old the last beat may be for the sums to be told. */
+    private static final long FRESH_NS = 8_000_000_000L;
+    /** After how long without one a recording is given up. Java may have paused. */
+    private static final long DEAD_NS = 60_000_000_000L;
     /** Java ends the whole server if the recorder finds the disk full. */
     private static final long LEAST_ROOM = 512L * 1024 * 1024;
     /** The smallest there is, so that the files stay small. */
     private static final long CHUNK_BYTES = 1024 * 1024;
-    /** How often a recording that broke off is begun again. */
+    /** How often in a row a recording that broke off is begun again. */
     private static final int MAX_STARTS = 5;
 
     private static final AtomicLong SENT = new AtomicLong();
@@ -75,11 +76,7 @@ public final class NetAgent implements Runnable {
         String[] parts = argument.split(",", 3);
         this.port = Integer.parseInt(parts[0]);
         this.token = parts[1];
-        byte[] name = new byte[parts[2].length() / 2];
-        for (int i = 0; i < name.length; i++) {
-            name[i] = (byte) Integer.parseInt(parts[2].substring(2 * i, 2 * i + 2), 16);
-        }
-        this.folder = Paths.get(new String(name, StandardCharsets.UTF_8));
+        this.folder = Paths.get(parts[2]);
         this.instrumentation = instrumentation;
     }
 
@@ -115,8 +112,12 @@ public final class NetAgent implements Runnable {
     @Override
     public void run() {
         try (DatagramSocket socket = new DatagramSocket(new InetSocketAddress(local(), 0))) {
-            if (!(isUsable() && measure(socket))) {
-                send(socket, "unsupported");
+            String problem = problem();
+            if (problem == null && !measure(socket)) {
+                problem = "failed";
+            }
+            if (problem != null) {
+                send(socket, "unsupported " + problem);
             }
         } catch (Throwable ignored) {
             // The manager hears nothing more, and shows that.
@@ -136,13 +137,14 @@ public final class NetAgent implements Runnable {
     private boolean measure(DatagramSocket socket) {
         Source source = null;
         int starts = 0;
+        long begun = 0;
         while (true) {
             boolean hasRoom = room() >= LEAST_ROOM;
-            if (source != null && !(hasRoom && source.goesOn() && isAlive())) {
+            if (source != null && !(hasRoom && source.goesOn() && !isDead(begun))) {
                 source.end();
                 source = null;
                 // Only a recording that broke off by itself counts.
-                starts -= hasRoom ? 0 : 1;
+                starts = hasRoom ? starts : 0;
             }
             if (source == null && hasRoom) {
                 // One that never worked will not the next time.
@@ -150,13 +152,14 @@ public final class NetAgent implements Runnable {
                     return beats;
                 }
                 starts++;
-                lastBeat = System.nanoTime();
+                begun = System.nanoTime();
                 source = begin();
                 if (source == null) {
                     return beats;
                 }
             }
-            if (source != null && beats && isAlive()) {
+            if (source != null && hasBeat(begun) && System.nanoTime() - lastBeat < FRESH_NS) {
+                starts = 0;
                 try {
                     send(socket, SENT.get() + " " + RECEIVED.get());
                 } catch (IOException ignored) {
@@ -164,36 +167,53 @@ public final class NetAgent implements Runnable {
                 }
             }
             try {
-                Thread.sleep(INTERVAL_MS);
+                Thread.sleep(source == null ? 2000 : source.interval());
             } catch (InterruptedException ignored) {
                 // Meant for someone else.
             }
         }
     }
 
-    /** Whether the recorder records, or may still begin to. */
-    private static boolean isAlive() {
-        return System.nanoTime() - lastBeat < (beats ? SILENCE_NS : FIRST_NS);
+    /** Whether the recording begun then has shown that it records. */
+    private static boolean hasBeat(long begun) {
+        return beats && lastBeat - begun > 0;
+    }
+
+    private static boolean isDead(long begun) {
+        return System.nanoTime() - (hasBeat(begun) ? lastBeat : begun) > DEAD_NS;
     }
 
     /**
-     * Whether there is a recorder that is not the user's. Settings are common to all
-     * recordings: with one of ours, theirs would fill with every packet.
+     * Why nothing can be counted, {@code null} if it can. A recording of the user's is
+     * in the way: settings are common to all, and theirs would fill with every packet.
      */
-    private boolean isUsable() {
+    private String problem() {
         try {
             Class.forName("jdk.jfr.FlightRecorder");
+        } catch (Throwable missing) {
+            return "java";
+        }
+        try {
             boolean isSetUp = false;
             // Theirs may begin only after this.
             for (String option : ManagementFactory.getRuntimeMXBean().getInputArguments()) {
                 if (option.startsWith("-XX:StartFlightRecording")) {
-                    return false;
+                    return "options";
                 }
                 isSetUp |= option.startsWith("-XX:FlightRecorderOptions");
             }
-            return Recorder.isFree() && (isSetUp || Recorder.setUp(folder, instrumentation));
+            if (!Recorder.isAvailable()) {
+                return "java";
+            }
+            if (Recorder.isTaken()) {
+                return "options";
+            }
+            if (!isSetUp) {
+                Recorder.setUp(folder, instrumentation);
+            }
+            return null;
         } catch (Throwable ignored) {
-            return false;
+            return "failed";
         }
     }
 
@@ -220,8 +240,11 @@ public final class NetAgent implements Runnable {
 
     /** What feeds the sums. */
     interface Source {
-        /** Called every two seconds. {@code false} if no more is counted. */
+        /** Called again and again. {@code false} if no more is counted. */
         boolean goesOn();
+
+        /** After how many milliseconds it is to be called again. */
+        long interval();
 
         void end();
     }
@@ -230,10 +253,13 @@ public final class NetAgent implements Runnable {
     static final class Recorder {
         private static final String PACKAGE = "jdk.jfr.internal";
 
-        static boolean isFree() {
-            return FlightRecorder.isAvailable()
-                    && (!FlightRecorder.isInitialized()
-                            || FlightRecorder.getFlightRecorder().getRecordings().isEmpty());
+        static boolean isAvailable() {
+            return FlightRecorder.isAvailable();
+        }
+
+        static boolean isTaken() {
+            return FlightRecorder.isInitialized()
+                    && !FlightRecorder.getFlightRecorder().getRecordings().isEmpty();
         }
 
         /** Adds what an event says. The bytes are negative at the end of a stream. */
@@ -253,13 +279,9 @@ public final class NetAgent implements Runnable {
          * Has the recorder keep small files in {@code folder}. Java has no proper way
          * to choose that at run time without starting much that is the server's to
          * start, its logging among it. If this one is gone, they are in the temporary
-         * folder. {@code false} if the recorder cannot write to the folder.
+         * folder.
          */
-        static boolean setUp(Path folder, Instrumentation instrumentation) {
-            Path reachable = reachable(folder);
-            if (reachable == null) {
-                return false;
-            }
+        static void setUp(Path folder, Instrumentation instrumentation) {
             try {
                 open(Class.forName(PACKAGE + ".Repository"), instrumentation);
                 Class<?> options = Class.forName(PACKAGE + ".Options");
@@ -268,31 +290,10 @@ public final class NetAgent implements Runnable {
                 // They are larger.
             }
             try {
-                keepIn(reachable);
+                keepIn(folder);
             } catch (Throwable ignored) {
                 // See above.
             }
-            return true;
-        }
-
-        /**
-         * The recorder records nothing, and does not say so, if the name of its folder
-         * is not all ASCII. What is above the server's own folder can be left out.
-         */
-        private static Path reachable(Path folder) {
-            if (isAscii(folder)) {
-                return folder;
-            }
-            try {
-                Path relative = Paths.get("").toAbsolutePath().relativize(folder);
-                return isAscii(relative) ? relative : null;
-            } catch (IllegalArgumentException otherDrive) {
-                return null;
-            }
-        }
-
-        private static boolean isAscii(Path path) {
-            return path.toString().chars().allMatch(c -> c < 128);
         }
 
         private static void keepIn(Path folder) throws Exception {
@@ -380,6 +381,15 @@ public final class NetAgent implements Runnable {
             recording.enable(BEAT).withPeriod(BEAT_INTERVAL);
             recording.start();
             return recording;
+        }
+
+        /**
+         * Each recording brings much that is written for it alone, so they are long,
+         * but for the first, which tells whether this works.
+         */
+        @Override
+        public long interval() {
+            return beats ? 10_000 : 2000;
         }
 
         /** Whether it works shows in the beats. */

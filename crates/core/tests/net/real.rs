@@ -15,7 +15,7 @@ use mcsm_core::http::Http;
 use mcsm_core::java::{JavaHome, JavaNeed, JavaStore};
 use mcsm_core::metrics::Net;
 use mcsm_core::model::JavaVendor;
-use mcsm_core::net_agent::NetState;
+use mcsm_core::net_agent::{NetState, NoNet};
 use mcsm_core::paths::Paths;
 use mcsm_core::run::RunState;
 use tempfile::TempDir;
@@ -80,13 +80,24 @@ impl Javas {
     }
 
     /// A world below a folder called `name` with a server `a` that runs this Java.
-    async fn world(&self, name: &str, java: &JavaHome, jvm_args: &str) -> (World, PathBuf) {
+    /// It is not below that folder if it is `outside`.
+    async fn world(
+        &self,
+        name: &str,
+        outside: bool,
+        java: &JavaHome,
+        jvm_args: &str,
+    ) -> (World, PathBuf) {
         let jar = self.server_jar().await;
         let world = World::in_folder(tempfile::tempdir().unwrap(), name, Some(&self.root));
         let mut config = config("a", jvm_args);
         config.java = mcsm_core::model::JavaChoice::Vendor(java.vendor);
         config.java_major = java.major;
-        let dir = world.add_config(&config);
+        let dir = if outside {
+            world.add_in(&world.dir.path().join("elsewhere"), &config)
+        } else {
+            world.add_config(&config)
+        };
         std::fs::write(dir.join("server.jar"), jar).unwrap();
         (world, dir)
     }
@@ -130,10 +141,10 @@ fn is_near(counted: u64, real: u32) -> bool {
     counted.abs_diff(u64::from(real)) <= u64::from(real / 100)
 }
 
-/// The files Java keeps for the agents of a world, and their size.
-fn kept(world: &World) -> (usize, u64) {
+/// The files Java keeps in a folder, and their size.
+fn kept(folder: &Path) -> (usize, u64) {
     let (mut files, mut bytes) = (0, 0);
-    let mut folders = vec![world.paths.tmp.join("net-agent")];
+    let mut folders = vec![folder.to_path_buf()];
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
             if entry.file_type().unwrap().is_dir() {
@@ -147,10 +158,33 @@ fn kept(world: &World) -> (usize, u64) {
     (files, bytes)
 }
 
-async fn counts_with(vendor: JavaVendor, major: u32, name: &str) {
+/// Checks that only the user, SYSTEM and administrators may do anything with a folder
+/// and all that is in it.
+fn only_for_the_user(folder: &Path) {
+    let script = "$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; \
+        Get-Item $env:CHECKED; Get-ChildItem $env:CHECKED -Recurse | Out-Null; \
+        @(Get-Item $env:CHECKED) + @(Get-ChildItem $env:CHECKED -Recurse) | ForEach-Object { \
+        $rules = $_.GetAccessControl().GetAccessRules($true, $true, \
+        [Security.Principal.SecurityIdentifier]); foreach ($rule in $rules) { \
+        'rule ' + ($rule.IdentityReference.Value -in $me, 'S-1-5-18', 'S-1-5-32-544') } }";
+    let mut command = Command::new("powershell.exe");
+    command.env_remove("PSModulePath").env("CHECKED", folder);
+    let text = done(command.args(["-NoProfile", "-Command", script]));
+    // Three for the folder, for that of the process and for a file in it.
+    assert!(text.matches("rule True").count() >= 9, "{text}");
+    assert!(!text.contains("rule False"), "{text}");
+}
+
+async fn counts_with(vendor: JavaVendor, major: u32, name: &str, outside: bool) {
     let javas = Javas::new();
     let java = javas.get(vendor, major, JavaNeed::Run).await;
-    let (world, _) = javas.world(name, &java, "").await;
+    let (world, _) = javas.world(name, outside, &java, "").await;
+    let shared = world.program_data.join(mcsm_core::APP_ID).join("net-agent");
+    let folder = if outside {
+        shared
+    } else {
+        world.paths.tmp.join("net-agent")
+    };
     world.run("a").await;
     let ready = world.seen("a", |now| now.net != NetState::Waiting).await;
     assert_eq!(total(ready.net), Net::default());
@@ -171,10 +205,11 @@ async fn counts_with(vendor: JavaVendor, major: u32, name: &str) {
     // Files are not the network. Two more reports, whatever is still to come.
     world.supervisor.send("a", "file 50000000").unwrap();
     world.line("a", "file done").await;
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    let interval = if major < 14 { 10 } else { 2 };
+    tokio::time::sleep(Duration::from_secs(2 * interval + 1)).await;
     let end = world.seen("a", |_| true).await;
     let counted = total(end.net);
-    let (files, bytes) = kept(&world);
+    let (files, bytes) = kept(&folder);
     println!("{vendor:?} {major} in {name:?}: {counted:?}, keeps {bytes} bytes in {files} files");
     assert!(most(&end), "{counted:?}");
     assert_eq!(end.usage.unwrap().net, Some(Net::default()));
@@ -200,23 +235,29 @@ async fn counts_with(vendor: JavaVendor, major: u32, name: &str) {
     let ended = state.wait_for(|state| *state == RunState::Stopped);
     let ended = tokio::time::timeout(PATIENCE, ended).await.is_ok();
     assert!(ended, "it does not end");
-    println!("ended after {:?}, left {:?}", start.elapsed(), kept(&world));
+    println!(
+        "ended after {:?}, left {:?}",
+        start.elapsed(),
+        kept(&folder)
+    );
 
     // What one that is killed leaves goes with the next start.
     world.run("a").await;
     world
         .seen("a", |now| matches!(now.net, NetState::Measuring { .. }))
         .await;
-    let folder = world.paths.tmp.join("net-agent");
     let folders = || -> Vec<_> {
         let entries = std::fs::read_dir(&folder).unwrap().flatten();
         entries.map(|entry| entry.file_name()).collect()
     };
     let old = folders();
     assert_eq!(old.len(), 1);
+    if outside {
+        only_for_the_user(&folder);
+    }
     world.supervisor.kill("a").unwrap();
     world.supervisor.stop("a").await.unwrap();
-    println!("left {:?} when killed", kept(&world));
+    println!("left {:?} when killed", kept(&folder));
     world.run("a").await;
     assert!(!folders().contains(&old[0]));
     world.supervisor.stop("a").await.unwrap();
@@ -225,33 +266,46 @@ async fn counts_with(vendor: JavaVendor, major: u32, name: &str) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "downloads Java"]
 async fn counts_exactly() {
-    counts_with(JavaVendor::Adoptium, 25, "plain").await;
+    counts_with(JavaVendor::Adoptium, 25, "plain", false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "downloads Java"]
 async fn counts_exactly_with_java_8() {
-    counts_with(JavaVendor::Adoptium, 8, "plain").await;
+    counts_with(JavaVendor::Adoptium, 8, "plain", false).await;
 }
 
 /// The recorder of Java does not work in such a folder by itself.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "downloads Java"]
 async fn counts_exactly_in_a_korean_folder() {
-    counts_with(JavaVendor::Adoptium, 25, "홍 길동").await;
+    counts_with(JavaVendor::Adoptium, 25, "홍 길동", false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "downloads Java"]
 async fn counts_exactly_in_a_korean_folder_with_java_8() {
-    counts_with(JavaVendor::Adoptium, 8, "홍 길동").await;
+    counts_with(JavaVendor::Adoptium, 8, "홍 길동", false).await;
+}
+
+/// As with a server on another drive. The folder is then one all users share.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads Java"]
+async fn counts_exactly_outside_of_a_korean_folder() {
+    counts_with(JavaVendor::Adoptium, 25, "홍 길동", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads Java"]
+async fn counts_exactly_outside_of_a_korean_folder_with_java_8() {
+    counts_with(JavaVendor::Adoptium, 8, "홍 길동", true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "downloads Java"]
 async fn counts_exactly_with_the_javas_of_mojang() {
-    let counted =
-        [16, 17, 21, 25].map(|major| tokio::spawn(counts_with(JavaVendor::Mojang, major, "plain")));
+    let counted = [16, 17, 21, 25]
+        .map(|major| tokio::spawn(counts_with(JavaVendor::Mojang, major, "plain", false)));
     for counted in counted {
         counted.await.unwrap();
     }
@@ -262,14 +316,14 @@ async fn counts_exactly_with_the_javas_of_mojang() {
 async fn mojang_8_is_unsupported() {
     let javas = Javas::new();
     let java = javas.get(JavaVendor::Mojang, 8, JavaNeed::Run).await;
-    let (world, _) = javas.world("plain", &java, "").await;
+    let (world, _) = javas.world("plain", false, &java, "").await;
     world.run("a").await;
     world
-        .seen("a", |now| now.net == NetState::Unsupported)
+        .seen("a", |now| now.net == NetState::Unsupported(NoNet::Java))
         .await;
     traffic(&world).await;
     let seen = world.seen("a", |now| now.usage.is_some()).await;
-    assert_eq!(seen.net, NetState::Unsupported);
+    assert_eq!(seen.net, NetState::Unsupported(NoNet::Java));
     assert_eq!(seen.usage.unwrap().net, None);
     world.supervisor.stop("a").await.unwrap();
     assert_eq!(*world.supervisor.state("a").borrow(), RunState::Stopped);
@@ -281,10 +335,10 @@ async fn a_recording_of_the_user_goes_on_untouched() {
     let javas = Javas::new();
     let java = javas.get(JavaVendor::Adoptium, 25, JavaNeed::Run).await;
     let own = "-XX:StartFlightRecording=filename=mine.jfr,settings=default";
-    let (world, dir) = javas.world("plain", &java, own).await;
+    let (world, dir) = javas.world("plain", false, &java, own).await;
     world.run("a").await;
     world
-        .seen("a", |now| now.net == NetState::Unsupported)
+        .seen("a", |now| now.net == NetState::Unsupported(NoNet::Options))
         .await;
     traffic(&world).await;
     world.supervisor.stop("a").await.unwrap();

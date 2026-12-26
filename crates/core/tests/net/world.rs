@@ -83,14 +83,21 @@ pub struct World {
     pub ctx: CoreCtx,
     pub paths: Paths,
     pub supervisor: Arc<Supervisor>,
+    /// Stands in for `C:\ProgramData`.
+    pub program_data: PathBuf,
     servers: Mutex<Vec<PathBuf>>,
-    dir: TempDir,
+    pub dir: TempDir,
 }
 
 impl World {
     /// One whose Java is the fake server.
     pub fn new() -> World {
-        let world = World::in_folder(tempfile::tempdir().unwrap(), "", None);
+        World::fake_in("")
+    }
+
+    /// `new` with all in a folder called `name`.
+    pub fn fake_in(name: &str) -> World {
+        let world = World::in_folder(tempfile::tempdir().unwrap(), name, None);
         let exe = java_exe(&world.paths);
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(exe, fake_server()).unwrap();
@@ -115,8 +122,11 @@ impl World {
             jobs: Arc::new(Jobs::new()),
             http,
         };
+        let program_data = dir.path().join("pd");
+        std::fs::create_dir(&program_data).unwrap();
         World {
-            supervisor: supervisor(&ctx),
+            supervisor: supervisor(&ctx, &program_data),
+            program_data,
             ctx,
             paths,
             servers: Mutex::default(),
@@ -126,7 +136,7 @@ impl World {
 
     /// Goes on with another supervisor, which knows nothing of what runs.
     pub fn renew(&mut self) {
-        self.supervisor = supervisor(&self.ctx);
+        self.supervisor = supervisor(&self.ctx, &self.program_data);
     }
 
     pub fn add(&self, id: &str, jvm_args: &str) -> PathBuf {
@@ -135,7 +145,12 @@ impl World {
 
     /// Lists a server that is ready to be started.
     pub fn add_config(&self, config: &ServerConfig) -> PathBuf {
-        let dir = self.paths.servers.join(&config.id);
+        self.add_in(&self.paths.servers, config)
+    }
+
+    /// `add_config` with the folder the server's own is in.
+    pub fn add_in(&self, parent: &Path, config: &ServerConfig) -> PathBuf {
+        let dir = parent.join(&config.id);
         self.ctx.store.add(&dir, config).unwrap();
         self.servers.lock().unwrap().push(dir.clone());
         std::fs::write(dir.join("server.jar"), "").unwrap();
@@ -212,10 +227,11 @@ impl World {
     }
 }
 
-fn supervisor(ctx: &CoreCtx) -> Arc<Supervisor> {
+fn supervisor(ctx: &CoreCtx, program_data: &Path) -> Arc<Supervisor> {
     let options = Options {
         stop_limit: PATIENCE,
         look_interval: Duration::from_millis(20),
+        program_data: Some(program_data.to_path_buf()),
         ..Options::default()
     };
     Supervisor::with_options(ctx.clone(), options)

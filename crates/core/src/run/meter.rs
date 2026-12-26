@@ -20,7 +20,7 @@ use super::preflight::AtStart;
 use super::process::{Process, awake, processors};
 use super::slot::{Shared, Slot};
 use crate::metrics::{FolderSize, History, MarkKind, Overview, Space, Usage, cpu_share};
-use crate::net_agent::{Counted, NetAgent, NetState, rate_between};
+use crate::net_agent::{Counted, NetAgent, NetState, NoNet, rate_between};
 use crate::ping::{Players, ping};
 
 /// How many names are kept, whatever the log says.
@@ -59,8 +59,8 @@ struct Run {
     dir: PathBuf,
     settings: AtStart,
     attendance: Attendance,
-    /// What hears of its network, if anything does.
-    net: Option<NetAgent>,
+    /// What hears of its network, or why nothing does.
+    net: Result<NetAgent, NoNet>,
 }
 
 /// Who is on a server, out of its log and its answers.
@@ -143,7 +143,7 @@ impl Meter {
         process: &Arc<Process>,
         dir: &Path,
         settings: AtStart,
-        net: Option<NetAgent>,
+        net: Result<NetAgent, NoNet>,
     ) {
         let mut state = self.lock();
         state.usage = None;
@@ -178,14 +178,15 @@ impl Meter {
     /// What was last heard of the network of the process.
     fn counted_net(&self, process: &Arc<Process>) -> Option<Counted> {
         let mut state = self.lock();
-        state.run_of(process)?.net.as_ref()?.last()
+        state.run_of(process)?.net.as_ref().ok()?.last()
     }
 
     /// No one is to hear of the network any more, and nothing looks. The process goes
     /// on.
     fn close(&self) {
         let mut state = self.lock();
-        let net = state.run.as_mut().and_then(|run| run.net.take());
+        let run = state.run.as_mut();
+        let net = run.map(|run| std::mem::replace(&mut run.net, Err(NoNet::Failed)));
         self.wake(state);
         drop(net);
     }
@@ -320,8 +321,8 @@ impl Meter {
             marks: state.history.marks(now),
             players: run.map_or_else(Players::default, |run| run.attendance.players()),
             net: run.map_or(NetState::Waiting, |run| match &run.net {
-                Some(net) => *net.state().borrow(),
-                None => NetState::Unsupported,
+                Ok(net) => *net.state().borrow(),
+                Err(why) => NetState::Unsupported(*why),
             }),
         };
         self.overview.send_if_modified(|told| {

@@ -22,20 +22,21 @@ use windows_sys::Win32::Globalization::{
 use windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
+use crate::install::private;
 use crate::metrics::Net;
-use crate::paths::Paths;
+use crate::paths::{Paths, simplified};
 use crate::store::write_atomic;
-use crate::{Error, Result};
+use crate::{APP_ID, Error, Result};
 
 const JAR: &[u8] = include_bytes!("../assets/net-agent.jar");
 /// The longest packet there is: the token and two numbers.
 const MAX_PACKET: usize = 32 + 2 * 21;
-const UNSUPPORTED: &str = "unsupported";
 /// After how long without a report nothing is known any more. One comes every two
-/// seconds.
-const SILENCE: Duration = Duration::from_secs(10);
+/// seconds, or every ten where Java is older than 14.
+const SILENCE: Duration = Duration::from_secs(25);
 /// The shortest time a rate is told of. Reports that were held up come at once.
 const MIN_TIME: Duration = Duration::from_millis(500);
+const FOLDER: &str = "net-agent";
 /// How long a socket that does not work is left alone.
 const RETRY: Duration = Duration::from_millis(100);
 /// Longest path every Java opens, in UTF-16 units.
@@ -54,7 +55,19 @@ pub enum NetState {
         total: Net,
     },
     /// It cannot be told for this server as it was started.
-    Unsupported,
+    Unsupported(NoNet),
+}
+
+/// Why the network of a server cannot be measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoNet {
+    /// Its Java cannot do it. That of Adoptium can.
+    Java,
+    /// The user's own options for Java are in the way: a recording of their own, an
+    /// archive of classes, or fewer modules.
+    Options,
+    /// Something went wrong.
+    Failed,
 }
 
 /// What one packet says.
@@ -62,19 +75,24 @@ pub enum NetState {
 pub enum AgentReport {
     /// In bytes, since the server started.
     Total(Net),
-    Unsupported,
+    Unsupported(NoNet),
 }
 
-/// Reads a packet: `<token> <up> <down>` or `<token> unsupported`. `None` if it is
-/// anything else.
+/// Reads a packet: `<token> <up> <down>`, or `<token> unsupported` and `java`,
+/// `options` or `failed`. `None` if it is anything else.
 pub fn parse_packet(token: &str, p: &[u8]) -> Option<AgentReport> {
     if p.len() > MAX_PACKET {
         return None;
     }
     let text = std::str::from_utf8(p).ok()?;
     let said = text.strip_prefix(token)?.strip_prefix(' ')?;
-    if said == UNSUPPORTED {
-        return Some(AgentReport::Unsupported);
+    if let Some(why) = said.strip_prefix("unsupported ") {
+        return Some(AgentReport::Unsupported(match why {
+            "java" => NoNet::Java,
+            "options" => NoNet::Options,
+            "failed" => NoNet::Failed,
+            _ => return None,
+        }));
     }
     let number = |text: &str| -> Option<u64> {
         let digits = text.bytes().all(|byte| byte.is_ascii_digit());
@@ -157,9 +175,10 @@ pub struct NetAgent {
     port: u16,
     listener: Arc<Listener>,
     state: watch::Receiver<NetState>,
-    /// The jar Java is to open. No one can change or remove it meanwhile: without it
-    /// Java would not start.
-    jar: OnceLock<File>,
+    /// The jar Java is to open, which no one can change or remove meanwhile: without
+    /// it Java would not start. Also the folders all users of the PC share, if Java
+    /// writes there.
+    held: OnceLock<Vec<File>>,
 }
 
 struct Listener {
@@ -203,33 +222,43 @@ impl NetAgent {
             port,
             listener,
             state,
-            jar: OnceLock::new(),
+            held: OnceLock::new(),
         })
     }
 
-    /// The option that has Java load the agent, `-javaagent:<jar>=<port>,<token>,` and
-    /// the folder for its files. `None` if that could keep Java from starting: the jar
-    /// cannot be written, or its path is not one that every Java can open.
-    pub fn jvm_arg(&self, paths: &Paths) -> Option<String> {
+    /// The option that has the Java of a server in `dir` load the agent:
+    /// `-javaagent:<jar>=<port>,<token>,` and the folder for Java's files. That one is
+    /// in `program_data` if Java could not write to the app's own.
+    ///
+    /// `None` if that could keep Java from starting, since the jar cannot be written
+    /// or its path is not one that every Java can open, or if there is no such folder.
+    pub fn jvm_arg(
+        &self,
+        paths: &Paths,
+        dir: &Path,
+        program_data: Option<&Path>,
+    ) -> Option<String> {
         let hash = Sha256::digest(JAR);
-        let name = format!("net-agent-{}.jar", hex(&hash[..4]));
-        let jar = std::path::absolute(paths.agent.join(name)).ok()?;
+        let name: String = hash[..4].iter().map(|byte| format!("{byte:02x}")).collect();
+        let jar = paths.agent.join(format!("net-agent-{name}.jar"));
+        let jar = std::path::absolute(jar).ok()?;
         let path = jar.to_str().filter(|_| opens_everywhere(&jar))?;
-        let folder = std::path::absolute(agent_folder(paths)).ok()?;
-        // Java garbles what is not ASCII in here.
-        let place = hex(folder.to_str()?.as_bytes());
-        let file = std::fs::create_dir_all(&paths.agent)
-            .and_then(|()| std::fs::create_dir_all(&folder))
-            .and_then(|()| provide(&jar));
-        match file {
-            Ok(file) => {
-                // The first one is as good.
-                let _ = self.jar.set(file);
+        let provided = std::fs::create_dir_all(&paths.agent)
+            .and_then(|()| provide(&jar))
+            .and_then(|jar| {
+                let (folder, mut held) = provide_folder(paths, dir, program_data)?;
+                held.push(jar);
+                Ok((folder, held))
+            });
+        match provided {
+            Ok((folder, held)) => {
+                // The first ones are as good.
+                let _ = self.held.set(held);
                 let (port, token) = (self.port, &self.listener.token);
-                Some(format!("-javaagent:{path}={port},{token},{place}"))
+                Some(format!("-javaagent:{path}={port},{token},{folder}"))
             }
             Err(error) => {
-                tracing::warn!(kind = %error.kind(), "cannot write what measures the network");
+                tracing::warn!(kind = %error.kind(), "cannot provide what measures the network");
                 None
             }
         }
@@ -290,10 +319,13 @@ impl Listener {
     }
 
     fn take(&self, report: AgentReport, state: &watch::Sender<NetState>) {
-        let AgentReport::Total(total) = report else {
-            *self.last() = None;
-            tell(state, NetState::Unsupported);
-            return;
+        let total = match report {
+            AgentReport::Total(total) => total,
+            AgentReport::Unsupported(why) => {
+                *self.last() = None;
+                tell(state, NetState::Unsupported(why));
+                return;
+            }
         };
         let mut last = self.last();
         if let Some(next) = Counted::next(*last, Instant::now(), total) {
@@ -316,11 +348,78 @@ fn tell(state: &watch::Sender<NetState>, new: NetState) {
 
 /// Where the agents have Java keep its files, each server in a folder of its own.
 pub(crate) fn agent_folder(paths: &Paths) -> PathBuf {
-    paths.tmp.join("net-agent")
+    paths.tmp.join(FOLDER)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+/// `agent_folder` where Java cannot write to that one, in a place all users of the PC
+/// share.
+pub(crate) fn shared_folder(program_data: &Path) -> PathBuf {
+    program_data.join(APP_ID).join(FOLDER)
+}
+
+/// Makes the shared folder and holds it. The files tell the addresses of players, so
+/// no other user may read them.
+pub(crate) fn hold_shared(program_data: &Path) -> Result<Vec<File>> {
+    private::make_closed(program_data, &shared_folder(program_data))
+}
+
+/// Makes the folder for the files of Java, whose server runs in `dir`. Gives how Java
+/// is to be told of it, and what is to be held meanwhile.
+fn provide_folder(
+    paths: &Paths,
+    dir: &Path,
+    program_data: Option<&Path>,
+) -> io::Result<(String, Vec<File>)> {
+    let own = std::path::absolute(agent_folder(paths))?;
+    if let Some(way) = way_to(&own, dir) {
+        std::fs::create_dir_all(own)?;
+        return Ok((way, Vec::new()));
+    }
+    let shared = program_data
+        .and_then(|root| Some((root, ascii(&shared_folder(root))?)))
+        .ok_or(io::ErrorKind::InvalidFilename)?;
+    let held = hold_shared(shared.0).map_err(plain_error)?;
+    Ok((shared.1, held))
+}
+
+/// How a server in `dir` names `folder` with nothing but ASCII: elsewhere the recorder
+/// of Java writes nothing, and does not say so. From inside a user's folder their
+/// name can be left out. `None` if there is no such way.
+fn way_to(folder: &Path, dir: &Path) -> Option<String> {
+    if let Some(folder) = ascii(folder) {
+        return Some(folder);
+    }
+    let dir = simplified(std::path::absolute(dir).ok()?);
+    let same = |a: &Component, b: &Component| {
+        let [a, b] = [a, b].map(|part| part.as_os_str().to_string_lossy().to_lowercase());
+        a == b
+    };
+    let common = folder.components().zip(dir.components());
+    let common = common.take_while(|(a, b)| same(a, b)).count();
+    // The drive and its root at least.
+    if common < 2 {
+        return None;
+    }
+    let up = dir.components().skip(common).map(|_| Component::ParentDir);
+    let way: PathBuf = up.chain(folder.components().skip(common)).collect();
+    if way.as_os_str().is_empty() {
+        return Some(".".to_string());
+    }
+    ascii(&way)
+}
+
+fn ascii(path: &Path) -> Option<String> {
+    let text = path.to_str().filter(|text| text.is_ascii())?;
+    Some(text.to_string())
+}
+
+/// Without the path, which can hold the user's name.
+fn plain_error(error: Error) -> io::Error {
+    match error {
+        Error::Io { source, .. } => source,
+        Error::UnsafeFolder(_) => io::ErrorKind::PermissionDenied.into(),
+        other => io::Error::other(other),
+    }
 }
 
 /// Opens the jar, which is written if it is not there as it should be. What is
@@ -340,10 +439,7 @@ fn provide(jar: &Path) -> io::Result<File> {
     if let Ok(Some(file)) = open() {
         return Ok(file);
     }
-    write_atomic(jar, JAR).map_err(|error| match error {
-        Error::Io { source, .. } => source,
-        other => io::Error::other(other),
-    })?;
+    write_atomic(jar, JAR).map_err(plain_error)?;
     open()?.ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
@@ -447,8 +543,8 @@ mod tests {
         let first = Counted::next(None, start, net(0, 0));
         let last = Counted::next(first, start + after(2.0), net(2000, 0));
         let at = |seconds| rate_between(first, last, start + after(seconds));
-        assert_eq!(at(11.9), Some(net(1000, 0)));
-        assert_eq!(at(12.0), None);
+        assert_eq!(at(26.9), Some(net(1000, 0)));
+        assert_eq!(at(27.0), None);
         assert_eq!(rate_between(first, None, start), None);
         // One that has nothing to do says so.
         let idle = Counted::next(last, start + after(4.0), net(2000, 0));
@@ -498,6 +594,26 @@ mod tests {
             until(false);
             until(true);
         }
+    }
+
+    #[test]
+    fn the_way_to_a_folder_that_is_all_ascii() {
+        let app = Path::new(r"C:\Users\홍 길동\AppData\tmp");
+        for (server, way) in [
+            (r"C:\Users\홍 길동\a", Some(r"..\AppData\tmp")),
+            (r"c:\users\홍 길동\내 서버\a", Some(r"..\..\AppData\tmp")),
+            (r"\\?\C:\Users\홍 길동\a", Some(r"..\AppData\tmp")),
+            (r"C:\Users\홍 길동\AppData\tmp", Some(".")),
+            (r"C:\servers\a", None),
+            (r"D:\servers\a", None),
+            (r"\\nas\C\Users\홍 길동\a", None),
+        ] {
+            let found = way_to(app, Path::new(server));
+            assert_eq!(found.as_deref(), way, "{server}");
+        }
+        let plain = r"C:\Users\a b\tmp";
+        let found = way_to(Path::new(plain), Path::new(r"D:\a"));
+        assert_eq!(found.as_deref(), Some(plain));
     }
 
     #[test]

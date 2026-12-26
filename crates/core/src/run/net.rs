@@ -7,61 +7,68 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use super::args::{arg_files, has_archive, launch_args, split_args};
+use super::args::{arg_files, exclude_agents, launch_args, split_args};
 use super::process::{Process, time};
 use crate::java::starts_with;
 use crate::model::{JavaChoice, Server, ServerConfig};
-use crate::net_agent::{NetAgent, agent_folder};
+use crate::net_agent::{NetAgent, NoNet, agent_folder, hold_shared, shared_folder};
 use crate::paths::Paths;
 
 /// How much later than a folder of its own a process may seem to have started.
 const CLOCK_ERROR: Duration = Duration::from_secs(2);
 
 /// What hears of the network of a server that the Java at `exe` is to run, and the
-/// option that Java needs for it. `None` if it cannot be measured.
+/// option that Java needs for it. `Err` if it cannot be measured.
 pub(super) async fn equip(
     paths: &Paths,
+    program_data: Option<&Path>,
     server: &Server,
     exe: &Path,
-) -> Option<(NetAgent, String)> {
+) -> Result<(NetAgent, String), NoNet> {
     let (paths, server) = (paths.clone(), server.clone());
+    let program_data = program_data.map(Path::to_path_buf);
     let is_custom = matches!(server.config.java, JavaChoice::Custom { .. });
     let prepared = tokio::task::spawn_blocking(move || {
+        let shared = program_data.as_deref();
         clean(&agent_folder(&paths));
-        if uses_archive(&server.dir, &server.config) {
-            return None;
+        // Only if it is there and private, as someone else may have made it.
+        if let Some(shared) = shared
+            && shared_folder(shared).exists()
+            && let Ok(_held) = hold_shared(shared)
+        {
+            clean(&shared_folder(shared));
         }
-        let agent = match NetAgent::listen() {
-            Ok(agent) => agent,
-            Err(error) => {
-                tracing::warn!(%error, "cannot listen for what a server sends");
-                return None;
-            }
-        };
-        let option = agent.jvm_arg(&paths)?;
-        Some((agent, option))
+        if excludes_agents(&server.dir, &server.config) {
+            return Err(NoNet::Options);
+        }
+        let agent = NetAgent::listen().map_err(|error| {
+            tracing::warn!(%error, "cannot listen for what a server sends");
+            NoNet::Failed
+        })?;
+        let option = agent.jvm_arg(&paths, &server.dir, shared);
+        Ok((agent, option.ok_or(NoNet::Failed)?))
     });
-    let (agent, option) = prepared.await.ok()??;
+    let (agent, option) = prepared.await.unwrap_or(Err(NoNet::Failed))?;
     // The user's own can be any Java, or one that lacks something. Without what
     // follows the path the agent does nothing.
-    if is_custom && !starts_with(exe, option.split_once('=')?.0).await {
+    let (load, _) = option.split_once('=').ok_or(NoNet::Failed)?;
+    if is_custom && !starts_with(exe, load).await {
         tracing::info!("the chosen Java does not start with an agent");
-        return None;
+        return Err(NoNet::Java);
     }
-    Some((agent, option))
+    Ok((agent, option))
 }
 
-/// Whether the options of a server, those in files included, use an archive of
-/// classes.
-fn uses_archive(dir: &Path, config: &ServerConfig) -> bool {
-    if has_archive(&config.jvm_args) {
+/// Whether the options of a server, those in files included, do not go with an agent.
+fn excludes_agents(dir: &Path, config: &ServerConfig) -> bool {
+    if exclude_agents(&config.jvm_args) {
         return true;
     }
     let mut options = split_args(&config.jvm_args).unwrap_or_default();
     options.extend(launch_args(&config.launch).unwrap_or_default());
     arg_files(&options).any(|file| {
         let text = std::fs::read(dir.join(file)).unwrap_or_default();
-        has_archive(&String::from_utf8_lossy(&text))
+        exclude_agents(&String::from_utf8_lossy(&text))
     })
 }
 

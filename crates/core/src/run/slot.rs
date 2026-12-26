@@ -31,7 +31,7 @@ use super::preflight::AtStart;
 use super::process::{Process, Record, Records, time, warn};
 use super::{FreeDisk, Options, RunState, Step};
 use crate::model::Server;
-use crate::net_agent::NetAgent;
+use crate::net_agent::{NetAgent, NoNet};
 use crate::output::Lines;
 use crate::store::{Reservation, Store};
 use crate::{Error, Result};
@@ -62,6 +62,7 @@ pub(super) struct Shared {
     pub(super) look_interval: Duration,
     pub(super) count_interval: Duration,
     pub(super) free_disk: Arc<FreeDisk>,
+    pub(super) program_data: Option<PathBuf>,
     pub(super) on_step: Arc<dyn Fn(Step) + Send + Sync>,
     /// Where it is noted that a server has run, and which folder each has.
     pub(super) store: Arc<Store>,
@@ -87,6 +88,7 @@ impl Shared {
             look_interval: options.look_interval,
             count_interval: options.count_interval,
             free_disk: options.free_disk,
+            program_data: options.program_data,
             on_step: options.on_step,
             store,
             counter: Counter::default(),
@@ -569,7 +571,7 @@ impl Preparation {
         mut command: Command,
         dir: &Path,
         settings: AtStart,
-        net: Option<NetAgent>,
+        net: Result<NetAgent, NoNet>,
         ignore_low_memory: bool,
     ) -> Result<()> {
         let slot = &self.slot;

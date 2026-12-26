@@ -69,12 +69,18 @@ pub(super) fn arg_files(args: &[String]) -> impl Iterator<Item = &str> {
     args.iter().filter_map(|arg| arg.strip_prefix('@'))
 }
 
-/// Whether options, one or a whole file of them, use an archive of classes. With an
-/// agent Java does without it and complains in the console.
-pub(super) fn has_archive(options: &str) -> bool {
-    ["-XX:AOT", "-Xshare", "SharedArchive", "-XX:ArchiveClasses"]
-        .iter()
-        .any(|name| options.contains(name))
+/// Whether options, one or a whole file of them, do not go with an agent. Java then
+/// does without an archive of classes and complains in the console, and with fewer
+/// modules it may lack what the agent needs.
+pub(super) fn exclude_agents(options: &str) -> bool {
+    let names = [
+        "-XX:AOT",
+        "-Xshare",
+        "SharedArchive",
+        "-XX:ArchiveClasses",
+        "--limit-modules",
+    ];
+    names.iter().any(|name| options.contains(name))
 }
 
 fn launch_file(file: &str) -> Result<String> {

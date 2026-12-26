@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 use crate::java::{JavaNeed, own_environment, resolve};
 use crate::metrics::{self, Overview};
 use crate::model::{JavaChoice, Server};
-use crate::net_agent::NetAgent;
+use crate::net_agent::{NetAgent, NoNet};
 use crate::{CoreCtx, Error, Result};
 
 use preflight::{AtStart, Inspected, can_start_in, inspect, is_free};
@@ -107,6 +107,8 @@ pub struct Options {
     /// How often the folder of a server that runs is counted.
     pub count_interval: Duration,
     pub free_disk: Arc<FreeDisk>,
+    /// The folder all users of the PC share, if there is one.
+    pub program_data: Option<PathBuf>,
     /// Called at each step, which goes on when this returns.
     pub on_step: Arc<dyn Fn(Step) + Send + Sync>,
 }
@@ -136,6 +138,7 @@ impl Default for Options {
             look_interval: LOOK_INTERVAL,
             count_interval: COUNT_INTERVAL,
             free_disk: Arc::new(metrics::drive_free),
+            program_data: std::env::var_os("ProgramData").map(PathBuf::from),
             on_step: Arc::new(|_| {}),
         }
     }
@@ -365,7 +368,7 @@ impl Supervisor {
         server: &Server,
         ignore_low_memory: bool,
         cancel: &CancellationToken,
-    ) -> Result<(Command, AtStart, Option<NetAgent>), StartError> {
+    ) -> Result<(Command, AtStart, Result<NetAgent, NoNet>), StartError> {
         let config = &server.config;
         if !can_start_in(&server.dir) {
             return Err(Error::PathTooLong(server.dir.clone()).into());
@@ -397,7 +400,12 @@ impl Supervisor {
                 }
             }
         };
-        let (net, option) = net::equip(&self.ctx.paths, server, &exe).await.unzip();
+        let shared = self.shared.program_data.as_deref();
+        let equipped = net::equip(&self.ctx.paths, shared, server, &exe).await;
+        let (net, option) = match equipped {
+            Ok((net, option)) => (Ok(net), Some(option)),
+            Err(why) => (Err(why), None),
+        };
         let mut command = Command::new(&exe);
         own_environment(&mut command, &exe);
         command.args(command_line(config, option.as_deref())?);

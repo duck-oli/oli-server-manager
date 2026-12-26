@@ -292,6 +292,8 @@ impl Drop for World {
 fn options() -> Options {
     Options {
         stop_limit: PATIENCE,
+        // Nothing here is to touch the folder all users of this PC share.
+        program_data: None,
         ..Options::default()
     }
 }

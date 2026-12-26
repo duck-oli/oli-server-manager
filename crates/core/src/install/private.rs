@@ -79,6 +79,18 @@ pub(super) fn make(root: &Path, dir: &Path) -> Result<Vec<File>> {
     Ok(held)
 }
 
+/// `make` for what other accounts are not even to read, which `dir` may hold then.
+/// They may still see its name.
+pub(crate) fn make_closed(root: &Path, dir: &Path) -> Result<Vec<File>> {
+    let held = make(root, dir)?;
+    let failed = |source| file_error(dir, source);
+    let user = User::current().map_err(failed)?;
+    match held.last() {
+        Some(own) if Descriptor::of(own).map_err(failed)?.lets_others(0, &user) => Ok(held),
+        _ => Err(Error::UnsafeFolder(dir.to_path_buf())),
+    }
+}
+
 /// Creates a private folder where nothing is.
 pub(super) fn make_new(dir: &Path) -> io::Result<()> {
     let user = User::current()?;
@@ -225,6 +237,11 @@ impl Descriptor {
 
     /// Whether an account `user` trusts owns it and no other may write.
     fn is_private(&self, user: &User) -> bool {
+        self.lets_others(READING, user)
+    }
+
+    /// Whether an account `user` trusts owns it and others may do no more than this.
+    fn lets_others(&self, most: u32, user: &User) -> bool {
         let mut owner = null_mut();
         let (mut dacl, mut present, mut defaulted) = (null_mut(), 0, 0);
         // SAFETY: the descriptor is valid and the rest outlives the calls.
@@ -250,8 +267,7 @@ impl Descriptor {
                 ACE_DENIED => true,
                 // SAFETY: of this kind, it has a mask and then a SID.
                 ACE_ALLOWED => unsafe {
-                    (*entry).Mask & !READING == 0
-                        || user.trusts((&raw mut (*entry).SidStart).cast())
+                    (*entry).Mask & !most == 0 || user.trusts((&raw mut (*entry).SidStart).cast())
                 },
                 _ => false,
             }
@@ -412,6 +428,28 @@ pub(super) mod tests {
         let dir = root.path().join("app");
         folder_with(&dir, "(A;OICI;GRGX;;;BU)(A;;0x1200a9;;;WD)");
         make(root.path(), &dir).unwrap();
+    }
+
+    #[test]
+    fn a_closed_folder_cannot_even_be_read_by_others() {
+        for entry in ["(A;OICI;GR;;;BU)", "(A;;0x1;;;WD)", "(A;OICIIO;GRGX;;;AU)"] {
+            let root = tempfile::tempdir().unwrap();
+            let app = root.path().join("app");
+            // What is above it others may read, but not change.
+            folder_with(&app, entry);
+            let dir = app.join("net");
+            for _ in 0..2 {
+                make_closed(root.path(), &dir).unwrap();
+                assert!(is_as_new(&dir));
+            }
+            let open = app.join("open");
+            folder_with(&open, entry);
+            let result = make_closed(root.path(), &open);
+            assert!(
+                matches!(&result, Err(Error::UnsafeFolder(named)) if *named == open),
+                "{entry}: {result:?}"
+            );
+        }
     }
 
     #[test]

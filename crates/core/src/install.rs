@@ -2,7 +2,7 @@
 //! other servers, which gets its name only once the server is whole.
 
 mod journal;
-mod private;
+pub(crate) mod private;
 mod stage;
 pub(crate) mod tool;
 mod workshop;

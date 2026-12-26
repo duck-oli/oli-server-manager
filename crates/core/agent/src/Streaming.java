@@ -53,6 +53,11 @@ final class Streaming implements NetAgent.Source {
     }
 
     @Override
+    public long interval() {
+        return 2000;
+    }
+
+    @Override
     public void end() {
         stream.close();
     }
