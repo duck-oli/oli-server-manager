@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use crate::config::ParseError;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Windows did not say where a user folder is.
@@ -22,6 +24,12 @@ pub enum Error {
     /// Something else kept writing to the file, so it was not overwritten.
     #[error("{0} changed while it was being saved")]
     ChangedOnDisk(PathBuf),
+    /// A settings file, or the text meant to go into one, cannot be understood.
+    #[error("cannot read the settings in {file}: {source}")]
+    Parse { file: String, source: ParseError },
+    /// A value that cannot be put into a settings file.
+    #[error("cannot change {key}: {reason}")]
+    BadValue { key: String, reason: &'static str },
     /// No listed server has this id.
     #[error("no server with id {0}")]
     UnknownServer(String),
