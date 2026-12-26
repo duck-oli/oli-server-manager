@@ -5,14 +5,14 @@ use gpui_kit::{
     Styled as _, Window, div, prelude::FluentBuilder as _, px, size,
 };
 use mcsm_ui::{
-    Badge, BtnStyle, Dot, IconName, InputState, RingState, SliderState, Surface, TabItem,
-    WindowButtons, assets, breadcrumb, button, card,
+    Badge, BtnStyle, CurveMark, Dot, IconName, InputState, RingState, Scale, SliderState, Surface,
+    TabItem, WARN_AT, WindowButtons, assets, breadcrumb, button, card,
     controls::label,
     icon_button, nav_item, nav_menu, number_input, popover, progress_bar, progress_ring,
     radio_rows, segmented, select, slider, split_bar, status_dot, switch, tabs, text_input,
     title_bar, toast,
     tokens::{StyledText as _, color, radius, size as sizes, text},
-    window_options,
+    usage_curve, window_options,
 };
 
 struct Gallery {
@@ -28,6 +28,7 @@ struct Gallery {
     find: Entity<InputState>,
     command: Entity<InputState>,
     memory: Entity<SliderState>,
+    minute: Option<usize>,
 }
 
 impl Gallery {
@@ -58,6 +59,7 @@ impl Gallery {
                     .step(1.)
                     .default_value(6.)
             }),
+            minute: None,
         }
     }
 
@@ -412,6 +414,117 @@ impl Gallery {
     }
 }
 
+/// The CPU values of the mockup.
+fn mockup_cpu() -> [f32; 60] {
+    let mut values = std::array::from_fn(|i| {
+        let mut value = 15. + (i as f32 / 5.).sin() * 5. + ((i * 7) % 5) as f32 * 2.2;
+        if i >= 8 {
+            value += 4.;
+        }
+        if (20..24).contains(&i) {
+            value += 20.;
+        }
+        value
+    });
+    values[38..43].copy_from_slice(&[58., 84., 92., 80., 46.]);
+    values[59] = 23.;
+    values
+}
+
+impl Gallery {
+    /// The curves: with the values of the mockup, with gaps, and two on a
+    /// scale without a fixed top.
+    fn curves(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let cpu = mockup_cpu();
+        let memory: [f32; 60] = std::array::from_fn(|i| 38. + i as f32 / 5. + ((i * 3) % 7) as f32);
+        let mut gaps = cpu.map(Some);
+        gaps[12..18].fill(None);
+        gaps[15] = Some(30.);
+        gaps[25] = Some(f32::NAN);
+        gaps[41] = None;
+        gaps[47..50].copy_from_slice(&[Some(140.), Some(90.), Some(20.)]);
+        gaps[50..52].copy_from_slice(&[Some(88.), Some(30.)]);
+        gaps[56..].fill(None);
+        let sent: [f32; 60] = std::array::from_fn(|i| {
+            0.2 + ((i as f32 / 3.).sin() * 0.5).max(0.) + 0.02 * (i % 4) as f32
+        });
+        let received = sent.map(|value| Some(value * 0.3 + 0.05));
+
+        let mark = |minute, label: &'static str| CurveMark {
+            minute,
+            label: label.into(),
+        };
+        let marks = vec![
+            mark(8, "민들레 접속"),
+            mark(20, "도토리 접속"),
+            mark(37, "솔방울 접속"),
+            mark(39, "자동 백업"),
+            mark(58, "이끼돌 접속"),
+        ];
+        let this = cx.entity();
+        let on_hover = move |minute, _: &mut Window, cx: &mut App| {
+            this.update(cx, |this, cx| {
+                this.minute = minute;
+                cx.notify();
+            })
+        };
+        let number = match self.minute {
+            Some(minute) if minute < 59 => {
+                format!("{:.0}%, {}분 전", cpu[minute], 59 - minute)
+            }
+            _ => "23%, 최근 1시간".into(),
+        };
+        let titled = |title: gpui_kit::SharedString, curve: mcsm_ui::usage_curve::UsageCurve| {
+            card()
+                .flex_1()
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(label(title, text::HEADING, color::TEXT))
+                .child(curve)
+        };
+        let row = || div().flex().gap(sizes::CARD_GAP);
+        div()
+            .flex()
+            .flex_col()
+            .gap(sizes::CARD_GAP)
+            .child(row().child(titled(
+                number.into(),
+                usage_curve("cpu", cpu.map(Some), Some(WARN_AT), marks).on_hover(on_hover),
+            )))
+            .child(
+                row()
+                    .child(titled(
+                        "중간이 끊긴 값".into(),
+                        usage_curve("gaps", gaps, Some(WARN_AT), vec![]),
+                    ))
+                    .child(titled(
+                        "메모리".into(),
+                        usage_curve("memory", memory.map(Some), None, vec![]).hovered(self.minute),
+                    )),
+            )
+            .child(
+                row()
+                    .child(titled(
+                        "네트워크".into(),
+                        usage_curve("net", sent.map(Some), None, vec![])
+                            .second(received)
+                            .scale(Scale::Auto { min_top: 1. }),
+                    ))
+                    .child(titled(
+                        "계속 높음".into(),
+                        usage_curve(
+                            "high",
+                            cpu.map(|v| Some(v / 5. + 78.)),
+                            Some(WARN_AT),
+                            vec![],
+                        ),
+                    )),
+            )
+    }
+}
+
 impl Render for Gallery {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let files = [
@@ -468,14 +581,18 @@ impl Render for Gallery {
                                         ),
                                     ),
                             )
-                            .child(
+                            // "성능" in the menu.
+                            .child(if self.page == 1 {
+                                self.curves(cx).into_any_element()
+                            } else {
                                 div()
                                     .flex()
                                     .items_start()
                                     .gap(sizes::CARD_GAP)
                                     .child(self.left(cx))
-                                    .child(self.right(cx)),
-                            ),
+                                    .child(self.right(cx))
+                                    .into_any_element()
+                            }),
                     ),
             )
     }

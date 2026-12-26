@@ -7,6 +7,7 @@ use gpui_kit::App;
 
 pub mod bar;
 pub mod controls;
+pub mod curve;
 pub mod fields;
 pub mod fonts;
 pub mod icons;
@@ -15,17 +16,20 @@ pub mod ring;
 pub mod theme;
 pub mod title_bar;
 pub mod tokens;
+pub mod usage_curve;
 
 pub use bar::{progress_bar, split_bar};
 pub use controls::{
     Badge, BtnStyle, Dot, SliderState, TabItem, breadcrumb, button, card, icon_button, nav_item,
     nav_menu, radio_rows, segmented, slider, status_dot, switch, tabs,
 };
+pub use curve::{BLEND_MINUTES, WARN_AT};
 pub use fields::{InputState, Surface, number_input, select, text_input};
 pub use icons::{IconName, assets, icon};
 pub use overlay::{dialog, popover, toast};
 pub use ring::{RingArc, RingState, progress_ring, ring_arc};
 pub use title_bar::{WindowButtons, WindowState, title_bar, title_bar_in, window_options};
+pub use usage_curve::{CurveMark, Scale, usage_curve};
 
 /// Starts `gpui-kit` with the app's colors and fonts. Call it once, before
 /// the first window.

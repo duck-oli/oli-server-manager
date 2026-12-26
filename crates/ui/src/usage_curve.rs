@@ -1,0 +1,575 @@
+//! The last hour of CPU, memory or network use.
+
+use std::rc::Rc;
+
+use gpui_kit::{
+    App, Background, BorderStyle, Bounds, ContentMask, DispatchPhase, ElementId, Hitbox,
+    HitboxBehavior, InteractiveElement as _, IntoElement, LineJoin, MouseExitEvent, MouseMoveEvent,
+    ParentElement as _, PathBuilder, PathStyle, Pixels, Point, RenderOnce, Rgba, Role, ShapedLine,
+    SharedString, StatefulInteractiveElement as _, StrokeOptions, Styled as _, TestSupportExt as _,
+    TextAlign, Window, canvas, div, linear_color_stop, linear_gradient, point, px, quad, size,
+    transparent_black,
+};
+
+use crate::{
+    curve::{
+        BLEND_MINUTES, auto_top, blend, nearest, on_scale, over, place_labels, runs, slope_at,
+        strips, tangents, value_at,
+    },
+    tokens::{
+        CURVE_FILL_HIGH_OPACITY, CURVE_FILL_OPACITY, StyledText as _, color, size as sizes, text,
+    },
+};
+
+const MINUTES: usize = 60;
+const LAST: usize = MINUTES - 1;
+/// Length of the pieces that a change of color is made of.
+const STRIP_MINUTES: f32 = 0.25;
+
+type Values = [Option<f32>; MINUTES];
+type HoverHandler = Rc<dyn Fn(Option<usize>, &mut Window, &mut App)>;
+
+/// Something that happened, written below the curve.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CurveMark {
+    /// Index of the value at that time; 59 is now.
+    pub minute: usize,
+    pub label: SharedString,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scale {
+    /// From 0 to 100.
+    Percent,
+    /// From 0 to the highest value, but at least to `min_top`.
+    Auto { min_top: f32 },
+}
+
+#[derive(IntoElement)]
+pub struct UsageCurve {
+    id: ElementId,
+    values: Values,
+    second: Option<Values>,
+    scale: Scale,
+    limit: Option<f32>,
+    marks: Vec<CurveMark>,
+    hovered: Option<Option<usize>>,
+    on_hover: Option<HoverHandler>,
+}
+
+/// One value a minute, the last one is now. `None` is a gap: the server was
+/// off. Where the curve is above `limit`, the whole column below it changes
+/// its color. Without `marks` there is no row for them.
+pub fn usage_curve(
+    id: impl Into<ElementId>,
+    values: [Option<f32>; 60],
+    limit: Option<f32>,
+    marks: Vec<CurveMark>,
+) -> UsageCurve {
+    UsageCurve {
+        id: id.into(),
+        values,
+        second: None,
+        scale: Scale::Percent,
+        limit,
+        marks,
+        hovered: None,
+        on_hover: None,
+    }
+}
+
+impl UsageCurve {
+    /// Another curve on the same scale: a gray line without fill.
+    pub fn second(mut self, values: [Option<f32>; 60]) -> Self {
+        self.second = Some(values);
+        self
+    }
+
+    pub fn scale(mut self, scale: Scale) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    /// Shows this minute instead of the one under the mouse, so that several
+    /// curves can show the same one.
+    pub fn hovered(mut self, minute: Option<usize>) -> Self {
+        self.hovered = Some(minute);
+        self
+    }
+
+    /// Called with the index of the value under the mouse whenever it changes,
+    /// and with `None` when the mouse leaves.
+    pub fn on_hover(
+        mut self,
+        handler: impl Fn(Option<usize>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_hover = Some(Rc::new(handler));
+        self
+    }
+
+    fn top(&self) -> f32 {
+        match self.scale {
+            Scale::Percent => 100.,
+            Scale::Auto { min_top } => auto_top(
+                &self.values,
+                self.second.as_ref().map_or(&[], |v| v),
+                min_top,
+            ),
+        }
+    }
+
+    fn spoken(&self) -> String {
+        let one = |values: &Values| {
+            let values = values.map(|value| match self.scale {
+                Scale::Percent => on_scale(value, 100.),
+                Scale::Auto { .. } => value.filter(|value| value.is_finite()),
+            });
+            let say = |value: f32| match self.scale {
+                Scale::Percent => format!("{value:.0}"),
+                Scale::Auto { .. } => {
+                    let text = format!("{value:.1}");
+                    text.strip_suffix(".0").map(str::to_owned).unwrap_or(text)
+                }
+            };
+            let highest = values.into_iter().flatten().reduce(f32::max)?;
+            let now = values[LAST].map_or("값 없음".into(), say);
+            Some(format!("지금 {now}, 최고 {}", say(highest)))
+        };
+        let first = one(&self.values).unwrap_or("기록 없음".into());
+        match self.second.as_ref().and_then(one) {
+            Some(second) => format!("최근 1시간, {first}, 둘째 선은 {second}"),
+            None => format!("최근 1시간, {first}"),
+        }
+    }
+}
+
+impl RenderOnce for UsageCurve {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let mouse = window.use_keyed_state((self.id.clone(), "minute"), cx, |_, _| None::<usize>);
+        let shown = self.hovered.unwrap_or(*mouse.read(cx));
+        let shown = shown.filter(|minute| *minute < MINUTES);
+        let name = self.spoken();
+        let top = self.top();
+        let on_scale = |values: Values| values.map(|value| on_scale(value, top));
+        let curve = on_scale(self.values);
+        let second = self.second.map(on_scale);
+        let limit = self.limit.map(|limit| limit / top * 100.);
+        let mut marks = self.marks;
+        marks.retain(|mark| mark.minute < MINUTES);
+        marks.sort_by_key(|mark| mark.minute);
+        let on_hover = self.on_hover;
+        let height = if marks.is_empty() {
+            sizes::CURVE
+        } else {
+            sizes::CURVE + sizes::CURVE_MARKS
+        };
+
+        let drawing = canvas(
+            {
+                let marks = marks.clone();
+                move |bounds, window, _| {
+                    let labels = shape_labels(&marks, shown, bounds.size.width, window);
+                    (window.insert_hitbox(bounds, HitboxBehavior::Normal), labels)
+                }
+            },
+            move |bounds, (hitbox, labels): (Hitbox, Vec<Label>), window, cx| {
+                let plot = Plot(Bounds::new(
+                    bounds.origin,
+                    size(bounds.size.width, sizes::CURVE),
+                ));
+                if plot.0.size.width <= Pixels::ZERO {
+                    return;
+                }
+                let own = Run::all(&curve, limit);
+                for run in &own {
+                    run.paint_fill(plot, window);
+                }
+                for run in second.iter().flat_map(|values| Run::all(values, None)) {
+                    run.paint_line(plot, |_| color::DIM, window);
+                }
+                for run in &own {
+                    run.paint_line(plot, line_color, window);
+                }
+                paint_minute(plot, [second.as_ref(), Some(&curve)], shown, window);
+                paint_marks(plot, &marks, labels, window, cx);
+
+                let report = Rc::new(move |minute, window: &mut Window, cx: &mut App| {
+                    if *mouse.read(cx) == minute {
+                        return;
+                    }
+                    mouse.update(cx, |state, cx| {
+                        *state = minute;
+                        cx.notify();
+                    });
+                    if let Some(handler) = &on_hover {
+                        handler(minute, window, cx);
+                    }
+                });
+                window.on_mouse_event({
+                    let report = report.clone();
+                    move |event: &MouseMoveEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble {
+                            let x = event.position.x - bounds.left();
+                            let minute = hitbox
+                                .is_hovered(window)
+                                .then(|| nearest(x.into(), bounds.size.width.into(), MINUTES));
+                            report(minute, window, cx);
+                        }
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        report(None, window, cx);
+                    }
+                });
+            },
+        );
+
+        div()
+            .id(self.id)
+            .test_support()
+            .role(Role::Image)
+            .aria_label(name)
+            .w_full()
+            .h(height)
+            .flex_none()
+            .text(text::CAPTION)
+            .text_color(color::DIM)
+            .child(drawing.size_full())
+    }
+}
+
+/// From minutes and percent to the window.
+#[derive(Clone, Copy)]
+struct Plot(Bounds<Pixels>);
+
+impl Plot {
+    fn x(self, minute: f32) -> Pixels {
+        self.0.left() + self.0.size.width * (minute / LAST as f32)
+    }
+
+    fn minute(self, x: Pixels) -> f32 {
+        (x - self.0.left()) / self.0.size.width * LAST as f32
+    }
+
+    fn y(self, percent: f32) -> Pixels {
+        self.0.bottom() - self.0.size.height * (percent / 100.)
+    }
+}
+
+fn mix(from: f32, to: f32, part: f32) -> f32 {
+    from + (to - from) * part
+}
+
+fn line_color(part: f32) -> Rgba {
+    let (from, to) = (color::BAR, color::WAIT);
+    Rgba {
+        r: mix(from.r, to.r, part),
+        g: mix(from.g, to.g, part),
+        b: mix(from.b, to.b, part),
+        a: 1.,
+    }
+}
+
+fn fill_color(part: f32) -> Rgba {
+    Rgba {
+        a: mix(CURVE_FILL_OPACITY, CURVE_FILL_HIGH_OPACITY, part),
+        ..line_color(part)
+    }
+}
+
+/// A part of the curve without a gap. Minutes in here count from its start.
+struct Run {
+    start: f32,
+    values: Vec<f32>,
+    tangents: Vec<f32>,
+    over: Vec<(f32, f32)>,
+}
+
+/// A piece to paint: from one device pixel to another, and how far the color
+/// is towards the warning color at both.
+struct Strip {
+    x: (Pixels, Pixels),
+    part: (f32, f32),
+}
+
+impl Run {
+    fn all(values: &Values, limit: Option<f32>) -> Vec<Self> {
+        runs(values)
+            .into_iter()
+            .map(|run| {
+                let start = run.start as f32;
+                let values: Vec<f32> = values[run].iter().flatten().copied().collect();
+                let tangents = tangents(&values);
+                let over = limit.map_or(Vec::new(), |limit| over(&values, &tangents, limit));
+                Self {
+                    start,
+                    values,
+                    tangents,
+                    over,
+                }
+            })
+            .collect()
+    }
+
+    fn len(&self) -> f32 {
+        (self.values.len() - 1) as f32
+    }
+
+    fn part(&self, minute: f32) -> f32 {
+        blend(minute, &self.over, BLEND_MINUTES)
+    }
+
+    /// Edges are whole device pixels, so that no pixel belongs to two strips
+    /// and the seam between them cannot be seen.
+    fn strips(&self, plot: Plot, window: &Window) -> Vec<Strip> {
+        strips(0., self.len(), &self.over, BLEND_MINUTES, STRIP_MINUTES)
+            .into_iter()
+            .filter_map(|(from, to)| {
+                let snap = |minute| window.pixel_snap(plot.x(self.start + minute));
+                let (left, right) = (snap(from), snap(to));
+                let middle = self.part((from + to) / 2.);
+                let level = self.part(from) == middle && self.part(to) == middle;
+                let part = |x| {
+                    if level {
+                        middle
+                    } else {
+                        self.part(plot.minute(x) - self.start)
+                    }
+                };
+                (left < right).then(|| Strip {
+                    x: (left, right),
+                    part: (part(left), part(right)),
+                })
+            })
+            .collect()
+    }
+
+    /// Adds the curve between two places to a path that is at the first one.
+    fn trace(&self, plot: Plot, from: Pixels, to: Pixels, path: &mut PathBuilder) {
+        let start = plot.minute(from) - self.start;
+        let end = plot.minute(to) - self.start;
+        // Slopes are percent per minute here and pixels per pixel there.
+        let steepness = -(plot.0.size.height / 100.) / (plot.0.size.width / LAST as f32);
+        let slope = |x| slope_at(&self.values, &self.tangents, x) * steepness;
+        let mut last = (self.point(plot, from), slope(start));
+        let between = (0..self.values.len())
+            .map(|minute| minute as f32)
+            .filter(|minute| *minute > start && *minute < end)
+            .map(|minute| (plot.x(self.start + minute), minute));
+        for (x, minute) in between.chain([(to, end)]) {
+            let next = (self.point(plot, x), slope(minute));
+            let third = (next.0.x - last.0.x) / 3.;
+            path.cubic_bezier_to(
+                next.0,
+                point(last.0.x + third, last.0.y + third * last.1),
+                point(next.0.x - third, next.0.y - third * next.1),
+            );
+            last = next;
+        }
+    }
+
+    fn point(&self, plot: Plot, x: Pixels) -> Point<Pixels> {
+        let minute = plot.minute(x) - self.start;
+        point(x, plot.y(value_at(&self.values, &self.tangents, minute)))
+    }
+
+    fn paint_fill(&self, plot: Plot, window: &mut Window) {
+        for Strip { x, part } in self.strips(plot, window) {
+            let bottom = plot.0.bottom();
+            let mut path = PathBuilder::fill();
+            path.move_to(point(x.0, bottom));
+            path.line_to(self.point(plot, x.0));
+            self.trace(plot, x.0, x.1, &mut path);
+            path.line_to(point(x.1, bottom));
+            path.close();
+            if let Ok(path) = path.build() {
+                window.paint_path(path, gradient(part, (0., 1.), fill_color));
+            }
+        }
+    }
+
+    fn paint_line(&self, plot: Plot, color: impl Fn(f32) -> Rgba + Copy, window: &mut Window) {
+        if let [value] = self.values[..] {
+            let at = point(plot.x(self.start), plot.y(value));
+            paint_dot(at, sizes::CURVE_LONE_DOT, color(self.part(0.)), window);
+            return;
+        }
+        let line = sizes::CURVE_LINE;
+        let ends = (plot.x(self.start), plot.x(self.start + self.len()));
+        for Strip { x, part } in self.strips(plot, window) {
+            // A stroke ends at a right angle to itself, not at a column of
+            // pixels. So each piece is longer than its strip and cut to it.
+            let from = (x.0 - line).max(ends.0);
+            let to = (x.1 + line).min(ends.1);
+            // The level ends are never seen. They fix how wide the path is,
+            // which is what a gradient is measured by.
+            let (left, right) = (from - line * 2., to + line * 2.);
+            let mut path = PathBuilder::stroke(line).with_style(PathStyle::Stroke(StrokeOptions {
+                line_width: line.into(),
+                line_join: LineJoin::Round,
+                ..Default::default()
+            }));
+            let start = self.point(plot, from);
+            path.move_to(point(left, start.y));
+            path.line_to(start);
+            self.trace(plot, from, to, &mut path);
+            path.line_to(point(right, self.point(plot, to).y));
+            let Ok(path) = path.build() else {
+                continue;
+            };
+            let stop = |x: Pixels| (x - left) / (right - left);
+            let color = gradient(part, (stop(x.0), stop(x.1)), color);
+            let strip = Bounds::from_corners(
+                point(x.0, plot.0.top() - line),
+                point(x.1, plot.0.bottom() + line),
+            );
+            window.with_content_mask(Some(ContentMask { bounds: strip }), |window| {
+                window.paint_path(path, color);
+            });
+        }
+    }
+}
+
+/// One color, or two at `stops` of the width of what is painted.
+fn gradient(part: (f32, f32), stops: (f32, f32), color: impl Fn(f32) -> Rgba) -> Background {
+    if part.0 == part.1 {
+        color(part.0).into()
+    } else {
+        linear_gradient(
+            90.,
+            linear_color_stop(color(part.0), stops.0),
+            linear_color_stop(color(part.1), stops.1),
+        )
+    }
+}
+
+fn paint_dot(center: Point<Pixels>, diameter: Pixels, color: Rgba, window: &mut Window) {
+    window.paint_quad(quad(
+        Bounds::centered_at(center, size(diameter, diameter)),
+        diameter / 2.,
+        color,
+        Pixels::ZERO,
+        transparent_black(),
+        BorderStyle::default(),
+    ));
+}
+
+/// Dots on the values of one minute: the one under the mouse, or now.
+fn paint_minute(
+    plot: Plot,
+    curves: [Option<&Values>; 2],
+    shown: Option<usize>,
+    window: &mut Window,
+) {
+    let minute = shown.unwrap_or(LAST);
+    let x = plot.x(minute as f32);
+    if minute != LAST {
+        let line = Bounds::from_corners(
+            point(x - sizes::CURVE_POINTER / 2., plot.0.top()),
+            point(x + sizes::CURVE_POINTER / 2., plot.0.bottom()),
+        );
+        window.paint_quad(gpui_kit::fill(line, color::OVER));
+    }
+    for value in curves.into_iter().flatten().filter_map(|v| v[minute]) {
+        paint_dot(
+            point(x, plot.y(value)),
+            sizes::CURVE_DOT,
+            color::TEXT,
+            window,
+        );
+    }
+}
+
+/// A name below the curve, and where it starts.
+struct Label {
+    line: ShapedLine,
+    x: Pixels,
+}
+
+/// The names that fit, of `marks` in the order of time. The minute under the
+/// mouse shows all of its names, or as many as fit.
+fn shape_labels(
+    marks: &[CurveMark],
+    shown: Option<usize>,
+    width: Pixels,
+    window: &Window,
+) -> Vec<Label> {
+    let style = window.text_style();
+    let shape = |text: String| {
+        let run = style.to_run(text.len());
+        window
+            .text_system()
+            .shape_line(text.into(), text::CAPTION.size, &[run], None)
+    };
+    let mut lines = Vec::new();
+    let mut first = None;
+    for minute in marks.chunk_by(|a, b| a.minute == b.minute) {
+        // A line of text cannot hold a line break.
+        let names: Vec<String> = minute
+            .iter()
+            .rev()
+            .map(|mark| mark.label.replace(['\r', '\n'], " "))
+            .collect();
+        let at = minute[0].minute;
+        let mut line = shape(names[0].clone());
+        if shown == Some(at) {
+            first = Some(lines.len());
+            for count in (2..=names.len()).rev() {
+                let mut text = names[..count].join(", ");
+                if count < names.len() {
+                    text += &format!(" 외 {}개", names.len() - count);
+                }
+                let all = shape(text);
+                if all.width <= width {
+                    line = all;
+                    break;
+                }
+            }
+        }
+        lines.push((at, line));
+    }
+    let places: Vec<(f32, f32)> = lines
+        .iter()
+        .map(|(minute, line)| {
+            let x = width * (*minute as f32 / LAST as f32) - sizes::CURVE_MARK_DOT / 2.;
+            (x.into(), line.width.into())
+        })
+        .collect();
+    place_labels(&places, first, width.into(), sizes::CURVE_MARK_GAP.into())
+        .into_iter()
+        .map(|(ix, x)| Label {
+            line: lines[ix].1.clone(),
+            x: px(x),
+        })
+        .collect()
+}
+
+fn paint_marks(
+    plot: Plot,
+    marks: &[CurveMark],
+    labels: Vec<Label>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let below = plot.0.bottom_left();
+    for minute in marks.chunk_by(|a, b| a.minute == b.minute) {
+        let center = point(
+            plot.x(minute[0].minute as f32),
+            below.y + sizes::CURVE_MARK_DOT_TOP + sizes::CURVE_MARK_DOT / 2.,
+        );
+        paint_dot(center, sizes::CURVE_MARK_DOT, color::DIM, window);
+    }
+    for Label { line, x } in labels {
+        let origin = below + point(x, sizes::CURVE_MARK_TEXT_TOP);
+        // Fails only when a glyph cannot be drawn; the curve is still useful.
+        let _ = line.paint(
+            origin,
+            text::CAPTION.line,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
+    }
+}

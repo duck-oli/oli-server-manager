@@ -214,6 +214,19 @@ pub mod size {
     /// The curves of the last hour.
     pub const CURVE: Pixels = px(96.);
     pub const CURVE_LINE: Pixels = px(2.);
+    /// The value now, or the one under the mouse.
+    pub const CURVE_DOT: Pixels = px(9.);
+    /// A value with a gap on both sides, which no line can show.
+    pub const CURVE_LONE_DOT: Pixels = px(4.);
+    /// The vertical line under the mouse.
+    pub const CURVE_POINTER: Pixels = px(1.);
+    /// The row below the curve that says what happened when.
+    pub const CURVE_MARKS: Pixels = px(32.);
+    pub const CURVE_MARK_DOT: Pixels = px(7.);
+    pub const CURVE_MARK_DOT_TOP: Pixels = px(3.);
+    pub const CURVE_MARK_TEXT_TOP: Pixels = px(12.);
+    /// Least space between two names in that row.
+    pub const CURVE_MARK_GAP: Pixels = px(12.);
 
     /// Between cards.
     pub const CARD_GAP: Pixels = px(14.);
@@ -238,6 +251,11 @@ pub mod size {
     pub const FOCUS_LINE: Pixels = px(2.);
     pub const FOCUS_GAP: Pixels = px(2.);
 }
+
+/// Below a curve, in `color::BAR`.
+pub const CURVE_FILL_OPACITY: f32 = 0.18;
+/// Below a curve where it is too high, in `color::WAIT`.
+pub const CURVE_FILL_HIGH_OPACITY: f32 = 0.42;
 
 /// A disabled control.
 pub const DISABLED_OPACITY: f32 = 0.45;

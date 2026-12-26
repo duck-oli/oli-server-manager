@@ -6,19 +6,21 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Context, IntoElement, ParentElement as _,
-    Render, Rgba, Role, Styled as _, TestAppContext, VisualTestContext, Window,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, IntoElement, Modifiers,
+    ParentElement as _, Pixels, Render, Rgba, Role, Styled as _, TestAppContext, VisualTestContext,
+    Window,
     base::Root,
     div, px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_ui::{
-    Badge, BtnStyle, Dot, IconName, InputState, RingArc, RingState, Surface, TabItem,
-    WindowButtons, WindowState, bar, breadcrumb, button, card, controls, dialog, icon_button,
-    nav_item, nav_menu, number_input, popover, progress_bar, progress_ring, radio_rows, ring_arc,
-    segmented, select, slider, split_bar, status_dot, switch, tabs, text_input, title_bar,
-    title_bar_in, toast,
-    tokens::{color, radius, size as sizes},
+    Badge, BtnStyle, CurveMark, Dot, IconName, InputState, RingArc, RingState, Scale, Surface,
+    TabItem, WARN_AT, WindowButtons, WindowState, bar, breadcrumb, button, card, controls, dialog,
+    icon_button, nav_item, nav_menu, number_input, popover, progress_bar, progress_ring,
+    radio_rows, ring_arc, segmented, select, slider, split_bar, status_dot, switch, tabs,
+    text_input, title_bar, title_bar_in, toast,
+    tokens::{self, color, radius, size as sizes},
+    usage_curve,
 };
 
 type Build = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
@@ -856,6 +858,16 @@ fn tokens_hold_the_dimensions_of_design_md() {
             one(sizes::CURVE),
             one(sizes::CURVE_LINE)
         ),
+        format!(
+            "채움은 {}%",
+            (tokens::CURVE_FILL_HIGH_OPACITY * 100.).round()
+        ),
+        format!(
+            "같은 색을 {}%로",
+            (tokens::CURVE_FILL_OPACITY * 100.).round()
+        ),
+        format!("CPU가 {WARN_AT}%를 넘은"),
+        format!("바깥 양쪽 {}분", mcsm_ui::BLEND_MINUTES),
         format!("서버 줄({})", one(sizes::RAIL)),
         format!("높이: 메뉴 {}", one(sizes::NAV_ITEM)),
         format!("런처의 접속 버튼 {}", one(sizes::LAUNCHER_BUTTON)),
@@ -1197,4 +1209,216 @@ fn split_bar_puts_a_large_rest_first() {
     assert_eq!(pieces.len(), 5);
     assert_eq!(pieces[0], (200, "나머지".into()));
     assert!(pieces.is_sorted_by(|a, b| a.0 >= b.0));
+}
+
+/// Sixty values, `at` those minutes and gaps elsewhere.
+fn values_at(at: &[(usize, f32)]) -> [Option<f32>; 60] {
+    let mut values = [None; 60];
+    for (minute, value) in at {
+        values[*minute] = Some(*value);
+    }
+    values
+}
+
+/// What is painted in `color`, in window coordinates. A round shape can be
+/// painted in several pieces; those count as one.
+fn painted(window: &Window, color: Rgba) -> Vec<Bounds<Pixels>> {
+    let scale = window.scale_factor();
+    window
+        .painted_quads()
+        .into_iter()
+        .filter(|quad| quad.background.as_solid() == Some(color.into()))
+        .inspect(|quad| {
+            // A larger radius is not cut down here, and nothing is drawn.
+            let most = quad.bounds.size.width.min(quad.bounds.size.height) / 2.;
+            assert!(quad.corner_radii.top_left <= most, "drawn as nothing");
+        })
+        .map(|quad| quad.bounds.map(|part| px(part.0 / scale)))
+        .fold(Vec::new(), |mut shapes: Vec<Bounds<Pixels>>, piece| {
+            let near = |shape: &&mut Bounds<Pixels>| shape.dilate(px(0.5)).intersects(&piece);
+            match shapes.iter_mut().find(near) {
+                Some(shape) => *shape = shape.union(&piece),
+                None => shapes.push(piece),
+            }
+            shapes
+        })
+}
+
+#[gpui_kit::test]
+fn curve_says_the_value_now_and_the_highest(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        let auto = Scale::Auto { min_top: 1. };
+        div()
+            .child(usage_curve(
+                "cpu",
+                values_at(&[(39, 92.), (58, 30.), (59, 23.)]),
+                Some(WARN_AT),
+                vec![],
+            ))
+            .child(usage_curve("off", values_at(&[(3, 40.2)]), None, vec![]))
+            .child(usage_curve("empty", [None; 60], None, vec![]))
+            .child(
+                usage_curve("net", values_at(&[(1, 2.), (59, 0.64)]), None, vec![])
+                    .second(values_at(&[(1, 0.5), (59, 0.08)]))
+                    .scale(auto),
+            )
+    });
+    step(cx, window, |window, _| {
+        for (id, name) in [
+            ("cpu", "최근 1시간, 지금 23, 최고 92"),
+            ("off", "최근 1시간, 지금 값 없음, 최고 40"),
+            ("empty", "최근 1시간, 기록 없음"),
+            (
+                "net",
+                "최근 1시간, 지금 0.6, 최고 2, 둘째 선은 지금 0.1, 최고 0.5",
+            ),
+        ] {
+            assert!(window.try_find_by_label(name).is_some(), "{id}: {name}");
+            assert_eq!(window.find(id).bounds().size.height, sizes::CURVE, "{id}");
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn curve_draws_what_is_not_a_number_as_a_gap(cx: &mut TestAppContext) {
+    let mut values = [Some(f32::NAN); 60];
+    values[2] = Some(-20.);
+    values[3] = Some(400.);
+    values[4] = Some(f32::INFINITY);
+    values[59] = Some(250.);
+    let window = open(cx, move |_, _| {
+        div()
+            .child(usage_curve("percent", values, Some(WARN_AT), vec![]))
+            .child(
+                usage_curve("auto", values, Some(f32::NAN), vec![])
+                    .second([Some(f32::MAX); 60])
+                    .scale(Scale::Auto { min_top: f32::NAN }),
+            )
+            .child(
+                usage_curve("zero", [Some(0.); 60], None, vec![])
+                    .scale(Scale::Auto { min_top: 0. }),
+            )
+    });
+    step(cx, window, |window, _| {
+        assert!(
+            window
+                .try_find_by_label("최근 1시간, 지금 100, 최고 100")
+                .is_some()
+        );
+        // The dot stays at the top of the curve.
+        let curve = window.find("percent").bounds();
+        assert_eq!(painted(window, color::TEXT)[0].center(), curve.top_right());
+    });
+}
+
+#[gpui_kit::test]
+fn curve_ends_in_a_dot_unless_the_server_is_off(cx: &mut TestAppContext) {
+    let last = Rc::new(Cell::new(Some(25.)));
+    let window = open(cx, {
+        let last = last.clone();
+        move |_, _| {
+            let mut values = [Some(50.); 60];
+            values[59] = last.get();
+            usage_curve("cpu", values, None, vec![])
+        }
+    });
+    step(cx, window, |window, _| {
+        let dots = painted(window, color::TEXT);
+        assert_eq!(dots.len(), 1);
+        assert_eq!(dots[0].size, size(sizes::CURVE_DOT, sizes::CURVE_DOT));
+        assert_eq!(dots[0].center().x, window.find("cpu").bounds().right());
+        assert_eq!(dots[0].center().y, sizes::CURVE * 0.75);
+    });
+    last.set(None);
+    step(cx, window, |window, _| window.refresh());
+    step(cx, window, |window, _| {
+        assert_eq!(painted(window, color::TEXT), vec![]);
+    });
+}
+
+#[gpui_kit::test]
+fn curve_reports_the_minute_under_the_mouse(cx: &mut TestAppContext) {
+    let seen: Rc<RefCell<Vec<Option<usize>>>> = Rc::default();
+    let window = open(cx, {
+        let seen = seen.clone();
+        move |_, _| {
+            let seen = seen.clone();
+            div().w(px(590.)).child(
+                usage_curve("cpu", [Some(50.); 60], None, vec![])
+                    .on_hover(move |minute, _, _| seen.borrow_mut().push(minute)),
+            )
+        }
+    });
+    for x in [200., 201., 212., 589.] {
+        VisualTestContext::from_window(window, cx).simulate_mouse_move(
+            gpui_kit::point(px(x), px(20.)),
+            None,
+            Modifiers::default(),
+        );
+        step(cx, window, |window, _| {
+            let minute = (x / 10_f32).round();
+            let dots = painted(window, color::TEXT);
+            assert_eq!(dots.len(), 1);
+            assert_eq!(dots[0].center().x, px(minute * 10.));
+            // Now has a dot but no line.
+            let lines = painted(window, color::OVER).len();
+            assert_eq!(lines, usize::from(minute < 59.));
+        });
+    }
+    VisualTestContext::from_window(window, cx).simulate_mouse_move(
+        gpui_kit::point(px(200.), px(400.)),
+        None,
+        Modifiers::default(),
+    );
+    assert_eq!(
+        *seen.borrow(),
+        vec![Some(20), Some(21), Some(59), None],
+        "once for every change"
+    );
+}
+
+/// The screen shows the same minute on several curves.
+#[gpui_kit::test]
+fn curve_can_show_the_minute_of_another_curve(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        div()
+            .w(px(590.))
+            .child(usage_curve("memory", [Some(50.); 60], None, vec![]).hovered(Some(30)))
+    });
+    step(cx, window, |window, _| {
+        assert_eq!(painted(window, color::TEXT)[0].center().x, px(300.));
+        assert_eq!(painted(window, color::OVER).len(), 1);
+    });
+}
+
+#[gpui_kit::test]
+fn curve_marks_have_a_dot_each(cx: &mut TestAppContext) {
+    let mark = |minute, label: &str| CurveMark {
+        minute,
+        label: label.to_owned().into(),
+    };
+    let window = open(cx, move |_, _| {
+        div().w(px(590.)).child(usage_curve(
+            "cpu",
+            [Some(50.); 60],
+            None,
+            vec![
+                mark(59, "비정상 종료"),
+                mark(20, "민들레\n접속"),
+                mark(21, "도토리 접속"),
+                mark(21, "솔방울 접속"),
+                mark(60, "없는 시각"),
+            ],
+        ))
+    });
+    step(cx, window, |window, cx| {
+        assert_eq!(
+            window.find("cpu").bounds().size.height,
+            sizes::CURVE + sizes::CURVE_MARKS
+        );
+        let dots = painted(window, color::DIM);
+        let at: Vec<_> = dots.iter().map(|dot| dot.center().x).collect();
+        assert_eq!(at, vec![px(200.), px(210.), px(590.)]);
+        window.hover("cpu", cx);
+    });
 }
