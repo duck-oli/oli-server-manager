@@ -21,7 +21,7 @@
 - 테두리, 구분선, 그림자 없음. 예외는 키보드 초점 표시 하나다.
 - 화면 문구는 한국어이고 `DESIGN.md`의 말투를 따른다. 오류에는 무슨 일이 생겼고 무엇을 하면 되는지 적는다.
 - 외부 요청의 User-Agent는 `mc-server-manager/<버전>`만 쓴다. 사용자 이름, 이메일을 넣지 않는다.
-- EULA는 사용자가 직접 체크한 경우에만 `eula=true`를 쓴다.
+- EULA는 사용자가 동의 창에서 [동의하고 만들기]를 직접 누른 경우에만 `eula=true`를 쓴다.
 - 서버를 저절로 강제 종료하지 않는다.
 - 다운로드 재시도는 세 번. 해시가 다르면 파일을 버리고 다시 시도하지 않는다.
 
@@ -1317,20 +1317,20 @@ mkdir -p target/shots && printf 'wait 500\nscreenshot target/shots/shell.png\nqu
 - `old_list_shows_time`: 받은 지 하루가 넘었으면 "12월 26일 20:19에 받은 목록입니다".
 - `folder_can_be_chosen`: "만들 폴더"의 기본은 구동기 설정이고, 바꾸면 이 서버에만 적용된다. 쓸 수 없는 폴더면 칸 아래에 알린다. OneDrive 안의 폴더면 "월드가 손상될 수 있어 다른 폴더를 권합니다"라고 알리되 막지는 않는다.
 - `java_8_uses_adoptium`: 1.16.5를 고르면 Java 칸이 "자동 (Adoptium, Java 8)", 26.4.1이면 "자동 (Mojang, Java 25)". 1.16.5에서 Mojang을 직접 고르면 "Mojang의 Java 8은 2015년 버전이라 보안 수정이 없고 네트워크 사용량을 볼 수 없습니다"가 보인다.
-- `eula_required`: 체크 전에는 [서버 만들기]를 누를 수 없다. 링크는 `https://aka.ms/MinecraftEULA`이고 기본값은 체크되지 않음이다.
+- `eula_is_asked_when_making`: 화면에는 동의 칸이 없다. [서버 만들기]를 누르면 "Minecraft EULA에 동의하시겠어요?" 창이 뜨고, 링크는 `https://aka.ms/MinecraftEULA`다. [동의하고 만들기]를 눌러야 `eula_accepted: true`로 `install`을 부른다. [취소]나 Esc면 아무것도 부르지 않고 입력한 값이 그대로다. 다음 서버를 만들 때도 다시 묻는다. 창이 뜰 때 초점은 [취소]에 있어 Enter를 두 번 눌러도 동의가 되지 않는다.
 - `spigot_warns_about_time`: Spigot → "이 PC에서 직접 만들기 때문에 처음에는 오래 걸립니다".
 - `install_goes_to_downloads`: [서버 만들기]를 누르면 바로 다른 화면을 쓸 수 있고, 다운로드 아이콘에 진행이 보이며, 서버 줄에 `Wait` 점이 붙은 새 서버가 나온다. 그 서버를 누르면 단계와 진행, 취소가 보인다.
 - `failure_keeps_the_form`: 실패한 작업에서 [고쳐서 다시 만들기]를 누르면 입력한 값이 그대로 있다.
 - `existing_folder_mode`: 맨 위에서 "새로 만들기"와 "있는 폴더 추가"를 고른다. "있는 폴더 추가"에는 [폴더 고르기]와 "폴더를 옮기거나 복사하지 않고 그대로 씁니다"가 있다.
 - `saved_folder_comes_back_in_one_step`: `Folder::Saved`면 서버 이름과 버전을 보여주고 [다시 추가]만 누르면 `relist`를 부른다.
 - `found_values_are_filled_in`: `Folder::Server`면 알아낸 종류, 버전, 실행 파일이 채워져 있고 바꿀 수 있다. 이름의 기본값은 폴더 이름이다. 알아내지 못한 칸에는 "찾지 못했습니다. 직접 고르세요"가 보이고 고르기 전에는 [서버 추가]를 누를 수 없다.
-- `eula_is_hidden_when_already_accepted`: `eula_accepted`면 동의 칸이 없고, 아니면 새 서버와 같다.
+- `eula_is_not_asked_when_already_accepted`: `eula_accepted`면 창 없이 추가하고, 아니면 [서버 추가]를 누를 때 새 서버와 같은 창이 뜬다. 버튼은 [동의하고 추가]다.
 - `folder_errors_are_explained`: `NotAServer`는 "이 폴더에서 서버를 찾지 못했습니다. server.properties나 서버 jar가 있는 폴더를 고르세요", `UnsuitableFolder`는 "이 폴더는 서버로 추가할 수 없습니다. 서버 파일만 들어 있는 폴더를 고르세요".
 
 - [ ] **Step 2: 실패 확인** — Run: `cargo test -p mcsm-manager --test add_server` / Expected: FAIL
-- [ ] **Step 3: 구현** — 한 화면에 종류, 버전, 이름, 메모리, EULA를 차례로 둔다. 빌드는 "빌드 바꾸기"를 펼쳤을 때만 보인다. "만들 폴더"와 "Java"는 "더 보기"를 펼치면 나온다. 버전을 고르면 `refresh_builds`를 뒤에서 부른다.
+- [ ] **Step 3: 구현** — 한 화면에 종류, 버전, 이름, 메모리를 차례로 두고, EULA는 만들 때 창으로 묻는다. 창의 모양은 `DESIGN.md`의 대화 상자를 따른다. 빌드는 "빌드 바꾸기"를 펼쳤을 때만 보인다. "만들 폴더"와 "Java"는 "더 보기"를 펼치면 나온다. 버전을 고르면 `refresh_builds`를 뒤에서 부른다.
 - [ ] **Step 4: 통과 확인** — Expected: PASS
-- [ ] **Step 5: 눈으로 확인** — 종류 선택, 설치 중, 실패, 있는 폴더 추가 네 장을 찍는다.
+- [ ] **Step 5: 눈으로 확인** — 종류 선택, EULA 창, 설치 중, 실패, 있는 폴더 추가 다섯 장을 찍는다.
 - [ ] **Step 6: Commit** — `git commit -m "feat(manager): add server page"`
 
 ---
