@@ -6,6 +6,7 @@
 mod args;
 mod commands;
 mod console;
+mod counter;
 mod log;
 mod meter;
 mod preflight;
@@ -237,7 +238,11 @@ impl Supervisor {
     /// runs every few minutes. Until that is done its size is zero.
     ///
     /// As with `state`, what `borrow` gives must be let go before anything of the
-    /// supervisor is called.
+    /// supervisor is called. What it changes waits for that too, such as reading
+    /// what the server prints.
+    ///
+    /// A server that does not run is looked at as long as someone keeps what this
+    /// gives, and one that is not listed not at all.
     pub fn overview(&self, id: &str) -> watch::Receiver<Overview> {
         meter::overview(&self.slot(id))
     }
@@ -245,7 +250,7 @@ impl Supervisor {
     /// Lets the folder of a server be counted again, after something in it was
     /// changed. Returns at once.
     pub fn recount(&self, id: &str) {
-        meter::count(&self.slot(id));
+        counter::count(&self.slot(id));
     }
 
     /// The `level-name` a running server was started with. The settings can name

@@ -243,6 +243,11 @@ pub(crate) fn measure(dir: &Path, level_name: &str, stop: &dyn Fn() -> bool) -> 
     // of, unless that is told by what is in it.
     let mut folders = vec![(dir.to_path_buf(), Vec::new(), None)];
     while let Some((folder, place, part)) = folders.pop() {
+        if stop() {
+            return None;
+        }
+        // One that has become a link since it was found is counted where that
+        // leads. That only makes a number wrong: nothing is changed through it.
         let Ok(entries) = std::fs::read_dir(&folder) else {
             continue;
         };
@@ -584,6 +589,9 @@ mod tests {
             asked.get() > 5
         };
         assert_eq!(measure(dir.path(), "world", &stop), None);
+        // Also where there is nothing in it, or nothing at all.
+        let empty = dir.path().join("empty");
+        assert_eq!(measure(&empty, "world", &|| true), None);
         assert_eq!(asked.get(), 6);
     }
 

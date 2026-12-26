@@ -24,8 +24,9 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use super::commands::{Commands, Refused, StopCommand};
 use super::console::Console;
+use super::counter::Counter;
 use super::log::{LogEvent, event_of};
-use super::meter::{Counter, Meter, look_after};
+use super::meter::{Meter, look_after};
 use super::preflight::AtStart;
 use super::process::{Process, Record, Records, time, warn};
 use super::{FreeDisk, Options, RunState, Step};
@@ -607,7 +608,6 @@ impl Preparation {
         let (timer, _) = waiting(id, move |process| timer.keep_time(&process, address))?;
         let watcher = slot.clone();
         let (watcher, _) = waiting(id, move |(process, last)| watcher.see_off(&process, last))?;
-        look_after(slot);
         // No server runs that a later start of the app could not find.
         slot.shared.records.save()?;
 
@@ -669,6 +669,9 @@ impl Preparation {
         slot.set(RunState::Starting {
             since: SystemTime::now(),
         });
+        drop(phase);
+        // Not before: a thread that sees no process yet may end again.
+        look_after(slot);
         Ok(())
     }
 }

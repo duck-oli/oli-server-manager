@@ -89,6 +89,7 @@ fn read_status(packet: &[u8]) -> Result<Players> {
         return Err(bad("it is something else"));
     };
     let (length, text) = number(text)?;
+    // What may follow the text is of no use here, and nothing depends on it.
     let json = text.get(..length).ok_or_else(|| bad("it breaks off"))?;
     let status: Value = serde_json::from_slice(json).map_err(|_| bad("it is no JSON"))?;
     let players = &status["players"];

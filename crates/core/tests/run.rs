@@ -1,12 +1,14 @@
 //! Running servers. In place of Java runs `examples/fake_server.rs`: no real
 //! server is ever started.
 
+use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use mcsm_core::catalog::Catalog;
@@ -306,8 +308,13 @@ fn quick() -> Options {
 
 fn supervisor(ctx: &CoreCtx, free_mb: &Arc<AtomicU32>, options: Options) -> Arc<Supervisor> {
     let free_mb = free_mb.clone();
+    let asked = options.free_memory_mb.clone();
     let options = Options {
-        free_memory_mb: Arc::new(move || Some(free_mb.load(Ordering::SeqCst))),
+        // A test can still see who asks.
+        free_memory_mb: Arc::new(move || {
+            asked();
+            Some(free_mb.load(Ordering::SeqCst))
+        }),
         ..options
     };
     Supervisor::with_options(ctx.clone(), options)
@@ -576,10 +583,9 @@ async fn another_address_of_the_server_does_not_mean_running() {
 #[tokio::test]
 async fn a_chat_message_does_not_mean_running() {
     let world = World::new().await;
-    let chat = "[12:00:00] [Server thread/INFO]: <홍길동> Done (1s)! For help";
-    world.add("a", &format!("--silent --say \"{chat}\""));
+    world.add("a", "--silent");
     world.start("a").await.unwrap();
-    world.line("a", chat).await;
+    world.log("a", r#"<홍길동> Done (1s)! For help, type "help""#);
     // The state would have changed before the next line is read.
     world.supervisor.send("a", "echo next").unwrap();
     world.line("a", "next").await;
@@ -1966,19 +1972,56 @@ async fn players_come_and_go() {
     assert_eq!(joined, expected);
 }
 
-/// Answers whoever asks at `port` that four of 20 players are there.
-fn answer_at(port: u16) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let mut stream = stream.unwrap();
-            let json = br#"{"players":{"max":20,"online":4,"sample":[{"name":"z"}]}}"#;
-            let head = [json.len() as u8 + 2, 0, json.len() as u8];
-            let _ = stream.write_all(&[&head, &json[..]].concat());
-            // Until it has read that and goes.
-            let _ = stream.read_to_end(&mut Vec::new());
+/// Answers whoever asks at a port that four of 20 players are there, until it is
+/// dropped.
+struct Answering {
+    port: u16,
+    over: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Answering {
+    /// `before` runs before each answer.
+    fn at(port: u16, mut before: impl FnMut() + Send + 'static) -> Answering {
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let over = Arc::new(AtomicBool::new(false));
+        let ends = over.clone();
+        let thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if ends.load(Ordering::SeqCst) {
+                    return;
+                }
+                let mut stream = stream.unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                before();
+                let json = br#"{"players":{"max":20,"online":4,"sample":[{"name":"z"}]}}"#;
+                let head = [json.len() as u8 + 2, 0, json.len() as u8];
+                let _ = stream.write_all(&[&head, &json[..]].concat());
+                // Until it has read that and goes, which is not forever: it sends
+                // no more than its question.
+                let _ = stream.take(1000).read_to_end(&mut Vec::new());
+            }
+        });
+        Answering {
+            port,
+            over,
+            thread: Some(thread),
         }
-    });
+    }
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        self.over.store(true, Ordering::SeqCst);
+        // It waits for someone to come.
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        let ended = self.thread.take().unwrap().join();
+        assert!(ended.is_ok() || std::thread::panicking());
+        // Nothing of it is left there.
+        assert!(std::thread::panicking() || TcpListener::bind(("127.0.0.1", self.port)).is_ok());
+    }
 }
 
 #[tokio::test]
@@ -1988,7 +2031,7 @@ async fn an_answer_means_running_when_nothing_else_does() {
     world.add_with("a", "--silent", port);
     world.start("a").await.unwrap();
     // Not the server's own process, so the port alone does not tell.
-    answer_at(port);
+    let _answering = Answering::at(port, || {});
     world
         .until("a", |state| matches!(state, RunState::Running { .. }))
         .await;
@@ -2000,6 +2043,185 @@ async fn an_answer_means_running_when_nothing_else_does() {
     world.supervisor.stop("a").await.unwrap();
     let players = world.supervisor.overview("a").borrow().players.clone();
     assert_eq!(players, Default::default());
+}
+
+#[tokio::test]
+async fn an_answer_after_the_end_does_not_count() {
+    let looks = Arc::new(AtomicU32::new(0));
+    let looked = looks.clone();
+    let options = Options {
+        free_disk: Arc::new(move |_| {
+            looked.fetch_add(1, Ordering::SeqCst);
+            Some(7)
+        }),
+        ..quick()
+    };
+    // It has ended, and the state does not say so yet.
+    let (world, ended) = World::held_with(Step::Ended, options).await;
+    let port = free_port();
+    let dir = world.add_with("a", "--silent", port);
+    world.start("a").await.unwrap();
+    pid(&dir).await;
+    let (tell, asked) = mpsc::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    let _answering = Answering::at(port, move || {
+        let _ = tell.send(());
+        let _ = wait.recv();
+    });
+    asked.recv_timeout(PATIENCE).unwrap();
+    world.supervisor.send("a", "exit 3").unwrap();
+    ended.wait();
+
+    let before = looks.load(Ordering::SeqCst);
+    drop(go);
+    // It looks again once it is done with the answer.
+    let start = Instant::now();
+    while looks.load(Ordering::SeqCst) == before {
+        assert!(start.elapsed() < PATIENCE);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    assert!(matches!(world.now("a"), RunState::Starting { .. }));
+    assert!(!listed(&world, "a").settings_ready);
+    assert_eq!(world.supervisor.overview("a").borrow().players.online, 0);
+    ended.open();
+    world
+        .until("a", |state| matches!(state, RunState::Crashed { .. }))
+        .await;
+}
+
+/// How many threads that look at a server there are, and were.
+#[derive(Clone, Default)]
+struct Lookers {
+    now: Arc<AtomicU32>,
+    ever: Arc<AtomicU32>,
+}
+
+impl Lookers {
+    /// `options` that tell of each such thread.
+    fn watch(&self, options: Options) -> Options {
+        /// Dropped when its thread ends.
+        struct Here(Arc<AtomicU32>);
+        impl Drop for Here {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        thread_local! {
+            static HERE: RefCell<Option<Here>> = const { RefCell::new(None) };
+        }
+        let lookers = self.clone();
+        let free_memory_mb = move || {
+            let thread = std::thread::current();
+            // A start asks too.
+            if thread
+                .name()
+                .is_some_and(|name| name.starts_with("look at "))
+            {
+                HERE.with_borrow_mut(|here| {
+                    here.get_or_insert_with(|| {
+                        lookers.now.fetch_add(1, Ordering::SeqCst);
+                        lookers.ever.fetch_add(1, Ordering::SeqCst);
+                        Here(lookers.now.clone())
+                    });
+                });
+            }
+            None
+        };
+        Options {
+            free_memory_mb: Arc::new(free_memory_mb),
+            ..options
+        }
+    }
+
+    async fn until(&self, count: u32) {
+        let start = Instant::now();
+        while self.now.load(Ordering::SeqCst) != count {
+            assert!(
+                start.elapsed() < PATIENCE,
+                "{} threads are there",
+                self.now.load(Ordering::SeqCst)
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn looking_at_many_servers_leaves_no_threads() {
+    let lookers = Lookers::default();
+    let world = World::with(lookers.watch(quick())).await;
+    for n in 0..20 {
+        let id = format!("s{n}");
+        world.add(&id, "");
+        world.seen(&id, |now| now.space.folder.other != 0).await;
+    }
+    lookers.until(0).await;
+
+    // What was counted is still there, and it is looked at again.
+    world.free_mb.store(5, Ordering::SeqCst);
+    let mut overview = world.supervisor.overview("s3");
+    assert!(overview.borrow().space.folder.other != 0);
+    let again = overview.wait_for(|now| now.space.pc_memory_free_mb == 5);
+    drop(
+        tokio::time::timeout(PATIENCE, again)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    lookers.until(1).await;
+
+    // One that is no longer listed has none, whoever looks.
+    world.ctx.store.forget("s3").unwrap();
+    lookers.until(0).await;
+    let ever = lookers.ever.load(Ordering::SeqCst);
+    let _unknown = world.supervisor.overview("none");
+    let _forgotten = world.supervisor.overview("s3");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(lookers.ever.load(Ordering::SeqCst), ever);
+}
+
+#[tokio::test]
+async fn starting_again_and_again_leaves_no_threads() {
+    let lookers = Lookers::default();
+    let world = World::with(lookers.watch(quick())).await;
+    // Without a port it is not asked who is there, which would keep the thread for
+    // a while.
+    world.add_with("a", "", 0);
+    for round in 0..5 {
+        world.run("a").await;
+        lookers.until(1).await;
+        // Measured also when no one looks, which this does for a moment only.
+        world.seen("a", |now| now.usage.is_some()).await;
+        world.supervisor.stop("a").await.unwrap();
+        // In every other round the next start meets the thread while it ends.
+        if round % 2 == 0 {
+            lookers.until(0).await;
+        }
+    }
+    lookers.until(0).await;
+    let overview = world.supervisor.overview("a").borrow().clone();
+    assert!(overview.history.iter().any(Option::is_some));
+}
+
+#[tokio::test]
+async fn whoever_looks_while_the_thread_ends_is_told_all_the_same() {
+    let world = World::with(Options {
+        look_interval: Duration::from_millis(1),
+        ..quick()
+    })
+    .await;
+    world.add("a", "");
+    for n in 1..=300 {
+        world.free_mb.store(n, Ordering::SeqCst);
+        // Letting go of it ends the thread, or the next one keeps it.
+        world
+            .seen("a", |now| now.space.pc_memory_free_mb == n)
+            .await;
+        if n % 3 == 0 {
+            tokio::time::sleep(Duration::from_micros(u64::from(n) * 10)).await;
+        }
+    }
 }
 
 #[tokio::test]

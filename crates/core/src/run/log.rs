@@ -19,7 +19,7 @@ pub enum LogEvent {
 }
 
 /// A line as text: UTF-8, or else the code page of this Windows, which is CP949 on
-/// a Korean one. Codes for colors are left out.
+/// a Korean one: that is what Java prints in there. Codes for colors are left out.
 pub fn decode_line(raw: &[u8]) -> String {
     crate::output::decode(raw, false)
 }
@@ -68,9 +68,12 @@ fn is_ready(message: &str) -> bool {
     // The number is written the way the PC's language does.
     message
         .strip_prefix("Done (")
-        .and_then(|rest| rest.split_once("s)! For help"))
-        .is_some_and(|(time, _)| {
-            time.starts_with(char::is_numeric)
+        .and_then(|rest| rest.split_once("s)! For help, type \"help\""))
+        .is_some_and(|(time, end)| {
+            // Old versions name a second command.
+            let is_whole = matches!(end, "" | " or \"?\"");
+            is_whole
+                && time.starts_with(char::is_numeric)
                 && time.chars().all(|c| c.is_numeric() || ".,٫".contains(c))
         })
 }
@@ -140,19 +143,34 @@ mod tests {
     #[test]
     fn what_players_write_is_not_ready() {
         for line in [
-            "[12:00:00] [Server thread/INFO]: <a> Done (1s)! For help",
-            "[12:00:00] [Server thread/INFO]: [Not Secure] <a> Done (1s)! For help",
-            "[12:00:00] [Server thread/INFO]: [a] Done (1s)! For help",
-            "[12:00:00] [Server thread/INFO]: * a Done (1s)! For help",
-            "[12:00:00 INFO]: <a> [12:00:00 INFO]: Done (1s)! For help",
-            "[12:00:00] [Server thread/INFO] (Minecraft) [Not Secure] <a> Done (1s)! For help",
-            "Done (1s)! For help",
-            "[a] Done (1s)! For help",
-            "[12:00:00] [Server thread/INFO]: Done (a b)! For help (1s)! For help",
+            r#"[12:00:00] [Server thread/INFO]: <a> Done (1s)! For help, type "help""#,
+            r#"[12:00:00] [Server thread/INFO]: [Not Secure] <a> Done (1s)! For help, type "help""#,
+            r#"[12:00:00] [Server thread/INFO]: [a] Done (1s)! For help, type "help""#,
+            r#"[12:00:00] [Server thread/INFO]: * a Done (1s)! For help, type "help""#,
+            r#"[12:00:00 INFO]: <a> [12:00:00 INFO]: Done (1s)! For help, type "help""#,
+            r#"[12:00:00] [Server thread/INFO] (Minecraft) [Not Secure] <a> Done (1s)! For help, type "help""#,
+            r#"Done (1s)! For help, type "help""#,
+            r#"[a] Done (1s)! For help, type "help""#,
+            r#"[12:00:00] [Server thread/INFO]: Done (a b)! For help (1s)! For help, type "help""#,
             "[12:00:00] [Server thread/INFO]: Done preparing level \"world\" (3.1s)",
-            "[12:00:00] [Server thread/WARN]: Done (1s)! For help",
+            r#"[12:00:00] [Server thread/WARN]: Done (1s)! For help, type "help""#,
         ] {
             assert_eq!(event_of(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn ready_ends_with_the_words_of_the_game() {
+        for end in [
+            "! For helpful diagnostics",
+            "! For help",
+            r#"! For help, type "help" now"#,
+            r#"! For help, type "help" or "?" or more"#,
+            r#"! For help, type "helpme""#,
+            r#"! For help, ask "help""#,
+        ] {
+            let line = format!("[12:00:00] [Server thread/INFO]: Done (2s){end}");
+            assert_eq!(event_of(&line), None, "{line}");
         }
     }
 

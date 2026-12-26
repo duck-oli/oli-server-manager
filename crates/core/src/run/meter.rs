@@ -2,11 +2,9 @@
 //! and how large its folder is.
 //!
 //! Each server that runs or is looked at has a thread of its own for that, so that
-//! one that does not answer, or whose drive hangs, holds up no other. The folders
-//! are counted in one more thread, one after the other. All of them end with the
-//! supervisor.
+//! one that does not answer, or whose drive hangs, holds up no other. It ends when
+//! there is no more need for it, or with the supervisor.
 
-use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -15,17 +13,13 @@ use std::time::{Duration, Instant};
 
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
-use windows_sys::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
-    THREAD_PRIORITY,
-};
 
+use super::counter::count;
 use super::log::LogEvent;
 use super::preflight::AtStart;
 use super::process::{Process, awake, processors};
 use super::slot::{Shared, Slot};
-use crate::config;
-use crate::metrics::{FolderSize, History, MarkKind, Overview, Space, Usage, cpu_share, measure};
+use crate::metrics::{FolderSize, History, MarkKind, Overview, Space, Usage, cpu_share};
 use crate::ping::{Players, ping};
 
 /// How many names are kept, whatever the log says.
@@ -47,6 +41,9 @@ struct State {
     run: Option<Run>,
     /// Whether it has its thread.
     watched: bool,
+    /// Whether someone has asked for the thread since it last made sure that it is
+    /// needed.
+    needed: bool,
     /// Whether someone has wanted to see it.
     asked: bool,
     /// Whether it is to be looked at at once.
@@ -90,6 +87,9 @@ impl Attendance {
                     return;
                 }
                 self.names.push(name.clone());
+                // The answer may have counted them already without naming them. That
+                // is wrong until the next one, and rarer than a number that does not
+                // fit the names after every join.
                 if let Some(answer) = &mut self.answer
                     && !answer.names.contains(name)
                 {
@@ -111,6 +111,8 @@ impl Attendance {
 
     fn players(&self) -> Players {
         let answer = self.answer.as_ref();
+        // Also those of a server that hides them: it does so from others, and who
+        // sees this owns the server and reads the names in its console.
         let names = match answer {
             Some(answer) if self.names.is_empty() => &answer.names,
             _ => &self.names,
@@ -204,7 +206,12 @@ impl Meter {
         self.publish(&state);
     }
 
-    fn counted(&self, folder: FolderSize) {
+    /// Its folder is to be counted from now on.
+    pub(super) fn count_begins(&self) {
+        self.lock().counted = Some(Instant::now());
+    }
+
+    pub(super) fn counted(&self, folder: FolderSize) {
         let mut state = self.lock();
         state.space.folder = folder;
         self.publish(&state);
@@ -216,11 +223,36 @@ impl Meter {
         state.run.as_ref().map(|run| run.settings.world.clone())
     }
 
+    /// The folder of the process and the `level-name` it was started with.
+    pub(super) fn place(&self) -> Option<(PathBuf, String)> {
+        let state = self.lock();
+        let run = state.run.as_ref()?;
+        Some((run.dir.clone(), run.settings.world.clone()))
+    }
+
     /// The process there is, where it is and where it listens.
     fn target(&self) -> Option<(Arc<Process>, PathBuf, Option<SocketAddr>)> {
         let state = self.lock();
         let run = state.run.as_ref()?;
         Some((run.process.clone(), run.dir.clone(), run.settings.address))
+    }
+
+    /// The thread is about to look whether it is still needed.
+    fn asks_need(&self) {
+        self.lock().needed = false;
+    }
+
+    /// Whether the thread is to end, after which the server has none. `is_listed`
+    /// was found out after `asks_need`: who asked for the thread since then may
+    /// know better, and has not started another.
+    fn lets_go(&self, is_listed: bool) -> bool {
+        let mut state = self.lock();
+        let is_seen = is_listed && self.overview.receiver_count() > 0;
+        if state.run.is_some() || state.needed || is_seen {
+            return false;
+        }
+        state.watched = false;
+        true
     }
 
     /// Whether the folder of a running server is to be counted again.
@@ -287,32 +319,36 @@ impl State {
 
 /// What there is to see of a server from now on.
 pub(super) fn overview(slot: &Arc<Slot>) -> watch::Receiver<Overview> {
-    if !std::mem::replace(&mut slot.meter.lock().asked, true) {
-        count(slot);
+    let meter = &slot.meter;
+    // First of all, since a thread that no one listens to ends.
+    let receiver = meter.overview.subscribe();
+    if meter.target().is_some() || slot.shared.store.dir(&slot.id).is_some() {
+        if !std::mem::replace(&mut meter.lock().asked, true) {
+            count(slot);
+        }
+        // It may be long since anyone told how it is.
+        meter.publish(&meter.lock());
+        look_after(slot);
     }
-    look_after(slot);
-    slot.meter.overview.subscribe()
+    receiver
 }
 
 /// Gives a server its thread, if it has none. Without one it can do all but be
 /// looked at.
 pub(super) fn look_after(slot: &Arc<Slot>) {
-    if std::mem::replace(&mut slot.meter.lock().watched, true) {
+    let mut state = slot.meter.lock();
+    state.needed = true;
+    if std::mem::replace(&mut state.watched, true) {
         return;
     }
+    drop(state);
     let of = slot.clone();
     if !spawn(format!("look at {}", slot.id), move || keep_looking(&of)) {
         slot.meter.lock().watched = false;
     }
 }
 
-/// Lets the folder of a server be counted soon, with all that is in it by now.
-pub(super) fn count(slot: &Arc<Slot>) {
-    slot.meter.lock().counted = Some(Instant::now());
-    slot.shared.counter.add(slot);
-}
-
-fn spawn(name: String, work: impl FnOnce() + Send + 'static) -> bool {
+pub(super) fn spawn(name: String, work: impl FnOnce() + Send + 'static) -> bool {
     let thread = std::thread::Builder::new().name(name).spawn(work);
     if let Err(error) = &thread {
         tracing::warn!(kind = %error.kind(), "cannot start a thread that looks at servers");
@@ -327,7 +363,16 @@ fn keep_looking(slot: &Arc<Slot>) {
     let mut runtime = None;
     while !shared.over.load(Ordering::SeqCst) {
         let next = Instant::now() + shared.look_interval;
+        meter.asks_need();
         let target = meter.target();
+        // The list is not asked for one that runs: it can be held up by a drive.
+        let dir = match &target {
+            Some((_, dir, _)) => Some(dir.clone()),
+            None => shared.store.dir(&slot.id),
+        };
+        if meter.lets_go(dir.is_some()) {
+            return;
+        }
         // One that has ended uses nothing, which is not to be taken for a value.
         let target = target.filter(|(process, ..)| !process.has_ended());
         last = last.filter(|(old, _)| {
@@ -352,20 +397,22 @@ fn keep_looking(slot: &Arc<Slot>) {
             count(slot);
         }
 
-        let dir = match &target {
-            Some((_, dir, _)) => Some(dir.clone()),
-            None => shared.store.dir(&slot.id),
-        };
+        // One that hangs holds up only what is shown of the servers on it.
         let drive = dir.and_then(|dir| (shared.free_disk)(&dir));
         meter.has_room((shared.free_memory_mb)(), drive);
 
         if let Some((process, _, Some(address))) = &target {
             let answer = ask(&mut runtime, reachable(*address));
-            let answers = answer.is_some();
-            meter.answered(process, answer);
-            if answers {
-                // It may have gone unnoticed that it is ready.
-                slot.ready(process);
+            // One that has ended since did not give it, or is not there any more.
+            if !process.has_ended() {
+                let answers = answer.is_some();
+                meter.answered(process, answer);
+                if answers {
+                    // It may have gone unnoticed that it is ready. Who listens there
+                    // need not be this process: some installations of Java start
+                    // another one, which is the real server.
+                    slot.ready(process);
+                }
             }
         }
         drop(target);
@@ -422,118 +469,18 @@ fn reachable(mut address: SocketAddr) -> SocketAddr {
     address
 }
 
-/// The folders that are to be counted.
-#[derive(Default)]
-pub(super) struct Counter {
-    queue: Mutex<Queue>,
-    added: Condvar,
-}
-
-#[derive(Default)]
-struct Queue {
-    /// One that is being counted is not among them any more, so that it can be
-    /// added again.
-    waiting: VecDeque<Arc<Slot>>,
-    has_thread: bool,
-}
-
-impl Counter {
-    fn add(&self, slot: &Arc<Slot>) {
-        let mut queue = self.lock();
-        let shared = &slot.shared;
-        if shared.over.load(Ordering::SeqCst)
-            || queue.waiting.iter().any(|other| Arc::ptr_eq(other, slot))
-        {
-            return;
-        }
-        if !queue.has_thread {
-            let shared = shared.clone();
-            queue.has_thread = spawn("count folders".to_string(), move || keep_counting(&shared));
-        }
-        if queue.has_thread {
-            queue.waiting.push_back(slot.clone());
-            self.added.notify_one();
-        }
-    }
-
-    /// The next one, once there is one. `None` when it is over.
-    fn next(&self, shared: &Shared) -> Option<Arc<Slot>> {
-        let mut queue = self.lock();
-        loop {
-            if shared.over.load(Ordering::SeqCst) {
-                return None;
-            }
-            if let Some(slot) = queue.waiting.pop_front() {
-                return Some(slot);
-            }
-            let added = self.added.wait(queue);
-            queue = added.unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Queue> {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// Ends all these threads as soon as they come to it. The servers go on.
+/// Ends the threads of all these servers and the one that counts, as soon as they
+/// come to it. The servers go on.
 pub(super) fn close<'a>(shared: &Shared, slots: impl Iterator<Item = &'a Arc<Slot>>) {
     shared.over.store(true, Ordering::SeqCst);
-    // The queue would keep the servers, and they the queue.
-    let waiting = std::mem::take(&mut shared.counter.lock().waiting);
-    shared.counter.added.notify_all();
-    drop(waiting);
+    shared.counter.close();
     for slot in slots {
         slot.meter.wake(slot.meter.lock());
     }
 }
 
-fn keep_counting(shared: &Arc<Shared>) {
-    while let Some(slot) = shared.counter.next(shared) {
-        (shared.on_step)(super::Step::Counting);
-        let running = slot.meter.lock().run.as_ref().map(|run| {
-            let world = run.settings.world.clone();
-            (run.dir.clone(), world)
-        });
-        let Some((dir, world)) = running.or_else(|| {
-            let dir = shared.store.dir(&slot.id)?;
-            let world = config::world(&dir).unwrap_or_default();
-            Some((dir, world))
-        }) else {
-            continue;
-        };
-        let stop = || shared.over.load(Ordering::SeqCst);
-        let counted = in_background(|| measure(&dir, &world, &stop));
-        if let Some(folder) = counted {
-            slot.meter.counted(folder);
-        }
-    }
-}
-
-/// Does something while all others go first, also to the disk. Nothing in it may
-/// hold what someone else waits for.
-fn in_background<T>(work: impl FnOnce() -> T) -> T {
-    /// Goes back to normal, also after a panic.
-    struct Normal;
-    impl Drop for Normal {
-        fn drop(&mut self) {
-            set_mode(THREAD_MODE_BACKGROUND_END);
-        }
-    }
-    fn set_mode(mode: THREAD_PRIORITY) {
-        // SAFETY: the handle stands for this thread. If it fails, the work is just
-        // done as usual.
-        unsafe { SetThreadPriority(GetCurrentThread(), mode) };
-    }
-    set_mode(THREAD_MODE_BACKGROUND_BEGIN);
-    let _normal = Normal;
-    work()
-}
-
 #[cfg(test)]
 mod tests {
-    use windows_sys::Win32::System::Threading::GetThreadPriority;
-
     use super::*;
 
     fn joined(name: &str) -> LogEvent {
@@ -626,14 +573,5 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(30));
         };
         assert!(usage.cpu <= 100.0 && usage.memory_mb > 0, "{usage:?}");
-    }
-
-    #[test]
-    fn counting_lets_others_go_first() {
-        // SAFETY: the handle stands for this thread.
-        let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
-        let normal = priority();
-        assert!(in_background(priority) < normal);
-        assert_eq!(priority(), normal);
     }
 }

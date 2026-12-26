@@ -8,7 +8,6 @@
 //! - `--ready-when <file>` waits for a file in the current folder before that.
 //! - `--port <n>` listens on `127.0.0.1` once it is ready.
 //! - `--silent` does not print that it is ready.
-//! - `--say <text>` prints a line of its own before it is ready.
 //! - `--exit-before-ready` ends with code 0 instead of getting ready.
 //! - `--crash <code>` leaves a crash report once it is ready, and ends.
 //! - `--ignore-stop` does nothing when told to stop.
@@ -71,9 +70,6 @@ fn main() {
     info("Starting minecraft server version 26.4.1");
     if has("--exit-before-ready") {
         end(0);
-    }
-    if let Some(text) = value("--say") {
-        print(&text);
     }
     if let Some(wait) = number("--ready-after") {
         std::thread::sleep(Duration::from_millis(wait as u64));
