@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use tempfile::NamedTempFile;
 
 use crate::http::long_path;
@@ -20,6 +21,8 @@ const SERVER_FILE: &str = "server.json";
 const LIST_FILE: &str = "servers.json";
 const SETTINGS_FILE: &str = "settings.json";
 const RUN_FILE: &str = "run.json";
+/// The key of `ServerConfig::settings_ready` in `server.json`.
+const SETTINGS_READY: &str = "settings_ready";
 
 /// One entry of the server list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -257,21 +260,28 @@ impl Store {
     }
 
     /// Rewrites the `server.json` of the server with the same id. Settings that
-    /// are ready stay so, also if `config` was read before they were.
+    /// are ready stay so, also if `config` was read before they were, and keys
+    /// this version does not know of stay too.
     pub fn update(&self, config: &ServerConfig) -> Result<()> {
         let state = self.lock();
         let index = state.changeable(&config.id)?;
         let file = state.entries[index].dir.join(SERVER_FILE);
-        let mut config = config.clone();
-        if !config.settings_ready {
-            match read_json::<ServerConfig>(&file) {
-                Ok(old) => config.settings_ready = old.is_some_and(|old| old.settings_ready),
-                // A damaged one is what this replaces.
-                Err(Error::Json { .. }) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        write_json(&file, &config)
+        let mut written: Map<String, Value> = match read_json(&file) {
+            Ok(old) => old.unwrap_or_default(),
+            // A damaged one is what this replaces.
+            Err(Error::Json { .. }) => Map::new(),
+            Err(error) => return Err(error),
+        };
+        let ready = config.settings_ready || is_ready(&written);
+        let new: Map<String, Value> = serde_json::to_value(config)
+            .and_then(serde_json::from_value)
+            .map_err(|source| Error::Json {
+                path: file.clone(),
+                source,
+            })?;
+        written.extend(new);
+        written.insert(SETTINGS_READY.to_string(), ready.into());
+        write_json(&file, &written)
     }
 
     /// Notes in a server's `server.json` that its settings files are its own by
@@ -280,13 +290,13 @@ impl Store {
         let state = self.lock();
         let index = state.changeable(id)?;
         let file = state.entries[index].dir.join(SERVER_FILE);
-        let mut config: ServerConfig =
+        let mut written: Map<String, Value> =
             read_json(&file)?.ok_or_else(|| io_error(&file)(ErrorKind::NotFound.into()))?;
-        if config.settings_ready {
+        if is_ready(&written) {
             return Ok(());
         }
-        config.settings_ready = true;
-        write_json(&file, &config)
+        written.insert(SETTINGS_READY.to_string(), true.into());
+        write_json(&file, &written)
     }
 
     /// Removes a server from the list and leaves its files alone.
@@ -425,6 +435,10 @@ pub(crate) fn folders_meet(a: &Path, b: &Path) -> bool {
         b.iter()
             .any(|b| a.starts_with(b.as_slice()) || b.starts_with(a.as_slice()))
     })
+}
+
+fn is_ready(server_file: &Map<String, Value>) -> bool {
+    server_file.get(SETTINGS_READY) == Some(&Value::Bool(true))
 }
 
 /// Writes the `server.json` of a folder that is not listed yet.
@@ -802,6 +816,31 @@ mod tests {
             store.mark_settings_ready("nobody"),
             Err(Error::UnknownServer(_))
         ));
+    }
+
+    #[test]
+    fn ready_event_writes_keep_the_keys_they_do_not_know() {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        let dir = resolved(&tmp).join("a");
+        store.add(&dir, &config("a")).unwrap();
+        let file = dir.join(SERVER_FILE);
+        let read = || -> serde_json::Value { read_json(&file).unwrap().unwrap() };
+        let mut written = read();
+        written["later"] = serde_json::json!({ "port": 24454 });
+        write_json(&file, &written).unwrap();
+
+        store.mark_settings_ready("a").unwrap();
+
+        written["settings_ready"] = true.into();
+        assert_eq!(read(), written);
+
+        let mut changed = config("a");
+        changed.memory_mb = 8192;
+        store.update(&changed).unwrap();
+
+        written["memory_mb"] = 8192.into();
+        assert_eq!(read(), written);
     }
 
     #[test]

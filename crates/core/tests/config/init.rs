@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use mcsm_core::catalog::Catalog;
 use mcsm_core::config::{InitLimits, SettingsSource, init_settings, load};
 use mcsm_core::http::{Artifact, Fetch, Hash, Http};
-use mcsm_core::install::{InstallRequest, Progress, Step, install_with};
+use mcsm_core::install::{InstallRequest, Progress, Step, clean_leftovers, install_with};
 use mcsm_core::java::{JavaHome, JavaStore};
 use mcsm_core::jobs::Jobs;
 use mcsm_core::model::{JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind};
@@ -445,8 +445,19 @@ async fn init_runs_nothing_when_the_list_is_there() {
         ten
     );
 
-    // One fewer is too few.
-    put(&dir, "server.properties", ten.replace("k9=v\n", ""));
+    // One fewer is too few to be a server's list, and too many to write over.
+    for short in [ten.replace("k9=v\n", ""), "motd=mine\n".to_string()] {
+        put(&dir, "server.properties", &short);
+        let source = world.list(&dir, &config(ServerKind::Forge)).await.unwrap();
+        assert_eq!(source, SettingsSource::NotYet);
+        assert!(!dir.join("ran").exists());
+        let left = fs::read_to_string(dir.join("server.properties")).unwrap();
+        assert_eq!(left, short);
+        assert!(world.asked.lock().unwrap().is_empty());
+    }
+
+    // A file without entries is no list.
+    put(&dir, "server.properties", "# nothing yet\n");
     world.list(&dir, &config(ServerKind::Forge)).await.unwrap();
     assert!(dir.join("ran").exists());
 }
@@ -477,7 +488,7 @@ async fn init_falls_back_to_vanilla() {
     let orders: Vec<&str> = orders.iter().map(String::as_str).collect();
     let world = World::new(Some(&orders)).await;
     // Like Forge, which takes no notice of `--initSettings`.
-    let dir = world.server(&["write=server.properties:motd=mine"]);
+    let dir = world.server(&["write=server.properties:#Minecraft server properties"]);
 
     let source = world.list(&dir, &config(ServerKind::Forge)).await.unwrap();
 
@@ -535,6 +546,30 @@ async fn init_reuses_the_jar_forge_downloaded() {
 
     assert_eq!(source, SettingsSource::VanillaCopy);
     assert_eq!(world.downloads().await, 0);
+}
+
+#[tokio::test]
+async fn init_takes_the_right_one_of_jars_of_one_size() {
+    let body = listing(73);
+    let world = World::new(Some(&[&body])).await;
+    let dir = world.server(&[]);
+    let folder = "libraries/net/minecraft/server";
+    put(
+        &dir,
+        &format!("{folder}/a.jar"),
+        body.replace("key-0=v", "key-0=w"),
+    );
+    put(&dir, &format!("{folder}/b.jar"), &body);
+
+    let source = world.list(&dir, &config(ServerKind::Forge)).await.unwrap();
+
+    assert_eq!(source, SettingsSource::VanillaCopy);
+    assert_eq!(world.downloads().await, 0);
+    assert!(
+        !fs::read_to_string(dir.join("server.properties"))
+            .unwrap()
+            .contains("key-0=w")
+    );
 }
 
 #[tokio::test]
@@ -606,18 +641,28 @@ async fn init_vanilla_does_not_try_itself_twice() {
 }
 
 #[tokio::test]
-async fn init_leaves_a_short_file_of_entries_alone() {
-    let world = World::new(Some(&[])).await;
-    let dir = world.server(&[]);
-    put(&dir, "server.properties", "server-port=25570\nmotd=mine\n");
+async fn init_writes_no_copy_over_a_short_list() {
+    let world = World::new(Some(&[&listing(73)])).await;
+    // The server itself leaves a few entries.
+    let dir = world.server(&["write=server.properties:motd=mine"]);
 
-    let source = world.list(&dir, &config(ServerKind::Paper)).await.unwrap();
+    let source = world.list(&dir, &config(ServerKind::Forge)).await.unwrap();
 
     assert_eq!(source, SettingsSource::NotYet);
-    assert_eq!(
-        fs::read_to_string(dir.join("server.properties")).unwrap(),
-        "server-port=25570\nmotd=mine\n"
-    );
+    let left = fs::read_to_string(dir.join("server.properties")).unwrap();
+    assert_eq!(left, "motd=mine");
+    assert!(world.asked.lock().unwrap().is_empty());
+
+    // They come while the copy runs, which writes to the server's folder here.
+    let meanwhile = "write=../../../../server/server.properties:motd=late";
+    let world = World::new(Some(&[meanwhile, &listing(73)])).await;
+    let dir = world.server(&[]);
+
+    let source = world.list(&dir, &config(ServerKind::Forge)).await.unwrap();
+
+    assert_eq!(source, SettingsSource::NotYet);
+    let left = fs::read_to_string(dir.join("server.properties")).unwrap();
+    assert_eq!(left, "motd=late");
 }
 
 #[tokio::test]
@@ -670,6 +715,13 @@ async fn init_reports_a_full_disk() {
 
     let result = world.list(&dir, &config(ServerKind::Forge)).await;
 
+    assert!(matches!(result, Err(Error::DiskFull { .. })), "{result:?}");
+
+    // Also with the whole list written: something else did not fit.
+    fs::remove_file(dir.join("server.jar")).unwrap();
+    fs::remove_file(dir.join("server.properties")).ok();
+    put(&dir, "server.jar", format!("{}\ndisk-full", listing(73)));
+    let result = world.list(&dir, &config(ServerKind::Paper)).await;
     assert!(matches!(result, Err(Error::DiskFull { .. })), "{result:?}");
 
     // Also from the copy, and in an install, which then leaves nothing.
@@ -866,4 +918,141 @@ async fn init_runs_with_the_java_of_the_server_and_not_the_one_that_builds() {
     result.unwrap();
     let used = fs::read_to_string(used).unwrap();
     assert!(used.contains("mojang-25-jre"), "{used}");
+}
+
+fn icacls(path: &Path, args: &[&str]) {
+    let done = Command::new("icacls")
+        .arg(path)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+}
+
+#[tokio::test]
+async fn init_install_fails_when_what_a_cut_off_run_began_cannot_be_removed() {
+    // Everyone, by the id that every Windows knows.
+    const ALL: &str = "*S-1-1-0";
+    let limit = Duration::from_secs(3);
+    let limits = InitLimits {
+        usual: limit,
+        first_run: limit,
+    };
+    let world = World::with_limits(None, limits).await;
+    let installing = world.paths.servers.join(".installing");
+    // While the run goes on its file is made one that cannot be removed. The
+    // folder it is in can still be moved.
+    let deny = async {
+        let mut denied = false;
+        until(|| {
+            let folders = fs::read_dir(&installing).into_iter().flatten().flatten();
+            for folder in folders {
+                let libraries = folder.path().join("libraries");
+                let file = libraries.join("stuck.jar");
+                if file.exists() {
+                    icacls(&file, &["/deny", &format!("{ALL}:(D)")]);
+                    icacls(&libraries, &["/deny", &format!("{ALL}:(DC)")]);
+                    denied = true;
+                }
+            }
+            denied
+        })
+        .await;
+    };
+    let orders = ["write=libraries/stuck.jar:half", "wait"];
+
+    let ((result, _), ()) = tokio::join!(world.install(request(), Method::RunJar, &orders), deny);
+
+    // Given back, so that the folder of the test can be removed.
+    let folders = fs::read_dir(&installing).into_iter().flatten().flatten();
+    let published = [world.paths.servers.join("a")];
+    for folder in folders.map(|folder| folder.path()).chain(published) {
+        let libraries = folder.join("libraries");
+        if libraries.exists() {
+            icacls(&libraries, &["/remove:d", ALL]);
+            icacls(&libraries.join("stuck.jar"), &["/remove:d", ALL]);
+        }
+    }
+    assert!(matches!(result, Err(Error::Io { .. })), "{result:?}");
+    assert!(world.ctx.store.servers().is_empty());
+    assert!(!world.paths.servers.join("a").exists());
+}
+
+#[test]
+fn init_leaves_the_folder_of_the_copy_to_the_thread_that_fills_it() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let body = listing(73);
+        let world = World::new(Some(&[&body])).await;
+        let dir = world.server(&[]);
+        // Straight to the copy.
+        put(&dir, "eula.txt", "eula=true\n");
+        put(&dir, "libraries/net/minecraft/server/a.jar", &body);
+        // The one thread for blocking work is taken, so that copying waits.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let blocker =
+            tokio::task::spawn_blocking(move || released.recv_timeout(Duration::from_secs(60)));
+        let cancel = CancellationToken::new();
+        let server = config(ServerKind::Forge);
+        let listing = init_settings(&world.ctx, &dir, &server, &world.java, &cancel);
+        let stop = async {
+            until(|| !world.scratch().is_empty()).await;
+            cancel.cancel();
+        };
+
+        let (result, ()) = tokio::join!(listing, stop);
+
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        assert_eq!(world.scratch().len(), 1, "the copy is still to be made");
+        release.send(()).unwrap();
+        blocker.await.unwrap().unwrap();
+        until(|| world.scratch().is_empty()).await;
+    });
+}
+
+fn junction(link: &Path, to: &Path) {
+    let made = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([link, to])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+}
+
+#[test]
+fn init_folders_left_in_tmp_are_removed_at_the_start() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths::with_roots(&root.path().join("home"), &root.path().join("local"));
+    let tmp = &paths.tmp;
+    let outside = root.path().join("outside");
+    put(&outside, "precious", "1");
+    let left = tmp.join("settings-0b4f9a1e-1111-4222-8333-944445555666");
+    put(&left, "server.jar", "1");
+    junction(&left.join("linked"), &outside);
+    let others = [
+        "settings-mine",
+        "other",
+        "settings-0b4f9a1e111142228333944445555666",
+    ];
+    for name in others {
+        put(tmp, &format!("{name}/x"), "1");
+    }
+    let file = "settings-1b4f9a1e-1111-4222-8333-944445555666";
+    put(tmp, file, "1");
+    let link = "settings-2b4f9a1e-1111-4222-8333-944445555666";
+    junction(&tmp.join(link), &outside);
+    // The record of installs being damaged is nothing to these folders.
+    put(&paths.state, "installing.json", "{");
+
+    clean_leftovers(&paths);
+
+    let mut expected: Vec<&str> = others.to_vec();
+    expected.extend([file, link]);
+    expected.sort();
+    assert_eq!(names(tmp), expected);
+    assert_eq!(names(&outside), ["precious"]);
 }

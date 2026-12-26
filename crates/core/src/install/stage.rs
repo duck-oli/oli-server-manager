@@ -16,6 +16,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 
 use super::file_error;
+use crate::config::remove_scratches;
 use crate::http::full_name;
 use crate::model::Server;
 use crate::paths::{Paths, dir_name, simplified};
@@ -302,9 +303,11 @@ async fn take_back(target: &Path, dir: &Path) {
 
 /// Removes what installs that were cut off left behind: the folders the record
 /// names, if they lie directly in a folder called `.installing`, and all that is
-/// in the default one. Links are removed, never followed. Nothing is removed if
-/// the record cannot be read.
+/// in the default one. Links are removed, never followed. None of these is
+/// removed if the record cannot be read. The folders that runs for the settings
+/// left among the temporary files go too.
 pub fn clean_leftovers(paths: &Paths) {
+    remove_scratches(&paths.tmp);
     let record = paths.state.join(RECORD);
     let live = live();
     let recorded = match read_json::<Vec<PathBuf>>(&record) {

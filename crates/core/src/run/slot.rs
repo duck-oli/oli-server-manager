@@ -263,9 +263,11 @@ impl Slot {
         if !self.is_starting(&self.lock(), process) {
             return;
         }
-        // By now the server has written its settings files. Noted before the
-        // state says it runs, so that whoever sees that can rely on it, and not
-        // under the lock, which writing would hold up.
+        // A server that is ready has written its settings files. So this is
+        // noted also if it is told to stop or ends before the state can say
+        // `Running`. It is written before the state says so, so that whoever
+        // sees that can rely on it, and not under the lock, which writing would
+        // hold up.
         if let Err(error) = self.shared.store.mark_settings_ready(&self.id) {
             let kind = match &error {
                 Error::Io { source, .. } => Some(source.kind()),
