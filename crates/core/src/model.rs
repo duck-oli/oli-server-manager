@@ -70,8 +70,9 @@ pub struct ServerConfig {
     pub jvm_args: String,
     pub launch: LaunchSpec,
     pub color: u8,
-    /// Whether the settings files list the server's own settings. `false` while
-    /// `server.properties` has only the basic ones.
+    /// Whether the settings are listed as a whole, by the server or by the
+    /// Vanilla server of its version. `false` while `server.properties` has only
+    /// the basic ones or is short.
     #[serde(default)]
     pub settings_ready: bool,
 }

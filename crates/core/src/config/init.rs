@@ -8,10 +8,12 @@
 //! The run is a tool and not a server: it is in a job, ends with the app and is
 //! unknown to the `Supervisor`. Nothing it prints is logged.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
@@ -39,6 +41,11 @@ const HEAP: &str = "-Xmx1G";
 const HELD_LIMIT: Duration = Duration::from_secs(5);
 /// How deep the jar of a server is looked for below Forge's folder of them.
 const JAR_DEPTH: usize = 4;
+/// What the folder of a Vanilla server's run is called, before its id.
+const SCRATCH: &str = "settings-";
+
+/// The folders that runs of this process use now, which cleaning up leaves.
+static SCRATCHES: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
 /// Where the settings in a server's `server.properties` are from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,8 +89,11 @@ impl InitLimits {
 /// Fills the `server.properties` of the server in `dir` with its settings, and
 /// says where they are from. Only cancelling and a full disk are errors.
 ///
-/// No server is run in a folder whose EULA is accepted, and nothing in `dir` is
-/// removed.
+/// `dir` must be a new folder that no one else works in, as that of an install:
+/// what is in it is looked at once, and then a server runs there. A list that is
+/// there is not written over: a long one is the server's own, and a shorter one
+/// gives `NotYet` with nothing run. No server is run in a folder whose EULA is
+/// accepted, and nothing in `dir` is removed.
 pub async fn init_settings(
     ctx: &CoreCtx,
     dir: &Path,
@@ -129,8 +139,10 @@ impl Lister<'_> {
 
     async fn find(&self, dir: &Path, config: &ServerConfig) -> Result<SettingsSource> {
         match count(dir) {
+            Ok(0) => {}
             Ok(entries) if entries >= ENOUGH => return Ok(SettingsSource::Own),
-            Ok(_) => {}
+            // Someone's few entries: they are neither added to nor written over.
+            Ok(_) => return Ok(SettingsSource::NotYet),
             // What is in it cannot be told, so it is left as it is.
             Err(error) => {
                 tolerate(error)?;
@@ -140,19 +152,13 @@ impl Lister<'_> {
 
         // A server that takes no notice of `--initSettings` would make a world
         // in a folder like this.
-        let own = !eula_accepted(dir);
-        if own {
-            match self.run_own(dir, config).await {
-                Ok(()) if count(dir).is_ok_and(|entries| entries >= ENOUGH) => {
-                    return Ok(SettingsSource::Own);
-                }
-                Ok(()) => {}
-                Err(error) => tolerate(error)?,
-            }
+        let ran = !eula_accepted(dir) && self.run_own(dir, config).await?;
+        if ran && count(dir).is_ok_and(|entries| entries >= ENOUGH) {
+            return Ok(SettingsSource::Own);
         }
         // The copy of a Vanilla server is that server: after its own run it
-        // would only end the same way.
-        if config.kind != ServerKind::Vanilla || !own {
+        // would only end the same way. And it goes only where there is no list.
+        if (config.kind != ServerKind::Vanilla || !ran) && count(dir).is_ok_and(|n| n == 0) {
             match self.copy_vanilla(dir, config).await {
                 Ok(Some(source)) => return Ok(source),
                 Ok(None) => {}
@@ -167,13 +173,29 @@ impl Lister<'_> {
         Ok(SettingsSource::NotYet)
     }
 
-    async fn run_own(&self, dir: &Path, config: &ServerConfig) -> Result<()> {
-        let before = self.installing.then(|| entry_names(dir)).flatten();
-        let ended = self.run(dir, config).await?;
-        if let (false, Some(before)) = (ended, before) {
-            remove_new(dir, &before).await;
+    /// Runs the server in its folder for its list. `false` if it was not run.
+    async fn run_own(&self, dir: &Path, config: &ServerConfig) -> Result<bool> {
+        // What a run that is ended leaves half made is told by what was not
+        // there before. Without knowing that, it is not run.
+        let before = match self.installing.then(|| entry_names(dir)) {
+            None => None,
+            Some(Ok(names)) => Some(names),
+            Some(Err(source)) => {
+                tolerate(io_error(dir, source))?;
+                return Ok(false);
+            }
+        };
+        match self.run(dir, config).await {
+            Ok(true) => {}
+            Ok(false) => {
+                if let Some(before) = before {
+                    // Not for `tolerate`: a half-made file must not be published.
+                    remove_new(dir, &before).await?;
+                }
+            }
+            Err(error) => tolerate(error)?,
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Runs the server in `dir` for its list. `false` if it had to be ended
@@ -190,7 +212,8 @@ impl Lister<'_> {
         let limit = self.limits.of(config.kind);
         // However it ends: the exit code says nothing about the files.
         let ran = tokio::time::timeout(limit, tool::execute(command, &output)).await;
-        if output.disk_full() && !count(dir).is_ok_and(|entries| entries >= ENOUGH) {
+        // Also with a list that is long enough: another file may be cut short.
+        if output.disk_full() {
             return Err(Error::DiskFull { need: None });
         }
         match ran {
@@ -218,9 +241,9 @@ impl Lister<'_> {
             return Err(bad_answer(&plan.artifact.url, reason));
         }
 
-        let scratch = Scratch::new(self.tmp)?;
-        let jar = scratch.0.join(name);
-        if !reuse(dir, &plan.artifact, &jar).await? {
+        let (scratch, reused) = reuse(dir, &plan.artifact, Scratch::new(self.tmp)?).await?;
+        if !reused {
+            let jar = scratch.0.join(name);
             self.download(&plan.artifact, &jar).await?;
         }
         if let Some(Log4jFix::ConfigFile { artifact }) = log4j_fix(ServerKind::Vanilla, game) {
@@ -243,11 +266,14 @@ impl Lister<'_> {
             return Ok(None);
         };
         // Looked at again: the download and the run took a while.
-        if count(dir)? >= ENOUGH {
-            return Ok(Some(SettingsSource::Own));
+        match count(dir)? {
+            0 => {
+                write_atomic(&dir.join(SERVER_PROPERTIES), &list)?;
+                Ok(Some(SettingsSource::VanillaCopy))
+            }
+            entries if entries >= ENOUGH => Ok(Some(SettingsSource::Own)),
+            _ => Ok(None),
         }
-        write_atomic(&dir.join(SERVER_PROPERTIES), &list)?;
-        Ok(Some(SettingsSource::VanillaCopy))
     }
 
     async fn download(&self, file: &Artifact, dest: &Path) -> Result<()> {
@@ -263,19 +289,24 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(tmp: &Path) -> Result<Scratch> {
-        let dir = tmp.join(format!("settings-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
-        Ok(Scratch(dir))
+        let dir = tmp.join(format!("{SCRATCH}{}", Uuid::new_v4()));
+        // Noted before it is there, so that cleaning up never takes it.
+        scratches().insert(dir.clone());
+        let scratch = Scratch(dir);
+        std::fs::create_dir_all(&scratch.0).map_err(|source| io_error(&scratch.0, source))?;
+        Ok(scratch)
     }
 }
 
 impl Drop for Scratch {
     fn drop(&mut self) {
         if remove(&self.0).is_ok() {
+            scratches().remove(&self.0);
             return;
         }
         // Something such as a virus scanner holds a file. Waiting here would
-        // hold up whatever else this thread does.
+        // hold up whatever else this thread does. What stays, also because the
+        // app ends meanwhile, goes at its next start.
         let dir = self.0.clone();
         std::thread::spawn(move || {
             let start = std::time::Instant::now();
@@ -286,58 +317,113 @@ impl Drop for Scratch {
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
+            scratches().remove(&dir);
         });
     }
 }
 
-/// Copies the jar of this checksum that Forge's installer downloaded, if `dir`
-/// has one, to `dest`.
-async fn reuse(dir: &Path, wanted: &Artifact, dest: &Path) -> Result<bool> {
-    let Some(hash @ Hash::Sha1(_)) = wanted.hash.clone() else {
-        return Ok(false);
-    };
-    let (mut folder, size, dest) = (dir.to_path_buf(), wanted.size, dest.to_path_buf());
-    let copying = tokio::task::spawn_blocking(move || {
-        for part in ["libraries", "net", "minecraft", "server"] {
-            folder.push(part);
-            // A link could lead anywhere.
-            if !std::fs::symlink_metadata(&folder).is_ok_and(|found| found.is_dir()) {
-                return Ok(false);
-            }
-        }
-        let Some(jar) = find_jar(&folder, &hash, size, JAR_DEPTH) else {
-            return Ok(false);
-        };
-        std::fs::copy(jar, &dest)
-            .map(|_| true)
-            .map_err(|source| io_error(&dest, source))
-    });
-    copying.await.unwrap_or(Ok(false))
+fn scratches() -> MutexGuard<'static, BTreeSet<PathBuf>> {
+    SCRATCHES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The jar below `folder` that has this checksum. Links are not followed.
-fn find_jar(folder: &Path, hash: &Hash, size: Option<u64>, depth: usize) -> Option<PathBuf> {
-    for entry in std::fs::read_dir(folder).ok()?.flatten() {
+/// Removes the folders that runs for the settings left in `tmp` when the app
+/// went away. Links are not followed, and nothing else there is touched.
+pub(crate) fn remove_scratches(tmp: &Path) {
+    if !std::fs::symlink_metadata(tmp).is_ok_and(|found| found.is_dir()) {
+        return;
+    }
+    for entry in std::fs::read_dir(tmp).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let id = name.to_str().and_then(|name| name.strip_prefix(SCRATCH));
+        // Written as `Scratch` writes it.
+        let ours = id.is_some_and(|id| {
+            Uuid::try_parse(id).is_ok_and(|uuid| uuid.hyphenated().to_string() == id)
+        });
+        // The entry's own type: a link is no folder.
+        if ours
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && !scratches().contains(&entry.path())
+            && remove(&entry.path()).is_err()
+        {
+            tracing::warn!("cannot remove the folder of an earlier run for the settings");
+        }
+    }
+}
+
+/// Copies the jar of this checksum that Forge's installer downloaded, if `dir`
+/// has one, into `scratch`. The thread that copies has the folder until it is
+/// done: a listing that is cancelled meanwhile does not wait for it.
+async fn reuse(dir: &Path, wanted: &Artifact, scratch: Scratch) -> Result<(Scratch, bool)> {
+    let Some(hash @ Hash::Sha1(_)) = wanted.hash.clone() else {
+        return Ok((scratch, false));
+    };
+    let (folder, size) = (dir.to_path_buf(), wanted.size);
+    let name = wanted.file_name.clone();
+    let copying = tokio::task::spawn_blocking(move || {
+        let found = copy_jar(folder, &hash, size, &scratch.0.join(name))?;
+        Ok((scratch, found))
+    });
+    copying
+        .await
+        .map_err(|error| io_error(dir, io::Error::other(error)))?
+}
+
+/// Copies the jar of the server in `dir` that has this checksum to `dest`.
+/// `false` if there is none.
+fn copy_jar(mut dir: PathBuf, hash: &Hash, size: Option<u64>, dest: &Path) -> Result<bool> {
+    for part in ["libraries", "net", "minecraft", "server"] {
+        dir.push(part);
+        // A link could lead anywhere.
+        if !std::fs::symlink_metadata(&dir).is_ok_and(|found| found.is_dir()) {
+            return Ok(false);
+        }
+    }
+    let mut jars = Vec::new();
+    find_jars(&dir, size, JAR_DEPTH, &mut jars);
+    for jar in jars {
+        if copy_checked(&jar, dest, hash)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The jars of this size below `folder`. Links are not followed.
+fn find_jars(folder: &Path, size: Option<u64>, depth: usize, found: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
         // The entry's own type: a link is neither.
         let Ok(kind) = entry.file_type() else {
             continue;
         };
         let path = entry.path();
         if kind.is_dir() && depth > 0 {
-            if let Some(found) = find_jar(&path, hash, size, depth - 1) {
-                return Some(found);
-            }
+            find_jars(&path, size, depth - 1, found);
         } else if kind.is_file()
             && path.extension().is_some_and(|extension| extension == "jar")
             && size.is_none_or(|size| entry.metadata().is_ok_and(|file| file.len() == size))
-            && std::fs::File::open(&path)
-                .and_then(|file| hash.matches(file))
-                .unwrap_or(false)
         {
-            return Some(path);
+            found.push(path);
         }
     }
-    None
+}
+
+/// Copies `jar` to `dest` and says whether the copy, which is what would run,
+/// has the checksum. One that does not is removed. Only a full disk is an error.
+fn copy_checked(jar: &Path, dest: &Path, hash: &Hash) -> Result<bool> {
+    // Not `fs::copy`, which would take along that a file is read-only.
+    let copied = File::open(jar)
+        .and_then(|mut from| io::copy(&mut from, &mut File::create(dest)?))
+        .and_then(|_| hash.matches(File::open(dest)?));
+    match copied {
+        Ok(true) => return Ok(true),
+        Ok(false) => {}
+        Err(error) if error.kind() == ErrorKind::StorageFull => {
+            return Err(Error::DiskFull { need: None });
+        }
+        Err(error) => tracing::warn!(kind = ?error.kind(), "cannot copy the jar of a server"),
+    }
+    let _ = std::fs::remove_file(dest);
+    Ok(false)
 }
 
 /// How many entries the `server.properties` in `dir` has, 0 without one.
@@ -371,21 +457,23 @@ fn eula_accepted(dir: &Path) -> bool {
     }
 }
 
-/// What lies in a folder. `None` if that cannot be told.
-fn entry_names(dir: &Path) -> Option<HashSet<OsString>> {
-    std::fs::read_dir(dir)
-        .ok()?
-        .map(|entry| entry.map(|entry| entry.file_name()).ok())
+/// What lies in a folder.
+fn entry_names(dir: &Path) -> io::Result<HashSet<OsString>> {
+    std::fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
         .collect()
 }
 
 /// Removes what lies in `dir` and was not there `before`.
-async fn remove_new(dir: &Path, before: &HashSet<OsString>) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        if !before.contains(&entry.file_name()) && remove_patiently(&entry.path()).await.is_err() {
-            tracing::warn!("cannot remove a file of a run that was ended");
+async fn remove_new(dir: &Path, before: &HashSet<OsString>) -> Result<()> {
+    let failed = |source| io_error(dir, source);
+    for entry in std::fs::read_dir(dir).map_err(failed)? {
+        let entry = entry.map_err(failed)?;
+        if !before.contains(&entry.file_name()) {
+            remove_patiently(&entry.path()).await?;
         }
     }
+    Ok(())
 }
 
 /// Passes on the errors that end what the user asked for. Any other one only
@@ -420,7 +508,15 @@ fn io_error(path: &Path, source: io::Error) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+
     use super::*;
+    use crate::http::Fetch;
+    use crate::model::JavaChoice;
+    use crate::paths::Paths;
+    use crate::provider::{Build, GameVersion, InstallPlan, Provider};
 
     #[test]
     fn init_limits_are_longer_for_the_kinds_that_get_the_game_first() {
@@ -446,5 +542,118 @@ mod tests {
         std::fs::remove_file(dir.path().join("eula.txt")).unwrap();
         std::fs::create_dir(dir.path().join("eula.txt")).unwrap();
         assert!(eula_accepted(dir.path()));
+    }
+
+    /// A publisher that cannot be reached.
+    struct Nowhere;
+
+    #[async_trait]
+    impl Provider for Nowhere {
+        async fn versions(&self, _: &dyn Fetch) -> Result<Vec<GameVersion>> {
+            Err(Error::Offline)
+        }
+
+        async fn builds(&self, _: &dyn Fetch, _: &str) -> Result<Vec<Build>> {
+            Err(Error::Offline)
+        }
+
+        async fn plan(&self, _: &dyn Fetch, _: &str, _: &str) -> Result<InstallPlan> {
+            Err(Error::Offline)
+        }
+    }
+
+    fn icacls(dir: &Path, args: &[&str]) {
+        let done = std::process::Command::new("icacls")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+    }
+
+    #[tokio::test]
+    async fn init_runs_nothing_in_an_install_whose_files_cannot_be_named() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("server");
+        std::fs::create_dir(&dir).unwrap();
+        // Stands in for Java: a script that notes that it ran.
+        let java = root.path().join("java.bat");
+        std::fs::write(&java, "@echo ran> \"%~dp0ran\"\r\n").unwrap();
+        let ran = root.path().join("ran");
+        let paths = Paths::with_roots(&root.path().join("home"), &root.path().join("local"));
+        let http = Http::new(&paths).unwrap();
+        let providers: Providers = Arc::new(|_, _| Box::new(Nowhere));
+        let cancel = CancellationToken::new();
+        let lister = Lister {
+            http: &http,
+            providers: &providers,
+            limits: InitLimits::default(),
+            tmp: &paths.tmp,
+            java: &java,
+            installing: true,
+            cancel: &cancel,
+        };
+        let config = ServerConfig {
+            schema: 1,
+            id: "a".to_string(),
+            name: "a".to_string(),
+            kind: ServerKind::Forge,
+            loader: None,
+            game: "26.4.1".to_string(),
+            build: "7".to_string(),
+            java: JavaChoice::Auto,
+            java_major: 25,
+            memory_mb: 1024,
+            jvm_args: String::new(),
+            launch: LaunchSpec::Jar {
+                file: "server.jar".to_string(),
+            },
+            color: 0,
+            settings_ready: false,
+        };
+        lister.list(&dir, &config).await.unwrap();
+        assert!(ran.exists(), "the script does not stand in for Java");
+        std::fs::remove_file(&ran).unwrap();
+        std::fs::remove_file(dir.join("server.properties")).unwrap();
+
+        // Its files can be opened by name, but not listed.
+        icacls(&dir, &["/deny", "*S-1-1-0:(RD)"]);
+        let listed = std::fs::read_dir(&dir).map(drop);
+        let source = lister.list(&dir, &config).await;
+        icacls(&dir, &["/remove:d", "*S-1-1-0"]);
+
+        assert!(listed.is_err());
+        assert_eq!(source.unwrap(), SettingsSource::NotYet);
+        assert!(!ran.exists());
+    }
+
+    #[test]
+    fn init_takes_a_copy_only_with_the_checksum() {
+        let dir = tempfile::tempdir().unwrap();
+        let (jar, dest) = (dir.path().join("a.jar"), dir.path().join("b.jar"));
+        std::fs::write(&jar, "abc").unwrap();
+        let sha1 = |hex: &str| Hash::Sha1(hex.to_string());
+
+        // It was the right one when it was found, and is another by now.
+        let wrong = sha1("0000000000000000000000000000000000000000");
+        assert!(!copy_checked(&jar, &dest, &wrong).unwrap());
+        assert!(!dest.exists());
+
+        let right = sha1("a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert!(copy_checked(&jar, &dest, &right).unwrap());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn init_cleaning_leaves_a_run_that_is_going_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scratch = Scratch::new(tmp.path()).unwrap();
+        let folder = scratch.0.clone();
+
+        remove_scratches(tmp.path());
+
+        assert!(folder.is_dir());
+        drop(scratch);
+        assert!(!folder.exists());
     }
 }
