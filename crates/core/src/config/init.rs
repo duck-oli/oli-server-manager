@@ -24,6 +24,7 @@ use super::{Properties, SERVER_PROPERTIES, read_file};
 use crate::http::{Artifact, Hash, Http};
 use crate::install::{Log4jFix, log4j_fix, remove, remove_patiently, tool};
 use crate::java::JavaHome;
+use crate::job::Stragglers;
 use crate::jobs::Providers;
 use crate::model::{LaunchSpec, ServerConfig, ServerKind};
 use crate::paths::is_file_name;
@@ -87,7 +88,8 @@ impl InitLimits {
 }
 
 /// Fills the `server.properties` of the server in `dir` with its settings, and
-/// says where they are from. Only cancelling and a full disk are errors.
+/// says where they are from. Only cancelling, a full disk and a server that
+/// cannot be shown to have ended are errors.
 ///
 /// `dir` must be a new folder that no one else works in, as that of an install:
 /// what is in it is looked at once, and then a server runs there. A list that is
@@ -109,6 +111,7 @@ pub async fn init_settings(
         java: &java.exe,
         installing: false,
         cancel,
+        stragglers: &Stragglers::default(),
     };
     lister.list(dir, config).await
 }
@@ -126,6 +129,8 @@ pub(crate) struct Lister<'a> {
     /// there, which may be damaged, is removed.
     pub(crate) installing: bool,
     pub(crate) cancel: &'a CancellationToken,
+    /// Of the programs run in the folder.
+    pub(crate) stragglers: &'a Stragglers,
 }
 
 impl Lister<'_> {
@@ -185,22 +190,39 @@ impl Lister<'_> {
                 return Ok(false);
             }
         };
-        match self.run(dir, config).await {
-            Ok(true) => {}
+        // While a process may be left nothing is removed or made of the folder.
+        let over = || {
+            if self.stragglers.may_be_left() {
+                Err(Error::StillRunning)
+            } else {
+                Ok(())
+            }
+        };
+        match self.run(dir, config, self.stragglers).await {
+            Ok(true) => over()?,
             Ok(false) => {
+                over()?;
                 if let Some(before) = before {
                     // Not for `tolerate`: a half-made file must not be published.
                     remove_new(dir, &before).await?;
                 }
             }
-            Err(error) => tolerate(error)?,
+            Err(error) => {
+                tolerate(error)?;
+                over()?;
+            }
         }
         Ok(true)
     }
 
     /// Runs the server in `dir` for its list. `false` if it had to be ended
     /// because it took too long.
-    async fn run(&self, dir: &Path, config: &ServerConfig) -> Result<bool> {
+    async fn run(
+        &self,
+        dir: &Path,
+        config: &ServerConfig,
+        stragglers: &Stragglers,
+    ) -> Result<bool> {
         let mut command = tool::command(self.java, dir);
         command
             .arg(HEAP)
@@ -211,7 +233,7 @@ impl Lister<'_> {
         let output = tool::Output::new(None);
         let limit = self.limits.of(config.kind);
         // However it ends: the exit code says nothing about the files.
-        let ran = tokio::time::timeout(limit, tool::execute(command, &output)).await;
+        let ran = tokio::time::timeout(limit, tool::execute(command, &output, stragglers)).await;
         // Also with a list that is long enough: another file may be cut short.
         if output.disk_full() {
             return Err(Error::DiskFull { need: None });
@@ -241,7 +263,10 @@ impl Lister<'_> {
             return Err(bad_answer(&plan.artifact.url, reason));
         }
 
-        let (scratch, reused) = reuse(dir, &plan.artifact, Scratch::new(self.tmp)?).await?;
+        // Its own: a process left there is no matter of the server's folder.
+        let left = Stragglers::default();
+        let scratch = Scratch::new(self.tmp, &left)?;
+        let (scratch, reused) = reuse(dir, &plan.artifact, scratch).await?;
         if !reused {
             let jar = scratch.0.join(name);
             self.download(&plan.artifact, &jar).await?;
@@ -256,12 +281,14 @@ impl Lister<'_> {
             launch: LaunchSpec::Jar { file: name.clone() },
             ..config.clone()
         };
-        let ended = self.run(&scratch.0, &vanilla).await?;
+        let ended = self.run(&scratch.0, &vanilla, &left).await?;
         let list = read_file(&scratch.0, SERVER_PROPERTIES)?
             // One that was cut off may be damaged.
             .filter(|list| ended && entries_of(list) >= ENOUGH);
         // Waited for here; dropping it only tries once more.
-        let _ = remove_patiently(&scratch.0).await;
+        if !left.may_be_left() {
+            let _ = remove_patiently(&scratch.0).await;
+        }
         let Some(list) = list else {
             return Ok(None);
         };
@@ -284,15 +311,16 @@ impl Lister<'_> {
     }
 }
 
-/// The folder the Vanilla server runs in, removed when this is let go.
-struct Scratch(PathBuf);
+/// The folder the Vanilla server runs in, removed when this is let go, unless a
+/// process may still work there: then the next start removes it.
+struct Scratch(PathBuf, Stragglers);
 
 impl Scratch {
-    fn new(tmp: &Path) -> Result<Scratch> {
+    fn new(tmp: &Path, stragglers: &Stragglers) -> Result<Scratch> {
         let dir = tmp.join(format!("{SCRATCH}{}", Uuid::new_v4()));
         // Noted before it is there, so that cleaning up never takes it.
         scratches().insert(dir.clone());
-        let scratch = Scratch(dir);
+        let scratch = Scratch(dir, stragglers.clone());
         std::fs::create_dir_all(&scratch.0).map_err(|source| io_error(&scratch.0, source))?;
         Ok(scratch)
     }
@@ -300,6 +328,9 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
+        if self.1.may_be_left() {
+            return;
+        }
         if remove(&self.0).is_ok() {
             scratches().remove(&self.0);
             return;
@@ -592,6 +623,7 @@ mod tests {
             java: &java,
             installing: true,
             cancel: &cancel,
+            stragglers: &Stragglers::default(),
         };
         let config = ServerConfig {
             schema: 1,
@@ -647,7 +679,7 @@ mod tests {
     #[test]
     fn init_cleaning_leaves_a_run_that_is_going_on() {
         let tmp = tempfile::tempdir().unwrap();
-        let scratch = Scratch::new(tmp.path()).unwrap();
+        let scratch = Scratch::new(tmp.path(), &Stragglers::default()).unwrap();
         let folder = scratch.0.clone();
 
         remove_scratches(tmp.path());

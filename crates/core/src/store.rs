@@ -122,24 +122,40 @@ impl<S: Deref<Target = Store>> Drop for Reservation<S> {
     }
 }
 
-/// Folders made for a server that is not listed yet, deepest first. Dropping
-/// removes those still empty.
+/// Folders made for a server that is not listed yet. Dropping removes those
+/// still empty.
+#[derive(Default)]
 pub(crate) struct NewFolders(Vec<PathBuf>);
 
 impl NewFolders {
-    /// Those that making `dir`, an absolute path without `..`, will make.
-    pub(crate) fn of(dir: &Path) -> NewFolders {
-        NewFolders(
-            dir.ancestors()
-                .take_while(|folder| is_missing(folder))
-                .map(Path::to_path_buf)
-                .collect(),
-        )
+    /// Makes `dir`, an absolute path without `..`, and what is missing above it.
+    /// Only what this call saw itself make is remembered: what someone else made
+    /// meanwhile is never removed.
+    pub(crate) fn make(&mut self, dir: &Path) -> std::io::Result<()> {
+        let missing: Vec<&Path> = dir
+            .ancestors()
+            .take_while(|folder| is_missing(folder))
+            .collect();
+        for folder in missing.into_iter().rev() {
+            match std::fs::create_dir(folder) {
+                Ok(()) => self.0.push(folder.to_path_buf()),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if std::fs::metadata(dir)?.is_dir() {
+            Ok(())
+        } else {
+            Err(ErrorKind::NotADirectory.into())
+        }
     }
 }
 
 impl Drop for NewFolders {
     fn drop(&mut self) {
+        // Deepest first.
+        self.0
+            .sort_by_key(|folder| std::cmp::Reverse(folder.components().count()));
         for folder in &self.0 {
             // The error that caused the rollback matters more than this one.
             let _ = std::fs::remove_dir(folder);
@@ -205,8 +221,8 @@ impl Store {
 
         // `..` is resolved first, so only folders really needed are made.
         let dir = std::path::absolute(dir).map_err(io_error(dir))?;
-        let mut made = NewFolders::of(&dir);
-        std::fs::create_dir_all(&dir).map_err(io_error(&dir))?;
+        let mut made = NewFolders::default();
+        made.make(&dir).map_err(io_error(&dir))?;
         let dir = simplified(std::fs::canonicalize(&dir).map_err(io_error(&dir))?);
 
         check_folder(&state.entries, &dir)?;
@@ -1356,5 +1372,26 @@ mod tests {
         write_atomic(&file, b"second").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"second");
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn new_folders_are_those_that_were_made_and_are_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let there = root.path().join("there");
+        std::fs::create_dir(&there).unwrap();
+        let mut made = NewFolders::default();
+        made.make(&there).unwrap();
+        made.make(&there.join("a").join("b")).unwrap();
+        made.make(&there.join("c")).unwrap();
+        std::fs::write(there.join("c").join("kept"), "").unwrap();
+
+        std::fs::write(there.join("file"), "").unwrap();
+        assert!(made.make(&there.join("file")).is_err());
+        assert!(made.make(&there.join("file").join("below")).is_err());
+
+        drop(made);
+        assert!(!there.join("a").exists());
+        assert!(there.join("c").join("kept").is_file());
+        assert!(there.is_dir());
     }
 }

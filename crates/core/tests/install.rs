@@ -240,12 +240,12 @@ impl World {
     /// Fails unless an install that did not succeed left nothing in `parent`.
     fn assert_nothing_in(&self, parent: &Path) {
         assert_eq!(names(parent), [""; 0]);
-        assert_eq!(self.installing(), [""; 0]);
+        assert!(self.installing().is_empty());
         assert_eq!(self.ctx.store.servers(), []);
     }
 
     /// The folders the state file says are being installed to.
-    fn installing(&self) -> Vec<String> {
+    fn installing(&self) -> Vec<serde_json::Value> {
         match std::fs::read(self.paths.state.join("installing.json")) {
             Ok(body) => serde_json::from_slice(&body).unwrap(),
             Err(_) => Vec::new(),
@@ -533,7 +533,7 @@ async fn run_jar_server_is_complete() {
         b"a server"
     );
     assert_eq!(names(&world.paths.servers), ["우리 서버_"]);
-    assert_eq!(world.installing(), [""; 0]);
+    assert!(world.installing().is_empty());
     let config = &server.config;
     assert_eq!((config.schema, config.name.as_str()), (1, "우리 서버?"));
     assert_eq!((config.game.as_str(), config.build.as_str()), (GAME, "7"));
@@ -953,93 +953,129 @@ async fn spigot_hash_difference_is_a_warning() {
     }
 }
 
+/// Where the BuildTools that wrote `args=<file>` ran.
+fn ran_in(file: &Path) -> PathBuf {
+    let text = std::fs::read_to_string(file).unwrap();
+    PathBuf::from(text.lines().next().unwrap())
+}
+
+/// Where this world's Spigot is built.
+fn builds_of(world: &World) -> PathBuf {
+    let local = world.dir.path().join("local");
+    build_dir(&local, Path::new("C:/ProgramData"), GAME)
+}
+
 #[tokio::test]
-async fn builds_of_one_version_take_turns() {
+async fn two_builds_of_one_version_have_folders_of_their_own() {
     let world = World::new().await;
-    let orders = format!("hold=busy\nsleep=300\nresult=spigot-{GAME}.jar:built");
-    let fake = world.build_tools(&orders, None).await;
+    let mut fakes = Vec::new();
+    for name in ["one", "two"] {
+        let seen = world.outside(name);
+        let orders = format!(
+            "args={}\nsleep=300\nresult=spigot-{GAME}.jar:built",
+            seen.display()
+        );
+        fakes.push((world.build_tools(&orders, None).await, seen));
+    }
+
     let ((first, _), (second, _)) = tokio::join!(
-        world.install(&fake, request("a")),
-        world.install(&fake, request("b"))
+        world.install(&fakes[0].0, request("a")),
+        world.install(&fakes[1].0, request("b"))
     );
+
     first.unwrap();
     second.unwrap();
-}
-
-#[tokio::test]
-async fn a_build_that_was_cut_off_is_not_built_on() {
-    let world = World::new().await;
-    let jar = format!("result=spigot-{GAME}.jar:built");
-    let local = world.dir.path().join("local");
-    let work = build_dir(&local, Path::new("C:/ProgramData"), GAME);
-    // Git makes files that cannot be changed.
-    let failing = world
-        .build_tools("write=half\nreadonly=pack\nexit=1", None)
-        .await;
-    let (result, _) = world.install(&failing, request("a")).await;
-    assert!(result.is_err());
-
-    let good = world
-        .build_tools(&format!("write=whole\n{jar}"), None)
-        .await;
-    world.install(&good, request("a")).await.0.unwrap();
-    assert_eq!(names(&work), ["BuildTools.jar", "whole"]);
-
-    // What a build that ended well leaves is there for the next one.
-    let next = world.build_tools(&jar, None).await;
-    world.install(&next, request("b")).await.0.unwrap();
-    assert_eq!(names(&work), ["BuildTools.jar", "whole"]);
-}
-
-#[tokio::test]
-async fn leftovers_removed_on_start() {
-    let world = World::new().await;
-    let default = world.paths.servers.join(".installing");
-    let elsewhere = world.outside("D").join(".installing");
-    let bystander = world.outside("D").join("server");
-    let listed_wrongly = world.outside("precious");
-    for dir in [
-        &default.join("old"),
-        &elsewhere.join("old"),
-        &elsewhere.join("unknown"),
-        &bystander,
-        &listed_wrongly,
-    ] {
-        std::fs::create_dir_all(dir.join("libraries")).unwrap();
-        std::fs::write(dir.join("libraries/a.jar"), "a").unwrap();
+    let ran: Vec<PathBuf> = fakes.iter().map(|(_, seen)| ran_in(seen)).collect();
+    assert_ne!(ran[0], ran[1]);
+    for folder in ran {
+        assert_eq!(folder.parent().unwrap(), builds_of(&world));
+        assert!(!folder.exists());
     }
-    // Neither link is followed.
-    junction(&default.join("link"), &listed_wrongly);
-    junction(&default.join("old").join("link"), &listed_wrongly);
-    let through = world.outside("E");
-    std::fs::create_dir(&through).unwrap();
-    junction(&through.join(".installing"), &world.outside("D"));
-    let list = [
-        elsewhere.join("old"),
-        listed_wrongly.clone(),
-        elsewhere.clone(),
-        elsewhere.join("..").join("server"),
-        through.join(".installing").join("server"),
-    ];
-    let write_list = |body: &[u8]| {
-        std::fs::write(world.paths.state.join("installing.json"), body).unwrap();
+}
+
+#[tokio::test]
+async fn the_build_folder_is_gone_after_success_failure_and_cancel() {
+    let world = World::new().await;
+    let seen = world.outside("seen");
+    let noted = format!("args={}", seen.display());
+    let gone = || {
+        let folder = ran_in(&seen);
+        assert_eq!(folder.parent().unwrap(), builds_of(&world));
+        assert!(!folder.exists(), "{folder:?}");
+        assert!(world.installing().is_empty());
     };
 
-    // A damaged list deletes nothing.
-    write_list(b"[\"C:");
-    clean_leftovers(&world.paths);
-    assert_eq!(names(&default), ["link", "old"]);
+    let jar = format!("result=spigot-{GAME}.jar:built");
+    let good = world.build_tools(&format!("{noted}\n{jar}"), None).await;
+    world.install(&good, request("a")).await.0.unwrap();
+    gone();
 
-    write_list(&serde_json::to_vec(&list).unwrap());
-    clean_leftovers(&world.paths);
+    // Git makes files that cannot be changed.
+    let orders = format!("{noted}\nwrite=half\nreadonly=pack\nexit=1");
+    let failing = world.build_tools(&orders, None).await;
+    let (result, _) = world.install(&failing, request("b")).await;
+    assert!(result.is_err());
+    gone();
 
-    assert_eq!(names(&world.paths.servers), [""; 0]);
-    assert_eq!(names(&elsewhere), ["unknown"]);
-    assert!(bystander.join("libraries/a.jar").exists());
-    assert!(listed_wrongly.join("libraries/a.jar").exists());
-    assert_eq!(world.installing(), [""; 0]);
-    // Nothing to do is fine too.
+    let held = world.outside("held");
+    let [child, wait] = hanging(&held);
+    let orders = format!("{noted}\n{child}\n{wait}");
+    let hangs = world.build_tools(&orders, None).await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let installing = install_with(&world.ctx, &hangs, request("c"), tx, cancel.clone());
+    let stop = async {
+        until(|| held.exists()).await;
+        cancel.cancel();
+    };
+    let (result, ()) = tokio::join!(installing, stop);
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    // A large one is removed while the install is over already.
+    until(|| world.installing().is_empty()).await;
+    gone();
+}
+
+#[tokio::test]
+async fn a_strangers_folder_in_installing_is_left_alone() {
+    let world = World::new().await;
+    let holder = world.paths.servers.join(".installing");
+    // One looks like a folder of an install.
+    let strangers = ["mine", "5f4dcc3b-5aa7-465d-9861-1d8327deb882"];
+    for name in strangers {
+        std::fs::create_dir_all(holder.join(name).join("world")).unwrap();
+    }
+    let still_there = || {
+        for name in strangers {
+            assert!(holder.join(name).join("world").is_dir(), "{name}");
+        }
+    };
+
+    // Without a record.
     clean_leftovers(&world.paths);
+    still_there();
+
+    // With one that is damaged, and one of an earlier form that names them.
+    let record = world.paths.state.join("installing.json");
+    let paths: Vec<PathBuf> = strangers.iter().map(|name| holder.join(name)).collect();
+    for body in [b"[\"C:".to_vec(), serde_json::to_vec(&paths).unwrap()] {
+        std::fs::write(&record, body).unwrap();
+        clean_leftovers(&world.paths);
+        still_there();
+    }
+
+    // And with one that names them, but not as they were made.
+    let entries: Vec<_> = paths
+        .iter()
+        .map(|dir| json!({"dir": dir, "volume": 1, "number": 2, "made": 3}))
+        .collect();
+    std::fs::write(&record, serde_json::to_vec(&entries).unwrap()).unwrap();
+    clean_leftovers(&world.paths);
+    still_there();
+
+    // An install beside them leaves them too.
+    let (result, _) = world.install(&world.jar().await, request("a")).await;
+    result.unwrap();
+    still_there();
 }
 
 #[tokio::test]
@@ -1063,10 +1099,12 @@ async fn a_linked_installing_folder_is_left_alone() {
     assert!(is_link(), "refused, and so not ours to remove");
 
     // Nor does an entry of the record that leads through it.
-    let list = serde_json::to_vec(&[link.join("gone")]).unwrap();
+    let entry = json!({"dir": link.join("world"), "volume": 1, "number": 2, "made": 3});
+    let list = serde_json::to_vec(&[entry]).unwrap();
     std::fs::write(world.paths.state.join("installing.json"), list).unwrap();
     clean_leftovers(&world.paths);
     assert!(is_link());
+    assert_eq!(names(&precious), ["world"]);
 }
 
 #[tokio::test]
@@ -1117,7 +1155,7 @@ async fn custom_parent_dir() {
             "{result:?}"
         );
     }
-    assert_eq!(world.installing(), [""; 0]);
+    assert!(world.installing().is_empty());
 
     // Inside another server it would go to the Recycle Bin with that one.
     let before = world.requests().await;
@@ -1263,7 +1301,7 @@ async fn a_folder_too_deep_fails_before_the_download() {
         assert!(!parent.exists());
     }
     assert_eq!(world.requests().await, before);
-    assert_eq!(world.installing(), [""; 0]);
+    assert!(world.installing().is_empty());
 }
 
 #[tokio::test]
@@ -1294,7 +1332,7 @@ async fn two_installs_at_once() {
     assert_eq!(logs(&first_progress), ["one", "one"]);
     assert_eq!(logs(&second_progress), ["two", "two"]);
     assert_eq!(names(&world.paths.servers), ["a", "a (2)"]);
-    assert_eq!(world.installing(), [""; 0]);
+    assert!(world.installing().is_empty());
 }
 
 /// A Java of Adoptium's to download, several network reads large.

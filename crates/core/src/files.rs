@@ -11,7 +11,7 @@
 
 mod bin;
 mod guard;
-mod handles;
+pub(crate) mod handles;
 #[cfg(test)]
 mod tests;
 mod text;
