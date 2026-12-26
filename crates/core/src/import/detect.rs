@@ -51,6 +51,8 @@ const LIBRARIES: [(&str, ServerKind); 3] = [
     ("libraries/net/neoforged/forge", ServerKind::NeoForge),
     ("libraries/net/minecraftforge/forge", ServerKind::Forge),
 ];
+/// System properties that list library files in Forge and NeoForge arguments.
+const LIBRARY_PROPERTIES: &[&str] = &["legacyClassPath"];
 
 /// What may still be read of the jars of one folder.
 #[derive(Clone)]
@@ -673,26 +675,28 @@ fn names_it(text: &str, kind: ServerKind) -> bool {
     let classes = format!("{package}.");
     let library = format!("net/{group}/");
     let below = format!("/{library}");
+    let names_library = |paths: &str| {
+        paths.split([';', '=']).any(|path| {
+            let path = path.replace('\\', "/");
+            path.ends_with(".jar") && (path.starts_with(&library) || path.contains(&below))
+        })
+    };
     let mut before = "";
     for word in &arg_file_words(text) {
         let word = word.as_str();
-        let named = match before {
-            "--launchTarget" => targets.contains(&word),
+        let named = match (before, word.strip_prefix("-D")) {
+            ("--launchTarget", _) => targets.contains(&word),
             // The jar that Forge since 1.17 is started with.
-            "-jar" => {
+            ("-jar", None) => {
                 let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
                 forge && name.starts_with("forge-") && name.ends_with("-shim.jar")
             }
+            ("-jar", Some(_)) => false,
+            (_, Some(property)) => property.split_once('=').is_some_and(|(name, value)| {
+                LIBRARY_PROPERTIES.contains(&name) && names_library(value)
+            }),
             // A class of theirs, or a library of theirs among the paths.
-            _ => {
-                word == package
-                    || word.starts_with(&classes)
-                    || word.split([';', '=']).any(|path| {
-                        let path = path.replace('\\', "/");
-                        path.ends_with(".jar")
-                            && (path.starts_with(&library) || path.contains(&below))
-                    })
-            }
+            (_, None) => word == package || word.starts_with(&classes) || names_library(word),
         };
         if named {
             return true;

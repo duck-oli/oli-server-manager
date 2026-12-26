@@ -18,6 +18,7 @@ enum State {
 /// The words that `java` takes from an argument file with this text, its
 /// oddities included: a `#` outside of quotes begins a comment also in the middle
 /// of a word, which is then dropped, save for what of it was quoted.
+/// Comments after a word at the launcher's 4096-byte read boundaries can differ.
 pub(crate) fn arg_file_words(text: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut state = State::FindNext;

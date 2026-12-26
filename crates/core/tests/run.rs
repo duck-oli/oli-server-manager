@@ -1787,6 +1787,7 @@ async fn a_folder_whose_server_still_runs_is_not_adopted() {
     let mut world = World::new().await;
     let dir = world.add("a", "");
     world.run("a").await;
+    let mut old_state = world.supervisor.state("a");
     // The list is lost, and the server runs on.
     std::fs::write(world.paths.state.join("servers.json"), "[]").unwrap();
     world.start_app_anew();
@@ -1835,7 +1836,11 @@ async fn a_folder_whose_server_still_runs_is_not_adopted() {
     assert_ne!(copied.config.id, "a");
 
     std::fs::write(dir.join("end-of-test"), "").unwrap();
-    gone(&world).await;
+    // The old supervisor finishes updating run.json before publishing the exit.
+    until(&mut old_state, |state| {
+        matches!(state, RunState::Stopped | RunState::Crashed { .. })
+    })
+    .await;
     assert_eq!(world.ctx.store.relist(&dir).unwrap().config.id, "a");
 }
 
