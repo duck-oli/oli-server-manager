@@ -1,0 +1,122 @@
+//! What of a server folder may be changed now.
+
+use std::path::{Path, PathBuf};
+
+use crate::config;
+use crate::{Error, Result};
+
+pub(super) const SERVER_FILE: &str = "server.json";
+
+/// What a running server reads from, besides the files it was started with.
+pub(super) const NEEDED_FOLDERS: [&str; 3] = ["libraries", "versions", "cache"];
+
+/// What may be done with an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guard {
+    Free,
+    /// Part of a world of a stopped server: the user is asked first.
+    Confirm,
+    Locked(LockReason),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockReason {
+    WorldInUse,
+    NeededToStart,
+    ManagerFile,
+}
+
+/// What is guarded, as the settings and the folder are when asked.
+pub(super) struct Guards {
+    pub(super) running: bool,
+    /// Places below the server folder, as lowercase names.
+    pub(super) worlds: Vec<Vec<String>>,
+    pub(super) launch: Vec<Vec<String>>,
+}
+
+impl Guards {
+    /// What is guarded in the server folder `dir` now.
+    pub(super) fn read(dir: &Path, running: bool, launch: &[Vec<String>]) -> Guards {
+        let name = config::world(dir).unwrap_or_else(|| "world".to_string());
+        let mut named = vec![name.split('/').map(str::to_lowercase).collect::<Vec<_>>()];
+        // A folder that is a world counts whatever the settings say by now: a
+        // running server may have been started with another name.
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry.path().join("level.dat").is_file() {
+                    named.push(vec![entry.file_name().to_string_lossy().to_lowercase()]);
+                }
+            }
+        }
+        let worlds = named
+            .iter()
+            .flat_map(|world| {
+                ["", "_nether", "_the_end"].map(|suffix| {
+                    let mut other = world.clone();
+                    if let Some(last) = other.last_mut() {
+                        last.push_str(suffix);
+                    }
+                    other
+                })
+            })
+            .collect();
+        Guards {
+            running,
+            worlds,
+            launch: launch.to_vec(),
+        }
+    }
+
+    /// Refuses to make something under a name that is the app's own.
+    pub(super) fn not_the_apps(&self, key: &[String], name: &str) -> Result<()> {
+        match self.at(key, None) {
+            guard @ Guard::Locked(LockReason::ManagerFile) => unlocked(guard, name),
+            _ => Ok(()),
+        }
+    }
+
+    /// The guard of the place `key`. `folder` is where it is, if it is a folder,
+    /// whose contents then count too.
+    pub(super) fn at(&self, key: &[String], folder: Option<&Path>) -> Guard {
+        if key == [SERVER_FILE] {
+            return Guard::Locked(LockReason::ManagerFile);
+        }
+        let in_world = self.worlds.iter().any(|world| key.starts_with(world));
+        let holds_world = folder.is_some_and(|folder| {
+            self.worlds.iter().any(|world| {
+                world.len() > key.len()
+                    && world.starts_with(key)
+                    && std::fs::symlink_metadata(
+                        folder.join(world[key.len()..].iter().collect::<PathBuf>()),
+                    )
+                    .is_ok()
+            })
+        });
+        if in_world || holds_world {
+            return if self.running {
+                Guard::Locked(LockReason::WorldInUse)
+            } else {
+                Guard::Confirm
+            };
+        }
+        let needed = key
+            .first()
+            .is_some_and(|first| NEEDED_FOLDERS.contains(&first.as_str()))
+            || self.launch.iter().any(|file| file.starts_with(key));
+        if self.running && needed {
+            Guard::Locked(LockReason::NeededToStart)
+        } else {
+            Guard::Free
+        }
+    }
+}
+
+pub(super) fn unlocked(guard: Guard, name: &str) -> Result<()> {
+    match guard {
+        Guard::Locked(reason) => Err(Error::Locked {
+            name: name.to_string(),
+            reason,
+        }),
+        Guard::Free | Guard::Confirm => Ok(()),
+    }
+}
