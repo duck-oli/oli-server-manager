@@ -573,15 +573,17 @@ pub(crate) fn find_related(
     let chosen = Place::look(chosen, usize::MAX, &mut disk);
     others.iter().enumerate().find_map(|(at, other)| {
         let other = Place::look(other, reach, &mut disk);
-        let stands = [
-            (chosen.is(&other), Relation::Same),
-            (chosen.holds(&other, &mut disk), Relation::Within),
-            (other.holds(&chosen, &mut disk), Relation::Around),
-        ];
-        stands
+        // One after the other, the cheaper way of nesting first: what comes
+        // after the one that is found is not asked of the disk.
+        [Relation::Same, Relation::Around, Relation::Within]
             .into_iter()
-            .find(|&(is, relation)| is && counts(at, relation))
-            .map(|(_, relation)| (at, relation))
+            .filter(|&relation| counts(at, relation))
+            .find(|relation| match relation {
+                Relation::Same => chosen.is(&other),
+                Relation::Around => other.holds(&chosen, &mut disk),
+                Relation::Within => chosen.holds(&other, &mut disk),
+            })
+            .map(|relation| (at, relation))
     })
 }
 
@@ -1589,6 +1591,31 @@ mod tests {
             "{found:?}"
         );
         assert_eq!(ASKED.take(), []);
+    }
+
+    #[test]
+    fn one_way_of_nesting_is_enough() {
+        let (tmp, paths) = sandbox();
+        let root = resolved(&tmp);
+        let listed = root.join("p");
+        std::fs::create_dir_all(listed.join("x")).unwrap();
+        let text = root.to_str().unwrap();
+        let shared = PathBuf::from(format!(r"\\localhost\{}${}", &text[..1], &text[2..]));
+        if !shared.is_dir() {
+            return;
+        }
+        write_list(&paths, &[("p", &listed)]);
+        let store = Store::open(&paths).unwrap();
+        ASKED.take();
+
+        let found = store.check_folder(&shared.join("p").join("x"));
+
+        assert!(matches!(found, Err(Error::Nested { .. })), "{found:?}");
+        // That the chosen folder lies in the listed one was enough to know: the
+        // way up from the listed one is not gone.
+        let above = std::fs::canonicalize(&root).unwrap();
+        let asked = ASKED.take();
+        assert!(!asked.contains(&("identity", above)), "{asked:#?}");
     }
 
     #[test]

@@ -174,7 +174,7 @@ impl Import<'_> {
     async fn prepare(&self, fix: Option<Log4jFix>) -> Result<Ready> {
         let dir = folder(&self.req.dir)?;
         let folder = identity(&dir)?;
-        let launch = self.check(&dir)?;
+        let (launch, _) = self.check(&dir)?;
         if !Eula::of(&dir)?.accepted() && !self.req.eula_accepted {
             return Err(Error::EulaNotAccepted);
         }
@@ -199,8 +199,9 @@ impl Import<'_> {
     }
 
     /// Whether the server can be added at `dir`, as the folder is now. Returns
-    /// what it is to be started with.
-    fn check(&self, dir: &Path) -> Result<LaunchSpec> {
+    /// what it is to be started with, and whether there is a `server.json` that
+    /// is none of ours.
+    fn check(&self, dir: &Path) -> Result<(LaunchSpec, bool)> {
         let Tools { paths, store, .. } = self.tools;
         check_suitable(paths, &store.settings().servers_dir, dir)?;
         store.check_folder(dir)?;
@@ -209,11 +210,13 @@ impl Import<'_> {
         if !can_start_in(dir) {
             return Err(Error::PathTooLong(dir.to_path_buf()));
         }
-        // That one is listed with `Store::relist`.
-        if let Saved::Ours(_) = saved(dir)? {
-            return Err(Error::ConfigExists(dir.to_path_buf()));
-        }
-        check_launch(dir, &self.req.launch)
+        let broken = match saved(dir)? {
+            // That one is listed with `Store::relist`.
+            Saved::Ours(_) => return Err(Error::ConfigExists(dir.to_path_buf())),
+            Saved::Broken => true,
+            Saved::None => false,
+        };
+        Ok((check_launch(dir, &self.req.launch)?, broken))
     }
 
     fn wanted(&self) -> Result<()> {
@@ -314,7 +317,7 @@ impl Import<'_> {
         let _listing = store.listing();
         self.wanted()?;
         // Java and the network took a while: all is looked at again.
-        let launch = self.check(&dir)?;
+        let (launch, broken) = self.check(&dir)?;
         let eula = Eula::of(&dir)?;
         // Only the user's own yes is ever written.
         if !eula.accepted() && !self.req.eula_accepted {
@@ -342,30 +345,13 @@ impl Import<'_> {
             color: (store.servers().len() % TILE_COLORS) as u8,
             settings_ready: entries >= ENOUGH,
         };
-        let file = dir.join(SERVER_FILE);
-        let bytes = config_bytes(&file, &config)?;
-        // Last of all before the first write: the checks above can take a while,
-        // such as for a listed folder on a network.
-        if identity(&dir)? != folder {
-            let name = dir.file_name().unwrap_or_default();
-            return Err(Error::Changed {
-                name: name.to_string_lossy().into_owned(),
-            });
-        }
-
-        let mut changes = Changes::default();
-        if let Some((name, bytes)) = log4j {
-            changes.create(dir.join(name), bytes)?;
-        }
-        if !eula.accepted() {
-            eula.accept(&dir, &mut changes)?;
-        }
-        match saved(&dir)? {
-            Saved::Ours(_) => return Err(Error::ConfigExists(dir)),
-            Saved::Broken => changes.set_aside(&dir)?,
-            Saved::None => {}
-        }
-        changes.create(file, bytes)?;
+        let writes = Writes {
+            log4j,
+            eula: eula.into_yes(),
+            broken,
+            config: config_bytes(&dir.join(SERVER_FILE), &config)?,
+        };
+        let changes = write_into(&dir, folder, writes)?;
         let server = store.adopt_unless(&dir, || self.wanted())?;
         changes.keep();
         Ok(server)
@@ -375,6 +361,45 @@ impl Import<'_> {
         // No one may be listening any more.
         let _ = self.tx.send(progress);
     }
+}
+
+/// What an import writes into a folder, all of it made before the first is
+/// written.
+struct Writes {
+    /// The name and the bytes of the file against the hole in Log4j.
+    log4j: Option<(String, Vec<u8>)>,
+    eula: Option<EulaWrite>,
+    /// Whether there is a broken `server.json` to set aside.
+    broken: bool,
+    config: Vec<u8>,
+}
+
+/// Writes into `dir`, unless it is no longer `folder`. Nothing is read or made
+/// here: between this look and the first write the folder is not touched, so
+/// that no wait lies between them.
+fn write_into(dir: &Path, folder: Identity, writes: Writes) -> Result<Changes> {
+    if identity(dir)? != folder {
+        let name = dir.file_name().unwrap_or_default();
+        return Err(Error::Changed {
+            name: name.to_string_lossy().into_owned(),
+        });
+    }
+    let mut changes = Changes::default();
+    if let Some((name, bytes)) = writes.log4j {
+        changes.create(dir.join(name), bytes)?;
+    }
+    match writes.eula {
+        Some(EulaWrite::Create(bytes)) => changes.create(dir.join(EULA_FILE), bytes)?,
+        Some(EulaWrite::Replace { before, after }) => {
+            changes.replace(dir.join(EULA_FILE), before, after)?;
+        }
+        None => {}
+    }
+    if writes.broken {
+        changes.set_aside(dir)?;
+    }
+    changes.create(dir.join(SERVER_FILE), writes.config)?;
+    Ok(changes)
 }
 
 /// The resolved path of a folder that was chosen.
@@ -423,7 +448,7 @@ pub(crate) fn check_suitable(paths: &Paths, servers_dir: &Path, dir: &Path) -> R
 pub(crate) fn read_config(dir: &Path) -> Result<Option<Vec<u8>>> {
     let file = dir.join(SERVER_FILE);
     let name = || SERVER_FILE.to_string();
-    match std::fs::symlink_metadata(&file) {
+    let read = match std::fs::symlink_metadata(&file) {
         Ok(found) if is_link(&found) => Err(Error::Link { name: name() }),
         Ok(found) if found.is_dir() => Err(Error::Exists { name: name() }),
         Ok(_) => detect::read_whole(&file, MAX_CONFIG)
@@ -431,7 +456,20 @@ pub(crate) fn read_config(dir: &Path) -> Result<Option<Vec<u8>>> {
             .map_err(|source| failed(&file, source)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(source) => Err(failed(&file, source)),
-    }
+    };
+    #[cfg(test)]
+    ON_CONFIG_READ.with_borrow_mut(|act| {
+        if let Some(act) = act {
+            act();
+        }
+    });
+    read
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test does each time a `server.json` has been read on its thread.
+    static ON_CONFIG_READ: std::cell::RefCell<Option<Box<dyn FnMut()>>> = Default::default();
 }
 
 /// What the `server.json` of a folder is.
@@ -524,18 +562,30 @@ impl Eula {
         self.text.as_deref().is_some_and(says_yes)
     }
 
-    /// Writes `eula=true`, and keeps what else is in the file.
-    fn accept(self, dir: &Path, changes: &mut Changes) -> Result<()> {
-        let file = dir.join(EULA_FILE);
-        match self.text {
-            None => changes.create(file, b"eula=true\n".to_vec()),
+    /// What makes it say `eula=true` and keeps what else is in it, unless it
+    /// says so already.
+    fn into_yes(self) -> Option<EulaWrite> {
+        if self.accepted() {
+            return None;
+        }
+        Some(match self.text {
+            None => EulaWrite::Create(b"eula=true\n".to_vec()),
             Some(before) => {
                 let mut properties = Properties::parse(&before);
                 properties.set(EULA, "true");
-                changes.replace(file, before, properties.to_bytes())
+                EulaWrite::Replace {
+                    after: properties.to_bytes(),
+                    before,
+                }
             }
-        }
+        })
     }
+}
+
+/// How `eula.txt` is made to say yes.
+enum EulaWrite {
+    Create(Vec<u8>),
+    Replace { before: Vec<u8>, after: Vec<u8> },
 }
 
 /// The artifact, if the folder has no file of its name. One that is there and is
@@ -1046,6 +1096,68 @@ mod tests {
         );
         assert!(!dir.join(SERVER_FILE).exists());
         assert_eq!(tools.store.servers(), []);
+    }
+
+    /// At whichever of its reads of `server.json` before the first write the
+    /// folder is exchanged, nothing is written to the one that came instead.
+    #[tokio::test]
+    async fn a_folder_swapped_while_server_json_is_read_is_not_written_to() {
+        let mut swapped = 0;
+        for at in 1..=3 {
+            let root = tempfile::tempdir().unwrap();
+            let tools = tools(root.path());
+            let dir = simplified(std::fs::canonicalize(root.path()).unwrap()).join("server");
+            // Accepted already, and vanilla of this request needs no file for
+            // Log4j: the broken `server.json` is what is touched first.
+            let make = |dir: &Path| {
+                server_folder(dir);
+                std::fs::write(dir.join(EULA_FILE), "eula=true\n").unwrap();
+                std::fs::write(dir.join(SERVER_FILE), "{").unwrap();
+            };
+            make(&dir);
+            let req = request(&dir, "bin/server.jar");
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let cancel = CancellationToken::new();
+            let import = Import {
+                tools: &tools,
+                req: &req,
+                tx: &tx,
+                cancel: &cancel,
+            };
+            let ready = import.prepare(None).await.unwrap();
+
+            let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+            let (count, chosen) = (reads.clone(), dir.clone());
+            let aside = root.path().join("aside");
+            ON_CONFIG_READ.set(Some(Box::new(move || {
+                // Only those before anything is written.
+                if chosen.join(BACKUP).exists() {
+                    return;
+                }
+                count.set(count.get() + 1);
+                if count.get() == at {
+                    std::fs::rename(&chosen, &aside).unwrap();
+                    make(&chosen);
+                }
+            })));
+            let added = import.write(ready);
+            ON_CONFIG_READ.set(None);
+
+            if reads.get() < at {
+                added.unwrap();
+                continue;
+            }
+            swapped += 1;
+            assert!(
+                matches!(added, Err(Error::Changed { .. })),
+                "read {at}: {:?}",
+                added.map(|server| server.dir)
+            );
+            assert_eq!(std::fs::read(dir.join(SERVER_FILE)).unwrap(), b"{");
+            assert!(!dir.join(BACKUP).exists(), "read {at}");
+            assert_eq!(tools.store.servers(), []);
+        }
+        assert!(swapped > 0);
     }
 
     #[tokio::test]

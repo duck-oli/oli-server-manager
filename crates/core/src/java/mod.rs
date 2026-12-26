@@ -5,6 +5,7 @@
 //! `<name>.tmp` beside it and gets its name only once it is whole.
 
 mod adoptium;
+mod arg_file;
 mod mojang;
 
 use std::collections::{HashMap, HashSet};
@@ -25,6 +26,7 @@ use crate::paths::{Paths, is_file_name};
 use crate::provider::https;
 use crate::{Error, Result};
 
+pub(crate) use arg_file::arg_file_words;
 pub use mojang::mojang_component;
 
 const ADOPTIUM_API: &str = "https://api.adoptium.net";

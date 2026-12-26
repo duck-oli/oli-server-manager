@@ -1722,6 +1722,10 @@ async fn an_argument_file_that_says_nothing_comes_last() {
         ("empty", ""),
         ("other", "-jar app.jar"),
         ("note", "-Dnotes=notneoforged"),
+        (
+            "quoted",
+            "-Dnotes=\"backup net.neoforged.fml.startup.Server marker\"",
+        ),
         ("long", &long),
     ] {
         let library = "net/neoforged/neoforge/21.1.268";

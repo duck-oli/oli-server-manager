@@ -22,6 +22,7 @@ use zip::ZipArchive;
 use crate::config::Properties;
 use crate::files::handles::is_link;
 use crate::install::{relative, script_args};
+use crate::java::arg_file_words;
 use crate::model::{ArclightLoader, LaunchSpec, ServerKind};
 use crate::paths::is_file_name;
 use crate::provider::neoforge_game;
@@ -672,13 +673,9 @@ fn names_it(text: &str, kind: ServerKind) -> bool {
     let classes = format!("{package}.");
     let library = format!("net/{group}/");
     let below = format!("/{library}");
-    // Java takes a `#` and the rest of its line for a comment.
-    let words = text.lines().flat_map(|line| {
-        let words = line.split_whitespace();
-        words.take_while(|word| !word.starts_with('#'))
-    });
     let mut before = "";
-    for word in words.map(|word| word.trim_matches('"')) {
+    for word in &arg_file_words(text) {
+        let word = word.as_str();
         let named = match before {
             "--launchTarget" => targets.contains(&word),
             // The jar that Forge since 1.17 is started with.
@@ -952,9 +949,24 @@ mod tests {
             ),
             (Forge, "--launchTarget forge_server"),
             (Forge, "net.minecraftforge.bootstrap.ForgeBootstrap"),
+            (NeoForge, "'net.neoforged.fml.startup.Server'"),
+            (
+                NeoForge,
+                "-classpath \"C:/my servers/libraries/net/neoforged/a.jar\"",
+            ),
+            (
+                NeoForge,
+                "\"-Dnote=a # b\" net.neoforged.fml.startup.Server",
+            ),
+            (Forge, "-jar 'forge-1.20.4-49.2.13-shim.jar'"),
         ];
         let not = [
             (NeoForge, "-Dnotes=notneoforged"),
+            (
+                NeoForge,
+                "-Dnotes=\"backup net.neoforged.fml.startup.Server marker\"",
+            ),
+            (Forge, "-Dnotes='x --launchTarget forge_server'"),
             (NeoForge, "-Dnotes=net.neoforged.fml"),
             (NeoForge, "# libraries/net/neoforged/a.jar"),
             (NeoForge, "libraries/net/neoforgedother/a.jar"),
