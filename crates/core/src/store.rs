@@ -174,12 +174,22 @@ impl Store {
 
         let new = folder_key(&dir);
         for entry in &state.entries {
-            let listed = folder_key(&entry.dir);
-            if new == listed {
+            // The saved path can depend on a junction outside the resolved folder.
+            let saved = std::path::absolute(&entry.dir);
+            let saved = saved.as_deref().unwrap_or(&entry.dir);
+            let resolved = std::fs::canonicalize(&entry.dir);
+            let locations = [
+                folder_key(saved),
+                folder_key(resolved.as_deref().unwrap_or(saved)),
+            ];
+            if locations.contains(&new) {
                 return Err(Error::AlreadyListed(dir.display().to_string()));
             }
             // Recycling the outer folder would take the other server with it.
-            if new.starts_with(&listed) || listed.starts_with(&new) {
+            if locations
+                .iter()
+                .any(|listed| new.starts_with(listed) || listed.starts_with(&new))
+            {
                 return Err(Error::Nested {
                     dir,
                     listed: entry.dir.clone(),
@@ -366,17 +376,10 @@ fn folder_exists(dir: &Path) -> Result<bool> {
     }
 }
 
-/// What every spelling of one folder has in common. For comparing only: the
-/// list keeps its own spelling.
-///
-/// The folder is resolved as it is on disk now, which follows junctions. One
-/// that is gone or unreachable is compared by its spelling, with `..` resolved.
+/// Normalizes a path for Windows folder comparisons.
 fn folder_key(dir: &Path) -> Vec<String> {
-    let real = std::fs::canonicalize(dir)
-        .or_else(|_| std::path::absolute(dir))
-        .unwrap_or_else(|_| dir.to_path_buf());
     // The long prefix goes whatever the length or name, so both sides match.
-    let text = real.to_string_lossy();
+    let text = dir.to_string_lossy();
     let plain = match text.strip_prefix(r"\\?\UNC\") {
         Some(share) => format!(r"\\{share}"),
         None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_string(),
@@ -854,6 +857,45 @@ mod tests {
             &store.servers()[..],
             [Listed::Broken { dir, .. }] if *dir == link.join("world")
         ));
+    }
+
+    #[test]
+    fn a_folder_holding_a_listed_servers_junction_is_nested() {
+        let (tmp, paths) = sandbox();
+        let root = resolved(&tmp);
+        let outer = root.join("outer");
+        let link = outer.join("link");
+        let target = root.join("target");
+        let world = target.join("world");
+        std::fs::create_dir(&outer).unwrap();
+        std::fs::create_dir_all(&world).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([&link, &target])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let saved = link.join("world");
+        let original = config("a");
+        write_json(&world.join(SERVER_FILE), &original).unwrap();
+        write_list(&paths, &[("a", &saved)]);
+        let list_file = paths.state.join(LIST_FILE);
+        let original_list = std::fs::read(&list_file).unwrap();
+        let store = Store::open(&paths).unwrap();
+
+        let result = store.add(&outer, &config("b"));
+        assert!(
+            matches!(&result, Err(Error::Nested { dir, listed }) if *dir == outer && *listed == saved),
+            "{result:?}"
+        );
+        assert!(!outer.join(SERVER_FILE).exists());
+        assert_eq!(std::fs::read(&list_file).unwrap(), original_list);
+        assert_eq!(listed_ok(&store), [(saved.clone(), original.clone())]);
+
+        let other = root.join("other");
+        let added = config("c");
+        store.add(&other, &added).unwrap();
+        assert_eq!(listed_ok(&store), [(saved, original), (other, added)]);
     }
 
     /// A folder under `parent` whose path Windows only takes with `\\?\`.
