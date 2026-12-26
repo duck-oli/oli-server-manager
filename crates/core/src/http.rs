@@ -243,13 +243,26 @@ struct Part {
 }
 
 impl Part {
-    /// Creates the file, or takes over one that a crash left behind. It is
-    /// emptied by each attempt, not here.
+    /// Creates the file, takes over an ordinary leftover file, or replaces a
+    /// reparse point once. Each attempt empties the file before writing.
     fn open(dest: &Path, need: Option<u64>) -> Result<Part> {
         let mut name = dest.as_os_str().to_owned();
         name.push(".part");
         let path = PathBuf::from(name);
-        let file = handle::open(&path).map_err(|source| write_error(&path, need, source))?;
+        let io_error = |source| Error::Io {
+            path: path.clone(),
+            source,
+        };
+        let mut reopened = false;
+        let file = loop {
+            let file = handle::open(&path).map_err(|source| write_error(&path, need, source))?;
+            if !handle::needs_replacement(&file, reopened).map_err(io_error)? {
+                break file;
+            }
+            handle::delete(&file).map_err(io_error)?;
+            drop(file);
+            reopened = true;
+        };
         Ok(Part {
             path,
             file,

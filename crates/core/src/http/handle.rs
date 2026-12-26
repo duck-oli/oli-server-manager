@@ -4,7 +4,7 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, Prefix};
 
@@ -12,18 +12,19 @@ use windows_sys::Win32::Foundation::{
     ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, GENERIC_WRITE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_INFO_BY_HANDLE_CLASS, FILE_RENAME_INFO,
-    FILE_SHARE_READ, FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo, FileRenameInfoEx,
-    SetFileInformationByHandle,
+    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_INFO_BY_HANDLE_CLASS,
+    FILE_RENAME_INFO, FILE_SHARE_READ, FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo,
+    FileRenameInfoEx, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::WindowsProgramming::{
     FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_REPLACE_IF_EXISTS,
 };
 
-/// Opens or creates a file that can then be renamed and deleted through the
-/// handle. Until it is closed, others may read the file but not write, rename or
-/// delete it. The content is left as it was.
+/// Opens or creates the entry at `path` without following a final reparse point.
+/// Until the handle is closed, others may read the entry but not write, rename
+/// or delete it. Check `needs_replacement` before writing or publishing it.
 pub(super) fn open(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .write(true)
@@ -31,7 +32,25 @@ pub(super) fn open(path: &Path) -> io::Result<File> {
         .truncate(false)
         .access_mode(GENERIC_WRITE | DELETE)
         .share_mode(FILE_SHARE_READ)
+        // Backup semantics allows opening directory reparse points, such as junctions.
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
+}
+
+pub(super) fn needs_replacement(file: &File, reopened: bool) -> io::Result<bool> {
+    let attributes = file.metadata()?.file_attributes();
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        if reopened {
+            return Err(io::Error::other(
+                "partial download is still a reparse point",
+            ));
+        }
+        return Ok(true);
+    }
+    if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(io::ErrorKind::IsADirectory.into());
+    }
+    Ok(false)
 }
 
 /// Moves a file from `open` to `to`, on the same volume, replacing what is there.
@@ -150,6 +169,33 @@ mod tests {
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
 
     use super::*;
+
+    #[test]
+    fn only_the_first_reparse_point_can_be_replaced() {
+        let temp = tempfile::tempdir().unwrap();
+        let ordinary_file = open(&temp.path().join("ordinary.part")).unwrap();
+        assert!(!needs_replacement(&ordinary_file, false).unwrap());
+        assert!(!needs_replacement(&ordinary_file, true).unwrap());
+
+        let dir = temp.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        let directory = open(&dir).unwrap();
+        assert_eq!(
+            needs_replacement(&directory, false).unwrap_err().kind(),
+            io::ErrorKind::IsADirectory
+        );
+
+        let link = temp.path().join("link.part");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([&link, &dir])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let junction = open(&link).unwrap();
+        assert!(needs_replacement(&junction, false).unwrap());
+        assert!(needs_replacement(&junction, true).is_err());
+    }
 
     #[test]
     fn only_an_unsupported_call_falls_back() {

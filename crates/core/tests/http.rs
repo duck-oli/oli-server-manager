@@ -2,7 +2,7 @@
 
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt, symlink_file};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,6 +16,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
+use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -472,6 +474,150 @@ async fn a_leftover_part_is_taken_over() {
 
     assert_eq!(std::fs::read(&dest).unwrap(), BODY);
     assert!(!part_of(&dest).exists());
+}
+
+const PART_LINK_TARGET_BYTES: &[u8] = b"keep these original bytes";
+
+fn part_file_symlink(dest: &Path) -> Option<PathBuf> {
+    let target = dest.with_file_name("original.jar");
+    std::fs::write(&target, PART_LINK_TARGET_BYTES).unwrap();
+    match symlink_file(&target, part_of(dest)) {
+        Ok(()) => Some(target),
+        Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32) => {
+            eprintln!(
+                "skipping {}: file symlink creation failed: {error}",
+                std::thread::current().name().unwrap_or("test")
+            );
+            None
+        }
+        Err(error) => panic!("could not create the test file symlink: {error}"),
+    }
+}
+
+fn assert_no_entry(path: &Path) {
+    // A dangling link is still an entry.
+    assert_eq!(
+        std::fs::symlink_metadata(path).unwrap_err().kind(),
+        io::ErrorKind::NotFound,
+        "{}",
+        path.display()
+    );
+}
+
+fn assert_published_body(dest: &Path) {
+    let metadata = std::fs::symlink_metadata(dest).unwrap();
+    assert!(metadata.is_file());
+    assert_eq!(metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT, 0);
+    assert_eq!(std::fs::read(dest).unwrap(), BODY);
+}
+
+#[tokio::test]
+async fn a_part_file_symlink_target_survives_a_successful_download() {
+    let (http, dir) = setup();
+    let dest = dir.path().join("server.jar");
+    let Some(target) = part_file_symlink(&dest) else {
+        return;
+    };
+    let server = serve(ResponseTemplate::new(200).set_body_bytes(BODY)).await;
+    let wanted = artifact(server.uri(), Some(Hash::Sha1(SHA1.to_string())));
+
+    fetch_to(&http, &wanted, &dest).await.unwrap();
+
+    assert_eq!(std::fs::read(target).unwrap(), PART_LINK_TARGET_BYTES);
+    assert_published_body(&dest);
+    assert_no_entry(&part_of(&dest));
+}
+
+#[tokio::test]
+async fn a_part_file_symlink_target_survives_a_hash_mismatch() {
+    let (http, dir) = setup();
+    let dest = dir.path().join("server.jar");
+    let Some(target) = part_file_symlink(&dest) else {
+        return;
+    };
+    let server = serve(ResponseTemplate::new(200).set_body_bytes(b"abd")).await;
+    let wanted = artifact(server.uri(), Some(Hash::Sha1(SHA1.to_string())));
+
+    let result = fetch_to(&http, &wanted, &dest).await;
+
+    assert!(
+        matches!(result, Err(Error::HashMismatch { .. })),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::read(target).unwrap(), PART_LINK_TARGET_BYTES);
+    assert_no_entry(&dest);
+    assert_no_entry(&part_of(&dest));
+}
+
+#[tokio::test]
+async fn a_part_file_symlink_target_survives_a_cancel() {
+    let (http, dir) = setup();
+    let dest = dir.path().join("server.jar");
+    let Some(target) = part_file_symlink(&dest) else {
+        return;
+    };
+    let (url, _) = short_server(1000, BODY, false).await;
+    let cancel = CancellationToken::new();
+    let on = |_, _| cancel.cancel();
+    let wanted = artifact(url, None);
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        http.download(&wanted, &dest, &on, &cancel),
+    )
+    .await
+    .expect("cancel does not wait for the server");
+
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    assert_eq!(std::fs::read(target).unwrap(), PART_LINK_TARGET_BYTES);
+    assert_no_entry(&dest);
+    assert_no_entry(&part_of(&dest));
+}
+
+#[tokio::test]
+async fn a_part_junction_is_replaced_without_touching_its_target() {
+    let (http, dir) = setup();
+    let dest = dir.path().join("server.jar");
+    let part = part_of(&dest);
+    let target = dir.path().join("original");
+    std::fs::create_dir(&target).unwrap();
+    let original = target.join("original.jar");
+    std::fs::write(&original, PART_LINK_TARGET_BYTES).unwrap();
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([&part, &target])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let server = serve(ResponseTemplate::new(200).set_body_bytes(BODY)).await;
+    let wanted = artifact(server.uri(), Some(Hash::Sha1(SHA1.to_string())));
+
+    let result = fetch_to(&http, &wanted, &dest).await;
+
+    assert!(target.is_dir());
+    assert_eq!(std::fs::read(original).unwrap(), PART_LINK_TARGET_BYTES);
+    result.unwrap();
+    assert_published_body(&dest);
+    assert_no_entry(&part);
+}
+
+#[tokio::test]
+async fn an_ordinary_part_directory_is_left_alone() {
+    let (http, dir) = setup();
+    let dest = dir.path().join("server.jar");
+    let part = part_of(&dest);
+    std::fs::create_dir(&part).unwrap();
+    let server = serve(ResponseTemplate::new(200).set_body_bytes(BODY)).await;
+
+    let result = fetch_to(&http, &artifact(server.uri(), None), &dest).await;
+
+    assert!(
+        matches!(&result, Err(Error::Io { path, .. }) if *path == part),
+        "{result:?}"
+    );
+    assert!(part.is_dir());
+    assert_no_entry(&dest);
+    assert_eq!(request_count(&server).await, 0);
 }
 
 #[tokio::test]
