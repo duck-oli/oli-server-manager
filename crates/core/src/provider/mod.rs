@@ -3,18 +3,25 @@
 //! publisher touches no other kind.
 
 mod arclight;
+mod fabric;
+mod forge;
+mod neoforge;
 mod paper;
 mod purpur;
+mod quilt;
+mod spigot;
 mod vanilla;
 
 use async_trait::async_trait;
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::http::{Artifact, Fetch};
+use crate::http::{Artifact, Fetch, Hash};
 use crate::model::{ArclightLoader, ServerKind};
 use crate::paths::is_file_name;
 use crate::{Error, Result};
 
+pub use neoforge::neoforge_game;
 pub use vanilla::mojang_java;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,11 +88,11 @@ pub fn provider(kind: ServerKind, loader: Option<ArclightLoader>) -> Box<dyn Pro
         ServerKind::Paper => Box::new(paper::Paper),
         ServerKind::Purpur => Box::new(purpur::Purpur),
         ServerKind::Arclight => Box::new(arclight::Arclight { loader }),
-        ServerKind::Fabric
-        | ServerKind::Forge
-        | ServerKind::NeoForge
-        | ServerKind::Quilt
-        | ServerKind::Spigot => Box::new(Unsupported(kind)),
+        ServerKind::Fabric => Box::new(fabric::Fabric),
+        ServerKind::Forge => Box::new(forge::Forge),
+        ServerKind::NeoForge => Box::new(neoforge::NeoForge),
+        ServerKind::Quilt => Box::new(quilt::Quilt),
+        ServerKind::Spigot => Box::new(spigot::Spigot),
     }
 }
 
@@ -103,24 +110,6 @@ pub fn default_build(builds: &[Build]) -> &Build {
         .find(|build| build.recommended)
         .or_else(|| builds.iter().find(|build| build.channel == Channel::Stable))
         .unwrap_or(&builds[0])
-}
-
-/// Stands in for a kind that has no provider.
-struct Unsupported(ServerKind);
-
-#[async_trait]
-impl Provider for Unsupported {
-    async fn versions(&self, _: &dyn Fetch) -> Result<Vec<GameVersion>> {
-        Err(Error::Unsupported(self.0))
-    }
-
-    async fn builds(&self, _: &dyn Fetch, _: &str) -> Result<Vec<Build>> {
-        Err(Error::Unsupported(self.0))
-    }
-
-    async fn plan(&self, _: &dyn Fetch, _: &str, _: &str) -> Result<InstallPlan> {
-        Err(Error::Unsupported(self.0))
-    }
 }
 
 // What the providers share. Answers come from outside: whatever of them ends up
@@ -144,6 +133,36 @@ fn not_found(error: Error, meaning: impl FnOnce() -> Error) -> Error {
         Error::HttpStatus(404) => meaning(),
         other => other,
     }
+}
+
+/// Whether an id from a list can be handed to an installer. One that starts
+/// with a dash would be read as an option of its own.
+fn is_argument(id: &str) -> bool {
+    !id.is_empty() && !id.starts_with('-') && !id.chars().any(char::is_control)
+}
+
+/// The numbers of a dotted version such as `1.21.1`: digits only, where `parse`
+/// alone would take a sign too.
+fn dotted(version: &str) -> Option<Vec<u32>> {
+    let number = |part: &str| {
+        let digits = part.bytes().all(|b| b.is_ascii_digit());
+        part.parse().ok().filter(|_| digits)
+    };
+    version.split('.').map(number).collect()
+}
+
+/// What orders versions, the greater the newer: the numbers, then whether it is
+/// finished, then which trial it is, as in `-beta.9`, `-pre5` or `-rc-4`.
+fn version_key(version: &str) -> (Vec<u32>, bool, String, u32) {
+    let (release, trial) = version.split_once('-').unwrap_or((version, ""));
+    let label = trial.chars().filter(char::is_ascii_alphabetic).collect();
+    let digits: String = trial.chars().filter(char::is_ascii_digit).collect();
+    (
+        dotted(release).unwrap_or_default(),
+        trial.is_empty(),
+        label,
+        digits.parse().unwrap_or(0),
+    )
 }
 
 /// Whether a version or build id can be put into an address as it is.
@@ -179,4 +198,75 @@ fn https(url: &str, address: String) -> Result<String> {
     } else {
         Err(bad_answer(url, format!("unusable address {address:?}")))
     }
+}
+
+/// A game version as Fabric's and Quilt's meta services list it.
+#[derive(Deserialize)]
+struct MetaGame {
+    version: String,
+    stable: bool,
+}
+
+/// The game versions of the meta service at `meta`, newest first and never empty.
+async fn meta_games(f: &dyn Fetch, meta: &str) -> Result<Vec<GameVersion>> {
+    let url = format!("{meta}/game");
+    let games: Vec<MetaGame> = get_json(f, &url).await?;
+    let games: Vec<GameVersion> = games
+        .into_iter()
+        .filter(|game| is_argument(&game.version))
+        .map(|game| GameVersion {
+            id: game.version,
+            stable: game.stable,
+        })
+        .collect();
+    if games.is_empty() {
+        return Err(bad_answer(&url, "no versions"));
+    }
+    Ok(games)
+}
+
+/// `UnknownVersion` unless the meta service lists `game`.
+async fn meta_game(f: &dyn Fetch, meta: &str, game: &str) -> Result<()> {
+    if meta_games(f, meta).await?.iter().any(|g| g.id == game) {
+        Ok(())
+    } else {
+        Err(Error::UnknownVersion(game.to_string()))
+    }
+}
+
+/// The SHA-256 a Maven repository keeps beside the file at `url`.
+async fn sidecar_sha256(f: &dyn Fetch, url: &str) -> Result<String> {
+    let sidecar = format!("{url}.sha256");
+    let body = f.get(&sidecar).await?;
+    let text = String::from_utf8(body).map_err(|error| bad_answer(&sidecar, error))?;
+    checksum(&sidecar, text.trim().to_string(), 64)
+}
+
+/// The plan of a Forge or NeoForge installer, kept as
+/// `<maven>/<version>/<name>-<version>-installer.jar`. `version` is one the
+/// publisher lists and passes `is_url_segment`.
+async fn maven_installer(
+    f: &dyn Fetch,
+    maven: &str,
+    name: &str,
+    version: &str,
+    game: &str,
+) -> Result<InstallPlan> {
+    let installer = format!("{name}-{version}-installer.jar");
+    let url = format!("{maven}/{version}/{installer}");
+    let file_name = file_name(&url, installer)?;
+    let hash = Some(Hash::Sha256(sidecar_sha256(f, &url).await?));
+    Ok(InstallPlan {
+        java_major: mojang_java(f, game).await?,
+        artifact: Artifact {
+            url,
+            file_name,
+            hash,
+            size: None,
+        },
+        method: Method::Installer {
+            args: vec!["--installServer".to_string()],
+            launch: LaunchDetect::ForgeLike,
+        },
+    })
 }

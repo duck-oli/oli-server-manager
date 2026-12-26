@@ -2,8 +2,6 @@
 
 use std::path::PathBuf;
 
-use crate::model::ServerKind;
-
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Windows did not say where a user folder is.
@@ -75,9 +73,6 @@ pub enum Error {
     /// Arclight was asked for without saying which mod loader.
     #[error("Arclight needs a mod loader")]
     MissingLoader,
-    /// Servers of this kind cannot be installed yet.
-    #[error("{0:?} servers are not supported yet")]
-    Unsupported(ServerKind),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

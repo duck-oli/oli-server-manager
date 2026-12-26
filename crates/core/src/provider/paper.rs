@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use super::{
-    Build, Channel, GameVersion, InstallPlan, Method, Provider, bad_answer, checksum, file_name,
-    get_json, https, is_url_segment, not_found,
+    Build, Channel, GameVersion, InstallPlan, Method, Provider, bad_answer, checksum, dotted,
+    file_name, get_json, https, is_url_segment, not_found,
 };
 use crate::http::{Artifact, Fetch, Hash};
 use crate::{Error, Result};
@@ -22,23 +22,14 @@ struct Project {
     versions: HashMap<String, Vec<String>>,
 }
 
-/// A part of a family name: digits only, where `parse` alone would take a sign.
-fn number(part: &str) -> Option<u32> {
-    let digits = part.bytes().all(|b| b.is_ascii_digit());
-    part.parse().ok().filter(|_| digits)
-}
-
 /// Every version id, newest family first.
 fn newest_first(project: Project) -> Result<Vec<String>> {
     let mut families = project
         .versions
         .into_iter()
-        .map(|(family, ids)| {
-            let numbers: Option<Vec<u32>> = family.split('.').map(number).collect();
-            match numbers {
-                Some(numbers) => Ok((numbers, ids)),
-                None => Err(bad_answer(PROJECT, format!("unknown family {family:?}"))),
-            }
+        .map(|(family, ids)| match dotted(&family) {
+            Some(numbers) => Ok((numbers, ids)),
+            None => Err(bad_answer(PROJECT, format!("unknown family {family:?}"))),
         })
         .collect::<Result<Vec<_>>>()?;
     families.sort_by(|a, b| b.0.cmp(&a.0));

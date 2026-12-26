@@ -6,7 +6,8 @@ use async_trait::async_trait;
 use mcsm_core::http::{Fetch, Hash};
 use mcsm_core::model::{ArclightLoader, ServerKind};
 use mcsm_core::provider::{
-    Build, Channel, GameVersion, Method, Provider, default_build, mojang_java, provider,
+    Build, Channel, GameVersion, InstallPlan, LaunchDetect, Method, Provider, default_build,
+    mojang_java, neoforge_game, provider,
 };
 use mcsm_core::{Error, Result};
 
@@ -14,6 +15,27 @@ const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_
 const PAPER: &str = "https://fill.papermc.io/v3/projects/paper";
 const PURPUR: &str = "https://api.purpurmc.org/v2/purpur";
 const ARCLIGHT: &str = "https://api.github.com/repos/IzzelAliz/Arclight/releases?per_page=100";
+const FABRIC: &str = "https://meta.fabricmc.net/v2/versions";
+const FABRIC_INSTALLER: &str =
+    "https://maven.fabricmc.net/net/fabricmc/fabric-installer/2.0.1/fabric-installer-2.0.1.jar";
+const QUILT: &str = "https://meta.quiltmc.org/v3/versions";
+const FORGE_METADATA: &str =
+    "https://files.minecraftforge.net/net/minecraftforge/forge/maven-metadata.json";
+const FORGE_PROMOTIONS: &str =
+    "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json";
+const FORGE_MAVEN: &str = "https://maven.minecraftforge.net/net/minecraftforge/forge";
+const NEOFORGE: &str =
+    "https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge";
+const NEOFORGE_MAVEN: &str = "https://maven.neoforged.net/releases/net/neoforged/neoforge";
+const SPIGOT: &str = "https://hub.spigotmc.org/versions/";
+
+fn forge_installer(version: &str) -> String {
+    format!("{FORGE_MAVEN}/{version}/forge-{version}-installer.jar")
+}
+
+fn neoforge_installer(version: &str) -> String {
+    format!("{NEOFORGE_MAVEN}/{version}/neoforge-{version}-installer.jar")
+}
 
 /// Answers addresses from files; any other address is not found.
 struct FixtureFetch(HashMap<String, Vec<u8>>);
@@ -61,6 +83,40 @@ impl FixtureFetch {
         add(format!("{PURPUR}/26.4.1/2669"), "purpur_26.4.1_2669.json");
         add(format!("{PURPUR}/1.21.1/2317"), "purpur_1.21.1_2317.json");
         add(ARCLIGHT.into(), "arclight_releases.json");
+        for (meta, name) in [(FABRIC, "fabric"), (QUILT, "quilt")] {
+            for list in ["game", "loader", "installer"] {
+                add(format!("{meta}/{list}"), &format!("{name}_{list}.json"));
+            }
+        }
+        add(
+            format!("{FABRIC_INSTALLER}.sha256"),
+            "fabric_installer_2.0.1.sha256",
+        );
+        add(FORGE_METADATA.into(), "forge_metadata.json");
+        add(FORGE_PROMOTIONS.into(), "forge_promotions.json");
+        for (version, file) in [
+            ("26.4.1-68.0.2", "forge_26.4.1-68.0.2.sha256"),
+            (
+                "1.7.10-10.13.4.1614-1.7.10",
+                "forge_1.7.10-10.13.4.1614.sha256",
+            ),
+        ] {
+            add(format!("{}.sha256", forge_installer(version)), file);
+        }
+        add(NEOFORGE.into(), "neoforge_versions.json");
+        for version in ["26.4.1.5-beta", "21.1.268"] {
+            add(
+                format!("{}.sha256", neoforge_installer(version)),
+                &format!("neoforge_{version}.sha256"),
+            );
+        }
+        add(SPIGOT.into(), "spigot_index.html");
+        for game in ["26.4.1", "1.12.2", "1.8"] {
+            add(
+                format!("{SPIGOT}{game}.json"),
+                &format!("spigot_{game}.json"),
+            );
+        }
         FixtureFetch(answers)
     }
 
@@ -154,9 +210,11 @@ async fn vanilla_lists_versions_that_have_a_server() {
             "26.4.1",
             "26.4.1-rc-4",
             "26.1.2",
+            "1.21.1",
             "1.20.1",
             "1.17.1",
             "1.12.2",
+            "1.7.10",
             "1.2.5"
         ]
     );
@@ -728,19 +786,639 @@ fn default_build_prefers_stable() {
 }
 
 #[tokio::test]
-async fn kinds_without_a_provider_yet_say_so() {
+async fn every_kind_has_a_provider() {
     let f = FixtureFetch::new();
     for kind in [
+        ServerKind::Vanilla,
         ServerKind::Fabric,
         ServerKind::Forge,
         ServerKind::NeoForge,
         ServerKind::Quilt,
+        ServerKind::Paper,
         ServerKind::Spigot,
+        ServerKind::Purpur,
+        ServerKind::Arclight,
+    ] {
+        let p = provider(kind, Some(ArclightLoader::Forge));
+        let versions = p.versions(&f).await.unwrap();
+        assert!(!versions.is_empty(), "{kind:?}");
+    }
+}
+
+// Fabric
+
+fn installer(launch: LaunchDetect, args: &[&str]) -> Method {
+    Method::Installer {
+        args: args.iter().map(|a| a.to_string()).collect(),
+        launch,
+    }
+}
+
+#[tokio::test]
+async fn fabric_lists_games_and_loaders() {
+    let f = FixtureFetch::new();
+    let fabric = provider(ServerKind::Fabric, None);
+    let versions = fabric.versions(&f).await.unwrap();
+    assert_eq!(
+        ids(&versions),
+        [
+            "26.4.1",
+            "26.4.1-rc-4",
+            "26.4",
+            "1.21.1",
+            "1.14",
+            "1.14 Pre-Release 5"
+        ]
+    );
+    assert!(versions[0].stable);
+    assert!(!versions[1].stable);
+    let builds = fabric.builds(&f, "26.4.1").await.unwrap();
+    assert_eq!(
+        build_ids(&builds),
+        ["0.20.1", "0.20.0", "0.19.5", "0.10.6+build.214"]
+    );
+    // Fabric calls only the loader to take "stable"; the older ones are no
+    // trial versions for that.
+    assert!(builds.iter().all(|b| b.channel == Channel::Stable));
+    assert_eq!(default_build(&builds).id, "0.20.1");
+    assert_eq!(builds.iter().filter(|b| b.recommended).count(), 1);
+}
+
+#[tokio::test]
+async fn fabric_plans_the_installer() {
+    let f = FixtureFetch::new();
+    let p = provider(ServerKind::Fabric, None)
+        .plan(&f, "26.4.1", "0.20.1")
+        .await
+        .unwrap();
+    assert_eq!(p.java_major, 25);
+    assert_eq!(
+        p.method,
+        Method::Installer {
+            launch: LaunchDetect::Jar("fabric-server-launch.jar".into()),
+            args: [
+                "server",
+                "-dir",
+                ".",
+                "-mcversion",
+                "26.4.1",
+                "-loader",
+                "0.20.1",
+                "-downloadMinecraft"
+            ]
+            .map(String::from)
+            .to_vec()
+        }
+    );
+    assert_eq!(p.artifact.url, FABRIC_INSTALLER);
+    assert_eq!(p.artifact.file_name, "fabric-installer-2.0.1.jar");
+    assert_eq!(
+        p.artifact.hash,
+        Some(Hash::Sha256(
+            "156f5daf48d3a50157c79259cb5221ccb775a19ce7ccfb2ebc4c4284e2715f71".into()
+        ))
+    );
+    assert_eq!(p.artifact.size, None);
+}
+
+#[tokio::test]
+async fn fabric_and_quilt_refuse_what_is_not_in_their_lists() {
+    let f = FixtureFetch::new();
+    for (kind, loader) in [
+        (ServerKind::Fabric, "0.20.1"),
+        (ServerKind::Quilt, "0.30.2"),
     ] {
         let p = provider(kind, None);
-        let unsupported = |e: &Error| matches!(e, Error::Unsupported(k) if *k == kind);
-        assert!(unsupported(&p.versions(&f).await.unwrap_err()));
-        assert!(unsupported(&p.builds(&f, "26.4.1").await.unwrap_err()));
-        assert!(unsupported(&p.plan(&f, "26.4.1", "1").await.unwrap_err()));
+        assert_unknown_version(p.builds(&f, "9.9.9").await);
+        assert_unknown_version(p.plan(&f, "9.9.9", loader).await);
+        assert_unknown_version(p.plan(&f, "26.4.1 --install-dir=x", loader).await);
+        assert_unknown_build(p.plan(&f, "26.4.1", "9.9.9").await);
+        assert_unknown_build(p.plan(&f, "26.4.1", &format!("{loader} -dir x")).await);
+    }
+}
+
+#[tokio::test]
+async fn fabric_and_quilt_skip_entries_that_would_be_read_as_options() {
+    let games = r#"[{"version":"-dir","stable":true},{"version":"","stable":true},{"version":"26.4.1","stable":true}]"#;
+    let loaders = r#"[{"version":"-x","stable":false},{"version":"a\nb","stable":false},{"version":"0.20.1","stable":true}]"#;
+    for (kind, meta) in [(ServerKind::Fabric, FABRIC), (ServerKind::Quilt, QUILT)] {
+        let f = FixtureFetch::new()
+            .with(&format!("{meta}/game"), games)
+            .with(&format!("{meta}/loader"), loaders);
+        let p = provider(kind, None);
+        assert_eq!(ids(&p.versions(&f).await.unwrap()), ["26.4.1"]);
+        assert_eq!(
+            build_ids(&p.builds(&f, "26.4.1").await.unwrap()),
+            ["0.20.1"]
+        );
+        assert_unknown_version(p.plan(&f, "-dir", "0.20.1").await);
+        assert_unknown_build(p.plan(&f, "26.4.1", "-x").await);
+    }
+}
+
+#[tokio::test]
+async fn broken_fabric_and_quilt_answers_are_errors() {
+    for (kind, meta, loader) in [
+        (ServerKind::Fabric, FABRIC, "0.20.1"),
+        (ServerKind::Quilt, QUILT, "0.30.2"),
+    ] {
+        let p = provider(kind, None);
+        for body in ["<html></html>", "{}", "[]", r#"[{}]"#] {
+            let f = FixtureFetch::new().with(&format!("{meta}/game"), body);
+            assert_bad_answer(p.versions(&f).await);
+            assert_bad_answer(p.builds(&f, "26.4.1").await);
+            let f = FixtureFetch::new().with(&format!("{meta}/loader"), body);
+            assert_bad_answer(p.builds(&f, "26.4.1").await);
+            assert_bad_answer(p.plan(&f, "26.4.1", loader).await);
+            let f = FixtureFetch::new().with(&format!("{meta}/installer"), body);
+            assert_bad_answer(p.plan(&f, "26.4.1", loader).await);
+        }
+    }
+}
+
+#[tokio::test]
+async fn fabric_checks_the_installers_address_and_checksum() {
+    let fabric = provider(ServerKind::Fabric, None);
+    for url in [
+        "http://maven.fabricmc.net/fabric-installer-2.0.1.jar",
+        "https://maven.fabricmc.net/",
+        "https://maven.fabricmc.net/CON.jar",
+    ] {
+        let body = format!(r#"[{{"url":"{url}","version":"2.0.1","stable":true}}]"#);
+        let f = FixtureFetch::new().with(&format!("{FABRIC}/installer"), &body);
+        assert_bad_answer(fabric.plan(&f, "26.4.1", "0.20.1").await);
+    }
+    let sidecar = format!("{FABRIC_INSTALLER}.sha256");
+    let hex = "a".repeat(64);
+    for body in [
+        "",
+        "<html></html>",
+        &"a".repeat(40),
+        &"g".repeat(64),
+        &format!("{hex}  fabric-installer-2.0.1.jar"),
+    ] {
+        let f = FixtureFetch::new().with(&sidecar, body);
+        assert_bad_answer(fabric.plan(&f, "26.4.1", "0.20.1").await);
+    }
+    let f = FixtureFetch::new().with(&sidecar, &format!("{hex}\r\n"));
+    let p = fabric.plan(&f, "26.4.1", "0.20.1").await.unwrap();
+    assert_eq!(p.artifact.hash, Some(Hash::Sha256(hex)));
+}
+
+#[tokio::test]
+async fn fabric_takes_the_stable_installer() {
+    let newer = "https://maven.fabricmc.net/fabric-installer-3.0.0.jar";
+    let body = format!(
+        r#"[{{"url":"{newer}","version":"3.0.0","stable":false}},{{"url":"{FABRIC_INSTALLER}","version":"2.0.1","stable":true}}]"#
+    );
+    let f = FixtureFetch::new().with(&format!("{FABRIC}/installer"), &body);
+    let fabric = provider(ServerKind::Fabric, None);
+    let p = fabric.plan(&f, "26.4.1", "0.20.1").await.unwrap();
+    assert_eq!(p.artifact.url, FABRIC_INSTALLER);
+}
+
+// Quilt
+
+#[tokio::test]
+async fn quilt_beta_loader_is_test_channel() {
+    let f = FixtureFetch::new();
+    let builds = provider(ServerKind::Quilt, None)
+        .builds(&f, "26.4.1")
+        .await
+        .unwrap();
+    let beta = builds.iter().find(|b| b.id == "0.31.0-beta.9").unwrap();
+    assert_eq!(beta.channel, Channel::Test);
+    // Quilt's list is not in order: 0.30.2 sits among the 0.31.0 betas.
+    assert_eq!(
+        build_ids(&builds),
+        [
+            "0.31.0-beta.9",
+            "0.31.0-beta.8",
+            "0.31.0-beta.5",
+            "0.30.2",
+            "0.30.2-beta.1",
+            "0.30.1"
+        ]
+    );
+    assert_eq!(default_build(&builds).id, "0.30.2");
+}
+
+#[tokio::test]
+async fn quilt_plans_the_installer() {
+    let f = FixtureFetch::new();
+    let quilt = provider(ServerKind::Quilt, None);
+    let versions = quilt.versions(&f).await.unwrap();
+    assert_eq!(
+        ids(&versions),
+        ["26.4.1", "26.4.1-rc-4", "26.4", "1.21.1", "1.14.4"]
+    );
+    let p = quilt.plan(&f, "26.4.1", "0.31.0-beta.9").await.unwrap();
+    assert_eq!(p.java_major, 25);
+    assert_eq!(
+        p.method,
+        installer(
+            LaunchDetect::Jar("quilt-server-launch.jar".into()),
+            &[
+                "install",
+                "server",
+                "26.4.1",
+                "0.31.0-beta.9",
+                "--install-dir=.",
+                "--download-server"
+            ]
+        )
+    );
+    assert_eq!(
+        p.artifact.url,
+        "https://maven.quiltmc.org/repository/release/org/quiltmc/quilt-installer/0.15.1/quilt-installer-0.15.1.jar"
+    );
+    assert_eq!(p.artifact.file_name, "quilt-installer-0.15.1.jar");
+    assert_eq!(
+        p.artifact.hash,
+        Some(Hash::Sha1(
+            "e4c4e80c91c94d999ffe3468ec2043792b841051".into()
+        ))
+    );
+    assert_eq!(p.artifact.size, Some(8734533));
+}
+
+#[tokio::test]
+async fn quilt_checks_the_installers_address_and_checksum() {
+    let quilt = provider(ServerKind::Quilt, None);
+    for (url, sha1) in [
+        ("http://x/a.jar", "a".repeat(40)),
+        ("https://x/a..jar", "a".repeat(40)),
+        ("https://x/a.jar", "a".repeat(64)),
+    ] {
+        let body = format!(
+            r#"[{{"version":"0.15.1","url":"{url}","file_size":1,"hashes":{{"sha1":"{sha1}"}}}}]"#
+        );
+        let f = FixtureFetch::new().with(&format!("{QUILT}/installer"), &body);
+        assert_bad_answer(quilt.plan(&f, "26.4.1", "0.30.2").await);
+    }
+}
+
+// Forge
+
+#[tokio::test]
+async fn forge_starts_at_1_7_10() {
+    let f = FixtureFetch::new();
+    let forge = provider(ServerKind::Forge, None);
+    let versions = forge.versions(&f).await.unwrap();
+    assert_eq!(ids(&versions), ["26.4.1", "26.1.2", "1.12.2", "1.7.10"]);
+    assert!(versions.iter().all(|v| v.stable));
+    assert_unknown_version(forge.builds(&f, "1.7.2").await);
+    assert_unknown_version(forge.builds(&f, "1.7.10_pre4").await);
+    let builds = forge.builds(&f, "1.7.10").await.unwrap();
+    assert_eq!(
+        build_ids(&builds),
+        ["10.13.4.1614", "10.13.1.1210", "10.13.0.1150"]
+    );
+    // The addresses keep the publisher's whole version string.
+    let p = forge.plan(&f, "1.7.10", "10.13.4.1614").await.unwrap();
+    assert_eq!(p.java_major, 8);
+    assert_eq!(
+        p.artifact.url,
+        forge_installer("1.7.10-10.13.4.1614-1.7.10")
+    );
+    assert_eq!(
+        p.artifact.file_name,
+        "forge-1.7.10-10.13.4.1614-1.7.10-installer.jar"
+    );
+}
+
+#[tokio::test]
+async fn forge_marks_the_recommended_build() {
+    let f = FixtureFetch::new();
+    let forge = provider(ServerKind::Forge, None);
+    let builds = forge.builds(&f, "26.1.2").await.unwrap();
+    assert_eq!(default_build(&builds).id, "64.1.8");
+    assert!(default_build(&builds).recommended);
+    // The recommended one need not be the newest.
+    let builds = forge.builds(&f, "1.12.2").await.unwrap();
+    assert_eq!(build_ids(&builds), ["14.23.5.2864", "14.23.5.2859"]);
+    assert_eq!(default_build(&builds).id, "14.23.5.2859");
+    // 26.4.1 has none yet.
+    let builds = forge.builds(&f, "26.4.1").await.unwrap();
+    assert_eq!(build_ids(&builds), ["68.0.2", "68.0.1", "68.0.0"]);
+    assert!(builds.iter().all(|b| !b.recommended));
+    assert!(builds.iter().all(|b| b.channel == Channel::Stable));
+}
+
+#[tokio::test]
+async fn forge_plans_the_installer() {
+    let f = FixtureFetch::new();
+    let p = provider(ServerKind::Forge, None)
+        .plan(&f, "26.4.1", "68.0.2")
+        .await
+        .unwrap();
+    assert_eq!(p.java_major, 25);
+    assert_eq!(
+        p.method,
+        installer(LaunchDetect::ForgeLike, &["--installServer"])
+    );
+    assert_eq!(p.artifact.url, forge_installer("26.4.1-68.0.2"));
+    assert_eq!(p.artifact.file_name, "forge-26.4.1-68.0.2-installer.jar");
+    assert_eq!(
+        p.artifact.hash,
+        Some(Hash::Sha256(
+            "9a789a9b950ba20b86dfd74e2d3e064206cd5be2f91bf801db9e7bbe411f7712".into()
+        ))
+    );
+    assert_eq!(p.artifact.size, None);
+}
+
+#[tokio::test]
+async fn forge_refuses_what_is_not_in_its_list() {
+    let f = FixtureFetch::new();
+    let forge = provider(ServerKind::Forge, None);
+    assert_unknown_version(forge.builds(&f, "9.9.9").await);
+    assert_unknown_version(forge.plan(&f, "1.7.2", "10.12.2.1161").await);
+    assert_unknown_build(forge.plan(&f, "26.4.1", "68.0.9").await);
+    assert_unknown_build(forge.plan(&f, "26.4.1", "26.4.1-68.0.2").await);
+    assert_unknown_build(forge.plan(&f, "26.4.1", "68.0.2/../x").await);
+}
+
+#[tokio::test]
+async fn forge_skips_versions_no_rule_covers() {
+    let f = FixtureFetch::new().with(
+        FORGE_METADATA,
+        r#"{"26.4.1":["junk","26.4.1","26.4.1-","26.4.1-x","26.4.1-+1.0","26.3-68.0.9","26.4.1-68.0.3-a/b","26.4.1-68.0.2","26.4.1-68.0.2"],"26.3":["junk"],"latest":["latest-1.0"]}"#,
+    );
+    let forge = provider(ServerKind::Forge, None);
+    assert_eq!(ids(&forge.versions(&f).await.unwrap()), ["26.4.1"]);
+    assert_eq!(
+        build_ids(&forge.builds(&f, "26.4.1").await.unwrap()),
+        ["68.0.2"]
+    );
+    let result = forge.builds(&f, "26.3").await;
+    assert!(matches!(result, Err(Error::NoBuild(_))), "{result:?}");
+}
+
+#[tokio::test]
+async fn broken_forge_answers_are_errors() {
+    let forge = provider(ServerKind::Forge, None);
+    for body in [
+        "<html></html>",
+        "{}",
+        "[]",
+        r#"{"26.4.1":"68.0.2"}"#,
+        r#"{"26.4.1":[]}"#,
+    ] {
+        let f = FixtureFetch::new().with(FORGE_METADATA, body);
+        assert_bad_answer(forge.versions(&f).await);
+    }
+    for body in ["<html></html>", "{}", r#"{"promos":[]}"#] {
+        let f = FixtureFetch::new().with(FORGE_PROMOTIONS, body);
+        assert_bad_answer(forge.builds(&f, "26.4.1").await);
+    }
+    let sidecar = format!("{}.sha256", forge_installer("26.4.1-68.0.2"));
+    for body in ["", &"a".repeat(40)] {
+        let f = FixtureFetch::new().with(&sidecar, body);
+        assert_bad_answer(forge.plan(&f, "26.4.1", "68.0.2").await);
+    }
+    // A build whose checksum is not there cannot be installed unchecked.
+    let result = forge.plan(&FixtureFetch::new(), "26.4.1", "68.0.1").await;
+    assert!(matches!(result, Err(Error::HttpStatus(404))), "{result:?}");
+}
+
+// NeoForge
+
+#[test]
+fn neoforge_versions_map_to_game_versions() {
+    for (v, g) in [
+        ("21.1.268", "1.21.1"),
+        ("21.0.167", "1.21"),
+        ("20.4.253", "1.20.4"),
+        ("21.11.48", "1.21.11"),
+        ("26.4.1.5-beta", "26.4.1"),
+        ("26.2.0.95", "26.2"),
+        ("26.4.0.34-beta", "26.4"),
+    ] {
+        assert_eq!(neoforge_game(v).as_deref(), Some(g), "{v}");
+    }
+    for v in [
+        "0.25w14craftmine.5-beta",
+        "26.1.0.0-alpha.1+snapshot-1",
+        "26.4.1.5-rc",
+        "26.4.1",
+        "21.1",
+        "21.1.268.1",
+        "+21.1.268",
+        "",
+    ] {
+        assert_eq!(neoforge_game(v), None, "{v}");
+    }
+}
+
+#[tokio::test]
+async fn neoforge_lists_games_and_builds_newest_first() {
+    let f = FixtureFetch::new();
+    let neoforge = provider(ServerKind::NeoForge, None);
+    let versions = neoforge.versions(&f).await.unwrap();
+    assert_eq!(
+        ids(&versions),
+        [
+            "26.4.1", "26.4", "26.2", "1.21.11", "1.21.1", "1.21", "1.20.4"
+        ]
+    );
+    assert!(versions.iter().all(|v| v.stable));
+    let builds = neoforge.builds(&f, "1.21.1").await.unwrap();
+    assert_eq!(build_ids(&builds), ["21.1.268", "21.1.267"]);
+    assert!(builds.iter().all(|b| b.channel == Channel::Stable));
+}
+
+#[tokio::test]
+async fn neoforge_beta_is_test_channel() {
+    let f = FixtureFetch::new();
+    let builds = provider(ServerKind::NeoForge, None)
+        .builds(&f, "26.4.1")
+        .await
+        .unwrap();
+    assert_eq!(build_ids(&builds), ["26.4.1.5-beta", "26.4.1.4-beta"]);
+    assert!(builds.iter().all(|b| b.channel == Channel::Test));
+}
+
+#[tokio::test]
+async fn neoforge_plans_the_installer() {
+    let f = FixtureFetch::new();
+    let neoforge = provider(ServerKind::NeoForge, None);
+    for (game, build, java, hex) in [
+        (
+            "26.4.1",
+            "26.4.1.5-beta",
+            25,
+            "dc46bd565faaaaba090e622605b532739720dd5fc05ce8a8018dc8efefcbaa1e",
+        ),
+        (
+            "1.21.1",
+            "21.1.268",
+            21,
+            "6e9da1f350ab34b303ebdec2d446389bd176632d84b61f7ba52eb5a80086c8ff",
+        ),
+    ] {
+        let p = neoforge.plan(&f, game, build).await.unwrap();
+        assert_eq!(p.java_major, java);
+        assert_eq!(
+            p.method,
+            installer(LaunchDetect::ForgeLike, &["--installServer"])
+        );
+        assert_eq!(p.artifact.url, neoforge_installer(build));
+        assert_eq!(
+            p.artifact.file_name,
+            format!("neoforge-{build}-installer.jar")
+        );
+        assert_eq!(p.artifact.hash, Some(Hash::Sha256(hex.into())));
+        assert_eq!(p.artifact.size, None);
+    }
+}
+
+#[tokio::test]
+async fn neoforge_refuses_what_is_not_in_its_list() {
+    let f = FixtureFetch::new();
+    let neoforge = provider(ServerKind::NeoForge, None);
+    assert_unknown_version(neoforge.builds(&f, "9.9.9").await);
+    assert_unknown_version(
+        neoforge
+            .plan(&f, "26.1", "26.1.0.0-alpha.1+snapshot-1")
+            .await,
+    );
+    assert_unknown_build(neoforge.plan(&f, "26.4.1", "26.4.1.9").await);
+    // A build of another game version.
+    assert_unknown_build(neoforge.plan(&f, "26.4.1", "21.1.268").await);
+}
+
+#[tokio::test]
+async fn broken_neoforge_answers_are_errors() {
+    let neoforge = provider(ServerKind::NeoForge, None);
+    for body in [
+        "<html></html>",
+        "{}",
+        "[]",
+        r#"{"versions":[]}"#,
+        r#"{"versions":["junk"]}"#,
+    ] {
+        let f = FixtureFetch::new().with(NEOFORGE, body);
+        assert_bad_answer(neoforge.versions(&f).await);
+    }
+    let sidecar = format!("{}.sha256", neoforge_installer("26.4.1.5-beta"));
+    let f = FixtureFetch::new().with(&sidecar, "not a checksum");
+    assert_bad_answer(neoforge.plan(&f, "26.4.1", "26.4.1.5-beta").await);
+}
+
+// Spigot
+
+async fn spigot(game: &str) -> InstallPlan {
+    let f = FixtureFetch::new();
+    let spigot = provider(ServerKind::Spigot, None);
+    let builds = spigot.builds(&f, game).await.unwrap();
+    spigot.plan(&f, game, &builds[0].id).await.unwrap()
+}
+
+#[tokio::test]
+async fn spigot_takes_java_from_class_versions() {
+    assert_eq!(spigot("26.4.1").await.java_major, 25); // [69, 71]
+    assert_eq!(spigot("1.12.2").await.java_major, 8); // [52, 54]
+}
+
+#[tokio::test]
+async fn spigot_plans_build_tools() {
+    let p = spigot("26.4.1").await;
+    assert_eq!(
+        p.method,
+        Method::BuildTools {
+            rev: "26.4.1".into(),
+            sha256: Some("31af910fd8e490ce3dc9f1d488708751cc9e2ba50f06b008fe171ffaba03d871".into())
+        }
+    );
+    assert_eq!(
+        p.artifact.url,
+        "https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar"
+    );
+    assert_eq!(p.artifact.file_name, "BuildTools.jar");
+    assert_eq!(p.artifact.hash, None);
+    assert_eq!(p.artifact.size, None);
+}
+
+#[tokio::test]
+async fn spigot_old_version_names_no_java_and_no_hash() {
+    let p = spigot("1.8").await;
+    assert_eq!(p.java_major, 8);
+    assert_eq!(
+        p.method,
+        Method::BuildTools {
+            rev: "1.8".into(),
+            sha256: None
+        }
+    );
+}
+
+#[tokio::test]
+async fn spigot_lists_versions_newest_first() {
+    let f = FixtureFetch::new();
+    let spigot = provider(ServerKind::Spigot, None);
+    let versions = spigot.versions(&f).await.unwrap();
+    assert_eq!(
+        ids(&versions),
+        ["26.4.1", "26.4", "1.21.1", "1.14-pre5", "1.12.2", "1.8"]
+    );
+    for v in &versions {
+        assert_eq!(v.stable, v.id != "1.14-pre5", "{}", v.id);
+    }
+    // One build per version: the one its file names.
+    let builds = spigot.builds(&f, "26.4.1").await.unwrap();
+    assert_eq!(build_ids(&builds), ["4680"]);
+    assert_eq!(builds[0].channel, Channel::Stable);
+}
+
+#[tokio::test]
+async fn spigot_ignores_build_number_files() {
+    let listed = |name: &str| format!(r#"<a href="{name}.json">{name}.json</a>"#);
+    let index: String = ["4680", "1573k", "latest", "26.4.1", "1.14-pre5", "1.18-rc3"]
+        .map(listed)
+        .join("\n");
+    let f = FixtureFetch::new().with(SPIGOT, &index);
+    let spigot = provider(ServerKind::Spigot, None);
+    let versions = spigot.versions(&f).await.unwrap();
+    assert_eq!(ids(&versions), ["26.4.1", "1.18-rc3", "1.14-pre5"]);
+    assert_unknown_version(spigot.builds(&f, "4680").await);
+    assert_unknown_version(spigot.plan(&f, "latest", "4666").await);
+}
+
+#[tokio::test]
+async fn spigot_refuses_what_is_not_in_its_list() {
+    let f = FixtureFetch::new();
+    let spigot = provider(ServerKind::Spigot, None);
+    assert_unknown_version(spigot.builds(&f, "9.9.9").await);
+    assert_unknown_version(spigot.plan(&f, "26.4.1 --dev", "4680").await);
+    assert_unknown_build(spigot.plan(&f, "26.4.1", "4681").await);
+    // Listed, but its file is gone.
+    assert_unknown_version(spigot.builds(&f, "1.21.1").await);
+}
+
+#[tokio::test]
+async fn broken_spigot_answers_are_errors() {
+    let spigot = provider(ServerKind::Spigot, None);
+    for body in [
+        "",
+        "<html></html>",
+        r#"<a href="latest.json">latest.json</a>"#,
+    ] {
+        let f = FixtureFetch::new().with(SPIGOT, body);
+        assert_bad_answer(spigot.versions(&f).await);
+    }
+    for body in [
+        "<html></html>",
+        "{}",
+        r#"{"name":""}"#,
+        r#"{"name":"1","javaVersions":[]}"#,
+        r#"{"name":"1","javaVersions":[44]}"#,
+        r#"{"name":"1","javaVersions":[1,71]}"#,
+        r#"{"name":"1","javaVersions":"69"}"#,
+        r#"{"name":"1","hashes":{}}"#,
+        r#"{"name":"1","hashes":{"Spigot":"31af"}}"#,
+    ] {
+        let f = FixtureFetch::new().with(&format!("{SPIGOT}26.4.1.json"), body);
+        assert_bad_answer(spigot.plan(&f, "26.4.1", "1").await);
     }
 }

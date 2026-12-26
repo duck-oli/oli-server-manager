@@ -1,0 +1,16 @@
+{
+	"name": "4680",
+	"description": "Jenkins build 4680",
+	"refs": {
+		"BuildData": "adc604b920c24b9412cc357c3b54c1f8dbd80a79",
+		"Bukkit": "c5e0cdf04497d41ff26a6fb403e2d64719079841",
+		"CraftBukkit": "9fdcfe81c89dd7bf91f2d8bd69a95eaae6c919ea",
+		"Spigot": "1e5f11647b8f2905c91f3b409c811704c262254e"
+	},
+	"hashes": {
+		"CraftBukkit": "095973048ab3f6a5a9edf280ced547d671e7c262a8e6e2cc82c490ee4179ea13",
+		"Spigot": "31af910fd8e490ce3dc9f1d488708751cc9e2ba50f06b008fe171ffaba03d871"
+	},
+	"toolsVersion": 197,
+	"javaVersions": [69, 71]
+}
