@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::handles::long_name;
 use crate::config;
 use crate::{Error, Result};
 
@@ -43,10 +44,17 @@ impl Guards {
         launch: &[Vec<String>],
         started: Option<&str>,
     ) -> Guards {
-        let parts = |name: &str| name.split('/').map(str::to_lowercase).collect::<Vec<_>>();
         let name = config::world(dir).unwrap_or_else(|| "world".to_string());
-        let mut named = vec![parts(&name)];
-        named.extend(started.map(parts));
+        // Each name as written, for the folders a server puts beside it under
+        // that name, and with the long names of what it leads to.
+        let mut named: Vec<Vec<String>> = [Some(name.as_str()), started]
+            .into_iter()
+            .flatten()
+            .flat_map(|name| {
+                let written = name.split('/').map(str::to_lowercase).collect();
+                [written, long_parts(dir, name)]
+            })
+            .collect();
         // A folder that is a world counts whatever the settings say by now: a
         // running server may have been started with another name.
         if let Ok(entries) = std::fs::read_dir(dir) {
@@ -117,6 +125,20 @@ impl Guards {
             Guard::Free
         }
     }
+}
+
+/// The parts of `name`, a place below `dir`, in lowercase, each that is a short
+/// one such as `MAPS~1` as the long one, as far as the place exists.
+fn long_parts(dir: &Path, name: &str) -> Vec<String> {
+    let mut there = Some(dir.to_path_buf());
+    name.split('/')
+        .map(|part| {
+            there = there.take().and_then(|at| long_name(&at.join(part)).ok());
+            let long = there.as_ref().and_then(|at| at.file_name());
+            long.map_or_else(|| part.into(), |long| long.to_string_lossy())
+                .to_lowercase()
+        })
+        .collect()
 }
 
 pub(super) fn unlocked(guard: Guard, name: &str) -> Result<()> {

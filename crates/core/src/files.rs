@@ -30,9 +30,9 @@ use trash::TrashItem;
 use self::bin::{RecycleBin, Refused, WindowsBin, moved_item, now};
 use self::guard::{Guards, unlocked};
 use self::handles::{
-    Identity, Place, Root, copy, erase, failed, held_by_another, hold, identity, is_link,
-    long_name, look, move_new, name_of, open_unwritable, read_bounded, read_start, stage_movable,
-    take_back,
+    Copied, Identity, Place, Root, Stamp, copy, erase, failed, held_by_another, hold, identity,
+    is_link, long_name, look, move_new, name_of, open_unwritable, read_bounded, read_start,
+    stage_movable, stamp, take_back,
 };
 use self::text::{BOM, decode, digest, starts_as_text};
 use crate::config;
@@ -170,7 +170,8 @@ struct Chosen<'a> {
     /// The names below the server folder, in lowercase.
     key: Vec<String>,
     at: &'a RelPath,
-    id: Identity,
+    /// As it was before anything was done with it.
+    stamp: Stamp,
 }
 
 /// Something `import` is to copy.
@@ -199,7 +200,7 @@ pub struct ServerFiles {
     started: Option<String>,
     bin: Box<dyn RecycleBin>,
     /// What the bin would not take, by place.
-    refused: Mutex<HashMap<Vec<String>, Identity>>,
+    refused: Mutex<HashMap<Vec<String>, Stamp>>,
     /// Items seen in the bin before, which no later call can have put there.
     known: Mutex<HashSet<OsString>>,
     /// Puts a file in the place of one that is open. Tests replace it.
@@ -396,12 +397,12 @@ impl ServerFiles {
         let mut moved = Vec::with_capacity(chosen.len());
         let mut failure = None;
         for item in chosen {
-            match self.recycle(item.at, item.id) {
+            match self.recycle(item.at, item.stamp.id) {
                 Ok(trashed) => moved.push(trashed),
                 Err(error) => {
                     if matches!(error, Error::NoRecycleBin { .. }) {
                         // What was there before the shell was asked.
-                        self.refused().insert(item.key, item.id);
+                        self.refused().insert(item.key, item.stamp);
                     }
                     failure = Some(error);
                     break;
@@ -428,7 +429,8 @@ impl ServerFiles {
     /// gone for good, and asked, before this is called.
     ///
     /// It takes only what the bin refused through this very `ServerFiles`,
-    /// while the same file or folder is at that place; for anything else it is
+    /// while the same file or folder is at that place, a file also with the same
+    /// size and time of last write; for anything else it is
     /// [`Error::BinWouldTake`] and nothing is touched. As in Explorer, the yes
     /// for a folder covers the folder with all it holds at the moment of
     /// deleting, also what was put into it since. What has to match is the
@@ -453,7 +455,7 @@ impl ServerFiles {
         let entered = self.enter()?;
         let chosen = self.removable(&entered, paths, confirmed)?;
         for item in &chosen {
-            if self.refused().get(&item.key) != Some(&item.id) {
+            if self.refused().get(&item.key) != Some(&item.stamp) {
                 return Err(Error::BinWouldTake {
                     name: item.at.name().to_string(),
                 });
@@ -461,13 +463,13 @@ impl ServerFiles {
         }
         // Nothing is deleted while something among them is in use.
         for item in &chosen {
-            erase(&self.place(item.at)?.path, item.id, false)?;
+            erase(&self.place(item.at)?.path, item.stamp, false)?;
         }
         before_delete();
         for (index, item) in chosen.iter().enumerate() {
             let done = self
                 .place(item.at)
-                .and_then(|place| erase(&place.path, item.id, true));
+                .and_then(|place| erase(&place.path, item.stamp, true));
             if let Err(error) = done {
                 let left = chosen[index..].iter();
                 return Err(Error::NotDeleted {
@@ -517,9 +519,9 @@ impl ServerFiles {
     ///
     /// A name that is taken is the one the thing there has on disk, also when a
     /// source is named by its short form. Something else than was checked is not
-    /// replaced. A failed call takes back only what it put there: what was
-    /// exchanged, added to or written since stays and is named by
-    /// [`Error::NotTakenBack`].
+    /// replaced. A failed call deletes only what it put there, piece by piece:
+    /// what was exchanged, added or written since stays where it is, and the
+    /// entries holding any of it are named by [`Error::NotTakenBack`].
     ///
     /// `server.json` is never replaced. Replacing a world of a stopped server is
     /// asked about by the screen, going by [`FileEntry::guard`].
@@ -625,13 +627,11 @@ impl ServerFiles {
         let mut added = Vec::with_capacity(incoming.len());
         let mut placed = Vec::new();
         let mut replaced = Vec::new();
-        for ((index, item), copied) in incoming.iter().enumerate().zip(made) {
+        for ((index, item), mut copied) in incoming.iter().enumerate().zip(made) {
             let staged = staging.path().join(index.to_string());
             let to = place.path.join(&item.name);
             let step = (|| {
                 let at = into.join(&item.name)?;
-                // Which one is put there, to take back that one and no other.
-                let ours = identity(&staged)?;
                 // What has appeared since the check is not replaced: the rename
                 // below refuses it.
                 if let Some(checked) = item.replaces
@@ -640,19 +640,20 @@ impl ServerFiles {
                     replaced.push(self.recycle(&at, checked)?);
                 }
                 move_new(&staged, &to)?;
-                Ok((at, ours))
+                Ok(at)
             })();
             match step {
-                Ok((at, ours)) => {
+                Ok(at) => {
+                    note_published(&mut copied, &to);
                     added.push(at.clone());
-                    placed.push((at, staged, to, ours, copied));
+                    placed.push((at, to, copied));
                 }
                 Err(error) => {
-                    // The new ones go back into the stage, the old ones out of
-                    // the bin.
+                    // The new ones are deleted, the old ones come out of the
+                    // bin.
                     let mut kept = Vec::new();
-                    for (at, staged, to, ours, copied) in placed.into_iter().rev() {
-                        if take_back(&to, &staged, ours, &copied).is_err() {
+                    for (at, to, copied) in placed.into_iter().rev() {
+                        if !take_back(&to, &copied) {
                             let name = at.name();
                             tracing::warn!(file = %name, "cannot take back an imported file");
                             kept.push(at.as_str().to_string());
@@ -811,11 +812,11 @@ impl ServerFiles {
             if !meta.is_dir() && held_by_another(&place.path) {
                 return Err(Error::InUse { name: name() });
             }
-            let id = identity(&place.path)?;
+            let stamp = stamp(&place.path)?;
             chosen.push(Chosen {
                 key: place.key,
                 at,
-                id,
+                stamp,
             });
         }
         // What is inside another chosen folder goes with it. Sorted, it follows
@@ -825,7 +826,7 @@ impl ServerFiles {
         Ok(chosen)
     }
 
-    fn refused(&self) -> MutexGuard<'_, HashMap<Vec<String>, Identity>> {
+    fn refused(&self) -> MutexGuard<'_, HashMap<Vec<String>, Stamp>> {
         // Each change is a single call, so a panic leaves the map whole.
         self.refused.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -985,6 +986,18 @@ impl ServerFiles {
             path: place.path.clone(),
             reason,
         })
+    }
+}
+
+/// NTFS gives what is renamed to a name the creation time of what had that name
+/// just before, as a replaced entry had. So the one of the entry at `to` is
+/// noted again, if it is still the one that was moved there.
+fn note_published(copied: &mut Copied, to: &Path) {
+    if let Some(noted) = copied.get_mut(Path::new(""))
+        && let Ok(now) = stamp(to)
+        && (now.id.0, now.id.1, now.file) == (noted.id.0, noted.id.1, noted.file)
+    {
+        *noted = now;
     }
 }
 

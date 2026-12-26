@@ -59,15 +59,6 @@ pub(super) fn needs_replacement(file: &File, reopened: bool) -> io::Result<bool>
 /// A file there may be open elsewhere if it is shared for deleting. Where the
 /// file system cannot do that, such a file makes this fail.
 pub(crate) fn rename(file: &File, to: &Path) -> io::Result<()> {
-    set_name(file, to, true)
-}
-
-/// Like `rename`, but never over something that is there.
-pub(crate) fn rename_new(file: &File, to: &Path) -> io::Result<()> {
-    set_name(file, to, false)
-}
-
-fn set_name(file: &File, to: &Path, replace: bool) -> io::Result<()> {
     let name = full_name(to)?;
     // The structure ends in an array of one, from which the name runs on.
     let size = size_of::<FILE_RENAME_INFO>() + size_of_val(name.as_slice());
@@ -86,18 +77,14 @@ fn set_name(file: &File, to: &Path, replace: bool) -> io::Result<()> {
     // SAFETY: `info` is the structure this class takes, filled in above, and
     // `buffer` outlives the call.
     let posix = unsafe {
-        (*info).Anonymous.Flags = FILE_RENAME_FLAG_POSIX_SEMANTICS
-            | if replace {
-                FILE_RENAME_FLAG_REPLACE_IF_EXISTS
-            } else {
-                0
-            };
+        (*info).Anonymous.Flags =
+            FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
         set(file, FileRenameInfoEx, info, size)
     };
     // SAFETY: the same structure, which the older class reads with a yes or no
     // where the newer one has flags.
     or_older(posix, || unsafe {
-        (*info).Anonymous.ReplaceIfExists = replace;
+        (*info).Anonymous.ReplaceIfExists = true;
         set(file, FileRenameInfo, info, size)
     })
 }

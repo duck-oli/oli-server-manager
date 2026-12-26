@@ -47,6 +47,10 @@ impl RecycleBin for WindowsBin {
 
 /// The item of `listed` that was moved from `was` between `since` and `until`,
 /// if it can be told for certain: exactly one that is not `known` from before.
+///
+/// It could still be an older one: when the same path was trashed twice within a
+/// second, and the newer item was removed from the bin in between. What an undo
+/// brings back then is still the user's own file from that place.
 pub(super) fn moved_item(
     listed: &[TrashItem],
     known: &HashSet<OsString>,

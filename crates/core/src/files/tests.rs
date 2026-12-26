@@ -1,11 +1,14 @@
-use std::fs::{File, OpenOptions};
+use std::fs::{File, FileTimes, OpenOptions};
 use std::io::ErrorKind;
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::{FileTimesExt, MetadataExt, OpenOptionsExt};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use tempfile::TempDir;
 use trash::TrashItem;
-use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_TEMPORARY, FILE_SHARE_READ};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES,
+};
 
 use super::bin::{now, refusal};
 use super::*;
@@ -987,11 +990,194 @@ fn what_others_put_into_an_import_is_not_taken_back() {
         "{result:?}"
     );
     assert_eq!(sandbox.names("server"), ["c", "joined", "written"]);
-    assert_eq!(sandbox.names("server/joined"), ["a.txt", "theirs.txt"]);
+    // Of the folder only what another put there is left.
+    assert_eq!(sandbox.names("server/joined"), ["theirs.txt"]);
     assert_eq!(
         sandbox.read("server/written").as_deref(),
         Some("written by another")
     );
+}
+
+#[test]
+fn what_replaced_something_is_taken_back_too() {
+    let sandbox = Sandbox::new();
+    sandbox.put("server/a", "old a");
+    sandbox.put("server/b/old.txt", "old b");
+    sandbox.put("server/c", "old c");
+    sandbox.put("from/a", "new");
+    sandbox.put("from/b/new.txt", "new");
+    sandbox.put("from/c", "new");
+    let files = sandbox.files(false);
+    sandbox.bin.refuse("c", Refused::InUse);
+    let sources = ["a", "b", "c"].map(|name| sandbox.tmp.path().join("from").join(name));
+    let result = files.import(&sources, &RelPath::root(), OnConflict::Replace);
+    assert!(matches!(&result, Err(Error::InUse { .. })), "{result:?}");
+    assert_eq!(sandbox.names("server"), ["a", "b", "c"]);
+    assert_eq!(sandbox.names("server/b"), ["old.txt"]);
+    assert_eq!(sandbox.read("server/a").as_deref(), Some("old a"));
+}
+
+#[test]
+fn what_took_the_place_of_a_published_piece_stays() {
+    let sandbox = Sandbox::new();
+    sandbox.put("server/c", "old c");
+    sandbox.put("from/pack/a.txt", "ours");
+    sandbox.put("from/pack/gone.txt", "ours");
+    sandbox.put("from/c", "new");
+    std::fs::create_dir(sandbox.tmp.path().join("from/pack/empty")).unwrap();
+    let read_only = sandbox.put("from/clean/deep/r.txt", "ours");
+    let mut marks = read_only.metadata().unwrap().permissions();
+    marks.set_readonly(true);
+    std::fs::set_permissions(&read_only, marks).unwrap();
+    let files = sandbox.files(false);
+    // Another folder in the place of the empty one, and a file of the same
+    // length and time in the place of a published file.
+    let pack = sandbox.dir.join("pack");
+    sandbox.bin.meanwhile("c", move || {
+        std::fs::remove_dir(pack.join("empty")).unwrap();
+        std::fs::create_dir(pack.join("empty")).unwrap();
+        let written = pack.join("a.txt").metadata().unwrap().modified().unwrap();
+        another_file(&pack.join("a.txt"), "them");
+        let file = File::options()
+            .write(true)
+            .open(pack.join("a.txt"))
+            .unwrap();
+        file.set_modified(written).unwrap();
+    });
+    sandbox.bin.refuse("c", Refused::InUse);
+    let sources = ["pack", "clean", "c"].map(|name| sandbox.tmp.path().join("from").join(name));
+    let result = files.import(&sources, &RelPath::root(), OnConflict::Replace);
+    assert!(
+        matches!(&result, Err(Error::NotTakenBack { names, .. }) if *names == ["pack"]),
+        "{result:?}"
+    );
+    assert_eq!(sandbox.names("server"), ["c", "pack"]);
+    assert_eq!(sandbox.names("server/pack"), ["a.txt", "empty"]);
+    assert_eq!(sandbox.read("server/pack/a.txt").as_deref(), Some("them"));
+}
+
+/// Changes only when a file or folder says it was made.
+fn made_earlier(path: &Path) {
+    let opened = OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .unwrap();
+    let earlier = SystemTime::now() - Duration::from_secs(86_400);
+    opened
+        .set_times(FileTimes::new().set_created(earlier))
+        .unwrap();
+}
+
+#[test]
+fn a_file_that_changed_since_the_refusal_is_not_deleted_for_good() {
+    let sandbox = Sandbox::new();
+    let files = sandbox.files(false);
+    let grow = |path: &Path| std::fs::write(path, "written since").unwrap();
+    let rewrite = |path: &Path| {
+        let file = File::options().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+    };
+    let changes: [&dyn Fn(&Path); 3] = [&grow, &rewrite, &made_earlier];
+    for (at, change) in changes.into_iter().enumerate() {
+        let name = format!("f{at}");
+        let path = sandbox.put(&format!("server/{name}"), "asked");
+        refused(&sandbox, &files, &name);
+        change(&path);
+        not_refused(files.delete_for_good(&[rel(&name)], true), &name);
+        assert!(path.exists(), "{name}");
+    }
+
+    // Also when it changes between the checks and the deletion.
+    let path = sandbox.put("server/late", "asked");
+    refused(&sandbox, &files, "late");
+    let result = files.delete_for_good_with(&[rel("late")], true, || grow(&path));
+    assert!(
+        matches!(&result, Err(Error::NotDeleted { source, .. }) if matches!(**source, Error::Changed { .. })),
+        "{result:?}"
+    );
+    assert_eq!(
+        sandbox.read("server/late").as_deref(),
+        Some("written since")
+    );
+
+    // A folder is the one that was made then.
+    let path = sandbox.put("server/folder/a", "x");
+    refused(&sandbox, &files, "folder");
+    made_earlier(path.parent().unwrap());
+    not_refused(files.delete_for_good(&[rel("folder")], true), "folder");
+    assert!(path.exists());
+}
+
+/// The server folder inside a folder of its own.
+fn nested() -> Sandbox {
+    let mut sandbox = Sandbox::new();
+    std::fs::remove_dir(&sandbox.dir).unwrap();
+    sandbox.dir = sandbox.tmp.path().join("outer").join("server");
+    std::fs::create_dir_all(&sandbox.dir).unwrap();
+    sandbox
+}
+
+#[test]
+fn a_parent_that_became_a_link_to_the_same_folder_is_refused() {
+    let sandbox = nested();
+    sandbox.put("outer/server/a.txt", "a");
+    let files = sandbox.files(false);
+    let read = files.read_text(&rel("a.txt")).unwrap();
+    let outer = sandbox.tmp.path().join("outer");
+    std::fs::rename(&outer, sandbox.tmp.path().join("aside")).unwrap();
+    sandbox.junction("outer", "aside");
+    root_changed(files.list(&RelPath::root()));
+    root_changed(files.read_text(&rel("a.txt")));
+    root_changed(files.write_text(&rel("a.txt"), &read, "mine"));
+    root_changed(files.create_dir(&rel("new")));
+    root_changed(files.trash(&[rel("a.txt")], true));
+    assert!(files.search("a", 10).is_empty());
+    assert_eq!(sandbox.names("aside/server"), ["a.txt"]);
+    assert_eq!(sandbox.read("aside/server/a.txt").as_deref(), Some("a"));
+}
+
+#[test]
+fn a_parent_of_a_held_server_folder_cannot_be_renamed() {
+    let sandbox = nested();
+    let files = sandbox.files(false);
+    let entered = files.enter().unwrap();
+    let outer = sandbox.tmp.path().join("outer");
+    let aside = sandbox.tmp.path().join("aside");
+    assert!(std::fs::rename(&outer, &aside).is_err());
+    drop(entered);
+    std::fs::rename(&outer, &aside).unwrap();
+}
+
+#[test]
+fn a_short_level_name_counts_as_the_long_one() {
+    let sandbox = Sandbox::new();
+    sandbox.put("server/Maps Folder/main/a.txt", "x");
+    sandbox.put("server/Maps Folder/main_nether/a.txt", "x");
+    // Where the drive makes no short names there is nothing to try.
+    if !sandbox.dir.join("MAPSFO~1").is_dir() {
+        return;
+    }
+    let properties = |name: &str| {
+        sandbox.put("server/server.properties", &format!("level-name={name}\n"));
+    };
+    let locked = |files: &ServerFiles| {
+        for path in ["Maps Folder", "Maps Folder/main", "Maps Folder/main_nether"] {
+            let result = files.trash(&[rel(path)], true);
+            assert!(
+                matches!(result, Err(Error::Locked { .. })),
+                "{path}: {result:?}"
+            );
+        }
+        assert_eq!(sandbox.bin.held().asked, 0);
+    };
+    // As the settings name it.
+    properties("MAPSFO~1/main");
+    locked(&sandbox.files(true));
+    // As the running server was started with it.
+    properties("other");
+    locked(&sandbox.files(true).with_world("MAPSFO~1/main"));
 }
 
 #[test]
