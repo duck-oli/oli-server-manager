@@ -2,6 +2,7 @@
 //! of the ones that belong to servers.
 
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::Child;
@@ -101,9 +102,13 @@ impl Process {
         self.wait(Some(Duration::ZERO))
     }
 
-    /// Whether this very process listens at the port, at whatever address.
-    pub(super) fn listens_at(&self, port: u16) -> bool {
-        listeners().contains(&(port, self.pid))
+    /// Whether this very process listens so that `address` reaches it.
+    pub(super) fn listens_at(&self, address: SocketAddr) -> bool {
+        listeners().iter().any(|(listener, pid)| {
+            *pid == self.pid
+                && listener.port() == address.port()
+                && serves(listener.ip(), address.ip())
+        })
     }
 
     /// The code it ended with.
@@ -133,18 +138,36 @@ impl Process {
     }
 }
 
-/// The TCP ports something listens at, with the process that does.
-fn listeners() -> Vec<(u16, u32)> {
+/// Whether someone who listens at `listener` serves a server's address `wanted`.
+fn serves(listener: IpAddr, wanted: IpAddr) -> bool {
+    // An address of the old family can be written as one of the new.
+    let (listener, wanted) = (listener.to_canonical(), wanted.to_canonical());
+    listener == wanted
+        // Java listens there for both families.
+        || listener == Ipv6Addr::UNSPECIFIED
+        || (listener == Ipv4Addr::UNSPECIFIED && wanted.is_ipv4())
+}
+
+/// Where something listens for TCP, with the process that does.
+fn listeners() -> Vec<(SocketAddr, u32)> {
     const V4: usize = size_of::<MIB_TCPROW_OWNER_PID>() / 4;
     const V6: usize = size_of::<MIB_TCP6ROW_OWNER_PID>() / 4;
-    // The rows are made of numbers of four bytes: here are the places of the port
-    // and the process among them.
-    let v4 = listener_rows::<V4>(AF_INET).into_iter();
-    let v6 = listener_rows::<V6>(AF_INET6).into_iter();
-    v4.map(|row| (row[2], row[5]))
-        .chain(v6.map(|row| (row[5], row[13])))
-        // In the byte order of the network, in the lower half.
-        .map(|(port, pid)| (u16::from_be(port as u16), pid))
+    // The rows are made of numbers of four bytes: here are the places of the
+    // address, the port and the process among them.
+    let v4 = listener_rows::<V4>(AF_INET).into_iter().map(|row| {
+        let ip = Ipv4Addr::from(row[1].to_ne_bytes());
+        (IpAddr::from(ip), row[2], row[5])
+    });
+    let v6 = listener_rows::<V6>(AF_INET6).into_iter().map(|row| {
+        let mut ip = [0; 16];
+        for (bytes, number) in ip.chunks_mut(4).zip(row) {
+            bytes.copy_from_slice(&number.to_ne_bytes());
+        }
+        (IpAddr::from(ip), row[5], row[13])
+    });
+    v4.chain(v6)
+        // The port is in the byte order of the network, in the lower half.
+        .map(|(ip, port, pid)| ((ip, u16::from_be(port as u16)).into(), pid))
         .collect()
 }
 
@@ -241,26 +264,20 @@ impl Records {
     }
 
     /// Whether a process that still runs is recorded for this server, or in a
-    /// folder that is, holds or lies in `dir`.
-    pub(crate) fn hold(&self, id: &str, dir: &Path) -> bool {
-        self.alive().iter().any(|record| {
+    /// folder that is, holds or lies in `dir`. An error if that cannot be told.
+    pub(crate) fn hold(&self, id: &str, dir: &Path) -> Result<bool> {
+        Ok(self.alive()?.iter().any(|record| {
             let known = !record.dir.as_os_str().is_empty();
             record.server_id == id || (known && folders_meet(&record.dir, dir))
-        })
+        }))
     }
 
     /// The recorded processes that still run.
-    pub(super) fn alive(&self) -> Vec<Record> {
+    pub(super) fn alive(&self) -> Result<Vec<Record>> {
         let _mine = self.lock();
-        let mut records = self.read().unwrap_or_else(|error| {
-            warn(
-                &error,
-                "cannot read run.json, so no server is known to be left",
-            );
-            Vec::new()
-        });
+        let mut records = self.read()?;
         records.retain(Record::is_alive);
-        records
+        Ok(records)
     }
 
     /// Writes the file with what it holds and the processes started now. Fails if
@@ -351,6 +368,10 @@ pub(super) fn warn(error: &Error, what: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::TcpListener;
+    use std::process::{Command, Stdio};
+
     use super::*;
 
     #[test]
@@ -379,12 +400,69 @@ mod tests {
     fn a_listener_is_known_by_its_process() {
         let process = Process::open(std::process::id(), false).unwrap().unwrap();
         for address in ["127.0.0.1:0", "[::1]:0"] {
-            let listener = std::net::TcpListener::bind(address).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            assert!(process.listens_at(port), "{address}");
-            let other = listeners().into_iter().find(|(_, pid)| *pid != process.pid);
-            // Windows itself always listens somewhere.
-            assert!(!process.listens_at(other.unwrap().0));
+            let listener = TcpListener::bind(address).unwrap();
+            let mut address = listener.local_addr().unwrap();
+            assert!(process.listens_at(address), "{address}");
+            address.set_ip("127.0.0.2".parse().unwrap());
+            assert!(!process.listens_at(address), "{address}");
+        }
+
+        // This program again, for the test below only.
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "run::process::tests::listens_for_another_test"])
+            .arg("--nocapture")
+            .env(LISTEN, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // It ends when this is dropped, also when this test fails.
+        let stdin = child.stdin.take();
+        let printed = BufReader::new(child.stdout.take().unwrap()).lines();
+        let address: SocketAddr = printed
+            .map(|line| line.unwrap())
+            .find_map(|line| Some(line.split_once("listens at ")?.1.parse().unwrap()))
+            .unwrap();
+        let other = Process::open(child.id(), false).unwrap().unwrap();
+        assert!(other.listens_at(address));
+        assert!(!process.listens_at(address));
+        drop(stdin);
+        child.wait().unwrap();
+    }
+
+    const LISTEN: &str = "MCSM_TEST_LISTEN";
+
+    /// The other process of the test above. By itself this does nothing.
+    #[test]
+    fn listens_for_another_test() {
+        if std::env::var_os(LISTEN).is_none() {
+            return;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        println!("listens at {}", listener.local_addr().unwrap());
+        let _ = std::io::stdin().read(&mut [0]);
+    }
+
+    #[test]
+    fn a_listener_has_to_serve_the_address() {
+        for (listener, wanted, expected) in [
+            ("127.0.0.1", "127.0.0.1", true),
+            ("127.0.0.1", "127.0.0.2", false),
+            ("127.0.0.1", "0.0.0.0", false),
+            ("0.0.0.0", "0.0.0.0", true),
+            ("0.0.0.0", "127.0.0.1", true),
+            ("0.0.0.0", "::1", false),
+            ("0.0.0.0", "::", false),
+            // As Java listens.
+            ("::", "0.0.0.0", true),
+            ("::", "127.0.0.1", true),
+            ("::", "::1", true),
+            ("::ffff:127.0.0.1", "127.0.0.1", true),
+            ("::1", "::", false),
+            ("::1", "0.0.0.0", false),
+        ] {
+            let served = serves(listener.parse().unwrap(), wanted.parse().unwrap());
+            assert_eq!(served, expected, "{listener} for {wanted}");
         }
     }
 
@@ -403,21 +481,25 @@ mod tests {
         records.add(mine.clone()).unwrap();
         assert_eq!(records.read().unwrap(), std::slice::from_ref(&mine));
         // Its folder is held, with those around it and in it, and no other.
-        assert!(records.hold("a", Path::new("C:/elsewhere")));
+        assert!(records.hold("a", Path::new("C:/elsewhere")).unwrap());
         for held in [
             dir.path(),
             dir.path().parent().unwrap(),
             &dir.path().join("x"),
         ] {
-            assert!(records.hold("b", held));
+            assert!(records.hold("b", held).unwrap());
         }
-        assert!(!records.hold("b", Path::new("C:/elsewhere")));
+        assert!(!records.hold("b", Path::new("C:/elsewhere")).unwrap());
         // A damaged file does not stay in the way, and loses nothing of ours.
         std::fs::write(&file, "{").unwrap();
-        assert_eq!(records.alive(), []);
+        assert_eq!(records.alive().unwrap(), []);
         records.save().unwrap();
-        assert_eq!(records.alive(), std::slice::from_ref(&mine));
+        assert_eq!(records.alive().unwrap(), std::slice::from_ref(&mine));
         records.remove(&mine);
         assert!(!file.exists());
+        // One that cannot be read says nothing, and is not empty for that.
+        std::fs::create_dir(&file).unwrap();
+        let unknown = records.hold("a", dir.path());
+        assert!(matches!(unknown, Err(Error::Io { .. })), "{unknown:?}");
     }
 }

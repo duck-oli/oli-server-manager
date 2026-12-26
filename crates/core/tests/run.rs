@@ -1,7 +1,7 @@
 //! Running servers. In place of Java runs `examples/fake_server.rs`: no real
 //! server is ever started.
 
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
@@ -517,6 +517,26 @@ async fn the_port_of_another_program_does_not_mean_running() {
 }
 
 #[tokio::test]
+async fn another_address_of_the_server_does_not_mean_running() {
+    let world = World::new().await;
+    let port = free_port();
+    // It listens at 127.0.0.1.
+    let dir = world.add_with("a", &format!("--silent --port {port}"), port);
+    let settings = format!("server-ip=127.0.0.2\nserver-port={port}\n");
+    std::fs::write(dir.join("server.properties"), settings).unwrap();
+    world.start("a").await.unwrap();
+    let start = Instant::now();
+    let listens = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    while TcpStream::connect_timeout(&listens, Duration::from_millis(100)).is_err() {
+        assert!(start.elapsed() < PATIENCE, "it does not listen");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let state = world.now("a");
+    assert!(matches!(state, RunState::Starting { .. }), "{state:?}");
+}
+
+#[tokio::test]
 async fn a_chat_message_does_not_mean_running() {
     let world = World::new().await;
     let chat = "[12:00:00] [Server thread/INFO]: <홍길동> Done (1s)! For help";
@@ -851,7 +871,8 @@ async fn a_stop_overtakes_commands_that_wait() {
 
 #[tokio::test]
 async fn a_server_that_closed_its_input_says_so() {
-    let world = World::with_stop_limit(Duration::from_millis(100)).await;
+    // Long after this test has given up.
+    let world = World::with_stop_limit(20 * PATIENCE).await;
     world.add("a", "--close-input");
     world.run("a").await;
     world
@@ -866,7 +887,7 @@ async fn a_server_that_closed_its_input_says_so() {
     };
     assert!(matches!(refused, Error::ConsoleClosed(_)), "{refused:?}");
 
-    // The user learns that this does not end it, and can.
+    // The user learns at once that this does not end it, and can.
     let supervisor = world.supervisor.clone();
     let stopping = tokio::spawn(async move { supervisor.stop("a").await });
     world
@@ -877,6 +898,64 @@ async fn a_server_that_closed_its_input_says_so() {
     world.supervisor.kill("a").unwrap();
     stopping.await.unwrap().unwrap();
     assert_eq!(world.now("a"), RunState::Stopped);
+}
+
+#[tokio::test]
+async fn a_stop_is_overdue_as_soon_as_nothing_can_be_typed() {
+    let world = World::with_stop_limit(20 * PATIENCE).await;
+    world.add("a", "--close-on-stop");
+    world.run("a").await;
+    let supervisor = world.supervisor.clone();
+    let stopping = tokio::spawn(async move { supervisor.stop_all().await });
+    world
+        .line("a", "[12:00:00] [Server thread/INFO]: closed")
+        .await;
+    // It was told, and may still do it.
+    let state = world.now("a");
+    assert!(
+        matches!(state, RunState::Stopping { overdue: false, .. }),
+        "{state:?}"
+    );
+
+    let start = Instant::now();
+    while world.supervisor.send("a", "list").is_ok() {
+        assert!(start.elapsed() < PATIENCE, "it was never told");
+    }
+    world
+        .until("a", |state| {
+            matches!(state, RunState::Stopping { overdue: true, .. })
+        })
+        .await;
+    assert!(!stopping.is_finished());
+    world.supervisor.kill("a").unwrap();
+    stopping.await.unwrap();
+}
+
+/// What is typed into a pipe that a program left behind holds and never reads.
+#[tokio::test]
+async fn a_write_that_hangs_ends_with_the_server() {
+    let world = World::new().await;
+    let dir = world.add("a", "");
+    world.run("a").await;
+    world.supervisor.send("a", "leave").unwrap();
+    file(&dir.join("left")).await;
+    world.supervisor.send("a", "exit-when go").unwrap();
+    // Each is more than the pipe holds, so the first one hangs.
+    let long = "x".repeat(60_000);
+    let mut sent = 0;
+    while world.supervisor.send("a", &long).is_ok() {
+        sent += 1;
+        assert!(sent < 1000, "there is no limit");
+    }
+    std::fs::write(dir.join("go"), "").unwrap();
+    world.until("a", |state| *state == RunState::Stopped).await;
+    // The write was broken off, and did not wait for the other program to read.
+    std::fs::write(dir.join("speak"), "").unwrap();
+    file(&dir.join("spoke")).await;
+    let spoke = std::fs::read_to_string(dir.join("spoke")).unwrap();
+    // Windows leaves a part of such a write in the pipe or nothing.
+    let typed = spoke.strip_prefix("closed closed ").unwrap();
+    assert!(["cut", "nothing"].contains(&typed), "{spoke}");
 }
 
 /// A program the server started has its console too.
@@ -897,7 +976,7 @@ async fn a_program_left_behind_does_not_keep_the_pipes() {
     std::fs::write(dir.join("speak"), "").unwrap();
     file(&dir.join("spoke")).await;
     let spoke = std::fs::read_to_string(dir.join("spoke")).unwrap();
-    assert_eq!(spoke, "closed closed");
+    assert_eq!(spoke, "closed closed nothing");
 }
 
 #[tokio::test]
@@ -1571,6 +1650,71 @@ async fn a_damaged_record_is_kept_aside() {
         let kept = std::fs::read_to_string(world.paths.state.join(name));
         assert_eq!(kept.unwrap(), text);
     }
+}
+
+#[tokio::test]
+async fn a_record_that_cannot_be_read_is_not_taken_for_empty() {
+    let world = World::new().await;
+    world.add("a", "");
+    std::fs::create_dir(world.run_json()).unwrap();
+    let store = &world.ctx.store;
+    let unreadable = |result: Result<()>| {
+        assert!(matches!(result, Err(Error::Io { .. })), "{result:?}");
+    };
+    unreadable(store.forget("a"));
+    unreadable(store.trash("a"));
+    unreadable(store.add(&world.paths.servers.join("b"), &config("b", "")));
+    assert!(!world.paths.servers.join("b").exists());
+    std::fs::remove_dir(world.run_json()).unwrap();
+    store.forget("a").unwrap();
+}
+
+#[tokio::test]
+async fn the_folder_of_an_orphan_is_not_listed_again() {
+    let mut world = World::new().await;
+    let dir = world.add("a", "");
+    world.run("a").await;
+    std::fs::write(world.paths.state.join("servers.json"), "[]").unwrap();
+    std::fs::remove_file(dir.join("server.json")).unwrap();
+    world.start_app_anew();
+    let add = |dir: &Path| world.ctx.store.add(dir, &config("b", ""));
+    for near in [&dir, &dir.join("in it"), dir.parent().unwrap()] {
+        let refused = add(near);
+        assert!(
+            matches!(refused, Err(Error::AlreadyRunning(_))),
+            "{refused:?}"
+        );
+        assert!(!near.join("server.json").exists());
+    }
+    assert!(!dir.join("in it").exists());
+
+    std::fs::write(dir.join("end-of-test"), "").unwrap();
+    gone(&world).await;
+    add(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn an_orphan_that_ends_meanwhile_is_ended() {
+    let mut world = World::new().await;
+    let dir = world.add("a", "");
+    world.run("a").await;
+    world.start_app_anew();
+    let exe = java_exe(&world.paths);
+    // Between the look at the process and the one at the record.
+    let end_it = move |step| {
+        if step == Step::OrphanFound {
+            std::fs::write(dir.join("end-of-test"), "").unwrap();
+            let start = Instant::now();
+            while std::fs::OpenOptions::new().write(true).open(&exe).is_err() {
+                assert!(start.elapsed() < PATIENCE, "it still runs");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    };
+    let new = supervisor(&world.ctx, PATIENCE, &world.free_mb, Arc::new(end_it));
+    world.supervisor = new;
+    let orphan = world.supervisor.orphans().remove(0);
+    world.supervisor.kill_orphan(&orphan).unwrap();
 }
 
 #[tokio::test]

@@ -27,7 +27,7 @@ use crate::model::{JavaChoice, Server};
 use crate::{CoreCtx, Error, Result};
 
 use preflight::{Inspected, can_start_in, inspect, is_free};
-use process::{Process, time};
+use process::{Process, time, warn};
 use slot::{Claim, Preparation, Shared, Slot};
 
 pub(crate) use args::{base_options, launch_args};
@@ -52,8 +52,8 @@ pub enum RunState {
     },
     Stopping {
         since: SystemTime,
-        /// It takes longer than it should. The server is left to go on, and the
-        /// user may `kill` it.
+        /// It takes longer than it should, or nothing can be typed to the server
+        /// any more. It is left to go on, and the user may `kill` it.
         overdue: bool,
     },
     Crashed {
@@ -100,6 +100,8 @@ pub enum Step {
     Preparing,
     /// All is checked, and the process is about to be made.
     Launching,
+    /// A process was found to be the orphan that is to be ended.
+    OrphanFound,
     /// The process has ended, and the state does not say so yet.
     Ended,
 }
@@ -163,6 +165,9 @@ impl Supervisor {
 
     /// Tells a server to stop and returns when its process has ended, however long
     /// that takes. Letting go of this changes nothing for the server.
+    ///
+    /// A server that has closed its input cannot be told. This waits all the same,
+    /// and the state is `overdue` at once: only `kill` helps then.
     pub async fn stop(&self, id: &str) -> Result<()> {
         self.slot(id).stop().await;
         Ok(())
@@ -228,8 +233,15 @@ impl Supervisor {
     /// The servers that were left running when the app went away without stopping
     /// them.
     pub fn orphans(&self) -> Vec<Orphan> {
-        let left = self.shared.records.alive().into_iter();
-        left.filter(|record| !self.watches(record.pid, record.started))
+        let left = self.shared.records.alive().unwrap_or_else(|error| {
+            warn(
+                &error,
+                "cannot read run.json, so no server is known to be left",
+            );
+            Vec::new()
+        });
+        left.into_iter()
+            .filter(|record| !self.watches(record.pid, record.started))
             .map(|record| Orphan {
                 started: time(record.started),
                 server_id: record.server_id,
@@ -253,11 +265,17 @@ impl Supervisor {
         if time(started) != o.started || process.has_ended() {
             return Ok(());
         }
+        (self.shared.on_step)(Step::OrphanFound);
         // The handle is open, so number and start time stay this process's.
         if self.watches(o.pid, started) {
             return Err(Error::AlreadyRunning(o.server_id.clone()));
         }
         let records = self.shared.records.alive();
+        // One that ended since is not among them, and that is all that was wanted.
+        if process.has_ended() {
+            return Ok(());
+        }
+        let records = records?;
         let Some(record) = records
             .iter()
             .find(|record| record.is_process(o.pid, started) && record.server_id == o.server_id)

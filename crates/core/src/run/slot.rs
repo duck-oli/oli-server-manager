@@ -40,6 +40,8 @@ const RECORD_POLL: Duration = Duration::from_secs(1);
 /// How long a command is waited for. It is written at once unless the server does
 /// not read.
 const WRITE_WAIT: Duration = Duration::from_millis(50);
+/// How long a server that closed its input is given to turn out to be ending.
+const ENDING_WAIT: Duration = Duration::from_millis(250);
 /// How long the last lines of a server that ended are waited for. Only a program
 /// it left behind can keep them from ending.
 const DRAIN_LIMIT: Duration = Duration::from_secs(2);
@@ -127,6 +129,8 @@ struct Live {
     asked: Option<Instant>,
     /// Whether that was with `stop`, which every server knows.
     told: bool,
+    /// Whether nothing can be typed to it any more.
+    deaf: bool,
     killed: bool,
     ignore_low_memory: bool,
     _reservation: Option<Reservation<Arc<Store>>>,
@@ -247,9 +251,35 @@ impl Slot {
         live.asked = Some(Instant::now());
         self.set(RunState::Stopping {
             since: SystemTime::now(),
-            overdue: false,
+            overdue: live.deaf,
         });
         true
+    }
+
+    /// Writes what is typed to the server until it has ended. If it closes its
+    /// input before, a stop does not reach it, or may not have.
+    fn write(&self, pipe: PipeWriter, process: &Arc<Process>, commands: &Commands) {
+        commands.write_to(pipe);
+        // One that is ending closes its input a moment before it has ended.
+        if process.wait(Some(ENDING_WAIT)) {
+            return;
+        }
+        let mut phase = self.lock();
+        let Phase::Live(live) = &mut *phase else {
+            return;
+        };
+        if !Arc::ptr_eq(&live.process, process) {
+            return;
+        }
+        live.deaf = true;
+        tracing::warn!(server = %self.id, "the server has closed its input");
+        let state = self.state.borrow().clone();
+        if let RunState::Stopping { since, .. } = state {
+            self.set(RunState::Stopping {
+                since,
+                overdue: true,
+            });
+        }
     }
 
     /// The lock on the phase has to be held.
@@ -348,7 +378,7 @@ impl Slot {
                 (RunState::Starting { .. }, _, Some(address)) => {
                     if now >= next_look {
                         drop(phase);
-                        if process.listens_at(address.port()) {
+                        if process.listens_at(address) {
                             self.ready(process);
                         }
                         next_look = Instant::now() + PORT_POLL;
@@ -531,7 +561,10 @@ impl Preparation {
             .stdout(stdout)
             .stderr(stderr);
         let typed = commands.clone();
-        let (writer, writing) = waiting(id, move |pipe: PipeWriter| typed.write_to(pipe))?;
+        let writer = slot.clone();
+        let (writer, writing) = waiting(id, move |(pipe, process): (PipeWriter, _)| {
+            writer.write(pipe, &process, &typed);
+        })?;
         let read = |reading: mpsc::Sender<()>| {
             let (slot, over) = (slot.clone(), over.clone());
             waiting(id, move |(pipe, process): (PipeReader, _)| {
@@ -574,7 +607,7 @@ impl Preparation {
             recorded = false;
         }
         // The threads are there and wait, so none of these can be refused.
-        let _ = writer.send(keyboard);
+        let _ = writer.send((keyboard, process.clone()));
         let _ = out.send((screen, process.clone()));
         let _ = err.send((errors, process.clone()));
         let _ = timer.send(process.clone());
@@ -596,6 +629,7 @@ impl Preparation {
             ended,
             asked: None,
             told: false,
+            deaf: false,
             killed: false,
             ignore_low_memory,
             _reservation: self.reservation.take(),

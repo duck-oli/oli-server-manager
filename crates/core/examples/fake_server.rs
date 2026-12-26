@@ -16,6 +16,7 @@
 //! - `--no-slash` does not know `/stop`, which it takes for `stop` otherwise.
 //! - `--read-when <file>` waits for a file before it reads its console.
 //! - `--close-input` closes its console and goes on.
+//! - `--close-on-stop` closes its console when told to stop, and goes on.
 //! - `--stop-code <code>` ends with this code when told to stop.
 //!
 //! On its console, besides `stop`:
@@ -27,7 +28,8 @@
 //! - `args` prints its arguments, one a line.
 //! - `leave` starts a program that keeps the console open and prints nothing. It is
 //!   there once there is a file `left`. When a file `speak` appears it tries the
-//!   console and writes to `spoke` what came of it.
+//!   console and writes to `spoke` what came of it, once no more can be typed.
+//! - `exit-when <file>` reads no more and ends with code 0 once there is a file.
 //! - `report` leaves a crash report, `exit <code>` ends.
 //!
 //! In the current folder it writes to `runs.txt` when it starts and ends. It ends
@@ -97,18 +99,14 @@ fn main() {
         wait_for(&file);
     }
     if has("--close-input") {
-        // SAFETY: nothing reads from it any more.
-        drop(unsafe { OwnedHandle::from_raw_handle(std::io::stdin().as_raw_handle()) });
-        info("closed");
-        loop {
-            std::thread::sleep(LIFETIME);
-        }
+        close_input();
     }
     for line in std::io::stdin().lock().lines() {
         let line = line.unwrap();
         let (verb, what) = line.split_once(' ').unwrap_or((&line, ""));
         match verb {
             "/stop" if has("--no-slash") => info("Unknown command"),
+            "stop" if has("--close-on-stop") => close_input(),
             "stop" | "/stop" if has("--ignore-stop") => info("no"),
             "stop" | "/stop" => {
                 info("Stopping the server");
@@ -132,6 +130,10 @@ fn main() {
             "leave" => {
                 leave();
                 wait_for("left");
+            }
+            "exit-when" => {
+                wait_for(what);
+                end(0);
             }
             "report" => report(),
             "exit" => end(what.parse().unwrap()),
@@ -160,11 +162,27 @@ fn left_behind() -> ! {
     };
     let out = tried(Box::new(std::io::stdout()));
     let err = tried(Box::new(std::io::stderr()));
-    std::fs::write("spoke.tmp", format!("{out} {err}")).unwrap();
     // Waits for good if the other end is still there.
-    let _ = std::io::stdin().read(&mut [0]);
+    let mut left = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut left);
+    // Reading would let a write that hangs go on, and then its line gets whole.
+    let typed = match left.last() {
+        None => "nothing",
+        Some(b'\n') => "whole",
+        Some(_) => "cut",
+    };
+    std::fs::write("spoke.tmp", format!("{out} {err} {typed}")).unwrap();
     std::fs::rename("spoke.tmp", "spoke").unwrap();
     exit(0)
+}
+
+fn close_input() -> ! {
+    // SAFETY: nothing reads from it any more.
+    drop(unsafe { OwnedHandle::from_raw_handle(std::io::stdin().as_raw_handle()) });
+    info("closed");
+    loop {
+        std::thread::sleep(LIFETIME);
+    }
 }
 
 fn wait_for(file: &str) {

@@ -210,6 +210,7 @@ impl Store {
         let dir = simplified(std::fs::canonicalize(&dir).map_err(io_error(&dir))?);
 
         check_folder(&state.entries, &dir)?;
+        self.check_left(&config.id, &dir)?;
 
         let file = dir.join(SERVER_FILE);
         match std::fs::symlink_metadata(&file) {
@@ -244,6 +245,7 @@ impl Store {
             return Err(Error::AlreadyListed(config.id));
         }
         check_folder(&state.entries, &dir)?;
+        self.check_left(&config.id, &dir)?;
         let mut entries = state.entries.clone();
         entries.push(Entry {
             id: config.id.clone(),
@@ -303,7 +305,8 @@ impl Store {
     pub fn forget(&self, id: &str) -> Result<()> {
         let mut state = self.lock();
         let index = state.idle(id)?;
-        self.check_left(&state.entries[index])?;
+        let Entry { id, dir } = &state.entries[index];
+        self.check_left(id, dir)?;
         self.unlist(&mut state, index)
     }
 
@@ -342,7 +345,7 @@ impl Store {
     ) -> Result<(Entry, Reservation<S>)> {
         let mut state = store.lock();
         let entry = state.idle(id).map(|index| state.entries[index].clone())?;
-        store.check_left(&entry)?;
+        store.check_left(&entry.id, &entry.dir)?;
         state.busy.insert(id.to_string(), what);
         drop(state);
         let id = id.to_string();
@@ -351,9 +354,9 @@ impl Store {
 
     /// Refuses a server that an earlier run of the app started and that still
     /// runs, and one whose folder such a server is in.
-    fn check_left(&self, entry: &Entry) -> Result<()> {
-        if self.records.hold(&entry.id, &entry.dir) {
-            return Err(Error::AlreadyRunning(entry.id.clone()));
+    fn check_left(&self, id: &str, dir: &Path) -> Result<()> {
+        if self.records.hold(id, dir)? {
+            return Err(Error::AlreadyRunning(id.to_string()));
         }
         Ok(())
     }
