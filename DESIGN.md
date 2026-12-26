@@ -68,7 +68,7 @@
 
 - Lucide 한 가지만 쓴다. 메뉴 18, 버튼 16, 선 굵기 1.75.
 - 메뉴에는 항상 아이콘과 글자를 함께 둔다. 접었을 때만 아이콘만 남고, 마우스를 올리면 이름이 나온다.
-- 정해진 짝: 현황 `layout-dashboard`, 성능 `activity`, 파일 `folder`, 다운로드 `download`, 설정 `sliders-horizontal`, 콘텐츠 `package`, 백업 `archive`, 예약 `calendar-clock`, 연결 `globe`, 앱 설정 `settings`.
+- 정해진 짝: 현황 `layout-dashboard`, 성능 `activity`, 파일 `folder`, 다운로드 `download`, 설정 `sliders-horizontal`, 콘텐츠 `package`, 런처 `rocket`, 백업 `archive`, 예약 `calendar-clock`, 연결 `globe`, 앱 설정 `settings`.
 
 ## 간격과 모양
 
