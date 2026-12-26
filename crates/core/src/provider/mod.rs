@@ -130,7 +130,7 @@ pub fn default_build(builds: &[Build]) -> &Build {
 // What the providers share. Answers come from outside: whatever of them ends up
 // in an address, a file name or a checksum is checked first.
 
-fn bad_answer(url: &str, reason: impl ToString) -> Error {
+pub(crate) fn bad_answer(url: &str, reason: impl ToString) -> Error {
     Error::BadAnswer {
         url: url.to_string(),
         reason: reason.to_string(),
@@ -215,7 +215,7 @@ fn is_url_segment(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
-fn file_name(url: &str, name: String) -> Result<String> {
+pub(crate) fn file_name(url: &str, name: String) -> Result<String> {
     if is_file_name(&name) {
         Ok(name)
     } else {
@@ -224,7 +224,7 @@ fn file_name(url: &str, name: String) -> Result<String> {
 }
 
 /// A checksum of `digits` hex digits.
-fn checksum(url: &str, hex: String, digits: usize) -> Result<String> {
+pub(crate) fn checksum(url: &str, hex: String, digits: usize) -> Result<String> {
     if hex.len() == digits && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         Ok(hex)
     } else {
@@ -234,7 +234,7 @@ fn checksum(url: &str, hex: String, digits: usize) -> Result<String> {
 
 /// An address to go on to, which has to be an encrypted one that names a host
 /// and carries no sign-in.
-fn https(url: &str, address: String) -> Result<String> {
+pub(crate) fn https(url: &str, address: String) -> Result<String> {
     // The parser alone would take `https:host` too.
     let usable = address.starts_with("https://")
         && Url::parse(&address).is_ok_and(|parsed| {

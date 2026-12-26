@@ -1,0 +1,1099 @@
+//! Managed Java, against servers on this computer that answer like Mojang and
+//! Adoptium did on 2026-12-26. No test runs or looks for a Java of this PC.
+
+use std::io::{Cursor, Write};
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use mcsm_core::http::Http;
+use mcsm_core::java::{JavaHome, JavaNeed, JavaStore, mojang_component, parse_major, resolve};
+use mcsm_core::model::{JavaChoice, JavaVendor};
+use mcsm_core::paths::Paths;
+use mcsm_core::{Error, Result};
+use serde_json::{Value, json};
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use wiremock::matchers::{method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+use JavaNeed::{Build, Run};
+use JavaVendor::{Adoptium, Mojang};
+
+const ALL: &[u8] = include_bytes!("fixtures/java_mojang_all.json");
+const MANIFEST: &str = include_str!("fixtures/java_mojang_manifest.json");
+
+fn fixture(name: &str) -> Value {
+    let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+    serde_json::from_slice(&std::fs::read(&path).expect(&path)).expect(&path)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The publishers, a `JavaStore` that asks them and the folders it fills.
+struct World {
+    server: MockServer,
+    store: JavaStore,
+    http: Http,
+    paths: Paths,
+    dir: TempDir,
+}
+
+impl World {
+    async fn new() -> World {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let server = MockServer::start().await;
+        let store = JavaStore::new(&paths).with_sources(
+            &format!("{}/all.json", server.uri()),
+            &format!("{}/adoptium", server.uri()),
+        );
+        let http = Http::new(&paths)
+            .unwrap()
+            .with_retry_delays([Duration::ZERO; 3]);
+        World {
+            server,
+            store,
+            http,
+            paths,
+            dir,
+        }
+    }
+
+    async fn get(&self, at: &str, response: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(response)
+            .mount(&self.server)
+            .await;
+    }
+
+    async fn bytes(&self, at: &str, body: &[u8]) {
+        self.get(at, ResponseTemplate::new(200).set_body_bytes(body.to_vec()))
+            .await;
+    }
+
+    /// Serves Mojang's list, with `manifest` as the files of `component`.
+    async fn mojang(&self, component: &str, manifest: &[u8]) {
+        let mut all: Value = serde_json::from_slice(ALL).unwrap();
+        all["windows-x64"][component][0]["manifest"] = json!({
+            "url": format!("{}/manifest.json", self.server.uri()),
+            "sha1": hex(&Sha1::digest(manifest)),
+            "size": manifest.len(),
+        });
+        self.bytes("/all.json", all.to_string().as_bytes()).await;
+        self.bytes("/manifest.json", manifest).await;
+    }
+
+    /// The saved manifest, pointing here, with small files in place of the real
+    /// ones. The files are served, except that `broken` gets other bytes.
+    async fn mojang_files(&self, component: &str, broken: Option<&str>) {
+        let mut manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+        for (name, entry) in manifest["files"].as_object_mut().unwrap() {
+            if entry["type"] != "file" {
+                continue;
+            }
+            let body = format!("the file {name}").into_bytes();
+            let at = format!("/files/{name}");
+            entry["downloads"]["raw"] = self.raw(&at, &body);
+            match broken {
+                Some(broken) if broken == name => self.bytes(&at, b"something else").await,
+                _ => self.bytes(&at, &body).await,
+            }
+        }
+        self.mojang(component, manifest.to_string().as_bytes())
+            .await;
+    }
+
+    fn raw(&self, at: &str, body: &[u8]) -> Value {
+        json!({
+            "url": format!("{}{at}", self.server.uri()),
+            "sha1": hex(&Sha1::digest(body)),
+            "size": body.len(),
+        })
+    }
+
+    /// The saved answer `name`, with its package being `zip` here. The checksum
+    /// of the installer stays the real one, which matches nothing served.
+    fn asset(&self, name: &str, zip: &[u8]) -> Value {
+        let mut answer = fixture(&format!("java_adoptium_{name}.json"));
+        let binary = &mut answer[0]["binary"];
+        binary["package"]["link"] = json!(format!("{}/zip/{name}.zip", self.server.uri()));
+        binary["package"]["checksum"] = json!(hex(&Sha256::digest(zip)));
+        binary["package"]["size"] = json!(zip.len());
+        binary["installer"]["link"] = json!(format!("{}/msi/{name}.msi", self.server.uri()));
+        answer
+    }
+
+    /// What Adoptium answers when asked for `major` as a `jre` or `jdk`.
+    async fn assets(&self, major: u32, image: &str, answer: &Value) {
+        Mock::given(method("GET"))
+            .and(path(format!("/adoptium/v3/assets/latest/{major}/hotspot")))
+            .and(query_param("os", "windows"))
+            .and(query_param("architecture", "x64"))
+            .and(query_param("image_type", image))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&self.server)
+            .await;
+    }
+
+    /// Serves `zip` as the Adoptium package of `major` and `image`.
+    async fn adoptium(&self, major: u32, image: &str, zip: &[u8]) {
+        let name = format!("{major}_{image}");
+        self.assets(major, image, &self.asset(&name, zip)).await;
+        self.bytes(&format!("/zip/{name}.zip"), zip).await;
+    }
+
+    async fn ensure(&self, vendor: JavaVendor, major: u32, need: JavaNeed) -> Result<JavaHome> {
+        self.store
+            .ensure(
+                &self.http,
+                vendor,
+                major,
+                need,
+                &|_, _| {},
+                &CancellationToken::new(),
+            )
+            .await
+    }
+
+    /// The paths asked for so far.
+    async fn requests(&self) -> Vec<String> {
+        let requests = self.server.received_requests().await.unwrap();
+        requests.iter().map(|r| r.url.path().to_string()).collect()
+    }
+
+    async fn requests_for(&self, part: &str) -> usize {
+        let requests = self.requests().await;
+        requests.iter().filter(|path| path.contains(part)).count()
+    }
+
+    /// Returns once `count` requests had `part` in their path.
+    async fn wait_for(&self, part: &str, count: usize) {
+        for _ in 0..1000 {
+            if self.requests_for(part).await >= count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("never asked for {part} {count} times");
+    }
+
+    /// What lies in the Java folder.
+    fn java_folder(&self) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(&self.paths.java) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn java_exe(&self, folder: &str) -> PathBuf {
+        self.paths.java.join(folder).join("bin").join("java.exe")
+    }
+
+    /// Puts a `java.exe` where an installed one would be.
+    fn installed(&self, folder: &str) {
+        write(&self.java_exe(folder), b"installed");
+    }
+}
+
+fn write(path: &Path, body: &[u8]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, body).unwrap();
+}
+
+/// Every file under `dir`.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files_under(&path));
+        } else {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// A zip with these entries. A name that ends in `/` is a folder.
+fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default();
+    for (name, body) in entries {
+        if let Some(folder) = name.strip_suffix('/') {
+            zip.add_directory(folder, options).unwrap();
+        } else {
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(body).unwrap();
+        }
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// A Java as Adoptium packs it, in the folder `top`.
+fn java_zip(top: &str) -> Vec<u8> {
+    zip_of(&[
+        (&format!("{top}/"), b""),
+        (&format!("{top}/bin/"), b""),
+        (&format!("{top}/bin/java.exe"), b"a java"),
+        (&format!("{top}/release"), b"JAVA_VERSION"),
+    ])
+}
+
+/// What an `on` was told.
+type Report = (u64, Option<u64>);
+
+#[derive(Clone, Default)]
+struct Reports(Arc<Mutex<Vec<Report>>>);
+
+impl Reports {
+    fn on(&self) -> impl Fn(u64, Option<u64>) + Send + Sync + use<> {
+        let reports = self.0.clone();
+        move |done, total| reports.lock().unwrap().push((done, total))
+    }
+
+    fn all(&self) -> Vec<Report> {
+        self.0.lock().unwrap().clone()
+    }
+
+    /// The full size from the first report to the last, never going back, and
+    /// all of it in the end.
+    fn assert_counts_up_to(&self, total: u64) {
+        let reports = self.all();
+        assert!(!reports.is_empty());
+        assert!(
+            reports.iter().all(|report| report.1 == Some(total)),
+            "{reports:?}"
+        );
+        assert!(reports.is_sorted_by_key(|report| report.0), "{reports:?}");
+        assert_eq!(reports.last().unwrap().0, total, "{reports:?}");
+    }
+}
+
+#[test]
+fn mojang_components_by_major() -> Result<()> {
+    // versions seen: 8u51-cacert462b08, 16.0.1.9.1, 17.0.21.1-1, 21.0.13.1-1, 25.0.5.1-1
+    for (major, name) in [
+        (8, "jre-legacy"),
+        (16, "java-runtime-alpha"),
+        (21, "java-runtime-delta"),
+        (25, "java-runtime-epsilon"),
+    ] {
+        assert_eq!(mojang_component(ALL, major)?.as_deref(), Some(name));
+    }
+    assert!(mojang_component(ALL, 17)?.is_some()); // beta and gamma are the same build
+    assert_eq!(mojang_component(ALL, 11)?, None); // "minecraft-java-exe" is not a runtime
+    assert_eq!(mojang_component(ALL, 14)?, None); // nor is it Java 14
+    Ok(())
+}
+
+/// A list that changed its shape is not one without the version.
+#[test]
+fn a_mojang_list_of_which_nothing_can_be_read_is_refused() {
+    let changed = br#"{"windows-x64": {"jre-legacy": [{"new": "shape"}]}}"#;
+    let result = mojang_component(changed, 8);
+    assert!(matches!(result, Err(Error::BadAnswer { .. })), "{result:?}");
+}
+
+#[test]
+fn java_8_defaults_to_adoptium() {
+    let auto = |default, major| resolve(&JavaChoice::Auto, default, major);
+    assert_eq!(auto(Mojang, 8), Some(Adoptium));
+    for major in [16, 17, 21, 25] {
+        assert_eq!(auto(Mojang, major), Some(Mojang));
+    }
+    assert_eq!(auto(Adoptium, 25), Some(Adoptium));
+    assert_eq!(
+        resolve(&JavaChoice::Vendor(Mojang), Mojang, 8),
+        Some(Mojang)
+    );
+    let custom = JavaChoice::Custom {
+        path: "C:/java/bin/java.exe".into(),
+    };
+    assert_eq!(resolve(&custom, Mojang, 8), None);
+}
+
+#[test]
+fn parse_major_reads_both_version_styles() {
+    assert_eq!(parse_major(r#"java version "1.8.0_513""#), Some(8));
+    assert_eq!(
+        parse_major(r#"openjdk version "25.0.5" 2026-10-20"#),
+        Some(25)
+    );
+    assert_eq!(
+        parse_major(r#"openjdk version "21-ea" 2023-09-19"#),
+        Some(21)
+    );
+    assert_eq!(parse_major("hello"), None);
+    assert_eq!(parse_major(r#"openjdk version """#), None);
+    let noisy = concat!(
+        "Picked up JAVA_TOOL_OPTIONS: -Dfile.encoding=\"UTF-8\"\r\n",
+        "openjdk version \"17.0.2\" 2022-01-18\r\n",
+        "OpenJDK Runtime Environment (build 17.0.2+8-86)\r\n",
+    );
+    assert_eq!(parse_major(noisy), Some(17));
+}
+
+#[tokio::test]
+async fn mojang_files_are_installed() {
+    let world = World::new().await;
+    world.mojang_files("java-runtime-epsilon", None).await;
+
+    let java = world.ensure(Mojang, 25, Run).await.unwrap();
+
+    assert_eq!(java.exe, world.java_exe("mojang-25-jre"));
+    assert_eq!((java.vendor, java.major), (Mojang, 25));
+    let home = world.paths.java.join("mojang-25-jre");
+    for name in ["bin/java.exe", "lib/jvm.cfg", "release"] {
+        let body = std::fs::read(home.join(name)).unwrap();
+        assert_eq!(body, format!("the file {name}").as_bytes());
+    }
+    assert_eq!(world.java_folder(), ["mojang-25-jre"]);
+    let found = world.store.find(Mojang, 25, Run).unwrap();
+    assert_eq!(found.exe, java.exe);
+}
+
+#[tokio::test]
+async fn mojang_files_are_verified() {
+    let world = World::new().await;
+    world
+        .mojang_files("java-runtime-epsilon", Some("lib/jvm.cfg"))
+        .await;
+
+    let result = world.ensure(Mojang, 25, Run).await;
+
+    assert!(
+        matches!(result, Err(Error::HashMismatch { .. })),
+        "{result:?}"
+    );
+    assert_eq!(world.java_folder(), [""; 0]);
+}
+
+#[tokio::test]
+async fn a_changed_mojang_manifest_is_refused() {
+    let world = World::new().await;
+    let mut all: Value = serde_json::from_slice(ALL).unwrap();
+    all["windows-x64"]["java-runtime-epsilon"][0]["manifest"]["url"] =
+        json!(format!("{}/manifest.json", world.server.uri()));
+    world.bytes("/all.json", all.to_string().as_bytes()).await;
+    // Not what the list's checksum is of.
+    world.bytes("/manifest.json", MANIFEST.as_bytes()).await;
+
+    let result = world.ensure(Mojang, 25, Run).await;
+
+    assert!(
+        matches!(result, Err(Error::HashMismatch { .. })),
+        "{result:?}"
+    );
+    assert_eq!(world.java_folder(), [""; 0]);
+}
+
+#[tokio::test]
+async fn mojang_paths_cannot_escape() {
+    for bad in [
+        "../evil.exe",
+        "bin/../../evil.exe",
+        "/evil.exe",
+        "C:/evil.exe",
+        "C:evil.exe",
+        r"bin\..\..\evil.exe",
+        "bin/java.exe:stream",
+        "bin/NUL",
+        "bin/con.txt",
+        "bin//evil.exe",
+        "bin/evil.exe.",
+    ] {
+        let world = World::new().await;
+        let mut manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+        let files = manifest["files"].as_object_mut().unwrap();
+        // A good file first: it must not be written either.
+        files["release"]["downloads"]["raw"] = world.raw("/files/good", b"good");
+        let mut entry = files["release"].clone();
+        entry["downloads"]["raw"] = world.raw("/files/evil", b"evil");
+        files.insert(bad.to_string(), entry);
+        world.bytes("/files/good", b"good").await;
+        world.bytes("/files/evil", b"evil").await;
+        world
+            .mojang("java-runtime-epsilon", manifest.to_string().as_bytes())
+            .await;
+
+        let result = world.ensure(Mojang, 25, Run).await;
+
+        assert!(
+            matches!(result, Err(Error::BadAnswer { .. })),
+            "{bad}: {result:?}"
+        );
+        assert_eq!(world.requests_for("/files/").await, 0, "{bad}");
+        assert_eq!(world.java_folder(), [""; 0], "{bad}");
+        assert_eq!(
+            files_under(world.dir.path()),
+            Vec::<PathBuf>::new(),
+            "{bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mojang_links_are_not_followed() {
+    let world = World::new().await;
+    let manifest = json!({ "files": {
+        "bin": { "type": "directory" },
+        "bin/java.exe": {
+            "type": "file",
+            "downloads": { "raw": world.raw("/files/java", b"a java") },
+        },
+        "bin/link": { "type": "link", "target": "../../../outside" },
+    }});
+    world.bytes("/files/java", b"a java").await;
+    world
+        .mojang("java-runtime-epsilon", manifest.to_string().as_bytes())
+        .await;
+
+    world.ensure(Mojang, 25, Run).await.unwrap();
+
+    let link = world.paths.java.join("mojang-25-jre/bin/link");
+    assert!(std::fs::symlink_metadata(link).is_err());
+}
+
+#[tokio::test]
+async fn mojang_without_java_exe_is_refused() {
+    let world = World::new().await;
+    let manifest = json!({ "files": {
+        "release": {
+            "type": "file",
+            "downloads": { "raw": world.raw("/files/release", b"release") },
+        },
+    }});
+    world.bytes("/files/release", b"release").await;
+    world
+        .mojang("java-runtime-epsilon", manifest.to_string().as_bytes())
+        .await;
+
+    let result = world.ensure(Mojang, 25, Run).await;
+
+    assert!(matches!(result, Err(Error::BadAnswer { .. })), "{result:?}");
+    assert_eq!(world.java_folder(), [""; 0]);
+}
+
+#[tokio::test]
+async fn mojang_progress_uses_total_bytes() {
+    let world = World::new().await;
+    world.mojang_files("java-runtime-epsilon", None).await;
+    let total = ["bin/java.exe", "lib/jvm.cfg", "release"]
+        .map(|name| format!("the file {name}").len() as u64)
+        .iter()
+        .sum();
+    let reports = Reports::default();
+
+    world
+        .store
+        .ensure(
+            &world.http,
+            Mojang,
+            25,
+            Run,
+            &reports.on(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    reports.assert_counts_up_to(total);
+}
+
+#[tokio::test]
+async fn missing_major_uses_other_vendor() {
+    let world = World::new().await;
+    world.mojang_files("java-runtime-epsilon", None).await;
+    world.adoptium(11, "jre", &java_zip("jdk-11-jre")).await;
+
+    let java = world.ensure(Mojang, 11, Run).await.unwrap();
+
+    assert_eq!(java.vendor, Adoptium);
+    assert_eq!(java.exe, world.java_exe("adoptium-11-jre"));
+    // Once it is there it is not downloaded again.
+    world.ensure(Mojang, 11, Run).await.unwrap();
+    assert_eq!(world.requests_for("/zip/").await, 1);
+}
+
+#[tokio::test]
+async fn a_major_adoptium_lacks_comes_from_mojang() {
+    let world = World::new().await;
+    world.mojang_files("java-runtime-epsilon", None).await;
+    world.assets(25, "jre", &json!([])).await;
+    // An address Adoptium does not know says the same as an empty list.
+    world
+        .get(
+            "/adoptium/v3/assets/latest/25/hotspot",
+            ResponseTemplate::new(404),
+        )
+        .await;
+
+    let java = world.ensure(Adoptium, 25, Run).await.unwrap();
+
+    assert_eq!(java.vendor, Mojang);
+    assert_eq!(java.exe, world.java_exe("mojang-25-jre"));
+}
+
+#[tokio::test]
+async fn a_major_neither_has_is_an_error() {
+    let world = World::new().await;
+    world.mojang_files("java-runtime-epsilon", None).await;
+    for image in ["jre", "jdk"] {
+        world.assets(14, image, &json!([])).await;
+    }
+
+    let result = world.ensure(Mojang, 14, Run).await;
+
+    assert!(
+        matches!(result, Err(Error::NoJava { major: 14 })),
+        "{result:?}"
+    );
+    assert_eq!(world.java_folder(), [""; 0]);
+}
+
+#[tokio::test]
+async fn build_need_is_always_adoptium_jdk() {
+    let world = World::new().await;
+    world.adoptium(25, "jdk", &java_zip("jdk-25")).await;
+    // A Java that only runs does not do.
+    world.installed("mojang-25-jre");
+    world.installed("adoptium-25-jre");
+
+    let java = world.ensure(Mojang, 25, Build).await.unwrap();
+
+    assert_eq!(java.vendor, Adoptium);
+    assert_eq!(java.exe, world.java_exe("adoptium-25-jdk"));
+    assert_eq!(world.requests_for("all.json").await, 0);
+    let found = world.store.find(Mojang, 25, Build).unwrap();
+    assert_eq!((found.vendor, found.exe), (Adoptium, java.exe));
+}
+
+#[tokio::test]
+async fn adoptium_falls_back_to_jdk() {
+    let world = World::new().await;
+    world
+        .assets(16, "jre", &fixture("java_adoptium_16_jre.json"))
+        .await;
+    world.adoptium(16, "jdk", &java_zip("jdk-16.0.2+7")).await;
+
+    let java = world.ensure(Adoptium, 16, Run).await.unwrap();
+
+    assert_eq!(java.vendor, Adoptium);
+    assert_eq!(java.exe, world.java_exe("adoptium-16-jdk"));
+}
+
+#[tokio::test]
+async fn adoptium_asset_is_zip() {
+    let world = World::new().await;
+    let zip = java_zip("jdk-25.0.5.1+2-jre");
+    world.adoptium(25, "jre", &zip).await;
+    let reports = Reports::default();
+
+    world
+        .store
+        .ensure(
+            &world.http,
+            Adoptium,
+            25,
+            Run,
+            &reports.on(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(world.requests_for("/zip/25_jre.zip").await, 1);
+    assert_eq!(world.requests_for(".msi").await, 0);
+    reports.assert_counts_up_to(zip.len() as u64);
+    assert_eq!(world.java_folder(), ["adoptium-25-jre"]);
+}
+
+#[tokio::test]
+async fn an_adoptium_answer_without_a_zip_is_refused() {
+    let world = World::new().await;
+    let mut answer = world.asset("25_jre", b"an installer");
+    answer[0]["binary"]["package"]["name"] = json!("java.msi");
+    world.assets(25, "jre", &answer).await;
+
+    let result = world.ensure(Adoptium, 25, Run).await;
+
+    assert!(matches!(result, Err(Error::BadAnswer { .. })), "{result:?}");
+    assert_eq!(world.requests().await.len(), 1);
+}
+
+#[tokio::test]
+async fn ensure_and_probe_can_run_on_another_thread() {
+    fn send<T: Send>(_: &T) {}
+    let world = World::new().await;
+    world.mojang_files("java-runtime-epsilon", None).await;
+    let cancel = CancellationToken::new();
+    let ensure = world
+        .store
+        .ensure(&world.http, Mojang, 25, Run, &|_, _| {}, &cancel);
+    send(&ensure);
+    let java = ensure.await.unwrap();
+    send(&mcsm_core::java::probe(&java.exe));
+}
+
+#[tokio::test]
+async fn adoptium_package_must_match_its_checksum() {
+    let world = World::new().await;
+    let zip = java_zip("jdk-25");
+    world.assets(25, "jre", &world.asset("25_jre", &zip)).await;
+    world.bytes("/zip/25_jre.zip", &java_zip("jdk-99")).await;
+
+    let result = world.ensure(Adoptium, 25, Run).await;
+
+    assert!(
+        matches!(result, Err(Error::HashMismatch { .. })),
+        "{result:?}"
+    );
+    assert_eq!(world.java_folder(), [""; 0]);
+}
+
+#[tokio::test]
+async fn jdk_satisfies_run() {
+    let world = World::new().await;
+    world.installed("adoptium-21-jdk");
+    let jdk = world.store.find(Adoptium, 21, Run).unwrap();
+    assert_eq!(jdk.exe, world.java_exe("adoptium-21-jdk"));
+    assert!(world.store.find(Adoptium, 21, Build).is_some());
+    assert!(world.store.find(Mojang, 21, Run).is_none());
+    assert!(world.store.find(Adoptium, 25, Run).is_none());
+
+    let other = World::new().await;
+    other.installed("adoptium-21-jre");
+    assert!(other.store.find(Adoptium, 21, Run).is_some());
+    assert!(other.store.find(Adoptium, 21, Build).is_none());
+}
+
+#[tokio::test]
+async fn an_installed_java_is_not_asked_for_again() {
+    let world = World::new().await;
+    world.installed("mojang-25-jre");
+
+    let java = world.ensure(Mojang, 25, Run).await.unwrap();
+
+    assert_eq!(java.exe, world.java_exe("mojang-25-jre"));
+    assert_eq!(world.requests().await, [""; 0]);
+}
+
+#[tokio::test]
+async fn a_java_without_its_exe_is_made_again_and_a_leftover_tmp_is_replaced() {
+    let world = World::new().await;
+    world.mojang_files("java-runtime-epsilon", None).await;
+    let home = world.paths.java.join("mojang-25-jre");
+    write(&home.join("release"), b"half a java");
+    write(&home.join("stale"), b"half a java");
+    let tmp = world.paths.java.join("mojang-25-jre.tmp");
+    write(&tmp.join("home/bin/java.exe"), b"from a crash");
+    assert!(world.store.find(Mojang, 25, Run).is_none());
+
+    world.ensure(Mojang, 25, Run).await.unwrap();
+
+    let exe = std::fs::read(world.java_exe("mojang-25-jre")).unwrap();
+    assert_eq!(exe, b"the file bin/java.exe");
+    assert!(!home.join("stale").exists());
+    assert_eq!(world.java_folder(), ["mojang-25-jre"]);
+}
+
+#[tokio::test]
+async fn publishing_waits_for_a_scanner_to_let_go() {
+    let world = World::new().await;
+    world.mojang_files("java-runtime-epsilon", None).await;
+    let first = world.paths.java.join("mojang-25-jre.tmp/home");
+    let held = Mutex::new(false);
+    // Holds one of the new files open, as a virus scanner does, for a moment.
+    let on = |_: u64, _: Option<u64>| {
+        let mut held = held.lock().unwrap();
+        if *held {
+            return;
+        }
+        let Some(file) = ["release", "lib/jvm.cfg", "bin/java.exe"]
+            .iter()
+            .find_map(|name| {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(1) // others may read, not rename or delete
+                    .open(first.join(name))
+                    .ok()
+            })
+        else {
+            return;
+        };
+        *held = true;
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(file);
+        });
+    };
+
+    world
+        .store
+        .ensure(&world.http, Mojang, 25, Run, &on, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert!(*held.lock().unwrap());
+    assert_eq!(world.java_folder(), ["mojang-25-jre"]);
+}
+
+#[tokio::test]
+async fn unzip_strips_top_folder_and_rejects_escape() {
+    let world = World::new().await;
+    world.adoptium(25, "jre", &java_zip("jdk-25")).await;
+    world.ensure(Adoptium, 25, Run).await.unwrap();
+    let home = world.paths.java.join("adoptium-25-jre");
+    assert_eq!(std::fs::read(home.join("bin/java.exe")).unwrap(), b"a java");
+    assert!(!home.join("jdk-25").exists());
+
+    for bad in [
+        "../evil.exe",
+        "jdk-25/../../evil.exe",
+        "jdk-25/bin/../../../evil.exe",
+        "/evil.exe",
+        "C:/evil.exe",
+        r"jdk-25\..\..\evil.exe",
+        "jdk-25/bin/java.exe:stream",
+        "jdk-25/NUL",
+        "jdk-25/aux.txt",
+        // Outside the one top folder.
+        "evil.exe",
+        "other/evil.exe",
+    ] {
+        let world = World::new().await;
+        let zip = zip_of(&[("jdk-25/bin/java.exe", b"a java"), (bad, b"evil")]);
+        world.adoptium(25, "jre", &zip).await;
+
+        let result = world.ensure(Adoptium, 25, Run).await;
+
+        assert!(
+            matches!(result, Err(Error::BadAnswer { .. })),
+            "{bad}: {result:?}"
+        );
+        assert_eq!(world.java_folder(), [""; 0], "{bad}");
+        assert_eq!(
+            files_under(world.dir.path()),
+            Vec::<PathBuf>::new(),
+            "{bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn zip_links_are_not_made() {
+    let world = World::new().await;
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default();
+    zip.start_file("jdk-25/bin/java.exe", options).unwrap();
+    zip.write_all(b"a java").unwrap();
+    zip.add_symlink("jdk-25/link", "../../outside", options)
+        .unwrap();
+    let zip = zip.finish().unwrap().into_inner();
+    world.adoptium(25, "jre", &zip).await;
+
+    world.ensure(Adoptium, 25, Run).await.unwrap();
+
+    let link = world.paths.java.join("adoptium-25-jre/link");
+    assert!(std::fs::symlink_metadata(link).is_err());
+}
+
+#[tokio::test]
+async fn a_zip_without_java_exe_is_refused() {
+    let world = World::new().await;
+    let zip = zip_of(&[("jdk-25/release", b"JAVA_VERSION")]);
+    world.adoptium(25, "jre", &zip).await;
+
+    let result = world.ensure(Adoptium, 25, Run).await;
+
+    assert!(matches!(result, Err(Error::BadAnswer { .. })), "{result:?}");
+    assert_eq!(world.java_folder(), [""; 0]);
+}
+
+#[tokio::test]
+async fn cancel_leaves_nothing() {
+    let world = World::new().await;
+    let zip = java_zip("jdk-25");
+    world.assets(25, "jre", &world.asset("25_jre", &zip)).await;
+    world
+        .get(
+            "/zip/25_jre.zip",
+            ResponseTemplate::new(200)
+                .set_body_bytes(zip)
+                .set_delay(Duration::from_secs(30)),
+        )
+        .await;
+    let cancel = CancellationToken::new();
+    let ensure = world
+        .store
+        .ensure(&world.http, Adoptium, 25, Run, &|_, _| {}, &cancel);
+    let stop = async {
+        world.wait_for("/zip/", 1).await;
+        cancel.cancel();
+    };
+
+    let (result, ()) = tokio::join!(ensure, stop);
+
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    assert_eq!(world.java_folder(), [""; 0]);
+
+    // Cancelled from the start: nothing is even asked.
+    let before = world.requests().await.len();
+    let result = world
+        .store
+        .ensure(&world.http, Adoptium, 25, Run, &|_, _| {}, &cancel)
+        .await;
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    assert_eq!(world.requests().await.len(), before);
+}
+
+#[tokio::test]
+async fn cancel_while_asking_ends_the_wait() {
+    let world = World::new().await;
+    world
+        .get(
+            "/all.json",
+            ResponseTemplate::new(200).set_delay(Duration::from_secs(30)),
+        )
+        .await;
+    let cancel = CancellationToken::new();
+    let ensure = world
+        .store
+        .ensure(&world.http, Mojang, 25, Run, &|_, _| {}, &cancel);
+    let stop = async {
+        world.wait_for("all.json", 1).await;
+        cancel.cancel();
+    };
+
+    let (result, ()) = tokio::join!(ensure, stop);
+
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+}
+
+#[tokio::test]
+async fn same_java_is_downloaded_once() {
+    let world = World::new().await;
+    let zip = java_zip("jdk-25");
+    world.assets(25, "jre", &world.asset("25_jre", &zip)).await;
+    world
+        .get(
+            "/zip/25_jre.zip",
+            ResponseTemplate::new(200)
+                .set_body_bytes(zip.clone())
+                .set_delay(Duration::from_millis(300)),
+        )
+        .await;
+    let first = Reports::default();
+    let second = Reports::default();
+    let (on_first, on_second) = (first.on(), second.on());
+    let cancel = CancellationToken::new();
+
+    let (a, b) = tokio::join!(
+        world
+            .store
+            .ensure(&world.http, Adoptium, 25, Run, &on_first, &cancel),
+        world
+            .store
+            .ensure(&world.http, Adoptium, 25, Run, &on_second, &cancel),
+    );
+
+    assert_eq!(a.unwrap().exe, b.unwrap().exe);
+    assert_eq!(world.requests_for("/zip/").await, 1);
+    first.assert_counts_up_to(zip.len() as u64);
+    second.assert_counts_up_to(zip.len() as u64);
+}
+
+#[tokio::test]
+async fn both_callers_get_the_same_failure() {
+    let world = World::new().await;
+    world
+        .assets(25, "jre", &world.asset("25_jre", &java_zip("jdk-25")))
+        .await;
+    world
+        .get(
+            "/zip/25_jre.zip",
+            ResponseTemplate::new(200)
+                .set_body_bytes(b"something else".to_vec())
+                .set_delay(Duration::from_millis(300)),
+        )
+        .await;
+
+    let (a, b) = tokio::join!(
+        world.ensure(Adoptium, 25, Run),
+        world.ensure(Adoptium, 25, Run)
+    );
+
+    for result in [a, b] {
+        assert!(
+            matches!(result, Err(Error::HashMismatch { .. })),
+            "{result:?}"
+        );
+    }
+    assert_eq!(world.requests_for("/zip/").await, 1);
+    assert_eq!(world.java_folder(), [""; 0]);
+}
+
+/// The package of Java 25, served after a moment.
+async fn slow_package(world: &World) {
+    let zip = java_zip("jdk-25");
+    world.assets(25, "jre", &world.asset("25_jre", &zip)).await;
+    world
+        .get(
+            "/zip/25_jre.zip",
+            ResponseTemplate::new(200)
+                .set_body_bytes(zip)
+                .set_delay(Duration::from_millis(500)),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn a_cancelled_first_caller_does_not_fail_the_second() {
+    let world = World::new().await;
+    slow_package(&world).await;
+    let cancel = CancellationToken::new();
+
+    let first = world
+        .store
+        .ensure(&world.http, Adoptium, 25, Run, &|_, _| {}, &cancel);
+    let second = async {
+        world.wait_for("/zip/", 1).await;
+        world.ensure(Adoptium, 25, Run).await
+    };
+    let stop = async {
+        world.wait_for("/assets/", 2).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+    };
+    let (first, second, ()) = tokio::join!(first, second, stop);
+
+    assert!(matches!(first, Err(Error::Cancelled)), "{first:?}");
+    assert_eq!(second.unwrap().exe, world.java_exe("adoptium-25-jre"));
+    assert_eq!(world.java_folder(), ["adoptium-25-jre"]);
+}
+
+#[tokio::test]
+async fn a_dropped_first_caller_does_not_fail_the_second() {
+    let world = World::new().await;
+    slow_package(&world).await;
+
+    let first = async {
+        tokio::select! {
+            result = world.ensure(Adoptium, 25, Run) => panic!("finished: {result:?}"),
+            () = async {
+                world.wait_for("/assets/", 2).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            } => {}
+        }
+    };
+    let second = async {
+        world.wait_for("/zip/", 1).await;
+        world.ensure(Adoptium, 25, Run).await
+    };
+    let ((), second) = tokio::join!(first, second);
+
+    assert_eq!(second.unwrap().exe, world.java_exe("adoptium-25-jre"));
+    assert_eq!(world.java_folder(), ["adoptium-25-jre"]);
+}
+
+#[tokio::test]
+async fn a_cancelled_waiter_leaves_the_download_alone() {
+    let world = World::new().await;
+    slow_package(&world).await;
+    let cancel = CancellationToken::new();
+
+    let second = async {
+        world.wait_for("/zip/", 1).await;
+        world
+            .store
+            .ensure(&world.http, Adoptium, 25, Run, &|_, _| {}, &cancel)
+            .await
+    };
+    let stop = async {
+        world.wait_for("/assets/", 2).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+    };
+    let (first, second, ()) = tokio::join!(world.ensure(Adoptium, 25, Run), second, stop);
+
+    assert!(matches!(second, Err(Error::Cancelled)), "{second:?}");
+    first.unwrap();
+    assert_eq!(world.requests_for("/zip/").await, 1);
+}
+
+/// Serves `body`: at first three quarters of it before hanging up, then all of
+/// it in pieces that start smaller than that.
+async fn breaking_server(body: Vec<u8>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/java.zip", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut first = true;
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                let read = socket.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            if std::mem::take(&mut first) {
+                socket.write_all(&body[..body.len() / 4 * 3]).await.unwrap();
+            } else {
+                socket.write_all(&body[..body.len() / 4]).await.unwrap();
+                socket.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                socket.write_all(&body[body.len() / 4..]).await.unwrap();
+            }
+            socket.shutdown().await.unwrap();
+        }
+    });
+    url
+}
+
+#[tokio::test]
+async fn progress_does_not_go_back_when_a_download_is_retried() {
+    let world = World::new().await;
+    let zip = java_zip("jdk-25");
+    let mut answer = world.asset("25_jre", &zip);
+    answer[0]["binary"]["package"]["link"] = json!(breaking_server(zip.clone()).await);
+    world.assets(25, "jre", &answer).await;
+    let reports = Reports::default();
+
+    world
+        .store
+        .ensure(
+            &world.http,
+            Adoptium,
+            25,
+            Run,
+            &reports.on(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    reports.assert_counts_up_to(zip.len() as u64);
+}

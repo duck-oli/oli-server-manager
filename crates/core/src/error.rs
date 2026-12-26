@@ -76,6 +76,12 @@ pub enum Error {
     /// Arclight was asked for without saying which mod loader.
     #[error("Arclight needs a mod loader")]
     MissingLoader,
+    /// Neither Mojang nor Adoptium has this Java.
+    #[error("no Java {major} can be downloaded")]
+    NoJava { major: u32 },
+    /// The program did not answer `-version` the way Java does.
+    #[error("{0} is not a Java that can be used")]
+    NotJava(PathBuf),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

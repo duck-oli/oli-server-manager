@@ -1,0 +1,633 @@
+//! Java the app downloads and keeps for itself, from Mojang or Adoptium. The PC's
+//! own Java, `JAVA_HOME` and `PATH` are neither read nor changed.
+//!
+//! One Java is the folder `<java>/<vendor>-<major>-<jre|jdk>`. It is made in
+//! `<name>.tmp` beside it and gets its name only once it is whole.
+
+mod adoptium;
+mod mojang;
+
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use futures_util::future::join;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+use crate::http::{Artifact, Fetch, Http};
+use crate::model::{JavaChoice, JavaVendor};
+use crate::paths::{Paths, is_file_name};
+use crate::provider::https;
+use crate::{Error, Result};
+
+pub use mojang::mojang_component;
+
+const ADOPTIUM_API: &str = "https://api.adoptium.net";
+/// How long `java -version` may take.
+const PROBE_LIMIT: Duration = Duration::from_secs(10);
+/// How much of each stream of `java -version` is read for the version.
+const PROBE_OUTPUT: u64 = 64 * 1024;
+/// Windows' flag that keeps a console program from opening a window.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// How often, and how far apart, a folder that cannot be renamed yet is tried
+/// again. Virus scanners hold new programs open for a while.
+const RENAME_TRIES: u32 = 50;
+const RENAME_WAIT: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JavaNeed {
+    /// Enough to run a server.
+    Run,
+    /// Building one requires a JDK, which only Adoptium has here.
+    Build,
+}
+
+/// An installed Java.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JavaHome {
+    pub exe: PathBuf,
+    pub vendor: JavaVendor,
+    pub major: u32,
+}
+
+/// The kind of a Java folder.
+#[derive(Debug, Clone, Copy)]
+enum Image {
+    Jre,
+    Jdk,
+}
+
+impl Image {
+    fn name(self) -> &'static str {
+        match self {
+            Image::Jre => "jre",
+            Image::Jdk => "jdk",
+        }
+    }
+
+    /// The kinds that meet a need, the preferred one first.
+    fn meeting(need: JavaNeed) -> &'static [Image] {
+        match need {
+            JavaNeed::Run => &[Image::Jre, Image::Jdk],
+            JavaNeed::Build => &[Image::Jdk],
+        }
+    }
+}
+
+/// A Java a publisher has: the folder it goes to and the file it starts from.
+struct Package {
+    folder: String,
+    source: Source,
+}
+
+enum Source {
+    /// The list of Mojang's files.
+    Mojang(Artifact),
+    /// Adoptium's zip.
+    Adoptium(Artifact),
+}
+
+#[derive(Debug)]
+pub struct JavaStore {
+    root: PathBuf,
+    mojang_list: String,
+    adoptium_api: String,
+    /// The downloads under way, by folder name.
+    downloads: Downloads,
+}
+
+impl JavaStore {
+    pub fn new(paths: &Paths) -> JavaStore {
+        JavaStore {
+            root: paths.java.clone(),
+            mojang_list: mojang::LIST.to_string(),
+            adoptium_api: ADOPTIUM_API.to_string(),
+            downloads: Downloads::default(),
+        }
+    }
+
+    /// Replaces where Mojang's list and Adoptium's API are asked for, so that
+    /// tests need no network.
+    pub fn with_sources(mut self, mojang_list: &str, adoptium_api: &str) -> JavaStore {
+        self.mojang_list = mojang_list.to_string();
+        self.adoptium_api = adoptium_api.to_string();
+        self
+    }
+
+    /// The installed Java that meets the need. A JDK runs servers too; building
+    /// takes Adoptium's JDK, whatever `vendor` says.
+    pub fn find(&self, vendor: JavaVendor, major: u32, need: JavaNeed) -> Option<JavaHome> {
+        let vendor = match need {
+            JavaNeed::Run => vendor,
+            JavaNeed::Build => JavaVendor::Adoptium,
+        };
+        Image::meeting(need).iter().find_map(|image| {
+            let exe = java_exe(&self.root.join(folder(vendor, major, *image)));
+            exe.is_file().then_some(JavaHome { exe, vendor, major })
+        })
+    }
+
+    /// `find`, downloading the Java first if it is not there. Where `vendor` has
+    /// no such major version the other one is taken, which the answer says.
+    ///
+    /// Calls for one Java at the same time share one download and its result.
+    /// Cancelling one of them leaves the others to go on.
+    ///
+    /// `on` gets the bytes downloaded and the full size. The count never goes
+    /// back.
+    pub async fn ensure(
+        &self,
+        http: &Http,
+        vendor: JavaVendor,
+        major: u32,
+        need: JavaNeed,
+        on: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+        cancel: &CancellationToken,
+    ) -> Result<JavaHome> {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let vendors: &[JavaVendor] = match (need, vendor) {
+            (JavaNeed::Build, _) => &[JavaVendor::Adoptium],
+            (JavaNeed::Run, JavaVendor::Mojang) => &[JavaVendor::Mojang, JavaVendor::Adoptium],
+            (JavaNeed::Run, JavaVendor::Adoptium) => &[JavaVendor::Adoptium, JavaVendor::Mojang],
+        };
+        let progress = Progress::new(on);
+        for &vendor in vendors {
+            if let Some(java) = self.find(vendor, major, need) {
+                return Ok(java);
+            }
+            let package = cancel
+                .run_until_cancelled(self.package(http, vendor, major, need))
+                .await
+                .ok_or(Error::Cancelled)??;
+            let Some(package) = package else {
+                continue;
+            };
+            self.install(http, &package, &progress, cancel).await?;
+            return self
+                .find(vendor, major, need)
+                .ok_or(Error::NoJava { major });
+        }
+        Err(Error::NoJava { major })
+    }
+
+    /// What `vendor` has to download for the need, or `None` if it has no such
+    /// version.
+    async fn package(
+        &self,
+        http: &Http,
+        vendor: JavaVendor,
+        major: u32,
+        need: JavaNeed,
+    ) -> Result<Option<Package>> {
+        match vendor {
+            JavaVendor::Mojang => {
+                let list = http.get(&self.mojang_list).await?;
+                let manifest = mojang::manifest(&self.mojang_list, &list, major)?;
+                Ok(manifest.map(|manifest| Package {
+                    folder: folder(vendor, major, Image::Jre),
+                    source: Source::Mojang(manifest),
+                }))
+            }
+            JavaVendor::Adoptium => {
+                for &image in Image::meeting(need) {
+                    let url = adoptium::assets_url(&self.adoptium_api, major, image.name());
+                    let answer = match http.get(&url).await {
+                        Err(Error::HttpStatus(404)) => continue,
+                        answer => answer?,
+                    };
+                    if let Some(zip) = adoptium::package(&url, &answer)? {
+                        return Ok(Some(Package {
+                            folder: folder(vendor, major, image),
+                            source: Source::Adoptium(zip),
+                        }));
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Downloads the package, or waits for whoever does.
+    async fn install(
+        &self,
+        http: &Http,
+        package: &Package,
+        progress: &Progress<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        loop {
+            match self.downloads.join(&package.folder) {
+                Turn::Lead(lead) => {
+                    let lead = Arc::new(lead);
+                    let on = |done, total| {
+                        progress.report(done, total);
+                        lead.report(done, total);
+                    };
+                    // Another call may have finished it since this one looked.
+                    let result = if java_exe(&self.root.join(&package.folder)).is_file() {
+                        Ok(())
+                    } else {
+                        self.make(http, package, &lead, &on, cancel).await
+                    };
+                    // A cancelled download says nothing to the callers waiting:
+                    // letting go without a result makes one of them start anew.
+                    if !matches!(result, Err(Error::Cancelled)) {
+                        lead.finish(&result);
+                    }
+                    return result;
+                }
+                Turn::Follow(mut state) => loop {
+                    let now = state.borrow_and_update().clone();
+                    if let Some((done, total)) = now.progress {
+                        progress.report(done, total);
+                    }
+                    match now.end {
+                        Some(Ok(())) => return Ok(()),
+                        Some(Err(error)) => return Err(again(&error)),
+                        None => {}
+                    }
+                    let changed = cancel
+                        .run_until_cancelled(state.changed())
+                        .await
+                        .ok_or(Error::Cancelled)?;
+                    if changed.is_err() && state.borrow().end.is_none() {
+                        break;
+                    }
+                },
+            }
+        }
+    }
+
+    async fn make(
+        &self,
+        http: &Http,
+        package: &Package,
+        lead: &Arc<Lead>,
+        on: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let stage = Stage::new(&self.root, &package.folder, lead.clone())?;
+        let (stage, url) = match &package.source {
+            Source::Mojang(manifest) => {
+                mojang::install(http, manifest, &stage, on, cancel).await?;
+                (stage, &manifest.url)
+            }
+            Source::Adoptium(zip) => (
+                adoptium::install(http, zip, stage, on, cancel).await?,
+                &zip.url,
+            ),
+        };
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        stage.publish(url).await
+    }
+}
+
+/// The vendor a server's choice stands for. `None` for a Java the user picked.
+pub fn resolve(choice: &JavaChoice, default: JavaVendor, major: u32) -> Option<JavaVendor> {
+    match choice {
+        // Mojang's Java 8 has had no fixes since 2015.
+        JavaChoice::Auto if major == 8 => Some(JavaVendor::Adoptium),
+        JavaChoice::Auto => Some(default),
+        JavaChoice::Vendor(vendor) => Some(*vendor),
+        JavaChoice::Custom { .. } => None,
+    }
+}
+
+/// The major version of the Java at `java_exe`, which has to be the full path of
+/// a program. It is run with `-version`.
+pub async fn probe(java_exe: &Path) -> Result<u32> {
+    let failed = |source| Error::Io {
+        path: java_exe.to_path_buf(),
+        source,
+    };
+    // A bare name would be searched for on the PC, and a script would be handed
+    // to another program.
+    let program = java_exe
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));
+    if !(java_exe.is_absolute() && program) {
+        return Err(failed(io::ErrorKind::InvalidInput.into()));
+    }
+    let mut child = tokio::process::Command::new(java_exe)
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(failed)?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let answer = async {
+        let (out, err) = join(head(stdout), head(stderr)).await;
+        (child.wait().await, out, err)
+    };
+    let answered = tokio::time::timeout(PROBE_LIMIT, answer).await;
+    let not_java = || Error::NotJava(java_exe.to_path_buf());
+    let Ok((status, out, err)) = answered else {
+        // Waited for, so that nothing is left running.
+        if let Err(source) = child.kill().await {
+            tracing::warn!(%source, "cannot stop a Java that did not answer");
+        }
+        return Err(not_java());
+    };
+    if !status.map_err(failed)?.success() {
+        return Err(not_java());
+    }
+    parse_major(&String::from_utf8_lossy(&err))
+        .or_else(|| parse_major(&String::from_utf8_lossy(&out)))
+        .ok_or_else(not_java)
+}
+
+/// The first `PROBE_OUTPUT` bytes of a stream. The rest is read and dropped, so
+/// that the program is not held up.
+async fn head(pipe: Option<impl AsyncRead + Unpin>) -> Vec<u8> {
+    let mut kept = Vec::new();
+    if let Some(pipe) = pipe {
+        let mut start = pipe.take(PROBE_OUTPUT);
+        // A broken pipe just ends what there is to read.
+        let _ = start.read_to_end(&mut kept).await;
+        let _ = tokio::io::copy(&mut start.into_inner(), &mut tokio::io::sink()).await;
+    }
+    kept
+}
+
+/// The major version in what `java -version` prints: 8 for `1.8.0_513`, 25 for
+/// `25.0.5`.
+pub fn parse_major(version_output: &str) -> Option<u32> {
+    version_output.lines().find_map(|line| {
+        let (_, rest) = line.split_once(" version \"")?;
+        let (version, _) = rest.split_once('"')?;
+        let mut numbers = version.split(|c: char| !c.is_ascii_digit());
+        match numbers.next()?.parse().ok()? {
+            1 => numbers.next()?.parse().ok(),
+            major => Some(major),
+        }
+    })
+}
+
+fn folder(vendor: JavaVendor, major: u32, image: Image) -> String {
+    let vendor = match vendor {
+        JavaVendor::Mojang => "mojang",
+        JavaVendor::Adoptium => "adoptium",
+    };
+    format!("{vendor}-{major}-{}", image.name())
+}
+
+fn java_exe(home: &Path) -> PathBuf {
+    home.join("bin").join("java.exe")
+}
+
+/// An address read from the answer at `from`: encrypted if that one was.
+fn onward(from: &str, to: String) -> Result<String> {
+    if from.starts_with("https:") {
+        https(from, to)
+    } else {
+        Ok(to)
+    }
+}
+
+/// A `/` separated path from outside, if every part of it is an ordinary name:
+/// it then stays inside the folder it is joined to.
+fn relative(name: &str) -> Option<PathBuf> {
+    name.split('/')
+        .map(|part| is_file_name(part).then_some(part))
+        .collect()
+}
+
+fn file_error(path: &Path, source: io::Error) -> Error {
+    match source.kind() {
+        io::ErrorKind::StorageFull => Error::DiskFull { need: None },
+        _ => Error::Io {
+            path: path.to_path_buf(),
+            source,
+        },
+    }
+}
+
+/// Removes the file or folder at `path`, if there is one. Links are removed, not
+/// followed.
+fn remove(path: &Path) -> Result<()> {
+    let removed = std::fs::symlink_metadata(path).and_then(|found| {
+        if found.is_file() {
+            std::fs::remove_file(path)
+        } else {
+            std::fs::remove_dir_all(path)
+        }
+    });
+    match removed {
+        Err(source) if source.kind() != io::ErrorKind::NotFound => Err(file_error(path, source)),
+        _ => Ok(()),
+    }
+}
+
+/// The folder a Java is made in. Dropping it removes what is left there.
+struct Stage {
+    tmp: PathBuf,
+    /// Where the Java's own files go, inside `tmp`.
+    home: PathBuf,
+    target: PathBuf,
+    /// Kept until the folder is gone, so that no one else starts on it.
+    _lead: Arc<Lead>,
+}
+
+impl Stage {
+    fn new(root: &Path, folder: &str, lead: Arc<Lead>) -> Result<Stage> {
+        let tmp = root.join(format!("{folder}.tmp"));
+        // Left by a crash.
+        remove(&tmp)?;
+        let stage = Stage {
+            home: tmp.join("home"),
+            target: root.join(folder),
+            tmp,
+            _lead: lead,
+        };
+        std::fs::create_dir_all(&stage.home).map_err(|source| file_error(&stage.home, source))?;
+        Ok(stage)
+    }
+
+    /// Gives the Java its name, replacing a broken one. `url` is where it came
+    /// from.
+    async fn publish(&self, url: &str) -> Result<()> {
+        if !java_exe(&self.home).is_file() {
+            return Err(Error::BadAnswer {
+                url: url.to_string(),
+                reason: "no bin/java.exe".to_string(),
+            });
+        }
+        remove(&self.target)?;
+        let mut tries = 1;
+        loop {
+            match std::fs::rename(&self.home, &self.target) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::PermissionDenied && tries < RENAME_TRIES =>
+                {
+                    tries += 1;
+                    tokio::time::sleep(RENAME_WAIT).await;
+                }
+                result => return result.map_err(|source| file_error(&self.target, source)),
+            }
+        }
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        // What stays is replaced the next time.
+        if remove(&self.tmp).is_err() {
+            // The name only: the folders can hold the user's name.
+            let name = self.tmp.file_name().unwrap_or_default();
+            tracing::warn!(folder = %name.display(), "cannot remove a partial Java");
+        }
+    }
+}
+
+/// What a caller's `on` is told: never less than before, though a retried
+/// download, or one taken over from another caller, starts at 0 again.
+struct Progress<'a> {
+    on: &'a (dyn Fn(u64, Option<u64>) + Send + Sync),
+    highest: Mutex<u64>,
+}
+
+impl<'a> Progress<'a> {
+    fn new(on: &'a (dyn Fn(u64, Option<u64>) + Send + Sync)) -> Progress<'a> {
+        Progress {
+            on,
+            highest: Mutex::new(0),
+        }
+    }
+
+    fn report(&self, done: u64, total: Option<u64>) {
+        // Held over the call, so that reports arrive in order.
+        let mut highest = lock(&self.highest);
+        *highest = done.max(*highest);
+        (self.on)(*highest, total);
+    }
+}
+
+/// How a shared download stands.
+#[derive(Debug, Clone, Default)]
+struct State {
+    progress: Option<(u64, Option<u64>)>,
+    end: Option<Result<(), Arc<Error>>>,
+}
+
+type Running = Arc<Mutex<HashMap<String, watch::Receiver<State>>>>;
+
+/// The downloads under way, so that each Java is downloaded by one caller.
+#[derive(Debug, Default)]
+struct Downloads(Running);
+
+/// What a caller does about a download.
+enum Turn {
+    Lead(Lead),
+    Follow(watch::Receiver<State>),
+}
+
+impl Downloads {
+    fn join(&self, folder: &str) -> Turn {
+        let mut running = lock(&self.0);
+        if let Some(state) = running.get(folder) {
+            return Turn::Follow(state.clone());
+        }
+        let (state, watched) = watch::channel(State::default());
+        running.insert(folder.to_string(), watched);
+        Turn::Lead(Lead {
+            running: self.0.clone(),
+            folder: folder.to_string(),
+            state,
+        })
+    }
+}
+
+/// The one caller downloading a folder. Dropping it lets another one start.
+struct Lead {
+    running: Running,
+    folder: String,
+    state: watch::Sender<State>,
+}
+
+impl Lead {
+    fn report(&self, done: u64, total: Option<u64>) {
+        self.state
+            .send_modify(|state| state.progress = Some((done, total)));
+    }
+
+    /// Hands the result to the callers waiting.
+    fn finish(&self, result: &Result<()>) {
+        // Removed first: a caller arriving from now on starts anew.
+        self.leave();
+        let end = result.as_ref().map_err(|e| Arc::new(again(e))).copied();
+        self.state.send_modify(|state| state.end = Some(end));
+    }
+
+    fn leave(&self) {
+        let mine = self.state.subscribe();
+        let mut running = lock(&self.running);
+        if running
+            .get(&self.folder)
+            .is_some_and(|state| state.same_channel(&mine))
+        {
+            running.remove(&self.folder);
+        }
+    }
+}
+
+impl Drop for Lead {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // What is guarded stays whole whatever a panic interrupts.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The same error for another caller of a shared download.
+fn again(error: &Error) -> Error {
+    match error {
+        Error::Offline => Error::Offline,
+        Error::HttpStatus(status) => Error::HttpStatus(*status),
+        Error::Request(reason) => Error::Request(reason.clone()),
+        Error::HashMismatch { file } => Error::HashMismatch { file: file.clone() },
+        Error::DiskFull { need } => Error::DiskFull { need: *need },
+        Error::BadAnswer { url, reason } => Error::BadAnswer {
+            url: url.clone(),
+            reason: reason.clone(),
+        },
+        Error::Io { path, source } => Error::Io {
+            path: path.clone(),
+            source: io::Error::new(source.kind(), source.to_string()),
+        },
+        other => Error::Io {
+            path: PathBuf::new(),
+            source: io::Error::other(other.to_string()),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_encrypted_list_leads_to_encrypted_addresses_only() {
+        let from = "https://example.com/all.json";
+        assert!(onward(from, "https://example.com/a".into()).is_ok());
+        for to in ["http://example.com/a", "file:///C:/a", "a"] {
+            let result = onward(from, to.into());
+            assert!(matches!(result, Err(Error::BadAnswer { .. })), "{to}");
+        }
+    }
+}

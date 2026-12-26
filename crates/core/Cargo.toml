@@ -15,13 +15,19 @@ sha1.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
 trash.workspace = true
 windows-sys.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tracing-subscriber.workspace = true
 wiremock.workspace = true
+
+# It stands in for `java.exe` itself, which a test harness would not let it.
+[[test]]
+name = "probe"
+harness = false

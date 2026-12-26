@@ -1,0 +1,140 @@
+{
+  "windows-x64": {
+    "java-runtime-alpha": [
+      {
+        "availability": {
+          "group": 4219,
+          "progress": 100
+        },
+        "manifest": {
+          "sha1": "5e91f68978e873ef3b4f533dc1dcb73c2e9efff7",
+          "size": 147226,
+          "url": "https://piston-meta.mojang.com/v1/packages/5e91f68978e873ef3b4f533dc1dcb73c2e9efff7/manifest.json"
+        },
+        "version": {
+          "name": "16.0.1.9.1",
+          "released": "2021-05-10T16:48:07+00:00"
+        }
+      }
+    ],
+    "java-runtime-beta": [
+      {
+        "availability": {
+          "group": 1857,
+          "progress": 100
+        },
+        "manifest": {
+          "sha1": "5d9c7ff216ad4caeb0da99fb306bc0195d594b6a",
+          "size": 148608,
+          "url": "https://piston-meta.mojang.com/v1/packages/5d9c7ff216ad4caeb0da99fb306bc0195d594b6a/manifest.json"
+        },
+        "version": {
+          "name": "17.0.21.1-1",
+          "released": "2026-11-30T12:24:50+00:00"
+        }
+      }
+    ],
+    "java-runtime-delta": [
+      {
+        "availability": {
+          "group": 5536,
+          "progress": 100
+        },
+        "manifest": {
+          "sha1": "24da0f69072f1c2a97918923d89e78ff75e0d6d6",
+          "size": 148566,
+          "url": "https://piston-meta.mojang.com/v1/packages/24da0f69072f1c2a97918923d89e78ff75e0d6d6/manifest.json"
+        },
+        "version": {
+          "name": "21.0.13.1-1",
+          "released": "2026-11-30T12:10:47+00:00"
+        }
+      }
+    ],
+    "java-runtime-epsilon": [
+      {
+        "availability": {
+          "group": 1741,
+          "progress": 100
+        },
+        "manifest": {
+          "sha1": "d441e0e6d05f3cb87d3c522fa257734ea3c4260c",
+          "size": 152710,
+          "url": "https://piston-meta.mojang.com/v1/packages/d441e0e6d05f3cb87d3c522fa257734ea3c4260c/manifest.json"
+        },
+        "version": {
+          "name": "25.0.5.1-1",
+          "released": "2026-11-30T11:53:57+00:00"
+        }
+      }
+    ],
+    "java-runtime-gamma": [
+      {
+        "availability": {
+          "group": 4925,
+          "progress": 100
+        },
+        "manifest": {
+          "sha1": "5d9c7ff216ad4caeb0da99fb306bc0195d594b6a",
+          "size": 148608,
+          "url": "https://piston-meta.mojang.com/v1/packages/5d9c7ff216ad4caeb0da99fb306bc0195d594b6a/manifest.json"
+        },
+        "version": {
+          "name": "17.0.21.1-1",
+          "released": "2026-11-30T12:22:29+00:00"
+        }
+      }
+    ],
+    "java-runtime-gamma-snapshot": [
+      {
+        "availability": {
+          "group": 8276,
+          "progress": 100
+        },
+        "manifest": {
+          "sha1": "5d9c7ff216ad4caeb0da99fb306bc0195d594b6a",
+          "size": 148608,
+          "url": "https://piston-meta.mojang.com/v1/packages/5d9c7ff216ad4caeb0da99fb306bc0195d594b6a/manifest.json"
+        },
+        "version": {
+          "name": "17.0.21.1-1",
+          "released": "2026-11-30T12:18:23+00:00"
+        }
+      }
+    ],
+    "jre-legacy": [
+      {
+        "availability": {
+          "group": 4030,
+          "progress": 100
+        },
+        "manifest": {
+          "sha1": "03828bb8455f3cef94869286a0d941dd16933239",
+          "size": 80031,
+          "url": "https://piston-meta.mojang.com/v1/packages/03828bb8455f3cef94869286a0d941dd16933239/manifest.json"
+        },
+        "version": {
+          "name": "8u51-cacert462b08",
+          "released": "2025-10-06T13:49:59+00:00"
+        }
+      }
+    ],
+    "minecraft-java-exe": [
+      {
+        "availability": {
+          "group": 23,
+          "progress": 100
+        },
+        "manifest": {
+          "sha1": "e31b5f1efc06a15da93da7dacb99bff8d3c38afb",
+          "size": 461,
+          "url": "https://piston-meta.mojang.com/v1/packages/e31b5f1efc06a15da93da7dacb99bff8d3c38afb/manifest.json"
+        },
+        "version": {
+          "name": "14",
+          "released": "2021-03-25T22:47:03+00:00"
+        }
+      }
+    ]
+  }
+}
