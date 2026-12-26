@@ -8,6 +8,7 @@ mod downloads;
 pub mod logfile;
 pub mod messages;
 pub mod pages;
+pub mod session;
 mod shell;
 pub mod single;
 pub mod tray;
@@ -15,7 +16,7 @@ pub mod win;
 
 pub use app::{
     AppModel, CloseAction, Content, Desktop, Notification, Page, Question, ServerItem, ServerView,
-    on_close, open_main_window,
+    Stuck, on_close, open_main_window,
 };
 pub use backend::{Backend, CoreBackend, FilesApi, Fut, ServerEntry};
 pub use messages::{

@@ -42,7 +42,7 @@ pub enum Call {
     Start(String, bool),
     Restart(String),
     Stop(String),
-    Kill(String),
+    KillStopping(String, SystemTime),
     Send(String, String),
     StopAll,
     RefreshBuilds(ServerKind, String),
@@ -77,8 +77,12 @@ struct Inner {
     orphans: Vec<Orphan>,
     /// What the next starts answer instead of starting.
     start_errors: VecDeque<StartError>,
-    /// Holds the list back until it says `false`.
+    /// Holds a list back until it says `false`.
     held: Option<watch::Sender<bool>>,
+    /// Holds saving the settings back in the same way.
+    held_saves: Option<watch::Sender<bool>>,
+    /// What the next force stop answers instead of ending the server.
+    kill_error: Option<Error>,
     /// States follow what is asked, as with a server that does as it is told.
     auto: bool,
     /// With `auto`, a server told to stop takes too long.
@@ -239,6 +243,38 @@ impl DemoBackend {
         if let Some(held) = &self.lock().held {
             held.send_replace(false);
         }
+    }
+
+    /// Lists asked for from now on are not held back. Those that are stay so
+    /// until the gate that [`DemoBackend::gate_of_lists`] gave says `false`.
+    pub fn stop_holding_lists(&self) {
+        self.lock().held = None;
+    }
+
+    /// Holds the lists asked for since the last [`DemoBackend::hold_list`].
+    pub fn gate_of_lists(&self) -> Option<watch::Sender<bool>> {
+        self.lock().held.clone()
+    }
+
+    /// Lists another stopped Paper server from now on.
+    pub fn add_server(&self, id: &str, name: &str) {
+        let color = (self.lock().servers.len() % 5) as u8;
+        self.add(config(id, name, ServerKind::Paper, color));
+    }
+
+    /// Makes saving the settings wait for [`DemoBackend::release_saves`].
+    pub fn hold_saves(&self) {
+        self.lock().held_saves = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_saves(&self) {
+        if let Some(held) = &self.lock().held_saves {
+            held.send_replace(false);
+        }
+    }
+
+    pub fn fail_next_kill(&self, error: Error) {
+        self.lock().kill_error = Some(error);
     }
 
     fn entries(&self) -> Vec<ServerEntry> {
@@ -558,8 +594,21 @@ impl Backend for DemoBackend {
 
     fn save_settings(&self, settings: AppSettings) -> Fut<Result<()>> {
         self.call(Call::SaveSettings(settings.clone()));
-        self.set_settings(settings);
-        ready(Ok(()))
+        let held = self
+            .lock()
+            .held_saves
+            .as_ref()
+            .map(watch::Sender::subscribe);
+        let Some(mut held) = held else {
+            self.set_settings(settings);
+            return ready(Ok(()));
+        };
+        let kept = self.settings.clone();
+        Box::pin(async move {
+            let _ = held.wait_for(|held| !*held).await;
+            *kept.lock().unwrap_or_else(PoisonError::into_inner) = settings;
+            Ok(())
+        })
     }
 
     fn state(&self, id: &str) -> watch::Receiver<RunState> {
@@ -605,9 +654,16 @@ impl Backend for DemoBackend {
         self.ended(id)
     }
 
-    fn kill(&self, id: &str) -> Fut<Result<()>> {
-        self.call(Call::Kill(id.to_string()));
-        if self.lock().auto {
+    fn kill_stopping(&self, id: &str, since: SystemTime) -> Fut<Result<()>> {
+        self.call(Call::KillStopping(id.to_string(), since));
+        let (error, auto) = {
+            let mut inner = self.lock();
+            (inner.kill_error.take(), inner.auto)
+        };
+        if let Some(error) = error {
+            return ready(Err(error));
+        }
+        if auto {
             self.set_state(id, RunState::Stopped);
         }
         ready(Ok(()))

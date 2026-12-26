@@ -226,6 +226,20 @@ impl Slot {
         Ok(())
     }
 
+    /// Ends the process only if it is still stopping since `since`. A later run,
+    /// a preparation and anything else is left alone.
+    pub(super) fn kill_stopping(&self, since: SystemTime) -> Result<()> {
+        let mut phase = self.lock();
+        // The state changes with the phase under this lock.
+        let same = matches!(&*self.state.borrow(),
+            RunState::Stopping { since: asked, .. } if *asked == since);
+        if same && let Phase::Live(live) = &mut *phase {
+            let killed = live.process.kill().map_err(process_error)?;
+            live.killed |= killed;
+        }
+        Ok(())
+    }
+
     /// Passes on a line without line breaks.
     pub(super) fn send(&self, command: &str) -> Result<()> {
         let refused = |refused| match refused {

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, InteractiveElement as _, IntoElement, MouseButton,
+    AnyElement, ClickEvent, Context, ElementId, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _, Window, base::Button, base::Selectable as _, div,
     prelude::FluentBuilder as _,
@@ -15,8 +15,8 @@ use mcsm_core::{
     jobs::{self, JobState, JobView, Ring},
 };
 use mcsm_ui::{
-    BtnStyle, IconName, RingState, button as ui_button, icon, icon_button, progress_bar,
-    progress_ring,
+    BtnStyle, IconName, RingState, button as ui_button, focus_mark, icon, icon_button, keyed_focus,
+    progress_bar, progress_ring,
     tokens::{self, StyledText as _, color, radius, size, text},
 };
 
@@ -114,7 +114,7 @@ fn second_line(ix: usize, job: u64, text_: String) -> impl IntoElement {
         .child(line(SharedString::from(format!("job-{job}-{ix}")), text_))
 }
 
-fn entry(shell: &Shell, job: &JobView, cx: &mut Context<Shell>) -> AnyElement {
+fn entry(shell: &Shell, job: &JobView, window: &mut Window, cx: &mut Context<Shell>) -> AnyElement {
     let id = job.id;
     let title: SharedString = job.title.clone().into();
     let lines = second_lines(job);
@@ -162,7 +162,10 @@ fn entry(shell: &Shell, job: &JobView, cx: &mut Context<Shell>) -> AnyElement {
             Some(server) => {
                 let shell_view = cx.entity();
                 let name = format!("{title}, 다 만들었습니다");
-                Button::new(SharedString::from(format!("open-{id}")))
+                let key = ElementId::from(SharedString::from(format!("open-{id}")));
+                let focus = keyed_focus(&key, window, cx);
+                Button::new(key)
+                    .track_focus(&focus)
                     .accessibility_label(name)
                     .relative()
                     .w_full()
@@ -173,6 +176,7 @@ fn entry(shell: &Shell, job: &JobView, cx: &mut Context<Shell>) -> AnyElement {
                     .hover(|style| style.bg(color::OVER))
                     .child(text_block)
                     .child(icon(IconName::Check, size::ICON, color::TEXT))
+                    .children(focus_mark(&focus, radius::CONTROL, window))
                     .on_click(move |_, window: &mut Window, cx| {
                         model.update(cx, |model, cx| {
                             model.select(&server, cx);
@@ -229,11 +233,17 @@ impl PipeBar for AnyElement {
 }
 
 /// The list, and behind it what closes it on a click elsewhere.
-pub(crate) fn list(shell: &Shell, _: &mut Window, cx: &mut Context<Shell>) -> Vec<AnyElement> {
+pub(crate) fn list(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) -> Vec<AnyElement> {
     let model = shell.model().read(cx);
     let jobs: Arc<[JobView]> = model.downloads().cloned().collect();
     let finished = jobs.iter().any(|j| !matches!(j.state, JobState::Active));
-    let entries: Vec<_> = jobs.iter().map(|job| entry(shell, job, cx)).collect();
+    let entries: Vec<_> = jobs
+        .iter()
+        .map(|job| entry(shell, job, window, cx))
+        .collect();
+    // A list that scrolls cuts at its edges, and the mark of the focus reaches
+    // past a row: the list gets that much room and gives it back.
+    let spill = size::FOCUS_LINE + size::FOCUS_GAP;
 
     let behind = cx.listener(
         |shell: &mut Shell, _: &gpui_kit::MouseDownEvent, window, cx| {
@@ -292,6 +302,8 @@ pub(crate) fn list(shell: &Shell, _: &mut Window, cx: &mut Context<Shell>) -> Ve
                 .flex()
                 .flex_col()
                 .max_h(size::DOWNLOADS_MAX)
+                .px(spill)
+                .mx(-spill)
                 .overflow_y_scroll()
                 .when(entries.is_empty(), |this| {
                     this.child(

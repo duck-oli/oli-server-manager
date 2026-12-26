@@ -33,7 +33,8 @@ pub(crate) type SelectHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 /// Group of a control whose icon changes with the control under the mouse.
 pub(crate) const HOVER: &str = "control";
 
-pub(crate) fn keyed_focus(id: &ElementId, window: &mut Window, cx: &mut App) -> FocusHandle {
+/// The focus handle of the control `id`, the same from frame to frame.
+pub fn keyed_focus(id: &ElementId, window: &mut Window, cx: &mut App) -> FocusHandle {
     window
         .use_keyed_state((id.clone(), "focus"), cx, |_, cx| cx.focus_handle())
         .read(cx)
@@ -41,8 +42,12 @@ pub(crate) fn keyed_focus(id: &ElementId, window: &mut Window, cx: &mut App) -> 
 }
 
 /// The line around a control that the keyboard reached. The control has to be
-/// `relative`.
-pub(crate) fn focus_mark(focus: &FocusHandle, radius: Pixels, window: &Window) -> Option<Div> {
+/// `relative`, and nothing that scrolls may cut within [`FOCUS_LINE`] and
+/// [`FOCUS_GAP`] of it.
+///
+/// [`FOCUS_LINE`]: crate::tokens::size::FOCUS_LINE
+/// [`FOCUS_GAP`]: crate::tokens::size::FOCUS_GAP
+pub fn focus_mark(focus: &FocusHandle, radius: Pixels, window: &Window) -> Option<Div> {
     let outside = FOCUS_LINE + FOCUS_GAP;
     (focus.is_focused(window) && window.last_input_was_keyboard()).then(|| {
         div()

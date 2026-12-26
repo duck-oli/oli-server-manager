@@ -5,7 +5,7 @@
 //! Its procedure runs on the thread of the screen, between GPUI's own messages,
 //! so it only passes on what happened and never calls into GPUI.
 
-use std::{cell::Cell, io, mem::size_of, ptr::null, ptr::null_mut};
+use std::{cell::Cell, io, mem::size_of, ptr::null, ptr::null_mut, rc::Rc};
 
 use mcsm_core::APP_NAME;
 use mcsm_ui::tokens::color;
@@ -33,7 +33,7 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::win::wide;
+use crate::{session::SessionStop, win::wide};
 
 /// What happened at the icon or to the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,9 +63,13 @@ struct State {
     events: UnboundedSender<TrayEvent>,
     /// How many servers run.
     live: Cell<usize>,
-    /// Stops the servers and waits, because the session ends now.
-    end: Box<dyn Fn()>,
+    /// The one stop of all servers for the end of the session.
+    session: Rc<SessionStop>,
+    /// Puts the icon into the notification area. Tests replace it.
+    add: Cell<fn(HWND, HICON) -> io::Result<()>>,
     icon: Cell<HICON>,
+    /// Whether the notification area has the icon.
+    shown: Cell<bool>,
     /// Sent when Explorer starts again, which forgets all icons.
     taskbar_created: u32,
 }
@@ -241,15 +245,20 @@ unsafe extern "system" fn procedure(
                 ShutdownBlockReasonCreate(window, reason.as_ptr());
                 ShowWindow(window, SW_SHOWNA);
             }
+            // Now, while there is time and the screen still shows how it goes.
+            state.session.begin();
             tell(TrayEvent::SessionEnding);
             0
         }
         WM_ENDSESSION => {
             if wparam != 0 {
                 // Windows ends the process when this returns, or once it has
-                // waited as long as it does.
-                (state.end)();
+                // waited as long as it does. So the thread of the screen waits
+                // here, and nothing is drawn by then. What the servers are
+                // waited for began with the question above.
+                state.session.wait();
             } else {
+                state.session.cancel();
                 // SAFETY: the window is open.
                 unsafe {
                     ShutdownBlockReasonDestroy(window);
@@ -265,7 +274,8 @@ unsafe extern "system" fn procedure(
         }
         _ => {
             if message == state.taskbar_created && !state.icon.get().is_null() {
-                let _ = add_icon(window, state.icon.get());
+                let added = (state.add.get())(window, state.icon.get());
+                state.shown.set(added.is_ok());
                 return 0;
             }
             // SAFETY: the message is passed on as it came.
@@ -275,9 +285,8 @@ unsafe extern "system" fn procedure(
 }
 
 impl Tray {
-    /// The hidden window, without an icon yet. `end` stops the servers and
-    /// waits for them.
-    pub fn new(events: UnboundedSender<TrayEvent>, end: impl Fn() + 'static) -> io::Result<Tray> {
+    /// The hidden window, without an icon yet.
+    pub fn new(events: UnboundedSender<TrayEvent>, session: Rc<SessionStop>) -> io::Result<Tray> {
         let (class, title) = (wide(CLASS), wide(APP_NAME));
         let restarted = wide("TaskbarCreated");
         // SAFETY: the strings end in a zero and outlive the calls, and the class
@@ -313,8 +322,10 @@ impl Tray {
         let state = Box::new(State {
             events,
             live: Cell::new(0),
-            end: Box::new(end),
+            session,
+            add: Cell::new(add_icon),
             icon: Cell::new(null_mut()),
+            shown: Cell::new(false),
             taskbar_created,
         });
         // SAFETY: the state stays where it is until `drop` takes it back.
@@ -328,7 +339,15 @@ impl Tray {
     pub fn show(&self) -> io::Result<()> {
         let icon = make_icon()?;
         self.state.icon.set(icon);
-        add_icon(self.window, icon)
+        let added = (self.state.add.get())(self.window, icon);
+        self.state.shown.set(added.is_ok());
+        added
+    }
+
+    /// Whether the notification area has the icon, which it may refuse at
+    /// first and take when Explorer starts again.
+    pub fn has_icon(&self) -> bool {
+        self.state.shown.get()
     }
 
     /// A notice beside the icon.
@@ -351,6 +370,7 @@ impl Tray {
     /// Takes the icon away, which would otherwise stay until the pointer
     /// passes over it.
     pub fn remove(&self) {
+        self.state.shown.set(false);
         let icon = self.state.icon.replace(null_mut());
         if icon.is_null() {
             return;
@@ -379,7 +399,7 @@ impl Drop for Tray {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, rc::Rc};
+    use std::{rc::Rc, time::Duration};
 
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
     use windows_sys::Win32::{
@@ -387,14 +407,21 @@ mod tests {
     };
 
     use super::*;
+    use crate::demo::{Call, DemoBackend};
 
-    fn hidden() -> (Tray, UnboundedReceiver<TrayEvent>, Rc<Cell<usize>>) {
+    fn hidden() -> (Tray, UnboundedReceiver<TrayEvent>, Rc<DemoBackend>) {
         let (events, heard) = unbounded_channel();
-        let ended = Rc::new(Cell::new(0));
-        let count = ended.clone();
+        let backend = Rc::new(DemoBackend::new());
+        let session = SessionStop::new(backend.clone(), Duration::from_secs(1));
         // No icon: a test must not put one in the user's notification area.
-        let tray = Tray::new(events, move || count.set(count.get() + 1)).unwrap();
-        (tray, heard, ended)
+        let tray = Tray::new(events, Rc::new(session)).unwrap();
+        (tray, heard, backend)
+    }
+
+    /// How many times all servers were told to stop.
+    fn stops(backend: &DemoBackend) -> usize {
+        let calls = backend.calls();
+        calls.iter().filter(|call| **call == Call::StopAll).count()
     }
 
     fn send(tray: &Tray, message: u32, wparam: usize, lparam: u32) -> isize {
@@ -414,7 +441,7 @@ mod tests {
 
     #[test]
     fn a_session_with_servers_running_is_held_up_with_a_reason() {
-        let (tray, mut heard, ended) = hidden();
+        let (tray, mut heard, backend) = hidden();
         assert_eq!(send(&tray, WM_QUERYENDSESSION, 0, 0), 1, "nothing runs");
         assert_eq!(reason(&tray), None);
         assert!(heard.try_recv().is_err());
@@ -426,14 +453,15 @@ mod tests {
             Some("마인크래프트 서버 2개를 저장하고 끄는 중입니다.")
         );
         assert_eq!(heard.try_recv(), Ok(TrayEvent::SessionEnding));
+        assert_eq!(stops(&backend), 1, "the stop begins with the question");
 
         send(&tray, WM_ENDSESSION, 0, 0);
         assert_eq!(heard.try_recv(), Ok(TrayEvent::SessionCancelled));
         assert_eq!(reason(&tray), None);
-        assert_eq!(ended.get(), 0);
 
+        send(&tray, WM_QUERYENDSESSION, 0, 0);
         send(&tray, WM_ENDSESSION, 1, 0);
-        assert_eq!(ended.get(), 1, "the servers are stopped before it returns");
+        assert_eq!(stops(&backend), 2, "the end waits for the stop that began");
     }
 
     #[test]
@@ -448,6 +476,28 @@ mod tests {
         assert_eq!(chosen(0), None, "the menu was dismissed");
         send(&tray, WM_SETTINGCHANGE, 0, 0);
         assert_eq!(heard.try_recv(), Ok(TrayEvent::SettingsChanged));
+    }
+
+    #[test]
+    fn an_icon_the_notification_area_refused_is_known_and_made_up_for() {
+        fn refuses(_: HWND, _: HICON) -> io::Result<()> {
+            Err(io::Error::other("no"))
+        }
+        fn takes(_: HWND, _: HICON) -> io::Result<()> {
+            Ok(())
+        }
+        let (tray, _, _) = hidden();
+        assert!(!tray.has_icon());
+        tray.state.add.set(refuses);
+        assert!(tray.show().is_err());
+        assert!(!tray.has_icon());
+        // Explorer starts again.
+        tray.state.add.set(takes);
+        send(&tray, tray.state.taskbar_created, 0, 0);
+        assert!(tray.has_icon());
+        tray.state.add.set(refuses);
+        send(&tray, tray.state.taskbar_created, 0, 0);
+        assert!(!tray.has_icon());
     }
 
     #[test]

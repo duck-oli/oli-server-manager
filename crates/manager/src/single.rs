@@ -65,11 +65,21 @@ pub enum Instance {
     Second,
 }
 
+/// Owns all handles. The thread that waits only borrows two of them, so that
+/// none is closed twice, also when the thread cannot be made.
 pub struct Guard {
     stop: Handle,
     waiting: Option<JoinHandle<()>>,
+    _wake: Handle,
     _mutex: Handle,
 }
+
+/// A handle someone else owns and closes.
+#[derive(Clone, Copy)]
+struct Borrowed(HANDLE);
+
+// SAFETY: a handle of an event can be used from any thread.
+unsafe impl Send for Borrowed {}
 
 impl Drop for Guard {
     fn drop(&mut self) {
@@ -77,6 +87,7 @@ impl Drop for Guard {
         unsafe {
             SetEvent(self.stop.0);
         }
+        // Before the handles are closed, which happens after this.
         if let Some(waiting) = self.waiting.take() {
             let _ = waiting.join();
         }
@@ -107,26 +118,27 @@ pub fn acquire(app: &str, on_wake: impl Fn() + Send + 'static) -> io::Result<Ins
     }
     // SAFETY: an event without a name that stays set once set.
     let stop = made(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) })?;
-    let stopped = Handle(stop.0);
+    let (woken_by, stopped_by) = (Borrowed(wake.0), Borrowed(stop.0));
     let waiting = std::thread::Builder::new()
         .name("second starts".to_string())
         .spawn(move || {
-            // Its own handle is `stop`'s, which `Guard` closes after the join.
-            let stopped = std::mem::ManuallyDrop::new(stopped);
-            let handles = [wake.0, stopped.0];
+            // Whole, so that the closure takes them as what may be sent.
+            let (woken_by, stopped_by) = (woken_by, stopped_by);
+            let handles = [woken_by.0, stopped_by.0];
             loop {
-                // SAFETY: both handles are open as long as this thread runs.
+                // SAFETY: `Guard` closes them only after it has waited for this
+                // thread to end.
                 let woken = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
                 if woken != WAIT_OBJECT_0 {
                     break;
                 }
                 on_wake();
             }
-            drop(wake);
         })?;
     Ok(Instance::First(Guard {
         stop,
         waiting: Some(waiting),
+        _wake: wake,
         _mutex: mutex,
     }))
 }

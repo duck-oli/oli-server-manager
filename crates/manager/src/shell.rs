@@ -106,6 +106,14 @@ fn state_word(state: Option<&RunState>) -> (&'static str, Dot) {
 
 impl Shell {
     pub fn new(model: Entity<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe_window_activation(window, |shell, window, cx| {
+            if window.is_window_active() {
+                shell
+                    .model
+                    .update(cx, |model, cx| model.window_returned(cx));
+            }
+        })
+        .detach();
         cx.observe_in(&model, window, |shell, _, window, cx| {
             shell.ask(window, cx);
             cx.notify();
@@ -197,19 +205,30 @@ impl Shell {
                 .join(", ")
         };
         let (title, lines, cancel, yes) = match &question {
-            Question::Overdue(ids) => {
-                let title = match &ids[..] {
-                    [id] => format!("'{}' 서버를 계속 기다릴까요?", model.name_of(id)),
-                    ids => format!("서버 {}개를 계속 기다릴까요?", ids.len()),
+            Question::Overdue(servers) => {
+                let title = match &servers[..] {
+                    [one] => format!("'{}' 서버를 계속 기다릴까요?", model.name_of(&one.id)),
+                    many => format!("서버 {}개를 계속 기다릴까요?", many.len()),
                 };
-                let names = names(&mut ids.iter().map(String::as_str));
+                let names = names(&mut servers.iter().map(|stuck| stuck.id.as_str()));
+                let mut lines = vec![
+                    format!("{names} 서버가 꺼지지 않고 있습니다."),
+                    "강제로 끄면 저장 안 된 내용이 사라지고 월드가 손상될 수 있습니다.".to_string(),
+                ];
+                for stuck in servers {
+                    let Some(notice) = &stuck.failed else {
+                        continue;
+                    };
+                    let name = model.name_of(&stuck.id);
+                    lines.push(format!(
+                        "{name} 서버를 강제로 끄지 못했습니다. {}",
+                        notice.what
+                    ));
+                    lines.push(notice.fix.clone());
+                }
                 (
                     title,
-                    vec![
-                        format!("{names} 서버가 꺼지지 않고 있습니다."),
-                        "강제로 끄면 저장 안 된 내용이 사라지고 월드가 손상될 수 있습니다."
-                            .to_string(),
-                    ],
+                    lines,
                     "계속 기다리기",
                     Some(("강제로 끄기", BtnStyle::Secondary)),
                 )
@@ -225,7 +244,11 @@ impl Shell {
             ),
             Question::CancelDownloads => (
                 "받는 중인 파일을 취소하고 끝낼까요?".to_string(),
-                vec!["지금 받는 것은 취소합니다. 만들던 서버는 남지 않습니다.".to_string()],
+                vec![
+                    "지금 받는 것은 취소합니다.".to_string(),
+                    "새로 만들던 서버는 지우고, 지우지 못한 파일은 다음에 켤 때 지웁니다."
+                        .to_string(),
+                ],
                 "계속 받기",
                 Some(("취소하고 끝내기", BtnStyle::Secondary)),
             ),
@@ -243,6 +266,12 @@ impl Shell {
                     Some(("강제로 끄기", BtnStyle::Secondary)),
                 )
             }
+            Question::Minimized => (
+                "서버는 계속 켜져 있습니다".to_string(),
+                vec!["창을 작게 내렸습니다. 작업 표시줄에서 다시 열 수 있습니다.".to_string()],
+                "닫기",
+                None,
+            ),
             Question::Failed { title, notices } => (
                 title.clone(),
                 notices
@@ -308,7 +337,7 @@ impl Shell {
                 let chosen = page.of_a_server() && selected.as_deref() == Some(&item.id);
                 let (model, id) = (self.model.clone(), item.id.clone());
                 server_tile(
-                    ("server", ix),
+                    SharedString::from(format!("server-{}", item.id)),
                     letter(item),
                     color::SERVER_TILES[color % color::SERVER_TILES.len()],
                     dot,
@@ -379,7 +408,7 @@ impl Shell {
         if !page.of_a_server() {
             return None;
         }
-        let item = model.selected()?;
+        let item = model.selected().filter(|item| item.unread().is_none())?;
         let config = &item.view()?.config;
         let kind = format!("{} {}", kind_name(config.kind), config.game);
         let name = item.name.clone();
@@ -466,6 +495,8 @@ impl Shell {
         let starting = server
             .as_ref()
             .is_some_and(|(id, _)| model.busy_starting(id));
+        // One that cannot be read can only be stopped.
+        let unread = model.selected().is_some_and(|item| item.unread().is_some());
 
         let chip = server.as_ref().map(|(_, state)| {
             let (word, dot) = state_word(Some(state));
@@ -512,14 +543,16 @@ impl Shell {
                 .flex()
                 .flex_none()
                 .gap(size::ACTIONS_GAP)
-                .child(
-                    button("restart", "다시 시작", BtnStyle::Secondary)
-                        .icon(IconName::RotateCw)
-                        .disabled(!running || starting)
-                        .on_click(move |_, _, cx| {
-                            restart.update(cx, |model, cx| model.restart(&restart_id, cx));
-                        }),
-                )
+                .when(!unread, |this| {
+                    this.child(
+                        button("restart", "다시 시작", BtnStyle::Secondary)
+                            .icon(IconName::RotateCw)
+                            .disabled(!running || starting)
+                            .on_click(move |_, _, cx| {
+                                restart.update(cx, |model, cx| model.restart(&restart_id, cx));
+                            }),
+                    )
+                })
                 .child(power_button)
         });
 
@@ -553,11 +586,12 @@ impl Shell {
         let page = model.page();
         let loaded = model.loaded();
         let item = model.selected();
-        let broken = item.and_then(|item| match &item.content {
-            Content::Broken(notice) if page.of_a_server() => {
-                Some((item.name.clone(), notice.clone()))
-            }
-            _ => None,
+        let broken = item.filter(|_| page.of_a_server()).and_then(|item| {
+            let why = match &item.content {
+                Content::Broken(notice) => Some(notice),
+                Content::Server(_) => item.unread(),
+            };
+            why.map(|why| (item.name.clone(), why.clone()))
         });
         let none = loaded && model.servers().is_empty() && page.of_a_server();
         let nothing_yet = !loaded && page.of_a_server();

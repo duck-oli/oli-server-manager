@@ -1,7 +1,7 @@
 //! Running servers: starting, stopping and watching them.
 //!
-//! No server is ever ended by the app on its own. Only `kill` and `kill_orphan` do
-//! that, and what they end is the process that was meant.
+//! No server is ever ended by the app on its own. Only `kill`, `kill_stopping` and
+//! `kill_orphan` do that, and what they end is the process that was meant.
 
 mod args;
 mod commands;
@@ -208,6 +208,13 @@ impl Supervisor {
     /// the process is gone.
     pub fn kill(&self, id: &str) -> Result<()> {
         self.slot(id).kill()
+    }
+
+    /// Ends a server at once, but only if it is still stopping since `since`, as
+    /// its state said when the user was asked. Anything else is left alone, and
+    /// that is no error.
+    pub fn kill_stopping(&self, id: &str, since: SystemTime) -> Result<()> {
+        self.slot(id).kill_stopping(since)
     }
 
     /// Types one line into the console of a server. Fails if the server has closed

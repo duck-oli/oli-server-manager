@@ -10,7 +10,8 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, VisualTestContext, Window,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, TestAppContext, VisualTestContext,
+    Window, px,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
@@ -24,7 +25,7 @@ use mcsm_core::{
     store::{AppSettings, CloseBehavior},
 };
 use mcsm_manager::{
-    AppModel, CloseAction, Desktop, Notification, Page,
+    AppModel, Backend as _, CloseAction, Desktop, Notification, Page,
     demo::{Call, DemoBackend},
     explain, explain_broken, explain_problem, explain_start, explain_warning, on_close,
     open_main_window,
@@ -40,6 +41,9 @@ struct FakeDesktop {
     quits: Cell<usize>,
     notices: RefCell<Vec<Notification>>,
     live: Cell<usize>,
+    /// Whether the notification area took no icon.
+    no_tray: Cell<bool>,
+    minimized: Cell<usize>,
 }
 
 impl Desktop for FakeDesktop {
@@ -53,6 +57,14 @@ impl Desktop for FakeDesktop {
 
     fn set_live(&self, servers: usize) {
         self.live.set(servers);
+    }
+
+    fn has_tray(&self) -> bool {
+        !self.no_tray.get()
+    }
+
+    fn minimize(&self, _: &mut Window) {
+        self.minimized.set(self.minimized.get() + 1);
     }
 }
 
@@ -216,6 +228,15 @@ fn collect(value: &serde_json::Value, names: &mut Vec<String>) {
         Value::Array(list) => list.iter().for_each(|value| collect(value, names)),
         _ => {}
     }
+}
+
+/// The force stops that were asked, each with the stop it was about.
+fn kills(run: &Run) -> Vec<(String, SystemTime)> {
+    let force = |call| match call {
+        Call::KillStopping(id, since) => Some((id, since)),
+        _ => None,
+    };
+    run.calls().into_iter().filter_map(force).collect()
 }
 
 fn running() -> RunState {
@@ -579,7 +600,7 @@ fn stop_button_states(cx: &mut TestAppContext) {
     assert!(run.shows(cx, "월드가 손상될 수 있습니다"));
     // Enter must not be the answer that can damage the world.
     run.step(cx, |window, cx| window.press("enter", cx));
-    assert_eq!(run.count(&Call::Kill(OAK.into())), 0);
+    assert_eq!(kills(&run), []);
 
     run.set_state(cx, OAK, stopping(true));
     if run.has(cx, "계속 기다리기") {
@@ -592,9 +613,9 @@ fn stop_button_states(cx: &mut TestAppContext) {
     cx.executor().advance_clock(Duration::from_secs(2));
     cx.run_until_parked();
     assert!(run.has(cx, "강제로 끄기"), "it asks again after a minute");
-    assert_eq!(run.count(&Call::Kill(OAK.into())), 0);
+    assert_eq!(kills(&run), []);
     run.click(cx, "강제로 끄기");
-    assert_eq!(run.count(&Call::Kill(OAK.into())), 1);
+    assert_eq!(kills(&run), [(OAK.into(), SystemTime::UNIX_EPOCH)]);
 
     run.set_state(cx, OAK, RunState::Stopped);
     assert!(run.has(cx, "켜기"));
@@ -689,10 +710,10 @@ fn stop_then_quit_shows_progress(cx: &mut TestAppContext) {
     cx.executor().advance_clock(Duration::from_secs(600));
     cx.run_until_parked();
     assert_eq!(run.desktop.quits.get(), 0, "it waits for the answer");
-    assert_eq!(run.count(&Call::Kill(LAB.into())), 0);
+    assert_eq!(kills(&run), []);
 
     run.click(cx, "강제로 끄기");
-    assert_eq!(run.count(&Call::Kill(LAB.into())), 1);
+    assert_eq!(kills(&run), [(LAB.into(), SystemTime::UNIX_EPOCH)]);
     assert_eq!(run.desktop.quits.get(), 0, "not before the server is gone");
     run.set_state(cx, LAB, RunState::Stopped);
     assert_eq!(run.desktop.quits.get(), 1);
@@ -841,7 +862,7 @@ fn quit_with_running_servers(cx: &mut TestAppContext) {
     assert_eq!(run.desktop.quits.get(), 0);
     run.set_state(cx, LAB, RunState::Stopped);
     assert_eq!(run.desktop.quits.get(), 1);
-    assert_eq!(run.count(&Call::Kill(LAB.into())), 0);
+    assert_eq!(kills(&run), []);
 }
 
 #[gpui_kit::test]
@@ -988,6 +1009,8 @@ fn closing_with_downloads_asks_before_it_stops(cx: &mut TestAppContext) {
     assert_eq!(run.count(&Call::Stop(OAK.into())), 0);
 
     run.close(cx);
+    // What is said about a folder that cannot be removed yet is true of it.
+    assert!(run.shows(cx, "다음에 켤 때"), "{:?}", run.names(cx));
     run.click(cx, "취소하고 끝내기");
     assert_eq!(run.count(&Call::CancelJob(1)), 1);
     assert_eq!(run.count(&Call::Stop(OAK.into())), 1);
@@ -1004,7 +1027,8 @@ fn a_shutdown_stops_the_servers_and_shows_it(cx: &mut TestAppContext) {
     run.close(cx);
     cx.update(|cx| run.model.update(cx, |model, cx| model.session_ending(cx)));
     cx.run_until_parked();
-    assert_eq!(run.count(&Call::Stop(OAK.into())), 1);
+    // The one stop of all began with the question of Windows, not here.
+    assert_eq!(run.count(&Call::Stop(OAK.into())), 0);
     assert!(run.shows(cx, "서버 1개를 저장하고 끄는 중"));
 
     cx.update(|cx| {
@@ -1086,4 +1110,424 @@ fn the_keyboard_reaches_every_part(cx: &mut TestAppContext) {
     }
     run.step(cx, |window, cx| window.press("enter", cx));
     assert!(run.shows(cx, "모드 실험실 메뉴"));
+}
+
+/// Presses Tab until everything named here has had the focus.
+fn tab_reaches(run: &Run, cx: &mut TestAppContext, names: &[&str]) {
+    let mut reached = std::collections::BTreeSet::new();
+    for _ in 0..24 {
+        run.step(cx, |window, cx| window.press("tab", cx));
+        run.step(cx, |window, _| {
+            for name in names {
+                if window.find_by_label(name).focused() == Some(true) {
+                    reached.insert(name.to_string());
+                }
+            }
+        });
+    }
+    assert_eq!(reached.len(), names.len(), "{names:?}: {reached:?}");
+}
+
+/// Presses Tab until the two buttons of the dialog on the screen, or its one,
+/// have had the focus.
+fn tab_reaches_the_dialog(run: &Run, cx: &mut TestAppContext, what: &str, answers: bool) {
+    let (mut cancel, mut action) = (false, false);
+    for _ in 0..8 {
+        run.step(cx, |window, cx| window.press("tab", cx));
+        run.step(cx, |window, _| {
+            cancel |= window.find("dialog-cancel").focused() == Some(true);
+            if answers {
+                action |= window.find(("dialog-action", 0usize)).focused() == Some(true);
+            }
+        });
+    }
+    assert!(cancel && action == answers, "{what}: {cancel} {action}");
+}
+
+#[gpui_kit::test]
+fn the_keyboard_walks_through_the_list_of_downloads(cx: &mut TestAppContext) {
+    let run = launch(cx, three());
+    let mut done = job(3, "여름 서버", JobState::Done);
+    done.server_id = Some(LAB.into());
+    let failed = job(2, "봄 서버", JobState::Failed(Arc::new(Error::Offline)));
+    run.set_jobs(cx, vec![downloading(1, "겨울 서버"), failed, done]);
+    run.click(cx, "다운로드, 받는 중 62%");
+    tab_reaches(
+        &run,
+        cx,
+        &[
+            "끝난 항목 지우기",
+            "겨울 서버 취소",
+            "봄 서버 다시 시도",
+            "여름 서버, 다 만들었습니다",
+        ],
+    );
+}
+
+#[gpui_kit::test]
+fn the_keyboard_walks_through_every_dialog(cx: &mut TestAppContext) {
+    // A stop that takes long.
+    let run = launch(cx, three());
+    run.set_state(cx, OAK, stopping(true));
+    tab_reaches_the_dialog(&run, cx, "overdue", true);
+
+    // Too little memory.
+    let run = launch(cx, three());
+    run.backend
+        .fail_next_start(StartError::Problems(vec![Problem::LowMemory {
+            need_mb: 8192,
+            free_mb: 4096,
+        }]));
+    run.click(cx, "켜기");
+    tab_reaches_the_dialog(&run, cx, "memory", true);
+
+    // Something that did not work.
+    let run = launch(cx, three());
+    run.backend
+        .fail_next_start(StartError::Problems(vec![Problem::PortBusy {
+            port: 25565,
+        }]));
+    run.click(cx, "켜기");
+    tab_reaches_the_dialog(&run, cx, "failed", false);
+
+    // Downloads that would be cancelled.
+    let backend = three();
+    close_stops_servers(&backend);
+    let run = launch(cx, backend);
+    run.set_jobs(cx, vec![downloading(1, "겨울 서버")]);
+    run.close(cx);
+    tab_reaches_the_dialog(&run, cx, "downloads", true);
+
+    // Servers that were left running.
+    let backend = three();
+    backend.set_orphans(vec![Orphan {
+        server_id: OAK.into(),
+        pid: 4,
+        started: SystemTime::UNIX_EPOCH,
+    }]);
+    let run = launch(cx, backend);
+    tab_reaches_the_dialog(&run, cx, "orphans", true);
+}
+
+// Findings of the review
+
+fn at(seconds: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
+}
+
+fn overdue_since(seconds: u64) -> RunState {
+    RunState::Stopping {
+        since: at(seconds),
+        overdue: true,
+    }
+}
+
+fn update(
+    run: &Run,
+    cx: &mut TestAppContext,
+    f: impl FnOnce(&mut AppModel, &mut Context<AppModel>),
+) {
+    cx.update(|cx| run.model.update(cx, f));
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_yes_to_forcing_counts_only_for_the_stop_it_was_asked_about(cx: &mut TestAppContext) {
+    let run = launch(cx, three());
+    run.set_state(cx, OAK, overdue_since(1));
+    let shown = cx
+        .read(|cx| run.model.read(cx).question().cloned())
+        .unwrap();
+    // It ended, was started again, and that stop takes long too.
+    run.set_state(cx, OAK, overdue_since(2));
+    // The yes of the dialog that was on the screen before comes late.
+    update(&run, cx, |model, cx| model.answer(&shown, true, cx));
+    assert_eq!(kills(&run), []);
+    assert!(run.has(cx, "강제로 끄기"), "the new one is still asked");
+    run.click(cx, "강제로 끄기");
+    assert_eq!(kills(&run), [(OAK.into(), at(2))]);
+}
+
+#[gpui_kit::test]
+fn a_force_stop_that_failed_is_asked_again_with_the_reason(cx: &mut TestAppContext) {
+    let error = || Error::Io {
+        path: PathBuf::from("java.exe"),
+        source: std::io::ErrorKind::PermissionDenied.into(),
+    };
+    let run = launch(cx, three());
+    run.set_state(cx, OAK, stopping(true));
+    run.backend.fail_next_kill(error());
+    run.click(cx, "강제로 끄기");
+    assert_eq!(kills(&run).len(), 1);
+    assert!(run.has(cx, "강제로 끄기"), "it is asked again");
+    assert!(run.has(cx, "계속 기다리기"));
+    assert!(run.shows(cx, "강제로 끄지 못했습니다"));
+    assert!(
+        run.shows(cx, &explain(&error()).what),
+        "{:?}",
+        run.names(cx)
+    );
+    cx.executor().advance_clock(Duration::from_secs(600));
+    cx.run_until_parked();
+    assert_eq!(kills(&run).len(), 1, "no yes is assumed");
+
+    run.click(cx, "강제로 끄기");
+    assert_eq!(
+        kills(&run),
+        [
+            (OAK.into(), SystemTime::UNIX_EPOCH),
+            (OAK.into(), SystemTime::UNIX_EPOCH)
+        ]
+    );
+
+    // The reason goes with its stop, not with a later one.
+    run.set_state(cx, LAB, stopping(true));
+    run.backend.fail_next_kill(error());
+    run.click(cx, "강제로 끄기");
+    assert!(run.shows(cx, "강제로 끄지 못했습니다"));
+    run.set_state(cx, LAB, RunState::Stopped);
+    run.set_state(cx, OAK, overdue_since(5));
+    assert!(
+        !run.shows(cx, "강제로 끄지 못했습니다"),
+        "{:?}",
+        run.names(cx)
+    );
+}
+
+#[gpui_kit::test]
+fn a_shutdown_counts_down_the_servers_it_waits_for(cx: &mut TestAppContext) {
+    let run = launch(cx, three());
+    run.set_state(cx, OAK, running());
+    run.set_state(cx, LAB, running());
+    update(&run, cx, |model, cx| model.session_ending(cx));
+    assert!(run.shows(cx, "서버 2개를 저장하고 끄는 중"));
+    run.set_state(cx, OAK, RunState::Stopped);
+    assert!(run.shows(cx, "서버 1개를 저장하고 끄는 중"));
+    assert_eq!(run.desktop.quits.get(), 0);
+    run.set_state(cx, LAB, RunState::Stopped);
+    assert_eq!(run.desktop.quits.get(), 1);
+}
+
+#[gpui_kit::test]
+fn a_quit_that_was_asked_for_outlives_a_shutdown_that_is_called_off(cx: &mut TestAppContext) {
+    let run = launch(cx, three());
+    run.set_state(cx, OAK, running());
+    update(&run, cx, |model, cx| model.quit_from_tray(cx));
+    update(&run, cx, |model, cx| model.session_ending(cx));
+    update(&run, cx, |model, cx| model.session_cancelled(cx));
+    assert!(run.shows(cx, "서버 1개를 저장하고 끄는 중"));
+    run.set_state(cx, OAK, RunState::Stopped);
+    assert_eq!(run.desktop.quits.get(), 1);
+}
+
+#[gpui_kit::test]
+fn without_a_tray_icon_closing_makes_the_window_small(cx: &mut TestAppContext) {
+    let run = launch(cx, three());
+    run.desktop.no_tray.set(true);
+    run.set_state(cx, OAK, running());
+    run.close(cx);
+    assert!(run.window(cx).is_some(), "it can be brought back");
+    assert_eq!(run.desktop.minimized.get(), 1);
+    assert_eq!(*run.desktop.notices.borrow(), []);
+    assert!(!run.backend.settings_now().tray_notice_shown);
+    assert!(run.shows(cx, "작업 표시줄"), "{:?}", run.names(cx));
+    assert!(!run.shows(cx, "알림 영역"), "there is no icon to promise");
+    assert_eq!(run.desktop.quits.get(), 0);
+
+    // Explorer takes the icon later.
+    run.desktop.no_tray.set(false);
+    run.close(cx);
+    assert!(run.window(cx).is_none());
+    assert_eq!(*run.desktop.notices.borrow(), [Notification::StillRunning]);
+    update(&run, cx, |model, cx| model.show_window(cx));
+    assert!(!run.shows(cx, "작업 표시줄"), "that is over");
+}
+
+#[gpui_kit::test]
+fn without_a_tray_icon_a_window_brought_back_stays(cx: &mut TestAppContext) {
+    for brought_back in [false, true] {
+        let run = launch(cx, DemoBackend::new());
+        run.desktop.no_tray.set(true);
+        run.set_jobs(cx, vec![downloading(1, "겨울 서버")]);
+        run.close(cx);
+        assert_eq!(run.desktop.minimized.get(), 1);
+        if brought_back {
+            let window = run.open(cx);
+            VisualTestContext::from_window(window, cx).deactivate_window();
+            cx.update_window(window, |_, window, _| window.activate_window())
+                .unwrap();
+            cx.run_until_parked();
+        }
+        run.set_jobs(cx, vec![job(1, "겨울 서버", JobState::Done)]);
+        assert_eq!(run.desktop.quits.get(), usize::from(!brought_back));
+    }
+}
+
+#[gpui_kit::test]
+fn only_the_list_asked_for_last_counts(cx: &mut TestAppContext) {
+    let run = launch(cx, three());
+    run.backend.hold_list();
+    update(&run, cx, |model, cx| model.reload(cx));
+    let older = run.backend.gate_of_lists().unwrap();
+    run.backend.stop_holding_lists();
+    run.backend.add_server("new", "새 서버");
+    update(&run, cx, |model, cx| model.reload(cx));
+    assert!(run.has(cx, "새 서버, 꺼짐"));
+
+    older.send_replace(false);
+    cx.run_until_parked();
+    assert!(
+        run.has(cx, "새 서버, 꺼짐"),
+        "the older list is out of date"
+    );
+}
+
+#[gpui_kit::test]
+fn a_server_chosen_before_it_is_listed_stays_chosen(cx: &mut TestAppContext) {
+    let run = launch(cx, three());
+    let selected = |cx: &mut TestAppContext| {
+        cx.read(|cx| run.model.read(cx).selected().map(|item| item.id.clone()))
+    };
+    // A list without it is on its way when it is chosen.
+    run.backend.hold_list();
+    update(&run, cx, |model, cx| model.reload(cx));
+    run.backend.add_server("new", "새 서버");
+    update(&run, cx, |model, cx| model.select("new", cx));
+    run.backend.release_list();
+    cx.run_until_parked();
+    run.backend.gate_of_lists().unwrap().send_replace(false);
+    cx.run_until_parked();
+    assert_eq!(selected(cx).as_deref(), Some("new"));
+
+    // One that no list read since has is given up.
+    run.backend.stop_holding_lists();
+    update(&run, cx, |model, cx| model.select("gone", cx));
+    assert_eq!(selected(cx).as_deref(), Some(OAK));
+}
+
+#[gpui_kit::test]
+fn a_running_server_that_cannot_be_read_says_why(cx: &mut TestAppContext) {
+    let run = launch(cx, three());
+    run.set_state(cx, OAK, running());
+    run.backend.break_server(OAK, false);
+    update(&run, cx, |model, cx| model.reload(cx));
+    let why = explain_broken(false);
+    assert!(run.has(cx, "참나무 마을, 켜짐"));
+    assert!(run.shows(cx, &why.what), "{:?}", run.names(cx));
+    assert!(run.has(cx, "끄기"));
+    assert!(!run.has(cx, "다시 시작"));
+    assert!(!run.shows(cx, "참나무 마을 메뉴"));
+
+    run.set_state(cx, OAK, RunState::Stopped);
+    assert!(run.has(cx, "참나무 마을, 열 수 없음"), "as any broken one");
+    assert!(run.shows(cx, &why.what));
+    assert!(!run.has(cx, "켜기"));
+    assert!(!run.has(cx, "끄기"));
+}
+
+#[gpui_kit::test]
+fn a_download_that_failed_before_does_not_keep_the_app(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::new());
+    let failed = || job(1, "봄 서버", JobState::Failed(Arc::new(Error::Offline)));
+    run.set_jobs(cx, vec![failed(), downloading(2, "겨울 서버")]);
+    run.close(cx);
+    run.set_jobs(cx, vec![failed(), job(2, "겨울 서버", JobState::Done)]);
+    assert_eq!(run.desktop.quits.get(), 1);
+    assert_eq!(*run.desktop.notices.borrow(), []);
+}
+
+#[gpui_kit::test]
+fn the_last_settings_are_written_before_the_app_ends(cx: &mut TestAppContext) {
+    let run = launch(cx, three());
+    run.backend.hold_saves();
+    update(&run, cx, |model, cx| model.toggle_fold(cx));
+    update(&run, cx, |model, cx| model.quit_from_tray(cx));
+    assert_eq!(run.desktop.quits.get(), 0, "not before it is written");
+    run.backend.release_saves();
+    cx.run_until_parked();
+    assert_eq!(run.desktop.quits.get(), 1);
+    assert!(run.backend.settings_now().nav_folded);
+}
+
+#[gpui_kit::test]
+fn a_save_that_hangs_holds_the_end_up_for_two_seconds_at_most(cx: &mut TestAppContext) {
+    let run = launch(cx, three());
+    run.backend.hold_saves();
+    update(&run, cx, |model, cx| model.toggle_fold(cx));
+    run.close(cx);
+    cx.executor().advance_clock(Duration::from_millis(1900));
+    cx.run_until_parked();
+    assert_eq!(run.desktop.quits.get(), 0);
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    assert_eq!(run.desktop.quits.get(), 1);
+}
+
+/// The line that shows where the keyboard is goes around the control, and none
+/// of it is cut off.
+fn assert_focus_shows(run: &Run, cx: &mut TestAppContext, name: &str) {
+    let mut found = false;
+    for _ in 0..24 {
+        run.step(cx, |window, cx| window.press("tab", cx));
+        found = run.step(cx, |window, _| {
+            window.find_by_label(name).focused() == Some(true)
+        });
+        if found {
+            break;
+        }
+    }
+    assert!(found, "{name}");
+    run.step(cx, |window, _| {
+        let scale = window.scale_factor();
+        let control = window.find_by_label(name).bounds();
+        let mut around = None;
+        for quad in window.painted_quads() {
+            let widths = &quad.border_widths;
+            if [widths.top, widths.right, widths.bottom, widths.left]
+                .iter()
+                .all(|width| width.0 == 0.)
+            {
+                continue;
+            }
+            // The line is painted in pieces, each clipped to its own part and
+            // to what is around it. What is seen of them has to close.
+            let seen = quad.bounds.intersect(&quad.content_mask.bounds);
+            if seen.size.width.0 <= 0. || seen.size.height.0 <= 0. {
+                continue;
+            }
+            let seen = seen.map(|part| px(part.0 / scale));
+            around = Some(around.map_or(seen, |all: gpui_kit::Bounds<_>| all.union(&seen)));
+        }
+        assert_eq!(around, Some(control.dilate(px(4.))), "{name}");
+    });
+}
+
+#[gpui_kit::test]
+fn the_keyboard_focus_shows_in_the_list_of_downloads(cx: &mut TestAppContext) {
+    let run = launch(cx, three());
+    let mut done = job(3, "여름 서버", JobState::Done);
+    done.server_id = Some(LAB.into());
+    run.set_jobs(cx, vec![downloading(1, "겨울 서버"), done]);
+    run.click(cx, "다운로드, 받는 중 62%");
+    assert_focus_shows(&run, cx, "여름 서버, 다 만들었습니다");
+    assert_focus_shows(&run, cx, "겨울 서버 취소");
+}
+
+#[gpui_kit::test]
+fn focus_stays_with_its_server_when_the_list_changes(cx: &mut TestAppContext) {
+    let run = launch(cx, three());
+    for _ in 0..24 {
+        run.step(cx, |window, cx| window.press("tab", cx));
+        if run.step(cx, |window, _| {
+            window.find_by_label("건축 서버, 꺼짐").focused() == Some(true)
+        }) {
+            break;
+        }
+    }
+    drop(run.backend.forget(OAK));
+    update(&run, cx, |model, cx| model.reload(cx));
+    let focused = run.step(cx, |window, _| {
+        window.find_by_label("건축 서버, 꺼짐").focused()
+    });
+    assert_eq!(focused, Some(true));
 }

@@ -11,8 +11,8 @@ use std::{
     io::Read as _,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::{Duration, SystemTime},
 };
 
 use mcsm_core::{
@@ -26,7 +26,7 @@ use mcsm_core::{
     java::{self, JavaStore},
     jobs::{JobView, Jobs},
     metrics::Overview,
-    model::{ArclightLoader, Server, ServerConfig, ServerKind},
+    model::{ArclightLoader, LaunchSpec, Server, ServerConfig, ServerKind},
     paths::Paths,
     provider::{Build, GameVersion},
     run::{ConsoleLine, Orphan, RunState, StartError, Supervisor},
@@ -101,8 +101,9 @@ pub trait Backend: 'static {
     fn restart(&self, id: &str) -> Fut<Result<(), StartError>>;
     /// Returns when the process has ended, however long that takes.
     fn stop(&self, id: &str) -> Fut<Result<()>>;
-    /// Only ever on the user's own word: the world can be damaged.
-    fn kill(&self, id: &str) -> Fut<Result<()>>;
+    /// Ends a server only if it is still stopping since `since`. Only ever on
+    /// the user's own word: the world can be damaged.
+    fn kill_stopping(&self, id: &str, since: SystemTime) -> Fut<Result<()>>;
     fn send(&self, id: &str, command: &str) -> Fut<Result<()>>;
     /// Tells all servers to stop and waits, at most for `limit`. None is ended.
     fn stop_all(&self, limit: Duration) -> Fut<()>;
@@ -172,6 +173,27 @@ fn broke_off() -> Error {
     }
 }
 
+/// Runs a start unless a stop is asked for after it was, whichever of the two
+/// tokio gets to first. `stops` hears of those stops.
+async fn unless_stopped(
+    mut stops: watch::Receiver<()>,
+    start: impl Future<Output = Result<(), StartError>>,
+    stop_again: impl Future<Output = Result<()>>,
+) -> Result<(), StartError> {
+    let started = tokio::select! {
+        // One that is there already goes first. Letting go of a start gives it
+        // up, and does nothing to a process.
+        biased;
+        Ok(()) = stops.changed() => return Err(Error::Cancelled.into()),
+        started = start => started,
+    };
+    // One that came while the process was being made may have found nothing.
+    if started.is_ok() && stops.has_changed().unwrap_or(false) {
+        stop_again.await?;
+    }
+    started
+}
+
 /// Runs `work` on tokio's threads for blocking calls. `broke` stands in if it
 /// panics.
 fn blocking<T: Send + 'static>(
@@ -233,6 +255,12 @@ pub struct CoreBackend {
     runtime: Handle,
     /// One per server, which remembers what the Recycle Bin refused.
     files: Mutex<HashMap<String, Arc<CoreFiles>>>,
+    /// Tells the starts under way of each server that it is to stop.
+    stops: Mutex<HashMap<String, watch::Sender<()>>>,
+    /// Keeps starts from going on until it says `false`, so that a test can
+    /// let a stop run first.
+    #[cfg(test)]
+    held: Mutex<Option<watch::Receiver<bool>>>,
 }
 
 impl CoreBackend {
@@ -242,7 +270,46 @@ impl CoreBackend {
             ctx,
             runtime,
             files: Mutex::default(),
+            stops: Mutex::default(),
+            #[cfg(test)]
+            held: Mutex::default(),
         }
+    }
+
+    #[cfg(test)]
+    fn hold_starts(&self) -> watch::Sender<bool> {
+        let gate = watch::Sender::new(true);
+        *self.held.lock().unwrap() = Some(gate.subscribe());
+        gate
+    }
+
+    fn stops(&self) -> MutexGuard<'_, HashMap<String, watch::Sender<()>>> {
+        self.stops.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs a start or restart. That it was asked for is noted before this
+    /// returns, on the thread that asks, so that a stop asked for later counts
+    /// whatever tokio runs first.
+    fn start_of(
+        &self,
+        id: &str,
+        start: impl Future<Output = Result<(), StartError>> + Send + 'static,
+    ) -> Fut<Result<(), StartError>> {
+        let stops = self
+            .stops()
+            .entry(id.to_string())
+            .or_insert_with(|| watch::Sender::new(()))
+            .subscribe();
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        #[cfg(test)]
+        let held = self.held.lock().unwrap().clone();
+        task(&self.runtime, async move {
+            #[cfg(test)]
+            if let Some(mut held) = held {
+                let _ = held.wait_for(|held| !*held).await;
+            }
+            unless_stopped(stops, start, async move { supervisor.stop(&id).await }).await
+        })
     }
 
     /// Opens what the app keeps under `paths`. Reads a few small files, and
@@ -325,6 +392,8 @@ impl Backend for CoreBackend {
         blocking(&self.runtime, closed, move || supervisor.overview(&id))
     }
 
+    // On the thread that draws: its lock is only ever held for the push of a
+    // line, and the copy under it is a bounded one.
     fn console(&self, id: &str) -> (Vec<ConsoleLine>, broadcast::Receiver<ConsoleLine>) {
         self.supervisor.console(id)
     }
@@ -339,24 +408,29 @@ impl Backend for CoreBackend {
 
     fn start(&self, id: &str, ignore_low_memory: bool) -> Fut<Result<(), StartError>> {
         let (supervisor, id) = (self.supervisor.clone(), id.to_string());
-        task(&self.runtime, async move {
+        let of = id.clone();
+        self.start_of(&of, async move {
             supervisor.start(&id, ignore_low_memory).await
         })
     }
 
     fn restart(&self, id: &str) -> Fut<Result<(), StartError>> {
         let (supervisor, id) = (self.supervisor.clone(), id.to_string());
-        task(&self.runtime, async move { supervisor.restart(&id).await })
+        let of = id.clone();
+        self.start_of(&of, async move { supervisor.restart(&id).await })
     }
 
     fn stop(&self, id: &str) -> Fut<Result<()>> {
+        if let Some(starts) = self.stops().get(id) {
+            starts.send_replace(());
+        }
         let (supervisor, id) = (self.supervisor.clone(), id.to_string());
         task(&self.runtime, async move { supervisor.stop(&id).await })
     }
 
-    fn kill(&self, id: &str) -> Fut<Result<()>> {
+    fn kill_stopping(&self, id: &str, since: SystemTime) -> Fut<Result<()>> {
         let (supervisor, id) = (self.supervisor.clone(), id.to_string());
-        result(&self.runtime, move || supervisor.kill(&id))
+        result(&self.runtime, move || supervisor.kill_stopping(&id, since))
     }
 
     fn send(&self, id: &str, command: &str) -> Fut<Result<()>> {
@@ -366,6 +440,9 @@ impl Backend for CoreBackend {
     }
 
     fn stop_all(&self, limit: Duration) -> Fut<()> {
+        for starts in self.stops().values() {
+            starts.send_replace(());
+        }
         let supervisor = self.supervisor.clone();
         let task = self.runtime.spawn(async move {
             if tokio::time::timeout(limit, supervisor.stop_all())
@@ -546,9 +623,15 @@ impl Backend for CoreBackend {
     }
 }
 
-/// What the files were opened for: whether the server runs, and with which
-/// world.
-type OpenedFor = (bool, Option<String>);
+/// What the files were opened for. A server can be listed anew in another
+/// folder under the same id, and what is locked in it goes by the rest.
+#[derive(PartialEq)]
+struct OpenedFor {
+    dir: PathBuf,
+    launch: LaunchSpec,
+    running: bool,
+    world: Option<String>,
+}
 
 struct CoreFiles {
     id: String,
@@ -569,12 +652,17 @@ impl CoreFiles {
         let (id, open) = (self.id.clone(), self.open.clone());
         result(&self.runtime, move || {
             let server = server(&store, &id)?;
-            let now = (CoreBackend::live(&supervisor, &id), supervisor.world(&id));
+            let now = OpenedFor {
+                dir: server.dir.clone(),
+                launch: server.config.launch.clone(),
+                running: CoreBackend::live(&supervisor, &id),
+                world: supervisor.world(&id),
+            };
             let mut open = open.lock().unwrap_or_else(PoisonError::into_inner);
             let stale = open.as_ref().is_none_or(|(before, _)| *before != now);
             if stale {
-                let mut files = ServerFiles::open(&server, now.0);
-                if let Some(world) = &now.1 {
+                let mut files = ServerFiles::open(&server, now.running);
+                if let Some(world) = &now.world {
                     files = files.with_world(world);
                 }
                 *open = Some((now, files));
@@ -724,13 +812,102 @@ mod tests {
         assert_eq!(backend.jobs().borrow().len(), 2);
     }
 
+    /// Lists a server that cannot start: nothing of it is there.
+    fn add(backend: &CoreBackend, dir: &Path, id: &str) {
+        let config: ServerConfig = serde_json::from_value(serde_json::json!({
+            "schema": 1, "id": id, "name": id, "kind": "paper", "loader": null,
+            "game": "26.4.1", "build": "1", "java": "auto", "java_major": 25,
+            "memory_mb": 1024, "jvm_args": "", "launch": { "jar": { "file": "s.jar" } },
+            "color": 0
+        }))
+        .unwrap();
+        backend.ctx.store.add(dir, &config).unwrap();
+    }
+
+    #[test]
+    fn a_stop_after_a_start_wins_whatever_runs_first() {
+        let (temp, _runtime, backend) = core();
+        add(&backend, &temp.path().join("a"), "a");
+        for how in ["start", "restart"] {
+            for asked in ["stop", "stop_all"] {
+                // The start is slow to get going: the stop is done first.
+                let gate = backend.hold_starts();
+                let starting = match how {
+                    "start" => backend.start("a", false),
+                    _ => backend.restart("a"),
+                };
+                match asked {
+                    "stop" => gpui_kit::block_on(backend.stop("a")).unwrap(),
+                    _ => gpui_kit::block_on(backend.stop_all(Duration::from_secs(5))),
+                }
+                gate.send_replace(false);
+                let result = gpui_kit::block_on(starting);
+                assert!(
+                    matches!(result, Err(StartError::Other(Error::Cancelled))),
+                    "{how}, {asked}: {result:?}"
+                );
+                assert_eq!(*backend.state("a").borrow(), RunState::Stopped);
+            }
+        }
+        // A start that is asked for after a stop goes on, and finds that there
+        // is nothing to start.
+        gpui_kit::block_on(backend.stop("a")).unwrap();
+        backend.hold_starts().send_replace(false);
+        let result = gpui_kit::block_on(backend.start("a", false));
+        assert!(matches!(result, Err(StartError::Problems(_))), "{result:?}");
+    }
+
+    #[test]
+    fn a_stop_that_comes_while_a_start_launches_stops_what_was_launched() {
+        let asked = Arc::new(watch::Sender::new(()));
+        let kept = asked.clone();
+        let stopped_again = Arc::new(Mutex::new(false));
+        let (stops, again) = (asked.subscribe(), stopped_again.clone());
+        let result = gpui_kit::block_on(unless_stopped(
+            stops,
+            async move {
+                asked.send_replace(());
+                Ok(())
+            },
+            async move {
+                *again.lock().unwrap() = true;
+                Ok(())
+            },
+        ));
+        assert!(result.is_ok());
+        assert!(*stopped_again.lock().unwrap());
+        drop(kept);
+    }
+
+    #[test]
+    fn files_are_opened_anew_for_a_server_that_is_listed_elsewhere() {
+        let (temp, _runtime, backend) = core();
+        let (first, second) = (temp.path().join("first"), temp.path().join("second"));
+        add(&backend, &first, "a");
+        std::fs::write(first.join("one.txt"), "").unwrap();
+        let files = backend.files("a");
+        let names = || {
+            let listed = gpui_kit::block_on(files.list(RelPath::root())).unwrap();
+            listed
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect::<Vec<_>>()
+        };
+        assert!(names().contains(&"one.txt".to_string()));
+
+        backend.ctx.store.forget("a").unwrap();
+        add(&backend, &second, "a");
+        std::fs::write(second.join("two.txt"), "").unwrap();
+        let now = names();
+        assert!(now.contains(&"two.txt".to_string()), "{now:?}");
+        assert!(!now.contains(&"one.txt".to_string()), "{now:?}");
+    }
+
     #[test]
     fn a_server_that_does_not_run_is_not_killed_and_takes_no_command() {
         let (_temp, _runtime, backend) = core();
-        assert!(matches!(
-            gpui_kit::block_on(backend.kill("x")),
-            Err(Error::NotRunning(_))
-        ));
+        // There is no such stop, which is no error.
+        gpui_kit::block_on(backend.kill_stopping("x", SystemTime::now())).unwrap();
         assert!(matches!(
             gpui_kit::block_on(backend.send("x", "say hi")),
             Err(Error::NotRunning(_))

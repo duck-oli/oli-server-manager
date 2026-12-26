@@ -5,8 +5,8 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::mpsc::{self, SyncSender, TrySendError},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use tracing_subscriber::fmt::MakeWriter;
@@ -73,30 +73,87 @@ struct Open {
     file: File,
 }
 
-pub struct LogFile {
+/// The files, which only the writing thread touches.
+struct Files {
     dir: PathBuf,
-    open: Mutex<Option<Open>>,
+    open: Option<Open>,
 }
 
-impl LogFile {
-    pub fn new(dir: PathBuf) -> LogFile {
-        LogFile {
-            dir,
-            open: Mutex::default(),
-        }
-    }
-
-    fn write_on(&self, day: i64, text: &[u8]) -> io::Result<()> {
-        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        if open.as_ref().is_none_or(|open| open.day != day) {
-            *open = None;
-            *open = Some(Open {
+impl Files {
+    fn write_on(&mut self, day: i64, text: &[u8]) -> io::Result<()> {
+        if self.open.as_ref().is_none_or(|open| open.day != day) {
+            self.open = None;
+            self.open = Some(Open {
                 day,
                 file: begin(&self.dir, day)?,
             });
         }
-        let open = open.as_mut().expect("opened just now");
+        let open = self.open.as_mut().expect("opened just now");
         open.file.write_all(text)
+    }
+}
+
+/// How many lines wait for the disk at most.
+const WAITING: usize = 1024;
+
+enum Message {
+    Line(Vec<u8>),
+    /// Answered once all before it is written.
+    Flush(mpsc::Sender<()>),
+}
+
+/// The log of the app. Lines go to a thread of their own, which writes and
+/// rotates: a disk that is full or slow costs lines, and never holds up whoever
+/// logs, such as the screen.
+pub struct LogFile {
+    lines: SyncSender<Message>,
+}
+
+impl LogFile {
+    pub fn new(dir: PathBuf) -> LogFile {
+        let mut files = Files { dir, open: None };
+        LogFile::with_writer(move |text| files.write_on(local_day(SystemTime::now()), text))
+    }
+
+    fn with_writer(mut write: impl FnMut(&[u8]) -> io::Result<()> + Send + 'static) -> LogFile {
+        let (lines, waiting) = mpsc::sync_channel(WAITING);
+        // Without the thread lines are lost, which is all that costs.
+        let _ = std::thread::Builder::new()
+            .name("log".to_string())
+            .spawn(move || {
+                for message in waiting {
+                    match message {
+                        Message::Line(text) => {
+                            let _ = write(&text);
+                        }
+                        Message::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            });
+        LogFile { lines }
+    }
+
+    /// Writes what waits, waiting for that at most `limit`. `false` if it was
+    /// not all written.
+    pub fn flush_within(&self, limit: Duration) -> bool {
+        let until = Instant::now() + limit;
+        let (done, written) = mpsc::channel();
+        let mut message = Message::Flush(done);
+        loop {
+            match self.lines.try_send(message) {
+                Ok(()) => break,
+                Err(TrySendError::Full(back)) if Instant::now() < until => {
+                    message = back;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return false,
+            }
+        }
+        written
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+            .is_ok()
     }
 }
 
@@ -116,6 +173,20 @@ fn begin(dir: &Path, day: i64) -> io::Result<File> {
     OpenOptions::new().create(true).append(true).open(current)
 }
 
+/// Whether this is a name `begin` puts a day aside under, and no other file
+/// that only starts like one.
+fn is_dated(name: &str) -> bool {
+    name.strip_prefix("app-")
+        .and_then(|rest| rest.strip_suffix(".log"))
+        .is_some_and(|date| {
+            date.len() == 10
+                && date.bytes().enumerate().all(|(at, byte)| match at {
+                    4 | 7 => byte == b'-',
+                    _ => byte.is_ascii_digit(),
+                })
+        })
+}
+
 fn forget_old(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -125,7 +196,7 @@ fn forget_old(dir: &Path) {
         .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("app-") && name.ends_with(".log"))
+                .is_some_and(is_dated)
         })
         .collect();
     // The dates sort as they read.
@@ -138,7 +209,8 @@ fn forget_old(dir: &Path) {
 
 impl Write for &LogFile {
     fn write(&mut self, text: &[u8]) -> io::Result<usize> {
-        self.write_on(local_day(SystemTime::now()), text)?;
+        // Lost if too much waits already.
+        let _ = self.lines.try_send(Message::Line(text.to_vec()));
         Ok(text.len())
     }
 
@@ -158,6 +230,7 @@ impl<'a> MakeWriter<'a> for LogFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn days_read_as_dates() {
@@ -173,11 +246,54 @@ mod tests {
     }
 
     #[test]
+    fn a_disk_that_hangs_costs_lines_and_never_the_caller() {
+        let (free, freed) = mpsc::channel::<()>();
+        let written = Arc::new(Mutex::new(0));
+        let count = written.clone();
+        let log = Arc::new(LogFile::with_writer(move |_| {
+            // Until the test lets go.
+            let _ = freed.recv();
+            *count.lock().unwrap() += 1;
+            Ok(())
+        }));
+        let caller = log.clone();
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..10_000 {
+                (&*caller).write_all(b"a line\n").unwrap();
+            }
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the caller was held up");
+        assert!(!log.flush_within(Duration::from_millis(100)));
+
+        drop(free);
+        assert!(log.flush_within(Duration::from_secs(5)));
+        let written = *written.lock().unwrap();
+        assert!(written > 0 && written < 10_000, "{written}");
+    }
+
+    #[test]
+    fn what_waits_is_written_when_the_app_ends() {
+        let temp = tempfile::tempdir().unwrap();
+        let log = LogFile::new(temp.path().to_path_buf());
+        (&log).write_all(b"the last line\n").unwrap();
+        assert!(log.flush_within(Duration::from_secs(5)));
+        let text = fs::read_to_string(temp.path().join(NAME)).unwrap();
+        assert_eq!(text, "the last line\n");
+    }
+
+    #[test]
     fn each_day_has_its_file_and_only_two_weeks_stay() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("logs");
         let today = local_day(SystemTime::now());
-        let log = LogFile::new(dir.clone());
+        let mut log = Files {
+            dir: dir.clone(),
+            open: None,
+        };
         log.write_on(today, b"one\n").unwrap();
         log.write_on(today, b"two\n").unwrap();
         // The next day: what was written today is put aside.
@@ -189,7 +305,16 @@ mod tests {
         for n in 0..20 {
             fs::write(dir.join(format!("app-2000-01-{:02}.log", n + 1)), "old").unwrap();
         }
+        // Files of someone else's, which only look alike.
+        let others = ["app-notes.log", "app-2000-01-01-copy.log", "app-0.log"];
+        for other in others {
+            fs::write(dir.join(other), "kept").unwrap();
+        }
         forget_old(&dir);
+        for other in others {
+            assert!(dir.join(other).exists(), "{other}");
+            fs::remove_file(dir.join(other)).unwrap();
+        }
         let dated = fs::read_dir(&dir)
             .unwrap()
             .filter(|e| {

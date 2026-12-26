@@ -656,6 +656,65 @@ async fn stop_overdue_never_kills() {
     gone(&world).await;
 }
 
+/// The user's yes to ending a server is about one stop and no later run.
+#[tokio::test]
+async fn kill_stopping_ends_only_the_stop_it_names() {
+    let world = World::with_stop_limit(Duration::from_millis(200)).await;
+    world.add("a", "--ignore-stop");
+
+    // Nothing runs: that is no error either.
+    world
+        .supervisor
+        .kill_stopping("a", SystemTime::now())
+        .unwrap();
+    world.run("a").await;
+    // One that is not stopping is left alone.
+    world
+        .supervisor
+        .kill_stopping("a", SystemTime::now())
+        .unwrap();
+
+    let supervisor = world.supervisor.clone();
+    let stopping = tokio::spawn(async move { supervisor.stop("a").await });
+    let state = world
+        .until("a", |state| {
+            matches!(state, RunState::Stopping { overdue: true, .. })
+        })
+        .await;
+    let RunState::Stopping { since, .. } = state else {
+        unreachable!();
+    };
+    // Another stop than this one.
+    let earlier = since - Duration::from_secs(1);
+    world.supervisor.kill_stopping("a", earlier).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(world.now("a"), state);
+    assert!(is_running(&world));
+
+    world.supervisor.kill_stopping("a", since).unwrap();
+    stopping.await.unwrap().unwrap();
+    assert_eq!(world.now("a"), RunState::Stopped);
+    gone(&world).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kill_stopping_leaves_a_start_alone() {
+    let (world, gate) = World::held_at(Step::Preparing).await;
+    world.add("a", "");
+    let supervisor = world.supervisor.clone();
+    let starting = tokio::spawn(async move { supervisor.start("a", false).await });
+    gate.wait();
+    world
+        .supervisor
+        .kill_stopping("a", SystemTime::now())
+        .unwrap();
+    gate.open();
+    starting.await.unwrap().unwrap();
+    world
+        .until("a", |state| matches!(state, RunState::Running { .. }))
+        .await;
+}
+
 #[tokio::test]
 async fn letting_go_of_a_stop_does_not_kill() {
     let world = World::with_stop_limit(Duration::from_millis(50)).await;

@@ -36,6 +36,8 @@ use crate::{
 
 /// How long the user's "keep waiting" lasts before the question comes again.
 const ASK_AGAIN: Duration = Duration::from_secs(60);
+/// How long the end of the app waits for the last settings to be written.
+const FLUSH_LIMIT: Duration = Duration::from_secs(2);
 /// As many lines of a console as the core keeps.
 const CONSOLE_LINES: usize = 5000;
 
@@ -106,6 +108,9 @@ pub trait Desktop: 'static {
     fn notify(&self, notice: Notification);
     /// How many servers run or are about to, for when Windows shuts down.
     fn set_live(&self, servers: usize);
+    /// Whether there is an icon in the notification area to come back with.
+    fn has_tray(&self) -> bool;
+    fn minimize(&self, window: &mut Window);
 }
 
 /// A server that could be read.
@@ -129,10 +134,24 @@ pub struct ServerItem {
     pub content: Content,
     /// The `server-icon.png` of its folder.
     pub icon: Option<Arc<Image>>,
+    /// For one that runs and can no longer be read.
+    unread: Option<Unread>,
     _watches: Vec<Task<()>>,
 }
 
+/// What a running server becomes once it has stopped, if it cannot be read.
+struct Unread {
+    /// The name of its folder, which is all that is known of it then.
+    name: String,
+    why: Notice,
+}
+
 impl ServerItem {
+    /// Why a server that still runs can no longer be read.
+    pub fn unread(&self) -> Option<&Notice> {
+        self.unread.as_ref().map(|unread| &unread.why)
+    }
+
     pub fn view(&self) -> Option<&ServerView> {
         match &self.content {
             Content::Server(view) => Some(view),
@@ -148,17 +167,30 @@ impl ServerItem {
     }
 }
 
+/// A server that takes too long to stop, and the stop it is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stuck {
+    pub id: String,
+    /// When that stop began, which tells it from any later one.
+    pub since: SystemTime,
+    /// What went wrong when it was tried to end it.
+    pub failed: Option<Notice>,
+}
+
 /// Something the user has to answer, one at a time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Question {
     /// These servers take too long to stop. Yes ends them.
-    Overdue(Vec<String>),
+    Overdue(Vec<Stuck>),
     /// Yes starts the server in spite of too little memory.
     LowMemory { id: String, notices: Vec<Notice> },
     /// Yes cancels the downloads and quits.
     CancelDownloads,
     /// Servers of an earlier run that still run. Yes ends them.
     Orphans(Vec<Orphan>),
+    /// The window was made small instead of closed, because there is no icon
+    /// to come back with. There is nothing to say yes to.
+    Minimized,
     /// Something that did not work. There is nothing to say yes to.
     Failed { title: String, notices: Vec<Notice> },
 }
@@ -169,11 +201,8 @@ enum Intent {
     Run,
     /// The window was closed with only downloads under way.
     QuitAfterDownloads,
-    /// Waiting for the servers to stop. `session`: Windows is shutting down
-    /// or the user signs out.
-    Quit {
-        session: bool,
-    },
+    /// The user asked for the end: waiting for the servers to stop.
+    Quit,
 }
 
 type SettingsChange = Box<dyn FnOnce(&mut AppSettings)>;
@@ -184,6 +213,8 @@ pub struct AppModel {
     servers: Vec<ServerItem>,
     /// Whether the list has been read.
     loaded: bool,
+    /// How many times the list was asked for: only the latest answer counts.
+    lists_asked: u64,
     selected: Option<String>,
     page: Page,
     /// `None` until they are read.
@@ -202,7 +233,18 @@ pub struct AppModel {
     waiting: HashMap<String, SystemTime>,
     questions: VecDeque<Question>,
     intent: Intent,
+    /// Windows shuts down or the user signs out, beside whatever the user
+    /// intends, which is still meant if Windows calls it off.
+    session: bool,
+    /// The downloads that the close of the window waits for.
+    awaited: Vec<u64>,
+    /// Whether it was said that the window was only made small.
+    said_minimized: bool,
+    /// How many saves of the settings are not done.
+    unsaved: usize,
     quit_asked: bool,
+    /// Whether Windows was told to end the app.
+    left: bool,
     window: Option<AnyWindowHandle>,
     /// Watches what the chosen server uses, while a window shows it.
     overview: Option<(String, Task<()>)>,
@@ -224,6 +266,7 @@ impl AppModel {
                 desktop,
                 servers: Vec::new(),
                 loaded: false,
+                lists_asked: 0,
                 selected: None,
                 page: Page::default(),
                 settings: None,
@@ -236,7 +279,12 @@ impl AppModel {
                 waiting: HashMap::new(),
                 questions: VecDeque::new(),
                 intent: Intent::Run,
+                session: false,
+                awaited: Vec::new(),
+                said_minimized: false,
+                unsaved: 0,
                 quit_asked: false,
+                left: false,
                 window: None,
                 overview: None,
                 saving: None,
@@ -331,7 +379,7 @@ impl AppModel {
 
     /// Whether the app waits for servers to stop before it ends.
     pub fn quitting(&self) -> bool {
-        matches!(self.intent, Intent::Quit { .. })
+        self.session || self.intent == Intent::Quit
     }
 
     /// A state as the screens show it: a server that is being prepared counts
@@ -400,6 +448,11 @@ impl AppModel {
         self.selected = Some(id.to_string());
         if !self.page.of_a_server() {
             self.page = Page::Overview;
+        }
+        // One that was just made may not be listed yet. A list read from now
+        // on says whether there is such a server.
+        if self.selected().is_none() {
+            self.reload(cx);
         }
         self.watch_overview(cx);
         cx.notify();
@@ -479,22 +532,18 @@ impl AppModel {
 
     /// The user answered `question`: `yes` for its button that does something.
     pub fn answer(&mut self, question: &Question, yes: bool, cx: &mut Context<Self>) {
-        let kind = std::mem::discriminant(question);
-        let Some(at) = self
-            .questions
-            .iter()
-            .position(|asked| std::mem::discriminant(asked) == kind)
-        else {
+        // Only the question that was on the screen: one that changed since is
+        // another, and is asked on its own.
+        let Some(at) = self.questions.iter().position(|asked| asked == question) else {
             return;
         };
         self.questions.remove(at);
         match question {
-            Question::Overdue(ids) => {
-                for id in ids {
+            Question::Overdue(stuck) => {
+                for Stuck { id, since, .. } in stuck {
                     if yes {
                         tracing::warn!(server = %id, "the user ends a server by force");
-                        let killed = self.backend.kill(id);
-                        self.report(killed, "서버를 강제로 끄지 못했습니다", cx);
+                        self.kill(id.clone(), *since, cx);
                     } else {
                         self.wait_longer(id.clone(), cx);
                     }
@@ -519,7 +568,7 @@ impl AppModel {
                     }
                 }
             }
-            Question::Failed { .. } => {}
+            Question::Minimized | Question::Failed { .. } => {}
         }
         cx.notify();
     }
@@ -528,7 +577,7 @@ impl AppModel {
 
     /// The close button of the window, or Alt+F4.
     pub fn close_requested(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.quitting() {
+        if self.quitting() || self.quit_asked {
             return;
         }
         let settings = self.settings.as_ref();
@@ -538,16 +587,33 @@ impl AppModel {
         match on_close(behavior, running, self.active_jobs(), told) {
             CloseAction::HideToTray { notify } => {
                 self.intent = if running == 0 {
+                    self.awaited = self
+                        .jobs
+                        .iter()
+                        .filter(|job| matches!(job.state, JobState::Active))
+                        .map(|job| job.id)
+                        .collect();
                     Intent::QuitAfterDownloads
                 } else {
                     Intent::Run
                 };
-                window.remove_window();
-                self.window = None;
-                self.overview = None;
-                if notify {
-                    self.desktop.notify(Notification::StillRunning);
-                    self.change_settings(|s| s.tray_notice_shown = true, cx);
+                if !self.desktop.has_tray() {
+                    // A window that is gone could not be brought back.
+                    self.desktop.minimize(window);
+                    if running > 0 && !self.said_minimized {
+                        self.said_minimized = true;
+                        self.ask(Question::Minimized, cx);
+                    }
+                } else {
+                    self.questions
+                        .retain(|question| *question != Question::Minimized);
+                    window.remove_window();
+                    self.window = None;
+                    self.overview = None;
+                    if notify {
+                        self.desktop.notify(Notification::StillRunning);
+                        self.change_settings(|s| s.tray_notice_shown = true, cx);
+                    }
                 }
             }
             CloseAction::StopThenQuit => self.begin_quit(false, cx),
@@ -571,23 +637,30 @@ impl AppModel {
         }
     }
 
-    /// Windows shuts down or the user signs out.
+    /// Windows shuts down or the user signs out. The one stop of all servers
+    /// for that has begun; this shows how it goes.
     pub fn session_ending(&mut self, cx: &mut Context<Self>) {
         if self.live().is_empty() {
             return;
         }
         tracing::info!("Windows ends the session: the servers are told to stop");
-        self.intent = Intent::Quit { session: true };
-        self.stop_live(cx);
+        self.session = true;
         self.show_window(cx);
         cx.notify();
     }
 
     /// The shutdown was called off.
     pub fn session_cancelled(&mut self, cx: &mut Context<Self>) {
-        if self.intent == (Intent::Quit { session: true }) {
-            self.intent = Intent::Run;
+        if std::mem::take(&mut self.session) {
+            self.check_quit(cx);
             cx.notify();
+        }
+    }
+
+    /// The window is in front of the user again, so it is no longer closed.
+    pub fn window_returned(&mut self, _: &mut Context<Self>) {
+        if self.intent == Intent::QuitAfterDownloads {
+            self.intent = Intent::Run;
         }
     }
 
@@ -606,7 +679,7 @@ impl AppModel {
     }
 
     fn begin_quit(&mut self, cancel_jobs: bool, cx: &mut Context<Self>) {
-        self.intent = Intent::Quit { session: false };
+        self.intent = Intent::Quit;
         self.questions
             .retain(|question| matches!(question, Question::Overdue(_)));
         if cancel_jobs {
@@ -631,31 +704,61 @@ impl AppModel {
     }
 
     fn quit(&mut self, cx: &mut Context<Self>) {
-        if !self.quit_asked {
-            self.quit_asked = true;
+        if self.quit_asked {
+            return;
+        }
+        self.quit_asked = true;
+        if self.written() {
+            self.leave(cx);
+            return;
+        }
+        // What was chosen last is written first, but the end does not wait for
+        // a disk that hangs.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FLUSH_LIMIT).await;
+            let _ = this.update(cx, |model, cx| model.leave(cx));
+        })
+        .detach();
+    }
+
+    fn written(&self) -> bool {
+        self.unsaved == 0 && self.changes.is_empty()
+    }
+
+    fn leave(&mut self, cx: &mut Context<Self>) {
+        if !self.left {
+            self.left = true;
             self.desktop.quit(cx);
         }
     }
 
     /// Ends the app if it waits for nothing any more.
     fn check_quit(&mut self, cx: &mut Context<Self>) {
+        // Windows does not wait for downloads; the next start cleans up after
+        // them.
+        if self.session && self.live().is_empty() {
+            self.quit(cx);
+            return;
+        }
         match self.intent {
             Intent::Run => {}
             Intent::QuitAfterDownloads => {
                 if self.active_jobs() > 0 || !self.live().is_empty() {
                     return;
                 }
-                if self.download_dot() == Some(Dot::Fail) {
+                // One that failed before the window was closed is not news.
+                let failed = self.downloads().any(|job| {
+                    self.awaited.contains(&job.id) && matches!(job.state, JobState::Failed(_))
+                });
+                if failed {
                     self.intent = Intent::Run;
                     self.desktop.notify(Notification::DownloadFailed);
                 } else {
                     self.quit(cx);
                 }
             }
-            Intent::Quit { session } => {
-                // Windows does not wait for downloads; the next start cleans
-                // up after them.
-                if self.live().is_empty() && (session || self.active_jobs() == 0) {
+            Intent::Quit => {
+                if self.live().is_empty() && self.active_jobs() == 0 {
                     self.quit(cx);
                 }
             }
@@ -673,32 +776,49 @@ impl AppModel {
         }
         self.folded = None;
         self.settings = Some(settings);
+        // The end of the app may have waited for this.
+        if self.quit_asked && self.written() {
+            self.leave(cx);
+        }
         cx.notify();
     }
 
     fn save_settings(&mut self, settings: AppSettings, cx: &mut Context<Self>) {
         let before = self.saving.take();
         let backend = self.backend.clone();
+        self.unsaved += 1;
         self.saving = Some(cx.spawn(async move |this, cx| {
             // One after the other, so that the last one stays.
             if let Some(before) = before {
                 before.await;
             }
-            if let Err(error) = backend.save_settings(settings).await {
-                tracing::warn!(kind = kind_of(&error), "cannot save the settings");
-                let _ = this.update(cx, |model, cx| {
-                    model.fail("설정을 저장하지 못했습니다", vec![explain(&error)], cx)
-                });
-            }
+            let saved = backend.save_settings(settings).await;
+            let _ = this.update(cx, |model, cx| {
+                model.unsaved -= 1;
+                if let Err(error) = saved {
+                    tracing::warn!(kind = kind_of(&error), "cannot save the settings");
+                    model.fail("설정을 저장하지 못했습니다", vec![explain(&error)], cx);
+                }
+                if model.quit_asked && model.written() {
+                    model.leave(cx);
+                }
+            });
         }));
     }
 
     /// Reads the list of servers again.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.lists_asked += 1;
+        let asked = self.lists_asked;
         let servers = self.backend.servers();
         cx.spawn(async move |this, cx| {
             let servers = servers.await;
-            let _ = this.update(cx, |model, cx| model.apply_servers(servers, cx));
+            let _ = this.update(cx, |model, cx| {
+                // An older answer can come after a newer one.
+                if asked == model.lists_asked {
+                    model.apply_servers(servers, cx);
+                }
+            });
         })
         .detach();
     }
@@ -719,6 +839,7 @@ impl AppModel {
                         Some(mut item) if item.view().is_some() => {
                             item.name = name;
                             item.icon = icon;
+                            item.unread = None;
                             if let Some(view) = item.view_mut() {
                                 view.config = server.config;
                             }
@@ -727,20 +848,28 @@ impl AppModel {
                         _ => self.follow(id, name, server.config, icon, cx),
                     }
                 }
-                ServerEntry::Broken { id, dir, missing } => match before.remove(&id) {
-                    // A server that runs is not let go of: it has to be
-                    // stopped before the app ends.
-                    Some(item) if self.runs(&item) => item,
-                    _ => ServerItem {
-                        name: dir
-                            .file_name()
-                            .map_or_else(|| "서버".to_string(), |n| n.to_string_lossy().into()),
-                        id,
-                        content: Content::Broken(explain_broken(missing)),
-                        icon: None,
-                        _watches: Vec::new(),
-                    },
-                },
+                ServerEntry::Broken { id, dir, missing } => {
+                    let name = dir
+                        .file_name()
+                        .map_or_else(|| "서버".to_string(), |n| n.to_string_lossy().into());
+                    let why = explain_broken(missing);
+                    match before.remove(&id) {
+                        // A server that runs is not let go of: it has to be
+                        // stopped before the app ends.
+                        Some(mut item) if self.runs(&item) => {
+                            item.unread = Some(Unread { name, why });
+                            item
+                        }
+                        _ => ServerItem {
+                            name,
+                            id,
+                            content: Content::Broken(why),
+                            icon: None,
+                            unread: None,
+                            _watches: Vec::new(),
+                        },
+                    }
+                }
             };
             self.servers.push(item);
         }
@@ -751,6 +880,7 @@ impl AppModel {
             }
         }
         self.loaded = true;
+        // This list is the newest, so what it does not have is not there.
         if self.selected().is_none() {
             self.selected = self.servers.first().map(|item| item.id.clone());
         }
@@ -822,6 +952,7 @@ impl AppModel {
                 console: lines.into(),
             })),
             icon,
+            unread: None,
             _watches: vec![state_watch, console_watch],
         };
         // Once it is in the list, what its state asks for is done.
@@ -904,7 +1035,7 @@ impl AppModel {
                 overdue: true,
             } => {
                 if self.waiting.get(id) != Some(&since) {
-                    self.ask_overdue(id, cx);
+                    self.ask_overdue(id, since, None, cx);
                 }
             }
             _ => {
@@ -939,7 +1070,28 @@ impl AppModel {
         cx.notify();
     }
 
+    /// Turns those that could not be read and have stopped into broken ones.
+    fn settle_unread(&mut self, cx: &mut Context<Self>) {
+        let stopped: Vec<usize> = (0..self.servers.len())
+            .filter(|&at| self.servers[at].unread.is_some() && !self.runs(&self.servers[at]))
+            .collect();
+        if stopped.is_empty() {
+            return;
+        }
+        for at in stopped {
+            let item = &mut self.servers[at];
+            if let Some(unread) = item.unread.take() {
+                item.name = unread.name;
+                item.content = Content::Broken(unread.why);
+                item.icon = None;
+                item._watches = Vec::new();
+            }
+        }
+        self.watch_overview(cx);
+    }
+
     fn update_live(&mut self, cx: &mut Context<Self>) {
+        self.settle_unread(cx);
         self.desktop.set_live(self.live().len());
         self.check_quit(cx);
     }
@@ -1026,6 +1178,27 @@ impl AppModel {
 
     // Questions
 
+    /// Ends a server on the user's yes. If Windows cannot, the question comes
+    /// back for the same stop, with the reason.
+    fn kill(&mut self, id: String, since: SystemTime, cx: &mut Context<Self>) {
+        let killed = self.backend.kill_stopping(&id, since);
+        cx.spawn(async move |this, cx| {
+            let Err(error) = killed.await else {
+                return;
+            };
+            tracing::warn!(server = %id, kind = kind_of(&error), "cannot end a server");
+            let _ = this.update(cx, |model, cx| {
+                let still = model.view_of(&id).is_some_and(|view| {
+                    matches!(view.state, RunState::Stopping { since: now, .. } if now == since)
+                });
+                if still {
+                    model.ask_overdue(&id, since, Some(explain(&error)), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn fail(&mut self, title: &str, notices: Vec<Notice>, cx: &mut Context<Self>) {
         self.ask(
             Question::Failed {
@@ -1046,20 +1219,32 @@ impl AppModel {
         cx.notify();
     }
 
-    fn ask_overdue(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn ask_overdue(
+        &mut self,
+        id: &str,
+        since: SystemTime,
+        failed: Option<Notice>,
+        cx: &mut Context<Self>,
+    ) {
         let at = self
             .questions
             .iter()
             .position(|q| matches!(q, Question::Overdue(_)));
-        let mut ids = match at.and_then(|at| self.questions.remove(at)) {
-            Some(Question::Overdue(ids)) => ids,
+        let mut servers = match at.and_then(|at| self.questions.remove(at)) {
+            Some(Question::Overdue(servers)) => servers,
             _ => Vec::new(),
         };
-        if !ids.iter().any(|other| other == id) {
-            ids.push(id.to_string());
+        let stuck = Stuck {
+            id: id.to_string(),
+            since,
+            failed,
+        };
+        match servers.iter_mut().find(|other| other.id == id) {
+            Some(other) => *other = stuck,
+            None => servers.push(stuck),
         }
         // Before all else: a server waits for it.
-        self.questions.push_front(Question::Overdue(ids));
+        self.questions.push_front(Question::Overdue(servers));
         if self.window.is_none() {
             self.show_window(cx);
         }
@@ -1068,12 +1253,12 @@ impl AppModel {
 
     fn forget_overdue(&mut self, id: &str) {
         for question in &mut self.questions {
-            if let Question::Overdue(ids) = question {
-                ids.retain(|other| other != id);
+            if let Question::Overdue(servers) = question {
+                servers.retain(|other| other.id != id);
             }
         }
         self.questions
-            .retain(|q| !matches!(q, Question::Overdue(ids) if ids.is_empty()));
+            .retain(|q| !matches!(q, Question::Overdue(servers) if servers.is_empty()));
     }
 
     /// Asks again a minute from now, if the server is still at it.
@@ -1092,7 +1277,7 @@ impl AppModel {
                     && matches!(now, Some(RunState::Stopping { overdue: true, .. }))
                 {
                     model.waiting.remove(&id);
-                    model.ask_overdue(&id, cx);
+                    model.ask_overdue(&id, since, None, cx);
                 }
             });
         })

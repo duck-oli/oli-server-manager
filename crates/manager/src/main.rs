@@ -6,9 +6,13 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::{rc::Rc, time::Duration};
+use std::{
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use gpui_kit::{App, QuitMode, block_on};
+use gpui_kit::{App, QuitMode, Window};
 use mcsm_core::{APP_ID, APP_NAME, paths::Paths};
 use mcsm_manager::{
     AppModel, Backend, CoreBackend, Desktop, Notification,
@@ -16,6 +20,7 @@ use mcsm_manager::{
     explain,
     logfile::LogFile,
     open_main_window,
+    session::SessionStop,
     single::{self, Instance},
     tray::{Tray, TrayEvent},
     win,
@@ -24,6 +29,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 /// How long the servers are waited for when the session ends.
 const END_LIMIT: Duration = Duration::from_secs(120);
+/// How long what waits for the log's disk is given at the end.
+const LOG_LIMIT: Duration = Duration::from_millis(1500);
 
 struct Windows {
     tray: Option<Rc<Tray>>,
@@ -50,6 +57,14 @@ impl Desktop for Windows {
         if let Some(tray) = &self.tray {
             tray.set_live(servers);
         }
+    }
+
+    fn has_tray(&self) -> bool {
+        self.tray.as_ref().is_some_and(|tray| tray.has_icon())
+    }
+
+    fn minimize(&self, window: &mut Window) {
+        window.minimize_window();
     }
 }
 
@@ -79,9 +94,9 @@ fn main() {
     };
 
     match demo.as_deref() {
-        Some("empty") => run(Rc::new(DemoBackend::empty_mockup()), events, heard),
-        Some("overdue") => run(Rc::new(DemoBackend::overdue_mockup()), events, heard),
-        Some(_) => run(Rc::new(DemoBackend::mockup()), events, heard),
+        Some("empty") => run(Rc::new(DemoBackend::empty_mockup()), events, heard, || {}),
+        Some("overdue") => run(Rc::new(DemoBackend::overdue_mockup()), events, heard, || {}),
+        Some(_) => run(Rc::new(DemoBackend::mockup()), events, heard, || {}),
         None => real(events, heard),
     }
 }
@@ -101,37 +116,55 @@ fn real(events: UnboundedSender<TrayEvent>, heard: UnboundedReceiver<TrayEvent>)
         );
         return;
     };
+    // A few small files are read before the window opens, on this thread: what
+    // goes wrong with them needs its message box, and there is nothing to draw
+    // yet. The log says how long it took.
+    let started = Instant::now();
+    let mut log = None;
     let backend = Paths::detect().and_then(|paths| {
-        log_to(&paths);
+        log = log_to(&paths);
         CoreBackend::open(&paths, runtime.handle().clone())
     });
+    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    tracing::info!(ms, "what is kept was read");
+    let written = move || {
+        if let Some(log) = &log {
+            log.flush_within(LOG_LIMIT);
+        }
+    };
     match backend {
-        Ok(backend) => run(Rc::new(backend), events, heard),
+        Ok(backend) => run(Rc::new(backend), events, heard, written.clone()),
         Err(error) => failed(&error),
     }
+    written();
     // What still runs on tokio, such as a download, is not waited for.
     runtime.shutdown_timeout(Duration::from_secs(2));
 }
 
-fn log_to(paths: &Paths) {
+fn log_to(paths: &Paths) -> Option<Arc<LogFile>> {
+    let log = Arc::new(LogFile::new(paths.logs.clone()));
     let subscriber = tracing_subscriber::fmt()
-        .with_writer(LogFile::new(paths.logs.clone()))
+        .with_writer(log.clone())
         .with_max_level(tracing::Level::INFO)
         .finish();
-    if tracing::subscriber::set_global_default(subscriber).is_ok() {
-        tracing::info!(version = env!("CARGO_PKG_VERSION"), "the app starts");
-        // Only where it happened: the message can hold a path.
-        std::panic::set_hook(Box::new(|panic| {
-            let at = panic.location().map(ToString::to_string);
-            tracing::error!(at, "the app broke");
-        }));
-    }
+    tracing::subscriber::set_global_default(subscriber).ok()?;
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "the app starts");
+    let last = log.clone();
+    // Only where it happened: the message can hold a path.
+    std::panic::set_hook(Box::new(move |panic| {
+        let at = panic.location().map(ToString::to_string);
+        tracing::error!(at, "the app broke");
+        last.flush_within(LOG_LIMIT);
+    }));
+    Some(log)
 }
 
 fn run(
     backend: Rc<dyn Backend>,
     events: UnboundedSender<TrayEvent>,
     mut heard: UnboundedReceiver<TrayEvent>,
+    // Writes the rest of the log, before the process may be gone.
+    written: impl Fn() + Clone + 'static,
 ) {
     let app = gpui_kit::application()
         .with_assets(mcsm_ui::assets())
@@ -140,8 +173,9 @@ fn run(
         mcsm_ui::init(cx);
         cx.set_reduce_motion(!win::animations_enabled());
 
-        let stopping = backend.clone();
-        let tray = Tray::new(events, move || block_on(stopping.stop_all(END_LIMIT)));
+        let session = SessionStop::new(backend.clone(), END_LIMIT).then(written.clone());
+        let session = Rc::new(session);
+        let tray = Tray::new(events, session.clone());
         let tray = tray.ok().map(Rc::new);
         if let Some(tray) = &tray
             && tray.show().is_err()
@@ -173,14 +207,14 @@ fn run(
         .detach();
 
         cx.on_app_quit(move |cx| {
-            // Also run by GPUI when the session ends. The app ends otherwise
-            // only when no server runs.
-            if !model.read(cx).live().is_empty() {
-                block_on(backend.stop_all(END_LIMIT));
-            }
+            // Also run by GPUI when the session ends, which then ends the
+            // process: it waits for the stop that began, and starts no other.
+            // The app ends otherwise only when no server runs.
+            session.before_exit(!model.read(cx).live().is_empty());
             if let Some(tray) = &tray {
                 tray.remove();
             }
+            written();
             async {}
         })
         .detach();
