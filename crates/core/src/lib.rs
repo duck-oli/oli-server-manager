@@ -8,6 +8,7 @@ pub const APP_NAME: &str = "서버 구동기";
 pub mod catalog;
 pub mod config;
 pub mod error;
+pub mod files;
 pub mod http;
 pub mod java;
 pub mod model;

@@ -386,7 +386,7 @@ fn folder_exists(dir: &Path) -> Result<bool> {
 }
 
 /// Normalizes a path for Windows folder comparisons.
-fn folder_key(dir: &Path) -> Vec<String> {
+pub(crate) fn folder_key(dir: &Path) -> Vec<String> {
     // The long prefix goes whatever the length or name, so both sides match.
     let text = dir.to_string_lossy();
     let plain = match text.strip_prefix(r"\\?\UNC\") {

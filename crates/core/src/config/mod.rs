@@ -756,7 +756,7 @@ fn toml_files(folder: &Path) -> Vec<String> {
 }
 
 /// The world folder `server.properties` names, if it is inside the server's.
-fn world(server_dir: &Path) -> Option<String> {
+pub(crate) fn world(server_dir: &Path) -> Option<String> {
     let properties = load(server_dir).ok();
     let name = properties
         .as_ref()

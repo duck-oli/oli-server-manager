@@ -4392,6 +4392,7 @@ name = "mcsm-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "encoding_rs",
  "futures-util",
  "md-5",
  "reqwest 0.13.5",

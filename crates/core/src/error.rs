@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use crate::config::ParseError;
+use crate::files::LockReason;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -93,6 +94,42 @@ pub enum Error {
     /// The program did not answer `-version` the way Java does.
     #[error("{0} is not a Java that can be used")]
     NotJava(PathBuf),
+    /// Not a path inside a server's folder, or a name Windows would not keep.
+    #[error("not a usable name: {0:?}")]
+    BadName(String),
+    /// The server folder itself can be neither renamed nor trashed.
+    #[error("the server folder itself cannot be changed")]
+    RootFolder,
+    /// A link is never followed.
+    #[error("{name} is a link")]
+    Link { name: String },
+    /// Something is in the way.
+    #[error("there is already something named {name}")]
+    Exists { name: String },
+    /// A part of the server folder that must not be changed now.
+    #[error("{name} cannot be changed now")]
+    Locked { name: String, reason: LockReason },
+    /// A world, which is only trashed once the user has said so.
+    #[error("trashing {name} needs a confirmation")]
+    Unconfirmed { name: String },
+    /// The Recycle Bin cannot take it, and nothing is deleted for good.
+    #[error("the Recycle Bin cannot take {name}")]
+    NoRecycleBin { name: String },
+    /// A failed call could not bring back what it had moved.
+    #[error("still in the Recycle Bin: {}", names.join(", "))]
+    LeftInRecycleBin { names: Vec<String> },
+    /// Another program has it open.
+    #[error("{name} is in use by another program")]
+    InUse { name: String },
+    /// Not a text file that can be edited, or a text that would not make one.
+    #[error("{name} is not a text file that can be edited")]
+    NotText { name: String },
+    /// The text holds characters CP949 has not; UTF-8 would hold them.
+    #[error("{name} cannot be saved as CP949")]
+    NeedsUtf8 { name: String },
+    /// A folder cannot be copied into itself.
+    #[error("{name} cannot be copied into itself")]
+    IntoItself { name: String },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
