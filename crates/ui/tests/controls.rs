@@ -1280,7 +1280,7 @@ fn curve_says_the_value_now_and_the_highest(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn curve_draws_what_is_not_a_number_as_a_gap(cx: &mut TestAppContext) {
+fn curve_keeps_odd_values_on_the_scale(cx: &mut TestAppContext) {
     let mut values = [Some(f32::NAN); 60];
     values[2] = Some(-20.);
     values[3] = Some(400.);

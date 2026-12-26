@@ -20,10 +20,19 @@ pub fn runs(v: &[Option<f32>]) -> Vec<Range<usize>> {
         .collect()
 }
 
+/// Back from the wider numbers that the math below needs: products and
+/// differences of finite values can be too large, or too small, for `f32`.
+fn narrow(value: f64) -> f32 {
+    value.clamp(f32::MIN.into(), f32::MAX.into()) as f32
+}
+
 /// The slope at every value (monotone cubic): the curve passes through all of
 /// them and never goes higher or lower than its two neighbors.
 pub fn tangents(v: &[f32]) -> Vec<f32> {
-    let steps: Vec<f32> = v.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    let steps: Vec<f64> = v
+        .windows(2)
+        .map(|pair| f64::from(pair[1]) - f64::from(pair[0]))
+        .collect();
     let (Some(first), Some(last)) = (steps.first(), steps.last()) else {
         return vec![0.; v.len()];
     };
@@ -38,6 +47,7 @@ pub fn tangents(v: &[f32]) -> Vec<f32> {
     std::iter::once(*first)
         .chain(inner)
         .chain([*last])
+        .map(narrow)
         .collect()
 }
 
@@ -56,8 +66,9 @@ pub fn value_at(v: &[f32], m: &[f32], x: f32) -> f32 {
     let Some((i, t)) = segment(v, x) else {
         return v.first().copied().unwrap_or(0.);
     };
+    let [from, to, start, end, t] = [v[i], v[i + 1], m[i], m[i + 1], t].map(f64::from);
     let u = 1. - t;
-    v[i] + (v[i + 1] - v[i]) * t * t * (3. - 2. * t) + m[i] * t * u * u - m[i + 1] * t * t * u
+    narrow(from + (to - from) * t * t * (3. - 2. * t) + start * t * u * u - end * t * t * u)
 }
 
 /// How steep the curve is at `x`, per minute.
@@ -65,8 +76,9 @@ pub(crate) fn slope_at(v: &[f32], m: &[f32], x: f32) -> f32 {
     let Some((i, t)) = segment(v, x) else {
         return 0.;
     };
+    let [from, to, start, end, t] = [v[i], v[i + 1], m[i], m[i + 1], t].map(f64::from);
     let u = 1. - t;
-    6. * (v[i + 1] - v[i]) * t * u + m[i] * u * (1. - 3. * t) + m[i + 1] * t * (3. * t - 2.)
+    narrow(6. * (to - from) * t * u + start * u * (1. - 3. * t) + end * t * (3. * t - 2.))
 }
 
 /// Where the curve is above `limit`, from and to.
@@ -320,6 +332,30 @@ mod tests {
             let rise = value_at(&SPIKE, &m, x + h) - value_at(&SPIKE, &m, x - h);
             assert!((slope_at(&SPIKE, &m, x) - rise / (2.0 * h)).abs() < 0.1);
         }
+    }
+
+    #[test]
+    fn finite_values_never_overflow() {
+        const MAX: f32 = f32::MAX;
+        for v in [
+            &[0., 1e20, 2e20][..],
+            &[0., 1e-30, 2e-30],
+            &[-MAX, 0., MAX],
+            &[MAX, -MAX, MAX],
+            &[-MAX, MAX],
+        ] {
+            let m = tangents(v);
+            assert!(m.iter().all(|m| m.is_finite()), "{v:?}: {m:?}");
+            for k in 0..=(v.len() - 1) * 100 {
+                let x = k as f32 / 100.;
+                let y = value_at(v, &m, x);
+                assert!(y.is_finite(), "{v:?} at {x}: {y}");
+                assert!(slope_at(v, &m, x).is_finite(), "{v:?} at {x}");
+            }
+        }
+        // Too small to multiply, but still a slope.
+        assert!((tangents(&[0., 1e-30, 2e-30])[1] - 1e-30).abs() < 1e-36);
+        assert_eq!(tangents(&[0., 1e20, 2e20]), vec![1e20; 3]);
     }
 
     #[test]

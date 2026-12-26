@@ -5,10 +5,10 @@ use std::rc::Rc;
 use gpui_kit::{
     App, Background, BorderStyle, Bounds, ContentMask, DispatchPhase, ElementId, Hitbox,
     HitboxBehavior, InteractiveElement as _, IntoElement, LineJoin, MouseExitEvent, MouseMoveEvent,
-    ParentElement as _, PathBuilder, PathStyle, Pixels, Point, RenderOnce, Rgba, Role, ShapedLine,
-    SharedString, StatefulInteractiveElement as _, StrokeOptions, Styled as _, TestSupportExt as _,
-    TextAlign, Window, canvas, div, linear_color_stop, linear_gradient, point, px, quad, size,
-    transparent_black,
+    ParentElement as _, Path, PathBuilder, PathStyle, Pixels, Point, RenderOnce, Rgba, Role,
+    ShapedLine, SharedString, StatefulInteractiveElement as _, StrokeOptions, Styled as _,
+    TestSupportExt as _, TextAlign, TruncateFrom, Window, canvas, div, linear_color_stop,
+    linear_gradient, point, px, quad, size, transparent_black,
 };
 
 use crate::{
@@ -384,7 +384,7 @@ impl Run {
             path.line_to(point(x.1, bottom));
             path.close();
             if let Ok(path) = path.build() {
-                window.paint_path(path, gradient(part, (0., 1.), fill_color));
+                paint_path(path, gradient(part, (0., 1.), fill_color), window);
             }
         }
     }
@@ -425,10 +425,16 @@ impl Run {
                 point(x.1, plot.0.bottom() + line),
             );
             window.with_content_mask(Some(ContentMask { bounds: strip }), |window| {
-                window.paint_path(path, color);
+                paint_path(path, color, window);
             });
         }
     }
+}
+
+fn paint_path(path: Path, color: Background, window: &mut Window) {
+    #[cfg(test)]
+    tests::record_path(&path, window);
+    window.paint_path(path, color);
 }
 
 /// One color, or two at `stops` of the width of what is painted.
@@ -488,7 +494,8 @@ struct Label {
 }
 
 /// The names that fit, of `marks` in the order of time. The minute under the
-/// mouse shows all of its names, or as many as fit.
+/// mouse shows all of its names, or as many as fit. A name that is wider than
+/// the curve on its own is shortened.
 fn shape_labels(
     marks: &[CurveMark],
     shown: Option<usize>,
@@ -502,31 +509,42 @@ fn shape_labels(
             .text_system()
             .shape_line(text.into(), text::CAPTION.size, &[run], None)
     };
+    let shorten = |name: &str, width: Pixels| {
+        let mut wrapper = window
+            .text_system()
+            .line_wrapper(style.font(), text::CAPTION.size);
+        let name = SharedString::from(name.to_owned());
+        let (short, _) = wrapper.truncate_line(name, width, "…", &[], TruncateFrom::End);
+        short.to_string()
+    };
     let mut lines = Vec::new();
     let mut first = None;
     for minute in marks.chunk_by(|a, b| a.minute == b.minute) {
         // A line of text cannot hold a line break.
-        let names: Vec<String> = minute
+        let mut names: Vec<String> = minute
             .iter()
             .rev()
             .map(|mark| mark.label.replace(['\r', '\n'], " "))
             .collect();
         let at = minute[0].minute;
-        let mut line = shape(names[0].clone());
         if shown == Some(at) {
             first = Some(lines.len());
-            for count in (2..=names.len()).rev() {
-                let mut text = names[..count].join(", ");
-                if count < names.len() {
-                    text += &format!(" 외 {}개", names.len() - count);
-                }
-                let all = shape(text);
-                if all.width <= width {
-                    line = all;
-                    break;
-                }
-            }
+        } else {
+            names.truncate(1);
         }
+        let more = |count| match names.len() - count {
+            0 => String::new(),
+            more => format!(" 외 {more}개"),
+        };
+        let line = (1..=names.len())
+            .rev()
+            .map(|count| shape(names[..count].join(", ") + &more(count)))
+            .find(|line| line.width <= width)
+            .unwrap_or_else(|| {
+                let more = more(1);
+                let left = width - shape(more.clone()).width;
+                shape(shorten(&names[0], left) + &more)
+            });
         lines.push((at, line));
     }
     let places: Vec<(f32, f32)> = lines
@@ -553,6 +571,8 @@ fn paint_marks(
     cx: &mut App,
 ) {
     let below = plot.0.bottom_left();
+    // The dots are on the time they stand for, so the first and the last one
+    // reach half over the edge, like the dot on the curve. Only names are cut.
     for minute in marks.chunk_by(|a, b| a.minute == b.minute) {
         let center = point(
             plot.x(minute[0].minute as f32),
@@ -560,16 +580,164 @@ fn paint_marks(
         );
         paint_dot(center, sizes::CURVE_MARK_DOT, color::DIM, window);
     }
-    for Label { line, x } in labels {
-        let origin = below + point(x, sizes::CURVE_MARK_TEXT_TOP);
-        // Fails only when a glyph cannot be drawn; the curve is still useful.
-        let _ = line.paint(
-            origin,
-            text::CAPTION.line,
-            TextAlign::Left,
-            None,
-            window,
-            cx,
-        );
+    let row = Bounds::new(below, size(plot.0.size.width, sizes::CURVE_MARKS));
+    window.with_content_mask(Some(ContentMask { bounds: row }), |window| {
+        for Label { line, x } in labels {
+            let origin = below + point(x, sizes::CURVE_MARK_TEXT_TOP);
+            #[cfg(test)]
+            tests::record_name(&line, origin, window);
+            // Fails only when a glyph cannot be drawn; the curve is still
+            // useful.
+            let _ = line.paint(
+                origin,
+                text::CAPTION.line,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use gpui_kit::{
+        AppContext as _, Context, Primitive, Render, TestAppContext, test::TestWindowExt as _,
+    };
+
+    use super::*;
+
+    /// GPUI lets tests see painted quads only, so paths and names are written
+    /// down here on their way to it. Areas are what is left after clipping.
+    #[derive(Default)]
+    struct Painted {
+        paths: Vec<Bounds<Pixels>>,
+        names: Vec<(String, Bounds<Pixels>, Bounds<Pixels>)>,
+    }
+
+    thread_local! {
+        static PAINTED: RefCell<Painted> = RefCell::default();
+    }
+
+    pub(super) fn record_path(path: &Path, window: &Window) {
+        let scale = window.scale_factor();
+        let mask = window.content_mask();
+        let painted = gpui_kit::PaintedPath::new(path.clone(), scale, mask, color::BAR.into());
+        let area = Primitive::from(painted)
+            .bounds()
+            .map(|part| px(part.0 / scale));
+        PAINTED.with_borrow_mut(|all| all.paths.push(area.intersect(&mask.bounds)));
+    }
+
+    pub(super) fn record_name(line: &ShapedLine, origin: Point<Pixels>, window: &Window) {
+        let area = Bounds::new(origin, size(line.width, text::CAPTION.line));
+        let name = line.text.to_string();
+        let mask = window.content_mask().bounds;
+        PAINTED.with_borrow_mut(|all| all.names.push((name, area, mask)));
+    }
+
+    struct Page<F>(F);
+
+    impl<F: Fn() -> UsageCurve + 'static> Render for Page<F> {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(div().w(px(WIDTH)).child((self.0)()))
+        }
+    }
+
+    /// Ten pixels a minute.
+    const WIDTH: f32 = 590.;
+
+    /// Everything painted in one frame.
+    fn paint(cx: &mut TestAppContext, curve: impl Fn() -> UsageCurve + 'static) -> Painted {
+        cx.update(crate::init);
+        let window = cx.open_window(size(px(800.), px(300.)), |_, _| Page(curve));
+        cx.update_window(window.into(), |_, window, cx| {
+            PAINTED.take();
+            window.refresh();
+            window.render_frame(cx);
+            PAINTED.take()
+        })
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn nothing_is_painted_in_a_gap(cx: &mut TestAppContext) {
+        for gap in [None, Some(f32::NAN), Some(f32::INFINITY)] {
+            let mut values = [Some(90.); 60];
+            values[10] = Some(20.);
+            values[21..30].fill(gap);
+            let painted = paint(cx, move || {
+                usage_curve("cpu", values, Some(75.), vec![]).second(values)
+            });
+            // Edges of paths are soft, by one pixel.
+            let (from, to) = (px(201.), px(299.));
+            for area in &painted.paths {
+                assert!(
+                    area.right() <= from || area.left() >= to,
+                    "{gap:?}: painted {area:?}"
+                );
+            }
+            let ends = |area: &&Bounds<Pixels>| area.right() >= px(199.) && area.right() <= from;
+            let starts = |area: &&Bounds<Pixels>| area.left() >= to && area.left() <= px(301.);
+            // Fill, line and second line.
+            assert_eq!(painted.paths.iter().filter(ends).count(), 3);
+            assert_eq!(painted.paths.iter().filter(starts).count(), 3);
+        }
+    }
+
+    const LONG: &str = "아주아주 긴 이름을 가진 사람이 접속해서 이름이 그래프보다 훨씬 더 \
+        길어졌습니다. 이 글은 한 줄에 다 들어가지 않으므로 뒤를 잘라서 보여줘야 합니다. \
+        그러지 않으면 옆에 있는 다른 카드를 덮어 버리고, 그 카드의 숫자를 읽을 수 없게 됩니다.";
+
+    fn mark(minute: usize, label: &'static str) -> CurveMark {
+        CurveMark {
+            minute,
+            label: label.into(),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_name_wider_than_the_chart_is_shortened(cx: &mut TestAppContext) {
+        for (shown, marks, end) in [
+            (None, vec![mark(30, LONG)], "…"),
+            (Some(30), vec![mark(30, LONG)], "…"),
+            (None, vec![mark(30, "짧은 이름"), mark(30, LONG)], "…"),
+            (
+                Some(30),
+                vec![mark(30, "짧은 이름"), mark(30, LONG)],
+                "… 외 1개",
+            ),
+        ] {
+            let painted = paint(cx, move || {
+                usage_curve("cpu", [Some(50.); 60], None, marks.clone()).hovered(shown)
+            });
+            let [(name, area, mask)] = &painted.names[..] else {
+                panic!("{:?}", painted.names);
+            };
+            assert!(
+                name.starts_with("아주아주 긴") && name.ends_with(end),
+                "{name}"
+            );
+            assert!(
+                area.left() >= Pixels::ZERO && area.right() <= px(WIDTH),
+                "{area:?}"
+            );
+            assert!(area.size.width > px(WIDTH * 0.8), "cut too short: {area:?}");
+            assert_eq!((mask.left(), mask.right()), (Pixels::ZERO, px(WIDTH)));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_name_that_fits_is_not_shortened(cx: &mut TestAppContext) {
+        let marks = vec![mark(30, "민들레 접속"), mark(30, "도토리 접속")];
+        let painted = paint(cx, move || {
+            usage_curve("cpu", [Some(50.); 60], None, marks.clone()).hovered(Some(30))
+        });
+        assert_eq!(painted.names[0].0, "도토리 접속, 민들레 접속");
     }
 }
