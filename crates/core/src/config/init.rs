@@ -30,7 +30,7 @@ use crate::model::{LaunchSpec, ServerConfig, ServerKind};
 use crate::paths::is_file_name;
 use crate::provider::bad_answer;
 use crate::run::{base_options, launch_args};
-use crate::store::write_atomic;
+use crate::store::write_atomic_if;
 use crate::{CoreCtx, Error, Result};
 
 /// A `server.properties` with fewer entries than this was not listed by a
@@ -282,24 +282,26 @@ impl Lister<'_> {
             ..config.clone()
         };
         let ended = self.run(&scratch.0, &vanilla, &left).await?;
+        // A process that may be left may still be writing the list, so the run
+        // gave nothing, and its folder stays for the next start.
+        if left.may_be_left() {
+            return Ok(None);
+        }
         let list = read_file(&scratch.0, SERVER_PROPERTIES)?
             // One that was cut off may be damaged.
             .filter(|list| ended && entries_of(list) >= ENOUGH);
         // Waited for here; dropping it only tries once more.
-        if !left.may_be_left() {
-            let _ = remove_patiently(&scratch.0).await;
-        }
+        let _ = remove_patiently(&scratch.0).await;
         let Some(list) = list else {
             return Ok(None);
         };
         // Looked at again: the download and the run took a while.
-        match count(dir)? {
-            0 => {
-                write_atomic(&dir.join(SERVER_PROPERTIES), &list)?;
-                Ok(Some(SettingsSource::VanillaCopy))
-            }
-            entries if entries >= ENOUGH => Ok(Some(SettingsSource::Own)),
-            _ => Ok(None),
+        if write_list(dir, &list)? {
+            Ok(Some(SettingsSource::VanillaCopy))
+        } else if count(dir)? >= ENOUGH {
+            Ok(Some(SettingsSource::Own))
+        } else {
+            Ok(None)
         }
     }
 
@@ -470,10 +472,22 @@ fn entries_of(properties: &[u8]) -> usize {
 /// So that there is something to change before the first run. A file that has
 /// entries is left alone.
 fn write_basic_entries(dir: &Path) -> Result<()> {
-    if count(dir)? > 0 {
-        return Ok(());
+    write_list(dir, DEFAULTS).map(drop)
+}
+
+/// Writes the `server.properties` of `dir`, unless one with entries is there by
+/// then: `false` if so.
+fn write_list(dir: &Path, list: &[u8]) -> Result<bool> {
+    let file = dir.join(SERVER_PROPERTIES);
+    let unlisted = || match count(dir)? {
+        0 => Ok(()),
+        _ => Err(Error::ChangedOnDisk(file.clone())),
+    };
+    match write_atomic_if(&file, list, unlisted) {
+        Ok(()) => Ok(true),
+        Err(Error::ChangedOnDisk(_)) => Ok(false),
+        Err(error) => Err(error),
     }
-    write_atomic(&dir.join(SERVER_PROPERTIES), DEFAULTS)
 }
 
 /// Whether the EULA in `dir` is accepted. If that cannot be told it counts as
@@ -593,6 +607,27 @@ mod tests {
         }
     }
 
+    fn a_config(kind: ServerKind) -> ServerConfig {
+        ServerConfig {
+            schema: 1,
+            id: "a".to_string(),
+            name: "a".to_string(),
+            kind,
+            loader: None,
+            game: "26.4.1".to_string(),
+            build: "7".to_string(),
+            java: JavaChoice::Auto,
+            java_major: 25,
+            memory_mb: 1024,
+            jvm_args: String::new(),
+            launch: LaunchSpec::Jar {
+                file: "server.jar".to_string(),
+            },
+            color: 0,
+            settings_ready: false,
+        }
+    }
+
     fn icacls(dir: &Path, args: &[&str]) {
         let done = std::process::Command::new("icacls")
             .arg(dir)
@@ -625,24 +660,7 @@ mod tests {
             cancel: &cancel,
             stragglers: &Stragglers::default(),
         };
-        let config = ServerConfig {
-            schema: 1,
-            id: "a".to_string(),
-            name: "a".to_string(),
-            kind: ServerKind::Forge,
-            loader: None,
-            game: "26.4.1".to_string(),
-            build: "7".to_string(),
-            java: JavaChoice::Auto,
-            java_major: 25,
-            memory_mb: 1024,
-            jvm_args: String::new(),
-            launch: LaunchSpec::Jar {
-                file: "server.jar".to_string(),
-            },
-            color: 0,
-            settings_ready: false,
-        };
+        let config = a_config(ServerKind::Forge);
         lister.list(&dir, &config).await.unwrap();
         assert!(ran.exists(), "the script does not stand in for Java");
         std::fs::remove_file(&ran).unwrap();
@@ -687,5 +705,85 @@ mod tests {
         assert!(folder.is_dir());
         drop(scratch);
         assert!(!folder.exists());
+    }
+
+    /// Has a Vanilla server at this address.
+    struct Listing(String);
+
+    #[async_trait]
+    impl Provider for Listing {
+        async fn versions(&self, _: &dyn Fetch) -> Result<Vec<GameVersion>> {
+            Err(Error::Offline)
+        }
+
+        async fn builds(&self, _: &dyn Fetch, _: &str) -> Result<Vec<Build>> {
+            Err(Error::Offline)
+        }
+
+        async fn plan(&self, _: &dyn Fetch, _: &str, _: &str) -> Result<InstallPlan> {
+            Ok(InstallPlan {
+                java_major: 25,
+                artifact: Artifact {
+                    url: self.0.clone(),
+                    file_name: "server.jar".to_string(),
+                    hash: None,
+                    size: None,
+                },
+                method: crate::provider::Method::RunJar,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_list_from_a_run_that_may_still_go_on_is_not_used() {
+        let root = tempfile::tempdir().unwrap();
+        let java = tool::fake_tool(root.path());
+        // What the fake server lists: enough to be taken.
+        let entries: Vec<String> = (1..=ENOUGH).map(|n| format!("key{n}=1")).collect();
+        let jar = format!("write=server.properties:{}", entries.join("|"));
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/server.jar"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(jar))
+            .mount(&server)
+            .await;
+        let url = format!("{}/server.jar", server.uri());
+        let providers: Providers = Arc::new(move |_, _| Box::new(Listing(url.clone())));
+        let cancel = CancellationToken::new();
+
+        for (unsure, expected) in [
+            (false, SettingsSource::VanillaCopy),
+            (true, SettingsSource::NotYet),
+        ] {
+            let home = root.path().join(unsure.to_string());
+            let paths = Paths::with_roots(&home.join("home"), &home.join("local"));
+            let dir = home.join("server");
+            std::fs::create_dir_all(&dir).unwrap();
+            // Its own server is then not run.
+            std::fs::write(dir.join("eula.txt"), "eula=true\n").unwrap();
+            let http = Http::new(&paths).unwrap();
+            let stragglers = Stragglers::default();
+            let lister = Lister {
+                http: &http,
+                providers: &providers,
+                limits: InitLimits::default(),
+                tmp: &paths.tmp,
+                java: &java,
+                installing: true,
+                cancel: &cancel,
+                stragglers: &stragglers,
+            };
+            let config = a_config(ServerKind::Paper);
+
+            crate::job::UNSURE.set(unsure);
+            let source = lister.list(&dir, &config).await;
+            crate::job::UNSURE.set(false);
+
+            assert_eq!(source.unwrap(), expected, "{unsure}");
+            let list = std::fs::read(dir.join(SERVER_PROPERTIES)).unwrap();
+            assert_eq!(list == DEFAULTS, unsure, "{unsure}");
+            assert!(!stragglers.may_be_left(), "nothing of the server's folder");
+            let scratches = std::fs::read_dir(&paths.tmp).unwrap().count();
+            assert_eq!(scratches, usize::from(unsure), "{unsure}");
+        }
     }
 }

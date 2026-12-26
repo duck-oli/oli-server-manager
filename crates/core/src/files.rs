@@ -39,7 +39,7 @@ use crate::config;
 use crate::http::handle;
 use crate::model::{LaunchSpec, Server};
 use crate::paths::is_file_name;
-use crate::store::{folder_key, persist};
+use crate::store::{folder_key, persist_if};
 use crate::{Error, Result};
 
 pub use self::guard::{Guard, LockReason};
@@ -782,8 +782,11 @@ impl ServerFiles {
         }
         // This file system cannot replace an open file: as close as it gets.
         drop(held);
-        compare(read_bounded(&place.path))?;
-        persist(replacement, &place.path).map_err(|error| failed(&place.path, error))?;
+        // Compared before every try: the save may wait for another program.
+        persist_if(replacement, &place.path, || {
+            compare(read_bounded(&place.path))
+        })
+        .map_err(|error| failed(&place.path, error))??;
         Ok(written)
     }
 

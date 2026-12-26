@@ -19,7 +19,7 @@ use std::sync::{Mutex, PoisonError};
 
 use crate::model::ServerKind;
 use crate::paths::is_file_name;
-use crate::store::{persist, stage};
+use crate::store::{persist, persist_if, stage};
 use crate::{Error, Result};
 
 pub use init::{InitLimits, SettingsSource, init_settings};
@@ -957,15 +957,25 @@ fn rewrite<T>(
         let replacement = stage(file, &after)?;
         let previous = before.as_ref().map(|bytes| stage(&backup, bytes));
         before_replace();
-        // A program that writes in the instant between this read and the
-        // replacement is still overwritten. That window is microseconds.
-        if read_file(dir, relative)? != before {
-            continue;
-        }
-        persist(replacement, file).map_err(|source| Error::Io {
+        // Read again before every try, also while the save waits for a program
+        // that has the file open. One that writes in the instant between this
+        // read and the replacement is still overwritten: microseconds.
+        let unchanged = || {
+            if read_file(dir, relative)? == before {
+                Ok(())
+            } else {
+                Err(Error::ChangedOnDisk(file.to_path_buf()))
+            }
+        };
+        let saved = persist_if(replacement, file, unchanged).map_err(|source| Error::Io {
             path: file.to_path_buf(),
             source,
         })?;
+        match saved {
+            Ok(()) => {}
+            Err(Error::ChangedOnDisk(_)) => continue,
+            Err(error) => return Err(error),
+        }
         // The changes are saved by now. If the backup cannot be written, the
         // older one stays.
         let failed = match previous {
@@ -1010,5 +1020,52 @@ mod tests {
             format!("a: {ATTEMPTS}0\n")
         );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// A program has the file open, so that it cannot be replaced, and writes to
+    /// it before it lets go.
+    #[test]
+    fn a_save_that_waits_does_not_overwrite_what_is_newer() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("spigot.yml");
+        std::fs::write(&file, "a: 1\n").unwrap();
+        let mut other = None;
+
+        rewrite(
+            dir.path(),
+            "spigot.yml",
+            |before| Ok(((), [before.unwrap_or_default(), b"mine: 1\n"].concat())),
+            || {
+                if other.is_some() {
+                    return;
+                }
+                let held = std::fs::OpenOptions::new()
+                    .read(true)
+                    // Read and write, but no delete.
+                    .share_mode(3)
+                    .open(&file)
+                    .unwrap();
+                let file = file.clone();
+                other = Some(std::thread::spawn(move || {
+                    let pause = std::time::Duration::from_millis(100);
+                    std::thread::sleep(pause);
+                    // In one piece over the shorter text, so no one reads half.
+                    let mut writer = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+                    std::io::Write::write_all(&mut writer, b"theirs: 1\n").unwrap();
+                    // Still held: the save asks again before it can get through.
+                    std::thread::sleep(pause);
+                    drop(held);
+                }));
+            },
+        )
+        .unwrap();
+
+        other.unwrap().join().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "theirs: 1\nmine: 1\n"
+        );
     }
 }

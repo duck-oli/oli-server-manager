@@ -302,4 +302,25 @@ mod tests {
         shop.discard().await;
         assert!(!dir.exists());
     }
+
+    #[tokio::test]
+    async fn a_work_folder_reached_through_a_link_is_still_removed() {
+        let home = Home::new();
+        let real = home.root.path().join("real");
+        let link = home.root.path().join("link");
+        std::fs::create_dir(&real).unwrap();
+        junction(&link, &real);
+        let site = Site {
+            dir: link.join("buildtools").join("1.0"),
+            shared: None,
+        };
+        let shop = open(&home, &site).unwrap();
+        let dir = shop.dir().to_path_buf();
+        std::fs::write(dir.join("half"), "").unwrap();
+
+        shop.discard().await;
+
+        assert!(!dir.exists());
+        assert!(home.entries().is_empty());
+    }
 }

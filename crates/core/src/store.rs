@@ -5,6 +5,7 @@ use std::io::{ErrorKind, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -123,7 +124,8 @@ impl<S: Deref<Target = Store>> Drop for Reservation<S> {
 }
 
 /// Folders made for a server that is not listed yet. Dropping removes those
-/// still empty.
+/// still empty, by name: Windows removes only empty ones, and an empty folder is
+/// no loss, whoever is at that name by then.
 #[derive(Default)]
 pub(crate) struct NewFolders(Vec<PathBuf>);
 
@@ -228,12 +230,12 @@ impl Store {
         check_folder(&state.entries, &dir)?;
 
         let file = dir.join(SERVER_FILE);
-        match std::fs::symlink_metadata(&file) {
-            Ok(_) => return Err(Error::ConfigExists(dir)),
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(io_error(&file)(error)),
-        }
-        write_json(&file, config)?;
+        let absent = || match std::fs::symlink_metadata(&file) {
+            Ok(_) => Err(Error::ConfigExists(dir.clone())),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(io_error(&file)(error)),
+        };
+        write_atomic_if(&file, &to_json(&file, config)?, absent)?;
         let mut entries = state.entries.clone();
         entries.push(Entry {
             id: config.id.clone(),
@@ -467,12 +469,64 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     persist(stage(path, bytes)?, path).map_err(io_error(path))
 }
 
-/// Puts a file made by `stage` in the place of `path`.
+/// How long a save waits for another program to let go of the file it is to
+/// replace.
+const PERSIST_LIMIT: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(2)
+};
+const PERSIST_POLL: Duration = Duration::from_millis(20);
+
+/// `write_atomic` that asks `check` before every try, see `persist_if`.
+pub(crate) fn write_atomic_if(
+    path: &Path,
+    bytes: &[u8],
+    check: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    persist_if(stage(path, bytes)?, path, check).map_err(io_error(path))?
+}
+
+/// Puts a file made by `stage` in the place of `path`. While another program has
+/// what is there open, which Windows refuses to replace, it is tried again for a
+/// while.
 pub(crate) fn persist(temp: NamedTempFile, path: &Path) -> std::io::Result<()> {
+    persist_if(temp, path, || Ok(()))?.map_err(std::io::Error::other)
+}
+
+/// `persist` for a caller that only replaces what is still as it saw it: `check`
+/// is asked before every try, so that what is written while this waits is not
+/// lost. The outer error is that of replacing, the inner one that of `check`,
+/// after which nothing is replaced.
+pub(crate) fn persist_if(
+    mut temp: NamedTempFile,
+    path: &Path,
+    mut check: impl FnMut() -> Result<()>,
+) -> std::io::Result<Result<()>> {
     // `tempfile` gives Windows the path as it is, however long.
-    temp.persist(long_path(path)?)
-        .map(drop)
-        .map_err(|error| error.error)
+    let target = long_path(path)?;
+    let start = Instant::now();
+    loop {
+        let wait = start.elapsed() < PERSIST_LIMIT;
+        match check() {
+            Ok(()) => match temp.persist(&target) {
+                Ok(_) => return Ok(Ok(())),
+                Err(failed) if wait && is_held(&failed.error) => temp = failed.file,
+                Err(failed) => return Err(failed.error),
+            },
+            // It cannot even be looked at for now.
+            Err(Error::InUse { .. }) if wait => {}
+            Err(Error::Io { source, .. }) if wait && is_held(&source) => {}
+            Err(error) => return Ok(Err(error)),
+        }
+        std::thread::sleep(PERSIST_POLL);
+    }
+}
+
+/// Whether an error is what Windows says while another program has a file open:
+/// access denied, or a sharing or lock violation.
+fn is_held(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
 }
 
 /// Writes `bytes` to a temporary file beside `path`, ready to be persisted
@@ -506,11 +560,14 @@ pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 }
 
 pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(value).map_err(|source| Error::Json {
+    write_atomic(path, &to_json(path, value)?)
+}
+
+fn to_json<T: Serialize>(path: &Path, value: &T) -> Result<Vec<u8>> {
+    serde_json::to_vec_pretty(value).map_err(|source| Error::Json {
         path: path.to_path_buf(),
         source,
-    })?;
-    write_atomic(path, &bytes)
+    })
 }
 
 fn load(entry: Entry) -> Listed {
@@ -1393,5 +1450,91 @@ mod tests {
         assert!(!there.join("a").exists());
         assert!(there.join("c").join("kept").is_file());
         assert!(there.is_dir());
+    }
+
+    /// Keeps `file` open the way a reader does that lets it be neither deleted
+    /// nor replaced, for this long.
+    fn read_for(file: &Path, time: std::time::Duration) -> std::thread::JoinHandle<()> {
+        let reader = std::fs::File::open(file).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(time);
+            drop(reader);
+        })
+    }
+
+    #[test]
+    fn a_save_waits_for_a_program_that_has_the_file_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("servers.json");
+        std::fs::write(&file, "old").unwrap();
+        for share in [None, Some(0)] {
+            let reader = match share {
+                None => read_for(&file, std::time::Duration::from_millis(100)),
+                Some(share) => {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    let held = std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(share)
+                        .open(&file)
+                        .unwrap();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        drop(held);
+                    })
+                }
+            };
+
+            write_atomic(&file, b"new").unwrap();
+
+            reader.join().unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        }
+    }
+
+    #[test]
+    fn a_save_gives_up_when_the_file_stays_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("servers.json");
+        std::fs::write(&file, "old").unwrap();
+        let reader = std::fs::File::open(&file).unwrap();
+        let start = std::time::Instant::now();
+
+        let result = write_atomic(&file, b"new");
+
+        assert!(start.elapsed() >= PERSIST_LIMIT, "{:?}", start.elapsed());
+        assert!(
+            matches!(&result, Err(Error::Io { source, .. }) if source.kind() == ErrorKind::PermissionDenied),
+            "{result:?}"
+        );
+        drop(reader);
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn every_try_of_a_save_asks_whether_it_is_still_wanted() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("servers.json");
+        std::fs::write(&file, "old").unwrap();
+        let mut reader = Some(std::fs::File::open(&file).unwrap());
+        let mut asked = 0;
+
+        let saved = persist_if(stage(&file, b"new").unwrap(), &file, || {
+            asked += 1;
+            if asked < 3 {
+                return Ok(());
+            }
+            // Written by someone else while the save waited.
+            drop(reader.take());
+            Err(Error::ChangedOnDisk(file.clone()))
+        });
+
+        assert!(
+            matches!(saved, Ok(Err(Error::ChangedOnDisk(_)))),
+            "{saved:?}"
+        );
+        assert_eq!(asked, 3);
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

@@ -161,6 +161,8 @@ fn abandon(child: &mut Child, job: &Job) {
         return;
     };
     let limit = job.limit.as_millis() as u32;
+    // Should even this fail, what it was to work in is kept, and the error that
+    // led here is still the one reported.
     // SAFETY: the handle is open while `child` is borrowed.
     if unsafe { WaitForSingleObject(process, limit) } != WAIT_OBJECT_0 {
         tracing::warn!("a process that did not start is still there");
@@ -251,7 +253,9 @@ impl Job {
                 let ended = unsafe { WaitForSingleObject(process.as_raw_handle(), left) };
                 waited &= ended == WAIT_OBJECT_0;
             }
-            // A question that fails is no yes.
+            // A question that fails is no yes. Once the job counts none, what is
+            // left is files being closed, which removing their folder waits for;
+            // whatever would still be left dies with this app.
             if self.running().is_ok_and(|running| running == 0) {
                 return waited;
             }
@@ -343,7 +347,8 @@ fn resume(child: &Child) -> io::Result<()> {
         .id()
         .ok_or_else(|| io::Error::other("the process has ended"))?;
     // The standard library keeps the handle of the first thread to itself, so
-    // the thread is looked up.
+    // the thread is looked up in a snapshot. Its entries are taken as Windows
+    // gives them, and an end of the list that is an error finds no thread.
     // SAFETY: takes no pointers.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
     if snapshot == INVALID_HANDLE_VALUE {

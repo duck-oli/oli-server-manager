@@ -270,8 +270,14 @@ impl Drop for Stage {
             self.place.noted.give_up();
             return;
         }
-        if clear(&self.place.noted, Duration::ZERO) {
-            return;
+        match self.place.noted.remove() {
+            Outcome::Gone => return,
+            // Trying again would change nothing.
+            Outcome::Elsewhere => {
+                self.place.noted.give_up();
+                return;
+            }
+            Outcome::Held => {}
         }
         // Waiting here would hold up whatever else this thread does.
         let place = self.place.clone();
@@ -582,6 +588,57 @@ pub(super) mod tests {
         assert_eq!(home.entries(), [] as [Value; 0]);
     }
 
+    /// Moves `folder` away and puts a link to it in its place.
+    fn linked(folder: &Path, to: &Path) {
+        std::fs::rename(folder, to).unwrap();
+        junction(folder, to);
+    }
+
+    #[test]
+    fn nothing_is_removed_through_a_link_above_the_folder() {
+        let mut home = Home::new();
+        let above = home.root.path().join("above");
+        home.paths.servers = above.join("servers");
+        let dir = crash(home.stage());
+        let stage = home.stage();
+        fill(&dir);
+        fill(stage.dir());
+        let started = stage.dir().to_path_buf();
+        let moved = home.root.path().join("moved");
+        linked(&above, &moved);
+
+        // The same folders are reached, but by another way than they were made.
+        clean_leftovers(&home.paths);
+        assert!(filled(&dir));
+        assert_eq!(home.entries().len(), 2);
+
+        // Nor when an install ends.
+        drop(stage);
+        assert!(filled(&started));
+
+        std::fs::remove_dir(&above).unwrap();
+        std::fs::rename(&moved, &above).unwrap();
+        clean_leftovers(&home.paths);
+        assert!(!dir.exists() && !started.exists());
+        assert_eq!(home.entries(), [] as [Value; 0]);
+    }
+
+    #[test]
+    fn a_server_that_is_taken_back_is_not_removed_through_a_link() {
+        let home = Home::new();
+        let stage = home.stage();
+        let above = home.root.path().join("above");
+        std::fs::create_dir(&above).unwrap();
+        let target = above.join("a");
+        fill(stage.dir());
+        std::fs::rename(stage.dir(), &target).unwrap();
+        linked(&above, &home.root.path().join("moved"));
+
+        assert!(stage.place.noted.erase_at(&target).is_err());
+
+        assert!(filled(&target));
+    }
+
     /// Windows does not let a file that is open be replaced.
     #[test]
     fn the_record_is_written_also_while_something_reads_it() {
@@ -590,7 +647,7 @@ pub(super) mod tests {
         let read_for_a_moment = || {
             let file = std::fs::File::open(home.record()).unwrap();
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(100));
                 drop(file);
             })
         };

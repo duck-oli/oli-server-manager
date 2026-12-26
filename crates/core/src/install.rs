@@ -942,14 +942,7 @@ mod tests {
     async fn what_may_still_run_keeps_its_folders() {
         let dir = tempfile::tempdir().unwrap();
         // In place of Java: does what the lines of the jar say.
-        let fake = dir.path().join("fake_tool.exe");
-        let made = std::process::Command::new(Path::new(env!("CARGO")).with_file_name("rustc.exe"))
-            .args(["--edition", "2024", "-o"])
-            .arg(&fake)
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fake_tool.rs"))
-            .output()
-            .unwrap();
-        assert!(made.status.success(), "{made:?}");
+        let fake = tool::fake_tool(dir.path());
         let server = MockServer::start().await;
         let installer = |orders: &str| Method::Installer {
             args: vec![orders.to_string()],

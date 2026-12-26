@@ -178,6 +178,21 @@ impl<'a> Output<'a> {
     }
 }
 
+/// Builds `examples/fake_tool.rs`, which stands in for Java in tests, into
+/// `folder`.
+#[cfg(test)]
+pub(crate) fn fake_tool(folder: &Path) -> std::path::PathBuf {
+    let exe = folder.join("fake_tool.exe");
+    let made = std::process::Command::new(Path::new(env!("CARGO")).with_file_name("rustc.exe"))
+        .args(["--edition", "2024", "-o"])
+        .arg(&exe)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fake_tool.rs"))
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    exe
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Instant;

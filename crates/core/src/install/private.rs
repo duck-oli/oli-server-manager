@@ -49,6 +49,8 @@ pub(super) fn make(root: &Path, dir: &Path) -> Result<Vec<File>> {
     let unsafe_folder = |dir: &Path| Error::UnsafeFolder(dir.to_path_buf());
     let below = dir.strip_prefix(root).map_err(|_| unsafe_folder(dir))?;
     let failed = |source| file_error(root, source);
+    // Only an administrator can exchange ProgramData after this look, so it is
+    // not held; the folders of the app below it are.
     let found = open_attributes(root)
         .and_then(|folder| folder.metadata())
         .map_err(failed)?;

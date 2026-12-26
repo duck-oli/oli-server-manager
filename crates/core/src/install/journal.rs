@@ -8,15 +8,17 @@ use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES};
 
-use super::stage::{HELD_LIMIT, HELD_POLL};
-use crate::files::handles::{Identity, Stamp, erase, id_of, identity, open_number, open_to_move};
+use super::file_error;
+use crate::files::handles::{
+    Identity, Stamp, erase_resolved, id_of, identity, locate, open_number, open_to_move,
+};
 use crate::http::handle;
+use crate::paths::simplified;
 use crate::store::{read_json, write_json};
 use crate::{Error, Result};
 
@@ -34,8 +36,11 @@ fn live() -> MutexGuard<'static, Option<HashSet<PathBuf>>> {
 /// A folder that was made, as it is written down.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Entry {
+    /// Where it was made, resolved: no link is on the way.
     dir: PathBuf,
     /// Which folder it is: its volume, its number there and when it was made.
+    /// ReFS numbers are longer than the 64 bits kept here, so the time is
+    /// compared too.
     volume: u32,
     number: u64,
     made: u64,
@@ -61,6 +66,8 @@ pub(super) enum Outcome {
 /// A folder this process made and wrote down.
 #[derive(Debug, Clone)]
 pub(super) struct Noted {
+    /// The folder as it was made, which may be through a link.
+    dir: PathBuf,
     entry: Entry,
     record: PathBuf,
 }
@@ -69,10 +76,13 @@ impl Noted {
     /// Writes down the folder at `dir`, which the caller has just made. If that
     /// fails the folder is removed again, being empty.
     pub(super) fn new(record: &Path, dir: PathBuf) -> Result<Noted> {
-        // Without this nothing may ever remove it.
-        let (volume, number, made) = identity(&dir)?;
+        // Without this nothing may ever remove it. A folder exchanged between
+        // making it and this look would be taken for ours: all that could be
+        // lost by that is the empty folder that was just made.
+        let ((volume, number, made), resolved) =
+            locate(&dir).map_err(|source| file_error(&dir, source))?;
         let entry = Entry {
-            dir,
+            dir: simplified(resolved),
             volume,
             number,
             made,
@@ -80,21 +90,22 @@ impl Noted {
         let mut live = live();
         let written = read(record).and_then(|mut entries| {
             entries.push(entry.clone());
-            write(record, &entries)
+            write_json(record, &entries)
         });
         if let Err(error) = written {
-            let _ = std::fs::remove_dir(&entry.dir);
+            let _ = std::fs::remove_dir(&dir);
             return Err(error);
         }
         live.get_or_insert_default().insert(entry.dir.clone());
         Ok(Noted {
+            dir,
             entry,
             record: record.to_path_buf(),
         })
     }
 
     pub(super) fn dir(&self) -> &Path {
-        &self.entry.dir
+        &self.dir
     }
 
     /// Removes the folder if it is still the one that was made, and then its
@@ -119,10 +130,10 @@ impl Noted {
         Ok(true)
     }
 
-    /// Removes the folder where it is now, at `at`, if it is the one that was
-    /// made.
+    /// Removes the folder where it is now, at `at`, a resolved path, if it is
+    /// the one that was made.
     pub(super) fn erase_at(&self, at: &Path) -> Result<()> {
-        erase(at, whole(self.entry.id()), true)
+        erase_resolved(at, whole(self.entry.id()))
     }
 
     /// The entry goes: what it names is gone, or is to be kept for good.
@@ -131,7 +142,7 @@ impl Noted {
         let mut live = live();
         let left = read(&self.record).and_then(|mut entries| {
             entries.retain(|entry| *entry != self.entry);
-            write(&self.record, &entries)
+            write_json(&self.record, &entries)
         });
         if left.is_err() {
             tracing::warn!("cannot update {RECORD}");
@@ -176,25 +187,8 @@ pub(super) fn sweep(record: &Path) {
             !gone
         })
         .collect();
-    if kept.len() != recorded.len() && write(record, &kept).is_err() {
+    if kept.len() != recorded.len() && write_json(record, &kept).is_err() {
         tracing::warn!("cannot update {RECORD}");
-    }
-}
-
-/// Replaces the record. Windows refuses while something has it open, as a virus
-/// scanner or a backup does for a moment, so that is waited for.
-fn write(record: &Path, entries: &impl Serialize) -> Result<()> {
-    let start = Instant::now();
-    loop {
-        match write_json(record, entries) {
-            Err(Error::Io { source, .. })
-                if source.kind() == io::ErrorKind::PermissionDenied
-                    && start.elapsed() < HELD_LIMIT =>
-            {
-                std::thread::sleep(HELD_POLL);
-            }
-            written => return written,
-        }
     }
 }
 
@@ -212,8 +206,10 @@ fn read(record: &Path) -> Result<Vec<Entry>> {
 fn settle(entry: &Entry) -> Outcome {
     match identity(&entry.dir) {
         Ok(found) if found == entry.id() => {
-            return match erase(&entry.dir, whole(found), true) {
+            return match erase_resolved(&entry.dir, whole(found)) {
                 Ok(()) => Outcome::Gone,
+                // Reached through a link by now, or replaced just now.
+                Err(Error::Changed { .. }) => Outcome::Elsewhere,
                 Err(_) => Outcome::Held,
             };
         }
@@ -231,7 +227,8 @@ fn settle(entry: &Entry) -> Outcome {
 /// Whether the folder an entry names, which is not at its path, is surely gone:
 /// its drive is there and has nothing of its number any more. One that was moved
 /// is not gone, and nothing is known while its drive is away or another one has
-/// its letter.
+/// its letter. Should a file system say so wrongly, only the entry is lost: the
+/// folder stays, and nothing of anyone else is removed.
 fn surely_gone(entry: &Entry) -> bool {
     // The nearest folder above that is there says which drive this is now.
     let volume = entry.dir.ancestors().skip(1).find_map(|folder| {
@@ -259,7 +256,8 @@ fn whole(id: Identity) -> Stamp {
 
 /// Removes the `.installing` folder a stage was in, if it is empty: others may
 /// be installing there. A link of that name is not ours, and Windows would
-/// remove it whatever it leads to.
+/// remove it whatever it leads to. It is removed by name, with no record of who
+/// made it: Windows removes only an empty one, and an empty folder is no loss.
 fn remove_holder(stage: &Path) {
     if let Some(holder) = stage.parent()
         && holder.file_name().is_some_and(|name| name == HOLDER)

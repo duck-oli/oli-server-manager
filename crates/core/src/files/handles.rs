@@ -77,8 +77,8 @@ impl Root {
         // where this very handle is. From then on the way stays as it is: NTFS
         // renames no folder while something below it is held open, and only an
         // empty folder can be made a link.
-        let at = final_path(&held).map_err(|error| failed(&self.path, error))?;
-        if id != self.id || at != self.path {
+        let there = is_at(&held, &self.path).map_err(|error| failed(&self.path, error))?;
+        if id != self.id || !there {
             return Err(changed());
         }
         Ok(held)
@@ -337,6 +337,19 @@ pub(super) fn stamp_of(file: &File) -> std::io::Result<Stamp> {
     })
 }
 
+/// Whether what `file` is a handle on is at `path`, a resolved one, itself:
+/// `false` if it is only reached from there through a link. While the handle is
+/// open, no real folder on such a path can be renamed or become a link.
+pub(crate) fn is_at(file: &File, path: &Path) -> std::io::Result<bool> {
+    Ok(final_path(file)? == long_path(path)?)
+}
+
+/// Which file or folder is at `path`, a link itself, and where it really is.
+pub(crate) fn locate(path: &Path) -> std::io::Result<(Identity, PathBuf)> {
+    let file = open_attributes(path)?;
+    Ok((id_of(&file)?, final_path(&file)?))
+}
+
 pub(crate) fn id_of(file: &File) -> std::io::Result<Identity> {
     stamp_of(file).map(|stamp| stamp.id)
 }
@@ -515,6 +528,17 @@ fn names_in(folder: &Path) -> std::io::Result<Vec<OsString>> {
 /// link is removed and never followed. Without `really`, only finds out whether
 /// all of it can be opened for that.
 pub(crate) fn erase(path: &Path, expected: Stamp, really: bool) -> Result<()> {
+    erase_from(path, expected, really, false)
+}
+
+/// `erase` for a folder that was noted with its resolved path: nothing is
+/// removed if `path` leads to it through a link by now, which could be turned
+/// elsewhere while the folder is emptied by path.
+pub(crate) fn erase_resolved(path: &Path, expected: Stamp) -> Result<()> {
+    erase_from(path, expected, true, true)
+}
+
+fn erase_from(path: &Path, expected: Stamp, really: bool, resolved: bool) -> Result<()> {
     // The folders being emptied, each held so that it stays the folder it is,
     // with the names still in it.
     let mut open: Vec<(File, PathBuf, Vec<OsString>)> = Vec::new();
@@ -523,12 +547,15 @@ pub(crate) fn erase(path: &Path, expected: Stamp, really: bool) -> Result<()> {
     loop {
         if let Some(path) = next.take() {
             let file = open_to_delete(&path)?;
-            if std::mem::take(&mut first)
-                && stamp_of(&file).map_err(|error| failed(&path, error))? != expected
-            {
-                return Err(Error::Changed {
-                    name: name_of(&path),
-                });
+            if std::mem::take(&mut first) {
+                let unreadable = |error| failed(&path, error);
+                if stamp_of(&file).map_err(unreadable)? != expected
+                    || (resolved && !is_at(&file, &path).map_err(unreadable)?)
+                {
+                    return Err(Error::Changed {
+                        name: name_of(&path),
+                    });
+                }
             }
             let meta = file.metadata().map_err(|error| failed(&path, error))?;
             if !is_link(&meta) && meta.is_dir() {
