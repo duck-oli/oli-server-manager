@@ -8,13 +8,12 @@
 //! The run is a tool and not a server: it is in a job, ends with the app and is
 //! unknown to the `Supervisor`. Nothing it prints is logged.
 
-use std::collections::{BTreeSet, HashSet};
-use std::ffi::OsString;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -122,8 +121,8 @@ pub(crate) struct Lister<'a> {
     /// Where the Vanilla server gets a folder of its own.
     pub(crate) tmp: &'a Path,
     pub(crate) java: &'a Path,
-    /// The folder is being installed to: what a run that had to be ended began
-    /// there, which may be damaged, is removed.
+    /// The folder is being installed to: what a run that had to be ended left
+    /// there, which may be half made, is taken back.
     pub(crate) installing: bool,
     pub(crate) cancel: &'a CancellationToken,
 }
@@ -175,11 +174,11 @@ impl Lister<'_> {
 
     /// Runs the server in its folder for its list. `false` if it was not run.
     async fn run_own(&self, dir: &Path, config: &ServerConfig) -> Result<bool> {
-        // What a run that is ended leaves half made is told by what was not
-        // there before. Without knowing that, it is not run.
-        let before = match self.installing.then(|| entry_names(dir)) {
+        // What a run that is ended leaves half made is told by what was there
+        // before. Without knowing that, it is not run.
+        let before = match self.installing.then(|| tree(dir)) {
             None => None,
-            Some(Ok(names)) => Some(names),
+            Some(Ok(tree)) => Some(tree),
             Some(Err(source)) => {
                 tolerate(io_error(dir, source))?;
                 return Ok(false);
@@ -190,7 +189,7 @@ impl Lister<'_> {
             Ok(false) => {
                 if let Some(before) = before {
                     // Not for `tolerate`: a half-made file must not be published.
-                    remove_new(dir, &before).await?;
+                    undo_run(dir, &before).await?;
                 }
             }
             Err(error) => tolerate(error)?,
@@ -457,20 +456,71 @@ fn eula_accepted(dir: &Path) -> bool {
     }
 }
 
-/// What lies in a folder.
-fn entry_names(dir: &Path) -> io::Result<HashSet<OsString>> {
-    std::fs::read_dir(dir)?
-        .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect()
+/// What lies below a folder, by the path from it: every folder, file and link,
+/// and nothing of what a link leads to.
+type Tree = BTreeMap<PathBuf, Found>;
+
+/// What tells whether something is still as it was.
+#[derive(PartialEq, Eq)]
+enum Found {
+    Folder,
+    File { size: u64, written: SystemTime },
+    Link { written: SystemTime },
 }
 
-/// Removes what lies in `dir` and was not there `before`.
-async fn remove_new(dir: &Path, before: &HashSet<OsString>) -> Result<()> {
-    let failed = |source| io_error(dir, source);
-    for entry in std::fs::read_dir(dir).map_err(failed)? {
-        let entry = entry.map_err(failed)?;
-        if !before.contains(&entry.file_name()) {
-            remove_patiently(&entry.path()).await?;
+fn tree(root: &Path) -> io::Result<Tree> {
+    let mut tree = Tree::new();
+    let mut folders = vec![PathBuf::new()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(root.join(&folder))? {
+            let path = folder.join(entry?.file_name());
+            // Not the entry's own `metadata`, which Windows brings up to date
+            // late.
+            let metadata = std::fs::symlink_metadata(root.join(&path))?;
+            let found = if metadata.is_dir() {
+                folders.push(path.clone());
+                Found::Folder
+            } else if metadata.is_symlink() {
+                Found::Link {
+                    written: metadata.modified()?,
+                }
+            } else {
+                Found::File {
+                    size: metadata.len(),
+                    written: metadata.modified()?,
+                }
+            };
+            tree.insert(path, found);
+        }
+    }
+    Ok(tree)
+}
+
+/// Takes back what a run that was ended left in `dir`, where `before` was: what
+/// is new goes, and so does a `server.properties` that is no longer as it was.
+/// What else was there and is not as it was cannot be brought back, and fails.
+async fn undo_run(dir: &Path, before: &Tree) -> Result<()> {
+    let after = tree(dir).map_err(|source| io_error(dir, source))?;
+    let list = Path::new(SERVER_PROPERTIES);
+    let lost = before.iter().find(|&(path, was)| match was {
+        // One that is gone took its files along, which tell.
+        Found::Folder => after.get(path).is_some_and(|now| now != was),
+        _ => path != list && after.get(path) != Some(was),
+    });
+    if let Some((path, _)) = lost {
+        let parts: Vec<_> = path.iter().map(|part| part.to_string_lossy()).collect();
+        return Err(Error::Changed {
+            name: parts.join("/"),
+        });
+    }
+    // A folder comes before what is in it, which goes with it.
+    for (path, now) in &after {
+        let remains = match before.get(path) {
+            None => false,
+            Some(was) => path != list || was == now,
+        };
+        if !remains {
+            remove_patiently(&dir.join(path)).await?;
         }
     }
     Ok(())

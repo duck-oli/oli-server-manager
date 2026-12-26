@@ -4,7 +4,8 @@
 //!
 //! Called as `java -jar <jar> <orders...>`. Orders are also read from the lines
 //! of the "jar", for tools whose arguments are not the test's to choose. What is
-//! not an order is ignored. In order texts `|` starts a new line.
+//! not an order is ignored. In order texts `|` starts a new line, and `¦` stands
+//! for a `|` in the file, for a script that is written to be run later.
 //!
 //! Called with `--initSettings`, as a server that is to list its settings, the
 //! orders are those in the jar or in the argument files it is started from.
@@ -12,6 +13,7 @@
 //! - `write=<file>:<text>` writes a file in the current folder.
 //! - `result=<file>:<text>` writes a file in the folder given as `--output-dir`.
 //! - `readonly=<file>` makes a file that cannot be changed.
+//! - `remove=<file>` removes one.
 //! - `args=<file>` writes down the arguments and the current folder.
 //! - `ls=<file>` writes down what lies in the current folder.
 //! - `exe=<file>` writes down which program this is.
@@ -80,6 +82,7 @@ fn obey(order: &str, args: &[String], output: &Path, held: &mut Vec<File>) {
             permissions.set_readonly(true);
             std::fs::set_permissions(what, permissions).unwrap();
         }
+        "remove" => std::fs::remove_file(what).unwrap(),
         "args" => {
             let folder = std::env::current_dir().unwrap();
             let text = format!("{}\n{}", folder.display(), args.join("\n"));
@@ -143,7 +146,7 @@ fn write(folder: &Path, what: &str) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).unwrap();
     }
-    std::fs::write(path, text.replace('|', "\r\n")).unwrap();
+    std::fs::write(path, text.replace('|', "\r\n").replace('¦', "|")).unwrap();
 }
 
 /// Opens a file no one else can open meanwhile.

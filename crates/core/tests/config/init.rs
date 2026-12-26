@@ -19,7 +19,9 @@ use mcsm_core::java::{JavaHome, JavaStore};
 use mcsm_core::jobs::Jobs;
 use mcsm_core::model::{JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
-use mcsm_core::provider::{Build, Channel, GameVersion, InstallPlan, Method, Provider};
+use mcsm_core::provider::{
+    Build, Channel, GameVersion, InstallPlan, LaunchDetect, Method, Provider,
+};
 use mcsm_core::store::Store;
 use mcsm_core::{CoreCtx, Error, Result};
 use sha1::{Digest, Sha1};
@@ -109,6 +111,21 @@ const AMPLE: InitLimits = InitLimits {
     usual: Duration::from_secs(60),
     first_run: Duration::from_secs(60),
 };
+
+/// The time limits for a run that a test means to be ended, shortest first. On a
+/// busy PC the run may not get as far as the test needs in time, and is then
+/// tried again with more.
+fn limits_to_try() -> impl Iterator<Item = InitLimits> {
+    [3, 15, 60].into_iter().map(|seconds| {
+        let limit = Duration::from_secs(seconds);
+        InitLimits {
+            usual: limit,
+            first_run: limit,
+        }
+    })
+}
+
+const TOO_BUSY: &str = "the run never got far enough to be ended";
 
 impl World {
     /// With a Vanilla server that does what `vanilla` says. `None`: it cannot be
@@ -735,25 +752,26 @@ async fn init_reports_a_full_disk() {
 
 #[tokio::test]
 async fn init_times_out() {
-    let held = tempfile::tempdir().unwrap();
-    let held = held.path().join("held");
-    let child = format!("child={}", held.display());
-    let limit = Duration::from_secs(3);
-    let limits = InitLimits {
-        usual: limit,
-        first_run: limit,
-    };
-    let world = World::with_limits(None, limits).await;
-    let dir = world.server(&["write=begun", &child, "wait"]);
+    for limits in limits_to_try() {
+        let held = tempfile::tempdir().unwrap();
+        let held = held.path().join("held");
+        let child = format!("child={}", held.display());
+        let world = World::with_limits(None, limits).await;
+        let dir = world.server(&["write=begun", &child, "wait"]);
 
-    let source = world.list(&dir, &config(ServerKind::Forge)).await.unwrap();
+        let source = world.list(&dir, &config(ServerKind::Forge)).await.unwrap();
 
-    assert_eq!(source, SettingsSource::NotYet);
-    // What the run started is gone too.
-    assert!(held.exists(), "the run did not get far enough to be ended");
-    assert!(!is_held(&held));
-    // Nothing is removed from a folder that is not being installed to.
-    assert!(dir.join("begun").exists());
+        assert_eq!(source, SettingsSource::NotYet);
+        if !held.exists() {
+            continue;
+        }
+        // What the run started is gone too.
+        assert!(!is_held(&held));
+        // Nothing is removed from a folder that is not being installed to.
+        assert!(dir.join("begun").exists());
+        return;
+    }
+    panic!("{TOO_BUSY}");
 }
 
 #[tokio::test]
@@ -854,33 +872,15 @@ async fn init_gives_up_quietly() {
 
 #[tokio::test]
 async fn init_install_removes_what_a_cut_off_run_began() {
-    let outside = tempfile::tempdir().unwrap();
-    let started = outside.path().join("started");
-    let args = format!("args={}", started.display());
-    let limit = Duration::from_secs(3);
-    let limits = InitLimits {
-        usual: limit,
-        first_run: limit,
-    };
-    let world = World::with_limits(None, limits).await;
-    let orders = [
-        "write=half.jar",
-        "write=libraries/a/b.jar",
-        &listing(73),
-        &args,
-        "wait",
-    ];
+    let list = listing(73);
+    let run = ["write=half.jar", "write=libraries/a/b.jar", &list];
 
-    let (result, _) = world.install(request(), Method::RunJar, &orders).await;
+    let (_world, result) = install_cut_off(&[], &run).await;
 
     let server = result.unwrap();
-    assert!(
-        started.exists(),
-        "the run did not get far enough to be ended"
-    );
     assert_eq!(
         names(&server.dir),
-        ["eula.txt", "server.jar", "server.json", "server.properties"]
+        ["eula.txt", "run.jar", "server.json", "server.properties"]
     );
     assert_eq!(entries(&server.dir), 8);
     assert!(!server.config.settings_ready);
@@ -929,53 +929,62 @@ fn icacls(path: &Path, args: &[&str]) {
     assert!(done.status.success(), "{done:?}");
 }
 
-#[tokio::test]
-async fn init_install_fails_when_what_a_cut_off_run_began_cannot_be_removed() {
-    // Everyone, by the id that every Windows knows.
-    const ALL: &str = "*S-1-1-0";
-    let limit = Duration::from_secs(3);
-    let limits = InitLimits {
-        usual: limit,
-        first_run: limit,
-    };
-    let world = World::with_limits(None, limits).await;
-    let installing = world.paths.servers.join(".installing");
-    // While the run goes on its file is made one that cannot be removed. The
-    // folder it is in can still be moved.
-    let deny = async {
-        let mut denied = false;
-        until(|| {
-            let folders = fs::read_dir(&installing).into_iter().flatten().flatten();
-            for folder in folders {
-                let libraries = folder.path().join("libraries");
-                let file = libraries.join("stuck.jar");
-                if file.exists() {
-                    icacls(&file, &["/deny", &format!("{ALL}:(D)")]);
-                    icacls(&libraries, &["/deny", &format!("{ALL}:(DC)")]);
-                    denied = true;
-                }
-            }
-            denied
-        })
-        .await;
-    };
-    let orders = ["write=libraries/stuck.jar:half", "wait"];
-
-    let ((result, _), ()) = tokio::join!(world.install(request(), Method::RunJar, &orders), deny);
-
-    // Given back, so that the folder of the test can be removed.
-    let folders = fs::read_dir(&installing).into_iter().flatten().flatten();
-    let published = [world.paths.servers.join("a")];
-    for folder in folders.map(|folder| folder.path()).chain(published) {
-        let libraries = folder.join("libraries");
-        if libraries.exists() {
-            icacls(&libraries, &["/remove:d", ALL]);
-            icacls(&libraries.join("stuck.jar"), &["/remove:d", ALL]);
+/// Makes the file of a run that goes on one that cannot be removed. The folder
+/// it is in can still be moved. `false` while there is none.
+fn deny_removal(installing: &Path) -> bool {
+    for folder in fs::read_dir(installing).into_iter().flatten().flatten() {
+        let libraries = folder.path().join("libraries");
+        let file = libraries.join("stuck.jar");
+        if file.exists() {
+            icacls(&file, &["/deny", &format!("{EVERYONE}:(D)")]);
+            icacls(&libraries, &["/deny", &format!("{EVERYONE}:(DC)")]);
+            return true;
         }
     }
-    assert!(matches!(result, Err(Error::Io { .. })), "{result:?}");
-    assert!(world.ctx.store.servers().is_empty());
-    assert!(!world.paths.servers.join("a").exists());
+    false
+}
+
+/// By the id that every Windows knows.
+const EVERYONE: &str = "*S-1-1-0";
+
+#[tokio::test]
+async fn init_install_fails_when_what_a_cut_off_run_began_cannot_be_removed() {
+    for limits in limits_to_try() {
+        let world = World::with_limits(None, limits).await;
+        let installing = world.paths.servers.join(".installing");
+        let orders = ["write=libraries/stuck.jar:half", "wait"];
+        let install = world.install(request(), Method::RunJar, &orders);
+        tokio::pin!(install);
+        let mut denied = false;
+
+        let (result, _) = loop {
+            tokio::select! {
+                done = &mut install => break done,
+                () = tokio::time::sleep(Duration::from_millis(5)), if !denied => {
+                    denied = deny_removal(&installing);
+                }
+            }
+        };
+
+        // Given back, so that the folder of the test can be removed.
+        let left = fs::read_dir(&installing).into_iter().flatten().flatten();
+        let published = [world.paths.servers.join("a")];
+        for folder in left.map(|folder| folder.path()).chain(published) {
+            let libraries = folder.join("libraries");
+            if denied && libraries.exists() {
+                icacls(&libraries, &["/remove:d", EVERYONE]);
+                icacls(&libraries.join("stuck.jar"), &["/remove:d", EVERYONE]);
+            }
+        }
+        if !denied {
+            continue;
+        }
+        assert!(matches!(result, Err(Error::Io { .. })), "{result:?}");
+        assert!(world.ctx.store.servers().is_empty());
+        assert!(!world.paths.servers.join("a").exists());
+        return;
+    }
+    panic!("{TOO_BUSY}");
 }
 
 #[test]
@@ -1055,4 +1064,83 @@ fn init_folders_left_in_tmp_are_removed_at_the_start() {
     expected.sort();
     assert_eq!(names(tmp), expected);
     assert_eq!(names(&outside), ["precious"]);
+}
+
+/// Installs with an installer that does what `installer` says and leaves a
+/// server whose run, which does what `run` says, has to be ended.
+async fn install_cut_off(installer: &[&str], run: &[&str]) -> (World, Result<Server>) {
+    for limits in limits_to_try() {
+        let world = World::with_limits(None, limits).await;
+        let started = world.outside("started");
+        let mut run: Vec<String> = run.iter().map(|order| order.replace('|', "¦")).collect();
+        run.push(format!("args={}", started.display()));
+        run.push("wait".to_string());
+        let server = format!("write=run.jar:{}", run.join("|"));
+        let mut orders = installer.to_vec();
+        orders.push(&server);
+        let method = Method::Installer {
+            args: Vec::new(),
+            launch: LaunchDetect::Jar("run.jar".to_string()),
+        };
+
+        let (result, _) = world.install(request(), method, &orders).await;
+
+        if started.exists() {
+            return (world, result);
+        }
+    }
+    panic!("{TOO_BUSY}");
+}
+
+#[tokio::test]
+async fn init_install_removes_what_a_cut_off_run_began_in_a_folder_that_was_there() {
+    let installer = ["write=libraries/net/made.jar:whole"];
+    let run = [
+        "write=libraries/net/half.jar:ha",
+        "write=libraries/half.jar:ha",
+        "write=libraries/new/deeper/half.jar:ha",
+    ];
+
+    let (_world, result) = install_cut_off(&installer, &run).await;
+
+    let dir = result.unwrap().dir;
+    assert_eq!(names(&dir.join("libraries")), ["net"]);
+    assert_eq!(names(&dir.join("libraries/net")), ["made.jar"]);
+    let made = fs::read_to_string(dir.join("libraries/net/made.jar")).unwrap();
+    assert_eq!(made, "whole");
+}
+
+#[tokio::test]
+async fn init_install_removes_a_list_that_a_cut_off_run_wrote_over() {
+    let installer = ["write=server.properties:#Minecraft server properties"];
+    let list = listing(73);
+
+    let (_world, result) = install_cut_off(&installer, &[&list]).await;
+
+    let server = result.unwrap();
+    assert!(!server.config.settings_ready);
+    // Neither the half-made list nor the server's own: the basic entries.
+    let written = fs::read(server.dir.join("server.properties")).unwrap();
+    let basic = load(tempfile::tempdir().unwrap().path()).unwrap();
+    assert_eq!(written, basic.to_bytes());
+}
+
+#[tokio::test]
+async fn init_install_fails_when_a_cut_off_run_changed_what_was_there() {
+    let installer = ["write=libraries/net/made.jar:whole"];
+    // The same size, shorter and gone.
+    for change in [
+        "write=libraries/net/made.jar:other",
+        "write=libraries/net/made.jar:wh",
+        "remove=libraries/net/made.jar",
+    ] {
+        let (world, result) = install_cut_off(&installer, &[change]).await;
+
+        assert!(
+            matches!(&result, Err(Error::Changed { name }) if name == "libraries/net/made.jar"),
+            "{change}: {result:?}"
+        );
+        assert!(world.ctx.store.servers().is_empty());
+        assert!(!world.paths.servers.exists(), "{change}");
+    }
 }
