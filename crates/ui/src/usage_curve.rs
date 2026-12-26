@@ -499,8 +499,8 @@ struct Label {
 /// mouse shows all of its names, or as many as fit and how many more there
 /// are. A name that does not fit is shortened. The count tells that more names
 /// stand there, so its room is reserved first, even if the name alone would
-/// have fit. Where no name fits there is "…", and without room for that,
-/// nothing.
+/// have fit. If the shortened name with its count does not fit, try "…" with
+/// the count, then "…" alone. If none of those lines fit, show no name.
 fn shape_labels(
     marks: &[CurveMark],
     shown: Option<usize>,
@@ -534,6 +534,12 @@ fn shape_labels(
                 return Some(line);
             }
             room -= (line.width - width).max(px(1.));
+        }
+        if !more.is_empty() {
+            let line = shape(format!("{ELLIPSIS}{more}"));
+            if line.width <= width {
+                return Some(line);
+            }
         }
         Some(shape(ELLIPSIS.into())).filter(|line| line.width <= width)
     };
@@ -811,6 +817,36 @@ mod tests {
 
     fn width_of(cx: &mut TestAppContext, name: &'static str) -> f32 {
         only_name(cx, WIDTH, &[mark(30, name)]).unwrap().1
+    }
+
+    #[gpui_kit::test]
+    fn an_ellipsis_keeps_the_count_at_its_width_threshold(cx: &mut TestAppContext) {
+        let minimum = width_of(cx, "… 외 1개").ceil();
+        let marks = [mark(30, "민들레 접속"), mark(30, "도토리 접속")];
+        let (name, _) = only_name(cx, minimum - 1., &marks).unwrap();
+        assert_eq!(name, "…");
+        let (name, _) = only_name(cx, minimum, &marks).unwrap();
+        assert_eq!(name, "… 외 1개");
+    }
+
+    #[gpui_kit::test]
+    fn the_hover_count_is_kept_whenever_the_ellipsis_and_count_fit(cx: &mut TestAppContext) {
+        let minimum = width_of(cx, "… 외 2개");
+        let marks = [
+            mark(30, "민들레 접속"),
+            mark(30, "도토리 접속"),
+            mark(30, LONG),
+        ];
+        let names = only_names(cx, (0..150).map(|width| width as f32), &marks);
+        for (width, name) in names.iter().enumerate() {
+            if width as f32 >= minimum {
+                assert!(
+                    name.as_ref()
+                        .is_some_and(|(name, _)| name.ends_with("… 외 2개")),
+                    "missing count at {width}px: {name:?}"
+                );
+            }
+        }
     }
 
     #[gpui_kit::test]
