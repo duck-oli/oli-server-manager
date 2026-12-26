@@ -21,4 +21,5 @@ tokio-util = "0.7.20"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt"] }
 trash = "5.4.2"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_WindowsProgramming"] }
 wiremock = "0.6.5"

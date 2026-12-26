@@ -1,6 +1,7 @@
 //! Requests and verified downloads against servers on this computer.
 
 use std::io;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -491,16 +492,6 @@ async fn dropping_the_download_removes_the_part() {
     assert!(!dest.exists() && !part_of(&dest).exists());
 }
 
-/// Opens a file the way a program that lets nobody delete it would.
-fn hold(path: &Path) -> std::fs::File {
-    const SHARE_READ_AND_WRITE: u32 = 0x1 | 0x2;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(SHARE_READ_AND_WRITE)
-        .open(path)
-        .unwrap()
-}
-
 /// What `tracing` wrote while this was the subscriber's writer.
 #[derive(Clone, Default)]
 struct Log(Arc<Mutex<Vec<u8>>>);
@@ -516,24 +507,101 @@ impl io::Write for Log {
     }
 }
 
+/// Everything logged on this thread while the guard lives.
+fn capture_log() -> (Log, tracing::subscriber::DefaultGuard) {
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    (log, tracing::subscriber::set_default(subscriber))
+}
+
+/// Windows refuses to delete a read-only file, even through an open handle.
+#[allow(clippy::permissions_set_readonly_false)]
+fn set_readonly(path: &Path, readonly: bool) {
+    let mut permissions = std::fs::metadata(path).unwrap().permissions();
+    permissions.set_readonly(readonly);
+    std::fs::set_permissions(path, permissions).unwrap();
+}
+
+/// The warning names the file and none of the folders.
+fn assert_warned(log: &Log, dir: &TempDir) {
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains("WARN"), "{log}");
+    assert!(log.contains("server.jar.part"), "{log}");
+    let folder = dir.path().file_name().unwrap().to_str().unwrap();
+    assert!(!log.contains(folder), "{log}");
+}
+
 #[tokio::test]
-async fn a_briefly_locked_part_is_still_removed() {
+async fn a_part_that_cannot_be_removed_keeps_the_original_error_and_is_logged() {
+    let (http, dir) = setup();
+    let server = serve(ResponseTemplate::new(200).set_body_bytes(b"abd")).await;
+    let dest = dir.path().join("server.jar");
+    let part = part_of(&dest);
+    let on = |_, _| set_readonly(&part, true);
+    let (log, _logging) = capture_log();
+
+    let wanted = artifact(server.uri(), Some(Hash::Sha1(SHA1.to_string())));
+    let failed = http
+        .download(&wanted, &dest, &on, &CancellationToken::new())
+        .await;
+
+    assert!(
+        matches!(failed, Err(Error::HashMismatch { .. })),
+        "{failed:?}"
+    );
+    assert!(part.exists() && !dest.exists());
+    assert_warned(&log, &dir);
+    set_readonly(&part, false);
+}
+
+#[tokio::test]
+async fn a_dropped_download_logs_a_part_it_cannot_remove() {
     let (http, dir) = setup();
     let (url, _) = short_server(1000, BODY, false).await;
     let dest = dir.path().join("server.jar");
     let part = part_of(&dest);
-    let cancel = CancellationToken::new();
+    let wanted = artifact(url, None);
+    let started = Notify::new();
     let on = |_, _| {
-        if !cancel.is_cancelled() {
-            let held = hold(&part);
-            // Runs on the test's only thread, so it can let go only if the
-            // download does not block that thread while it waits.
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                drop(held);
-            });
-            cancel.cancel();
-        }
+        set_readonly(&part, true);
+        started.notify_one();
+    };
+    let cancel = CancellationToken::new();
+    let (log, _logging) = capture_log();
+
+    tokio::select! {
+        ended = http.download(&wanted, &dest, &on, &cancel) => panic!("{ended:?}"),
+        () = started.notified() => {}
+    }
+
+    assert!(part.exists() && !dest.exists());
+    assert_warned(&log, &dir);
+    set_readonly(&part, false);
+}
+
+#[tokio::test]
+async fn a_held_part_can_be_read_but_not_changed() {
+    let (http, dir) = setup();
+    let (url, _) = short_server(1000, BODY, false).await;
+    let dest = dir.path().join("server.jar");
+    let part = part_of(&dest);
+    let aside = dir.path().join("aside");
+    let cancel = CancellationToken::new();
+    let seen = Mutex::new(None);
+    let on = |_, _| {
+        seen.lock().unwrap().get_or_insert_with(|| {
+            (
+                std::fs::rename(&part, &aside).is_ok(),
+                std::fs::remove_file(&part).is_ok(),
+                std::fs::OpenOptions::new().write(true).open(&part).is_ok(),
+                std::fs::read(&part).ok(),
+            )
+        });
+        cancel.cancel();
     };
 
     let failed = http
@@ -541,45 +609,138 @@ async fn a_briefly_locked_part_is_still_removed() {
         .await;
 
     assert!(matches!(failed, Err(Error::Cancelled)), "{failed:?}");
-    assert!(!part.exists());
+    let (renamed, removed, written, read) = seen.into_inner().unwrap().unwrap();
+    assert_eq!((renamed, removed, written), (false, false, false));
+    assert_eq!(read.as_deref(), Some(BODY));
+    assert!(!part.exists() && !aside.exists());
+}
+
+/// Downloads `abc` while another handle reads the `.part`, opened the way a
+/// scanner does: sharing reading, writing and deleting. Returns that handle.
+async fn fetch_while_read(
+    http: &Http,
+    wanted: &Artifact,
+    dest: &Path,
+) -> (mcsm_core::Result<()>, std::fs::File) {
+    let part = part_of(dest);
+    let reader = Mutex::new(None);
+    let on = |_, _| {
+        reader
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| std::fs::File::open(&part).unwrap());
+    };
+    let result = http
+        .download(wanted, dest, &on, &CancellationToken::new())
+        .await;
+    (result, reader.into_inner().unwrap().unwrap())
 }
 
 #[tokio::test]
-async fn a_locked_part_keeps_the_original_error_and_is_logged() {
+async fn a_reader_does_not_stop_publishing() {
+    let (http, dir) = setup();
+    let server = serve(ResponseTemplate::new(200).set_body_bytes(BODY)).await;
+    let dest = dir.path().join("server.jar");
+
+    let (result, _reader) = fetch_while_read(&http, &artifact(server.uri(), None), &dest).await;
+
+    result.unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), BODY);
+    assert!(!part_of(&dest).exists());
+}
+
+#[tokio::test]
+async fn a_reader_does_not_stop_removal() {
     let (http, dir) = setup();
     let server = serve(ResponseTemplate::new(200).set_body_bytes(b"abd")).await;
     let dest = dir.path().join("server.jar");
-    let part = part_of(&dest);
-    let held = Mutex::new(None);
-    let on = |_, _| {
-        held.lock().unwrap().get_or_insert_with(|| hold(&part));
-    };
-    let log = Log::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _logging = tracing::subscriber::set_default(subscriber);
-
     let wanted = artifact(server.uri(), Some(Hash::Sha1(SHA1.to_string())));
-    let failed = tokio::time::timeout(
-        Duration::from_secs(5),
-        http.download(&wanted, &dest, &on, &CancellationToken::new()),
-    )
-    .await
-    .expect("giving up on the file takes about a second");
+
+    let (result, _reader) = fetch_while_read(&http, &wanted, &dest).await;
 
     assert!(
-        matches!(failed, Err(Error::HashMismatch { .. })),
+        matches!(result, Err(Error::HashMismatch { .. })),
+        "{result:?}"
+    );
+    // The name is free at once, not only when the reader is done.
+    std::fs::write(part_of(&dest), "new").unwrap();
+}
+
+#[tokio::test]
+async fn a_dest_that_others_read_is_replaced() {
+    let (http, dir) = setup();
+    let server = serve(ResponseTemplate::new(200).set_body_bytes(BODY)).await;
+    let dest = dir.path().join("server.jar");
+    std::fs::write(&dest, "old").unwrap();
+    // Shares reading, writing and deleting, as a scanner does.
+    let mut reader = std::fs::File::open(&dest).unwrap();
+
+    fetch_to(&http, &artifact(server.uri(), None), &dest)
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read(&dest).unwrap(), BODY);
+    assert!(!part_of(&dest).exists());
+    // The reader still has the file it opened.
+    let mut read = String::new();
+    io::Read::read_to_string(&mut reader, &mut read).unwrap();
+    assert_eq!(read, "old");
+}
+
+#[tokio::test]
+async fn a_dest_held_without_sharing_is_left_alone() {
+    let (http, dir) = setup();
+    let server = serve(ResponseTemplate::new(200).set_body_bytes(BODY)).await;
+    let dest = dir.path().join("server.jar");
+    std::fs::write(&dest, "old").unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&dest)
+        .unwrap();
+
+    let failed = fetch_to(&http, &artifact(server.uri(), None), &dest).await;
+
+    assert!(
+        matches!(&failed, Err(Error::Io { path, .. }) if *path == dest),
         "{failed:?}"
     );
-    assert!(part.exists() && !dest.exists());
-    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-    assert!(log.contains("WARN"), "{log}");
-    assert!(log.contains("server.jar.part"), "{log}");
-    let folder = dir.path().file_name().unwrap().to_str().unwrap();
-    assert!(!log.contains(folder), "{log}");
+    drop(held);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+    assert!(!part_of(&dest).exists());
+}
+
+#[tokio::test]
+async fn korean_spaced_and_long_paths_work() {
+    let (http, dir) = setup();
+    let good = serve(ResponseTemplate::new(200).set_body_bytes(BODY)).await;
+    let bad = serve(ResponseTemplate::new(200).set_body_bytes(b"abd")).await;
+    let short = dir.path().join("마인 크래프트 서버");
+    let mut long = short.clone();
+    for _ in 0..6 {
+        long.push("아주 긴 폴더 이름 ".repeat(5).trim_end());
+    }
+    assert!(long.as_os_str().encode_wide().count() > 260);
+
+    for folder in [short, long] {
+        std::fs::create_dir_all(&folder).unwrap();
+        let dest = folder.join("우리 서버.jar");
+        std::fs::write(&dest, "old").unwrap();
+        let hash = Some(Hash::Sha1(SHA1.to_string()));
+
+        fetch_to(&http, &artifact(good.uri(), hash.clone()), &dest)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), BODY);
+        assert!(!part_of(&dest).exists());
+
+        let failed = fetch_to(&http, &artifact(bad.uri(), hash), &dest).await;
+        assert!(
+            matches!(failed, Err(Error::HashMismatch { .. })),
+            "{failed:?}"
+        );
+        assert!(!part_of(&dest).exists());
+    }
 }
 
 #[tokio::test]

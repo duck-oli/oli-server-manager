@@ -1,8 +1,9 @@
 //! Requests to the outside and verified downloads.
 
-use std::fs::{File, OpenOptions};
+mod handle;
+
+use std::fs::File;
 use std::io::{self, Seek, Write};
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -25,19 +26,6 @@ const RETRY_DELAYS: [Duration; 3] = [
 /// Longest silence accepted while connecting or reading. A whole download may
 /// take any time.
 const TIMEOUT: Duration = Duration::from_secs(30);
-/// Waits between tries at removing a partial download, which a virus scanner
-/// may hold for a moment. Together less than a second.
-const REMOVE_DELAYS: [Duration; 4] = [
-    Duration::from_millis(50),
-    Duration::from_millis(100),
-    Duration::from_millis(200),
-    Duration::from_millis(400),
-];
-/// What others may do with a partial download while it is being written: read
-/// it and remove or rename it, but not write it. This is what keeps a second
-/// download off the file (`FILE_SHARE_READ | FILE_SHARE_DELETE`).
-const PART_SHARING: u32 = 0x1 | 0x4;
-
 /// What the rest of the core needs for small requests, so tests can fake it.
 #[async_trait]
 pub trait Fetch: Send + Sync {
@@ -102,6 +90,7 @@ impl Http {
     /// Downloads to `dest`, which appears only once the whole file is there and
     /// matches the artifact. Data goes to `<dest>.part` until then. While one
     /// call has that file, another for the same `dest` fails with `Error::Io`.
+    /// A call that does not succeed removes the file, or logs that it cannot.
     ///
     /// `on` gets the bytes written so far and the full size, if known. The
     /// count starts over when a broken download is retried.
@@ -115,7 +104,7 @@ impl Http {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let mut part = Part::open(dest, a.size)?;
+        let part = Part::open(dest, a.size)?;
         let attempts = async {
             let mut delays = self.retry_delays.iter();
             loop {
@@ -127,21 +116,15 @@ impl Http {
                 }
             }
         };
-        let fetched = cancel
+        cancel
             .run_until_cancelled(attempts)
             .await
-            .unwrap_or(Err(Error::Cancelled));
-        let published = fetched.and_then(|()| {
-            if cancel.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            part.publish(dest)
-                .map_err(|source| write_error(dest, a.size, source))
-        });
-        if published.is_err() {
-            part.remove().await;
+            .unwrap_or(Err(Error::Cancelled))?;
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
         }
-        published
+        part.publish(dest)
+            .map_err(|source| write_error(dest, a.size, source))
     }
 
     /// Fills `part` with one answer and checks it against the artifact.
@@ -250,69 +233,45 @@ fn request_error(error: reqwest::Error) -> Error {
     }
 }
 
-/// `<dest>.part`, open for this download alone. It is renamed or removed while
-/// still open, so no other download can take it in between.
+/// `<dest>.part`, open so that until this is dropped no one else can write,
+/// rename or delete it. Dropping it unpublished deletes it.
 struct Part {
+    /// For messages only: what is done to the file is done through `file`.
     path: PathBuf,
     file: File,
-    /// Whether the file at `path` is still this one, and so ours to remove.
-    owned: bool,
+    published: bool,
 }
 
 impl Part {
-    /// Creates the file, or takes over one that a crash left behind.
+    /// Creates the file, or takes over one that a crash left behind. It is
+    /// emptied by each attempt, not here.
     fn open(dest: &Path, need: Option<u64>) -> Result<Part> {
         let mut name = dest.as_os_str().to_owned();
         name.push(".part");
         let path = PathBuf::from(name);
-        // Emptied by each attempt, not here: opening must not change a file
-        // that turns out to be another download's.
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .share_mode(PART_SHARING)
-            .open(&path)
-            .map_err(|source| write_error(&path, need, source))?;
+        let file = handle::open(&path).map_err(|source| write_error(&path, need, source))?;
         Ok(Part {
             path,
             file,
-            owned: true,
+            published: false,
         })
     }
 
-    fn publish(&mut self, dest: &Path) -> io::Result<()> {
-        std::fs::rename(&self.path, dest)?;
-        self.owned = false;
+    fn publish(mut self, dest: &Path) -> io::Result<()> {
+        handle::rename(&self.file, dest)?;
+        self.published = true;
         Ok(())
-    }
-
-    /// Removes the file, waiting a little for whoever holds it. A file that
-    /// stays is only logged: the caller has a more telling error to report.
-    async fn remove(mut self) {
-        let mut delays = REMOVE_DELAYS.iter();
-        while let Err(error) = std::fs::remove_file(&self.path) {
-            if error.kind() == io::ErrorKind::NotFound {
-                break;
-            }
-            let Some(delay) = delays.next() else {
-                // The name only: the folders can hold the user's name.
-                let name = self.path.file_name().unwrap_or_default();
-                tracing::warn!(file = %name.display(), "cannot remove a partial download");
-                break;
-            };
-            tokio::time::sleep(*delay).await;
-        }
-        // Tried enough; and once removed, the name may be another download's.
-        self.owned = false;
     }
 }
 
-/// For a download that is dropped before it ends: one try.
 impl Drop for Part {
     fn drop(&mut self) {
-        if self.owned {
-            let _ = std::fs::remove_file(&self.path);
+        // A file that stays is only logged: the caller has a more telling error
+        // to report.
+        if !self.published && handle::delete(&self.file).is_err() {
+            // The name only: the folders can hold the user's name.
+            let name = self.path.file_name().unwrap_or_default();
+            tracing::warn!(file = %name.display(), "cannot remove a partial download");
         }
     }
 }
