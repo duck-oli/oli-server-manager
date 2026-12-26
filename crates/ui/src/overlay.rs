@@ -7,7 +7,7 @@ use gpui_kit::{
     ParentElement as _, Pixels, Render, RenderOnce, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window,
     base::{Popover, Root, RootPlugin, Selectable, TOP_PRIORITY},
-    component::WindowExt as _,
+    component::{WindowExt as _, dialog::DialogId},
     deferred, div,
     prelude::FluentBuilder as _,
 };
@@ -186,7 +186,8 @@ impl Dialog {
         self
     }
 
-    pub fn open(self, window: &mut Window, cx: &mut App) {
+    /// Gives the id to close it by, for when what it asks about is over.
+    pub fn open(self, window: &mut Window, cx: &mut App) -> DialogId {
         let Self {
             title,
             body,
@@ -241,7 +242,7 @@ impl Dialog {
                 }));
             let close = close.clone();
             dialog
-                .title(title.clone())
+                .title(div().text(text::SERVER_NAME).child(title.clone()))
                 .close_button(false)
                 .overlay_closable(false)
                 .centered()
@@ -268,6 +269,7 @@ impl Dialog {
                 .footer(footer)
         });
         own_id.set(Some(id));
+        id
     }
 }
 

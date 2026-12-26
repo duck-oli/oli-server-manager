@@ -1,8 +1,10 @@
+use std::rc::Rc;
+
 use gpui_kit::{
-    AccessibleAction, Bounds, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
-    Role, SharedString, Size, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
-    Window, WindowBounds, WindowControlArea, WindowOptions, component::TitleBar, div,
-    prelude::FluentBuilder as _,
+    AccessibleAction, App, Bounds, InteractiveElement as _, IntoElement, ParentElement as _,
+    Pixels, Role, SharedString, Size, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Window, WindowBounds, WindowControlArea, WindowOptions,
+    component::TitleBar, div, prelude::FluentBuilder as _,
 };
 
 use crate::{
@@ -35,16 +37,7 @@ pub fn title_bar(
     controls: WindowButtons,
     window: &Window,
 ) -> impl IntoElement + use<> {
-    title_bar_in(
-        title,
-        controls,
-        WindowState {
-            maximized: window.is_maximized(),
-            active: window.is_window_active(),
-            minimizable: window.is_minimizable(),
-            resizable: window.is_resizable(),
-        },
-    )
+    title_bar_in(title, controls, state_of(window))
 }
 
 /// What the title bar has to know about its window.
@@ -57,6 +50,37 @@ pub struct WindowState {
     pub resizable: bool,
 }
 
+/// What the app does itself for the two buttons GPUI 0.3.0 has no call for,
+/// so that assistive technology can press them too.
+pub struct TitleActions {
+    /// The same as the close button under the mouse does.
+    pub close: Action,
+    /// Brings a maximized window back to its size. `None` leaves it to the
+    /// mouse.
+    pub restore: Option<Action>,
+}
+
+pub type Action = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// [`title_bar`] with [`TitleActions`].
+pub fn title_bar_with_actions(
+    title: SharedString,
+    controls: WindowButtons,
+    window: &Window,
+    actions: TitleActions,
+) -> impl IntoElement + use<> {
+    bar(title, controls, state_of(window), Some(actions))
+}
+
+fn state_of(window: &Window) -> WindowState {
+    WindowState {
+        maximized: window.is_maximized(),
+        active: window.is_window_active(),
+        minimizable: window.is_minimizable(),
+        resizable: window.is_resizable(),
+    }
+}
+
 /// [`title_bar`] for a window in a given state.
 ///
 /// Windows itself moves the window, answers a double click and shows the
@@ -66,8 +90,8 @@ pub struct WindowState {
 ///
 /// Those areas answer only the mouse, so assistive technology gets actions of
 /// its own, unless the window does not allow it; GPUI checks that only for the
-/// mouse. GPUI 0.3.0 has no call for two of them, and those buttons offer
-/// none:
+/// mouse. GPUI 0.3.0 has no call for two of them, so those buttons offer one
+/// only where the app gives its own ([`title_bar_with_actions`]):
 ///
 /// - Restore: `Window::zoom_window` always sends `SW_MAXIMIZE`
 ///   (`gpui_platform_windows-0.3.0/src/window.rs:971`). Only the mouse area
@@ -81,7 +105,20 @@ pub fn title_bar_in(
     controls: WindowButtons,
     state: WindowState,
 ) -> impl IntoElement + use<> {
-    let button = |id: &'static str, name: &'static str, icon, area, action: Option<fn(&Window)>| {
+    bar(title, controls, state, None)
+}
+
+fn bar(
+    title: SharedString,
+    controls: WindowButtons,
+    state: WindowState,
+    actions: Option<TitleActions>,
+) -> impl IntoElement + use<> {
+    let (close, restore) = match actions {
+        Some(actions) => (Some(actions.close), actions.restore),
+        None => (None, None),
+    };
+    let button = |id: &'static str, name: &'static str, icon, area, action: Option<Action>| {
         let close = area == WindowControlArea::Close;
         let (hover, mark) = if close {
             (color::CLOSE, color::ON_ACCENT)
@@ -96,7 +133,9 @@ pub fn title_bar_in(
             .group(GROUP)
             .window_control_area(area)
             .when_some(action, |this, action| {
-                this.on_a11y_action(AccessibleAction::Click, move |_, window, _| action(window))
+                this.on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                    action(window, cx)
+                })
             })
             .w(size::WINDOW_BUTTON)
             .h_full()
@@ -118,13 +157,14 @@ pub fn title_bar_in(
                 .group_hover(GROUP, move |style| style.text_color(mark)),
             )
     };
-    let (zoom_name, zoom_icon, zoom): (_, _, Option<fn(&Window)>) = if state.maximized {
-        ("이전 크기로 복원", WINDOW_RESTORE, None)
+    let call = |run: fn(&Window)| -> Action { Rc::new(move |window, _| run(window)) };
+    let (zoom_name, zoom_icon, zoom) = if state.maximized {
+        ("이전 크기로 복원", WINDOW_RESTORE, restore)
     } else {
         (
             "최대화",
             WINDOW_MAXIMIZE,
-            state.resizable.then_some(Window::zoom_window as _),
+            state.resizable.then(|| call(Window::zoom_window)),
         )
     };
 
@@ -157,7 +197,7 @@ pub fn title_bar_in(
             "최소화",
             WINDOW_MINIMIZE,
             WindowControlArea::Min,
-            state.minimizable.then_some(Window::minimize_window as _),
+            state.minimizable.then(|| call(Window::minimize_window)),
         ))
         .when(controls == WindowButtons::All, |bar| {
             bar.child(button(
@@ -173,6 +213,6 @@ pub fn title_bar_in(
             "닫기",
             WINDOW_CLOSE,
             WindowControlArea::Close,
-            None,
+            close,
         ))
 }

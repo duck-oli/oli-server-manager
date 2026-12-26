@@ -1,0 +1,308 @@
+//! The download button of the rail and the list it opens: everything the app
+//! fetches, with how far it is, what went wrong and what to do about it.
+
+use std::sync::Arc;
+
+use gpui_kit::{
+    AnyElement, ClickEvent, Context, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Window, base::Button, base::Selectable as _, div,
+    prelude::FluentBuilder as _,
+};
+use mcsm_core::{
+    Error,
+    install::Step,
+    jobs::{self, JobState, JobView, Ring},
+};
+use mcsm_ui::{
+    BtnStyle, IconName, RingState, button as ui_button, icon, icon_button, progress_bar,
+    progress_ring,
+    tokens::{self, StyledText as _, color, radius, size, text},
+};
+
+use crate::{
+    app::AppModel,
+    messages::{explain, explain_warning},
+    shell::{Shell, line},
+};
+
+const MB: u64 = 1024 * 1024;
+
+/// What the ring of the button shows, and what the button is called.
+fn ring(model: &AppModel) -> (RingState, String) {
+    let jobs: Vec<JobView> = model.downloads().cloned().collect();
+    match jobs::overall(&jobs) {
+        Ring::Idle => (RingState::Idle, "다운로드".to_string()),
+        Ring::Unknown => (RingState::Unknown, "다운로드, 받는 중".to_string()),
+        Ring::Fraction(done) => {
+            let state = RingState::Fraction(done);
+            let percent = state.percent().unwrap_or_default();
+            (state, format!("다운로드, 받는 중 {percent}%"))
+        }
+    }
+}
+
+pub(crate) fn button(shell: &Shell, cx: &mut Context<Shell>) -> AnyElement {
+    let model = shell.model().read(cx);
+    let (state, name) = ring(model);
+    let dot = model.download_dot();
+    let shell_view = cx.entity();
+    progress_ring(state, IconName::Download, "받는 중".into())
+        .id("downloads")
+        .label(name)
+        .dot(dot)
+        .selected(shell.downloads_open())
+        .on_click(move |_: &ClickEvent, window, cx| {
+            shell_view.update(cx, |shell, cx| shell.toggle_downloads(window, cx));
+        })
+        .into_any_element()
+}
+
+/// "33 / 53 MB", or in GB once that is large.
+fn amounts(done: u64, total: u64) -> String {
+    if total >= 1024 * MB {
+        let gb = |bytes: u64| bytes as f64 / (1024 * MB) as f64;
+        format!("{:.1} / {:.1} GB", gb(done), gb(total))
+    } else {
+        format!("{} / {} MB", done / MB, total / MB)
+    }
+}
+
+/// What a job that goes on does.
+fn doing(job: &JobView) -> String {
+    let what = match job.step {
+        Step::Java => "Java 받는 중",
+        Step::Download => "서버 파일 받는 중",
+        Step::Setup => "설치하는 중",
+        Step::Settings => "설정 목록을 만드는 중",
+        Step::Finish => "마무리하는 중",
+    };
+    match job.total {
+        Some(total) if total > 0 => format!("{what}, {}", amounts(job.done, total)),
+        _ => what.to_string(),
+    }
+}
+
+/// The second line of an entry: what it does, or how it ended.
+fn second_lines(job: &JobView) -> Vec<String> {
+    match &job.state {
+        JobState::Active => vec![doing(job)],
+        JobState::Done => {
+            let mut lines = vec![if job.server_id.is_some() {
+                "다 만들었습니다".to_string()
+            } else {
+                "받았습니다".to_string()
+            }];
+            lines.extend(job.warnings.iter().map(|w| {
+                let notice = explain_warning(w);
+                format!("{} {}", notice.what, notice.fix)
+            }));
+            lines
+        }
+        JobState::Failed(error) => {
+            let notice = explain(error);
+            vec![notice.what, notice.fix]
+        }
+        JobState::Cancelled => vec![explain(&Error::Cancelled).what],
+    }
+}
+
+fn second_line(ix: usize, job: u64, text_: String) -> impl IntoElement {
+    div()
+        .text(text::CAPTION)
+        .opacity(tokens::POPUP_CAPTION_OPACITY)
+        .child(line(SharedString::from(format!("job-{job}-{ix}")), text_))
+}
+
+fn entry(shell: &Shell, job: &JobView, cx: &mut Context<Shell>) -> AnyElement {
+    let id = job.id;
+    let title: SharedString = job.title.clone().into();
+    let lines = second_lines(job);
+    let text_block = div()
+        .flex_1()
+        .min_w_0()
+        .child(div().text(text::LABEL).truncate().child(title.clone()))
+        .children(
+            lines
+                .into_iter()
+                .enumerate()
+                .map(|(ix, text)| second_line(ix, id, text)),
+        );
+
+    let row = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(size::DOWNLOAD_GAP);
+    let model = shell.model().clone();
+    let element = match &job.state {
+        JobState::Active => {
+            let fraction = job
+                .total
+                .filter(|total| *total > 0)
+                .map(|total| job.done as f32 / total as f32);
+            row.child(text_block)
+                .child(
+                    icon_button(
+                        SharedString::from(format!("cancel-{id}")),
+                        IconName::X,
+                        &format!("{title} 취소"),
+                    )
+                    .tiny()
+                    .on_raised()
+                    .on_click(move |_, _, cx| {
+                        model.update(cx, |model, cx| model.cancel_job(id, cx));
+                    }),
+                )
+                .into_any_element()
+                .pipe_bar(fraction.map(|f| (f, format!("{title} 받는 중"), id)))
+        }
+        JobState::Done => match job.server_id.clone() {
+            // The whole entry leads to the server that was made.
+            Some(server) => {
+                let shell_view = cx.entity();
+                let name = format!("{title}, 다 만들었습니다");
+                Button::new(SharedString::from(format!("open-{id}")))
+                    .accessibility_label(name)
+                    .relative()
+                    .w_full()
+                    .justify_between()
+                    .rounded(radius::CONTROL)
+                    .cursor_pointer()
+                    .gap(size::DOWNLOAD_GAP)
+                    .hover(|style| style.bg(color::OVER))
+                    .child(text_block)
+                    .child(icon(IconName::Check, size::ICON, color::TEXT))
+                    .on_click(move |_, window: &mut Window, cx| {
+                        model.update(cx, |model, cx| {
+                            model.select(&server, cx);
+                            model.open(crate::app::Page::Overview, cx);
+                        });
+                        shell_view.update(cx, |shell, cx| shell.close_downloads(window, cx));
+                    })
+                    .into_any_element()
+            }
+            None => row
+                .child(text_block)
+                .child(icon(IconName::Check, size::ICON, color::TEXT))
+                .into_any_element(),
+        },
+        JobState::Failed(_) | JobState::Cancelled => row
+            .child(text_block)
+            .child(
+                ui_button(
+                    SharedString::from(format!("retry-{id}")),
+                    "다시 시도",
+                    BtnStyle::Secondary,
+                )
+                .small()
+                .on_raised()
+                .name(format!("{title} 다시 시도"))
+                .on_click(move |_, _, cx| {
+                    model.update(cx, |model, cx| model.retry_job(id, cx));
+                }),
+            )
+            .into_any_element(),
+    };
+    div()
+        .py(size::DOWNLOAD_PAD)
+        .child(element)
+        .into_any_element()
+}
+
+/// Puts the bar of a download below its line.
+trait PipeBar {
+    fn pipe_bar(self, bar: Option<(f32, String, u64)>) -> AnyElement;
+}
+
+impl PipeBar for AnyElement {
+    fn pipe_bar(self, bar: Option<(f32, String, u64)>) -> AnyElement {
+        let bar = bar.map(|(fraction, name, id)| {
+            div().mt(size::DOWNLOAD_BAR_ABOVE).child(
+                progress_bar(fraction, name.into())
+                    .id(SharedString::from(format!("bar-{id}")))
+                    .on_raised(),
+            )
+        });
+        div().child(self).children(bar).into_any_element()
+    }
+}
+
+/// The list, and behind it what closes it on a click elsewhere.
+pub(crate) fn list(shell: &Shell, _: &mut Window, cx: &mut Context<Shell>) -> Vec<AnyElement> {
+    let model = shell.model().read(cx);
+    let jobs: Arc<[JobView]> = model.downloads().cloned().collect();
+    let finished = jobs.iter().any(|j| !matches!(j.state, JobState::Active));
+    let entries: Vec<_> = jobs.iter().map(|job| entry(shell, job, cx)).collect();
+
+    let behind = cx.listener(
+        |shell: &mut Shell, _: &gpui_kit::MouseDownEvent, window, cx| {
+            shell.close_downloads(window, cx);
+        },
+    );
+    let backdrop = div()
+        .absolute()
+        .top(size::TITLE_BAR)
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, behind)
+        .into_any_element();
+
+    let clear = shell.model().clone();
+    let panel = div()
+        .id("download-list")
+        .test_support()
+        .role(Role::Dialog)
+        .aria_label("받는 파일 목록")
+        .track_focus(&shell.downloads_focus())
+        .tab_group()
+        .absolute()
+        .left(size::DOWNLOADS_LEFT)
+        .bottom(size::DOWNLOADS_BOTTOM)
+        .w(size::DOWNLOADS)
+        .p(size::POPUP_PAD)
+        .flex()
+        .flex_col()
+        .rounded(radius::CARD)
+        .bg(color::RAISED)
+        .occlude()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .mb(size::DOWNLOADS_TITLE_BELOW)
+                .child(div().text(text::HEADING).child("다운로드"))
+                .when(finished, |this| {
+                    this.child(
+                        ui_button("clear-downloads", "끝난 항목 지우기", BtnStyle::Secondary)
+                            .small()
+                            .on_raised()
+                            .on_click(move |_, _, cx| {
+                                clear.update(cx, |model, cx| model.clear_finished_jobs(cx));
+                            }),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .id("download-entries")
+                .flex()
+                .flex_col()
+                .max_h(size::DOWNLOADS_MAX)
+                .overflow_y_scroll()
+                .when(entries.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .py(size::DOWNLOAD_PAD)
+                            .opacity(tokens::POPUP_CAPTION_OPACITY)
+                            .child(line("no-downloads", "받는 파일이 없습니다")),
+                    )
+                })
+                .children(entries),
+        )
+        .into_any_element();
+    vec![backdrop, panel]
+}

@@ -79,6 +79,7 @@ pub struct ProgressRing {
     state: RingState,
     icon: IconName,
     name: SharedString,
+    label: Option<SharedString>,
     dot: Option<Dot>,
     selected: bool,
     on_click: Option<ClickHandler>,
@@ -91,6 +92,7 @@ pub fn progress_ring(state: RingState, icon: IconName, name: SharedString) -> Pr
         state,
         icon,
         name,
+        label: None,
         dot: None,
         selected: false,
         on_click: None,
@@ -101,6 +103,12 @@ impl ProgressRing {
     /// Only needed when there is more than one.
     pub fn id(mut self, id: impl Into<ElementId>) -> Self {
         self.id = id.into();
+        self
+    }
+
+    /// The whole accessible name, in place of the one made from the state.
+    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
         self
     }
 
@@ -133,9 +141,10 @@ impl Selectable for ProgressRing {
 impl RenderOnce for ProgressRing {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let focus = keyed_focus(&self.id, window, cx);
-        let name: SharedString = match self.state.percent() {
-            Some(percent) => format!("{}, {percent}%", self.name).into(),
-            None => self.name,
+        let name: SharedString = match (self.label, self.state.percent()) {
+            (Some(label), _) => label,
+            (None, Some(percent)) => format!("{}, {percent}%", self.name).into(),
+            (None, None) => self.name,
         };
         let arc = ring_arc(self.state, window, cx).map(|arc| RingArc {
             sweep: transition(
@@ -157,7 +166,7 @@ impl RenderOnce for ProgressRing {
             .relative()
             .size(size::ICON_BUTTON_LARGE)
             .flex_none()
-            .rounded(radius::CONTROL)
+            .rounded(radius::SERVER)
             .cursor_pointer()
             .when(self.selected, |this| this.bg(color::RAISED))
             .hover(|style| style.bg(color::RAISED))
@@ -187,7 +196,7 @@ impl RenderOnce for ProgressRing {
                     .right(size::RING_DOT_INSET)
                     .child(status_dot(dot))
             }))
-            .children(focus_mark(&focus, radius::CONTROL, window))
+            .children(focus_mark(&focus, radius::SERVER, window))
             .when_some(self.on_click, |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
             })

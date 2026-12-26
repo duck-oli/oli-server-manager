@@ -105,6 +105,8 @@ pub mod radius {
     /// Badges, faces, and small parts inside a control.
     pub const BADGE: Pixels = px(6.);
     pub const BAR: Pixels = px(3.);
+    /// A button inside a line of a popup.
+    pub const TINY: Pixels = px(7.);
     pub const SPLIT: Pixels = px(5.);
     /// The right side of the mark at the edge of the rail.
     pub const RAIL_MARK: Pixels = px(4.);
@@ -165,6 +167,37 @@ pub mod size {
     pub const ICON_BUTTON: Pixels = px(36.);
     pub const ICON_BUTTON_SMALL: Pixels = px(30.);
     pub const ICON_BUTTON_LARGE: Pixels = px(42.);
+    /// Cancel in the list of downloads.
+    pub const ICON_BUTTON_TINY: Pixels = px(26.);
+
+    /// The server rail: around its contents and between them.
+    pub const RAIL_PAD_TOP: Pixels = px(8.);
+    pub const RAIL_PAD_BOTTOM: Pixels = px(16.);
+    pub const RAIL_GAP: Pixels = px(12.);
+    /// A server in the rail.
+    pub const SERVER_TILE: Pixels = px(42.);
+    /// Its state, on a ring of the rail's color, this far past the corner.
+    pub const SERVER_DOT: Pixels = px(10.);
+    pub const SERVER_DOT_RING: Pixels = px(3.);
+    pub const SERVER_DOT_PAST: Pixels = px(3.);
+
+    /// The server name and fold button above the menu, and the room below.
+    pub const NAV_HEAD: Pixels = px(42.);
+    pub const NAV_HEAD_BELOW: Pixels = px(16.);
+    pub const NAV_HEAD_PAD_LEFT: Pixels = px(10.);
+    pub const NAV_HEAD_PAD_RIGHT: Pixels = px(4.);
+
+    pub const PAGE_PAD_TOP: Pixels = px(20.);
+    pub const PAGE_PAD_X: Pixels = px(24.);
+    pub const PAGE_PAD_BOTTOM: Pixels = px(24.);
+    /// Between the title and the buttons of a page, and below both.
+    pub const HEADER_GAP: Pixels = px(16.);
+    pub const HEADER_BELOW: Pixels = px(18.);
+    pub const TITLE_GAP: Pixels = px(14.);
+    pub const CHIP: Pixels = px(28.);
+    pub const CHIP_PAD: Pixels = px(10.);
+    pub const CHIP_GAP: Pixels = px(8.);
+    pub const ACTIONS_GAP: Pixels = px(8.);
 
     pub const BADGE_MIN: Pixels = px(22.);
     pub const BADGE_PAD_X: Pixels = px(6.);
@@ -238,8 +271,17 @@ pub mod size {
     pub const MENU_ITEM: Pixels = px(32.);
     pub const MENU_ITEM_PAD: Pixels = px(8.);
     pub const MENU_MAX: Pixels = px(296.);
-    pub const DIALOG: Pixels = px(400.);
-    pub const DIALOG_PAD: Pixels = px(20.);
+    pub const DIALOG: Pixels = px(430.);
+    pub const DIALOG_PAD: Pixels = px(24.);
+    pub const DIALOG_GAP: Pixels = px(12.);
+    /// Where the list of downloads stands, from the window's edges.
+    pub const DOWNLOADS_LEFT: Pixels = px(74.);
+    pub const DOWNLOADS_BOTTOM: Pixels = px(18.);
+    pub const DOWNLOADS_MAX: Pixels = px(380.);
+    pub const DOWNLOADS_TITLE_BELOW: Pixels = px(6.);
+    pub const DOWNLOAD_PAD: Pixels = px(10.);
+    pub const DOWNLOAD_GAP: Pixels = px(10.);
+    pub const DOWNLOAD_BAR_ABOVE: Pixels = px(7.);
     pub const TOAST_BOTTOM: Pixels = px(26.);
     pub const TOAST_PAD_Y: Pixels = px(8.);
     pub const TOAST_PAD_X: Pixels = px(16.);
@@ -256,6 +298,9 @@ pub mod size {
 pub const CURVE_FILL_OPACITY: f32 = 0.18;
 /// Below a curve where it is too high, in `color::WAIT`.
 pub const CURVE_FILL_HIGH_OPACITY: f32 = 0.42;
+
+/// A second line in a popup, in `color::TEXT`.
+pub const POPUP_CAPTION_OPACITY: f32 = 0.75;
 
 /// A disabled control.
 pub const DISABLED_OPACITY: f32 = 0.45;
@@ -302,6 +347,8 @@ pub mod text {
     pub const NUMBER: TextStyle = style(20., 30., 600.);
     /// The server name above the menu.
     pub const SERVER_NAME: TextStyle = style(16., 21., 600.);
+    /// The letter on a server of the rail.
+    pub const SERVER_LETTER: TextStyle = style(17., 21., 700.);
     /// Card titles and the primary button.
     pub const HEADING: TextStyle = style(14., 21., 600.);
     /// Menu items, other buttons, names of settings.

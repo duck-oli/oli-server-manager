@@ -1,0 +1,163 @@
+//! Only one of the app runs for a user's session: two of them would manage the
+//! same servers, which damages worlds. A second start wakes the window of the
+//! first and ends, and touches no file.
+
+use std::{io, thread::JoinHandle};
+
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0},
+    System::{
+        RemoteDesktop::ProcessIdToSessionId,
+        Threading::{
+            CreateEventW, CreateMutexW, GetCurrentProcessId, INFINITE, SetEvent,
+            WaitForMultipleObjects,
+        },
+    },
+    UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow},
+};
+
+use crate::win::wide;
+
+struct Handle(HANDLE);
+
+// SAFETY: a handle of a mutex or an event can be used from any thread.
+unsafe impl Send for Handle {}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: the handle is this value's own and closed only here.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+fn made(handle: HANDLE) -> io::Result<Handle> {
+    if handle.is_null() {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(Handle(handle))
+    }
+}
+
+/// The names of the mutex and the event, which carry the user's session so that
+/// two users of the PC do not meet.
+fn names(app: &str, session: u32) -> (String, String) {
+    (
+        format!(r"Local\{app}-{session}-running"),
+        format!(r"Local\{app}-{session}-wake"),
+    )
+}
+
+fn session() -> u32 {
+    let mut session = 0;
+    // SAFETY: `session` outlives the call.
+    unsafe {
+        ProcessIdToSessionId(GetCurrentProcessId(), &mut session);
+    }
+    session
+}
+
+pub enum Instance {
+    /// Kept as long as the app runs.
+    First(Guard),
+    /// Another one runs and has been told to come forward.
+    Second,
+}
+
+pub struct Guard {
+    stop: Handle,
+    waiting: Option<JoinHandle<()>>,
+    _mutex: Handle,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        // SAFETY: the event is open.
+        unsafe {
+            SetEvent(self.stop.0);
+        }
+        if let Some(waiting) = self.waiting.take() {
+            let _ = waiting.join();
+        }
+    }
+}
+
+/// `on_wake` is called, on a thread of its own, each time a second start asks
+/// for the window of this one.
+pub fn acquire(app: &str, on_wake: impl Fn() + Send + 'static) -> io::Result<Instance> {
+    let (mutex_name, event_name) = names(app, session());
+    let (mutex_name, event_name) = (wide(&mutex_name), wide(&event_name));
+    // The event first: whoever finds the mutex finds it too.
+    // SAFETY: the names end in a zero and outlive the calls.
+    let wake = made(unsafe { CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr()) })?;
+    // SAFETY: as above.
+    let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+    // SAFETY: nothing comes between the call above and this one.
+    let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    let mutex = made(mutex)?;
+    if existed {
+        // SAFETY: the event is open. This process was just started by the user,
+        // so it may let the first one take the foreground.
+        unsafe {
+            AllowSetForegroundWindow(ASFW_ANY);
+            SetEvent(wake.0);
+        }
+        return Ok(Instance::Second);
+    }
+    // SAFETY: an event without a name that stays set once set.
+    let stop = made(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) })?;
+    let stopped = Handle(stop.0);
+    let waiting = std::thread::Builder::new()
+        .name("second starts".to_string())
+        .spawn(move || {
+            // Its own handle is `stop`'s, which `Guard` closes after the join.
+            let stopped = std::mem::ManuallyDrop::new(stopped);
+            let handles = [wake.0, stopped.0];
+            loop {
+                // SAFETY: both handles are open as long as this thread runs.
+                let woken = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+                if woken != WAIT_OBJECT_0 {
+                    break;
+                }
+                on_wake();
+            }
+            drop(wake);
+        })?;
+    Ok(Instance::First(Guard {
+        stop,
+        waiting: Some(waiting),
+        _mutex: mutex,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn a_second_start_only_wakes_the_first() {
+        let app = format!("mcsm-test-{}", std::process::id());
+        let (woke, waked) = mpsc::channel();
+        let first = acquire(&app, move || woke.send(()).unwrap()).unwrap();
+        assert!(matches!(first, Instance::First(_)));
+        assert!(waked.try_recv().is_err());
+
+        let second = acquire(&app, || panic!("a second one waits for no one")).unwrap();
+        assert!(matches!(second, Instance::Second));
+        waked.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        drop(first);
+        // The next start is the first again.
+        assert!(matches!(acquire(&app, || ()).unwrap(), Instance::First(_)));
+    }
+
+    #[test]
+    fn the_names_carry_the_session() {
+        let (mutex, event) = names("app", 3);
+        assert_eq!(mutex, r"Local\app-3-running");
+        assert_eq!(event, r"Local\app-3-wake");
+        assert_ne!(names("app", 1), names("app", 2));
+    }
+}

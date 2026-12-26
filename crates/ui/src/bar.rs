@@ -46,7 +46,7 @@ impl ProgressBar {
 
     /// For a bar in a popup, whose background is that of the empty part.
     pub fn on_raised(mut self) -> Self {
-        self.empty = color::OVER;
+        self.empty = color::NAV;
         self
     }
 }

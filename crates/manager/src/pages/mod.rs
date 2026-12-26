@@ -1,0 +1,74 @@
+//! One file per page. The shell draws the title and the server's buttons; the
+//! page draws what is below.
+
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Styled as _, Window, div,
+};
+use mcsm_ui::tokens::color;
+
+use crate::{
+    app::{AppModel, Page},
+    shell::line,
+};
+
+pub mod add_server;
+pub mod app_settings;
+pub mod files;
+pub mod overview;
+pub mod performance;
+pub mod settings;
+
+/// The body of a page that is not made yet.
+fn stand_in(id: &'static str) -> impl IntoElement {
+    div()
+        .id(id)
+        .text_color(color::DIM)
+        .child(line("stand-in", "이 화면은 아직 만들고 있습니다."))
+}
+
+/// The pages of one window.
+pub struct Pages {
+    overview: Entity<overview::OverviewPage>,
+    performance: Entity<performance::PerformancePage>,
+    files: Entity<files::FilesPage>,
+    settings: Entity<settings::SettingsPage>,
+    add_server: Entity<add_server::AddServerPage>,
+    app_settings: Entity<app_settings::AppSettingsPage>,
+}
+
+impl Pages {
+    pub fn new(model: &Entity<AppModel>, window: &mut Window, cx: &mut App) -> Pages {
+        Pages {
+            overview: cx.new(|cx| overview::OverviewPage::new(model.clone(), window, cx)),
+            performance: cx.new(|cx| performance::PerformancePage::new(model.clone(), window, cx)),
+            files: cx.new(|cx| files::FilesPage::new(model.clone(), window, cx)),
+            settings: cx.new(|cx| settings::SettingsPage::new(model.clone(), window, cx)),
+            add_server: cx.new(|cx| add_server::AddServerPage::new(model.clone(), window, cx)),
+            app_settings: cx
+                .new(|cx| app_settings::AppSettingsPage::new(model.clone(), window, cx)),
+        }
+    }
+
+    pub fn title(page: Page) -> &'static str {
+        match page {
+            Page::Overview => overview::TITLE,
+            Page::Performance => performance::TITLE,
+            Page::Files => files::TITLE,
+            Page::Settings => settings::TITLE,
+            Page::AddServer => add_server::TITLE,
+            Page::AppSettings => app_settings::TITLE,
+        }
+    }
+
+    pub fn view(&self, page: Page) -> AnyElement {
+        match page {
+            Page::Overview => self.overview.clone().into_any_element(),
+            Page::Performance => self.performance.clone().into_any_element(),
+            Page::Files => self.files.clone().into_any_element(),
+            Page::Settings => self.settings.clone().into_any_element(),
+            Page::AddServer => self.add_server.clone().into_any_element(),
+            Page::AppSettings => self.app_settings.clone().into_any_element(),
+        }
+    }
+}

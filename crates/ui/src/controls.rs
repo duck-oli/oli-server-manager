@@ -85,6 +85,7 @@ pub enum BtnStyle {
 pub struct Btn {
     id: ElementId,
     label: SharedString,
+    name: Option<SharedString>,
     style: BtnStyle,
     icon: Option<IconName>,
     small: bool,
@@ -99,6 +100,7 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, style: B
     Btn {
         id: id.into(),
         label: label.into(),
+        name: None,
         style,
         icon: None,
         small: false,
@@ -113,6 +115,13 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, style: B
 impl Btn {
     pub fn icon(mut self, icon: IconName) -> Self {
         self.icon = Some(icon);
+        self
+    }
+
+    /// What the button is read as, if the label alone does not say what it is
+    /// about, such as "겨울 서버 다시 시도".
+    pub fn name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
         self
     }
 
@@ -185,7 +194,7 @@ impl RenderOnce for Btn {
 
         Button::new(self.id)
             .track_focus(&focus)
-            .accessibility_label(self.label.clone())
+            .accessibility_label(self.name.unwrap_or_else(|| self.label.clone()))
             .disabled(self.disabled)
             .relative()
             .flex_none()
@@ -221,6 +230,8 @@ pub struct IconBtn {
     name: SharedString,
     side: Pixels,
     icon_size: Pixels,
+    corner: Pixels,
+    on_raised: bool,
     disabled: bool,
     selected: bool,
     on_click: Option<ClickHandler>,
@@ -235,6 +246,8 @@ pub fn icon_button(id: impl Into<ElementId>, icon: IconName, name: &str) -> Icon
         name: SharedString::new(name),
         side: size::ICON_BUTTON,
         icon_size: size::ICON,
+        corner: radius::CONTROL,
+        on_raised: false,
         disabled: false,
         selected: false,
         on_click: None,
@@ -252,6 +265,20 @@ impl IconBtn {
     pub fn large(mut self) -> Self {
         self.side = size::ICON_BUTTON_LARGE;
         self.icon_size = size::NAV_ICON;
+        self.corner = radius::SERVER;
+        self
+    }
+
+    /// For a line of a popup.
+    pub fn tiny(mut self) -> Self {
+        self.side = size::ICON_BUTTON_TINY;
+        self.corner = radius::TINY;
+        self
+    }
+
+    /// For a popup, which has the color the button takes under the mouse.
+    pub fn on_raised(mut self) -> Self {
+        self.on_raised = true;
         self
     }
 
@@ -298,9 +325,15 @@ impl RenderOnce for IconBtn {
             .relative()
             .flex_none()
             .size(self.side)
-            .rounded(radius::CONTROL)
+            .rounded(self.corner)
             .when(self.selected, |this| this.bg(color::RAISED))
-            .hover(|style| style.bg(color::RAISED))
+            .hover(move |style| {
+                style.bg(if self.on_raised {
+                    color::OVER
+                } else {
+                    color::RAISED
+                })
+            })
             .child(
                 icon(self.icon, self.icon_size, front).when(!self.disabled, |icon| {
                     icon.group_hover(HOVER, |style| style.text_color(color::TEXT))
@@ -313,7 +346,7 @@ impl RenderOnce for IconBtn {
                     this.cursor_pointer()
                 }
             })
-            .children(focus_mark(&focus, radius::CONTROL, window))
+            .children(focus_mark(&focus, self.corner, window))
             .when_some(self.on_click, |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
             })
@@ -344,6 +377,7 @@ impl Badge {
 pub struct NavMenu {
     id: ElementId,
     folded: bool,
+    name: Option<SharedString>,
     children: Vec<AnyElement>,
 }
 
@@ -351,7 +385,16 @@ pub fn nav_menu(id: impl Into<ElementId>, folded: bool) -> NavMenu {
     NavMenu {
         id: id.into(),
         folded,
+        name: None,
         children: Vec::new(),
+    }
+}
+
+impl NavMenu {
+    /// What the menu is read as, such as "참나무 마을 메뉴".
+    pub fn name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
     }
 }
 
@@ -378,6 +421,7 @@ impl RenderOnce for NavMenu {
             .id(self.id)
             .test_support()
             .role(Role::Navigation)
+            .when_some(self.name, |this, name| this.aria_label(name))
             .w(width)
             .h_full()
             .flex_none()
@@ -1045,8 +1089,13 @@ pub enum Dot {
 /// Color alone does not tell the state: write it next to the dot, or put it
 /// in the tooltip.
 pub fn status_dot(kind: Dot) -> impl IntoElement {
+    status_dot_sized(kind, size::DOT)
+}
+
+/// The rail's dot is larger than the others.
+pub(crate) fn status_dot_sized(kind: Dot, side: Pixels) -> impl IntoElement {
     div()
-        .size(size::DOT)
+        .size(side)
         .flex_none()
         .rounded(radius::ROUND)
         .bg(match kind {

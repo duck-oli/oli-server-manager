@@ -1,0 +1,459 @@
+//! What the user reads when something goes wrong: what happened and what to do
+//! about it. Every `match` here names all its cases, so that a new one does not
+//! compile without its text.
+//!
+//! None of it holds a full path, which could name the user, nor the English
+//! text or the type of an error. What the log gets is [`kind_of`].
+
+use mcsm_core::{
+    Error,
+    files::LockReason,
+    install::InstallWarning,
+    model::JavaVendor,
+    run::{Problem, StartError},
+};
+use mcsm_ui::bar::format_size;
+
+/// What happened and what to do about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub what: String,
+    pub fix: String,
+}
+
+impl Notice {
+    fn new(what: impl Into<String>, fix: impl Into<String>) -> Notice {
+        Notice {
+            what: what.into(),
+            fix: fix.into(),
+        }
+    }
+}
+
+/// The name of a file without the folders above it.
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+fn megabytes(mb: u32) -> String {
+    format_size(u64::from(mb) * 1024 * 1024)
+}
+
+fn vendor(vendor: JavaVendor) -> &'static str {
+    match vendor {
+        JavaVendor::Mojang => "Mojang",
+        JavaVendor::Adoptium => "Adoptium",
+    }
+}
+
+fn list(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|name| file_name(name))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub fn explain(e: &Error) -> Notice {
+    let n = |what: &str, fix: &str| Notice::new(what, fix);
+    match e {
+        Error::MissingEnv(_) => n(
+            "Windows에서 사용자 폴더를 알 수 없습니다.",
+            "PC를 다시 시작한 뒤 구동기를 다시 켜세요.",
+        ),
+        Error::Io { source, .. } => match source.kind() {
+            std::io::ErrorKind::PermissionDenied => n(
+                "파일을 읽거나 쓸 권한이 없습니다.",
+                "폴더의 권한을 확인하고, 백신이 막고 있으면 이 앱을 허용하세요.",
+            ),
+            std::io::ErrorKind::NotFound => n(
+                "필요한 파일이나 폴더를 찾을 수 없습니다.",
+                "옮기거나 지우지 않았는지 확인하세요.",
+            ),
+            std::io::ErrorKind::StorageFull => n(
+                "디스크에 공간이 부족합니다.",
+                "공간을 비운 뒤 다시 시도하세요.",
+            ),
+            _ => n(
+                "파일을 읽거나 쓰지 못했습니다.",
+                "디스크와 폴더를 확인한 뒤 다시 시도하세요.",
+            ),
+        },
+        Error::Json { .. } => n(
+            "앱이 저장해 둔 정보 파일을 읽을 수 없습니다.",
+            "파일이 손상되었을 수 있습니다. 앱 기록 폴더를 확인하세요.",
+        ),
+        Error::ChangedOnDisk(_) => n(
+            "저장하는 사이 다른 곳에서 파일이 바뀌었습니다.",
+            "새로 불러온 뒤 다시 바꾸세요.",
+        ),
+        Error::Parse { file, source } => Notice::new(
+            format!(
+                "{}의 {}번째 줄 형식이 맞지 않습니다.",
+                file_name(file),
+                source.line
+            ),
+            "그 줄을 고친 뒤 다시 시도하세요.",
+        ),
+        Error::BadValue { key, .. } => Notice::new(
+            format!("{key} 값을 바꿀 수 없습니다."),
+            "다른 값을 넣어 주세요.",
+        ),
+        Error::UnknownServer(_) => n(
+            "서버를 목록에서 찾을 수 없습니다.",
+            "구동기를 다시 열어 목록을 확인하세요.",
+        ),
+        Error::AlreadyListed(_) => n(
+            "이미 서버 목록에 있는 서버입니다.",
+            "목록에서 그 서버를 고르세요.",
+        ),
+        Error::Nested { .. } => n(
+            "다른 서버 폴더와 겹치는 폴더입니다.",
+            "서버마다 따로 된 폴더를 고르세요.",
+        ),
+        Error::ConfigExists(_) => n(
+            "이 폴더에는 이미 구동기의 서버 정보가 있습니다.",
+            "\"있는 폴더 추가\"로 다시 추가하세요.",
+        ),
+        Error::Busy(_) => n(
+            "서버를 휴지통으로 보내는 중입니다.",
+            "끝날 때까지 기다리세요.",
+        ),
+        Error::AlreadyRunning(_) => n("서버가 켜져 있습니다.", "서버를 끈 뒤 다시 시도하세요."),
+        Error::NotRunning(_) => n("서버가 꺼져 있습니다.", "서버를 켠 뒤 다시 시도하세요."),
+        Error::CommandsWaiting(_) => n(
+            "서버가 명령을 제때 읽지 못하고 있습니다.",
+            "잠시 기다린 뒤 다시 보내세요.",
+        ),
+        Error::ConsoleClosed(_) => n(
+            "서버가 더 이상 명령을 받지 않습니다.",
+            "끄기를 다시 누르고, 그래도 안 되면 강제로 끄세요.",
+        ),
+        Error::Trash { .. } => n(
+            "서버 폴더를 휴지통으로 보내지 못했습니다.",
+            "폴더를 쓰는 프로그램을 닫고 다시 시도하세요.",
+        ),
+        Error::Offline => n(
+            "인터넷에 연결하지 못했습니다.",
+            "인터넷 연결을 확인하고 다시 시도하세요.",
+        ),
+        Error::HttpStatus(status) => Notice::new(
+            format!("파일을 주는 곳이 요청을 거절했습니다(응답 {status})."),
+            "잠시 뒤 다시 시도하세요.",
+        ),
+        Error::Request(_) => n(
+            "다운로드 주소로 요청하지 못했습니다.",
+            "잠시 뒤 다시 시도하고, 계속되면 다른 버전을 고르세요.",
+        ),
+        Error::HashMismatch { .. } => n(
+            "받은 파일이 원래 파일과 다릅니다.",
+            "다시 받아 보고, 계속되면 다른 빌드를 고르세요.",
+        ),
+        Error::DiskFull { need } => Notice::new(
+            "디스크에 공간이 부족합니다.",
+            match need {
+                Some(need) => format!("{}보다 넉넉히 비운 뒤 다시 시도하세요.", format_size(*need)),
+                None => "공간을 비운 뒤 다시 시도하세요.".to_string(),
+            },
+        ),
+        Error::Cancelled => n("작업을 취소했습니다.", "필요하면 다시 시도하세요."),
+        Error::UnknownVersion(version) => Notice::new(
+            format!("게임 버전 {version}을(를) 찾을 수 없습니다."),
+            "버전 목록에서 다시 고르세요.",
+        ),
+        Error::UnknownBuild { game, build } => Notice::new(
+            format!("게임 버전 {game}의 빌드 {build}은(는) 설치할 수 없습니다."),
+            "다른 빌드를 고르세요.",
+        ),
+        Error::NoBuild(game) => Notice::new(
+            format!("게임 버전 {game}에는 설치할 수 있는 파일이 없습니다."),
+            "다른 버전을 고르세요.",
+        ),
+        Error::BadAnswer { .. } => n(
+            "다운로드 서버의 답을 이해할 수 없습니다.",
+            "잠시 뒤 다시 시도하고, 계속되면 앱을 최신 버전으로 바꾸세요.",
+        ),
+        Error::BadBundle { .. } => n(
+            "앱에 들어 있는 버전 목록이 잘못되었습니다.",
+            "앱을 다시 설치하세요.",
+        ),
+        Error::MissingLoader => n(
+            "Arclight는 모드 로더를 골라야 합니다.",
+            "Forge, NeoForge, Fabric 중 하나를 고르세요.",
+        ),
+        Error::NoJava { major } => Notice::new(
+            format!("받을 수 있는 Java {major}이(가) 없습니다."),
+            "Java 제공처를 바꾸거나 이 PC의 Java를 직접 고르세요.",
+        ),
+        Error::NotJava(_) => n(
+            "고른 파일은 쓸 수 있는 Java가 아닙니다.",
+            "java.exe 파일을 다시 고르세요.",
+        ),
+        Error::BadName(_) => n(
+            "Windows에서 쓸 수 없는 이름입니다.",
+            "다른 이름을 적으세요.",
+        ),
+        Error::RootFolder => n(
+            "서버 폴더 자체는 바꿀 수 없습니다.",
+            "폴더 안의 파일을 고르세요.",
+        ),
+        Error::Link { name } => Notice::new(
+            format!("{}은(는) 바로가기라서 따라가지 않습니다.", file_name(name)),
+            "원본이 있는 폴더에서 여세요.",
+        ),
+        Error::Exists { name } => Notice::new(
+            format!("{}이(가) 이미 있습니다.", file_name(name)),
+            "다른 이름을 적으세요.",
+        ),
+        Error::Locked { name, reason } => {
+            let name = file_name(name);
+            match reason {
+                LockReason::WorldInUse => Notice::new(
+                    format!("{name}은(는) 켜진 서버가 쓰는 월드입니다."),
+                    "서버를 끈 뒤 다시 시도하세요.",
+                ),
+                LockReason::NeededToStart => Notice::new(
+                    format!("{name}은(는) 서버를 켜는 데 쓰는 파일입니다."),
+                    "서버를 끈 뒤 다시 시도하세요.",
+                ),
+                LockReason::ManagerFile => Notice::new(
+                    format!("{name}은(는) 구동기가 쓰는 파일입니다."),
+                    "그대로 두세요.",
+                ),
+            }
+        }
+        Error::Unconfirmed { name } => Notice::new(
+            format!("{}은(는) 월드라서 확인이 필요합니다.", file_name(name)),
+            "확인 창에서 다시 눌러 주세요.",
+        ),
+        Error::NoRecycleBin { name } => Notice::new(
+            format!("{}은(는) 휴지통으로 보낼 수 없습니다.", file_name(name)),
+            "완전히 지우려면 확인 창에서 다시 고르세요.",
+        ),
+        Error::RootChanged(_) => n(
+            "서버 폴더가 다른 것으로 바뀌었습니다.",
+            "화면을 다시 열어 주세요.",
+        ),
+        Error::Changed { name } => Notice::new(
+            format!("작업하는 사이 {}이(가) 바뀌었습니다.", file_name(name)),
+            "새로 불러온 뒤 다시 시도하세요.",
+        ),
+        Error::OtherFolder => n(
+            "다른 서버에서 지운 파일은 여기에 되돌릴 수 없습니다.",
+            "그 서버의 파일 화면에서 되돌리세요.",
+        ),
+        Error::NotTakenBack { names, .. } => Notice::new(
+            format!("일부를 원래대로 되돌리지 못했습니다: {}.", list(names)),
+            "폴더를 확인하고, 없어진 파일은 휴지통에서 복원하세요.",
+        ),
+        Error::BinWouldTake { name } => Notice::new(
+            format!("{}은(는) 휴지통으로 보낼 수 있습니다.", file_name(name)),
+            "완전히 지우지 말고 휴지통으로 보내세요.",
+        ),
+        Error::NotDeleted { names, .. } => Notice::new(
+            format!("일부를 지우지 못했습니다: {}.", list(names)),
+            "다른 프로그램이 쓰고 있으면 닫고 다시 시도하세요.",
+        ),
+        Error::LeftInRecycleBin { names } => Notice::new(
+            format!("되돌리지 못한 것이 휴지통에 남았습니다: {}.", list(names)),
+            "휴지통에서 직접 복원하세요.",
+        ),
+        Error::InUse { name } => Notice::new(
+            format!("{}을(를) 다른 프로그램이 쓰고 있습니다.", file_name(name)),
+            "그 프로그램을 닫고 다시 시도하세요.",
+        ),
+        Error::NotText { name } => Notice::new(
+            format!(
+                "{}은(는) 글 파일이 아니라 여기서 고칠 수 없습니다.",
+                file_name(name)
+            ),
+            "Windows에서 정해진 프로그램으로 여세요.",
+        ),
+        Error::NeedsUtf8 { name } => Notice::new(
+            format!(
+                "{}에는 CP949로 적을 수 없는 글자가 있습니다.",
+                file_name(name)
+            ),
+            "UTF-8로 저장하세요.",
+        ),
+        Error::IntoItself { name } => Notice::new(
+            format!("{}을(를) 자기 안으로 넣을 수 없습니다.", file_name(name)),
+            "다른 폴더를 고르세요.",
+        ),
+        Error::EulaNotAccepted => n(
+            "Minecraft EULA에 동의해야 서버를 만들 수 있습니다.",
+            "서버를 만들 때 뜨는 창에서 동의하세요.",
+        ),
+        Error::FolderNotWritable(_) => n(
+            "새 서버를 만들 폴더에 쓸 수 없습니다.",
+            "구동기 설정에서 다른 폴더를 고르세요.",
+        ),
+        Error::PathTooLong(_) => n(
+            "서버 폴더의 경로가 너무 깁니다.",
+            "폴더를 더 짧은 경로로 옮기세요.",
+        ),
+        Error::UnsafeFolder(_) => n(
+            "이 PC의 다른 계정이 바꿀 수 있는 폴더라 믿을 수 없습니다.",
+            "그 폴더의 권한을 확인한 뒤 다시 시도하세요.",
+        ),
+        Error::InstallerFailed { code, .. } => Notice::new(
+            format!("설치 프로그램이 오류로 끝났습니다(코드 {code})."),
+            "다시 시도하고, 계속되면 다른 빌드를 고르세요.",
+        ),
+        Error::StillRunning => n(
+            "설치에 쓴 프로그램이 아직 실행 중일 수 있어 폴더를 남겨 두었습니다.",
+            "구동기를 다시 켜면 정리됩니다.",
+        ),
+        Error::NothingToStart => n(
+            "서버를 켤 파일을 찾지 못했습니다.",
+            "서버 파일이 폴더에 있는지 확인하세요.",
+        ),
+        Error::NotAServer(_) => n(
+            "이 폴더에서 서버를 찾지 못했습니다.",
+            "server.properties나 서버 jar가 있는 폴더를 고르세요.",
+        ),
+        Error::UnsuitableFolder(_) => n(
+            "이 폴더는 서버로 추가할 수 없습니다.",
+            "서버 파일만 들어 있는 폴더를 고르세요.",
+        ),
+    }
+}
+
+pub fn explain_problem(p: &Problem) -> Notice {
+    match p {
+        Problem::PortBusy { port } => Notice::new(
+            format!("{port} 포트를 다른 프로그램이 쓰고 있습니다."),
+            "그 프로그램을 끄거나 설정에서 포트를 바꾸세요.",
+        ),
+        Problem::PortUsedBy { port, server } => Notice::new(
+            format!("{port} 포트를 '{server}' 서버가 쓰고 있습니다."),
+            "그 서버를 끄거나 설정에서 포트를 바꾸세요.",
+        ),
+        Problem::LowMemory { need_mb, free_mb } => Notice::new(
+            format!(
+                "서버에 줄 메모리 {}가 남은 메모리 {}보다 많습니다.",
+                megabytes(*need_mb),
+                megabytes(*free_mb)
+            ),
+            "다른 프로그램을 끄거나 서버 메모리를 줄이세요.",
+        ),
+        Problem::JavaMissing { .. } => Notice::new(
+            "고른 Java를 찾을 수 없습니다.",
+            "서버 설정에서 Java를 다시 고르세요.",
+        ),
+        Problem::FilesMissing { file } => Notice::new(
+            format!("서버를 켜는 데 필요한 {} 파일이 없습니다.", file_name(file)),
+            "파일을 되돌려 놓거나 서버를 새로 만드세요.",
+        ),
+        Problem::EulaNotAccepted => Notice::new(
+            "Minecraft EULA에 동의하지 않아 서버를 켤 수 없습니다.",
+            "EULA를 읽고 동의하면 서버 폴더의 eula.txt에 직접 적어 주세요.",
+        ),
+    }
+}
+
+/// All that is in the way of a start.
+pub fn explain_start(e: &StartError) -> Vec<Notice> {
+    match e {
+        StartError::Problems(problems) => problems.iter().map(explain_problem).collect(),
+        StartError::Other(error) => vec![explain(error)],
+    }
+}
+
+pub fn explain_warning(w: &InstallWarning) -> Notice {
+    match w {
+        InstallWarning::SpigotHashDiffers => Notice::new(
+            "이 PC에서 만든 Spigot이 Spigot이 만든 것과 다릅니다.",
+            "문제가 있으면 다시 만들어 보세요.",
+        ),
+        InstallWarning::JavaFromOtherVendor(other) => Notice::new(
+            format!(
+                "고른 곳에 없는 Java라서 {}의 것을 받았습니다.",
+                vendor(*other)
+            ),
+            "따로 할 일은 없습니다.",
+        ),
+        InstallWarning::NotVerified => Notice::new(
+            "배포하는 곳이 확인값을 주지 않아 파일을 확인하지 못했습니다.",
+            "믿을 수 있는 곳인지 확인하세요.",
+        ),
+    }
+}
+
+/// A listed server that cannot be read: `missing` if its folder is not there.
+pub fn explain_broken(missing: bool) -> Notice {
+    if missing {
+        Notice::new(
+            "서버 폴더를 찾을 수 없습니다.",
+            "폴더를 원래 자리에 되돌려 놓거나 드라이브를 연결하세요.",
+        )
+    } else {
+        Notice::new(
+            "서버 정보 파일(server.json)을 읽을 수 없습니다.",
+            "서버 폴더 안의 server.json 파일을 확인하세요.",
+        )
+    }
+}
+
+/// What the log gets of an error: never its text, which can hold a path.
+pub fn kind_of(e: &Error) -> &'static str {
+    match e {
+        Error::MissingEnv(_) => "missing environment variable",
+        Error::Io { .. } => "io",
+        Error::Json { .. } => "json",
+        Error::ChangedOnDisk(_) => "changed on disk",
+        Error::Parse { .. } => "parse",
+        Error::BadValue { .. } => "bad value",
+        Error::UnknownServer(_) => "unknown server",
+        Error::AlreadyListed(_) => "already listed",
+        Error::Nested { .. } => "nested folders",
+        Error::ConfigExists(_) => "config exists",
+        Error::Busy(_) => "busy",
+        Error::AlreadyRunning(_) => "already running",
+        Error::NotRunning(_) => "not running",
+        Error::CommandsWaiting(_) => "commands waiting",
+        Error::ConsoleClosed(_) => "console closed",
+        Error::Trash { .. } => "recycle bin",
+        Error::Offline => "offline",
+        Error::HttpStatus(_) => "http status",
+        Error::Request(_) => "request",
+        Error::HashMismatch { .. } => "hash mismatch",
+        Error::DiskFull { .. } => "disk full",
+        Error::Cancelled => "cancelled",
+        Error::UnknownVersion(_) => "unknown version",
+        Error::UnknownBuild { .. } => "unknown build",
+        Error::NoBuild(_) => "no build",
+        Error::BadAnswer { .. } => "bad answer",
+        Error::BadBundle { .. } => "bad bundle",
+        Error::MissingLoader => "missing loader",
+        Error::NoJava { .. } => "no java",
+        Error::NotJava(_) => "not java",
+        Error::BadName(_) => "bad name",
+        Error::RootFolder => "root folder",
+        Error::Link { .. } => "link",
+        Error::Exists { .. } => "exists",
+        Error::Locked { .. } => "locked",
+        Error::Unconfirmed { .. } => "unconfirmed",
+        Error::NoRecycleBin { .. } => "no recycle bin",
+        Error::RootChanged(_) => "root changed",
+        Error::Changed { .. } => "changed",
+        Error::OtherFolder => "other folder",
+        Error::NotTakenBack { .. } => "not taken back",
+        Error::BinWouldTake { .. } => "bin would take",
+        Error::NotDeleted { .. } => "not deleted",
+        Error::LeftInRecycleBin { .. } => "left in the recycle bin",
+        Error::InUse { .. } => "in use",
+        Error::NotText { .. } => "not text",
+        Error::NeedsUtf8 { .. } => "needs utf-8",
+        Error::IntoItself { .. } => "into itself",
+        Error::EulaNotAccepted => "eula not accepted",
+        Error::FolderNotWritable(_) => "folder not writable",
+        Error::PathTooLong(_) => "path too long",
+        Error::UnsafeFolder(_) => "unsafe folder",
+        Error::InstallerFailed { .. } => "installer failed",
+        Error::StillRunning => "still running",
+        Error::NothingToStart => "nothing to start",
+        Error::NotAServer(_) => "not a server",
+        Error::UnsuitableFolder(_) => "unsuitable folder",
+    }
+}

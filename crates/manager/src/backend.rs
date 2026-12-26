@@ -1,0 +1,740 @@
+//! What the screens ask of the core. [`CoreBackend`] is the real one; tests and
+//! `--demo` use [`crate::demo::DemoBackend`].
+//!
+//! No call here that can wait runs on the thread that draws: the store's lock
+//! can be held for two seconds while a save waits, and disks and networks take
+//! their time. Such a call gives a [`Fut`] whose work runs on tokio.
+
+use std::{
+    collections::HashMap,
+    future::Future,
+    io::Read as _,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+
+use mcsm_core::{
+    CoreCtx, Error, Result,
+    catalog::{Cached, Catalog},
+    config::{self, Change, ConfigFile, Document},
+    files::{FileEntry, Imported, OnConflict, RelPath, ServerFiles, TextFile, Undo},
+    http::Http,
+    import::{self, Folder, ImportRequest},
+    install::{InstallRequest, clean_leftovers},
+    java::{self, JavaStore},
+    jobs::{JobView, Jobs},
+    metrics::Overview,
+    model::{ArclightLoader, Server, ServerConfig, ServerKind},
+    paths::Paths,
+    provider::{Build, GameVersion},
+    run::{ConsoleLine, Orphan, RunState, StartError, Supervisor},
+    store::{AppSettings, Listed, Store},
+};
+use tokio::{
+    runtime::Handle,
+    sync::{broadcast, watch},
+};
+
+/// Already runs on tokio, so it is safe to await from GPUI.
+pub type Fut<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
+
+/// How often the lists of versions and builds are read again.
+const CATALOG_INTERVAL: Duration = Duration::from_secs(3600);
+/// The most a `server-icon.png` may weigh. The game makes them 64×64.
+const MAX_ICON: u64 = 1024 * 1024;
+
+/// A listed server as the screens see it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerEntry {
+    Ok {
+        server: Server,
+        /// The `server-icon.png` of the folder, if it has one.
+        icon: Option<Arc<[u8]>>,
+    },
+    /// The folder is listed but its `server.json` cannot be read.
+    Broken {
+        id: String,
+        dir: PathBuf,
+        /// The folder itself is not there.
+        missing: bool,
+    },
+}
+
+/// The methods of [`ServerFiles`], each on the thread pool.
+pub trait FilesApi: Send + Sync {
+    fn list(&self, dir: RelPath) -> Fut<Result<Vec<FileEntry>>>;
+    fn search(&self, query: String, limit: usize) -> Fut<Result<Vec<(RelPath, FileEntry)>>>;
+    fn create_dir(&self, at: RelPath) -> Fut<Result<()>>;
+    fn rename(&self, from: RelPath, name: String) -> Fut<Result<()>>;
+    fn trash(&self, paths: Vec<RelPath>, confirmed: bool) -> Fut<Result<Undo>>;
+    fn delete_for_good(&self, paths: Vec<RelPath>, confirmed: bool) -> Fut<Result<()>>;
+    fn undo(&self, undo: Undo) -> Fut<Result<()>>;
+    fn import(
+        &self,
+        sources: Vec<PathBuf>,
+        into: RelPath,
+        on_conflict: OnConflict,
+    ) -> Fut<Result<Imported>>;
+    fn read_text(&self, path: RelPath) -> Fut<Result<TextFile>>;
+    fn write_text(&self, path: RelPath, original: TextFile, text: String) -> Fut<Result<TextFile>>;
+}
+
+pub trait Backend: 'static {
+    /// Every listed server, also those that cannot be read.
+    fn servers(&self) -> Fut<Vec<ServerEntry>>;
+    fn settings(&self) -> Fut<AppSettings>;
+    fn save_settings(&self, settings: AppSettings) -> Fut<Result<()>>;
+
+    /// What `borrow` gives must be copied and let go at once.
+    fn state(&self, id: &str) -> watch::Receiver<RunState>;
+    /// A server is looked at as long as someone keeps the receiver.
+    fn overview(&self, id: &str) -> Fut<watch::Receiver<Overview>>;
+    fn console(&self, id: &str) -> (Vec<ConsoleLine>, broadcast::Receiver<ConsoleLine>);
+    /// The world a running server was started with.
+    fn world(&self, id: &str) -> Option<String>;
+    /// Counts the folder of a server again after something in it changed.
+    fn recount(&self, id: &str);
+
+    fn start(&self, id: &str, ignore_low_memory: bool) -> Fut<Result<(), StartError>>;
+    fn restart(&self, id: &str) -> Fut<Result<(), StartError>>;
+    /// Returns when the process has ended, however long that takes.
+    fn stop(&self, id: &str) -> Fut<Result<()>>;
+    /// Only ever on the user's own word: the world can be damaged.
+    fn kill(&self, id: &str) -> Fut<Result<()>>;
+    fn send(&self, id: &str, command: &str) -> Fut<Result<()>>;
+    /// Tells all servers to stop and waits, at most for `limit`. None is ended.
+    fn stop_all(&self, limit: Duration) -> Fut<()>;
+
+    /// Never waits.
+    fn versions(&self, kind: ServerKind, loader: Option<ArclightLoader>) -> Cached<GameVersion>;
+    /// Never waits. `None`: the builds of this version were never read.
+    fn builds(
+        &self,
+        kind: ServerKind,
+        loader: Option<ArclightLoader>,
+        game: &str,
+    ) -> Option<Cached<Build>>;
+    fn catalog_changed(&self) -> watch::Receiver<u64>;
+    fn refresh_builds(
+        &self,
+        kind: ServerKind,
+        loader: Option<ArclightLoader>,
+        game: &str,
+    ) -> Fut<Result<()>>;
+    /// Reads all lists behind the screen, now and every hour from now on.
+    fn refresh_catalog(&self);
+
+    fn inspect_folder(&self, dir: PathBuf) -> Fut<Result<Folder>>;
+    fn relist(&self, dir: PathBuf) -> Fut<Result<Server>>;
+    fn import(&self, request: ImportRequest) -> u64;
+    fn install(&self, request: InstallRequest) -> u64;
+    fn jobs(&self) -> watch::Receiver<Vec<JobView>>;
+    /// The last lines a job's installer printed, for the screen only.
+    fn job_output(&self, id: u64) -> Vec<String>;
+    fn cancel_job(&self, id: u64);
+    fn retry_job(&self, id: u64);
+    fn clear_finished_jobs(&self);
+
+    fn config_files(&self, id: &str) -> Fut<Vec<ConfigFile>>;
+    fn read_config(&self, id: &str, file: &ConfigFile) -> Fut<Result<Document>>;
+    fn save_config(
+        &self,
+        id: &str,
+        file: &ConfigFile,
+        changes: Vec<Change>,
+    ) -> Fut<Result<Document>>;
+    fn save_config_raw(
+        &self,
+        id: &str,
+        file: &ConfigFile,
+        original: String,
+        edited: String,
+    ) -> Fut<Result<Document>>;
+
+    fn files(&self, id: &str) -> Arc<dyn FilesApi>;
+    fn update(&self, config: ServerConfig) -> Fut<Result<()>>;
+    fn forget(&self, id: &str) -> Fut<Result<()>>;
+    fn trash(&self, id: &str) -> Fut<Result<()>>;
+    fn probe_java(&self, exe: PathBuf) -> Fut<Result<u32>>;
+    /// Removes what installs that were cut off left behind.
+    fn clean_leftovers(&self) -> Fut<()>;
+    fn orphans(&self) -> Fut<Vec<Orphan>>;
+    fn kill_orphan(&self, orphan: &Orphan) -> Fut<Result<()>>;
+}
+
+/// The error of a task that broke off.
+fn broke_off() -> Error {
+    Error::Io {
+        path: PathBuf::new(),
+        source: std::io::Error::other("the task broke off"),
+    }
+}
+
+/// Runs `work` on tokio's threads for blocking calls. `broke` stands in if it
+/// panics.
+fn blocking<T: Send + 'static>(
+    runtime: &Handle,
+    broke: fn() -> T,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Fut<T> {
+    let task = runtime.spawn_blocking(work);
+    Box::pin(async move { task.await.unwrap_or_else(|_| broke()) })
+}
+
+fn result<T: Send + 'static, E: From<Error> + Send + 'static>(
+    runtime: &Handle,
+    work: impl FnOnce() -> std::result::Result<T, E> + Send + 'static,
+) -> Fut<std::result::Result<T, E>> {
+    let task = runtime.spawn_blocking(work);
+    Box::pin(async move { task.await.unwrap_or_else(|_| Err(broke_off().into())) })
+}
+
+fn task<T: Send + 'static, E: From<Error> + Send + 'static>(
+    runtime: &Handle,
+    work: impl Future<Output = std::result::Result<T, E>> + Send + 'static,
+) -> Fut<std::result::Result<T, E>> {
+    let task = runtime.spawn(work);
+    Box::pin(async move { task.await.unwrap_or_else(|_| Err(broke_off().into())) })
+}
+
+fn server(store: &Store, id: &str) -> Result<Server> {
+    store
+        .servers()
+        .into_iter()
+        .find_map(|listed| match listed {
+            Listed::Ok(server) if server.config.id == id => Some(server),
+            _ => None,
+        })
+        .ok_or_else(|| Error::UnknownServer(id.to_string()))
+}
+
+/// The icon of a server folder, if it is a plain PNG file of a sensible size.
+fn icon_of(dir: &Path) -> Option<Arc<[u8]>> {
+    let path = dir.join("server-icon.png");
+    let found = std::fs::symlink_metadata(&path).ok()?;
+    if !found.is_file() || found.len() > MAX_ICON {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .ok()?
+        .take(MAX_ICON + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let png = bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() as u64 <= MAX_ICON;
+    png.then(|| bytes.into())
+}
+
+pub struct CoreBackend {
+    ctx: CoreCtx,
+    supervisor: Arc<Supervisor>,
+    runtime: Handle,
+    /// One per server, which remembers what the Recycle Bin refused.
+    files: Mutex<HashMap<String, Arc<CoreFiles>>>,
+}
+
+impl CoreBackend {
+    pub fn new(ctx: CoreCtx, runtime: Handle) -> CoreBackend {
+        CoreBackend {
+            supervisor: Supervisor::new(ctx.clone()),
+            ctx,
+            runtime,
+            files: Mutex::default(),
+        }
+    }
+
+    /// Opens what the app keeps under `paths`. Reads a few small files, and
+    /// neither the network nor a server.
+    pub fn open(paths: &Paths, runtime: Handle) -> Result<CoreBackend> {
+        let http = Arc::new(Http::new(paths)?);
+        let ctx = CoreCtx {
+            store: Arc::new(Store::open(paths)?),
+            java: Arc::new(JavaStore::new(paths)),
+            catalog: Catalog::open(paths, http.clone()),
+            jobs: Arc::new(Jobs::new()),
+            paths: paths.clone(),
+            http,
+        };
+        Ok(CoreBackend::new(ctx, runtime))
+    }
+
+    fn live(supervisor: &Supervisor, id: &str) -> bool {
+        let state = supervisor.state(id).borrow().clone();
+        !matches!(state, RunState::Stopped | RunState::Crashed { .. })
+    }
+
+    fn config<T: Send + 'static>(
+        &self,
+        id: &str,
+        work: impl FnOnce(&Path) -> Result<T> + Send + 'static,
+    ) -> Fut<Result<T>> {
+        let (store, id) = (self.ctx.store.clone(), id.to_string());
+        result(&self.runtime, move || work(&server(&store, &id)?.dir))
+    }
+}
+
+impl Backend for CoreBackend {
+    fn servers(&self) -> Fut<Vec<ServerEntry>> {
+        let store = self.ctx.store.clone();
+        blocking(&self.runtime, Vec::new, move || {
+            store
+                .servers()
+                .into_iter()
+                .map(|listed| match listed {
+                    Listed::Ok(server) => ServerEntry::Ok {
+                        icon: icon_of(&server.dir),
+                        server,
+                    },
+                    Listed::Broken { id, dir, .. } => ServerEntry::Broken {
+                        missing: !dir.is_dir(),
+                        id,
+                        dir,
+                    },
+                })
+                .collect()
+        })
+    }
+
+    fn settings(&self) -> Fut<AppSettings> {
+        let store = self.ctx.store.clone();
+        // Only if reading panics, which it has no reason to.
+        let broke = || AppSettings {
+            servers_dir: PathBuf::new(),
+            java_vendor: Default::default(),
+            close: Default::default(),
+            nav_folded: false,
+            tray_notice_shown: false,
+        };
+        blocking(&self.runtime, broke, move || store.settings())
+    }
+
+    fn save_settings(&self, settings: AppSettings) -> Fut<Result<()>> {
+        let store = self.ctx.store.clone();
+        result(&self.runtime, move || store.save_settings(&settings))
+    }
+
+    fn state(&self, id: &str) -> watch::Receiver<RunState> {
+        self.supervisor.state(id)
+    }
+
+    fn overview(&self, id: &str) -> Fut<watch::Receiver<Overview>> {
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        let closed = || watch::channel(Overview::default()).1;
+        blocking(&self.runtime, closed, move || supervisor.overview(&id))
+    }
+
+    fn console(&self, id: &str) -> (Vec<ConsoleLine>, broadcast::Receiver<ConsoleLine>) {
+        self.supervisor.console(id)
+    }
+
+    fn world(&self, id: &str) -> Option<String> {
+        self.supervisor.world(id)
+    }
+
+    fn recount(&self, id: &str) {
+        self.supervisor.recount(id);
+    }
+
+    fn start(&self, id: &str, ignore_low_memory: bool) -> Fut<Result<(), StartError>> {
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        task(&self.runtime, async move {
+            supervisor.start(&id, ignore_low_memory).await
+        })
+    }
+
+    fn restart(&self, id: &str) -> Fut<Result<(), StartError>> {
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        task(&self.runtime, async move { supervisor.restart(&id).await })
+    }
+
+    fn stop(&self, id: &str) -> Fut<Result<()>> {
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        task(&self.runtime, async move { supervisor.stop(&id).await })
+    }
+
+    fn kill(&self, id: &str) -> Fut<Result<()>> {
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        result(&self.runtime, move || supervisor.kill(&id))
+    }
+
+    fn send(&self, id: &str, command: &str) -> Fut<Result<()>> {
+        let supervisor = self.supervisor.clone();
+        let (id, command) = (id.to_string(), command.to_string());
+        result(&self.runtime, move || supervisor.send(&id, &command))
+    }
+
+    fn stop_all(&self, limit: Duration) -> Fut<()> {
+        let supervisor = self.supervisor.clone();
+        let task = self.runtime.spawn(async move {
+            if tokio::time::timeout(limit, supervisor.stop_all())
+                .await
+                .is_err()
+            {
+                tracing::warn!("some servers have not stopped yet");
+            }
+        });
+        Box::pin(async move {
+            let _ = task.await;
+        })
+    }
+
+    fn versions(&self, kind: ServerKind, loader: Option<ArclightLoader>) -> Cached<GameVersion> {
+        self.ctx.catalog.versions(kind, loader)
+    }
+
+    fn builds(
+        &self,
+        kind: ServerKind,
+        loader: Option<ArclightLoader>,
+        game: &str,
+    ) -> Option<Cached<Build>> {
+        self.ctx.catalog.builds(kind, loader, game)
+    }
+
+    fn catalog_changed(&self) -> watch::Receiver<u64> {
+        self.ctx.catalog.changed()
+    }
+
+    fn refresh_builds(
+        &self,
+        kind: ServerKind,
+        loader: Option<ArclightLoader>,
+        game: &str,
+    ) -> Fut<Result<()>> {
+        let (catalog, game) = (self.ctx.catalog.clone(), game.to_string());
+        task(&self.runtime, async move {
+            catalog.refresh_builds(kind, loader, &game).await
+        })
+    }
+
+    fn refresh_catalog(&self) {
+        let catalog = self.ctx.catalog.clone();
+        self.runtime.spawn(async move {
+            loop {
+                catalog.refresh_all().await;
+                tokio::time::sleep(CATALOG_INTERVAL).await;
+            }
+        });
+    }
+
+    fn inspect_folder(&self, dir: PathBuf) -> Fut<Result<Folder>> {
+        let (paths, store) = (self.ctx.paths.clone(), self.ctx.store.clone());
+        result(&self.runtime, move || import::inspect(&paths, &store, &dir))
+    }
+
+    fn relist(&self, dir: PathBuf) -> Fut<Result<Server>> {
+        let store = self.ctx.store.clone();
+        result(&self.runtime, move || store.relist(&dir))
+    }
+
+    fn import(&self, request: ImportRequest) -> u64 {
+        let _runtime = self.runtime.enter();
+        self.ctx.jobs.start_import(self.ctx.clone(), request)
+    }
+
+    fn install(&self, request: InstallRequest) -> u64 {
+        let _runtime = self.runtime.enter();
+        self.ctx.jobs.start_install(self.ctx.clone(), request)
+    }
+
+    fn jobs(&self) -> watch::Receiver<Vec<JobView>> {
+        self.ctx.jobs.watch()
+    }
+
+    fn job_output(&self, id: u64) -> Vec<String> {
+        self.ctx.jobs.output(id)
+    }
+
+    fn cancel_job(&self, id: u64) {
+        self.ctx.jobs.cancel(id);
+    }
+
+    fn retry_job(&self, id: u64) {
+        let _runtime = self.runtime.enter();
+        self.ctx.jobs.retry(id);
+    }
+
+    fn clear_finished_jobs(&self) {
+        self.ctx.jobs.clear_finished();
+    }
+
+    fn config_files(&self, id: &str) -> Fut<Vec<ConfigFile>> {
+        let (store, id) = (self.ctx.store.clone(), id.to_string());
+        blocking(&self.runtime, Vec::new, move || {
+            server(&store, &id)
+                .map(|server| config::discover(&server.dir, server.config.kind))
+                .unwrap_or_default()
+        })
+    }
+
+    fn read_config(&self, id: &str, file: &ConfigFile) -> Fut<Result<Document>> {
+        let file = file.clone();
+        self.config(id, move |dir| config::read(dir, &file))
+    }
+
+    fn save_config(
+        &self,
+        id: &str,
+        file: &ConfigFile,
+        changes: Vec<Change>,
+    ) -> Fut<Result<Document>> {
+        let file = file.clone();
+        self.config(id, move |dir| config::save(dir, &file, &changes))
+    }
+
+    fn save_config_raw(
+        &self,
+        id: &str,
+        file: &ConfigFile,
+        original: String,
+        edited: String,
+    ) -> Fut<Result<Document>> {
+        let file = file.clone();
+        self.config(id, move |dir| {
+            config::save_raw(dir, &file, &original, &edited)
+        })
+    }
+
+    fn files(&self, id: &str) -> Arc<dyn FilesApi> {
+        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        let files = files.entry(id.to_string()).or_insert_with(|| {
+            Arc::new(CoreFiles {
+                id: id.to_string(),
+                store: self.ctx.store.clone(),
+                supervisor: self.supervisor.clone(),
+                runtime: self.runtime.clone(),
+                open: Arc::default(),
+            })
+        });
+        files.clone()
+    }
+
+    fn update(&self, config: ServerConfig) -> Fut<Result<()>> {
+        let store = self.ctx.store.clone();
+        result(&self.runtime, move || store.update(&config))
+    }
+
+    fn forget(&self, id: &str) -> Fut<Result<()>> {
+        let (store, id) = (self.ctx.store.clone(), id.to_string());
+        result(&self.runtime, move || store.forget(&id))
+    }
+
+    fn trash(&self, id: &str) -> Fut<Result<()>> {
+        let (store, id) = (self.ctx.store.clone(), id.to_string());
+        result(&self.runtime, move || store.trash(&id))
+    }
+
+    fn probe_java(&self, exe: PathBuf) -> Fut<Result<u32>> {
+        task(&self.runtime, async move { java::probe(&exe).await })
+    }
+
+    fn clean_leftovers(&self) -> Fut<()> {
+        let paths = self.ctx.paths.clone();
+        blocking(&self.runtime, || (), move || clean_leftovers(&paths))
+    }
+
+    fn orphans(&self) -> Fut<Vec<Orphan>> {
+        let supervisor = self.supervisor.clone();
+        blocking(&self.runtime, Vec::new, move || supervisor.orphans())
+    }
+
+    fn kill_orphan(&self, orphan: &Orphan) -> Fut<Result<()>> {
+        let (supervisor, orphan) = (self.supervisor.clone(), orphan.clone());
+        result(&self.runtime, move || supervisor.kill_orphan(&orphan))
+    }
+}
+
+/// What the files were opened for: whether the server runs, and with which
+/// world.
+type OpenedFor = (bool, Option<String>);
+
+struct CoreFiles {
+    id: String,
+    store: Arc<Store>,
+    supervisor: Arc<Supervisor>,
+    runtime: Handle,
+    open: Arc<Mutex<Option<(OpenedFor, ServerFiles)>>>,
+}
+
+impl CoreFiles {
+    /// Runs `work` on the server's files, opened anew when what is locked in them
+    /// has changed.
+    fn with<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&ServerFiles) -> Result<T> + Send + 'static,
+    ) -> Fut<Result<T>> {
+        let (store, supervisor) = (self.store.clone(), self.supervisor.clone());
+        let (id, open) = (self.id.clone(), self.open.clone());
+        result(&self.runtime, move || {
+            let server = server(&store, &id)?;
+            let now = (CoreBackend::live(&supervisor, &id), supervisor.world(&id));
+            let mut open = open.lock().unwrap_or_else(PoisonError::into_inner);
+            let stale = open.as_ref().is_none_or(|(before, _)| *before != now);
+            if stale {
+                let mut files = ServerFiles::open(&server, now.0);
+                if let Some(world) = &now.1 {
+                    files = files.with_world(world);
+                }
+                *open = Some((now, files));
+            }
+            let (_, files) = open.as_ref().expect("opened just now");
+            work(files)
+        })
+    }
+}
+
+impl FilesApi for CoreFiles {
+    fn list(&self, dir: RelPath) -> Fut<Result<Vec<FileEntry>>> {
+        self.with(move |files| files.list(&dir))
+    }
+
+    fn search(&self, query: String, limit: usize) -> Fut<Result<Vec<(RelPath, FileEntry)>>> {
+        self.with(move |files| Ok(files.search(&query, limit)))
+    }
+
+    fn create_dir(&self, at: RelPath) -> Fut<Result<()>> {
+        self.with(move |files| files.create_dir(&at))
+    }
+
+    fn rename(&self, from: RelPath, name: String) -> Fut<Result<()>> {
+        self.with(move |files| files.rename(&from, &name))
+    }
+
+    fn trash(&self, paths: Vec<RelPath>, confirmed: bool) -> Fut<Result<Undo>> {
+        self.with(move |files| files.trash(&paths, confirmed))
+    }
+
+    fn delete_for_good(&self, paths: Vec<RelPath>, confirmed: bool) -> Fut<Result<()>> {
+        self.with(move |files| files.delete_for_good(&paths, confirmed))
+    }
+
+    fn undo(&self, undo: Undo) -> Fut<Result<()>> {
+        self.with(move |files| files.undo(undo))
+    }
+
+    fn import(
+        &self,
+        sources: Vec<PathBuf>,
+        into: RelPath,
+        on_conflict: OnConflict,
+    ) -> Fut<Result<Imported>> {
+        self.with(move |files| files.import(&sources, &into, on_conflict))
+    }
+
+    fn read_text(&self, path: RelPath) -> Fut<Result<TextFile>> {
+        self.with(move |files| files.read_text(&path))
+    }
+
+    fn write_text(&self, path: RelPath, original: TextFile, text: String) -> Fut<Result<TextFile>> {
+        self.with(move |files| files.write_text(&path, &original, &text))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mcsm_core::store::CloseBehavior;
+
+    fn core() -> (tempfile::TempDir, tokio::runtime::Runtime, CoreBackend) {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(&temp.path().join("home"), &temp.path().join("local"));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let backend = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
+        (temp, runtime, backend)
+    }
+
+    #[test]
+    fn a_server_folder_that_is_gone_is_listed_as_broken() {
+        let (temp, _runtime, backend) = core();
+        let dir = temp.path().join("home").join("MinecraftServers").join("a");
+        let config: ServerConfig = serde_json::from_value(serde_json::json!({
+            "schema": 1, "id": "a", "name": "a", "kind": "paper", "loader": null,
+            "game": "26.4.1", "build": "1", "java": "auto", "java_major": 25,
+            "memory_mb": 1024, "jvm_args": "", "launch": { "jar": { "file": "s.jar" } },
+            "color": 0
+        }))
+        .unwrap();
+        backend.ctx.store.add(&dir, &config).unwrap();
+
+        let listed = gpui_kit::block_on(backend.servers());
+        assert!(
+            matches!(&listed[..], [ServerEntry::Ok { server, icon: None }] if server.config == config),
+            "{listed:?}"
+        );
+
+        std::fs::write(dir.join("server.json"), "no").unwrap();
+        let listed = gpui_kit::block_on(backend.servers());
+        assert!(
+            matches!(&listed[..], [ServerEntry::Broken { missing: false, .. }]),
+            "{listed:?}"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        let listed = gpui_kit::block_on(backend.servers());
+        assert!(
+            matches!(&listed[..], [ServerEntry::Broken { missing: true, .. }]),
+            "{listed:?}"
+        );
+    }
+
+    #[test]
+    fn settings_are_kept() {
+        let (_temp, _runtime, backend) = core();
+        let mut settings = gpui_kit::block_on(backend.settings());
+        settings.close = CloseBehavior::StopServers;
+        settings.nav_folded = true;
+        gpui_kit::block_on(backend.save_settings(settings.clone())).unwrap();
+        assert_eq!(gpui_kit::block_on(backend.settings()), settings);
+    }
+
+    #[test]
+    fn jobs_start_and_retry_from_a_thread_outside_tokio() {
+        let (_temp, _runtime, backend) = core();
+        // No runtime is entered here, which `start_install` and `retry` need.
+        backend.retry_job(7);
+        let id = backend.install(InstallRequest {
+            name: "a".into(),
+            kind: ServerKind::Paper,
+            loader: None,
+            game: "26.4.1".into(),
+            build: None,
+            memory_mb: 1024,
+            java: mcsm_core::model::JavaChoice::Auto,
+            parent_dir: None,
+            // Refused before anything is asked of anyone.
+            eula_accepted: false,
+        });
+        let mut jobs = backend.jobs();
+        gpui_kit::block_on(async {
+            jobs.wait_for(|jobs| {
+                jobs.iter().any(|job| {
+                    job.id == id && !matches!(job.state, mcsm_core::jobs::JobState::Active)
+                })
+            })
+            .await
+            .unwrap();
+        });
+        backend.retry_job(id);
+        assert_eq!(backend.jobs().borrow().len(), 2);
+    }
+
+    #[test]
+    fn a_server_that_does_not_run_is_not_killed_and_takes_no_command() {
+        let (_temp, _runtime, backend) = core();
+        assert!(matches!(
+            gpui_kit::block_on(backend.kill("x")),
+            Err(Error::NotRunning(_))
+        ));
+        assert!(matches!(
+            gpui_kit::block_on(backend.send("x", "say hi")),
+            Err(Error::NotRunning(_))
+        ));
+        gpui_kit::block_on(backend.stop_all(Duration::from_secs(1)));
+    }
+}
