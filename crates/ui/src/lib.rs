@@ -25,7 +25,7 @@ pub use fields::{InputState, Surface, number_input, select, text_input};
 pub use icons::{IconName, assets, icon};
 pub use overlay::{dialog, popover, toast};
 pub use ring::{RingArc, RingState, progress_ring, ring_arc};
-pub use title_bar::{WindowButtons, title_bar, title_bar_in, window_options};
+pub use title_bar::{WindowButtons, WindowState, title_bar, title_bar_in, window_options};
 
 /// Starts `gpui-kit` with the app's colors and fonts. Call it once, before
 /// the first window.

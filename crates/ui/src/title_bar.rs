@@ -38,9 +38,23 @@ pub fn title_bar(
     title_bar_in(
         title,
         controls,
-        window.is_maximized(),
-        window.is_window_active(),
+        WindowState {
+            maximized: window.is_maximized(),
+            active: window.is_window_active(),
+            minimizable: window.is_minimizable(),
+            resizable: window.is_resizable(),
+        },
     )
+}
+
+/// What the title bar has to know about its window.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct WindowState {
+    pub maximized: bool,
+    pub active: bool,
+    pub minimizable: bool,
+    pub resizable: bool,
 }
 
 /// [`title_bar`] for a window in a given state.
@@ -51,7 +65,8 @@ pub fn title_bar(
 /// has Alt+F4, Alt+Space and Win+arrow.
 ///
 /// Those areas answer only the mouse, so assistive technology gets actions of
-/// its own. GPUI 0.3.0 has no call for two of them, and those buttons offer
+/// its own, unless the window does not allow it; GPUI checks that only for the
+/// mouse. GPUI 0.3.0 has no call for two of them, and those buttons offer
 /// none:
 ///
 /// - Restore: `Window::zoom_window` always sends `SW_MAXIMIZE`
@@ -64,8 +79,7 @@ pub fn title_bar(
 pub fn title_bar_in(
     title: SharedString,
     controls: WindowButtons,
-    maximized: bool,
-    active: bool,
+    state: WindowState,
 ) -> impl IntoElement + use<> {
     let button = |id: &'static str, name: &'static str, icon, area, action: Option<fn(&Window)>| {
         let close = area == WindowControlArea::Close;
@@ -95,15 +109,23 @@ pub fn title_bar_in(
                 svg_icon(
                     icon,
                     size::WINDOW_ICON,
-                    if active { color::TEXT } else { color::FAINT },
+                    if state.active {
+                        color::TEXT
+                    } else {
+                        color::FAINT
+                    },
                 )
                 .group_hover(GROUP, move |style| style.text_color(mark)),
             )
     };
-    let (zoom_name, zoom_icon, zoom): (_, _, Option<fn(&Window)>) = if maximized {
+    let (zoom_name, zoom_icon, zoom): (_, _, Option<fn(&Window)>) = if state.maximized {
         ("이전 크기로 복원", WINDOW_RESTORE, None)
     } else {
-        ("최대화", WINDOW_MAXIMIZE, Some(Window::zoom_window))
+        (
+            "최대화",
+            WINDOW_MAXIMIZE,
+            state.resizable.then_some(Window::zoom_window as _),
+        )
     };
 
     div()
@@ -123,7 +145,11 @@ pub fn title_bar_in(
                 .items_center()
                 .window_control_area(WindowControlArea::Drag)
                 .text(text::CAPTION)
-                .text_color(if active { color::DIM } else { color::FAINT })
+                .text_color(if state.active {
+                    color::DIM
+                } else {
+                    color::FAINT
+                })
                 .child(div().truncate().child(title)),
         )
         .child(button(
@@ -131,7 +157,7 @@ pub fn title_bar_in(
             "최소화",
             WINDOW_MINIMIZE,
             WindowControlArea::Min,
-            Some(Window::minimize_window),
+            state.minimizable.then_some(Window::minimize_window as _),
         ))
         .when(controls == WindowButtons::All, |bar| {
             bar.child(button(

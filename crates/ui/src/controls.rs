@@ -6,8 +6,8 @@ use gpui_kit::{
     RenderOnce, Rgba, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
     TestSupportExt as _, Toggled, Window,
     base::{
-        Button, Selectable, Slider, SliderIndicator, SliderThumb, SliderTrack, Switch, Transition,
-        transition,
+        Button, Selectable, Slider, SliderIndicator, SliderThumb, SliderTrack, Switch,
+        TestTextExt as _, Transition, transition,
     },
     component::tooltip::Tooltip,
     div,
@@ -206,7 +206,7 @@ impl RenderOnce for Btn {
                 }
             })
             .children(self.icon.map(|name| icon(name, size::ICON, front)))
-            .child(self.label)
+            .child(self.label.clone().test_text(self.label))
             .children(focus_mark(&focus, corner, window))
             .when_some(self.on_click, |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
@@ -564,9 +564,7 @@ impl Place {
     }
 
     fn select(&self, ix: usize, window: &mut Window, cx: &mut App) {
-        if ix != self.selected
-            && let Some(handler) = &self.on_select
-        {
+        if let Some(handler) = &self.on_select {
             handler(ix, window, cx);
         }
     }
@@ -582,7 +580,9 @@ impl Place {
                 let key = event.keystroke.key.as_str();
                 if let Some(ix) = place.after(key, role) {
                     cx.stop_propagation();
-                    place.select(ix, window, cx);
+                    if ix != place.selected {
+                        place.select(ix, window, cx);
+                    }
                 }
             },
         )
@@ -621,9 +621,20 @@ impl Place {
             .aria_position_in_set(ix + 1)
             .aria_size_of_set(self.count)
             .when(is_current, |this| this.track_focus(&self.focus))
+            // A dialog takes an Enter that nobody claims as its answer.
+            .on_key_down(|event, window, _| {
+                let keystroke = &event.keystroke;
+                if keystroke.key == "enter" && !keystroke.modifiers.modified() {
+                    window.prevent_default();
+                }
+            })
             .on_click(move |_, window, cx| {
                 window.focus(&place.focus, cx);
-                place.select(ix, window, cx);
+                // Asking again for the open tab is told to the caller; a
+                // radio that is on stays on.
+                if role == Role::Tab || ix != place.selected {
+                    place.select(ix, window, cx);
+                }
             })
     }
 
@@ -705,7 +716,7 @@ impl RenderOnce for Segmented {
                                 .hover(|style| style.text_color(color::TEXT))
                         }
                     })
-                    .child(label)
+                    .child(label.clone().test_text(label))
                     .children(place.mark(ix, radius::BADGE, window))
             })
             .collect();
@@ -910,6 +921,8 @@ impl RenderOnce for TabRow {
                     this.tooltip(move |window, cx| tip(tooltip.clone(), window, cx))
                 })
                 .flex_none()
+                .flex()
+                .items_center()
                 .h(size::TAB)
                 // The row clips what is outside a tab, so the focus mark goes
                 // inside; its place is always kept.
@@ -929,7 +942,7 @@ impl RenderOnce for TabRow {
                             .hover(|style| style.text_color(color::TEXT))
                     }
                 })
-                .child(item.label)
+                .child(item.label.clone().test_text(item.label))
         });
 
         place

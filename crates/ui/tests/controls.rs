@@ -14,10 +14,10 @@ use gpui_kit::{
 };
 use mcsm_ui::{
     Badge, BtnStyle, Dot, IconName, InputState, RingArc, RingState, Surface, TabItem,
-    WindowButtons, bar, breadcrumb, button, card, controls, dialog, icon_button, nav_item,
-    nav_menu, number_input, popover, progress_bar, progress_ring, radio_rows, ring_arc, segmented,
-    select, slider, split_bar, status_dot, switch, tabs, text_input, title_bar, title_bar_in,
-    toast,
+    WindowButtons, WindowState, bar, breadcrumb, button, card, controls, dialog, icon_button,
+    nav_item, nav_menu, number_input, popover, progress_bar, progress_ring, radio_rows, ring_arc,
+    segmented, select, slider, split_bar, status_dot, switch, tabs, text_input, title_bar,
+    title_bar_in, toast,
     tokens::{color, radius, size as sizes},
 };
 
@@ -157,13 +157,28 @@ fn tokens_match_design_md() {
     assert_eq!(hex_values(tiles), color::SERVER_TILES.map(hex).to_vec());
 }
 
+fn window_state(maximized: bool) -> WindowState {
+    WindowState {
+        maximized,
+        active: true,
+        minimizable: true,
+        resizable: true,
+    }
+}
+
 #[gpui_kit::test]
 fn title_bar_height_and_buttons(cx: &mut TestAppContext) {
     let maximized = Rc::new(Cell::new(false));
     let kind = Rc::new(Cell::new(WindowButtons::All));
     let window = open(cx, {
         let (maximized, kind) = (maximized.clone(), kind.clone());
-        move |_, _| title_bar_in("서버 구동기".into(), kind.get(), maximized.get(), true)
+        move |_, _| {
+            title_bar_in(
+                "서버 구동기".into(),
+                kind.get(),
+                window_state(maximized.get()),
+            )
+        }
     });
     step(cx, window, |window, _| {
         assert_eq!(window.find("title-bar").bounds().size.height, px(36.));
@@ -857,7 +872,13 @@ fn window_buttons_offer_what_gpui_can_do(cx: &mut TestAppContext) {
     let maximized = Rc::new(Cell::new(false));
     let window = open(cx, {
         let maximized = maximized.clone();
-        move |_, _| title_bar_in("창".into(), WindowButtons::All, maximized.get(), true)
+        move |_, _| {
+            title_bar_in(
+                "창".into(),
+                WindowButtons::All,
+                window_state(maximized.get()),
+            )
+        }
     });
     listen(cx, window);
     let actions = |cx: &mut TestAppContext, name: &str| {
@@ -882,6 +903,44 @@ fn window_buttons_offer_what_gpui_can_do(cx: &mut TestAppContext) {
             assert_eq!(window.find_by_label(name).focused(), None, "{name}");
         }
     });
+}
+
+#[gpui_kit::test]
+fn window_buttons_respect_what_the_window_allows(cx: &mut TestAppContext) {
+    cx.update(mcsm_ui::init);
+    for (minimizable, resizable) in [(false, true), (true, false)] {
+        let before = cx.windows();
+        cx.update(|cx| {
+            let options = gpui_kit::WindowOptions {
+                is_minimizable: minimizable,
+                is_resizable: resizable,
+                ..Default::default()
+            };
+            cx.open_window(options, |window, cx| {
+                let view = cx.new(|_| {
+                    Host(Rc::new(|window, _| {
+                        title_bar("창".into(), WindowButtons::All, window).into_any_element()
+                    }))
+                });
+                cx.new(|cx| Root::new(view, window, cx))
+            })
+            .detach();
+        });
+        cx.run_until_parked();
+        let window = cx
+            .windows()
+            .into_iter()
+            .find(|window| !before.contains(window))
+            .unwrap();
+        listen(cx, window);
+        step(cx, window, |window, _| {
+            let tree = a11y_tree(window);
+            for (name, allowed) in [("최소화", minimizable), ("최대화", resizable)] {
+                let node = a11y_node(&tree, name).expect(name);
+                assert_eq!(!node["aria"]["on_action"].is_null(), allowed, "{name}");
+            }
+        });
+    }
 }
 
 #[gpui_kit::test]
@@ -959,27 +1018,32 @@ fn focused_select_looks_like_a_focused_field(cx: &mut TestAppContext) {
 }
 
 /// Draws one of the rows of choices with `count` choices called "0", "1", ...
-type Row = fn(usize, usize, Rc<Cell<usize>>) -> AnyElement;
+type Row = fn(usize, usize, Rc<dyn Fn(usize)>) -> AnyElement;
 
 const ROWS: [(&str, Row); 3] = [
     ("tabs", |count, selected, to| {
         let items: Vec<_> = (0..count).map(|ix| TabItem::new(ix.to_string())).collect();
         tabs("row", &items, selected)
-            .on_select(move |ix, _, _| to.set(ix))
+            .on_select(move |ix, _, _| to(ix))
             .into_any_element()
     }),
     ("segmented", |count, selected, to| {
         segmented("row", &["0", "1", "2", "3"][..count], selected)
-            .on_select(move |ix, _, _| to.set(ix))
+            .on_select(move |ix, _, _| to(ix))
             .into_any_element()
     }),
     ("radio_rows", |count, selected, to| {
         let rows = [("0", "a"), ("1", "b"), ("2", "c"), ("3", "d")];
         radio_rows("row", &rows[..count], selected)
-            .on_select(move |ix, _, _| to.set(ix))
+            .on_select(move |ix, _, _| to(ix))
             .into_any_element()
     }),
 ];
+
+fn setter(cell: &Rc<Cell<usize>>) -> Rc<dyn Fn(usize)> {
+    let cell = cell.clone();
+    Rc::new(move |ix| cell.set(ix))
+}
 
 fn assert_current(cx: &mut TestAppContext, window: AnyWindowHandle, name: &str, at: usize) {
     step(cx, window, |window, _| {
@@ -995,7 +1059,7 @@ fn focus_follows_a_selection_that_the_caller_changes(cx: &mut TestAppContext) {
         let selected = Rc::new(Cell::new(0));
         let window = open(cx, {
             let selected = selected.clone();
-            move |_, _| row(4, selected.get(), selected.clone())
+            move |_, _| row(4, selected.get(), setter(&selected))
         });
         step(cx, window, |window, cx| window.press("tab", cx));
         assert_current(cx, window, name, 0);
@@ -1014,7 +1078,7 @@ fn a_row_can_get_shorter_than_its_selection(cx: &mut TestAppContext) {
         let count = Rc::new(Cell::new(4));
         let window = open(cx, {
             let (selected, count) = (selected.clone(), count.clone());
-            move |_, _| row(count.get(), selected.get(), selected.clone())
+            move |_, _| row(count.get(), selected.get(), setter(&selected))
         });
         step(cx, window, |window, cx| window.press("tab", cx));
         assert_current(cx, window, name, 3);
@@ -1033,19 +1097,97 @@ fn a_row_can_get_shorter_than_its_selection(cx: &mut TestAppContext) {
 fn a_clicked_choice_takes_the_focus_and_answers_once(cx: &mut TestAppContext) {
     for (name, row) in ROWS {
         let selected = Rc::new(Cell::new(0));
+        let calls: Rc<RefCell<Vec<usize>>> = Rc::default();
         let window = open(cx, {
-            let selected = selected.clone();
-            move |_, _| row(4, selected.get(), selected.clone())
+            let (selected, calls) = (selected.clone(), calls.clone());
+            move |_, _| {
+                let (to, calls) = (selected.clone(), calls.clone());
+                row(
+                    4,
+                    selected.get(),
+                    Rc::new(move |ix| {
+                        calls.borrow_mut().push(ix);
+                        to.set(ix);
+                    }),
+                )
+            }
         });
-        step(cx, window, |window, cx| {
-            let id = window.find_by_label("2").path().last().unwrap().clone();
-            window.click(id, cx);
-        });
-        assert_eq!(selected.get(), 2, "{name}");
+        let click = |cx: &mut TestAppContext, label: &str| {
+            step(cx, window, |window, cx| {
+                let id = window.find_by_label(label).path().last().unwrap().clone();
+                window.click(id, cx);
+            });
+        };
+        click(cx, "2");
+        assert_eq!(*calls.borrow(), [2], "{name}");
         assert_current(cx, window, name, 2);
         step(cx, window, |window, cx| window.press("left", cx));
-        assert_eq!(selected.get(), 1, "{name}");
+        assert_eq!(*calls.borrow(), [2, 1], "{name}");
+
+        // A tab can be asked for again, as in the kit; a radio is on already.
+        click(cx, "1");
+        step(cx, window, |window, cx| window.press("enter", cx));
+        let expected: &[usize] = if name == "tabs" {
+            &[2, 1, 1, 1]
+        } else {
+            &[2, 1]
+        };
+        assert_eq!(*calls.borrow(), expected, "{name}");
     }
+}
+
+#[gpui_kit::test]
+fn enter_on_a_choice_does_not_answer_the_dialog(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    for (name, row) in ROWS {
+        let (confirmed, confirms) = counter();
+        let window = open(cx, |_, _| div());
+        step(cx, window, |window, cx| {
+            dialog("고르기")
+                .body(move |_, _| row(3, 1, Rc::new(|_| ())))
+                .action("확인", BtnStyle::Primary, move |_, _| {
+                    confirmed.set(confirmed.get() + 1);
+                    true
+                })
+                .open(window, cx);
+        });
+        for _ in 0..5 {
+            if step(cx, window, |window, _| {
+                window.find_by_label("1").focused() == Some(true)
+            }) {
+                break;
+            }
+            step(cx, window, |window, cx| window.press("tab", cx));
+        }
+        assert_current(cx, window, name, 1);
+        step(cx, window, |window, cx| window.press("enter", cx));
+        assert_eq!(confirms.get(), 0, "{name}");
+        step(cx, window, |window, _| {
+            assert!(window.try_find_by_label("확인").is_some(), "{name}");
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn labels_are_in_the_middle_of_their_box(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        div()
+            .child(tabs("tabs", &[TabItem::new("게임")], 0))
+            .child(segmented("segmented", &["메모리"], 0))
+            .child(button("button", "저장", BtnStyle::Primary))
+            .child(button("small", "취소", BtnStyle::Secondary).small())
+    });
+    step(cx, window, |window, _| {
+        let texts = gpui_kit::base::test_support::texts(window);
+        for label in ["게임", "메모리", "저장", "취소"] {
+            let text = texts.iter().find(|text| text.text() == label).expect(label);
+            assert_eq!(
+                text.bounds().center().y,
+                window.find_by_label(label).bounds().center().y,
+                "{label}"
+            );
+        }
+    });
 }
 
 #[test]
