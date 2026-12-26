@@ -14,6 +14,8 @@
 //! - `--ignore-stop` does nothing when told to stop.
 //! - `--stop-when <file>` waits for a file before it ends when told to stop.
 //! - `--no-slash` does not know `/stop`, which it takes for `stop` otherwise.
+//! - `--read-when <file>` waits for a file before it reads its console.
+//! - `--close-input` closes its console and goes on.
 //! - `--stop-code <code>` ends with this code when told to stop.
 //!
 //! On its console, besides `stop`:
@@ -23,6 +25,9 @@
 //! - `long <n>` prints one line of `n` letters.
 //! - `ansi` prints Korean the way a Korean Windows without UTF-8 does.
 //! - `args` prints its arguments, one a line.
+//! - `leave` starts a program that keeps the console open and prints nothing. It is
+//!   there once there is a file `left`. When a file `speak` appears it tries the
+//!   console and writes to `spoke` what came of it.
 //! - `report` leaves a crash report, `exit <code>` ends.
 //!
 //! In the current folder it writes to `runs.txt` when it starts and ends. It ends
@@ -30,10 +35,11 @@
 //! latest, so that no test leaves one running.
 
 use std::fs::OpenOptions;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::TcpListener;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
-use std::process::exit;
+use std::process::{Command, exit};
 use std::time::{Duration, Instant};
 
 const LIFETIME: Duration = Duration::from_secs(120);
@@ -54,6 +60,9 @@ fn main() {
     };
     let number = |name: &str| value(name).map(|text| text.parse::<i32>().unwrap());
 
+    if has("--left-behind") {
+        left_behind();
+    }
     note("start");
     info("Starting minecraft server version 26.4.1");
     if has("--exit-before-ready") {
@@ -84,6 +93,17 @@ fn main() {
         end(code);
     }
 
+    if let Some(file) = value("--read-when") {
+        wait_for(&file);
+    }
+    if has("--close-input") {
+        // SAFETY: nothing reads from it any more.
+        drop(unsafe { OwnedHandle::from_raw_handle(std::io::stdin().as_raw_handle()) });
+        info("closed");
+        loop {
+            std::thread::sleep(LIFETIME);
+        }
+    }
     for line in std::io::stdin().lock().lines() {
         let line = line.unwrap();
         let (verb, what) = line.split_once(' ').unwrap_or((&line, ""));
@@ -109,6 +129,10 @@ fn main() {
             // "가나" in code page 949.
             "ansi" => write(b"\xb0\xa1\xb3\xaa\r\n"),
             "args" => args.iter().for_each(|arg| print(arg)),
+            "leave" => {
+                leave();
+                wait_for("left");
+            }
             "report" => report(),
             "exit" => end(what.parse().unwrap()),
             _ => info("Unknown command"),
@@ -118,6 +142,29 @@ fn main() {
     loop {
         std::thread::sleep(LIFETIME);
     }
+}
+
+// It is meant to be left behind.
+#[expect(clippy::zombie_processes)]
+fn leave() {
+    let exe = std::env::current_exe().unwrap();
+    Command::new(exe).arg("--left-behind").spawn().unwrap();
+}
+
+fn left_behind() -> ! {
+    std::fs::write("left", "").unwrap();
+    wait_for("speak");
+    let tried = |mut out: Box<dyn Write>| {
+        let written = out.write_all(b"hello\n").and_then(|()| out.flush());
+        if written.is_ok() { "open" } else { "closed" }
+    };
+    let out = tried(Box::new(std::io::stdout()));
+    let err = tried(Box::new(std::io::stderr()));
+    std::fs::write("spoke.tmp", format!("{out} {err}")).unwrap();
+    // Waits for good if the other end is still there.
+    let _ = std::io::stdin().read(&mut [0]);
+    std::fs::rename("spoke.tmp", "spoke").unwrap();
+    exit(0)
 }
 
 fn wait_for(file: &str) {

@@ -5,7 +5,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use mcsm_core::catalog::Catalog;
@@ -16,8 +16,8 @@ use mcsm_core::jobs::Jobs;
 use mcsm_core::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
 use mcsm_core::run::{
-    ConsoleLine, Level, Options, Orphan, Problem, RunState, StartError, Supervisor, command_line,
-    split_args,
+    ConsoleLine, Level, Options, Orphan, Problem, RunState, StartError, Step, Supervisor,
+    command_line, split_args,
 };
 use mcsm_core::store::{Listed, Store};
 use mcsm_core::{CoreCtx, Error, Result};
@@ -31,11 +31,13 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const PATIENCE: Duration = Duration::from_secs(30);
 
 /// The built `fake_server`. It is built here, because `cargo test --test run`
-/// builds no examples.
-fn fake_server() -> &'static Path {
-    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+/// builds no examples, and in a folder of its own, because another run of these
+/// tests may do the same.
+fn fake_server() -> &'static [u8] {
+    static BUILT: OnceLock<Vec<u8>> = OnceLock::new();
     BUILT.get_or_init(|| {
-        let exe = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake_server.exe");
+        let folder = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let exe = folder.path().join("fake_server.exe");
         let made = Command::new(Path::new(env!("CARGO")).with_file_name("rustc.exe"))
             .args(["--edition", "2024", "-o"])
             .arg(&exe)
@@ -43,7 +45,9 @@ fn fake_server() -> &'static Path {
             .output()
             .unwrap();
         assert!(made.status.success(), "{made:?}");
-        exe
+        let program = std::fs::read(&exe).unwrap();
+        folder.close().unwrap();
+        program
     })
 }
 
@@ -59,6 +63,24 @@ fn free_port() -> u16 {
         if TcpListener::bind(("127.0.0.1", port)).is_ok() {
             return port;
         }
+    }
+}
+
+type OnStep = Arc<dyn Fn(Step) + Send + Sync>;
+
+/// Something that is held until this is opened or dropped.
+struct Gate {
+    reached: mpsc::Receiver<()>,
+    open: mpsc::Sender<()>,
+}
+
+impl Gate {
+    fn wait(&self) {
+        self.reached.recv_timeout(PATIENCE).unwrap();
+    }
+
+    fn open(self) {
+        self.open.send(()).unwrap();
     }
 }
 
@@ -78,6 +100,28 @@ impl World {
     }
 
     async fn with_stop_limit(stop_limit: Duration) -> World {
+        World::with(stop_limit, Arc::new(|_| {})).await
+    }
+
+    /// A world whose first server to come to `step` is held there.
+    async fn held_at(step: Step) -> (World, Gate) {
+        let (tell, reached) = mpsc::channel();
+        let (open, opened) = mpsc::channel::<()>();
+        let once = Mutex::new(Some((tell, opened)));
+        let on_step = move |at| {
+            if at == step
+                && let Some((tell, opened)) = once.lock().unwrap().take()
+            {
+                tell.send(()).unwrap();
+                // Also opened when the test fails and lets go of the gate.
+                let _ = opened.recv();
+            }
+        };
+        let world = World::with(PATIENCE, Arc::new(on_step)).await;
+        (world, Gate { reached, open })
+    }
+
+    async fn with(stop_limit: Duration, on_step: OnStep) -> World {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
         let server = MockServer::start().await;
@@ -100,9 +144,9 @@ impl World {
         };
         let exe = java_exe(&paths);
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        std::fs::copy(fake_server(), exe).unwrap();
+        std::fs::write(exe, fake_server()).unwrap();
         let free_mb = Arc::new(AtomicU32::new(64_000));
-        let supervisor = supervisor(&ctx, stop_limit, &free_mb);
+        let supervisor = supervisor(&ctx, stop_limit, &free_mb, on_step);
         World {
             http: server,
             ctx,
@@ -186,6 +230,12 @@ impl World {
         tokio::time::timeout(PATIENCE, waiting).await.unwrap()
     }
 
+    /// As if the app had died: nothing knows of its servers but the files.
+    fn start_app_anew(&mut self) {
+        self.ctx.store = Arc::new(Store::open(&self.paths).unwrap());
+        self.supervisor = supervisor(&self.ctx, PATIENCE, &self.free_mb, Arc::new(|_| {}));
+    }
+
     fn run_json(&self) -> PathBuf {
         self.paths.state.join("run.json")
     }
@@ -211,11 +261,17 @@ impl Drop for World {
     }
 }
 
-fn supervisor(ctx: &CoreCtx, stop_limit: Duration, free_mb: &Arc<AtomicU32>) -> Arc<Supervisor> {
+fn supervisor(
+    ctx: &CoreCtx,
+    stop_limit: Duration,
+    free_mb: &Arc<AtomicU32>,
+    on_step: OnStep,
+) -> Arc<Supervisor> {
     let free_mb = free_mb.clone();
     let options = Options {
         stop_limit,
         free_memory_mb: Arc::new(move || Some(free_mb.load(Ordering::SeqCst))),
+        on_step,
     };
     Supervisor::with_options(ctx.clone(), options)
 }
@@ -275,6 +331,14 @@ async fn pid(dir: &Path) -> u32 {
             return *pid;
         }
         assert!(start.elapsed() < PATIENCE, "it did not start");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn file(path: &Path) {
+    let start = Instant::now();
+    while !path.is_file() {
+        assert!(start.elapsed() < PATIENCE, "no {}", path.display());
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
@@ -437,6 +501,19 @@ async fn an_answering_port_means_running() {
     world.run("a").await;
     let (lines, _) = world.supervisor.console("a");
     assert!(!texts(&lines).iter().any(|text| text.contains("Done")));
+}
+
+#[tokio::test]
+async fn the_port_of_another_program_does_not_mean_running() {
+    let world = World::new().await;
+    let port = free_port();
+    world.add_with("a", "--ready-when never", port);
+    world.start("a").await.unwrap();
+    // Taken after it was checked and before the server gets there.
+    let _other = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let state = world.now("a");
+    assert!(matches!(state, RunState::Starting { .. }), "{state:?}");
 }
 
 #[tokio::test]
@@ -673,6 +750,156 @@ async fn a_server_that_does_not_know_the_slash_can_still_be_stopped() {
     assert_eq!(world.now("a"), RunState::Stopped);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_finds_a_start_that_has_just_begun() {
+    for how in ["stop", "stop_all", "kill"] {
+        let (world, gate) = World::held_at(Step::Preparing).await;
+        let dir = world.add("a", "");
+        let supervisor = world.supervisor.clone();
+        let starting = tokio::spawn(async move { supervisor.start("a", false).await });
+        gate.wait();
+
+        let supervisor = world.supervisor.clone();
+        let mut stopping = Box::pin(async move {
+            match how {
+                "stop" => supervisor.stop("a").await.unwrap(),
+                "stop_all" => supervisor.stop_all().await,
+                _ => supervisor.kill("a").unwrap(),
+            }
+        });
+        // Asked before the start goes on.
+        let first =
+            std::future::poll_fn(|context| std::task::Poll::Ready(stopping.as_mut().poll(context)))
+                .await;
+        gate.open();
+        if first.is_pending() {
+            tokio::time::timeout(PATIENCE, stopping).await.unwrap();
+        }
+
+        let result = starting.await.unwrap();
+        assert!(
+            matches!(result, Err(StartError::Other(Error::Cancelled))),
+            "{how}: {result:?}"
+        );
+        assert_eq!(world.now("a"), RunState::Stopped);
+        assert!(runs(&dir).is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_after_the_end_does_not_hide_a_crash() {
+    for args in ["--exit-before-ready", "--crash 0"] {
+        let (world, gate) = World::held_at(Step::Ended).await;
+        world.add("a", args);
+        world.start("a").await.unwrap();
+        gate.wait();
+
+        let mut stopping = Box::pin(world.supervisor.stop("a"));
+        let first =
+            std::future::poll_fn(|context| std::task::Poll::Ready(stopping.as_mut().poll(context)))
+                .await;
+        assert!(first.is_pending());
+        let typed = world.supervisor.send("a", "stop");
+        assert!(matches!(typed, Err(Error::NotRunning(_))), "{typed:?}");
+        world.supervisor.kill("a").unwrap();
+        let state = world.now("a");
+        assert!(!matches!(state, RunState::Stopping { .. }), "{state:?}");
+        gate.open();
+        stopping.await.unwrap();
+
+        let state = world.now("a");
+        assert!(
+            matches!(state, RunState::Crashed { code: Some(0), .. }),
+            "{args}: {state:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stop_overtakes_commands_that_wait() {
+    let world = World::new().await;
+    let dir = world.add("a", "--read-when read");
+    world.run("a").await;
+    // One that does not read is told no more than there is room for.
+    let mut taken = 0;
+    let refused = loop {
+        let command = format!("echo {taken} {}", "x".repeat(1000));
+        match world.supervisor.send("a", &command) {
+            Ok(()) => taken += 1,
+            Err(error) => break error,
+        }
+        assert!(taken < 10_000, "there is no limit");
+    };
+    assert!(matches!(refused, Error::CommandsWaiting(_)), "{refused:?}");
+    let (lines, _) = world.supervisor.console("a");
+    let typed = lines.iter().filter(|line| line.level == Level::Input);
+    assert_eq!(typed.count(), taken);
+
+    let supervisor = world.supervisor.clone();
+    let stopping = tokio::spawn(async move { supervisor.stop("a").await });
+    world
+        .until("a", |state| matches!(state, RunState::Stopping { .. }))
+        .await;
+    std::fs::write(dir.join("read"), "").unwrap();
+    stopping.await.unwrap().unwrap();
+    assert_eq!(world.now("a"), RunState::Stopped);
+    let (lines, _) = world.supervisor.console("a");
+    let printed = |line: &&ConsoleLine| line.level != Level::Input && line.text.ends_with("xxx");
+    let obeyed = lines.iter().filter(printed).count();
+    assert!(obeyed < taken, "{obeyed} of {taken}");
+}
+
+#[tokio::test]
+async fn a_server_that_closed_its_input_says_so() {
+    let world = World::with_stop_limit(Duration::from_millis(100)).await;
+    world.add("a", "--close-input");
+    world.run("a").await;
+    world
+        .line("a", "[12:00:00] [Server thread/INFO]: closed")
+        .await;
+    let start = Instant::now();
+    let refused = loop {
+        if let Err(error) = world.supervisor.send("a", "list") {
+            break error;
+        }
+        assert!(start.elapsed() < PATIENCE, "it was never told");
+    };
+    assert!(matches!(refused, Error::ConsoleClosed(_)), "{refused:?}");
+
+    // The user learns that this does not end it, and can.
+    let supervisor = world.supervisor.clone();
+    let stopping = tokio::spawn(async move { supervisor.stop("a").await });
+    world
+        .until("a", |state| {
+            matches!(state, RunState::Stopping { overdue: true, .. })
+        })
+        .await;
+    world.supervisor.kill("a").unwrap();
+    stopping.await.unwrap().unwrap();
+    assert_eq!(world.now("a"), RunState::Stopped);
+}
+
+/// A program the server started has its console too.
+#[tokio::test]
+async fn a_program_left_behind_does_not_keep_the_pipes() {
+    let world = World::new().await;
+    let dir = world.add("a", "");
+    world.run("a").await;
+    world.supervisor.send("a", "leave").unwrap();
+    file(&dir.join("left")).await;
+    tokio::time::timeout(PATIENCE, world.supervisor.stop("a"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(world.now("a"), RunState::Stopped);
+    // It still runs, and what it is connected to is gone.
+    assert!(is_running(&world));
+    std::fs::write(dir.join("speak"), "").unwrap();
+    file(&dir.join("spoke")).await;
+    let spoke = std::fs::read_to_string(dir.join("spoke")).unwrap();
+    assert_eq!(spoke, "closed closed");
+}
+
 #[tokio::test]
 async fn a_player_who_stops_the_server_does_not_crash_it() {
     let world = World::new().await;
@@ -788,6 +1015,38 @@ async fn stop_all_stops_side_by_side() {
     assert!(world.supervisor.running().is_empty());
 }
 
+#[tokio::test]
+async fn a_server_that_is_held_up_holds_up_no_other() {
+    let world = World::new().await;
+    world.add("a", "");
+    world.run("a").await;
+    let state = world.supervisor.state("a");
+    // What the doc comment of `state` says not to do: this stops the call below.
+    let borrowed = state.borrow();
+    let call = |work: fn(&Supervisor)| {
+        let supervisor = world.supervisor.clone();
+        let (tell, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            work(&supervisor);
+            let _ = tell.send(());
+        });
+        done
+    };
+    let stop = call(|supervisor| supervisor.send("a", "stop").unwrap());
+    assert!(stop.recv_timeout(Duration::from_millis(300)).is_err());
+    let running = call(|supervisor| drop(supervisor.running()));
+    assert!(running.recv_timeout(Duration::from_millis(300)).is_err());
+
+    let other = call(|supervisor| drop(supervisor.state("b")));
+    let other = other.recv_timeout(Duration::from_secs(10));
+    drop(borrowed);
+    other.unwrap();
+    for held in [stop, running] {
+        held.recv_timeout(PATIENCE).unwrap();
+    }
+    world.until("a", |state| *state == RunState::Stopped).await;
+}
+
 // ---- What is checked before
 
 #[tokio::test]
@@ -891,6 +1150,19 @@ async fn a_missing_log4j_file_blocks_start() {
     };
     assert_eq!(world.problems("a").await, [missing]);
     std::fs::write(dir.join(file), "").unwrap();
+    world.run("a").await;
+}
+
+#[tokio::test]
+async fn a_missing_argument_file_of_the_user_blocks_start() {
+    let world = World::new().await;
+    let dir = world.add("a", "-Da=1 @flags/mine.txt");
+    let missing = Problem::FilesMissing {
+        file: "flags/mine.txt".to_string(),
+    };
+    assert_eq!(world.problems("a").await, [missing]);
+    std::fs::create_dir(dir.join("flags")).unwrap();
+    std::fs::write(dir.join("flags/mine.txt"), "").unwrap();
     world.run("a").await;
 }
 
@@ -1021,7 +1293,7 @@ async fn a_start_that_is_let_go_can_be_made_again() {
     }
     let java = world.paths.java.join("mojang-21-jre").join("bin");
     std::fs::create_dir_all(&java).unwrap();
-    std::fs::copy(fake_server(), java.join("java.exe")).unwrap();
+    std::fs::write(java.join("java.exe"), fake_server()).unwrap();
     world.run("a").await;
     world.supervisor.stop("a").await.unwrap();
 }
@@ -1188,7 +1460,8 @@ async fn orphan_is_found() {
 
     std::fs::write(world.run_json(), "{").unwrap();
     assert_eq!(later.orphans(), []);
-    std::fs::remove_file(world.run_json()).unwrap();
+    // Kept under another name, so now there is none.
+    assert!(!world.run_json().exists());
     assert_eq!(later.orphans(), []);
 }
 
@@ -1197,12 +1470,7 @@ async fn a_server_outlives_its_supervisor() {
     let mut world = World::new().await;
     world.add("a", "");
     world.run("a").await;
-    // As far as the app is concerned it is gone: the store is a new one too.
-    let store = Arc::new(Store::open(&world.paths).unwrap());
-    world.ctx.store = store;
-    let free = world.free_mb.clone();
-    let new = supervisor(&world.ctx, PATIENCE, &free);
-    drop(std::mem::replace(&mut world.supervisor, new));
+    world.start_app_anew();
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(is_running(&world));
 
@@ -1227,6 +1495,117 @@ async fn a_server_outlives_its_supervisor() {
     gone(&world).await;
     assert_eq!(world.supervisor.orphans(), []);
     world.start("a").await.unwrap();
+}
+
+#[tokio::test]
+async fn only_a_recorded_process_is_ended_as_an_orphan() {
+    let mut world = World::new().await;
+    world.add("a", "");
+    world.run("a").await;
+    let real = Supervisor::new(world.ctx.clone()).orphans().remove(0);
+    let named_wrongly = Orphan {
+        server_id: "b".to_string(),
+        ..real.clone()
+    };
+    // Watched, whatever it is called.
+    let refused = world.supervisor.kill_orphan(&named_wrongly);
+    assert!(
+        matches!(refused, Err(Error::AlreadyRunning(_))),
+        "{refused:?}"
+    );
+
+    world.start_app_anew();
+    let refused = world.supervisor.kill_orphan(&named_wrongly);
+    assert!(matches!(refused, Err(Error::NotRunning(_))), "{refused:?}");
+    std::fs::remove_file(world.run_json()).unwrap();
+    let refused = world.supervisor.kill_orphan(&real);
+    assert!(matches!(refused, Err(Error::NotRunning(_))), "{refused:?}");
+    assert!(is_running(&world));
+}
+
+#[tokio::test]
+async fn no_server_starts_that_could_not_be_recorded() {
+    let world = World::new().await;
+    let dir = world.add("a", "");
+    std::fs::create_dir(world.run_json()).unwrap();
+    let result = world.start("a").await;
+    assert!(
+        matches!(result, Err(StartError::Other(Error::Io { .. }))),
+        "{result:?}"
+    );
+    assert_eq!(world.now("a"), RunState::Stopped);
+    assert!(runs(&dir).is_empty());
+    std::fs::remove_dir(world.run_json()).unwrap();
+    world.run("a").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_that_failed_is_made_up_for() {
+    let (world, gate) = World::held_at(Step::Launching).await;
+    world.add("a", "");
+    let supervisor = world.supervisor.clone();
+    let starting = tokio::spawn(async move { supervisor.start("a", false).await });
+    gate.wait();
+    // It could be written a moment ago.
+    let _ = std::fs::remove_file(world.run_json());
+    std::fs::create_dir(world.run_json()).unwrap();
+    gate.open();
+    starting.await.unwrap().unwrap();
+    world
+        .until("a", |state| matches!(state, RunState::Running { .. }))
+        .await;
+
+    std::fs::remove_dir(world.run_json()).unwrap();
+    file(&world.run_json()).await;
+    assert_eq!(Supervisor::new(world.ctx.clone()).orphans().len(), 1);
+}
+
+#[tokio::test]
+async fn a_damaged_record_is_kept_aside() {
+    let world = World::new().await;
+    world.add("a", "");
+    for (name, text) in [("run.damaged-1.json", "{"), ("run.damaged-2.json", "[1]")] {
+        std::fs::write(world.run_json(), text).unwrap();
+        world.run("a").await;
+        world.supervisor.stop("a").await.unwrap();
+        let kept = std::fs::read_to_string(world.paths.state.join(name));
+        assert_eq!(kept.unwrap(), text);
+    }
+}
+
+#[tokio::test]
+async fn an_orphan_keeps_its_folder() {
+    let mut world = World::new().await;
+    let dir = world.add("a", "");
+    world.run("a").await;
+    world.start_app_anew();
+    let held = |result: Result<()>| {
+        assert!(
+            matches!(result, Err(Error::AlreadyRunning(_))),
+            "{result:?}"
+        );
+    };
+    held(world.ctx.store.forget("a"));
+    held(world.ctx.store.trash("a"));
+
+    // The same folder in a list that was made anew.
+    let list = serde_json::json!([{ "id": "b", "dir": dir }]);
+    std::fs::write(world.paths.state.join("servers.json"), list.to_string()).unwrap();
+    world.start_app_anew();
+    let second = world.start("b").await;
+    assert!(
+        matches!(second, Err(StartError::Other(Error::AlreadyRunning(_)))),
+        "{second:?}"
+    );
+    held(world.ctx.store.forget("b"));
+
+    // It ends by itself, and nothing has to be told.
+    std::fs::write(dir.join("end-of-test"), "").unwrap();
+    gone(&world).await;
+    std::fs::remove_file(dir.join("end-of-test")).unwrap();
+    world.run("b").await;
+    world.supervisor.stop("b").await.unwrap();
+    world.ctx.store.forget("b").unwrap();
 }
 
 #[tokio::test]

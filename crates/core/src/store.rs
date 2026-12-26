@@ -13,11 +13,13 @@ use tempfile::NamedTempFile;
 use crate::http::long_path;
 use crate::model::{JavaVendor, Server, ServerConfig};
 use crate::paths::{Paths, simplified};
+use crate::run::Records;
 use crate::{Error, Result};
 
 const SERVER_FILE: &str = "server.json";
 const LIST_FILE: &str = "servers.json";
 const SETTINGS_FILE: &str = "settings.json";
+const RUN_FILE: &str = "run.json";
 
 /// One entry of the server list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +150,8 @@ pub struct Store {
     list_file: PathBuf,
     settings_file: PathBuf,
     state: Mutex<State>,
+    /// The processes of the servers, also those an earlier run of the app left.
+    records: Arc<Records>,
     /// Sends a folder to the Recycle Bin. Tests replace it.
     recycle: Recycle,
 }
@@ -171,6 +175,7 @@ impl Store {
         Ok(Store {
             list_file,
             settings_file,
+            records: Arc::new(Records::new(paths.state.join(RUN_FILE))),
             state: Mutex::new(State {
                 entries,
                 settings,
@@ -288,6 +293,7 @@ impl Store {
     pub fn forget(&self, id: &str) -> Result<()> {
         let mut state = self.lock();
         let index = state.idle(id)?;
+        self.check_left(&state.entries[index])?;
         self.unlist(&mut state, index)
     }
 
@@ -326,10 +332,24 @@ impl Store {
     ) -> Result<(Entry, Reservation<S>)> {
         let mut state = store.lock();
         let entry = state.idle(id).map(|index| state.entries[index].clone())?;
+        store.check_left(&entry)?;
         state.busy.insert(id.to_string(), what);
         drop(state);
         let id = id.to_string();
         Ok((entry, Reservation { store, id }))
+    }
+
+    /// Refuses a server that an earlier run of the app started and that still
+    /// runs, and one whose folder such a server is in.
+    fn check_left(&self, entry: &Entry) -> Result<()> {
+        if self.records.hold(&entry.id, &entry.dir) {
+            return Err(Error::AlreadyRunning(entry.id.clone()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn records(&self) -> Arc<Records> {
+        self.records.clone()
     }
 
     fn unlist(&self, state: &mut State, index: usize) -> Result<()> {
@@ -368,14 +388,7 @@ impl Store {
 fn check_folder(entries: &[Entry], dir: &Path) -> Result<()> {
     let new = folder_key(dir);
     for entry in entries {
-        // The saved path can depend on a junction outside the resolved folder.
-        let saved = std::path::absolute(&entry.dir);
-        let saved = saved.as_deref().unwrap_or(&entry.dir);
-        let resolved = std::fs::canonicalize(&entry.dir);
-        let locations = [
-            folder_key(saved),
-            folder_key(resolved.as_deref().unwrap_or(saved)),
-        ];
+        let locations = locations(&entry.dir);
         if locations.contains(&new) {
             return Err(Error::AlreadyListed(dir.display().to_string()));
         }
@@ -391,6 +404,27 @@ fn check_folder(entries: &[Entry], dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A folder as it is written and as it is resolved, to be compared: the written
+/// path can depend on a junction outside the resolved folder.
+fn locations(dir: &Path) -> [Vec<String>; 2] {
+    let saved = std::path::absolute(dir);
+    let saved = saved.as_deref().unwrap_or(dir);
+    let resolved = std::fs::canonicalize(dir);
+    [
+        folder_key(saved),
+        folder_key(resolved.as_deref().unwrap_or(saved)),
+    ]
+}
+
+/// Whether two folders are the same or one lies in the other.
+pub(crate) fn folders_meet(a: &Path, b: &Path) -> bool {
+    let b = locations(b);
+    locations(a).iter().any(|a| {
+        b.iter()
+            .any(|b| a.starts_with(b.as_slice()) || b.starts_with(a.as_slice()))
+    })
 }
 
 /// Writes the `server.json` of a folder that is not listed yet.

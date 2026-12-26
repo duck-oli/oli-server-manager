@@ -51,6 +51,12 @@ pub enum Error {
     /// There is no process of the server to talk to or to end.
     #[error("server {0} is not running")]
     NotRunning(String),
+    /// So many commands wait for the server already that it takes no more.
+    #[error("server {0} does not keep up with its commands")]
+    CommandsWaiting(String),
+    /// The server runs but has closed its input.
+    #[error("server {0} reads no commands any more")]
+    ConsoleClosed(String),
     /// The folder could not be moved to the Recycle Bin.
     #[error("cannot move {path} to the Recycle Bin: {reason}")]
     Trash { path: PathBuf, reason: String },

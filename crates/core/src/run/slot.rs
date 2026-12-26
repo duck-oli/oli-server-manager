@@ -6,40 +6,54 @@
 //! not wait for a server to print something.
 
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::io::{self, PipeReader, PipeWriter, Read};
+use std::net::SocketAddr;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-use super::RunState;
+use super::commands::{Commands, Refused, StopCommand};
 use super::console::{Console, is_ready};
-use super::process::{Process, Record, Records, time};
+use super::process::{Process, Record, Records, time, warn};
+use super::{RunState, Step};
+use crate::model::Server;
 use crate::output::Lines;
 use crate::store::{Reservation, Store};
 use crate::{Error, Result};
 
 /// Longest line of the console that is kept, in bytes.
 const MAX_LINE: usize = 16 * 1024;
-/// How often the port of a server that is starting is tried, and for how long.
+/// How often the port of a server that is starting is looked at.
 const PORT_POLL: Duration = Duration::from_millis(500);
-const PORT_LIMIT: Duration = Duration::from_secs(1);
+/// How often a process that could not be recorded is tried again.
+const RECORD_POLL: Duration = Duration::from_secs(1);
+/// How long a command is waited for. It is written at once unless the server does
+/// not read.
+const WRITE_WAIT: Duration = Duration::from_millis(50);
 /// How long the last lines of a server that ended are waited for. Only a program
 /// it left behind can keep them from ending.
 const DRAIN_LIMIT: Duration = Duration::from_secs(2);
+/// How long the threads that read and write are given to end after that.
+const END_LIMIT: Duration = Duration::from_secs(5);
+const END_POLL: Duration = Duration::from_millis(2);
 
 /// What the servers of one supervisor have in common.
 pub(super) struct Shared {
-    pub(super) records: Records,
+    pub(super) records: Arc<Records>,
     pub(super) stop_limit: Duration,
     /// Where it is noted that a server has run.
     store: Arc<Store>,
+    pub(super) on_step: Arc<dyn Fn(Step) + Send + Sync>,
     /// Where each server that runs or is about to listens, by id.
     claims: Mutex<HashMap<String, Claim>>,
 }
@@ -51,11 +65,17 @@ pub(super) struct Claim {
 }
 
 impl Shared {
-    pub(super) fn new(records: Records, stop_limit: Duration, store: Arc<Store>) -> Shared {
+    pub(super) fn new(
+        records: Arc<Records>,
+        stop_limit: Duration,
+        store: Arc<Store>,
+        on_step: Arc<dyn Fn(Step) + Send + Sync>,
+    ) -> Shared {
         Shared {
             records,
             stop_limit,
             store,
+            on_step,
             claims: Mutex::default(),
         }
     }
@@ -98,7 +118,9 @@ enum Phase {
 struct Live {
     process: Arc<Process>,
     record: Option<Record>,
-    commands: mpsc::Sender<String>,
+    /// Whether `run.json` names it by now.
+    recorded: bool,
+    commands: Arc<Commands>,
     /// Once the process has ended and the state says so.
     ended: CancellationToken,
     /// When it was told to stop.
@@ -142,8 +164,9 @@ impl Slot {
     }
 
     /// Whether this is the process it has.
-    pub(super) fn has(&self, record: &Record) -> bool {
-        matches!(&*self.lock(), Phase::Live(live) if live.record.as_ref() == Some(record))
+    pub(super) fn has(&self, pid: u32, started: u64) -> bool {
+        matches!(&*self.lock(), Phase::Live(live)
+            if live.record.as_ref().is_some_and(|own| own.is_process(pid, started)))
     }
 
     /// Whether it was started in spite of too little memory.
@@ -161,9 +184,10 @@ impl Slot {
                 over.clone()
             }
             Phase::Live(live) => {
-                if self.ask_to_stop(live, true) {
-                    // Fails only if it has ended.
-                    let _ = live.commands.send("stop".to_string());
+                if self.ask_to_stop(live, StopCommand::Plain) {
+                    // If the server does not read it, the user is told that this
+                    // takes long, and can kill it.
+                    let _ = live.commands.stop(StopCommand::Plain);
                 }
                 live.ended.clone()
             }
@@ -185,26 +209,38 @@ impl Slot {
 
     /// Passes on a line without line breaks.
     pub(super) fn send(&self, command: &str) -> Result<()> {
-        let mut phase = self.lock();
-        let Phase::Live(live) = &mut *phase else {
-            return Err(Error::NotRunning(self.id.clone()));
+        let refused = |refused| match refused {
+            Refused::Full => Error::CommandsWaiting(self.id.clone()),
+            Refused::Closed => Error::ConsoleClosed(self.id.clone()),
         };
-        // First, so that the answer comes after it.
-        self.console.typed(command.to_string());
-        match command.trim() {
-            "stop" => drop(self.ask_to_stop(live, true)),
-            "/stop" => drop(self.ask_to_stop(live, false)),
-            _ => {}
+        let mut phase = self.lock();
+        let live = match &mut *phase {
+            Phase::Live(live) if !live.process.has_ended() => live,
+            _ => return Err(Error::NotRunning(self.id.clone())),
+        };
+        let commands = live.commands.clone();
+        // On the screen first, so that the answer comes after it.
+        if let Some(stop) = StopCommand::of(command) {
+            self.console.typed(command.to_string());
+            self.ask_to_stop(live, stop);
+            commands.stop(stop).map_err(refused)?;
+        } else {
+            commands.room(command.len()).map_err(refused)?;
+            self.console.typed(command.to_string());
+            commands.push(command.to_string()).map_err(refused)?;
         }
-        // Fails only if it has ended.
-        let _ = live.commands.send(command.to_string());
-        Ok(())
+        drop(phase);
+        commands.settle(WRITE_WAIT).map_err(refused)
     }
 
     /// Notes that the server is to stop. `false` if that was so already. After a
     /// `/stop`, which older servers do not know, a plain `stop` counts anew.
-    fn ask_to_stop(&self, live: &mut Live, plain: bool) -> bool {
-        if live.told || (live.asked.is_some() && !plain) {
+    ///
+    /// Once the process has ended this changes nothing: how it ended is not to be
+    /// taken for what was asked too late.
+    fn ask_to_stop(&self, live: &mut Live, command: StopCommand) -> bool {
+        let plain = command == StopCommand::Plain;
+        if live.process.has_ended() || live.told || (live.asked.is_some() && !plain) {
             return false;
         }
         live.told = plain;
@@ -251,7 +287,7 @@ impl Slot {
     }
 
     /// Reads one of the server's streams to its end.
-    fn read(&self, mut pipe: impl Read, process: &Arc<Process>, ended: &CancellationToken) {
+    fn read(&self, mut pipe: impl Read, process: &Arc<Process>, over: &AtomicBool) {
         let mut buffer = vec![0u8; 32 * 1024];
         let mut lines = Lines::new(MAX_LINE);
         let mut on = |line: String| {
@@ -265,38 +301,59 @@ impl Slot {
             match pipe.read(&mut buffer) {
                 Ok(0) => break,
                 // From a program the server left behind.
-                Ok(_) if ended.is_cancelled() => return,
+                Ok(_) if over.load(Ordering::SeqCst) => break,
                 Ok(read) => lines.feed(&buffer[..read], &mut on),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                // A broken pipe just ends what there is to read.
+                // Broken off by `end_io`, or a broken pipe, which just ends what
+                // there is to read.
                 Err(_) => break,
             }
         }
         lines.finish(&mut on);
     }
 
-    /// Does what depends on time until the process has ended: tries the port while
-    /// the server is starting, and says when stopping takes too long.
+    /// Does what depends on time until the process has ended: looks at the port
+    /// while the server is starting, says when stopping takes too long, and records
+    /// the process if that did not work at first.
     fn keep_time(&self, process: &Arc<Process>, address: Option<SocketAddr>) {
-        let mut next_try = Instant::now();
+        let mut next_look = Instant::now();
+        let mut next_write = Instant::now() + RECORD_POLL;
         let mut phase = self.lock();
         while let Phase::Live(live) = &*phase
             && Arc::ptr_eq(&live.process, process)
         {
             let now = Instant::now();
+            // When the next thing is to be done, if any.
+            let mut next: Option<Instant> = None;
+            let mut wake_at = |at: Instant| next = Some(next.map_or(at, |next| next.min(at)));
+            if !live.recorded {
+                if now >= next_write {
+                    drop(phase);
+                    let recorded = self.shared.records.save().is_ok();
+                    next_write = Instant::now() + RECORD_POLL;
+                    phase = self.lock();
+                    if let Phase::Live(live) = &mut *phase
+                        && Arc::ptr_eq(&live.process, process)
+                    {
+                        live.recorded = recorded;
+                    }
+                    continue;
+                }
+                wake_at(next_write);
+            }
             let state = self.state.borrow().clone();
-            let sleep = match (state, live.asked, address) {
+            match (state, live.asked, address) {
                 (RunState::Starting { .. }, _, Some(address)) => {
-                    if now >= next_try {
+                    if now >= next_look {
                         drop(phase);
-                        if answers(address) {
+                        if process.listens_at(address.port()) {
                             self.ready(process);
                         }
-                        next_try = Instant::now() + PORT_POLL;
+                        next_look = Instant::now() + PORT_POLL;
                         phase = self.lock();
                         continue;
                     }
-                    Some(next_try - now)
+                    wake_at(next_look);
                 }
                 (
                     RunState::Stopping {
@@ -306,20 +363,22 @@ impl Slot {
                     Some(asked),
                     _,
                 ) => {
-                    let left = self.shared.stop_limit.saturating_sub(now - asked);
-                    if left.is_zero() {
+                    let end = asked + self.shared.stop_limit;
+                    if now >= end {
                         tracing::warn!(server = %self.id, "stopping takes long");
                         self.set(RunState::Stopping {
                             since,
                             overdue: true,
                         });
+                    } else {
+                        wake_at(end);
                     }
-                    Some(left).filter(|left| !left.is_zero())
                 }
-                _ => None,
-            };
-            phase = match sleep {
-                Some(sleep) => {
+                _ => {}
+            }
+            phase = match next {
+                Some(next) => {
+                    let sleep = next.saturating_duration_since(Instant::now());
                     let woken = self.changed.wait_timeout(phase, sleep);
                     woken.unwrap_or_else(PoisonError::into_inner).0
                 }
@@ -332,13 +391,19 @@ impl Slot {
     }
 
     /// Waits for the process to end and says how it did.
-    fn see_off(&self, process: &Arc<Process>, last: &Ending) {
+    fn see_off(&self, process: &Arc<Process>, last: Ending) {
         while !process.wait(None) {
             // Windows did not wait. It has not ended for that.
             std::thread::sleep(PORT_POLL);
         }
+        (self.shared.on_step)(Step::Ended);
         // Nothing is ever sent: this ends when both readers have let go.
         let _ = last.drained.recv_timeout(DRAIN_LIMIT);
+        last.over.store(true, Ordering::SeqCst);
+        last.commands.end();
+        for thread in &last.threads {
+            end_io(thread);
+        }
         let code = process.exit_code();
         let report = newest_report(&last.dir, last.after);
 
@@ -382,35 +447,56 @@ impl Slot {
 struct Ending {
     /// Breaks off when all it printed has been read.
     drained: mpsc::Receiver<()>,
+    /// Tells the readers that what still comes is not from the server.
+    over: Arc<AtomicBool>,
+    commands: Arc<Commands>,
+    /// Those that read and write the pipes.
+    threads: Vec<JoinHandle<()>>,
     dir: PathBuf,
     /// When it was started.
     after: SystemTime,
 }
 
-/// A server that is about to be started. Dropping it makes the server idle again,
+/// A server that is about to be started, and is so for everyone from the moment
+/// this is made. Dropping it makes the server idle again,
 /// unless it was launched.
 pub(super) struct Preparation {
     slot: Arc<Slot>,
+    /// What keeps the server, once the store gave it.
     reservation: Option<Reservation<Arc<Store>>>,
+    launched: bool,
     /// Cancelled by stopping or killing the server.
     pub(super) cancel: CancellationToken,
     over: CancellationToken,
 }
 
 impl Preparation {
-    pub(super) fn new(slot: Arc<Slot>, reservation: Reservation<Arc<Store>>) -> Preparation {
-        let preparation = Preparation {
+    /// Fails if the server runs or is about to.
+    pub(super) fn new(slot: Arc<Slot>) -> Result<Preparation> {
+        let (cancel, over) = (CancellationToken::new(), CancellationToken::new());
+        let mut phase = slot.lock();
+        if !matches!(*phase, Phase::Idle) {
+            return Err(Error::AlreadyRunning(slot.id.clone()));
+        }
+        *phase = Phase::Preparing {
+            cancel: cancel.clone(),
+            over: over.clone(),
+        };
+        drop(phase);
+        Ok(Preparation {
             slot,
-            reservation: Some(reservation),
-            cancel: CancellationToken::new(),
-            over: CancellationToken::new(),
-        };
-        // The one before, if any, gave its reservation back under this lock.
-        *preparation.slot.lock() = Phase::Preparing {
-            cancel: preparation.cancel.clone(),
-            over: preparation.over.clone(),
-        };
-        preparation
+            reservation: None,
+            launched: false,
+            cancel,
+            over,
+        })
+    }
+
+    /// Asks the store for the server and keeps it until it has ended.
+    pub(super) fn reserve(&mut self, store: &Arc<Store>) -> Result<Server> {
+        let (server, reservation) = store.reserve_run(&self.slot.id)?;
+        self.reservation = Some(reservation);
+        Ok(server)
     }
 
     /// Starts the server's process, which `command` describes, in `dir`. It will
@@ -425,67 +511,76 @@ impl Preparation {
         let slot = &self.slot;
         let id = &slot.id;
         let ended = CancellationToken::new();
-        let (commands, typed) = mpsc::channel();
+        let commands = Arc::new(Commands::default());
+        let over = Arc::new(AtomicBool::new(false));
         let (reading, drained) = mpsc::channel::<()>();
 
         // All that can fail comes before the process, which nothing here may end.
-        let writer = waiting(id, move |stdin| pass_on(stdin, &typed))?;
-        let read = |reading: mpsc::Sender<()>| {
-            let (slot, ended) = (slot.clone(), ended.clone());
-            waiting(id, move |(pipe, process): (Box<dyn Read + Send>, _)| {
-                slot.read(pipe, &process, &ended);
-                drop(reading);
-            })
-        };
-        let out = read(reading.clone())?;
-        let err = read(reading)?;
-        let timer = slot.clone();
-        let timer = waiting(id, move |process| timer.keep_time(&process, address))?;
-        let watcher = slot.clone();
-        let watcher = waiting(id, move |(process, last)| watcher.see_off(&process, &last))?;
-
+        // These pipes are read and written without `OVERLAPPED`, so that it can be
+        // broken off.
+        let (stdin, keyboard) = std::io::pipe().map_err(process_error)?;
+        let (screen, stdout) = std::io::pipe().map_err(process_error)?;
+        let (errors, stderr) = std::io::pipe().map_err(process_error)?;
         // Without a job: the server goes on, and can save, if this app dies.
         command
             .current_dir(dir)
             .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdin(stdin)
+            .stdout(stdout)
+            .stderr(stderr);
+        let typed = commands.clone();
+        let (writer, writing) = waiting(id, move |pipe: PipeWriter| typed.write_to(pipe))?;
+        let read = |reading: mpsc::Sender<()>| {
+            let (slot, over) = (slot.clone(), over.clone());
+            waiting(id, move |(pipe, process): (PipeReader, _)| {
+                slot.read(pipe, &process, &over);
+                drop(reading);
+            })
+        };
+        let (out, reading_out) = read(reading.clone())?;
+        let (err, reading_err) = read(reading)?;
+        let timer = slot.clone();
+        let (timer, _) = waiting(id, move |process| timer.keep_time(&process, address))?;
+        let watcher = slot.clone();
+        let (watcher, _) = waiting(id, move |(process, last)| watcher.see_off(&process, last))?;
+        // No server runs that a later start of the app could not find.
+        slot.shared.records.save()?;
+
+        (slot.shared.on_step)(Step::Launching);
         let mut phase = slot.lock();
         if self.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
         slot.console.begin();
         let now = SystemTime::now();
-        let mut child = command.spawn().map_err(process_error)?;
+        let child = command.spawn().map_err(process_error)?;
+        // With it go our copies of the server's ends of the pipes.
+        drop(command);
 
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
         let process = Arc::new(Process::from(child));
-        let record = match Record::of(id, &process) {
-            Ok(record) => {
-                slot.shared.records.add(record.clone());
-                Some(record)
-            }
-            Err(error) => {
-                tracing::warn!(server = %id, kind = %error.kind(), "cannot record a server");
-                None
-            }
-        };
+        let record = Record::of(id, dir, &process);
+        let record = record.inspect_err(|error| {
+            // Does not happen with the handle of a process of our own.
+            tracing::warn!(server = %id, kind = %error.kind(), "cannot record a server");
+        });
+        let record = record.ok();
+        let mut recorded = true;
+        if let Some(record) = &record
+            && let Err(error) = slot.shared.records.add(record.clone())
+        {
+            warn(&error, "cannot record a server yet");
+            recorded = false;
+        }
         // The threads are there and wait, so none of these can be refused.
-        if let Some(stdin) = stdin {
-            let _ = writer.send(stdin);
-        }
-        if let Some(pipe) = stdout {
-            let _ = out.send((Box::new(pipe), process.clone()));
-        }
-        if let Some(pipe) = stderr {
-            let _ = err.send((Box::new(pipe), process.clone()));
-        }
+        let _ = writer.send(keyboard);
+        let _ = out.send((screen, process.clone()));
+        let _ = err.send((errors, process.clone()));
         let _ = timer.send(process.clone());
         let last = Ending {
             drained,
+            over,
+            commands: commands.clone(),
+            threads: vec![reading_out, reading_err, writing],
             dir: dir.to_path_buf(),
             after: record.as_ref().map_or(now, |record| time(record.started)),
         };
@@ -494,6 +589,7 @@ impl Preparation {
         *phase = Phase::Live(Live {
             process,
             record,
+            recorded,
             commands,
             ended,
             asked: None,
@@ -502,6 +598,7 @@ impl Preparation {
             ignore_low_memory,
             _reservation: self.reservation.take(),
         });
+        self.launched = true;
         slot.set(RunState::Starting {
             since: SystemTime::now(),
         });
@@ -511,11 +608,10 @@ impl Preparation {
 
 impl Drop for Preparation {
     fn drop(&mut self) {
-        // Not there any more if the server was launched.
-        if let Some(reservation) = self.reservation.take() {
+        if !self.launched {
             let mut phase = self.slot.lock();
             self.slot.shared.release(&self.slot.id);
-            drop(reservation);
+            drop(self.reservation.take());
             *phase = Phase::Idle;
             if self.cancel.is_cancelled() {
                 self.slot.set(RunState::Stopped);
@@ -530,9 +626,9 @@ impl Drop for Preparation {
 fn waiting<T: Send + 'static>(
     id: &str,
     work: impl FnOnce(T) + Send + 'static,
-) -> Result<mpsc::Sender<T>> {
+) -> Result<(mpsc::Sender<T>, JoinHandle<()>)> {
     let (give, take) = mpsc::channel();
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name(format!("server {id}"))
         .spawn(move || {
             if let Ok(what) = take.recv() {
@@ -540,31 +636,27 @@ fn waiting<T: Send + 'static>(
             }
         })
         .map_err(process_error)?;
-    Ok(give)
-}
-
-/// Writes what is typed to the server until it has ended.
-fn pass_on(mut stdin: ChildStdin, typed: &mpsc::Receiver<String>) {
-    for mut line in typed {
-        line.push('\n');
-        if stdin.write_all(line.as_bytes()).is_err() {
-            break;
-        }
-    }
+    Ok((give, thread))
 }
 
 fn is_of(phase: &Phase, process: &Arc<Process>) -> bool {
     matches!(phase, Phase::Live(live) if Arc::ptr_eq(&live.process, process))
 }
 
-/// Whether something listens at the port of a server.
-fn answers(address: SocketAddr) -> bool {
-    let ip = match address.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
-        IpAddr::V6(ip) if ip.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
-        ip => ip,
-    };
-    TcpStream::connect_timeout(&(ip, address.port()).into(), PORT_LIMIT).is_ok()
+/// Ends a thread that may be held up by a pipe someone else keeps open. What it
+/// works on has to be marked as over.
+fn end_io(thread: &JoinHandle<()>) {
+    let start = Instant::now();
+    while !thread.is_finished() {
+        if start.elapsed() > END_LIMIT {
+            tracing::warn!("a thread of a server that ended does not end");
+            break;
+        }
+        // It may be between two reads just now, so once need not be enough.
+        // SAFETY: the handle is open.
+        unsafe { CancelSynchronousIo(thread.as_raw_handle()) };
+        std::thread::sleep(END_POLL);
+    }
 }
 
 /// The crash report written last, if that was after `after`.
