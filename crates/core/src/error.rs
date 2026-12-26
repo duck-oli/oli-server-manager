@@ -37,6 +37,27 @@ pub enum Error {
     /// The folder could not be moved to the Recycle Bin.
     #[error("cannot move {path} to the Recycle Bin: {reason}")]
     Trash { path: PathBuf, reason: String },
+    /// The server on the other side could not be reached, or the answer broke off.
+    #[error("cannot reach the server")]
+    Offline,
+    /// The server answered with a status that is not a success.
+    #[error("the server answered with status {0}")]
+    HttpStatus(u16),
+    /// The request could not be made at all, such as for a malformed URL.
+    #[error("cannot make the request: {0}")]
+    Request(String),
+    /// A downloaded file is not the one that was promised.
+    #[error("{file} does not match its checksum or size")]
+    HashMismatch { file: String },
+    /// The disk has no room left.
+    #[error("the disk is full")]
+    DiskFull {
+        /// Size of the file that did not fit, when known.
+        need: Option<u64>,
+    },
+    /// The user stopped the operation.
+    #[error("cancelled")]
+    Cancelled,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
