@@ -1,0 +1,286 @@
+<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>구동기 시안 2</title><style>@import url('https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css');
+@import url('https://cdn.jsdelivr.net/gh/joungkyun/font-d2coding/d2coding.css');
+body{margin:0;background:var(--background,#fff);color:var(--foreground,#171717)}
+.mk{color-scheme:dark;--rail:#27282c;--nav:#1b1c1f;--main:#101113;--card:#1e1f23;--raised:#313238;--over:#3d3e45;
+--text:#f3f3f4;--dim:#a0a1a8;--faint:#7c7d85;--accent:#3d5ff0;--bar:#5b7bff;--run:#7fdb92;--wait:#f0b45a;--fail:#ff8a80;
+font:400 14px/1.5 Pretendard,sans-serif;color:var(--text);background:var(--main);border-radius:14px;overflow:hidden;box-sizing:border-box}
+.mk *{box-sizing:border-box}.mk button,.mk input,.mk textarea,.mk select{font:inherit;color:inherit}
+.mk button{cursor:pointer;border:0;background:none;padding:0}
+.mk :focus-visible{outline:2px solid var(--bar);outline-offset:2px}
+.ic{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;flex:none;display:block}
+.mk .btn{height:36px;padding:0 14px;border-radius:9px;background:var(--raised);font-weight:500;white-space:nowrap;display:inline-flex;align-items:center;justify-content:center;gap:8px}
+.mk .btn .ic{width:16px;height:16px}.mk .btn:hover{background:var(--over)}
+.mk .btn.main{background:var(--accent);color:#fff;font-weight:600}.mk .btn.main:hover{background:#3352db}
+.mk .btn:disabled{opacity:.45;cursor:default}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--faint);flex:none}
+.dot.run{background:var(--run)}.dot.wait{background:var(--wait)}
+.mk .mono{font-family:'D2 coding',D2Coding,Consolas,monospace;font-size:13px}
+.mk .field{height:36px;border-radius:9px;border:0;background:var(--main);padding:0 12px;width:100%}
+.mk .field:hover{background:#17181b}
+.mk input[type=range]{appearance:none;min-width:0;height:6px;border-radius:3px;margin:0;cursor:pointer;background:linear-gradient(to right,var(--bar) var(--p,50%),var(--raised) var(--p,50%))}
+.mk input[type=range]::-webkit-slider-thumb{appearance:none;width:16px;height:16px;border-radius:50%;background:var(--text)}
+.head{width:24px;height:24px;border-radius:6px;flex:none;display:block}
+.dim{color:var(--dim)}[hidden]{display:none!important}
+@media (prefers-reduced-motion:reduce){.mk *{transition:none!important}}
+.tb{height:36px;display:flex;align-items:stretch;font-size:12px;color:var(--dim);user-select:none}
+.tb>span{flex:1;padding-left:16px;align-self:center}
+.mk .tb button{width:46px;display:grid;place-items:center;color:var(--text)}.mk .tb button:hover{background:var(--over)}.mk .tb button.cl:hover{background:#c42b1c;color:#fff}
+.mk .tb button:focus-visible{outline-offset:-2px}
+.cap{width:10px;height:10px;fill:none;stroke:currentColor;stroke-width:1;display:block}
+.desk{width:100%;min-width:968px;height:724px;padding:14px;background:#64757f;border-radius:8px;overflow:hidden;box-sizing:border-box;position:relative}
+.mk.app{display:grid;grid-template-columns:64px 212px minmax(0,1fr);grid-template-rows:36px minmax(0,1fr);height:100%;background:var(--rail);border-radius:8px}
+.desk.max{padding:0}.desk.max .mk.app{border-radius:0}
+.app .tb{grid-column:1/-1}
+.mk.gone{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);padding:20px 22px;background:var(--card);border-radius:14px;width:340px}.gone p{margin:0 0 14px}
+.mk.app.fold{grid-template-columns:64px 64px minmax(0,1fr)}
+.rail{background:var(--rail);padding:8px 0 16px;display:flex;flex-direction:column;align-items:center;gap:12px}
+.mk .srv{width:42px;height:42px;border-radius:12px;font-weight:700;font-size:17px;color:#1b1c1e;position:relative}
+.srv .dot{position:absolute;right:-3px;bottom:-3px;width:10px;height:10px;box-shadow:0 0 0 3px var(--rail)}
+.srv::before{content:"";position:absolute;left:-11px;top:9px;width:4px;height:24px;border-radius:0 4px 4px 0;background:transparent}
+.srv[aria-current=true]::before{background:var(--text)}
+.mk .rb{width:42px;height:42px;border-radius:12px;display:grid;place-items:center;color:var(--dim)}.mk .rb:hover{background:var(--raised);color:var(--text)}
+.rail .end{margin-top:auto}
+.nav{background:var(--nav);border-radius:12px 0 0 0;padding:16px 12px;display:flex;flex-direction:column;gap:3px;min-width:0}
+.nh{display:flex;justify-content:space-between;align-items:center;padding:0 4px 0 10px;margin-bottom:16px;min-height:42px}
+.nh b{display:block;font-weight:600;font-size:16px;line-height:1.3;white-space:nowrap}.nh small{color:var(--dim);font-size:12px;white-space:nowrap}
+.mk .fb{color:var(--dim);width:30px;height:30px;display:grid;place-items:center;border-radius:8px;flex:none}.mk .fb:hover{background:var(--raised);color:var(--text)}
+.mk .ni{display:flex;align-items:center;gap:11px;height:38px;padding:0 10px;border-radius:9px;color:var(--dim);font-weight:500;text-align:left;position:relative;width:100%}
+.mk .ni:hover{color:var(--text);background:#232428}
+.mk .ni[aria-current=page]{background:var(--raised);color:var(--text)}
+.mk .ni[aria-current=page] em:not(.new){background:var(--over)}
+.ni em{margin-left:auto;font-style:normal;font-size:12px;font-weight:600;min-width:22px;text-align:center;padding:1px 6px;border-radius:6px;background:var(--raised);color:var(--text)}
+.ni em.new{background:var(--accent);color:#fff}
+.nav hr{border:0;height:14px;margin:0}
+.fold .nh>div,.fold .ni span{display:none}.fold .nh{padding:0;justify-content:center}.fold .ni{justify-content:center;padding:0}
+.fold .ni em{position:absolute;top:6px;right:7px;width:8px;height:8px;min-width:0;padding:0;font-size:0;border-radius:50%;background:var(--faint)}.fold .ni em.new{background:var(--bar)}
+main{background:var(--main);padding:20px 24px 24px;min-width:0;display:flex;flex-direction:column;overflow:auto}
+header{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:18px}
+h1{font-size:24px;font-weight:700;line-height:1.3;margin:0;letter-spacing:-.02em}
+.acts,.chips{display:flex;gap:8px;align-items:center}.ttl{display:flex;gap:14px;align-items:center}
+.chip{display:inline-flex;align-items:center;gap:8px;height:28px;padding:0 10px;border-radius:8px;background:var(--card);font-size:13px;white-space:nowrap}
+.card{background:var(--card);border-radius:14px;min-width:0}
+.ct{padding:14px 18px 8px}.ch{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}
+.seg{display:inline-flex;padding:3px;border-radius:10px;background:var(--main);gap:2px}
+.mk .seg button{height:28px;padding:0 12px;border-radius:7px;color:var(--dim);font-weight:500}
+.mk .seg button[aria-pressed=true]{background:var(--raised);color:var(--text)}
+.val{font-size:20px;font-weight:600;font-variant-numeric:tabular-nums;letter-spacing:-.01em}.val small{font-size:13px;font-weight:400;color:var(--dim);margin-left:8px;letter-spacing:0}
+.plot{position:relative;height:96px}.plot svg{display:block;width:100%;height:100%;overflow:visible}
+.plot path{vector-effect:non-scaling-stroke}.plot .pt{position:absolute;width:9px;height:9px;border-radius:50%;background:var(--text);transform:translate(-50%,-50%);pointer-events:none}
+.plot .ln{position:absolute;top:0;bottom:0;width:1px;background:var(--over);pointer-events:none}
+.ev{position:relative;height:28px;font-size:12px;color:var(--dim);margin-top:6px}
+.ev span{position:absolute;top:5px;white-space:nowrap}.ev span::before{content:"";position:absolute;left:1px;top:-9px;width:7px;height:7px;border-radius:50%;background:var(--dim)}
+.two{display:grid;grid-template-columns:minmax(0,1fr) 196px;gap:14px;margin-top:14px;flex:1;min-height:0}
+.con{display:flex;flex-direction:column;min-height:250px;overflow:hidden}
+.log{flex:1;overflow:auto;padding:14px 18px;line-height:1.7;overflow-wrap:anywhere;min-height:0}
+.log time{color:var(--faint);margin-right:10px}.log .w{color:var(--wait)}
+.con form{display:flex;margin:0 10px 10px;gap:0;border-radius:10px;background:var(--main);padding:4px 4px 4px 12px}
+.con form:focus-within{background:#0a0b0c}.mk .con input{flex:1;min-width:0;background:none;border:0;outline:0}.con input::placeholder{color:var(--faint)}
+.mk .send{width:32px;height:32px;border-radius:7px;background:var(--raised);display:grid;place-items:center}
+.ppl{padding:14px 16px}.ppl h2{font-size:14px;font-weight:600;margin:0}.ph{display:flex;justify-content:space-between}
+.pbar{height:6px;border-radius:3px;background:var(--raised);overflow:hidden}.pbar i{display:block;height:100%;width:0;border-radius:3px;background:var(--bar);transition:width .12s linear}
+.ppl .pbar{margin:10px 0 14px}
+.ppl ul{list-style:none;margin:0;padding:0}.ppl li{display:flex;gap:10px;align-items:center;padding:5px 0}
+.rows{padding:4px 18px}.row{display:grid;grid-template-columns:minmax(0,1fr) 270px;gap:24px;align-items:center;min-height:60px}
+.row label{font-weight:500}.row small{display:block;color:var(--dim);font-size:12px;font-weight:400}.mk .num{width:96px}
+.rng{display:flex;gap:12px;align-items:center}.rng input{flex:1}.rng output{width:54px;text-align:right;font-variant-numeric:tabular-nums}
+.mk .sw{appearance:none;width:40px;height:24px;border-radius:12px;background:var(--raised);margin:0;position:relative;cursor:pointer}
+.sw::after{content:"";position:absolute;left:4px;top:4px;width:16px;height:16px;border-radius:50%;background:var(--dim);transition:transform .12s}
+.mk .sw:checked{background:var(--accent)}.sw:checked::after{transform:translateX(16px);background:#fff}
+.save{display:flex;justify-content:space-between;align-items:center;margin-top:16px}
+#now{display:flex;flex-direction:column;flex:1;min-height:0}
+.later{color:var(--dim)}
+.mk .field:focus{outline:0;background:#0a0b0c}
+.mk .rb{position:relative}.rail .end{margin-top:auto}.rb .ring{position:absolute;inset:2px;width:38px;height:38px;transform:rotate(-90deg);fill:none;stroke-width:2.5}
+.ring .t{stroke:var(--over)}.ring .p{stroke:var(--bar);stroke-linecap:round;transition:stroke-dashoffset .12s linear}
+.mk .rb.busy{color:var(--text)}.mk .rb[aria-pressed=true],.mk .rb[aria-expanded=true]{background:var(--raised);color:var(--text)}.rb.done::after{content:"";position:absolute;right:4px;top:4px;width:8px;height:8px;border-radius:50%;background:var(--bar)}
+.pop{position:absolute;left:74px;bottom:18px;width:330px;background:var(--raised);border-radius:14px;padding:16px;z-index:5}
+.pop h2{font-size:14px;font-weight:600;margin:0 0 6px}.dl{padding:10px 0}.dl div{display:flex;justify-content:space-between;gap:10px;align-items:center}.dl b{font-weight:500}.dl small{color:var(--text);opacity:.75;font-size:12px}
+.dl .pbar{background:#1b1c1f;margin:7px 0 0;display:block}.mk .x{width:26px;height:26px;border-radius:7px;display:grid;place-items:center;flex:none}.mk .x:hover{background:var(--over)}.x .ic{width:15px;height:15px}
+.app.solo .nav{display:none}.app.solo .srv[aria-current=true]::before{background:transparent}.app.solo main{grid-column:2/-1}
+.perf{display:grid;grid-template-columns:1fr 1fr;gap:14px}.pc{padding:14px 18px 16px}.pc h2{font-size:14px;font-weight:600;margin:0;display:flex;justify-content:space-between}.pc h2 span{font-weight:400;font-size:12px;color:var(--dim)}
+.pc .big{font-size:20px;font-weight:600;letter-spacing:-.01em;margin:2px 0 8px;display:flex;gap:18px}.pc .big small{font-size:12px;font-weight:400;color:var(--dim);margin-right:6px}
+.pc svg{display:block;width:100%;height:104px;overflow:visible}.pc path{vector-effect:non-scaling-stroke}.pc p{margin:10px 0 0;font-size:12px;color:var(--dim)}.k{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:var(--bar)}.k.b{background:var(--dim)}
+.ftabs{display:flex;gap:4px;margin-bottom:14px;align-items:center}.mk .ftabs button{height:34px;padding:0 13px;border-radius:9px;color:var(--dim);font-weight:500;white-space:nowrap}.mk .ftabs button:hover{color:var(--text)}.mk .ftabs button[aria-selected=true]{background:var(--raised);color:var(--text)}
+.ftabs .sr{margin-left:auto;width:190px;position:relative}.ftabs .sr .ic{position:absolute;left:11px;top:10px;width:16px;height:16px;color:var(--dim)}.mk .ftabs .field{padding-left:35px;background:var(--card)}
+.grp{font-size:12px;color:var(--dim);margin:14px 0 2px;padding-top:4px}.row small{line-height:1.45;margin-top:1px}.rows.sc{max-height:398px;overflow:auto}
+.opt{display:grid;gap:8px}.mk .opt button{display:flex;gap:12px;align-items:flex-start;text-align:left;padding:11px 14px;border-radius:10px;background:var(--main)}.mk .opt button[aria-checked=true]{background:var(--raised)}
+.opt i{width:16px;height:16px;border-radius:50%;background:var(--raised);flex:none;margin-top:3px;display:grid;place-items:center}.opt [aria-checked=true] i{background:var(--accent)}.opt [aria-checked=true] i::after{content:"";width:6px;height:6px;border-radius:50%;background:#fff}
+.opt b{font-weight:500;display:block}.opt small{color:var(--dim);font-size:12px}.as{padding:16px 18px;margin-bottom:14px}.as h2{font-size:14px;font-weight:600;margin:0 0 10px}.pth{display:flex;gap:8px;align-items:center}.pth .field{display:flex;align-items:center}
+
+.seg4{display:flex;gap:2px;height:10px;border-radius:5px;overflow:hidden;margin:18px 0 12px}.seg4 i{display:block}.sz{display:grid;grid-template-columns:1fr auto;gap:5px 12px;font-size:13px}.sz span:nth-child(even){text-align:right;color:var(--dim);font-variant-numeric:tabular-nums}.sz .k{margin-right:8px}
+.fbar{display:flex;align-items:center;gap:8px;margin-bottom:12px}.crumb{display:flex;gap:2px;align-items:center;font-weight:500;min-width:0;margin-right:auto}.mk .crumb button{padding:4px 8px;border-radius:7px;color:var(--dim);font-weight:500;white-space:nowrap}.mk .crumb button:hover{background:var(--card);color:var(--text)}.mk .crumb button:last-child{color:var(--text)}.crumb i{color:var(--faint);font-style:normal}
+.fl{padding:6px;flex:1;overflow:auto}.mk .fr{display:grid;grid-template-columns:20px minmax(0,1fr) 90px 130px 72px;gap:12px;align-items:center;height:40px;padding:0 12px;border-radius:9px;width:100%;text-align:left}.fr:hover,.fr:focus-within{background:#26272c}.fr .ic{color:var(--dim)}.fr .n{display:flex;gap:10px;align-items:center;min-width:0}.mk .fr .n button{font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.fr small{font-size:12px;color:var(--dim)}.fr .m{color:var(--dim);font-size:13px;font-variant-numeric:tabular-nums}
+.fr .a{display:flex;gap:2px;justify-content:flex-end;opacity:0}.fr:hover .a,.fr:focus-within .a{opacity:1}.mk .fr .a button{width:30px;height:30px;border-radius:7px;display:grid;place-items:center}.mk .fr .a button:hover{background:var(--over)}.mk .fr .a button:disabled{opacity:.35;cursor:default}.fr .a .ic{width:15px;height:15px}
+#files{display:flex;flex-direction:column;flex:1;min-height:0}.ed{display:flex;flex-direction:column;flex:1;min-height:0}.mk .ed textarea{flex:1;background:var(--card);border:0;border-radius:14px;padding:16px 18px;resize:none;line-height:1.7;outline:0}
+.toast{position:absolute;left:50%;bottom:26px;transform:translateX(-50%);background:var(--raised);border-radius:11px;padding:9px 10px 9px 16px;display:flex;gap:14px;align-items:center;z-index:6;white-space:nowrap}.mk .toast button{padding:4px 10px;border-radius:7px;background:var(--over);font-weight:500}
+</style></head><body><svg hidden><symbol id="file-text" viewBox="0 0 24 24">   <path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z" />   <path d="M14 2v5a1 1 0 0 0 1 1h5" />   <path d="M10 9H8" />   <path d="M16 13H8" />   <path d="M16 17H8" /> </symbol>
+<symbol id="file" viewBox="0 0 24 24">   <path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z" />   <path d="M14 2v5a1 1 0 0 0 1 1h5" /> </symbol>
+<symbol id="folder-plus" viewBox="0 0 24 24">   <path d="M12 10v6" />   <path d="M9 13h6" />   <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /> </symbol>
+<symbol id="folder" viewBox="0 0 24 24">   <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /> </symbol>
+<symbol id="pencil" viewBox="0 0 24 24">   <path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z" />   <path d="m15 5 4 4" /> </symbol>
+<symbol id="trash" viewBox="0 0 24 24">   <path d="M10 11v6" />   <path d="M14 11v6" />   <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />   <path d="M3 6h18" />   <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /> </symbol>
+<symbol id="upload" viewBox="0 0 24 24">   <path d="M12 3v12" />   <path d="m17 8-5-5-5 5" />   <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /> </symbol>
+<symbol id="activity" viewBox="0 0 24 24">   <path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2" /> </symbol>
+<symbol id="download" viewBox="0 0 24 24">   <path d="M12 15V3" />   <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />   <path d="m7 10 5 5 5-5" /> </symbol>
+<symbol id="folder-open" viewBox="0 0 24 24">   <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" /> </symbol>
+<symbol id="search" viewBox="0 0 24 24">   <path d="m21 21-4.34-4.34" />   <circle cx="11" cy="11" r="8" /> </symbol>
+<symbol id="check" viewBox="0 0 24 24">   <path d="M20 6 9 17l-5-5" /> </symbol>
+<symbol id="layout-dashboard" viewBox="0 0 24 24">   <rect width="7" height="9" x="3" y="3" rx="1" />   <rect width="7" height="5" x="14" y="3" rx="1" />   <rect width="7" height="9" x="14" y="12" rx="1" />   <rect width="7" height="5" x="3" y="16" rx="1" /> </symbol>
+<symbol id="sliders-horizontal" viewBox="0 0 24 24">   <path d="M10 5H3" />   <path d="M12 19H3" />   <path d="M14 3v4" />   <path d="M16 17v4" />   <path d="M21 12h-9" />   <path d="M21 19h-5" />   <path d="M21 5h-7" />   <path d="M8 10v4" />   <path d="M8 12H3" /> </symbol>
+<symbol id="package" viewBox="0 0 24 24">   <path d="M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z" />   <path d="M12 22V12" />   <polyline points="3.29 7 12 12 20.71 7" />   <path d="m7.5 4.27 9 5.15" /> </symbol>
+<symbol id="archive" viewBox="0 0 24 24">   <rect width="20" height="5" x="2" y="3" rx="1" />   <path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" />   <path d="M10 12h4" /> </symbol>
+<symbol id="calendar-clock" viewBox="0 0 24 24">   <path d="M16 2v3" />   <path d="M17 15.5v1.7l1 .625" />   <path d="M21 8.936V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h3.935" />   <path d="M3 9h9.873" />   <path d="M8 2v3" />   <circle cx="17" cy="17" r="5" /> </symbol>
+<symbol id="globe" viewBox="0 0 24 24">   <circle cx="12" cy="12" r="10" />   <path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" />   <path d="M2 12h20" /> </symbol>
+<symbol id="plus" viewBox="0 0 24 24">   <path d="M5 12h14" />   <path d="M12 5v14" /> </symbol>
+<symbol id="panel-left" viewBox="0 0 24 24">   <rect width="18" height="18" x="3" y="3" rx="2" />   <path d="M9 3v18" /> </symbol>
+<symbol id="copy" viewBox="0 0 24 24">   <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />   <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" /> </symbol>
+<symbol id="rotate-cw" viewBox="0 0 24 24">   <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" />   <path d="M21 3v5h-5" /> </symbol>
+<symbol id="power" viewBox="0 0 24 24">   <path d="M12 2v10" />   <path d="M18.4 6.6a9 9 0 1 1-12.77.04" /> </symbol>
+<symbol id="chevron-down" viewBox="0 0 24 24">   <path d="m6 9 6 6 6-6" /> </symbol>
+<symbol id="settings" viewBox="0 0 24 24">   <path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915" />   <circle cx="12" cy="12" r="3" /> </symbol>
+<symbol id="x" viewBox="0 0 24 24">   <path d="M18 6 6 18" />   <path d="m6 6 12 12" /> </symbol>
+<symbol id="users" viewBox="0 0 24 24">   <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />   <path d="M16 3.128a4 4 0 0 1 0 7.744" />   <path d="M22 21v-2a4 4 0 0 0-3-3.87" />   <circle cx="9" cy="7" r="4" /> </symbol>
+<symbol id="play" viewBox="0 0 24 24">   <path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z" /> </symbol>
+<symbol id="log-out" viewBox="0 0 24 24">   <path d="m16 17 5-5-5-5" />   <path d="M21 12H9" />   <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /> </symbol>
+<symbol id="arrow-up" viewBox="0 0 24 24">   <path d="m5 12 7-7 7 7" />   <path d="M12 19V5" /> </symbol>
+</svg><div id="fit"><div class="desk" id="desk"><div class="mk app" id="app">
+<div class="tb" id="tb"><span>서버 구동기</span><button id="wmin" title="최소화" aria-label="최소화"><svg class="cap" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5.5h10"/></svg></button><button id="wmax" title="최대화" aria-label="최대화"><svg class="cap" viewBox="0 0 10 10" aria-hidden="true"><rect x=".5" y=".5" width="9" height="9" rx="1"/></svg></button><button class="cl" id="wcl" title="닫기" aria-label="닫기"><svg class="cap" viewBox="0 0 10 10" aria-hidden="true"><path d="M.5.5l9 9M9.5.5l-9 9"/></svg></button></div>
+<nav class="rail" aria-label="서버 목록">
+  <button class="srv" style="background:#f5e08e" aria-current="true" title="참나무 마을, 켜짐">참<i class="dot run" id="rd"></i></button>
+  <button class="srv" style="background:#b9c9ff" title="모드 실험실, 꺼짐">모<i class="dot"></i></button>
+  <button class="srv" style="background:#f3b8a5" title="건축 서버, 꺼짐">건<i class="dot"></i></button>
+  <button class="rb" title="서버 추가" aria-label="서버 추가"><svg class="ic" aria-hidden="true"><use href="#plus"/></svg></button>
+  <button class="rb end busy" id="dlb" title="받는 중, 62%" aria-label="다운로드" aria-expanded="false"><svg class="ring" viewBox="0 0 38 38"><circle class="t" cx="19" cy="19" r="17"/><circle class="p" id="ring" cx="19" cy="19" r="17" pathLength="100" stroke-dasharray="100" stroke-dashoffset="38"/></svg><svg class="ic" aria-hidden="true"><use href="#download"/></svg></button>
+  <button class="rb" id="gear" title="구동기 설정" aria-label="구동기 설정" aria-pressed="false"><svg class="ic" aria-hidden="true"><use href="#settings"/></svg></button>
+</nav>
+<nav class="nav" aria-label="참나무 마을 메뉴">
+  <div class="nh"><div><b>참나무 마을</b><small>Paper 26.4.1</small></div><button class="fb" id="fold" title="메뉴 접기" aria-label="메뉴 접기"><svg class="ic" aria-hidden="true"><use href="#panel-left"/></svg></button></div>
+  <button class="ni" aria-current="page" data-t="now" title="현황"><svg class="ic" aria-hidden="true"><use href="#layout-dashboard"/></svg><span>현황</span></button>
+  <button class="ni" data-t="perf" title="성능"><svg class="ic" aria-hidden="true"><use href="#activity"/></svg><span>성능</span></button>
+  <button class="ni" data-t="files" title="파일"><svg class="ic" aria-hidden="true"><use href="#folder"/></svg><span>파일</span></button>
+  <button class="ni" data-t="set" title="설정"><svg class="ic" aria-hidden="true"><use href="#sliders-horizontal"/></svg><span>설정</span></button>
+  <hr>
+  <button class="ni" data-t="con" data-n="3단계" title="콘텐츠"><svg class="ic" aria-hidden="true"><use href="#package"/></svg><span>콘텐츠</span><em class="new" title="업데이트 3개">3</em></button>
+  <button class="ni" data-t="bak" data-n="2단계" title="백업"><svg class="ic" aria-hidden="true"><use href="#archive"/></svg><span>백업</span></button>
+  <button class="ni" data-t="sch" data-n="2단계" title="예약"><svg class="ic" aria-hidden="true"><use href="#calendar-clock"/></svg><span>예약</span><em title="예약 2개">2</em></button>
+  <button class="ni" data-t="net" data-n="4단계" title="연결"><svg class="ic" aria-hidden="true"><use href="#globe"/></svg><span>연결</span></button>
+</nav>
+<main>
+  <header><div class="ttl"><h1 id="h">현황</h1><span class="chip"><i class="dot run" id="hd"></i><span id="stxt">켜짐, 3시간 12분째</span></span></div>
+  <div class="acts"><button class="btn" id="cp"><svg class="ic" aria-hidden="true"><use href="#copy"/></svg><span>주소 복사</span></button><button class="btn" id="re"><svg class="ic" aria-hidden="true"><use href="#rotate-cw"/></svg>다시 시작</button><button class="btn" id="pw"><svg class="ic" aria-hidden="true"><use href="#power"/></svg><span>끄기</span></button></div></header>
+  <section id="now">
+    <div class="card ct"><div class="ch"><div class="val"><span id="v">23%</span><small id="vt">최근 1시간</small></div><div class="seg"><button aria-pressed="true" data-m="cpu">CPU</button><button aria-pressed="false" data-m="mem">메모리</button></div></div>
+      <div class="plot" id="plot" role="img" aria-label="최근 1시간 사용량"></div><div class="ev" id="ev"></div></div>
+    <div class="two">
+      <div class="card con"><div class="log mono" id="log"></div><form id="cf"><input class="mono" id="ci" aria-label="서버 명령어" placeholder="명령어 입력 (예: say 안녕하세요)"><button class="send" aria-label="보내기"><svg class="ic" aria-hidden="true"><use href="#arrow-up"/></svg></button></form></div>
+      <aside class="card ppl"><div class="ph"><h2>접속자</h2><span class="dim" id="pc">4 / 20</span></div><div class="pbar"><i id="tk"></i></div><ul id="pl"></ul></aside>
+    </div>
+  </section>
+  <section id="perf" hidden><div class="perf">
+<div class="card pc"><h2>CPU<span>최근 1시간</span></h2><div class="big"><span>23%</span></div><svg id="g1" viewBox="0 0 1000 100" preserveAspectRatio="none" role="img" aria-label="CPU 최근 1시간"></svg><p>가장 높았을 때 92%, 19분 전</p></div>
+<div class="card pc"><h2>메모리<span>최근 1시간</span></h2><div class="big"><span>4.1 / 8 GB</span></div><svg id="g2" viewBox="0 0 1000 100" preserveAspectRatio="none" role="img" aria-label="메모리 최근 1시간"></svg><p>이 PC에는 5.2 GB가 남아 있습니다</p></div>
+<div class="card pc"><h2>디스크<span>서버 폴더 크기</span></h2><div class="big"><span>2.4 GB</span></div><div class="seg4" role="img" aria-label="월드 1.9 GB, 서버 파일 310 MB, 플러그인 120 MB, 기록 85 MB"><i style="width:79%;background:#5b7bff"></i><i style="width:13%;background:#8fa3f5"></i><i style="width:5%;background:#a0a1a8"></i><i style="width:3%;background:#62646d"></i></div><div class="sz"><span><i class="k" style="background:#5b7bff"></i>월드</span><span>1.9 GB</span><span><i class="k" style="background:#8fa3f5"></i>서버 파일</span><span>310 MB</span><span><i class="k" style="background:#a0a1a8"></i>플러그인</span><span>120 MB</span><span><i class="k" style="background:#62646d"></i>기록</span><span>85 MB</span></div><p>드라이브에 212 GB가 남아 있습니다</p></div>
+<div class="card pc"><h2>네트워크<span>이 서버</span></h2><div class="big"><span><small><i class="k"></i>보내기</small>640 KB/s</span><span><small><i class="k b"></i>받기</small>85 KB/s</span></div><svg id="g4" viewBox="0 0 1000 100" preserveAspectRatio="none" role="img" aria-label="네트워크 최근 1시간"></svg><p>켠 뒤로 보낸 양 1.8 GB, 받은 양 240 MB</p></div>
+</div></section>
+  <section id="app-set" hidden>
+    <div class="card as"><h2>창을 닫을 때</h2><div class="opt" role="radiogroup" aria-label="창을 닫을 때" id="cb"><button role="radio" aria-checked="true"><i></i><span><b>백그라운드에서 계속 실행</b><small>창만 닫히고 서버는 계속 켜져 있습니다</small></span></button><button role="radio" aria-checked="false"><i></i><span><b>서버도 함께 끄기</b><small>월드를 저장하고 서버를 모두 끈 뒤 구동기를 끝냅니다</small></span></button></div></div>
+    <div class="card as"><h2>Java</h2><div class="opt" role="radiogroup" aria-label="Java"><button role="radio" aria-checked="true"><i></i><span><b>Mojang</b><small>마인크래프트 공식 런처가 쓰는 Java입니다. 1.16.5 이하 서버는 Adoptium을 씁니다</small></span></button><button role="radio" aria-checked="false"><i></i><span><b>Adoptium</b><small>공개 Java입니다. Java 8 같은 옛 버전에도 최신 보안 수정이 들어 있습니다</small></span></button></div></div>
+    <div class="card as"><h2>새 서버를 만들 폴더</h2><div class="pth"><span class="field mono">C:\Users\me\MinecraftServers</span><button class="btn">바꾸기</button></div></div>
+  </section>
+  <section id="files" hidden>
+    <div id="flist" style="display:contents"><div class="fbar"><nav class="crumb" id="crumb" aria-label="폴더 위치"></nav><button class="btn" id="nf"><svg class="ic" aria-hidden="true"><use href="#folder-plus"/></svg>새 폴더</button><button class="btn"><svg class="ic" aria-hidden="true"><use href="#upload"/></svg>파일 넣기</button><button class="btn"><svg class="ic" aria-hidden="true"><use href="#folder-open"/></svg>탐색기로 열기</button></div><div class="card fl" id="fl"></div></div>
+    <div class="ed" id="fed" hidden><div class="fbar"><nav class="crumb" id="ecr" aria-label="파일 위치"></nav><span class="dim" id="est"></span><button class="btn" id="ecl">닫기</button><button class="btn main" id="esv" disabled>저장</button></div><textarea class="mono" id="etx" spellcheck="false" aria-label="파일 내용"></textarea></div>
+  </section>
+  <section id="set" hidden>
+    <div class="ftabs" role="tablist"><button role="tab" aria-selected="false" data-f="run">서버 실행</button><button role="tab" aria-selected="true" data-f="game" title="server.properties">게임</button><button role="tab" aria-selected="false" data-f="pg" title="config/paper-global.yml">Paper 전체</button><button role="tab" aria-selected="false" data-f="pw" title="config/paper-world-defaults.yml">Paper 월드</button><div class="sr"><svg class="ic" aria-hidden="true"><use href="#search"/></svg><input class="field" aria-label="설정 찾기" placeholder="설정 찾기"></div></div>
+    <div class="card rows sc" data-p="run" hidden><div class="row"><label for="f6">서버 메모리<small>이 PC는 16 GB입니다</small></label><div class="rng"><input id="f6" type="range" min="2" max="12" value="8"><output id="f6o">8 GB</output></div></div><div class="row"><label>Java<small>고르지 않으면 구동기 설정을 따릅니다</small></label><select class="field"><option>자동 (Mojang, Java 25)</option><option>Adoptium</option><option>직접 고르기</option></select></div><div class="row"><label>JVM 옵션</label><input class="field mono" value="-XX:+UseZGC"></div><div class="row"><label>서버 폴더<small>C:\Users\me\MinecraftServers\참나무 마을</small></label><span><button class="btn"><svg class="ic" aria-hidden="true"><use href="#folder-open"/></svg>열기</button></span></div></div>
+    <div class="card rows sc" data-p="pg" hidden><div class="grp">chunk-loading-basic</div><div class="row"><label>player-max-chunk-generate-rate<small>The maximum rate at which chunks will generate for any individual player. Set to -1 to disable this limit.</small></label><input class="field num" value="-1.0"></div><div class="row"><label>player-max-chunk-send-rate<small>The maximum rate in chunks per second that the server will send to any individual player.</small></label><input class="field num" value="75.0"></div><div class="grp">collisions</div><div class="row"><label>enable-player-collisions<small>Sets whether the server should allow players to collide with one another.</small></label><input class="sw" type="checkbox" checked></div><div class="grp">commands</div><div class="row"><label>tab-completion<small>Send tab completions to clients</small></label><input class="sw" type="checkbox" checked></div><div class="grp">misc</div><div class="row"><label>auto-save-interval<small>Ticks between server-wide saves of global data and player data.</small></label><input class="field num" value="6000"></div></div>
+    <div class="card rows sc" data-p="pw" hidden><p class="later" style="padding:14px 0;margin:0">Paper 월드 설정도 같은 모양으로 나옵니다.</p></div>
+    <div class="card rows sc" data-p="game">
+    <div class="row"><label for="f1">서버 소개 문구<small>서버 목록에서 이름 아래에 보입니다</small></label><input class="field" id="f1" value="참나무 마을에 어서 오세요"></div>
+    <div class="row"><label for="f2">난이도</label><select class="field" id="f2"><option>평화로움</option><option>쉬움</option><option selected>보통</option><option>어려움</option></select></div>
+    <div class="row"><label for="f3">최대 인원</label><input class="field num" id="f3" type="number" value="20"></div>
+    <div class="row"><label for="f4">시야 거리<small>높일수록 CPU와 메모리를 더 씁니다</small></label><div class="rng"><input id="f4" type="range" min="3" max="32" value="10"><output id="f4o">10청크</output></div></div>
+    <div class="row"><label for="f5">허용한 사람만 접속<small>화이트리스트</small></label><input class="sw" id="f5" type="checkbox" checked></div>
+    
+    <div class="grp">모든 항목 73개</div><div class="row"><label>빈 서버 쉬기<small>아무도 없을 때 몇 초 뒤 게임 시간을 멈출지 정합니다. -1이면 멈추지 않습니다</small></label><input class="field num" value="-1"></div><div class="row"><label>시작 지점 보호 범위<small>이 범위 안의 블록은 관리자만 바꿀 수 있습니다</small></label><input class="field num" value="16"></div><div class="row"><label>하드코어<small>죽으면 다시 살아날 수 없습니다</small></label><input class="sw" type="checkbox"></div><div class="row"><label>비행 허용</label><input class="sw" type="checkbox"></div></div>
+    <p class="dim" id="more" style="margin:12px 0 0;font-size:12px">서버를 처음 켜면 bukkit.yml과 spigot.yml 탭이 여기에 더 생깁니다.</p>
+    <div class="save"><span class="dim" id="sm">바꾼 항목이 없습니다</span><span class="acts"><button class="btn" id="undo" disabled>되돌리기</button><button class="btn main" id="sv" disabled>저장</button></span></div>
+  </section>
+  <section id="later" hidden><p class="later"></p></section>
+</main><div class="toast" id="toast" role="status" hidden><span></span><button>되돌리기</button></div><div class="pop" id="pop" role="dialog" aria-label="다운로드" hidden><h2>다운로드</h2><div class="dl" id="d1"><div><span><b>겨울 서버</b><br><small id="d1t">Paper 26.4.1 받는 중, 33 / 53 MB</small></span><button class="x" title="취소" aria-label="취소"><svg class="ic" aria-hidden="true"><use href="#x"/></svg></button></div><span class="pbar"><i id="d1b" style="width:62%"></i></span></div><div class="dl"><div><span><b>Java 25</b><br><small>Mojang에서 받았습니다</small></span><svg class="ic" aria-hidden="true"><use href="#check"/></svg></div></div></div></div><div class="mk gone" id="gone" hidden><p></p><button class="btn main">창 다시 열기</button></div></div></div>
+<script>const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
+const fit=()=>{const w=$('#fit').clientWidth;$('#desk').style.zoom=w<968?w/968:1};fit();addEventListener('resize',fit);
+const I={"max":"<svg class=\"cap\" viewBox=\"0 0 10 10\" aria-hidden=\"true\"><rect x=\".5\" y=\".5\" width=\"9\" height=\"9\" rx=\"1\"/></svg>","res":"<svg class=\"cap\" viewBox=\"0 0 10 10\" aria-hidden=\"true\"><path d=\"M2.5 2.5v-1a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-1\"/><rect x=\".5\" y=\"2.5\" width=\"7\" height=\"7\" rx=\"1\"/></svg>"};
+const wmax=()=>{const m=$('#desk').classList.toggle('max'),t=m?'이전 크기로 복원':'최대화';$('#wmax').innerHTML=m?I.res:I.max;$('#wmax').title=t;$('#wmax').setAttribute('aria-label',t)};
+$('#wmax').onclick=wmax;$('#tb').ondblclick=e=>{if(!e.target.closest('button'))wmax()};
+const hide=t=>{$('#app').hidden=true;$('#gone').hidden=false;$('#gone p').textContent=t};
+$('#wmin').onclick=()=>hide('작업 표시줄로 내렸습니다.');
+let stopOnClose=false;$('#wcl').onclick=()=>{if(on&&stopOnClose){off(()=>hide('서버를 저장하고 끈 뒤 구동기를 끝냈습니다.'));return}hide(on?'창만 닫혔습니다. 서버는 계속 켜져 있고, 알림 영역의 아이콘으로 다시 엽니다.':'켜진 서버가 없어 구동기를 끝냈습니다.')};
+$('#gone button').onclick=()=>{$('#app').hidden=false;$('#gone').hidden=true};
+const N=60;let metric='cpu',on=true;
+const cpu=Array.from({length:N},(_,i)=>{let v=15+Math.sin(i/5)*5+((i*7)%5)*2.2;if(i>=8)v+=4;if(i>=20&&i<24)v+=20;if(i>=38&&i<43)v=[58,84,92,80,46][i-38];return v});cpu[59]=23;
+const mem=Array.from({length:N},(_,i)=>38+i/5+((i*3)%7));mem[59]=51;
+const X=i=>i/(N-1)*1000;
+function curve(d){const n=d.length,m=[],s=[];for(let i=0;i<n-1;i++)s.push(d[i+1]-d[i]);m[0]=s[0];m[n-1]=s[n-2];for(let i=1;i<n-1;i++)m[i]=s[i-1]*s[i]<=0?0:2*s[i-1]*s[i]/(s[i-1]+s[i]);
+const h=1000/(n-1);let p='M0 '+(100-d[0]);for(let i=0;i<n-1;i++)p+=`C${X(i)+h/3} ${100-d[i]-m[i]/3} ${X(i+1)-h/3} ${100-d[i+1]+m[i+1]/3} ${X(i+1)} ${100-d[i+1]}`;return p}
+const data=()=>metric==='cpu'?cpu:mem,cur=()=>metric==='cpu'?(on?'23%':'0%'):(on?'4.1 / 8 GB':'0 / 8 GB');
+function mark(i){const d=data();$('#plot .pt').style.cssText=`left:${X(i)/10}%;top:${100-d[i]}%`;$('#plot .ln').style.left=X(i)/10+'%';$('#plot .ln').hidden=i===N-1;
+if(i===N-1){$('#v').textContent=cur();$('#vt').textContent='최근 1시간'}else{$('#v').textContent=metric==='cpu'?Math.round(d[i])+'%':(d[i]*.08).toFixed(1)+' / 8 GB';$('#vt').textContent=(N-1-i)+'분 전'}}
+// time ranges where the drawn curve is above the limit
+function over(d,lim){const n=d.length,s=[],m=[];for(let i=0;i<n-1;i++)s.push(d[i+1]-d[i]);m[0]=s[0];m[n-1]=s[n-2];for(let i=1;i<n-1;i++)m[i]=s[i-1]*s[i]<=0?0:2*s[i-1]*s[i]/(s[i-1]+s[i]);
+const f=(i,t)=>{const u=1-t;return d[i]*(1+2*t)*u*u+m[i]*t*u*u+d[i+1]*t*t*(3-2*t)-m[i+1]*t*t*u},r=[];let a=d[0]>lim?0:null;
+for(let i=0;i<n-1;i++)if((d[i]>lim)!==(d[i+1]>lim)){let lo=0,hi=1;for(let k=0;k<30;k++){const q=(lo+hi)/2;(f(i,q)>lim)===(d[i]>lim)?lo=q:hi=q}const x=X(i+lo);if(a===null)a=x;else{r.push([a,x]);a=null}}
+if(a!==null)r.push([a,1000]);return r}
+function draw(){const c=metric==='cpu',p=curve(data()),rs=c?over(data(),75):[],BL=36,B=[91,123,255],W=[240,180,90];
+// blend is 0 on blue, 1 inside an over-limit range, and eases across BL units on each side
+const k=x=>{let m=0;for(const[a,b]of rs){const d=x<a?a-x:x>b?x-b:0,q=Math.max(0,1-d/BL);m=Math.max(m,q*q*(3-2*q))}return m};
+const stops=f=>{let s='';for(let x=0;x<=1000;x+=4){const q=k(x),o=f?.18+.24*q:1;s+=`<stop offset="${x/1000}" stop-color="rgb(${B.map((v,i)=>Math.round(v+(W[i]-v)*q))})" stop-opacity="${o.toFixed(3)}"/>`}return s};
+$('#plot').innerHTML=`<svg viewBox="0 0 1000 100" preserveAspectRatio="none"><defs><linearGradient id="g" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="1000" y2="0">${stops(false)}</linearGradient><linearGradient id="gf" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="1000" y2="0">${stops(true)}</linearGradient></defs><path d="${p}L1000 100L0 100Z" fill="url(#gf)"/><path d="${p}" fill="none" stroke="url(#g)" stroke-width="2" stroke-linejoin="round"/></svg><i class="ln" hidden></i><i class="pt"></i>`;mark(N-1)}
+$('#plot').onpointermove=e=>{const r=$('#plot').getBoundingClientRect();mark(Math.max(0,Math.min(N-1,Math.round((e.clientX-r.left)/r.width*(N-1)))))};$('#plot').onpointerleave=()=>mark(N-1);
+draw();[[8,'민들레 접속'],[20,'도토리 접속'],[39,'자동 백업']].forEach(([x,t])=>{const s=document.createElement('span');s.style.left=`calc(${x/(N-1)*100}% - 4px)`;s.textContent=t;$('#ev').append(s)});
+$$('.seg button').forEach(b=>b.onclick=()=>{$$('.seg button').forEach(o=>o.setAttribute('aria-pressed',o===b));metric=b.dataset.m;draw()});
+const P=[['민들레','#e3c28b','#6b4a2f'],['도토리','#c99a6b','#3d2c22'],['솔방울','#efd2b4','#a5532f'],['이끼돌','#b98a63','#59636b']];
+const face=(a,b)=>`<svg class="head" viewBox="0 0 8 8"><path fill="${a}" d="M0 0h8v8H0z"/><path fill="${b}" d="M0 0h8v2H7v1H1V2H0zM1 4h2v1H1zM5 4h2v1H5zM3 6h2v1H3z"/></svg>`;
+function players(){$('#pl').innerHTML=on?P.map(p=>`<li>${face(p[1],p[2])}${p[0]}</li>`).join(''):'<li class="dim">서버를 켜면 보입니다</li>';$('#pc').textContent=(on?4:0)+' / 20';$('#tk').style.width=(on?20:0)+'%'}players();
+function log(t,m,w){const d=document.createElement('div');if(w)d.className='w';const h=document.createElement('time');h.textContent=t;d.append(h,m);$('#log').append(d);$('#log').scrollTop=1e6}
+[['19:20:04','민들레님이 접속했습니다'],['19:32:11','도토리님이 접속했습니다'],['19:51:00','자동 백업 시작'],['19:51:06',"Can't keep up! 2104ms 밀림",1],['19:51:21','자동 백업 완료, 38 MB'],['19:58:47','<솔방울> 광산 입구에 횃불 좀 놔줘'],['20:03:15','<이끼돌> 지금 가는 중']].forEach(l=>log(...l));
+const now=()=>new Date().toTimeString().slice(0,8);
+$('#cf').onsubmit=e=>{e.preventDefault();const v=$('#ci').value.trim();if(v&&on){log(now(),'> '+v);$('#ci').value=''}};
+function st(c,t){$('#rd').className=$('#hd').className='dot '+c;$('#stxt').textContent=t}
+const pw=(t,m)=>{$('#pw span').textContent=t;$('#pw').classList.toggle('main',m)};
+function off(cb){st('wait','끄는 중, 월드 저장하고 있습니다');$('#pw').disabled=$('#re').disabled=true;log(now(),'월드 저장 중');setTimeout(()=>{on=false;st('','꺼짐');$('#pw').disabled=false;pw('켜기',true);players();draw();cb&&cb()},1300)}
+function start(){st('wait','켜는 중');$('#pw').disabled=true;log(now(),'서버를 켭니다');setTimeout(()=>{on=true;st('run','켜짐, 방금');$('#pw').disabled=$('#re').disabled=false;pw('끄기',false);players();draw();log(now(),'접속할 수 있습니다')},1500)}
+$('#pw').onclick=()=>on?off():start();$('#re').onclick=()=>off(start);
+$('#cp').onclick=()=>{const s=$('#cp span');s.textContent='복사했습니다';setTimeout(()=>s.textContent='주소 복사',1400)};
+$('#fold').onclick=()=>{const f=$('#app').classList.toggle('fold'),t=f?'메뉴 펼치기':'메뉴 접기';$('#fold').title=t;$('#fold').setAttribute('aria-label',t)};
+$$('.ni').forEach(b=>b.onclick=()=>{$$('.ni').forEach(o=>o===b?o.setAttribute('aria-current','page'):o.removeAttribute('aria-current'));const t=b.dataset.t,n=b.dataset.n;$('#h').textContent=b.title;$('#now').hidden=t!=='now';$('#set').hidden=t!=='set';$('#perf').hidden=t!=='perf';$('#files').hidden=t!=='files';if(t==='files')openDir([]);$('#app-set').hidden=true;$('#app').classList.remove('solo');$('#gear').setAttribute('aria-pressed',false);$('.chip').hidden=$('.acts').hidden=false;$('#later').hidden=!n;if(n)$('.later').textContent=`${b.title} 화면은 ${n}에서 만듭니다.`});
+const F=$$('#set [data-p] input,#set [data-p] select'),val=f=>f.type==='checkbox'?f.checked:f.value;let saved=F.map(val);document.querySelectorAll('input[type=range]').forEach(r=>{const u=()=>r.style.setProperty('--p',(r.value-r.min)/(r.max-r.min)*100+'%');r.addEventListener('input',u);u();r._u=u});
+function chk(m){const n=F.filter((f,i)=>val(f)!==saved[i]).length;$('#f4o').textContent=$('#f4').value+'청크';$('#f6o').textContent=$('#f6').value+' GB';$('#undo').disabled=$('#sv').disabled=!n;$('#sm').textContent=m||(n?`바꾼 항목 ${n}개, 저장한 뒤 다시 시작하면 적용됩니다`:'바꾼 항목이 없습니다')}
+F.forEach(f=>f.oninput=()=>chk());$('#undo').onclick=()=>{F.forEach((f,i)=>f.type==='checkbox'?f.checked=saved[i]:f.value=saved[i]);F.forEach(f=>f._u&&f._u());chk()};$('#sv').onclick=()=>{saved=F.map(val);chk('저장했습니다. 다시 시작하면 적용됩니다')};
+function area(id,ss,c){const f=ss.map((d,i)=>{const p=curve(d),k=i?'#a0a1a8':(c?'url(#pg1)':'#5b7bff');return `${i?'':`<path d="${p}L1000 100L0 100Z" fill="${c?'url(#pg2)':'#5b7bff'}" ${c?'':'fill-opacity=".18"'}/>`}<path d="${p}" fill="none" stroke="${k}" stroke-width="2"/>`}).join('');$(id).innerHTML=(c?$('#plot defs').outerHTML.replace('id="g"','id="pg1"').replace('id="gf"','id="pg2"'):'')+f}
+const sd=(b,a,k,sp=[])=>Array.from({length:N},(_,i)=>Math.max(1,b+Math.sin(i/k)*a*.6+(Math.abs(Math.sin(i*12.9898+b)*43758.5453)%1-.5)*a+(sp[i-38]||0)));
+area('#g1',[cpu],true);area('#g2',[mem]);area('#g4',[sd(38,9,7),sd(8,3,5)]);
+let pct=62;const dt=setInterval(()=>{pct=Math.min(100,pct+.5);$('#ring').style.strokeDashoffset=100-pct;$('#d1b').style.width=pct+'%';$('#d1t').textContent=pct<100?`Paper 26.4.1 받는 중, ${Math.round(pct*.53)} / 53 MB`:'다 만들었습니다';$('#dlb').title=pct<100?`받는 중, ${Math.round(pct)}%`:'다운로드';if(pct===100){clearInterval(dt);$('#dlb .ring').style.display='none';$('#dlb').classList.remove('busy');$('#dlb').classList.add('done')}},180);
+$('#dlb').onclick=e=>{e.stopPropagation();const h=$('#pop').hidden=!$('#pop').hidden;$('#dlb').setAttribute('aria-expanded',!h);$('#dlb').classList.remove('done')};
+$('#app').addEventListener('click',e=>{if(!e.target.closest('#pop')&&!$('#pop').hidden){$('#pop').hidden=true;$('#dlb').setAttribute('aria-expanded',false)}});
+$('#gear').onclick=()=>{['#now','#perf','#files','#set','#later'].forEach(s=>$(s).hidden=true);$('#app-set').hidden=false;$('#h').textContent='구동기 설정';$('#app').classList.add('solo');$('#gear').setAttribute('aria-pressed',true);$('.chip').hidden=$('.acts').hidden=true};
+$$('.srv').forEach((b,i)=>b.addEventListener('click',()=>{if(!i)$('[data-t=now]').click()}));
+$$('.opt').forEach(o=>o.querySelectorAll('button').forEach((b,i)=>b.onclick=()=>{o.querySelectorAll('button').forEach(x=>x.setAttribute('aria-checked',x===b));if(o.id==='cb')stopOnClose=i===1}));
+$$('.ftabs button').forEach(b=>b.onclick=()=>{$$('.ftabs button').forEach(o=>o.setAttribute('aria-selected',o===b));$$('[data-p]').forEach(p=>p.hidden=p.dataset.p!==b.dataset.f)});
+const T=(s,d,x)=>({s,d,x}),D=(d,c,p)=>({d,c,p});
+const FS={c:{'config':D('오늘 19:12',{'paper-global.yml':T('18 KB','오늘 19:12','_version: 32\n\nchunk-loading-basic:\n  player-max-chunk-generate-rate: -1.0\n  player-max-chunk-load-rate: 100.0\n\ncollisions:\n  enable-player-collisions: true\n'),'paper-world-defaults.yml':T('31 KB','오늘 19:12','_version: 32\n')}),'logs':D('오늘 19:03',{'latest.log':T('42 KB','오늘 20:03','[19:20:04] 민들레님이 접속했습니다\n')}),'plugins':D('12월 24일',{'EssentialsX.jar':T('3.1 MB','12월 24일')}),'world':D('오늘 20:00',{'level.dat':T('3 KB','오늘 20:00'),'region':D('오늘 20:00',{})},'켜져 있을 때는 지울 수 없습니다'),'bukkit.yml':T('2 KB','12월 24일','settings:\n  allow-end: true\n'),'eula.txt':T('1 KB','12월 24일','eula=true\n'),'paper-26.4.1-90.jar':{...T('53 MB','12월 24일'),p:'서버를 켜는 데 쓰는 파일입니다'},'server.properties':T('2 KB','오늘 19:12','motd=참나무 마을에 어서 오세요\ndifficulty=normal\nmax-players=20\nview-distance=10\nwhite-list=true\n'),'whitelist.json':T('1 KB','12월 25일','[\n  { "name": "민들레" }\n]\n')}};
+let cwd=[];const at=p=>p.reduce((n,k)=>n.c[k],FS),U=n=>`<svg class="ic" aria-hidden="true"><use href="#${n}"/></svg>`;
+const crumb=(el,p)=>{el.innerHTML='';['참나무 마을',...p].forEach((n,i)=>{if(i)el.insertAdjacentHTML('beforeend','<i>/</i>');const b=document.createElement('button');b.textContent=n;b.onclick=()=>openDir(p.slice(0,i));el.append(b)})};
+let tt;const toast=(m,undo)=>{$('#toast span').textContent=m;$('#toast').hidden=false;$('#toast button').onclick=()=>{undo();$('#toast').hidden=true};clearTimeout(tt);tt=setTimeout(()=>$('#toast').hidden=true,6000)};
+function openDir(p){cwd=p;$('#flist').style.display='contents';$('#fed').hidden=true;crumb($('#crumb'),p);const n=at(p),L=$('#fl');L.innerHTML='';
+for(const [k,v] of Object.entries(n.c).sort((a,b)=>!!b[1].c-!!a[1].c||a[0].localeCompare(b[0]))){const d=document.createElement('div');d.className='fr';const lock=v.p&&on;d.innerHTML=`${U(v.c?'folder':v.x!==undefined?'file-text':'file')}<span class="n"><button></button>${lock?'<small></small>':''}</span><span class="m">${v.s||''}</span><span class="m">${v.d}</span><span class="a"><button title="이름 바꾸기" aria-label="이름 바꾸기" ${lock?'disabled':''}>${U('pencil')}</button><button title="휴지통으로 보내기" aria-label="휴지통으로 보내기" ${lock?'disabled':''}>${U('trash')}</button></span>`;
+d.querySelector('.n button').textContent=k;if(lock)d.querySelector('small').textContent=v.p;d.querySelector('.n button').onclick=()=>v.c?openDir([...p,k]):v.x!==undefined&&openFile([...p,k],v);const [rn,rm]=d.querySelectorAll('.a button');rm.onclick=()=>{delete n.c[k];openDir(p);toast('휴지통으로 보냈습니다: '+k,()=>{n.c[k]=v;openDir(p)})};
+rn.onclick=()=>{const i=document.createElement('input');i.className='field';i.value=k;i.style.height='30px';d.querySelector('.n').replaceChildren(i);i.focus();i.setSelectionRange(0,k.lastIndexOf('.')>0?k.lastIndexOf('.'):k.length);i.onkeydown=e=>{if(e.key==='Enter'){const q=i.value.trim();if(q&&q!==k&&!n.c[q]){delete n.c[k];n.c[q]=v}openDir(p)}if(e.key==='Escape')openDir(p)}};L.append(d)}
+if(!Object.keys(n.c).length)L.innerHTML='<p class="later" style="padding:14px;margin:0">빈 폴더입니다. 파일을 끌어다 놓으면 들어갑니다.</p>'}
+function openFile(p,v){$('#flist').style.display='none';$('#fed').hidden=false;crumb($('#ecr'),p);$('#ecr').lastChild.onclick=null;const e=$('#etx');e.value=v.x;$('#est').textContent='';$('#esv').disabled=true;e.oninput=()=>{$('#esv').disabled=e.value===v.x;$('#est').textContent=e.value===v.x?'':'저장하지 않음'};$('#esv').onclick=()=>{v.x=e.value;$('#esv').disabled=true;$('#est').textContent=on?'저장했습니다. 다시 시작하면 적용됩니다':'저장했습니다'};$('#ecl').onclick=()=>openDir(p.slice(0,-1))}
+$('#nf').onclick=()=>{const c=at(cwd).c;let n='새 폴더',i=2;while(c[n])n='새 폴더 '+i++;c[n]=D('방금',{});openDir(cwd)};
+if(location.hash==='#files')$('[data-t=files]').click();if(location.hash==='#edit'){$('[data-t=files]').click();openFile(['server.properties'],FS.c['server.properties'])}if(location.hash==='#del'){$('[data-t=files]').click();[...document.querySelectorAll('.fr')].find(x=>/whitelist/.test(x.textContent)).querySelectorAll('.a button')[1].click()}
+if(location.hash==='#run'){$('[data-t=set]').click();$('[data-f=run]').click()}if(location.hash==='#perf')$('[data-t=perf]').click();if(location.hash==='#dl')$('#dlb').click();if(location.hash==='#app')$('#gear').click();if(location.hash==='#pg'){$('[data-t=set]').click();$('[data-f=pg]').click()}
+if(location.hash==='#set')$('[data-t=set]').click();if(location.hash==='#hov')mark(40);if(location.hash==='#mem')$('[data-m=mem]').click();if(location.hash==='#max')wmax();if(location.hash==='#close')$('#wcl').click();if(location.hash==='#fold')$('#fold').click();
+</script></body></html>

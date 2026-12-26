@@ -1,0 +1,87 @@
+<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>런처 시안 2</title><style>@import url('https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css');
+@import url('https://cdn.jsdelivr.net/gh/joungkyun/font-d2coding/d2coding.css');
+body{margin:0;background:var(--background,#fff);color:var(--foreground,#171717)}
+.mk{color-scheme:dark;--rail:#27282c;--nav:#1b1c1f;--main:#101113;--card:#1e1f23;--raised:#313238;--over:#3d3e45;
+--text:#f3f3f4;--dim:#a0a1a8;--faint:#7c7d85;--accent:#3d5ff0;--bar:#5b7bff;--run:#7fdb92;--wait:#f0b45a;--fail:#ff8a80;
+font:400 14px/1.5 Pretendard,sans-serif;color:var(--text);background:var(--main);border-radius:14px;overflow:hidden;box-sizing:border-box}
+.mk *{box-sizing:border-box}.mk button,.mk input,.mk textarea,.mk select{font:inherit;color:inherit}
+.mk button{cursor:pointer;border:0;background:none;padding:0}
+.mk :focus-visible{outline:2px solid var(--bar);outline-offset:2px}
+.ic{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;flex:none;display:block}
+.mk .btn{height:36px;padding:0 14px;border-radius:9px;background:var(--raised);font-weight:500;white-space:nowrap;display:inline-flex;align-items:center;justify-content:center;gap:8px}
+.mk .btn .ic{width:16px;height:16px}.mk .btn:hover{background:var(--over)}
+.mk .btn.main{background:var(--accent);color:#fff;font-weight:600}.mk .btn.main:hover{background:#3352db}
+.mk .btn:disabled{opacity:.45;cursor:default}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--faint);flex:none}
+.dot.run{background:var(--run)}.dot.wait{background:var(--wait)}
+.mk .mono{font-family:'D2 coding',D2Coding,Consolas,monospace;font-size:13px}
+.mk .field{height:36px;border-radius:9px;border:0;background:var(--main);padding:0 12px;width:100%}
+.mk .field:hover{background:#17181b}
+.mk input[type=range]{appearance:none;min-width:0;height:6px;border-radius:3px;margin:0;cursor:pointer;background:linear-gradient(to right,var(--bar) var(--p,50%),var(--raised) var(--p,50%))}
+.mk input[type=range]::-webkit-slider-thumb{appearance:none;width:16px;height:16px;border-radius:50%;background:var(--text)}
+.head{width:24px;height:24px;border-radius:6px;flex:none;display:block}
+.dim{color:var(--dim)}[hidden]{display:none!important}
+@media (prefers-reduced-motion:reduce){.mk *{transition:none!important}}
+.pair{display:flex;flex-wrap:wrap;gap:20px}
+.tb{height:36px;display:flex;align-items:stretch;font-size:12px;color:var(--dim);user-select:none}
+.tb>span{flex:1;padding-left:16px;align-self:center}
+.mk .tb button{width:46px;display:grid;place-items:center;color:var(--text)}.mk .tb button:hover{background:var(--over)}.mk .tb button.cl:hover{background:#c42b1c;color:#fff}
+.mk .tb button:focus-visible{outline-offset:-2px}
+.cap{width:10px;height:10px;fill:none;stroke:currentColor;stroke-width:1;display:block}
+.win .tb{margin:0 -20px 8px}.mk.win{border-radius:8px}
+.win{width:340px;max-width:100%;height:490px;padding:0 20px 20px;display:flex;flex-direction:column;position:relative}
+.mk.win .field{background:var(--card)}.mk.win .field:hover{background:#25262b}
+.top{display:flex;justify-content:space-between;align-items:center;height:36px}.top.bk{justify-content:flex-start;gap:6px}.mk .bk .ib{margin:0 0 0 -9px}.top b{font-weight:600;font-size:16px}
+.mk .acc{display:flex;gap:9px;align-items:center;font-weight:500;height:36px;padding:0 10px 0 6px;margin-left:-6px;border-radius:9px}.mk .acc:hover,.mk .ib:hover{background:var(--raised)}
+.acc .ic{width:15px;height:15px;color:var(--dim)}.mk .ib{width:36px;height:36px;border-radius:9px;display:grid;place-items:center;color:var(--dim);margin-right:-8px}
+.menu{position:absolute;top:84px;left:14px;background:var(--raised);border-radius:12px;padding:5px;z-index:2;display:grid;min-width:200px}
+.mk .menu button{text-align:left;padding:8px 10px;border-radius:8px}.mk .menu button:hover{background:var(--over)}
+.mid{margin-top:auto}h1{font-size:32px;font-weight:700;letter-spacing:-.025em;line-height:1.25;margin:0}
+.state{display:flex;gap:8px;align-items:center;color:var(--dim);margin:8px 0 0}
+.foot{margin-top:auto}.foot p{color:var(--dim);margin:0 0 12px;min-height:40px;font-size:13px}
+.mk .btn.go{width:100%;height:50px;font-size:16px;border-radius:12px}
+.pbar{height:6px;border-radius:3px;background:var(--raised);overflow:hidden}.pbar i{display:block;height:100%;width:0;border-radius:3px;background:var(--bar);transition:width .12s linear}
+.foot .pbar{margin-bottom:16px}
+.form{display:grid;gap:7px;margin-top:14px}.form label{margin-top:9px;display:flex;justify-content:space-between;font-weight:500}.form output{font-weight:400;color:var(--dim)}
+.r{display:flex;justify-content:space-between;align-items:center}.r>span{display:flex;gap:10px;align-items:center;font-weight:500}
+.mk .form input[type=range]{width:100%;margin:8px 0}.mk textarea.field{height:auto;padding:9px 12px;resize:none}
+.mk .btn.sv2{margin-top:auto;height:42px;border-radius:10px}
+.mk.win .field:focus{outline:0;background:#2b2c31}</style></head><body><svg hidden><symbol id="layout-dashboard" viewBox="0 0 24 24">   <rect width="7" height="9" x="3" y="3" rx="1" />   <rect width="7" height="5" x="14" y="3" rx="1" />   <rect width="7" height="9" x="14" y="12" rx="1" />   <rect width="7" height="5" x="3" y="16" rx="1" /> </symbol>
+<symbol id="sliders-horizontal" viewBox="0 0 24 24">   <path d="M10 5H3" />   <path d="M12 19H3" />   <path d="M14 3v4" />   <path d="M16 17v4" />   <path d="M21 12h-9" />   <path d="M21 19h-5" />   <path d="M21 5h-7" />   <path d="M8 10v4" />   <path d="M8 12H3" /> </symbol>
+<symbol id="package" viewBox="0 0 24 24">   <path d="M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z" />   <path d="M12 22V12" />   <polyline points="3.29 7 12 12 20.71 7" />   <path d="m7.5 4.27 9 5.15" /> </symbol>
+<symbol id="archive" viewBox="0 0 24 24">   <rect width="20" height="5" x="2" y="3" rx="1" />   <path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" />   <path d="M10 12h4" /> </symbol>
+<symbol id="calendar-clock" viewBox="0 0 24 24">   <path d="M16 2v3" />   <path d="M17 15.5v1.7l1 .625" />   <path d="M21 8.936V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h3.935" />   <path d="M3 9h9.873" />   <path d="M8 2v3" />   <circle cx="17" cy="17" r="5" /> </symbol>
+<symbol id="globe" viewBox="0 0 24 24">   <circle cx="12" cy="12" r="10" />   <path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" />   <path d="M2 12h20" /> </symbol>
+<symbol id="plus" viewBox="0 0 24 24">   <path d="M5 12h14" />   <path d="M12 5v14" /> </symbol>
+<symbol id="panel-left" viewBox="0 0 24 24">   <rect width="18" height="18" x="3" y="3" rx="2" />   <path d="M9 3v18" /> </symbol>
+<symbol id="copy" viewBox="0 0 24 24">   <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />   <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" /> </symbol>
+<symbol id="rotate-cw" viewBox="0 0 24 24">   <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" />   <path d="M21 3v5h-5" /> </symbol>
+<symbol id="power" viewBox="0 0 24 24">   <path d="M12 2v10" />   <path d="M18.4 6.6a9 9 0 1 1-12.77.04" /> </symbol>
+<symbol id="chevron-down" viewBox="0 0 24 24">   <path d="m6 9 6 6 6-6" /> </symbol>
+<symbol id="settings" viewBox="0 0 24 24">   <path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915" />   <circle cx="12" cy="12" r="3" /> </symbol>
+<symbol id="x" viewBox="0 0 24 24">   <path d="M18 6 6 18" />   <path d="m6 6 12 12" /> </symbol>
+<symbol id="users" viewBox="0 0 24 24">   <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />   <path d="M16 3.128a4 4 0 0 1 0 7.744" />   <path d="M22 21v-2a4 4 0 0 0-3-3.87" />   <circle cx="9" cy="7" r="4" /> </symbol>
+<symbol id="play" viewBox="0 0 24 24">   <path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z" /> </symbol>
+<symbol id="log-out" viewBox="0 0 24 24">   <path d="m16 17 5-5-5-5" />   <path d="M21 12H9" />   <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /> </symbol>
+<symbol id="arrow-up" viewBox="0 0 24 24">   <path d="m5 12 7-7 7 7" />   <path d="M12 19V5" /> </symbol>
+</svg><div class="pair"><div class="mk win"><div class="tb"><span>런처</span><button title="최소화" aria-label="최소화"><svg class="cap" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5.5h10"/></svg></button><button class="cl" title="닫기" aria-label="닫기"><svg class="cap" viewBox="0 0 10 10" aria-hidden="true"><path d="M.5.5l9 9M9.5.5l-9 9"/></svg></button></div>
+  <div class="top"><button class="acc" id="acc" aria-expanded="false" title="계정 바꾸기"><svg class="head" viewBox="0 0 8 8"><path fill="#e3c28b" d="M0 0h8v8H0z"/><path fill="#6b4a2f" d="M0 0h8v2H7v1H1V2H0zM1 4h2v1H1zM5 4h2v1H5zM3 6h2v1H3z"/></svg><span id="an">민들레</span><svg class="ic" aria-hidden="true"><use href="#chevron-down"/></svg></button><button class="ib" aria-label="설정" title="설정"><svg class="ic" aria-hidden="true"><use href="#settings"/></svg></button></div>
+  <div class="menu" id="menu" hidden><button data-a="민들레">민들레</button><button data-a="도토리">도토리</button><button>다른 계정으로 로그인</button></div>
+  <div class="mid"><h1>참나무 마을</h1><p class="state"><i class="dot run"></i>켜짐, 4명 접속 중</p></div>
+  <div class="foot"><p id="msg">이 서버에 맞는 파일이 모두 있는지 접속할 때 확인합니다.</p><div class="pbar" id="blk" hidden><i></i></div><button class="btn main go" id="go">접속</button></div>
+</div><div class="mk win"><div class="tb"><span>런처</span><button title="최소화" aria-label="최소화"><svg class="cap" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5.5h10"/></svg></button><button class="cl" title="닫기" aria-label="닫기"><svg class="cap" viewBox="0 0 10 10" aria-hidden="true"><path d="M.5.5l9 9M9.5.5l-9 9"/></svg></button></div>
+  <div class="top bk"><button class="ib" aria-label="뒤로" title="뒤로"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 19-7-7 7-7M19 12H5"/></svg></button><b>설정</b></div>
+  <div class="form"><div class="r"><span><svg class="head" viewBox="0 0 8 8"><path fill="#e3c28b" d="M0 0h8v8H0z"/><path fill="#6b4a2f" d="M0 0h8v2H7v1H1V2H0zM1 4h2v1H1zM5 4h2v1H5zM3 6h2v1H3z"/></svg>민들레</span><button class="btn">로그아웃</button></div>
+    <label for="a">서버 주소</label><input class="field mono" id="a" value="192.168.0.12:25565">
+    <label for="m">메모리 <output id="mo">6 GB</output></label><input id="m" type="range" min="2" max="12" value="6">
+    <label for="j">JVM 옵션</label><textarea class="field mono" id="j" rows="2">-XX:+UseZGC</textarea></div>
+  <button class="btn main sv2">저장</button>
+</div></div>
+<script>const $=s=>document.querySelector(s);const K=40,B=$('#blk'),I=$('#blk i'),M=$('#msg'),G=$('#go');
+let step=0;G.onclick=()=>{if(step===0){M.textContent='새로 받을 파일이 12개 있습니다. 모드 9개, 리소스팩 2개, 셰이더 1개로 모두 184 MB입니다.';G.textContent='받고 접속';step=1}
+else if(step===1){step=2;G.disabled=true;G.textContent='받는 중';B.hidden=false;let n=0;const t=setInterval(()=>{I.style.width=++n/K*100+'%';M.textContent=`파일 받는 중, ${Math.min(12,Math.ceil(n*12/K))} / 12`;if(n===K){clearInterval(t);M.textContent='마인크래프트를 켜고 서버로 들어갑니다.';setTimeout(()=>{step=0;B.hidden=true;I.style.width=0;G.disabled=false;G.textContent='접속';M.textContent='파일이 모두 최신입니다.'},2200)}},70)}};
+$('#acc').onclick=()=>{const h=$('#menu').hidden=!$('#menu').hidden;$('#acc').setAttribute('aria-expanded',!h)};
+document.querySelectorAll('[data-a]').forEach(b=>b.onclick=()=>{$('#an').textContent=b.dataset.a;$('#menu').hidden=true});
+$('#m').oninput=e=>$('#mo').textContent=e.target.value+' GB';
+document.querySelectorAll('input[type=range]').forEach(r=>{const u=()=>r.style.setProperty('--p',(r.value-r.min)/(r.max-r.min)*100+'%');r.addEventListener('input',u);u();r._u=u});if(location.hash==='#menu')$('#acc').click();if(location.hash==='#dl'){G.click();G.click()}
+</script></body></html>
