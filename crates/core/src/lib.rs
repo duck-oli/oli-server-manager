@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod config;
 pub mod error;
 pub mod http;
+pub mod java;
 pub mod model;
 pub mod paths;
 pub mod provider;

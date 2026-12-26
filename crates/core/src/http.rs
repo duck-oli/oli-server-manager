@@ -233,6 +233,13 @@ fn request_error(error: reqwest::Error) -> Error {
     }
 }
 
+/// The file a download to `dest` is written to until it is whole.
+pub(crate) fn part_name(dest: &Path) -> PathBuf {
+    let mut name = dest.as_os_str().to_owned();
+    name.push(".part");
+    PathBuf::from(name)
+}
+
 /// `<dest>.part`, open so that until this is dropped no one else can write,
 /// rename or delete it. Dropping it unpublished deletes it.
 struct Part {
@@ -246,9 +253,7 @@ impl Part {
     /// Creates the file, takes over an ordinary leftover file, or replaces a
     /// reparse point once. Each attempt empties the file before writing.
     fn open(dest: &Path, need: Option<u64>) -> Result<Part> {
-        let mut name = dest.as_os_str().to_owned();
-        name.push(".part");
-        let path = PathBuf::from(name);
+        let path = part_name(dest);
         let io_error = |source| Error::Io {
             path: path.clone(),
             source,

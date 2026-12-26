@@ -1,0 +1,226 @@
+//! Mojang's runtimes: a list of components, each with a list of its files.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use futures_util::{StreamExt, TryStreamExt, stream};
+use serde::Deserialize;
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+use super::{Places, Stage, file_error, lock, onward, relative};
+use crate::http::{Artifact, Hash, Http, part_name};
+use crate::provider::{bad_answer, checksum};
+use crate::{Error, Result};
+
+pub(super) const LIST: &str = "https://piston-meta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
+/// Files downloaded at the same time.
+const AT_ONCE: usize = 8;
+
+#[derive(Deserialize)]
+struct All {
+    #[serde(rename = "windows-x64")]
+    windows: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct Release {
+    manifest: Remote,
+    version: Version,
+}
+
+#[derive(Deserialize)]
+struct Version {
+    name: String,
+    released: String,
+}
+
+#[derive(Deserialize)]
+struct Remote {
+    url: String,
+    sha1: String,
+    size: u64,
+}
+
+/// The runtime of `major` for 64-bit Windows: the component's name and the
+/// release it holds.
+fn runtime(url: &str, all_json: &[u8], major: u32) -> Result<Option<(String, Release)>> {
+    let all: All = serde_json::from_slice(all_json).map_err(|error| bad_answer(url, error))?;
+    let runtimes = all
+        .windows
+        .into_iter()
+        // The others are not Java runtimes.
+        .filter(|(name, _)| name == "jre-legacy" || name.starts_with("java-runtime-"))
+        .filter_map(|(name, releases)| {
+            let releases: Vec<Release> = serde_json::from_value(releases).ok()?;
+            Some((name, releases.into_iter().next()?))
+        })
+        .collect::<Vec<_>>();
+    // A list that changed its shape must not read as one without the version.
+    if runtimes.is_empty() {
+        return Err(bad_answer(url, "no usable runtimes"));
+    }
+    // `8u51-…` or `17.0.21.1-1`.
+    let major_of = |version: &str| -> Option<u32> {
+        version
+            .split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()
+    };
+    // Of several components with one major, a finished one, then the newest.
+    Ok(runtimes
+        .into_iter()
+        .filter(|(_, release)| major_of(&release.version.name) == Some(major))
+        .max_by_key(|(name, release)| {
+            (
+                !name.ends_with("-snapshot"),
+                release.version.released.clone(),
+            )
+        }))
+}
+
+/// Which of Mojang's components is Java `major`, read from its list.
+pub fn mojang_component(all_json: &[u8], major: u32) -> Result<Option<String>> {
+    Ok(runtime(LIST, all_json, major)?.map(|(name, _)| name))
+}
+
+/// The file list of Java `major`, as something to download.
+pub(super) fn manifest(url: &str, all_json: &[u8], major: u32) -> Result<Option<Artifact>> {
+    let Some((_, release)) = runtime(url, all_json, major)? else {
+        return Ok(None);
+    };
+    artifact(url, release.manifest, "manifest.json".to_string()).map(Some)
+}
+
+fn artifact(from: &str, remote: Remote, file_name: String) -> Result<Artifact> {
+    Ok(Artifact {
+        url: onward(from, remote.url)?,
+        file_name,
+        hash: Some(Hash::Sha1(checksum(from, remote.sha1, 40)?)),
+        size: Some(remote.size),
+    })
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    files: HashMap<String, Entry>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum Entry {
+    File {
+        downloads: Downloads,
+    },
+    Directory,
+    /// Not made: what it points to is not checked.
+    Link,
+}
+
+#[derive(Deserialize)]
+struct Downloads {
+    raw: Remote,
+}
+
+/// What a manifest asks for, every path checked.
+struct Tree {
+    folders: Vec<PathBuf>,
+    files: Vec<(PathBuf, Artifact)>,
+    total: u64,
+}
+
+fn tree(url: &str, body: &[u8]) -> Result<Tree> {
+    let manifest: Manifest =
+        serde_json::from_slice(body).map_err(|error| bad_answer(url, error))?;
+    let mut tree = Tree {
+        folders: Vec::new(),
+        files: Vec::new(),
+        total: 0,
+    };
+    let mut entries = Vec::new();
+    for (name, entry) in manifest.files {
+        let path =
+            relative(&name).ok_or_else(|| bad_answer(url, format!("unusable path {name:?}")))?;
+        entries.push((path, name, entry));
+    }
+
+    // Each file has to stay what was verified: nothing else of the list may be
+    // written over it, or over the file it is downloaded to first.
+    let clash = |path: &Path| bad_answer(url, format!("two entries for {}", path.display()));
+    let places = Places::of(
+        entries
+            .iter()
+            .map(|(path, _, entry)| (path.as_path(), matches!(entry, Entry::File { .. }))),
+    )
+    .map_err(clash)?;
+    for (path, _, entry) in &entries {
+        if matches!(entry, Entry::File { .. }) && places.holds(&part_name(path)) {
+            return Err(clash(&part_name(path)));
+        }
+    }
+
+    for (path, name, entry) in entries {
+        match entry {
+            Entry::File { downloads } => {
+                tree.total = tree.total.saturating_add(downloads.raw.size);
+                tree.files.push((path, artifact(url, downloads.raw, name)?));
+            }
+            Entry::Directory => tree.folders.push(path),
+            Entry::Link => {}
+        }
+    }
+    Ok(tree)
+}
+
+/// Downloads the files `manifest` lists into the stage.
+pub(super) async fn install(
+    http: &Http,
+    manifest: &Artifact,
+    stage: &Stage,
+    on: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let list = stage.tmp.join("manifest.json");
+    http.download(manifest, &list, &|_, _| {}, cancel).await?;
+    let body = std::fs::read(&list).map_err(|source| file_error(&list, source))?;
+    // The whole list is checked before any file of it is made. Only the list
+    // itself is on disk by now, where its checksum was checked.
+    let tree = tree(&manifest.url, &body)?;
+
+    let folders = tree
+        .folders
+        .iter()
+        .map(PathBuf::as_path)
+        .chain(tree.files.iter().filter_map(|(path, _)| path.parent()));
+    for folder in folders {
+        let folder = stage.home.join(folder);
+        std::fs::create_dir_all(&folder).map_err(|source| file_error(&folder, source))?;
+    }
+
+    let total = tree.total;
+    let received = &Mutex::new(0u64);
+    let downloads = tree.files.into_iter().map(|(path, file)| {
+        let dest = stage.home.join(path);
+        async move {
+            // What this file adds to `received`. A retry starts it over.
+            let mine = AtomicU64::new(0);
+            let count = |done, _| {
+                let mut received = lock(received);
+                *received = *received - mine.swap(done, Ordering::Relaxed) + done;
+                on(*received, Some(total));
+            };
+            http.download(&file, &dest, &count, cancel).await
+        }
+    });
+    stream::iter(downloads)
+        .buffer_unordered(AT_ONCE)
+        .try_collect::<()>()
+        .await
+        .map_err(|error| match error {
+            Error::DiskFull { .. } => Error::DiskFull { need: Some(total) },
+            other => other,
+        })
+}
