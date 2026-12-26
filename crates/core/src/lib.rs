@@ -5,6 +5,7 @@ pub const APP_ID: &str = "mc-server-manager";
 /// Name shown to the user.
 pub const APP_NAME: &str = "서버 구동기";
 
+pub mod config;
 pub mod error;
 pub mod model;
 pub mod paths;
