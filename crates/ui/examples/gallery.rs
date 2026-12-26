@@ -97,11 +97,11 @@ impl Gallery {
                                 this.child(
                                     div()
                                         .absolute()
-                                        .left(px(-11.))
-                                        .top(px(9.))
-                                        .w(px(4.))
-                                        .h(px(24.))
-                                        .rounded_r(px(4.))
+                                        .left((sizes::ICON_BUTTON_LARGE - sizes::RAIL) / 2.)
+                                        .top((sizes::ICON_BUTTON_LARGE - sizes::RAIL_MARK.1) / 2.)
+                                        .w(sizes::RAIL_MARK.0)
+                                        .h(sizes::RAIL_MARK.1)
+                                        .rounded_r(radius::RAIL_MARK)
                                         .bg(color::TEXT),
                                 )
                             })
@@ -428,7 +428,7 @@ impl Render for Gallery {
             .bg(color::RAIL)
             .text(text::BODY)
             .text_color(color::TEXT)
-            .child(title_bar("서버 구동기".into(), WindowButtons::All, window))
+            .child(title_bar("부품 모음".into(), WindowButtons::All, window))
             .child(
                 div()
                     .flex_1()

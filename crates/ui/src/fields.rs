@@ -253,7 +253,7 @@ impl RenderOnce for Choice {
         let field = Button::new(self.id.clone())
             .track_focus(&focus)
             .role(Role::ComboBox)
-            .accessibility_label(self.name)
+            .accessibility_label(self.name.clone())
             .aria_value(chosen.clone().unwrap_or_else(|| self.placeholder.clone()))
             .aria_expanded(open)
             .disabled(self.disabled)
@@ -263,7 +263,7 @@ impl RenderOnce for Choice {
             .px(size::FIELD_PAD)
             .gap(size::CONTROL_GAP)
             .rounded(radius::CONTROL)
-            .bg(if open {
+            .bg(if open || focus.is_focused(window) {
                 color::FIELD_FOCUS
             } else {
                 self.surface.field()
@@ -308,10 +308,11 @@ impl RenderOnce for Choice {
 
         let list = {
             let (menu, choose, options) = (menu.clone(), choose.clone(), self.options);
+            let name = self.name;
             let selected = self.selected;
             move |_: &mut Window, cx: &mut App| {
                 let state = menu.read(cx);
-                let cursor = state.cursor;
+                let cursor = state.cursor.min(count.saturating_sub(1));
                 let rows = options.into_iter().enumerate().map(|(ix, option)| {
                     let (menu, choose) = (menu.clone(), choose.clone());
                     div()
@@ -320,6 +321,10 @@ impl RenderOnce for Choice {
                         .role(Role::ListBoxOption)
                         .aria_label(option.clone())
                         .aria_selected(selected == Some(ix))
+                        .aria_position_in_set(ix + 1)
+                        .aria_size_of_set(count)
+                        // The popup has the focus; this is what is read.
+                        .when(ix == cursor, |this| this.aria_active_descendant())
                         .flex_none()
                         .h(size::MENU_ITEM)
                         .px(size::MENU_ITEM_PAD)
@@ -346,6 +351,9 @@ impl RenderOnce for Choice {
                 });
                 div()
                     .id("select-list")
+                    .test_support()
+                    .role(Role::ListBox)
+                    .aria_label(name)
                     .w(state.field.size.width)
                     .max_h(size::MENU_MAX)
                     .overflow_y_scroll()

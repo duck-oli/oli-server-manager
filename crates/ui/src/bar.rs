@@ -83,17 +83,19 @@ impl RenderOnce for ProgressBar {
 
 type Piece = (u64, SharedString);
 
-/// Largest first. What does not get a color of its own is added up at the
-/// end.
+/// Largest first. What does not get a color of its own is added up, and the
+/// sum takes its place among the others.
 #[doc(hidden)]
 pub fn split_pieces(parts: &[Piece]) -> Vec<Piece> {
     let mut pieces = parts.to_vec();
-    pieces.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+    let largest_first = |(bytes, _): &Piece| std::cmp::Reverse(*bytes);
+    pieces.sort_by_key(largest_first);
     let last = color::SPLIT.len() - 1;
     if pieces.len() > color::SPLIT.len() {
         let rest = pieces.split_off(last);
         let bytes = rest.iter().map(|(bytes, _)| bytes).sum();
         pieces.push((bytes, "나머지".into()));
+        pieces.sort_by_key(largest_first);
     }
     pieces
 }

@@ -1,7 +1,8 @@
 use gpui_kit::{
-    Bounds, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Role, SharedString,
-    Size, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, WindowBounds,
-    WindowControlArea, WindowOptions, component::TitleBar, div, prelude::FluentBuilder as _,
+    AccessibleAction, Bounds, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+    Role, SharedString, Size, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    Window, WindowBounds, WindowControlArea, WindowOptions, component::TitleBar, div,
+    prelude::FluentBuilder as _,
 };
 
 use crate::{
@@ -45,7 +46,20 @@ pub fn title_bar(
 /// [`title_bar`] for a window in a given state.
 ///
 /// Windows itself moves the window, answers a double click and shows the
-/// snap layouts, because every part names its control area.
+/// snap layouts, because every part names its control area. As in other
+/// Windows apps, the buttons are not on the way of the Tab key; the keyboard
+/// has Alt+F4, Alt+Space and Win+arrow.
+///
+/// Those areas answer only the mouse, so assistive technology gets actions of
+/// its own. GPUI 0.3.0 has no call for two of them, and those buttons offer
+/// none:
+///
+/// - Restore: `Window::zoom_window` always sends `SW_MAXIMIZE`
+///   (`gpui_platform_windows-0.3.0/src/window.rs:971`). Only the mouse area
+///   restores (`src/events.rs:1158`).
+/// - Close: only the mouse area posts `WM_CLOSE` (`src/events.rs:1167`),
+///   which asks `on_window_should_close`. `Window::remove_window` closes
+///   without asking, so a server could be left running.
 #[doc(hidden)]
 pub fn title_bar_in(
     title: SharedString,
@@ -53,7 +67,7 @@ pub fn title_bar_in(
     maximized: bool,
     active: bool,
 ) -> impl IntoElement + use<> {
-    let button = |id: &'static str, name: &'static str, icon, area| {
+    let button = |id: &'static str, name: &'static str, icon, area, action: Option<fn(&Window)>| {
         let close = area == WindowControlArea::Close;
         let (hover, mark) = if close {
             (color::CLOSE, color::ON_ACCENT)
@@ -67,6 +81,9 @@ pub fn title_bar_in(
             .aria_label(name)
             .group(GROUP)
             .window_control_area(area)
+            .when_some(action, |this, action| {
+                this.on_a11y_action(AccessibleAction::Click, move |_, window, _| action(window))
+            })
             .w(size::WINDOW_BUTTON)
             .h_full()
             .flex_none()
@@ -83,10 +100,10 @@ pub fn title_bar_in(
                 .group_hover(GROUP, move |style| style.text_color(mark)),
             )
     };
-    let (zoom_name, zoom_icon) = if maximized {
-        ("이전 크기로 복원", WINDOW_RESTORE)
+    let (zoom_name, zoom_icon, zoom): (_, _, Option<fn(&Window)>) = if maximized {
+        ("이전 크기로 복원", WINDOW_RESTORE, None)
     } else {
-        ("최대화", WINDOW_MAXIMIZE)
+        ("최대화", WINDOW_MAXIMIZE, Some(Window::zoom_window))
     };
 
     div()
@@ -114,6 +131,7 @@ pub fn title_bar_in(
             "최소화",
             WINDOW_MINIMIZE,
             WindowControlArea::Min,
+            Some(Window::minimize_window),
         ))
         .when(controls == WindowButtons::All, |bar| {
             bar.child(button(
@@ -121,6 +139,7 @@ pub fn title_bar_in(
                 zoom_name,
                 zoom_icon,
                 WindowControlArea::Max,
+                zoom,
             ))
         })
         .child(button(
@@ -128,5 +147,6 @@ pub fn title_bar_in(
             "닫기",
             WINDOW_CLOSE,
             WindowControlArea::Close,
+            None,
         ))
 }

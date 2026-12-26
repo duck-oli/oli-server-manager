@@ -7,7 +7,7 @@ use std::{
 
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Context, IntoElement, ParentElement as _,
-    Render, Rgba, Role, Styled as _, TestAppContext, Window,
+    Render, Rgba, Role, Styled as _, TestAppContext, VisualTestContext, Window,
     base::Root,
     div, px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
@@ -18,7 +18,7 @@ use mcsm_ui::{
     nav_menu, number_input, popover, progress_bar, progress_ring, radio_rows, ring_arc, segmented,
     select, slider, split_bar, status_dot, switch, tabs, text_input, title_bar, title_bar_in,
     toast,
-    tokens::{color, size as sizes},
+    tokens::{color, radius, size as sizes},
 };
 
 type Build = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
@@ -66,6 +66,35 @@ fn step<R>(
     cx.update_window(window, |_, window, cx| window.render_frame(cx))
         .unwrap();
     result
+}
+
+/// Every node that assistive technology sees, by the last part of its id.
+/// Call [`listen`] first.
+fn a11y_tree(window: &Window) -> serde_json::Value {
+    serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap()
+}
+
+/// Turns accessibility on, as a screen reader does.
+fn listen(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    VisualTestContext::from_window(window, cx).simulate_accessibility_activation();
+    cx.run_until_parked();
+    step(cx, window, |_, _| ());
+}
+
+/// The node called `label`.
+fn a11y_node(value: &serde_json::Value, label: &str) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            let own = map.get("aria").and_then(|aria| aria.get("label"));
+            if own.and_then(Value::as_str) == Some(label) {
+                return Some(value.clone());
+            }
+            map.values().find_map(|value| a11y_node(value, label))
+        }
+        Value::Array(list) => list.iter().find_map(|value| a11y_node(value, label)),
+        _ => None,
+    }
 }
 
 fn counter() -> (Rc<Cell<usize>>, Rc<Cell<usize>>) {
@@ -788,4 +817,242 @@ fn nothing_has_a_border_but_keyboard_focus(cx: &mut TestAppContext) {
         let control = window.find("b").bounds();
         assert_eq!(lines(window), Some(control.dilate(px(4.))));
     });
+}
+
+#[test]
+fn tokens_hold_the_dimensions_of_design_md() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../DESIGN.md");
+    let design = std::fs::read_to_string(path).unwrap();
+    let pair = |(width, height): (gpui_kit::Pixels, gpui_kit::Pixels)| {
+        format!("{}×{}", f32::from(width), f32::from(height))
+    };
+    let one = |value: gpui_kit::Pixels| f32::from(value).to_string();
+    for text in [
+        format!("고정 {}", pair(sizes::LAUNCHER)),
+        format!(
+            "기본 {}, 최소 {}",
+            pair(sizes::WINDOW),
+            pair(sizes::WINDOW_MIN)
+        ),
+        format!("흰 막대({})", pair(sizes::RAIL_MARK)),
+        format!("한 줄은 높이 {}", one(sizes::FILE_ROW)),
+        format!(
+            "높이 {}, 선 굵기 {}, 색은",
+            one(sizes::CURVE),
+            one(sizes::CURVE_LINE)
+        ),
+        format!("서버 줄({})", one(sizes::RAIL)),
+        format!("높이: 메뉴 {}", one(sizes::NAV_ITEM)),
+        format!("런처의 접속 버튼 {}", one(sizes::LAUNCHER_BUTTON)),
+    ] {
+        assert!(design.contains(&text), "DESIGN.md does not say {text:?}");
+    }
+    assert_eq!(radius::RAIL_MARK, sizes::RAIL_MARK.0);
+}
+
+/// Windows answers the mouse through the control areas. Assistive technology
+/// has no mouse, so it needs actions.
+#[gpui_kit::test]
+fn window_buttons_offer_what_gpui_can_do(cx: &mut TestAppContext) {
+    let maximized = Rc::new(Cell::new(false));
+    let window = open(cx, {
+        let maximized = maximized.clone();
+        move |_, _| title_bar_in("창".into(), WindowButtons::All, maximized.get(), true)
+    });
+    listen(cx, window);
+    let actions = |cx: &mut TestAppContext, name: &str| {
+        step(cx, window, |window, _| {
+            let node = a11y_node(&a11y_tree(window), name).expect(name);
+            assert_eq!(node["aria"]["role"], "Button");
+            node["aria"]["on_action"].clone()
+        })
+    };
+    let click = serde_json::json!(["Click"]);
+    assert_eq!(actions(cx, "최소화"), click);
+    assert_eq!(actions(cx, "최대화"), click);
+    // GPUI 0.3.0 cannot do these; see the comments in `title_bar.rs`. An
+    // action that does nothing would be worse than none.
+    assert_eq!(actions(cx, "닫기"), serde_json::Value::Null);
+    maximized.set(true);
+    assert_eq!(actions(cx, "이전 크기로 복원"), serde_json::Value::Null);
+
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, _| {
+        for name in ["최소화", "이전 크기로 복원", "닫기"] {
+            assert_eq!(window.find_by_label(name).focused(), None, "{name}");
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn select_tells_the_cursor_from_the_choice(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        select(
+            "difficulty",
+            "난이도",
+            &["평화로움", "쉬움", "보통"],
+            Some(0),
+            Surface::Main,
+        )
+    });
+    listen(cx, window);
+    for key in ["tab", "enter", "down"] {
+        step(cx, window, |window, cx| window.press(key, cx));
+    }
+    step(cx, window, |window, _| {
+        assert_eq!(window.find("select-list").role(), Some(Role::ListBox));
+        assert_eq!(window.find("select-list").label(), Some("난이도"));
+        for (name, chosen) in [("평화로움", true), ("쉬움", false)] {
+            let option = window.find_by_label(name);
+            assert_eq!(option.role(), Some(Role::ListBoxOption));
+            assert_eq!(option.selected(), Some(chosen), "{name}");
+        }
+        let tree = a11y_tree(window);
+        let active = tree.to_string();
+        let cursor = a11y_node(&tree, "쉬움").unwrap();
+        let place = find_value(&tree, "active_descendant_focus")
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_else(|| panic!("nothing is active in {active}"));
+        assert_eq!(
+            a11y_by_id(&tree, &place).unwrap()["accesskit_id"],
+            cursor["accesskit_id"]
+        );
+    });
+}
+
+fn find_value(value: &serde_json::Value, key: &str) -> Option<serde_json::Value> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .get(key)
+            .cloned()
+            .or_else(|| map.values().find_map(|value| find_value(value, key))),
+        serde_json::Value::Array(list) => list.iter().find_map(|value| find_value(value, key)),
+        _ => None,
+    }
+}
+
+/// The node under the short id that the dump gives it.
+fn a11y_by_id(tree: &serde_json::Value, id: &str) -> Option<serde_json::Value> {
+    find_value(tree, id)
+}
+
+#[gpui_kit::test]
+fn focused_select_looks_like_a_focused_field(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        select("difficulty", "난이도", &["쉬움"], None, Surface::Main)
+    });
+    let has = |window: &Window, color: Rgba| {
+        let wanted = gpui_kit::Background::from(color);
+        window
+            .painted_quads()
+            .iter()
+            .any(|quad| quad.background == wanted)
+    };
+    step(cx, window, |window, cx| {
+        assert!(!has(window, color::FIELD_FOCUS));
+        window.press("tab", cx);
+    });
+    step(cx, window, |window, _| {
+        assert_eq!(window.find("difficulty").expanded(), Some(false));
+        assert!(has(window, color::FIELD_FOCUS));
+    });
+}
+
+/// Draws one of the rows of choices with `count` choices called "0", "1", ...
+type Row = fn(usize, usize, Rc<Cell<usize>>) -> AnyElement;
+
+const ROWS: [(&str, Row); 3] = [
+    ("tabs", |count, selected, to| {
+        let items: Vec<_> = (0..count).map(|ix| TabItem::new(ix.to_string())).collect();
+        tabs("row", &items, selected)
+            .on_select(move |ix, _, _| to.set(ix))
+            .into_any_element()
+    }),
+    ("segmented", |count, selected, to| {
+        segmented("row", &["0", "1", "2", "3"][..count], selected)
+            .on_select(move |ix, _, _| to.set(ix))
+            .into_any_element()
+    }),
+    ("radio_rows", |count, selected, to| {
+        let rows = [("0", "a"), ("1", "b"), ("2", "c"), ("3", "d")];
+        radio_rows("row", &rows[..count], selected)
+            .on_select(move |ix, _, _| to.set(ix))
+            .into_any_element()
+    }),
+];
+
+fn assert_current(cx: &mut TestAppContext, window: AnyWindowHandle, name: &str, at: usize) {
+    step(cx, window, |window, _| {
+        let found = window.find_by_label(&at.to_string());
+        assert_eq!(found.selected(), Some(true), "{name}: {at} is selected");
+        assert_eq!(found.focused(), Some(true), "{name}: {at} has the focus");
+    });
+}
+
+#[gpui_kit::test]
+fn focus_follows_a_selection_that_the_caller_changes(cx: &mut TestAppContext) {
+    for (name, row) in ROWS {
+        let selected = Rc::new(Cell::new(0));
+        let window = open(cx, {
+            let selected = selected.clone();
+            move |_, _| row(4, selected.get(), selected.clone())
+        });
+        step(cx, window, |window, cx| window.press("tab", cx));
+        assert_current(cx, window, name, 0);
+        selected.set(2);
+        assert_current(cx, window, name, 2);
+        step(cx, window, |window, cx| window.press("right", cx));
+        assert_eq!(selected.get(), 3, "{name}");
+        assert_current(cx, window, name, 3);
+    }
+}
+
+#[gpui_kit::test]
+fn a_row_can_get_shorter_than_its_selection(cx: &mut TestAppContext) {
+    for (name, row) in ROWS {
+        let selected = Rc::new(Cell::new(3));
+        let count = Rc::new(Cell::new(4));
+        let window = open(cx, {
+            let (selected, count) = (selected.clone(), count.clone());
+            move |_, _| row(count.get(), selected.get(), selected.clone())
+        });
+        step(cx, window, |window, cx| window.press("tab", cx));
+        assert_current(cx, window, name, 3);
+        count.set(2);
+        assert_current(cx, window, name, 1);
+        step(cx, window, |window, cx| window.press("left", cx));
+        assert_eq!(selected.get(), 0, "{name}");
+        assert_current(cx, window, name, 0);
+        count.set(0);
+        step(cx, window, |window, cx| window.press("right", cx));
+        assert_eq!(selected.get(), 0, "{name}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_clicked_choice_takes_the_focus_and_answers_once(cx: &mut TestAppContext) {
+    for (name, row) in ROWS {
+        let selected = Rc::new(Cell::new(0));
+        let window = open(cx, {
+            let selected = selected.clone();
+            move |_, _| row(4, selected.get(), selected.clone())
+        });
+        step(cx, window, |window, cx| {
+            let id = window.find_by_label("2").path().last().unwrap().clone();
+            window.click(id, cx);
+        });
+        assert_eq!(selected.get(), 2, "{name}");
+        assert_current(cx, window, name, 2);
+        step(cx, window, |window, cx| window.press("left", cx));
+        assert_eq!(selected.get(), 1, "{name}");
+    }
+}
+
+#[test]
+fn split_bar_puts_a_large_rest_first() {
+    let parts: Vec<_> = (0..6).map(|ix| (100, ix.to_string().into())).collect();
+    let pieces = bar::split_pieces(&parts);
+    assert_eq!(pieces.len(), 5);
+    assert_eq!(pieces[0], (200, "나머지".into()));
+    assert!(pieces.is_sorted_by(|a, b| a.0 >= b.0));
 }

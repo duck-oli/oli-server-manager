@@ -106,6 +106,8 @@ pub mod radius {
     pub const BADGE: Pixels = px(6.);
     pub const BAR: Pixels = px(3.);
     pub const SPLIT: Pixels = px(5.);
+    /// The right side of the mark at the edge of the rail.
+    pub const RAIL_MARK: Pixels = px(4.);
     /// More than half of anything: a circle or a pill.
     pub const ROUND: Pixels = px(999.);
 }
@@ -118,6 +120,8 @@ pub mod size {
 
     pub const WINDOW: (Pixels, Pixels) = (px(1100.), px(720.));
     pub const WINDOW_MIN: (Pixels, Pixels) = (px(940.), px(600.));
+    /// The launcher window, title bar included. It has no other size.
+    pub const LAUNCHER: (Pixels, Pixels) = (px(340.), px(490.));
 
     pub const TITLE_BAR: Pixels = px(36.);
     pub const TITLE_BAR_PAD: Pixels = px(16.);
@@ -125,6 +129,8 @@ pub mod size {
     pub const WINDOW_ICON: Pixels = px(10.);
 
     pub const RAIL: Pixels = px(64.);
+    /// The mark of the chosen server, at the left edge of the rail.
+    pub const RAIL_MARK: (Pixels, Pixels) = (px(4.), px(24.));
     pub const NAV: Pixels = px(212.);
     pub const NAV_FOLDED: Pixels = px(64.);
     pub const NAV_PAD_X: Pixels = px(12.);
@@ -201,6 +207,13 @@ pub mod size {
     pub const RING: Pixels = px(34.);
     pub const RING_LINE: Pixels = px(2.5);
     pub const RING_DOT_INSET: Pixels = px(4.);
+
+    /// A line in the list of files.
+    pub const FILE_ROW: Pixels = px(40.);
+
+    /// The curves of the last hour.
+    pub const CURVE: Pixels = px(96.);
+    pub const CURVE_LINE: Pixels = px(2.);
 
     /// Between cards.
     pub const CARD_GAP: Pixels = px(14.);

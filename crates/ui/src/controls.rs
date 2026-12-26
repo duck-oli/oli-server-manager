@@ -2,12 +2,12 @@ use std::rc::Rc;
 
 use gpui_kit::{
     AnyElement, AnyView, App, ClickEvent, Div, ElementId, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement, Pixels, RenderOnce, Rgba,
-    Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window,
+    InteractiveElement as _, IntoElement, KeyDownEvent, Orientation, ParentElement, Pixels,
+    RenderOnce, Rgba, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    TestSupportExt as _, Toggled, Window,
     base::{
-        Button, Radio, RadioGroup, Selectable, Slider, SliderIndicator, SliderThumb, SliderTrack,
-        Switch, Tab, Tabs, Transition, transition,
+        Button, Selectable, Slider, SliderIndicator, SliderThumb, SliderTrack, Switch, Transition,
+        transition,
     },
     component::tooltip::Tooltip,
     div,
@@ -522,6 +522,128 @@ impl RenderOnce for NavItem {
 
 // Choices
 
+/// An element that can still be styled. Its type differs in tests.
+trait Part: StatefulInteractiveElement + ParentElement + Styled + IntoElement {}
+
+impl<T: StatefulInteractiveElement + ParentElement + Styled + IntoElement> Part for T {}
+
+/// Where a row of choices is: the chosen one, which is also the only one that
+/// can have the focus. Because the whole row has a single focus handle, the
+/// focus cannot be somewhere else than the choice, whoever changes it.
+///
+/// The rows of `gpui-kit` give every choice its own focus and move on from
+/// the focused one, so a choice changed by the caller leaves the focus behind.
+#[derive(Clone)]
+struct Place {
+    focus: FocusHandle,
+    /// What the caller says, which can be past the end of a list that got
+    /// shorter.
+    selected: usize,
+    /// The same within the list. `None` if the list is empty.
+    current: Option<usize>,
+    count: usize,
+    on_select: Option<SelectHandler>,
+}
+
+impl Place {
+    fn new(
+        id: &ElementId,
+        selected: usize,
+        count: usize,
+        on_select: Option<SelectHandler>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        Self {
+            focus: keyed_focus(id, window, cx).tab_index(0).tab_stop(true),
+            selected,
+            current: count.checked_sub(1).map(|last| selected.min(last)),
+            count,
+            on_select,
+        }
+    }
+
+    fn select(&self, ix: usize, window: &mut Window, cx: &mut App) {
+        if ix != self.selected
+            && let Some(handler) = &self.on_select
+        {
+            handler(ix, window, cx);
+        }
+    }
+
+    /// The element around the choices, which answers their keys.
+    fn row(&self, id: ElementId, role: Role) -> impl Part + use<> {
+        let place = self.clone();
+        div().id(id).test_support().role(role).on_key_down(
+            move |event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let key = event.keystroke.key.as_str();
+                if let Some(ix) = place.after(key, role) {
+                    cx.stop_propagation();
+                    place.select(ix, window, cx);
+                }
+            },
+        )
+    }
+
+    /// Where a key leads. The ends are joined.
+    fn after(&self, key: &str, role: Role) -> Option<usize> {
+        let current = self.current?;
+        let last = self.count - 1;
+        let tabs = role == Role::TabList;
+        match key {
+            "up" | "down" if tabs => None,
+            "left" | "up" => Some(current.checked_sub(1).unwrap_or(last)),
+            "right" | "down" => Some(if current == last { 0 } else { current + 1 }),
+            "home" if tabs => Some(0),
+            "end" if tabs => Some(last),
+            _ => None,
+        }
+    }
+
+    fn choice(
+        &self,
+        id: ElementId,
+        ix: usize,
+        role: Role,
+        name: SharedString,
+    ) -> impl Part + use<> {
+        let is_current = self.current == Some(ix);
+        let place = self.clone();
+        div()
+            .id(id)
+            .test_support()
+            .role(role)
+            .aria_label(name)
+            .aria_selected(is_current)
+            .aria_position_in_set(ix + 1)
+            .aria_size_of_set(self.count)
+            .when(is_current, |this| this.track_focus(&self.focus))
+            .on_click(move |_, window, cx| {
+                window.focus(&place.focus, cx);
+                place.select(ix, window, cx);
+            })
+    }
+
+    fn radio(&self, id: ElementId, ix: usize, name: SharedString) -> impl Part + use<> {
+        // Screen readers read one or the other state.
+        self.choice(id, ix, Role::RadioButton, name)
+            .aria_toggled(if self.current == Some(ix) {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+    }
+
+    fn mark(&self, ix: usize, radius: Pixels, window: &Window) -> Option<Div> {
+        (self.current == Some(ix))
+            .then(|| focus_mark(&self.focus, radius, window))
+            .flatten()
+    }
+}
+
 #[derive(IntoElement)]
 pub struct Segmented {
     id: ElementId,
@@ -549,20 +671,23 @@ impl Segmented {
 
 impl RenderOnce for Segmented {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let count = self.options.len();
+        let place = Place::new(
+            &self.id,
+            self.selected,
+            self.options.len(),
+            self.on_select,
+            window,
+            cx,
+        );
         let options: Vec<_> = self
             .options
             .into_iter()
             .enumerate()
             .map(|(ix, label)| {
                 let id = ElementId::from((self.id.clone(), ix.to_string()));
-                let focus = keyed_focus(&id, window, cx);
-                let selected = ix == self.selected;
-                Radio::new(id)
-                    .checked(selected)
-                    .set_position(ix + 1, count)
-                    .accessibility_label(label.clone())
-                    .track_focus(&focus)
+                let selected = place.current == Some(ix);
+                place
+                    .radio(id, ix, label.clone())
                     .relative()
                     .flex()
                     .items_center()
@@ -581,14 +706,12 @@ impl RenderOnce for Segmented {
                         }
                     })
                     .child(label)
-                    .children(focus_mark(&focus, radius::BADGE, window))
-                    .when_some(self.on_select.clone(), |this, handler| {
-                        this.on_change(move |_, _, window, cx| handler(ix, window, cx))
-                    })
+                    .children(place.mark(ix, radius::BADGE, window))
             })
             .collect();
-        RadioGroup::new(self.id)
-            .axis(gpui_kit::Axis::Horizontal)
+        place
+            .row(self.id, Role::RadioGroup)
+            .aria_orientation(Orientation::Horizontal)
             .flex()
             .flex_none()
             .p(size::SEGMENTED_PAD)
@@ -629,15 +752,21 @@ impl RadioRows {
 
 impl RenderOnce for RadioRows {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let count = self.rows.len();
+        let place = Place::new(
+            &self.id,
+            self.selected,
+            self.rows.len(),
+            self.on_select,
+            window,
+            cx,
+        );
         let rows: Vec<_> = self
             .rows
             .into_iter()
             .enumerate()
             .map(|(ix, (label, help))| {
                 let id = ElementId::from((self.id.clone(), ix.to_string()));
-                let focus = keyed_focus(&id, window, cx);
-                let selected = ix == self.selected;
+                let selected = place.current == Some(ix);
                 let mark = div()
                     .mt(size::RADIO_TOP)
                     .size(size::RADIO)
@@ -659,12 +788,9 @@ impl RenderOnce for RadioRows {
                                 .bg(color::ON_ACCENT),
                         )
                     });
-                Radio::new(id)
-                    .checked(selected)
-                    .set_position(ix + 1, count)
-                    .accessibility_label(label.clone())
+                place
+                    .radio(id, ix, label.clone())
                     .aria_description(help.clone())
-                    .track_focus(&focus)
                     .relative()
                     .w_full()
                     .flex()
@@ -683,13 +809,12 @@ impl RenderOnce for RadioRows {
                             .child(div().text(text::LABEL).child(label))
                             .child(div().text(text::CAPTION).text_color(color::DIM).child(help)),
                     )
-                    .children(focus_mark(&focus, radius::CONTROL, window))
-                    .when_some(self.on_select.clone(), |this, handler| {
-                        this.on_change(move |_, _, window, cx| handler(ix, window, cx))
-                    })
+                    .children(place.mark(ix, radius::CONTROL, window))
             })
             .collect();
-        RadioGroup::new(self.id)
+        place
+            .row(self.id, Role::RadioGroup)
+            .aria_orientation(Orientation::Vertical)
             .w_full()
             .flex()
             .flex_col()
@@ -745,18 +870,6 @@ impl TabRow {
     }
 }
 
-/// Where a key leads in a row of `count` tabs.
-fn tab_after(key: &str, selected: usize, count: usize) -> Option<usize> {
-    let last = count.checked_sub(1)?;
-    match key {
-        "left" => Some(selected.checked_sub(1).unwrap_or(last)),
-        "right" => Some(if selected >= last { 0 } else { selected + 1 }),
-        "home" => Some(0),
-        "end" => Some(last),
-        _ => None,
-    }
-}
-
 struct TabScroll {
     handle: ScrollHandle,
     shown: Option<usize>,
@@ -764,8 +877,14 @@ struct TabScroll {
 
 impl RenderOnce for TabRow {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let count = self.items.len();
-        let selected = self.selected;
+        let place = Place::new(
+            &self.id,
+            self.selected,
+            self.items.len(),
+            self.on_select,
+            window,
+            cx,
+        );
         let scroll: Entity<TabScroll> =
             window.use_keyed_state((self.id.clone(), "scroll"), cx, |_, _| TabScroll {
                 handle: ScrollHandle::new(),
@@ -774,18 +893,19 @@ impl RenderOnce for TabRow {
         // Bring a newly chosen tab into view, but leave the row where the
         // user scrolled it.
         let handle = scroll.update(cx, |scroll, _| {
-            if scroll.shown.replace(selected) != Some(selected) {
-                scroll.handle.scroll_to_item(selected);
+            if scroll.shown != place.current {
+                scroll.shown = place.current;
+                if let Some(ix) = place.current {
+                    scroll.handle.scroll_to_item(ix);
+                }
             }
             scroll.handle.clone()
         });
 
         let row = self.items.into_iter().enumerate().map(|(ix, item)| {
-            let is_selected = ix == selected;
-            Tab::new(ix)
-                .selected(is_selected)
-                .set_position(ix + 1, count)
-                .accessibility_label(item.label.clone())
+            let is_selected = place.current == Some(ix);
+            place
+                .choice(ix.into(), ix, Role::Tab, item.label.clone())
                 .when_some(item.tooltip, |this, tooltip| {
                     this.tooltip(move |window, cx| tip(tooltip.clone(), window, cx))
                 })
@@ -810,38 +930,23 @@ impl RenderOnce for TabRow {
                     }
                 })
                 .child(item.label)
-                .when_some(self.on_select.clone(), |this, handler| {
-                    this.on_click(move |_, window, cx| handler(ix, window, cx))
-                })
         });
 
-        let row = Tabs::new(self.id.clone()).min_w_0().flex_1().child(
-            div()
-                .id("scroll")
-                .w_full()
-                .flex()
-                .gap(size::TAB_GAP)
-                .overflow_x_scroll()
-                .track_scroll(&handle)
-                .children(row),
-        );
-        div()
+        place
+            .row(self.id, Role::TabList)
+            .aria_orientation(Orientation::Horizontal)
             .w_full()
             .min_w_0()
-            .flex()
-            // `Tabs` moves the focus with the same keys; this chooses the tab
-            // that the focus goes to.
-            .when_some(self.on_select, |this, handler| {
-                this.capture_key_down(move |event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.modifiers.modified() {
-                        return;
-                    }
-                    if let Some(ix) = tab_after(&event.keystroke.key, selected, count) {
-                        handler(ix, window, cx);
-                    }
-                })
-            })
-            .child(row)
+            .child(
+                div()
+                    .id("scroll")
+                    .w_full()
+                    .flex()
+                    .gap(size::TAB_GAP)
+                    .overflow_x_scroll()
+                    .track_scroll(&handle)
+                    .children(row),
+            )
     }
 }
 

@@ -300,6 +300,15 @@ impl Toast {
     }
 
     /// Takes the place of the notice that is there.
+    ///
+    /// The window has to be opened with `gpui_kit::open_window`, after
+    /// [`crate::init`]. That gives it the root that draws the notices. In a
+    /// window opened before `init` nothing is shown, without an error.
+    ///
+    /// # Panics
+    ///
+    /// If the window was opened in another way, such as `App::open_window`
+    /// without a `Root`.
     pub fn show(self, window: &mut Window, cx: &mut App) {
         let Some(host) = Root::read(window, cx).plugin::<ToastHost>() else {
             return;
