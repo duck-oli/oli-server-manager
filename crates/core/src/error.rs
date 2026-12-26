@@ -19,6 +19,9 @@ pub enum Error {
         path: PathBuf,
         source: serde_json::Error,
     },
+    /// Something else kept writing to the file, so it was not overwritten.
+    #[error("{0} changed while it was being saved")]
+    ChangedOnDisk(PathBuf),
     /// No listed server has this id.
     #[error("no server with id {0}")]
     UnknownServer(String),

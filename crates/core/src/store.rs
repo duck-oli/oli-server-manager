@@ -7,6 +7,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 
 use crate::model::{JavaVendor, Server, ServerConfig};
 use crate::paths::{Paths, simplified};
@@ -290,16 +291,24 @@ impl Store {
 
 /// Replaces a file in one step, so a crash leaves the old or the new contents.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    stage(path, bytes)?
+        .persist(path)
+        .map_err(|error| io_error(path)(error.error))?;
+    Ok(())
+}
+
+/// Writes `bytes` to a temporary file beside `path`, ready to be persisted
+/// over it. Dropping the temporary file removes it.
+pub(crate) fn stage(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
     let failed = io_error(path);
     let folder = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    let mut temp = tempfile::NamedTempFile::new_in(folder).map_err(failed)?;
+    let mut temp = NamedTempFile::new_in(folder).map_err(failed)?;
     temp.write_all(bytes).map_err(failed)?;
     temp.as_file().sync_all().map_err(failed)?;
-    temp.persist(path).map_err(|error| failed(error.error))?;
-    Ok(())
+    Ok(temp)
 }
 
 /// `None` when the file does not exist.

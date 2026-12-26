@@ -1,18 +1,24 @@
 //! `server.properties`, edited without disturbing what was not changed.
 //!
 //! The file is read the way Java's `Properties` reads it, which is what the
-//! server does. Each entry keeps its original bytes until its value changes.
+//! server does. Each entry keeps its original bytes until its value changes,
+//! or until a save would change how those bytes are read.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::ErrorKind;
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
-use crate::store::write_atomic;
+use crate::store::stage;
 use crate::{Error, Result};
 
 const FILE: &str = "server.properties";
 const BACKUP: &str = "server.properties.bak";
 const BOM: &[u8] = b"\xEF\xBB\xBF";
+/// How often a save starts over because the file changed under it.
+const ATTEMPTS: usize = 5;
+/// Saves take turns, so that none writes over what another has just saved.
+static SAVING: Mutex<()> = Mutex::new(());
 /// What a server without the file is shown, and starts from.
 const DEFAULTS: &[u8] = b"server-port=25565\r\n\
 motd=A Minecraft Server\r\n\
@@ -27,6 +33,8 @@ online-mode=true\r\n";
 #[derive(Debug, Clone)]
 pub struct Properties {
     lines: Vec<Line>,
+    /// Whether the bytes were read as UTF-8 rather than Latin-1.
+    utf8: bool,
 }
 
 /// One entry, comment or blank line. An entry continued with a backslash
@@ -35,6 +43,8 @@ pub struct Properties {
 struct Line {
     /// The bytes as they are in the file, line endings included.
     raw: Vec<u8>,
+    /// Length of the byte order mark before the entry, which was not read.
+    skipped: usize,
     /// `None` for comments and blank lines.
     entry: Option<Entry>,
 }
@@ -60,7 +70,7 @@ impl Properties {
             start += line.raw.len();
             lines.push(line);
         }
-        Properties { lines }
+        Properties { lines, utf8 }
     }
 
     /// The value the server would use: the last one for this key.
@@ -94,9 +104,22 @@ impl Properties {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.lines
+        let bytes: Vec<u8> = self
+            .lines
             .iter()
             .flat_map(|line| line.raw.iter().copied())
+            .collect();
+        if self.utf8 || std::str::from_utf8(&bytes).is_err() {
+            return bytes;
+        }
+        // An edit took away what made the file Latin-1. The server would now
+        // read it as UTF-8, so no entry may keep a byte above ASCII.
+        self.lines
+            .iter()
+            .flat_map(|line| match line.entry {
+                Some(_) => line.in_ascii(),
+                None => line.raw.clone(),
+            })
             .collect()
     }
 
@@ -121,6 +144,7 @@ impl Properties {
             if last.entry.is_some() && continues(text) {
                 self.lines.push(Line {
                     raw: ending.clone(),
+                    skipped: 0,
                     entry: None,
                 });
             }
@@ -132,6 +156,7 @@ impl Properties {
         raw.extend_from_slice(&ending);
         self.lines.push(Line {
             raw,
+            skipped: 0,
             entry: Some(Entry {
                 key: key.to_string(),
                 value: value.to_string(),
@@ -149,12 +174,7 @@ impl Line {
             return;
         };
         // The server would take a byte order mark as part of the key.
-        let skip = if self.raw.starts_with(BOM) {
-            BOM.len()
-        } else {
-            0
-        };
-        let mut raw = self.raw[skip..entry.value_start].to_vec();
+        let mut raw = self.raw[self.skipped..entry.value_start].to_vec();
         if entry.bare {
             raw.push(b'=');
         }
@@ -164,16 +184,37 @@ impl Line {
         raw.extend_from_slice(escape(value, false).as_bytes());
         raw.extend_from_slice(ending_of(&self.raw));
         self.raw = raw;
+        self.skipped = 0;
+    }
+
+    /// The line with each byte above ASCII as a `\u00XX` escape, which means
+    /// what the byte meant when read as Latin-1.
+    fn in_ascii(&self) -> Vec<u8> {
+        let (skipped, read) = self.raw.split_at(self.skipped);
+        let mut ascii = skipped.to_vec();
+        for &byte in read {
+            if byte.is_ascii() {
+                ascii.push(byte);
+            } else {
+                // A backslash that escapes the byte can serve the new escape.
+                if !continues(&ascii) {
+                    ascii.push(b'\\');
+                }
+                ascii.extend_from_slice(format!("u{byte:04X}").as_bytes());
+            }
+        }
+        ascii
     }
 }
 
 /// Reads the comment, blank line or entry at the start of `bytes`.
 fn read_line(bytes: &[u8], first: bool, utf8: bool) -> Line {
-    let mut at = if first && bytes.starts_with(BOM) {
+    let skipped = if first && bytes.starts_with(BOM) {
         BOM.len()
     } else {
         0
     };
+    let mut at = skipped;
     // The entry with its continuations joined, and where each byte came from.
     let mut logical = Vec::new();
     let mut offsets = Vec::new();
@@ -208,6 +249,7 @@ fn read_line(bytes: &[u8], first: bool, utf8: bool) -> Line {
     };
     Line {
         raw: bytes[..end].to_vec(),
+        skipped,
         entry: read_entry(&logical, &offsets, utf8),
     }
 }
@@ -332,21 +374,55 @@ pub fn load(server_dir: &Path) -> Result<Properties> {
 
 /// Puts the user's changes into the file as it is now, so that what the server
 /// wrote in the meantime stays. The file as it was is kept as a backup.
+/// Fails with [`Error::ChangedOnDisk`] if the file does not stop changing.
 pub fn save_changes(server_dir: &Path, changes: &BTreeMap<String, String>) -> Result<Properties> {
+    save_with(server_dir, changes, || {})
+}
+
+/// `before_replace` runs between reading the file and replacing it, so that a
+/// test can write to the file there.
+fn save_with(
+    server_dir: &Path,
+    changes: &BTreeMap<String, String>,
+    mut before_replace: impl FnMut(),
+) -> Result<Properties> {
+    // Nothing is left half done when a holder panics, so poison is ignored.
+    let _turn = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
     let file = server_dir.join(FILE);
-    let before = read(&file)?;
-    let mut properties = Properties::parse(before.as_deref().unwrap_or(DEFAULTS));
-    for (key, value) in changes {
-        properties.set(key, value);
-    }
-    let after = properties.to_bytes();
-    if before.as_ref() != Some(&after) {
-        if let Some(before) = &before {
-            write_atomic(&server_dir.join(BACKUP), before)?;
+    let backup = server_dir.join(BACKUP);
+    for _ in 0..ATTEMPTS {
+        let before = read(&file)?;
+        let mut properties = Properties::parse(before.as_deref().unwrap_or(DEFAULTS));
+        for (key, value) in changes {
+            properties.set(key, value);
         }
-        write_atomic(&file, &after)?;
+        let after = properties.to_bytes();
+        if before.as_ref() == Some(&after) {
+            return Ok(properties);
+        }
+        let replacement = stage(&file, &after)?;
+        let previous = match &before {
+            Some(bytes) => Some(stage(&backup, bytes)?),
+            None => None,
+        };
+        before_replace();
+        // A program that writes in the instant between this read and the
+        // replacement is still overwritten. That window is microseconds.
+        if read(&file)? != before {
+            continue;
+        }
+        replacement.persist(&file).map_err(|error| Error::Io {
+            path: file.clone(),
+            source: error.error,
+        })?;
+        // The changes are saved by now. If the backup cannot be put in place,
+        // the older one stays.
+        if let Some(previous) = previous {
+            let _ = previous.persist(&backup);
+        }
+        return Ok(properties);
     }
-    Ok(properties)
+    Err(Error::ChangedOnDisk(file))
 }
 
 #[cfg(test)]
@@ -572,5 +648,196 @@ mod tests {
         assert_eq!(p.get("server-port"), Some("25570"));
         assert_eq!(p.get("motd"), Some("A Minecraft Server"));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// Every entry with its value, as a fresh read of `bytes` sees them.
+    fn entries_of(bytes: &[u8]) -> Vec<(String, String)> {
+        let p = Properties::parse(bytes);
+        p.keys()
+            .map(|key| (key.to_string(), p.get(key).unwrap().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn untouched_values_survive_a_change_of_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE);
+        std::fs::write(&file, b"motd=\xA7a\ncustom=\xC3\xA9\n").unwrap();
+        let saved = save_changes(dir.path(), &changes(&[("motd", "new")])).unwrap();
+        assert_eq!(saved.get("custom"), Some("\u{C3}\u{A9}"));
+        let loaded = load(dir.path()).unwrap();
+        assert_eq!(loaded.get("custom"), Some("\u{C3}\u{A9}"));
+        assert_eq!(loaded.get("motd"), Some("new"));
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"motd=new\ncustom=\\u00C3\\u00A9\n"
+        );
+    }
+
+    #[test]
+    fn change_of_reading_rewrites_only_bytes_above_ascii() {
+        let src = b"\xEF\xBB\xBF#\xC3\xA9\nmotd=\xA7a\n  k\xC3\xA9 : a\\\xC3\xA9 \\\r\n  \xC3\xA9\nplain = x\n";
+        let mut p = Properties::parse(src);
+        let mut expected = entries_of(src);
+        expected[0].1 = "new".to_string();
+        p.set("motd", "new");
+        assert_eq!(entries_of(&p.to_bytes()), expected);
+        assert_eq!(
+            p.to_bytes(),
+            b"\xEF\xBB\xBF#\xC3\xA9\nmotd=new\n  k\\u00C3\\u00A9 : a\\u00C3\\u00A9 \\\r\n  \\u00C3\\u00A9\nplain = x\n"
+        );
+    }
+
+    #[test]
+    fn change_of_reading_covers_the_key_of_a_changed_line() {
+        let mut p = Properties::parse(b"\xC3\xA9=1\nmotd=\xA7\n");
+        p.set("motd", "new");
+        p.set("\u{C3}\u{A9}", "2");
+        assert_eq!(p.to_bytes(), b"\\u00C3\\u00A9=2\nmotd=new\n");
+    }
+
+    #[test]
+    fn bytes_stay_when_the_reading_stays() {
+        for (src, expected) in [
+            // Another line is still not UTF-8.
+            (
+                &b"motd=\xA7a\nx=\xA7b\ny=\xC3\xA9\n"[..],
+                &b"motd=new\nx=\xA7b\ny=\xC3\xA9\n"[..],
+            ),
+            // So is a comment.
+            (
+                b"#\xA7\nmotd=\xA7a\ny=\xC3\xA9\n",
+                b"#\xA7\nmotd=new\ny=\xC3\xA9\n",
+            ),
+            // A UTF-8 file stays one.
+            (b"motd=a\ny=\xC3\xA9\n", b"motd=new\ny=\xC3\xA9\n"),
+        ] {
+            let mut p = Properties::parse(src);
+            p.set("motd", "new");
+            assert_eq!(p.to_bytes(), expected);
+        }
+    }
+
+    #[test]
+    fn only_a_mark_at_the_start_of_the_file_is_dropped() {
+        let mut p = Properties::parse(b"motd=old\n\xEF\xBB\xBFmotd=separate\n");
+        p.set("\u{FEFF}motd", "x");
+        assert_eq!(p.to_bytes(), b"motd=old\n\xEF\xBB\xBFmotd=x\n");
+        let again = Properties::parse(&p.to_bytes());
+        assert_eq!(again.get("motd"), Some("old"));
+        assert_eq!(again.get("\u{FEFF}motd"), Some("x"));
+    }
+
+    #[test]
+    fn saves_from_many_threads_all_land() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(FILE), b"motd=x\n").unwrap();
+        let start = std::sync::Barrier::new(16);
+        std::thread::scope(|scope| {
+            for thread in 0..16 {
+                let (dir, start) = (dir.path(), &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for round in 0..4 {
+                        let key = format!("k{thread}-{round}");
+                        save_changes(dir, &changes(&[(&key, "v")])).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(load(dir.path()).unwrap().keys().count(), 1 + 16 * 4);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn outside_write_during_a_save_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE);
+        std::fs::write(&file, b"motd=old\nview-distance=10\n").unwrap();
+        let mut outside = Some(&b"motd=old\nview-distance=12\n"[..]);
+        let saved = save_with(dir.path(), &changes(&[("motd", "new")]), || {
+            if let Some(bytes) = outside.take() {
+                std::fs::write(&file, bytes).unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(saved.get("view-distance"), Some("12"));
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"motd=new\nview-distance=12\n"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(BACKUP)).unwrap(),
+            b"motd=old\nview-distance=12\n"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn file_that_keeps_changing_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE);
+        let backup = dir.path().join(BACKUP);
+        std::fs::write(&file, b"motd=old\n").unwrap();
+        std::fs::write(&backup, b"motd=older\n").unwrap();
+        let mut writes = 0;
+        let result = save_with(dir.path(), &changes(&[("motd", "new")]), || {
+            writes += 1;
+            std::fs::write(&file, format!("motd=outside{writes}\n")).unwrap();
+        });
+        assert!(matches!(result, Err(crate::Error::ChangedOnDisk(path)) if path == file));
+        assert_eq!(writes, ATTEMPTS);
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            format!("motd=outside{ATTEMPTS}\n").as_bytes()
+        );
+        assert_eq!(std::fs::read(&backup).unwrap(), b"motd=older\n");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    /// Keeps a file open so that it can be read but not replaced.
+    #[cfg(windows)]
+    fn hold(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+            .unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_replacement_keeps_file_and_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE);
+        let backup = dir.path().join(BACKUP);
+        std::fs::write(&file, b"motd=b\n").unwrap();
+        std::fs::write(&backup, b"motd=a\n").unwrap();
+        let held = hold(&file);
+        let result = save_changes(dir.path(), &changes(&[("motd", "c")]));
+        drop(held);
+        assert!(matches!(result, Err(crate::Error::Io { path, .. }) if path == file));
+        assert_eq!(std::fs::read(&file).unwrap(), b"motd=b\n");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"motd=a\n");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn backup_that_cannot_be_replaced_does_not_fail_the_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE);
+        let backup = dir.path().join(BACKUP);
+        std::fs::write(&file, b"motd=b\n").unwrap();
+        std::fs::write(&backup, b"motd=a\n").unwrap();
+        let held = hold(&backup);
+        let saved = save_changes(dir.path(), &changes(&[("motd", "c")]));
+        drop(held);
+        assert_eq!(saved.unwrap().get("motd"), Some("c"));
+        assert_eq!(std::fs::read(&file).unwrap(), b"motd=c\n");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"motd=a\n");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }
