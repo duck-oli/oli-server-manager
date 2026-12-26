@@ -70,7 +70,7 @@ pub(super) struct AtStart {
 
 /// Whether Windows can start a process in `dir`, a full path. The long prefix some
 /// paths are spelled with does not count.
-pub(super) fn can_start_in(dir: &Path) -> bool {
+pub(crate) fn can_start_in(dir: &Path) -> bool {
     let units: Vec<u16> = dir.as_os_str().encode_wide().collect();
     let starts = |prefix: &str| {
         units

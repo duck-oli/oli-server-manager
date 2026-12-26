@@ -25,15 +25,33 @@ const FIXED: [&str; 8] = [
 /// folder, the argument files among the user's own options included.
 pub fn command_line(cfg: &ServerConfig, agent: Option<&str>) -> Result<Vec<String>> {
     let memory = cfg.memory_mb;
-    let mut line = vec![format!("-Xms{memory}M"), format!("-Xmx{memory}M")];
+    let memory = [format!("-Xms{memory}M"), format!("-Xmx{memory}M")];
+    let mut launch = launch_args(&cfg.launch)?;
+    // Argument files before the one with the program, such as Forge's
+    // `user_jvm_args.txt`, may name a memory of their own: ours comes after them,
+    // so that it counts. A jar is started from two words, which stay together.
+    let first = match &cfg.launch {
+        LaunchSpec::ArgFiles { files } => files.len().saturating_sub(1),
+        LaunchSpec::Jar { .. } => 0,
+    };
+    let program = launch.split_off(first);
+    let mut line = if first == 0 {
+        memory.to_vec()
+    } else {
+        Vec::new()
+    };
     line.extend(base_options(cfg));
     line.extend(agent.map(String::from));
+    if first > 0 {
+        line.append(&mut launch);
+        line.extend(memory);
+    }
     let own = split_args(&cfg.jvm_args)?;
     for file in arg_files(&own) {
         relative(file, SOURCE)?;
     }
     line.extend(own);
-    line.extend(launch_args(&cfg.launch)?);
+    line.extend(program);
     line.push("nogui".to_string());
     Ok(line)
 }

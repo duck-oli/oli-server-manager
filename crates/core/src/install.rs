@@ -41,7 +41,7 @@ pub(crate) use stage::{remove, remove_patiently};
 pub use workshop::build_dir;
 
 /// How many colors `DESIGN.md` has for the tiles of servers.
-const TILE_COLORS: usize = 5;
+pub(crate) const TILE_COLORS: usize = 5;
 
 /// What the user chose for a new server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,10 +111,10 @@ pub enum Log4jFix {
 /// kept by a job.
 #[derive(Clone)]
 pub(crate) struct Tools {
-    paths: Paths,
-    http: Arc<Http>,
-    store: Arc<Store>,
-    java: Arc<JavaStore>,
+    pub(crate) paths: Paths,
+    pub(crate) http: Arc<Http>,
+    pub(crate) store: Arc<Store>,
+    pub(crate) java: Arc<JavaStore>,
     /// Where the server comes from whose settings stand in for those of a
     /// server that lists none.
     pub(crate) providers: Providers,
@@ -558,7 +558,7 @@ fn spigot_jar(rev: &str) -> String {
 }
 
 /// Adds up the progress of several downloads that follow one another.
-struct Meter<'a> {
+pub(crate) struct Meter<'a> {
     tx: &'a UnboundedSender<Progress>,
     counts: Mutex<Counts>,
 }
@@ -573,7 +573,7 @@ struct Counts {
 }
 
 impl<'a> Meter<'a> {
-    fn new(tx: &'a UnboundedSender<Progress>, sizes: Vec<Option<u64>>) -> Meter<'a> {
+    pub(crate) fn new(tx: &'a UnboundedSender<Progress>, sizes: Vec<Option<u64>>) -> Meter<'a> {
         let meter = Meter {
             tx,
             counts: Mutex::new(Counts {
@@ -587,7 +587,7 @@ impl<'a> Meter<'a> {
     }
 
     /// Takes how the download at `index` stands, which may start over.
-    fn report(&self, index: usize, done: u64, total: Option<u64>) {
+    pub(crate) fn report(&self, index: usize, done: u64, total: Option<u64>) {
         self.update(|counts| {
             let size = &mut counts.sizes[index];
             *size = size.or(total);
@@ -599,7 +599,7 @@ impl<'a> Meter<'a> {
     }
 
     /// The download at `index` is over, also if it had nothing to report.
-    fn finish(&self, index: usize) {
+    pub(crate) fn finish(&self, index: usize) {
         self.update(|counts| {
             let started = counts.finished;
             let size = *counts.sizes[index].get_or_insert(counts.highest.saturating_sub(started));
@@ -609,7 +609,7 @@ impl<'a> Meter<'a> {
         });
     }
 
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         self.update(|_| None);
     }
 

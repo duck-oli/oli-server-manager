@@ -9,6 +9,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::InitLimits;
+use crate::import::{ImportRequest, import_from};
 use crate::install::{InstallRequest, InstallWarning, Progress, Step, Tools, install_from};
 use crate::model::{ArclightLoader, Server, ServerKind};
 use crate::provider::{Provider, provider};
@@ -64,11 +65,28 @@ struct Kept {
     jobs: HashMap<u64, Job>,
 }
 
+/// What a job does.
+#[derive(Clone)]
+enum Request {
+    Install(InstallRequest),
+    Import(ImportRequest),
+}
+
+impl Request {
+    /// The name of the server, which is what the job is shown as.
+    fn name(&self) -> &str {
+        match self {
+            Request::Install(req) => &req.name,
+            Request::Import(req) => &req.name,
+        }
+    }
+}
+
 /// What starting a job again takes. It has no `CoreCtx`, which would hold the
 /// `Jobs` this is in and so keep them from ever being dropped.
 struct Job {
     tools: Tools,
-    req: InstallRequest,
+    req: Request,
     cancel: CancellationToken,
     output: Lines,
 }
@@ -123,13 +141,27 @@ impl Jobs {
     ///
     /// Outside of a tokio runtime, as does `retry`.
     pub fn start_install(self: &Arc<Self>, ctx: CoreCtx, req: InstallRequest) -> u64 {
-        let mut tools = Tools::from(&ctx);
-        tools.providers = self.providers();
-        tools.init_limits = self.init_limits();
-        self.start(tools, req)
+        self.start(self.tools(&ctx), Request::Install(req))
     }
 
-    fn start(&self, tools: Tools, req: InstallRequest) -> u64 {
+    /// Starts adding a server folder, shown and stopped as an install is, and
+    /// returns the job's id.
+    ///
+    /// # Panics
+    ///
+    /// Outside of a tokio runtime.
+    pub fn start_import(self: &Arc<Self>, ctx: CoreCtx, req: ImportRequest) -> u64 {
+        self.start(self.tools(&ctx), Request::Import(req))
+    }
+
+    fn tools(&self, ctx: &CoreCtx) -> Tools {
+        let mut tools = Tools::from(ctx);
+        tools.providers = self.providers();
+        tools.init_limits = self.init_limits();
+        tools
+    }
+
+    fn start(&self, tools: Tools, req: Request) -> u64 {
         let cancel = self.stop.child_token();
         let output = Lines::default();
         let id = {
@@ -147,7 +179,7 @@ impl Jobs {
             self.views.send_modify(|views| {
                 views.push(JobView {
                     id,
-                    title: req.name.clone(),
+                    title: req.name().to_string(),
                     step: Step::Java,
                     done: 0,
                     total: None,
@@ -166,8 +198,7 @@ impl Jobs {
             unseen: false,
             settled: false,
         };
-        let provider = (self.providers)(req.kind, req.loader);
-        tokio::spawn(run(entry, tools, provider, req, cancel));
+        tokio::spawn(run(entry, tools, req, cancel));
         id
     }
 
@@ -245,16 +276,18 @@ fn is_active(job: &JobView) -> bool {
     matches!(job.state, JobState::Active)
 }
 
-async fn run(
-    mut entry: Entry,
-    tools: Tools,
-    provider: Box<dyn Provider>,
-    req: InstallRequest,
-    cancel: CancellationToken,
-) {
+async fn run(mut entry: Entry, tools: Tools, req: Request, cancel: CancellationToken) {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let result = {
-        let mut work = std::pin::pin!(install_from(&tools, provider.as_ref(), req, tx, cancel));
+        let mut work = std::pin::pin!(async {
+            match req {
+                Request::Install(req) => {
+                    let provider = (tools.providers)(req.kind, req.loader);
+                    install_from(&tools, provider.as_ref(), req, tx, cancel).await
+                }
+                Request::Import(req) => import_from(&tools, req, tx, cancel).await,
+            }
+        });
         loop {
             // Progress first, so that what an installer prints does not pile up.
             tokio::select! {

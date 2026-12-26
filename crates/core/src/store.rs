@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tempfile::NamedTempFile;
+use uuid::Uuid;
 
 use crate::http::long_path;
 use crate::model::{JavaVendor, Server, ServerConfig};
@@ -18,7 +19,7 @@ use crate::paths::{Paths, simplified};
 use crate::run::Records;
 use crate::{Error, Result};
 
-const SERVER_FILE: &str = "server.json";
+pub(crate) const SERVER_FILE: &str = "server.json";
 const LIST_FILE: &str = "servers.json";
 const SETTINGS_FILE: &str = "settings.json";
 const RUN_FILE: &str = "run.json";
@@ -175,6 +176,7 @@ pub struct Store {
     records: Arc<Records>,
     /// Sends a folder to the Recycle Bin. Tests replace it.
     recycle: Recycle,
+    paths: Paths,
 }
 
 impl Store {
@@ -203,6 +205,7 @@ impl Store {
                 busy: HashMap::new(),
             }),
             recycle: Box::new(|dir| trash::delete(dir).map_err(|error| error.to_string())),
+            paths: paths.clone(),
         })
     }
 
@@ -280,10 +283,57 @@ impl Store {
         Ok(Server { dir, config })
     }
 
+    /// Lists a folder that already has a `server.json` of ours, under its
+    /// resolved path. One whose id is listed already, or is that of a server
+    /// running from another folder, is a copy: it gets an id of its own, which is
+    /// the only case in which the file is written.
+    pub fn relist(&self, dir: &Path) -> Result<Server> {
+        let dir = simplified(std::fs::canonicalize(dir).map_err(io_error(dir))?);
+        crate::import::check_suitable(&self.paths, &self.settings().servers_dir, &dir)?;
+        let file = dir.join(SERVER_FILE);
+        // Read and written through a link, it would be a file elsewhere.
+        if std::fs::symlink_metadata(&file).is_ok_and(|found| found.is_symlink()) {
+            let name = SERVER_FILE.to_string();
+            return Err(Error::Link { name });
+        }
+        let before =
+            read_bytes(&file)?.ok_or_else(|| io_error(&file)(ErrorKind::NotFound.into()))?;
+        let config: ServerConfig = parse_json(&file, &before)?;
+        let listed = self.lock().entries.iter().any(|e| e.id == config.id);
+        let id = Uuid::new_v4().to_string();
+        // A server runs that has this id, and none in this folder.
+        let elsewhere = self.records.hold(&config.id, &dir)? && !self.records.hold(&id, &dir)?;
+        if !(listed || elsewhere) {
+            return self.adopt(&dir);
+        }
+        // Nothing is written for a folder that would be refused.
+        self.check_folder(&dir)?;
+        self.check_left(&id, &dir)?;
+        // As it was read, keys of a later version included.
+        let mut written: Map<String, Value> = parse_json(&file, &before)?;
+        written.insert("id".to_string(), id.into());
+        let after = to_json(&file, &written)?;
+        let still = |bytes: &[u8]| {
+            if read_bytes(&file)?.as_deref() == Some(bytes) {
+                Ok(())
+            } else {
+                Err(Error::ChangedOnDisk(file.clone()))
+            }
+        };
+        write_atomic_if(&file, &after, || still(&before))?;
+        self.adopt(&dir).inspect_err(|_| {
+            if write_atomic_if(&file, &before, || still(&after)).is_err() {
+                tracing::warn!(file = SERVER_FILE, "cannot take back the new id");
+            }
+        })
+    }
+
     /// Whether a server could be listed at `dir`, a resolved path that need not
     /// exist: `AlreadyListed` or `Nested` if not.
     pub(crate) fn check_folder(&self, dir: &Path) -> Result<()> {
-        check_folder(&self.lock().entries, dir)
+        // Looked at without the lock: folders on a network take a while.
+        let entries = self.lock().entries.clone();
+        check_folder(&entries, dir)
     }
 
     /// Rewrites the `server.json` of the server with the same id. Settings that
@@ -375,7 +425,7 @@ impl Store {
 
     /// Refuses a server that an earlier run of the app started and that still
     /// runs, and one whose folder such a server is in.
-    fn check_left(&self, id: &str, dir: &Path) -> Result<()> {
+    pub(crate) fn check_left(&self, id: &str, dir: &Path) -> Result<()> {
         if self.records.hold(id, dir)? {
             return Err(Error::AlreadyRunning(id.to_string()));
         }

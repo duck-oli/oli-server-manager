@@ -1,6 +1,17 @@
 //! Where the app keeps things, and how folder names are made.
 
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_LocalAppData,
+    FOLDERID_Profile, FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86,
+    FOLDERID_Public, FOLDERID_RoamingAppData, FOLDERID_SkyDrive, FOLDERID_UserProgramFiles,
+    FOLDERID_Windows, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
+};
+use windows_sys::core::GUID;
 
 use crate::{APP_ID, Error, Result};
 
@@ -18,6 +29,17 @@ pub struct Paths {
     pub logs: PathBuf,
     /// The app's own records, such as the server list and settings.
     pub state: PathBuf,
+    /// Folders of the user and of Windows that are never a server's.
+    pub protected: Protected,
+}
+
+/// Trashing a server takes its whole folder along, so these cannot be one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Protected {
+    /// Refused, and so is a folder that holds one. What is in them is not.
+    pub folders: Vec<PathBuf>,
+    /// Refused with all that is in them too.
+    pub trees: Vec<PathBuf>,
 }
 
 impl Paths {
@@ -29,10 +51,34 @@ impl Paths {
                 .map(PathBuf::from)
                 .ok_or(Error::MissingEnv(name))
         };
-        Ok(Paths::with_roots(
-            &var("USERPROFILE")?,
-            &var("LOCALAPPDATA")?,
-        ))
+        let mut paths = Paths::with_roots(&var("USERPROFILE")?, &var("LOCALAPPDATA")?);
+        // Asked of Windows: the desktop and documents are often moved, such as
+        // to OneDrive.
+        let folders = [
+            &FOLDERID_Profile,
+            &FOLDERID_Desktop,
+            &FOLDERID_Documents,
+            &FOLDERID_Downloads,
+            &FOLDERID_SkyDrive,
+            &FOLDERID_Public,
+            &FOLDERID_RoamingAppData,
+            &FOLDERID_LocalAppData,
+        ];
+        let trees = [
+            &FOLDERID_Windows,
+            &FOLDERID_ProgramFiles,
+            &FOLDERID_ProgramFilesX86,
+            &FOLDERID_ProgramData,
+            &FOLDERID_UserProgramFiles,
+        ];
+        let protected = &mut paths.protected;
+        protected
+            .folders
+            .extend(folders.into_iter().filter_map(known_folder));
+        protected
+            .trees
+            .extend(trees.into_iter().filter_map(known_folder));
+        Ok(paths)
     }
 
     /// Paths under a given profile folder and local app data folder.
@@ -45,8 +91,40 @@ impl Paths {
             tmp: app.join("tmp"),
             logs: app.join("logs"),
             state: app.join("state"),
+            protected: Protected {
+                folders: ["", "Desktop", "Documents", "Downloads"]
+                    .map(|name| home.join(name))
+                    .to_vec(),
+                trees: Vec::new(),
+            },
         }
     }
+}
+
+/// Where Windows has one of its known folders. `None` if this PC has none.
+fn known_folder(id: &GUID) -> Option<PathBuf> {
+    let mut found = std::ptr::null_mut();
+    // SAFETY: the id and `found` outlive the call. The folder is not made.
+    let result = unsafe {
+        SHGetKnownFolderPath(
+            id,
+            KF_FLAG_DONT_VERIFY as u32,
+            std::ptr::null_mut(),
+            &mut found,
+        )
+    };
+    let folder = (result >= 0 && !found.is_null()).then(|| {
+        // SAFETY: on success `found` is a string that ends in a zero.
+        let length = (0..)
+            .take_while(|&at| unsafe { *found.add(at) } != 0)
+            .count();
+        // SAFETY: and `length` units of it are before that zero.
+        let units = unsafe { std::slice::from_raw_parts(found, length) };
+        PathBuf::from(OsString::from_wide(units))
+    });
+    // SAFETY: what the call gave is freed here, also null.
+    unsafe { CoTaskMemFree(found.cast()) };
+    folder
 }
 
 /// Whether a name from outside can be a file in a folder of ours: no
@@ -213,6 +291,16 @@ mod tests {
         for name in [".", "..", "...", "a..", "a/..", r"..\a", "a/../b"] {
             assert!(!is_file_name(name), "{name}");
         }
+    }
+
+    #[test]
+    fn windows_tells_where_its_folders_are() {
+        let windows = known_folder(&FOLDERID_Windows).unwrap();
+        let root = std::env::var("SystemRoot").unwrap();
+        assert!(
+            windows.as_os_str().eq_ignore_ascii_case(&root),
+            "{windows:?}"
+        );
     }
 
     #[test]
