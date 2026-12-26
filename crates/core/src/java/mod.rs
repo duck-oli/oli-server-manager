@@ -727,11 +727,18 @@ mod tests {
     }
 
     #[test]
+    fn a_path_cannot_step_out_with_dots() {
+        for name in ["..", ".", "a/..", "a/../b", "a/...", "a/b.."] {
+            assert_eq!(relative(name), None, "{name}");
+        }
+    }
+
+    #[test]
     fn a_path_cannot_look_like_a_short_name() {
         for name in ["LONGNA~1.TXT", "lib/ABCDEF~12", "a/PROGRA~1/b", "~0"] {
             assert_eq!(relative(name), None, "{name}");
         }
-        for name in ["a~b", "file~", "~", "1~", "a~/1"] {
+        for name in ["a~b", "file~", "~", "1~", "a~/1", "lib/a..b.jar"] {
             assert!(relative(name).is_some(), "{name}");
         }
     }

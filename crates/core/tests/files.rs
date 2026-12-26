@@ -121,6 +121,8 @@ fn paths_stay_inside() -> Result<()> {
     for bad in ["", "..", "a/b", r"a\b", "nul.txt", "end.", "x:y"] {
         assert!(rel("a").join(bad).is_err(), "{bad}");
     }
+    assert!(RelPath::parse("a/../b").is_err());
+    assert_eq!(rel("mods").join("a..b.jar")?, rel("mods/a..b.jar"));
     Ok(())
 }
 
@@ -249,6 +251,54 @@ fn an_unusable_level_name_means_world() {
         let files = ServerFiles::open(&server, false);
         assert_eq!(entry(&files, "", "world").guard, Guard::Confirm);
     }
+}
+
+#[test]
+fn a_name_with_two_dots_is_worked_on_like_any_other() {
+    let (_tmp, server) = server();
+    put(&server.dir, "mods/a..b.jar", "x");
+    let files = ServerFiles::open(&server, false);
+    assert_eq!(files.search("a..b", 10).len(), 1);
+    files.rename(&rel("mods/a..b.jar"), "c..d.jar").unwrap();
+    assert_eq!(entry(&files, "mods", "c..d.jar").guard, Guard::Free);
+}
+
+#[test]
+fn a_world_stays_locked_when_the_setting_names_another() {
+    let (tmp, server) = server();
+    let outside = tmp.path().join("outside");
+    put(&outside, "level.dat", "x");
+    junction(&server.dir.join("linked"), &outside);
+    put(&server.dir, "server.properties", "level-name=old\n");
+    for name in [
+        "old/level.dat",
+        "old_nether/DIM-1/a.mca",
+        "old_the_end/b.mca",
+        "plain/a.txt",
+        "maps/deep/level.dat",
+    ] {
+        put(&server.dir, name, "x");
+    }
+    // The setting changes while the server still has `old` open.
+    put(&server.dir, "server.properties", "level-name=new\n");
+    put(&server.dir, "new/a.txt", "x");
+
+    let running = ServerFiles::open(&server, true);
+    let locked = Guard::Locked(LockReason::WorldInUse);
+    for name in ["old", "old_nether", "old_the_end", "new", "linked"] {
+        assert_eq!(entry(&running, "", name).guard, locked, "{name}");
+        assert!(
+            matches!(running.trash(&[rel(name)], true), Err(Error::Locked { .. })),
+            "{name}"
+        );
+        assert!(running.rename(&rel(name), "other").is_err(), "{name}");
+    }
+    assert_eq!(entry(&running, "old", "level.dat").guard, locked);
+    for name in ["plain", "maps"] {
+        assert_eq!(entry(&running, "", name).guard, Guard::Free, "{name}");
+    }
+    let stopped = ServerFiles::open(&server, false);
+    assert_eq!(entry(&stopped, "", "old").guard, Guard::Confirm);
 }
 
 #[test]

@@ -50,10 +50,10 @@ impl Paths {
 }
 
 /// Whether a name from outside can be a file in a folder of ours: no
-/// separator, drive or `..`, and a name Windows keeps as it is.
+/// separator or drive, not `..`, and a name Windows keeps as it is.
 pub(crate) fn is_file_name(name: &str) -> bool {
     !name.is_empty()
-        && !name.contains("..")
+        // Also refuses `..` itself.
         && !name.ends_with(['.', ' '])
         && !name
             .chars()
@@ -202,6 +202,16 @@ mod tests {
             long.as_str(),
         ] {
             assert_eq!(simple(kept), kept);
+        }
+    }
+
+    #[test]
+    fn two_dots_inside_a_name_are_ordinary() {
+        for name in ["a..b.jar", "..a", "a..b"] {
+            assert!(is_file_name(name), "{name}");
+        }
+        for name in [".", "..", "...", "a..", "a/..", r"..\a", "a/../b"] {
+            assert!(!is_file_name(name), "{name}");
         }
     }
 

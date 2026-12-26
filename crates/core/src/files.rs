@@ -2,26 +2,32 @@
 //!
 //! Nothing is reached through a link or another reparse point: every folder on
 //! the way to a place is checked and then held open while the place is worked
-//! on, so that none of them can be turned into a link meanwhile. Nothing is
-//! deleted for good: what is trashed or replaced goes to the Recycle Bin.
+//! on, so that none of them can be turned into a link meanwhile. What is
+//! trashed or replaced goes to the Recycle Bin; only what the bin refuses can be
+//! deleted for good, and only on request.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use encoding_rs::EUC_KR;
 use sha2::{Digest, Sha256};
+use windows_sys::Win32::Foundation::GENERIC_READ;
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, GetLongPathNameW, MoveFileExW,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, GetFileInformationByHandle, GetLongPathNameW, MoveFileExW,
 };
 
 use crate::config::{self, Document, Format, ParseError};
+use crate::http::handle;
 use crate::model::{LaunchSpec, Server};
 use crate::paths::is_file_name;
 use crate::store::{folder_key, stage};
@@ -245,20 +251,24 @@ impl RecycleBin for WindowsBin {
 /// Why the shell did not recycle something.
 fn refusal(code: i32, description: String) -> Refused {
     match code as u32 {
-        // COPYENGINE_E_RECYCLE_*: unknown, no bin on the drive, too large, too
-        // deep, bin not found.
-        0x8027_0035..=0x8027_0038 | 0x8027_003A => Refused::NoBin,
+        // COPYENGINE_E_RECYCLE_*: no bin on the drive, too large, too deep, bin
+        // not found. Not the unknown error: this answer allows deleting for good.
+        0x8027_0036..=0x8027_0038 | 0x8027_003A => Refused::NoBin,
         // COPYENGINE_E_SHARING_VIOLATION_SRC, ERROR_SHARING_VIOLATION.
         0x8027_0027 | 0x8007_0020 => Refused::InUse,
         _ => Refused::Other(description),
     }
 }
 
-/// What is guarded, as the settings are when asked.
+/// Which file or folder is at a path, and as it is: its volume, its number
+/// there, when it was last written, and its size.
+type Identity = (u32, u64, u64, u64);
+
+/// What is guarded, as the settings and the folder are when asked.
 struct Guards {
     running: bool,
     /// Places below the server folder, as lowercase names.
-    worlds: [Vec<String>; 3],
+    worlds: Vec<Vec<String>>,
     launch: Vec<Vec<String>>,
 }
 
@@ -351,6 +361,8 @@ pub struct ServerFiles {
     /// The files the server is started with, as lowercase names.
     launch: Vec<Vec<String>>,
     bin: Box<dyn RecycleBin>,
+    /// What the bin would not take, by place.
+    refused: Mutex<HashMap<Vec<String>, Identity>>,
 }
 
 impl ServerFiles {
@@ -374,6 +386,7 @@ impl ServerFiles {
             running,
             launch,
             bin: Box::new(WindowsBin),
+            refused: Mutex::default(),
         }
     }
 
@@ -496,41 +509,73 @@ impl ServerFiles {
     /// that cannot be brought back stay in the bin and are named by
     /// [`Error::LeftInRecycleBin`] instead.
     pub fn trash(&self, paths: &[RelPath], confirmed: bool) -> Result<Undo> {
-        let guards = self.guards();
-        let mut chosen = Vec::with_capacity(paths.len());
-        for at in paths {
-            if *at == RelPath::root() {
-                return Err(Error::RootFolder);
-            }
-            let place = self.place(at)?;
-            let meta = place.existing()?;
-            let name = || at.name().to_string();
-            let guard = guards.at(&place.key, place.folder());
-            unlocked(guard, at.name())?;
-            if guard == Guard::Confirm && !confirmed {
-                return Err(Error::Unconfirmed { name: name() });
-            }
-            if !meta.is_dir() && held_by_another(&place.path) {
-                return Err(Error::InUse { name: name() });
-            }
-            chosen.push((place.key, at));
-        }
-        // What is inside another chosen folder goes with it. Sorted, it follows
-        // that folder.
-        chosen.sort_by(|a, b| a.0.cmp(&b.0));
-        chosen.dedup_by(|inner, outer| inner.0.starts_with(&outer.0));
-
+        let chosen = self.removable(paths, confirmed)?;
         let mut moved = Vec::with_capacity(chosen.len());
         for (_, at) in chosen {
             match self.recycle(at) {
                 Ok(item) => moved.push(item),
                 Err(error) => {
+                    if matches!(error, Error::NoRecycleBin { .. }) {
+                        self.remember_refused(at);
+                    }
                     self.bring_back(moved)?;
                     return Err(error);
                 }
             }
         }
         Ok(Undo { items: moved })
+    }
+
+    /// Deletes for good what [`ServerFiles::trash`] answered
+    /// [`Error::NoRecycleBin`] for. The screen must have said that it will be
+    /// gone for good, and asked, before this is called.
+    ///
+    /// It takes only what the bin refused through this very `ServerFiles`,
+    /// while the same file or folder is at that place; for anything else it is
+    /// [`Error::BinWouldTake`] and nothing is touched. `trash` tries no more
+    /// after the first refusal, so of several paths each is trashed on its own
+    /// to learn which are refused.
+    ///
+    /// The checks are those of `trash`, and links are removed, never followed.
+    /// When it stops halfway, [`Error::NotDeleted`] names what is left.
+    pub fn delete_for_good(&self, paths: &[RelPath], confirmed: bool) -> Result<()> {
+        self.delete_for_good_with(paths, confirmed, || {})
+    }
+
+    /// `before_delete` runs between the checks and the first deletion, so that a
+    /// test can lock a file there.
+    fn delete_for_good_with(
+        &self,
+        paths: &[RelPath],
+        confirmed: bool,
+        before_delete: impl FnOnce(),
+    ) -> Result<()> {
+        let chosen = self.removable(paths, confirmed)?;
+        for (key, at) in &chosen {
+            let now = identity(&self.place(at)?.path)?;
+            if self.refused().get(key) != Some(&now) {
+                return Err(Error::BinWouldTake {
+                    name: at.name().to_string(),
+                });
+            }
+        }
+        // Nothing is deleted while something among them is in use.
+        for (_, at) in &chosen {
+            erase(&self.place(at)?.path, false)?;
+        }
+        before_delete();
+        for (index, (key, at)) in chosen.iter().enumerate() {
+            let done = self.place(at).and_then(|place| erase(&place.path, true));
+            if let Err(error) = done {
+                let left = chosen[index..].iter();
+                return Err(Error::NotDeleted {
+                    names: left.map(|(_, at)| at.as_str().to_string()).collect(),
+                    source: Box::new(error),
+                });
+            }
+            self.refused().remove(key);
+        }
+        Ok(())
     }
 
     /// Brings back what was trashed. When something is where one of them was,
@@ -791,19 +836,81 @@ impl ServerFiles {
         Ok(written)
     }
 
+    /// What a removal of `paths` takes, after checking all of them: each with
+    /// its place in lowercase, and without what another of them holds.
+    fn removable<'a>(
+        &self,
+        paths: &'a [RelPath],
+        confirmed: bool,
+    ) -> Result<Vec<(Vec<String>, &'a RelPath)>> {
+        let guards = self.guards();
+        let mut chosen = Vec::with_capacity(paths.len());
+        for at in paths {
+            if *at == RelPath::root() {
+                return Err(Error::RootFolder);
+            }
+            let place = self.place(at)?;
+            let meta = place.existing()?;
+            let name = || at.name().to_string();
+            let guard = guards.at(&place.key, place.folder());
+            unlocked(guard, at.name())?;
+            if guard == Guard::Confirm && !confirmed {
+                return Err(Error::Unconfirmed { name: name() });
+            }
+            if !meta.is_dir() && held_by_another(&place.path) {
+                return Err(Error::InUse { name: name() });
+            }
+            chosen.push((place.key, at));
+        }
+        // What is inside another chosen folder goes with it. Sorted, it follows
+        // that folder.
+        chosen.sort_by(|a, b| a.0.cmp(&b.0));
+        chosen.dedup_by(|inner, outer| inner.0.starts_with(&outer.0));
+        Ok(chosen)
+    }
+
+    /// Notes that the bin would not take what is at `at`. If it cannot be told
+    /// what that is, nothing is noted, and it cannot be deleted for good.
+    fn remember_refused(&self, at: &RelPath) {
+        if let Ok(place) = self.place(at)
+            && let Ok(identity) = identity(&place.path)
+        {
+            self.refused().insert(place.key, identity);
+        }
+    }
+
+    fn refused(&self) -> MutexGuard<'_, HashMap<Vec<String>, Identity>> {
+        // Each change is a single call, so a panic leaves the map whole.
+        self.refused.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn guards(&self) -> Guards {
         let name = config::world(&self.dir).unwrap_or_else(|| "world".to_string());
-        let world: Vec<String> = name.split('/').map(str::to_lowercase).collect();
-        let beside = |suffix: &str| {
-            let mut other = world.clone();
-            if let Some(last) = other.last_mut() {
-                last.push_str(suffix);
+        let mut named = vec![name.split('/').map(str::to_lowercase).collect::<Vec<_>>()];
+        // A folder that is a world counts whatever the settings say by now: a
+        // running server may have been started with another name.
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                if entry.path().join("level.dat").is_file() {
+                    named.push(vec![entry.file_name().to_string_lossy().to_lowercase()]);
+                }
             }
-            other
-        };
+        }
+        let worlds = named
+            .iter()
+            .flat_map(|world| {
+                ["", "_nether", "_the_end"].map(|suffix| {
+                    let mut other = world.clone();
+                    if let Some(last) = other.last_mut() {
+                        last.push_str(suffix);
+                    }
+                    other
+                })
+            })
+            .collect();
         Guards {
             running: self.running,
-            worlds: [beside(""), beside("_nether"), beside("_the_end")],
+            worlds,
             launch: self.launch.clone(),
         }
     }
@@ -1171,6 +1278,101 @@ fn copy(source: &Path, to: &Path, skipped: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
+fn identity(path: &Path) -> Result<Identity> {
+    let file = OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|error| failed(path, error))?;
+    // SAFETY: a structure of numbers, for which zeroes are values.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle stays open for the call, which fills `info`.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(failed(path, std::io::Error::last_os_error()));
+    }
+    let long = |high: u32, low: u32| u64::from(high) << 32 | u64::from(low);
+    Ok((
+        info.dwVolumeSerialNumber,
+        long(info.nFileIndexHigh, info.nFileIndexLow),
+        long(
+            info.ftLastWriteTime.dwHighDateTime,
+            info.ftLastWriteTime.dwLowDateTime,
+        ),
+        long(info.nFileSizeHigh, info.nFileSizeLow),
+    ))
+}
+
+/// Deletes a file, a link, or a folder with all in it, each through the handle
+/// it was checked on, so that a link is removed and never followed. Without
+/// `really`, only finds out whether all of it can be opened for that.
+fn erase(path: &Path, really: bool) -> Result<()> {
+    // The folders being emptied, each held so that it stays the folder it is,
+    // with the names still in it.
+    let mut open: Vec<(File, PathBuf, Vec<OsString>)> = Vec::new();
+    let mut next = Some(path.to_path_buf());
+    loop {
+        if let Some(path) = next.take() {
+            let file = open_to_delete(&path)?;
+            let meta = file.metadata().map_err(|error| failed(&path, error))?;
+            if !is_link(&meta) && meta.is_dir() {
+                let names = std::fs::read_dir(&path)
+                    .and_then(|entries| {
+                        entries
+                            .map(|entry| Ok(entry?.file_name()))
+                            .collect::<std::io::Result<Vec<_>>>()
+                    })
+                    .map_err(|error| failed(&path, error))?;
+                open.push((file, path, names));
+            } else if really {
+                remove(file, &path)?;
+            }
+        }
+        let Some((_, folder, names)) = open.last_mut() else {
+            return Ok(());
+        };
+        if let Some(name) = names.pop() {
+            next = Some(folder.join(name));
+        } else {
+            let emptied = open.pop();
+            if really && let Some((file, path, _)) = emptied {
+                remove(file, &path)?;
+            }
+        }
+    }
+}
+
+/// Opens what is at `path`, a link itself, so that nobody else can write to a
+/// file, or rename or delete either, until it is closed.
+fn open_to_delete(path: &Path) -> Result<File> {
+    let meta = std::fs::symlink_metadata(path).map_err(|error| failed(path, error))?;
+    // Others may make things in a folder; that only keeps it from being removed.
+    let share = if meta.is_dir() {
+        FILE_SHARE_READ | FILE_SHARE_WRITE
+    } else {
+        FILE_SHARE_READ
+    };
+    OpenOptions::new()
+        .access_mode(GENERIC_READ | DELETE | FILE_WRITE_ATTRIBUTES)
+        .share_mode(share)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|error| failed(path, error))
+}
+
+/// Deletes what `open_to_delete` opened, also when it is read-only.
+fn remove(file: File, path: &Path) -> Result<()> {
+    // Not `failed`: the handle held here would look like another's use.
+    let io = |source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let attributes = file.metadata().map_err(io)?.file_attributes();
+    if attributes & FILE_ATTRIBUTE_READONLY != 0 {
+        handle::clear_readonly(&file, attributes).map_err(io)?;
+    }
+    handle::delete(&file).map_err(io)
+}
+
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1449,19 +1651,19 @@ mod tests {
     #[test]
     fn the_shell_says_why_it_cannot_recycle() {
         let why = |code: u32| refusal(code as i32, "why".into());
-        for code in [
-            0x8027_0035,
-            0x8027_0036,
-            0x8027_0037,
-            0x8027_0038,
-            0x8027_003A,
-        ] {
+        for code in [0x8027_0036, 0x8027_0037, 0x8027_0038, 0x8027_003A] {
             assert!(matches!(why(code), Refused::NoBin), "{code:#x}");
         }
         for code in [0x8027_0027, 0x8007_0020] {
             assert!(matches!(why(code), Refused::InUse), "{code:#x}");
         }
-        assert!(matches!(why(0x8007_0005), Refused::Other(text) if text == "why"));
+        // Only a stated reason lets anything be deleted for good.
+        for code in [0x8027_0035, 0x8007_0005] {
+            assert!(
+                matches!(why(code), Refused::Other(text) if text == "why"),
+                "{code:#x}"
+            );
+        }
     }
 
     #[test]
@@ -1623,6 +1825,193 @@ mod tests {
             sandbox.read("server/world/level.dat").as_deref(),
             Some("new")
         );
+    }
+
+    /// Has the bin refuse `path`, as a drive without one would.
+    fn refused(sandbox: &Sandbox, files: &ServerFiles, path: &str) {
+        let name = rel(path).name().to_string();
+        sandbox.bin.refuse(&name, Refused::NoBin);
+        let trashed = files.trash(&[rel(path)], true);
+        assert!(
+            matches!(trashed, Err(Error::NoRecycleBin { .. })),
+            "{path}: {trashed:?}"
+        );
+    }
+
+    fn not_refused(result: Result<()>, expected: &str) {
+        assert!(
+            matches!(&result, Err(Error::BinWouldTake { name }) if name == expected),
+            "{result:?}"
+        );
+    }
+
+    /// Lets others read the file, but neither write, rename nor delete it.
+    fn lock(path: &Path) -> File {
+        OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+            .unwrap()
+    }
+
+    #[test]
+    fn only_what_the_bin_refused_is_deleted_for_good() {
+        let sandbox = Sandbox::new();
+        sandbox.put("server/a", "a");
+        sandbox.put("server/b", "b");
+        let files = sandbox.files(false);
+        not_refused(files.delete_for_good(&[rel("a")], true), "a");
+
+        // Other failures of the bin do not count.
+        sandbox.bin.refuse("a", Refused::Other("no".into()));
+        assert!(files.trash(&[rel("a")], true).is_err());
+        not_refused(files.delete_for_good(&[rel("a")], true), "a");
+        sandbox.bin.held().refuses.clear();
+
+        // Nor does a replacing import.
+        sandbox.put("from/b", "new");
+        sandbox.bin.refuse("b", Refused::NoBin);
+        let source = sandbox.tmp.path().join("from/b");
+        assert!(
+            files
+                .import(&[source], &RelPath::root(), OnConflict::Replace)
+                .is_err()
+        );
+        not_refused(files.delete_for_good(&[rel("b")], true), "b");
+        sandbox.bin.held().refuses.clear();
+
+        refused(&sandbox, &files, "a");
+        // All or nothing: `b` was not refused.
+        not_refused(files.delete_for_good(&[rel("a"), rel("b")], true), "b");
+        assert_eq!(sandbox.names("server"), ["a", "b"]);
+        refused(&sandbox, &files, "b");
+        files.delete_for_good(&[rel("A"), rel("b")], true).unwrap();
+        assert!(sandbox.names("server").is_empty());
+        assert!(sandbox.bin.names().is_empty());
+
+        // What has changed at a refused place is not what was refused.
+        sandbox.put("server/c", "c");
+        refused(&sandbox, &files, "c");
+        std::fs::remove_file(sandbox.dir.join("c")).unwrap();
+        sandbox.put("server/c", "a new world");
+        not_refused(files.delete_for_good(&[rel("c")], true), "c");
+        std::fs::remove_file(sandbox.dir.join("c")).unwrap();
+
+        // Another file under an old name is not the one that was refused.
+        sandbox.put("server/a", "another");
+        not_refused(files.delete_for_good(&[rel("a")], true), "a");
+        assert_eq!(sandbox.read("server/a").as_deref(), Some("another"));
+    }
+
+    #[test]
+    fn deleting_for_good_removes_links_and_leaves_their_targets() {
+        let sandbox = Sandbox::new();
+        sandbox.put("outside/keep.txt", "outside");
+        sandbox.put("server/folder/sub/a.txt", "a");
+        sandbox.junction("server/folder/sub/inside", "outside");
+        sandbox.junction("server/link", "outside");
+        for path in ["server/folder/sub/a.txt", "server/folder/sub"] {
+            let path = sandbox.tmp.path().join(path);
+            let mut read_only = path.metadata().unwrap().permissions();
+            read_only.set_readonly(true);
+            std::fs::set_permissions(path, read_only).unwrap();
+        }
+        // Read-only with no other mark is the hardest to take off.
+        let bare = sandbox.put("server/folder/bare", "x");
+        let marked = std::process::Command::new("attrib")
+            .args(["-A", "+R"])
+            .arg(&bare)
+            .output()
+            .unwrap();
+        assert!(marked.status.success(), "{marked:?}");
+        let files = sandbox.files(false);
+        refused(&sandbox, &files, "folder");
+        refused(&sandbox, &files, "link");
+        files
+            .delete_for_good(&[rel("folder"), rel("link")], false)
+            .unwrap();
+        assert!(sandbox.names("server").is_empty());
+        assert_eq!(sandbox.read("outside/keep.txt").as_deref(), Some("outside"));
+        assert_eq!(sandbox.names("outside"), ["keep.txt"]);
+    }
+
+    #[test]
+    fn a_locked_file_is_not_deleted_for_good() {
+        let sandbox = Sandbox::new();
+        sandbox.put("server/first", "x");
+        sandbox.put("server/folder/a", "a");
+        let held = sandbox.put("server/folder/deep/held", "x");
+        sandbox.put("server/folder/z", "z");
+        let files = sandbox.files(false);
+        refused(&sandbox, &files, "first");
+        refused(&sandbox, &files, "folder");
+        let locked = lock(&held);
+        let result = files.delete_for_good(&[rel("first"), rel("folder")], true);
+        assert!(
+            matches!(&result, Err(Error::InUse { name }) if name == "held"),
+            "{result:?}"
+        );
+        // Found before anything was touched.
+        assert_eq!(sandbox.names("server"), ["first", "folder"]);
+        assert_eq!(sandbox.names("server/folder"), ["a", "deep", "z"]);
+        drop(locked);
+        files
+            .delete_for_good(&[rel("first"), rel("folder")], true)
+            .unwrap();
+        assert!(sandbox.names("server").is_empty());
+    }
+
+    #[test]
+    fn a_deletion_that_stops_names_what_is_left() {
+        let sandbox = Sandbox::new();
+        let files = sandbox.files(false);
+        for name in ["a", "b", "c"] {
+            sandbox.put(&format!("server/{name}"), name);
+            refused(&sandbox, &files, name);
+        }
+        let mut locked = None;
+        let result = files.delete_for_good_with(&[rel("a"), rel("b"), rel("c")], true, || {
+            locked = Some(lock(&sandbox.dir.join("b")));
+        });
+        assert!(
+            matches!(
+                &result,
+                Err(Error::NotDeleted { names, source })
+                    if *names == ["b", "c"] && matches!(**source, Error::InUse { .. })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(sandbox.names("server"), ["b", "c"]);
+    }
+
+    #[test]
+    fn deleting_for_good_keeps_the_guards() {
+        let sandbox = Sandbox::new();
+        sandbox.put("server/world/level.dat", "x");
+        sandbox.put("server/server.json", "x");
+        let files = sandbox.files(false);
+        refused(&sandbox, &files, "world");
+
+        let unconfirmed = files.delete_for_good(&[rel("world")], false);
+        assert!(
+            matches!(unconfirmed, Err(Error::Unconfirmed { .. })),
+            "{unconfirmed:?}"
+        );
+        assert!(matches!(
+            files.delete_for_good(&[RelPath::root()], true),
+            Err(Error::RootFolder)
+        ));
+        assert!(matches!(
+            files.delete_for_good(&[rel("server.json")], true),
+            Err(Error::Locked { .. })
+        ));
+        assert!(matches!(
+            sandbox.files(true).delete_for_good(&[rel("world")], true),
+            Err(Error::Locked { .. })
+        ));
+        assert_eq!(sandbox.names("server"), ["server.json", "world"]);
+        files.delete_for_good(&[rel("world")], true).unwrap();
+        assert_eq!(sandbox.names("server"), ["server.json"]);
     }
 
     #[test]

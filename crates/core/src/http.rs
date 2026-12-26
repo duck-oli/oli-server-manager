@@ -1,6 +1,6 @@
 //! Requests to the outside and verified downloads.
 
-mod handle;
+pub(crate) mod handle;
 
 use std::fs::File;
 use std::io::{self, Seek, Write};

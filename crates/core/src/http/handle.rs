@@ -12,11 +12,12 @@ use windows_sys::Win32::Foundation::{
     ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, GENERIC_WRITE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
+    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_INFO_BY_HANDLE_CLASS,
-    FILE_RENAME_INFO, FILE_SHARE_READ, FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo,
-    FileRenameInfoEx, SetFileInformationByHandle,
+    FILE_RENAME_INFO, FILE_SHARE_READ, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
+    FileRenameInfo, FileRenameInfoEx, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::WindowsProgramming::{
     FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_REPLACE_IF_EXISTS,
@@ -90,7 +91,7 @@ pub(super) fn rename(file: &File, to: &Path) -> io::Result<()> {
 /// Deletes a file from `open`. It is gone once `file` is closed, even if others
 /// still read it. Where the file system cannot do that, it goes when the last
 /// of them closes it.
-pub(super) fn delete(file: &File) -> io::Result<()> {
+pub(crate) fn delete(file: &File) -> io::Result<()> {
     let posix = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     };
@@ -101,6 +102,26 @@ pub(super) fn delete(file: &File) -> io::Result<()> {
         // SAFETY: the structure this class takes, with its own size.
         unsafe { set(file, FileDispositionInfo, &plain, size_of_val(&plain)) }
     })
+}
+
+/// Takes the read-only mark off a file or folder opened for writing its
+/// attributes, so that `delete` takes it also where the file system only knows
+/// the older call. `attributes` are those it has.
+pub(crate) fn clear_readonly(file: &File, attributes: u32) -> io::Result<()> {
+    let info = FILE_BASIC_INFO {
+        // Zero leaves a time as it is.
+        CreationTime: 0,
+        LastAccessTime: 0,
+        LastWriteTime: 0,
+        ChangeTime: 0,
+        // Zero would leave the attributes too.
+        FileAttributes: match attributes & !FILE_ATTRIBUTE_READONLY {
+            0 => FILE_ATTRIBUTE_NORMAL,
+            rest => rest,
+        },
+    };
+    // SAFETY: the structure this class takes, with its own size.
+    unsafe { set(file, FileBasicInfo, &info, size_of_val(&info)) }
 }
 
 /// Runs `older` if Windows or the file system does not know the newer call. Any

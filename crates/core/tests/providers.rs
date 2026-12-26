@@ -491,7 +491,6 @@ async fn paper_refuses_file_names_that_are_not_plain() {
         "C:a.jar",
         "CON.jar",
         "a.jar.",
-        "a..jar",
     ] {
         let body = format!(
             r#"[{{"id":1,"channel":"STABLE","downloads":{{"server:default":{{"name":"{name}","size":1,"url":"https://x/a.jar","checksums":{{"sha256":"{}"}}}}}}}}]"#,
@@ -504,6 +503,18 @@ async fn paper_refuses_file_names_that_are_not_plain() {
             "{name:?}: {result:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_file_name_may_hold_two_dots() {
+    let url = format!("{PAPER}/versions/26.4.1/builds");
+    let body = format!(
+        r#"[{{"id":1,"channel":"STABLE","downloads":{{"server:default":{{"name":"a..b.jar","size":1,"url":"https://x/a.jar","checksums":{{"sha256":"{}"}}}}}}}}]"#,
+        "0".repeat(64)
+    );
+    let f = FixtureFetch::new().with(&url, &body);
+    let paper = provider(ServerKind::Paper, None);
+    paper.plan(&f, "26.4.1", "1").await.unwrap();
 }
 
 // Purpur
@@ -1073,7 +1084,6 @@ async fn quilt_checks_the_installers_address_and_checksum() {
     let quilt = provider(ServerKind::Quilt, None);
     for (url, sha1) in [
         ("http://x/a.jar", "a".repeat(40)),
-        ("https://x/a..jar", "a".repeat(40)),
         ("https://x/a.jar", "a".repeat(64)),
     ] {
         let body = format!(

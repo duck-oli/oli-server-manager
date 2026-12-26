@@ -115,6 +115,16 @@ pub enum Error {
     /// The Recycle Bin cannot take it, and nothing is deleted for good.
     #[error("the Recycle Bin cannot take {name}")]
     NoRecycleBin { name: String },
+    /// Deleting for good is only for what the Recycle Bin refused.
+    #[error("{name} was not refused by the Recycle Bin")]
+    BinWouldTake { name: String },
+    /// Deleting for good stopped; these paths in the server folder are still
+    /// there, at least in part.
+    #[error("could not delete {}", names.join(", "))]
+    NotDeleted {
+        names: Vec<String>,
+        source: Box<Error>,
+    },
     /// A failed call could not bring back what it had moved.
     #[error("still in the Recycle Bin: {}", names.join(", "))]
     LeftInRecycleBin { names: Vec<String> },
