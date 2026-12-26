@@ -1,12 +1,14 @@
 //! Installing a server: everything is made in a folder of its own beside the
 //! other servers, which gets its name only once the server is whole.
 
+mod journal;
 mod private;
 mod stage;
 pub(crate) mod tool;
 mod workshop;
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -133,7 +135,9 @@ impl From<&CoreCtx> for Tools {
 }
 
 /// Installs a server and lists it. Failing, being cancelled or being dropped
-/// leaves nothing behind.
+/// leaves nothing behind. Only what cannot be removed yet, because something
+/// holds it or a program that set it up may still be running, is left for
+/// `clean_leftovers` at the next start.
 ///
 /// `tx` holds what was not received yet, so it has to be read while this runs.
 pub async fn install(
@@ -231,7 +235,7 @@ impl Install<'_> {
         let order = self.order(p, fix).await?;
         self.check_length(&order.plan, stage)?;
         let java = self.download(&order, stage.dir()).await?;
-        let launch = self.set_up(&order.plan, &java.setup, stage.dir()).await?;
+        let launch = self.set_up(&order.plan, &java.setup, stage).await?;
         let mut config = ServerConfig {
             schema: 1,
             id: Uuid::new_v4().to_string(),
@@ -253,9 +257,7 @@ impl Install<'_> {
         };
         self.step(Step::Settings);
         // Before the EULA is written: no server may get so far as to make a world.
-        let source = self
-            .list_settings(&config, &java.server, stage.dir())
-            .await?;
+        let source = self.list_settings(&config, &java.server, stage).await?;
         config.settings_ready = source != SettingsSource::NotYet;
         self.step(Step::Finish);
 
@@ -272,7 +274,7 @@ impl Install<'_> {
         &self,
         config: &ServerConfig,
         java: &Path,
-        dir: &Path,
+        stage: &Stage,
     ) -> Result<SettingsSource> {
         let tools = self.tools;
         let lister = Lister {
@@ -283,8 +285,9 @@ impl Install<'_> {
             java,
             installing: true,
             cancel: self.cancel,
+            stragglers: stage.stragglers(),
         };
-        lister.list(dir, config).await
+        lister.list(stage.dir(), config).await
     }
 
     /// Whether the server can be made and started where it goes.
@@ -429,14 +432,15 @@ impl Install<'_> {
     }
 
     /// Turns the downloaded file into a server, and says how that is started.
-    async fn set_up(&self, plan: &InstallPlan, java: &Path, dir: &Path) -> Result<LaunchSpec> {
+    async fn set_up(&self, plan: &InstallPlan, java: &Path, stage: &Stage) -> Result<LaunchSpec> {
+        let dir = stage.dir();
         let file = &plan.artifact.file_name;
         let launch = match &plan.method {
             Method::RunJar => LaunchSpec::Jar { file: file.clone() },
             Method::Installer { args, launch } => {
                 self.step(Step::Setup);
                 let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-                tool::run(java, file, &args, dir, self.tx).await?;
+                tool::run(java, file, &args, dir, self.tx, stage.stragglers()).await?;
                 for name in [file.as_str(), &format!("{file}.log"), "installer.log"] {
                     if remove_patiently(&dir.join(name)).await.is_err() {
                         tracing::warn!(file = name, "cannot remove a file of an installer");
@@ -446,7 +450,8 @@ impl Install<'_> {
             }
             Method::BuildTools { rev, sha256 } => {
                 self.step(Step::Setup);
-                self.build(java, file, rev, sha256.as_deref(), dir).await?
+                self.build(java, file, rev, sha256.as_deref(), stage)
+                    .await?
             }
         };
         let files = match &launch {
@@ -459,34 +464,40 @@ impl Install<'_> {
         Ok(launch)
     }
 
-    /// Builds Spigot with the BuildTools `file` in `dir`, where the server goes.
+    /// Builds Spigot with the BuildTools `file` in the stage, where the server
+    /// goes.
     async fn build(
         &self,
         java: &Path,
         file: &str,
         rev: &str,
         sha256: Option<&str>,
-        dir: &Path,
+        stage: &Stage,
     ) -> Result<LaunchSpec> {
+        let dir = stage.dir();
         let jar = spigot_jar(rev);
         // It becomes a folder, a file and an argument.
         if !is_file_name(rev) || !is_file_name(&jar) || rev.starts_with('-') {
             return Err(Error::UnknownVersion(rev.to_string()));
         }
-        let workshop = Workshop::open(self.site(rev)?).await?;
+        let record = self.tools.paths.state.join(journal::RECORD);
+        let workshop = Workshop::open(&self.site(rev)?, &record, stage.stragglers())?;
         let (from, to) = (dir.join(file), workshop.dir().join(file));
-        std::fs::copy(&from, &to).map_err(|source| file_error(&to, source))?;
-        let args = [
-            OsString::from("--rev"),
-            rev.into(),
-            "--output-dir".into(),
-            dir.into(),
-        ];
-        tool::run(java, file, &args, workshop.dir(), self.tx).await?;
-        if workshop.finish().is_err() {
-            // The next build only takes longer.
-            tracing::warn!("cannot keep the work folder of BuildTools");
+        let built = async {
+            copy_new(&from, &to).map_err(|source| file_error(&to, source))?;
+            let args = [
+                OsString::from("--rev"),
+                rev.into(),
+                "--output-dir".into(),
+                dir.into(),
+            ];
+            let stragglers = stage.stragglers();
+            tool::run(java, file, &args, workshop.dir(), self.tx, stragglers).await
         }
+        .await;
+        // Also after a failure.
+        workshop.discard().await;
+        built?;
         if remove_patiently(&from).await.is_err() {
             tracing::warn!(file, "cannot remove a file of an installer");
         }
@@ -531,6 +542,14 @@ impl Install<'_> {
         // No one may be listening any more.
         let _ = self.tx.send(progress);
     }
+}
+
+/// Copies a file to where nothing is.
+fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
+    let mut source = File::open(from)?;
+    let mut copy = File::create_new(to)?;
+    io::copy(&mut source, &mut copy)?;
+    Ok(())
 }
 
 /// What BuildTools calls the server it builds.
@@ -606,7 +625,7 @@ impl<'a> Meter<'a> {
 }
 
 fn sha256_of(path: &Path) -> io::Result<String> {
-    let mut file = std::fs::File::open(path)?;
+    let mut file = File::open(path)?;
     let mut digest = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
@@ -890,5 +909,137 @@ mod tests {
 
         let file = std::fs::read_to_string(made.dir.join("log4j2.xml")).unwrap();
         assert_eq!(file, "/log4j2.xml");
+    }
+
+    /// Offers this one plan.
+    struct Planned(InstallPlan);
+
+    #[async_trait]
+    impl Provider for Planned {
+        async fn versions(&self, _: &dyn Fetch) -> Result<Vec<GameVersion>> {
+            Ok(Vec::new())
+        }
+
+        async fn builds(&self, _: &dyn Fetch, _: &str) -> Result<Vec<Build>> {
+            Ok(Vec::new())
+        }
+
+        async fn plan(&self, _: &dyn Fetch, _: &str, _: &str) -> Result<InstallPlan> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// Stops pretending also when the test fails.
+    struct Unsure;
+
+    impl Drop for Unsure {
+        fn drop(&mut self) {
+            crate::job::UNSURE.set(false);
+        }
+    }
+
+    #[tokio::test]
+    async fn what_may_still_run_keeps_its_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        // In place of Java: does what the lines of the jar say.
+        let fake = tool::fake_tool(dir.path());
+        let server = MockServer::start().await;
+        let installer = |orders: &str| Method::Installer {
+            args: vec![orders.to_string()],
+            launch: LaunchDetect::Jar("run.jar".to_string()),
+        };
+        let build_tools = Method::BuildTools {
+            rev: "1.20.1".to_string(),
+            sha256: None,
+        };
+        // The method, what the jar says, the exit code an error names, and how
+        // many folders stay.
+        let cases = [
+            (installer("exit=1"), "", Some(1), 1),
+            (installer("write=run.jar"), "", None, 1),
+            // Run for its list of settings.
+            (Method::RunJar, "", None, 1),
+            (build_tools.clone(), "exit=1", Some(1), 2),
+            (build_tools, "result=spigot-1.20.1.jar", None, 2),
+        ];
+        for (number, (method, jar, code, folders)) in cases.into_iter().enumerate() {
+            let home = dir.path().join(number.to_string());
+            let paths = Paths::with_roots(&home.join("home"), &home.join("local"));
+            for java in ["adoptium-8-jre", "adoptium-8-jdk"] {
+                let bin = paths.java.join(java).join("bin");
+                std::fs::create_dir_all(&bin).unwrap();
+                std::fs::copy(&fake, bin.join("java.exe")).unwrap();
+            }
+            let at = format!("/{number}.jar");
+            Mock::given(path(at.as_str()))
+                .respond_with(ResponseTemplate::new(200).set_body_string(jar))
+                .mount(&server)
+                .await;
+            let tools = Tools {
+                providers: Arc::new(crate::provider::provider),
+                init_limits: InitLimits::default(),
+                http: Arc::new(
+                    Http::new(&paths)
+                        .unwrap()
+                        .with_retry_delays([Duration::ZERO; 3]),
+                ),
+                store: Arc::new(Store::open(&paths).unwrap()),
+                java: Arc::new(
+                    JavaStore::new(&paths)
+                        .with_sources(&format!("{}/all.json", server.uri()), &server.uri()),
+                ),
+                paths: paths.clone(),
+            };
+            let req = InstallRequest {
+                name: "a".to_string(),
+                kind: ServerKind::Paper,
+                loader: None,
+                game: "1.20.1".to_string(),
+                build: Some("1".to_string()),
+                memory_mb: 1024,
+                java: JavaChoice::Auto,
+                parent_dir: None,
+                eula_accepted: true,
+            };
+            let plan = InstallPlan {
+                java_major: 8,
+                artifact: Artifact {
+                    url: format!("{}{at}", server.uri()),
+                    file_name: "server.jar".to_string(),
+                    hash: None,
+                    size: None,
+                },
+                method,
+            };
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            crate::job::UNSURE.set(true);
+            let unsure = Unsure;
+
+            let result =
+                install_from(&tools, &Planned(plan), req, tx, CancellationToken::new()).await;
+
+            drop(unsure);
+            match (code, result) {
+                (Some(code), Err(Error::InstallerFailed { code: found, .. })) => {
+                    assert_eq!(found, code, "{number}: the first error");
+                }
+                (None, Err(Error::StillRunning)) => {}
+                (_, result) => panic!("{number}: {result:?}"),
+            }
+            let kept: Vec<serde_json::Value> =
+                serde_json::from_slice(&std::fs::read(paths.state.join(journal::RECORD)).unwrap())
+                    .unwrap();
+            assert_eq!(kept.len(), folders, "{number}: {kept:?}");
+            let kept: Vec<PathBuf> = kept
+                .iter()
+                .map(|entry| PathBuf::from(entry["dir"].as_str().unwrap()))
+                .collect();
+            assert!(kept.iter().all(|dir| dir.is_dir()), "{number}: {kept:?}");
+            assert_eq!(tools.store.servers(), []);
+
+            // The next start.
+            clean_leftovers(&paths);
+            assert!(kept.iter().all(|dir| !dir.exists()), "{number}: {kept:?}");
+        }
     }
 }

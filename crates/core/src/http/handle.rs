@@ -59,6 +59,41 @@ pub(super) fn needs_replacement(file: &File, reopened: bool) -> io::Result<bool>
 /// A file there may be open elsewhere if it is shared for deleting. Where the
 /// file system cannot do that, such a file makes this fail.
 pub(crate) fn rename(file: &File, to: &Path) -> io::Result<()> {
+    let (mut buffer, size) = rename_info(to)?;
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: `info` is the structure this class takes, filled in above, and
+    // `buffer` outlives the call.
+    let posix = unsafe {
+        (*info).Anonymous.Flags =
+            FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+        set(file, FileRenameInfoEx, info, size)
+    };
+    // SAFETY: the same structure, which the older class reads with a yes or no
+    // where the newer one has flags.
+    or_older(posix, || unsafe {
+        (*info).Anonymous.ReplaceIfExists = true;
+        set(file, FileRenameInfo, info, size)
+    })
+}
+
+/// `rename` for what `open` or `open_to_move` opened, folders too, only to a
+/// name where nothing is.
+pub(crate) fn rename_new(file: &File, to: &Path) -> io::Result<()> {
+    let (buffer, size) = rename_info(to)?;
+    // SAFETY: the structure this class takes, filled in by `rename_info`; its
+    // zeroes mean that nothing is replaced.
+    unsafe {
+        set(
+            file,
+            FileRenameInfo,
+            buffer.as_ptr().cast::<FILE_RENAME_INFO>(),
+            size,
+        )
+    }
+}
+
+/// A `FILE_RENAME_INFO` that names `to`, and its size in bytes.
+fn rename_info(to: &Path) -> io::Result<(Vec<u64>, usize)> {
     let name = full_name(to)?;
     // The structure ends in an array of one, from which the name runs on.
     let size = size_of::<FILE_RENAME_INFO>() + size_of_val(name.as_slice());
@@ -74,19 +109,7 @@ pub(crate) fn rename(file: &File, to: &Path) -> io::Result<()> {
             .cast::<u16>()
             .copy_from_nonoverlapping(name.as_ptr(), name.len());
     }
-    // SAFETY: `info` is the structure this class takes, filled in above, and
-    // `buffer` outlives the call.
-    let posix = unsafe {
-        (*info).Anonymous.Flags =
-            FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
-        set(file, FileRenameInfoEx, info, size)
-    };
-    // SAFETY: the same structure, which the older class reads with a yes or no
-    // where the newer one has flags.
-    or_older(posix, || unsafe {
-        (*info).Anonymous.ReplaceIfExists = true;
-        set(file, FileRenameInfo, info, size)
-    })
+    Ok((buffer, size))
 }
 
 /// Deletes a file from `open`. It is gone once `file` is closed, even if others

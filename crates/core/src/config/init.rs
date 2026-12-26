@@ -23,12 +23,13 @@ use super::{Properties, SERVER_PROPERTIES, read_file};
 use crate::http::{Artifact, Hash, Http};
 use crate::install::{Log4jFix, log4j_fix, remove, remove_patiently, tool};
 use crate::java::JavaHome;
+use crate::job::Stragglers;
 use crate::jobs::Providers;
 use crate::model::{LaunchSpec, ServerConfig, ServerKind};
 use crate::paths::is_file_name;
 use crate::provider::bad_answer;
 use crate::run::{base_options, launch_args};
-use crate::store::write_atomic;
+use crate::store::write_atomic_if;
 use crate::{CoreCtx, Error, Result};
 
 /// A `server.properties` with fewer entries than this was not listed by a
@@ -86,7 +87,8 @@ impl InitLimits {
 }
 
 /// Fills the `server.properties` of the server in `dir` with its settings, and
-/// says where they are from. Only cancelling and a full disk are errors.
+/// says where they are from. Only cancelling, a full disk and a server that
+/// cannot be shown to have ended are errors.
 ///
 /// `dir` must be a new folder that no one else works in, as that of an install:
 /// what is in it is looked at once, and then a server runs there. A list that is
@@ -108,6 +110,7 @@ pub async fn init_settings(
         java: &java.exe,
         installing: false,
         cancel,
+        stragglers: &Stragglers::default(),
     };
     lister.list(dir, config).await
 }
@@ -125,6 +128,8 @@ pub(crate) struct Lister<'a> {
     /// there, which may be half made, is taken back.
     pub(crate) installing: bool,
     pub(crate) cancel: &'a CancellationToken,
+    /// Of the programs run in the folder.
+    pub(crate) stragglers: &'a Stragglers,
 }
 
 impl Lister<'_> {
@@ -184,22 +189,39 @@ impl Lister<'_> {
                 return Ok(false);
             }
         };
-        match self.run(dir, config).await {
-            Ok(true) => {}
+        // While a process may be left nothing is removed or made of the folder.
+        let over = || {
+            if self.stragglers.may_be_left() {
+                Err(Error::StillRunning)
+            } else {
+                Ok(())
+            }
+        };
+        match self.run(dir, config, self.stragglers).await {
+            Ok(true) => over()?,
             Ok(false) => {
+                over()?;
                 if let Some(before) = before {
                     // Not for `tolerate`: a half-made file must not be published.
                     undo_run(dir, &before).await?;
                 }
             }
-            Err(error) => tolerate(error)?,
+            Err(error) => {
+                tolerate(error)?;
+                over()?;
+            }
         }
         Ok(true)
     }
 
     /// Runs the server in `dir` for its list. `false` if it had to be ended
     /// because it took too long.
-    async fn run(&self, dir: &Path, config: &ServerConfig) -> Result<bool> {
+    async fn run(
+        &self,
+        dir: &Path,
+        config: &ServerConfig,
+        stragglers: &Stragglers,
+    ) -> Result<bool> {
         let mut command = tool::command(self.java, dir);
         command
             .arg(HEAP)
@@ -210,7 +232,7 @@ impl Lister<'_> {
         let output = tool::Output::new(None);
         let limit = self.limits.of(config.kind);
         // However it ends: the exit code says nothing about the files.
-        let ran = tokio::time::timeout(limit, tool::execute(command, &output)).await;
+        let ran = tokio::time::timeout(limit, tool::execute(command, &output, stragglers)).await;
         // Also with a list that is long enough: another file may be cut short.
         if output.disk_full() {
             return Err(Error::DiskFull { need: None });
@@ -240,7 +262,10 @@ impl Lister<'_> {
             return Err(bad_answer(&plan.artifact.url, reason));
         }
 
-        let (scratch, reused) = reuse(dir, &plan.artifact, Scratch::new(self.tmp)?).await?;
+        // Its own: a process left there is no matter of the server's folder.
+        let left = Stragglers::default();
+        let scratch = Scratch::new(self.tmp, &left)?;
+        let (scratch, reused) = reuse(dir, &plan.artifact, scratch).await?;
         if !reused {
             let jar = scratch.0.join(name);
             self.download(&plan.artifact, &jar).await?;
@@ -255,7 +280,13 @@ impl Lister<'_> {
             launch: LaunchSpec::Jar { file: name.clone() },
             ..config.clone()
         };
-        let ended = self.run(&scratch.0, &vanilla).await?;
+        // A full disk is reported even if a process may be left in scratch.
+        let ended = self.run(&scratch.0, &vanilla, &left).await?;
+        // A process that may be left may still be writing the list, so the run
+        // gave nothing, and its folder stays for the next start.
+        if left.may_be_left() {
+            return Ok(None);
+        }
         let list = read_file(&scratch.0, SERVER_PROPERTIES)?
             // One that was cut off may be damaged.
             .filter(|list| ended && entries_of(list) >= ENOUGH);
@@ -265,13 +296,12 @@ impl Lister<'_> {
             return Ok(None);
         };
         // Looked at again: the download and the run took a while.
-        match count(dir)? {
-            0 => {
-                write_atomic(&dir.join(SERVER_PROPERTIES), &list)?;
-                Ok(Some(SettingsSource::VanillaCopy))
-            }
-            entries if entries >= ENOUGH => Ok(Some(SettingsSource::Own)),
-            _ => Ok(None),
+        if write_list(dir, &list)? {
+            Ok(Some(SettingsSource::VanillaCopy))
+        } else if count(dir)? >= ENOUGH {
+            Ok(Some(SettingsSource::Own))
+        } else {
+            Ok(None)
         }
     }
 
@@ -283,15 +313,16 @@ impl Lister<'_> {
     }
 }
 
-/// The folder the Vanilla server runs in, removed when this is let go.
-struct Scratch(PathBuf);
+/// The folder the Vanilla server runs in, removed when this is let go, unless a
+/// process may still work there: then the next start removes it.
+struct Scratch(PathBuf, Stragglers);
 
 impl Scratch {
-    fn new(tmp: &Path) -> Result<Scratch> {
+    fn new(tmp: &Path, stragglers: &Stragglers) -> Result<Scratch> {
         let dir = tmp.join(format!("{SCRATCH}{}", Uuid::new_v4()));
         // Noted before it is there, so that cleaning up never takes it.
         scratches().insert(dir.clone());
-        let scratch = Scratch(dir);
+        let scratch = Scratch(dir, stragglers.clone());
         std::fs::create_dir_all(&scratch.0).map_err(|source| io_error(&scratch.0, source))?;
         Ok(scratch)
     }
@@ -299,6 +330,9 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
+        if self.1.may_be_left() {
+            return;
+        }
         if remove(&self.0).is_ok() {
             scratches().remove(&self.0);
             return;
@@ -438,10 +472,29 @@ fn entries_of(properties: &[u8]) -> usize {
 /// So that there is something to change before the first run. A file that has
 /// entries is left alone.
 fn write_basic_entries(dir: &Path) -> Result<()> {
-    if count(dir)? > 0 {
-        return Ok(());
+    write_list(dir, DEFAULTS).map(drop)
+}
+
+/// Writes `server.properties`, returning `false` if it has entries or changes
+/// while the save waits.
+fn write_list(dir: &Path, list: &[u8]) -> Result<bool> {
+    let file = dir.join(SERVER_PROPERTIES);
+    let before = read_file(dir, SERVER_PROPERTIES)?;
+    if before.as_deref().is_some_and(|bytes| entries_of(bytes) > 0) {
+        return Ok(false);
     }
-    write_atomic(&dir.join(SERVER_PROPERTIES), DEFAULTS)
+    let unchanged = || {
+        if read_file(dir, SERVER_PROPERTIES)? == before {
+            Ok(())
+        } else {
+            Err(Error::ChangedOnDisk(file.clone()))
+        }
+    };
+    match write_atomic_if(&file, list, unchanged) {
+        Ok(()) => Ok(true),
+        Err(Error::ChangedOnDisk(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Whether the EULA in `dir` is accepted. If that cannot be told it counts as
@@ -569,6 +622,21 @@ mod tests {
     use crate::provider::{Build, GameVersion, InstallPlan, Provider};
 
     #[test]
+    fn waiting_save_leaves_newer_properties_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(SERVER_PROPERTIES);
+        std::fs::write(&file, b"# old\n").unwrap();
+        let newer = b"# newer comment\n";
+        let writer = crate::store::write_while_save_waits(&file, newer.to_vec());
+
+        let saved = write_list(dir.path(), DEFAULTS).unwrap();
+        writer.join().unwrap();
+
+        assert!(!saved, "the newer comment was overwritten");
+        assert_eq!(std::fs::read(&file).unwrap(), newer);
+    }
+
+    #[test]
     fn init_limits_are_longer_for_the_kinds_that_get_the_game_first() {
         let limits = InitLimits::default();
         let (usual, first_run) = (Duration::from_secs(60), Duration::from_secs(300));
@@ -612,6 +680,27 @@ mod tests {
         }
     }
 
+    fn a_config(kind: ServerKind) -> ServerConfig {
+        ServerConfig {
+            schema: 1,
+            id: "a".to_string(),
+            name: "a".to_string(),
+            kind,
+            loader: None,
+            game: "26.4.1".to_string(),
+            build: "7".to_string(),
+            java: JavaChoice::Auto,
+            java_major: 25,
+            memory_mb: 1024,
+            jvm_args: String::new(),
+            launch: LaunchSpec::Jar {
+                file: "server.jar".to_string(),
+            },
+            color: 0,
+            settings_ready: false,
+        }
+    }
+
     fn icacls(dir: &Path, args: &[&str]) {
         let done = std::process::Command::new("icacls")
             .arg(dir)
@@ -642,25 +731,9 @@ mod tests {
             java: &java,
             installing: true,
             cancel: &cancel,
+            stragglers: &Stragglers::default(),
         };
-        let config = ServerConfig {
-            schema: 1,
-            id: "a".to_string(),
-            name: "a".to_string(),
-            kind: ServerKind::Forge,
-            loader: None,
-            game: "26.4.1".to_string(),
-            build: "7".to_string(),
-            java: JavaChoice::Auto,
-            java_major: 25,
-            memory_mb: 1024,
-            jvm_args: String::new(),
-            launch: LaunchSpec::Jar {
-                file: "server.jar".to_string(),
-            },
-            color: 0,
-            settings_ready: false,
-        };
+        let config = a_config(ServerKind::Forge);
         lister.list(&dir, &config).await.unwrap();
         assert!(ran.exists(), "the script does not stand in for Java");
         std::fs::remove_file(&ran).unwrap();
@@ -697,7 +770,7 @@ mod tests {
     #[test]
     fn init_cleaning_leaves_a_run_that_is_going_on() {
         let tmp = tempfile::tempdir().unwrap();
-        let scratch = Scratch::new(tmp.path()).unwrap();
+        let scratch = Scratch::new(tmp.path(), &Stragglers::default()).unwrap();
         let folder = scratch.0.clone();
 
         remove_scratches(tmp.path());
@@ -705,5 +778,85 @@ mod tests {
         assert!(folder.is_dir());
         drop(scratch);
         assert!(!folder.exists());
+    }
+
+    /// Has a Vanilla server at this address.
+    struct Listing(String);
+
+    #[async_trait]
+    impl Provider for Listing {
+        async fn versions(&self, _: &dyn Fetch) -> Result<Vec<GameVersion>> {
+            Err(Error::Offline)
+        }
+
+        async fn builds(&self, _: &dyn Fetch, _: &str) -> Result<Vec<Build>> {
+            Err(Error::Offline)
+        }
+
+        async fn plan(&self, _: &dyn Fetch, _: &str, _: &str) -> Result<InstallPlan> {
+            Ok(InstallPlan {
+                java_major: 25,
+                artifact: Artifact {
+                    url: self.0.clone(),
+                    file_name: "server.jar".to_string(),
+                    hash: None,
+                    size: None,
+                },
+                method: crate::provider::Method::RunJar,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_list_from_a_run_that_may_still_go_on_is_not_used() {
+        let root = tempfile::tempdir().unwrap();
+        let java = tool::fake_tool(root.path());
+        // What the fake server lists: enough to be taken.
+        let entries: Vec<String> = (1..=ENOUGH).map(|n| format!("key{n}=1")).collect();
+        let jar = format!("write=server.properties:{}", entries.join("|"));
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/server.jar"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(jar))
+            .mount(&server)
+            .await;
+        let url = format!("{}/server.jar", server.uri());
+        let providers: Providers = Arc::new(move |_, _| Box::new(Listing(url.clone())));
+        let cancel = CancellationToken::new();
+
+        for (unsure, expected) in [
+            (false, SettingsSource::VanillaCopy),
+            (true, SettingsSource::NotYet),
+        ] {
+            let home = root.path().join(unsure.to_string());
+            let paths = Paths::with_roots(&home.join("home"), &home.join("local"));
+            let dir = home.join("server");
+            std::fs::create_dir_all(&dir).unwrap();
+            // Its own server is then not run.
+            std::fs::write(dir.join("eula.txt"), "eula=true\n").unwrap();
+            let http = Http::new(&paths).unwrap();
+            let stragglers = Stragglers::default();
+            let lister = Lister {
+                http: &http,
+                providers: &providers,
+                limits: InitLimits::default(),
+                tmp: &paths.tmp,
+                java: &java,
+                installing: true,
+                cancel: &cancel,
+                stragglers: &stragglers,
+            };
+            let config = a_config(ServerKind::Paper);
+
+            crate::job::UNSURE.set(unsure);
+            let source = lister.list(&dir, &config).await;
+            crate::job::UNSURE.set(false);
+
+            assert_eq!(source.unwrap(), expected, "{unsure}");
+            let list = std::fs::read(dir.join(SERVER_PROPERTIES)).unwrap();
+            assert_eq!(list == DEFAULTS, unsure, "{unsure}");
+            assert!(!stragglers.may_be_left(), "nothing of the server's folder");
+            let scratches = std::fs::read_dir(&paths.tmp).unwrap().count();
+            assert_eq!(scratches, usize::from(unsure), "{unsure}");
+        }
     }
 }

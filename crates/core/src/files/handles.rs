@@ -7,17 +7,18 @@ use std::fs::{File, Metadata, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 
 use tempfile::NamedTempFile;
-use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_WRITE_ATTRIBUTES, GetFileInformationByHandle, GetFinalPathNameByHandleW, GetLongPathNameW,
-    MoveFileExW, VOLUME_NAME_DOS,
+    FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileIdType,
+    GetFileInformationByHandle, GetFinalPathNameByHandleW, GetLongPathNameW, MoveFileExW,
+    OpenFileById, VOLUME_NAME_DOS,
 };
 
 use super::text::MAX_TEXT_BYTES;
@@ -27,16 +28,16 @@ use crate::{Error, Result};
 /// Which file or folder something is: its volume, its number there, and when it
 /// was made, because FAT gives a number again. It stays while the thing is
 /// written to, and on NTFS while it is renamed.
-pub(super) type Identity = (u32, u64, u64);
+pub(crate) type Identity = (u32, u64, u64);
 
 /// A file or folder as it was when looked at, to tell before deleting it that
 /// it is still that one.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Stamp {
-    pub(super) id: Identity,
+pub(crate) struct Stamp {
+    pub(crate) id: Identity,
     /// Of a file, its size and when it was last written. `None` for a folder,
     /// whose contents come and go.
-    pub(super) file: Option<(u64, u64)>,
+    pub(crate) file: Option<(u64, u64)>,
 }
 
 /// What `copy` made: every entry by its path below the copy, the copy itself
@@ -76,8 +77,8 @@ impl Root {
         // where this very handle is. From then on the way stays as it is: NTFS
         // renames no folder while something below it is held open, and only an
         // empty folder can be made a link.
-        let at = final_path(&held).map_err(|error| failed(&self.path, error))?;
-        if id != self.id || at != self.path {
+        let there = is_at(&held, &self.path).map_err(|error| failed(&self.path, error))?;
+        if id != self.id || !there {
             return Err(changed());
         }
         Ok(held)
@@ -178,7 +179,7 @@ pub(super) fn open_plain(path: &Path) -> std::io::Result<File> {
 
 /// Checks that `folder` is a folder and no link. While the handle is open it
 /// cannot be renamed or removed, so it stays one.
-pub(super) fn hold(folder: &Path) -> Result<File> {
+pub(crate) fn hold(folder: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -197,7 +198,7 @@ pub(super) fn hold(folder: &Path) -> Result<File> {
     Ok(file)
 }
 
-pub(super) fn is_link(meta: &Metadata) -> bool {
+pub(crate) fn is_link(meta: &Metadata) -> bool {
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
@@ -336,7 +337,20 @@ pub(super) fn stamp_of(file: &File) -> std::io::Result<Stamp> {
     })
 }
 
-pub(super) fn id_of(file: &File) -> std::io::Result<Identity> {
+/// Whether what `file` is a handle on is at `path`, a resolved one, itself:
+/// `false` if it is only reached from there through a link. While the handle is
+/// open, no real folder on such a path can be renamed or become a link.
+pub(crate) fn is_at(file: &File, path: &Path) -> std::io::Result<bool> {
+    Ok(final_path(file)? == long_path(path)?)
+}
+
+/// Which file or folder is at `path`, a link itself, and where it really is.
+pub(crate) fn locate(path: &Path) -> std::io::Result<(Identity, PathBuf)> {
+    let file = open_attributes(path)?;
+    Ok((id_of(&file)?, final_path(&file)?))
+}
+
+pub(crate) fn id_of(file: &File) -> std::io::Result<Identity> {
     stamp_of(file).map(|stamp| stamp.id)
 }
 
@@ -365,10 +379,47 @@ pub(super) fn stamp(path: &Path) -> Result<Stamp> {
         .map_err(|error| failed(path, error))
 }
 
-pub(super) fn identity(path: &Path) -> Result<Identity> {
+pub(crate) fn identity(path: &Path) -> Result<Identity> {
     open_attributes(path)
         .and_then(|file| id_of(&file))
         .map_err(|error| failed(path, error))
+}
+
+/// Opens what is at `path`, a link itself, to compare it and then rename it
+/// through this handle. Others may go on using it meanwhile.
+pub(crate) fn open_to_move(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .access_mode(DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+/// Opens what has `number` on the volume that `volume` is on, whatever its path
+/// is by now. `ERROR_INVALID_PARAMETER` if nothing there has it.
+pub(crate) fn open_number(volume: &File, number: u64) -> std::io::Result<File> {
+    let wanted = FILE_ID_DESCRIPTOR {
+        dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
+        Type: FileIdType,
+        Anonymous: FILE_ID_DESCRIPTOR_0 {
+            FileId: number as i64,
+        },
+    };
+    // SAFETY: the handle is open, and `wanted` says how large it is.
+    let handle = unsafe {
+        OpenFileById(
+            volume.as_raw_handle(),
+            &wanted,
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the handle is new and belongs to no one else.
+    Ok(unsafe { File::from_raw_handle(handle) })
 }
 
 /// Something that is there.
@@ -476,7 +527,18 @@ fn names_in(folder: &Path) -> std::io::Result<Vec<OsString>> {
 /// as `expected`. Each is deleted through the handle it was checked on, so that a
 /// link is removed and never followed. Without `really`, only finds out whether
 /// all of it can be opened for that.
-pub(super) fn erase(path: &Path, expected: Stamp, really: bool) -> Result<()> {
+pub(crate) fn erase(path: &Path, expected: Stamp, really: bool) -> Result<()> {
+    erase_from(path, expected, really, false)
+}
+
+/// `erase` for a folder that was noted with its resolved path: nothing is
+/// removed if `path` leads to it through a link by now, which could be turned
+/// elsewhere while the folder is emptied by path.
+pub(crate) fn erase_resolved(path: &Path, expected: Stamp) -> Result<()> {
+    erase_from(path, expected, true, true)
+}
+
+fn erase_from(path: &Path, expected: Stamp, really: bool, resolved: bool) -> Result<()> {
     // The folders being emptied, each held so that it stays the folder it is,
     // with the names still in it.
     let mut open: Vec<(File, PathBuf, Vec<OsString>)> = Vec::new();
@@ -485,12 +547,15 @@ pub(super) fn erase(path: &Path, expected: Stamp, really: bool) -> Result<()> {
     loop {
         if let Some(path) = next.take() {
             let file = open_to_delete(&path)?;
-            if std::mem::take(&mut first)
-                && stamp_of(&file).map_err(|error| failed(&path, error))? != expected
-            {
-                return Err(Error::Changed {
-                    name: name_of(&path),
-                });
+            if std::mem::take(&mut first) {
+                let unreadable = |error| failed(&path, error);
+                if stamp_of(&file).map_err(unreadable)? != expected
+                    || (resolved && !is_at(&file, &path).map_err(unreadable)?)
+                {
+                    return Err(Error::Changed {
+                        name: name_of(&path),
+                    });
+                }
             }
             let meta = file.metadata().map_err(|error| failed(&path, error))?;
             if !is_link(&meta) && meta.is_dir() {

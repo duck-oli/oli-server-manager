@@ -3,6 +3,7 @@
 //! else may be able to put files in.
 
 use std::ffi::c_void;
+use std::fs::File;
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -27,6 +28,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use super::file_error;
+use crate::files::handles::{hold, is_link};
 use crate::http::full_name;
 use crate::{Error, Result};
 
@@ -38,16 +40,29 @@ const READING: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | GENERIC_READ | G
 
 /// Makes `dir` and every folder between `root` and it, each private from the
 /// moment it exists. One that is there already has to be private: it is not
-/// changed, since others may have files open in it.
-pub(super) fn make(root: &Path, dir: &Path) -> Result<()> {
+/// changed, since others may have files open in it. All of them are returned
+/// held open: while they are, none can be renamed or removed, and so none can
+/// be swapped for something else.
+///
+/// `root` itself is shared and not checked but for being a folder, not a link.
+pub(super) fn make(root: &Path, dir: &Path) -> Result<Vec<File>> {
     let unsafe_folder = |dir: &Path| Error::UnsafeFolder(dir.to_path_buf());
     let below = dir.strip_prefix(root).map_err(|_| unsafe_folder(dir))?;
     let failed = |source| file_error(root, source);
+    // Only an administrator can exchange ProgramData after this look, so it is
+    // not held; the folders of the app below it are.
+    let found = open_attributes(root)
+        .and_then(|folder| folder.metadata())
+        .map_err(failed)?;
+    if !found.is_dir() || is_link(&found) {
+        return Err(unsafe_folder(root));
+    }
     let user = User::current().map_err(failed)?;
     let access = private_to(&user)
         .and_then(|text| Descriptor::parse(&text))
         .map_err(failed)?;
     let mut folder = root.to_path_buf();
+    let mut held = Vec::new();
     // From the top: once a folder is known to be private, no one else can swap
     // what is inside it.
     for name in below {
@@ -59,21 +74,47 @@ pub(super) fn make(root: &Path, dir: &Path) -> Result<()> {
             // Looked at also when it is new: some drives keep no access lists.
             _ => {}
         }
-        let private = open(&folder).and_then(|file| {
-            // A link to a folder is no folder here.
-            Ok(file.metadata()?.is_dir() && Descriptor::of(&file)?.is_private(&user))
-        });
-        match private {
-            Ok(true) => {}
-            Ok(false) => return Err(unsafe_folder(&folder)),
-            // Another user's own.
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                return Err(unsafe_folder(&folder));
-            }
-            Err(error) => return Err(file_error(&folder, error)),
-        }
+        held.push(checked(&folder, &user)?);
     }
-    Ok(())
+    Ok(held)
+}
+
+/// Creates a private folder where nothing is.
+pub(super) fn make_new(dir: &Path) -> io::Result<()> {
+    let user = User::current()?;
+    let access = Descriptor::parse(&private_to(&user)?)?;
+    create(dir, &access)
+}
+
+/// `dir`, which `make_new` created, held like those of `make`.
+pub(super) fn keep(dir: &Path) -> Result<File> {
+    let user = User::current().map_err(|source| file_error(dir, source))?;
+    checked(dir, &user)
+}
+
+/// Holds `folder` if it is a folder of ours: no link, and private.
+fn checked(folder: &Path, user: &User) -> Result<File> {
+    let unsafe_folder = || Error::UnsafeFolder(folder.to_path_buf());
+    let held = match hold(folder) {
+        Ok(held) => held,
+        Err(Error::Link { .. }) => return Err(unsafe_folder()),
+        // A file, or another user's own.
+        Err(Error::Io { source, .. })
+            if matches!(
+                source.kind(),
+                io::ErrorKind::NotADirectory | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Err(unsafe_folder());
+        }
+        Err(error) => return Err(error),
+    };
+    let access = Descriptor::of(&held).map_err(|source| file_error(folder, source))?;
+    if access.is_private(user) {
+        Ok(held)
+    } else {
+        Err(unsafe_folder())
+    }
 }
 
 /// The account this process runs as.
@@ -159,7 +200,7 @@ impl Descriptor {
         Ok(Descriptor(descriptor))
     }
 
-    fn of(file: &std::fs::File) -> io::Result<Descriptor> {
+    fn of(file: &File) -> io::Result<Descriptor> {
         let mut descriptor = null_mut();
         // SAFETY: the handle is open, and the parts are read from the descriptor
         // rather than asked for.
@@ -236,12 +277,12 @@ fn create(dir: &Path, access: &Descriptor) -> io::Result<()> {
     check(unsafe { CreateDirectoryW(name.as_ptr(), &attributes) })
 }
 
-/// Opens a folder itself, also if it is a link.
-fn open(dir: &Path) -> io::Result<std::fs::File> {
+/// Opens what is at `path`, a link itself, to ask about it only.
+fn open_attributes(path: &Path) -> io::Result<File> {
     std::fs::OpenOptions::new()
         .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-        .open(dir)
+        .open(path)
 }
 
 /// # Safety
@@ -289,7 +330,7 @@ pub(super) mod tests {
     }
 
     fn access_of(path: &Path) -> String {
-        text_of(&Descriptor::of(&open(path).unwrap()).unwrap())
+        text_of(&Descriptor::of(&open_attributes(path).unwrap()).unwrap())
     }
 
     /// Whether a folder has exactly the access list a new one gets.
@@ -416,5 +457,22 @@ pub(super) mod tests {
             }
             assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
         }
+    }
+
+    #[test]
+    fn a_link_as_the_shared_root_is_refused() {
+        let elsewhere = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let link: std::path::PathBuf = root.path().join("ProgramData");
+        junction(&link, elsewhere.path());
+
+        let result = make(&link, &link.join("app"));
+
+        assert!(
+            matches!(&result, Err(Error::UnsafeFolder(named)) if *named == link),
+            "{:?}",
+            result.err()
+        );
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
     }
 }

@@ -1,11 +1,11 @@
-//! The folder a server is made in, `<parent>/.installing/<uuid>`, and the record
-//! that lets the next start remove what a crash left of it.
+//! The folder a server is made in, `<parent>/.installing/<uuid>`: made, named
+//! and listed once the server is whole, or removed.
 
-use std::collections::HashSet;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
@@ -13,147 +13,88 @@ use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_SHARING_VIOLATION,
 };
-use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 
 use super::file_error;
+use super::journal::{self, HOLDER, Noted, Outcome, is_folder};
 use crate::config::remove_scratches;
-use crate::http::full_name;
+use crate::job::Stragglers;
 use crate::model::Server;
 use crate::paths::{Paths, dir_name, simplified};
-use crate::store::{NewFolders, Store, read_json, write_json};
+use crate::store::{NewFolders, Store};
 use crate::{Error, Result};
 
-const HOLDER: &str = ".installing";
-const RECORD: &str = "installing.json";
 /// How long files that something holds open are waited for. Virus scanners do
 /// that to new files for a while.
-const HELD_LIMIT: Duration = Duration::from_secs(5);
-const HELD_POLL: Duration = Duration::from_millis(100);
+pub(super) const HELD_LIMIT: Duration = Duration::from_secs(5);
+pub(super) const HELD_POLL: Duration = Duration::from_millis(100);
 /// Longest path of a file that Java is told to start, in UTF-16 units. A program
 /// cannot be started in a longer folder, whatever this Windows allows otherwise.
 const MAX_PATH: usize = 259;
 /// Room for a number behind a name that is taken by the time the server is made.
 const NUMBER: usize = " (99)".len();
 
-/// The folders this process installs to now. Held while the record is changed.
-static LIVE: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
-
-fn live() -> MutexGuard<'static, Option<HashSet<PathBuf>>> {
-    LIVE.lock().unwrap_or_else(PoisonError::into_inner)
+/// Removes a folder of ours, trying for as long as `limit` while something holds
+/// it. `false` if it stays, with its entry.
+pub(super) fn clear(noted: &Noted, limit: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        match noted.remove() {
+            Outcome::Gone => return true,
+            Outcome::Held if start.elapsed() < limit => std::thread::sleep(HELD_POLL),
+            Outcome::Held | Outcome::Elsewhere => return false,
+        }
+    }
 }
 
-/// One folder and the record that names it.
+/// One stage and the folders made above it.
 #[derive(Clone)]
 struct Place {
-    dir: PathBuf,
-    record: PathBuf,
-    /// The folders above that were made for this install. Whoever is the last to
-    /// let go of the place removes those still empty.
+    noted: Noted,
+    /// The folders that were made for this install. Whoever is the last to let
+    /// go of the place removes those still empty.
     _made: Arc<NewFolders>,
 }
 
-impl Place {
-    /// Writes the folder down, before it is made.
-    fn enter(&self) -> Result<()> {
-        let mut live = live();
-        let mut folders = match read_json::<Vec<PathBuf>>(&self.record) {
-            Ok(folders) => folders.unwrap_or_default(),
-            // What it said is lost either way.
-            Err(Error::Json { .. }) => Vec::new(),
-            Err(error) => return Err(error),
-        };
-        folders.push(self.dir.clone());
-        write_json(&self.record, &folders)?;
-        live.get_or_insert_default().insert(self.dir.clone());
-        Ok(())
-    }
-
-    /// Removes the folder, trying for as long as `limit`, and then its entry. One
-    /// that stays keeps its entry, for `clean_leftovers`.
-    fn clear(&self, limit: Duration) -> bool {
-        let start = Instant::now();
-        let gone = loop {
-            match remove(&self.dir) {
-                Ok(()) => break true,
-                Err(_) if start.elapsed() < limit => std::thread::sleep(HELD_POLL),
-                Err(_) => break false,
-            }
-        };
-        if gone {
-            self.leave();
-        }
-        gone
-    }
-
-    fn leave(&self) {
-        if let Some(holder) = self.dir.parent() {
-            remove_holder(holder);
-        }
-        let mut live = live();
-        let left = read_json::<Vec<PathBuf>>(&self.record).and_then(|folders| {
-            let mut folders = folders.unwrap_or_default();
-            folders.retain(|folder| *folder != self.dir);
-            write_json(&self.record, &folders)
-        });
-        if left.is_err() {
-            tracing::warn!("cannot update {RECORD}");
-        }
-        if let Some(live) = live.as_mut() {
-            live.remove(&self.dir);
-        }
-    }
-
-    /// The folder stays, and is this process's concern no longer.
-    fn give_up(&self) {
-        tracing::warn!("a folder of an install that ended is left for the next start");
-        if let Some(live) = live().as_mut() {
-            live.remove(&self.dir);
-        }
-    }
-}
-
 /// The folder a server is made in. Dropping it removes the folder, if it is
-/// still there, and its entry in the record.
+/// still there, and its entry in the record; unless processes may still work in
+/// it.
 pub(super) struct Stage {
     place: Place,
     parent: PathBuf,
-    settled: bool,
+    /// Of the programs that run in the folder or write to it.
+    stragglers: Stragglers,
+    /// Nothing is left to do for the folder.
+    settled: AtomicBool,
 }
 
 impl Stage {
     /// Makes a folder under `parent`, which is made too if it is missing.
     pub(super) fn new(paths: &Paths, store: &Store, parent: &Path) -> Result<Stage> {
+        Stage::named(paths, store, parent, &Uuid::new_v4().to_string())
+    }
+
+    /// `new` with the name the folder is to have. Whatever has it already is not
+    /// touched.
+    fn named(paths: &Paths, store: &Store, parent: &Path, name: &str) -> Result<Stage> {
         let unusable = |source: io::Error| match source.kind() {
             io::ErrorKind::StorageFull => Error::DiskFull { need: None },
             _ => Error::FolderNotWritable(parent.to_path_buf()),
         };
         let full = std::path::absolute(parent).map_err(unusable)?;
-        let made = NewFolders::of(&full);
-        std::fs::create_dir_all(&full).map_err(unusable)?;
+        let mut made = NewFolders::default();
+        made.make(&full).map_err(unusable)?;
         let parent = simplified(std::fs::canonicalize(&full).map_err(unusable)?);
         let holder = parent.join(HOLDER);
-        let dir = holder.join(Uuid::new_v4().to_string());
+        let dir = holder.join(name);
         // Known now rather than after the download.
         store.check_folder(&dir)?;
-
         std::fs::create_dir_all(&paths.state).map_err(|source| file_error(&paths.state, source))?;
-        let place = Place {
-            dir,
-            record: paths.state.join(RECORD),
-            _made: Arc::new(made),
-        };
-        place.enter()?;
-        // Removes the entry again if the folder cannot be made.
-        let stage = Stage {
-            place,
-            parent,
-            settled: false,
-        };
+
         let mut tries = 0;
         loop {
             // With the folders above: another install that ended may have taken
             // those it made away.
-            match std::fs::create_dir_all(&holder) {
+            match made.make(&holder) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound && tries < 10 => {
                     tries += 1;
                     continue;
@@ -165,16 +106,33 @@ impl Stage {
             if !is_folder(&holder) {
                 return Err(unusable(io::ErrorKind::NotADirectory.into()));
             }
-            match std::fs::create_dir(stage.dir()) {
+            match std::fs::create_dir(&dir) {
                 // Another install that ended took the empty folder away.
                 Err(error) if error.kind() == io::ErrorKind::NotFound && tries < 10 => tries += 1,
-                made => return made.map(|()| stage).map_err(unusable),
+                folder => break folder.map_err(unusable)?,
             }
         }
+        // Only what this call made is ever removed, so it is written down now.
+        let noted = Noted::new(&paths.state.join(journal::RECORD), dir)?;
+        Ok(Stage {
+            place: Place {
+                noted,
+                _made: Arc::new(made),
+            },
+            parent,
+            stragglers: Stragglers::default(),
+            settled: AtomicBool::new(false),
+        })
     }
 
     pub(super) fn dir(&self) -> &Path {
-        &self.place.dir
+        self.place.noted.dir()
+    }
+
+    /// For the programs that run in the folder or write to it: once marked, the
+    /// folder is left as it is.
+    pub(super) fn stragglers(&self) -> &Stragglers {
+        &self.stragglers
     }
 
     /// Where a server called `name` would go now.
@@ -223,15 +181,26 @@ impl Stage {
                 return Err(Error::Cancelled);
             }
             let target = self.target(store, name);
-            let error = match move_new(self.dir(), &target) {
+            let error = match self.place.noted.rename(self.dir(), &target) {
                 // Listed at once: nothing can come between.
-                Ok(()) => match store.adopt(&target) {
-                    Ok(server) => return Ok(server),
+                Ok(true) => match store.adopt(&target) {
+                    Ok(server) => {
+                        // It is a server now, and nothing to clean up.
+                        self.place.noted.leave();
+                        self.settled.store(true, Ordering::Relaxed);
+                        return Ok(server);
+                    }
                     Err(error) => {
-                        take_back(&target, self.dir()).await;
+                        self.take_back(&target).await;
                         return Err(error);
                     }
                 },
+                Ok(false) => {
+                    let name = self.dir().file_name().unwrap_or_default();
+                    return Err(Error::Changed {
+                        name: name.to_string_lossy().into_owned(),
+                    });
+                }
                 Err(error) => error,
             };
             let code = error.raw_os_error().unwrap_or_default() as u32;
@@ -250,142 +219,84 @@ impl Stage {
         }
     }
 
+    /// Undoes the move to `target`, or removes the folder there where that is
+    /// not possible. Only the folder that was made is touched.
+    async fn take_back(&self, target: &Path) {
+        if matches!(self.place.noted.rename(target, self.dir()), Ok(true)) {
+            return;
+        }
+        let noted = self.place.noted.clone();
+        let target = target.to_path_buf();
+        let removing = tokio::task::spawn_blocking(move || {
+            let start = Instant::now();
+            loop {
+                match noted.erase_at(&target) {
+                    // Something else is there.
+                    Ok(()) | Err(Error::Changed { .. }) => break,
+                    Err(_) if start.elapsed() < HELD_LIMIT => std::thread::sleep(HELD_POLL),
+                    Err(_) => {
+                        tracing::warn!("the folder of a server that could not be listed stays");
+                        break;
+                    }
+                }
+            }
+        });
+        let _ = removing.await;
+    }
+
     /// Removes the folder without holding up the other tasks. It goes on even if
     /// the caller does not wait for it.
-    pub(super) async fn discard(mut self) {
-        let removing = tokio::task::spawn_blocking(move || self.settle(HELD_LIMIT));
+    pub(super) async fn discard(self) {
+        let removing = tokio::task::spawn_blocking(move || self.settle());
         if removing.await.is_err() {
             tracing::warn!("removing the folder of an install broke off");
         }
     }
 
-    fn settle(&mut self, limit: Duration) {
-        self.settled = true;
-        if !self.place.clear(limit) {
-            self.place.give_up();
+    fn settle(&self) {
+        self.settled.store(true, Ordering::Relaxed);
+        if self.stragglers.may_be_left() || !clear(&self.place.noted, HELD_LIMIT) {
+            self.place.noted.give_up();
         }
     }
 }
 
 impl Drop for Stage {
     fn drop(&mut self) {
-        if self.settled || self.place.clear(Duration::ZERO) {
+        if self.settled.load(Ordering::Relaxed) {
             return;
+        }
+        if self.stragglers.may_be_left() {
+            self.place.noted.give_up();
+            return;
+        }
+        match self.place.noted.remove() {
+            Outcome::Gone => return,
+            // Trying again would change nothing.
+            Outcome::Elsewhere => {
+                self.place.noted.give_up();
+                return;
+            }
+            Outcome::Held => {}
         }
         // Waiting here would hold up whatever else this thread does.
         let place = self.place.clone();
         std::thread::spawn(move || {
-            if !place.clear(HELD_LIMIT) {
-                place.give_up();
+            if !clear(&place.noted, HELD_LIMIT) {
+                place.noted.give_up();
             }
         });
     }
-}
-
-/// Undoes a move, or removes the folder where that is not possible.
-async fn take_back(target: &Path, dir: &Path) {
-    if move_new(target, dir).is_ok() {
-        return;
-    }
-    let target = target.to_path_buf();
-    let removing = tokio::task::spawn_blocking(move || {
-        let start = Instant::now();
-        while remove(&target).is_err() {
-            if start.elapsed() > HELD_LIMIT {
-                tracing::warn!("the folder of a server that could not be listed stays");
-                break;
-            }
-            std::thread::sleep(HELD_POLL);
-        }
-    });
-    let _ = removing.await;
 }
 
 /// Removes what installs that were cut off left behind: the folders the record
-/// names, if they lie directly in a folder called `.installing`, and all that is
-/// in the default one. Links are removed, never followed. None of these is
-/// removed if the record cannot be read. The folders that runs for the settings
-/// left among the temporary files go too.
+/// names, as far as each is still the very folder that was made. Whatever else
+/// is there stays, and links are removed, never followed. Nothing is removed if
+/// the record cannot be read. The folders that runs for the settings left among
+/// the temporary files go too.
 pub fn clean_leftovers(paths: &Paths) {
     remove_scratches(&paths.tmp);
-    let record = paths.state.join(RECORD);
-    let live = live();
-    let recorded = match read_json::<Vec<PathBuf>>(&record) {
-        Ok(folders) => folders.unwrap_or_default(),
-        Err(_) => {
-            tracing::warn!("cannot read {RECORD}, so nothing is cleaned up");
-            return;
-        }
-    };
-    let is_live = |dir: &Path| live.as_ref().is_some_and(|live| live.contains(dir));
-
-    let mut kept = Vec::new();
-    for dir in &recorded {
-        if is_live(dir) || (is_ours(dir) && !clean(dir)) {
-            kept.push(dir.clone());
-        }
-    }
-    // Spelled as the folders in use are: the parent first, since with the holder
-    // it can be long enough to keep its prefix.
-    let servers = std::fs::canonicalize(&paths.servers);
-    let default = servers
-        .map_or_else(|_| paths.servers.clone(), simplified)
-        .join(HOLDER);
-    if is_folder(&default) {
-        for entry in std::fs::read_dir(&default).into_iter().flatten().flatten() {
-            let dir = entry.path();
-            if !is_live(&dir) {
-                clean(&dir);
-            }
-        }
-        remove_holder(&default);
-    }
-    if kept != recorded && write_json(&record, &kept).is_err() {
-        tracing::warn!("cannot update {RECORD}");
-    }
-}
-
-/// Whether a recorded folder is one an install could have made.
-fn is_ours(dir: &Path) -> bool {
-    let plain = dir.is_absolute()
-        && dir
-            .components()
-            .all(|part| !matches!(part, Component::ParentDir | Component::CurDir));
-    let holder = dir.parent();
-    let ours = plain
-        && holder.is_some_and(|holder| {
-            holder.file_name().is_some_and(|name| name == HOLDER)
-                // One that is missing, as with its drive, has nothing to remove.
-                && (is_missing(holder) || is_folder(holder))
-        });
-    if !ours {
-        tracing::warn!("{RECORD} names a folder that is no install's");
-    }
-    ours
-}
-
-/// Removes one leftover. `false` if it is, or may be, still there.
-fn clean(dir: &Path) -> bool {
-    let removed = remove(dir).is_ok();
-    if !removed {
-        tracing::warn!("cannot remove the folder of an unfinished install");
-    }
-    let Some(holder) = dir.parent() else {
-        return removed;
-    };
-    remove_holder(holder);
-    // Without the folder above, such as on a drive that is not plugged in, a
-    // missing folder says nothing.
-    removed && holder.parent().is_some_and(Path::exists)
-}
-
-/// Removes an `.installing` folder that is empty: others may be installing there.
-/// A link of that name is not ours, and Windows would remove it whatever it leads
-/// to.
-fn remove_holder(holder: &Path) {
-    if is_folder(holder) {
-        let _ = std::fs::remove_dir(holder);
-    }
+    journal::sweep(&paths.state.join(journal::RECORD));
 }
 
 /// Removes the file or folder at `path`, if there is one. Links are removed, not
@@ -416,49 +327,359 @@ pub(crate) async fn remove_patiently(path: &Path) -> Result<()> {
     }
 }
 
-/// Whether there is a folder here itself, not a link to one.
-fn is_folder(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|found| found.is_dir())
-}
-
 fn is_missing(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
-/// Moves a folder on its drive, to a name that is not in use. `std::fs::rename`
-/// would replace an empty folder.
-fn move_new(from: &Path, to: &Path) -> io::Result<()> {
-    let (from, to) = (full_name(from)?, full_name(to)?);
-    // SAFETY: both names end in a zero and outlive the call.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use serde_json::Value;
+
     use super::*;
+
+    pub(in crate::install) struct Home {
+        pub(in crate::install) root: tempfile::TempDir,
+        pub(in crate::install) paths: Paths,
+        store: Store,
+    }
+
+    impl Home {
+        pub(in crate::install) fn new() -> Home {
+            let root = tempfile::tempdir().unwrap();
+            let paths = Paths::with_roots(&root.path().join("home"), &root.path().join("local"));
+            let store = Store::open(&paths).unwrap();
+            Home { root, paths, store }
+        }
+
+        fn stage(&self) -> Stage {
+            Stage::new(&self.paths, &self.store, &self.paths.servers).unwrap()
+        }
+
+        fn record(&self) -> PathBuf {
+            self.paths.state.join(journal::RECORD)
+        }
+
+        /// What the record holds.
+        pub(in crate::install) fn entries(&self) -> Vec<Value> {
+            match std::fs::read(self.record()) {
+                Ok(body) => serde_json::from_slice(&body).unwrap(),
+                Err(_) => Vec::new(),
+            }
+        }
+    }
+
+    fn fill(dir: &Path) {
+        std::fs::create_dir_all(dir.join("world")).unwrap();
+        std::fs::write(dir.join("world").join("level.dat"), "mine").unwrap();
+    }
+
+    fn filled(dir: &Path) -> bool {
+        std::fs::read_to_string(dir.join("world").join("level.dat"))
+            .is_ok_and(|text| text == "mine")
+    }
+
+    /// Ends the app in the middle of the install, as far as the record goes.
+    fn crash(stage: Stage) -> PathBuf {
+        let dir = stage.dir().to_path_buf();
+        stage.place.noted.give_up();
+        std::mem::forget(stage);
+        dir
+    }
+
+    fn junction(link: &Path, to: &Path) {
+        crate::install::private::tests::junction(link, to);
+    }
+
+    #[test]
+    fn leftovers_removed_on_start() {
+        let home = Home::new();
+        let precious = home.root.path().join("precious");
+        fill(&precious);
+        let elsewhere = home.root.path().join("D");
+        let left: Vec<PathBuf> = [&home.paths.servers, &elsewhere]
+            .into_iter()
+            .map(|parent| {
+                let stage = Stage::new(&home.paths, &home.store, parent).unwrap();
+                fill(stage.dir());
+                // Neither is followed.
+                junction(&stage.dir().join("link"), &precious);
+                junction(&stage.dir().join("world").join("link"), &precious);
+                let pack = stage.dir().join("pack");
+                std::fs::write(&pack, "").unwrap();
+                let mut read_only = std::fs::metadata(&pack).unwrap().permissions();
+                read_only.set_readonly(true);
+                std::fs::set_permissions(&pack, read_only).unwrap();
+                crash(stage)
+            })
+            .collect();
+
+        clean_leftovers(&home.paths);
+
+        for dir in left {
+            assert!(!dir.exists(), "{dir:?}");
+            assert!(!dir.parent().unwrap().exists(), "its holder goes too");
+        }
+        assert!(filled(&precious));
+        assert_eq!(home.entries(), [] as [Value; 0]);
+        // Nothing to do is fine too.
+        clean_leftovers(&home.paths);
+    }
+
+    #[test]
+    fn an_entry_whose_folder_was_replaced_leaves_the_other_one() {
+        let home = Home::new();
+        let dir = crash(home.stage());
+        let moved = home.root.path().join("moved");
+        std::fs::rename(&dir, &moved).unwrap();
+        fill(&dir);
+
+        clean_leftovers(&home.paths);
+
+        assert!(filled(&dir));
+        assert!(moved.is_dir());
+        assert_eq!(
+            home.entries().len(),
+            1,
+            "the one that was made is still there"
+        );
+
+        std::fs::remove_dir(&moved).unwrap();
+        clean_leftovers(&home.paths);
+
+        assert!(filled(&dir));
+        assert_eq!(home.entries(), [] as [Value; 0], "now it is surely gone");
+    }
+
+    #[test]
+    fn an_entry_goes_only_when_its_folder_is_surely_gone() {
+        let home = Home::new();
+        let dir = crash(home.stage());
+        std::fs::remove_dir(&dir).unwrap();
+        // As if another drive had the letter.
+        let mut entries = home.entries();
+        entries[0]["volume"] = (entries[0]["volume"].as_u64().unwrap() ^ 1).into();
+        std::fs::write(home.record(), serde_json::to_vec(&entries).unwrap()).unwrap();
+
+        clean_leftovers(&home.paths);
+        assert_eq!(home.entries(), entries);
+
+        // Nor is anything known of a drive that is not there.
+        let letter = ('D'..='Z')
+            .find(|letter| !Path::new(&format!("{letter}:/")).exists())
+            .unwrap();
+        entries[0]["dir"] = format!("{letter}:/mc/.installing/a").into();
+        std::fs::write(home.record(), serde_json::to_vec(&entries).unwrap()).unwrap();
+        clean_leftovers(&home.paths);
+        assert_eq!(home.entries(), entries);
+
+        // On the drive it was made on, a folder that is deleted is gone.
+        let dir = crash(home.stage());
+        std::fs::remove_dir(&dir).unwrap();
+        clean_leftovers(&home.paths);
+        assert_eq!(home.entries(), entries, "only the unknown one is kept");
+    }
+
+    #[test]
+    fn a_stage_that_could_not_be_made_leaves_what_has_its_name() {
+        let home = Home::new();
+        let holder = home.paths.servers.join(HOLDER);
+        fill(&holder.join("taken"));
+        std::fs::write(holder.join("file"), "mine").unwrap();
+
+        for name in ["taken", "file"] {
+            let result = Stage::named(&home.paths, &home.store, &home.paths.servers, name);
+            assert!(matches!(result, Err(Error::FolderNotWritable(_))), "{name}");
+        }
+        clean_leftovers(&home.paths);
+
+        assert!(filled(&holder.join("taken")));
+        assert_eq!(
+            std::fs::read_to_string(holder.join("file")).unwrap(),
+            "mine"
+        );
+        assert_eq!(home.entries(), [] as [Value; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_replaced_stage_is_neither_published_nor_removed() {
+        let home = Home::new();
+        let stage = home.stage();
+        let dir = stage.dir().to_path_buf();
+        let moved = home.root.path().join("moved");
+        std::fs::rename(&dir, &moved).unwrap();
+        fill(&dir);
+
+        let result = stage
+            .publish(&home.store, "a", &CancellationToken::new())
+            .await;
+
+        assert!(matches!(result, Err(Error::Changed { .. })), "{result:?}");
+        assert!(!home.paths.servers.join("a").exists());
+        stage.discard().await;
+        assert!(filled(&dir));
+        assert!(moved.is_dir());
+        assert_eq!(home.entries().len(), 1);
+
+        // Nor when it is only dropped.
+        let stage = home.stage();
+        let dir = stage.dir().to_path_buf();
+        std::fs::rename(&dir, home.root.path().join("moved too")).unwrap();
+        fill(&dir);
+        drop(stage);
+        assert!(filled(&dir));
+    }
+
+    #[tokio::test]
+    async fn taking_a_server_back_leaves_what_was_not_made() {
+        let home = Home::new();
+        let stage = home.stage();
+        let target = home.paths.servers.join("a");
+        fill(&target);
+
+        stage.take_back(&target).await;
+
+        assert!(filled(&target));
+        assert_eq!(std::fs::read_dir(stage.dir()).unwrap().count(), 0);
+
+        // And brings back what was.
+        std::fs::remove_dir_all(&target).unwrap();
+        std::fs::write(stage.dir().join("jar"), "").unwrap();
+        std::fs::rename(stage.dir(), &target).unwrap();
+        stage.take_back(&target).await;
+        assert!(stage.dir().join("jar").is_file());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn a_move_never_replaces_a_folder() {
+        let home = Home::new();
+        let stage = home.stage();
+        let empty = home.paths.servers.join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let moved = stage.place.noted.rename(stage.dir(), &empty);
+        assert_eq!(
+            moved.unwrap_err().raw_os_error(),
+            Some(ERROR_ALREADY_EXISTS as i32)
+        );
+        assert!(stage.dir().is_dir());
+    }
+
+    #[tokio::test]
+    async fn a_stage_that_processes_may_work_in_stays() {
+        let home = Home::new();
+        let mut left = Vec::new();
+        for dropped in [true, false] {
+            let stage = home.stage();
+            fill(stage.dir());
+            left.push(stage.dir().to_path_buf());
+            stage.stragglers().mark();
+            if dropped {
+                drop(stage);
+            } else {
+                stage.discard().await;
+            }
+        }
+        assert!(left.iter().all(|dir| filled(dir)));
+        assert_eq!(home.entries().len(), 2);
+
+        // The next start removes them.
+        clean_leftovers(&home.paths);
+        assert!(left.iter().all(|dir| !dir.exists()));
+        assert_eq!(home.entries(), [] as [Value; 0]);
+    }
+
+    /// Moves `folder` away and puts a link to it in its place.
+    fn linked(folder: &Path, to: &Path) {
+        std::fs::rename(folder, to).unwrap();
+        junction(folder, to);
+    }
+
+    #[test]
+    fn nothing_is_removed_through_a_link_above_the_folder() {
+        let mut home = Home::new();
+        let above = home.root.path().join("above");
+        home.paths.servers = above.join("servers");
+        let dir = crash(home.stage());
+        let stage = home.stage();
+        fill(&dir);
+        fill(stage.dir());
+        let started = stage.dir().to_path_buf();
+        let moved = home.root.path().join("moved");
+        linked(&above, &moved);
+
+        // The same folders are reached, but by another way than they were made.
+        clean_leftovers(&home.paths);
+        assert!(filled(&dir));
+        assert_eq!(home.entries().len(), 2);
+
+        // Nor when an install ends.
+        drop(stage);
+        assert!(filled(&started));
+
+        std::fs::remove_dir(&above).unwrap();
+        std::fs::rename(&moved, &above).unwrap();
+        clean_leftovers(&home.paths);
+        assert!(!dir.exists() && !started.exists());
+        assert_eq!(home.entries(), [] as [Value; 0]);
+    }
+
+    #[test]
+    fn a_server_that_is_taken_back_is_not_removed_through_a_link() {
+        let home = Home::new();
+        let stage = home.stage();
+        let above = home.root.path().join("above");
+        std::fs::create_dir(&above).unwrap();
+        let target = above.join("a");
+        fill(stage.dir());
+        std::fs::rename(stage.dir(), &target).unwrap();
+        linked(&above, &home.root.path().join("moved"));
+
+        assert!(stage.place.noted.erase_at(&target).is_err());
+
+        assert!(filled(&target));
+    }
+
+    /// Windows does not let a file that is open be replaced.
+    #[test]
+    fn the_record_is_written_also_while_something_reads_it() {
+        let home = Home::new();
+        let kept = home.stage();
+        let read_for_a_moment = || {
+            let file = std::fs::File::open(home.record()).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                drop(file);
+            })
+        };
+
+        let reader = read_for_a_moment();
+        let stage = home.stage();
+        reader.join().unwrap();
+        assert_eq!(home.entries().len(), 2);
+
+        let reader = read_for_a_moment();
+        drop(stage);
+        reader.join().unwrap();
+        assert_eq!(home.entries().len(), 1);
+        drop(kept);
+    }
 
     /// The folder below the servers can be too long for the plain spelling when
     /// the one above is not.
     #[test]
     fn cleaning_knows_a_folder_in_use_however_long_its_path_is() {
-        let root = tempfile::tempdir().unwrap();
-        let mut paths = Paths::with_roots(&root.path().join("home"), &root.path().join("local"));
-        let full = simplified(std::fs::canonicalize(root.path()).unwrap());
+        let mut home = Home::new();
+        let full = simplified(std::fs::canonicalize(home.root.path()).unwrap());
         let left = 255 - full.as_os_str().len() - 2;
-        paths.servers = full
+        home.paths.servers = full
             .join("d".repeat(left / 2))
             .join("e".repeat(left - left / 2));
-        let store = Store::open(&paths).unwrap();
-        let stage = Stage::new(&paths, &store, &paths.servers).unwrap();
+        let stage = home.stage();
 
-        clean_leftovers(&paths);
+        clean_leftovers(&home.paths);
 
         assert!(stage.dir().is_dir());
         drop(stage);
-        assert!(!paths.servers.exists());
+        assert!(!home.paths.servers.exists());
     }
 }

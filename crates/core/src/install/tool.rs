@@ -3,17 +3,19 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::Path;
+use std::pin::pin;
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
-use futures_util::future::join3;
+use futures_util::future::join;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::Progress;
 use crate::java::own_environment;
-use crate::job::JobChild;
+use crate::job::{JobChild, Stragglers};
 use crate::output::Lines;
 use crate::{Error, Result};
 
@@ -22,22 +24,31 @@ const TAIL: usize = 40;
 /// Longest line that is kept, in bytes. The rest of it is dropped.
 const MAX_LINE: usize = 4096;
 const ERROR_DISK_FULL: i32 = 112;
+/// How long what a tool printed is read for when a process of it may be left,
+/// which could hold the pipes open for good.
+const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 
 /// Runs `java -jar <jar> <args>` in `folder` until it and all it started are
-/// gone. The lines it prints go to `tx`.
+/// gone. The lines it prints go to `tx`. If they cannot be shown to be gone,
+/// `stragglers` is marked, and an ending that was good is an error all the same.
 pub(super) async fn run(
     java: &Path,
     jar: &str,
     args: &[OsString],
     folder: &Path,
     tx: &UnboundedSender<Progress>,
+    stragglers: &Stragglers,
 ) -> Result<()> {
     let mut command = command(java, folder);
     command.arg("-jar").arg(jar).args(args);
     let output = Output::new(Some(tx));
-    let status = execute(command, &output).await?;
+    let status = execute(command, &output, stragglers).await?;
     if status.success() {
-        return Ok(());
+        return if stragglers.may_be_left() {
+            Err(Error::StillRunning)
+        } else {
+            Ok(())
+        };
     }
     let printed = output.into_printed();
     if printed.disk_full {
@@ -62,12 +73,40 @@ pub(crate) fn command(java: &Path, folder: &Path) -> Command {
 }
 
 /// Runs a `command` until it and all it started are gone, reading what it prints
-/// into `output` all the time. Dropping this kills them.
-pub(crate) async fn execute(command: Command, output: &Output<'_>) -> Result<ExitStatus> {
-    let mut child = JobChild::spawn(command)?;
+/// into `output` all the time. Dropping this kills them. If they cannot be shown
+/// to be gone, `stragglers` is marked.
+pub(crate) async fn execute(
+    command: Command,
+    output: &Output<'_>,
+    stragglers: &Stragglers,
+) -> Result<ExitStatus> {
+    let child = JobChild::spawn_watched(command, stragglers)?;
+    finish(child, output).await
+}
+
+/// `execute` for a program that has been started.
+async fn finish(mut child: JobChild, output: &Output<'_>) -> Result<ExitStatus> {
     let (stdout, stderr) = child.output();
-    // The pipes close once `wait` has ended what the tool left running.
-    let (status, (), ()) = join3(child.wait(), output.read(stdout), output.read(stderr)).await;
+    let mut reading = pin!(join(output.read(stdout), output.read(stderr)));
+    let mut read = false;
+    let status = {
+        let mut waiting = pin!(child.wait());
+        loop {
+            tokio::select! {
+                status = &mut waiting => break status,
+                _ = &mut reading, if !read => read = true,
+            }
+        }
+    };
+    if !read {
+        // The pipes close once `wait` has ended what the tool left running. One
+        // that is left may hold them for good.
+        if child.end() {
+            reading.await;
+        } else {
+            let _ = tokio::time::timeout(DRAIN_LIMIT, reading).await;
+        }
+    }
     status
 }
 
@@ -136,5 +175,50 @@ impl<'a> Output<'a> {
             // No one may be listening any more.
             let _ = tx.send(Progress::Log(line));
         }
+    }
+}
+
+/// Builds `examples/fake_tool.rs`, which stands in for Java in tests, into
+/// `folder`.
+#[cfg(test)]
+pub(crate) fn fake_tool(folder: &Path) -> std::path::PathBuf {
+    let exe = folder.join("fake_tool.exe");
+    let made = std::process::Command::new(Path::new(env!("CARGO")).with_file_name("rustc.exe"))
+        .args(["--edition", "2024", "-o"])
+        .arg(&exe)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fake_tool.rs"))
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    exe
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn what_a_job_leaves_behind_does_not_hang_the_reading() {
+        let mut command = command(Path::new("cmd"), &std::env::temp_dir());
+        // What is left holds the pipes for half a minute.
+        command.args(["/C", "echo said& start /b ping -n 30 127.0.0.1"]);
+        let stragglers = Stragglers::default();
+        let mut child = JobChild::spawn_watched(command, &stragglers).unwrap();
+        child.cannot_be_ended();
+        let output = Output::new(None);
+        let start = Instant::now();
+
+        let status = finish(child, &output).await.unwrap();
+
+        assert!(status.success());
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(stragglers.may_be_left());
+        assert_eq!(output.into_printed().tail[0], "said");
     }
 }

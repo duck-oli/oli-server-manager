@@ -1397,6 +1397,41 @@ fn others_cannot_write_while_a_file_is_saved() {
     assert_eq!(attributes & FILE_ATTRIBUTE_TEMPORARY, 0);
 }
 
+/// A program has the file open, so that it cannot be replaced, and writes to it
+/// before it lets go.
+#[test]
+fn a_save_that_waits_does_not_overwrite_what_is_newer() {
+    let sandbox = Sandbox::new();
+    let path = sandbox.put("server/a.txt", "read");
+    let mut files = sandbox.files(false);
+    files.swap = |_, _| Err(ErrorKind::Unsupported.into());
+    let read = files.read_text(&rel("a.txt")).unwrap();
+    let mut other = None;
+
+    let saved = files.write_text_with(&rel("a.txt"), &read, "mine", || {
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            // Read and write, but no delete.
+            .share_mode(3)
+            .open(&path)
+            .unwrap();
+        let path = path.clone();
+        other = Some(std::thread::spawn(move || {
+            let pause = std::time::Duration::from_millis(100);
+            std::thread::sleep(pause);
+            std::fs::write(&path, "theirs").unwrap();
+            // Still held: the save asks again before it can get through.
+            std::thread::sleep(pause);
+            drop(held);
+        }));
+    });
+
+    other.unwrap().join().unwrap();
+    assert!(matches!(saved, Err(Error::ChangedOnDisk(_))), "{saved:?}");
+    assert_eq!(sandbox.read("server/a.txt").as_deref(), Some("theirs"));
+    assert_eq!(sandbox.names("server"), ["a.txt"]);
+}
+
 #[test]
 fn a_file_deep_in_folders_is_saved() {
     let sandbox = Sandbox::new();

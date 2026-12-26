@@ -191,6 +191,10 @@ pub enum Error {
         /// user's name.
         tail: Vec<String>,
     },
+    /// What ran to set a server up could not be shown to be over, so nothing is
+    /// made of its folder, which is removed at the next start.
+    #[error("a program that sets the server up may still be running")]
+    StillRunning,
     /// An installer ended well but left no server that can be started.
     #[error("the installer left nothing to start")]
     NothingToStart,

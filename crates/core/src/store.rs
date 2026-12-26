@@ -5,6 +5,7 @@ use std::io::{ErrorKind, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -122,24 +123,41 @@ impl<S: Deref<Target = Store>> Drop for Reservation<S> {
     }
 }
 
-/// Folders made for a server that is not listed yet, deepest first. Dropping
-/// removes those still empty.
+/// Folders made for a server that is not listed yet. Dropping removes those
+/// still empty, by name: Windows removes only empty ones, and an empty folder is
+/// no loss, whoever is at that name by then.
+#[derive(Default)]
 pub(crate) struct NewFolders(Vec<PathBuf>);
 
 impl NewFolders {
-    /// Those that making `dir`, an absolute path without `..`, will make.
-    pub(crate) fn of(dir: &Path) -> NewFolders {
-        NewFolders(
-            dir.ancestors()
-                .take_while(|folder| is_missing(folder))
-                .map(Path::to_path_buf)
-                .collect(),
-        )
+    /// Makes `dir`, an absolute path without `..`, and what is missing above it.
+    /// Only what this call saw itself make is remembered: what someone else made
+    /// meanwhile is never removed.
+    pub(crate) fn make(&mut self, dir: &Path) -> std::io::Result<()> {
+        let missing: Vec<&Path> = dir
+            .ancestors()
+            .take_while(|folder| is_missing(folder))
+            .collect();
+        for folder in missing.into_iter().rev() {
+            match std::fs::create_dir(folder) {
+                Ok(()) => self.0.push(folder.to_path_buf()),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if std::fs::metadata(dir)?.is_dir() {
+            Ok(())
+        } else {
+            Err(ErrorKind::NotADirectory.into())
+        }
     }
 }
 
 impl Drop for NewFolders {
     fn drop(&mut self) {
+        // Deepest first.
+        self.0
+            .sort_by_key(|folder| std::cmp::Reverse(folder.components().count()));
         for folder in &self.0 {
             // The error that caused the rollback matters more than this one.
             let _ = std::fs::remove_dir(folder);
@@ -212,20 +230,20 @@ impl Store {
 
         // `..` is resolved first, so only folders really needed are made.
         let dir = std::path::absolute(dir).map_err(io_error(dir))?;
-        let mut made = NewFolders::of(&dir);
-        std::fs::create_dir_all(&dir).map_err(io_error(&dir))?;
+        let mut made = NewFolders::default();
+        made.make(&dir).map_err(io_error(&dir))?;
         let dir = simplified(std::fs::canonicalize(&dir).map_err(io_error(&dir))?);
 
         check_folder(&state.entries, &dir)?;
         self.check_left(&config.id, &dir)?;
 
         let file = dir.join(SERVER_FILE);
-        match std::fs::symlink_metadata(&file) {
-            Ok(_) => return Err(Error::ConfigExists(dir)),
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(io_error(&file)(error)),
-        }
-        write_json(&file, config)?;
+        let absent = || match std::fs::symlink_metadata(&file) {
+            Ok(_) => Err(Error::ConfigExists(dir.clone())),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(io_error(&file)(error)),
+        };
+        write_atomic_if(&file, &to_json(&file, config)?, absent)?;
         let mut entries = state.entries.clone();
         entries.push(Entry {
             id: config.id.clone(),
@@ -275,22 +293,18 @@ impl Store {
         let state = self.lock();
         let index = state.changeable(&config.id)?;
         let file = state.entries[index].dir.join(SERVER_FILE);
-        let mut written: Map<String, Value> = match read_json(&file) {
-            Ok(old) => old.unwrap_or_default(),
-            // A damaged one is what this replaces.
-            Err(Error::Json { .. }) => Map::new(),
-            Err(error) => return Err(error),
-        };
-        let ready = config.settings_ready || is_ready(&written);
-        let new: Map<String, Value> = serde_json::to_value(config)
-            .and_then(serde_json::from_value)
-            .map_err(|source| Error::Json {
-                path: file.clone(),
-                source,
-            })?;
-        written.extend(new);
-        written.insert(SETTINGS_READY.to_string(), ready.into());
-        write_json(&file, &written)
+        edit_server_json(&file, true, |written| {
+            let ready = config.settings_ready || is_ready(written);
+            let new: Map<String, Value> = serde_json::to_value(config)
+                .and_then(serde_json::from_value)
+                .map_err(|source| Error::Json {
+                    path: file.clone(),
+                    source,
+                })?;
+            written.extend(new);
+            written.insert(SETTINGS_READY.to_string(), ready.into());
+            Ok(true)
+        })
     }
 
     /// Notes in a server's `server.json` that its settings files are its own by
@@ -299,13 +313,13 @@ impl Store {
         let state = self.lock();
         let index = state.changeable(id)?;
         let file = state.entries[index].dir.join(SERVER_FILE);
-        let mut written: Map<String, Value> =
-            read_json(&file)?.ok_or_else(|| io_error(&file)(ErrorKind::NotFound.into()))?;
-        if is_ready(&written) {
-            return Ok(());
-        }
-        written.insert(SETTINGS_READY.to_string(), true.into());
-        write_json(&file, &written)
+        edit_server_json(&file, false, |written| {
+            if is_ready(written) {
+                return Ok(false);
+            }
+            written.insert(SETTINGS_READY.to_string(), true.into());
+            Ok(true)
+        })
     }
 
     /// Removes a server from the list and leaves its files alone.
@@ -451,6 +465,38 @@ fn is_ready(server_file: &Map<String, Value>) -> bool {
     server_file.get(SETTINGS_READY) == Some(&Value::Bool(true))
 }
 
+/// Reapplies an edit if another program changes `server.json` while saving.
+/// An edit returning `false` needs no write.
+fn edit_server_json(
+    path: &Path,
+    repair: bool,
+    mut edit: impl FnMut(&mut Map<String, Value>) -> Result<bool>,
+) -> Result<()> {
+    for _ in 0..5 {
+        let before = read_bytes(path)?;
+        let mut written = match before.as_deref().map(|bytes| parse_json(path, bytes)) {
+            Some(Ok(written)) => written,
+            None | Some(Err(Error::Json { .. })) if repair => Map::new(),
+            Some(Err(error)) => return Err(error),
+            None => return Err(io_error(path)(ErrorKind::NotFound.into())),
+        };
+        if !edit(&mut written)? {
+            return Ok(());
+        }
+        let saved = write_atomic_if(path, &to_json(path, &written)?, || {
+            if read_bytes(path)? == before {
+                Ok(())
+            } else {
+                Err(Error::ChangedOnDisk(path.to_path_buf()))
+            }
+        });
+        if !matches!(saved, Err(Error::ChangedOnDisk(_))) {
+            return saved;
+        }
+    }
+    Err(Error::ChangedOnDisk(path.to_path_buf()))
+}
+
 /// Writes the `server.json` of a folder that is not listed yet.
 pub(crate) fn write_config(dir: &Path, config: &ServerConfig) -> Result<()> {
     write_json(&dir.join(SERVER_FILE), config)
@@ -461,12 +507,64 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     persist(stage(path, bytes)?, path).map_err(io_error(path))
 }
 
-/// Puts a file made by `stage` in the place of `path`.
+/// How long a save waits for another program to let go of the file it is to
+/// replace.
+const PERSIST_LIMIT: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(2)
+};
+const PERSIST_POLL: Duration = Duration::from_millis(20);
+
+/// `write_atomic` that asks `check` before every try, see `persist_if`.
+pub(crate) fn write_atomic_if(
+    path: &Path,
+    bytes: &[u8],
+    check: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    persist_if(stage(path, bytes)?, path, check).map_err(io_error(path))?
+}
+
+/// Puts a file made by `stage` in the place of `path`. While another program has
+/// what is there open, which Windows refuses to replace, it is tried again for a
+/// while.
 pub(crate) fn persist(temp: NamedTempFile, path: &Path) -> std::io::Result<()> {
+    persist_if(temp, path, || Ok(()))?.map_err(std::io::Error::other)
+}
+
+/// `persist` for a caller that only replaces what is still as it saw it: `check`
+/// is asked before every try, so that what is written while this waits is not
+/// lost. The outer error is that of replacing, the inner one that of `check`,
+/// after which nothing is replaced.
+pub(crate) fn persist_if(
+    mut temp: NamedTempFile,
+    path: &Path,
+    mut check: impl FnMut() -> Result<()>,
+) -> std::io::Result<Result<()>> {
     // `tempfile` gives Windows the path as it is, however long.
-    temp.persist(long_path(path)?)
-        .map(drop)
-        .map_err(|error| error.error)
+    let target = long_path(path)?;
+    let start = Instant::now();
+    loop {
+        let wait = start.elapsed() < PERSIST_LIMIT;
+        match check() {
+            Ok(()) => match temp.persist(&target) {
+                Ok(_) => return Ok(Ok(())),
+                Err(failed) if wait && is_held(&failed.error) => temp = failed.file,
+                Err(failed) => return Err(failed.error),
+            },
+            // It cannot even be looked at for now.
+            Err(Error::InUse { .. }) if wait => {}
+            Err(Error::Io { source, .. }) if wait && is_held(&source) => {}
+            Err(error) => return Ok(Err(error)),
+        }
+        std::thread::sleep(PERSIST_POLL);
+    }
+}
+
+/// Whether an error is what Windows says while another program has a file open:
+/// access denied, or a sharing or lock violation.
+fn is_held(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
 }
 
 /// Writes `bytes` to a temporary file beside `path`, ready to be persisted
@@ -484,27 +582,37 @@ pub(crate) fn stage(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
     Ok(temp)
 }
 
+fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_error(path)(error)),
+    }
+}
+
+fn parse_json<T: DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T> {
+    serde_json::from_slice(bytes).map_err(|source| Error::Json {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
 /// `None` when the file does not exist.
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io_error(path)(error)),
-    };
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|source| Error::Json {
-            path: path.to_path_buf(),
-            source,
-        })
+    read_bytes(path)?
+        .map(|bytes| parse_json(path, &bytes))
+        .transpose()
 }
 
 pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(value).map_err(|source| Error::Json {
+    write_atomic(path, &to_json(path, value)?)
+}
+
+fn to_json<T: Serialize>(path: &Path, value: &T) -> Result<Vec<u8>> {
+    serde_json::to_vec_pretty(value).map_err(|source| Error::Json {
         path: path.to_path_buf(),
         source,
-    })?;
-    write_atomic(path, &bytes)
+    })
 }
 
 fn load(entry: Entry) -> Listed {
@@ -574,6 +682,34 @@ pub(crate) fn folder_key(dir: &Path) -> Vec<String> {
         .components()
         .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
         .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn write_while_save_waits(file: &Path, newer: Vec<u8>) -> std::thread::JoinHandle<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    assert!(newer.len() as u64 >= std::fs::metadata(file).unwrap().len());
+    let mut held = std::fs::OpenOptions::new()
+        .write(true)
+        // Share reads and writes, but prevent replacement.
+        .share_mode(3)
+        .open(file)
+        .unwrap();
+    let dir = file.parent().unwrap().to_path_buf();
+    std::thread::spawn(move || {
+        // The save has read the original bytes once its temporary file appears.
+        let start = Instant::now();
+        while std::fs::read_dir(&dir).unwrap().count() == 1 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "save was never staged"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        held.write_all(&newer).unwrap();
+        // Keep replacement blocked long enough for the next snapshot check.
+        std::thread::sleep(Duration::from_millis(100));
+    })
 }
 
 #[cfg(test)]
@@ -804,6 +940,46 @@ mod tests {
             store.update(&config("nobody")),
             Err(Error::UnknownServer(_))
         ));
+    }
+
+    fn check_waiting_server_save(change: impl FnOnce(&Store), key: &str, value: Value) {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        let dir = resolved(&tmp).join("a");
+        store.add(&dir, &config("a")).unwrap();
+        let file = dir.join(SERVER_FILE);
+        let mut newer: Value = read_json(&file).unwrap().unwrap();
+        newer["later"] = serde_json::json!({ "port": 24454 });
+        let writer = write_while_save_waits(&file, to_json(&file, &newer).unwrap());
+
+        change(&store);
+        writer.join().unwrap();
+
+        let saved: Value = read_json(&file).unwrap().unwrap();
+        newer[key] = value;
+        assert_eq!(saved, newer);
+    }
+
+    #[test]
+    fn waiting_save_update_keeps_newer_server_fields() {
+        check_waiting_server_save(
+            |store| {
+                let mut changed = config("a");
+                changed.memory_mb = 8192;
+                store.update(&changed).unwrap();
+            },
+            "memory_mb",
+            8192.into(),
+        );
+    }
+
+    #[test]
+    fn waiting_save_mark_ready_keeps_newer_server_fields() {
+        check_waiting_server_save(
+            |store| store.mark_settings_ready("a").unwrap(),
+            SETTINGS_READY,
+            true.into(),
+        );
     }
 
     #[test]
@@ -1366,5 +1542,112 @@ mod tests {
         write_atomic(&file, b"second").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"second");
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn new_folders_are_those_that_were_made_and_are_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let there = root.path().join("there");
+        std::fs::create_dir(&there).unwrap();
+        let mut made = NewFolders::default();
+        made.make(&there).unwrap();
+        made.make(&there.join("a").join("b")).unwrap();
+        made.make(&there.join("c")).unwrap();
+        std::fs::write(there.join("c").join("kept"), "").unwrap();
+
+        std::fs::write(there.join("file"), "").unwrap();
+        assert!(made.make(&there.join("file")).is_err());
+        assert!(made.make(&there.join("file").join("below")).is_err());
+
+        drop(made);
+        assert!(!there.join("a").exists());
+        assert!(there.join("c").join("kept").is_file());
+        assert!(there.is_dir());
+    }
+
+    /// Keeps `file` open the way a reader does that lets it be neither deleted
+    /// nor replaced, for this long.
+    fn read_for(file: &Path, time: std::time::Duration) -> std::thread::JoinHandle<()> {
+        let reader = std::fs::File::open(file).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(time);
+            drop(reader);
+        })
+    }
+
+    #[test]
+    fn a_save_waits_for_a_program_that_has_the_file_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("servers.json");
+        std::fs::write(&file, "old").unwrap();
+        for share in [None, Some(0)] {
+            let reader = match share {
+                None => read_for(&file, std::time::Duration::from_millis(100)),
+                Some(share) => {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    let held = std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(share)
+                        .open(&file)
+                        .unwrap();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        drop(held);
+                    })
+                }
+            };
+
+            write_atomic(&file, b"new").unwrap();
+
+            reader.join().unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        }
+    }
+
+    #[test]
+    fn a_save_gives_up_when_the_file_stays_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("servers.json");
+        std::fs::write(&file, "old").unwrap();
+        let reader = std::fs::File::open(&file).unwrap();
+        let start = std::time::Instant::now();
+
+        let result = write_atomic(&file, b"new");
+
+        assert!(start.elapsed() >= PERSIST_LIMIT, "{:?}", start.elapsed());
+        assert!(
+            matches!(&result, Err(Error::Io { source, .. }) if source.kind() == ErrorKind::PermissionDenied),
+            "{result:?}"
+        );
+        drop(reader);
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn every_try_of_a_save_asks_whether_it_is_still_wanted() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("servers.json");
+        std::fs::write(&file, "old").unwrap();
+        let mut reader = Some(std::fs::File::open(&file).unwrap());
+        let mut asked = 0;
+
+        let saved = persist_if(stage(&file, b"new").unwrap(), &file, || {
+            asked += 1;
+            if asked < 3 {
+                return Ok(());
+            }
+            // Written by someone else while the save waited.
+            drop(reader.take());
+            Err(Error::ChangedOnDisk(file.clone()))
+        });
+
+        assert!(
+            matches!(saved, Ok(Err(Error::ChangedOnDisk(_)))),
+            "{saved:?}"
+        );
+        assert_eq!(asked, 3);
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
