@@ -17,6 +17,7 @@ use mcsm_core::metrics::Net;
 use mcsm_core::model::JavaChoice;
 use mcsm_core::net_agent::{AgentReport, NetAgent, NetState, NoNet, parse_packet};
 use mcsm_core::paths::Paths;
+use mcsm_core::run::RunState;
 use net::world::{PATIENCE, World, config, java_exe};
 
 const JAR: &[u8] = include_bytes!("../assets/net-agent.jar");
@@ -455,6 +456,20 @@ async fn nothing_listens_without_a_server_or_the_supervisor() {
     world.renew();
     until(|| is_free(ports[1])).await;
     assert!(world.is_running());
+}
+
+#[tokio::test]
+async fn a_server_that_hangs_is_ended_before_its_folders_go() {
+    let mut world = World::new();
+    world.add("a", "");
+    world.run("a").await;
+    let state = world.supervisor.state("a");
+    let dir = world.dir.path().to_path_buf();
+    world.do_not_tell();
+    drop(world);
+    let state = state.borrow().clone();
+    assert!(!matches!(state, RunState::Running { .. }), "{state:?}");
+    assert!(!dir.exists());
 }
 
 /// The folder the agent of a running server was given.

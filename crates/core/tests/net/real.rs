@@ -512,6 +512,24 @@ async fn a_recording_of_the_user_goes_on_untouched() {
     assert!(count("jdk.CPULoad ") > 0);
 }
 
+/// Sums and gaps are told as they were at one moment.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads Java"]
+async fn no_sums_are_told_without_the_gaps_in_them() {
+    let javas = Javas::new();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let jar = root.join("assets/net-agent.jar");
+    let dir = tempfile::tempdir().unwrap();
+    let mut javac = javas.tool("javac.exe").await;
+    javac.arg("-cp").arg(&jar).arg("-d").arg(dir.path());
+    done(javac.arg(root.join("tests/fixtures/TotalsCheck.java")));
+    let mut java = javas.tool("java.exe").await;
+    let mut path = jar.into_os_string();
+    path.push(";");
+    path.push(dir.path());
+    println!("{}", done(java.arg("-cp").arg(path).arg("TotalsCheck")));
+}
+
 /// Another JDK 25 than the one `build.ps1` names may make another jar of the same
 /// sources.
 #[tokio::test(flavor = "multi_thread")]

@@ -86,6 +86,8 @@ pub struct World {
     /// Stands in for `C:\ProgramData`.
     pub program_data: PathBuf,
     servers: Mutex<Vec<PathBuf>>,
+    /// How long servers may take to end by themselves when the test is over.
+    patience: Duration,
     pub dir: TempDir,
 }
 
@@ -130,6 +132,7 @@ impl World {
             ctx,
             paths,
             servers: Mutex::default(),
+            patience: PATIENCE,
             dir,
         }
     }
@@ -218,6 +221,31 @@ impl World {
         }
     }
 
+    /// Waits until no server has a process, and ends those that have if told to.
+    fn have_ended(&self, limit: Duration, kill: bool) -> bool {
+        let start = Instant::now();
+        loop {
+            let left = self.supervisor.running();
+            if left.is_empty() {
+                return true;
+            }
+            if start.elapsed() > limit {
+                return false;
+            }
+            for id in left.iter().filter(|_| kill) {
+                // Fails if it has ended meanwhile, and is tried again if it has not.
+                let _ = self.supervisor.kill(id);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Has the servers not hear that the test is over, as one that hangs.
+    pub fn do_not_tell(&mut self) {
+        self.servers.get_mut().unwrap().clear();
+        self.patience = Duration::from_millis(100);
+    }
+
     /// Whether the fake server still runs.
     pub fn is_running(&self) -> bool {
         let open = std::fs::OpenOptions::new()
@@ -243,15 +271,15 @@ impl Drop for World {
         for dir in self.servers.get_mut().unwrap() {
             let _ = std::fs::write(dir.join("end-of-test"), "");
         }
-        let start = Instant::now();
-        // Also those with a real Java, before the folders they use go.
-        while !self.supervisor.running().is_empty() {
-            if start.elapsed() > PATIENCE {
-                assert!(std::thread::panicking(), "a server is still running");
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        // Also those with a real Java, before the folders they use go. One that hangs
+        // does not look for that file.
+        if !self.have_ended(self.patience, false) && !self.have_ended(PATIENCE, true) {
+            // What still runs keeps its folders.
+            self.dir.disable_cleanup(true);
+            assert!(std::thread::panicking(), "a server is still running");
+            return;
         }
+        let start = Instant::now();
         let exe = java_exe(&self.paths);
         // The file of a running program cannot be removed. Not the real ones.
         while exe.starts_with(self.dir.path()) && exe.exists() {

@@ -17,7 +17,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.concurrent.atomic.AtomicLong;
 
 import jdk.jfr.FlightRecorder;
 import jdk.jfr.Recording;
@@ -66,10 +65,6 @@ public final class NetAgent implements Runnable {
     /** How often in a row a recording that broke off is begun again. */
     private static final int MAX_STARTS = 5;
 
-    private static final AtomicLong SENT = new AtomicLong();
-    private static final AtomicLong RECEIVED = new AtomicLong();
-    /** How often bytes were or may have been lost. */
-    static final AtomicLong GAPS = new AtomicLong();
     private static volatile boolean beats;
     private static volatile long lastBeat;
 
@@ -166,7 +161,7 @@ public final class NetAgent implements Runnable {
                 starts++;
                 if (!isFirst) {
                     // What came before it is not counted.
-                    GAPS.incrementAndGet();
+                    Totals.add(0, 0, true);
                 }
                 begun = System.nanoTime();
                 source = begin();
@@ -184,9 +179,7 @@ public final class NetAgent implements Runnable {
                 }
                 isKept = true;
                 starts = 0;
-                long gaps = GAPS.get();
-                trySend(socket, SENT.get() + " " + RECEIVED.get()
-                        + (gaps > 0 ? " partial " + gaps : ""));
+                trySend(socket, Totals.told());
             }
             pause(source == null ? 2000 : source.interval());
         }
@@ -397,7 +390,34 @@ public final class NetAgent implements Runnable {
         }
     }
 
-    /** What some events say, before it counts. */
+    /**
+     * What there was since the start. All of it changes and is read at once, so that no
+     * sums are told without the gaps in them.
+     */
+    static final class Totals {
+        private static long sent;
+        private static long received;
+        /** How often bytes were or may have been lost. */
+        private static long gaps;
+
+        private Totals() { }
+
+        /** Adds what was counted, and whether something is missing in or before it. */
+        static synchronized void add(long moreSent, long moreReceived, boolean isGap) {
+            sent += moreSent;
+            received += moreReceived;
+            if (isGap) {
+                gaps++;
+            }
+        }
+
+        /** As it goes into the packet. */
+        static synchronized String told() {
+            return sent + " " + received + (gaps > 0 ? " partial " + gaps : "");
+        }
+    }
+
+    /** What some events say, before it counts. For one thread. */
     static final class Sums {
         private long sent;
         private long received;
@@ -414,16 +434,19 @@ public final class NetAgent implements Runnable {
             } else if (name.equals(BEAT)) {
                 beat = true;
             } else if (name.equals(LOSS)) {
-                loss = true;
+                lose();
             }
+        }
+
+        /** Something is missing in what was added, or will be. */
+        void lose() {
+            loss = true;
         }
 
         /** Lets it count and begins anew. */
         void take() {
-            SENT.addAndGet(sent);
-            RECEIVED.addAndGet(received);
-            if (loss) {
-                GAPS.incrementAndGet();
+            if (sent > 0 || received > 0 || loss) {
+                Totals.add(sent, received, loss);
             }
             if (beat) {
                 lastBeat = System.nanoTime();
@@ -491,7 +514,7 @@ public final class NetAgent implements Runnable {
             } catch (Throwable ignored) {
                 if (old != recording) {
                     // What only the old one had is lost.
-                    GAPS.incrementAndGet();
+                    Totals.add(0, 0, true);
                 }
             } finally {
                 if (old != recording) {

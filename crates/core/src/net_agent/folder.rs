@@ -57,12 +57,22 @@ struct Mark {
     /// The app that made it.
     app: Owner,
     /// The server it is for, once that runs. The app may end before it can say so.
+    /// It has to be there all the same.
+    #[serde(deserialize_with = "Option::deserialize")]
     server: Option<Owner>,
 }
 
 /// Dropping it removes the folder, unless a server was started with it.
+///
+/// Nothing can take its place while this lives, which is as long as the server and the
+/// app do. What another program of the same user does to it once the app has ended is
+/// not guarded against: that one could do as much to the server itself.
 pub(crate) struct StartFolder {
     path: PathBuf,
+    /// Keeps it from being renamed or removed, not from being written in.
+    held: Option<File>,
+    /// Which one was made.
+    stamp: Stamp,
     /// Keeps those above it where they are.
     _above: Vec<File>,
     is_used: AtomicBool,
@@ -84,7 +94,15 @@ impl StartFolder {
         } else {
             std::fs::create_dir(&path)?;
         }
+        // If this fails it stays: it cannot be told whether it is still that one.
+        let held = hold_in_place(&path)?;
+        if std::fs::read_dir(&path)?.next().is_some() {
+            // Another one, since nothing was put into that yet.
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
         let folder = StartFolder {
+            stamp: stamp_of(&held)?,
+            held: Some(held),
             path,
             _above: above,
             is_used: AtomicBool::new(false),
@@ -124,9 +142,10 @@ impl Drop for StartFolder {
         if self.is_used.load(Ordering::SeqCst) {
             return;
         }
+        // Another one that is there from now on is not removed.
+        self.held = None;
         // One that something still holds goes once this app has ended.
-        let removed = stamp(&self.path).and_then(|stamp| remove(&self.path, stamp));
-        if let Err(error) = removed {
+        if let Err(error) = remove(&self.path, self.stamp) {
             tracing::warn!(kind = %error.kind(), "cannot remove the folder of a start");
         }
     }
@@ -168,9 +187,12 @@ pub(crate) fn clean(parent: &Path) {
 
 /// Which folder is at `path`. Fails if it is none or a link.
 fn stamp(path: &Path) -> io::Result<Stamp> {
-    let held = hold(path).map_err(plain_error)?;
+    stamp_of(&hold(path).map_err(plain_error)?)
+}
+
+fn stamp_of(folder: &File) -> io::Result<Stamp> {
     Ok(Stamp {
-        id: id_of(&held)?,
+        id: id_of(folder)?,
         file: None,
     })
 }
@@ -190,7 +212,10 @@ fn read_mark(folder: &Path) -> Option<Mark> {
     }
     let mut text = Vec::new();
     let file = File::open(path).ok()?;
-    file.take(MAX_MARK).read_to_end(&mut text).ok()?;
+    file.take(MAX_MARK + 1).read_to_end(&mut text).ok()?;
+    if text.len() as u64 > MAX_MARK {
+        return None;
+    }
     serde_json::from_slice(&text).ok()
 }
 
@@ -270,6 +295,10 @@ mod tests {
             &good[1..],
             &good.replace("app", "application"),
             &good.replace('}', r#","more":1}"#),
+            // It has to say that there is no server yet.
+            &good.replace(r#","server":null"#, ""),
+            // Whole up to where reading ends.
+            &format!("{good:<at$}x", at = MAX_MARK as usize),
         ] {
             let folder = parent.join("a");
             std::fs::create_dir_all(&folder).unwrap();
@@ -317,6 +346,40 @@ mod tests {
         drop(open);
         clean(&parent);
         assert!(!folder.exists());
+    }
+
+    #[test]
+    fn nothing_takes_the_place_of_a_folder_that_is_in_use() {
+        let (_root, parent) = root();
+        let folder = StartFolder::make(&parent, Vec::new(), false).unwrap();
+        let path = parent.join(folder.name());
+        let aside = parent.join("aside");
+        assert!(std::fs::rename(&path, &aside).is_err());
+        // Java does all this in it.
+        std::fs::create_dir(path.join("recorder")).unwrap();
+        std::fs::write(path.join("recorder/a.jfr"), "x").unwrap();
+        std::fs::rename(path.join("recorder/a.jfr"), path.join("recorder/b.jfr")).unwrap();
+        std::fs::remove_file(path.join("recorder/b.jfr")).unwrap();
+        std::fs::remove_dir(path.join("recorder")).unwrap();
+        folder.is_taken();
+        assert!(std::fs::rename(&path, &aside).is_err());
+        drop(folder);
+        std::fs::rename(&path, &aside).unwrap();
+    }
+
+    #[test]
+    fn only_the_folder_that_was_made_is_removed() {
+        let (_root, parent) = root();
+        let mut folder = StartFolder::make(&parent, Vec::new(), false).unwrap();
+        let path = parent.join(folder.name());
+        // As in the moment before it is removed.
+        folder.held = None;
+        std::fs::rename(&path, parent.join("aside")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("precious"), "x").unwrap();
+        drop(folder);
+        assert!(path.join("precious").exists());
+        assert!(parent.join("aside").join(MARK).exists());
     }
 
     #[test]

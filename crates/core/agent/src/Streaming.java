@@ -11,6 +11,8 @@ final class Streaming implements NetAgent.Source {
     private final RecordingStream stream = new RecordingStream();
     private final NetAgent.Sums sums = new NetAgent.Sums();
     private volatile boolean closed;
+    /** Set and read with the lock of this. */
+    private boolean ended;
 
     Streaming() {
         try {
@@ -30,7 +32,9 @@ final class Streaming implements NetAgent.Source {
             stream.setOrdered(false);
             stream.setMaxAge(Duration.ofSeconds(5));
             // Else it prints them. Something was not read then.
-            stream.onError(ignored -> NetAgent.GAPS.incrementAndGet());
+            stream.onError(ignored -> sums.lose());
+            // That something was lost can come after other events of the same second.
+            stream.onFlush(this::take);
             // One that the stream starts itself would keep the server from ending.
             Thread thread = new Thread(this::read, "net-agent-events");
             thread.setDaemon(true);
@@ -41,10 +45,16 @@ final class Streaming implements NetAgent.Source {
         }
     }
 
-    /** In one thread, that of the stream. */
+    /** This and what follows happen in one thread, that of the stream. */
     private void count(RecordedEvent event) {
         sums.add(event);
-        sums.take();
+    }
+
+    private synchronized void take() {
+        // What comes later belongs to the gap that the next recording begins with.
+        if (!ended) {
+            sums.take();
+        }
     }
 
     private void read() {
@@ -69,6 +79,9 @@ final class Streaming implements NetAgent.Source {
 
     @Override
     public void end() {
+        synchronized (this) {
+            ended = true;
+        }
         stream.close();
     }
 }
