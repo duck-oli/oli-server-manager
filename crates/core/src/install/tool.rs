@@ -10,23 +10,17 @@ use futures_util::future::join3;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
-use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 
 use super::Progress;
+use crate::java::own_environment;
 use crate::job::JobChild;
+use crate::output::Lines;
 use crate::{Error, Result};
 
 /// How many of the last lines are kept for an error.
 const TAIL: usize = 40;
 /// Longest line that is kept, in bytes. The rest of it is dropped.
 const MAX_LINE: usize = 4096;
-/// What the PC's own Java is set up with, which is not for ours.
-const FOREIGN: [&str; 4] = [
-    "CLASSPATH",
-    "JAVA_TOOL_OPTIONS",
-    "JDK_JAVA_OPTIONS",
-    "_JAVA_OPTIONS",
-];
 const ERROR_DISK_FULL: i32 = 112;
 
 /// Runs `java -jar <jar> <args>` in `folder` until it and all it started are
@@ -47,13 +41,7 @@ pub(super) async fn run(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for name in FOREIGN {
-        command.env_remove(name);
-    }
-    match java.parent().and_then(Path::parent) {
-        Some(home) => command.env("JAVA_HOME", home),
-        None => command.env_remove("JAVA_HOME"),
-    };
+    own_environment(command.as_std_mut(), java);
 
     let mut child = JobChild::spawn(command)?;
     let output = Output::new(tx);
@@ -110,26 +98,15 @@ impl<'a> Output<'a> {
     async fn read(&self, pipe: Option<impl AsyncRead + Unpin>) {
         let Some(mut pipe) = pipe else { return };
         let mut buffer = vec![0u8; 8 * 1024];
-        let mut line = Vec::new();
+        let mut lines = Lines::new(MAX_LINE);
         // A broken pipe just ends what there is to read.
         while let Ok(read @ 1..) = pipe.read(&mut buffer).await {
-            for &byte in &buffer[..read] {
-                if matches!(byte, b'\n' | b'\r') {
-                    self.line(&line);
-                    line.clear();
-                } else if line.len() < MAX_LINE {
-                    line.push(byte);
-                }
-            }
+            lines.feed(&buffer[..read], |line| self.line(line));
         }
-        self.line(&line);
+        lines.finish(|line| self.line(line));
     }
 
-    fn line(&self, raw: &[u8]) {
-        if raw.is_empty() {
-            return;
-        }
-        let line = decode(raw);
+    fn line(&self, line: String) {
         let mut printed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         printed.disk_full |= printed.full_texts.iter().any(|text| line.contains(text));
         if printed.tail.len() == TAIL {
@@ -138,45 +115,5 @@ impl<'a> Output<'a> {
         printed.tail.push_back(line.clone());
         // No one may be listening any more.
         let _ = printed.tx.send(Progress::Log(line));
-    }
-}
-
-/// UTF-8, or else the code page of this Windows, which older Java prints in.
-fn decode(raw: &[u8]) -> String {
-    match std::str::from_utf8(raw) {
-        Ok(text) => text.to_string(),
-        // Cut inside the last character.
-        Err(error) if error.error_len().is_none() && raw.len() == MAX_LINE => {
-            String::from_utf8_lossy(&raw[..error.valid_up_to()]).into_owned()
-        }
-        Err(_) => from_code_page(CP_ACP, raw),
-    }
-}
-
-fn from_code_page(page: u32, raw: &[u8]) -> String {
-    // At most as many units as there are bytes, and `raw` is one line.
-    let mut wide = vec![0u16; raw.len()];
-    let size = raw.len() as i32;
-    // SAFETY: both buffers are as large as is said.
-    let written =
-        unsafe { MultiByteToWideChar(page, 0, raw.as_ptr(), size, wide.as_mut_ptr(), size) };
-    match usize::try_from(written) {
-        Ok(written @ 1..) => String::from_utf16_lossy(&wide[..written]),
-        _ => String::from_utf8_lossy(raw).into_owned(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn output_is_utf8_or_the_code_page() {
-        assert_eq!(decode("가나".as_bytes()), "가나");
-        assert_eq!(from_code_page(949, b"\xb0\xa1\xb3\xaa"), "가나");
-        // A line cut inside a character loses only that one.
-        let mut long = "가".repeat(MAX_LINE).into_bytes();
-        long.truncate(MAX_LINE);
-        assert_eq!(decode(&long), "가".repeat(MAX_LINE / 3));
     }
 }

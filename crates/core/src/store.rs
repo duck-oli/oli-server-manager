@@ -1,9 +1,10 @@
 //! The server list, each server's `server.json`, and the app settings.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -66,34 +67,53 @@ struct Entry {
 struct State {
     entries: Vec<Entry>,
     settings: AppSettings,
-    /// Ids of the servers being moved to the Recycle Bin.
-    busy: HashSet<String>,
+    /// The servers that something is done with now, by id.
+    busy: HashMap<String, Use>,
+}
+
+/// What a server is reserved for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Use {
+    /// It is being moved to the Recycle Bin.
+    Recycling,
+    /// It runs, or is about to.
+    Running,
 }
 
 impl State {
-    /// Where a server is in the list, if it may be changed now.
+    /// Where a server is in the list, if its settings may be changed now. Those of
+    /// a running one may: they count from its next start on.
     fn changeable(&self, id: &str) -> Result<usize> {
         let index = self
             .entries
             .iter()
             .position(|entry| entry.id == id)
             .ok_or_else(|| Error::UnknownServer(id.to_string()))?;
-        if self.busy.contains(id) {
+        if self.busy.get(id) == Some(&Use::Recycling) {
             return Err(Error::Busy(id.to_string()));
+        }
+        Ok(index)
+    }
+
+    /// Where a server is in the list, if nothing is done with it now.
+    fn idle(&self, id: &str) -> Result<usize> {
+        let index = self.changeable(id)?;
+        if self.busy.contains_key(id) {
+            return Err(Error::AlreadyRunning(id.to_string()));
         }
         Ok(index)
     }
 }
 
-/// Keeps a listed server from being changed until dropped, also by a panic.
-struct Reservation<'a> {
-    store: &'a Store,
-    id: &'a str,
+/// Keeps a listed server for one use until dropped, also by a panic.
+pub(crate) struct Reservation<S: Deref<Target = Store>> {
+    store: S,
+    id: String,
 }
 
-impl Drop for Reservation<'_> {
+impl<S: Deref<Target = Store>> Drop for Reservation<S> {
     fn drop(&mut self) {
-        self.store.lock().busy.remove(self.id);
+        self.store.lock().busy.remove(&self.id);
     }
 }
 
@@ -154,7 +174,7 @@ impl Store {
             state: Mutex::new(State {
                 entries,
                 settings,
-                busy: HashSet::new(),
+                busy: HashMap::new(),
             }),
             recycle: Box::new(|dir| trash::delete(dir).map_err(|error| error.to_string())),
         })
@@ -241,7 +261,7 @@ impl Store {
     /// Removes a server from the list and leaves its files alone.
     pub fn forget(&self, id: &str) -> Result<()> {
         let mut state = self.lock();
-        let index = state.changeable(id)?;
+        let index = state.idle(id)?;
         self.unlist(&mut state, index)
     }
 
@@ -249,7 +269,7 @@ impl Store {
     /// The server stays listed if the folder cannot be moved. A folder that is
     /// gone already is only unlisted, so a half-finished call can be retried.
     pub fn trash(&self, id: &str) -> Result<()> {
-        let (dir, _reservation) = self.reserve(id)?;
+        let (Entry { dir, .. }, _reservation) = Store::reserve(self, id, Use::Recycling)?;
         // Not under the lock: moving a large world takes a while.
         if folder_exists(&dir)? {
             (self.recycle)(&dir).map_err(|reason| Error::Trash { path: dir, reason })?;
@@ -263,12 +283,27 @@ impl Store {
         self.unlist(&mut state, index)
     }
 
-    fn reserve<'a>(&'a self, id: &'a str) -> Result<(PathBuf, Reservation<'a>)> {
-        let mut state = self.lock();
-        let index = state.changeable(id)?;
-        state.busy.insert(id.to_string());
-        let dir = state.entries[index].dir.clone();
-        Ok((dir, Reservation { store: self, id }))
+    /// Reads a server that is to run and keeps it for that: until the reservation
+    /// is dropped it can be neither reserved again nor removed.
+    pub(crate) fn reserve_run(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> Result<(Server, Reservation<Arc<Store>>)> {
+        let (entry, reservation) = Store::reserve(self.clone(), id, Use::Running)?;
+        Ok((read_server(entry)?, reservation))
+    }
+
+    fn reserve<S: Deref<Target = Store>>(
+        store: S,
+        id: &str,
+        what: Use,
+    ) -> Result<(Entry, Reservation<S>)> {
+        let mut state = store.lock();
+        let entry = state.idle(id).map(|index| state.entries[index].clone())?;
+        state.busy.insert(id.to_string(), what);
+        drop(state);
+        let id = id.to_string();
+        Ok((entry, Reservation { store, id }))
     }
 
     fn unlist(&self, state: &mut State, index: usize) -> Result<()> {
@@ -389,24 +424,27 @@ pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 }
 
 fn load(entry: Entry) -> Listed {
-    let file = entry.dir.join(SERVER_FILE);
-    let reason = match read_json::<ServerConfig>(&file) {
-        Ok(Some(mut config)) => {
-            // The list decides the id, so update, forget and trash find it.
-            config.id = entry.id;
-            return Listed::Ok(Server {
-                dir: entry.dir,
-                config,
-            });
-        }
-        Ok(None) => format!("{} is missing", file.display()),
-        Err(error) => error.to_string(),
-    };
-    Listed::Broken {
-        id: entry.id,
-        dir: entry.dir,
-        reason,
+    let Entry { id, dir } = entry.clone();
+    match read_server(entry) {
+        Ok(server) => Listed::Ok(server),
+        Err(error) => Listed::Broken {
+            id,
+            dir,
+            reason: error.to_string(),
+        },
     }
+}
+
+fn read_server(entry: Entry) -> Result<Server> {
+    let file = entry.dir.join(SERVER_FILE);
+    let mut config: ServerConfig =
+        read_json(&file)?.ok_or_else(|| io_error(&file)(ErrorKind::NotFound.into()))?;
+    // The list decides the id, so update, forget and trash find it.
+    config.id = entry.id;
+    Ok(Server {
+        dir: entry.dir,
+        config,
+    })
 }
 
 fn io_error(path: &Path) -> impl Fn(std::io::Error) -> Error + Copy {
@@ -745,6 +783,7 @@ mod tests {
                 .recv_timeout(Duration::from_secs(5))
                 .map_err(|_| "the reader was blocked".into())
         });
+        let store = Arc::new(store);
         let dir = tmp.path().join("a");
         store.add(&dir, &config("a")).unwrap();
 
@@ -755,6 +794,7 @@ mod tests {
             assert!(matches!(store.forget("a"), Err(Error::Busy(_))));
             assert!(matches!(store.update(&config("a")), Err(Error::Busy(_))));
             assert!(matches!(store.trash("a"), Err(Error::Busy(_))));
+            assert!(matches!(store.reserve_run("a"), Err(Error::Busy(_))));
             let same_id = store.add(&tmp.path().join("b"), &config("a"));
             assert!(matches!(same_id, Err(Error::AlreadyListed(_))));
             let same_folder = store.add(&dir, &config("b"));
@@ -779,6 +819,38 @@ mod tests {
         let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.trash("a")));
         assert!(crashed.is_err());
         store.update(&config("a")).unwrap();
+        store.forget("a").unwrap();
+    }
+
+    #[test]
+    fn a_server_reserved_to_run_can_be_changed_but_not_removed() {
+        let (tmp, paths) = sandbox();
+        let mut store = Store::open(&paths).unwrap();
+        let calls = fake_recycle_bin(&mut store, true);
+        let store = Arc::new(store);
+        let dir = tmp.path().join("a");
+        store.add(&dir, &config("a")).unwrap();
+
+        let (server, reservation) = store.reserve_run("a").unwrap();
+        assert_eq!(server.config, config("a"));
+        for refused in [
+            store.forget("a"),
+            store.trash("a"),
+            store.reserve_run("a").map(drop),
+        ] {
+            assert!(
+                matches!(refused, Err(Error::AlreadyRunning(_))),
+                "{refused:?}"
+            );
+        }
+        store.update(&config("a")).unwrap();
+        assert!(calls.lock().unwrap().is_empty());
+        drop(reservation);
+
+        // One that cannot be read is not kept.
+        std::fs::write(dir.join("server.json"), "{").unwrap();
+        let broken = store.reserve_run("a").map(drop);
+        assert!(matches!(broken, Err(Error::Json { .. })), "{broken:?}");
         store.forget("a").unwrap();
     }
 

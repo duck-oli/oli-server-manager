@@ -1,0 +1,144 @@
+//! Stands in for `java.exe` in the tests of running: prints what a Minecraft
+//! server prints and obeys its console. Uses nothing but the standard library, so
+//! that the tests can build it by themselves.
+//!
+//! What it does is told by its arguments, of which it ignores the rest:
+//!
+//! - `--ready-after <ms>` waits before it is ready.
+//! - `--port <n>` listens on `127.0.0.1` once it is ready.
+//! - `--silent` does not print that it is ready.
+//! - `--say <text>` prints a line of its own before it is ready.
+//! - `--exit-before-ready` ends with code 0 instead of getting ready.
+//! - `--crash <code>` leaves a crash report once it is ready, and ends.
+//! - `--ignore-stop` does nothing when told to stop.
+//! - `--stop-code <code>` ends with this code when told to stop.
+//!
+//! On its console, besides `stop`:
+//!
+//! - `echo <text>` prints the text as it is.
+//! - `lines <n>` prints `line 1` to `line <n>`.
+//! - `long <n>` prints one line of `n` letters.
+//! - `ansi` prints Korean the way a Korean Windows without UTF-8 does.
+//! - `args` prints its arguments, one a line.
+//! - `report` leaves a crash report, `exit <code>` ends.
+//!
+//! In the current folder it writes to `runs.txt` when it starts and ends. It ends
+//! by itself when a file `end-of-test` appears there, and after two minutes at the
+//! latest, so that no test leaves one running.
+
+use std::fs::OpenOptions;
+use std::io::{BufRead, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::exit;
+use std::time::{Duration, Instant};
+
+const LIFETIME: Duration = Duration::from_secs(120);
+
+fn main() {
+    std::thread::spawn(|| {
+        let start = Instant::now();
+        while start.elapsed() < LIFETIME && !Path::new("end-of-test").exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        exit(99);
+    });
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |name: &str| args.iter().any(|arg| arg == name);
+    let value = |name: &str| {
+        let at = args.iter().position(|arg| arg == name)?;
+        args.get(at + 1).cloned()
+    };
+    let number = |name: &str| value(name).map(|text| text.parse::<i32>().unwrap());
+
+    note("start");
+    info("Starting minecraft server version 26.4.1");
+    if has("--exit-before-ready") {
+        end(0);
+    }
+    if let Some(text) = value("--say") {
+        print(&text);
+    }
+    if let Some(wait) = number("--ready-after") {
+        std::thread::sleep(Duration::from_millis(wait as u64));
+    }
+    let _listener = number("--port").map(|port| {
+        TcpListener::bind(("127.0.0.1", port as u16)).unwrap_or_else(|_| {
+            info("**** FAILED TO BIND TO PORT!");
+            end(1)
+        })
+    });
+    if !has("--silent") {
+        info("Done (0.123s)! For help, type \"help\"");
+    }
+    if let Some(code) = number("--crash") {
+        report();
+        end(code);
+    }
+
+    for line in std::io::stdin().lock().lines() {
+        let line = line.unwrap();
+        let (verb, what) = line.split_once(' ').unwrap_or((&line, ""));
+        match verb {
+            "stop" if has("--ignore-stop") => info("no"),
+            "stop" => {
+                info("Stopping the server");
+                end(number("--stop-code").unwrap_or(0));
+            }
+            "echo" => print(what),
+            "lines" => {
+                let mut text = String::new();
+                for n in 1..=what.parse().unwrap() {
+                    text.push_str(&format!("line {n}\r\n"));
+                }
+                write(text.as_bytes());
+            }
+            "long" => print(&"x".repeat(what.parse().unwrap())),
+            // "가나" in code page 949.
+            "ansi" => write(b"\xb0\xa1\xb3\xaa\r\n"),
+            "args" => args.iter().for_each(|arg| print(arg)),
+            "report" => report(),
+            "exit" => end(what.parse().unwrap()),
+            _ => info("Unknown command"),
+        }
+    }
+    // Like a real server it goes on without a console.
+    loop {
+        std::thread::sleep(LIFETIME);
+    }
+}
+
+fn info(text: &str) {
+    print(&format!("[12:00:00] [Server thread/INFO]: {text}"));
+}
+
+fn print(text: &str) {
+    write(format!("{text}\r\n").as_bytes());
+}
+
+fn write(bytes: &[u8]) {
+    // Java goes on too when no one reads what it prints.
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(bytes);
+    let _ = out.flush();
+}
+
+fn report() {
+    std::fs::create_dir_all("crash-reports").unwrap();
+    let name = format!("crash-reports/crash-{}-server.txt", std::process::id());
+    std::fs::write(name, "---- Minecraft Crash Report ----").unwrap();
+}
+
+fn note(what: &str) {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("runs.txt")
+        .unwrap();
+    writeln!(file, "{what} {}", std::process::id()).unwrap();
+}
+
+fn end(code: i32) -> ! {
+    note("end");
+    exit(code)
+}

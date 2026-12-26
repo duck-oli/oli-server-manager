@@ -45,6 +45,12 @@ pub enum Error {
     /// The server is being moved to the Recycle Bin.
     #[error("server {0} is being moved to the Recycle Bin")]
     Busy(String),
+    /// The server runs, or is about to, so it can be neither started nor removed.
+    #[error("server {0} is running")]
+    AlreadyRunning(String),
+    /// There is no process of the server to talk to or to end.
+    #[error("server {0} is not running")]
+    NotRunning(String),
     /// The folder could not be moved to the Recycle Bin.
     #[error("cannot move {path} to the Recycle Bin: {reason}")]
     Trash { path: PathBuf, reason: String },

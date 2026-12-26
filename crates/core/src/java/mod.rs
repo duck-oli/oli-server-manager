@@ -38,6 +38,13 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// again. Virus scanners hold new programs open for a while.
 const RENAME_TRIES: u32 = 50;
 const RENAME_WAIT: Duration = Duration::from_millis(100);
+/// What the PC's own Java is set up with, which is not for ours.
+const FOREIGN: [&str; 4] = [
+    "CLASSPATH",
+    "JAVA_TOOL_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "_JAVA_OPTIONS",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JavaNeed {
@@ -412,6 +419,17 @@ impl JavaStore {
         };
         stage.publish(url, cancel).await
     }
+}
+
+/// Keeps the settings of the PC's own Java from `command`, which runs `java_exe`.
+pub(crate) fn own_environment(command: &mut std::process::Command, java_exe: &Path) {
+    for name in FOREIGN {
+        command.env_remove(name);
+    }
+    match java_exe.parent().and_then(Path::parent) {
+        Some(home) => command.env("JAVA_HOME", home),
+        None => command.env_remove("JAVA_HOME"),
+    };
 }
 
 /// The vendor a server's choice stands for. `None` for a Java the user picked.

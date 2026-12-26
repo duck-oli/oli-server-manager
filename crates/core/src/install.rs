@@ -715,23 +715,30 @@ fn forge_jar(dir: &Path) -> Result<LaunchSpec> {
         .ok_or(Error::NothingToStart)
 }
 
-/// Checks a relative path from outside and returns it with `/` in it. `source` is
-/// where it was read.
-fn inside(dir: &Path, path: &str, source: &str) -> Result<String> {
-    let refused = || bad_answer(source, format!("unusable path {path:?}"));
+/// Checks how a relative path from outside is written, and returns it with `/` in
+/// it. `source` is where it was read.
+pub(crate) fn relative(path: &str, source: &str) -> Result<String> {
     let parts: Vec<&str> = path.split(['/', '\\']).collect();
-    if !parts.iter().all(|part| is_file_name(part)) {
-        return Err(refused());
+    if parts.iter().all(|part| is_file_name(part)) {
+        Ok(parts.join("/"))
+    } else {
+        Err(bad_answer(source, format!("unusable path {path:?}")))
     }
+}
+
+/// `relative` for a path in `dir`, which must not lead out of it through a link
+/// either.
+pub(crate) fn inside(dir: &Path, path: &str, source: &str) -> Result<String> {
+    let relative = relative(path, source)?;
     // One that is missing leads nowhere. Both are compared as Windows spells them:
     // `simplified` leaves the longer one its prefix when the shorter loses it.
     if let Ok(full) = std::fs::canonicalize(dir.join(path)) {
         let root = std::fs::canonicalize(dir).map_err(|source| file_error(dir, source))?;
         if !full.starts_with(root) {
-            return Err(refused());
+            return Err(bad_answer(source, format!("unusable path {path:?}")));
         }
     }
-    Ok(parts.join("/"))
+    Ok(relative)
 }
 
 #[cfg(test)]
