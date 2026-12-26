@@ -26,7 +26,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
 
 use crate::paths::simplified;
-use crate::store::{folders_meet, read_json, write_json};
+use crate::store::{find_related, read_json, write_json};
 use crate::{Error, Result};
 
 /// From 1601, where Windows starts counting, to 1970, in its unit of 100 ns.
@@ -36,7 +36,7 @@ const TICKS: u64 = 10_000_000;
 /// An open process. Its number cannot go to another one meanwhile. Dropping this
 /// leaves the process alone.
 #[derive(Debug)]
-pub(super) struct Process {
+pub(crate) struct Process {
     handle: OwnedHandle,
     pid: u32,
 }
@@ -52,7 +52,7 @@ impl From<Child> for Process {
 
 impl Process {
     /// `None` if there is no such process.
-    pub(super) fn open(pid: u32, to_end: bool) -> io::Result<Option<Process>> {
+    pub(crate) fn open(pid: u32, to_end: bool) -> io::Result<Option<Process>> {
         let mut access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
         if to_end {
             access |= PROCESS_TERMINATE;
@@ -72,8 +72,12 @@ impl Process {
         Ok(Some(Process { handle, pid }))
     }
 
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+
     /// When it was started, as Windows counts.
-    pub(super) fn started(&self) -> io::Result<u64> {
+    pub(crate) fn started(&self) -> io::Result<u64> {
         self.times().map(|[started, ..]| started)
     }
 
@@ -118,7 +122,7 @@ impl Process {
         unsafe { WaitForSingleObject(self.handle.as_raw_handle(), limit) == WAIT_OBJECT_0 }
     }
 
-    pub(super) fn has_ended(&self) -> bool {
+    pub(crate) fn has_ended(&self) -> bool {
         self.wait(Some(Duration::ZERO))
     }
 
@@ -299,10 +303,14 @@ impl Records {
     /// Whether a process that still runs is recorded for this server, or in a
     /// folder that is, holds or lies in `dir`. An error if that cannot be told.
     pub(crate) fn hold(&self, id: &str, dir: &Path) -> Result<bool> {
-        Ok(self.alive()?.iter().any(|record| {
-            let known = !record.dir.as_os_str().is_empty();
-            record.server_id == id || (known && folders_meet(&record.dir, dir))
-        }))
+        let alive = self.alive()?;
+        let folders: Vec<&Path> = alive
+            .iter()
+            .map(|record| record.dir.as_path())
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .collect();
+        Ok(alive.iter().any(|record| record.server_id == id)
+            || find_related(dir, &folders, 1, |_, _| true).is_some())
     }
 
     /// The recorded processes that still run.

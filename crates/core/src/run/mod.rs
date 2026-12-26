@@ -33,16 +33,17 @@ use crate::{CoreCtx, Error, Result};
 
 pub(crate) use preflight::can_start_in;
 use preflight::{AtStart, Inspected, inspect, is_free};
-use process::{Process, time, warn};
+use process::{time, warn};
 use slot::{Claim, Preparation, Shared, Slot};
 
+use args::fits_windows;
 pub(crate) use args::{base_options, launch_args};
 pub use args::{command_line, split_args};
 pub use console::ConsoleLine;
 pub(crate) use log::is_name;
 pub use log::{Level, LogEvent, decode_line, event_of, level_of};
 pub use preflight::Problem;
-pub(crate) use process::Records;
+pub(crate) use process::{Process, Records};
 
 const STOP_LIMIT: Duration = Duration::from_secs(60);
 const LOOK_INTERVAL: Duration = Duration::from_secs(10);
@@ -410,13 +411,20 @@ impl Supervisor {
         };
         let shared = self.shared.program_data.as_deref();
         let equipped = net::equip(&self.ctx.paths, shared, server, &exe).await;
-        let (net, option) = match equipped {
-            Ok((net, option)) => (Ok(net), Some(option)),
-            Err(why) => (Err(why), None),
+        let (net, args) = match equipped {
+            Ok((net, option)) => {
+                let args = command_line(config, Some(&option))?;
+                if fits_windows(&exe, &args) {
+                    (Ok(net), args)
+                } else {
+                    (Err(NoNet::Options), command_line(config, None)?)
+                }
+            }
+            Err(why) => (Err(why), command_line(config, None)?),
         };
         let mut command = Command::new(&exe);
         own_environment(&mut command, &exe);
-        command.args(command_line(config, option.as_deref())?);
+        command.args(args);
         Ok((command, settings, net))
     }
 

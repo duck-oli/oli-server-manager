@@ -4,6 +4,8 @@
 //! the start to a port of 127.0.0.1. Anyone on this PC can send there, so only what
 //! has the token of this one start counts.
 
+mod folder;
+
 use std::fs::File;
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, UdpSocket};
@@ -28,12 +30,19 @@ use crate::paths::{Paths, simplified};
 use crate::store::write_atomic;
 use crate::{APP_ID, Error, Result};
 
+pub(crate) use folder::{StartFolder, clean};
+
 const JAR: &[u8] = include_bytes!("../assets/net-agent.jar");
-/// The longest packet there is: the token and two numbers.
-const MAX_PACKET: usize = 32 + 2 * 21;
+/// The longest packet there is: the token and three numbers.
+const MAX_PACKET: usize = 32 + 2 * 21 + PARTIAL.len() + 20;
+/// Follows the sums if they are not all there was, with how often some were lost.
+const PARTIAL: &str = " partial ";
 /// After how long without a report nothing is known any more. One comes every two
 /// seconds, or every ten where Java is older than 14.
 const SILENCE: Duration = Duration::from_secs(25);
+/// After how long an agent that says nothing is taken to have failed. A server that
+/// starts can keep it waiting.
+const GIVE_UP: Duration = Duration::from_secs(120);
 /// The shortest time a rate is told of. Reports that were held up come at once.
 const MIN_TIME: Duration = Duration::from_millis(500);
 const FOLDER: &str = "net-agent";
@@ -49,10 +58,12 @@ pub enum NetState {
     #[default]
     Waiting,
     Measuring {
-        /// In bytes a second, lately.
-        rate: Net,
+        /// In bytes a second, lately. `None` if some were lost meanwhile.
+        rate: Option<Net>,
         /// In bytes, since the server started.
         total: Net,
+        /// Whether that is all there was. Once it is not it never is again.
+        complete: bool,
     },
     /// It cannot be told for this server as it was started.
     Unsupported(NoNet),
@@ -73,13 +84,18 @@ pub enum NoNet {
 /// What one packet says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentReport {
-    /// In bytes, since the server started.
-    Total(Net),
+    Total {
+        /// In bytes, since the server started.
+        total: Net,
+        /// How often some were or may have been lost. They are not in the sums.
+        gaps: u64,
+    },
     Unsupported(NoNet),
 }
 
-/// Reads a packet: `<token> <up> <down>`, or `<token> unsupported` and `java`,
-/// `options` or `failed`. `None` if it is anything else.
+/// Reads a packet: `<token> <up> <down>`, with `partial <gaps>` after it if some were
+/// lost, or `<token> unsupported` and `java`, `options` or `failed`. `None` if it is
+/// anything else.
 pub fn parse_packet(token: &str, p: &[u8]) -> Option<AgentReport> {
     if p.len() > MAX_PACKET {
         return None;
@@ -98,11 +114,18 @@ pub fn parse_packet(token: &str, p: &[u8]) -> Option<AgentReport> {
         let digits = text.bytes().all(|byte| byte.is_ascii_digit());
         digits.then(|| text.parse().ok())?
     };
-    let (up, down) = said.split_once(' ')?;
-    Some(AgentReport::Total(Net {
-        up: number(up)?,
-        down: number(down)?,
-    }))
+    let (sums, gaps) = match said.split_once(PARTIAL) {
+        Some((sums, gaps)) => (sums, number(gaps).filter(|&gaps| gaps > 0)?),
+        None => (said, 0),
+    };
+    let (up, down) = sums.split_once(' ')?;
+    Some(AgentReport::Total {
+        total: Net {
+            up: number(up)?,
+            down: number(down)?,
+        },
+        gaps,
+    })
 }
 
 /// The last report of an agent.
@@ -110,29 +133,44 @@ pub fn parse_packet(token: &str, p: &[u8]) -> Option<AgentReport> {
 pub(crate) struct Counted {
     at: Instant,
     total: Net,
-    rate: Net,
+    gaps: u64,
+    rate: Option<Net>,
     /// The report the rate was last told at.
     rated: (Instant, Net),
 }
 
 impl Counted {
-    /// Takes the next sums. They never get less.
-    fn next(last: Option<Counted>, at: Instant, total: Net) -> Option<Counted> {
-        let Some(last) = last else {
-            return Some(Counted {
+    /// Takes the next sums. Nothing in a report ever gets less.
+    fn next(last: Option<Counted>, at: Instant, total: Net, gaps: u64) -> Option<Counted> {
+        let Some(last) = last.filter(|last| last.gaps <= gaps) else {
+            return last.is_none().then_some(Counted {
                 at,
                 total,
-                rate: Net::default(),
+                gaps,
+                rate: (gaps == 0).then(Net::default),
                 rated: (at, total),
             });
         };
         if total.up < last.total.up || total.down < last.total.down {
             return None;
         }
-        let next = Counted { at, total, ..last };
+        let next = Counted {
+            at,
+            total,
+            gaps,
+            ..last
+        };
+        // What was lost would be missing in the rate.
+        if gaps != last.gaps {
+            return Some(Counted {
+                rate: None,
+                rated: (at, total),
+                ..next
+            });
+        }
         Some(match rate(last.rated, (at, total)) {
             Some(rate) => Counted {
-                rate,
+                rate: Some(rate),
                 rated: (at, total),
                 ..next
             },
@@ -157,16 +195,28 @@ fn rate((from, before): (Instant, Net), (to, after): (Instant, Net)) -> Option<N
     })
 }
 
-/// The average rate between two looks at what was counted. `None` if there was no
-/// report for a while.
-pub(crate) fn rate_between(
-    before: Option<Counted>,
-    last: Option<Counted>,
+/// The average rate between the report that was told of last, `told`, and the newest
+/// one, which takes its place. So nothing is told of twice, and what cannot be told
+/// yet is part of the next rate.
+///
+/// `None` if there is no newer report, or one that came at once with it, if none came
+/// for a while, and if some bytes between the two were lost.
+pub(crate) fn rate_since(
+    told: &mut Option<Counted>,
+    newest: Option<Counted>,
     now: Instant,
 ) -> Option<Net> {
-    let last = last.filter(|last| now.saturating_duration_since(last.at) < SILENCE)?;
-    let average = before.and_then(|before| rate((before.at, before.total), (last.at, last.total)));
-    Some(average.unwrap_or(last.rate))
+    let newest = newest?;
+    if now.saturating_duration_since(newest.at) >= SILENCE {
+        return None;
+    }
+    let Some(before) = told.filter(|before| before.gaps == newest.gaps) else {
+        *told = Some(newest);
+        return None;
+    };
+    let rate = rate((before.at, before.total), (newest.at, newest.total))?;
+    *told = Some(newest);
+    Some(rate)
 }
 
 /// Listens to the agent of one server, from its start to its end. Dropping it ends
@@ -176,9 +226,8 @@ pub struct NetAgent {
     listener: Arc<Listener>,
     state: watch::Receiver<NetState>,
     /// The jar Java is to open, which no one can change or remove meanwhile: without
-    /// it Java would not start. Also the folders all users of the PC share, if Java
-    /// writes there.
-    held: OnceLock<Vec<File>>,
+    /// it Java would not start. And the folder for its files.
+    held: OnceLock<(File, Arc<StartFolder>)>,
 }
 
 struct Listener {
@@ -187,17 +236,28 @@ struct Listener {
     token: String,
     over: AtomicBool,
     last: Mutex<Option<Counted>>,
-    /// After how long without a report nothing is known any more.
+    limits: Limits,
+}
+
+/// After how long without a report what is known changes.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// Nothing is known any more.
     silence: Duration,
+    /// The agent has failed.
+    give_up: Duration,
 }
 
 impl NetAgent {
     /// Begins to listen on a port of 127.0.0.1 that Windows picks.
     pub fn listen() -> Result<NetAgent> {
-        NetAgent::with_silence(SILENCE)
+        NetAgent::with_limits(Limits {
+            silence: SILENCE,
+            give_up: GIVE_UP,
+        })
     }
 
-    fn with_silence(silence: Duration) -> Result<NetAgent> {
+    fn with_limits(limits: Limits) -> Result<NetAgent> {
         let failed = |source| Error::Io {
             path: PathBuf::from("127.0.0.1"),
             source,
@@ -210,7 +270,7 @@ impl NetAgent {
             token: Uuid::new_v4().simple().to_string(),
             over: AtomicBool::new(false),
             last: Mutex::default(),
-            silence,
+            limits,
         });
         let (tell, state) = watch::channel(NetState::Waiting);
         let ear = listener.clone();
@@ -232,6 +292,7 @@ impl NetAgent {
     ///
     /// `None` if that could keep Java from starting, since the jar cannot be written
     /// or its path is not one that every Java can open, or if there is no such folder.
+    /// Also when asked again: the folder is for one start.
     pub fn jvm_arg(
         &self,
         paths: &Paths,
@@ -246,14 +307,12 @@ impl NetAgent {
         let provided = std::fs::create_dir_all(&paths.agent)
             .and_then(|()| provide(&jar))
             .and_then(|jar| {
-                let (folder, mut held) = provide_folder(paths, dir, program_data)?;
-                held.push(jar);
-                Ok((folder, held))
+                let (way, folder) = provide_folder(paths, dir, program_data)?;
+                Ok((way, (jar, Arc::new(folder))))
             });
         match provided {
             Ok((folder, held)) => {
-                // The first ones are as good.
-                let _ = self.held.set(held);
+                self.held.set(held).ok()?;
                 let (port, token) = (self.port, &self.listener.token);
                 Some(format!("-javaagent:{path}={port},{token},{folder}"))
             }
@@ -267,6 +326,11 @@ impl NetAgent {
     /// What is known, now and from now on.
     pub fn state(&self) -> watch::Receiver<NetState> {
         self.state.clone()
+    }
+
+    /// The folder for the files of Java, once there is an option that names it.
+    pub(crate) fn folder(&self) -> Option<Arc<StartFolder>> {
+        self.held.get().map(|(_, folder)| folder.clone())
     }
 
     pub(crate) fn last(&self) -> Option<Counted> {
@@ -286,10 +350,15 @@ impl Drop for NetAgent {
 impl Listener {
     fn listen(&self, state: &watch::Sender<NetState>) {
         let mut packet = [0; MAX_PACKET + 1];
+        // Since the start, or the last report.
+        let mut heard = Instant::now();
         loop {
-            let known = self.last().map(|last| last.at.elapsed());
+            let limit = match *state.borrow() {
+                NetState::Measuring { .. } => self.limits.silence,
+                _ => self.limits.give_up,
+            };
+            let left = limit.saturating_sub(heard.elapsed());
             // A moment later, so that it is over then.
-            let left = known.map_or(self.silence, |known| self.silence.saturating_sub(known));
             let _ = self.socket.set_read_timeout(Some(left + MIN_TIME));
             let read = self.socket.recv(&mut packet);
             if self.over.load(Ordering::SeqCst) {
@@ -297,8 +366,10 @@ impl Listener {
             }
             match read {
                 Ok(length) => {
-                    if let Some(report) = parse_packet(&self.token, &packet[..length]) {
-                        self.take(report, state);
+                    if let Some(report) = parse_packet(&self.token, &packet[..length])
+                        && self.take(report, state)
+                    {
+                        heard = Instant::now();
                     }
                 }
                 Err(error) => {
@@ -311,29 +382,40 @@ impl Listener {
                 }
             }
             // Whoever else sends does not hide that the agent does not.
-            let is_silent = |last: Counted| last.at.elapsed() >= self.silence;
-            if self.last().is_some_and(is_silent) {
+            let silent = heard.elapsed();
+            let now = *state.borrow();
+            if matches!(now, NetState::Measuring { .. }) && silent >= self.limits.silence {
                 tell(state, NetState::Waiting);
+            }
+            if now == NetState::Waiting && silent >= self.limits.give_up {
+                tell(state, NetState::Unsupported(NoNet::Failed));
             }
         }
     }
 
-    fn take(&self, report: AgentReport, state: &watch::Sender<NetState>) {
-        let total = match report {
-            AgentReport::Total(total) => total,
+    /// Whether the report is one an agent sends.
+    fn take(&self, report: AgentReport, state: &watch::Sender<NetState>) -> bool {
+        let (total, gaps) = match report {
+            AgentReport::Total { total, gaps } => (total, gaps),
             AgentReport::Unsupported(why) => {
                 *self.last() = None;
                 tell(state, NetState::Unsupported(why));
-                return;
+                return true;
             }
         };
         let mut last = self.last();
-        if let Some(next) = Counted::next(*last, Instant::now(), total) {
-            *last = Some(next);
-            drop(last);
-            let rate = next.rate;
-            tell(state, NetState::Measuring { rate, total });
-        }
+        let Some(next) = Counted::next(*last, Instant::now(), total, gaps) else {
+            return false;
+        };
+        *last = Some(next);
+        drop(last);
+        let known = NetState::Measuring {
+            rate: next.rate,
+            total,
+            complete: gaps == 0,
+        };
+        tell(state, known);
+        true
     }
 
     fn last(&self) -> MutexGuard<'_, Option<Counted>> {
@@ -363,23 +445,26 @@ pub(crate) fn hold_shared(program_data: &Path) -> Result<Vec<File>> {
     private::make_closed(program_data, &shared_folder(program_data))
 }
 
-/// Makes the folder for the files of Java, whose server runs in `dir`. Gives how Java
-/// is to be told of it, and what is to be held meanwhile.
+/// Makes the folder for the files of Java, whose server runs in `dir`, and gives how
+/// Java is to be told of it.
 fn provide_folder(
     paths: &Paths,
     dir: &Path,
     program_data: Option<&Path>,
-) -> io::Result<(String, Vec<File>)> {
+) -> io::Result<(String, StartFolder)> {
     let own = std::path::absolute(agent_folder(paths))?;
-    if let Some(way) = way_to(&own, dir) {
-        std::fs::create_dir_all(own)?;
-        return Ok((way, Vec::new()));
-    }
-    let shared = program_data
-        .and_then(|root| Some((root, ascii(&shared_folder(root))?)))
-        .ok_or(io::ErrorKind::InvalidFilename)?;
-    let held = hold_shared(shared.0).map_err(plain_error)?;
-    Ok((shared.1, held))
+    let (way, folder) = if let Some(way) = way_to(&own, dir) {
+        std::fs::create_dir_all(&own)?;
+        (way, StartFolder::make(&own, Vec::new(), false)?)
+    } else {
+        let none = io::ErrorKind::InvalidFilename;
+        let root = program_data.ok_or(none)?;
+        let shared = shared_folder(root);
+        let way = ascii(&shared).ok_or(none)?;
+        let held = hold_shared(root).map_err(plain_error)?;
+        (way, StartFolder::make(&shared, held, true)?)
+    };
+    Ok((format!(r"{way}\{}", folder.name()), folder))
 }
 
 /// How a server in `dir` names `folder` with nothing but ASCII: elsewhere the recorder
@@ -418,6 +503,8 @@ fn plain_error(error: Error) -> io::Error {
     match error {
         Error::Io { source, .. } => source,
         Error::UnsafeFolder(_) => io::ErrorKind::PermissionDenied.into(),
+        Error::Link { .. } => io::ErrorKind::NotADirectory.into(),
+        Error::InUse { .. } => io::ErrorKind::ResourceBusy.into(),
         other => io::Error::other(other),
     }
 }
@@ -494,83 +581,129 @@ mod tests {
         Duration::from_secs_f64(seconds)
     }
 
+    fn next(last: Option<Counted>, at: Instant, up: u64, gaps: u64) -> Option<Counted> {
+        Counted::next(last, at, net(up, 0), gaps)
+    }
+
     #[test]
     fn rate_from_totals() {
         let start = Instant::now();
-        let first = Counted::next(None, start, net(500, 0)).unwrap();
-        assert_eq!((first.total, first.rate), (net(500, 0), net(0, 0)));
-        let later = start + after(10.0);
-        let next = Counted::next(Some(first), later, net(500, 6_400_000)).unwrap();
-        assert_eq!(next.rate, net(0, 640_000));
+        let first = Counted::next(None, start, net(500, 0), 0);
+        let counted = first.unwrap();
         assert_eq!(
-            rate_between(Some(first), Some(next), later),
-            Some(net(0, 640_000))
+            (counted.total, counted.rate),
+            (net(500, 0), Some(net(0, 0)))
         );
+        let later = start + after(10.0);
+        let next = Counted::next(first, later, net(500, 6_400_000), 0);
+        assert_eq!(next.unwrap().rate, Some(net(0, 640_000)));
+        let mut told = first;
+        assert_eq!(rate_since(&mut told, next, later), Some(net(0, 640_000)));
     }
 
     #[test]
     fn reports_that_come_at_once_make_no_rate() {
         let start = Instant::now();
-        let mut last = Counted::next(None, start, net(0, 0));
-        last = Counted::next(last, start + after(2.0), net(2000, 0));
+        let first = next(None, start, 0, 0);
+        let mut last = next(first, start + after(2.0), 2000, 0);
+        let mut told = last;
         // Held up for ten seconds, and then there together.
         for (at, up) in [(12.0, 3000), (12.0, 9000), (12.001, 12_000)] {
-            last = Counted::next(last, start + after(at), net(up, 0));
-            assert_eq!(last.unwrap().rate, net(100, 0));
+            last = next(last, start + after(at), up, 0);
+            assert_eq!(last.unwrap().rate, Some(net(100, 0)));
             assert_eq!(last.unwrap().total, net(up, 0));
         }
         // None of the bytes is left out for that.
-        last = Counted::next(last, start + after(14.0), net(12_000, 0));
-        assert_eq!(last.unwrap().rate, net(4500, 0));
+        last = next(last, start + after(14.0), 12_000, 0);
+        assert_eq!(last.unwrap().rate, Some(net(4500, 0)));
+
+        // Nor by someone who looks in between.
+        let soon = next(told, start + after(2.1), 3000, 0);
+        assert_eq!(rate_since(&mut told, soon, start + after(2.1)), None);
+        let now = start + after(14.0);
+        assert_eq!(rate_since(&mut told, last, now), Some(net(833, 0)));
     }
 
     #[test]
     fn a_lower_total_is_not_taken() {
         let start = Instant::now();
-        let last = Counted::next(None, start, net(10, 10));
-        for lower in [net(9, 20), net(20, 9), net(0, 0)] {
-            assert_eq!(Counted::next(last, start + after(2.0), lower), None);
+        let last = Counted::next(None, start, net(10, 10), 1);
+        let later = start + after(2.0);
+        for (lower, gaps) in [
+            (net(9, 20), 1),
+            (net(20, 9), 1),
+            (net(0, 0), 2),
+            (net(20, 20), 0),
+        ] {
+            assert_eq!(Counted::next(last, later, lower, gaps), None);
         }
-        assert!(Counted::next(last, start + after(2.0), net(10, 10)).is_some());
+        assert!(Counted::next(last, later, net(10, 10), 1).is_some());
         // The largest there are.
-        let most = Counted::next(last, start + after(1.0), net(u64::MAX, u64::MAX));
-        assert!(most.unwrap().rate.up > u64::MAX / 2);
+        let most = Counted::next(last, start + after(1.0), net(u64::MAX, u64::MAX), 1);
+        assert!(most.unwrap().rate.unwrap().up > u64::MAX / 2);
     }
 
     #[test]
     fn silence_is_not_zero() {
         let start = Instant::now();
-        let first = Counted::next(None, start, net(0, 0));
-        let last = Counted::next(first, start + after(2.0), net(2000, 0));
-        let at = |seconds| rate_between(first, last, start + after(seconds));
+        let first = next(None, start, 0, 0);
+        let last = next(first, start + after(2.0), 2000, 0);
+        let at = |seconds| rate_since(&mut first.clone(), last, start + after(seconds));
         assert_eq!(at(26.9), Some(net(1000, 0)));
         assert_eq!(at(27.0), None);
-        assert_eq!(rate_between(first, None, start), None);
+        assert_eq!(rate_since(&mut first.clone(), None, start), None);
         // One that has nothing to do says so.
-        let idle = Counted::next(last, start + after(4.0), net(2000, 0));
+        let idle = next(last, start + after(4.0), 2000, 0);
         let now = start + after(5.0);
-        assert_eq!(rate_between(last, idle, now), Some(net(0, 0)));
+        assert_eq!(rate_since(&mut last.clone(), idle, now), Some(net(0, 0)));
     }
 
     #[test]
-    fn the_rate_is_the_average_since_the_last_look() {
+    fn no_traffic_is_told_of_twice() {
         let start = Instant::now();
-        let first = Counted::next(None, start, net(0, 0));
-        let mut last = first;
-        for (at, up) in [(2.0, 8000), (4.0, 8000), (6.0, 8000), (8.0, 8000)] {
-            last = Counted::next(last, start + after(at), net(up, 0));
-        }
-        let now = start + after(8.5);
-        assert_eq!(last.unwrap().rate, net(0, 0));
-        assert_eq!(rate_between(first, last, now), Some(net(1000, 0)));
-        // Without a look before, or a report since, the last rate is all there is.
-        assert_eq!(rate_between(None, last, now), Some(net(0, 0)));
-        assert_eq!(rate_between(last, last, now), Some(net(0, 0)));
+        let first = next(None, start, 0, 0);
+        let mut told = None;
+        // The first look finds nothing to compare with.
+        assert_eq!(rate_since(&mut told, first, start), None);
+        let burst = next(first, start + after(10.0), 8000, 0);
+        assert_eq!(burst.unwrap().rate, Some(net(800, 0)));
+        let look = |told: &mut _, counted, at| rate_since(told, counted, start + after(at));
+        assert_eq!(look(&mut told, burst, 10.5), Some(net(800, 0)));
+        // Nothing new by the next look, though the last rate is not zero.
+        assert_eq!(look(&mut told, burst, 20.4), None);
+        // All of the time between the two counts then.
+        let late = next(burst, start + after(20.5), 8000, 0);
+        let later = next(late, start + after(30.5), 28_500, 0);
+        assert_eq!(look(&mut told, later, 30.6), Some(net(1000, 0)));
+    }
+
+    #[test]
+    fn a_rate_is_not_told_over_a_gap() {
+        let start = Instant::now();
+        let first = next(None, start, 0, 0);
+        let whole = next(first, start + after(2.0), 2000, 0);
+        let gap = next(whole, start + after(4.0), 2100, 1);
+        assert_eq!(gap.unwrap().rate, None);
+        let mut told = whole;
+        assert_eq!(rate_since(&mut told, gap, start + after(4.0)), None);
+        // The next interval is whole again, even though the sums never are.
+        let next_one = next(gap, start + after(6.0), 6100, 1);
+        assert_eq!(next_one.unwrap().rate, Some(net(2000, 0)));
+        let now = start + after(6.0);
+        assert_eq!(rate_since(&mut told, next_one, now), Some(net(2000, 0)));
+        // Also a second gap, and one that is there in the first report.
+        let again = next(next_one, start + after(8.0), 6200, 2);
+        assert_eq!(again.unwrap().rate, None);
+        assert_eq!(next(None, start, 5, 3).unwrap().rate, None);
     }
 
     #[test]
     fn an_agent_that_falls_silent_is_waited_for() {
-        let agent = NetAgent::with_silence(MIN_TIME).unwrap();
+        let agent = NetAgent::with_limits(Limits {
+            silence: MIN_TIME,
+            give_up: 2 * MIN_TIME,
+        })
+        .unwrap();
         let mut state = agent.state();
         let other = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let send = |text: String| {
@@ -579,21 +712,33 @@ mod tests {
         };
         let start = Instant::now();
         let token = &agent.listener.token;
-        for (n, chatter) in [(1, false), (2, true)] {
-            send(format!("{token} {n} {n}"));
-            let mut until = |is_waiting: bool| {
-                while (*state.borrow_and_update() == NetState::Waiting) != is_waiting {
-                    assert!(start.elapsed() < Duration::from_secs(30));
-                    // Others who send do not hide it.
-                    if chatter && is_waiting {
-                        send("x 1 1".to_string());
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
+        let failed = NetState::Unsupported(NoNet::Failed);
+        let mut until = |wanted: &dyn Fn(NetState) -> bool, chatter: bool| {
+            while !wanted(*state.borrow_and_update()) {
+                assert!(start.elapsed() < Duration::from_secs(60));
+                // Others who send do not hide it.
+                if chatter {
+                    send("x 1 1".to_string());
                 }
-            };
-            until(false);
-            until(true);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // One that never says anything.
+        until(&|state| state == failed, false);
+        assert!(start.elapsed() >= 2 * MIN_TIME);
+        for (n, chatter) in [(1, false), (2, true)] {
+            // A report brings it back.
+            send(format!("{token} {n} {n}"));
+            until(&|state| matches!(state, NetState::Measuring { .. }), false);
+            until(&|state| state == NetState::Waiting, chatter);
+            until(&|state| state == failed, chatter);
         }
+        // What the agent said itself stays.
+        send(format!("{token} unsupported java"));
+        let java = NetState::Unsupported(NoNet::Java);
+        until(&|state| state == java, false);
+        std::thread::sleep(4 * MIN_TIME);
+        until(&|state| state == java, false);
     }
 
     #[test]

@@ -22,6 +22,7 @@ use zip::ZipArchive;
 use crate::config::Properties;
 use crate::files::handles::is_link;
 use crate::install::{relative, script_args};
+use crate::java::arg_file_words;
 use crate::model::{ArclightLoader, LaunchSpec, ServerKind};
 use crate::paths::is_file_name;
 use crate::provider::neoforge_game;
@@ -50,6 +51,8 @@ const LIBRARIES: [(&str, ServerKind); 3] = [
     ("libraries/net/neoforged/forge", ServerKind::NeoForge),
     ("libraries/net/minecraftforge/forge", ServerKind::Forge),
 ];
+/// System properties that list library files in Forge and NeoForge arguments.
+const LIBRARY_PROPERTIES: &[&str] = &["legacyClassPath"];
 
 /// What may still be read of the jars of one folder.
 #[derive(Clone)]
@@ -656,6 +659,53 @@ fn bukkit(name: &str, jar: &mut Jar, game: Option<String>, java: Option<u32>) ->
     }
 }
 
+/// Whether the text of an argument file is one of Forge or NeoForge, as `kind`
+/// says: whether a word of it names that one as the publisher's own files do.
+fn names_it(text: &str, kind: ServerKind) -> bool {
+    let forge = kind != ServerKind::NeoForge;
+    let (group, targets): (_, &[_]) = if forge {
+        (
+            "minecraftforge",
+            &["forge_server", "forgeserver", "fmlserver"],
+        )
+    } else {
+        ("neoforged", &["neoforgeserver", "forgeserver"])
+    };
+    let package = format!("net.{group}");
+    let classes = format!("{package}.");
+    let library = format!("net/{group}/");
+    let below = format!("/{library}");
+    let names_library = |paths: &str| {
+        paths.split([';', '=']).any(|path| {
+            let path = path.replace('\\', "/");
+            path.ends_with(".jar") && (path.starts_with(&library) || path.contains(&below))
+        })
+    };
+    let mut before = "";
+    for word in &arg_file_words(text) {
+        let word = word.as_str();
+        let named = match (before, word.strip_prefix("-D")) {
+            ("--launchTarget", _) => targets.contains(&word),
+            // The jar that Forge since 1.17 is started with.
+            ("-jar", None) => {
+                let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+                forge && name.starts_with("forge-") && name.ends_with("-shim.jar")
+            }
+            ("-jar", Some(_)) => false,
+            (_, Some(property)) => property.split_once('=').is_some_and(|(name, value)| {
+                LIBRARY_PROPERTIES.contains(&name) && names_library(value)
+            }),
+            // A class of theirs, or a library of theirs among the paths.
+            (_, None) => word == package || word.starts_with(&classes) || names_library(word),
+        };
+        if named {
+            return true;
+        }
+        before = word;
+    }
+    false
+}
+
 /// What the arguments of a Forge or NeoForge build say: the folder they are in
 /// names the build, if they are about it.
 fn arg_facts(dir: &Path, files: &[String]) -> Facts {
@@ -671,12 +721,7 @@ fn arg_facts(dir: &Path, files: &[String]) -> Facts {
         return facts;
     };
     let text = read_small(dir, file, MAX_TEXT).unwrap_or_default();
-    let text = String::from_utf8_lossy(&text);
-    let agrees = match kind {
-        ServerKind::NeoForge => text.contains("neoforged"),
-        _ => text.contains("minecraftforge") || text.contains("-jar forge-"),
-    };
-    if !agrees {
+    if !names_it(&String::from_utf8_lossy(&text), kind) {
         return facts;
     }
     facts.rank = Rank::ArgFiles;
@@ -866,6 +911,88 @@ mod tests {
         zip.start_file("padding", stored).unwrap();
         zip.write_all(&vec![0; 1 << 20]).unwrap();
         zip.finish().unwrap().into_inner()
+    }
+
+    /// The shapes of the real files, and what only looks like them.
+    #[test]
+    fn an_argument_file_is_known_by_a_word_of_it() {
+        use ServerKind::{Forge, NeoForge};
+        let real = [
+            (
+                NeoForge,
+                "-p libraries/cpw/mods/a.jar;libraries/net/neoforged/JarJarFileSystems/0.4.1/J.jar",
+            ),
+            (
+                NeoForge,
+                "-DlegacyClassPath=libraries\\net\\neoforged\\loader\\4.0.45\\loader.jar",
+            ),
+            (
+                NeoForge,
+                "-classpath\nlibraries/net/neoforged/a.jar;libraries/b.jar",
+            ),
+            (
+                NeoForge,
+                "-DlibraryDirectory=libraries\nnet.neoforged.fml.startup.Server",
+            ),
+            (
+                NeoForge,
+                "--launchTarget neoforgeserver --fml.neoForgeVersion 21.1.268",
+            ),
+            (NeoForge, "--fml.forgeGroup net.neoforged"),
+            (
+                Forge,
+                "-p libraries/cpw/mods/a.jar;libraries/net/minecraftforge/JarJarFileSystems/J.jar",
+            ),
+            (
+                Forge,
+                "-Djava.net.preferIPv6Addresses=system -jar forge-1.20.4-49.2.13-shim.jar\n",
+            ),
+            (
+                Forge,
+                "cpw.mods.bootstraplauncher.BootstrapLauncher\n--launchTarget forgeserver",
+            ),
+            (Forge, "--launchTarget forge_server"),
+            (Forge, "net.minecraftforge.bootstrap.ForgeBootstrap"),
+            (NeoForge, "'net.neoforged.fml.startup.Server'"),
+            (
+                NeoForge,
+                "-classpath \"C:/my servers/libraries/net/neoforged/a.jar\"",
+            ),
+            (
+                NeoForge,
+                "\"-Dnote=a # b\" net.neoforged.fml.startup.Server",
+            ),
+            (Forge, "-jar 'forge-1.20.4-49.2.13-shim.jar'"),
+        ];
+        let not = [
+            (NeoForge, "-Dnotes=notneoforged"),
+            (
+                NeoForge,
+                "-Dnotes=\"backup net.neoforged.fml.startup.Server marker\"",
+            ),
+            (Forge, "-Dnotes='x --launchTarget forge_server'"),
+            (NeoForge, "-Dnotes=net.neoforged.fml"),
+            (NeoForge, "# libraries/net/neoforged/a.jar"),
+            (NeoForge, "libraries/net/neoforgedother/a.jar"),
+            (NeoForge, "-jar forge-1.20.4-49.2.13-shim.jar"),
+            (Forge, "-Dnotes=notminecraftforge"),
+            (Forge, "-jar server.jar"),
+            (Forge, "-jar forge-notes.jar"),
+            (Forge, "--launchTarget client"),
+            (
+                Forge,
+                "-Dsee=https://maven.minecraftforge.net/net/minecraftforge/",
+            ),
+            (Forge, "-p libraries/net/neoforged/a.jar"),
+        ];
+        let wrong: Vec<_> = real
+            .iter()
+            .map(|case| (case, true))
+            .chain(not.iter().map(|case| (case, false)))
+            .filter(|((kind, text), is)| names_it(text, *kind) != *is)
+            .map(|((kind, text), _)| (kind, text))
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

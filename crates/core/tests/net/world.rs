@@ -3,7 +3,7 @@
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -86,6 +86,12 @@ pub struct World {
     /// Stands in for `C:\ProgramData`.
     pub program_data: PathBuf,
     servers: Mutex<Vec<PathBuf>>,
+    /// How long servers may take to end by themselves when the test is over.
+    patience: Duration,
+    /// How long they may take once they are ended.
+    last_patience: Duration,
+    /// Set if a server outlives this, whose Java may be of someone else.
+    pub in_use: Arc<AtomicBool>,
     pub dir: TempDir,
 }
 
@@ -130,6 +136,9 @@ impl World {
             ctx,
             paths,
             servers: Mutex::default(),
+            patience: PATIENCE,
+            last_patience: PATIENCE,
+            in_use: Arc::default(),
             dir,
         }
     }
@@ -218,6 +227,37 @@ impl World {
         }
     }
 
+    /// Waits until no server has a process, and ends those that have if told to.
+    fn have_ended(&self, limit: Duration, kill: bool) -> bool {
+        let start = Instant::now();
+        loop {
+            let left = self.supervisor.running();
+            if left.is_empty() {
+                return true;
+            }
+            if start.elapsed() >= limit {
+                return false;
+            }
+            for id in left.iter().filter(|_| kill) {
+                // Fails if it has ended meanwhile, and is tried again if it has not.
+                let _ = self.supervisor.kill(id);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Has the servers not hear that the test is over, as one that hangs.
+    pub fn do_not_tell(&mut self) {
+        self.servers.get_mut().unwrap().clear();
+        self.patience = Duration::from_millis(100);
+    }
+
+    /// `do_not_tell`, and nothing ends them either.
+    pub fn do_not_end(&mut self) {
+        self.do_not_tell();
+        self.last_patience = Duration::ZERO;
+    }
+
     /// Whether the fake server still runs.
     pub fn is_running(&self) -> bool {
         let open = std::fs::OpenOptions::new()
@@ -243,6 +283,16 @@ impl Drop for World {
         for dir in self.servers.get_mut().unwrap() {
             let _ = std::fs::write(dir.join("end-of-test"), "");
         }
+        // Also those with a real Java, before the folders they use go. One that hangs
+        // does not look for that file.
+        if !self.have_ended(self.patience, false) && !self.have_ended(self.last_patience, true) {
+            // What still runs keeps its folders.
+            self.dir.disable_cleanup(true);
+            self.in_use.store(true, Ordering::SeqCst);
+            eprintln!("a server is still running, so its folders and its Java stay");
+            assert!(std::thread::panicking(), "a server is still running");
+            return;
+        }
         let start = Instant::now();
         let exe = java_exe(&self.paths);
         // The file of a running program cannot be removed. Not the real ones.
@@ -250,7 +300,10 @@ impl Drop for World {
             if std::fs::remove_file(&exe).is_ok() {
                 break;
             }
-            assert!(start.elapsed() < PATIENCE, "a fake server is still running");
+            if start.elapsed() > PATIENCE {
+                assert!(std::thread::panicking(), "a fake server is still running");
+                return;
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }

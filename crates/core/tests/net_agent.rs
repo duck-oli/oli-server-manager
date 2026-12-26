@@ -10,13 +10,14 @@ mod net {
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::net::UdpSocket;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use mcsm_core::metrics::Net;
 use mcsm_core::model::JavaChoice;
 use mcsm_core::net_agent::{AgentReport, NetAgent, NetState, NoNet, parse_packet};
 use mcsm_core::paths::Paths;
+use mcsm_core::run::RunState;
 use net::world::{PATIENCE, World, config, java_exe};
 
 const JAR: &[u8] = include_bytes!("../assets/net-agent.jar");
@@ -25,11 +26,16 @@ const JAR: &[u8] = include_bytes!("../assets/net-agent.jar");
 fn packets_need_the_token() {
     assert_eq!(
         parse_packet("t0k", b"t0k 1500 320"),
-        Some(AgentReport::Total(Net {
-            up: 1500,
-            down: 320
-        }))
+        Some(AgentReport::Total {
+            total: Net {
+                up: 1500,
+                down: 320
+            },
+            gaps: 0
+        })
     );
+    let partial = parse_packet("t0k", b"t0k 1500 320 partial 2");
+    assert!(matches!(partial, Some(AgentReport::Total { gaps: 2, .. })));
     assert_eq!(parse_packet("t0k", b"other 1500 320"), None);
     assert_eq!(parse_packet("t0k", b"t0k -1 x"), None);
     for (word, why) in [
@@ -46,8 +52,9 @@ fn packets_need_the_token() {
 
 #[test]
 fn packets_are_exact() {
-    let most = format!("t0k {0} {0}", u64::MAX);
-    assert!(parse_packet("t0k", most.as_bytes()).is_some());
+    let token = "a".repeat(32);
+    let most = format!("{token} {0} {0} partial {0}", u64::MAX);
+    assert!(parse_packet(&token, most.as_bytes()).is_some());
     for bad in [
         "",
         "t0k",
@@ -56,6 +63,14 @@ fn packets_are_exact() {
         "t0k 1 ",
         "t0k 1 2 ",
         "t0k 1 2 3",
+        "t0k 1 2 partial",
+        "t0k 1 2 partial ",
+        "t0k 1 2 partial 0",
+        "t0k 1 2 partial x",
+        "t0k 1 2 partial 1 ",
+        "t0k 1 2 partial 1 partial 1",
+        "t0k 1 partial 1",
+        "t0k unsupported failed partial 1",
         "t0k 1 2\n",
         "t0k  1 2",
         "t0k +1 2",
@@ -123,8 +138,12 @@ async fn an_agent_is_heard_with_its_token_only() {
     send(port, &format!("{token} 100 50"));
     let first = measured(&one, |state| *state != NetState::Waiting).await;
     let total = Net { up: 100, down: 50 };
-    let rate = Net::default();
-    assert_eq!(first, NetState::Measuring { rate, total });
+    let whole = NetState::Measuring {
+        rate: Some(Net::default()),
+        total,
+        complete: true,
+    };
+    assert_eq!(first, whole);
 
     // Lower than before in one of the two, which no agent says.
     send(port, &format!("{token} 99 1000"));
@@ -135,6 +154,21 @@ async fn an_agent_is_heard_with_its_token_only() {
         matches!(next, NetState::Measuring { total, .. } if total == Net { up: 101, down: 50 }),
         "{next:?}"
     );
+    // From then on something is missing.
+    send(port, &format!("{token} 102 50 partial 1"));
+    let last = measured(&one, |state| *state != next).await;
+    let total = Net { up: 102, down: 50 };
+    let partial = NetState::Measuring {
+        rate: None,
+        total,
+        complete: false,
+    };
+    assert_eq!(last, partial);
+    // One that gives up and goes on.
+    send(port, &format!("{token} unsupported failed"));
+    measured(&one, |state| *state == NetState::Unsupported(NoNet::Failed)).await;
+    send(port, &format!("{token} 103 50 partial 2"));
+    measured(&one, |state| matches!(state, NetState::Measuring { .. })).await;
     assert_eq!(*other.state().borrow(), NetState::Waiting);
 
     send(other_port, &format!("{other_token} unsupported java"));
@@ -373,7 +407,7 @@ async fn what_a_server_sends_is_shown_while_it_runs() {
     });
     let seen = world
         .seen("a", |now| {
-            matches!(now.net, NetState::Measuring { rate, .. } if rate.up > 0)
+            matches!(now.net, NetState::Measuring { rate: Some(rate), .. } if rate.up > 0)
                 && now
                     .usage
                     .is_some_and(|usage| usage.net.is_some_and(|net| net.up > 0))
@@ -384,7 +418,13 @@ async fn what_a_server_sends_is_shown_while_it_runs() {
     assert!((1000..=13_000).contains(&net.up), "{net:?}");
     assert!((10..=130).contains(&net.down), "{net:?}");
 
-    // Nothing of it is there for the next run, whoever still sends.
+    // Nothing of it is there for the next run, whoever still sends. The history is
+    // the server's, and goes on.
+    let sent = |now: &mcsm_core::metrics::Overview| {
+        let mut minutes = now.history.iter().flatten();
+        minutes.any(|usage| usage.net.is_some_and(|net| net.up > 0))
+    };
+    assert!(sent(&seen));
     world.supervisor.stop("a").await.unwrap();
     let stopped = world.supervisor.overview("a").borrow().clone();
     assert_eq!((stopped.usage, stopped.net), (None, NetState::Waiting));
@@ -394,6 +434,7 @@ async fn what_a_server_sends_is_shown_while_it_runs() {
     assert_ne!(port, next_port);
     assert_eq!(again.net, NetState::Waiting);
     assert_eq!(again.usage.unwrap().net, None);
+    assert!(sent(&again));
     feeding.abort();
 }
 
@@ -417,6 +458,20 @@ async fn nothing_listens_without_a_server_or_the_supervisor() {
     assert!(world.is_running());
 }
 
+#[tokio::test]
+async fn a_server_that_hangs_is_ended_before_its_folders_go() {
+    let mut world = World::new();
+    world.add("a", "");
+    world.run("a").await;
+    let state = world.supervisor.state("a");
+    let dir = world.dir.path().to_path_buf();
+    world.do_not_tell();
+    drop(world);
+    let state = state.borrow().clone();
+    assert!(!matches!(state, RunState::Running { .. }), "{state:?}");
+    assert!(!dir.exists());
+}
+
 /// The folder the agent of a running server was given.
 async fn folder_of(world: &World, id: &str) -> String {
     let args = world.args(id).await;
@@ -432,7 +487,17 @@ async fn the_recorder_gets_a_folder_it_can_write_to() {
     let world = World::new();
     world.add("a", "");
     world.run("a").await;
-    assert_eq!(Path::new(&folder_of(&world, "a").await), folder(&world));
+    let own = PathBuf::from(folder_of(&world, "a").await);
+    assert_eq!(own.parent().unwrap(), folder(&world));
+    // It says whose it is.
+    let mark = || -> serde_json::Value {
+        let text = std::fs::read(own.join("mc-server-manager.json")).unwrap();
+        serde_json::from_slice(&text).unwrap()
+    };
+    let server = std::fs::read_to_string(world.paths.servers.join("a/runs.txt")).unwrap();
+    let server: u32 = server.split_whitespace().last().unwrap().parse().unwrap();
+    assert_eq!(mark()["app"]["pid"], std::process::id());
+    assert_eq!(mark()["server"]["pid"], server);
     assert_eq!(std::fs::read_dir(&world.program_data).unwrap().count(), 0);
     drop(world);
 
@@ -446,7 +511,8 @@ async fn the_recorder_gets_a_folder_it_can_write_to() {
     let relative = folder_of(&world, "a").await;
     assert!(relative.is_ascii(), "{relative}");
     let reached = std::fs::canonicalize(dir.join(&relative)).unwrap();
-    assert_eq!(reached, std::fs::canonicalize(folder(&world)).unwrap());
+    let own = std::fs::canonicalize(folder(&world)).unwrap();
+    assert_eq!(reached.parent().unwrap(), own);
     assert_eq!(std::fs::read_dir(&world.program_data).unwrap().count(), 0);
 
     // Outside of the user's folder no path to it is all ASCII.
@@ -454,7 +520,8 @@ async fn the_recorder_gets_a_folder_it_can_write_to() {
     world.add_in(&elsewhere, &config("b", ""));
     world.run("b").await;
     let shared = world.program_data.join(mcsm_core::APP_ID).join("net-agent");
-    assert_eq!(Path::new(&folder_of(&world, "b").await), shared);
+    let own = PathBuf::from(folder_of(&world, "b").await);
+    assert_eq!(own.parent().unwrap(), shared);
     // It is held until the server has ended.
     let moved = world.program_data.join("moved");
     assert!(std::fs::rename(&shared, &moved).is_err());
@@ -463,9 +530,7 @@ async fn the_recorder_gets_a_folder_it_can_write_to() {
     std::fs::rename(&moved, &shared).unwrap();
 
     // It is cleaned with the next start, whichever server that is of.
-    let left = shared.join("2026_12_27_01_02_03_4001");
-    std::fs::create_dir(&left).unwrap();
-    std::fs::write(left.join("a.jfr"), "x").unwrap();
+    let left = put(&shared, NAME, Some(ENDED));
     world.supervisor.stop("a").await.unwrap();
     world.run("a").await;
     assert!(!left.exists());
@@ -479,8 +544,7 @@ async fn a_shared_folder_that_is_not_private_is_not_used() {
     let world = World::fake_in("홍 길동");
     // As anyone could make it: it takes over what others may do from above.
     let shared = world.program_data.join(mcsm_core::APP_ID).join("net-agent");
-    let left = shared.join("2026_12_27_01_02_03_4001");
-    std::fs::create_dir_all(&left).unwrap();
+    let left = put(&shared, NAME, Some(ENDED));
     let everyone = std::process::Command::new("icacls")
         .arg(world.program_data.join(mcsm_core::APP_ID))
         .args(["/grant", "*S-1-1-0:(OI)(CI)F"])
@@ -500,28 +564,83 @@ fn has_korean_paths() -> bool {
     [949, 65001].contains(&unsafe { windows_sys::Win32::Globalization::GetACP() })
 }
 
+/// Puts a folder of a start there, with what the app writes into it, or without.
+fn put(parent: &Path, name: &str, mark: Option<&str>) -> PathBuf {
+    let dir = parent.join(name);
+    std::fs::create_dir_all(dir.join("inside")).unwrap();
+    std::fs::write(dir.join("inside/a.jfr"), "x").unwrap();
+    if let Some(mark) = mark {
+        std::fs::write(dir.join("mc-server-manager.json"), mark).unwrap();
+    }
+    dir
+}
+
+/// No process has a number that is not a multiple of four.
+const ENDED: &str = r#"{"app":{"pid":4001,"started":1},"server":{"pid":4001,"started":1}}"#;
+const NAME: &str = "0123456789abcdef0123456789abcdef";
+
+fn junction(link: &Path, to: &Path) {
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([link, to])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+}
+
 #[tokio::test]
-async fn what_a_dead_server_left_is_removed() {
+async fn only_what_the_app_made_is_removed() {
     let world = World::new();
     let folder = world.paths.tmp.join("net-agent");
-    let put = |name: &str| {
-        let dir = folder.join(name);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("a.jfr"), "x").unwrap();
-        dir
-    };
-    // No process has a number that is not a multiple of four.
-    let dead = [
-        put("2026_12_27_01_02_03_4001"),
-        put("2026_12_27_01_02_03_4001_0"),
-    ];
-    let own = std::process::id();
-    let alive = put(&format!("2026_12_27_01_02_03_{own}"));
-    let other = put("something else");
+    let left = put(&folder, NAME, Some(ENDED));
+    let old_kind = put(&folder, "2026_12_27_01_02_03_4001", None);
+    let unmarked = put(&folder, &NAME.replace('0', "1"), None);
     world.add("a", "");
     world.run("a").await;
-    assert!(dead.iter().all(|dir| !dir.exists()));
-    assert!(alive.exists() && other.exists());
+    assert!(!left.exists());
+    assert!(old_kind.join("inside/a.jfr").exists() && unmarked.join("inside/a.jfr").exists());
+}
+
+#[tokio::test]
+async fn nothing_is_removed_through_a_link() {
+    for above in [false, true] {
+        let world = World::new();
+        let elsewhere = world.dir.path().join("elsewhere");
+        let (link, parent) = if above {
+            (world.paths.tmp.clone(), elsewhere.join("net-agent"))
+        } else {
+            (world.paths.tmp.join("net-agent"), elsewhere.clone())
+        };
+        let marked = put(&parent, NAME, Some(ENDED));
+        let old_kind = put(&parent, "2026_12_27_01_02_03_4001", None);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        let _ = std::fs::remove_dir(&link);
+        junction(&link, &elsewhere);
+        world.add("a", "");
+        world.run("a").await;
+        assert!(marked.exists() && old_kind.exists(), "above: {above}");
+        // What could not be cleaned is not to pile up there either.
+        let seen = world.seen("a", |_| true).await;
+        assert_eq!(seen.net, NetState::Unsupported(NoNet::Failed));
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 2);
+    }
+}
+
+#[tokio::test]
+async fn an_agent_that_makes_the_command_line_too_long_is_left_out() {
+    let world = World::new();
+    // Windows takes 32,767 units. All but the agent fit.
+    world.add("a", &format!("-Dlong={}", "x".repeat(32_250)));
+    world.run("a").await;
+    let seen = world.seen("a", |_| true).await;
+    assert_eq!(seen.net, NetState::Unsupported(NoNet::Options));
+    // Nothing is left of what was made for it.
+    let folder = world.paths.tmp.join("net-agent");
+    assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
+
+    // One that is too long by itself fails as ever.
+    world.add("b", &format!("-Dlong={}", "x".repeat(33_000)));
+    assert!(world.supervisor.start("b", true).await.is_err());
 }
 
 async fn until(mut done: impl FnMut() -> bool) {

@@ -21,7 +21,9 @@ use crate::java::{JavaNeed, probe, resolve};
 use crate::model::{ArclightLoader, JavaChoice, LaunchSpec, Server, ServerConfig, ServerKind};
 use crate::paths::{Paths, simplified};
 use crate::run::can_start_in;
-use crate::store::{Place, SERVER_FILE, Store, stage, write_atomic_if};
+use crate::store::{
+    MAX_CONFIG, Relation, SERVER_FILE, Store, config_bytes, find_related, stage, write_atomic_if,
+};
 use crate::{CoreCtx, Error, Result};
 
 const EULA_FILE: &str = "eula.txt";
@@ -107,8 +109,9 @@ pub fn inspect(paths: &Paths, store: &Store, dir: &Path) -> Result<Folder> {
 }
 
 /// Adds the server in a folder to the list, where it is. Failing or being
-/// cancelled leaves the folder as it was. Cancelling counts until the server is
-/// listed.
+/// cancelled leaves the folder as it was. Cancelling counts until the list is
+/// saved: a cancel that comes while that is done is too late, and the server is
+/// listed then.
 ///
 /// `tx` holds what was not received yet, so it has to be read while this runs.
 pub async fn import(
@@ -171,7 +174,7 @@ impl Import<'_> {
     async fn prepare(&self, fix: Option<Log4jFix>) -> Result<Ready> {
         let dir = folder(&self.req.dir)?;
         let folder = identity(&dir)?;
-        let launch = self.check(&dir)?;
+        let (launch, _) = self.check(&dir)?;
         if !Eula::of(&dir)?.accepted() && !self.req.eula_accepted {
             return Err(Error::EulaNotAccepted);
         }
@@ -196,8 +199,8 @@ impl Import<'_> {
     }
 
     /// Whether the server can be added at `dir`, as the folder is now. Returns
-    /// what it is to be started with.
-    fn check(&self, dir: &Path) -> Result<LaunchSpec> {
+    /// what it is to be started with, and the bytes of a broken `server.json`.
+    fn check(&self, dir: &Path) -> Result<(LaunchSpec, Option<Vec<u8>>)> {
         let Tools { paths, store, .. } = self.tools;
         check_suitable(paths, &store.settings().servers_dir, dir)?;
         store.check_folder(dir)?;
@@ -206,11 +209,13 @@ impl Import<'_> {
         if !can_start_in(dir) {
             return Err(Error::PathTooLong(dir.to_path_buf()));
         }
-        // That one is listed with `Store::relist`.
-        if let Saved::Ours(_) = saved(dir)? {
-            return Err(Error::ConfigExists(dir.to_path_buf()));
-        }
-        check_launch(dir, &self.req.launch)
+        let broken = match saved(dir)? {
+            // That one is listed with `Store::relist`.
+            Saved::Ours(_) => return Err(Error::ConfigExists(dir.to_path_buf())),
+            Saved::Broken(bytes) => Some(bytes),
+            Saved::None => None,
+        };
+        Ok((check_launch(dir, &self.req.launch)?, broken))
     }
 
     fn wanted(&self) -> Result<()> {
@@ -311,25 +316,11 @@ impl Import<'_> {
         let _listing = store.listing();
         self.wanted()?;
         // Java and the network took a while: all is looked at again.
-        if identity(&dir)? != folder {
-            let name = dir.file_name().unwrap_or_default();
-            return Err(Error::Changed {
-                name: name.to_string_lossy().into_owned(),
-            });
-        }
-        let launch = self.check(&dir)?;
+        let (launch, broken) = self.check(&dir)?;
         let eula = Eula::of(&dir)?;
         // Only the user's own yes is ever written.
         if !eula.accepted() && !self.req.eula_accepted {
             return Err(Error::EulaNotAccepted);
-        }
-
-        let mut changes = Changes::default();
-        if let Some((name, bytes)) = log4j {
-            changes.create(dir.join(name), bytes)?;
-        }
-        if !eula.accepted() {
-            eula.accept(&dir, &mut changes)?;
         }
 
         let settings = detect::read_small(&dir, PROPERTIES_FILE, detect::MAX_TEXT);
@@ -353,17 +344,13 @@ impl Import<'_> {
             color: (store.servers().len() % TILE_COLORS) as u8,
             settings_ready: entries >= ENOUGH,
         };
-        let file = dir.join(SERVER_FILE);
-        match saved(&dir)? {
-            Saved::Ours(_) => return Err(Error::ConfigExists(dir)),
-            Saved::Broken => changes.set_aside(&dir)?,
-            Saved::None => {}
-        }
-        let bytes = serde_json::to_vec_pretty(&config).map_err(|source| Error::Json {
-            path: file.clone(),
-            source,
-        })?;
-        changes.create(file, bytes)?;
+        let writes = Writes {
+            log4j,
+            eula: eula.into_yes(),
+            broken,
+            config: config_bytes(&dir.join(SERVER_FILE), &config)?,
+        };
+        let changes = write_into(&dir, folder, writes)?;
         let server = store.adopt_unless(&dir, || self.wanted())?;
         changes.keep();
         Ok(server)
@@ -373,6 +360,44 @@ impl Import<'_> {
         // No one may be listening any more.
         let _ = self.tx.send(progress);
     }
+}
+
+/// What an import writes into a folder, all of it made before the first is
+/// written.
+struct Writes {
+    /// The name and the bytes of the file against the hole in Log4j.
+    log4j: Option<(String, Vec<u8>)>,
+    eula: Option<EulaWrite>,
+    /// The bytes of a broken `server.json` to set aside.
+    broken: Option<Vec<u8>>,
+    config: Vec<u8>,
+}
+
+/// Writes into `dir`, unless it is no longer `folder`. Nothing in the folder
+/// is read between the identity check and the first write.
+fn write_into(dir: &Path, folder: Identity, writes: Writes) -> Result<Changes> {
+    if identity(dir)? != folder {
+        let name = dir.file_name().unwrap_or_default();
+        return Err(Error::Changed {
+            name: name.to_string_lossy().into_owned(),
+        });
+    }
+    let mut changes = Changes::default();
+    if let Some((name, bytes)) = writes.log4j {
+        changes.create(dir.join(name), bytes)?;
+    }
+    match writes.eula {
+        Some(EulaWrite::Create(bytes)) => changes.create(dir.join(EULA_FILE), bytes)?,
+        Some(EulaWrite::Replace { before, after }) => {
+            changes.replace(dir.join(EULA_FILE), before, after)?;
+        }
+        None => {}
+    }
+    if let Some(before) = writes.broken {
+        changes.set_aside(dir, &before)?;
+    }
+    changes.create(dir.join(SERVER_FILE), writes.config)?;
+    Ok(changes)
 }
 
 /// The resolved path of a folder that was chosen.
@@ -390,26 +415,26 @@ fn folder(dir: &Path) -> Result<PathBuf> {
 pub(crate) fn check_suitable(paths: &Paths, servers_dir: &Path, dir: &Path) -> Result<()> {
     let app = paths.state.parent().unwrap_or(&paths.state);
     let own = [&paths.state, &paths.servers].map(PathBuf::as_path);
-    let mut folders = paths
+    let folders = paths
         .protected
         .folders
         .iter()
         .map(PathBuf::as_path)
         .chain(own)
         .chain([servers_dir]);
-    let mut trees = paths
+    let trees = paths
         .protected
         .trees
         .iter()
         .map(PathBuf::as_path)
         .chain([app]);
-    let chosen = Place::of(dir);
-    let holds = |folder: &Path| chosen.holds(&Place::of(folder));
+    let mut others: Vec<&Path> = folders.collect();
+    let first_tree = others.len();
+    others.extend(trees);
+    // Only a tree is also refused for what lies in it.
+    let refused = |at, relation| at >= first_tree || relation != Relation::Around;
     // A drive or a share has nothing above it.
-    if dir.parent().is_none()
-        || folders.any(holds)
-        || trees.any(|tree| holds(tree) || Place::of(tree).holds(&chosen))
-    {
+    if dir.parent().is_none() || find_related(dir, &others, usize::MAX, refused).is_some() {
         return Err(Error::UnsuitableFolder(dir.to_path_buf()));
     }
     Ok(())
@@ -421,15 +446,28 @@ pub(crate) fn check_suitable(paths: &Paths, servers_dir: &Path, dir: &Path) -> R
 pub(crate) fn read_config(dir: &Path) -> Result<Option<Vec<u8>>> {
     let file = dir.join(SERVER_FILE);
     let name = || SERVER_FILE.to_string();
-    match std::fs::symlink_metadata(&file) {
+    let read = match std::fs::symlink_metadata(&file) {
         Ok(found) if is_link(&found) => Err(Error::Link { name: name() }),
         Ok(found) if found.is_dir() => Err(Error::Exists { name: name() }),
-        Ok(_) => detect::read_whole(&file, detect::MAX_TEXT)
+        Ok(_) => detect::read_whole(&file, MAX_CONFIG)
             .map(Some)
             .map_err(|source| failed(&file, source)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(source) => Err(failed(&file, source)),
-    }
+    };
+    #[cfg(test)]
+    ON_CONFIG_READ.with_borrow_mut(|act| {
+        if let Some(act) = act {
+            act();
+        }
+    });
+    read
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test does each time a `server.json` has been read on its thread.
+    static ON_CONFIG_READ: std::cell::RefCell<Option<Box<dyn FnMut()>>> = Default::default();
 }
 
 /// What the `server.json` of a folder is.
@@ -437,14 +475,14 @@ enum Saved {
     None,
     Ours(Box<ServerConfig>),
     /// Read whole, and not one of ours.
-    Broken,
+    Broken(Vec<u8>),
 }
 
 fn saved(dir: &Path) -> Result<Saved> {
     Ok(match read_config(dir)? {
         None => Saved::None,
         Some(bytes) => serde_json::from_slice(&bytes)
-            .map_or(Saved::Broken, |config| Saved::Ours(Box::new(config))),
+            .map_or(Saved::Broken(bytes), |config| Saved::Ours(Box::new(config))),
     })
 }
 
@@ -522,18 +560,30 @@ impl Eula {
         self.text.as_deref().is_some_and(says_yes)
     }
 
-    /// Writes `eula=true`, and keeps what else is in the file.
-    fn accept(self, dir: &Path, changes: &mut Changes) -> Result<()> {
-        let file = dir.join(EULA_FILE);
-        match self.text {
-            None => changes.create(file, b"eula=true\n".to_vec()),
+    /// What makes it say `eula=true` and keeps what else is in it, unless it
+    /// says so already.
+    fn into_yes(self) -> Option<EulaWrite> {
+        if self.accepted() {
+            return None;
+        }
+        Some(match self.text {
+            None => EulaWrite::Create(b"eula=true\n".to_vec()),
             Some(before) => {
                 let mut properties = Properties::parse(&before);
                 properties.set(EULA, "true");
-                changes.replace(file, before, properties.to_bytes())
+                EulaWrite::Replace {
+                    after: properties.to_bytes(),
+                    before,
+                }
             }
-        }
+        })
     }
+}
+
+/// How `eula.txt` is made to say yes.
+enum EulaWrite {
+    Create(Vec<u8>),
+    Replace { before: Vec<u8>, after: Vec<u8> },
 }
 
 /// The artifact, if the folder has no file of its name. One that is there and is
@@ -609,8 +659,9 @@ impl Changes {
         Ok(())
     }
 
-    /// Gives a broken `server.json` a name that nothing has.
-    fn set_aside(&mut self, dir: &Path) -> Result<()> {
+    /// Gives a broken `server.json` a name that nothing has, then checks that
+    /// it still held the bytes we read.
+    fn set_aside(&mut self, dir: &Path, before: &[u8]) -> Result<()> {
         let from = dir.join(SERVER_FILE);
         let full = long_path(&from).map_err(|source| failed(&from, source))?;
         let names = std::iter::once(BACKUP.to_string())
@@ -621,7 +672,15 @@ impl Changes {
             match move_new(&full, &target) {
                 Ok(()) => {
                     self.0.push(Change::Renamed { from, to });
-                    return Ok(());
+                    let changed = || Error::ChangedOnDisk(dir.join(SERVER_FILE));
+                    return match detect::read_whole(&target, before.len() as u64) {
+                        Ok(bytes) if bytes == before => Ok(()),
+                        Ok(_) => Err(changed()),
+                        Err(source) => match source.kind() {
+                            ErrorKind::FileTooLarge | ErrorKind::InvalidInput => Err(changed()),
+                            _ => Err(failed(&dir.join(name), source)),
+                        },
+                    };
                 }
                 Err(Error::Exists { .. }) => {}
                 Err(error) => return Err(error),
@@ -999,6 +1058,186 @@ mod tests {
             assert_eq!(tools.store.servers(), listed, "{case}");
         }
         assert!(missed.is_empty(), "{missed:#?}");
+    }
+
+    /// The checks can take a while, such as for a listed folder on a network.
+    #[tokio::test]
+    async fn a_folder_swapped_during_the_checks_is_not_written_to() {
+        let root = tempfile::tempdir().unwrap();
+        let tools = tools(root.path());
+        let dir = simplified(std::fs::canonicalize(root.path()).unwrap()).join("server");
+        server_folder(&dir);
+        let req = request(&dir, "bin/server.jar");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let import = Import {
+            tools: &tools,
+            req: &req,
+            tx: &tx,
+            cancel: &cancel,
+        };
+        let ready = import.prepare(None).await.unwrap();
+        tools.store.save_settings(&tools.store.settings()).unwrap();
+        let settings = tools.paths.state.join("settings.json");
+
+        let added = std::thread::scope(|scope| {
+            // While another program has the settings open, saving them waits,
+            // and keeps the lock that the checks need.
+            let held = std::fs::File::open(&settings).unwrap();
+            let saving = scope.spawn(|| tools.store.save_settings(&tools.store.settings()));
+            std::thread::sleep(Duration::from_millis(100));
+            let writing = scope.spawn(|| import.write(ready));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!writing.is_finished());
+            std::fs::rename(&dir, root.path().join("aside")).unwrap();
+            server_folder(&dir);
+            drop(held);
+            saving.join().unwrap().unwrap();
+            writing.join().unwrap()
+        });
+
+        assert!(
+            matches!(added, Err(Error::Changed { .. })),
+            "{:?}",
+            added.map(|server| server.dir)
+        );
+        assert!(!dir.join(SERVER_FILE).exists());
+        assert_eq!(tools.store.servers(), []);
+    }
+
+    /// At whichever of its reads of `server.json` before the first write the
+    /// folder is exchanged, nothing is written to the one that came instead.
+    #[tokio::test]
+    async fn a_folder_swapped_while_server_json_is_read_is_not_written_to() {
+        let mut swapped = 0;
+        for at in 1..=3 {
+            let root = tempfile::tempdir().unwrap();
+            let tools = tools(root.path());
+            let dir = simplified(std::fs::canonicalize(root.path()).unwrap()).join("server");
+            // Accepted already, and vanilla of this request needs no file for
+            // Log4j: the broken `server.json` is what is touched first.
+            let make = |dir: &Path| {
+                server_folder(dir);
+                std::fs::write(dir.join(EULA_FILE), "eula=true\n").unwrap();
+                std::fs::write(dir.join(SERVER_FILE), "{").unwrap();
+            };
+            make(&dir);
+            let req = request(&dir, "bin/server.jar");
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let cancel = CancellationToken::new();
+            let import = Import {
+                tools: &tools,
+                req: &req,
+                tx: &tx,
+                cancel: &cancel,
+            };
+            let ready = import.prepare(None).await.unwrap();
+
+            let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+            let (count, chosen) = (reads.clone(), dir.clone());
+            let aside = root.path().join("aside");
+            ON_CONFIG_READ.set(Some(Box::new(move || {
+                // Only those before anything is written.
+                if chosen.join(BACKUP).exists() {
+                    return;
+                }
+                count.set(count.get() + 1);
+                if count.get() == at {
+                    std::fs::rename(&chosen, &aside).unwrap();
+                    make(&chosen);
+                }
+            })));
+            let added = import.write(ready);
+            ON_CONFIG_READ.set(None);
+
+            if reads.get() < at {
+                added.unwrap();
+                continue;
+            }
+            swapped += 1;
+            assert!(
+                matches!(added, Err(Error::Changed { .. })),
+                "read {at}: {:?}",
+                added.map(|server| server.dir)
+            );
+            assert_eq!(std::fs::read(dir.join(SERVER_FILE)).unwrap(), b"{");
+            assert!(!dir.join(BACKUP).exists(), "read {at}");
+            assert_eq!(tools.store.servers(), []);
+        }
+        assert!(swapped > 0);
+    }
+
+    async fn check_repaired_config(earlier_writes: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let tools = tools(root.path());
+        let dir = simplified(std::fs::canonicalize(root.path()).unwrap()).join("server");
+        server_folder(&dir);
+        if !earlier_writes {
+            std::fs::write(dir.join(EULA_FILE), "eula=true\n").unwrap();
+        }
+        let req = request(&dir, "bin/server.jar");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let import = Import {
+            tools: &tools,
+            req: &req,
+            tx: &tx,
+            cancel: &cancel,
+        };
+        let mut ready = import.prepare(None).await.unwrap();
+        if earlier_writes {
+            ready.log4j = Some((FIX.to_string(), b"<fix/>".to_vec()));
+        }
+        let config = ServerConfig {
+            schema: 1,
+            id: "repaired".to_string(),
+            name: "Repaired server".to_string(),
+            kind: req.kind,
+            loader: None,
+            game: req.game.clone(),
+            build: req.build.clone().unwrap(),
+            java: req.java.clone(),
+            java_major: 8,
+            memory_mb: req.memory_mb,
+            jvm_args: String::new(),
+            launch: req.launch.clone(),
+            color: 0,
+            settings_ready: false,
+        };
+        let file = dir.join(SERVER_FILE);
+        let bytes = config_bytes(&file, &config).unwrap();
+        std::fs::write(&file, &bytes).unwrap();
+        let before = files(&dir);
+        // Cover a repair that leaves the file the same size as well as a larger one.
+        let broken_len = if earlier_writes { bytes.len() } else { 1 };
+        std::fs::write(&file, vec![b'{'; broken_len]).unwrap();
+
+        let repair_file = file.clone();
+        let mut repaired = Some(bytes);
+        ON_CONFIG_READ.set(Some(Box::new(move || {
+            if let Some(bytes) = repaired.take() {
+                std::fs::write(&repair_file, bytes).unwrap();
+            }
+        })));
+        let added = import.write(ready);
+        ON_CONFIG_READ.set(None);
+
+        assert!(
+            matches!(&added, Err(Error::ChangedOnDisk(path)) if *path == file),
+            "{added:?}"
+        );
+        assert_eq!(files(&dir), before);
+        assert_eq!(tools.store.servers(), []);
+    }
+
+    #[tokio::test]
+    async fn a_repaired_config_is_kept() {
+        check_repaired_config(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_repaired_config_takes_back_earlier_writes() {
+        check_repaired_config(true).await;
     }
 
     #[tokio::test]

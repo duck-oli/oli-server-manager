@@ -654,6 +654,13 @@ impl Preparation {
             warn(&error, "cannot record a server yet");
             recorded = false;
         }
+        // Its folder is not to go from now on. That it is this one's takes writing, for
+        // which the lock is not held.
+        let folder = net.as_ref().ok().and_then(NetAgent::folder);
+        if let Some(folder) = &folder {
+            folder.is_taken();
+        }
+        let owner = process.clone();
         // Before anything it prints is read.
         slot.meter.begin(&process, dir, settings, net);
         // The threads are there and wait, so none of these can be refused.
@@ -688,6 +695,9 @@ impl Preparation {
             since: SystemTime::now(),
         });
         drop(phase);
+        if let Some(folder) = folder {
+            folder.belongs_to(&owner);
+        }
         // Not before: a thread that sees no process yet may end again.
         look_after(slot);
         Ok(())

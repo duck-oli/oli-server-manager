@@ -3,19 +3,13 @@
 //! The server comes first: whatever could keep it from starting, or show in its
 //! console, means that it starts without.
 
-use std::io;
 use std::path::Path;
-use std::time::Duration;
 
 use super::args::{arg_files, exclude_agents, launch_args, split_args};
-use super::process::{Process, time};
-use crate::java::starts_with;
+use crate::java::{arg_file_words, starts_with};
 use crate::model::{JavaChoice, Server, ServerConfig};
-use crate::net_agent::{NetAgent, NoNet, agent_folder, hold_shared, shared_folder};
+use crate::net_agent::{NetAgent, NoNet, agent_folder, clean, hold_shared, shared_folder};
 use crate::paths::Paths;
-
-/// How much later than a folder of its own a process may seem to have started.
-const CLOCK_ERROR: Duration = Duration::from_secs(2);
 
 /// What hears of the network of a server that the Java at `exe` is to run, and the
 /// option that Java needs for it. `Err` if it cannot be measured.
@@ -61,80 +55,102 @@ pub(super) async fn equip(
 
 /// Whether the options of a server, those in files included, do not go with an agent.
 fn excludes_agents(dir: &Path, config: &ServerConfig) -> bool {
-    if exclude_agents(&config.jvm_args) {
+    let mut options = split_args(&config.jvm_args).unwrap_or_default();
+    if exclude_agents(&options) {
         return true;
     }
-    let mut options = split_args(&config.jvm_args).unwrap_or_default();
     options.extend(launch_args(&config.launch).unwrap_or_default());
     arg_files(&options).any(|file| {
         let text = std::fs::read(dir.join(file)).unwrap_or_default();
-        exclude_agents(&String::from_utf8_lossy(&text))
+        // Java does not look into the files that are named in one.
+        exclude_agents(&arg_file_words(&String::from_utf8_lossy(&text)))
     })
-}
-
-/// Removes what the Java of servers that have ended has left in `folder`.
-fn clean(folder: &Path) {
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        // The entry's own type: a link is no folder.
-        if let Some(pid) = name.to_str().and_then(owner)
-            && entry.file_type().is_ok_and(|kind| kind.is_dir())
-            && is_left(pid, &entry)
-            && let Err(error) = std::fs::remove_dir_all(entry.path())
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            tracing::warn!(kind = %error.kind(), "cannot remove what a server left");
-        }
-    }
-}
-
-/// The process a folder is of. Java names it `2026_12_27_13_05_59_<pid>`, sometimes
-/// with one more number.
-fn owner(name: &str) -> Option<u32> {
-    let parts: Vec<&str> = name.split('_').collect();
-    let is_number = |part: &&str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
-    let ours = matches!(parts.len(), 7 | 8) && parts.iter().all(is_number);
-    ours.then(|| parts[6].parse().ok())?
-}
-
-/// Whether the process a folder is of has ended. Another one may have its number now.
-fn is_left(pid: u32, folder: &std::fs::DirEntry) -> bool {
-    match Process::open(pid, false) {
-        Ok(None) => true,
-        Ok(Some(process)) if process.has_ended() => true,
-        Ok(Some(process)) => {
-            let made = folder.metadata().and_then(|meta| meta.created());
-            match (process.started(), made) {
-                (Ok(started), Ok(made)) => time(started) > made + CLOCK_ERROR,
-                _ => false,
-            }
-        }
-        // It cannot be told.
-        Err(_) => false,
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{JavaVendor, LaunchSpec, ServerKind};
+
+    fn excluded(dir: &Path, jvm_args: &str) -> bool {
+        let config = ServerConfig {
+            schema: 1,
+            id: "a".to_string(),
+            name: "a".to_string(),
+            kind: ServerKind::Forge,
+            loader: None,
+            game: "1.21.1".to_string(),
+            build: "7".to_string(),
+            java: JavaChoice::Vendor(JavaVendor::Adoptium),
+            java_major: 21,
+            memory_mb: 512,
+            jvm_args: jvm_args.to_string(),
+            launch: LaunchSpec::ArgFiles {
+                files: vec!["user_jvm_args.txt".to_string()],
+            },
+            color: 0,
+            settings_ready: false,
+        };
+        excludes_agents(dir, &config)
+    }
 
     #[test]
-    fn the_owner_is_in_the_name() {
-        assert_eq!(owner("2026_12_27_01_02_03_4001"), Some(4001));
-        assert_eq!(owner("2026_12_27_01_02_03_4001_12"), Some(4001));
-        for other in [
+    fn options_are_known_by_their_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let excluding = [
+            "-XX:AOTCache=a.aot",
+            "-XX:AOTMode=auto",
+            "-Xshare:auto",
+            "-Xshare:off",
+            "-XX:SharedArchiveFile=a.jsa",
+            "-XX:ArchiveClassesAtExit=a.jsa",
+            "-XX:+AutoCreateSharedArchive",
+            "-XX:+RecordDynamicDumpInfo",
+            "-XX:+RequireSharedSpaces",
+            "--limit-modules java.base",
+            "--limit-modules=java.base",
+        ];
+        let harmless = [
             "",
-            "4001",
-            "2026_12_27_01_02_03_",
-            "2026_12_27_01_02_03",
-            "2026_12_27_01_02_03_4001_1_2",
-            "2026_12_27_01_02_03_99999999999",
-            "2026_12_27_01_02_x_4001",
-        ] {
-            assert_eq!(owner(other), None, "{other}");
+            "-Dnote=SharedArchive",
+            "-Dnote=-Xshare:auto",
+            "-Dcache=C:/-XX:AOTCache/a",
+            "\"-Dnote=see -Xshare:auto and --limit-modules\"",
+            "-XX:HeapDumpPath=C:/SharedArchiveFile=/dump",
+            "-XX:-AutoCreateSharedArchive",
+            "--limit-modules-not=java.base",
+            "-Xshared",
+        ];
+        let file = dir.path().join("user_jvm_args.txt");
+        for (options, expected) in [(&excluding[..], true), (&harmless[..], false)] {
+            for option in options {
+                std::fs::write(&file, "-Da=1").unwrap();
+                assert_eq!(excluded(dir.path(), option), expected, "{option}");
+                std::fs::write(&file, format!("-Da=1\n{option}\n-Db=2")).unwrap();
+                assert_eq!(excluded(dir.path(), ""), expected, "{option} in a file");
+            }
         }
+    }
+
+    #[test]
+    fn argument_files_are_read_as_java_reads_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        write("user_jvm_args.txt", "-Da=1");
+        write(
+            "mine.txt",
+            "# -Xshare:auto\n-Da=1 # --limit-modules java.base",
+        );
+        assert!(!excluded(dir.path(), "@mine.txt"));
+        // Java does not look into a file that a file names.
+        write("inner.txt", "-Xshare:auto");
+        write("mine.txt", "-Da=1\n@inner.txt");
+        assert!(!excluded(dir.path(), "@mine.txt"));
+        assert!(excluded(dir.path(), "@inner.txt"));
+        // Quotes are not part of a word.
+        write("mine.txt", "-Da=1 \"-Xsh\"are:auto");
+        assert!(excluded(dir.path(), "@mine.txt"));
+        assert!(excluded(dir.path(), "\"-Xshare\":auto"));
+        assert!(!excluded(dir.path(), "@missing.txt"));
     }
 }

@@ -24,6 +24,8 @@ pub(crate) const SERVER_FILE: &str = "server.json";
 const LIST_FILE: &str = "servers.json";
 const SETTINGS_FILE: &str = "settings.json";
 const RUN_FILE: &str = "run.json";
+/// The largest `server.json` that is read when a folder is listed.
+pub(crate) const MAX_CONFIG: u64 = 1 << 20;
 /// The key of `ServerConfig::settings_ready` in `server.json`.
 const SETTINGS_READY: &str = "settings_ready";
 
@@ -304,7 +306,8 @@ impl Store {
     /// resolved path. One whose id is listed already, or is that of a server
     /// running from another folder, is a copy: it gets an id of its own, which is
     /// the only case in which the file is written. A folder too long to start in
-    /// is refused, and so is a `server.json` that is a link or too large.
+    /// is refused, and so is a `server.json` that is a link or too large, or would
+    /// be too large once the new id is in it.
     pub fn relist(&self, dir: &Path) -> Result<Server> {
         let _listing = self.listing();
         let dir = simplified(std::fs::canonicalize(dir).map_err(io_error(dir))?);
@@ -329,7 +332,7 @@ impl Store {
         // As it was read, keys of a later version included.
         let mut written: Map<String, Value> = parse_json(&file, &before)?;
         written.insert("id".to_string(), id.into());
-        let after = to_json(&file, &written)?;
+        let after = config_bytes(&file, &written)?;
         let still = |bytes: &[u8]| {
             if crate::import::read_config(&dir)?.as_deref() == Some(bytes) {
                 Ok(())
@@ -493,25 +496,115 @@ impl Store {
 /// Refuses a folder that is listed, lies in a listed one or holds one. `dir` is a
 /// resolved path.
 fn check_folder(entries: &[Entry], dir: &Path) -> Result<()> {
-    let new = Place::of(dir);
-    for entry in entries {
-        let listed = Place::known(&entry.dir);
-        if listed.is(&new) {
-            return Err(Error::AlreadyListed(dir.display().to_string()));
-        }
+    let listed: Vec<&Path> = entries.iter().map(|entry| entry.dir.as_path()).collect();
+    match find_related(dir, &listed, 1, |_, _| true) {
+        None => Ok(()),
+        Some((_, Relation::Same)) => Err(Error::AlreadyListed(dir.display().to_string())),
         // Recycling the outer folder would take the other server with it.
-        if listed.holds(&new) || new.holds(&listed) {
-            return Err(Error::Nested {
-                dir: dir.to_path_buf(),
-                listed: entry.dir.clone(),
-            });
-        }
+        Some((at, _)) => Err(Error::Nested {
+            dir: dir.to_path_buf(),
+            listed: entries[at].dir.clone(),
+        }),
     }
-    Ok(())
 }
 
-/// A folder, as it is told apart from others.
-pub(crate) struct Place {
+#[cfg(test)]
+thread_local! {
+    /// What the disk was asked about folders, on this thread.
+    static ASKED: std::cell::RefCell<Vec<(&'static str, PathBuf)>> = Default::default();
+}
+
+fn real_path(path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(test)]
+    ASKED.with_borrow_mut(|asked| asked.push(("path", path.to_path_buf())));
+    std::fs::canonicalize(path)
+}
+
+fn identity_of(path: &Path) -> Option<Identity> {
+    #[cfg(test)]
+    ASKED.with_borrow_mut(|asked| asked.push(("identity", path.to_path_buf())));
+    identity(path).ok()
+}
+
+/// How another folder stands to the one that is chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Relation {
+    Same,
+    /// It lies in the chosen one.
+    Within,
+    /// The chosen one lies in it.
+    Around,
+}
+
+/// The first of `others` that stands to `chosen` in a way that `counts`.
+///
+/// How all of them are written is compared first, which needs no disk. Only if
+/// that finds none are folders asked where they are and which they are, each
+/// once. `reach` is how many of each of `others` and of the folders above it are
+/// looked for: with 1, one that is gone or away is compared by how it is written.
+///
+/// Two things are accepted. A listed folder on a network that is away holds this
+/// up until Windows gives up, which is rare and loses nothing. And a share of
+/// only a part of a drive can hide that a folder above it holds a listed server.
+pub(crate) fn find_related(
+    chosen: &Path,
+    others: &[&Path],
+    reach: usize,
+    counts: impl Fn(usize, Relation) -> bool,
+) -> Option<(usize, Relation)> {
+    let written = written_key(chosen);
+    let spelled = others.iter().enumerate().find_map(|(at, other)| {
+        let other = written_key(other);
+        let relation = if other == written {
+            Relation::Same
+        } else if other.starts_with(&written) {
+            Relation::Within
+        } else if written.starts_with(&other) {
+            Relation::Around
+        } else {
+            return None;
+        };
+        counts(at, relation).then_some((at, relation))
+    });
+    if spelled.is_some() {
+        return spelled;
+    }
+    let mut disk = Disk::default();
+    let chosen = Place::look(chosen, usize::MAX, &mut disk);
+    others.iter().enumerate().find_map(|(at, other)| {
+        let other = Place::look(other, reach, &mut disk);
+        // One after the other, the cheaper way of nesting first: what comes
+        // after the one that is found is not asked of the disk.
+        [Relation::Same, Relation::Around, Relation::Within]
+            .into_iter()
+            .filter(|&relation| counts(at, relation))
+            .find(|relation| match relation {
+                Relation::Same => chosen.is(&other),
+                Relation::Around => other.holds(&chosen, &mut disk),
+                Relation::Within => chosen.holds(&other, &mut disk),
+            })
+            .map(|relation| (at, relation))
+    })
+}
+
+/// A path as it is written, to be compared.
+fn written_key(dir: &Path) -> Vec<String> {
+    folder_key(&std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()))
+}
+
+/// Which folder is where, as far as the disk was asked.
+#[derive(Default)]
+struct Disk(HashMap<PathBuf, Option<Identity>>);
+
+impl Disk {
+    fn identity(&mut self, path: &Path) -> Option<Identity> {
+        let found = self.0.entry(path.to_path_buf());
+        *found.or_insert_with(|| identity_of(path))
+    }
+}
+
+/// A folder, as the disk knows it.
+struct Place {
     /// As it is written and as it is resolved: the written path can depend on a
     /// junction outside the resolved folder.
     keys: [Vec<String>; 2],
@@ -523,28 +616,17 @@ pub(crate) struct Place {
 }
 
 impl Place {
-    /// A folder that is chosen, or that need not exist yet.
-    pub(crate) fn of(dir: &Path) -> Place {
-        Place::look(dir, usize::MAX)
-    }
-
-    /// A folder that is in a list. One that is gone, or on a drive that is away,
-    /// is asked about once and then compared by how it is written.
-    pub(crate) fn known(dir: &Path) -> Place {
-        Place::look(dir, 1)
-    }
-
     /// `reach` is how many of it and of what is above it are looked for.
-    fn look(dir: &Path, reach: usize) -> Place {
+    fn look(dir: &Path, reach: usize, disk: &mut Disk) -> Place {
         let written = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
         let there = written.ancestors().take(reach).find_map(|folder| {
-            let real = std::fs::canonicalize(folder).ok()?;
+            let real = real_path(folder).ok()?;
             let rest = written.strip_prefix(folder).unwrap_or(Path::new(""));
             Some((real, rest.to_path_buf()))
         });
         let (resolved, id, there) = match there {
             Some((real, rest)) if rest.as_os_str().is_empty() => {
-                (real.clone(), identity(&real).ok(), Some(real))
+                (real.clone(), disk.identity(&real), Some(real))
             }
             Some((real, rest)) => (real.join(rest), None, Some(real)),
             None => (written.clone(), None, None),
@@ -557,13 +639,13 @@ impl Place {
     }
 
     /// Whether both are one folder.
-    pub(crate) fn is(&self, other: &Place) -> bool {
+    fn is(&self, other: &Place) -> bool {
         self.keys.iter().any(|key| other.keys.contains(key))
             || (self.id.is_some() && self.id == other.id)
     }
 
     /// Whether `inner` is this folder or lies in it.
-    pub(crate) fn holds(&self, inner: &Place) -> bool {
+    fn holds(&self, inner: &Place, disk: &mut Disk) -> bool {
         let spelled = inner
             .keys
             .iter()
@@ -573,15 +655,9 @@ impl Place {
                 let folders = inner.there.iter().flat_map(|there| there.ancestors());
                 folders
                     .into_iter()
-                    .any(|folder| identity(folder).is_ok_and(|found| found == wanted))
+                    .any(|folder| disk.identity(folder) == Some(wanted))
             })
     }
-}
-
-/// Whether two folders are the same or one lies in the other.
-pub(crate) fn folders_meet(a: &Path, b: &Path) -> bool {
-    let (a, b) = (Place::known(a), Place::of(b));
-    a.holds(&b) || b.holds(&a)
 }
 
 fn is_ready(server_file: &Map<String, Value>) -> bool {
@@ -729,6 +805,16 @@ pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 
 pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     write_atomic(path, &to_json(path, value)?)
+}
+
+/// The bytes of a `server.json` for a folder that is being listed. Larger than it
+/// is read, it is not written.
+pub(crate) fn config_bytes<T: Serialize>(file: &Path, config: &T) -> Result<Vec<u8>> {
+    let bytes = to_json(file, config)?;
+    if bytes.len() as u64 > MAX_CONFIG {
+        return Err(io_error(file)(ErrorKind::FileTooLarge.into()));
+    }
+    Ok(bytes)
 }
 
 fn to_json<T: Serialize>(path: &Path, value: &T) -> Result<Vec<u8>> {
@@ -1450,6 +1536,7 @@ mod tests {
         if !shared.is_dir() {
             return;
         }
+        let folders_meet = |a: &Path, b: &Path| find_related(b, &[a], 1, |_, _| true).is_some();
         // Folders that are gone or away are in the list too.
         let gone = root.join("gone");
         let unplugged = PathBuf::from(r"Q:\mcsm-test\a");
@@ -1477,6 +1564,88 @@ mod tests {
         assert!(!folders_meet(&dir, &shared.join("other")));
         assert!(!folders_meet(&unplugged, &shared_dir));
         assert!(!folders_meet(&gone, &shared_dir));
+    }
+
+    #[test]
+    fn a_spelling_that_matches_is_found_without_the_disk() {
+        let (tmp, paths) = sandbox();
+        let root = resolved(&tmp);
+        let outer = root.join("outer");
+        std::fs::create_dir_all(outer.join("x")).unwrap();
+        std::fs::create_dir_all(outer.join("y")).unwrap();
+        let text = root.to_str().unwrap();
+        let shared = PathBuf::from(format!(r"\\localhost\{}${}", &text[..1], &text[2..]));
+        if !shared.is_dir() {
+            return;
+        }
+        // The first is only found by asking the disk, the second by its spelling.
+        let other = shared.join("outer").join("x");
+        write_list(&paths, &[("x", &other), ("y", &outer.join("y"))]);
+        let store = Store::open(&paths).unwrap();
+        ASKED.take();
+
+        let found = store.check_folder(&outer);
+
+        assert!(
+            matches!(&found, Err(Error::Nested { listed, .. }) if *listed == outer.join("y")),
+            "{found:?}"
+        );
+        assert_eq!(ASKED.take(), []);
+    }
+
+    #[test]
+    fn one_way_of_nesting_is_enough() {
+        let (tmp, paths) = sandbox();
+        let root = resolved(&tmp);
+        let listed = root.join("p");
+        std::fs::create_dir_all(listed.join("x")).unwrap();
+        let text = root.to_str().unwrap();
+        let shared = PathBuf::from(format!(r"\\localhost\{}${}", &text[..1], &text[2..]));
+        if !shared.is_dir() {
+            return;
+        }
+        write_list(&paths, &[("p", &listed)]);
+        let store = Store::open(&paths).unwrap();
+        ASKED.take();
+
+        let found = store.check_folder(&shared.join("p").join("x"));
+
+        assert!(matches!(found, Err(Error::Nested { .. })), "{found:?}");
+        // That the chosen folder lies in the listed one was enough to know: the
+        // way up from the listed one is not gone.
+        let above = std::fs::canonicalize(&root).unwrap();
+        let asked = ASKED.take();
+        assert!(!asked.contains(&("identity", above)), "{asked:#?}");
+    }
+
+    #[test]
+    fn the_disk_is_asked_once_about_a_folder() {
+        let (tmp, paths) = sandbox();
+        let root = resolved(&tmp);
+        let dirs = ["a", "b", "c", "d"].map(|name| root.join("servers").join(name));
+        for dir in &dirs {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let [a, b, c, chosen] = &dirs;
+        write_list(&paths, &[("a", a), ("b", b), ("c", c)]);
+        let store = Store::open(&paths).unwrap();
+        ASKED.take();
+
+        store.check_folder(chosen).unwrap();
+
+        let asked = ASKED.take();
+        let again: Vec<_> = asked
+            .iter()
+            .enumerate()
+            .filter(|(at, one)| asked[..*at].contains(one))
+            .map(|(_, one)| one)
+            .collect();
+        assert!(
+            again.is_empty(),
+            "{} asked again, such as {:?}",
+            again.len(),
+            again.first()
+        );
     }
 
     /// Writes a server list by hand, as an older or edited one might be.
