@@ -1977,12 +1977,24 @@ async fn players_come_and_go() {
 struct Answering {
     port: u16,
     over: Arc<AtomicBool>,
+    /// Someone has asked.
+    asked: mpsc::Receiver<()>,
+    /// Answers are held back while this is there.
+    hold: Option<mpsc::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Answering {
-    /// `before` runs before each answer.
-    fn at(port: u16, mut before: impl FnMut() + Send + 'static) -> Answering {
+    fn at(port: u16) -> Answering {
+        let mut answering = Answering::held_at(port);
+        answering.answer();
+        answering
+    }
+
+    /// One that holds its answers back until `answer` is called, or it is dropped.
+    fn held_at(port: u16) -> Answering {
+        let (tell, asked) = mpsc::channel();
+        let (hold, held) = mpsc::channel::<()>();
         let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
         let over = Arc::new(AtomicBool::new(false));
         let ends = over.clone();
@@ -1995,7 +2007,9 @@ impl Answering {
                 stream
                     .set_read_timeout(Some(Duration::from_secs(1)))
                     .unwrap();
-                before();
+                let _ = tell.send(());
+                // Nothing is ever sent: this ends when the other end is gone.
+                let _ = held.recv();
                 let json = br#"{"players":{"max":20,"online":4,"sample":[{"name":"z"}]}}"#;
                 let head = [json.len() as u8 + 2, 0, json.len() as u8];
                 let _ = stream.write_all(&[&head, &json[..]].concat());
@@ -2007,14 +2021,26 @@ impl Answering {
         Answering {
             port,
             over,
+            asked,
+            hold: Some(hold),
             thread: Some(thread),
         }
+    }
+
+    fn wait_until_asked(&self) {
+        self.asked.recv_timeout(PATIENCE).unwrap();
+    }
+
+    fn answer(&mut self) {
+        self.hold = None;
     }
 }
 
 impl Drop for Answering {
     fn drop(&mut self) {
         self.over.store(true, Ordering::SeqCst);
+        // First of all, or the thread would never end.
+        self.answer();
         // It waits for someone to come.
         let _ = TcpStream::connect(("127.0.0.1", self.port));
         let ended = self.thread.take().unwrap().join();
@@ -2031,7 +2057,7 @@ async fn an_answer_means_running_when_nothing_else_does() {
     world.add_with("a", "--silent", port);
     world.start("a").await.unwrap();
     // Not the server's own process, so the port alone does not tell.
-    let _answering = Answering::at(port, || {});
+    let _answering = Answering::at(port);
     world
         .until("a", |state| matches!(state, RunState::Running { .. }))
         .await;
@@ -2062,18 +2088,13 @@ async fn an_answer_after_the_end_does_not_count() {
     let dir = world.add_with("a", "--silent", port);
     world.start("a").await.unwrap();
     pid(&dir).await;
-    let (tell, asked) = mpsc::channel();
-    let (go, wait) = mpsc::channel::<()>();
-    let _answering = Answering::at(port, move || {
-        let _ = tell.send(());
-        let _ = wait.recv();
-    });
-    asked.recv_timeout(PATIENCE).unwrap();
+    let mut answering = Answering::held_at(port);
+    answering.wait_until_asked();
     world.supervisor.send("a", "exit 3").unwrap();
     ended.wait();
 
     let before = looks.load(Ordering::SeqCst);
-    drop(go);
+    answering.answer();
     // It looks again once it is done with the answer.
     let start = Instant::now();
     while looks.load(Ordering::SeqCst) == before {
