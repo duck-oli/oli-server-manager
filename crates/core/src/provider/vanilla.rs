@@ -109,6 +109,26 @@ pub async fn mojang_java(f: &dyn Fetch, game: &str) -> Result<u32> {
     Ok(java_of(&file))
 }
 
+/// What installing a version's server takes, and the file that says so.
+struct Server {
+    url: String,
+    java_major: u32,
+    download: Download,
+}
+
+/// `NoBuild` when Mojang has no server for the version.
+async fn server_of(f: &dyn Fetch, entry: Entry) -> Result<Server> {
+    let game = entry.id.clone();
+    let (url, file) = version_file(f, entry).await?;
+    let java_major = java_of(&file);
+    let download = file.downloads.server.ok_or(Error::NoBuild(game))?;
+    Ok(Server {
+        url,
+        java_major,
+        download,
+    })
+}
+
 pub(super) struct Vanilla;
 
 #[async_trait]
@@ -132,8 +152,9 @@ impl Provider for Vanilla {
         } else {
             Channel::Test
         };
+        server_of(f, entry).await?;
         Ok(vec![Build {
-            id: entry.id,
+            id: game.to_string(),
             channel,
             recommended: false,
         }])
@@ -147,12 +168,11 @@ impl Provider for Vanilla {
                 build: build.to_string(),
             });
         }
-        let (url, file) = version_file(f, entry).await?;
-        let java_major = java_of(&file);
-        let server = file
-            .downloads
-            .server
-            .ok_or_else(|| Error::NoBuild(game.to_string()))?;
+        let Server {
+            url,
+            java_major,
+            download: server,
+        } = server_of(f, entry).await?;
         Ok(InstallPlan {
             java_major,
             artifact: Artifact {

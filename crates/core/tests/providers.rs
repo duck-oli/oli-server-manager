@@ -36,7 +36,7 @@ impl FixtureFetch {
         .unwrap();
         for version in manifest["versions"].as_array().unwrap() {
             let id = version["id"].as_str().unwrap();
-            if !["26.4.1-rc-4", "b1.8.1"].contains(&id) {
+            if id != "b1.8.1" {
                 add(
                     version["url"].as_str().unwrap().into(),
                     &format!("mojang_{id}.json"),
@@ -239,10 +239,11 @@ async fn broken_mojang_answers_are_errors() {
 #[tokio::test]
 async fn vanilla_version_without_a_server_jar_has_no_build() {
     let f = FixtureFetch::new().with(URL_26_4_1, r#"{"id":"26.4.1","downloads":{}}"#);
-    let result = provider(ServerKind::Vanilla, None)
-        .plan(&f, "26.4.1", "26.4.1")
-        .await;
-    assert!(matches!(result, Err(Error::NoBuild(_))), "{result:?}");
+    let vanilla = provider(ServerKind::Vanilla, None);
+    let builds = vanilla.builds(&f, "26.4.1").await;
+    assert!(matches!(builds, Err(Error::NoBuild(_))), "{builds:?}");
+    let plan = vanilla.plan(&f, "26.4.1", "26.4.1").await;
+    assert!(matches!(plan, Err(Error::NoBuild(_))), "{plan:?}");
 }
 
 // Paper
@@ -262,6 +263,43 @@ async fn paper_lists_versions_newest_first() {
     for v in &versions {
         let candidate = v.id.contains("-rc") || v.id.contains("-pre");
         assert_eq!(v.stable, !candidate, "{}", v.id);
+    }
+}
+
+#[tokio::test]
+async fn paper_sorts_families_by_number_whatever_order_they_come_in() {
+    let f = FixtureFetch::new().with(
+        PAPER,
+        r#"{"versions":{"1.9":["1.9.4"],"26.3":["26.3","26.3-rc-3"],"1.21":["1.21.11","1.21.9","1.21.10"],"26.4":["26.4.1","26.4"]}}"#,
+    );
+    let paper = provider(ServerKind::Paper, None);
+    let versions = paper.versions(&f).await.unwrap();
+    // Inside a family the publisher's order stays.
+    assert_eq!(
+        ids(&versions),
+        [
+            "26.4.1",
+            "26.4",
+            "26.3",
+            "26.3-rc-3",
+            "1.21.11",
+            "1.21.9",
+            "1.21.10",
+            "1.9.4"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn paper_family_that_is_not_a_number_is_a_bad_answer() {
+    for family in ["beta", "1.21-pre", "26.", ""] {
+        let body = format!(r#"{{"versions":{{"26.4":["26.4.1"],"{family}":["x"]}}}}"#);
+        let f = FixtureFetch::new().with(PAPER, &body);
+        let result = provider(ServerKind::Paper, None).versions(&f).await;
+        assert!(
+            matches!(result, Err(Error::BadAnswer { .. })),
+            "{family:?}: {result:?}"
+        );
     }
 }
 
@@ -600,6 +638,55 @@ async fn arclight_skips_drafts() {
         .await
         .unwrap();
     assert_eq!(build_ids(&builds), ["1"]);
+}
+
+/// A page of releases holding one Forge jar per game version.
+fn arclight_page(games: impl IntoIterator<Item = String>) -> String {
+    let releases: Vec<String> = games
+        .into_iter()
+        .map(|game| {
+            format!(
+                r#"{{"draft":false,"prerelease":false,"assets":[{{"name":"arclight-forge-{game}-1.jar","size":1,"digest":null,"browser_download_url":"https://x/a.jar"}}]}}"#
+            )
+        })
+        .collect();
+    format!("[{}]", releases.join(","))
+}
+
+/// A page as long as GitHub gives.
+fn full_page(major: u32) -> String {
+    arclight_page((0..100).map(|minor| format!("{major}.{minor}")))
+}
+
+#[tokio::test]
+async fn arclight_reads_on_past_a_full_page() {
+    let f = FixtureFetch::new().with(ARCLIGHT, &full_page(30)).with(
+        &format!("{ARCLIGHT}&page=2"),
+        &arclight_page(["1.14".to_string()]),
+    );
+    let forge = arclight(ArclightLoader::Forge);
+    let versions = forge.versions(&f).await.unwrap();
+    assert_eq!(versions.len(), 101);
+    assert_eq!(versions.last().unwrap().id, "1.14");
+    assert_eq!(build_ids(&forge.builds(&f, "1.14").await.unwrap()), ["1"]);
+}
+
+#[tokio::test]
+async fn arclight_stops_after_ten_pages() {
+    let mut f = FixtureFetch::new().with(ARCLIGHT, &full_page(30));
+    for page in 2..=10 {
+        f = f.with(&format!("{ARCLIGHT}&page={page}"), &full_page(30 + page));
+    }
+    // An eleventh page would not be found.
+    let versions = arclight(ArclightLoader::Forge).versions(&f).await.unwrap();
+    assert_eq!(versions.len(), 1000);
+}
+
+#[tokio::test]
+async fn arclight_page_that_fails_is_not_left_out() {
+    let f = FixtureFetch::new().with(ARCLIGHT, &full_page(30));
+    let result = arclight(ArclightLoader::Forge).versions(&f).await;
+    assert!(matches!(result, Err(Error::HttpStatus(404))), "{result:?}");
 }
 
 // The rest

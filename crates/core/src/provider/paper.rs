@@ -1,11 +1,10 @@
 //! Paper, from PaperMC's Fill API.
 
 use std::cmp::Reverse;
-use std::fmt;
+use std::collections::HashMap;
 
 use async_trait::async_trait;
 use serde::Deserialize;
-use serde::de::{Deserializer, MapAccess, Visitor};
 
 use super::{
     Build, Channel, GameVersion, InstallPlan, Method, Provider, bad_answer, checksum, file_name,
@@ -18,35 +17,27 @@ const PROJECT: &str = "https://fill.papermc.io/v3/projects/paper";
 
 #[derive(Deserialize)]
 struct Project {
-    versions: Families,
+    /// Version ids by family, such as `"26.4": [...]`, newest first within a
+    /// family. The order of the families themselves means nothing.
+    versions: HashMap<String, Vec<String>>,
 }
 
-/// Version ids by family, such as `"26.4": [...]`. Families and the ids in them
-/// come newest first, and that order is all there is to sort by.
-struct Families(Vec<String>);
-
-impl<'de> Deserialize<'de> for Families {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Families, D::Error> {
-        struct InOrder;
-
-        impl<'de> Visitor<'de> for InOrder {
-            type Value = Families;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("versions by family")
+/// Every version id, newest family first.
+fn newest_first(project: Project) -> Result<Vec<String>> {
+    let mut families = project
+        .versions
+        .into_iter()
+        .map(|(family, ids)| {
+            let numbers: std::result::Result<Vec<u32>, _> =
+                family.split('.').map(str::parse).collect();
+            match numbers {
+                Ok(numbers) => Ok((numbers, ids)),
+                Err(_) => Err(bad_answer(PROJECT, format!("unknown family {family:?}"))),
             }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Families, A::Error> {
-                let mut ids = Vec::new();
-                while let Some((_, family)) = map.next_entry::<String, Vec<String>>()? {
-                    ids.extend(family);
-                }
-                Ok(Families(ids))
-            }
-        }
-
-        deserializer.deserialize_map(InOrder)
-    }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    families.sort_by(|a, b| b.0.cmp(&a.0));
+    Ok(families.into_iter().flat_map(|(_, ids)| ids).collect())
 }
 
 #[derive(Deserialize)]
@@ -126,13 +117,11 @@ pub(super) struct Paper;
 #[async_trait]
 impl Provider for Paper {
     async fn versions(&self, f: &dyn Fetch) -> Result<Vec<GameVersion>> {
-        let project: Project = get_json(f, PROJECT).await?;
-        if project.versions.0.is_empty() {
+        let ids = newest_first(get_json(f, PROJECT).await?)?;
+        if ids.is_empty() {
             return Err(bad_answer(PROJECT, "no versions"));
         }
-        Ok(project
-            .versions
-            .0
+        Ok(ids
             .into_iter()
             .map(|id| GameVersion {
                 // `-rc` and `-pre` versions.

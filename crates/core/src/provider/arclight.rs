@@ -14,9 +14,12 @@ use crate::http::{Artifact, Fetch, Hash};
 use crate::model::ArclightLoader;
 use crate::{Error, Result};
 
-/// GitHub gives at most 100 releases a page; releases past the newest 100 are
-/// not offered.
+/// The first page of releases; `&page=2` and on follow while a page is full.
 const RELEASES: &str = "https://api.github.com/repos/IzzelAliz/Arclight/releases?per_page=100";
+/// As many releases as GitHub gives in one page, and as `RELEASES` asks for.
+const PER_PAGE: usize = 100;
+/// Where reading stops, however many releases there are.
+const MAX_PAGES: u32 = 10;
 
 #[derive(Deserialize)]
 struct Release {
@@ -63,6 +66,21 @@ fn numbers(game: &str) -> Vec<u32> {
     game.split('.').map(|n| n.parse().unwrap_or(0)).collect()
 }
 
+/// Every release, newest first.
+async fn releases(f: &dyn Fetch) -> Result<Vec<Release>> {
+    let mut releases: Vec<Release> = get_json(f, RELEASES).await?;
+    let mut full = releases.len() == PER_PAGE;
+    for page in 2..=MAX_PAGES {
+        if !full {
+            break;
+        }
+        let next: Vec<Release> = get_json(f, &format!("{RELEASES}&page={page}")).await?;
+        full = next.len() == PER_PAGE;
+        releases.extend(next);
+    }
+    Ok(releases)
+}
+
 pub(super) struct Arclight {
     pub(super) loader: Option<ArclightLoader>,
 }
@@ -71,8 +89,8 @@ impl Arclight {
     /// The loader's jars, newest release first.
     async fn jars(&self, f: &dyn Fetch) -> Result<Vec<Jar>> {
         let loader = self.loader.ok_or(Error::MissingLoader)?;
-        let releases: Vec<Release> = get_json(f, RELEASES).await?;
-        let mut jars: Vec<Jar> = releases
+        let mut jars: Vec<Jar> = releases(f)
+            .await?
             .into_iter()
             .filter(|release| !release.draft)
             .flat_map(|release| {
