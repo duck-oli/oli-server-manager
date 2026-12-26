@@ -4,21 +4,14 @@
 //! server does. Each entry keeps its original bytes until its value changes,
 //! or until a save would change how those bytes are read.
 
-use std::collections::{BTreeMap, HashSet};
-use std::io::ErrorKind;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
 
-use crate::store::stage;
-use crate::{Error, Result};
+use super::{read_file, rewrite};
+use crate::Result;
 
 const FILE: &str = "server.properties";
-const BACKUP: &str = "server.properties.bak";
 const BOM: &[u8] = b"\xEF\xBB\xBF";
-/// How often a save starts over because the file changed under it.
-const ATTEMPTS: usize = 5;
-/// Saves take turns, so that none writes over what another has just saved.
-static SAVING: Mutex<()> = Mutex::new(());
 /// What a server without the file is shown, and starts from.
 const DEFAULTS: &[u8] = b"server-port=25565\r\n\
 motd=A Minecraft Server\r\n\
@@ -86,6 +79,38 @@ impl Properties {
         self.entries()
             .map(|entry| entry.key.as_str())
             .filter(move |key| seen.insert(*key))
+    }
+
+    /// Every key once, with its value and the comment lines directly above it.
+    /// A comment at the top of the file is its header, not an entry's.
+    pub(super) fn documented(&self) -> Vec<(&str, &str, Vec<String>)> {
+        let mut found: Vec<(&str, &str, Vec<String>)> = Vec::new();
+        let mut places = HashMap::new();
+        let mut comments = Vec::new();
+        let mut header = true;
+        for line in &self.lines {
+            let text = String::from_utf8_lossy(&line.raw[line.skipped..]);
+            let Some(entry) = &line.entry else {
+                if text.trim().is_empty() {
+                    comments.clear();
+                    header = false;
+                } else {
+                    comments.push(text.into_owned());
+                }
+                continue;
+            };
+            let above = std::mem::take(&mut comments);
+            let above = if header { Vec::new() } else { above };
+            header = false;
+            // The last line of a key is the one that counts.
+            let at = *places.entry(entry.key.as_str()).or_insert(found.len());
+            if at == found.len() {
+                found.push((&entry.key, &entry.value, above));
+            } else {
+                found[at] = (&entry.key, &entry.value, above);
+            }
+        }
+        found
     }
 
     /// Changes one value. A new key is added at the end.
@@ -354,21 +379,9 @@ fn escape(text: &str, is_key: bool) -> String {
     escaped
 }
 
-/// `None` when the file does not exist.
-fn read(path: &Path) -> Result<Option<Vec<u8>>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(Error::Io {
-            path: path.to_path_buf(),
-            source,
-        }),
-    }
-}
-
 /// Reads a server's settings. Without a file this is the basic entries.
 pub fn load(server_dir: &Path) -> Result<Properties> {
-    let bytes = read(&server_dir.join(FILE))?;
+    let bytes = read_file(&server_dir.join(FILE))?;
     Ok(Properties::parse(bytes.as_deref().unwrap_or(DEFAULTS)))
 }
 
@@ -384,50 +397,28 @@ pub fn save_changes(server_dir: &Path, changes: &BTreeMap<String, String>) -> Re
 fn save_with(
     server_dir: &Path,
     changes: &BTreeMap<String, String>,
-    mut before_replace: impl FnMut(),
+    before_replace: impl FnMut(),
 ) -> Result<Properties> {
-    // Nothing is left half done when a holder panics, so poison is ignored.
-    let _turn = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
-    let file = server_dir.join(FILE);
-    let backup = server_dir.join(BACKUP);
-    for _ in 0..ATTEMPTS {
-        let before = read(&file)?;
-        let mut properties = Properties::parse(before.as_deref().unwrap_or(DEFAULTS));
-        for (key, value) in changes {
-            properties.set(key, value);
-        }
-        let after = properties.to_bytes();
-        if before.as_ref() == Some(&after) {
-            return Ok(properties);
-        }
-        let replacement = stage(&file, &after)?;
-        let previous = match &before {
-            Some(bytes) => Some(stage(&backup, bytes)?),
-            None => None,
-        };
-        before_replace();
-        // A program that writes in the instant between this read and the
-        // replacement is still overwritten. That window is microseconds.
-        if read(&file)? != before {
-            continue;
-        }
-        replacement.persist(&file).map_err(|error| Error::Io {
-            path: file.clone(),
-            source: error.error,
-        })?;
-        // The changes are saved by now. If the backup cannot be put in place,
-        // the older one stays.
-        if let Some(previous) = previous {
-            let _ = previous.persist(&backup);
-        }
-        return Ok(properties);
-    }
-    Err(Error::ChangedOnDisk(file))
+    rewrite(
+        &server_dir.join(FILE),
+        |before| {
+            let mut properties = Properties::parse(before.unwrap_or(DEFAULTS));
+            for (key, value) in changes {
+                properties.set(key, value);
+            }
+            let after = properties.to_bytes();
+            Ok((properties, after))
+        },
+        before_replace,
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::ATTEMPTS;
     use super::*;
+
+    const BACKUP: &str = "server.properties.bak";
 
     fn changes(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
