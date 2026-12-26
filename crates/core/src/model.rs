@@ -71,8 +71,9 @@ pub struct ServerConfig {
     pub launch: LaunchSpec,
     pub color: u8,
     /// Set by a list of settings that was made at the install, by the server or
-    /// by the Vanilla server of its version, or by the server's first ready
-    /// line. It says nothing of how long `server.properties` is.
+    /// by the Vanilla server of its version, or when the server first got ready:
+    /// by its ready line, by listening at its port or by answering there. It says
+    /// nothing of how long `server.properties` is.
     #[serde(default)]
     pub settings_ready: bool,
 }

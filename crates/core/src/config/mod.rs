@@ -761,12 +761,13 @@ fn toml_files(folder: &Path) -> Vec<String> {
 /// The world folder `server.properties` names, if it is inside the server's.
 pub(crate) fn world(server_dir: &Path) -> Option<String> {
     let properties = load(server_dir).ok();
-    let name = properties
-        .as_ref()
-        .and_then(|properties| properties.get("level-name"))
-        .filter(|name| !name.is_empty())
-        .unwrap_or("world");
-    world_path(name)
+    world_path(properties.as_ref().map_or("world", level_name))
+}
+
+/// The name of the world in `server.properties`, or the one the game takes.
+pub(crate) fn level_name(properties: &Properties) -> &str {
+    let name = properties.get("level-name");
+    name.filter(|name| !name.is_empty()).unwrap_or("world")
 }
 
 /// `name` as a place below the server folder, or `None` if it would leave it.

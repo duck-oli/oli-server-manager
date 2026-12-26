@@ -194,6 +194,13 @@ impl Store {
         entries.into_iter().map(load).collect()
     }
 
+    /// The folder of a listed server.
+    pub(crate) fn dir(&self, id: &str) -> Option<PathBuf> {
+        let state = self.lock();
+        let entry = state.entries.iter().find(|entry| entry.id == id)?;
+        Some(entry.dir.clone())
+    }
+
     /// Writes `server.json` into `dir` and lists the folder under its resolved
     /// path. A folder that has a `server.json`, or that overlaps a listed one,
     /// is refused. A failed call leaves the disk as it was.

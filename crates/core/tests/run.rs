@@ -1,6 +1,7 @@
 //! Running servers. In place of Java runs `examples/fake_server.rs`: no real
 //! server is ever started.
 
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,6 +14,7 @@ use mcsm_core::config::discover;
 use mcsm_core::http::Http;
 use mcsm_core::java::JavaStore;
 use mcsm_core::jobs::Jobs;
+use mcsm_core::metrics::{FolderSize, MarkKind, Overview};
 use mcsm_core::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
 use mcsm_core::run::{
@@ -66,8 +68,6 @@ fn free_port() -> u16 {
     }
 }
 
-type OnStep = Arc<dyn Fn(Step) + Send + Sync>;
-
 /// Something that is held until this is opened or dropped.
 struct Gate {
     reached: mpsc::Receiver<()>,
@@ -100,11 +100,19 @@ impl World {
     }
 
     async fn with_stop_limit(stop_limit: Duration) -> World {
-        World::with(stop_limit, Arc::new(|_| {})).await
+        World::with(Options {
+            stop_limit,
+            ..options()
+        })
+        .await
     }
 
     /// A world whose first server to come to `step` is held there.
     async fn held_at(step: Step) -> (World, Gate) {
+        World::held_with(step, options()).await
+    }
+
+    async fn held_with(step: Step, options: Options) -> (World, Gate) {
         let (tell, reached) = mpsc::channel();
         let (open, opened) = mpsc::channel::<()>();
         let once = Mutex::new(Some((tell, opened)));
@@ -117,11 +125,13 @@ impl World {
                 let _ = opened.recv();
             }
         };
-        let world = World::with(PATIENCE, Arc::new(on_step)).await;
+        let on_step = Arc::new(on_step);
+        let world = World::with(Options { on_step, ..options }).await;
         (world, Gate { reached, open })
     }
 
-    async fn with(stop_limit: Duration, on_step: OnStep) -> World {
+    /// The free memory is the world's own in any case.
+    async fn with(options: Options) -> World {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
         let server = MockServer::start().await;
@@ -146,7 +156,7 @@ impl World {
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(exe, fake_server()).unwrap();
         let free_mb = Arc::new(AtomicU32::new(64_000));
-        let supervisor = supervisor(&ctx, stop_limit, &free_mb, on_step);
+        let supervisor = supervisor(&ctx, &free_mb, options);
         World {
             http: server,
             ctx,
@@ -230,10 +240,26 @@ impl World {
         tokio::time::timeout(PATIENCE, waiting).await.unwrap()
     }
 
+    /// Waits until a server looks like this.
+    async fn seen(&self, id: &str, done: impl FnMut(&Overview) -> bool) -> Overview {
+        let mut overview = self.supervisor.overview(id);
+        let last = overview.clone();
+        match tokio::time::timeout(PATIENCE, overview.wait_for(done)).await {
+            Ok(found) => found.unwrap().clone(),
+            Err(_) => panic!("still {:?}", *last.borrow()),
+        }
+    }
+
+    /// Has a server write this to its log.
+    fn log(&self, id: &str, text: &str) {
+        let line = format!("echo [12:00:00] [Server thread/INFO]: {text}");
+        self.supervisor.send(id, &line).unwrap();
+    }
+
     /// As if the app had died: nothing knows of its servers but the files.
     fn start_app_anew(&mut self) {
         self.ctx.store = Arc::new(Store::open(&self.paths).unwrap());
-        self.supervisor = supervisor(&self.ctx, PATIENCE, &self.free_mb, Arc::new(|_| {}));
+        self.supervisor = supervisor(&self.ctx, &self.free_mb, options());
     }
 
     fn run_json(&self) -> PathBuf {
@@ -261,17 +287,28 @@ impl Drop for World {
     }
 }
 
-fn supervisor(
-    ctx: &CoreCtx,
-    stop_limit: Duration,
-    free_mb: &Arc<AtomicU32>,
-    on_step: OnStep,
-) -> Arc<Supervisor> {
+fn options() -> Options {
+    Options {
+        stop_limit: PATIENCE,
+        ..Options::default()
+    }
+}
+
+/// Looks often, and counts only when told to.
+fn quick() -> Options {
+    Options {
+        look_interval: Duration::from_millis(20),
+        count_interval: 20 * PATIENCE,
+        free_disk: Arc::new(|_| Some(7)),
+        ..options()
+    }
+}
+
+fn supervisor(ctx: &CoreCtx, free_mb: &Arc<AtomicU32>, options: Options) -> Arc<Supervisor> {
     let free_mb = free_mb.clone();
     let options = Options {
-        stop_limit,
         free_memory_mb: Arc::new(move || Some(free_mb.load(Ordering::SeqCst))),
-        on_step,
+        ..options
     };
     Supervisor::with_options(ctx.clone(), options)
 }
@@ -1748,7 +1785,14 @@ async fn an_orphan_that_ends_meanwhile_is_ended() {
             }
         }
     };
-    let new = supervisor(&world.ctx, PATIENCE, &world.free_mb, Arc::new(end_it));
+    let new = supervisor(
+        &world.ctx,
+        &world.free_mb,
+        Options {
+            on_step: Arc::new(end_it),
+            ..options()
+        },
+    );
     world.supervisor = new;
     let orphan = world.supervisor.orphans().remove(0);
     world.supervisor.kill_orphan(&orphan).unwrap();
@@ -1877,4 +1921,359 @@ async fn ready_event_that_cannot_be_written_does_not_stop_the_server() {
         .await;
 
     assert_eq!(std::fs::read(dir.join("server.json")).unwrap(), b"{");
+}
+
+// ---- What there is to see of a server
+
+#[tokio::test]
+async fn players_come_and_go() {
+    let world = World::with(quick()).await;
+    let dir = world.add("a", "");
+    std::fs::write(
+        dir.join("server.properties"),
+        format!(
+            "server-ip=127.0.0.1\nserver-port={}\nmax-players=9",
+            free_port()
+        ),
+    )
+    .unwrap();
+    world.run("a").await;
+    for line in [
+        "c left the game",
+        "a joined the game",
+        "<a> x joined the game",
+        "b joined the game",
+        "a joined the game",
+    ] {
+        world.log("a", line);
+    }
+    let seen = world.seen("a", |now| now.players.names.len() == 2).await;
+    assert_eq!(seen.players.names, ["a", "b"]);
+    // Without an answer of the server the names are counted.
+    assert_eq!((seen.players.online, seen.players.max), (2, 9));
+    world.log("a", "a left the game");
+    let seen = world.seen("a", |now| now.players.names == ["b"]).await;
+    assert_eq!(seen.players.online, 1);
+
+    world.supervisor.stop("a").await.unwrap();
+
+    let overview = world.supervisor.overview("a").borrow().clone();
+    assert_eq!(overview.players, Default::default());
+    assert_eq!(overview.usage, None);
+    // They were there, and that stays.
+    let joined: Vec<MarkKind> = overview.marks.into_iter().map(|mark| mark.kind).collect();
+    let expected = ["a", "b", "a"].map(|name| MarkKind::Joined(name.to_string()));
+    assert_eq!(joined, expected);
+}
+
+/// Answers whoever asks at `port` that four of 20 players are there.
+fn answer_at(port: u16) {
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let json = br#"{"players":{"max":20,"online":4,"sample":[{"name":"z"}]}}"#;
+            let head = [json.len() as u8 + 2, 0, json.len() as u8];
+            let _ = stream.write_all(&[&head, &json[..]].concat());
+            // Until it has read that and goes.
+            let _ = stream.read_to_end(&mut Vec::new());
+        }
+    });
+}
+
+#[tokio::test]
+async fn an_answer_means_running_when_nothing_else_does() {
+    let world = World::with(quick()).await;
+    let port = free_port();
+    world.add_with("a", "--silent", port);
+    world.start("a").await.unwrap();
+    // Not the server's own process, so the port alone does not tell.
+    answer_at(port);
+    world
+        .until("a", |state| matches!(state, RunState::Running { .. }))
+        .await;
+    assert!(listed(&world, "a").settings_ready);
+    let seen = world.seen("a", |now| now.players.online == 4).await;
+    assert_eq!(seen.players.max, 20);
+    assert_eq!(seen.players.names, ["z"]);
+
+    world.supervisor.stop("a").await.unwrap();
+    let players = world.supervisor.overview("a").borrow().players.clone();
+    assert_eq!(players, Default::default());
+}
+
+#[tokio::test]
+async fn usage_is_measured_while_it_runs() {
+    let world = World::with(quick()).await;
+    world.add("a", "");
+    // Also when no one looks.
+    world.run("a").await;
+    let seen = world.seen("a", |now| now.usage.is_some()).await;
+    let usage = seen.usage.unwrap();
+    assert!((0.0..=100.0).contains(&usage.cpu), "{usage:?}");
+    assert!((1..1000).contains(&usage.memory_mb), "{usage:?}");
+    assert_eq!(usage.net, None);
+    // The minute may just have passed.
+    let last = |now: &Overview| now.history[59].or(now.history[58]);
+    assert!(last(&seen).is_some());
+
+    world.supervisor.stop("a").await.unwrap();
+    let after = world.supervisor.overview("a").borrow().clone();
+    assert_eq!(after.usage, None);
+    assert!(after.history.iter().any(Option::is_some));
+
+    world.start("a").await.unwrap();
+    let again = world.supervisor.overview("a").borrow().clone();
+    assert!(again.history.iter().any(Option::is_some));
+}
+
+#[tokio::test]
+async fn a_crash_is_marked() {
+    let world = World::with(quick()).await;
+    world.add("a", "--crash 1");
+    world.start("a").await.unwrap();
+    world
+        .until("a", |state| matches!(state, RunState::Crashed { .. }))
+        .await;
+    // By then it is there.
+    let marks = world.supervisor.overview("a").borrow().marks.clone();
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0].kind, MarkKind::Crashed);
+
+    world.add("b", "");
+    world.run("b").await;
+    world.supervisor.kill("b").unwrap();
+    world.until("b", |state| *state == RunState::Stopped).await;
+    assert_eq!(world.supervisor.overview("b").borrow().marks, []);
+}
+
+#[tokio::test]
+async fn a_look_that_hangs_holds_up_no_other_server() {
+    let (held, hold) = mpsc::channel::<()>();
+    let hold = Mutex::new(hold);
+    let free_disk = move |dir: &Path| {
+        if dir.ends_with("a") {
+            // Until the end of the test.
+            let _ = hold.lock().unwrap().recv();
+        }
+        Some(7)
+    };
+    let world = World::with(Options {
+        free_disk: Arc::new(free_disk),
+        ..quick()
+    })
+    .await;
+    let port = free_port();
+    // One hangs with its drive, and one listens and never answers.
+    world.add("a", "");
+    world.add_with("b", &format!("--port {port}"), port);
+    world.add("c", "");
+    for id in ["a", "b", "c"] {
+        world.run(id).await;
+    }
+    for id in ["b", "c"] {
+        world.seen(id, |now| now.usage.is_some()).await;
+    }
+    // It can be used all the same.
+    world.log("a", "x joined the game");
+    world.seen("a", |now| now.players.online == 1).await;
+    let stopping = world.supervisor.stop("a");
+    tokio::time::timeout(PATIENCE, stopping)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(held);
+}
+
+fn sized(other: u64, logs: u64) -> impl FnMut(&Overview) -> bool {
+    move |now| (now.space.folder.other, now.space.folder.logs) == (other, logs)
+}
+
+/// Puts files of a known size in place of all that is there.
+fn fill(dir: &Path, other: usize) {
+    let settings = "level-name=maps/seoul\n";
+    std::fs::write(dir.join("server.properties"), settings).unwrap();
+    let known: u64 = ["server.properties", "eula.txt", "server.json"]
+        .iter()
+        .map(|name| dir.join(name).metadata().unwrap().len())
+        .sum();
+    std::fs::write(dir.join("rest"), vec![0; other - known as usize]).unwrap();
+}
+
+#[tokio::test]
+async fn a_stopped_server_has_its_space() {
+    let world = World::with(quick()).await;
+    world.free_mb.store(5, Ordering::SeqCst);
+    let dir = world.add("a", "");
+    fill(&dir, 10_000);
+    std::fs::create_dir_all(dir.join("maps/seoul")).unwrap();
+    std::fs::write(dir.join("maps/seoul/level.dat"), "123").unwrap();
+
+    let seen = world
+        .seen("a", |now| {
+            now.space.folder.other != 0 && now.space.drive_free != 0
+        })
+        .await;
+
+    let folder = FolderSize {
+        world: 3,
+        other: 10_000,
+        ..FolderSize::default()
+    };
+    assert_eq!(seen.space.folder, folder);
+    assert_eq!(seen.space.drive_free, 7);
+    assert_eq!(seen.space.pc_memory_free_mb, 5);
+    // It is looked at again.
+    world.free_mb.store(6, Ordering::SeqCst);
+    world
+        .seen("a", |now| now.space.pc_memory_free_mb == 6)
+        .await;
+    // One that is not listed has nothing.
+    world.supervisor.recount("none");
+    assert_eq!(
+        world.supervisor.overview("none").borrow().space.folder,
+        FolderSize::default()
+    );
+}
+
+#[tokio::test]
+async fn the_last_size_stays_while_it_is_counted_again() {
+    let (tell, counting) = mpsc::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    let gate = Mutex::new((tell, wait));
+    let on_step = move |step| {
+        if step == Step::Counting {
+            let gate = gate.lock().unwrap();
+            let _ = gate.0.send(());
+            let _ = gate.1.recv();
+        }
+    };
+    let world = World::with(Options {
+        on_step: Arc::new(on_step),
+        ..quick()
+    })
+    .await;
+    let dir = world.add("a", "");
+    fill(&dir, 10_000);
+    fill(&world.add("b", ""), 20_000);
+    world.supervisor.overview("a");
+    world.supervisor.overview("b");
+    counting.recv_timeout(PATIENCE).unwrap();
+    // One after the other.
+    assert!(counting.recv_timeout(Duration::from_millis(200)).is_err());
+    go.send(()).unwrap();
+    world.seen("a", sized(10_000, 0)).await;
+    counting.recv_timeout(PATIENCE).unwrap();
+    go.send(()).unwrap();
+    world.seen("b", sized(20_000, 0)).await;
+
+    std::fs::create_dir(dir.join("logs")).unwrap();
+    std::fs::write(dir.join("logs/latest.log"), "12").unwrap();
+    // Asking for it another time does not count.
+    world.supervisor.overview("a");
+    assert!(counting.recv_timeout(Duration::from_millis(200)).is_err());
+    world.supervisor.recount("a");
+    counting.recv_timeout(PATIENCE).unwrap();
+    assert!(sized(10_000, 0)(&world.supervisor.overview("a").borrow()));
+    // What changes from now on is not missed either.
+    world.supervisor.recount("a");
+    go.send(()).unwrap();
+    world.seen("a", sized(10_000, 2)).await;
+    counting.recv_timeout(PATIENCE).unwrap();
+    go.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn a_running_server_is_counted_again_and_again() {
+    let world = World::with(Options {
+        count_interval: Duration::from_millis(50),
+        ..quick()
+    })
+    .await;
+    let dir = world.add("a", "");
+    world.run("a").await;
+    world.seen("a", |now| now.space.folder.other != 0).await;
+    std::fs::create_dir(dir.join("logs")).unwrap();
+    std::fs::write(dir.join("logs/latest.log"), "12").unwrap();
+    world.seen("a", |now| now.space.folder.logs == 2).await;
+}
+
+#[tokio::test]
+async fn nothing_looks_or_counts_without_the_supervisor() {
+    // The threads hold what they were given.
+    let held = Arc::new(());
+    let seen = Arc::downgrade(&held);
+    let options = Options {
+        free_disk: Arc::new(move |_| {
+            let _ = &held;
+            Some(7)
+        }),
+        ..quick()
+    };
+    let (mut world, gate) = World::held_with(Step::Counting, options).await;
+    world.add("a", "");
+    world.supervisor.overview("a");
+    gate.wait();
+    // Lets go of the supervisor.
+    world.start_app_anew();
+    assert!(seen.upgrade().is_some());
+    gate.open();
+    let start = Instant::now();
+    while seen.upgrade().is_some() {
+        assert!(start.elapsed() < PATIENCE, "a thread is left");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn watchers_are_told_of_changes_only() {
+    let looks = Arc::new(AtomicU32::new(0));
+    let looked = looks.clone();
+    let world = World::with(Options {
+        free_disk: Arc::new(move |_| {
+            looked.fetch_add(1, Ordering::SeqCst);
+            Some(7)
+        }),
+        ..quick()
+    })
+    .await;
+    world.add("a", "");
+    let settled = |now: &Overview| now.space.folder.other != 0 && now.space.drive_free != 0;
+    world.seen("a", settled).await;
+    let mut overview = world.supervisor.overview("a");
+    overview.mark_unchanged();
+    let first = looks.load(Ordering::SeqCst);
+    let start = Instant::now();
+    while looks.load(Ordering::SeqCst) < first + 10 {
+        assert!(start.elapsed() < PATIENCE);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!overview.has_changed().unwrap());
+    world.free_mb.store(5, Ordering::SeqCst);
+    let told = tokio::time::timeout(PATIENCE, overview.changed()).await;
+    told.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn the_world_is_the_one_it_was_started_with() {
+    let world = World::new().await;
+    let dir = world.add("a", "");
+    let name = |name: &str| {
+        let port = free_port();
+        let text = format!("server-ip=127.0.0.1\nserver-port={port}\n{name}");
+        std::fs::write(dir.join("server.properties"), text).unwrap();
+    };
+    assert_eq!(world.supervisor.world("a"), None);
+    name("level-name=maps/서울");
+    world.start("a").await.unwrap();
+    name("level-name=other");
+    assert_eq!(world.supervisor.world("a").unwrap(), "maps/서울");
+    world.supervisor.stop("a").await.unwrap();
+    assert_eq!(world.supervisor.world("a"), None);
+    for empty in ["", "level-name="] {
+        name(empty);
+        world.start("a").await.unwrap();
+        assert_eq!(world.supervisor.world("a").unwrap(), "world");
+        world.supervisor.stop("a").await.unwrap();
+    }
 }

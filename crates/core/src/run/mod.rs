@@ -6,14 +6,15 @@
 mod args;
 mod commands;
 mod console;
+mod log;
+mod meter;
 mod preflight;
 mod process;
 mod slot;
 
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -23,20 +24,25 @@ use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::java::{JavaNeed, own_environment, resolve};
+use crate::metrics::{self, Overview};
 use crate::model::{JavaChoice, Server};
 use crate::{CoreCtx, Error, Result};
 
-use preflight::{Inspected, can_start_in, inspect, is_free};
+use preflight::{AtStart, Inspected, can_start_in, inspect, is_free};
 use process::{Process, time, warn};
 use slot::{Claim, Preparation, Shared, Slot};
 
 pub(crate) use args::{base_options, launch_args};
 pub use args::{command_line, split_args};
-pub use console::{ConsoleLine, Level};
+pub use console::ConsoleLine;
+pub(crate) use log::is_name;
+pub use log::{Level, LogEvent, decode_line, event_of, level_of};
 pub use preflight::Problem;
 pub(crate) use process::Records;
 
 const STOP_LIMIT: Duration = Duration::from_secs(60);
+const LOOK_INTERVAL: Duration = Duration::from_secs(10);
+const COUNT_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// How long a process that was ended from outside is waited for.
 const KILL_LIMIT: Duration = Duration::from_secs(5);
 
@@ -82,6 +88,10 @@ pub struct Orphan {
     pub started: SystemTime,
 }
 
+/// Tells what may still be written on the drive of a folder, `None` if that cannot
+/// be told.
+pub type FreeDisk = dyn Fn(&Path) -> Option<u64> + Send + Sync;
+
 /// What tests replace.
 #[derive(Clone)]
 pub struct Options {
@@ -89,6 +99,11 @@ pub struct Options {
     pub stop_limit: Duration,
     /// The free memory of the PC in MB, `None` if it cannot be told.
     pub free_memory_mb: Arc<dyn Fn() -> Option<u32> + Send + Sync>,
+    /// How often it is looked at what a server uses and who is there.
+    pub look_interval: Duration,
+    /// How often the folder of a server that runs is counted.
+    pub count_interval: Duration,
+    pub free_disk: Arc<FreeDisk>,
     /// Called at each step, which goes on when this returns.
     pub on_step: Arc<dyn Fn(Step) + Send + Sync>,
 }
@@ -106,6 +121,8 @@ pub enum Step {
     InputClosed,
     /// The process has ended, and the state does not say so yet.
     Ended,
+    /// The folder of a server is about to be counted.
+    Counting,
 }
 
 impl Default for Options {
@@ -113,6 +130,9 @@ impl Default for Options {
         Options {
             stop_limit: STOP_LIMIT,
             free_memory_mb: Arc::new(preflight::free_memory_mb),
+            look_interval: LOOK_INTERVAL,
+            count_interval: COUNT_INTERVAL,
+            free_disk: Arc::new(metrics::drive_free),
             on_step: Arc::new(|_| {}),
         }
     }
@@ -123,7 +143,6 @@ impl Default for Options {
 /// One supervisor has all servers of the app, whose record it alone writes.
 pub struct Supervisor {
     ctx: CoreCtx,
-    free_memory_mb: Arc<dyn Fn() -> Option<u32> + Send + Sync>,
     shared: Arc<Shared>,
     slots: Mutex<HashMap<String, Arc<Slot>>>,
 }
@@ -137,13 +156,7 @@ impl Supervisor {
         let store = ctx.store.clone();
         Arc::new(Supervisor {
             ctx,
-            free_memory_mb: options.free_memory_mb,
-            shared: Arc::new(Shared::new(
-                store.records(),
-                options.stop_limit,
-                store,
-                options.on_step,
-            )),
+            shared: Arc::new(Shared::new(store, options)),
             slots: Mutex::default(),
         })
     }
@@ -157,11 +170,11 @@ impl Supervisor {
         (self.shared.on_step)(Step::Preparing);
         let server = preparation.reserve(&self.ctx.store)?;
         let cancel = preparation.cancel.clone();
-        let (command, address) = cancel
+        let (command, settings) = cancel
             .run_until_cancelled(self.prepare(&server, ignore_low_memory, &cancel))
             .await
             .ok_or(Error::Cancelled)??;
-        preparation.launch(command, &server.dir, address, ignore_low_memory)?;
+        preparation.launch(command, &server.dir, settings, ignore_low_memory)?;
         Ok(())
     }
 
@@ -215,6 +228,30 @@ impl Supervisor {
     /// not keep up with them gets `Lagged` and can call this again.
     pub fn console(&self, id: &str) -> (Vec<ConsoleLine>, broadcast::Receiver<ConsoleLine>) {
         self.slot(id).console.read()
+    }
+
+    /// What a server uses, its last hour, its room and who is there, now and from
+    /// now on. Watchers are told only when something is different.
+    ///
+    /// The folder is counted when this is first called for a server, and while it
+    /// runs every few minutes. Until that is done its size is zero.
+    ///
+    /// As with `state`, what `borrow` gives must be let go before anything of the
+    /// supervisor is called.
+    pub fn overview(&self, id: &str) -> watch::Receiver<Overview> {
+        meter::overview(&self.slot(id))
+    }
+
+    /// Lets the folder of a server be counted again, after something in it was
+    /// changed. Returns at once.
+    pub fn recount(&self, id: &str) {
+        meter::count(&self.slot(id));
+    }
+
+    /// The `level-name` a running server was started with. The settings can name
+    /// another world by now. `None` if it does not run.
+    pub fn world(&self, id: &str) -> Option<String> {
+        self.slot(id).meter.world()
     }
 
     /// The ids of the servers that have a process, sorted.
@@ -314,20 +351,20 @@ impl Supervisor {
             .clone()
     }
 
-    /// Checks a server and gets its Java. Gives what starts it and where it will
-    /// listen.
+    /// Checks a server and gets its Java. Gives what starts it and the settings it
+    /// starts with.
     async fn prepare(
         &self,
         server: &Server,
         ignore_low_memory: bool,
         cancel: &CancellationToken,
-    ) -> Result<(Command, Option<SocketAddr>), StartError> {
+    ) -> Result<(Command, AtStart), StartError> {
         let config = &server.config;
         if !can_start_in(&server.dir) {
             return Err(Error::PathTooLong(server.dir.clone()).into());
         }
         let args = command_line(config, None)?;
-        let mut address = self.check(server, ignore_low_memory).await?;
+        let mut settings = self.check(server, ignore_low_memory).await?;
 
         let default = self.ctx.store.settings().java_vendor;
         let exe = match (
@@ -346,7 +383,7 @@ impl Supervisor {
                             .ensure(http, vendor, major, JavaNeed::Run, &|_, _| {}, cancel)
                             .await?;
                         // Much can have changed since.
-                        address = self.check(server, ignore_low_memory).await?;
+                        settings = self.check(server, ignore_low_memory).await?;
                         java.exe
                     }
                 }
@@ -355,22 +392,18 @@ impl Supervisor {
         let mut command = Command::new(&exe);
         own_environment(&mut command, &exe);
         command.args(args);
-        Ok((command, address))
+        Ok((command, settings))
     }
 
     /// Finds everything that is in the way of a start, and keeps the port from the
-    /// other servers. Gives where the server will listen.
-    async fn check(
-        &self,
-        server: &Server,
-        ignore_low_memory: bool,
-    ) -> Result<Option<SocketAddr>, StartError> {
+    /// other servers. Gives the settings the server will start with.
+    async fn check(&self, server: &Server, ignore_low_memory: bool) -> Result<AtStart, StartError> {
         let config = &server.config;
         let looked_at = server.clone();
         let inspected = tokio::task::spawn_blocking(move || inspect(&looked_at)).await;
         let Inspected {
             mut problems,
-            address,
+            settings,
         } = inspected.map_err(|error| Error::Io {
             path: PathBuf::new(),
             source: io::Error::other(error),
@@ -378,7 +411,7 @@ impl Supervisor {
 
         // A place that was noted before may not be the one it will use.
         self.shared.release(&config.id);
-        if let Some(address) = address {
+        if let Some(address) = settings.address {
             let port = address.port();
             let claim = Claim {
                 name: config.name.clone(),
@@ -392,15 +425,23 @@ impl Supervisor {
         }
         let need_mb = config.memory_mb;
         if !ignore_low_memory
-            && let Some(free_mb) = (self.free_memory_mb)()
+            && let Some(free_mb) = (self.shared.free_memory_mb)()
             && free_mb < need_mb
         {
             problems.push(Problem::LowMemory { need_mb, free_mb });
         }
         if problems.is_empty() {
-            Ok(address)
+            Ok(settings)
         } else {
             Err(StartError::Problems(problems))
         }
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        let slots = self.slots.get_mut();
+        let slots = slots.unwrap_or_else(PoisonError::into_inner);
+        meter::close(&self.shared, slots.values());
     }
 }

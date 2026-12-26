@@ -17,10 +17,13 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetExitCodeProcess, GetProcessTimes, INFINITE,
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    TerminateProcess, WaitForSingleObject,
 };
+use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
 
 use crate::paths::simplified;
 use crate::store::{folders_meet, read_json, write_json};
@@ -71,23 +74,40 @@ impl Process {
 
     /// When it was started, as Windows counts.
     pub(super) fn started(&self) -> io::Result<u64> {
-        let mut started = FILETIME::default();
-        let mut others = [FILETIME::default(); 3];
-        let [ended, kernel, user] = &mut others;
-        // SAFETY: the handle is open, and the times outlive the call.
-        let done = unsafe {
-            GetProcessTimes(
-                self.handle.as_raw_handle(),
-                &mut started,
-                ended,
-                kernel,
-                user,
-            )
-        };
+        self.times().map(|[started, ..]| started)
+    }
+
+    /// For how long it has computed, in units of 100 ns, on all processors taken
+    /// together.
+    pub(super) fn computed(&self) -> io::Result<u64> {
+        self.times().map(|[_, _, kernel, user]| kernel + user)
+    }
+
+    /// The memory of the PC it takes, in bytes.
+    pub(super) fn memory(&self) -> io::Result<u64> {
+        let mut counters = PROCESS_MEMORY_COUNTERS::default();
+        let size = size_of_val(&counters) as u32;
+        // SAFETY: the handle is open, and the counters are as large as is said.
+        let done =
+            unsafe { GetProcessMemoryInfo(self.handle.as_raw_handle(), &mut counters, size) };
         if done == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(u64::from(started.dwHighDateTime) << 32 | u64::from(started.dwLowDateTime))
+        Ok(counters.WorkingSetSize as u64)
+    }
+
+    /// When it was started and ended, and how long it computed for Windows and for
+    /// itself.
+    fn times(&self) -> io::Result<[u64; 4]> {
+        let mut times = [FILETIME::default(); 4];
+        let [started, ended, kernel, user] = &mut times;
+        // SAFETY: the handle is open, and the times outlive the call.
+        let done =
+            unsafe { GetProcessTimes(self.handle.as_raw_handle(), started, ended, kernel, user) };
+        if done == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(times.map(|time| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime)))
     }
 
     /// Waits until it has ended, for good or as long as `limit`. `false` if it has
@@ -136,6 +156,20 @@ impl Process {
             Err(error)
         }
     }
+}
+
+/// For how long the PC has run without sleeping, in units of 100 ns.
+pub(super) fn awake() -> Option<u64> {
+    let mut time = 0;
+    // SAFETY: `time` outlives the call.
+    let done = unsafe { QueryUnbiasedInterruptTime(&mut time) };
+    (done != 0).then_some(time)
+}
+
+/// How many processors the PC has.
+pub(super) fn processors() -> u32 {
+    // SAFETY: takes no pointers.
+    unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }
 }
 
 /// Whether someone who listens at `listener` serves a server's address `wanted`.
@@ -382,6 +416,19 @@ mod tests {
         let later = time(EPOCH + 3 * TICKS + 7);
         assert_eq!(later, UNIX_EPOCH + Duration::new(3, 700));
         assert_ne!(later, time(EPOCH + 3 * TICKS + 8));
+    }
+
+    #[test]
+    fn a_process_tells_what_it_uses() {
+        let process = Process::open(std::process::id(), false).unwrap().unwrap();
+        let before = process.computed().unwrap();
+        let start = std::time::Instant::now();
+        // Windows counts in steps of about 16 ms.
+        while process.computed().unwrap() < before + TICKS / 10 {
+            assert!(start.elapsed() < Duration::from_secs(30));
+        }
+        let memory = process.memory().unwrap();
+        assert!((1 << 20..1 << 40).contains(&memory), "{memory}");
     }
 
     #[test]

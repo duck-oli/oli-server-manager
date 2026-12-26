@@ -1,0 +1,258 @@
+//! What the lines a server prints say.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Warn,
+    Error,
+    /// What the user typed.
+    Input,
+}
+
+/// Something a server says in its log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogEvent {
+    /// Players can join.
+    Ready,
+    Joined(String),
+    Left(String),
+}
+
+/// A line as text: UTF-8, or else the code page of this Windows, which is CP949 on
+/// a Korean one. Codes for colors are left out.
+pub fn decode_line(raw: &[u8]) -> String {
+    crate::output::decode(raw, false)
+}
+
+/// The level a line has by itself. One without a tag has that of the line before
+/// it, which this cannot know, and counts as `Info`.
+pub fn level_of(line: &str) -> Level {
+    parse(line).map_or(Level::Info, |(level, _)| level)
+}
+
+/// What a line of the log says happened, as in
+/// `[12:00:00] [Server thread/INFO]: Done (3.123s)! For help, type "help"`.
+///
+/// What players write comes with their name before it, and the whole line has to be
+/// of the form, so that never matches.
+pub fn event_of(line: &str) -> Option<LogEvent> {
+    let (Level::Info, message) = parse(line)? else {
+        return None;
+    };
+    if is_ready(message) {
+        Some(LogEvent::Ready)
+    } else if let Some(who) = message.strip_suffix(" joined the game") {
+        // Said of someone who has changed their name.
+        let name = match who.split_once(" (formerly known as ") {
+            Some((name, old)) => old
+                .strip_suffix(')')
+                .filter(|old| is_name(old))
+                .and(Some(name)),
+            None => Some(who),
+        };
+        let name = name.filter(|name| is_name(name))?;
+        Some(LogEvent::Joined(name.to_string()))
+    } else {
+        let name = message.strip_suffix(" left the game")?;
+        is_name(name).then(|| LogEvent::Left(name.to_string()))
+    }
+}
+
+/// Whether this can be the name of a player.
+pub(crate) fn is_name(name: &str) -> bool {
+    let odd = |c: char| c.is_whitespace() || c.is_control() || "<>[]".contains(c);
+    (1..=32).contains(&name.chars().count()) && !name.contains(odd)
+}
+
+fn is_ready(message: &str) -> bool {
+    // The number is written the way the PC's language does.
+    message
+        .strip_prefix("Done (")
+        .and_then(|rest| rest.split_once("s)! For help"))
+        .is_some_and(|(time, _)| {
+            time.starts_with(char::is_numeric)
+                && time.chars().all(|c| c.is_numeric() || ".,٫".contains(c))
+        })
+}
+
+/// The level of a line of the log and what it says after its tags. `None` for a
+/// line that has no level, such as one of a stack trace.
+///
+/// The tags are `[time] [thread/LEVEL]:` or `[time LEVEL]:`. Forge adds the
+/// logger as a third one, Fabric as `(logger)` and without the colon.
+pub(super) fn parse(line: &str) -> Option<(Level, &str)> {
+    let mut level = None;
+    let mut rest = line;
+    while let Some((tag, after)) = rest
+        .strip_prefix('[')
+        .and_then(|inner| inner.split_once(']'))
+    {
+        level = level.or_else(|| tag_level(tag));
+        // One space at most is between tags.
+        rest = after.strip_prefix(' ').unwrap_or(after);
+        if after.starts_with(':') {
+            break;
+        }
+    }
+    let level = level?;
+    if let Some((_, after)) = rest
+        .strip_prefix('(')
+        .and_then(|inner| inner.split_once(") "))
+    {
+        rest = after;
+    }
+    Some((level, rest.strip_prefix(':').unwrap_or(rest).trim_start()))
+}
+
+fn tag_level(tag: &str) -> Option<Level> {
+    match tag.rsplit(['/', ' ']).next()? {
+        "TRACE" | "DEBUG" | "INFO" => Some(Level::Info),
+        "WARN" | "WARNING" => Some(Level::Warn),
+        "ERROR" | "FATAL" | "SEVERE" => Some(Level::Error),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_form_of_ready_is_known() {
+        for line in [
+            // Vanilla, from 1.7 on
+            r#"[12:00:00] [Server thread/INFO]: Done (3.123s)! For help, type "help" or "?""#,
+            r#"[12:00:00] [Server thread/INFO]: Done (3.123s)! For help, type "help""#,
+            // Paper and Purpur
+            r#"[12:00:00 INFO]: Done (13.123s)! For help, type "help""#,
+            // Forge and NeoForge
+            r#"[12:00:00] [Server thread/INFO] [minecraft/DedicatedServer]: Done (3.123s)! For help, type "help""#,
+            r#"[26Dec2026 12:00:00.123] [Server thread/INFO] [net.minecraft.server.dedicated.DedicatedServer/]: Done (3.123s)! For help, type "help""#,
+            // Fabric and Quilt
+            r#"[12:00:00] [Server thread/INFO] (Minecraft) Done (3.123s)! For help, type "help""#,
+            // Another language of the PC
+            r#"[12:00:00] [Server thread/INFO]: Done (3,123s)! For help, type "help""#,
+        ] {
+            assert_eq!(event_of(line), Some(LogEvent::Ready), "{line}");
+        }
+    }
+
+    #[test]
+    fn what_players_write_is_not_ready() {
+        for line in [
+            "[12:00:00] [Server thread/INFO]: <a> Done (1s)! For help",
+            "[12:00:00] [Server thread/INFO]: [Not Secure] <a> Done (1s)! For help",
+            "[12:00:00] [Server thread/INFO]: [a] Done (1s)! For help",
+            "[12:00:00] [Server thread/INFO]: * a Done (1s)! For help",
+            "[12:00:00 INFO]: <a> [12:00:00 INFO]: Done (1s)! For help",
+            "[12:00:00] [Server thread/INFO] (Minecraft) [Not Secure] <a> Done (1s)! For help",
+            "Done (1s)! For help",
+            "[a] Done (1s)! For help",
+            "[12:00:00] [Server thread/INFO]: Done (a b)! For help (1s)! For help",
+            "[12:00:00] [Server thread/INFO]: Done preparing level \"world\" (3.1s)",
+            "[12:00:00] [Server thread/WARN]: Done (1s)! For help",
+        ] {
+            assert_eq!(event_of(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn levels_come_from_the_tag_only() {
+        let level = |line| parse(line).map(|(level, _)| level);
+        assert_eq!(level("[12:00:00] [main/FATAL]: x"), Some(Level::Error));
+        assert_eq!(level("[12:00:00 WARN]: [ERROR] x"), Some(Level::Warn));
+        assert_eq!(
+            level("[12:00:00] [a/DEBUG] [b/ERROR]: x"),
+            Some(Level::Info)
+        );
+        for line in [
+            "",
+            "\tat a.b(C.java:1)",
+            "x [a/WARN]: y",
+            "[a",
+            "[a]",
+            "[]:",
+        ] {
+            assert_eq!(level(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn events_from_real_lines() {
+        let joined = |name: &str| Some(LogEvent::Joined(name.into()));
+        let left = |name: &str| Some(LogEvent::Left(name.into()));
+        for (line, event) in [
+            (
+                r#"[12:00:01] [Server thread/INFO]: Done (5.123s)! For help, type "help""#,
+                Some(LogEvent::Ready),
+            ),
+            (
+                r#"[12:00:01 INFO]: Done (12,345s)! For help, type "help""#,
+                Some(LogEvent::Ready),
+            ),
+            (
+                "[12:00:01] [Server thread/INFO] [minecraft/MinecraftServer]: Mindeulle joined the game",
+                joined("Mindeulle"),
+            ),
+            (
+                "[12:00:01] [Server thread/INFO] (Minecraft) Mindeulle joined the game",
+                joined("Mindeulle"),
+            ),
+            (
+                "[12:00:01 INFO]: Mindeulle left the game",
+                left("Mindeulle"),
+            ),
+            (
+                "[12:00:01 INFO]: Neu (formerly known as Alt) joined the game",
+                joined("Neu"),
+            ),
+        ] {
+            assert_eq!(event_of(line), event, "{line}");
+        }
+    }
+
+    #[test]
+    fn chat_cannot_fake_events() {
+        for line in [
+            "[12:00:01 INFO]: <a> b joined the game",
+            r#"[12:00:01 INFO]: <a> Done (1s)! For help, type "help""#,
+            "[12:00:01] [Server thread/INFO]: [Not Secure] <a> b left the game",
+            "[12:00:01] [Server thread/INFO]: * a b joined the game",
+            "[12:00:01] [Server thread/INFO]: [a] joined the game",
+            "[12:00:01] [Server thread/INFO]: a b joined the game",
+            "[12:00:01] [Server thread/INFO]: a (b) joined the game",
+            "[12:00:01] [Server thread/INFO]: a (formerly known as b c) joined the game",
+            "[12:00:01] [Server thread/INFO]: a (formerly known as b) left the game",
+            "[12:00:01] [Server thread/INFO]: a joined the game now",
+            "[12:00:01] [Server thread/INFO]:  joined the game",
+            "[12:00:01] [Server thread/WARN]: a joined the game",
+            "a joined the game",
+        ] {
+            assert_eq!(event_of(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_name_has_32_characters_at_most() {
+        let line = |length| format!("[1 INFO]: {} joined the game", "가".repeat(length));
+        assert!(event_of(&line(32)).is_some());
+        assert_eq!(event_of(&line(33)), None);
+    }
+
+    #[test]
+    fn decode_falls_back_to_cp949() {
+        assert_eq!(decode_line("안녕".as_bytes()), "안녕");
+        assert_eq!(decode_line(b"\x1b[33mhi\x1b[m"), "hi");
+        // What comes in no UTF-8 is in the code page of the PC.
+        // SAFETY: takes nothing.
+        if unsafe { windows_sys::Win32::Globalization::GetACP() } == 949 {
+            assert_eq!(decode_line(&[0xBE, 0xC8, 0xB3, 0xE7]), "안녕");
+        }
+    }
+
+    #[test]
+    fn a_line_without_a_level_is_info() {
+        assert_eq!(level_of("\tat a.b(C.java:1)"), Level::Info);
+        assert_eq!(level_of("[12:00:00 WARN]: x"), Level::Warn);
+    }
+}

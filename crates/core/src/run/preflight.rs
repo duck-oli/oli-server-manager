@@ -11,12 +11,13 @@ use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, s
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 use super::args::{SOURCE, arg_files, split_args};
-use crate::config::{Properties, load};
+use crate::config::{Properties, level_name, load};
 use crate::install::{Log4jFix, inside, log4j_fix};
 use crate::model::{JavaChoice, LaunchSpec, Server};
 use crate::{Error, Result};
 
 const DEFAULT_PORT: u16 = 25565;
+const DEFAULT_MAX_PLAYERS: u32 = 20;
 /// Longest folder Windows starts a process in, in UTF-16 units, whatever else it
 /// allows long paths for.
 const MAX_FOLDER: usize = 258;
@@ -53,8 +54,18 @@ pub enum Problem {
 /// What the server's own files say.
 pub(super) struct Inspected {
     pub(super) problems: Vec<Problem>,
+    pub(super) settings: AtStart,
+}
+
+/// What `server.properties` says when a server is started, which counts until it
+/// ends.
+#[derive(Debug, Clone)]
+pub(super) struct AtStart {
     /// Where the server will listen. `None` if that cannot be told.
     pub(super) address: Option<SocketAddr>,
+    /// Its `level-name`, as it is written there.
+    pub(super) world: String,
+    pub(super) max_players: u32,
 }
 
 /// Whether Windows can start a process in `dir`, a full path. The long prefix some
@@ -124,9 +135,17 @@ pub(super) fn inspect(server: &Server) -> Result<Inspected> {
             return Err(Error::NotJava(path.clone()));
         }
     }
+    let settings = load(dir)?;
+    let max_players = settings.get("max-players");
     Ok(Inspected {
         problems,
-        address: address(&load(dir)?),
+        settings: AtStart {
+            address: address(&settings),
+            world: level_name(&settings).to_string(),
+            max_players: max_players
+                .and_then(|max| max.parse().ok())
+                .unwrap_or(DEFAULT_MAX_PLAYERS),
+        },
     })
 }
 

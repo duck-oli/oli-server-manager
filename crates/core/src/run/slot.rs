@@ -23,9 +23,12 @@ use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use super::commands::{Commands, Refused, StopCommand};
-use super::console::{Console, is_ready};
+use super::console::Console;
+use super::log::{LogEvent, event_of};
+use super::meter::{Counter, Meter, look_after};
+use super::preflight::AtStart;
 use super::process::{Process, Record, Records, time, warn};
-use super::{RunState, Step};
+use super::{FreeDisk, Options, RunState, Step};
 use crate::model::Server;
 use crate::output::Lines;
 use crate::store::{Reservation, Store};
@@ -52,10 +55,17 @@ const END_POLL: Duration = Duration::from_millis(2);
 /// What the servers of one supervisor have in common.
 pub(super) struct Shared {
     pub(super) records: Arc<Records>,
-    pub(super) stop_limit: Duration,
-    /// Where it is noted that a server has run.
-    store: Arc<Store>,
+    stop_limit: Duration,
+    pub(super) free_memory_mb: Arc<dyn Fn() -> Option<u32> + Send + Sync>,
+    pub(super) look_interval: Duration,
+    pub(super) count_interval: Duration,
+    pub(super) free_disk: Arc<FreeDisk>,
     pub(super) on_step: Arc<dyn Fn(Step) + Send + Sync>,
+    /// Where it is noted that a server has run, and which folder each has.
+    pub(super) store: Arc<Store>,
+    pub(super) counter: Counter,
+    /// Whether the supervisor is gone, and nothing is to be looked at any more.
+    pub(super) over: AtomicBool,
     /// Where each server that runs or is about to listens, by id.
     claims: Mutex<HashMap<String, Claim>>,
 }
@@ -67,17 +77,18 @@ pub(super) struct Claim {
 }
 
 impl Shared {
-    pub(super) fn new(
-        records: Arc<Records>,
-        stop_limit: Duration,
-        store: Arc<Store>,
-        on_step: Arc<dyn Fn(Step) + Send + Sync>,
-    ) -> Shared {
+    pub(super) fn new(store: Arc<Store>, options: Options) -> Shared {
         Shared {
-            records,
-            stop_limit,
+            records: store.records(),
+            stop_limit: options.stop_limit,
+            free_memory_mb: options.free_memory_mb,
+            look_interval: options.look_interval,
+            count_interval: options.count_interval,
+            free_disk: options.free_disk,
+            on_step: options.on_step,
             store,
-            on_step,
+            counter: Counter::default(),
+            over: AtomicBool::new(false),
             claims: Mutex::default(),
         }
     }
@@ -135,13 +146,14 @@ struct Live {
 }
 
 pub(super) struct Slot {
-    id: String,
-    shared: Arc<Shared>,
+    pub(super) id: String,
+    pub(super) shared: Arc<Shared>,
     phase: Mutex<Phase>,
     /// Woken when the phase or the state changes.
     changed: Condvar,
     state: watch::Sender<RunState>,
     pub(super) console: Console,
+    pub(super) meter: Meter,
 }
 
 impl Slot {
@@ -153,6 +165,7 @@ impl Slot {
             changed: Condvar::new(),
             state: watch::Sender::new(RunState::Stopped),
             console: Console::new(),
+            meter: Meter::new(),
         }
     }
 
@@ -300,7 +313,7 @@ impl Slot {
     }
 
     /// The server is ready, if it is still this one and was starting.
-    fn ready(&self, process: &Arc<Process>) {
+    pub(super) fn ready(&self, process: &Arc<Process>) {
         if !self.is_starting(&self.lock(), process) {
             return;
         }
@@ -334,10 +347,12 @@ impl Slot {
         let mut buffer = vec![0u8; 32 * 1024];
         let mut lines = Lines::new(MAX_LINE);
         let mut on = |line: String| {
-            let ready = is_ready(&line);
+            let event = event_of(&line);
             self.console.printed(line);
-            if ready {
-                self.ready(process);
+            match event {
+                Some(LogEvent::Ready) => self.ready(process),
+                Some(event) => self.meter.heard(process, event),
+                None => {}
             }
         };
         loop {
@@ -472,7 +487,10 @@ impl Slot {
         // First of all, so that whoever sees the new state can start it again.
         self.shared.release(&self.id);
         drop(live);
-        self.set(if in_order || killed {
+        let in_order = in_order || killed;
+        // Before the state says so, so that whoever sees that sees no one there.
+        self.meter.end(process, !in_order);
+        self.set(if in_order {
             RunState::Stopped
         } else {
             RunState::Crashed { code, report }
@@ -542,13 +560,13 @@ impl Preparation {
         Ok(server)
     }
 
-    /// Starts the server's process, which `command` describes, in `dir`. It will
-    /// listen at `address`.
+    /// Starts the server's process, which `command` describes, in `dir`, where its
+    /// settings are these.
     pub(super) fn launch(
         &mut self,
         mut command: Command,
         dir: &Path,
-        address: Option<SocketAddr>,
+        settings: AtStart,
         ignore_low_memory: bool,
     ) -> Result<()> {
         let slot = &self.slot;
@@ -585,10 +603,11 @@ impl Preparation {
         };
         let (out, reading_out) = read(reading.clone())?;
         let (err, reading_err) = read(reading)?;
-        let timer = slot.clone();
+        let (timer, address) = (slot.clone(), settings.address);
         let (timer, _) = waiting(id, move |process| timer.keep_time(&process, address))?;
         let watcher = slot.clone();
         let (watcher, _) = waiting(id, move |(process, last)| watcher.see_off(&process, last))?;
+        look_after(slot);
         // No server runs that a later start of the app could not find.
         slot.shared.records.save()?;
 
@@ -617,6 +636,8 @@ impl Preparation {
             warn(&error, "cannot record a server yet");
             recorded = false;
         }
+        // Before anything it prints is read.
+        slot.meter.begin(&process, dir, settings);
         // The threads are there and wait, so none of these can be refused.
         let _ = writer.send((keyboard, process.clone()));
         let _ = out.send((screen, process.clone()));
