@@ -100,6 +100,8 @@ struct Live {
     ended: CancellationToken,
     /// When it was told to stop.
     asked: Option<Instant>,
+    /// Whether that was with `stop`, which every server knows.
+    told: bool,
     killed: bool,
     ignore_low_memory: bool,
     _reservation: Option<Reservation<Arc<Store>>>,
@@ -156,7 +158,7 @@ impl Slot {
                 over.clone()
             }
             Phase::Live(live) => {
-                if self.ask_to_stop(live) {
+                if self.ask_to_stop(live, true) {
                     // Fails only if it has ended.
                     let _ = live.commands.send("stop".to_string());
                 }
@@ -186,19 +188,23 @@ impl Slot {
         };
         // First, so that the answer comes after it.
         self.console.typed(command.to_string());
-        if command.trim() == "stop" {
-            self.ask_to_stop(live);
+        match command.trim() {
+            "stop" => drop(self.ask_to_stop(live, true)),
+            "/stop" => drop(self.ask_to_stop(live, false)),
+            _ => {}
         }
         // Fails only if it has ended.
         let _ = live.commands.send(command.to_string());
         Ok(())
     }
 
-    /// Notes that the server is to stop. `false` if that was so already.
-    fn ask_to_stop(&self, live: &mut Live) -> bool {
-        if live.asked.is_some() {
+    /// Notes that the server is to stop. `false` if that was so already. After a
+    /// `/stop`, which older servers do not know, a plain `stop` counts anew.
+    fn ask_to_stop(&self, live: &mut Live, plain: bool) -> bool {
+        if live.told || (live.asked.is_some() && !plain) {
             return false;
         }
+        live.told = plain;
         live.asked = Some(Instant::now());
         self.set(RunState::Stopping {
             since: SystemTime::now(),
@@ -471,6 +477,7 @@ impl Preparation {
             commands,
             ended,
             asked: None,
+            told: false,
             killed: false,
             ignore_low_memory,
             _reservation: self.reservation.take(),

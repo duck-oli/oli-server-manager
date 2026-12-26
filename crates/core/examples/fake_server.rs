@@ -5,12 +5,15 @@
 //! What it does is told by its arguments, of which it ignores the rest:
 //!
 //! - `--ready-after <ms>` waits before it is ready.
+//! - `--ready-when <file>` waits for a file in the current folder before that.
 //! - `--port <n>` listens on `127.0.0.1` once it is ready.
 //! - `--silent` does not print that it is ready.
 //! - `--say <text>` prints a line of its own before it is ready.
 //! - `--exit-before-ready` ends with code 0 instead of getting ready.
 //! - `--crash <code>` leaves a crash report once it is ready, and ends.
 //! - `--ignore-stop` does nothing when told to stop.
+//! - `--stop-when <file>` waits for a file before it ends when told to stop.
+//! - `--no-slash` does not know `/stop`, which it takes for `stop` otherwise.
 //! - `--stop-code <code>` ends with this code when told to stop.
 //!
 //! On its console, besides `stop`:
@@ -62,6 +65,9 @@ fn main() {
     if let Some(wait) = number("--ready-after") {
         std::thread::sleep(Duration::from_millis(wait as u64));
     }
+    if let Some(file) = value("--ready-when") {
+        wait_for(&file);
+    }
     let _listener = number("--port").map(|port| {
         TcpListener::bind(("127.0.0.1", port as u16)).unwrap_or_else(|_| {
             info("**** FAILED TO BIND TO PORT!");
@@ -72,6 +78,8 @@ fn main() {
         info("Done (0.123s)! For help, type \"help\"");
     }
     if let Some(code) = number("--crash") {
+        // Files are dated less exactly than processes.
+        std::thread::sleep(Duration::from_millis(50));
         report();
         end(code);
     }
@@ -80,9 +88,13 @@ fn main() {
         let line = line.unwrap();
         let (verb, what) = line.split_once(' ').unwrap_or((&line, ""));
         match verb {
-            "stop" if has("--ignore-stop") => info("no"),
-            "stop" => {
+            "/stop" if has("--no-slash") => info("Unknown command"),
+            "stop" | "/stop" if has("--ignore-stop") => info("no"),
+            "stop" | "/stop" => {
                 info("Stopping the server");
+                if let Some(file) = value("--stop-when") {
+                    wait_for(&file);
+                }
                 end(number("--stop-code").unwrap_or(0));
             }
             "echo" => print(what),
@@ -105,6 +117,12 @@ fn main() {
     // Like a real server it goes on without a console.
     loop {
         std::thread::sleep(LIFETIME);
+    }
+}
+
+fn wait_for(file: &str) {
+    while !Path::new(file).exists() {
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -135,7 +153,9 @@ fn note(what: &str) {
         .append(true)
         .open("runs.txt")
         .unwrap();
-    writeln!(file, "{what} {}", std::process::id()).unwrap();
+    // In one piece, since a test may read it at any time.
+    let line = format!("{what} {}\n", std::process::id());
+    file.write_all(line.as_bytes()).unwrap();
 }
 
 fn end(code: i32) -> ! {

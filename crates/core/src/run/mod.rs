@@ -25,7 +25,7 @@ use crate::java::{JavaNeed, own_environment, resolve};
 use crate::model::{JavaChoice, Server};
 use crate::{CoreCtx, Error, Result};
 
-use preflight::{Inspected, inspect, is_free};
+use preflight::{Inspected, can_start_in, inspect, is_free};
 use process::{Process, Record, Records, time};
 use slot::{Claim, Preparation, Shared, Slot};
 
@@ -262,6 +262,9 @@ impl Supervisor {
         cancel: &CancellationToken,
     ) -> Result<(Command, Option<SocketAddr>), StartError> {
         let config = &server.config;
+        if !can_start_in(&server.dir) {
+            return Err(Error::PathTooLong(server.dir.clone()).into());
+        }
         let args = command_line(config, None)?;
         // Two processes in one folder would damage the world.
         if self.left().iter().any(|left| left.server_id == config.id) {

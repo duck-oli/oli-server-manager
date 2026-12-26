@@ -2,8 +2,9 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawSocket;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tokio::net::TcpSocket;
 use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, setsockopt};
@@ -16,6 +17,9 @@ use crate::model::{JavaChoice, LaunchSpec, Server};
 use crate::{Error, Result};
 
 const DEFAULT_PORT: u16 = 25565;
+/// Longest folder Windows starts a process in, in UTF-16 units, whatever else it
+/// allows long paths for.
+const MAX_FOLDER: usize = 258;
 
 /// Why a server was not started.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +54,28 @@ pub(super) struct Inspected {
     pub(super) problems: Vec<Problem>,
     /// Where the server will listen. `None` if that cannot be told.
     pub(super) address: Option<SocketAddr>,
+}
+
+/// Whether Windows can start a process in `dir`, a full path. The long prefix some
+/// paths are spelled with does not count.
+pub(super) fn can_start_in(dir: &Path) -> bool {
+    let units: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    let starts = |prefix: &str| {
+        units
+            .iter()
+            .copied()
+            .take(prefix.len())
+            .eq(prefix.encode_utf16())
+    };
+    let prefix = if starts(r"\\?\UNC\") {
+        // It stands for `\\`.
+        6
+    } else if starts(r"\\?\") {
+        4
+    } else {
+        0
+    };
+    units.len() - prefix <= MAX_FOLDER
 }
 
 /// Reads the server's files, and changes none. May have to look up the name of an
@@ -201,6 +227,16 @@ mod tests {
         assert_eq!(of("server-port=1\nserver-ip=\\:\\:1"), at("[::1]:1"));
         assert_eq!(of("server-port=1\nserver-ip=localhost"), at("127.0.0.1:1"));
         assert_eq!(of("server-port=0"), None);
+    }
+
+    #[test]
+    fn the_long_prefix_does_not_count() {
+        for (prefix, plain) in [("", 0), (r"\\?\", 0), (r"\\?\UNC\", 2)] {
+            let dir =
+                |units: usize| PathBuf::from(format!("{prefix}{}", "가".repeat(units - plain)));
+            assert!(can_start_in(&dir(258)), "{prefix}");
+            assert!(!can_start_in(&dir(259)), "{prefix}");
+        }
     }
 
     #[test]

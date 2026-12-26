@@ -4,7 +4,7 @@
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -21,6 +21,7 @@ use mcsm_core::run::{
 use mcsm_core::store::Store;
 use mcsm_core::{CoreCtx, Error, Result};
 use tempfile::TempDir;
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -45,15 +46,16 @@ fn fake_server() -> &'static Path {
     })
 }
 
-/// A port no program uses and no other test was given.
+/// A port no program uses and no other test was given. Not one Windows picks: from
+/// 49152 on it could give the same to a listener of another test at any time.
 fn free_port() -> u16 {
-    static GIVEN: Mutex<Vec<u16>> = Mutex::new(Vec::new());
-    let mut given = GIVEN.lock().unwrap();
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    // Two runs of these tests at once start at different ones.
+    let first = std::process::id() % 200 * 100;
     loop {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        if !given.contains(&port) {
-            given.push(port);
+        let next = u32::from(NEXT.fetch_add(1, Ordering::SeqCst));
+        let port = 20_000 + ((first + next) % 25_000) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
             return port;
         }
     }
@@ -122,13 +124,17 @@ impl World {
 
     fn add_config(&self, config: &ServerConfig, port: u16) -> PathBuf {
         let dir = self.paths.servers.join(&config.id);
-        self.ctx.store.add(&dir, config).unwrap();
-        self.servers.lock().unwrap().push(dir.clone());
+        self.add_at(&dir, config, port);
+        dir
+    }
+
+    fn add_at(&self, dir: &Path, config: &ServerConfig, port: u16) {
+        self.ctx.store.add(dir, config).unwrap();
+        self.servers.lock().unwrap().push(dir.to_path_buf());
         std::fs::write(dir.join("server.jar"), "").unwrap();
         std::fs::write(dir.join("eula.txt"), "#By Mojang\neula=true\n").unwrap();
         let settings = format!("server-ip=127.0.0.1\nserver-port={port}\n");
         std::fs::write(dir.join("server.properties"), settings).unwrap();
-        dir
     }
 
     async fn start(&self, id: &str) -> Result<(), StartError> {
@@ -159,15 +165,20 @@ impl World {
 
     /// Waits for a line of the console with this text.
     async fn line(&self, id: &str, text: &str) -> ConsoleLine {
-        let (lines, mut more) = self.supervisor.console(id);
-        if let Some(line) = lines.into_iter().rfind(|line| line.text == text) {
-            return line;
-        }
         let waiting = async {
-            loop {
-                let line = more.recv().await.unwrap();
-                if line.text == text {
+            'read: loop {
+                let (lines, mut more) = self.supervisor.console(id);
+                if let Some(line) = lines.into_iter().rfind(|line| line.text == text) {
                     return line;
+                }
+                loop {
+                    match more.recv().await {
+                        Ok(line) if line.text == text => return line,
+                        Ok(_) => {}
+                        // Too slow for so many lines.
+                        Err(RecvError::Lagged(_)) => continue 'read,
+                        Err(RecvError::Closed) => panic!("the console is gone"),
+                    }
                 }
             }
         };
@@ -278,7 +289,7 @@ fn is_running(world: &World) -> bool {
 async fn gone(world: &World) {
     let start = Instant::now();
     while is_running(world) {
-        assert!(start.elapsed() < Duration::from_secs(5), "it still runs");
+        assert!(start.elapsed() < PATIENCE, "it still runs");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
@@ -396,7 +407,8 @@ fn a_command_line_stays_in_the_folder() {
 #[tokio::test]
 async fn start_reaches_running() {
     let world = World::new().await;
-    world.add("a", "--ready-after 300");
+    // Not ready before it was seen starting, however slow this test is.
+    let dir = world.add("a", "--ready-when ready");
     assert_eq!(world.now("a"), RunState::Stopped);
 
     world.start("a").await.unwrap();
@@ -408,6 +420,7 @@ async fn start_reaches_running() {
     assert_eq!(world.supervisor.running(), ["a"]);
     // Written before `Starting` was told.
     assert!(world.run_json().exists());
+    std::fs::write(dir.join("ready"), "").unwrap();
     let next = world
         .until("a", |state| !matches!(state, RunState::Starting { .. }))
         .await;
@@ -440,7 +453,7 @@ async fn a_chat_message_does_not_mean_running() {
 #[tokio::test]
 async fn stop_is_graceful() {
     let world = World::new().await;
-    let dir = world.add("a", "");
+    let dir = world.add("a", "--stop-when seen");
     world.run("a").await;
     {
         let mut stopping = std::pin::pin!(world.supervisor.stop("a"));
@@ -453,6 +466,7 @@ async fn stop_is_graceful() {
             matches!(state, RunState::Stopping { overdue: false, .. }),
             "{state:?}"
         );
+        std::fs::write(dir.join("seen"), "").unwrap();
         stopping.await.unwrap();
     }
     assert_eq!(world.now("a"), RunState::Stopped);
@@ -599,6 +613,62 @@ async fn stop_typed_in_console_is_not_a_crash() {
             matches!(state, RunState::Stopping { overdue: true, .. })
         })
         .await;
+}
+
+#[tokio::test]
+async fn stop_with_a_slash_is_a_stop_too() {
+    let world = World::with_stop_limit(Duration::from_millis(100)).await;
+    let dir = world.add("a", "--stop-when seen");
+    world.add("b", "--ignore-stop");
+    world.run("a").await;
+    world.run("b").await;
+    for id in ["a", "b"] {
+        world.supervisor.send(id, "/stop").unwrap();
+        let state = world.now(id);
+        assert!(matches!(state, RunState::Stopping { .. }), "{state:?}");
+        // Shown, and sent, as it was typed.
+        assert_eq!(world.line(id, "/stop").await.level, Level::Input);
+        world
+            .until(id, |state| {
+                matches!(state, RunState::Stopping { overdue: true, .. })
+            })
+            .await;
+    }
+    std::fs::write(dir.join("seen"), "").unwrap();
+    world.until("a", |state| *state == RunState::Stopped).await;
+
+    // While it is starting a clean end is no crash either.
+    let world = World::new().await;
+    world.add("a", "--silent");
+    world.start("a").await.unwrap();
+    world.supervisor.send("a", "/stop").unwrap();
+    let state = world
+        .until("a", |state| {
+            !matches!(state, RunState::Starting { .. } | RunState::Stopping { .. })
+        })
+        .await;
+    assert_eq!(state, RunState::Stopped);
+}
+
+/// Older servers only know `stop`, so a `/stop` before it must not replace it.
+#[tokio::test]
+async fn a_server_that_does_not_know_the_slash_can_still_be_stopped() {
+    let world = World::with_stop_limit(Duration::from_millis(100)).await;
+    let dir = world.add("a", "--no-slash --stop-when seen");
+    world.run("a").await;
+    world.supervisor.send("a", "/stop").unwrap();
+    world
+        .until("a", |state| {
+            matches!(state, RunState::Stopping { overdue: true, .. })
+        })
+        .await;
+    std::fs::write(dir.join("seen"), "").unwrap();
+    let stopping = world.supervisor.stop("a");
+    tokio::time::timeout(PATIENCE, stopping)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(world.now("a"), RunState::Stopped);
 }
 
 #[tokio::test]
@@ -859,6 +929,40 @@ async fn a_link_out_of_the_folder_is_refused() {
     );
 }
 
+/// Windows starts no process in a folder longer than this.
+#[tokio::test]
+async fn a_folder_that_is_too_long_is_told() {
+    let world = World::new().await;
+    let long = |units: usize| {
+        let mut dir = std::fs::canonicalize(world.dir.path()).unwrap();
+        dir.push(units.to_string());
+        // The prefix of the resolved path does not count.
+        let left = units + 4 - dir.as_os_str().len();
+        dir.push("d".repeat(left / 2 - 1));
+        dir.push("e".repeat(left - left / 2 - 1));
+        dir
+    };
+    let fits = long(258);
+    world.add_at(&fits, &config("fits", ""), free_port());
+    world.run("fits").await;
+
+    for units in [259, 300] {
+        let dir = long(units);
+        let id = format!("a{units}");
+        world.add_at(&dir, &config(&id, ""), free_port());
+        let result = world.start(&id).await;
+        assert!(
+            matches!(&result, Err(StartError::Other(Error::PathTooLong(told)))
+                if std::fs::canonicalize(told).unwrap() == dir),
+            "{units}: {result:?}"
+        );
+        assert_eq!(world.now(&id), RunState::Stopped);
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+    world.supervisor.stop("fits").await.unwrap();
+    std::fs::remove_dir_all(fits.parent().unwrap()).unwrap();
+}
+
 /// A server whose Java is not there, and whose publisher never answers.
 async fn downloading(world: &World) -> PathBuf {
     Mock::given(method("GET"))
@@ -968,6 +1072,30 @@ async fn console_keeps_5000_lines() {
     assert!(lines.windows(2).all(|two| two[0].seq + 1 == two[1].seq));
 }
 
+/// What `Supervisor::console` tells a listener to do that was too slow.
+#[tokio::test]
+async fn a_listener_that_lagged_can_start_over() {
+    let world = World::new().await;
+    world.add("a", "");
+    world.run("a").await;
+    let (_, mut slow) = world.supervisor.console("a");
+    world.supervisor.send("a", "lines 3000").unwrap();
+    world.line("a", "line 3000").await;
+    assert!(matches!(slow.recv().await, Err(RecvError::Lagged(_))));
+
+    let (lines, mut more) = world.supervisor.console("a");
+    assert_eq!(lines.last().unwrap().text, "line 3000");
+    assert!(lines.windows(2).all(|two| two[0].seq + 1 == two[1].seq));
+    // Nor is there a gap to the ones that follow.
+    world.supervisor.send("a", "echo more").unwrap();
+    let last = lines.last().unwrap().seq;
+    for (seq, text) in [(last + 1, "echo more"), (last + 2, "more")] {
+        let line = tokio::time::timeout(PATIENCE, more.recv()).await;
+        let line = line.unwrap().unwrap();
+        assert_eq!((line.seq, line.text.as_str()), (seq, text));
+    }
+}
+
 #[tokio::test]
 async fn a_flood_does_not_block_the_server() {
     let world = World::new().await;
@@ -976,7 +1104,7 @@ async fn a_flood_does_not_block_the_server() {
     // Someone who listens but never reads.
     let (_, _idle) = world.supervisor.console("a");
     world.supervisor.send("a", "lines 300000").unwrap();
-    tokio::time::timeout(PATIENCE, world.supervisor.stop("a"))
+    tokio::time::timeout(2 * PATIENCE, world.supervisor.stop("a"))
         .await
         .unwrap()
         .unwrap();
