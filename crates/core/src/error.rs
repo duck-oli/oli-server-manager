@@ -25,6 +25,15 @@ pub enum Error {
     /// A server with this id or folder is in the list already.
     #[error("already in the server list: {0}")]
     AlreadyListed(String),
+    /// The folder lies inside a listed server's folder, or holds one.
+    #[error("{dir} and the listed server folder {listed} are inside one another")]
+    Nested { dir: PathBuf, listed: PathBuf },
+    /// The folder already has a `server.json` this call did not write.
+    #[error("{0} already has a server.json")]
+    ConfigExists(PathBuf),
+    /// The server is being moved to the Recycle Bin.
+    #[error("server {0} is being moved to the Recycle Bin")]
+    Busy(String),
     /// The folder could not be moved to the Recycle Bin.
     #[error("cannot move {path} to the Recycle Bin: {reason}")]
     Trash { path: PathBuf, reason: String },

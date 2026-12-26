@@ -90,6 +90,28 @@ pub fn dir_name(display: &str, taken: &dyn Fn(&str) -> bool) -> String {
     }
 }
 
+/// Drops the `\\?\` prefix that `canonicalize` adds, where the plain spelling
+/// names the same thing. Java and the shell do not accept the long form.
+pub(crate) fn simplified(path: PathBuf) -> PathBuf {
+    let Some(rest) = path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) else {
+        return path;
+    };
+    let plain = if let Some(share) = rest.strip_prefix(r"UNC\") {
+        format!(r"\\{share}")
+    } else if rest.get(1..3) == Some(r":\") {
+        rest.to_string()
+    } else {
+        return path;
+    };
+    // Without the prefix Windows limits the length and rewrites some names.
+    let same = plain.encode_utf16().count() < 260
+        && plain.split('\\').all(|part| {
+            let stem = part.split('.').next().unwrap_or(part);
+            !is_device(stem) && !part.ends_with(['.', ' '])
+        });
+    if same { PathBuf::from(plain) } else { path }
+}
+
 /// Whether Windows reads this name, before any extension, as a device.
 fn is_device(stem: &str) -> bool {
     let stem = stem.trim_end().to_ascii_uppercase();
@@ -149,6 +171,26 @@ mod tests {
         // A cut must not leave the trailing dot Windows would drop.
         let cut_at_dot = format!("{}.b", "a".repeat(63));
         assert_eq!(dir_name(&cut_at_dot, &free), "a".repeat(63));
+    }
+
+    #[test]
+    fn resolved_paths_lose_the_long_prefix_only_when_safe() {
+        let simple = |path: &str| simplified(PathBuf::from(path)).display().to_string();
+        assert_eq!(simple(r"\\?\C:\servers\a"), r"C:\servers\a");
+        assert_eq!(simple(r"\\?\C:\"), r"C:\");
+        assert_eq!(simple(r"\\?\UNC\nas\mc\a"), r"\\nas\mc\a");
+        // These would name something else, or nothing, without the prefix.
+        let long = format!(r"\\?\C:\{}", "a".repeat(300));
+        for kept in [
+            r"\\?\C:\servers\con",
+            r"\\?\C:\servers\nul.old\a",
+            r"\\?\C:\servers\a.",
+            r"\\?\C:\servers\a \b",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\a",
+            long.as_str(),
+        ] {
+            assert_eq!(simple(kept), kept);
+        }
     }
 
     #[test]
