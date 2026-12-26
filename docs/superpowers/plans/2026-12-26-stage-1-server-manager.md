@@ -65,6 +65,7 @@ crates/core/src/
   provider/{mod,vanilla,paper,purpur,arclight,fabric,quilt,forge,neoforge,spigot}.rs
   java/{mod,mojang,adoptium}.rs
   install.rs        설치 순서, 취소, 정리
+  import.rs         있는 서버 폴더 알아보기와 추가
   job.rs            설치용 자식 프로세스 묶음(Windows Job)
   run/{mod,args,log,preflight,process}.rs
   ping.rs           서버 상태 응답
@@ -96,11 +97,12 @@ crates/manager/src/
 | 서버 종류와 Java | 3, 4, 5, 6 | 2 | Sonnet high |
 | 설치와 실행 | 7, 8, 9, 10 | 3~6 | Opus medium |
 | 설정과 파일 | 11, 12, 13 | 1, 7 | Sonnet high |
+| 있는 폴더 추가 | 23 | 7, 8, 12 | Sonnet high |
 | 화면 부품 | 14, 15 | 1 | Opus medium |
 | 화면 | 16, 17, 18, 19, 20, 21 | 5~15 | Sonnet high |
 | 실제 확인 | 22 | 전부 | Opus medium |
 
-Task 8과 9는 `server.properties`를 읽으므로 Task 11 다음에 한다. Task 13은 Task 12의 `Format`과 `ParseError`를 쓰므로 12 다음에 한다. Task 11과 14~15는 2~7과 나란히 진행할 수 있다.
+Task 8과 9는 `server.properties`를 읽으므로 Task 11 다음에 한다. Task 13은 Task 12의 `Format`과 `ParseError`를 쓰므로 12 다음에 한다. Task 11과 14~15는 2~7과 나란히 진행할 수 있다. Task 23은 나중에 더해서 번호가 끝이지만 Task 13 다음, 16 전에 한다.
 
 ---
 
@@ -938,6 +940,54 @@ pub fn check_syntax(name: &str, text: &str) -> Option<ParseError>;  // yml, toml
 
 ---
 
+### Task 23: 있는 서버 폴더 추가
+
+**Files:** Create: `crates/core/src/import.rs`; Modify: `crates/core/src/{lib,error,store,jobs}.rs`, `crates/core/src/run/args.rs`; Test: `crates/core/tests/import.rs`
+
+**Interfaces:**
+- Consumes: `Store`, `Jobs`, `CoreCtx`, `detect_launch`, `log4j_fix`, `JavaStore`, Vanilla `Provider`
+- Produces:
+
+```rust
+pub enum Folder { Saved(ServerConfig), Server(Found) }             // Saved: holds a readable server.json of ours
+pub struct Found { pub kind: Option<ServerKind>, pub loader: Option<ArclightLoader>, pub game: Option<String>, pub build: Option<String>,
+  pub java_major: Option<u32>, pub launch: Vec<LaunchSpec>, pub eula_accepted: bool }     // launch: most likely first
+pub fn inspect(paths: &Paths, store: &Store, dir: &Path) -> Result<Folder>;                // reads only, runs nothing, writes nothing
+pub struct ImportRequest { pub dir: PathBuf, pub name: String, pub kind: ServerKind, pub loader: Option<ArclightLoader>, pub game: String,
+  pub build: Option<String>, pub memory_mb: u32, pub java: JavaChoice, pub launch: LaunchSpec, pub eula_accepted: bool }
+pub async fn import(ctx: &CoreCtx, req: ImportRequest, tx: mpsc::UnboundedSender<Progress>, cancel: CancellationToken) -> Result<Server>;
+impl Store { pub fn relist(&self, dir: &Path) -> Result<Server>; } // lists a folder that already has our server.json
+impl Jobs { pub fn start_import(self: &Arc<Self>, ctx: CoreCtx, req: ImportRequest) -> u64; }
+// new Error variants: NotAServer(PathBuf), UnsuitableFolder(PathBuf)
+```
+
+- [ ] **Step 1: 표지 확인** — 종류를 가려낼 표지(jar 안의 파일 이름, 폴더 구조)는 Task 3, 4의 제공처에서 실제 서버 파일을 받아 확인하고 고른다. 아무 서버도 켜지 않는다. 확인한 파일 이름과 표지를 보고서에 적고, 테스트에는 같은 이름만 든 작은 zip을 만들어 쓴다.
+
+- [ ] **Step 2: 실패하는 테스트 작성**
+
+- `forgotten_server_comes_back`: `forget` 뒤 `inspect`가 `Saved`이고 `relist`하면 이름, 메모리, Java, 색이 전과 같다. `server.json`은 한 바이트도 안 바뀐다.
+- `copied_folder_gets_its_own_id`: 목록에 있는 서버 폴더를 복사해 `relist`하면 새 id로 들어가고 원래 서버는 그대로다.
+- `broken_saved_config_is_not_trusted`: `server.json`이 깨졌으면 `Server(Found)`로 알아보고, 추가할 때 원래 파일을 `server.json.bak`으로 남긴다.
+- `each_kind_is_recognised`: 9종의 표지마다 종류, 게임 버전, 실행 방법이 맞다. Forge와 NeoForge는 `LaunchSpec::ArgFiles`, 옛 Forge와 나머지는 `Jar`.
+- `unknown_jar_is_offered_not_guessed`: 모르는 jar 두 개만 있으면 `kind: None`이고 `launch`에 둘 다 있다.
+- `folder_without_a_server`: jar도 `server.properties`도 없으면 `NotAServer`.
+- `unsuitable_folders_are_refused`: 드라이브 맨 위, 사용자 폴더, 바탕 화면, 문서, 다운로드, `servers_dir`, 구동기 상태 폴더 자체이거나 이를 품은 폴더면 `UnsuitableFolder`. 그 안의 하위 폴더는 된다. 이미 있는 서버의 안팎이면 `Nested`.
+- `inspect_changes_nothing`: 앞뒤로 폴더의 파일 목록, 크기, 수정 시각이 같다.
+- `import_keeps_every_file`: 추가 뒤 원래 파일이 모두 같은 내용이고 새 파일은 `server.json`(옛 Vanilla면 Log4j 설정 파일도)뿐이다.
+- `failed_import_leaves_the_folder_alone`: Java 받기 실패와 취소에서 새로 쓴 파일이 없고 원래 파일은 그대로다. 폴더를 지우지 않는다.
+- `eula_is_asked_only_when_missing`: `eula=true`가 이미 있으면 `eula_accepted: false`로도 되고 `eula.txt`는 그대로다. 없거나 `false`면 `Err(EulaNotAccepted)`이고 아무것도 쓰지 않는다.
+- `java_comes_from_the_jar_or_the_version`: jar의 `version.json`에 Java 버전이 있으면 그 값, 없으면 같은 게임 버전의 Vanilla 정보, 그것도 없으면 8.
+- `old_vanilla_gets_the_log4j_fix`: Vanilla 1.12.2를 추가하면 `log4j2_112-116.xml`이 생기고 켤 때 옵션이 붙는다.
+- `manager_memory_wins`: `user_jvm_args.txt`에 `-Xmx10G`가 있어도 구동기에서 정한 메모리가 적용된다(`command_line`에서 나중에 온다).
+- `links_are_not_followed_out`: 폴더 안의 링크가 밖을 가리켜도 `inspect`가 밖의 파일을 읽지 않는다.
+
+- [ ] **Step 3: 실패 확인** — Run: `cargo test -p mcsm-core --test import` / Expected: FAIL
+- [ ] **Step 4: 구현** — 폴더는 그 자리에서 쓴다. 순서는 확인(폴더, EULA) → Java 받기 → Log4j 파일 → `server.json`과 목록이고, 목록에 넣는 것이 마지막이다. 진행과 취소는 `Jobs`로 보여준다. `relist`와 `add`는 폴더 비교 코드를 함께 쓴다.
+- [ ] **Step 5: 통과 확인** — Expected: PASS
+- [ ] **Step 6: Commit** — `git commit -m "feat(core): add an existing server folder"`
+
+---
+
 ### Task 14: 화면 부품
 
 **Files:**
@@ -1083,6 +1133,7 @@ pub trait Backend: 'static {                      // real: CoreBackend, tests an
   fn versions(&self, kind: ServerKind, loader: Option<ArclightLoader>) -> Cached<GameVersion>;               // these two never wait
   fn builds(&self, kind: ServerKind, loader: Option<ArclightLoader>, game: &str) -> Option<Cached<Build>>;
   fn catalog_changed(&self) -> watch::Receiver<u64>; fn refresh_builds(&self, kind: ServerKind, loader: Option<ArclightLoader>, game: &str) -> Fut<Result<()>>;
+  fn inspect_folder(&self, dir: PathBuf) -> Fut<Result<Folder>>; fn relist(&self, dir: PathBuf) -> Fut<Result<Server>>; fn import(&self, req: ImportRequest) -> u64;
   fn install(&self, req: InstallRequest) -> u64; fn jobs(&self) -> watch::Receiver<Vec<JobView>>;
   fn cancel_job(&self, id: u64); fn retry_job(&self, id: u64); fn clear_finished_jobs(&self);
   fn config_files(&self, id: &str) -> Vec<ConfigFile>; fn read_config(&self, id: &str, f: &ConfigFile) -> Fut<Result<Document>>;
@@ -1245,7 +1296,7 @@ mkdir -p target/shots && printf 'wait 500\nscreenshot target/shots/shell.png\nqu
 **Files:** Create: `crates/manager/src/pages/add_server.rs`; Test: `crates/manager/tests/add_server.rs`
 
 **Interfaces:**
-- Consumes: `Backend::{versions, builds, catalog_changed, refresh_builds, install, jobs}`, `default_build`
+- Consumes: `Backend::{versions, builds, catalog_changed, refresh_builds, install, inspect_folder, relist, import, jobs}`, `default_build`
 - Produces: `pub struct AddServerPage`, `pub fn suggested_memory(total_mb: u32, kind: ServerKind) -> u32`
 
 - [ ] **Step 1: 실패하는 테스트 작성**
@@ -1270,11 +1321,16 @@ mkdir -p target/shots && printf 'wait 500\nscreenshot target/shots/shell.png\nqu
 - `spigot_warns_about_time`: Spigot → "이 PC에서 직접 만들기 때문에 처음에는 오래 걸립니다".
 - `install_goes_to_downloads`: [서버 만들기]를 누르면 바로 다른 화면을 쓸 수 있고, 다운로드 아이콘에 진행이 보이며, 서버 줄에 `Wait` 점이 붙은 새 서버가 나온다. 그 서버를 누르면 단계와 진행, 취소가 보인다.
 - `failure_keeps_the_form`: 실패한 작업에서 [고쳐서 다시 만들기]를 누르면 입력한 값이 그대로 있다.
+- `existing_folder_mode`: 맨 위에서 "새로 만들기"와 "있는 폴더 추가"를 고른다. "있는 폴더 추가"에는 [폴더 고르기]와 "폴더를 옮기거나 복사하지 않고 그대로 씁니다"가 있다.
+- `saved_folder_comes_back_in_one_step`: `Folder::Saved`면 서버 이름과 버전을 보여주고 [다시 추가]만 누르면 `relist`를 부른다.
+- `found_values_are_filled_in`: `Folder::Server`면 알아낸 종류, 버전, 실행 파일이 채워져 있고 바꿀 수 있다. 이름의 기본값은 폴더 이름이다. 알아내지 못한 칸에는 "찾지 못했습니다. 직접 고르세요"가 보이고 고르기 전에는 [서버 추가]를 누를 수 없다.
+- `eula_is_hidden_when_already_accepted`: `eula_accepted`면 동의 칸이 없고, 아니면 새 서버와 같다.
+- `folder_errors_are_explained`: `NotAServer`는 "이 폴더에서 서버를 찾지 못했습니다. server.properties나 서버 jar가 있는 폴더를 고르세요", `UnsuitableFolder`는 "이 폴더는 서버로 추가할 수 없습니다. 서버 파일만 들어 있는 폴더를 고르세요".
 
 - [ ] **Step 2: 실패 확인** — Run: `cargo test -p mcsm-manager --test add_server` / Expected: FAIL
 - [ ] **Step 3: 구현** — 한 화면에 종류, 버전, 이름, 메모리, EULA를 차례로 둔다. 빌드는 "빌드 바꾸기"를 펼쳤을 때만 보인다. "만들 폴더"와 "Java"는 "더 보기"를 펼치면 나온다. 버전을 고르면 `refresh_builds`를 뒤에서 부른다.
 - [ ] **Step 4: 통과 확인** — Expected: PASS
-- [ ] **Step 5: 눈으로 확인** — 종류 선택, 설치 중, 실패 세 장을 찍는다.
+- [ ] **Step 5: 눈으로 확인** — 종류 선택, 설치 중, 실패, 있는 폴더 추가 네 장을 찍는다.
 - [ ] **Step 6: Commit** — `git commit -m "feat(manager): add server page"`
 
 ---
@@ -1303,7 +1359,7 @@ mkdir -p target/shots && printf 'wait 500\nscreenshot target/shots/shell.png\nqu
 - `memory_and_jvm`: 메모리는 `server.json`에 저장된다. 잘못된 따옴표가 든 JVM 옵션은 저장할 수 없다.
 - `custom_java_is_checked`: 고른 파일의 버전이 필요한 버전보다 낮으면 "이 서버에는 Java 25가 필요합니다. 고른 파일은 Java 8입니다".
 - `delete_needs_stopped_server`: 켜져 있으면 삭제를 누를 수 없고 이유가 보인다.
-- `delete_choices`: [목록에서 빼기]는 파일을 두고, [휴지통으로 보내기]는 서버 이름이 든 확인 창 뒤에 `trash`를 부른다.
+- `delete_choices`: [목록에서 빼기]는 파일을 두고 "파일은 그대로 남습니다. 서버 추가에서 이 폴더를 고르면 다시 넣을 수 있습니다"라고 알린다. [휴지통으로 보내기]는 서버 이름과 폴더 위치가 든 확인 창 뒤에 `trash`를 부른다.
 - `java_choice`: "자동"이면 "자동 (Mojang, Java 25)"처럼 실제 쓰는 것을 보여준다. 바꾸면 다음에 켤 때 받아서 쓴다.
 - `app_settings_are_saved`: 창을 닫을 때의 동작, Java 제공처, 새 서버를 만들 폴더가 바로 저장되고 다시 열어도 그대로다.
 - `servers_dir_change_affects_new_only`: 앱 설정에서 폴더를 바꿔도 이미 있는 서버는 그대로 보인다.
@@ -1335,7 +1391,7 @@ mkdir -p target/shots && printf 'wait 500\nscreenshot target/shots/shell.png\nqu
 Run: `MCSM_ACCEPT_EULA=yes cargo test -p mcsm-core --release --test live -- --ignored --test-threads=2`
 Expected: 13개 PASS. 1.14 이상은 처음 켜기 전에 항목이 40개 이상이어야 한다. Spigot과 Arclight의 `SettingsSource`는 여기서 처음 확인하므로 결과를 설계 문서의 표에 더한다. 처음 켠 뒤 새로 생긴 설정 파일 이름도 적는다. Spigot 빌드는 따로 돌려도 된다. 실패한 종류는 이유를 적고 고친 뒤 그 종류만 다시 돌린다.
 
-- [ ] **Step 4: 앱으로 직접 확인** — release로 만든 앱에서 Paper 서버를 추가하고 켠다. 설치 취소, 포트 겹침, 두 가지 창 닫기 동작, 인터넷을 끊고 처음 켜기, 다른 드라이브에 서버 만들기, CPU와 메모리를 작업 관리자와 비교, 실제로 접속해 네트워크 값 확인, 파일을 지우고 되돌리기, 켜진 서버의 월드 지우기 시도, 작업 관리자에서 Java 강제 종료, 창 닫기와 다시 열기, 절전 후 곡선, 한글 입력기로 명령어 입력을 해본다. 결과와 스크린샷을 `docs/verification/stage-1.md`에 남기고, 확인하지 못한 항목은 그렇게 적는다.
+- [ ] **Step 4: 앱으로 직접 확인** — release로 만든 앱에서 Paper 서버를 추가하고 켠다. 설치 취소, 포트 겹침, 두 가지 창 닫기 동작, 인터넷을 끊고 처음 켜기, 다른 드라이브에 서버 만들기, 목록에서 뺀 서버를 다시 추가하기, 구동기 없이 만든 서버 폴더 추가하기, CPU와 메모리를 작업 관리자와 비교, 실제로 접속해 네트워크 값 확인, 파일을 지우고 되돌리기, 켜진 서버의 월드 지우기 시도, 작업 관리자에서 Java 강제 종료, 창 닫기와 다시 열기, 절전 후 곡선, 한글 입력기로 명령어 입력을 해본다. 결과와 스크린샷을 `docs/verification/stage-1.md`에 남기고, 확인하지 못한 항목은 그렇게 적는다.
 
 - [ ] **Step 5: 문서** — `README.md`에 빌드 방법, 폴더 위치, 넣은 글꼴과 아이콘의 라이선스를 적는다. `docs/mojang-api-application.md`에는 5단계 런처의 로그인 승인 신청에 필요한 내용(앱 설명, 요청 권한, 신청 주소, Azure 앱 등록 순서)을 정리한다. 신청 자체는 사용자가 한다.
 
