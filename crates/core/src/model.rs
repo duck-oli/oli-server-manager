@@ -63,6 +63,8 @@ pub struct ServerConfig {
     pub kind: ServerKind,
     pub loader: Option<ArclightLoader>,
     pub game: String,
+    /// The publisher's name of the build. Empty when it is not known, as that of
+    /// a folder that was added may not be.
     pub build: String,
     pub java: JavaChoice,
     pub java_major: u32,

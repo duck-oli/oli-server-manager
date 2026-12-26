@@ -22,8 +22,8 @@ use crate::paths::is_file_name;
 use crate::store::{persist, persist_if, stage};
 use crate::{Error, Result};
 
+pub(crate) use init::{ENOUGH, Lister, remove_scratches};
 pub use init::{InitLimits, SettingsSource, init_settings};
-pub(crate) use init::{Lister, remove_scratches};
 pub use properties::{Properties, load, save_changes};
 
 /// The largest settings file that is read.

@@ -26,7 +26,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
 
 use crate::paths::simplified;
-use crate::store::{folders_meet, read_json, write_json};
+use crate::store::{find_related, read_json, write_json};
 use crate::{Error, Result};
 
 /// From 1601, where Windows starts counting, to 1970, in its unit of 100 ns.
@@ -303,10 +303,14 @@ impl Records {
     /// Whether a process that still runs is recorded for this server, or in a
     /// folder that is, holds or lies in `dir`. An error if that cannot be told.
     pub(crate) fn hold(&self, id: &str, dir: &Path) -> Result<bool> {
-        Ok(self.alive()?.iter().any(|record| {
-            let known = !record.dir.as_os_str().is_empty();
-            record.server_id == id || (known && folders_meet(&record.dir, dir))
-        }))
+        let alive = self.alive()?;
+        let folders: Vec<&Path> = alive
+            .iter()
+            .map(|record| record.dir.as_path())
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .collect();
+        Ok(alive.iter().any(|record| record.server_id == id)
+            || find_related(dir, &folders, 1, |_, _| true).is_some())
     }
 
     /// The recorded processes that still run.

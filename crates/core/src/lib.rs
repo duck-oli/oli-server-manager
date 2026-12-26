@@ -2,7 +2,7 @@
 
 /// Name of the app's folder under `%LOCALAPPDATA%`.
 pub const APP_ID: &str = "mc-server-manager";
-/// Name shown to the user.
+/// Name shown to the user, as the owner of the app chose it.
 pub const APP_NAME: &str = "oli server manager";
 
 use std::sync::Arc;
@@ -12,6 +12,7 @@ pub mod config;
 pub mod error;
 pub mod files;
 pub mod http;
+pub mod import;
 pub mod install;
 pub mod java;
 pub mod job;
