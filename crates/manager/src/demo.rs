@@ -506,14 +506,15 @@ fn mockup_overview() -> Overview {
                 .to_vec(),
         },
         net: NetState::Measuring {
-            rate: Net {
+            rate: Some(Net {
                 up: 640_000,
                 down: 85_000,
-            },
+            }),
             total: Net {
                 up: 1_932_735_283,
                 down: 251_658_240,
             },
+            complete: true,
         },
     }
 }
