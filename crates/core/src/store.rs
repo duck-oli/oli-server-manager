@@ -284,22 +284,18 @@ impl Store {
         let state = self.lock();
         let index = state.changeable(&config.id)?;
         let file = state.entries[index].dir.join(SERVER_FILE);
-        let mut written: Map<String, Value> = match read_json(&file) {
-            Ok(old) => old.unwrap_or_default(),
-            // A damaged one is what this replaces.
-            Err(Error::Json { .. }) => Map::new(),
-            Err(error) => return Err(error),
-        };
-        let ready = config.settings_ready || is_ready(&written);
-        let new: Map<String, Value> = serde_json::to_value(config)
-            .and_then(serde_json::from_value)
-            .map_err(|source| Error::Json {
-                path: file.clone(),
-                source,
-            })?;
-        written.extend(new);
-        written.insert(SETTINGS_READY.to_string(), ready.into());
-        write_json(&file, &written)
+        edit_server_json(&file, true, |written| {
+            let ready = config.settings_ready || is_ready(written);
+            let new: Map<String, Value> = serde_json::to_value(config)
+                .and_then(serde_json::from_value)
+                .map_err(|source| Error::Json {
+                    path: file.clone(),
+                    source,
+                })?;
+            written.extend(new);
+            written.insert(SETTINGS_READY.to_string(), ready.into());
+            Ok(true)
+        })
     }
 
     /// Notes in a server's `server.json` that its settings files are its own by
@@ -308,13 +304,13 @@ impl Store {
         let state = self.lock();
         let index = state.changeable(id)?;
         let file = state.entries[index].dir.join(SERVER_FILE);
-        let mut written: Map<String, Value> =
-            read_json(&file)?.ok_or_else(|| io_error(&file)(ErrorKind::NotFound.into()))?;
-        if is_ready(&written) {
-            return Ok(());
-        }
-        written.insert(SETTINGS_READY.to_string(), true.into());
-        write_json(&file, &written)
+        edit_server_json(&file, false, |written| {
+            if is_ready(written) {
+                return Ok(false);
+            }
+            written.insert(SETTINGS_READY.to_string(), true.into());
+            Ok(true)
+        })
     }
 
     /// Removes a server from the list and leaves its files alone.
@@ -459,6 +455,38 @@ fn is_ready(server_file: &Map<String, Value>) -> bool {
     server_file.get(SETTINGS_READY) == Some(&Value::Bool(true))
 }
 
+/// Reapplies an edit if another program changes `server.json` while saving.
+/// An edit returning `false` needs no write.
+fn edit_server_json(
+    path: &Path,
+    repair: bool,
+    mut edit: impl FnMut(&mut Map<String, Value>) -> Result<bool>,
+) -> Result<()> {
+    for _ in 0..5 {
+        let before = read_bytes(path)?;
+        let mut written = match before.as_deref().map(|bytes| parse_json(path, bytes)) {
+            Some(Ok(written)) => written,
+            None | Some(Err(Error::Json { .. })) if repair => Map::new(),
+            Some(Err(error)) => return Err(error),
+            None => return Err(io_error(path)(ErrorKind::NotFound.into())),
+        };
+        if !edit(&mut written)? {
+            return Ok(());
+        }
+        let saved = write_atomic_if(path, &to_json(path, &written)?, || {
+            if read_bytes(path)? == before {
+                Ok(())
+            } else {
+                Err(Error::ChangedOnDisk(path.to_path_buf()))
+            }
+        });
+        if !matches!(saved, Err(Error::ChangedOnDisk(_))) {
+            return saved;
+        }
+    }
+    Err(Error::ChangedOnDisk(path.to_path_buf()))
+}
+
 /// Writes the `server.json` of a folder that is not listed yet.
 pub(crate) fn write_config(dir: &Path, config: &ServerConfig) -> Result<()> {
     write_json(&dir.join(SERVER_FILE), config)
@@ -544,19 +572,26 @@ pub(crate) fn stage(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
     Ok(temp)
 }
 
+fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_error(path)(error)),
+    }
+}
+
+fn parse_json<T: DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T> {
+    serde_json::from_slice(bytes).map_err(|source| Error::Json {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
 /// `None` when the file does not exist.
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io_error(path)(error)),
-    };
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|source| Error::Json {
-            path: path.to_path_buf(),
-            source,
-        })
+    read_bytes(path)?
+        .map(|bytes| parse_json(path, &bytes))
+        .transpose()
 }
 
 pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -637,6 +672,34 @@ pub(crate) fn folder_key(dir: &Path) -> Vec<String> {
         .components()
         .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
         .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn write_while_save_waits(file: &Path, newer: Vec<u8>) -> std::thread::JoinHandle<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    assert!(newer.len() as u64 >= std::fs::metadata(file).unwrap().len());
+    let mut held = std::fs::OpenOptions::new()
+        .write(true)
+        // Share reads and writes, but prevent replacement.
+        .share_mode(3)
+        .open(file)
+        .unwrap();
+    let dir = file.parent().unwrap().to_path_buf();
+    std::thread::spawn(move || {
+        // The save has read the original bytes once its temporary file appears.
+        let start = Instant::now();
+        while std::fs::read_dir(&dir).unwrap().count() == 1 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "save was never staged"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        held.write_all(&newer).unwrap();
+        // Keep replacement blocked long enough for the next snapshot check.
+        std::thread::sleep(Duration::from_millis(100));
+    })
 }
 
 #[cfg(test)]
@@ -867,6 +930,46 @@ mod tests {
             store.update(&config("nobody")),
             Err(Error::UnknownServer(_))
         ));
+    }
+
+    fn check_waiting_server_save(change: impl FnOnce(&Store), key: &str, value: Value) {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        let dir = resolved(&tmp).join("a");
+        store.add(&dir, &config("a")).unwrap();
+        let file = dir.join(SERVER_FILE);
+        let mut newer: Value = read_json(&file).unwrap().unwrap();
+        newer["later"] = serde_json::json!({ "port": 24454 });
+        let writer = write_while_save_waits(&file, to_json(&file, &newer).unwrap());
+
+        change(&store);
+        writer.join().unwrap();
+
+        let saved: Value = read_json(&file).unwrap().unwrap();
+        newer[key] = value;
+        assert_eq!(saved, newer);
+    }
+
+    #[test]
+    fn waiting_save_update_keeps_newer_server_fields() {
+        check_waiting_server_save(
+            |store| {
+                let mut changed = config("a");
+                changed.memory_mb = 8192;
+                store.update(&changed).unwrap();
+            },
+            "memory_mb",
+            8192.into(),
+        );
+    }
+
+    #[test]
+    fn waiting_save_mark_ready_keeps_newer_server_fields() {
+        check_waiting_server_save(
+            |store| store.mark_settings_ready("a").unwrap(),
+            SETTINGS_READY,
+            true.into(),
+        );
     }
 
     #[test]

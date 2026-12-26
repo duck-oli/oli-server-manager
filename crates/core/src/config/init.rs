@@ -281,6 +281,7 @@ impl Lister<'_> {
             launch: LaunchSpec::Jar { file: name.clone() },
             ..config.clone()
         };
+        // A full disk is reported even if a process may be left in scratch.
         let ended = self.run(&scratch.0, &vanilla, &left).await?;
         // A process that may be left may still be writing the list, so the run
         // gave nothing, and its folder stays for the next start.
@@ -475,15 +476,22 @@ fn write_basic_entries(dir: &Path) -> Result<()> {
     write_list(dir, DEFAULTS).map(drop)
 }
 
-/// Writes the `server.properties` of `dir`, unless one with entries is there by
-/// then: `false` if so.
+/// Writes `server.properties`, returning `false` if it has entries or changes
+/// while the save waits.
 fn write_list(dir: &Path, list: &[u8]) -> Result<bool> {
     let file = dir.join(SERVER_PROPERTIES);
-    let unlisted = || match count(dir)? {
-        0 => Ok(()),
-        _ => Err(Error::ChangedOnDisk(file.clone())),
+    let before = read_file(dir, SERVER_PROPERTIES)?;
+    if before.as_deref().is_some_and(|bytes| entries_of(bytes) > 0) {
+        return Ok(false);
+    }
+    let unchanged = || {
+        if read_file(dir, SERVER_PROPERTIES)? == before {
+            Ok(())
+        } else {
+            Err(Error::ChangedOnDisk(file.clone()))
+        }
     };
-    match write_atomic_if(&file, list, unlisted) {
+    match write_atomic_if(&file, list, unchanged) {
         Ok(()) => Ok(true),
         Err(Error::ChangedOnDisk(_)) => Ok(false),
         Err(error) => Err(error),
@@ -562,6 +570,21 @@ mod tests {
     use crate::model::JavaChoice;
     use crate::paths::Paths;
     use crate::provider::{Build, GameVersion, InstallPlan, Provider};
+
+    #[test]
+    fn waiting_save_leaves_newer_properties_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(SERVER_PROPERTIES);
+        std::fs::write(&file, b"# old\n").unwrap();
+        let newer = b"# newer comment\n";
+        let writer = crate::store::write_while_save_waits(&file, newer.to_vec());
+
+        let saved = write_list(dir.path(), DEFAULTS).unwrap();
+        writer.join().unwrap();
+
+        assert!(!saved, "the newer comment was overwritten");
+        assert_eq!(std::fs::read(&file).unwrap(), newer);
+    }
 
     #[test]
     fn init_limits_are_longer_for_the_kinds_that_get_the_game_first() {
