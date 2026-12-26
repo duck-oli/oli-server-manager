@@ -12,6 +12,9 @@ use mcsm_core::config::{
 use mcsm_core::model::ServerKind;
 use tempfile::TempDir;
 
+#[path = "config/init.rs"]
+mod init;
+
 const PAPER: &str = "# Header\n\n_version: 32\n\nchunk-loading-basic:\n  # The maximum rate. Set to\n  # -1 to disable.\n  player-max-chunk-load-rate: 100.0\ncollisions:\n  enable-player-collisions: true  # keep\nlist:\n  - a\n  - 'b c'\n";
 
 const FML: &str = "#Early window height\n[loader]\n\t#Version check\n\tversionCheck = true # keep\n\t#Threads\n\tmaxThreads = -1\n\tratio = 0.50\n\tfolder = 'mods'\n\tname = \"a b\"\n\tids = [\"a\", \"b\"]\n";

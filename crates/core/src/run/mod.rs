@@ -29,6 +29,7 @@ use preflight::{Inspected, can_start_in, inspect, is_free};
 use process::{Process, Record, Records, time};
 use slot::{Claim, Preparation, Shared, Slot};
 
+pub(crate) use args::{base_options, launch_args};
 pub use args::{command_line, split_args};
 pub use console::{ConsoleLine, Level};
 pub use preflight::Problem;
@@ -115,10 +116,11 @@ impl Supervisor {
 
     pub fn with_options(ctx: CoreCtx, options: Options) -> Arc<Supervisor> {
         let records = Records::new(ctx.paths.state.join(RECORD));
+        let store = ctx.store.clone();
         Arc::new(Supervisor {
             ctx,
             free_memory_mb: options.free_memory_mb,
-            shared: Arc::new(Shared::new(records, options.stop_limit)),
+            shared: Arc::new(Shared::new(records, options.stop_limit, store)),
             slots: Mutex::default(),
         })
     }

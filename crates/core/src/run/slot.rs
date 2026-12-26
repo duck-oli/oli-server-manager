@@ -38,6 +38,8 @@ const DRAIN_LIMIT: Duration = Duration::from_secs(2);
 pub(super) struct Shared {
     pub(super) records: Records,
     pub(super) stop_limit: Duration,
+    /// Where it is noted that a server has run.
+    store: Arc<Store>,
     /// Where each server that runs or is about to listens, by id.
     claims: Mutex<HashMap<String, Claim>>,
 }
@@ -49,10 +51,11 @@ pub(super) struct Claim {
 }
 
 impl Shared {
-    pub(super) fn new(records: Records, stop_limit: Duration) -> Shared {
+    pub(super) fn new(records: Records, stop_limit: Duration, store: Arc<Store>) -> Shared {
         Shared {
             records,
             stop_limit,
+            store,
             claims: Mutex::default(),
         }
     }
@@ -221,13 +224,30 @@ impl Slot {
 
     /// The server is ready, if it is still this one and was starting.
     fn ready(&self, process: &Arc<Process>) {
+        if !self.is_starting(&self.lock(), process) {
+            return;
+        }
+        // By now the server has written its settings files. Noted before the
+        // state says it runs, so that whoever sees that can rely on it, and not
+        // under the lock, which writing would hold up.
+        if let Err(error) = self.shared.store.mark_settings_ready(&self.id) {
+            let kind = match &error {
+                Error::Io { source, .. } => Some(source.kind()),
+                _ => None,
+            };
+            // The error itself can name the server's folder.
+            tracing::warn!(server = %self.id, ?kind, "cannot note that the settings are ready");
+        }
         let phase = self.lock();
-        let starting = matches!(*self.state.borrow(), RunState::Starting { .. });
-        if starting && is_of(&phase, process) {
+        if self.is_starting(&phase, process) {
             self.set(RunState::Running {
                 since: SystemTime::now(),
             });
         }
+    }
+
+    fn is_starting(&self, phase: &Phase, process: &Arc<Process>) -> bool {
+        matches!(*self.state.borrow(), RunState::Starting { .. }) && is_of(phase, process)
     }
 
     /// Reads one of the server's streams to its end.

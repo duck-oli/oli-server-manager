@@ -251,11 +251,37 @@ impl Store {
         check_folder(&self.lock().entries, dir)
     }
 
-    /// Rewrites the `server.json` of the server with the same id.
+    /// Rewrites the `server.json` of the server with the same id. Settings that
+    /// are ready stay so, also if `config` was read before they were.
     pub fn update(&self, config: &ServerConfig) -> Result<()> {
         let state = self.lock();
         let index = state.changeable(&config.id)?;
-        write_json(&state.entries[index].dir.join(SERVER_FILE), config)
+        let file = state.entries[index].dir.join(SERVER_FILE);
+        let mut config = config.clone();
+        if !config.settings_ready {
+            match read_json::<ServerConfig>(&file) {
+                Ok(old) => config.settings_ready = old.is_some_and(|old| old.settings_ready),
+                // A damaged one is what this replaces.
+                Err(Error::Json { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        write_json(&file, &config)
+    }
+
+    /// Notes in a server's `server.json` that its settings files are its own by
+    /// now. Nothing else of it is changed.
+    pub(crate) fn mark_settings_ready(&self, id: &str) -> Result<()> {
+        let state = self.lock();
+        let index = state.changeable(id)?;
+        let file = state.entries[index].dir.join(SERVER_FILE);
+        let mut config: ServerConfig =
+            read_json(&file)?.ok_or_else(|| io_error(&file)(ErrorKind::NotFound.into()))?;
+        if config.settings_ready {
+            return Ok(());
+        }
+        config.settings_ready = true;
+        write_json(&file, &config)
     }
 
     /// Removes a server from the list and leaves its files alone.
@@ -563,6 +589,7 @@ mod tests {
                 file: "server.jar".into(),
             },
             color: 0,
+            settings_ready: false,
         }
     }
 
@@ -719,6 +746,39 @@ mod tests {
             store.update(&config("nobody")),
             Err(Error::UnknownServer(_))
         ));
+    }
+
+    #[test]
+    fn ready_event_mark_changes_only_the_flag() {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        let dir = resolved(&tmp).join("a");
+        store.add(&dir, &config("a")).unwrap();
+        // The list decides the id, whatever the file says, and the file keeps it.
+        let mut written = config("copied");
+        written.memory_mb = 8192;
+        write_config(&dir, &written).unwrap();
+
+        store.mark_settings_ready("a").unwrap();
+
+        written.settings_ready = true;
+        let saved: ServerConfig = read_json(&dir.join(SERVER_FILE)).unwrap().unwrap();
+        assert_eq!(saved, written);
+        assert!(matches!(
+            store.mark_settings_ready("nobody"),
+            Err(Error::UnknownServer(_))
+        ));
+    }
+
+    #[test]
+    fn ready_event_flag_is_false_in_an_older_server_json() {
+        let mut json = serde_json::to_value(config("a")).unwrap();
+        json.as_object_mut()
+            .unwrap()
+            .remove("settings_ready")
+            .unwrap();
+        let old: ServerConfig = serde_json::from_value(json).unwrap();
+        assert!(!old.settings_ready);
     }
 
     #[test]

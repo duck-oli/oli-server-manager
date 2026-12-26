@@ -3,7 +3,7 @@
 
 mod private;
 mod stage;
-mod tool;
+pub(crate) mod tool;
 mod workshop;
 
 use std::ffi::OsString;
@@ -17,8 +17,10 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::config::{InitLimits, Lister, SettingsSource};
 use crate::http::{Artifact, Hash, Http};
 use crate::java::{JavaNeed, JavaStore, Prepared, probe, resolve};
+use crate::jobs::Providers;
 use crate::model::{
     ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind,
 };
@@ -29,10 +31,11 @@ use crate::provider::{
 use crate::store::{Store, write_atomic, write_config};
 use crate::{CoreCtx, Error, Result};
 
-use stage::{Stage, remove_patiently};
+use stage::Stage;
 use workshop::{Site, Workshop};
 
 pub use stage::clean_leftovers;
+pub(crate) use stage::{remove, remove_patiently};
 pub use workshop::build_dir;
 
 /// How many colors `DESIGN.md` has for the tiles of servers.
@@ -110,6 +113,10 @@ pub(crate) struct Tools {
     http: Arc<Http>,
     store: Arc<Store>,
     java: Arc<JavaStore>,
+    /// Where the server comes from whose settings stand in for those of a
+    /// server that lists none.
+    pub(crate) providers: Providers,
+    pub(crate) init_limits: InitLimits,
 }
 
 impl From<&CoreCtx> for Tools {
@@ -119,6 +126,8 @@ impl From<&CoreCtx> for Tools {
             http: ctx.http.clone(),
             store: ctx.store.clone(),
             java: ctx.java.clone(),
+            providers: ctx.jobs.providers(),
+            init_limits: ctx.jobs.init_limits(),
         }
     }
 }
@@ -172,6 +181,14 @@ struct Install<'a> {
     cancel: &'a CancellationToken,
 }
 
+/// The Java an install works with.
+struct Javas {
+    /// Sets the server up: with BuildTools, the one that builds.
+    setup: PathBuf,
+    /// Runs the server.
+    server: PathBuf,
+}
+
 /// A build that was looked up, and what has to be downloaded for it.
 struct Order {
     build: String,
@@ -214,14 +231,8 @@ impl Install<'_> {
         let order = self.order(p, fix).await?;
         self.check_length(&order.plan, stage)?;
         let java = self.download(&order, stage.dir()).await?;
-        let launch = self.set_up(&order.plan, &java, stage.dir()).await?;
-        self.step(Step::Settings);
-        self.step(Step::Finish);
-
-        let eula = stage.dir().join("eula.txt");
-        // Only reached with the user's own yes.
-        write_atomic(&eula, b"eula=true\n")?;
-        let config = ServerConfig {
+        let launch = self.set_up(&order.plan, &java.setup, stage.dir()).await?;
+        let mut config = ServerConfig {
             schema: 1,
             id: Uuid::new_v4().to_string(),
             name: self.req.name.clone(),
@@ -238,11 +249,42 @@ impl Install<'_> {
             jvm_args: String::new(),
             launch,
             color: (self.tools.store.servers().len() % TILE_COLORS) as u8,
+            settings_ready: false,
         };
+        self.step(Step::Settings);
+        // Before the EULA is written: no server may get so far as to make a world.
+        let source = self
+            .list_settings(&config, &java.server, stage.dir())
+            .await?;
+        config.settings_ready = source != SettingsSource::NotYet;
+        self.step(Step::Finish);
+
+        let eula = stage.dir().join("eula.txt");
+        // Only reached with the user's own yes.
+        write_atomic(&eula, b"eula=true\n")?;
         write_config(stage.dir(), &config)?;
         stage
             .publish(&self.tools.store, &self.req.name, self.cancel)
             .await
+    }
+
+    async fn list_settings(
+        &self,
+        config: &ServerConfig,
+        java: &Path,
+        dir: &Path,
+    ) -> Result<SettingsSource> {
+        let tools = self.tools;
+        let lister = Lister {
+            http: &tools.http,
+            providers: &tools.providers,
+            limits: tools.init_limits,
+            tmp: &tools.paths.tmp,
+            java,
+            installing: true,
+            cancel: self.cancel,
+        };
+        lister.list(dir, config).await
     }
 
     /// Whether the server can be made and started where it goes.
@@ -297,8 +339,8 @@ impl Install<'_> {
         })
     }
 
-    /// Downloads the Java and the files. Returns the Java that sets the server up.
-    async fn download(&self, order: &Order, dir: &Path) -> Result<PathBuf> {
+    /// Downloads the Java and the files.
+    async fn download(&self, order: &Order, dir: &Path) -> Result<Javas> {
         let Tools { http, java, .. } = self.tools;
         let plan = &order.plan;
         let files: Vec<&Artifact> = [&plan.artifact]
@@ -347,10 +389,16 @@ impl Install<'_> {
         }
         // Nothing after this can tell how much is left.
         meter.close();
-        // The first one is the one to set up with, if any had to be there.
-        homes.into_iter().next().or(own).ok_or(Error::NoJava {
-            major: plan.java_major,
-        })
+        // The first one is the one to set up with and the last one the one the
+        // server runs with, if any had to be there. Its own Java comes first.
+        let setup = homes.first().cloned().or_else(|| own.clone());
+        let server = own.or_else(|| homes.pop());
+        match (setup, server) {
+            (Some(setup), Some(server)) => Ok(Javas { setup, server }),
+            _ => Err(Error::NoJava {
+                major: plan.java_major,
+            }),
+        }
     }
 
     /// The managed Java that is needed, each with the vendor it should be from:
@@ -796,6 +844,8 @@ mod tests {
                 .await;
         }
         let tools = Tools {
+            providers: Arc::new(crate::provider::provider),
+            init_limits: InitLimits::default(),
             http: Arc::new(
                 Http::new(&paths)
                     .unwrap()

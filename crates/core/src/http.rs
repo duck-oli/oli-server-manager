@@ -3,7 +3,7 @@
 mod handle;
 
 use std::fs::File;
-use std::io::{self, Seek, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -48,6 +48,18 @@ pub enum Hash {
 }
 
 impl Hash {
+    /// Whether what `from` gives has this checksum.
+    pub(crate) fn matches(&self, mut from: impl Read) -> io::Result<bool> {
+        let (mut digest, wanted) = self.digest();
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            match from.read(&mut buffer)? {
+                0 => return Ok(is_hex_of(wanted, &digest.finalize())),
+                read => digest.update(&buffer[..read]),
+            }
+        }
+    }
+
     /// A new digest of this kind, and the hex text it has to produce.
     fn digest(&self) -> (Box<dyn DynDigest + Send>, &str) {
         match self {
@@ -178,14 +190,8 @@ impl Http {
         }
 
         let right_size = a.size.is_none_or(|size| size == done);
-        let right_hash = digest.is_none_or(|(digest, wanted)| {
-            let got: String = digest
-                .finalize()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            got.eq_ignore_ascii_case(wanted)
-        });
+        let right_hash =
+            digest.is_none_or(|(digest, wanted)| is_hex_of(wanted, &digest.finalize()));
         if !(right_size && right_hash) {
             return Err(Error::HashMismatch {
                 file: a.file_name.clone(),
@@ -219,6 +225,12 @@ impl Fetch for Http {
     async fn post_json(&self, url: &str, body: &serde_json::Value) -> Result<Vec<u8>> {
         self.body(self.client.post(url).json(body)).await
     }
+}
+
+/// Whether `hex` spells these bytes.
+fn is_hex_of(hex: &str, bytes: &[u8]) -> bool {
+    let spelled: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    spelled.eq_ignore_ascii_case(hex)
 }
 
 /// The error for a failed write of this kind. It has no path or size: the

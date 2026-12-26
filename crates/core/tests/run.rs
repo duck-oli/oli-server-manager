@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use mcsm_core::catalog::Catalog;
+use mcsm_core::config::discover;
 use mcsm_core::http::Http;
 use mcsm_core::java::JavaStore;
 use mcsm_core::jobs::Jobs;
@@ -18,7 +19,7 @@ use mcsm_core::run::{
     ConsoleLine, Level, Options, Orphan, Problem, RunState, StartError, Supervisor, command_line,
     split_args,
 };
-use mcsm_core::store::Store;
+use mcsm_core::store::{Listed, Store};
 use mcsm_core::{CoreCtx, Error, Result};
 use tempfile::TempDir;
 use tokio::sync::broadcast::error::RecvError;
@@ -240,6 +241,7 @@ fn config(id: &str, jvm_args: &str) -> ServerConfig {
             file: "server.jar".to_string(),
         },
         color: 0,
+        settings_ready: false,
     }
 }
 
@@ -1239,4 +1241,80 @@ async fn a_watched_server_is_not_ended_as_an_orphan() {
         "{refused:?}"
     );
     assert!(is_running(&world));
+}
+
+// ---- The list of settings
+
+/// The listed config of a server, as a screen reads it.
+fn listed(world: &World, id: &str) -> ServerConfig {
+    let servers = world.ctx.store.servers().into_iter();
+    servers
+        .filter_map(|listed| match listed {
+            Listed::Ok(server) => Some(server.config),
+            Listed::Broken { .. } => None,
+        })
+        .find(|config| config.id == id)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn ready_event_rescans() {
+    let world = World::new().await;
+    let dir = world.add("a", "--ready-when go");
+    let found = || discover(&dir, ServerKind::Paper).len();
+    world.start("a").await.unwrap();
+    assert!(!listed(&world, "a").settings_ready);
+    assert_eq!(found(), 1);
+
+    // A server writes the rest of its files before it is ready.
+    std::fs::write(dir.join("bukkit.yml"), "a: 1\n").unwrap();
+    std::fs::write(dir.join("go"), "").unwrap();
+    world
+        .until("a", |state| matches!(state, RunState::Running { .. }))
+        .await;
+
+    // Said before `Running` is, so that whoever sees that can rely on it.
+    assert!(listed(&world, "a").settings_ready);
+    assert_eq!(found(), 2);
+}
+
+#[tokio::test]
+async fn ready_event_only_comes_from_a_server_that_runs() {
+    let world = World::new().await;
+    world.add("a", "--exit-before-ready");
+    world.start("a").await.unwrap();
+    world
+        .until("a", |state| matches!(state, RunState::Crashed { .. }))
+        .await;
+    assert!(!listed(&world, "a").settings_ready);
+}
+
+#[tokio::test]
+async fn ready_event_is_not_undone_by_an_old_config() {
+    let world = World::new().await;
+    world.add("a", "");
+    // What a screen holds while the server starts.
+    let mut held = listed(&world, "a");
+    world.run("a").await;
+
+    held.memory_mb = 1024;
+    world.ctx.store.update(&held).unwrap();
+
+    let now = listed(&world, "a");
+    assert_eq!((now.memory_mb, now.settings_ready), (1024, true));
+}
+
+#[tokio::test]
+async fn ready_event_that_cannot_be_written_does_not_stop_the_server() {
+    let world = World::new().await;
+    let dir = world.add("a", "--ready-when go");
+    world.start("a").await.unwrap();
+    std::fs::write(dir.join("server.json"), "{").unwrap();
+    std::fs::write(dir.join("go"), "").unwrap();
+
+    world
+        .until("a", |state| matches!(state, RunState::Running { .. }))
+        .await;
+
+    assert_eq!(std::fs::read(dir.join("server.json")).unwrap(), b"{");
 }

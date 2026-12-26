@@ -26,31 +26,42 @@ const FIXED: [&str; 8] = [
 pub fn command_line(cfg: &ServerConfig, agent: Option<&str>) -> Result<Vec<String>> {
     let memory = cfg.memory_mb;
     let mut line = vec![format!("-Xms{memory}M"), format!("-Xmx{memory}M")];
-    line.extend(FIXED.map(String::from));
-    match log4j_fix(cfg.kind, &cfg.game) {
-        Some(Log4jFix::ConfigFile { artifact }) => {
-            let name = artifact.file_name;
-            line.push(format!("-Dlog4j.configurationFile={name}"));
-        }
-        Some(Log4jFix::Flag) => line.push("-Dlog4j2.formatMsgNoLookups=true".to_string()),
-        None => {}
-    }
+    line.extend(base_options(cfg));
     line.extend(agent.map(String::from));
     let own = split_args(&cfg.jvm_args)?;
     for file in arg_files(&own) {
         relative(file, SOURCE)?;
     }
     line.extend(own);
-    match &cfg.launch {
-        LaunchSpec::Jar { file } => line.extend(["-jar".to_string(), launch_file(file)?]),
-        LaunchSpec::ArgFiles { files } => {
-            for file in files {
-                line.push(format!("@{}", launch_file(file)?));
-            }
-        }
-    }
+    line.extend(launch_args(&cfg.launch)?);
     line.push("nogui".to_string());
     Ok(line)
+}
+
+/// What Java is told about the server itself, whatever the run is for: UTF-8, a
+/// console that is a pipe and what closes the hole in an old Log4j.
+pub(crate) fn base_options(cfg: &ServerConfig) -> Vec<String> {
+    let mut options = FIXED.map(String::from).to_vec();
+    match log4j_fix(cfg.kind, &cfg.game) {
+        Some(Log4jFix::ConfigFile { artifact }) => {
+            let name = artifact.file_name;
+            options.push(format!("-Dlog4j.configurationFile={name}"));
+        }
+        Some(Log4jFix::Flag) => options.push("-Dlog4j2.formatMsgNoLookups=true".to_string()),
+        None => {}
+    }
+    options
+}
+
+/// What starts the server: its jar or its argument files.
+pub(crate) fn launch_args(launch: &LaunchSpec) -> Result<Vec<String>> {
+    match launch {
+        LaunchSpec::Jar { file } => Ok(vec!["-jar".to_string(), launch_file(file)?]),
+        LaunchSpec::ArgFiles { files } => files
+            .iter()
+            .map(|file| Ok(format!("@{}", launch_file(file)?)))
+            .collect(),
+    }
 }
 
 /// The argument files that options name.

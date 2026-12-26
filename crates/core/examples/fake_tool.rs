@@ -6,10 +6,15 @@
 //! of the "jar", for tools whose arguments are not the test's to choose. What is
 //! not an order is ignored. In order texts `|` starts a new line.
 //!
+//! Called with `--initSettings`, as a server that is to list its settings, the
+//! orders are those in the jar or in the argument files it is started from.
+//!
 //! - `write=<file>:<text>` writes a file in the current folder.
 //! - `result=<file>:<text>` writes a file in the folder given as `--output-dir`.
 //! - `readonly=<file>` makes a file that cannot be changed.
 //! - `args=<file>` writes down the arguments and the current folder.
+//! - `ls=<file>` writes down what lies in the current folder.
+//! - `exe=<file>` writes down which program this is.
 //! - `print=<n>` prints `line 1` to `line <n>`, `say=<text>` one line.
 //! - `flood=<n>` prints `n` MiB without a line break.
 //! - `ansi` prints Korean the way a Korean Windows without UTF-8 does.
@@ -46,6 +51,18 @@ fn main() {
                 obey(order, &args, Path::new(&output), &mut held);
             }
         }
+        _ if args.iter().any(|arg| arg == "--initSettings") => {
+            let jar = args.iter().position(|arg| arg == "-jar");
+            let jar = jar.map(|at| args[at + 1].as_str());
+            let files = args.iter().filter_map(|arg| arg.strip_prefix('@'));
+            let mut held = Vec::new();
+            for file in jar.into_iter().chain(files) {
+                let orders = std::fs::read_to_string(file).unwrap_or_default();
+                for order in orders.lines() {
+                    obey(order, &args, Path::new(""), &mut held);
+                }
+            }
+        }
         _ => exit(2),
     }
 }
@@ -67,6 +84,17 @@ fn obey(order: &str, args: &[String], output: &Path, held: &mut Vec<File>) {
             let folder = std::env::current_dir().unwrap();
             let text = format!("{}\n{}", folder.display(), args.join("\n"));
             std::fs::write(what, text).unwrap();
+        }
+        "ls" => {
+            let names: Vec<String> = std::fs::read_dir(".")
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            std::fs::write(what, names.join("\n")).unwrap();
+        }
+        "exe" => {
+            let exe = std::env::current_exe().unwrap();
+            std::fs::write(what, exe.display().to_string()).unwrap();
         }
         "print" => (1..=what.parse().unwrap()).for_each(|n: u32| println!("line {n}")),
         "say" => println!("{what}"),

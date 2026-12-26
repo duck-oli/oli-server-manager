@@ -3,8 +3,8 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::Path;
-use std::process::Stdio;
-use std::sync::{Mutex, PoisonError};
+use std::process::{ExitStatus, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use futures_util::future::join3;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -32,31 +32,14 @@ pub(super) async fn run(
     folder: &Path,
     tx: &UnboundedSender<Progress>,
 ) -> Result<()> {
-    let mut command = Command::new(java);
-    command
-        .arg("-jar")
-        .arg(jar)
-        .args(args)
-        .current_dir(folder)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    own_environment(command.as_std_mut(), java);
-
-    let mut child = JobChild::spawn(command)?;
-    let output = Output::new(tx);
-    let (stdout, stderr) = child.output();
-    // The pipes close once `wait` has ended what the tool left running.
-    let (status, (), ()) = join3(child.wait(), output.read(stdout), output.read(stderr)).await;
-    drop(child);
-    let status = status?;
+    let mut command = command(java, folder);
+    command.arg("-jar").arg(jar).args(args);
+    let output = Output::new(Some(tx));
+    let status = execute(command, &output).await?;
     if status.success() {
         return Ok(());
     }
-    let printed = output
-        .0
-        .into_inner()
-        .unwrap_or_else(PoisonError::into_inner);
+    let printed = output.into_printed();
     if printed.disk_full {
         return Err(Error::DiskFull { need: None });
     }
@@ -66,11 +49,34 @@ pub(super) async fn run(
     })
 }
 
+/// A Java program to be run in `folder`, whose arguments are still to be given.
+pub(crate) fn command(java: &Path, folder: &Path) -> Command {
+    let mut command = Command::new(java);
+    command
+        .current_dir(folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    own_environment(command.as_std_mut(), java);
+    command
+}
+
+/// Runs a `command` until it and all it started are gone, reading what it prints
+/// into `output` all the time. Dropping this kills them.
+pub(crate) async fn execute(command: Command, output: &Output<'_>) -> Result<ExitStatus> {
+    let mut child = JobChild::spawn(command)?;
+    let (stdout, stderr) = child.output();
+    // The pipes close once `wait` has ended what the tool left running.
+    let (status, (), ()) = join3(child.wait(), output.read(stdout), output.read(stderr)).await;
+    status
+}
+
 /// What is kept of a tool's output, however much there is.
-struct Output<'a>(Mutex<Printed<'a>>);
+pub(crate) struct Output<'a>(Mutex<Printed<'a>>);
 
 struct Printed<'a> {
-    tx: &'a UnboundedSender<Progress>,
+    /// Where each line goes as it comes, if anyone is to see it.
+    tx: Option<&'a UnboundedSender<Progress>>,
     tail: VecDeque<String>,
     disk_full: bool,
     /// How programs say that the disk is full.
@@ -78,7 +84,7 @@ struct Printed<'a> {
 }
 
 impl<'a> Output<'a> {
-    fn new(tx: &'a UnboundedSender<Progress>) -> Output<'a> {
+    pub(crate) fn new(tx: Option<&'a UnboundedSender<Progress>>) -> Output<'a> {
         // Java passes on what Windows says, in the language of Windows.
         let local = std::io::Error::from_raw_os_error(ERROR_DISK_FULL).to_string();
         let local = local.split(" (os error").next().unwrap_or(&local);
@@ -94,6 +100,19 @@ impl<'a> Output<'a> {
         }))
     }
 
+    /// Whether a line said that the disk is full.
+    pub(crate) fn disk_full(&self) -> bool {
+        self.lock().disk_full
+    }
+
+    fn into_printed(self) -> Printed<'a> {
+        self.0.into_inner().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Printed<'a>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Reads one stream to its end.
     async fn read(&self, pipe: Option<impl AsyncRead + Unpin>) {
         let Some(mut pipe) = pipe else { return };
@@ -107,13 +126,15 @@ impl<'a> Output<'a> {
     }
 
     fn line(&self, line: String) {
-        let mut printed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut printed = self.lock();
         printed.disk_full |= printed.full_texts.iter().any(|text| line.contains(text));
         if printed.tail.len() == TAIL {
             printed.tail.pop_front();
         }
         printed.tail.push_back(line.clone());
-        // No one may be listening any more.
-        let _ = printed.tx.send(Progress::Log(line));
+        if let Some(tx) = printed.tx {
+            // No one may be listening any more.
+            let _ = tx.send(Progress::Log(line));
+        }
     }
 }
