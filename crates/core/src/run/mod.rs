@@ -4,6 +4,7 @@
 //! that, and what they end is the process that was meant.
 
 mod args;
+mod commands;
 mod console;
 mod preflight;
 mod process;
@@ -26,14 +27,15 @@ use crate::model::{JavaChoice, Server};
 use crate::{CoreCtx, Error, Result};
 
 use preflight::{Inspected, can_start_in, inspect, is_free};
-use process::{Process, Record, Records, time};
+use process::{Process, time};
 use slot::{Claim, Preparation, Shared, Slot};
 
+pub(crate) use args::{base_options, launch_args};
 pub use args::{command_line, split_args};
 pub use console::{ConsoleLine, Level};
 pub use preflight::Problem;
+pub(crate) use process::Records;
 
-const RECORD: &str = "run.json";
 const STOP_LIMIT: Duration = Duration::from_secs(60);
 /// How long a process that was ended from outside is waited for.
 const KILL_LIMIT: Duration = Duration::from_secs(5);
@@ -87,6 +89,19 @@ pub struct Options {
     pub stop_limit: Duration,
     /// The free memory of the PC in MB, `None` if it cannot be told.
     pub free_memory_mb: Arc<dyn Fn() -> Option<u32> + Send + Sync>,
+    /// Called at each step, which goes on when this returns.
+    pub on_step: Arc<dyn Fn(Step) + Send + Sync>,
+}
+
+/// Moments at which something else can come between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// A start has begun and is about to ask for the server.
+    Preparing,
+    /// All is checked, and the process is about to be made.
+    Launching,
+    /// The process has ended, and the state does not say so yet.
+    Ended,
 }
 
 impl Default for Options {
@@ -94,6 +109,7 @@ impl Default for Options {
         Options {
             stop_limit: STOP_LIMIT,
             free_memory_mb: Arc::new(preflight::free_memory_mb),
+            on_step: Arc::new(|_| {}),
         }
     }
 }
@@ -114,11 +130,16 @@ impl Supervisor {
     }
 
     pub fn with_options(ctx: CoreCtx, options: Options) -> Arc<Supervisor> {
-        let records = Records::new(ctx.paths.state.join(RECORD));
+        let store = ctx.store.clone();
         Arc::new(Supervisor {
             ctx,
             free_memory_mb: options.free_memory_mb,
-            shared: Arc::new(Shared::new(records, options.stop_limit)),
+            shared: Arc::new(Shared::new(
+                store.records(),
+                options.stop_limit,
+                store,
+                options.on_step,
+            )),
             slots: Mutex::default(),
         })
     }
@@ -127,8 +148,10 @@ impl Supervisor {
     /// `Starting`. That can take long: a Java that is missing is downloaded.
     /// Until then `stop` and `kill`, and dropping this, give the start up.
     pub async fn start(&self, id: &str, ignore_low_memory: bool) -> Result<(), StartError> {
-        let (server, reservation) = self.ctx.store.reserve_run(id)?;
-        let mut preparation = Preparation::new(self.slot(id), reservation);
+        // First of all, so that a stop from now on finds something to stop.
+        let mut preparation = Preparation::new(self.slot(id))?;
+        (self.shared.on_step)(Step::Preparing);
+        let server = preparation.reserve(&self.ctx.store)?;
         let cancel = preparation.cancel.clone();
         let (command, address) = cancel
             .run_until_cancelled(self.prepare(&server, ignore_low_memory, &cancel))
@@ -160,7 +183,9 @@ impl Supervisor {
         self.slot(id).kill()
     }
 
-    /// Types one line into the console of a server.
+    /// Types one line into the console of a server. Fails if the server has closed
+    /// its input, as far as that is known by now, or does not read it and too much
+    /// waits already. A `stop` goes before what waits.
     pub fn send(&self, id: &str, command: &str) -> Result<()> {
         if command.chars().any(char::is_control) {
             return Err(Error::BadValue {
@@ -171,6 +196,10 @@ impl Supervisor {
         self.slot(id).send(command)
     }
 
+    /// How a server stands, now and from now on.
+    ///
+    /// What `borrow` gives must be let go before anything of the supervisor is
+    /// called: a new state waits for it, and the calls about this server with it.
     pub fn state(&self, id: &str) -> watch::Receiver<RunState> {
         self.slot(id).state()
     }
@@ -183,9 +212,8 @@ impl Supervisor {
 
     /// The ids of the servers that have a process, sorted.
     pub fn running(&self) -> Vec<String> {
-        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-        let live = slots.iter().filter(|(_, slot)| slot.is_live());
-        let mut ids: Vec<String> = live.map(|(id, _)| id.clone()).collect();
+        let live = self.slots().into_iter().filter(|(_, slot)| slot.is_live());
+        let mut ids: Vec<String> = live.map(|(id, _)| id).collect();
         ids.sort();
         ids
     }
@@ -193,27 +221,26 @@ impl Supervisor {
     /// Stops all servers side by side, also those that are about to be started,
     /// and returns when all have ended. None is killed.
     pub async fn stop_all(&self) {
-        let slots: Vec<Arc<Slot>> = {
-            let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-            slots.values().cloned().collect()
-        };
-        join_all(slots.iter().map(|slot| slot.stop())).await;
+        let slots = self.slots();
+        join_all(slots.iter().map(|(_, slot)| slot.stop())).await;
     }
 
     /// The servers that were left running when the app went away without stopping
     /// them.
     pub fn orphans(&self) -> Vec<Orphan> {
-        let left = self.left().into_iter();
-        left.map(|record| Orphan {
-            started: time(record.started),
-            server_id: record.server_id,
-            pid: record.pid,
-        })
-        .collect()
+        let left = self.shared.records.alive().into_iter();
+        left.filter(|record| !self.watches(record.pid, record.started))
+            .map(|record| Orphan {
+                started: time(record.started),
+                server_id: record.server_id,
+                pid: record.pid,
+            })
+            .collect()
     }
 
     /// Ends the process of an orphan at once, without letting it save. If it has
-    /// ended already nothing happens, whoever has its number now.
+    /// ended already nothing happens, whoever has its number now. One that is
+    /// watched, or that `run.json` does not name like this, is refused.
     pub fn kill_orphan(&self, o: &Orphan) -> Result<()> {
         let failed = |source| Error::Io {
             path: PathBuf::from("java.exe"),
@@ -222,27 +249,41 @@ impl Supervisor {
         let Some(process) = Process::open(o.pid, true).map_err(failed)? else {
             return Ok(());
         };
-        let record = Record::of(&o.server_id, &process).map_err(failed)?;
-        if time(record.started) != o.started {
+        let started = process.started().map_err(failed)?;
+        if time(started) != o.started || process.has_ended() {
             return Ok(());
         }
-        if self.slot(&o.server_id).has(&record) {
+        // The handle is open, so number and start time stay this process's.
+        if self.watches(o.pid, started) {
             return Err(Error::AlreadyRunning(o.server_id.clone()));
         }
+        let records = self.shared.records.alive();
+        let Some(record) = records
+            .iter()
+            .find(|record| record.is_process(o.pid, started) && record.server_id == o.server_id)
+        else {
+            return Err(Error::NotRunning(o.server_id.clone()));
+        };
         process.kill().map_err(failed)?;
         if !process.wait(Some(KILL_LIMIT)) {
             return Err(failed(io::ErrorKind::TimedOut.into()));
         }
         tracing::info!(server = %o.server_id, "ended a server that was left running");
-        self.shared.records.remove(&record);
+        self.shared.records.remove(record);
         Ok(())
     }
 
-    /// The recorded processes that still run and are not watched.
-    fn left(&self) -> Vec<Record> {
-        let mut records = self.shared.records.alive();
-        records.retain(|record| !self.slot(&record.server_id).has(record));
-        records
+    /// Whether some server here, whatever its id, has this process.
+    fn watches(&self, pid: u32, started: u64) -> bool {
+        let slots = self.slots();
+        slots.iter().any(|(_, slot)| slot.has(pid, started))
+    }
+
+    /// All there are, so that none is waited for with the map locked.
+    fn slots(&self) -> Vec<(String, Arc<Slot>)> {
+        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        let slots = slots.iter();
+        slots.map(|(id, slot)| (id.clone(), slot.clone())).collect()
     }
 
     fn slot(&self, id: &str) -> Arc<Slot> {
@@ -266,10 +307,6 @@ impl Supervisor {
             return Err(Error::PathTooLong(server.dir.clone()).into());
         }
         let args = command_line(config, None)?;
-        // Two processes in one folder would damage the world.
-        if self.left().iter().any(|left| left.server_id == config.id) {
-            return Err(Error::AlreadyRunning(config.id.clone()).into());
-        }
         let mut address = self.check(server, ignore_low_memory).await?;
 
         let default = self.ctx.store.settings().java_vendor;

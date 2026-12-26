@@ -387,7 +387,7 @@ fn remove_holder(holder: &Path) {
 
 /// Removes the file or folder at `path`, if there is one. Links are removed, not
 /// followed, also inside a folder.
-pub(super) fn remove(path: &Path) -> io::Result<()> {
+pub(crate) fn remove(path: &Path) -> io::Result<()> {
     let removed = std::fs::symlink_metadata(path).and_then(|found| {
         if found.is_dir() {
             std::fs::remove_dir_all(path)
@@ -403,7 +403,7 @@ pub(super) fn remove(path: &Path) -> io::Result<()> {
 }
 
 /// `remove` that waits a while for files something holds open.
-pub(super) async fn remove_patiently(path: &Path) -> Result<()> {
+pub(crate) async fn remove_patiently(path: &Path) -> Result<()> {
     let start = Instant::now();
     loop {
         match remove(path) {

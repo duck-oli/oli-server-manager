@@ -8,6 +8,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::config::InitLimits;
 use crate::install::{InstallRequest, InstallWarning, Progress, Step, Tools, install_from};
 use crate::model::{ArclightLoader, Server, ServerKind};
 use crate::provider::{Provider, provider};
@@ -44,7 +45,8 @@ const OUTPUT_WAKE: Duration = Duration::from_millis(250);
 
 type Lines = Arc<Mutex<VecDeque<String>>>;
 type Views = watch::Sender<Vec<JobView>>;
-type Providers = Arc<dyn Fn(ServerKind, Option<ArclightLoader>) -> Box<dyn Provider> + Send + Sync>;
+pub(crate) type Providers =
+    Arc<dyn Fn(ServerKind, Option<ArclightLoader>) -> Box<dyn Provider> + Send + Sync>;
 
 /// The jobs under way and those that ended, which stay until `clear_finished`.
 /// Dropping this stops the ones under way.
@@ -53,6 +55,7 @@ pub struct Jobs {
     kept: Mutex<Kept>,
     stop: CancellationToken,
     providers: Providers,
+    init_limits: InitLimits,
 }
 
 #[derive(Default)]
@@ -83,6 +86,7 @@ impl Jobs {
             kept: Mutex::default(),
             stop: CancellationToken::new(),
             providers: Arc::new(provider),
+            init_limits: InitLimits::default(),
         }
     }
 
@@ -98,13 +102,31 @@ impl Jobs {
         self
     }
 
+    /// Replaces how long listing a server's settings may take, so that tests
+    /// need not wait.
+    pub fn with_init_limits(mut self, limits: InitLimits) -> Jobs {
+        self.init_limits = limits;
+        self
+    }
+
+    pub(crate) fn providers(&self) -> Providers {
+        self.providers.clone()
+    }
+
+    pub(crate) fn init_limits(&self) -> InitLimits {
+        self.init_limits
+    }
+
     /// Starts installing and returns the job's id.
     ///
     /// # Panics
     ///
     /// Outside of a tokio runtime, as does `retry`.
     pub fn start_install(self: &Arc<Self>, ctx: CoreCtx, req: InstallRequest) -> u64 {
-        self.start(Tools::from(&ctx), req)
+        let mut tools = Tools::from(&ctx);
+        tools.providers = self.providers();
+        tools.init_limits = self.init_limits();
+        self.start(tools, req)
     }
 
     fn start(&self, tools: Tools, req: InstallRequest) -> u64 {

@@ -42,7 +42,8 @@ pub enum Problem {
     JavaMissing {
         path: PathBuf,
     },
-    /// A file the server is started from is not in its folder.
+    /// A file the server is started from, or that the user's own options name with
+    /// `@`, is not in its folder.
     FilesMissing {
         file: String,
     },
@@ -83,9 +84,6 @@ pub(super) fn can_start_in(dir: &Path) -> bool {
 pub(super) fn inspect(server: &Server) -> Result<Inspected> {
     let Server { dir, config } = server;
     let mut problems = Vec::new();
-    for file in arg_files(&split_args(&config.jvm_args)?) {
-        inside(dir, file, SOURCE)?;
-    }
     let mut files = match &config.launch {
         LaunchSpec::Jar { file } => vec![file.clone()],
         LaunchSpec::ArgFiles { files } => files.clone(),
@@ -94,6 +92,8 @@ pub(super) fn inspect(server: &Server) -> Result<Inspected> {
     if let Some(Log4jFix::ConfigFile { artifact }) = log4j_fix(config.kind, &config.game) {
         files.push(artifact.file_name);
     }
+    // Java ends at once if one of these is missing.
+    files.extend(arg_files(&split_args(&config.jvm_args)?).map(String::from));
     for file in files {
         if !dir.join(inside(dir, &file, SOURCE)?).is_file() {
             problems.push(Problem::FilesMissing { file });

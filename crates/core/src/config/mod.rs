@@ -3,6 +3,7 @@
 //! A value is changed by replacing the bytes it is written in, so that
 //! comments, order, line endings and the rest of the file stay as they are.
 
+mod init;
 pub mod properties;
 pub mod schema;
 mod toml;
@@ -21,6 +22,8 @@ use crate::paths::is_file_name;
 use crate::store::{persist, stage};
 use crate::{Error, Result};
 
+pub(crate) use init::Lister;
+pub use init::{InitLimits, SettingsSource, init_settings};
 pub use properties::{Properties, load, save_changes};
 
 /// The largest settings file that is read.

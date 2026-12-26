@@ -16,7 +16,7 @@
 - UI 의존성은 `gpui-kit = "=1.1.0"` 하나. `gpui`나 `gpui-component`를 직접 적지 않는다.
 - 크레이트 이름은 `mcsm-core`, `mcsm-ui`, `mcsm-manager`(폴더 `crates/core`, `crates/ui`, `crates/manager`). `core`라는 이름은 Rust 기본 크레이트와 겹쳐 쓰지 않는다.
 - `mcsm-core`는 `gpui-kit`에 의존하지 않는다.
-- 앱 이름은 `mcsm_core::APP_NAME = "서버 구동기"`, 폴더 이름은 `mcsm_core::APP_ID = "mc-server-manager"` 한곳에만 둔다.
+- 앱 이름은 `mcsm_core::APP_NAME = "oli server manager"`, 폴더 이름은 `mcsm_core::APP_ID = "mc-server-manager"` 한곳에만 둔다.
 - 화면 코드에 색 값, 글자 크기, 모서리 값을 직접 쓰지 않는다. `mcsm-ui`의 이름만 쓴다.
 - 테두리, 구분선, 그림자 없음. 예외는 키보드 초점 표시 하나다.
 - 화면 문구는 한국어이고 `DESIGN.md`의 말투를 따른다. 오류에는 무슨 일이 생겼고 무엇을 하면 되는지 적는다.

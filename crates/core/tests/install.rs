@@ -63,6 +63,25 @@ fn sha256(body: &[u8]) -> Hash {
     )
 }
 
+/// A publisher that cannot be reached, so that no test asks Mojang for the
+/// server it would list the settings with.
+struct Unreachable;
+
+#[async_trait]
+impl Provider for Unreachable {
+    async fn versions(&self, _: &dyn Fetch) -> Result<Vec<GameVersion>> {
+        Err(Error::Offline)
+    }
+
+    async fn builds(&self, _: &dyn Fetch, _: &str) -> Result<Vec<Build>> {
+        Err(Error::Offline)
+    }
+
+    async fn plan(&self, _: &dyn Fetch, _: &str, _: &str) -> Result<InstallPlan> {
+        Err(Error::Offline)
+    }
+}
+
 /// Offers one build, with the plan it was given.
 #[derive(Clone)]
 struct Fake {
@@ -121,7 +140,7 @@ impl World {
             store: Arc::new(Store::open(&paths).unwrap()),
             java: Arc::new(java),
             catalog: Catalog::open(&paths, http.clone()),
-            jobs: Arc::new(Jobs::new()),
+            jobs: Arc::new(Jobs::new().with_providers(|_, _| Box::new(Unreachable))),
             http,
         };
         let world = World {
@@ -507,7 +526,7 @@ async fn run_jar_server_is_complete() {
     assert_eq!(server.dir.file_name().unwrap(), "우리 서버_");
     assert_eq!(
         names(&server.dir),
-        ["eula.txt", "server.jar", "server.json"]
+        ["eula.txt", "server.jar", "server.json", "server.properties"]
     );
     assert_eq!(
         std::fs::read(server.dir.join("server.jar")).unwrap(),
@@ -564,7 +583,13 @@ async fn an_installer_runs_in_the_folder_and_leaves_no_trace() {
     let dir = result.unwrap().dir;
     assert_eq!(
         names(&dir),
-        ["args.txt", "eula.txt", "run.jar", "server.json"]
+        [
+            "args.txt",
+            "eula.txt",
+            "run.jar",
+            "server.json",
+            "server.properties"
+        ]
     );
     let args = std::fs::read_to_string(dir.join("args.txt")).unwrap();
     let mut args = args.lines();
@@ -920,7 +945,10 @@ async fn spigot_hash_difference_is_a_warning() {
         let server = result.unwrap();
         assert_eq!(warnings(&progress), expected);
         let jar = format!("spigot-{GAME}.jar");
-        assert_eq!(names(&server.dir), ["eula.txt", "server.json", &jar]);
+        assert_eq!(
+            names(&server.dir),
+            ["eula.txt", "server.json", "server.properties", &jar]
+        );
         assert_eq!(server.config.launch, LaunchSpec::Jar { file: jar });
     }
 }

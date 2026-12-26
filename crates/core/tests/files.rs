@@ -34,6 +34,7 @@ fn server() -> (TempDir, Server) {
             file: "server.jar".into(),
         },
         color: 0,
+        settings_ready: false,
     };
     (tmp, Server { dir, config })
 }

@@ -13,11 +13,13 @@ use tempfile::NamedTempFile;
 use crate::http::long_path;
 use crate::model::{JavaVendor, Server, ServerConfig};
 use crate::paths::{Paths, simplified};
+use crate::run::Records;
 use crate::{Error, Result};
 
 const SERVER_FILE: &str = "server.json";
 const LIST_FILE: &str = "servers.json";
 const SETTINGS_FILE: &str = "settings.json";
+const RUN_FILE: &str = "run.json";
 
 /// One entry of the server list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +150,8 @@ pub struct Store {
     list_file: PathBuf,
     settings_file: PathBuf,
     state: Mutex<State>,
+    /// The processes of the servers, also those an earlier run of the app left.
+    records: Arc<Records>,
     /// Sends a folder to the Recycle Bin. Tests replace it.
     recycle: Recycle,
 }
@@ -171,6 +175,7 @@ impl Store {
         Ok(Store {
             list_file,
             settings_file,
+            records: Arc::new(Records::new(paths.state.join(RUN_FILE))),
             state: Mutex::new(State {
                 entries,
                 settings,
@@ -251,17 +256,44 @@ impl Store {
         check_folder(&self.lock().entries, dir)
     }
 
-    /// Rewrites the `server.json` of the server with the same id.
+    /// Rewrites the `server.json` of the server with the same id. Settings that
+    /// are ready stay so, also if `config` was read before they were.
     pub fn update(&self, config: &ServerConfig) -> Result<()> {
         let state = self.lock();
         let index = state.changeable(&config.id)?;
-        write_json(&state.entries[index].dir.join(SERVER_FILE), config)
+        let file = state.entries[index].dir.join(SERVER_FILE);
+        let mut config = config.clone();
+        if !config.settings_ready {
+            match read_json::<ServerConfig>(&file) {
+                Ok(old) => config.settings_ready = old.is_some_and(|old| old.settings_ready),
+                // A damaged one is what this replaces.
+                Err(Error::Json { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        write_json(&file, &config)
+    }
+
+    /// Notes in a server's `server.json` that its settings files are its own by
+    /// now. Nothing else of it is changed.
+    pub(crate) fn mark_settings_ready(&self, id: &str) -> Result<()> {
+        let state = self.lock();
+        let index = state.changeable(id)?;
+        let file = state.entries[index].dir.join(SERVER_FILE);
+        let mut config: ServerConfig =
+            read_json(&file)?.ok_or_else(|| io_error(&file)(ErrorKind::NotFound.into()))?;
+        if config.settings_ready {
+            return Ok(());
+        }
+        config.settings_ready = true;
+        write_json(&file, &config)
     }
 
     /// Removes a server from the list and leaves its files alone.
     pub fn forget(&self, id: &str) -> Result<()> {
         let mut state = self.lock();
         let index = state.idle(id)?;
+        self.check_left(&state.entries[index])?;
         self.unlist(&mut state, index)
     }
 
@@ -300,10 +332,24 @@ impl Store {
     ) -> Result<(Entry, Reservation<S>)> {
         let mut state = store.lock();
         let entry = state.idle(id).map(|index| state.entries[index].clone())?;
+        store.check_left(&entry)?;
         state.busy.insert(id.to_string(), what);
         drop(state);
         let id = id.to_string();
         Ok((entry, Reservation { store, id }))
+    }
+
+    /// Refuses a server that an earlier run of the app started and that still
+    /// runs, and one whose folder such a server is in.
+    fn check_left(&self, entry: &Entry) -> Result<()> {
+        if self.records.hold(&entry.id, &entry.dir) {
+            return Err(Error::AlreadyRunning(entry.id.clone()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn records(&self) -> Arc<Records> {
+        self.records.clone()
     }
 
     fn unlist(&self, state: &mut State, index: usize) -> Result<()> {
@@ -342,14 +388,7 @@ impl Store {
 fn check_folder(entries: &[Entry], dir: &Path) -> Result<()> {
     let new = folder_key(dir);
     for entry in entries {
-        // The saved path can depend on a junction outside the resolved folder.
-        let saved = std::path::absolute(&entry.dir);
-        let saved = saved.as_deref().unwrap_or(&entry.dir);
-        let resolved = std::fs::canonicalize(&entry.dir);
-        let locations = [
-            folder_key(saved),
-            folder_key(resolved.as_deref().unwrap_or(saved)),
-        ];
+        let locations = locations(&entry.dir);
         if locations.contains(&new) {
             return Err(Error::AlreadyListed(dir.display().to_string()));
         }
@@ -365,6 +404,27 @@ fn check_folder(entries: &[Entry], dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A folder as it is written and as it is resolved, to be compared: the written
+/// path can depend on a junction outside the resolved folder.
+fn locations(dir: &Path) -> [Vec<String>; 2] {
+    let saved = std::path::absolute(dir);
+    let saved = saved.as_deref().unwrap_or(dir);
+    let resolved = std::fs::canonicalize(dir);
+    [
+        folder_key(saved),
+        folder_key(resolved.as_deref().unwrap_or(saved)),
+    ]
+}
+
+/// Whether two folders are the same or one lies in the other.
+pub(crate) fn folders_meet(a: &Path, b: &Path) -> bool {
+    let b = locations(b);
+    locations(a).iter().any(|a| {
+        b.iter()
+            .any(|b| a.starts_with(b.as_slice()) || b.starts_with(a.as_slice()))
+    })
 }
 
 /// Writes the `server.json` of a folder that is not listed yet.
@@ -563,6 +623,7 @@ mod tests {
                 file: "server.jar".into(),
             },
             color: 0,
+            settings_ready: false,
         }
     }
 
@@ -719,6 +780,39 @@ mod tests {
             store.update(&config("nobody")),
             Err(Error::UnknownServer(_))
         ));
+    }
+
+    #[test]
+    fn ready_event_mark_changes_only_the_flag() {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        let dir = resolved(&tmp).join("a");
+        store.add(&dir, &config("a")).unwrap();
+        // The list decides the id, whatever the file says, and the file keeps it.
+        let mut written = config("copied");
+        written.memory_mb = 8192;
+        write_config(&dir, &written).unwrap();
+
+        store.mark_settings_ready("a").unwrap();
+
+        written.settings_ready = true;
+        let saved: ServerConfig = read_json(&dir.join(SERVER_FILE)).unwrap().unwrap();
+        assert_eq!(saved, written);
+        assert!(matches!(
+            store.mark_settings_ready("nobody"),
+            Err(Error::UnknownServer(_))
+        ));
+    }
+
+    #[test]
+    fn ready_event_flag_is_false_in_an_older_server_json() {
+        let mut json = serde_json::to_value(config("a")).unwrap();
+        json.as_object_mut()
+            .unwrap()
+            .remove("settings_ready")
+            .unwrap();
+        let old: ServerConfig = serde_json::from_value(json).unwrap();
+        assert!(!old.settings_ready);
     }
 
     #[test]

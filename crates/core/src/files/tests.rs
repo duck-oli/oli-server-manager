@@ -171,6 +171,7 @@ impl Sandbox {
                 file: "server.jar".into(),
             },
             color: 0,
+            settings_ready: false,
         };
         let server = Server {
             dir: self.dir.clone(),

@@ -3,19 +3,26 @@
 
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, FILETIME, NO_ERROR, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+};
+use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
 };
 
-use crate::store::{read_json, write_json};
+use crate::paths::simplified;
+use crate::store::{folders_meet, read_json, write_json};
 use crate::{Error, Result};
 
 /// From 1601, where Windows starts counting, to 1970, in its unit of 100 ns.
@@ -90,6 +97,15 @@ impl Process {
         unsafe { WaitForSingleObject(self.handle.as_raw_handle(), limit) == WAIT_OBJECT_0 }
     }
 
+    pub(super) fn has_ended(&self) -> bool {
+        self.wait(Some(Duration::ZERO))
+    }
+
+    /// Whether this very process listens at the port, at whatever address.
+    pub(super) fn listens_at(&self, port: u16) -> bool {
+        listeners().contains(&(port, self.pid))
+    }
+
     /// The code it ended with.
     pub(super) fn exit_code(&self) -> Option<i32> {
         let mut code = 0;
@@ -100,7 +116,7 @@ impl Process {
 
     /// Ends it from outside. `false` if it had ended already.
     pub(super) fn kill(&self) -> io::Result<bool> {
-        if self.wait(Some(Duration::ZERO)) {
+        if self.has_ended() {
             return Ok(false);
         }
         // SAFETY: the handle is open.
@@ -109,12 +125,61 @@ impl Process {
         }
         let error = io::Error::last_os_error();
         // It may have ended just now.
-        if self.wait(Some(Duration::ZERO)) {
+        if self.has_ended() {
             Ok(false)
         } else {
             Err(error)
         }
     }
+}
+
+/// The TCP ports something listens at, with the process that does.
+fn listeners() -> Vec<(u16, u32)> {
+    const V4: usize = size_of::<MIB_TCPROW_OWNER_PID>() / 4;
+    const V6: usize = size_of::<MIB_TCP6ROW_OWNER_PID>() / 4;
+    // The rows are made of numbers of four bytes: here are the places of the port
+    // and the process among them.
+    let v4 = listener_rows::<V4>(AF_INET).into_iter();
+    let v6 = listener_rows::<V6>(AF_INET6).into_iter();
+    v4.map(|row| (row[2], row[5]))
+        .chain(v6.map(|row| (row[5], row[13])))
+        // In the byte order of the network, in the lower half.
+        .map(|(port, pid)| (u16::from_be(port as u16), pid))
+        .collect()
+}
+
+/// The table of listeners, each row as `N` numbers. Empty if Windows does not give
+/// it.
+fn listener_rows<const N: usize>(family: u16) -> Vec<[u32; N]> {
+    let mut table: Vec<u32> = vec![0; 1024];
+    // It can grow between two calls.
+    for _ in 0..10 {
+        let mut size = (table.len() * 4) as u32;
+        // SAFETY: the table is as large as `size` says, and both outlive the call.
+        let result = unsafe {
+            GetExtendedTcpTable(
+                table.as_mut_ptr().cast(),
+                &mut size,
+                0,
+                u32::from(family),
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        match result {
+            NO_ERROR => {
+                // The number of rows comes first.
+                let (rows, _) = table[1..].as_chunks::<N>();
+                return rows.iter().take(table[0] as usize).copied().collect();
+            }
+            ERROR_INSUFFICIENT_BUFFER => table.resize(size as usize / 4 + 256, 0),
+            code => {
+                tracing::warn!(code, "cannot see which programs listen");
+                break;
+            }
+        }
+    }
+    Vec::new()
 }
 
 /// A time as Windows counts, for the rest of the app. Nothing of it is lost.
@@ -125,47 +190,68 @@ pub(super) fn time(ticks: u64) -> SystemTime {
 
 /// A server's process, by which a later start of the app knows it again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Record {
+pub(crate) struct Record {
     pub(super) server_id: String,
     pub(super) pid: u32,
     /// As Windows counts.
     pub(super) started: u64,
+    /// The resolved folder the server is in.
+    #[serde(default)]
+    dir: PathBuf,
 }
 
 impl Record {
-    pub(super) fn of(server_id: &str, process: &Process) -> io::Result<Record> {
+    pub(super) fn of(server_id: &str, dir: &Path, process: &Process) -> io::Result<Record> {
+        let resolved = std::fs::canonicalize(dir).map(simplified);
         Ok(Record {
             server_id: server_id.to_string(),
             pid: process.pid,
             started: process.started()?,
+            dir: resolved.unwrap_or_else(|_| dir.to_path_buf()),
         })
     }
 
+    pub(super) fn is_process(&self, pid: u32, started: u64) -> bool {
+        (self.pid, self.started) == (pid, started)
+    }
+
     fn is_alive(&self) -> bool {
-        // One that may not be opened is not a server of ours.
+        // One that may not be opened is not a server of ours: its number went to
+        // another program.
         matches!(Process::open(self.pid, false), Ok(Some(process))
             if process.started().is_ok_and(|started| started == self.started)
-                && !process.wait(Some(Duration::ZERO)))
+                && !process.has_ended())
     }
 }
 
 /// `run.json`, which names the processes of the servers that run.
-pub(super) struct Records {
+pub(crate) struct Records {
     file: PathBuf,
-    /// Held while the file is read and written again.
-    lock: Mutex<()>,
+    /// The processes this run of the app started, which every write puts into the
+    /// file. Held while the file is read and written again.
+    mine: Mutex<Vec<Record>>,
 }
 
 impl Records {
-    pub(super) fn new(file: PathBuf) -> Records {
+    pub(crate) fn new(file: PathBuf) -> Records {
         Records {
             file,
-            lock: Mutex::new(()),
+            mine: Mutex::default(),
         }
+    }
+
+    /// Whether a process that still runs is recorded for this server, or in a
+    /// folder that is, holds or lies in `dir`.
+    pub(crate) fn hold(&self, id: &str, dir: &Path) -> bool {
+        self.alive().iter().any(|record| {
+            let known = !record.dir.as_os_str().is_empty();
+            record.server_id == id || (known && folders_meet(&record.dir, dir))
+        })
     }
 
     /// The recorded processes that still run.
     pub(super) fn alive(&self) -> Vec<Record> {
+        let _mine = self.lock();
         let mut records = self.read().unwrap_or_else(|error| {
             warn(
                 &error,
@@ -177,55 +263,86 @@ impl Records {
         records
     }
 
-    pub(super) fn add(&self, record: Record) {
-        self.change(|records| {
-            records.retain(Record::is_alive);
-            records.push(record);
-        });
+    /// Writes the file with what it holds and the processes started now. Fails if
+    /// it cannot be written.
+    pub(super) fn save(&self) -> Result<()> {
+        let mine = self.lock();
+        write_json(&self.file, &self.merged(&mine)?)
     }
 
+    /// Records a process. If this fails, `save` is to be tried until it works.
+    pub(super) fn add(&self, record: Record) -> Result<()> {
+        let mut mine = self.lock();
+        mine.push(record);
+        write_json(&self.file, &self.merged(&mine)?)
+    }
+
+    /// Takes out a process that has ended.
     pub(super) fn remove(&self, record: &Record) {
-        self.change(|records| records.retain(|other| other != record));
-    }
-
-    /// The server goes on whether this works or not, so an error is only logged.
-    fn change(&self, change: impl FnOnce(&mut Vec<Record>)) {
-        let _lock = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let changed = match self.read() {
-            // What it said is lost either way.
-            Err(Error::Json { .. }) => Ok(Vec::new()),
-            read => read,
-        }
-        .and_then(|mut records| {
-            change(&mut records);
+        let mut mine = self.lock();
+        mine.retain(|other| other != record);
+        let removed = self.merged(&mine).and_then(|mut records| {
+            records.retain(|other| other != record);
             if records.is_empty() {
                 self.delete()
             } else {
                 write_json(&self.file, &records)
             }
         });
-        if let Err(error) = changed {
-            warn(&error, "cannot update run.json");
+        if let Err(error) = removed {
+            // It does no harm there: the process is known to have ended.
+            warn(&error, "cannot take a server that ended out of run.json");
         }
     }
 
+    /// What the file names and still runs, and the processes started now.
+    fn merged(&self, mine: &[Record]) -> Result<Vec<Record>> {
+        let mut records = self.read()?;
+        records.retain(|record| !mine.contains(record) && record.is_alive());
+        records.extend_from_slice(mine);
+        Ok(records)
+    }
+
+    /// Nothing if the file cannot be understood, which is then kept under another
+    /// name. The lock has to be held.
     fn read(&self) -> Result<Vec<Record>> {
-        Ok(read_json(&self.file)?.unwrap_or_default())
+        match read_json(&self.file) {
+            Ok(records) => Ok(records.unwrap_or_default()),
+            Err(Error::Json { .. }) => {
+                let aside = (1..)
+                    .map(|n| self.file.with_extension(format!("damaged-{n}.json")))
+                    .find(|aside| !aside.exists())
+                    .unwrap_or_default();
+                std::fs::rename(&self.file, aside).map_err(|source| self.failed(source))?;
+                tracing::warn!("run.json is damaged and was kept aside");
+                Ok(Vec::new())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn delete(&self) -> Result<()> {
         match std::fs::remove_file(&self.file) {
-            Err(source) if source.kind() != io::ErrorKind::NotFound => Err(Error::Io {
-                path: self.file.clone(),
-                source,
-            }),
+            Err(source) if source.kind() != io::ErrorKind::NotFound => Err(self.failed(source)),
             _ => Ok(()),
         }
+    }
+
+    fn failed(&self, source: io::Error) -> Error {
+        Error::Io {
+            path: self.file.clone(),
+            source,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<Record>> {
+        // Whole whatever a panic interrupts.
+        self.mine.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 /// Logs an error without the path in it, which can hold the user's name.
-fn warn(error: &Error, what: &str) {
+pub(super) fn warn(error: &Error, what: &str) {
     match error {
         Error::Io { source, .. } => tracing::warn!(kind = %source.kind(), "{what}"),
         _ => tracing::warn!("{what}"),
@@ -247,7 +364,7 @@ mod tests {
     #[test]
     fn a_process_is_known_by_its_start_time() {
         let process = Process::open(std::process::id(), false).unwrap().unwrap();
-        let mine = Record::of("a", &process).unwrap();
+        let mine = Record::of("a", Path::new("a"), &process).unwrap();
         assert!(mine.is_alive());
         let started = time(mine.started);
         assert!(started <= SystemTime::now());
@@ -259,23 +376,46 @@ mod tests {
     }
 
     #[test]
+    fn a_listener_is_known_by_its_process() {
+        let process = Process::open(std::process::id(), false).unwrap().unwrap();
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = std::net::TcpListener::bind(address).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            assert!(process.listens_at(port), "{address}");
+            let other = listeners().into_iter().find(|(_, pid)| *pid != process.pid);
+            // Windows itself always listens somewhere.
+            assert!(!process.listens_at(other.unwrap().0));
+        }
+    }
+
+    #[test]
     fn the_record_keeps_only_what_runs() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("run.json");
         let records = Records::new(file.clone());
         let process = Process::open(std::process::id(), false).unwrap().unwrap();
-        let mine = Record::of("a", &process).unwrap();
+        let mine = Record::of("a", dir.path(), &process).unwrap();
         let gone = Record {
             started: mine.started - 1,
             ..mine.clone()
         };
         write_json(&file, &[&gone]).unwrap();
-        records.add(mine.clone());
+        records.add(mine.clone()).unwrap();
         assert_eq!(records.read().unwrap(), std::slice::from_ref(&mine));
-        // A damaged file does not stay in the way.
+        // Its folder is held, with those around it and in it, and no other.
+        assert!(records.hold("a", Path::new("C:/elsewhere")));
+        for held in [
+            dir.path(),
+            dir.path().parent().unwrap(),
+            &dir.path().join("x"),
+        ] {
+            assert!(records.hold("b", held));
+        }
+        assert!(!records.hold("b", Path::new("C:/elsewhere")));
+        // A damaged file does not stay in the way, and loses nothing of ours.
         std::fs::write(&file, "{").unwrap();
         assert_eq!(records.alive(), []);
-        records.add(mine.clone());
+        records.save().unwrap();
         assert_eq!(records.alive(), std::slice::from_ref(&mine));
         records.remove(&mine);
         assert!(!file.exists());

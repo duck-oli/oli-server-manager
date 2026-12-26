@@ -3,7 +3,7 @@
 /// Name of the app's folder under `%LOCALAPPDATA%`.
 pub const APP_ID: &str = "mc-server-manager";
 /// Name shown to the user.
-pub const APP_NAME: &str = "서버 구동기";
+pub const APP_NAME: &str = "oli server manager";
 
 use std::sync::Arc;
 

@@ -70,6 +70,10 @@ pub struct ServerConfig {
     pub jvm_args: String,
     pub launch: LaunchSpec,
     pub color: u8,
+    /// Whether the settings files list the server's own settings. `false` while
+    /// `server.properties` has only the basic ones.
+    #[serde(default)]
+    pub settings_ready: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +104,7 @@ mod tests {
                 files: vec!["libraries/net/neoforged/win_args.txt".into()],
             },
             color: 3,
+            settings_ready: true,
         };
         let json = serde_json::to_string(&config).unwrap();
         assert!(json.contains("\"kind\":\"neoforge\""), "{json}");

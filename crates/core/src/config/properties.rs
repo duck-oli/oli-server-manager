@@ -13,7 +13,7 @@ use crate::Result;
 const FILE: &str = "server.properties";
 const BOM: &[u8] = b"\xEF\xBB\xBF";
 /// What a server without the file is shown, and starts from.
-const DEFAULTS: &[u8] = b"server-port=25565\r\n\
+pub(super) const DEFAULTS: &[u8] = b"server-port=25565\r\n\
 motd=A Minecraft Server\r\n\
 max-players=20\r\n\
 difficulty=easy\r\n\
