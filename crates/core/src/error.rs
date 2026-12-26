@@ -91,6 +91,9 @@ pub enum Error {
     /// Nothing can be made in the folder chosen for new servers.
     #[error("cannot write to the folder {0}")]
     FolderNotWritable(PathBuf),
+    /// A server in this folder would have a path Windows cannot start programs in.
+    #[error("the path of the folder {0} is too long")]
+    PathTooLong(PathBuf),
     /// A folder shared by all accounts of the PC cannot be trusted: another
     /// account owns it or may change it, or it is a link.
     #[error("other accounts of this PC may be able to change {0}")]

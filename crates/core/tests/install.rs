@@ -2,6 +2,7 @@
 //! Java runs `examples/fake_tool.rs`: no installer and no server is ever started.
 
 use std::io::{Cursor, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -357,7 +358,9 @@ fn log4j_fix_by_version() {
         let fix = log4j_fix(ServerKind::Vanilla, g);
         assert!(matches!(fix, Some(Log4jFix::Flag)), "{g}");
     }
-    for g in ["1.6.4", "1.18.1", "1.20.1", "26.4.1", "22w11a", "13w24a"] {
+    for g in [
+        "1.6.4", "1.18.1", "1.20.1", "26.4.1", "22w11a", "13w24a", "11w47a", "12w50a",
+    ] {
         assert!(log4j_fix(ServerKind::Vanilla, g).is_none(), "{g}");
     }
     assert!(log4j_fix(ServerKind::Paper, "1.12.2").is_none());
@@ -877,6 +880,25 @@ async fn a_java_of_the_users_own_is_used_as_it_is() {
 }
 
 #[tokio::test]
+async fn a_java_of_the_users_own_is_tried_before_any_download() {
+    let world = World::new().await;
+    java_to_download(&world).await;
+    let mut fake = world.build_tools("", None).await;
+    fake.plan.java_major = 21; // the JDK to build with is not installed
+    let own = world.outside("own.exe");
+    std::fs::write(&own, "no program").unwrap();
+    let mut req = request("a");
+    req.java = JavaChoice::Custom { path: own };
+    let before = world.requests().await;
+
+    let (result, _) = world.install(&fake, req).await;
+
+    assert!(matches!(result, Err(Error::Io { .. })), "{result:?}");
+    assert_eq!(world.requests().await, before);
+    world.assert_nothing_in(&world.paths.servers);
+}
+
+#[tokio::test]
 async fn spigot_hash_difference_is_a_warning() {
     let world = World::new().await;
     let built = format!("result=spigot-{GAME}.jar:built");
@@ -998,15 +1020,25 @@ async fn a_linked_installing_folder_is_left_alone() {
     let precious = world.outside("precious");
     std::fs::create_dir_all(precious.join("world")).unwrap();
     std::fs::create_dir_all(&world.paths.servers).unwrap();
-    junction(&world.paths.servers.join(".installing"), &precious);
+    let link = world.paths.servers.join(".installing");
+    junction(&link, &precious);
+    let is_link = || std::fs::symlink_metadata(&link).is_ok_and(|found| found.is_symlink());
     clean_leftovers(&world.paths);
     assert_eq!(names(&precious), ["world"]);
+    assert!(is_link());
     let (result, _) = world.install(&world.jar().await, request("a")).await;
     assert!(
         matches!(result, Err(Error::FolderNotWritable(_))),
         "{result:?}"
     );
     assert_eq!(names(&precious), ["world"]);
+    assert!(is_link(), "refused, and so not ours to remove");
+
+    // Nor does an entry of the record that leads through it.
+    let list = serde_json::to_vec(&[link.join("gone")]).unwrap();
+    std::fs::write(world.paths.state.join("installing.json"), list).unwrap();
+    clean_leftovers(&world.paths);
+    assert!(is_link());
 }
 
 #[tokio::test]
@@ -1066,6 +1098,144 @@ async fn custom_parent_dir() {
     assert!(matches!(result, Err(Error::Nested { .. })), "{result:?}");
     assert_eq!(world.requests().await, before);
     assert!(!dir.join(".installing").exists());
+}
+
+#[tokio::test]
+async fn a_refused_parent_leaves_no_new_folders() {
+    let world = World::new().await;
+    let fake = world.jar().await;
+    let (result, _) = world.install(&fake, request("a")).await;
+    let listed = result.unwrap().dir;
+    let before = names(&listed);
+    let mut req = request("b");
+
+    req.parent_dir = Some(listed.join("new").join("deeper"));
+    let (result, _) = world.install(&fake, req.clone()).await;
+    assert!(matches!(result, Err(Error::Nested { .. })), "{result:?}");
+    assert_eq!(names(&listed), before);
+
+    // Nor does an install that fails later.
+    let mut failing = fake.clone();
+    failing.plan.artifact.hash = Some(sha256(b"something else"));
+    req.parent_dir = Some(world.outside("new").join("deeper"));
+    let (result, _) = world.install(&failing, req).await;
+    assert!(
+        matches!(result, Err(Error::HashMismatch { .. })),
+        "{result:?}"
+    );
+    assert!(!world.outside("new").exists());
+}
+
+/// A folder below `root` whose path has exactly `length` characters. It is only
+/// named, not made.
+fn deep(root: &Path, length: usize) -> PathBuf {
+    let units = |path: &Path| path.as_os_str().encode_wide().count();
+    let root = std::fs::canonicalize(root).unwrap();
+    let mut dir = PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
+    while units(&dir) < length {
+        let left = length - units(&dir) - 1;
+        // Never one character left over, which a separator alone would take.
+        let part = if left > 100 { 90 } else { left };
+        dir.push("d".repeat(part));
+    }
+    assert_eq!(units(&dir), length);
+    dir
+}
+
+#[test]
+fn a_launch_is_found_where_paths_get_long() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = folder(&[("win_args.txt", "")]);
+    for length in [230, 255, 259, 265] {
+        let dir = deep(root.path(), length);
+        let libraries = dir.join("libraries").join("l".repeat(40));
+        std::fs::create_dir_all(&libraries).unwrap();
+        std::fs::write(libraries.join("win_args.txt"), "").unwrap();
+        let path = format!("libraries/{}/win_args.txt", "l".repeat(40));
+        std::fs::write(dir.join("run.bat"), format!("java @{path} %*")).unwrap();
+
+        let launch = detect_launch(&dir, &LaunchDetect::ForgeLike).unwrap();
+        assert_eq!(launch, LaunchSpec::ArgFiles { files: vec![path] });
+
+        // The check for links still holds.
+        if length < 240 {
+            junction(&dir.join("linked"), outside.path());
+            std::fs::write(dir.join("run.bat"), "java @linked/win_args.txt %*").unwrap();
+            assert!(detect_launch(&dir, &LaunchDetect::ForgeLike).is_err());
+        }
+    }
+}
+
+#[test]
+fn a_refused_launch_names_where_it_came_from() {
+    let dir = folder(&[("run.bat", "java @../a.txt %*")]);
+    for (how, from_script) in [
+        (LaunchDetect::ForgeLike, true),
+        (LaunchDetect::Jar("../a.jar".to_string()), false),
+    ] {
+        let Err(Error::BadAnswer { url, .. }) = detect_launch(dir.path(), &how) else {
+            panic!()
+        };
+        assert_eq!(url == "run.bat", from_script, "{url}");
+    }
+}
+
+#[tokio::test]
+async fn an_install_works_as_deep_as_programs_can_be_started() {
+    let world = World::new().await;
+    // `/.installing/<uuid>/setup.jar` adds 59 characters: 259 in all.
+    let lib = format!("libraries/{}/win_args.txt", "l".repeat(60));
+    let mut fake = world
+        .installer(&[
+            "write=user_jvm_args.txt",
+            &format!("write={lib}"),
+            &format!("write=run.bat:java @user_jvm_args.txt @{lib} %*"),
+        ])
+        .await;
+    let Method::Installer { launch, .. } = &mut fake.plan.method else {
+        unreachable!()
+    };
+    *launch = LaunchDetect::ForgeLike;
+    let mut req = request("a");
+    let parent = deep(world.dir.path(), 200);
+    req.parent_dir = Some(parent.clone());
+    let (result, _) = world.install(&fake, req.clone()).await;
+    let server = result.unwrap();
+    assert!(server.dir.join(&lib).is_file());
+    assert_eq!(names(&parent), ["a"]);
+
+    // A server that is only downloaded needs no program started in the longer
+    // folder it is made in.
+    let jar = world.jar().await;
+    let parent = deep(world.dir.path(), 240);
+    req.parent_dir = Some(parent.clone());
+    let (result, _) = world.install(&jar, req).await;
+    let server = result.unwrap();
+    assert_eq!(server.dir, parent.join("a"));
+    let mut config = server.config;
+    config.memory_mb = 4096;
+    world.ctx.store.update(&config).unwrap();
+}
+
+#[tokio::test]
+async fn a_folder_too_deep_fails_before_the_download() {
+    let world = World::new().await;
+    let installer = world.installer(&[]).await;
+    let jar = world.jar().await;
+    let before = world.requests().await;
+    for (fake, length) in [(&installer, 201), (&jar, 247), (&jar, 262)] {
+        let parent = deep(world.dir.path(), length);
+        let mut req = request("a");
+        req.parent_dir = Some(parent.clone());
+        let (result, _) = world.install(fake, req).await;
+        assert!(
+            matches!(result, Err(Error::PathTooLong(_))),
+            "{length}: {result:?}"
+        );
+        assert!(!parent.exists());
+    }
+    assert_eq!(world.requests().await, before);
+    assert_eq!(world.installing(), [""; 0]);
 }
 
 #[tokio::test]

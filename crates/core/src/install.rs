@@ -22,7 +22,7 @@ use crate::java::{JavaNeed, JavaStore, Prepared, probe, resolve};
 use crate::model::{
     ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind,
 };
-use crate::paths::{Paths, is_file_name, simplified};
+use crate::paths::{Paths, is_file_name};
 use crate::provider::{
     InstallPlan, LaunchDetect, Method, Provider, bad_answer, default_build, provider,
 };
@@ -212,6 +212,7 @@ impl Install<'_> {
 
     async fn work(&self, p: &dyn Provider, fix: Option<Log4jFix>, stage: &Stage) -> Result<Server> {
         let order = self.order(p, fix).await?;
+        self.check_length(&order.plan, stage)?;
         let java = self.download(&order, stage.dir()).await?;
         let launch = self.set_up(&order.plan, &java, stage.dir()).await?;
         self.step(Step::Settings);
@@ -242,6 +243,26 @@ impl Install<'_> {
         stage
             .publish(&self.tools.store, &self.req.name, self.cancel)
             .await
+    }
+
+    /// Whether the server can be made and started where it goes.
+    fn check_length(&self, plan: &InstallPlan, stage: &Stage) -> Result<()> {
+        let file = plan.artifact.file_name.as_str();
+        let built;
+        let (tool, server) = match &plan.method {
+            Method::RunJar => (None, file),
+            Method::Installer { launch, .. } => match launch {
+                LaunchDetect::Jar(jar) => (Some(file), jar.as_str()),
+                // The one of its files whose name is known by now.
+                LaunchDetect::ForgeLike => (Some(file), "user_jvm_args.txt"),
+            },
+            // It runs in a folder of its own.
+            Method::BuildTools { rev, .. } => {
+                built = spigot_jar(rev);
+                (None, built.as_str())
+            }
+        };
+        stage.check_length(&self.tools.store, &self.req.name, tool, server)
     }
 
     /// Looks the build up afresh: its address and checksum may have changed.
@@ -285,6 +306,14 @@ impl Install<'_> {
             .chain(&order.config_file)
             .collect();
 
+        // First of all: with one that does not work nothing else is of use.
+        let own = match &self.req.java {
+            JavaChoice::Custom { path } => {
+                probe(path).await?;
+                Some(path.clone())
+            }
+            _ => None,
+        };
         // All sizes first, so that the progress is one from start to end.
         let sizes = futures_util::future::join_all(files.iter().map(|file| http.size(file)));
         let (javas, file_sizes) = join(self.javas(plan), sizes).await;
@@ -302,13 +331,6 @@ impl Install<'_> {
             }
             homes.push(home.exe);
         }
-        let own = match &self.req.java {
-            JavaChoice::Custom { path } => {
-                probe(path).await?;
-                Some(path.clone())
-            }
-            _ => None,
-        };
 
         self.step(Step::Download);
         // With BuildTools the jar it builds is what counts.
@@ -398,7 +420,7 @@ impl Install<'_> {
         sha256: Option<&str>,
         dir: &Path,
     ) -> Result<LaunchSpec> {
-        let jar = format!("spigot-{rev}.jar");
+        let jar = spigot_jar(rev);
         // It becomes a folder, a file and an argument.
         if !is_file_name(rev) || !is_file_name(&jar) || rev.starts_with('-') {
             return Err(Error::UnknownVersion(rev.to_string()));
@@ -461,6 +483,11 @@ impl Install<'_> {
         // No one may be listening any more.
         let _ = self.tx.send(progress);
     }
+}
+
+/// What BuildTools calls the server it builds.
+fn spigot_jar(rev: &str) -> String {
+    format!("spigot-{rev}.jar")
 }
 
 /// Adds up the progress of several downloads that follow one another.
@@ -598,7 +625,7 @@ fn log4j_era(game: &str) -> Option<(u32, u32, u32)> {
         && let Some(Ok(week)) = rest.get(..2).map(str::parse::<u32>)
     {
         return match (year, week) {
-            (..=13, ..=35) => None,
+            (..=12, _) | (13, ..=35) => None,
             // The older file also works for the first trials with a newer Log4j,
             // but not the other way round.
             (..=17, ..=42) | (..=16, _) => Some((1, 7, 0)),
@@ -627,7 +654,7 @@ fn log4j_era(game: &str) -> Option<(u32, u32, u32)> {
 pub fn detect_launch(dir: &Path, how: &LaunchDetect) -> Result<LaunchSpec> {
     match how {
         LaunchDetect::Jar(name) => {
-            let file = inside(dir, name)?;
+            let file = inside(dir, name, "the install plan")?;
             if dir.join(&file).is_file() {
                 Ok(LaunchSpec::Jar { file })
             } else {
@@ -660,7 +687,12 @@ fn arg_files(dir: &Path) -> Result<Option<Vec<String>>> {
         })
         .rfind(|files| !files.is_empty());
     files
-        .map(|files| files.into_iter().map(|file| inside(dir, file)).collect())
+        .map(|files| {
+            files
+                .into_iter()
+                .map(|file| inside(dir, file, "run.bat"))
+                .collect()
+        })
         .transpose()
 }
 
@@ -683,17 +715,18 @@ fn forge_jar(dir: &Path) -> Result<LaunchSpec> {
         .ok_or(Error::NothingToStart)
 }
 
-/// Checks a relative path from outside and returns it with `/` in it.
-fn inside(dir: &Path, path: &str) -> Result<String> {
-    let refused = || bad_answer("run.bat", format!("unusable path {path:?}"));
+/// Checks a relative path from outside and returns it with `/` in it. `source` is
+/// where it was read.
+fn inside(dir: &Path, path: &str, source: &str) -> Result<String> {
+    let refused = || bad_answer(source, format!("unusable path {path:?}"));
     let parts: Vec<&str> = path.split(['/', '\\']).collect();
     if !parts.iter().all(|part| is_file_name(part)) {
         return Err(refused());
     }
-    let resolve = |path: &Path| std::fs::canonicalize(path).map(simplified);
-    // One that is missing leads nowhere.
-    if let Ok(full) = resolve(&dir.join(path)) {
-        let root = resolve(dir).map_err(|source| file_error(dir, source))?;
+    // One that is missing leads nowhere. Both are compared as Windows spells them:
+    // `simplified` leaves the longer one its prefix when the shorter loses it.
+    if let Ok(full) = std::fs::canonicalize(dir.join(path)) {
+        let root = std::fs::canonicalize(dir).map_err(|source| file_error(dir, source))?;
         if !full.starts_with(root) {
             return Err(refused());
         }

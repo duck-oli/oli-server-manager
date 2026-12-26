@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
+use crate::http::long_path;
 use crate::model::{JavaVendor, Server, ServerConfig};
 use crate::paths::{Paths, simplified};
 use crate::{Error, Result};
@@ -98,7 +99,19 @@ impl Drop for Reservation<'_> {
 
 /// Folders made for a server that is not listed yet, deepest first. Dropping
 /// removes those still empty.
-struct NewFolders(Vec<PathBuf>);
+pub(crate) struct NewFolders(Vec<PathBuf>);
+
+impl NewFolders {
+    /// Those that making `dir`, an absolute path without `..`, will make.
+    pub(crate) fn of(dir: &Path) -> NewFolders {
+        NewFolders(
+            dir.ancestors()
+                .take_while(|folder| is_missing(folder))
+                .map(Path::to_path_buf)
+                .collect(),
+        )
+    }
+}
 
 impl Drop for NewFolders {
     fn drop(&mut self) {
@@ -164,12 +177,7 @@ impl Store {
 
         // `..` is resolved first, so only folders really needed are made.
         let dir = std::path::absolute(dir).map_err(io_error(dir))?;
-        let mut made = NewFolders(
-            dir.ancestors()
-                .take_while(|folder| is_missing(folder))
-                .map(Path::to_path_buf)
-                .collect(),
-        );
+        let mut made = NewFolders::of(&dir);
         std::fs::create_dir_all(&dir).map_err(io_error(&dir))?;
         let dir = simplified(std::fs::canonicalize(&dir).map_err(io_error(&dir))?);
 
@@ -331,10 +339,15 @@ pub(crate) fn write_config(dir: &Path, config: &ServerConfig) -> Result<()> {
 
 /// Replaces a file in one step, so a crash leaves the old or the new contents.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    stage(path, bytes)?
-        .persist(path)
-        .map_err(|error| io_error(path)(error.error))?;
-    Ok(())
+    persist(stage(path, bytes)?, path).map_err(io_error(path))
+}
+
+/// Puts a file made by `stage` in the place of `path`.
+pub(crate) fn persist(temp: NamedTempFile, path: &Path) -> std::io::Result<()> {
+    // `tempfile` gives Windows the path as it is, however long.
+    temp.persist(long_path(path)?)
+        .map(drop)
+        .map_err(|error| error.error)
 }
 
 /// Writes `bytes` to a temporary file beside `path`, ready to be persisted
@@ -345,6 +358,7 @@ pub(crate) fn stage(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
+    let folder = long_path(folder).map_err(failed)?;
     let mut temp = NamedTempFile::new_in(folder).map_err(failed)?;
     temp.write_all(bytes).map_err(failed)?;
     temp.as_file().sync_all().map_err(failed)?;
@@ -1111,6 +1125,20 @@ mod tests {
             assert!(
                 matches!(Store::open(&paths), Err(Error::Json { .. })),
                 "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_atomic_takes_long_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("a".repeat(120)).join("b".repeat(120));
+        std::fs::create_dir_all(&dir).unwrap();
+        for text in ["first", "second"] {
+            write_atomic(&dir.join("server.json"), text.as_bytes()).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(dir.join("server.json")).unwrap(),
+                text
             );
         }
     }

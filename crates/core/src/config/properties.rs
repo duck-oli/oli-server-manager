@@ -9,7 +9,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
-use crate::store::stage;
+use crate::store::{persist, stage};
 use crate::{Error, Result};
 
 const FILE: &str = "server.properties";
@@ -411,14 +411,14 @@ fn save_with(
         if read(&file)? != before {
             continue;
         }
-        replacement.persist(&file).map_err(|error| Error::Io {
+        persist(replacement, &file).map_err(|source| Error::Io {
             path: file.clone(),
-            source: error.error,
+            source,
         })?;
         // The changes are saved by now. If the backup cannot be put in place,
         // the older one stays.
         if let Some(previous) = previous {
-            let _ = previous.persist(&backup);
+            let _ = persist(previous, &backup);
         }
         return Ok(properties);
     }

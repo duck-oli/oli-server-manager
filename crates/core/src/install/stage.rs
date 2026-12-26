@@ -3,8 +3,9 @@
 
 use std::collections::HashSet;
 use std::io;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
@@ -18,7 +19,7 @@ use super::file_error;
 use crate::http::full_name;
 use crate::model::Server;
 use crate::paths::{Paths, dir_name, simplified};
-use crate::store::{Store, read_json, write_json};
+use crate::store::{NewFolders, Store, read_json, write_json};
 use crate::{Error, Result};
 
 const HOLDER: &str = ".installing";
@@ -27,6 +28,11 @@ const RECORD: &str = "installing.json";
 /// that to new files for a while.
 const HELD_LIMIT: Duration = Duration::from_secs(5);
 const HELD_POLL: Duration = Duration::from_millis(100);
+/// Longest path of a file that Java is told to start, in UTF-16 units. A program
+/// cannot be started in a longer folder, whatever this Windows allows otherwise.
+const MAX_PATH: usize = 259;
+/// Room for a number behind a name that is taken by the time the server is made.
+const NUMBER: usize = " (99)".len();
 
 /// The folders this process installs to now. Held while the record is changed.
 static LIVE: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
@@ -36,10 +42,13 @@ fn live() -> MutexGuard<'static, Option<HashSet<PathBuf>>> {
 }
 
 /// One folder and the record that names it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Place {
     dir: PathBuf,
     record: PathBuf,
+    /// The folders above that were made for this install. Whoever is the last to
+    /// let go of the place removes those still empty.
+    _made: Arc<NewFolders>,
 }
 
 impl Place {
@@ -77,8 +86,7 @@ impl Place {
 
     fn leave(&self) {
         if let Some(holder) = self.dir.parent() {
-            // Only if it is empty: others may be installing there.
-            let _ = std::fs::remove_dir(holder);
+            remove_holder(holder);
         }
         let mut live = live();
         let left = read_json::<Vec<PathBuf>>(&self.record).and_then(|folders| {
@@ -118,8 +126,10 @@ impl Stage {
             io::ErrorKind::StorageFull => Error::DiskFull { need: None },
             _ => Error::FolderNotWritable(parent.to_path_buf()),
         };
-        std::fs::create_dir_all(parent).map_err(unusable)?;
-        let parent = simplified(std::fs::canonicalize(parent).map_err(unusable)?);
+        let full = std::path::absolute(parent).map_err(unusable)?;
+        let made = NewFolders::of(&full);
+        std::fs::create_dir_all(&full).map_err(unusable)?;
+        let parent = simplified(std::fs::canonicalize(&full).map_err(unusable)?);
         let holder = parent.join(HOLDER);
         let dir = holder.join(Uuid::new_v4().to_string());
         // Known now rather than after the download.
@@ -129,6 +139,7 @@ impl Stage {
         let place = Place {
             dir,
             record: paths.state.join(RECORD),
+            _made: Arc::new(made),
         };
         place.enter()?;
         // Removes the entry again if the folder cannot be made.
@@ -139,11 +150,14 @@ impl Stage {
         };
         let mut tries = 0;
         loop {
-            match std::fs::create_dir(&holder) {
-                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
-                    return Err(unusable(error));
+            // With the folders above: another install that ended may have taken
+            // those it made away.
+            match std::fs::create_dir_all(&holder) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound && tries < 10 => {
+                    tries += 1;
+                    continue;
                 }
-                _ => {}
+                made => made.map_err(unusable)?,
             }
             // Through a link the server could not be moved to its place, and
             // cleaning up would touch what is not ours.
@@ -162,6 +176,38 @@ impl Stage {
         &self.place.dir
     }
 
+    /// Where a server called `name` would go now.
+    fn target(&self, store: &Store, name: &str) -> PathBuf {
+        let taken = |name: &str| {
+            let dir = self.parent.join(name);
+            // A listed server's folder may be missing for now.
+            !is_missing(&dir) || matches!(store.check_folder(&dir), Err(Error::AlreadyListed(_)))
+        };
+        self.parent.join(dir_name(name, &taken))
+    }
+
+    /// Fails if Windows could not start a program with this folder, or that of the
+    /// server called `name`, as the current one. `tool` is the file to be started
+    /// here, if any, and `server` the one to be started there.
+    pub(super) fn check_length(
+        &self,
+        store: &Store,
+        name: &str,
+        tool: Option<&str>,
+        server: &str,
+    ) -> Result<()> {
+        let units = |path: &Path| path.as_os_str().encode_wide().count();
+        let fits = |dir: &Path, file: &str, spare: usize| {
+            units(dir) + spare + 1 + file.encode_utf16().count() <= MAX_PATH
+        };
+        let target = self.target(store, name);
+        if tool.is_none_or(|tool| fits(self.dir(), tool, 0)) && fits(&target, server, NUMBER) {
+            Ok(())
+        } else {
+            Err(Error::PathTooLong(self.parent.clone()))
+        }
+    }
+
     /// Gives the folder, which has its `server.json`, a name of its own beside the
     /// other servers and lists it. If that fails the folder is back, or gone.
     pub(super) async fn publish(
@@ -175,13 +221,7 @@ impl Stage {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let taken = |name: &str| {
-                let dir = self.parent.join(name);
-                // A listed server's folder may be missing for now.
-                !is_missing(&dir)
-                    || matches!(store.check_folder(&dir), Err(Error::AlreadyListed(_)))
-            };
-            let target = self.parent.join(dir_name(name, &taken));
+            let target = self.target(store, name);
             let error = match move_new(self.dir(), &target) {
                 // Listed at once: nothing can come between.
                 Ok(()) => match store.adopt(&target) {
@@ -282,17 +322,20 @@ pub fn clean_leftovers(paths: &Paths) {
             kept.push(dir.clone());
         }
     }
-    let default = paths.servers.join(HOLDER);
+    // Spelled as the folders in use are: the parent first, since with the holder
+    // it can be long enough to keep its prefix.
+    let servers = std::fs::canonicalize(&paths.servers);
+    let default = servers
+        .map_or_else(|_| paths.servers.clone(), simplified)
+        .join(HOLDER);
     if is_folder(&default) {
-        // Spelled as the folders in use are.
-        let default = std::fs::canonicalize(&default).map_or(default, simplified);
         for entry in std::fs::read_dir(&default).into_iter().flatten().flatten() {
             let dir = entry.path();
             if !is_live(&dir) {
                 clean(&dir);
             }
         }
-        let _ = std::fs::remove_dir(&default);
+        remove_holder(&default);
     }
     if kept != recorded && write_json(&record, &kept).is_err() {
         tracing::warn!("cannot update {RECORD}");
@@ -327,10 +370,19 @@ fn clean(dir: &Path) -> bool {
     let Some(holder) = dir.parent() else {
         return removed;
     };
-    let _ = std::fs::remove_dir(holder);
+    remove_holder(holder);
     // Without the folder above, such as on a drive that is not plugged in, a
     // missing folder says nothing.
     removed && holder.parent().is_some_and(Path::exists)
+}
+
+/// Removes an `.installing` folder that is empty: others may be installing there.
+/// A link of that name is not ours, and Windows would remove it whatever it leads
+/// to.
+fn remove_holder(holder: &Path) {
+    if is_folder(holder) {
+        let _ = std::fs::remove_dir(holder);
+    }
 }
 
 /// Removes the file or folder at `path`, if there is one. Links are removed, not
@@ -379,5 +431,31 @@ fn move_new(from: &Path, to: &Path) -> io::Result<()> {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The folder below the servers can be too long for the plain spelling when
+    /// the one above is not.
+    #[test]
+    fn cleaning_knows_a_folder_in_use_however_long_its_path_is() {
+        let root = tempfile::tempdir().unwrap();
+        let mut paths = Paths::with_roots(&root.path().join("home"), &root.path().join("local"));
+        let full = simplified(std::fs::canonicalize(root.path()).unwrap());
+        let left = 255 - full.as_os_str().len() - 2;
+        paths.servers = full
+            .join("d".repeat(left / 2))
+            .join("e".repeat(left - left / 2));
+        let store = Store::open(&paths).unwrap();
+        let stage = Stage::new(&paths, &store, &paths.servers).unwrap();
+
+        clean_leftovers(&paths);
+
+        assert!(stage.dir().is_dir());
+        drop(stage);
+        assert!(!paths.servers.exists());
     }
 }

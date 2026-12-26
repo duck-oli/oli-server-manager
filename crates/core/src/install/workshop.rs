@@ -90,8 +90,9 @@ impl Workshop {
         lock.read_to_end(&mut unfinished).map_err(failed)?;
         if !unfinished.is_empty() {
             remove_patiently(&dir).await?;
+        } else {
+            lock.write_all(b"building").map_err(failed)?;
         }
-        lock.write_all(b"building").map_err(failed)?;
         site.make(&dir)?;
         Ok(Workshop { dir, lock })
     }
@@ -133,6 +134,24 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         assert!(is_as_new(&dir));
         shop.finish().unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_lock_file_does_not_grow() {
+        let root = tempfile::tempdir().unwrap();
+        let lock = || {
+            let dir = shared(root.path()).dir;
+            std::fs::metadata(dir.with_file_name("1.0.lock"))
+                .unwrap()
+                .len()
+        };
+        for _ in 0..3 {
+            drop(Workshop::open(shared(root.path())).await.unwrap());
+            assert_eq!(lock(), 8);
+        }
+        let shop = Workshop::open(shared(root.path())).await.unwrap();
+        shop.finish().unwrap();
+        assert_eq!(lock(), 0);
     }
 
     #[tokio::test]

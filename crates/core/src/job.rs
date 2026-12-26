@@ -84,7 +84,11 @@ impl JobChild {
 }
 
 #[derive(Debug)]
-struct Job(OwnedHandle);
+struct Job {
+    handle: OwnedHandle,
+    /// Whether `end` ran. Nothing is started in the job after that.
+    ended: bool,
+}
 
 impl Job {
     fn new() -> io::Result<Job> {
@@ -95,13 +99,17 @@ impl Job {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: the handle is new and belongs to no one else.
-        let job = Job(unsafe { OwnedHandle::from_raw_handle(handle) });
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let job = Job {
+            handle,
+            ended: false,
+        };
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         // SAFETY: the structure this class takes, with its own size.
         let set = unsafe {
             SetInformationJobObject(
-                job.0.as_raw_handle(),
+                job.handle.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
                 (&raw const limits).cast(),
                 size_of_val(&limits) as u32,
@@ -116,17 +124,21 @@ impl Job {
             .raw_handle()
             .ok_or_else(|| io::Error::other("the process has ended"))?;
         // SAFETY: both handles are open while their owners are borrowed.
-        check(unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), process) })
+        check(unsafe { AssignProcessToJobObject(self.handle.as_raw_handle(), process) })
     }
 
-    /// Kills every process in the job and waits until they are gone.
-    fn end(&self) {
+    /// Kills every process in the job and waits until they are gone. Once is
+    /// enough.
+    fn end(&mut self) {
+        if std::mem::replace(&mut self.ended, true) {
+            return;
+        }
         let start = Instant::now();
         // The job stops counting a process before the files that one has open are
         // closed. A process that can be waited for is really gone.
         let processes = self.processes();
         // SAFETY: the handle is open.
-        if let Err(error) = check(unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) }) {
+        if let Err(error) = check(unsafe { TerminateJobObject(self.handle.as_raw_handle(), 1) }) {
             tracing::warn!(%error, "cannot stop the processes of an installer");
         }
         for process in processes {
@@ -161,7 +173,7 @@ impl Job {
         // the size of both. It fails if there are more, but fills in what fits.
         unsafe {
             QueryInformationJobObject(
-                self.0.as_raw_handle(),
+                self.handle.as_raw_handle(),
                 JobObjectBasicProcessIdList,
                 (&raw mut list).cast(),
                 size_of::<List>() as u32,
@@ -184,7 +196,11 @@ impl Job {
                 let mut ours = 0;
                 // SAFETY: both handles are open, and `ours` outlives the call.
                 unsafe {
-                    IsProcessInJob(process.as_raw_handle(), self.0.as_raw_handle(), &mut ours)
+                    IsProcessInJob(
+                        process.as_raw_handle(),
+                        self.handle.as_raw_handle(),
+                        &mut ours,
+                    )
                 };
                 (ours != 0).then_some(process)
             })
@@ -196,7 +212,7 @@ impl Job {
         // SAFETY: the structure this class fills in, with its own size.
         check(unsafe {
             QueryInformationJobObject(
-                self.0.as_raw_handle(),
+                self.handle.as_raw_handle(),
                 JobObjectBasicAccountingInformation,
                 (&raw mut info).cast(),
                 size_of_val(&info) as u32,

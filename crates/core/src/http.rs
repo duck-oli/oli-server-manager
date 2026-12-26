@@ -14,7 +14,7 @@ use sha2::Sha256;
 use sha2::digest::DynDigest;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) use handle::full_name;
+pub(crate) use handle::{full_name, long_path};
 
 use crate::paths::Paths;
 use crate::{APP_ID, Error, Result};
