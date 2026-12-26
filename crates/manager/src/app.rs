@@ -231,7 +231,10 @@ pub struct AppModel {
     starting: HashMap<String, usize>,
     /// Overdue stops the user chose to wait for, by when they began.
     waiting: HashMap<String, SystemTime>,
-    questions: VecDeque<Question>,
+    /// What waits for an answer, each with the number it is answered by.
+    questions: VecDeque<(u64, Question)>,
+    /// The number of the latest question.
+    numbered: u64,
     intent: Intent,
     /// Windows shuts down or the user signs out, beside whatever the user
     /// intends, which is still meant if Windows calls it off.
@@ -242,7 +245,11 @@ pub struct AppModel {
     said_minimized: bool,
     /// How many saves of the settings are not done.
     unsaved: usize,
+    /// Whether the end of the app is decided.
     quit_asked: bool,
+    /// The wait for the last settings, and whether it was given up.
+    flush: Option<Task<()>>,
+    flush_over: bool,
     /// Whether Windows was told to end the app.
     left: bool,
     window: Option<AnyWindowHandle>,
@@ -278,12 +285,15 @@ impl AppModel {
                 starting: HashMap::new(),
                 waiting: HashMap::new(),
                 questions: VecDeque::new(),
+                numbered: 0,
                 intent: Intent::Run,
                 session: false,
                 awaited: Vec::new(),
                 said_minimized: false,
                 unsaved: 0,
                 quit_asked: false,
+                flush: None,
+                flush_over: false,
                 left: false,
                 window: None,
                 overview: None,
@@ -373,13 +383,22 @@ impl AppModel {
         self.window
     }
 
-    pub fn question(&self) -> Option<&Question> {
-        self.questions.front()
+    /// The question to put on the screen, with the number that
+    /// [`AppModel::answer`] takes. No two ever have the same number, also when
+    /// they say the same.
+    pub fn question(&self) -> Option<(u64, &Question)> {
+        let (number, question) = self.questions.front()?;
+        Some((*number, question))
     }
 
-    /// Whether the app waits for servers to stop before it ends.
+    /// Whether the end of the app is decided. Nothing more can be ordered then.
     pub fn quitting(&self) -> bool {
-        self.session || self.intent == Intent::Quit
+        self.quit_asked || self.session || self.intent == Intent::Quit
+    }
+
+    /// Whether something is being downloaded.
+    pub fn downloading(&self) -> bool {
+        self.active_jobs() > 0
     }
 
     /// A state as the screens show it: a server that is being prepared counts
@@ -487,12 +506,18 @@ impl AppModel {
     }
 
     pub fn start(&mut self, id: &str, ignore_low_memory: bool, cx: &mut Context<Self>) {
+        if self.quitting() {
+            return;
+        }
         tracing::info!(server = %id, ignore_low_memory, "start asked");
         let started = self.backend.start(id, ignore_low_memory);
         self.follow_start(id, started, cx);
     }
 
     pub fn restart(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.quitting() {
+            return;
+        }
         tracing::info!(server = %id, "restart asked");
         let started = self.backend.restart(id);
         self.follow_start(id, started, cx);
@@ -509,6 +534,9 @@ impl AppModel {
     }
 
     pub fn retry_job(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.quitting() {
+            return;
+        }
         self.retried.insert(id);
         self.backend.retry_job(id);
         cx.notify();
@@ -530,28 +558,33 @@ impl AppModel {
         cx.notify();
     }
 
-    /// The user answered `question`: `yes` for its button that does something.
-    pub fn answer(&mut self, question: &Question, yes: bool, cx: &mut Context<Self>) {
-        // Only the question that was on the screen: one that changed since is
-        // another, and is asked on its own.
-        let Some(at) = self.questions.iter().position(|asked| asked == question) else {
+    /// The user answered the question of this number: `yes` for its button
+    /// that does something. An answer to one that is gone does nothing.
+    pub fn answer(&mut self, asked: u64, yes: bool, cx: &mut Context<Self>) {
+        let Some(at) = self
+            .questions
+            .iter()
+            .position(|(number, _)| *number == asked)
+        else {
             return;
         };
-        self.questions.remove(at);
+        let Some((_, question)) = self.questions.remove(at) else {
+            return;
+        };
         match question {
             Question::Overdue(stuck) => {
                 for Stuck { id, since, .. } in stuck {
                     if yes {
                         tracing::warn!(server = %id, "the user ends a server by force");
-                        self.kill(id.clone(), *since, cx);
+                        self.kill(id, since, cx);
                     } else {
-                        self.wait_longer(id.clone(), cx);
+                        self.wait_longer(id, cx);
                     }
                 }
             }
             Question::LowMemory { id, .. } => {
                 if yes {
-                    self.start(id, true, cx);
+                    self.start(&id, true, cx);
                 }
             }
             Question::CancelDownloads => {
@@ -561,7 +594,7 @@ impl AppModel {
             }
             Question::Orphans(orphans) => {
                 if yes {
-                    for orphan in orphans {
+                    for orphan in &orphans {
                         tracing::warn!(server = %orphan.server_id, "the user ends a left server");
                         let killed = self.backend.kill_orphan(orphan);
                         self.report(killed, "남은 서버를 끄지 못했습니다", cx);
@@ -577,7 +610,7 @@ impl AppModel {
 
     /// The close button of the window, or Alt+F4.
     pub fn close_requested(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.quitting() || self.quit_asked {
+        if self.quitting() {
             return;
         }
         let settings = self.settings.as_ref();
@@ -606,7 +639,7 @@ impl AppModel {
                     }
                 } else {
                     self.questions
-                        .retain(|question| *question != Question::Minimized);
+                        .retain(|(_, question)| *question != Question::Minimized);
                     window.remove_window();
                     self.window = None;
                     self.overview = None;
@@ -618,7 +651,10 @@ impl AppModel {
             }
             CloseAction::StopThenQuit => self.begin_quit(false, cx),
             CloseAction::AskCancelDownloads => self.ask(Question::CancelDownloads, cx),
-            CloseAction::Quit => self.quit(cx),
+            CloseAction::Quit => {
+                self.intent = Intent::Quit;
+                self.quit(cx);
+            }
         }
         cx.notify();
     }
@@ -631,6 +667,7 @@ impl AppModel {
             self.show_window(cx);
             self.ask(Question::CancelDownloads, cx);
         } else if self.live().is_empty() {
+            self.intent = Intent::Quit;
             self.quit(cx);
         } else {
             self.begin_quit(false, cx);
@@ -652,6 +689,12 @@ impl AppModel {
     /// The shutdown was called off.
     pub fn session_cancelled(&mut self, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.session) {
+            // An end that only Windows wanted is off with it.
+            if self.intent != Intent::Quit && !self.left {
+                self.quit_asked = false;
+                self.flush = None;
+                self.flush_over = false;
+            }
             self.check_quit(cx);
             cx.notify();
         }
@@ -659,14 +702,14 @@ impl AppModel {
 
     /// The window is in front of the user again, so it is no longer closed.
     pub fn window_returned(&mut self, _: &mut Context<Self>) {
-        if self.intent == Intent::QuitAfterDownloads {
+        if self.intent == Intent::QuitAfterDownloads && !self.quit_asked {
             self.intent = Intent::Run;
         }
     }
 
     /// Opens the window, or brings it forward.
     pub fn show_window(&mut self, cx: &mut Context<Self>) {
-        if self.intent == Intent::QuitAfterDownloads {
+        if self.intent == Intent::QuitAfterDownloads && !self.quit_asked {
             self.intent = Intent::Run;
         }
         let reopen = self.window.is_none();
@@ -680,8 +723,7 @@ impl AppModel {
 
     fn begin_quit(&mut self, cancel_jobs: bool, cx: &mut Context<Self>) {
         self.intent = Intent::Quit;
-        self.questions
-            .retain(|question| matches!(question, Question::Overdue(_)));
+        self.keep_overdue_only();
         if cancel_jobs {
             let active = self
                 .jobs
@@ -697,45 +739,80 @@ impl AppModel {
         cx.notify();
     }
 
+    /// What could still order something is not asked any more.
+    fn keep_overdue_only(&mut self) {
+        self.questions
+            .retain(|(_, question)| matches!(question, Question::Overdue(_)));
+    }
+
     fn stop_live(&mut self, cx: &mut Context<Self>) {
         for id in self.live() {
             self.stop(&id, cx);
         }
     }
 
+    /// Decides the end of the app, which comes once nothing is in its way.
     fn quit(&mut self, cx: &mut Context<Self>) {
-        if self.quit_asked {
-            return;
+        if !self.quit_asked {
+            self.quit_asked = true;
+            self.keep_overdue_only();
+            // What was chosen last is written first, but the end does not wait
+            // for a disk that hangs.
+            if !self.written() {
+                self.flush = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(FLUSH_LIMIT).await;
+                    let _ = this.update(cx, |model, cx| {
+                        model.flush_over = true;
+                        model.leave(cx);
+                    });
+                }));
+            }
+            cx.notify();
         }
-        self.quit_asked = true;
-        if self.written() {
-            self.leave(cx);
-            return;
-        }
-        // What was chosen last is written first, but the end does not wait for
-        // a disk that hangs.
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(FLUSH_LIMIT).await;
-            let _ = this.update(cx, |model, cx| model.leave(cx));
-        })
-        .detach();
+        self.leave(cx);
     }
 
     fn written(&self) -> bool {
         self.unsaved == 0 && self.changes.is_empty()
     }
 
+    /// Ends the app, once that is decided, unless something has come up since
+    /// that has to be waited for.
     fn leave(&mut self, cx: &mut Context<Self>) {
-        if !self.left {
-            self.left = true;
-            self.desktop.quit(cx);
+        let writing = !self.written() && !self.flush_over;
+        if !self.quit_asked || self.left || writing || self.in_the_way() {
+            return;
         }
+        self.left = true;
+        self.desktop.quit(cx);
+    }
+
+    fn in_the_way(&self) -> bool {
+        if !self.live().is_empty() {
+            return true;
+        }
+        match self.intent {
+            // Windows does not wait for downloads; the next start cleans up
+            // after them.
+            _ if self.session => false,
+            Intent::QuitAfterDownloads => self.awaits_downloads(),
+            Intent::Run | Intent::Quit => self.active_jobs() > 0,
+        }
+    }
+
+    /// Whether a download the close of the window waits for goes on.
+    fn awaits_downloads(&self) -> bool {
+        self.jobs
+            .iter()
+            .any(|job| self.awaited.contains(&job.id) && matches!(job.state, JobState::Active))
     }
 
     /// Ends the app if it waits for nothing any more.
     fn check_quit(&mut self, cx: &mut Context<Self>) {
-        // Windows does not wait for downloads; the next start cleans up after
-        // them.
+        if self.quit_asked {
+            self.leave(cx);
+            return;
+        }
         if self.session && self.live().is_empty() {
             self.quit(cx);
             return;
@@ -743,18 +820,32 @@ impl AppModel {
         match self.intent {
             Intent::Run => {}
             Intent::QuitAfterDownloads => {
-                if self.active_jobs() > 0 || !self.live().is_empty() {
+                if self.awaits_downloads() || !self.live().is_empty() {
                     return;
                 }
                 // One that failed before the window was closed is not news.
-                let failed = self.downloads().any(|job| {
-                    self.awaited.contains(&job.id) && matches!(job.state, JobState::Failed(_))
-                });
-                if failed {
-                    self.intent = Intent::Run;
+                let mut failed: Vec<Notice> = Vec::new();
+                for job in self.downloads() {
+                    if let JobState::Failed(error) = &job.state
+                        && self.awaited.contains(&job.id)
+                    {
+                        let notice = explain(error);
+                        if !failed.contains(&notice) {
+                            failed.push(notice);
+                        }
+                    }
+                }
+                if failed.is_empty() {
+                    self.quit(cx);
+                    return;
+                }
+                self.intent = Intent::Run;
+                if self.desktop.has_tray() {
                     self.desktop.notify(Notification::DownloadFailed);
                 } else {
-                    self.quit(cx);
+                    // The window was only made small: it is brought back.
+                    self.fail("받지 못한 것이 있습니다", failed, cx);
+                    self.show_window(cx);
                 }
             }
             Intent::Quit => {
@@ -1209,9 +1300,16 @@ impl AppModel {
         );
     }
 
+    /// A number no question has had.
+    fn number(&mut self) -> u64 {
+        self.numbered += 1;
+        self.numbered
+    }
+
     fn ask(&mut self, question: Question, cx: &mut Context<Self>) {
-        if !self.questions.contains(&question) {
-            self.questions.push_back(question);
+        if !self.questions.iter().any(|(_, asked)| *asked == question) {
+            let number = self.number();
+            self.questions.push_back((number, question));
         }
         if self.window.is_none() {
             self.show_window(cx);
@@ -1229,10 +1327,12 @@ impl AppModel {
         let at = self
             .questions
             .iter()
-            .position(|q| matches!(q, Question::Overdue(_)));
-        let mut servers = match at.and_then(|at| self.questions.remove(at)) {
-            Some(Question::Overdue(servers)) => servers,
-            _ => Vec::new(),
+            .position(|(_, q)| matches!(q, Question::Overdue(_)));
+        let (before, mut servers) = match at.and_then(|at| self.questions.remove(at)) {
+            Some((number, Question::Overdue(servers))) => {
+                (Some((number, servers.clone())), servers)
+            }
+            _ => (None, Vec::new()),
         };
         let stuck = Stuck {
             id: id.to_string(),
@@ -1243,8 +1343,14 @@ impl AppModel {
             Some(other) => *other = stuck,
             None => servers.push(stuck),
         }
+        // It keeps its number while it stays as it is on the screen.
+        let number = match before {
+            Some((number, before)) if before == servers => number,
+            _ => self.number(),
+        };
         // Before all else: a server waits for it.
-        self.questions.push_front(Question::Overdue(servers));
+        self.questions
+            .push_front((number, Question::Overdue(servers)));
         if self.window.is_none() {
             self.show_window(cx);
         }
@@ -1252,13 +1358,20 @@ impl AppModel {
     }
 
     fn forget_overdue(&mut self, id: &str) {
-        for question in &mut self.questions {
+        let number = self.numbered + 1;
+        for (asked, question) in &mut self.questions {
             if let Question::Overdue(servers) = question {
+                let before = servers.len();
                 servers.retain(|other| other.id != id);
+                // Without one of them it is another question.
+                if servers.len() != before {
+                    *asked = number;
+                    self.numbered = number;
+                }
             }
         }
         self.questions
-            .retain(|q| !matches!(q, Question::Overdue(servers) if servers.is_empty()));
+            .retain(|(_, q)| !matches!(q, Question::Overdue(servers) if servers.is_empty()));
     }
 
     /// Asks again a minute from now, if the server is still at it.

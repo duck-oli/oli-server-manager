@@ -11,7 +11,10 @@ use std::{
     io::Read as _,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -249,12 +252,26 @@ fn icon_of(dir: &Path) -> Option<Arc<[u8]>> {
     png.then(|| bytes.into())
 }
 
+type OpenFiles = Mutex<HashMap<String, Arc<CoreFiles>>>;
+
+/// Makes the files of this server, or of all, be opened anew when they are used
+/// next: what is listed now may be another folder that looks the same. Does not
+/// wait for what is under way in them.
+fn open_anew(files: &OpenFiles, id: Option<&str>) {
+    let files = files.lock().unwrap_or_else(PoisonError::into_inner);
+    for (of, files) in files.iter() {
+        if id.is_none_or(|id| id == of) {
+            files.anew.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
 pub struct CoreBackend {
     ctx: CoreCtx,
     supervisor: Arc<Supervisor>,
     runtime: Handle,
     /// One per server, which remembers what the Recycle Bin refused.
-    files: Mutex<HashMap<String, Arc<CoreFiles>>>,
+    files: Arc<OpenFiles>,
     /// Tells the starts under way of each server that it is to stop.
     stops: Mutex<HashMap<String, watch::Sender<()>>>,
     /// Keeps starts from going on until it says `false`, so that a test can
@@ -269,7 +286,7 @@ impl CoreBackend {
             supervisor: Supervisor::new(ctx.clone()),
             ctx,
             runtime,
-            files: Mutex::default(),
+            files: Arc::default(),
             stops: Mutex::default(),
             #[cfg(test)]
             held: Mutex::default(),
@@ -502,11 +519,19 @@ impl Backend for CoreBackend {
     }
 
     fn relist(&self, dir: PathBuf) -> Fut<Result<Server>> {
-        let store = self.ctx.store.clone();
-        result(&self.runtime, move || store.relist(&dir))
+        let (store, files) = (self.ctx.store.clone(), self.files.clone());
+        result(&self.runtime, move || {
+            let listed = store.relist(&dir);
+            if let Ok(server) = &listed {
+                open_anew(&files, Some(&server.config.id));
+            }
+            listed
+        })
     }
 
     fn import(&self, request: ImportRequest) -> u64 {
+        // Which id it gets is only known when the job is done.
+        open_anew(&self.files, None);
         let _runtime = self.runtime.enter();
         self.ctx.jobs.start_import(self.ctx.clone(), request)
     }
@@ -582,6 +607,7 @@ impl Backend for CoreBackend {
                 store: self.ctx.store.clone(),
                 supervisor: self.supervisor.clone(),
                 runtime: self.runtime.clone(),
+                anew: Arc::default(),
                 open: Arc::default(),
             })
         });
@@ -595,12 +621,22 @@ impl Backend for CoreBackend {
 
     fn forget(&self, id: &str) -> Fut<Result<()>> {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
-        result(&self.runtime, move || store.forget(&id))
+        let files = self.files.clone();
+        result(&self.runtime, move || {
+            let done = store.forget(&id);
+            open_anew(&files, Some(&id));
+            done
+        })
     }
 
     fn trash(&self, id: &str) -> Fut<Result<()>> {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
-        result(&self.runtime, move || store.trash(&id))
+        let files = self.files.clone();
+        result(&self.runtime, move || {
+            let done = store.trash(&id);
+            open_anew(&files, Some(&id));
+            done
+        })
     }
 
     fn probe_java(&self, exe: PathBuf) -> Fut<Result<u32>> {
@@ -627,6 +663,8 @@ impl Backend for CoreBackend {
 /// folder under the same id, and what is locked in it goes by the rest.
 #[derive(PartialEq)]
 struct OpenedFor {
+    /// How often [`open_anew`] had been asked.
+    anew: u64,
     dir: PathBuf,
     launch: LaunchSpec,
     running: bool,
@@ -638,6 +676,7 @@ struct CoreFiles {
     store: Arc<Store>,
     supervisor: Arc<Supervisor>,
     runtime: Handle,
+    anew: Arc<AtomicU64>,
     open: Arc<Mutex<Option<(OpenedFor, ServerFiles)>>>,
 }
 
@@ -650,9 +689,14 @@ impl CoreFiles {
     ) -> Fut<Result<T>> {
         let (store, supervisor) = (self.store.clone(), self.supervisor.clone());
         let (id, open) = (self.id.clone(), self.open.clone());
+        let anew = self.anew.clone();
         result(&self.runtime, move || {
+            // Before the list is looked at, so that a change after this counts
+            // the next time.
+            let anew = anew.load(Ordering::SeqCst);
             let server = server(&store, &id)?;
             let now = OpenedFor {
+                anew,
                 dir: server.dir.clone(),
                 launch: server.config.launch.clone(),
                 running: CoreBackend::live(&supervisor, &id),
@@ -901,6 +945,80 @@ mod tests {
         let now = names();
         assert!(now.contains(&"two.txt".to_string()), "{now:?}");
         assert!(!now.contains(&"one.txt".to_string()), "{now:?}");
+    }
+
+    #[test]
+    fn files_are_opened_anew_once_a_server_was_listed_or_unlisted() {
+        for how in ["forget", "trash", "relist", "import"] {
+            let (temp, _runtime, backend) = core();
+            let dir = temp.path().join("a");
+            add(&backend, &dir, "a");
+            std::fs::write(dir.join("one.txt"), "").unwrap();
+            let files = backend.files("a");
+            let names = || {
+                let listed = gpui_kit::block_on(files.list(RelPath::root()));
+                listed.map(|listed| listed.into_iter().map(|e| e.name).collect::<Vec<_>>())
+            };
+            assert!(names().unwrap().contains(&"one.txt".to_string()));
+
+            // Another folder in its place, with the same path, id and launch
+            // file.
+            let config = std::fs::read(dir.join("server.json")).unwrap();
+            let replace = || {
+                if dir.exists() {
+                    std::fs::remove_dir_all(&dir).unwrap();
+                }
+                std::fs::create_dir(&dir).unwrap();
+                std::fs::write(dir.join("two.txt"), "").unwrap();
+            };
+            match how {
+                "forget" => {
+                    gpui_kit::block_on(backend.forget("a")).unwrap();
+                    replace();
+                    add(&backend, &dir, "a");
+                }
+                "trash" => {
+                    // A folder that is gone is only unlisted: nothing goes to
+                    // the Recycle Bin.
+                    std::fs::remove_dir_all(&dir).unwrap();
+                    gpui_kit::block_on(backend.trash("a")).unwrap();
+                    replace();
+                    add(&backend, &dir, "a");
+                }
+                "relist" => {
+                    backend.ctx.store.forget("a").unwrap();
+                    replace();
+                    std::fs::write(dir.join("server.json"), &config).unwrap();
+                    gpui_kit::block_on(backend.relist(dir.clone())).unwrap();
+                }
+                _ => {
+                    backend.ctx.store.forget("a").unwrap();
+                    replace();
+                    add(&backend, &dir, "a");
+                    // One of a folder that is not there, which fails.
+                    backend.import(ImportRequest {
+                        dir: temp.path().join("none"),
+                        name: "b".into(),
+                        kind: ServerKind::Paper,
+                        loader: None,
+                        game: "26.4.1".into(),
+                        build: None,
+                        memory_mb: 1024,
+                        java: mcsm_core::model::JavaChoice::Auto,
+                        launch: LaunchSpec::Jar {
+                            file: "s.jar".into(),
+                        },
+                        eula_accepted: false,
+                    });
+                }
+            }
+            let now = names();
+            assert!(
+                now.as_ref()
+                    .is_ok_and(|now| now.contains(&"two.txt".to_string())),
+                "{how}: {now:?}"
+            );
+        }
     }
 
     #[test]

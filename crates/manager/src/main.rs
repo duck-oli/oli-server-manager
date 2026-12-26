@@ -127,9 +127,10 @@ fn real(events: UnboundedSender<TrayEvent>, heard: UnboundedReceiver<TrayEvent>)
     });
     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     tracing::info!(ms, "what is kept was read");
+    // Every handler of the end calls this; together they wait once.
     let written = move || {
         if let Some(log) = &log {
-            log.flush_within(LOG_LIMIT);
+            log.flush_at_end(LOG_LIMIT);
         }
     };
     match backend {
@@ -175,6 +176,8 @@ fn run(
 
         let session = SessionStop::new(backend.clone(), END_LIMIT).then(written.clone());
         let session = Rc::new(session);
+        // Without its hidden window the end of a Windows session is only heard by
+        // GPUI's observer below, which then waits on this thread.
         let tray = Tray::new(events, session.clone());
         let tray = tray.ok().map(Rc::new);
         if let Some(tray) = &tray

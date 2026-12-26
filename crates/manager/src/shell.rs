@@ -46,8 +46,8 @@ pub struct Shell {
     downloads_focus: FocusHandle,
     /// What had the focus before the list of downloads opened.
     before_downloads: Option<FocusHandle>,
-    /// The question whose dialog is open.
-    asked: Option<(Question, DialogId)>,
+    /// The number of the question whose dialog is open.
+    asked: Option<(u64, DialogId)>,
     _tick: Task<()>,
 }
 
@@ -178,22 +178,24 @@ impl Shell {
     /// Shows the dialog of the model's first question, and takes back one
     /// whose question is over.
     fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let question = self.model.read(cx).question().cloned();
-        if self.asked.as_ref().map(|(asked, _)| asked) == question.as_ref() {
+        let question = self.model.read(cx).question();
+        let question = question.map(|(number, question)| (number, question.clone()));
+        if self.asked.as_ref().map(|(number, _)| *number) == question.as_ref().map(|q| q.0) {
             return;
         }
         if let Some((_, id)) = self.asked.take() {
             window.close_dialog_by_id(id, cx);
         }
-        let Some(question) = question else {
+        let Some((number, question)) = question else {
             return;
         };
-        let id = self.open_dialog(question.clone(), window, cx);
-        self.asked = Some((question, id));
+        let id = self.open_dialog(number, question, window, cx);
+        self.asked = Some((number, id));
     }
 
     fn open_dialog(
         &self,
+        number: u64,
         question: Question,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -246,7 +248,7 @@ impl Shell {
                 "받는 중인 파일을 취소하고 끝낼까요?".to_string(),
                 vec![
                     "지금 받는 것은 취소합니다.".to_string(),
-                    "새로 만들던 서버는 지우고, 지우지 못한 파일은 다음에 켤 때 지웁니다."
+                    "새로 만들던 서버는 지웁니다. 지우지 못한 파일은 다음에 켤 때 다시 지워 봅니다."
                         .to_string(),
                 ],
                 "계속 받기",
@@ -285,11 +287,15 @@ impl Shell {
 
         let shell = cx.entity().downgrade();
         let answer = {
-            let (model, question) = (self.model.clone(), question.clone());
+            let model = self.model.clone();
             move |yes: bool, cx: &mut gpui_kit::App| {
-                // The dialog closes itself; the next one may be the same again.
-                let _ = shell.update(cx, |shell, _| shell.asked = None);
-                model.update(cx, |model, cx| model.answer(&question, yes, cx));
+                // The dialog closes itself.
+                let _ = shell.update(cx, |shell, _| {
+                    if shell.asked.as_ref().is_some_and(|(of, _)| *of == number) {
+                        shell.asked = None;
+                    }
+                });
+                model.update(cx, |model, cx| model.answer(number, yes, cx));
             }
         };
         let mut asking = dialog(title)
@@ -660,17 +666,20 @@ impl Shell {
 
     /// While the servers stop before the app ends, nothing else is offered.
     fn quitting(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let live = self.model.read(cx).live().len();
+        let model = self.model.read(cx);
+        let live = model.live().len();
         let (title, note): (String, &str) = if live > 0 {
             (
                 format!("서버 {live}개를 저장하고 끄는 중"),
                 "다 꺼지면 구동기가 끝납니다.",
             )
         } else {
-            (
-                "받던 파일을 정리하는 중".to_string(),
-                "곧 구동기가 끝납니다.",
-            )
+            let what = if model.downloading() {
+                "받던 파일을 정리하는 중"
+            } else {
+                "설정을 저장하는 중"
+            };
+            (what.to_string(), "곧 구동기가 끝납니다.")
         };
         div()
             .size_full()

@@ -4,8 +4,12 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
+    ops::Range,
     path::{Path, PathBuf},
-    sync::mpsc::{self, SyncSender, TrySendError},
+    sync::{
+        OnceLock,
+        mpsc::{self, SyncSender, TrySendError},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -107,6 +111,8 @@ enum Message {
 /// logs, such as the screen.
 pub struct LogFile {
     lines: SyncSender<Message>,
+    /// Until when the end of the app waits for the disk, once it began.
+    end: OnceLock<Instant>,
 }
 
 impl LogFile {
@@ -132,7 +138,17 @@ impl LogFile {
                     }
                 }
             });
-        LogFile { lines }
+        LogFile {
+            lines,
+            end: OnceLock::new(),
+        }
+    }
+
+    /// Like [`LogFile::flush_within`] for the end of the app, whose handlers
+    /// ask one after another: together they wait `limit`, once.
+    pub fn flush_at_end(&self, limit: Duration) -> bool {
+        let until = *self.end.get_or_init(|| Instant::now() + limit);
+        self.flush_within(until.saturating_duration_since(Instant::now()))
     }
 
     /// Writes what waits, waiting for that at most `limit`. `false` if it was
@@ -174,17 +190,20 @@ fn begin(dir: &Path, day: i64) -> io::Result<File> {
 }
 
 /// Whether this is a name `begin` puts a day aside under, and no other file
-/// that only starts like one.
+/// that only looks like one.
 fn is_dated(name: &str) -> bool {
-    name.strip_prefix("app-")
+    let Some(text) = name
+        .strip_prefix("app-")
         .and_then(|rest| rest.strip_suffix(".log"))
-        .is_some_and(|date| {
-            date.len() == 10
-                && date.bytes().enumerate().all(|(at, byte)| match at {
-                    4 | 7 => byte == b'-',
-                    _ => byte.is_ascii_digit(),
-                })
-        })
+    else {
+        return false;
+    };
+    let part = |range: Range<usize>| text.get(range)?.parse::<i64>().ok();
+    let (Some(year), Some(month), Some(day)) = (part(0..4), part(5..7), part(8..10)) else {
+        return false;
+    };
+    // Only a day that exists is written back as it was read.
+    date(day_of(year, month, day)) == text
 }
 
 fn forget_old(dir: &Path) {
@@ -276,6 +295,24 @@ mod tests {
     }
 
     #[test]
+    fn the_end_of_the_app_waits_for_the_log_only_once() {
+        let (free, freed) = mpsc::channel::<()>();
+        let log = LogFile::with_writer(move |_| {
+            let _ = freed.recv();
+            Ok(())
+        });
+        (&log).write_all(b"a line\n").unwrap();
+        // Each handler of the end asks.
+        let started = Instant::now();
+        for _ in 0..3 {
+            assert!(!log.flush_at_end(Duration::from_millis(300)));
+        }
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(600), "{took:?}");
+        drop(free);
+    }
+
+    #[test]
     fn what_waits_is_written_when_the_app_ends() {
         let temp = tempfile::tempdir().unwrap();
         let log = LogFile::new(temp.path().to_path_buf());
@@ -306,7 +343,16 @@ mod tests {
             fs::write(dir.join(format!("app-2000-01-{:02}.log", n + 1)), "old").unwrap();
         }
         // Files of someone else's, which only look alike.
-        let others = ["app-notes.log", "app-2000-01-01-copy.log", "app-0.log"];
+        let others = [
+            "app-notes.log",
+            "app-2000-01-01-copy.log",
+            "app-0.log",
+            // No such days.
+            "app-1999-02-30.log",
+            "app-1999-13-01.log",
+            "app-1999-02-29.log",
+            "app-1999-00-00.log",
+        ];
         for other in others {
             fs::write(dir.join(other), "kept").unwrap();
         }
