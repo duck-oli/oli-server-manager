@@ -40,6 +40,45 @@ pub enum Error {
     /// The folder could not be moved to the Recycle Bin.
     #[error("cannot move {path} to the Recycle Bin: {reason}")]
     Trash { path: PathBuf, reason: String },
+    /// The server on the other side could not be reached, or the answer broke off.
+    #[error("cannot reach the server")]
+    Offline,
+    /// The server answered with a status that is not a success.
+    #[error("the server answered with status {0}")]
+    HttpStatus(u16),
+    /// The request could not be made at all, such as for a malformed URL.
+    #[error("cannot make the request: {0}")]
+    Request(String),
+    /// A downloaded file is not the one that was promised.
+    #[error("{file} does not match its checksum or size")]
+    HashMismatch { file: String },
+    /// The disk has no room left.
+    #[error("the disk is full")]
+    DiskFull {
+        /// Size of the file that did not fit, when known.
+        need: Option<u64>,
+    },
+    /// The user stopped the operation.
+    #[error("cancelled")]
+    Cancelled,
+    /// The publisher has no such game version.
+    #[error("no such game version: {0}")]
+    UnknownVersion(String),
+    /// The game version has no such build that can be installed.
+    #[error("no build {build} for game version {game}")]
+    UnknownBuild { game: String, build: String },
+    /// The game version is known but has nothing that can be installed.
+    #[error("nothing can be installed for game version {0}")]
+    NoBuild(String),
+    /// An answer from outside lacks what it should hold, or holds something else.
+    #[error("cannot understand the answer from {url}: {reason}")]
+    BadAnswer { url: String, reason: String },
+    /// A list made to come with the app is not fit to.
+    #[error("the list of {kind} cannot come with the app: {reason}")]
+    BadBundle { kind: &'static str, reason: String },
+    /// Arclight was asked for without saying which mod loader.
+    #[error("Arclight needs a mod loader")]
+    MissingLoader,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

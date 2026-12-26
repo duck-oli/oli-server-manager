@@ -5,8 +5,23 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+async-trait.workspace = true
+futures-util.workspace = true
+md-5.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
 trash.workspace = true
+windows-sys.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tracing-subscriber.workspace = true
+wiremock.workspace = true
