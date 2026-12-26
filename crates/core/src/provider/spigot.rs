@@ -40,6 +40,13 @@ struct Hashes {
     spigot: String,
 }
 
+/// What a version file says, once all of it has been checked.
+struct Version {
+    build: String,
+    java_major: u32,
+    sha256: Option<String>,
+}
+
 /// Whether a file of the listing is named after a game version, such as
 /// `1.14-pre5`, and not after a build, such as `4680` or `latest`.
 fn is_game(name: &str) -> bool {
@@ -76,9 +83,10 @@ async fn games(f: &dyn Fetch) -> Result<Vec<String>> {
     Ok(games)
 }
 
-/// The file of a listed game version, and where it was read from. Only a listed
-/// one is read, so `game` is safe in the address and as BuildTools' revision.
-async fn version_file(f: &dyn Fetch, game: &str) -> Result<(String, VersionFile)> {
+/// The file of a listed game version. Only a listed one is read, so `game` is
+/// safe in the address and as BuildTools' revision. All of it is checked here, so
+/// that no build is offered which cannot be planned.
+async fn version_file(f: &dyn Fetch, game: &str) -> Result<Version> {
     let unknown = || Error::UnknownVersion(game.to_string());
     if !games(f).await?.iter().any(|listed| listed == game) {
         return Err(unknown());
@@ -90,7 +98,15 @@ async fn version_file(f: &dyn Fetch, game: &str) -> Result<(String, VersionFile)
     if file.name.is_empty() {
         return Err(bad_answer(&url, "no build name"));
     }
-    Ok((url, file))
+    let sha256 = file
+        .hashes
+        .map(|hashes| checksum(&url, hashes.spigot, 64))
+        .transpose()?;
+    Ok(Version {
+        java_major: java_of(&url, file.java_versions)?,
+        build: file.name,
+        sha256,
+    })
 }
 
 /// The lowest Java that can build and run the version.
@@ -123,9 +139,9 @@ impl Provider for Spigot {
 
     /// A version file names one revision, so there is one build.
     async fn builds(&self, f: &dyn Fetch, game: &str) -> Result<Vec<Build>> {
-        let (_, file) = version_file(f, game).await?;
+        let version = version_file(f, game).await?;
         Ok(vec![Build {
-            id: file.name,
+            id: version.build,
             channel: if game.contains('-') {
                 Channel::Test
             } else {
@@ -136,19 +152,15 @@ impl Provider for Spigot {
     }
 
     async fn plan(&self, f: &dyn Fetch, game: &str, build: &str) -> Result<InstallPlan> {
-        let (url, file) = version_file(f, game).await?;
-        if file.name != build {
+        let version = version_file(f, game).await?;
+        if version.build != build {
             return Err(Error::UnknownBuild {
                 game: game.to_string(),
                 build: build.to_string(),
             });
         }
-        let sha256 = file
-            .hashes
-            .map(|hashes| checksum(&url, hashes.spigot, 64))
-            .transpose()?;
         Ok(InstallPlan {
-            java_major: java_of(&url, file.java_versions)?,
+            java_major: version.java_major,
             artifact: Artifact {
                 url: BUILD_TOOLS.to_string(),
                 file_name: "BuildTools.jar".to_string(),
@@ -157,7 +169,7 @@ impl Provider for Spigot {
             },
             method: Method::BuildTools {
                 rev: game.to_string(),
-                sha256,
+                sha256: version.sha256,
             },
         })
     }

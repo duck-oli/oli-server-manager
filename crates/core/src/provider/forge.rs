@@ -6,9 +6,10 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::{
-    Build, Channel, GameVersion, InstallPlan, Provider, bad_answer, dotted, get_json,
+    Build, Channel, GameVersion, InstallPlan, Provider, bad_answer, dotted, fitting, get_json,
     is_url_segment, maven_installer,
 };
 use crate::http::Fetch;
@@ -26,7 +27,24 @@ const FIRST_GAME: [u32; 3] = [1, 7, 10];
 #[derive(Deserialize)]
 struct Promotions {
     /// Build numbers by names such as `"26.1.2-recommended"`.
-    promos: HashMap<String, String>,
+    promos: HashMap<String, Value>,
+}
+
+/// The build numbers that have the shape of one.
+async fn promotions(f: &dyn Fetch) -> Result<HashMap<String, String>> {
+    let Promotions { promos } = get_json(f, PROMOTIONS).await?;
+    let listed = promos.len();
+    let promos: HashMap<String, String> = promos
+        .into_iter()
+        .filter_map(|(name, build)| match build {
+            Value::String(build) => Some((name, build)),
+            _ => None,
+        })
+        .collect();
+    if listed > 0 && promos.is_empty() {
+        return Err(bad_answer(PROMOTIONS, "no usable entries"));
+    }
+    Ok(promos)
 }
 
 struct ForgeBuild {
@@ -59,12 +77,15 @@ fn parse(game: &str, version: String) -> Option<ForgeBuild> {
 /// The game versions Forge can be installed for, and those without a build no
 /// rule covers, newest first.
 async fn games(f: &dyn Fetch) -> Result<Vec<Game>> {
-    let metadata: HashMap<String, Vec<String>> = get_json(f, METADATA).await?;
+    let metadata: HashMap<String, Value> = get_json(f, METADATA).await?;
     let mut games: Vec<Game> = metadata
         .into_iter()
         .filter_map(|(id, versions)| {
             let numbers = dotted(&id).filter(|n| n[..] >= FIRST_GAME[..])?;
-            let mut builds: Vec<ForgeBuild> = versions
+            let Value::Array(versions) = versions else {
+                return None;
+            };
+            let mut builds: Vec<ForgeBuild> = fitting::<String>(versions)
                 .into_iter()
                 .filter_map(|version| parse(&id, version))
                 .collect();
@@ -116,8 +137,8 @@ impl Provider for Forge {
 
     async fn builds(&self, f: &dyn Fetch, game: &str) -> Result<Vec<Build>> {
         let builds = builds_of(f, game).await?;
-        let promotions: Promotions = get_json(f, PROMOTIONS).await?;
-        let recommended = promotions.promos.get(&format!("{game}-recommended"));
+        let promotions = promotions(f).await?;
+        let recommended = promotions.get(&format!("{game}-recommended"));
         Ok(builds
             .into_iter()
             .map(|b| Build {

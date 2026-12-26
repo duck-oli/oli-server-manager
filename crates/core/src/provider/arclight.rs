@@ -6,10 +6,11 @@ use std::collections::HashSet;
 
 use async_trait::async_trait;
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::{
-    Build, Channel, GameVersion, InstallPlan, Method, Provider, bad_answer, checksum, file_name,
-    get_json, https, mojang_java,
+    Build, Channel, GameVersion, InstallPlan, Method, Provider, bad_answer, checksum, entries,
+    file_name, fitting, get_json, https, mojang_java,
 };
 use crate::http::{Artifact, Fetch, Hash};
 use crate::model::ArclightLoader;
@@ -26,7 +27,8 @@ const MAX_PAGES: u32 = 10;
 struct Release {
     draft: bool,
     prerelease: bool,
-    assets: Vec<Asset>,
+    /// `Asset`s.
+    assets: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -69,17 +71,18 @@ fn numbers(game: &str) -> Vec<u32> {
 
 /// Every release, newest first.
 async fn releases(f: &dyn Fetch) -> Result<Vec<Release>> {
-    let mut releases: Vec<Release> = get_json(f, RELEASES).await?;
+    // A page is full by what GitHub sent, broken entries included.
+    let mut releases: Vec<Value> = get_json(f, RELEASES).await?;
     let mut full = releases.len() == PER_PAGE;
     for page in 2..=MAX_PAGES {
         if !full {
             break;
         }
-        let next: Vec<Release> = get_json(f, &format!("{RELEASES}&page={page}")).await?;
+        let next: Vec<Value> = get_json(f, &format!("{RELEASES}&page={page}")).await?;
         full = next.len() == PER_PAGE;
         releases.extend(next);
     }
-    Ok(releases)
+    entries(RELEASES, releases)
 }
 
 pub(super) struct Arclight {
@@ -96,7 +99,8 @@ impl Arclight {
             .filter(|release| !release.draft)
             .flat_map(|release| {
                 let prerelease = release.prerelease;
-                release.assets.into_iter().filter_map(move |asset| {
+                let assets = fitting::<Asset>(release.assets);
+                assets.into_iter().filter_map(move |asset| {
                     let (loader, game, build) = parse_name(&asset.name)?;
                     Some(Jar {
                         loader,

@@ -1419,6 +1419,282 @@ async fn broken_spigot_answers_are_errors() {
         r#"{"name":"1","hashes":{"Spigot":"31af"}}"#,
     ] {
         let f = FixtureFetch::new().with(&format!("{SPIGOT}26.4.1.json"), body);
+        assert_bad_answer(spigot.builds(&f, "26.4.1").await);
         assert_bad_answer(spigot.plan(&f, "26.4.1", "1").await);
+    }
+}
+
+// Lists with broken rows
+
+#[tokio::test]
+async fn vanilla_drops_manifest_rows_that_do_not_fit() {
+    let body = format!(
+        r#"{{"versions":[null,5,{{"id":"26.5"}},{{"id":"26.4.1","type":"release","url":"{URL_26_4_1}"}}]}}"#
+    );
+    let f = FixtureFetch::new().with(MANIFEST, &body);
+    let vanilla = provider(ServerKind::Vanilla, None);
+    assert_eq!(ids(&vanilla.versions(&f).await.unwrap()), ["26.4.1"]);
+    assert_eq!(
+        vanilla
+            .plan(&f, "26.4.1", "26.4.1")
+            .await
+            .unwrap()
+            .java_major,
+        25
+    );
+    assert_unknown_version(vanilla.plan(&f, "26.5", "26.5").await);
+}
+
+/// A Paper build as its API lists one.
+fn paper_build(id: u32) -> String {
+    format!(
+        r#"{{"id":{id},"channel":"STABLE","downloads":{{"server:default":{{"name":"a.jar","size":1,"url":"https://x/a.jar","checksums":{{"sha256":"{}"}}}}}}}}"#,
+        "0".repeat(64)
+    )
+}
+
+#[tokio::test]
+async fn paper_drops_entries_that_do_not_fit() {
+    let paper = provider(ServerKind::Paper, None);
+    let f = FixtureFetch::new().with(
+        PAPER,
+        r#"{"versions":{"26.4":["26.4.1",null,5],"26.3":null,"26.2":"26.2"}}"#,
+    );
+    assert_eq!(ids(&paper.versions(&f).await.unwrap()), ["26.4.1"]);
+    let builds = format!(r#"[null,{{"id":91}},{},"92"]"#, paper_build(90));
+    let f = FixtureFetch::new().with(&format!("{PAPER}/versions/26.4.1/builds"), &builds);
+    assert_eq!(
+        build_ids(&paper.builds(&f, "26.4.1").await.unwrap()),
+        ["90"]
+    );
+    paper.plan(&f, "26.4.1", "90").await.unwrap();
+    // The chosen build is the broken one: no other takes its place.
+    assert_unknown_build(paper.plan(&f, "26.4.1", "91").await);
+}
+
+#[tokio::test]
+async fn purpur_drops_entries_that_do_not_fit() {
+    let purpur = provider(ServerKind::Purpur, None);
+    let f = FixtureFetch::new().with(PURPUR, r#"{"versions":["26.3",null,5,"26.4.1"]}"#);
+    assert_eq!(ids(&purpur.versions(&f).await.unwrap()), ["26.4.1", "26.3"]);
+    let f = FixtureFetch::new().with(
+        &format!("{PURPUR}/26.4.1?detailed=true"),
+        r#"{"builds":{"all":[{"build":"2669","result":"SUCCESS","metadata":{}},null,"2670",{"build":"2671"}]}}"#,
+    );
+    assert_eq!(
+        build_ids(&purpur.builds(&f, "26.4.1").await.unwrap()),
+        ["2669"]
+    );
+}
+
+#[tokio::test]
+async fn arclight_drops_releases_and_assets_that_do_not_fit() {
+    let f = FixtureFetch::new().with(
+        ARCLIGHT,
+        r#"[null,{"draft":false,"prerelease":false},
+            {"draft":false,"prerelease":false,"assets":[null,
+                {"name":"arclight-forge-1.20.1-2.jar","digest":null,"browser_download_url":"https://x/a.jar"},
+                {"name":"arclight-forge-1.20.1-1.jar","size":1,"digest":null,"browser_download_url":"https://x/a.jar"}]}]"#,
+    );
+    let forge = arclight(ArclightLoader::Forge);
+    assert_eq!(build_ids(&forge.builds(&f, "1.20.1").await.unwrap()), ["1"]);
+    // The chosen build is the broken one: no other takes its place.
+    assert_unknown_build(forge.plan(&f, "1.20.1", "2").await);
+}
+
+#[tokio::test]
+async fn arclight_counts_a_full_page_before_dropping_anything() {
+    let first = full_page(30).replacen('[', "[null,", 1);
+    // 100 entries still, one of them broken.
+    let cut = first.find(r#",{"draft""#).unwrap();
+    let next = cut + 1 + first[cut + 1..].find(r#",{"draft""#).unwrap();
+    let first = format!("{}{}", &first[..cut], &first[next..]);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&first).unwrap();
+    assert_eq!(rows.len(), 100);
+    let f = FixtureFetch::new().with(ARCLIGHT, &first).with(
+        &format!("{ARCLIGHT}&page=2"),
+        &arclight_page(["1.14".to_string()]),
+    );
+    let versions = arclight(ArclightLoader::Forge).versions(&f).await.unwrap();
+    assert_eq!(versions.len(), 100);
+    assert_eq!(versions.last().unwrap().id, "1.14");
+}
+
+/// A Quilt installer record.
+fn quilt_installer(version: &str, url: &str, sha1: &str) -> String {
+    format!(r#"{{"version":"{version}","url":"{url}","file_size":1,"hashes":{{"sha1":"{sha1}"}}}}"#)
+}
+
+#[tokio::test]
+async fn fabric_and_quilt_drop_rows_that_do_not_fit() {
+    let games = r#"[null,{"version":5,"stable":true},{"version":"26.5"},{"version":"26.4.1","stable":true}]"#;
+    let loaders = r#"[null,"0.1.0",{"stable":true},{"version":"0.20.1","stable":true}]"#;
+    let quilt_url = "https://x/quilt-installer-0.15.1.jar";
+    for (kind, meta, installers) in [
+        (
+            ServerKind::Fabric,
+            FABRIC,
+            format!(
+                r#"[null,{{"url":1,"stable":true}},{{"url":"{FABRIC_INSTALLER}","stable":true}}]"#
+            ),
+        ),
+        (
+            ServerKind::Quilt,
+            QUILT,
+            format!(
+                r#"[null,{{"version":"0.16.0"}},{}]"#,
+                quilt_installer("0.15.1", quilt_url, &"a".repeat(40))
+            ),
+        ),
+    ] {
+        let f = FixtureFetch::new()
+            .with(&format!("{meta}/game"), games)
+            .with(&format!("{meta}/loader"), loaders)
+            .with(&format!("{meta}/installer"), &installers);
+        let p = provider(kind, None);
+        assert_eq!(ids(&p.versions(&f).await.unwrap()), ["26.4.1"]);
+        assert_eq!(
+            build_ids(&p.builds(&f, "26.4.1").await.unwrap()),
+            ["0.20.1"]
+        );
+        p.plan(&f, "26.4.1", "0.20.1").await.unwrap();
+        assert_unknown_build(p.plan(&f, "26.4.1", "0.1.0").await);
+    }
+}
+
+#[tokio::test]
+async fn forge_drops_entries_that_do_not_fit() {
+    let f = FixtureFetch::new()
+        .with(
+            FORGE_METADATA,
+            r#"{"26.4.1":["26.4.1-68.0.2",null,5],"26.3":"26.3-1.0.0","1.12.2":null}"#,
+        )
+        .with(
+            FORGE_PROMOTIONS,
+            r#"{"promos":{"1.12.2-recommended":5,"26.4.1-latest":null,"26.4.1-recommended":"68.0.2"}}"#,
+        );
+    let forge = provider(ServerKind::Forge, None);
+    assert_eq!(ids(&forge.versions(&f).await.unwrap()), ["26.4.1"]);
+    let builds = forge.builds(&f, "26.4.1").await.unwrap();
+    assert_eq!(build_ids(&builds), ["68.0.2"]);
+    assert!(builds[0].recommended);
+    forge.plan(&f, "26.4.1", "68.0.2").await.unwrap();
+}
+
+#[tokio::test]
+async fn neoforge_drops_entries_that_do_not_fit() {
+    let f = FixtureFetch::new().with(NEOFORGE, r#"{"versions":[null,5,{},[],"21.1.268"]}"#);
+    let neoforge = provider(ServerKind::NeoForge, None);
+    assert_eq!(ids(&neoforge.versions(&f).await.unwrap()), ["1.21.1"]);
+    neoforge.plan(&f, "1.21.1", "21.1.268").await.unwrap();
+}
+
+#[tokio::test]
+async fn spigot_listing_skips_links_that_are_not_versions() {
+    let listing = r#"<a href="../">..</a><a href=".json"></a><a href="1.x.json"></a><a href="26.4.1.json"></a><a href="1.2"#;
+    let f = FixtureFetch::new().with(SPIGOT, listing);
+    let versions = provider(ServerKind::Spigot, None).versions(&f).await;
+    assert_eq!(ids(&versions.unwrap()), ["26.4.1"]);
+}
+
+#[tokio::test]
+async fn lists_of_which_nothing_fits_are_bad_answers() {
+    use ServerKind::*;
+    let paper_builds = format!("{PAPER}/versions/26.4.1/builds");
+    let purpur_builds = format!("{PURPUR}/26.4.1?detailed=true");
+    let fabric = |list: &str| format!("{FABRIC}/{list}");
+    let quilt = |list: &str| format!("{QUILT}/{list}");
+    let rows = "[null,5,{}]";
+    for (kind, url, body) in [
+        (Vanilla, MANIFEST.to_string(), r#"{"versions":[null,5,{}]}"#),
+        (
+            Paper,
+            PAPER.to_string(),
+            r#"{"versions":{"26.4":null,"26.3":5}}"#,
+        ),
+        (
+            Paper,
+            PAPER.to_string(),
+            r#"{"versions":{"26.4":[null,5]}}"#,
+        ),
+        (Purpur, PURPUR.to_string(), r#"{"versions":[null,5]}"#),
+        (Arclight, ARCLIGHT.to_string(), rows),
+        (Fabric, fabric("game"), rows),
+        (Quilt, quilt("game"), rows),
+        (Forge, FORGE_METADATA.to_string(), r#"{"26.4.1":[null,5]}"#),
+        (NeoForge, NEOFORGE.to_string(), r#"{"versions":[null,5]}"#),
+    ] {
+        let f = FixtureFetch::new().with(&url, body);
+        let p = provider(kind, Some(ArclightLoader::Forge));
+        assert_bad_answer(p.versions(&f).await);
+    }
+    for (kind, url, body) in [
+        (Paper, paper_builds, rows),
+        (Purpur, purpur_builds, r#"{"builds":{"all":[null,5,{}]}}"#),
+        (Fabric, fabric("loader"), rows),
+        (Quilt, quilt("loader"), rows),
+        (
+            Forge,
+            FORGE_PROMOTIONS.to_string(),
+            r#"{"promos":{"a":1,"b":null}}"#,
+        ),
+    ] {
+        let f = FixtureFetch::new().with(&url, body);
+        assert_bad_answer(provider(kind, None).builds(&f, "26.4.1").await);
+    }
+    for (kind, loader, url) in [
+        (Fabric, "0.20.1", fabric("installer")),
+        (Quilt, "0.30.2", quilt("installer")),
+    ] {
+        let f = FixtureFetch::new().with(&url, rows);
+        assert_bad_answer(provider(kind, None).plan(&f, "26.4.1", loader).await);
+    }
+}
+
+#[tokio::test]
+async fn fabric_passes_over_an_installer_it_cannot_use() {
+    let fabric = provider(ServerKind::Fabric, None);
+    for (preferred, next_is_stable) in [
+        ("http://x/fabric-installer-3.0.0.jar", true),
+        ("https://x/CON.jar", true),
+        ("https://x/", false),
+    ] {
+        let body = format!(
+            r#"[{{"url":"{preferred}","stable":true}},{{"url":"{FABRIC_INSTALLER}","stable":{next_is_stable}}}]"#
+        );
+        let f = FixtureFetch::new().with(&format!("{FABRIC}/installer"), &body);
+        let p = fabric.plan(&f, "26.4.1", "0.20.1").await.unwrap();
+        assert_eq!(p.artifact.url, FABRIC_INSTALLER, "{preferred}");
+    }
+    // A broken checksum file is no reason to take another installer.
+    let other = "https://x/fabric-installer-2.0.0.jar";
+    let body = format!(
+        r#"[{{"url":"{FABRIC_INSTALLER}","stable":true}},{{"url":"{other}","stable":true}}]"#
+    );
+    let f = FixtureFetch::new()
+        .with(&format!("{FABRIC}/installer"), &body)
+        .with(&format!("{FABRIC_INSTALLER}.sha256"), "no")
+        .with(&format!("{other}.sha256"), &"a".repeat(64));
+    assert_bad_answer(fabric.plan(&f, "26.4.1", "0.20.1").await);
+}
+
+#[tokio::test]
+async fn quilt_passes_over_an_installer_it_cannot_use() {
+    let quilt = provider(ServerKind::Quilt, None);
+    let usable = "https://x/quilt-installer-0.15.1.jar";
+    let sha1 = "a".repeat(40);
+    for (url, hash) in [
+        ("https://x/quilt-installer-0.16.0.jar", "12"),
+        ("http://x/quilt-installer-0.16.0.jar", sha1.as_str()),
+        ("https://x/CON.jar", sha1.as_str()),
+    ] {
+        let body = format!(
+            "[{},{}]",
+            quilt_installer("0.16.0", url, hash),
+            quilt_installer("0.15.1", usable, &sha1)
+        );
+        let f = FixtureFetch::new().with(&format!("{QUILT}/installer"), &body);
+        let p = quilt.plan(&f, "26.4.1", "0.30.2").await.unwrap();
+        assert_eq!(p.artifact.url, usable, "{url} {hash}");
     }
 }

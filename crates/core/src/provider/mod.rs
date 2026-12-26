@@ -15,6 +15,7 @@ mod vanilla;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 use crate::http::{Artifact, Fetch, Hash};
 use crate::model::{ArclightLoader, ServerKind};
@@ -127,6 +128,32 @@ async fn get_json<T: DeserializeOwned>(f: &dyn Fetch, url: &str) -> Result<T> {
     serde_json::from_slice(&body).map_err(|error| bad_answer(url, error))
 }
 
+// Lists are read entry by entry: one broken row must not take the rest with it.
+// A record an install plan is made from is read as a whole instead.
+
+/// The entries that have the shape of `T`.
+fn fitting<T: DeserializeOwned>(list: Vec<Value>) -> Vec<T> {
+    list.into_iter()
+        .filter_map(|entry| serde_json::from_value(entry).ok())
+        .collect()
+}
+
+/// `fitting`, where a list of which nothing fits is a `BadAnswer`. An empty list
+/// stays empty: what that means is for the caller to say.
+fn entries<T: DeserializeOwned>(url: &str, list: Vec<Value>) -> Result<Vec<T>> {
+    let listed = list.len();
+    let entries = fitting(list);
+    if listed > 0 && entries.is_empty() {
+        return Err(bad_answer(url, "no usable entries"));
+    }
+    Ok(entries)
+}
+
+/// The entries of the list that is the whole answer at `url`.
+async fn get_list<T: DeserializeOwned>(f: &dyn Fetch, url: &str) -> Result<Vec<T>> {
+    entries(url, get_json(f, url).await?)
+}
+
 /// Says what an address that is not there stands for.
 fn not_found(error: Error, meaning: impl FnOnce() -> Error) -> Error {
     match error {
@@ -200,6 +227,15 @@ fn https(url: &str, address: String) -> Result<String> {
     }
 }
 
+/// An installer's address and the file name it ends in, both checked. `list` is
+/// where the address was read from.
+fn installer_file(list: &str, address: String) -> Result<(String, String)> {
+    let url = https(list, address)?;
+    let name = url.rsplit('/').next().unwrap_or_default().to_string();
+    let name = file_name(list, name)?;
+    Ok((url, name))
+}
+
 /// A game version as Fabric's and Quilt's meta services list it.
 #[derive(Deserialize)]
 struct MetaGame {
@@ -210,7 +246,7 @@ struct MetaGame {
 /// The game versions of the meta service at `meta`, newest first and never empty.
 async fn meta_games(f: &dyn Fetch, meta: &str) -> Result<Vec<GameVersion>> {
     let url = format!("{meta}/game");
-    let games: Vec<MetaGame> = get_json(f, &url).await?;
+    let games: Vec<MetaGame> = get_list(f, &url).await?;
     let games: Vec<GameVersion> = games
         .into_iter()
         .filter(|game| is_argument(&game.version))

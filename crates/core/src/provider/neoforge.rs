@@ -5,9 +5,10 @@ use std::cmp::Reverse;
 
 use async_trait::async_trait;
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::{
-    Build, Channel, GameVersion, InstallPlan, Provider, bad_answer, dotted, get_json,
+    Build, Channel, GameVersion, InstallPlan, Provider, bad_answer, dotted, entries, get_json,
     is_url_segment, maven_installer, version_key,
 };
 use crate::http::Fetch;
@@ -18,7 +19,7 @@ const MAVEN: &str = "https://maven.neoforged.net/releases/net/neoforged/neoforge
 
 #[derive(Deserialize)]
 struct List {
-    versions: Vec<String>,
+    versions: Vec<Value>,
 }
 
 /// The game version a NeoForge version is for: `26.4.1.5-beta` is for 26.4.1,
@@ -43,8 +44,7 @@ struct Release {
 /// Every version that can be installed, newest first and never empty.
 async fn releases(f: &dyn Fetch) -> Result<Vec<Release>> {
     let list: List = get_json(f, LIST).await?;
-    let mut releases: Vec<Release> = list
-        .versions
+    let mut releases: Vec<Release> = entries::<String>(LIST, list.versions)?
         .into_iter()
         .filter(|version| is_url_segment(version))
         .filter_map(|version| {

@@ -5,10 +5,11 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::{
     Build, Channel, GameVersion, InstallPlan, Method, Provider, bad_answer, checksum, dotted,
-    file_name, get_json, https, is_url_segment, not_found,
+    file_name, fitting, get_json, get_list, https, is_url_segment, not_found,
 };
 use crate::http::{Artifact, Fetch, Hash};
 use crate::{Error, Result};
@@ -19,7 +20,7 @@ const PROJECT: &str = "https://fill.papermc.io/v3/projects/paper";
 struct Project {
     /// Version ids by family, such as `"26.4": [...]`, newest first within a
     /// family. The order of the families themselves means nothing.
-    versions: HashMap<String, Vec<String>>,
+    versions: HashMap<String, Value>,
 }
 
 /// Every version id, newest family first.
@@ -28,7 +29,13 @@ fn newest_first(project: Project) -> Result<Vec<String>> {
         .versions
         .into_iter()
         .map(|(family, ids)| match dotted(&family) {
-            Some(numbers) => Ok((numbers, ids)),
+            Some(numbers) => {
+                let ids = match ids {
+                    Value::Array(ids) => fitting::<String>(ids),
+                    _ => Vec::new(),
+                };
+                Ok((numbers, ids))
+            }
             None => Err(bad_answer(PROJECT, format!("unknown family {family:?}"))),
         })
         .collect::<Result<Vec<_>>>()?;
@@ -98,7 +105,7 @@ async fn builds_of(f: &dyn Fetch, game: &str) -> Result<(String, Vec<PaperBuild>
         return Err(unknown());
     }
     let url = format!("{PROJECT}/versions/{game}/builds");
-    let mut builds: Vec<PaperBuild> = get_json(f, &url)
+    let mut builds: Vec<PaperBuild> = get_list(f, &url)
         .await
         .map_err(|error| not_found(error, unknown))?;
     if builds.is_empty() {

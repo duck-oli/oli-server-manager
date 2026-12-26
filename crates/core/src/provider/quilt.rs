@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use super::{
     Build, Channel, GameVersion, InstallPlan, LaunchDetect, Method, Provider, bad_answer, checksum,
-    file_name, get_json, https, is_argument, meta_game, meta_games, mojang_java, version_key,
+    get_list, installer_file, is_argument, meta_game, meta_games, mojang_java, version_key,
 };
 use crate::http::{Artifact, Fetch, Hash};
 use crate::{Error, Result};
@@ -33,11 +33,35 @@ struct Hashes {
     sha1: String,
 }
 
+/// An installer whose address, file name and checksum can be used.
+struct Usable {
+    /// Finished ones first, then by version.
+    rank: (bool, (Vec<u32>, bool, String, u32)),
+    url: String,
+    file_name: String,
+    sha1: String,
+    size: u64,
+}
+
+fn usable(list: &str, installer: Installer) -> Result<Usable> {
+    let (url, file_name) = installer_file(list, installer.url)?;
+    Ok(Usable {
+        rank: (
+            !installer.version.contains('-'),
+            version_key(&installer.version),
+        ),
+        url,
+        file_name,
+        sha1: checksum(list, installer.hashes.sha1, 40)?,
+        size: installer.file_size,
+    })
+}
+
 /// Every loader version, newest first. The publisher's order cannot be trusted
 /// for that.
 async fn loaders(f: &dyn Fetch) -> Result<Vec<String>> {
     let url = format!("{META}/loader");
-    let loaders: Vec<Loader> = get_json(f, &url).await?;
+    let loaders: Vec<Loader> = get_list(f, &url).await?;
     let mut versions: Vec<String> = loaders
         .into_iter()
         .map(|loader| loader.version)
@@ -84,14 +108,14 @@ impl Provider for Quilt {
             });
         }
         let list = format!("{META}/installer");
-        let installers: Vec<Installer> = get_json(f, &list).await?;
-        // The newest finished one, or the newest when none is finished.
-        let installer = installers
+        // The newest finished one that can be used, or the newest when none is
+        // finished.
+        let installer = get_list::<Installer>(f, &list)
+            .await?
             .into_iter()
-            .max_by_key(|i| (!i.version.contains('-'), version_key(&i.version)))
-            .ok_or_else(|| bad_answer(&list, "no installers"))?;
-        let url = https(&list, installer.url)?;
-        let name = url.rsplit('/').next().unwrap_or_default().to_string();
+            .filter_map(|i| usable(&list, i).ok())
+            .max_by(|a, b| a.rank.cmp(&b.rank))
+            .ok_or_else(|| bad_answer(&list, "no usable installer"))?;
         let args = [
             "install",
             "server",
@@ -103,10 +127,10 @@ impl Provider for Quilt {
         Ok(InstallPlan {
             java_major: mojang_java(f, game).await?,
             artifact: Artifact {
-                file_name: file_name(&list, name)?,
-                hash: Some(Hash::Sha1(checksum(&list, installer.hashes.sha1, 40)?)),
-                size: Some(installer.file_size),
-                url,
+                url: installer.url,
+                file_name: installer.file_name,
+                hash: Some(Hash::Sha1(installer.sha1)),
+                size: Some(installer.size),
             },
             method: Method::Installer {
                 args: args.map(String::from).to_vec(),

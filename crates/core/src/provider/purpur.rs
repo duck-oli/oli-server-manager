@@ -2,10 +2,11 @@
 
 use async_trait::async_trait;
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::{
-    Build, Channel, GameVersion, InstallPlan, Method, Provider, bad_answer, checksum, get_json,
-    is_url_segment, mojang_java, not_found,
+    Build, Channel, GameVersion, InstallPlan, Method, Provider, bad_answer, checksum, entries,
+    get_json, is_url_segment, mojang_java, not_found,
 };
 use crate::http::{Artifact, Fetch, Hash};
 use crate::{Error, Result};
@@ -16,8 +17,8 @@ const SUCCESS: &str = "SUCCESS";
 
 #[derive(Deserialize)]
 struct Project {
-    /// Oldest first.
-    versions: Vec<String>,
+    /// Version ids, oldest first.
+    versions: Vec<Value>,
 }
 
 /// A version asked for with `?detailed=true`: the plain list of build numbers
@@ -29,8 +30,8 @@ struct Version {
 
 #[derive(Deserialize)]
 struct Builds {
-    /// Oldest first.
-    all: Vec<ListedBuild>,
+    /// `ListedBuild`s, oldest first.
+    all: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -61,11 +62,11 @@ pub(super) struct Purpur;
 impl Provider for Purpur {
     async fn versions(&self, f: &dyn Fetch) -> Result<Vec<GameVersion>> {
         let project: Project = get_json(f, PROJECT).await?;
-        if project.versions.is_empty() {
+        let versions: Vec<String> = entries(PROJECT, project.versions)?;
+        if versions.is_empty() {
             return Err(bad_answer(PROJECT, "no versions"));
         }
-        Ok(project
-            .versions
+        Ok(versions
             .into_iter()
             .rev()
             .map(|id| GameVersion {
@@ -84,9 +85,7 @@ impl Provider for Purpur {
         let version: Version = get_json(f, &url)
             .await
             .map_err(|error| not_found(error, unknown))?;
-        let builds: Vec<Build> = version
-            .builds
-            .all
+        let builds: Vec<Build> = entries::<ListedBuild>(&url, version.builds.all)?
             .into_iter()
             .rev()
             .filter(|b| b.result == SUCCESS)

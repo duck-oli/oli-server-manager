@@ -2,10 +2,11 @@
 
 use async_trait::async_trait;
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::{
-    Build, Channel, GameVersion, InstallPlan, Method, Provider, bad_answer, checksum, get_json,
-    https,
+    Build, Channel, GameVersion, InstallPlan, Method, Provider, bad_answer, checksum, entries,
+    get_json, https,
 };
 use crate::http::{Artifact, Fetch, Hash};
 use crate::{Error, Result};
@@ -16,8 +17,8 @@ const FIRST_SERVER: &str = "1.2.5";
 
 #[derive(Deserialize)]
 struct Manifest {
-    /// Newest first.
-    versions: Vec<Entry>,
+    /// `Entry`s, newest first.
+    versions: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -64,7 +65,7 @@ struct Download {
 
 async fn manifest(f: &dyn Fetch) -> Result<Vec<Entry>> {
     let manifest: Manifest = get_json(f, MANIFEST).await?;
-    Ok(manifest.versions)
+    entries(MANIFEST, manifest.versions)
 }
 
 /// The versions that can have a server jar: no alphas or betas, and nothing

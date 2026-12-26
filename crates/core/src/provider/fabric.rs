@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use super::{
-    Build, Channel, GameVersion, InstallPlan, LaunchDetect, Method, Provider, bad_answer,
-    file_name, get_json, https, is_argument, meta_game, meta_games, mojang_java, sidecar_sha256,
+    Build, Channel, GameVersion, InstallPlan, LaunchDetect, Method, Provider, bad_answer, get_list,
+    installer_file, is_argument, meta_game, meta_games, mojang_java, sidecar_sha256,
 };
 use crate::http::{Artifact, Fetch, Hash};
 use crate::{Error, Result};
@@ -29,7 +29,7 @@ struct Installer {
 /// Every loader, in the publisher's order: newest first.
 async fn loaders(f: &dyn Fetch) -> Result<Vec<Loader>> {
     let url = format!("{META}/loader");
-    let mut loaders: Vec<Loader> = get_json(f, &url).await?;
+    let mut loaders: Vec<Loader> = get_list(f, &url).await?;
     loaders.retain(|loader| is_argument(&loader.version));
     if loaders.is_empty() {
         return Err(bad_answer(&url, "no loaders"));
@@ -71,16 +71,21 @@ impl Provider for Fabric {
             });
         }
         let list = format!("{META}/installer");
-        // The list is newest first.
-        let installers: Vec<Installer> = get_json(f, &list).await?;
-        let installer = installers
-            .iter()
-            .find(|i| i.stable)
-            .or_else(|| installers.first())
-            .ok_or_else(|| bad_answer(&list, "no installers"))?;
-        let url = https(&list, installer.url.clone())?;
-        let name = url.rsplit('/').next().unwrap_or_default().to_string();
-        let file_name = file_name(&list, name)?;
+        // The list is newest first: the first stable one that can be used, else
+        // the first that can.
+        let mut installers: Vec<(bool, String, String)> = get_list::<Installer>(f, &list)
+            .await?
+            .into_iter()
+            .filter_map(|i| {
+                let (url, file_name) = installer_file(&list, i.url).ok()?;
+                Some((i.stable, url, file_name))
+            })
+            .collect();
+        if installers.is_empty() {
+            return Err(bad_answer(&list, "no usable installer"));
+        }
+        let chosen = installers.iter().position(|i| i.0).unwrap_or(0);
+        let (_, url, file_name) = installers.swap_remove(chosen);
         let hash = Some(Hash::Sha256(sidecar_sha256(f, &url).await?));
         let args = [
             "server",
