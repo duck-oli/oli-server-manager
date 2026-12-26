@@ -172,9 +172,9 @@ impl Store {
         std::fs::create_dir_all(&dir).map_err(io_error(&dir))?;
         let dir = simplified(std::fs::canonicalize(&dir).map_err(io_error(&dir))?);
 
-        let new = folded(&dir);
+        let new = folder_key(&dir);
         for entry in &state.entries {
-            let listed = folded(&entry.dir);
+            let listed = folder_key(&entry.dir);
             if new == listed {
                 return Err(Error::AlreadyListed(dir.display().to_string()));
             }
@@ -366,9 +366,24 @@ fn folder_exists(dir: &Path) -> Result<bool> {
     }
 }
 
-/// Path parts with case folded: Windows treats `World` and `world` as one.
-fn folded(path: &Path) -> Vec<String> {
-    path.components()
+/// What every spelling of one folder has in common. For comparing only: the
+/// list keeps its own spelling.
+///
+/// The folder is resolved as it is on disk now, which follows junctions. One
+/// that is gone or unreachable is compared by its spelling, with `..` resolved.
+fn folder_key(dir: &Path) -> Vec<String> {
+    let real = std::fs::canonicalize(dir)
+        .or_else(|_| std::path::absolute(dir))
+        .unwrap_or_else(|_| dir.to_path_buf());
+    // The long prefix goes whatever the length or name, so both sides match.
+    let text = real.to_string_lossy();
+    let plain = match text.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_string(),
+    };
+    // Windows treats `World` and `world` as one.
+    Path::new(&plain)
+        .components()
         .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
         .collect()
 }
@@ -784,6 +799,129 @@ mod tests {
             .add(&root.join("outer").join("ab"), &config("d"))
             .unwrap();
         assert_eq!(store.servers().len(), 2);
+    }
+
+    /// Writes a server list by hand, as an older or edited one might be.
+    fn write_list(paths: &Paths, entries: &[(&str, &Path)]) {
+        std::fs::create_dir_all(&paths.state).unwrap();
+        let list: Vec<_> = entries
+            .iter()
+            .map(|(id, dir)| serde_json::json!({ "id": id, "dir": dir }))
+            .collect();
+        let bytes = serde_json::to_vec(&list).unwrap();
+        std::fs::write(paths.state.join("servers.json"), bytes).unwrap();
+    }
+
+    #[test]
+    fn a_saved_spelling_with_dot_dot_still_counts_as_its_folder() {
+        let (tmp, paths) = sandbox();
+        let dir = resolved(&tmp).join("servers").join("world");
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = dir.join("..").join("world");
+        write_list(&paths, &[("a", &saved)]);
+        let store = Store::open(&paths).unwrap();
+
+        let again = store.add(&dir, &config("b"));
+        assert!(matches!(again, Err(Error::AlreadyListed(_))), "{again:?}");
+        assert!(!dir.join("server.json").exists());
+        assert_eq!(store.servers().len(), 1);
+    }
+
+    #[test]
+    fn a_saved_path_through_a_junction_still_counts_as_its_folder() {
+        let (tmp, paths) = sandbox();
+        let root = resolved(&tmp);
+        let dir = root.join("real").join("world");
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = root.join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([&link, &root.join("real")])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        write_list(&paths, &[("a", &link.join("world"))]);
+        let store = Store::open(&paths).unwrap();
+
+        let same = store.add(&dir, &config("b"));
+        assert!(matches!(same, Err(Error::AlreadyListed(_))), "{same:?}");
+        let outer = store.add(&root.join("real"), &config("c"));
+        assert!(matches!(outer, Err(Error::Nested { .. })), "{outer:?}");
+        assert!(!dir.join("server.json").exists());
+        assert!(!root.join("real").join("server.json").exists());
+        // The saved entry is left as it was written.
+        assert!(matches!(
+            &store.servers()[..],
+            [Listed::Broken { dir, .. }] if *dir == link.join("world")
+        ));
+    }
+
+    /// A folder under `parent` whose path Windows only takes with `\\?\`.
+    fn long_child(parent: &Path) -> PathBuf {
+        let child = parent.join("a".repeat(130)).join("b".repeat(130));
+        assert!(child.as_os_str().len() >= 260);
+        child
+    }
+
+    #[test]
+    fn a_long_folder_inside_a_listed_one_is_nested() {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        let parent = resolved(&tmp).join("parent");
+        store.add(&parent, &config("a")).unwrap();
+
+        let inside = store.add(&long_child(&parent), &config("b"));
+        assert!(matches!(inside, Err(Error::Nested { .. })), "{inside:?}");
+        assert!(!parent.join("a".repeat(130)).exists());
+        assert_eq!(store.servers().len(), 1);
+    }
+
+    #[test]
+    fn a_folder_holding_a_long_listed_one_is_nested() {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        let parent = resolved(&tmp).join("parent");
+        store.add(&long_child(&parent), &config("a")).unwrap();
+
+        let outer = store.add(&parent, &config("b"));
+        assert!(matches!(outer, Err(Error::Nested { .. })), "{outer:?}");
+        assert!(!parent.join("server.json").exists());
+        assert_eq!(listed_ok(&store).len(), 1);
+    }
+
+    #[test]
+    fn the_comparison_key_ignores_the_long_prefix_and_case() {
+        let key = |path: &str| folder_key(Path::new(path));
+        // Kept by `simplified`, but the same folder for comparing.
+        let name = "a".repeat(300);
+        assert_eq!(
+            key(&format!(r"\\?\Q:\Servers\{name}")),
+            key(&format!(r"q:\servers\{}", name.to_uppercase()))
+        );
+        // `<` makes the share fail at once, without looking on the network.
+        assert_eq!(key(r"\\?\UNC\nas<\MC\a"), key(r"\\nas<\mc\a"));
+        assert_ne!(key(r"Q:\servers\a"), key(r"\\nas<\servers\a"));
+    }
+
+    #[test]
+    fn a_listed_folder_that_is_gone_compares_by_its_spelling() {
+        let (tmp, paths) = sandbox();
+        let root = resolved(&tmp);
+        let gone = root.join("gone").join("deeper");
+        // A drive that is not there, and a name Windows cannot open.
+        let unplugged = PathBuf::from(r"Q:\mcsm-test\a");
+        let unreadable = root.join("x|y");
+        write_list(
+            &paths,
+            &[("a", &gone), ("b", &unplugged), ("c", &unreadable)],
+        );
+        let store = Store::open(&paths).unwrap();
+
+        store.add(&root.join("other"), &config("d")).unwrap();
+        let outer = store.add(&root.join("GONE"), &config("e"));
+        assert!(matches!(outer, Err(Error::Nested { .. })), "{outer:?}");
+        assert!(!root.join("gone").exists());
+        assert_eq!(store.servers().len(), 4);
     }
 
     // Finding 4: a refused or failed add leaves the disk as it was.
