@@ -25,6 +25,8 @@ const MINUTES: usize = 60;
 const LAST: usize = MINUTES - 1;
 /// Length of the pieces that a change of color is made of.
 const STRIP_MINUTES: f32 = 0.25;
+/// Ends a name that was cut.
+const ELLIPSIS: &str = "…";
 
 type Values = [Option<f32>; MINUTES];
 type HoverHandler = Rc<dyn Fn(Option<usize>, &mut Window, &mut App)>;
@@ -494,8 +496,11 @@ struct Label {
 }
 
 /// The names that fit, of `marks` in the order of time. The minute under the
-/// mouse shows all of its names, or as many as fit. A name that is wider than
-/// the curve on its own is shortened.
+/// mouse shows all of its names, or as many as fit and how many more there
+/// are. A name that does not fit is shortened. The count tells that more names
+/// stand there, so its room is reserved first, even if the name alone would
+/// have fit. Where no name fits there is "…", and without room for that,
+/// nothing.
 fn shape_labels(
     marks: &[CurveMark],
     shown: Option<usize>,
@@ -509,13 +514,28 @@ fn shape_labels(
             .text_system()
             .shape_line(text.into(), text::CAPTION.size, &[run], None)
     };
-    let shorten = |name: &str, width: Pixels| {
+    // The start of `name` with "…" and `more`. The wrapper adds up rounded
+    // widths of single letters, so its answer can still be too wide, and is
+    // asked again with less room until the whole line fits.
+    let shorten = |name: &str, more: &str| {
         let mut wrapper = window
             .text_system()
             .line_wrapper(style.font(), text::CAPTION.size);
         let name = SharedString::from(name.to_owned());
-        let (short, _) = wrapper.truncate_line(name, width, "…", &[], TruncateFrom::End);
-        short.to_string()
+        let mut room = width - shape(more.to_owned()).width;
+        while room > Pixels::ZERO {
+            let (short, _) =
+                wrapper.truncate_line(name.clone(), room, ELLIPSIS, &[], TruncateFrom::End);
+            if short == ELLIPSIS {
+                break;
+            }
+            let line = shape(format!("{short}{more}"));
+            if line.width <= width {
+                return Some(line);
+            }
+            room -= (line.width - width).max(px(1.));
+        }
+        Some(shape(ELLIPSIS.into())).filter(|line| line.width <= width)
     };
     let mut lines = Vec::new();
     let mut first = None;
@@ -527,9 +547,7 @@ fn shape_labels(
             .map(|mark| mark.label.replace(['\r', '\n'], " "))
             .collect();
         let at = minute[0].minute;
-        if shown == Some(at) {
-            first = Some(lines.len());
-        } else {
+        if shown != Some(at) {
             names.truncate(1);
         }
         let more = |count| match names.len() - count {
@@ -540,12 +558,13 @@ fn shape_labels(
             .rev()
             .map(|count| shape(names[..count].join(", ") + &more(count)))
             .find(|line| line.width <= width)
-            .unwrap_or_else(|| {
-                let more = more(1);
-                let left = width - shape(more.clone()).width;
-                shape(shorten(&names[0], left) + &more)
-            });
-        lines.push((at, line));
+            .or_else(|| shorten(&names[0], &more(1)));
+        if let Some(line) = line {
+            if shown == Some(at) {
+                first = Some(lines.len());
+            }
+            lines.push((at, line));
+        }
     }
     let places: Vec<(f32, f32)> = lines
         .iter()
@@ -639,13 +658,13 @@ mod tests {
         PAINTED.with_borrow_mut(|all| all.names.push((name, area, mask)));
     }
 
-    struct Page<F>(F);
+    struct Page<F>(f32, F);
 
     impl<F: Fn() -> UsageCurve + 'static> Render for Page<F> {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div()
                 .size_full()
-                .child(div().w(px(WIDTH)).child((self.0)()))
+                .child(div().w(px(self.0)).child((self.1)()))
         }
     }
 
@@ -654,15 +673,35 @@ mod tests {
 
     /// Everything painted in one frame.
     fn paint(cx: &mut TestAppContext, curve: impl Fn() -> UsageCurve + 'static) -> Painted {
+        paint_in(cx, [WIDTH], curve).remove(0)
+    }
+
+    /// The same in charts of several widths, one after the other.
+    fn paint_in(
+        cx: &mut TestAppContext,
+        widths: impl IntoIterator<Item = f32>,
+        curve: impl Fn() -> UsageCurve + 'static,
+    ) -> Vec<Painted> {
         cx.update(crate::init);
-        let window = cx.open_window(size(px(800.), px(300.)), |_, _| Page(curve));
-        cx.update_window(window.into(), |_, window, cx| {
-            PAINTED.take();
-            window.refresh();
-            window.render_frame(cx);
-            PAINTED.take()
-        })
-        .unwrap()
+        let window = cx.open_window(size(px(800.), px(300.)), |_, _| Page(WIDTH, curve));
+        widths
+            .into_iter()
+            .map(|width| {
+                window
+                    .update(cx, |page, _, cx| {
+                        page.0 = width;
+                        cx.notify();
+                    })
+                    .unwrap();
+                cx.update_window(window.into(), |_, window, cx| {
+                    PAINTED.take();
+                    window.refresh();
+                    window.render_frame(cx);
+                    PAINTED.take()
+                })
+                .unwrap()
+            })
+            .collect()
     }
 
     #[gpui_kit::test]
@@ -739,5 +778,94 @@ mod tests {
             usage_curve("cpu", [Some(50.); 60], None, marks.clone()).hovered(Some(30))
         });
         assert_eq!(painted.names[0].0, "도토리 접속, 민들레 접속");
+    }
+
+    /// The only name painted in each of these charts, and how wide it is.
+    fn only_names(
+        cx: &mut TestAppContext,
+        widths: impl IntoIterator<Item = f32>,
+        marks: &[CurveMark],
+    ) -> Vec<Option<(String, f32)>> {
+        let marks = marks.to_vec();
+        let curve =
+            move || usage_curve("cpu", [Some(50.); 60], None, marks.clone()).hovered(Some(30));
+        let check = |painted: Painted| {
+            assert!(painted.names.len() <= 1, "{:?}", painted.names);
+            let (name, area, mask) = painted.names.into_iter().next()?;
+            assert!(
+                area.left() >= mask.left() && area.right() <= mask.right(),
+                "{name:?} is {area:?} in {mask:?}"
+            );
+            Some((name, area.size.width.into()))
+        };
+        paint_in(cx, widths, curve).into_iter().map(check).collect()
+    }
+
+    fn only_name(
+        cx: &mut TestAppContext,
+        width: f32,
+        marks: &[CurveMark],
+    ) -> Option<(String, f32)> {
+        only_names(cx, [width], marks).remove(0)
+    }
+
+    fn width_of(cx: &mut TestAppContext, name: &'static str) -> f32 {
+        only_name(cx, WIDTH, &[mark(30, name)]).unwrap().1
+    }
+
+    #[gpui_kit::test]
+    fn a_chart_narrower_than_the_count_shows_an_ellipsis(cx: &mut TestAppContext) {
+        let count = width_of(cx, " 외 1개");
+        let marks = [mark(30, "민들레 접속"), mark(30, "도토리 접속")];
+        let (name, _) = only_name(cx, count.ceil() - 1., &marks).unwrap();
+        assert_eq!(name, "…");
+    }
+
+    #[gpui_kit::test]
+    fn a_chart_narrower_than_an_ellipsis_shows_no_name(cx: &mut TestAppContext) {
+        let ellipsis = width_of(cx, "…");
+        for width in [ellipsis.ceil() - 1., 1., 0.] {
+            assert_eq!(only_name(cx, width, &[mark(30, LONG)]), None);
+            let marks = [mark(30, "민들레 접속"), mark(30, "도토리 접속")];
+            assert_eq!(only_name(cx, width, &marks), None);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_name_slightly_wider_than_the_chart_is_shortened(cx: &mut TestAppContext) {
+        let mut checked = 0;
+        for name in [
+            "민들레 접속",
+            "도토리",
+            "Steve joined",
+            "Alex_1234",
+            "자동 백업 1",
+        ] {
+            let own = width_of(cx, name);
+            // Charts are whole pixels wide.
+            if own.fract() == 0. {
+                continue;
+            }
+            checked += 1;
+            let (short, _) = only_name(cx, own.floor(), &[mark(30, name)]).unwrap();
+            assert!(short.ends_with('…') && short.chars().count() > 1, "{short}");
+        }
+        assert!(checked > 0, "no name has the width this test needs");
+    }
+
+    #[gpui_kit::test]
+    fn names_fit_in_every_chart(cx: &mut TestAppContext) {
+        for marks in [
+            vec![mark(30, "민들레 접속")],
+            vec![
+                mark(30, "민들레 접속"),
+                mark(30, "Steve joined"),
+                mark(30, "도토리"),
+            ],
+        ] {
+            let names = only_names(cx, (0..150).map(|width| width as f32), &marks);
+            assert_eq!(names[0], None);
+            assert!(names[149].is_some());
+        }
     }
 }
