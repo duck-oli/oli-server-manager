@@ -1,7 +1,8 @@
 //! Requests to the outside and verified downloads.
 
-use std::fs::File;
-use std::io::{self, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Seek, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -24,6 +25,18 @@ const RETRY_DELAYS: [Duration; 3] = [
 /// Longest silence accepted while connecting or reading. A whole download may
 /// take any time.
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// Waits between tries at removing a partial download, which a virus scanner
+/// may hold for a moment. Together less than a second.
+const REMOVE_DELAYS: [Duration; 4] = [
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+];
+/// What others may do with a partial download while it is being written: read
+/// it and remove or rename it, but not write it. This is what keeps a second
+/// download off the file (`FILE_SHARE_READ | FILE_SHARE_DELETE`).
+const PART_SHARING: u32 = 0x1 | 0x4;
 
 /// What the rest of the core needs for small requests, so tests can fake it.
 #[async_trait]
@@ -87,7 +100,8 @@ impl Http {
     }
 
     /// Downloads to `dest`, which appears only once the whole file is there and
-    /// matches the artifact. Data goes to `<dest>.part` until then.
+    /// matches the artifact. Data goes to `<dest>.part` until then. While one
+    /// call has that file, another for the same `dest` fails with `Error::Io`.
     ///
     /// `on` gets the bytes written so far and the full size, if known. The
     /// count starts over when a broken download is retried.
@@ -98,10 +112,14 @@ impl Http {
         on: &(dyn Fn(u64, Option<u64>) + Send + Sync),
         cancel: &CancellationToken,
     ) -> Result<()> {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let mut part = Part::open(dest, a.size)?;
         let attempts = async {
             let mut delays = self.retry_delays.iter();
             loop {
-                let result = self.attempt(a, dest, on, cancel).await;
+                let result = self.attempt(a, &part, on).await;
                 let transient = matches!(result, Err(Error::Offline | Error::HttpStatus(500..)));
                 match delays.next() {
                     Some(delay) if transient => tokio::time::sleep(*delay).await,
@@ -109,28 +127,44 @@ impl Http {
                 }
             }
         };
-        cancel
+        let fetched = cancel
             .run_until_cancelled(attempts)
             .await
-            .unwrap_or(Err(Error::Cancelled))
+            .unwrap_or(Err(Error::Cancelled));
+        let published = fetched.and_then(|()| {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            part.publish(dest)
+                .map_err(|source| write_error(dest, a.size, source))
+        });
+        if published.is_err() {
+            part.remove().await;
+        }
+        published
     }
 
+    /// Fills `part` with one answer and checks it against the artifact.
     async fn attempt(
         &self,
         a: &Artifact,
-        dest: &Path,
+        part: &Part,
         on: &(dyn Fn(u64, Option<u64>) + Send + Sync),
-        cancel: &CancellationToken,
     ) -> Result<()> {
         let mut response = self.send(self.client.get(&a.url)).await?;
+        // No range was asked for, so anything else is not the whole file.
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(Error::HttpStatus(response.status().as_u16()));
+        }
         let total = a.size.or(response.content_length());
 
-        // Declared before the file, so the file is closed when this removes it.
-        let part = Part::beside(dest);
-        let failed = |source| write_error(&part.0, total, source);
+        let failed = |source| write_error(&part.path, total, source);
         // Writes are blocking ones: nothing is left running if this future is
         // dropped, so the file can be removed at once.
-        let mut file = File::create(&part.0).map_err(failed)?;
+        let mut file = &part.file;
+        // A retry starts over.
+        file.set_len(0).map_err(failed)?;
+        file.rewind().map_err(failed)?;
         let mut digest = a.hash.as_ref().map(Hash::digest);
         let mut done = 0u64;
         while let Some(chunk) = response.chunk().await.map_err(request_error)? {
@@ -141,7 +175,6 @@ impl Http {
             done += chunk.len() as u64;
             on(done, total);
         }
-        drop(file);
 
         let right_size = a.size.is_none_or(|size| size == done);
         let right_hash = digest.is_none_or(|(digest, wanted)| {
@@ -157,10 +190,7 @@ impl Http {
                 file: a.file_name.clone(),
             });
         }
-        if cancel.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        std::fs::rename(&part.0, dest).map_err(|source| write_error(dest, total, source))
+        Ok(())
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
@@ -220,21 +250,70 @@ fn request_error(error: reqwest::Error) -> Error {
     }
 }
 
-/// `<dest>.part`. Dropping it removes the file, which does nothing once the
-/// file has been renamed to `dest`.
-struct Part(PathBuf);
+/// `<dest>.part`, open for this download alone. It is renamed or removed while
+/// still open, so no other download can take it in between.
+struct Part {
+    path: PathBuf,
+    file: File,
+    /// Whether the file at `path` is still this one, and so ours to remove.
+    owned: bool,
+}
 
 impl Part {
-    fn beside(dest: &Path) -> Part {
+    /// Creates the file, or takes over one that a crash left behind.
+    fn open(dest: &Path, need: Option<u64>) -> Result<Part> {
         let mut name = dest.as_os_str().to_owned();
         name.push(".part");
-        Part(PathBuf::from(name))
+        let path = PathBuf::from(name);
+        // Emptied by each attempt, not here: opening must not change a file
+        // that turns out to be another download's.
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(PART_SHARING)
+            .open(&path)
+            .map_err(|source| write_error(&path, need, source))?;
+        Ok(Part {
+            path,
+            file,
+            owned: true,
+        })
+    }
+
+    fn publish(&mut self, dest: &Path) -> io::Result<()> {
+        std::fs::rename(&self.path, dest)?;
+        self.owned = false;
+        Ok(())
+    }
+
+    /// Removes the file, waiting a little for whoever holds it. A file that
+    /// stays is only logged: the caller has a more telling error to report.
+    async fn remove(mut self) {
+        let mut delays = REMOVE_DELAYS.iter();
+        while let Err(error) = std::fs::remove_file(&self.path) {
+            if error.kind() == io::ErrorKind::NotFound {
+                break;
+            }
+            let Some(delay) = delays.next() else {
+                // The name only: the folders can hold the user's name.
+                let name = self.path.file_name().unwrap_or_default();
+                tracing::warn!(file = %name.display(), "cannot remove a partial download");
+                break;
+            };
+            tokio::time::sleep(*delay).await;
+        }
+        // Tried enough; and once removed, the name may be another download's.
+        self.owned = false;
     }
 }
 
+/// For a download that is dropped before it ends: one try.
 impl Drop for Part {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if self.owned {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 

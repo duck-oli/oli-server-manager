@@ -1,6 +1,7 @@
 //! Requests and verified downloads against servers on this computer.
 
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,6 +13,7 @@ use mcsm_core::paths::Paths;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -380,4 +382,219 @@ fn disk_full_is_reported() {
     assert!(matches!(full, Error::DiskFull { need: None }), "{full:?}");
     let other = write_error_to_error(io::ErrorKind::PermissionDenied);
     assert!(matches!(other, Error::Io { .. }), "{other:?}");
+}
+
+#[tokio::test]
+async fn partial_content_is_not_published() {
+    let (http, dir) = setup();
+    let answer = ResponseTemplate::new(206)
+        .insert_header("content-range", "bytes 0-2/10")
+        .set_body_bytes(BODY);
+    let server = serve(answer).await;
+    let dest = dir.path().join("server.jar");
+
+    let failed = fetch_to(&http, &artifact(server.uri(), None), &dest).await;
+
+    assert!(matches!(failed, Err(Error::HttpStatus(206))), "{failed:?}");
+    assert!(!dest.exists() && !part_of(&dest).exists());
+    assert_eq!(request_count(&server).await, 1);
+    // Small requests take any success.
+    assert_eq!(http.get(&server.uri()).await.unwrap(), BODY);
+}
+
+/// A server that sends half of `abcdef` and the rest once `release` fires.
+async fn gated_server(release: oneshot::Receiver<()>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/server.jar", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buffer = [0u8; 4096];
+        let _ = socket.read(&mut buffer).await.unwrap();
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc";
+        socket.write_all(head.as_bytes()).await.unwrap();
+        release.await.unwrap();
+        socket.write_all(b"def").await.unwrap();
+        let _ = socket.shutdown().await;
+    });
+    url
+}
+
+#[tokio::test]
+async fn a_second_download_of_the_same_file_is_refused() {
+    let (http, dir) = setup();
+    let (release, released) = oneshot::channel();
+    let first = artifact(
+        gated_server(released).await,
+        Some(Hash::Sha1(
+            "1f8ac10f23c5b5bc1167bda84b833e5c057a77d2".to_string(),
+        )),
+    );
+    let other = serve(ResponseTemplate::new(200).set_body_bytes(b"something else")).await;
+    let second = artifact(other.uri(), None);
+    let dest = dir.path().join("server.jar");
+    let part = part_of(&dest);
+    let started = Notify::new();
+    let on = |_, _| started.notify_one();
+    let cancel = CancellationToken::new();
+
+    let overlapping = async {
+        started.notified().await;
+        let refused =
+            tokio::time::timeout(Duration::from_secs(10), fetch_to(&http, &second, &dest))
+                .await
+                .expect("the second download does not wait for the first");
+        assert!(
+            matches!(&refused, Err(Error::Io { path, .. }) if *path == part),
+            "{refused:?}"
+        );
+        assert_eq!(std::fs::read(&part).unwrap(), BODY);
+        assert!(!dest.exists());
+        release.send(()).unwrap();
+    };
+    let (finished, ()) = tokio::join!(http.download(&first, &dest, &on, &cancel), overlapping);
+
+    finished.unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"abcdef");
+    assert!(!part.exists());
+    assert_eq!(request_count(&other).await, 0);
+}
+
+#[tokio::test]
+async fn a_leftover_part_is_taken_over() {
+    let (http, dir) = setup();
+    let server = serve(ResponseTemplate::new(200).set_body_bytes(BODY)).await;
+    let dest = dir.path().join("server.jar");
+    std::fs::write(part_of(&dest), "left by a crash, longer than the body").unwrap();
+
+    let wanted = artifact(server.uri(), Some(Hash::Sha1(SHA1.to_string())));
+    fetch_to(&http, &wanted, &dest).await.unwrap();
+
+    assert_eq!(std::fs::read(&dest).unwrap(), BODY);
+    assert!(!part_of(&dest).exists());
+}
+
+#[tokio::test]
+async fn dropping_the_download_removes_the_part() {
+    let (http, dir) = setup();
+    let (url, _) = short_server(1000, BODY, false).await;
+    let dest = dir.path().join("server.jar");
+    let wanted = artifact(url, None);
+    let started = Notify::new();
+    let on = |_, _| started.notify_one();
+    let cancel = CancellationToken::new();
+
+    tokio::select! {
+        ended = http.download(&wanted, &dest, &on, &cancel) => panic!("{ended:?}"),
+        () = started.notified() => {}
+    }
+
+    assert!(!dest.exists() && !part_of(&dest).exists());
+}
+
+/// Opens a file the way a program that lets nobody delete it would.
+fn hold(path: &Path) -> std::fs::File {
+    const SHARE_READ_AND_WRITE: u32 = 0x1 | 0x2;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_READ_AND_WRITE)
+        .open(path)
+        .unwrap()
+}
+
+/// What `tracing` wrote while this was the subscriber's writer.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_briefly_locked_part_is_still_removed() {
+    let (http, dir) = setup();
+    let (url, _) = short_server(1000, BODY, false).await;
+    let dest = dir.path().join("server.jar");
+    let part = part_of(&dest);
+    let cancel = CancellationToken::new();
+    let on = |_, _| {
+        if !cancel.is_cancelled() {
+            let held = hold(&part);
+            // Runs on the test's only thread, so it can let go only if the
+            // download does not block that thread while it waits.
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                drop(held);
+            });
+            cancel.cancel();
+        }
+    };
+
+    let failed = http
+        .download(&artifact(url, None), &dest, &on, &cancel)
+        .await;
+
+    assert!(matches!(failed, Err(Error::Cancelled)), "{failed:?}");
+    assert!(!part.exists());
+}
+
+#[tokio::test]
+async fn a_locked_part_keeps_the_original_error_and_is_logged() {
+    let (http, dir) = setup();
+    let server = serve(ResponseTemplate::new(200).set_body_bytes(b"abd")).await;
+    let dest = dir.path().join("server.jar");
+    let part = part_of(&dest);
+    let held = Mutex::new(None);
+    let on = |_, _| {
+        held.lock().unwrap().get_or_insert_with(|| hold(&part));
+    };
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _logging = tracing::subscriber::set_default(subscriber);
+
+    let wanted = artifact(server.uri(), Some(Hash::Sha1(SHA1.to_string())));
+    let failed = tokio::time::timeout(
+        Duration::from_secs(5),
+        http.download(&wanted, &dest, &on, &CancellationToken::new()),
+    )
+    .await
+    .expect("giving up on the file takes about a second");
+
+    assert!(
+        matches!(failed, Err(Error::HashMismatch { .. })),
+        "{failed:?}"
+    );
+    assert!(part.exists() && !dest.exists());
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains("WARN"), "{log}");
+    assert!(log.contains("server.jar.part"), "{log}");
+    let folder = dir.path().file_name().unwrap().to_str().unwrap();
+    assert!(!log.contains(folder), "{log}");
+}
+
+#[tokio::test]
+async fn a_download_cancelled_beforehand_touches_nothing() {
+    let (http, dir) = setup();
+    let server = serve(ResponseTemplate::new(200).set_body_bytes(BODY)).await;
+    let dest = dir.path().join("server.jar");
+    std::fs::write(part_of(&dest), "left over").unwrap();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    let wanted = artifact(server.uri(), None);
+    let failed = http.download(&wanted, &dest, &|_, _| {}, &cancel).await;
+
+    assert!(matches!(failed, Err(Error::Cancelled)), "{failed:?}");
+    assert_eq!(std::fs::read(part_of(&dest)).unwrap(), b"left over");
+    assert_eq!(request_count(&server).await, 0);
 }
