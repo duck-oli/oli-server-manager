@@ -15,10 +15,11 @@ sha1.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
 trash.workspace = true
+uuid.workspace = true
 windows-sys.workspace = true
 zip.workspace = true
 

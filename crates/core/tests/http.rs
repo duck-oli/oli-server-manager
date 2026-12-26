@@ -905,3 +905,27 @@ async fn a_download_cancelled_beforehand_touches_nothing() {
     assert_eq!(std::fs::read(part_of(&dest)).unwrap(), b"left over");
     assert_eq!(request_count(&server).await, 0);
 }
+
+#[tokio::test]
+async fn the_size_is_learned_without_a_download() {
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .and(path("/server.jar"))
+        .respond_with(ResponseTemplate::new(200).insert_header("content-length", "1234"))
+        .mount(&server)
+        .await;
+    let (http, _dir) = setup();
+    let known = artifact(format!("{}/server.jar", server.uri()), None);
+    assert_eq!(http.size(&known).await, Some(1234));
+    let unknown = artifact(format!("{}/other.jar", server.uri()), None);
+    assert_eq!(http.size(&unknown).await, None);
+
+    // A size the publisher gave is not asked for.
+    let asked = request_count(&server).await;
+    let given = Artifact {
+        size: Some(5),
+        ..known
+    };
+    assert_eq!(http.size(&given).await, Some(5));
+    assert_eq!(request_count(&server).await, asked);
+}

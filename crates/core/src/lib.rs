@@ -5,14 +5,30 @@ pub const APP_ID: &str = "mc-server-manager";
 /// Name shown to the user.
 pub const APP_NAME: &str = "서버 구동기";
 
+use std::sync::Arc;
+
 pub mod catalog;
 pub mod config;
 pub mod error;
 pub mod http;
+pub mod install;
 pub mod java;
+pub mod job;
+pub mod jobs;
 pub mod model;
 pub mod paths;
 pub mod provider;
 pub mod store;
 
 pub use error::{Error, Result};
+
+/// What the parts of the core that do something for the user work with.
+#[derive(Clone)]
+pub struct CoreCtx {
+    pub paths: paths::Paths,
+    pub http: Arc<http::Http>,
+    pub store: Arc<store::Store>,
+    pub java: Arc<java::JavaStore>,
+    pub catalog: Arc<catalog::Catalog>,
+    pub jobs: Arc<jobs::Jobs>,
+}

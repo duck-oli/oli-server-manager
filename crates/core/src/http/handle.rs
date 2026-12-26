@@ -146,7 +146,7 @@ unsafe fn set<T>(
 
 /// The absolute `\\?\` spelling of a path, which Windows takes at any length,
 /// ready for Windows: UTF-16 with a closing zero.
-fn full_name(path: &Path) -> io::Result<Vec<u16>> {
+pub(crate) fn full_name(path: &Path) -> io::Result<Vec<u16>> {
     let full = std::path::absolute(path)?;
     // How much of the plain spelling the long prefix replaces.
     let (prefix, replaced) = match full.components().next() {

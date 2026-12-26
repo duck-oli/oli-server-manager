@@ -126,10 +126,10 @@ struct Downloads {
 }
 
 /// What a manifest asks for, every path checked.
-struct Tree {
+pub(super) struct Tree {
     folders: Vec<PathBuf>,
     files: Vec<(PathBuf, Artifact)>,
-    total: u64,
+    pub(super) total: u64,
 }
 
 fn tree(url: &str, body: &[u8]) -> Result<Tree> {
@@ -175,21 +175,29 @@ fn tree(url: &str, body: &[u8]) -> Result<Tree> {
     Ok(tree)
 }
 
-/// Downloads the files `manifest` lists into the stage.
-pub(super) async fn install(
+/// Downloads `manifest` into `folder` and reads it. The whole list is checked
+/// before any file of it is made: only the list itself is on disk by then, where
+/// its checksum was checked.
+pub(super) async fn read(
     http: &Http,
     manifest: &Artifact,
+    folder: &Path,
+    cancel: &CancellationToken,
+) -> Result<Tree> {
+    let list = folder.join("manifest.json");
+    http.download(manifest, &list, &|_, _| {}, cancel).await?;
+    let body = std::fs::read(&list).map_err(|source| file_error(&list, source))?;
+    tree(&manifest.url, &body)
+}
+
+/// Downloads the files of `tree` into the stage.
+pub(super) async fn install(
+    http: &Http,
+    tree: &Tree,
     stage: &Stage,
     on: &(dyn Fn(u64, Option<u64>) + Send + Sync),
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let list = stage.tmp.join("manifest.json");
-    http.download(manifest, &list, &|_, _| {}, cancel).await?;
-    let body = std::fs::read(&list).map_err(|source| file_error(&list, source))?;
-    // The whole list is checked before any file of it is made. Only the list
-    // itself is on disk by now, where its checksum was checked.
-    let tree = tree(&manifest.url, &body)?;
-
     let folders = tree
         .folders
         .iter()
@@ -202,7 +210,7 @@ pub(super) async fn install(
 
     let total = tree.total;
     let received = &Mutex::new(0u64);
-    let downloads = tree.files.into_iter().map(|(path, file)| {
+    let downloads = tree.files.clone().into_iter().map(|(path, file)| {
         let dest = stage.home.join(path);
         async move {
             // What this file adds to `received`. A retry starts it over.

@@ -1449,3 +1449,49 @@ async fn progress_does_not_go_back_when_a_download_is_retried() {
 
     reports.assert_counts_up_to(zip.len() as u64);
 }
+
+#[tokio::test]
+async fn the_size_is_known_before_the_download() {
+    let world = World::new().await;
+    world.mojang_files("java-runtime-epsilon", None).await;
+    let zip = java_zip("jdk-11-jre");
+    world.adoptium(11, "jre", &zip).await;
+    let cancel = CancellationToken::new();
+    let total = ["bin/java.exe", "lib/jvm.cfg", "release"]
+        .map(|name| format!("the file {name}").len() as u64)
+        .iter()
+        .sum::<u64>();
+
+    for (major, size, vendor) in [(25, total, Mojang), (11, zip.len() as u64, Adoptium)] {
+        let prepare = |vendor| {
+            world
+                .store
+                .prepare(&world.http, vendor, major, Run, &cancel)
+        };
+        let files = world.requests_for("/files/").await;
+        let java = prepare(Mojang).await.unwrap();
+        assert_eq!(java.size(), size);
+        // Learning it leaves nothing behind.
+        assert!(!world.java_folder().iter().any(|name| name.contains("tmp")));
+        assert_eq!(world.requests_for("/files/").await, files);
+        let asked = world.requests_for(".json").await + world.requests_for("/adoptium/").await;
+        let reports = Reports::default();
+
+        let home = world
+            .store
+            .fetch(&world.http, &java, &reports.on(), &cancel)
+            .await
+            .unwrap();
+
+        assert_eq!(home.vendor, vendor);
+        reports.assert_counts_up_to(size);
+        let asked_since =
+            world.requests_for(".json").await + world.requests_for("/adoptium/").await;
+        assert_eq!(asked, asked_since, "the publisher is asked once");
+        // An installed one is not asked for at all.
+        let java = prepare(vendor).await.unwrap();
+        assert_eq!(java.size(), 0);
+        let again = world.requests_for(".json").await + world.requests_for("/adoptium/").await;
+        assert_eq!(asked, again);
+    }
+}

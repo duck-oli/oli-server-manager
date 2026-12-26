@@ -85,6 +85,23 @@ pub enum Error {
     /// The program did not answer `-version` the way Java does.
     #[error("{0} is not a Java that can be used")]
     NotJava(PathBuf),
+    /// A server cannot be made without the user's own yes to the EULA.
+    #[error("the Minecraft EULA was not accepted")]
+    EulaNotAccepted,
+    /// Nothing can be made in the folder chosen for new servers.
+    #[error("cannot write to the folder {0}")]
+    FolderNotWritable(PathBuf),
+    /// The program that sets up a server ended with an error.
+    #[error("the installer failed with code {code}")]
+    InstallerFailed {
+        code: i32,
+        /// The last lines it printed, for the screen only: they can hold the
+        /// user's name.
+        tail: Vec<String>,
+    },
+    /// An installer ended well but left no server that can be started.
+    #[error("the installer left nothing to start")]
+    NothingToStart,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
