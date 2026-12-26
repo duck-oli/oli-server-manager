@@ -451,6 +451,7 @@ mod tests {
     /// How Windows lists a socket for both families, as Java opens it, and one for
     /// IPv6 alone.
     #[tokio::test]
+    #[ignore = "listens on every address, so the Windows firewall may ask the user"]
     async fn a_listener_for_both_families_is_listed_for_each() {
         let process = Process::open(std::process::id(), false).unwrap().unwrap();
         for both in [true, false] {
