@@ -34,7 +34,7 @@ use crate::{CoreCtx, Error, Result};
 
 /// A `server.properties` with fewer entries than this was not listed by a
 /// server: the basic entries are fewer, and old versions write an empty file.
-const ENOUGH: usize = 10;
+pub(crate) const ENOUGH: usize = 10;
 /// The memory of a run that only writes files.
 const HEAP: &str = "-Xmx1G";
 /// How long removing the folder of a run is tried for when something holds it.
@@ -301,7 +301,9 @@ impl Lister<'_> {
         } else if count(dir)? >= ENOUGH {
             Ok(Some(SettingsSource::Own))
         } else {
-            Ok(None)
+            // It changed while the save waited, and is someone's to keep: the
+            // basic entries are not to take its place either.
+            Ok(Some(SettingsSource::NotYet))
         }
     }
 
@@ -805,6 +807,50 @@ mod tests {
                 method: crate::provider::Method::RunJar,
             })
         }
+    }
+
+    #[tokio::test]
+    async fn a_newer_file_of_comments_is_left_by_a_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let java = tool::fake_tool(root.path());
+        let entries: Vec<String> = (1..=ENOUGH).map(|n| format!("key{n}=1")).collect();
+        let jar = format!("write=server.properties:{}", entries.join("|"));
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/server.jar"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(jar))
+            .mount(&server)
+            .await;
+        let url = format!("{}/server.jar", server.uri());
+        let providers: Providers = Arc::new(move |_, _| Box::new(Listing(url.clone())));
+        let paths = Paths::with_roots(&root.path().join("home"), &root.path().join("local"));
+        let dir = root.path().join("server");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join(SERVER_PROPERTIES);
+        std::fs::write(&file, "# old\n").unwrap();
+        let http = Http::new(&paths).unwrap();
+        let cancel = CancellationToken::new();
+        let lister = Lister {
+            http: &http,
+            providers: &providers,
+            limits: InitLimits::default(),
+            tmp: &paths.tmp,
+            java: &java,
+            installing: true,
+            cancel: &cancel,
+            stragglers: &Stragglers::default(),
+        };
+        // Written while the copy waits to take the place of the old one.
+        let newer = b"# newer comment\n";
+        let writer = crate::store::write_while_save_waits(&file, newer.to_vec());
+
+        let source = lister
+            .copy_vanilla(&dir, &a_config(ServerKind::Paper))
+            .await;
+        writer.join().unwrap();
+
+        // `find` writes the basic entries after no source, and not after this.
+        assert_eq!(source.unwrap(), Some(SettingsSource::NotYet));
+        assert_eq!(std::fs::read(&file).unwrap(), newer);
     }
 
     #[tokio::test]
