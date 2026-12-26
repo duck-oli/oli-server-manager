@@ -90,18 +90,28 @@ pub(super) fn arg_files(args: &[String]) -> impl Iterator<Item = &str> {
     args.iter().filter_map(|arg| arg.strip_prefix('@'))
 }
 
-/// Whether options, one or a whole file of them, do not go with an agent. Java then
-/// does without an archive of classes and complains in the console, and with fewer
-/// modules it may lack what the agent needs.
-pub(super) fn exclude_agents(options: &str) -> bool {
-    let names = [
+/// Whether one of these words is an option that does not go with an agent. Java then
+/// does without an archive of classes and complains in the console, or does not start,
+/// and with fewer modules it may lack what the agent needs.
+pub(super) fn exclude_agents(words: &[String]) -> bool {
+    // With all that begins so.
+    let beginnings = [
         "-XX:AOT",
-        "-Xshare",
-        "SharedArchive",
-        "-XX:ArchiveClasses",
+        "-Xshare:",
+        "-XX:SharedArchiveFile=",
+        "-XX:ArchiveClassesAtExit=",
+        "--limit-modules=",
+    ];
+    let whole = [
+        "-XX:+AutoCreateSharedArchive",
+        "-XX:+RecordDynamicDumpInfo",
+        // `-Xshare:on` for Java before 19.
+        "-XX:+RequireSharedSpaces",
         "--limit-modules",
     ];
-    names.iter().any(|name| options.contains(name))
+    words.iter().any(|word| {
+        whole.contains(&word.as_str()) || beginnings.iter().any(|name| word.starts_with(name))
+    })
 }
 
 /// The longest command line Windows takes, in UTF-16 units, the zero at its end

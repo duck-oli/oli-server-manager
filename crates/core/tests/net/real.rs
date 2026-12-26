@@ -7,8 +7,11 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use mcsm_core::http::Http;
@@ -29,16 +32,33 @@ const SENT: u32 = 40_000_000;
 /// The real Java of one test.
 struct Javas {
     root: PathBuf,
-    _own: Option<TempDir>,
+    own: Option<TempDir>,
+    /// Set if a server still runs with one of them.
+    in_use: Arc<AtomicBool>,
+}
+
+impl Drop for Javas {
+    fn drop(&mut self) {
+        if self.in_use.load(Ordering::SeqCst)
+            && let Some(own) = &mut self.own
+        {
+            own.disable_cleanup(true);
+        }
+    }
 }
 
 impl Javas {
     fn new() -> Javas {
-        let kept = std::env::var_os("MCSM_TEST_JAVA").map(PathBuf::from);
+        Javas::kept_in(std::env::var_os("MCSM_TEST_JAVA").map(PathBuf::from))
+    }
+
+    /// In a folder that goes with this if there is none to keep them.
+    fn kept_in(kept: Option<PathBuf>) -> Javas {
         let own = kept.is_none().then(|| tempfile::tempdir().unwrap());
         Javas {
             root: kept.unwrap_or_else(|| own.as_ref().unwrap().path().to_path_buf()),
-            _own: own,
+            own,
+            in_use: Arc::default(),
         }
     }
 
@@ -89,7 +109,8 @@ impl Javas {
         jvm_args: &str,
     ) -> (World, PathBuf) {
         let jar = self.server_jar().await;
-        let world = World::in_folder(tempfile::tempdir().unwrap(), name, Some(&self.root));
+        let mut world = World::in_folder(tempfile::tempdir().unwrap(), name, Some(&self.root));
+        world.in_use = self.in_use.clone();
         let mut config = config("a", jvm_args);
         config.java = mcsm_core::model::JavaChoice::Vendor(java.vendor);
         config.java_major = java.major;
@@ -101,6 +122,34 @@ impl Javas {
         std::fs::write(dir.join("server.jar"), jar).unwrap();
         (world, dir)
     }
+}
+
+/// The fake server stands in for a Java that cannot be ended.
+#[tokio::test]
+async fn what_still_runs_keeps_its_folders_and_its_java() {
+    let javas = Javas::kept_in(None);
+    let mut world = World::new();
+    world.in_use = javas.in_use.clone();
+    let server = world.add("a", "");
+    world.run("a").await;
+    world.do_not_end();
+    let folders = [world.dir.path().to_path_buf(), javas.root.clone()];
+    let exe = super::world::java_exe(&world.paths);
+    let teardown = std::panic::catch_unwind(AssertUnwindSafe(|| drop(world)));
+    drop(javas);
+    let kept = folders.each_ref().map(|folder| folder.exists());
+
+    // It is over for this one now.
+    let _ = std::fs::write(server.join("end-of-test"), "");
+    let start = Instant::now();
+    while exe.exists() && std::fs::remove_file(&exe).is_err() && start.elapsed() < PATIENCE {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for folder in folders.iter().filter(|folder| folder.exists()) {
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+    assert!(teardown.is_err());
+    assert_eq!(kept, [true, true]);
 }
 
 fn done(command: &mut Command) -> String {

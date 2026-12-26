@@ -82,6 +82,9 @@ impl StartFolder {
     /// Makes a new one in `parent`, which has to be where its path says: elsewhere it
     /// would never be cleaned. `above` holds what is to stay as it is meanwhile, and
     /// only the user may get into the new one if that `is_shared`.
+    ///
+    /// Between making and opening it, another program of the same user could put an empty
+    /// one of this random name in its place, but could do as much to the server itself.
     pub(super) fn make(
         parent: &Path,
         mut above: Vec<File>,

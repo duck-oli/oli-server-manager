@@ -3,7 +3,7 @@
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -88,6 +88,10 @@ pub struct World {
     servers: Mutex<Vec<PathBuf>>,
     /// How long servers may take to end by themselves when the test is over.
     patience: Duration,
+    /// How long they may take once they are ended.
+    last_patience: Duration,
+    /// Set if a server outlives this, whose Java may be of someone else.
+    pub in_use: Arc<AtomicBool>,
     pub dir: TempDir,
 }
 
@@ -133,6 +137,8 @@ impl World {
             paths,
             servers: Mutex::default(),
             patience: PATIENCE,
+            last_patience: PATIENCE,
+            in_use: Arc::default(),
             dir,
         }
     }
@@ -229,7 +235,7 @@ impl World {
             if left.is_empty() {
                 return true;
             }
-            if start.elapsed() > limit {
+            if start.elapsed() >= limit {
                 return false;
             }
             for id in left.iter().filter(|_| kill) {
@@ -244,6 +250,12 @@ impl World {
     pub fn do_not_tell(&mut self) {
         self.servers.get_mut().unwrap().clear();
         self.patience = Duration::from_millis(100);
+    }
+
+    /// `do_not_tell`, and nothing ends them either.
+    pub fn do_not_end(&mut self) {
+        self.do_not_tell();
+        self.last_patience = Duration::ZERO;
     }
 
     /// Whether the fake server still runs.
@@ -273,9 +285,11 @@ impl Drop for World {
         }
         // Also those with a real Java, before the folders they use go. One that hangs
         // does not look for that file.
-        if !self.have_ended(self.patience, false) && !self.have_ended(PATIENCE, true) {
+        if !self.have_ended(self.patience, false) && !self.have_ended(self.last_patience, true) {
             // What still runs keeps its folders.
             self.dir.disable_cleanup(true);
+            self.in_use.store(true, Ordering::SeqCst);
+            eprintln!("a server is still running, so its folders and its Java stay");
             assert!(std::thread::panicking(), "a server is still running");
             return;
         }
