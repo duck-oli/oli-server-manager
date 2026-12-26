@@ -119,6 +119,19 @@ async fn builds_of(f: &dyn Fetch, game: &str) -> Result<Vec<ForgeBuild>> {
     Ok(builds)
 }
 
+/// The builds of one game version, with the one Forge recommends marked.
+fn listed(game: &str, builds: Vec<ForgeBuild>, promotions: &HashMap<String, String>) -> Vec<Build> {
+    let recommended = promotions.get(&format!("{game}-recommended"));
+    builds
+        .into_iter()
+        .map(|b| Build {
+            recommended: recommended == Some(&b.id),
+            id: b.id,
+            channel: Channel::Stable,
+        })
+        .collect()
+}
+
 pub(super) struct Forge;
 
 #[async_trait]
@@ -137,16 +150,22 @@ impl Provider for Forge {
 
     async fn builds(&self, f: &dyn Fetch, game: &str) -> Result<Vec<Build>> {
         let builds = builds_of(f, game).await?;
+        Ok(listed(game, builds, &promotions(f).await?))
+    }
+
+    async fn all_builds(&self, f: &dyn Fetch) -> Result<Option<HashMap<String, Vec<Build>>>> {
+        let games = games(f).await?;
         let promotions = promotions(f).await?;
-        let recommended = promotions.get(&format!("{game}-recommended"));
-        Ok(builds
-            .into_iter()
-            .map(|b| Build {
-                recommended: recommended == Some(&b.id),
-                id: b.id,
-                channel: Channel::Stable,
-            })
-            .collect())
+        Ok(Some(
+            games
+                .into_iter()
+                .filter(|game| !game.builds.is_empty())
+                .map(|game| {
+                    let builds = listed(&game.id, game.builds, &promotions);
+                    (game.id, builds)
+                })
+                .collect(),
+        ))
     }
 
     async fn plan(&self, f: &dyn Fetch, game: &str, build: &str) -> Result<InstallPlan> {

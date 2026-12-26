@@ -1391,10 +1391,26 @@ async fn spigot_lists_versions_newest_first() {
     for v in &versions {
         assert_eq!(v.stable, v.id != "1.14-pre5", "{}", v.id);
     }
-    // One build per version: the one its file names.
+    // One build per version, and it is the version: BuildTools is run with it.
     let builds = spigot.builds(&f, "26.4.1").await.unwrap();
-    assert_eq!(build_ids(&builds), ["4680"]);
+    assert_eq!(build_ids(&builds), ["26.4.1"]);
     assert_eq!(builds[0].channel, Channel::Stable);
+    // The name in the version's file is not a build.
+    assert_unknown_build(spigot.plan(&f, "26.4.1", "4680").await);
+}
+
+#[tokio::test]
+async fn spigot_lists_every_build_from_the_index_alone() {
+    // No version file is there to be read.
+    let listing = r#"<a href="26.4.1.json"><a href="1.14-pre5.json"><a href="4680.json">"#;
+    let f = FixtureFetch(HashMap::from([(SPIGOT.to_string(), listing.into())]));
+    let spigot = provider(ServerKind::Spigot, None);
+    let all = spigot.all_builds(&f).await.unwrap().unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(build_ids(&all["26.4.1"]), ["26.4.1"]);
+    assert_eq!(all["26.4.1"][0].channel, Channel::Stable);
+    assert_eq!(build_ids(&all["1.14-pre5"]), ["1.14-pre5"]);
+    assert_eq!(all["1.14-pre5"][0].channel, Channel::Test);
 }
 
 #[tokio::test]
@@ -1446,7 +1462,7 @@ async fn broken_spigot_answers_are_errors() {
     ] {
         let f = FixtureFetch::new().with(&format!("{SPIGOT}26.4.1.json"), body);
         assert_bad_answer(spigot.builds(&f, "26.4.1").await);
-        assert_bad_answer(spigot.plan(&f, "26.4.1", "1").await);
+        assert_bad_answer(spigot.plan(&f, "26.4.1", "26.4.1").await);
     }
 }
 

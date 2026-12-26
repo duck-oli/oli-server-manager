@@ -2,6 +2,7 @@
 //! version it is for.
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -69,6 +70,18 @@ async fn releases_for(f: &dyn Fetch, game: &str) -> Result<Vec<Release>> {
     Ok(releases)
 }
 
+fn build_of(release: Release) -> Build {
+    Build {
+        channel: if release.version.ends_with("-beta") {
+            Channel::Test
+        } else {
+            Channel::Stable
+        },
+        id: release.version,
+        recommended: false,
+    }
+}
+
 pub(super) struct NeoForge;
 
 #[async_trait]
@@ -86,16 +99,18 @@ impl Provider for NeoForge {
         Ok(releases_for(f, game)
             .await?
             .into_iter()
-            .map(|r| Build {
-                channel: if r.version.ends_with("-beta") {
-                    Channel::Test
-                } else {
-                    Channel::Stable
-                },
-                id: r.version,
-                recommended: false,
-            })
+            .map(build_of)
             .collect())
+    }
+
+    async fn all_builds(&self, f: &dyn Fetch) -> Result<Option<HashMap<String, Vec<Build>>>> {
+        let mut all: HashMap<String, Vec<Build>> = HashMap::new();
+        for release in releases(f).await? {
+            all.entry(release.game.clone())
+                .or_default()
+                .push(build_of(release));
+        }
+        Ok(Some(all))
     }
 
     async fn plan(&self, f: &dyn Fetch, game: &str, build: &str) -> Result<InstallPlan> {

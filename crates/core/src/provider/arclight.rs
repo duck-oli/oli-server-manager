@@ -2,7 +2,7 @@
 //! jar per mod loader, and the jar's name says which is which.
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -85,6 +85,18 @@ async fn releases(f: &dyn Fetch) -> Result<Vec<Release>> {
     entries(RELEASES, releases)
 }
 
+fn build_of(jar: Jar) -> Build {
+    Build {
+        id: jar.build,
+        channel: if jar.test {
+            Channel::Test
+        } else {
+            Channel::Stable
+        },
+        recommended: false,
+    }
+}
+
 pub(super) struct Arclight {
     pub(super) loader: Option<ArclightLoader>,
 }
@@ -152,16 +164,16 @@ impl Provider for Arclight {
             .jars_for(f, game)
             .await?
             .into_iter()
-            .map(|jar| Build {
-                id: jar.build,
-                channel: if jar.test {
-                    Channel::Test
-                } else {
-                    Channel::Stable
-                },
-                recommended: false,
-            })
+            .map(build_of)
             .collect())
+    }
+
+    async fn all_builds(&self, f: &dyn Fetch) -> Result<Option<HashMap<String, Vec<Build>>>> {
+        let mut all: HashMap<String, Vec<Build>> = HashMap::new();
+        for jar in self.jars(f).await? {
+            all.entry(jar.game.clone()).or_default().push(build_of(jar));
+        }
+        Ok(Some(all))
     }
 
     async fn plan(&self, f: &dyn Fetch, game: &str, build: &str) -> Result<InstallPlan> {

@@ -12,6 +12,8 @@ mod quilt;
 mod spigot;
 mod vanilla;
 
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use reqwest::Url;
 use serde::Deserialize;
@@ -80,6 +82,12 @@ pub trait Provider: Send + Sync {
     async fn versions(&self, f: &dyn Fetch) -> Result<Vec<GameVersion>>;
     /// Newest first, never empty on `Ok`.
     async fn builds(&self, f: &dyn Fetch, game: &str) -> Result<Vec<Build>>;
+    /// The builds of every version at once, by game version, in as few requests
+    /// as possible. A version may be left out, and a source may cut off its
+    /// oldest builds. `None`: the source has to be asked version by version.
+    async fn all_builds(&self, _f: &dyn Fetch) -> Result<Option<HashMap<String, Vec<Build>>>> {
+        Ok(None)
+    }
     async fn plan(&self, f: &dyn Fetch, game: &str, build: &str) -> Result<InstallPlan>;
 }
 

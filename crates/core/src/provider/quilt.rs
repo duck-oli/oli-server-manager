@@ -2,6 +2,7 @@
 //! loader runs any game version.
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -74,6 +75,23 @@ async fn loaders(f: &dyn Fetch) -> Result<Vec<String>> {
     Ok(versions)
 }
 
+/// The builds of every game version alike.
+async fn loader_builds(f: &dyn Fetch) -> Result<Vec<Build>> {
+    Ok(loaders(f)
+        .await?
+        .into_iter()
+        .map(|id| Build {
+            channel: if id.contains('-') {
+                Channel::Test
+            } else {
+                Channel::Stable
+            },
+            id,
+            recommended: false,
+        })
+        .collect())
+}
+
 pub(super) struct Quilt;
 
 #[async_trait]
@@ -84,19 +102,15 @@ impl Provider for Quilt {
 
     async fn builds(&self, f: &dyn Fetch, game: &str) -> Result<Vec<Build>> {
         meta_game(f, META, game).await?;
-        Ok(loaders(f)
-            .await?
-            .into_iter()
-            .map(|id| Build {
-                channel: if id.contains('-') {
-                    Channel::Test
-                } else {
-                    Channel::Stable
-                },
-                id,
-                recommended: false,
-            })
-            .collect())
+        loader_builds(f).await
+    }
+
+    async fn all_builds(&self, f: &dyn Fetch) -> Result<Option<HashMap<String, Vec<Build>>>> {
+        let games = meta_games(f, META).await?;
+        let builds = loader_builds(f).await?;
+        Ok(Some(
+            games.into_iter().map(|g| (g.id, builds.clone())).collect(),
+        ))
     }
 
     async fn plan(&self, f: &dyn Fetch, game: &str, build: &str) -> Result<InstallPlan> {

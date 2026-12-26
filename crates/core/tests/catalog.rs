@@ -1,0 +1,709 @@
+//! The lists that are there at once, with sources faked from the provider
+//! fixtures.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use mcsm_core::catalog::{Catalog, bundle};
+use mcsm_core::http::Fetch;
+use mcsm_core::model::{ArclightLoader, ServerKind};
+use mcsm_core::paths::Paths;
+use mcsm_core::provider::{Channel, GameVersion, default_build, provider};
+use mcsm_core::{Error, Result};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+const PAPER: &str = "https://fill.papermc.io/v3/projects/paper";
+const GRAPHQL: &str = "https://fill.papermc.io/graphql";
+const PURPUR: &str = "https://api.purpurmc.org/v2/purpur";
+const ARCLIGHT: &str = "https://api.github.com/repos/IzzelAliz/Arclight/releases?per_page=100";
+const FABRIC: &str = "https://meta.fabricmc.net/v2/versions";
+const QUILT: &str = "https://meta.quiltmc.org/v3/versions";
+const FORGE: &str = "https://files.minecraftforge.net/net/minecraftforge/forge";
+const NEOFORGE: &str =
+    "https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge";
+const SPIGOT: &str = "https://hub.spigotmc.org/versions/";
+
+/// Every list there is: one for each kind, and one per loader of Arclight.
+const LISTS: [(ServerKind, Option<ArclightLoader>); 11] = [
+    (ServerKind::Vanilla, None),
+    (ServerKind::Paper, None),
+    (ServerKind::Purpur, None),
+    (ServerKind::Arclight, Some(ArclightLoader::Forge)),
+    (ServerKind::Arclight, Some(ArclightLoader::NeoForge)),
+    (ServerKind::Arclight, Some(ArclightLoader::Fabric)),
+    (ServerKind::Fabric, None),
+    (ServerKind::Forge, None),
+    (ServerKind::NeoForge, None),
+    (ServerKind::Quilt, None),
+    (ServerKind::Spigot, None),
+];
+
+/// How a fake source answers the addresses it has no body for.
+#[derive(Clone, Copy)]
+enum Otherwise {
+    Status(u16),
+    Offline,
+    /// The answer never comes.
+    Silence,
+}
+
+struct Source {
+    answers: HashMap<String, Vec<u8>>,
+    otherwise: Otherwise,
+    /// Addresses that start with one of these get status 500.
+    broken: Vec<&'static str>,
+    asked: Mutex<Vec<String>>,
+    /// The bodies that were posted.
+    posted: Mutex<Vec<Value>>,
+    /// Requests for one Purpur version that are in flight, and the most there
+    /// were.
+    running: AtomicUsize,
+    most_at_once: AtomicUsize,
+}
+
+fn fixture(file: &str) -> Vec<u8> {
+    let path = format!("{}/tests/fixtures/{file}", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read(&path).expect(&path)
+}
+
+impl Source {
+    fn empty(otherwise: Otherwise) -> Source {
+        Source {
+            answers: HashMap::new(),
+            otherwise,
+            broken: Vec::new(),
+            asked: Mutex::new(Vec::new()),
+            posted: Mutex::new(Vec::new()),
+            running: AtomicUsize::new(0),
+            most_at_once: AtomicUsize::new(0),
+        }
+    }
+
+    /// Every list the kinds read, cut from real answers.
+    fn fixtures() -> Source {
+        let mut source = Source::empty(Otherwise::Status(404));
+        let mut add = |url: String, file: &str| {
+            source.answers.insert(url, fixture(file));
+        };
+        add(MANIFEST.into(), "mojang_manifest.json");
+        let manifest: Value = serde_json::from_slice(&fixture("mojang_manifest.json")).unwrap();
+        for version in manifest["versions"].as_array().unwrap() {
+            let id = version["id"].as_str().unwrap();
+            if id != "b1.8.1" {
+                add(
+                    version["url"].as_str().unwrap().into(),
+                    &format!("mojang_{id}.json"),
+                );
+            }
+        }
+        add(PAPER.into(), "paper_project.json");
+        add(
+            format!("{PAPER}/versions/26.4.1/builds"),
+            "paper_26.4.1_builds.json",
+        );
+        add(GRAPHQL.into(), "paper_graphql.json");
+        add(PURPUR.into(), "purpur_project.json");
+        for game in ["26.4.1", "1.21.1"] {
+            add(
+                format!("{PURPUR}/{game}?detailed=true"),
+                &format!("purpur_{game}.json"),
+            );
+        }
+        add(ARCLIGHT.into(), "arclight_releases.json");
+        for (meta, name) in [(FABRIC, "fabric"), (QUILT, "quilt")] {
+            for list in ["game", "loader"] {
+                add(format!("{meta}/{list}"), &format!("{name}_{list}.json"));
+            }
+        }
+        add(
+            format!("{FORGE}/maven-metadata.json"),
+            "forge_metadata.json",
+        );
+        add(
+            format!("{FORGE}/promotions_slim.json"),
+            "forge_promotions.json",
+        );
+        add(NEOFORGE.into(), "neoforge_versions.json");
+        add(SPIGOT.into(), "spigot_index.html");
+        for game in ["26.4.1", "1.12.2", "1.8"] {
+            add(
+                format!("{SPIGOT}{game}.json"),
+                &format!("spigot_{game}.json"),
+            );
+        }
+        source
+    }
+
+    fn with(mut self, url: &str, body: &str) -> Source {
+        self.answers.insert(url.into(), body.as_bytes().to_vec());
+        self
+    }
+
+    fn broken(mut self, prefix: &'static str) -> Source {
+        self.broken.push(prefix);
+        self
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    async fn answer(&self, url: &str) -> Result<Vec<u8>> {
+        self.asked.lock().unwrap().push(url.to_string());
+        if url.starts_with(PURPUR) && url.ends_with("?detailed=true") {
+            let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_at_once.fetch_max(now, Ordering::SeqCst);
+            // Lets the other requests start before this one is over.
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            self.running.fetch_sub(1, Ordering::SeqCst);
+        }
+        if self.broken.iter().any(|prefix| url.starts_with(prefix)) {
+            return Err(Error::HttpStatus(500));
+        }
+        match (self.answers.get(url), self.otherwise) {
+            (Some(body), _) => Ok(body.clone()),
+            (None, Otherwise::Status(status)) => Err(Error::HttpStatus(status)),
+            (None, Otherwise::Offline) => Err(Error::Offline),
+            (None, Otherwise::Silence) => std::future::pending().await,
+        }
+    }
+}
+
+#[async_trait]
+impl Fetch for Source {
+    async fn get(&self, url: &str) -> Result<Vec<u8>> {
+        self.answer(url).await
+    }
+
+    async fn post_json(&self, url: &str, body: &Value) -> Result<Vec<u8>> {
+        self.posted.lock().unwrap().push(body.clone());
+        self.answer(url).await
+    }
+}
+
+fn setup() -> (TempDir, Paths) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+    (dir, paths)
+}
+
+fn offline() -> Arc<Source> {
+    Arc::new(Source::empty(Otherwise::Offline))
+}
+
+/// What a first launch without a network shows.
+fn bundled() -> Arc<Catalog> {
+    let (_dir, paths) = setup();
+    Catalog::open(&paths, offline())
+}
+
+fn ids(versions: &[GameVersion]) -> Vec<&str> {
+    versions.iter().map(|v| v.id.as_str()).collect()
+}
+
+fn build_ids(catalog: &Catalog, kind: ServerKind, game: &str) -> Vec<String> {
+    let builds = catalog.builds(kind, None, game).expect(game);
+    builds.items.into_iter().map(|b| b.id).collect()
+}
+
+fn disk_file(paths: &Paths, name: &str) -> PathBuf {
+    paths.cache.join("catalog").join(format!("{name}.json"))
+}
+
+fn write_disk(paths: &Paths, name: &str, body: &str) {
+    std::fs::create_dir_all(paths.cache.join("catalog")).unwrap();
+    std::fs::write(disk_file(paths, name), body).unwrap();
+}
+
+/// A saved Paper list of one version with one build.
+fn saved_paper(schema: u32, fetched_at: u64) -> Value {
+    json!({
+        "schema": schema,
+        "fetched_at": fetched_at,
+        "versions": [["9.9.9", true]],
+        "lists": [[["7", 0]]],
+        "builds": {"9.9.9": [0, fetched_at]},
+    })
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+#[test]
+fn first_launch_offline_has_every_kind() {
+    let catalog = bundled();
+    for (kind, loader) in LISTS {
+        let versions = catalog.versions(kind, loader);
+        assert!(!versions.items.is_empty(), "{kind:?} {loader:?}");
+        assert!(versions.fetched_at > UNIX_EPOCH, "{kind:?} {loader:?}");
+        let newest = &versions.items[0].id;
+        let builds = catalog.builds(kind, loader, newest);
+        let builds = builds.unwrap_or_else(|| panic!("{kind:?} {loader:?} {newest}"));
+        assert!(!builds.items.is_empty(), "{kind:?} {loader:?} {newest}");
+    }
+}
+
+#[test]
+fn bundled_list_is_compact() {
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/catalog.json");
+    let size = std::fs::metadata(file).unwrap().len();
+    assert!(size < 1_000_000, "{size}");
+}
+
+#[test]
+fn what_was_never_seen_is_none() {
+    let catalog = bundled();
+    assert!(catalog.builds(ServerKind::Paper, None, "0.0.0").is_none());
+    let arclight = catalog.versions(ServerKind::Arclight, None);
+    assert!(arclight.items.is_empty());
+    assert_eq!(arclight.fetched_at, UNIX_EPOCH);
+}
+
+#[tokio::test]
+async fn reading_never_waits() {
+    let (_dir, paths) = setup();
+    let source = Arc::new(Source::empty(Otherwise::Silence));
+    let catalog = Catalog::open(&paths, source.clone());
+    let refresh = tokio::spawn({
+        let catalog = catalog.clone();
+        async move { catalog.refresh_all().await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!source.asked().is_empty());
+    for (kind, loader) in LISTS {
+        let newest = catalog.versions(kind, loader).items.remove(0).id;
+        assert!(catalog.builds(kind, loader, &newest).is_some());
+    }
+    assert!(!refresh.is_finished());
+    refresh.abort();
+}
+
+#[tokio::test]
+async fn refresh_updates_and_notifies() {
+    let (_dir, paths) = setup();
+    let catalog = Catalog::open(&paths, Arc::new(Source::fixtures()));
+    let before = catalog.versions(ServerKind::Paper, None);
+    let changed = catalog.changed();
+    let seen = *changed.borrow();
+    catalog.refresh_all().await;
+    assert!(*changed.borrow() > seen);
+    assert!(changed.has_changed().unwrap());
+
+    let after = catalog.versions(ServerKind::Paper, None);
+    assert_ne!(after.items, before.items);
+    assert!(after.fetched_at > before.fetched_at);
+    assert_eq!(build_ids(&catalog, ServerKind::Paper, "26.4.1")[0], "90");
+
+    let again = Catalog::open(&paths, offline());
+    for (kind, loader) in LISTS {
+        let (new, saved) = (catalog.versions(kind, loader), again.versions(kind, loader));
+        assert_eq!(saved.items, new.items, "{kind:?} {loader:?}");
+        for game in ids(&new.items) {
+            let items = |c: &Catalog| c.builds(kind, loader, game).map(|b| b.items);
+            assert_eq!(items(&again), items(&catalog), "{kind:?} {loader:?} {game}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn refreshed_builds_agree_with_the_provider() {
+    let (_dir, paths) = setup();
+    let source = Arc::new(Source::fixtures());
+    let catalog = Catalog::open(&paths, source.clone());
+    catalog.refresh_all().await;
+    for (kind, loader) in LISTS {
+        let newest = catalog.versions(kind, loader).items.remove(0).id;
+        let listed = catalog.builds(kind, loader, &newest).unwrap().items;
+        let asked = provider(kind, loader)
+            .builds(source.as_ref(), &newest)
+            .await
+            .unwrap_or_else(|error| panic!("{kind:?} {loader:?} {newest}: {error}"));
+        assert_eq!(listed, asked, "{kind:?} {loader:?} {newest}");
+    }
+}
+
+#[tokio::test]
+async fn refresh_fetches_each_list_once() {
+    let (_dir, paths) = setup();
+    let source = Arc::new(Source::fixtures());
+    let catalog = Catalog::open(&paths, source.clone());
+    catalog.refresh_all().await;
+    let mut asked = source.asked();
+    asked.sort();
+    let mut once = asked.clone();
+    once.dedup();
+    assert_eq!(asked, once);
+}
+
+#[tokio::test]
+async fn a_refresh_reads_only_the_index_of_spigot() {
+    let (_dir, paths) = setup();
+    let source = Arc::new(Source::fixtures());
+    let catalog = Catalog::open(&paths, source.clone());
+    catalog.refresh_all().await;
+    let asked = source.asked().into_iter();
+    let spigot: Vec<String> = asked.filter(|url| url.starts_with(SPIGOT)).collect();
+    assert_eq!(spigot, [SPIGOT]);
+    assert_eq!(build_ids(&catalog, ServerKind::Spigot, "1.8"), ["1.8"]);
+}
+
+#[tokio::test]
+async fn one_failure_does_not_stop_others() {
+    let (_dir, paths) = setup();
+    let source = Arc::new(Source::fixtures().broken(PURPUR));
+    let catalog = Catalog::open(&paths, source);
+    let before: Vec<_> = LISTS
+        .map(|(kind, loader)| catalog.versions(kind, loader))
+        .into();
+    let purpur_builds = catalog.builds(ServerKind::Purpur, None, "26.4.1");
+    catalog.refresh_all().await;
+    for ((kind, loader), before) in LISTS.into_iter().zip(before) {
+        let after = catalog.versions(kind, loader);
+        if kind == ServerKind::Purpur {
+            assert_eq!(after, before);
+        } else {
+            assert!(after.fetched_at > before.fetched_at, "{kind:?} {loader:?}");
+        }
+    }
+    assert_eq!(
+        catalog.builds(ServerKind::Purpur, None, "26.4.1"),
+        purpur_builds
+    );
+}
+
+#[tokio::test]
+async fn broken_build_lists_keep_the_old_builds() {
+    let (_dir, paths) = setup();
+    let source = Arc::new(Source::fixtures().broken(GRAPHQL));
+    let catalog = Catalog::open(&paths, source);
+    let builds = catalog.builds(ServerKind::Paper, None, "26.4.1");
+    let versions = catalog.versions(ServerKind::Paper, None);
+    catalog.refresh_all().await;
+    assert!(catalog.versions(ServerKind::Paper, None).fetched_at > versions.fetched_at);
+    assert_eq!(catalog.builds(ServerKind::Paper, None, "26.4.1"), builds);
+}
+
+#[tokio::test]
+async fn an_empty_answer_keeps_the_old_list() {
+    let (_dir, paths) = setup();
+    let source = Source::fixtures()
+        .with(GRAPHQL, r#"{"data":{"project":{"versions":{"nodes":[]}}}}"#)
+        .with(NEOFORGE, r#"{"versions":[]}"#);
+    let catalog = Catalog::open(&paths, Arc::new(source));
+    let paper = catalog.builds(ServerKind::Paper, None, "26.4.1");
+    let neoforge = catalog.versions(ServerKind::NeoForge, None);
+    catalog.refresh_all().await;
+    assert_eq!(catalog.builds(ServerKind::Paper, None, "26.4.1"), paper);
+    assert_eq!(catalog.versions(ServerKind::NeoForge, None), neoforge);
+}
+
+#[tokio::test]
+async fn a_second_refresh_asks_nothing_while_one_runs() {
+    let (_dir, paths) = setup();
+    let source = Arc::new(Source::empty(Otherwise::Silence));
+    let catalog = Catalog::open(&paths, source.clone());
+    let start = || {
+        let catalog = catalog.clone();
+        tokio::spawn(async move { catalog.refresh_all().await })
+    };
+    let first = start();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let one_set = source.asked();
+    // Every source is asked at once; Arclight's three lists share a request.
+    assert_eq!(one_set.len(), 9, "{one_set:?}");
+    let second = start();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(source.asked(), one_set);
+    first.abort();
+    second.abort();
+}
+
+#[tokio::test]
+async fn refresh_builds_updates_one_version() {
+    let (_dir, paths) = setup();
+    let body = r#"[{"id":999,"channel":"STABLE","downloads":{"server:default":{"name":"a.jar","size":1,"url":"https://x/a.jar","checksums":{"sha256":"0000000000000000000000000000000000000000000000000000000000000000"}}}}]"#;
+    let source = Source::fixtures().with(&format!("{PAPER}/versions/26.4.1/builds"), body);
+    let catalog = Catalog::open(&paths, Arc::new(source));
+    let versions = catalog.versions(ServerKind::Paper, None);
+    let other = catalog.builds(ServerKind::Paper, None, &versions.items[1].id);
+    let changed = catalog.changed();
+    catalog
+        .refresh_builds(ServerKind::Paper, None, "26.4.1")
+        .await
+        .unwrap();
+    assert!(changed.has_changed().unwrap());
+    assert_eq!(build_ids(&catalog, ServerKind::Paper, "26.4.1"), ["999"]);
+    assert_eq!(catalog.versions(ServerKind::Paper, None), versions);
+    assert_eq!(
+        catalog.builds(ServerKind::Paper, None, &versions.items[1].id),
+        other
+    );
+    let again = Catalog::open(&paths, offline());
+    assert_eq!(build_ids(&again, ServerKind::Paper, "26.4.1"), ["999"]);
+}
+
+#[tokio::test]
+async fn refresh_builds_reports_what_went_wrong() {
+    let (_dir, paths) = setup();
+    let catalog = Catalog::open(&paths, offline());
+    let builds = catalog.builds(ServerKind::Paper, None, "26.4.1");
+    let changed = catalog.changed();
+    let failed = catalog
+        .refresh_builds(ServerKind::Paper, None, "26.4.1")
+        .await;
+    assert!(matches!(failed, Err(Error::Offline)), "{failed:?}");
+    let failed = catalog
+        .refresh_builds(ServerKind::Arclight, None, "1.21.1")
+        .await;
+    assert!(matches!(failed, Err(Error::MissingLoader)), "{failed:?}");
+    assert!(!changed.has_changed().unwrap());
+    assert_eq!(catalog.builds(ServerKind::Paper, None, "26.4.1"), builds);
+}
+
+#[test]
+fn damaged_disk_copy_falls_back() {
+    let expected = bundled().versions(ServerKind::Paper, None);
+    let later = now() + 60;
+    let with = |field: &str, value: Value| {
+        let mut saved = saved_paper(1, later);
+        saved[field] = value;
+        saved.to_string()
+    };
+    let cases = [
+        "not json".to_string(),
+        String::new(),
+        saved_paper(2, later).to_string(),
+        with("versions", json!([])),
+        with("versions", json!([["", true]])),
+        with("lists", json!([[]])),
+        with("lists", json!([[["", 0]]])),
+        with("lists", json!([[["7", 9]]])),
+        with("builds", json!({"9.9.9": [1, later]})),
+        with("builds", json!({"9.9.9": [0, u64::MAX]})),
+        with("fetched_at", json!(u64::MAX)),
+    ];
+    for body in cases {
+        let (_dir, paths) = setup();
+        write_disk(&paths, "paper", &body);
+        let catalog = Catalog::open(&paths, offline());
+        assert_eq!(
+            catalog.versions(ServerKind::Paper, None),
+            expected,
+            "{body}"
+        );
+    }
+    // The same file without the damage is read.
+    let (_dir, paths) = setup();
+    write_disk(&paths, "paper", &saved_paper(1, later).to_string());
+    let catalog = Catalog::open(&paths, offline());
+    assert_eq!(
+        ids(&catalog.versions(ServerKind::Paper, None).items),
+        ["9.9.9"]
+    );
+    assert_eq!(build_ids(&catalog, ServerKind::Paper, "9.9.9"), ["7"]);
+}
+
+#[test]
+fn the_newer_of_disk_and_bundled_wins() {
+    let expected = bundled().versions(ServerKind::Paper, None);
+    // Saved before the app was built, as after an update of the app.
+    let (_dir, paths) = setup();
+    write_disk(&paths, "paper", &saved_paper(1, 1).to_string());
+    let catalog = Catalog::open(&paths, offline());
+    assert_eq!(catalog.versions(ServerKind::Paper, None), expected);
+
+    let later = now() + 60;
+    write_disk(&paths, "paper", &saved_paper(1, later).to_string());
+    let catalog = Catalog::open(&paths, offline());
+    let versions = catalog.versions(ServerKind::Paper, None);
+    assert_eq!(ids(&versions.items), ["9.9.9"]);
+    assert_eq!(versions.fetched_at, UNIX_EPOCH + Duration::from_secs(later));
+}
+
+/// A build list that was asked for on its own stays when the bundled list is
+/// otherwise the newer one.
+#[test]
+fn a_newer_saved_build_list_survives_a_newer_bundled_list() {
+    let newest = bundled()
+        .versions(ServerKind::Paper, None)
+        .items
+        .remove(0)
+        .id;
+    let (_dir, paths) = setup();
+    let mut saved = saved_paper(1, 1);
+    saved["versions"] = json!([[newest, true]]);
+    let mut builds = serde_json::Map::new();
+    builds.insert(newest.clone(), json!([0, now() + 60]));
+    saved["builds"] = Value::Object(builds);
+    write_disk(&paths, "paper", &saved.to_string());
+    let catalog = Catalog::open(&paths, offline());
+    assert_eq!(build_ids(&catalog, ServerKind::Paper, &newest), ["7"]);
+}
+
+#[tokio::test]
+async fn paper_uses_one_request() {
+    let source = Source::fixtures();
+    let all = provider(ServerKind::Paper, None)
+        .all_builds(&source)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(source.asked(), [GRAPHQL]);
+    assert_eq!(
+        *source.posted.lock().unwrap(),
+        [
+            json!({"query": "{project(key:\"paper\"){versions(last:100){nodes{key java{version{minimum}} builds(last:20){nodes{number channel}}}}}}"})
+        ]
+    );
+    let builds = &all["26.4.1"];
+    assert_eq!(
+        (builds[0].id.as_str(), builds[0].channel),
+        ("90", Channel::Test)
+    );
+    assert_eq!(builds.len(), 4);
+    assert_eq!(default_build(&all["1.21.11"]).id, "133");
+}
+
+#[tokio::test]
+async fn broken_paper_graphql_answers_are_errors() {
+    for body in [
+        "<html></html>",
+        r#"{"errors":[{"message":"no"}]}"#,
+        r#"{"data":{"project":{"versions":{"nodes":[null,{"key":"1.0"}]}}}}"#,
+    ] {
+        let source = Source::fixtures().with(GRAPHQL, body);
+        let all = provider(ServerKind::Paper, None).all_builds(&source).await;
+        assert!(matches!(all, Err(Error::BadAnswer { .. })), "{all:?}");
+    }
+}
+
+/// A Purpur project of `count` versions the app has never seen, oldest first,
+/// with a build each.
+fn purpur(count: usize) -> Source {
+    let games: Vec<String> = (1..=count).map(|n| format!("90.{n}")).collect();
+    let mut source = Source::fixtures().with(PURPUR, &json!({"versions": games}).to_string());
+    for game in games {
+        let builds = json!({"builds": {"all": [
+            {"build": "1", "result": "SUCCESS", "metadata": {"type": null}}
+        ]}});
+        source = source.with(
+            &format!("{PURPUR}/{game}?detailed=true"),
+            &builds.to_string(),
+        );
+    }
+    source
+}
+
+fn purpur_requests(source: &Source) -> Vec<String> {
+    let asked = source.asked().into_iter();
+    asked.filter(|url| url.starts_with(PURPUR)).collect()
+}
+
+#[tokio::test]
+async fn purpur_is_limited() {
+    let (_dir, paths) = setup();
+    let source = Arc::new(purpur(12));
+    let catalog = Catalog::open(&paths, source.clone());
+    catalog.refresh_all().await;
+    assert_eq!(purpur_requests(&source).len(), 13);
+    assert_eq!(source.most_at_once.load(Ordering::SeqCst), 4);
+    for n in 1..=12 {
+        let game = format!("90.{n}");
+        assert_eq!(build_ids(&catalog, ServerKind::Purpur, &game), ["1"]);
+    }
+}
+
+#[tokio::test]
+async fn purpur_asks_again_only_for_the_newest_and_the_unseen() {
+    let (_dir, paths) = setup();
+    let source = Arc::new(purpur(12));
+    let catalog = Catalog::open(&paths, source.clone());
+    catalog.refresh_all().await;
+    assert_eq!(purpur_requests(&source).len(), 13);
+    source.asked.lock().unwrap().clear();
+    catalog.refresh_all().await;
+    let mut asked = purpur_requests(&source);
+    asked.sort();
+    let newest = |n| format!("{PURPUR}/90.{n}?detailed=true");
+    assert_eq!(
+        asked,
+        [
+            PURPUR.to_string(),
+            newest(10),
+            newest(11),
+            newest(12),
+            newest(9)
+        ]
+    );
+}
+
+/// Fixtures of which every list can be read in full.
+fn whole() -> Source {
+    Source::fixtures().with(PURPUR, r#"{"versions":["1.21.1","26.4.1"]}"#)
+}
+
+#[tokio::test]
+async fn bundle_keeps_the_newest_builds_and_the_ones_to_take() {
+    // Fabric recommends its oldest loader.
+    let fabric: Vec<Value> = (1..=30)
+        .rev()
+        .map(|n| json!({"version": format!("0.1.{n}"), "stable": n == 1}))
+        .collect();
+    // Quilt's newest stable loader is older than all of its betas.
+    let quilt: Vec<Value> = (1..=25)
+        .map(|n| json!({"version": format!("0.31.0-beta.{n}")}))
+        .chain([json!({"version": "0.30.1"}), json!({"version": "0.30.0"})])
+        .collect();
+    let source = whole()
+        .with(&format!("{FABRIC}/loader"), &json!(fabric).to_string())
+        .with(&format!("{QUILT}/loader"), &json!(quilt).to_string());
+    let bytes = bundle(&source).await.unwrap();
+    let saved: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(saved.as_object().unwrap().len(), LISTS.len());
+    let builds = |kind: &str| -> Vec<String> {
+        let list = &saved[kind];
+        let index = list["builds"]["26.4.1"][0].as_u64().unwrap() as usize;
+        let builds = list["lists"][index].as_array().unwrap();
+        builds
+            .iter()
+            .map(|b| b[0].as_str().unwrap().to_string())
+            .collect()
+    };
+    let fabric = builds("fabric");
+    assert_eq!(fabric.len(), 21);
+    assert_eq!(
+        (&*fabric[0], &*fabric[19], &*fabric[20]),
+        ("0.1.30", "0.1.11", "0.1.1")
+    );
+    let quilt = builds("quilt");
+    assert_eq!(quilt.len(), 21);
+    assert_eq!(
+        (&*quilt[0], &*quilt[19], &*quilt[20]),
+        ("0.31.0-beta.25", "0.31.0-beta.6", "0.30.1")
+    );
+    // Versions with the same builds share one list.
+    assert_eq!(saved["fabric"]["lists"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn bundle_fails_when_any_list_cannot_be_read() {
+    for url in [PURPUR, GRAPHQL, NEOFORGE, SPIGOT] {
+        let result = bundle(&whole().broken(url)).await;
+        assert!(
+            matches!(result, Err(Error::HttpStatus(500))),
+            "{url}: {result:?}"
+        );
+    }
+}

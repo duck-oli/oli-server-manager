@@ -1,5 +1,7 @@
 //! Mojang's own server, found through its version manifest.
 
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::Value;
@@ -134,6 +136,19 @@ async fn server_of(f: &dyn Fetch, entry: Entry) -> Result<Server> {
     })
 }
 
+/// Mojang publishes one server per version, so the build is the version.
+fn build_of(entry: &Entry) -> Build {
+    Build {
+        id: entry.id.clone(),
+        channel: if entry.is_release() {
+            Channel::Stable
+        } else {
+            Channel::Test
+        },
+        recommended: false,
+    }
+}
+
 pub(super) struct Vanilla;
 
 #[async_trait]
@@ -149,20 +164,23 @@ impl Provider for Vanilla {
             .collect())
     }
 
-    /// Mojang publishes one server per version, so the build is the version.
     async fn builds(&self, f: &dyn Fetch, game: &str) -> Result<Vec<Build>> {
         let entry = find(server_versions(f).await?, game)?;
-        let channel = if entry.is_release() {
-            Channel::Stable
-        } else {
-            Channel::Test
-        };
+        let build = build_of(&entry);
         server_of(f, entry).await?;
-        Ok(vec![Build {
-            id: game.to_string(),
-            channel,
-            recommended: false,
-        }])
+        Ok(vec![build])
+    }
+
+    /// Only the manifest: whether a version has a server is in its own file,
+    /// which `builds` and `plan` read.
+    async fn all_builds(&self, f: &dyn Fetch) -> Result<Option<HashMap<String, Vec<Build>>>> {
+        let versions = server_versions(f).await?;
+        Ok(Some(
+            versions
+                .iter()
+                .map(|v| (v.id.clone(), vec![build_of(v)]))
+                .collect(),
+        ))
     }
 
     async fn plan(&self, f: &dyn Fetch, game: &str, build: &str) -> Result<InstallPlan> {

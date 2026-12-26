@@ -9,12 +9,15 @@ use serde_json::Value;
 
 use super::{
     Build, Channel, GameVersion, InstallPlan, Method, Provider, bad_answer, checksum, dotted,
-    file_name, fitting, get_json, get_list, https, is_url_segment, not_found,
+    entries, file_name, fitting, get_json, get_list, https, is_url_segment, not_found,
 };
 use crate::http::{Artifact, Fetch, Hash};
 use crate::{Error, Result};
 
 const PROJECT: &str = "https://fill.papermc.io/v3/projects/paper";
+const GRAPHQL: &str = "https://fill.papermc.io/graphql";
+/// The newest builds of every version, in one request of about 42 KB.
+const ALL_BUILDS: &str = "{project(key:\"paper\"){versions(last:100){nodes{key java{version{minimum}} builds(last:20){nodes{number channel}}}}}}";
 
 #[derive(Deserialize)]
 struct Project {
@@ -96,6 +99,50 @@ struct Checksums {
     sha256: String,
 }
 
+#[derive(Deserialize)]
+struct Graph {
+    data: GraphData,
+}
+
+#[derive(Deserialize)]
+struct GraphData {
+    project: GraphProject,
+}
+
+#[derive(Deserialize)]
+struct GraphProject {
+    versions: Nodes,
+}
+
+#[derive(Deserialize)]
+struct Nodes {
+    nodes: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+struct GraphVersion {
+    key: String,
+    /// `GraphBuild`s.
+    builds: Nodes,
+}
+
+#[derive(Deserialize)]
+struct GraphBuild {
+    number: u32,
+    channel: PaperChannel,
+}
+
+fn build_of(number: u32, channel: PaperChannel) -> Build {
+    Build {
+        id: number.to_string(),
+        channel: match channel {
+            PaperChannel::Alpha | PaperChannel::Beta => Channel::Test,
+            PaperChannel::Stable | PaperChannel::Recommended => Channel::Stable,
+        },
+        recommended: channel == PaperChannel::Recommended,
+    }
+}
+
 /// The builds of a version, newest first, and where they were read from.
 async fn builds_of(f: &dyn Fetch, game: &str) -> Result<(String, Vec<PaperBuild>)> {
     let unknown = || Error::UnknownVersion(game.to_string());
@@ -136,15 +183,26 @@ impl Provider for Paper {
         let (_, builds) = builds_of(f, game).await?;
         Ok(builds
             .into_iter()
-            .map(|b| Build {
-                id: b.id.to_string(),
-                channel: match b.channel {
-                    PaperChannel::Alpha | PaperChannel::Beta => Channel::Test,
-                    PaperChannel::Stable | PaperChannel::Recommended => Channel::Stable,
-                },
-                recommended: b.channel == PaperChannel::Recommended,
-            })
+            .map(|b| build_of(b.id, b.channel))
             .collect())
+    }
+
+    async fn all_builds(&self, f: &dyn Fetch) -> Result<Option<HashMap<String, Vec<Build>>>> {
+        let body = serde_json::json!({ "query": ALL_BUILDS });
+        let answer = f.post_json(GRAPHQL, &body).await?;
+        let graph: Graph =
+            serde_json::from_slice(&answer).map_err(|error| bad_answer(GRAPHQL, error))?;
+        let versions: Vec<GraphVersion> = entries(GRAPHQL, graph.data.project.versions.nodes)?;
+        let mut all = HashMap::new();
+        for version in versions {
+            let mut builds: Vec<GraphBuild> = fitting(version.builds.nodes);
+            builds.sort_by_key(|b| Reverse(b.number));
+            if !builds.is_empty() {
+                let builds = builds.into_iter().map(|b| build_of(b.number, b.channel));
+                all.insert(version.key, builds.collect());
+            }
+        }
+        Ok(Some(all))
     }
 
     async fn plan(&self, f: &dyn Fetch, game: &str, build: &str) -> Result<InstallPlan> {

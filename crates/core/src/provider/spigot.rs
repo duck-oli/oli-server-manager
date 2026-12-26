@@ -1,7 +1,8 @@
-//! Spigot, which publishes no server: BuildTools builds one on this PC, from the
-//! revision a version file names.
+//! Spigot, which publishes no server: BuildTools builds one on this PC, given the
+//! game version. That version is therefore the one build of a version.
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -25,7 +26,8 @@ const OLD_JAVA: u32 = 8;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct VersionFile {
-    /// The number of the Jenkins build, mostly.
+    /// The number of the Jenkins build, mostly. Read only to tell a version
+    /// file from something else.
     name: String,
     /// Old versions have none.
     hashes: Option<Hashes>,
@@ -42,7 +44,6 @@ struct Hashes {
 
 /// What a version file says, once all of it has been checked.
 struct Version {
-    build: String,
     java_major: u32,
     sha256: Option<String>,
 }
@@ -104,7 +105,6 @@ async fn version_file(f: &dyn Fetch, game: &str) -> Result<Version> {
         .transpose()?;
     Ok(Version {
         java_major: java_of(&url, file.java_versions)?,
-        build: file.name,
         sha256,
     })
 }
@@ -122,6 +122,18 @@ fn java_of(url: &str, versions: Option<Vec<u32>>) -> Result<u32> {
         .ok_or_else(|| bad_answer(url, format!("unusable class versions {versions:?}")))
 }
 
+fn build_of(game: &str) -> Build {
+    Build {
+        id: game.to_string(),
+        channel: if game.contains('-') {
+            Channel::Test
+        } else {
+            Channel::Stable
+        },
+        recommended: false,
+    }
+}
+
 pub(super) struct Spigot;
 
 #[async_trait]
@@ -137,23 +149,30 @@ impl Provider for Spigot {
             .collect())
     }
 
-    /// A version file names one revision, so there is one build.
+    /// Reads the version's file, so that no build is offered which cannot be
+    /// planned.
     async fn builds(&self, f: &dyn Fetch, game: &str) -> Result<Vec<Build>> {
-        let version = version_file(f, game).await?;
-        Ok(vec![Build {
-            id: version.build,
-            channel: if game.contains('-') {
-                Channel::Test
-            } else {
-                Channel::Stable
-            },
-            recommended: false,
-        }])
+        version_file(f, game).await?;
+        Ok(vec![build_of(game)])
+    }
+
+    /// Only the index: a version's file is read by `builds` and `plan`.
+    async fn all_builds(&self, f: &dyn Fetch) -> Result<Option<HashMap<String, Vec<Build>>>> {
+        let games = games(f).await?;
+        Ok(Some(
+            games
+                .into_iter()
+                .map(|game| {
+                    let builds = vec![build_of(&game)];
+                    (game, builds)
+                })
+                .collect(),
+        ))
     }
 
     async fn plan(&self, f: &dyn Fetch, game: &str, build: &str) -> Result<InstallPlan> {
         let version = version_file(f, game).await?;
-        if version.build != build {
+        if build != game {
             return Err(Error::UnknownBuild {
                 game: game.to_string(),
                 build: build.to_string(),

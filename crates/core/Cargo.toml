@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 async-trait.workspace = true
+futures-util.workspace = true
 md-5.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -14,7 +15,7 @@ sha1.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
 trash.workspace = true
