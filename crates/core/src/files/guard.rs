@@ -45,14 +45,20 @@ impl Guards {
         started: Option<&str>,
     ) -> Guards {
         let name = config::world(dir).unwrap_or_else(|| "world".to_string());
-        // Each name as written, for the folders a server puts beside it under
-        // that name, and with the long names of what it leads to.
+        // Each name as written and with the long names of what it leads to. The
+        // folders a server puts beside a world have the last part as written, in
+        // the folder that the parts before it lead to.
         let mut named: Vec<Vec<String>> = [Some(name.as_str()), started]
             .into_iter()
             .flatten()
             .flat_map(|name| {
-                let written = name.split('/').map(str::to_lowercase).collect();
-                [written, long_parts(dir, name)]
+                let written: Vec<String> = name.split('/').map(str::to_lowercase).collect();
+                let long = long_parts(dir, name);
+                let mut beside = long.clone();
+                if let (Some(last), Some(leaf)) = (beside.last_mut(), written.last()) {
+                    last.clone_from(leaf);
+                }
+                [written, long, beside]
             })
             .collect();
         // A folder that is a world counts whatever the settings say by now: a

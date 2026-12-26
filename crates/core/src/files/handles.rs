@@ -401,10 +401,16 @@ pub(super) fn look(folder: &Path, name: &str) -> Result<Option<Found>> {
 /// empty by then. Everything else stays where it is. Returns whether nothing of
 /// it is left there.
 pub(super) fn take_back(path: &Path, copied: &Copied) -> bool {
-    if std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound) {
-        return true;
-    }
-    let mut all = true;
+    take_back_with(path, copied, |_| {})
+}
+
+/// `before_piece` runs before each piece is opened, so that a test can change
+/// what is there.
+pub(super) fn take_back_with(
+    path: &Path,
+    copied: &Copied,
+    mut before_piece: impl FnMut(&Path),
+) -> bool {
     // The folders being emptied, each held so that it stays the folder it is,
     // with its path below the copy and the names still in it.
     let mut open: Vec<(File, PathBuf, Vec<OsString>)> = Vec::new();
@@ -413,25 +419,33 @@ pub(super) fn take_back(path: &Path, copied: &Copied) -> bool {
         if let Some(below) = next.take() {
             // Joining an empty path would add a separator.
             let at = join_below(path, &below);
+            before_piece(&at);
+            // What cannot be opened, compared or deleted is left as it is.
             match open_copied(&at, copied.get(&below)) {
-                Some((file, true)) => match names_in(&at) {
-                    Ok(names) => open.push((file, below, names)),
-                    Err(_) => all = false,
-                },
-                Some((file, false)) => all &= remove(file, &at).is_ok(),
-                None => all = false,
+                Some((file, true)) => {
+                    if let Ok(names) = names_in(&at) {
+                        open.push((file, below, names));
+                    }
+                }
+                Some((file, false)) => {
+                    let _ = remove(file, &at);
+                }
+                None => {}
             }
         }
         let Some((_, below, names)) = open.last_mut() else {
-            return all;
+            break;
         };
         if let Some(name) = names.pop() {
             next = Some(below.join(name));
         } else if let Some((file, below, _)) = open.pop() {
             // Refused when something is still in it.
-            all &= remove(file, &join_below(path, &below)).is_ok();
+            let _ = remove(file, &join_below(path, &below));
         }
     }
+    // A folder goes only when empty, so whatever of the copy is left keeps
+    // `path` there. What has gone, by this or by itself, is taken back.
+    std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
 }
 
 fn join_below(path: &Path, below: &Path) -> PathBuf {

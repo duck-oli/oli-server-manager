@@ -11,6 +11,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use super::bin::{now, refusal};
+use super::handles::take_back_with;
 use super::*;
 use crate::Error;
 use crate::http::handle;
@@ -1155,15 +1156,20 @@ fn a_short_level_name_counts_as_the_long_one() {
     let sandbox = Sandbox::new();
     sandbox.put("server/Maps Folder/main/a.txt", "x");
     sandbox.put("server/Maps Folder/main_nether/a.txt", "x");
+    sandbox.put("server/Maps Folder/Adventure Time/a.txt", "x");
     // Where the drive makes no short names there is nothing to try.
-    if !sandbox.dir.join("MAPSFO~1").is_dir() {
+    if !sandbox.dir.join("MAPSFO~1/ADVENT~1").is_dir() {
         return;
     }
+    // A server given a short name for its world makes the folders beside it
+    // under that name, in the folder the short names before it lead to.
+    sandbox.put("server/Maps Folder/ADVENT~1_nether/a.txt", "x");
+    sandbox.put("server/Maps Folder/ADVENT~1_the_end/a.txt", "x");
     let properties = |name: &str| {
         sandbox.put("server/server.properties", &format!("level-name={name}\n"));
     };
-    let locked = |files: &ServerFiles| {
-        for path in ["Maps Folder", "Maps Folder/main", "Maps Folder/main_nether"] {
+    let locked = |files: &ServerFiles, paths: [&str; 3]| {
+        for path in paths {
             let result = files.trash(&[rel(path)], true);
             assert!(
                 matches!(result, Err(Error::Locked { .. })),
@@ -1172,12 +1178,66 @@ fn a_short_level_name_counts_as_the_long_one() {
         }
         assert_eq!(sandbox.bin.held().asked, 0);
     };
-    // As the settings name it.
-    properties("MAPSFO~1/main");
-    locked(&sandbox.files(true));
-    // As the running server was started with it.
-    properties("other");
-    locked(&sandbox.files(true).with_world("MAPSFO~1/main"));
+    let long_leaf = ["Maps Folder", "Maps Folder/main", "Maps Folder/main_nether"];
+    let short_leaf = [
+        "Maps Folder/Adventure Time",
+        "Maps Folder/ADVENT~1_nether",
+        "Maps Folder/ADVENT~1_the_end",
+    ];
+    for (name, paths) in [
+        ("MAPSFO~1/main", long_leaf),
+        ("MAPSFO~1/ADVENT~1", short_leaf),
+    ] {
+        // As the settings name it.
+        properties(name);
+        locked(&sandbox.files(true), paths);
+        // As the running server was started with it.
+        properties("other");
+        locked(&sandbox.files(true).with_world(name), paths);
+    }
+}
+
+/// Whether this piece goes now.
+type Goes = fn(&Path) -> bool;
+
+#[test]
+fn what_vanished_from_an_import_counts_as_taken_back() {
+    let sandbox = Sandbox::new();
+    sandbox.put("from/pack/a.txt", "a");
+    sandbox.put("from/pack/deep/b.txt", "b");
+    let source = sandbox.tmp.path().join("from/pack");
+    // Each goes by itself just before its turn: the files, the folder in the
+    // copy, and the whole copy.
+    let vanishing: [(&str, Goes); 3] = [
+        ("files", |at| at.is_file()),
+        ("folder", |at| at.ends_with("deep")),
+        ("all", |at| at.ends_with("all")),
+    ];
+    for (name, goes) in vanishing {
+        let to = sandbox.dir.join(name);
+        let copied = copy(&source, &to, &mut Vec::new()).unwrap();
+        let taken = take_back_with(&to, &copied, |at| {
+            if goes(at) && at.is_file() {
+                std::fs::remove_file(at).unwrap();
+            } else if goes(at) {
+                std::fs::remove_dir_all(at).unwrap();
+            }
+        });
+        assert!(taken, "{name}");
+        assert!(!to.exists(), "{name}");
+    }
+
+    // With something of another left, it is not all taken back.
+    let to = sandbox.dir.join("joined");
+    let copied = copy(&source, &to, &mut Vec::new()).unwrap();
+    sandbox.put("server/joined/theirs.txt", "theirs");
+    let taken = take_back_with(&to, &copied, |at| {
+        if at.ends_with("a.txt") {
+            std::fs::remove_file(at).unwrap();
+        }
+    });
+    assert!(!taken);
+    assert_eq!(sandbox.names("server/joined"), ["theirs.txt"]);
 }
 
 #[test]
