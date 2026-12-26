@@ -572,13 +572,16 @@ pub(super) fn scalar(value: &Value, like: Quote, flow: bool, old: &str) -> Strin
     }
 }
 
-/// `true` or `false` in the words and capitals the file used.
+/// `true` or `false` in the words and capitals of the switch it replaces.
 fn switch(value: bool, old: &str) -> String {
     let pairs = [("true", "false"), ("yes", "no"), ("on", "off")];
-    let (on, off) = pairs
+    let found = pairs
         .into_iter()
-        .find(|(on, off)| old.eq_ignore_ascii_case(on) || old.eq_ignore_ascii_case(off))
-        .unwrap_or(("true", "false"));
+        .find(|(on, off)| old.eq_ignore_ascii_case(on) || old.eq_ignore_ascii_case(off));
+    // Another value's capitals are no guide.
+    let Some((on, off)) = found else {
+        return value.to_string();
+    };
     let word = if value { on } else { off };
     let mut letters = old.chars();
     match (letters.next(), letters.next()) {

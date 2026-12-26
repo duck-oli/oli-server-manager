@@ -381,7 +381,7 @@ fn escape(text: &str, is_key: bool) -> String {
 
 /// Reads a server's settings. Without a file this is the basic entries.
 pub fn load(server_dir: &Path) -> Result<Properties> {
-    let bytes = read_file(&server_dir.join(FILE))?;
+    let bytes = read_file(server_dir, FILE)?;
     Ok(Properties::parse(bytes.as_deref().unwrap_or(DEFAULTS)))
 }
 
@@ -400,7 +400,8 @@ fn save_with(
     before_replace: impl FnMut(),
 ) -> Result<Properties> {
     rewrite(
-        &server_dir.join(FILE),
+        server_dir,
+        FILE,
         |before| {
             let mut properties = Properties::parse(before.unwrap_or(DEFAULTS));
             for (key, value) in changes {

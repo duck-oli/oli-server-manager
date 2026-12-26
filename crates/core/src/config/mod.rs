@@ -11,6 +11,7 @@ mod yaml;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{ErrorKind, Read};
+use std::mem::discriminant;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
@@ -187,7 +188,9 @@ impl Document {
             .collect()
     }
 
-    /// Changes one value. Only `server.properties` takes a new key.
+    /// Changes one value. A single value in YAML may become another kind of
+    /// single value; a TOML value keeps its kind. Only `server.properties`
+    /// takes a new key.
     pub fn set(&mut self, path: &[String], v: Value) -> Result<()> {
         let refuse = |reason| Error::BadValue {
             key: path.join("."),
@@ -271,15 +274,18 @@ fn change(
         return Ok((new, Vec::new()));
     }
     let new = match (&node.value, new) {
-        (Value::Bool(_), new @ Value::Bool(_))
-        | (Value::Int(_), new @ Value::Int(_))
-        | (Value::Text(_), new @ Value::Text(_))
-        | (Value::List(_), new @ Value::List(_)) => new,
+        (Value::List(_), new @ Value::List(_)) => new,
+        (Value::List(_), _) | (_, Value::List(_) | Value::Complex) => return Err(OTHER_KIND),
         (Value::Float(_), Value::Int(whole)) => Value::Float(format!("{whole}.0")),
-        (Value::Float(_), Value::Float(written)) => {
+        // Paper has words where it also takes numbers and switches, so a YAML
+        // value may change its kind.
+        (old, new) if format == Format::Toml && discriminant(old) != discriminant(&new) => {
+            return Err(OTHER_KIND);
+        }
+        (_, Value::Float(written)) => {
             Value::Float(float(format, &written).ok_or("this is not a number")?)
         }
-        _ => return Err(OTHER_KIND),
+        (_, new) => new,
     };
     if new == node.value {
         return Ok((new, Vec::new()));
@@ -774,7 +780,7 @@ pub fn read(server_dir: &Path, f: &ConfigFile) -> Result<Document> {
     if is_server_properties(f) {
         return property_document(f, &load(server_dir)?);
     }
-    let bytes = read_file(&path)?.ok_or_else(|| missing(&path))?;
+    let bytes = read_file(server_dir, &f.path)?.ok_or_else(|| missing(&path))?;
     Document::parse(f.format, decode(f, &bytes)?).map_err(|error| parse_failed(f, error))
 }
 
@@ -797,7 +803,8 @@ pub fn save(server_dir: &Path, f: &ConfigFile, changes: &[Change]) -> Result<Doc
     }
     let path = server_dir.join(&f.path);
     rewrite(
-        &path,
+        server_dir,
+        &f.path,
         |before| {
             let bytes = before.ok_or_else(|| missing(&path))?;
             let mut document = Document::parse(f.format, decode(f, bytes)?)
@@ -823,7 +830,8 @@ pub fn save_raw(
     let document = Document::parse(f.format, edited).map_err(|error| parse_failed(f, error))?;
     let path = server_dir.join(&f.path);
     rewrite(
-        &path,
+        server_dir,
+        &f.path,
         |before| {
             let unchanged = match before {
                 Some(bytes) if f.format == Format::Properties => property_text(bytes) == original,
@@ -890,8 +898,9 @@ fn missing(path: &Path) -> Error {
 }
 
 /// `None` when the file does not exist. No more than the limit is read, so that
-/// a damaged file cannot fill the memory.
-fn read_file(path: &Path) -> Result<Option<Vec<u8>>> {
+/// a damaged file cannot fill the memory. `name` is the file's place in `dir`.
+fn read_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+    let path = &dir.join(name);
     let failed = |source| Error::Io {
         path: path.to_path_buf(),
         source,
@@ -907,11 +916,7 @@ fn read_file(path: &Path) -> Result<Option<Vec<u8>>> {
         .map_err(failed)?;
     if bytes.len() > MAX_BYTES {
         return Err(Error::Parse {
-            file: path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
+            file: name.to_string(),
             source: too_large(),
         });
     }
@@ -924,17 +929,19 @@ fn read_file(path: &Path) -> Result<Option<Vec<u8>>> {
 /// stop. `before_replace` runs between reading and replacing, so that a test can
 /// write to the file there.
 fn rewrite<T>(
-    file: &Path,
+    dir: &Path,
+    relative: &str,
     mut make: impl FnMut(Option<&[u8]>) -> Result<(T, Vec<u8>)>,
     mut before_replace: impl FnMut(),
 ) -> Result<T> {
     // Nothing is left half done when a holder panics, so poison is ignored.
     let _turn = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
+    let file = &dir.join(relative);
     let mut name = file.file_name().unwrap_or_default().to_os_string();
     name.push(".bak");
     let backup = file.with_file_name(&name);
     for _ in 0..ATTEMPTS {
-        let before = read_file(file)?;
+        let before = read_file(dir, relative)?;
         let (made, after) = make(before.as_deref())?;
         if before.as_ref() == Some(&after) {
             return Ok(made);
@@ -944,7 +951,7 @@ fn rewrite<T>(
         before_replace();
         // A program that writes in the instant between this read and the
         // replacement is still overwritten. That window is microseconds.
-        if read_file(file)? != before {
+        if read_file(dir, relative)? != before {
             continue;
         }
         replacement.persist(file).map_err(|error| Error::Io {
@@ -980,7 +987,8 @@ mod tests {
         std::fs::write(&file, "a: 1\n").unwrap();
         let mut writes = 0;
         let result = rewrite(
-            &file,
+            dir.path(),
+            "spigot.yml",
             |_| Ok(((), b"a: 2\n".to_vec())),
             || {
                 writes += 1;

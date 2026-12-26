@@ -316,6 +316,39 @@ fn toml_keeps_comments_and_order() {
 }
 
 #[test]
+fn a_toml_string_over_several_lines_is_not_help() {
+    for source in [
+        "long = \"\"\"\n# not a comment\"\"\"\nafter = 1\n",
+        "long = '''\r\n# not a comment'''\r\nafter = 1\r\n",
+        "\u{FEFF}list = [\"\"\"\n# not a comment\"\"\", \"b\"]\nafter = 1\n",
+        "t = { s = \"\"\"\n# not a comment\"\"\" }\nafter = 1\n",
+    ] {
+        assert_eq!(find(&toml(source), "after").help, None, "{source:?}");
+    }
+    let d = toml("long = \"\"\"\nx\"\"\"\n# real\nafter = 1\n");
+    assert_eq!(find(&d, "after").help.as_deref(), Some("real"));
+}
+
+#[test]
+fn a_large_file_in_a_folder_is_named_by_its_path() {
+    let large = vec![b'#'; 5 * 1024 * 1024 + 1];
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "config/paper-global.yml", &large);
+    let f = file("config/paper-global.yml", Format::Yaml);
+    for result in [
+        read(dir.path(), &f),
+        save(dir.path(), &f, &[(p(["a"]), Value::Int(2))]),
+        save_raw(dir.path(), &f, "a: 1\n", "a: 2\n"),
+    ] {
+        match result {
+            Err(Error::Parse { file, .. }) => assert_eq!(file, "config/paper-global.yml"),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(fs::read(dir.path().join(&f.path)).unwrap(), large);
+}
+
+#[test]
 fn list_can_be_edited() {
     let mut d = yaml(PAPER);
     d.set(&p(["list"]), list(["a", "b c", "새 값"])).unwrap();
@@ -509,22 +542,61 @@ fn complex_values_are_shown_not_edited() {
 }
 
 #[test]
-fn a_value_keeps_its_type() {
-    let source = "b: true\ni: 1\nf: 1.0\nt: word\nl: [a]\n";
+fn a_yaml_value_can_change_its_kind() {
+    // Paper writes `default` where it also takes a number or a switch.
+    let source = "a: default  # keep\nb: 'quoted'\nc: 5\nd: true\ne: 2.5\nf: {g: DISABLED, h: 1}\n";
+    let mut d = yaml(source);
+    d.set(&p(["a"]), Value::Int(10)).unwrap();
+    assert_eq!(d.text(), source.replace("default  # keep", "10  # keep"));
+    assert_eq!(find(&d, "a").value, Value::Int(10));
+    d.set(&p(["a"]), text("default")).unwrap();
+    assert_eq!(d.text(), source);
+    d.set(&p(["a"]), Value::Bool(false)).unwrap();
+    assert_eq!(d.text(), source.replace("default  # keep", "false  # keep"));
+
     let mut d = yaml(source);
     for (key, value) in [
-        ("b", text("false")),
-        ("b", Value::Int(0)),
-        ("i", text("2")),
-        ("i", float("2.0")),
-        ("i", Value::Bool(true)),
-        ("f", text("2.0")),
+        ("b", Value::Int(5)),
+        ("c", text("5")),
+        ("d", text("default")),
+        ("e", Value::Bool(true)),
+    ] {
+        d.set(&p([key]), value.clone()).unwrap();
+        assert_eq!(find(&yaml(d.text()), key).value, value);
+    }
+    d.set(&p(["f", "g"]), Value::Bool(false)).unwrap();
+    d.set(&p(["f", "h"]), float("5")).unwrap();
+    assert_eq!(
+        d.text(),
+        "a: default  # keep\nb: 5\nc: '5'\nd: default\ne: true\nf: {g: false, h: 5.0}\n"
+    );
+
+    // A fraction that gets a whole number stays a fraction.
+    let mut d = yaml(source);
+    d.set(&p(["e"]), Value::Int(2)).unwrap();
+    assert_eq!(find(&d, "e").value, float("2.0"));
+    for (key, value) in [("e", "1e5"), ("c", "4"), ("a", ".inf")] {
+        d.set(&p([key]), float(value)).unwrap();
+    }
+    assert_eq!(find(&d, "e").value, float("1.0e+5"));
+    assert_eq!(find(&d, "c").value, float("4.0"));
+    assert_eq!(find(&d, "a").value, float(".inf"));
+}
+
+#[test]
+fn a_value_keeps_its_type() {
+    // In YAML lists stay lists, single values stay single, and a number has to
+    // be one.
+    let source = "i: 1\nf: 1.0\nt: word\nl: [a]\n";
+    let mut d = yaml(source);
+    for (key, value) in [
         ("f", float("two")),
         ("f", float("1:30")),
-        ("t", Value::Int(2)),
-        ("t", Value::Bool(true)),
+        ("t", float("word")),
         ("t", list(["a"])),
+        ("i", Value::Complex),
         ("l", text("a")),
+        ("l", Value::Int(1)),
     ] {
         let refused = d.set(&p([key]), value.clone());
         assert!(
@@ -533,25 +605,34 @@ fn a_value_keeps_its_type() {
         );
     }
     assert!(d.set(&p(["missing"]), Value::Int(1)).is_err());
-    assert!(d.set(&p(["b", "deeper"]), Value::Int(1)).is_err());
+    assert!(d.set(&p(["i", "deeper"]), Value::Int(1)).is_err());
     assert_eq!(d.text(), source);
 
-    d.set(&p(["f"]), Value::Int(3)).unwrap();
-    assert_eq!(find(&d, "f").value, float("3.0"));
-    d.set(&p(["f"]), float("4")).unwrap();
-    assert_eq!(find(&d, "f").value, float("4.0"));
-    d.set(&p(["f"]), float("1e5")).unwrap();
-    assert_eq!(find(&d, "f").value, float("1.0e+5"));
-    d.set(&p(["f"]), float(".inf")).unwrap();
-    assert_eq!(find(&d, "f").value, float(".inf"));
-
-    let mut d = toml("f = 1.0\ni = 0x1F\n");
+    let source = "b = true\ni = 0x1F\nf = 1.0\nt = \"word\"\n";
+    let mut d = toml(source);
+    for (key, value) in [
+        ("b", text("false")),
+        ("b", Value::Int(0)),
+        ("i", text("2")),
+        ("i", float("2.0")),
+        ("i", Value::Bool(true)),
+        ("f", text("2.0")),
+        ("f", Value::Bool(true)),
+        ("f", float("1.0 # x")),
+        ("f", float("'1.0'")),
+        ("t", Value::Int(2)),
+        ("t", Value::Bool(true)),
+    ] {
+        let refused = d.set(&p([key]), value.clone());
+        assert!(
+            matches!(refused, Err(Error::BadValue { .. })),
+            "{key} {value:?}"
+        );
+    }
+    assert_eq!(d.text(), source);
     d.set(&p(["f"]), Value::Int(3)).unwrap();
     d.set(&p(["i"]), Value::Int(31)).unwrap();
-    assert_eq!(d.text(), "f = 3.0\ni = 0x1F\n");
-    assert!(d.set(&p(["f"]), float("1.0 # x")).is_err());
-    assert!(d.set(&p(["f"]), float("'1.0'")).is_err());
-    assert_eq!(d.text(), "f = 3.0\ni = 0x1F\n");
+    assert_eq!(d.text(), source.replace("f = 1.0", "f = 3.0"));
 }
 
 #[test]
@@ -795,7 +876,7 @@ fn a_change_that_cannot_be_made_writes_nothing() {
     let dir = server(&[("spigot.yml", "a: 1\nb: word\n")]);
     let f = file("spigot.yml", Format::Yaml);
     for changes in [
-        vec![(p(["a"]), Value::Int(2)), (p(["b"]), Value::Bool(true))],
+        vec![(p(["a"]), Value::Int(2)), (p(["b"]), list(["x"]))],
         vec![(p(["a"]), Value::Int(2)), (p(["gone"]), Value::Int(1))],
     ] {
         assert!(matches!(

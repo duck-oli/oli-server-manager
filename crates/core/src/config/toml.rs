@@ -25,12 +25,14 @@ pub(super) fn parse(text: &str) -> Result<Vec<Node>, ParseError> {
         path: Vec::new(),
         path_bytes: 0,
         nodes: Vec::new(),
+        multiline: Vec::new(),
     };
     reader.table(document.as_table())?;
+    let content = later_lines(text, &reader.multiline);
     let mut nodes = reader.nodes;
     // The tables of one name can be apart in the file.
     nodes.sort_by_key(|node| node.key_at);
-    add_help(text, &mut nodes, &HashSet::new());
+    add_help(text, &mut nodes, &content);
     Ok(nodes)
 }
 
@@ -41,6 +43,18 @@ struct Reader<'a> {
     path: Vec<String>,
     path_bytes: usize,
     nodes: Vec<Node>,
+    /// Where the values over several lines are, counted as the nodes' places.
+    multiline: Vec<Range<usize>>,
+}
+
+/// The lines, counted from 0, that the values go on to after their first one.
+fn later_lines(text: &str, values: &[Range<usize>]) -> HashSet<usize> {
+    let starts: Vec<usize> = text.match_indices('\n').map(|(at, _)| at + 1).collect();
+    let line = |at: usize| starts.partition_point(|&start| start <= at);
+    values
+        .iter()
+        .flat_map(|value| line(value.start) + 1..=line(value.end.saturating_sub(1)))
+        .collect()
 }
 
 impl Reader<'_> {
@@ -67,6 +81,11 @@ impl Reader<'_> {
                     self.table(inner)?
                 }
                 Field::Value(value) => {
+                    // Its lines that start with `#` are no comments.
+                    if self.written(&span).contains('\n') {
+                        let place = span.start + self.skipped..span.end + self.skipped;
+                        self.multiline.push(place);
+                    }
                     let (value, shape) = self.leaf(value, &span);
                     self.push(key_at, span, value, shape)?;
                 }
@@ -175,7 +194,8 @@ impl Reader<'_> {
             .iter()
             .map(|item| (item.span.start - self.skipped, item.span.end - self.skipped));
         for (start, end) in places.chain([(array.end, array.end)]) {
-            if self.written(&(at..start)).contains('#') {
+            // A range that does not fit is taken to hold one.
+            if self.body.get(at..start).is_none_or(|gap| gap.contains('#')) {
                 return true;
             }
             at = end;
@@ -228,4 +248,31 @@ fn string(text: &str, like: Quote) -> String {
     }
     quoted.push('"');
     quoted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_range_that_does_not_fit_counts_as_a_comment() {
+        let reader = Reader {
+            body: "[1]",
+            skipped: 0,
+            path: Vec::new(),
+            path_bytes: 0,
+            nodes: Vec::new(),
+            multiline: Vec::new(),
+        };
+        let item = |span| Item {
+            span,
+            text: "1".to_string(),
+            kind: Kind::Int,
+            quote: Quote::Double,
+        };
+        assert!(!reader.has_comment(&(0..3), &[item(1..2)]));
+        // One that ends past the text, and one that ends before it starts.
+        assert!(reader.has_comment(&(0..9), &[item(1..2)]));
+        assert!(reader.has_comment(&(2..3), &[item(0..1)]));
+    }
 }
