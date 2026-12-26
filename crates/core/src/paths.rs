@@ -49,6 +49,18 @@ impl Paths {
     }
 }
 
+/// Whether a name from outside can be a file in a folder of ours: no
+/// separator, drive or `..`, and a name Windows keeps as it is.
+pub(crate) fn is_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains("..")
+        && !name.ends_with(['.', ' '])
+        && !name
+            .chars()
+            .any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c))
+        && !is_device(name.split('.').next().unwrap_or(name))
+}
+
 /// Turns a server's display name into a folder name Windows accepts.
 ///
 /// `taken` says whether a name is in use; a number is added until it is not.

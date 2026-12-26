@@ -9,6 +9,7 @@ pub mod error;
 pub mod http;
 pub mod model;
 pub mod paths;
+pub mod provider;
 pub mod store;
 
 pub use error::{Error, Result};

@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use crate::model::ServerKind;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Windows did not say where a user folder is.
@@ -58,6 +60,24 @@ pub enum Error {
     /// The user stopped the operation.
     #[error("cancelled")]
     Cancelled,
+    /// The publisher has no such game version.
+    #[error("no such game version: {0}")]
+    UnknownVersion(String),
+    /// The game version has no such build that can be installed.
+    #[error("no build {build} for game version {game}")]
+    UnknownBuild { game: String, build: String },
+    /// The game version is known but has nothing that can be installed.
+    #[error("nothing can be installed for game version {0}")]
+    NoBuild(String),
+    /// An answer from outside lacks what it should hold, or holds something else.
+    #[error("cannot understand the answer from {url}: {reason}")]
+    BadAnswer { url: String, reason: String },
+    /// Arclight was asked for without saying which mod loader.
+    #[error("Arclight needs a mod loader")]
+    MissingLoader,
+    /// Servers of this kind cannot be installed yet.
+    #[error("{0:?} servers are not supported yet")]
+    Unsupported(ServerKind),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
