@@ -176,8 +176,11 @@ impl JavaStore {
             let package = match asked {
                 Ok(Some(package)) => package,
                 Ok(None) => continue,
-                // Only running has another vendor to turn to. Nothing is
-                // downloaded from it: the network may be all that failed.
+                // An installed Java of these vendors will do, and nothing is
+                // downloaded: the network may be all that failed. It may be one
+                // another call finished meanwhile, `vendor`'s own or, to build
+                // with, Adoptium's JDK. That is the Java asked for, so an error
+                // would be wrong.
                 Err(error) => {
                     return vendors
                         .iter()
@@ -415,9 +418,18 @@ fn onward(from: &str, to: String) -> Result<String> {
 
 /// A `/` separated path from outside, if every part of it is an ordinary name:
 /// it then stays inside the folder it is joined to.
+///
+/// A part with a `~` before a digit is not ordinary. Some drives give a long name
+/// a second one such as `PROGRA~1`, so two different paths of a list could be
+/// one file, which comparing names does not show. No Java has such a file.
 fn relative(name: &str) -> Option<PathBuf> {
+    let short = |part: &str| {
+        part.as_bytes()
+            .windows(2)
+            .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
+    };
     name.split('/')
-        .map(|part| is_file_name(part).then_some(part))
+        .map(|part| (is_file_name(part) && !short(part)).then_some(part))
         .collect()
 }
 
@@ -534,6 +546,10 @@ impl Stage {
                 url: url.to_string(),
                 reason: "no bin/java.exe".to_string(),
             });
+        }
+        // Before the old folder goes: a cancelled call changes nothing.
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
         }
         remove(&self.target)?;
         let mut tries = 1;
@@ -695,7 +711,82 @@ fn again(error: &Error) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use std::os::windows::fs::OpenOptionsExt;
+
     use super::*;
+
+    /// A stage for the folder `java` under `root`, with a `java.exe` in it.
+    fn made(root: &Path) -> Stage {
+        let Turn::Lead(lead) = Downloads::default().join("java") else {
+            panic!("nothing else is downloading");
+        };
+        let stage = Stage::new(root, "java", Arc::new(lead)).unwrap();
+        std::fs::create_dir(stage.home.join("bin")).unwrap();
+        std::fs::write(java_exe(&stage.home), b"new").unwrap();
+        stage
+    }
+
+    #[test]
+    fn a_path_cannot_look_like_a_short_name() {
+        for name in ["LONGNA~1.TXT", "lib/ABCDEF~12", "a/PROGRA~1/b", "~0"] {
+            assert_eq!(relative(name), None, "{name}");
+        }
+        for name in ["a~b", "file~", "~", "1~", "a~/1"] {
+            assert!(relative(name).is_some(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_publish_leaves_the_old_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let stage = made(root.path());
+        // Broken: it has no `java.exe`.
+        let old = root.path().join("java").join("release");
+        std::fs::create_dir(root.path().join("java")).unwrap();
+        std::fs::write(&old, b"the old one").unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let result = stage.publish("url", &cancel).await;
+
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        assert_eq!(std::fs::read(old).unwrap(), b"the old one");
+    }
+
+    #[tokio::test]
+    async fn cancel_ends_a_publish_that_is_held_up() {
+        let root = tempfile::tempdir().unwrap();
+        let stage = made(root.path());
+        // Held open as a virus scanner does: it may be deleted meanwhile, but
+        // its folder cannot be renamed.
+        let held = stage.home.join("held");
+        std::fs::write(&held, b"held").unwrap();
+        let scanner = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 4) // others may read and delete
+            .open(&held)
+            .unwrap();
+        let cancel = CancellationToken::new();
+        {
+            let mut publishing = std::pin::pin!(stage.publish("url", &cancel));
+            // Publishing waits only after a rename that failed, so one poll
+            // that does not end it says that there was one.
+            let first = std::future::poll_fn(|context| {
+                std::task::Poll::Ready(publishing.as_mut().poll(context))
+            })
+            .await;
+            assert!(first.is_pending(), "{first:?}");
+
+            cancel.cancel();
+            let result = publishing.await;
+
+            assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        }
+        drop(stage);
+        // Still held, and neither folder is left.
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+        drop(scanner);
+    }
 
     #[test]
     fn an_encrypted_list_leads_to_encrypted_addresses_only() {

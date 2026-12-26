@@ -4,7 +4,7 @@
 use std::io::{Cursor, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -442,6 +442,8 @@ async fn mojang_paths_cannot_escape() {
         "bin/con.txt",
         "bin//evil.exe",
         "bin/evil.exe.",
+        "bin/LONGNA~1.TXT",
+        "lib/ABCDEF~12",
     ] {
         let world = World::new().await;
         let mut manifest: Value = serde_json::from_str(MANIFEST).unwrap();
@@ -539,6 +541,8 @@ async fn mojang_names_that_merely_resemble_are_taken() {
         "release.partial",
         "lib/release.part",
         "release-notes/a",
+        "a~b",
+        "file~",
     ];
     listed(&world, &files, &["bin", "lib"]).await;
 
@@ -973,34 +977,17 @@ async fn publishing_waits_for_a_scanner_to_let_go() {
 }
 
 #[tokio::test]
-async fn cancel_while_publishing_is_held_up_leaves_nothing() {
+async fn cancel_as_the_download_ends_keeps_the_old_folder() {
     let world = World::new().await;
     world.mojang_files("java-runtime-epsilon", None).await;
-    let home = world.paths.java.join("mojang-25-jre.tmp/home");
+    // Broken: it has no `java.exe`.
+    let old = world.paths.java.join("mojang-25-jre/release");
+    write(&old, b"the old one");
     let cancel = CancellationToken::new();
-    let let_go = Arc::new(AtomicBool::new(false));
-    let scanner = Mutex::new(None);
-    // Once everything is downloaded, a file in the new folder is held open. It
-    // may be deleted meanwhile, but its folder cannot be renamed.
     let on = |done: u64, total: Option<u64>| {
-        let mut scanner = scanner.lock().unwrap();
-        if scanner.is_some() || Some(done) != total {
-            return;
-        }
-        std::fs::write(home.join("held"), b"held").unwrap();
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(1 | 4) // others may read and delete
-            .open(home.join("held"))
-            .unwrap();
-        let (cancel, let_go) = (cancel.clone(), let_go.clone());
-        *scanner = Some(std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
+        if Some(done) == total {
             cancel.cancel();
-            std::thread::sleep(Duration::from_millis(700));
-            let_go.store(true, Ordering::SeqCst);
-            drop(file);
-        }));
+        }
     };
 
     let result = world
@@ -1009,9 +996,8 @@ async fn cancel_while_publishing_is_held_up_leaves_nothing() {
         .await;
 
     assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
-    assert!(!let_go.load(Ordering::SeqCst), "waited for the scanner");
-    assert_eq!(world.java_folder(), [""; 0]);
-    scanner.lock().unwrap().take().unwrap().join().unwrap();
+    assert_eq!(std::fs::read(&old).unwrap(), b"the old one");
+    assert_eq!(world.java_folder(), ["mojang-25-jre"]);
 }
 
 #[tokio::test]
@@ -1033,6 +1019,8 @@ async fn unzip_strips_top_folder_and_rejects_escape() {
         "jdk-25/bin/java.exe:stream",
         "jdk-25/NUL",
         "jdk-25/aux.txt",
+        "jdk-25/LONGNA~1.TXT",
+        "jdk-25/lib/ABCDEF~12",
         // Outside the one top folder.
         "evil.exe",
         "other/evil.exe",
