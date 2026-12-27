@@ -1133,3 +1133,66 @@ fn a_rename_of_which_neither_end_is_found_keeps_the_records() {
     assert!(remove(&home.base, all).unwrap());
     assert!(!new.exists() && !home.base.state.exists());
 }
+
+/// Java was renamed from `a` to `b` and that was not written down, and it is not
+/// found at `b`, as on a drive that is away: it is beside. Gives `a`, where it
+/// belongs and where it is for now.
+fn out_of_sight(home: &Home) -> (PathBuf, PathBuf, PathBuf) {
+    let (a, b) = (home.place("a"), home.place("b"));
+    let from = new_root(&a.join(JAVA_FOLDER), true).unwrap();
+    home.fill(&from.path);
+    let (to, aside) = (b.join(JAVA_FOLDER), b.join("aside"));
+    std::fs::rename(&from.path, &aside).unwrap();
+    home.note(&Chosen {
+        java: Some(Choice {
+            parent: a.clone(),
+            id: from.id,
+            name: Some(JAVA_FOLDER.to_string()),
+        }),
+        moving: Some(Moving {
+            what: Kind::Java,
+            to: Some(b),
+            target: Owned {
+                path: to.clone(),
+                id: from.id,
+            },
+            leaves: vec![from.clone()],
+            source: from,
+            wrapper: None,
+            copy: false,
+        }),
+        ..Chosen::default()
+    });
+    (a, to, aside)
+}
+
+/// What setup over an installation hands on when nothing is named.
+fn as_it_is() -> Spots {
+    Spots {
+        program: None,
+        servers: PathBuf::new(),
+        java: PathBuf::new(),
+        cache: PathBuf::new(),
+    }
+}
+
+#[test]
+fn a_move_that_can_be_settled_only_later_is_not_taken_back() {
+    for (servers, cache) in [(false, false), (true, false), (false, true)] {
+        let home = Home::new();
+        let (a, to, aside) = out_of_sight(&home);
+        let mut wanted = as_it_is();
+        if servers {
+            wanted.servers = home.place("servers");
+        }
+        if cache {
+            wanted.cache = home.place("cache");
+        }
+        // The drive is back after the first look at the journal.
+        let _ = take_with(&home.base, &wanted, || {
+            std::fs::rename(&aside, &to).unwrap();
+        });
+        assert_eq!(home.paths().java, to, "{servers} {cache}");
+        assert!(is_full(&to) && !a.join(JAVA_FOLDER).exists());
+    }
+}

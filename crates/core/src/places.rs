@@ -1170,16 +1170,24 @@ pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
 /// Takes the places the user chose in the installer, with what is in those of before.
 /// One that is empty stays as it is. The app must not run.
 pub fn take(base: &Paths, wanted: &Spots) -> Result<()> {
+    take_with(base, wanted, || {})
+}
+
+/// `settled` runs once what was cut off has been settled, so that a test can bring a
+/// drive back then.
+fn take_with(base: &Paths, wanted: &Spots, settled: impl FnOnce()) -> Result<()> {
     // A move that was cut off is settled before anything is compared with what is
     // there: where that fails, no wish is taken. A damaged file has nothing to
     // settle, and is put aside below.
     match open(base) {
         Err(Error::PlacesDamaged) => {}
-        settled => {
-            settled?;
+        done => {
+            done?;
         }
     }
+    settled();
     let mut present = Spots::present(base);
+    let named = wanted;
     let mut wanted = wanted.clone();
     for (place, now) in [
         (&mut wanted.servers, &present.servers),
@@ -1203,6 +1211,11 @@ pub fn take(base: &Paths, wanted: &Spots) -> Result<()> {
         std::fs::rename(&file, aside).map_err(io_error(&file))?;
     }
     for kind in [Kind::Java, Kind::Cache] {
+        // One that is left is never handed to `change`: what settles only now would
+        // be taken back, to the place it was seen in before.
+        if named.of(kind).as_os_str().is_empty() {
+            continue;
+        }
         let parent = wanted.of(kind);
         let same = same_name(present.of(kind), parent);
         if same {
