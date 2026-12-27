@@ -29,7 +29,7 @@ pub use app::{
 };
 pub use backend::{
     Backend, BrokenWhy, CoreBackend, FilesApi, Fut, KeptIn, NoAddress, ParentFolder, Removed,
-    ServerChanges, ServerEntry,
+    ScheduleChange, ServerChanges, ServerEntry, Template,
 };
 pub use lan::lan_address;
 pub use messages::{

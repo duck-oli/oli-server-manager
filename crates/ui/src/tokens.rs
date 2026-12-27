@@ -414,6 +414,23 @@ pub mod size {
     /// The most an installer's lines take before they scroll.
     pub const OUTPUT_LINES: Pixels = px(220.);
 
+    /// The schedules page: cards, rows, steps, and row menu.
+    pub const SCHEDULE_GAP: Pixels = px(10.);
+    pub const SCHEDULE_ROW: Pixels = px(64.);
+    pub const SCHEDULE_PAD_X: Pixels = px(14.);
+    pub const SCHEDULE_ROW_GAP: Pixels = px(12.);
+    pub const SCHEDULE_META_GAP: Pixels = px(16.);
+    pub const SCHEDULE_RUN_GAP: Pixels = px(7.);
+    pub const SCHEDULE_MORE_ABOVE: Pixels = px(10.);
+    pub const SCHEDULE_ONLY_GAP: Pixels = px(10.);
+    pub const SCHEDULE_MENU: Pixels = px(170.);
+    pub const STEP_GAP: Pixels = px(6.);
+    pub const STEP_ROW: Pixels = px(52.);
+    pub const STEP_PAD_X: Pixels = px(10.);
+    pub const STEP_ICON: Pixels = px(32.);
+    pub const STEP_VALUE_HEIGHT: Pixels = px(30.);
+    pub const STEP_VALUE_PAD_X: Pixels = px(10.);
+
     /// The keyboard focus mark, and its distance from the control.
     pub const FOCUS_LINE: Pixels = px(2.);
     pub const FOCUS_GAP: Pixels = px(2.);

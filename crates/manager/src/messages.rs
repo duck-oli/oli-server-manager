@@ -758,3 +758,32 @@ pub fn explain_no_address(e: NoAddress) -> &'static str {
 pub fn kind_of(e: &Error) -> &'static str {
     e.kind()
 }
+
+/// Why a step of a schedule failed, from the variant name stored in `RunResult::Failed`.
+pub fn explain_run_failure(kind: &str) -> &'static str {
+    match kind {
+        "NotRunning" => "서버가 꺼져 있음",
+        "RunsElsewhere" | "CannotPauseSaving" => "다른 곳에서 켜져 있음",
+        "CommandsWaiting" => "서버가 명령을 읽지 못함",
+        "ConsoleClosed" => "서버가 명령을 받지 않음",
+        "NoRoom" | "DiskFull" => "디스크 공간 부족",
+        "NoWorld" => "백업할 월드 없음",
+        "WorldIsLink" => "월드가 바로가기임",
+        "WorldChanging" => "월드가 계속 바뀜",
+        "BackupPlace" => "백업 폴더 문제",
+        "BackupDamaged" => "백업 손상",
+        "BackupUnsettled" => "백업 저장 확인 못 함",
+        "NotSaved" => "월드 저장 확인 못 함",
+        "SavingMayBeOff" => "월드 저장이 꺼져 있을 수 있음",
+        "EulaNotAccepted" => "EULA 미동의",
+        "PortBusy" | "PortUsedBy" => "포트 사용 중",
+        "LowMemory" => "메모리 부족",
+        "JavaMissing" | "PlaceAway" => "Java를 찾을 수 없음",
+        "FilesMissing" | "NothingToStart" => "서버 파일 없음",
+        "Log4jFile" => "보안 파일 만들기 실패",
+        "Io" => "파일 읽기/쓰기 실패",
+        "Json" | "BadSchedule" => "예약 파일 오류",
+        "UnknownServer" => "서버를 찾을 수 없음",
+        _ => "오류가 생겼습니다",
+    }
+}

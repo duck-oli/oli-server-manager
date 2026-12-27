@@ -17,8 +17,8 @@ use gpui_kit::{
 };
 use mcsm_core::{APP_NAME, model::ServerKind, places::Kind, run::RunState};
 use mcsm_ui::{
-    BtnStyle, Dot, IconName, WindowButtons, button, card, dialog, icon_button, nav_item, nav_menu,
-    server_tile, status_dot,
+    Badge, BtnStyle, Dot, IconName, WindowButtons, button, card, dialog, icon_button, nav_item,
+    nav_menu, server_tile, status_dot,
     title_bar::TitleActions,
     title_bar_with_actions,
     tokens::{StyledText as _, color, radius, size, text},
@@ -40,6 +40,9 @@ const MENU: [(Page, IconName); 4] = [
     (Page::Files, IconName::Folder),
     (Page::Settings, IconName::SlidersHorizontal),
 ];
+
+/// The lower group of the menu, separated by `NAV_GROUP_GAP`.
+const LOWER_MENU: [(Page, IconName); 1] = [(Page::Schedule, IconName::CalendarClock)];
 
 /// How often the time a server has been running is written anew.
 const TICK: Duration = Duration::from_secs(30);
@@ -555,11 +558,41 @@ impl Shell {
                 model.update(cx, |model, cx| model.open(to, cx));
             })
         });
+        let server_id = item.id.clone();
+        let lower = LOWER_MENU.into_iter().enumerate().map(|(ix, (to, icon))| {
+            let badge = match to {
+                Page::Schedule => {
+                    let count = model.active_schedule_count(&server_id);
+                    (count > 0).then_some(Badge::Count(count))
+                }
+                _ => None,
+            };
+            let model = self.model.clone();
+            nav_item(
+                ("nav-lower", ix),
+                icon,
+                Pages::title(to),
+                page == to,
+                badge,
+                folded,
+            )
+            .on_click(move |_, _, cx| {
+                model.update(cx, |model, cx| model.open(to, cx));
+            })
+        });
         Some(
             nav_menu("menu", folded)
                 .name(format!("{name} 메뉴"))
                 .child(head)
                 .children(items)
+                .child(
+                    div()
+                        .mt(size::NAV_GROUP_GAP - size::NAV_ITEM_GAP)
+                        .flex()
+                        .flex_col()
+                        .gap(size::NAV_ITEM_GAP)
+                        .children(lower),
+                )
                 .into_any_element(),
         )
     }
