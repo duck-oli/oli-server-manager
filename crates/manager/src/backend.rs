@@ -38,6 +38,7 @@ use mcsm_core::{
     metrics::Overview,
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
     paths::Paths,
+    plans::PlanStore,
     provider::{Build, GameVersion},
     run::{ConsoleLine, Orphan, RunSnapshot, StartError, Supervisor},
     store::{AppSettings, Listed, Store},
@@ -531,6 +532,7 @@ impl CoreBackend {
             java: Arc::new(JavaStore::new(paths)),
             catalog: Catalog::open(paths, http.clone()),
             jobs: Arc::new(Jobs::new()),
+            plans: Arc::new(PlanStore::open(paths)),
             paths: paths.clone(),
             http,
         };

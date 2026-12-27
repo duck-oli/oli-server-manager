@@ -863,6 +863,7 @@ mod tests {
             ),
             store: Arc::new(Store::open(&paths).unwrap()),
             java: Arc::new(JavaStore::new(&paths)),
+            plans: Arc::new(crate::plans::PlanStore::open(&paths)),
             paths,
         }
     }

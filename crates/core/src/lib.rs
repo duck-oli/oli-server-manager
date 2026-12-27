@@ -7,6 +7,7 @@ pub const APP_NAME: &str = "oli server manager";
 
 use std::sync::Arc;
 
+pub mod backup;
 pub mod catalog;
 pub mod config;
 pub mod error;
@@ -23,6 +24,7 @@ pub mod net_agent;
 mod output;
 pub mod paths;
 pub mod ping;
+pub mod plans;
 pub mod provider;
 pub mod run;
 pub mod store;
@@ -39,4 +41,5 @@ pub struct CoreCtx {
     pub java: Arc<java::JavaStore>,
     pub catalog: Arc<catalog::Catalog>,
     pub jobs: Arc<jobs::Jobs>,
+    pub plans: Arc<plans::PlanStore>,
 }

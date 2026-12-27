@@ -36,6 +36,7 @@ use mcsm_core::model::{
 use mcsm_core::net_agent::NetState;
 use mcsm_core::paths::Paths;
 use mcsm_core::ping::ping;
+use mcsm_core::plans::PlanStore;
 use mcsm_core::provider::{default_build, provider};
 use mcsm_core::run::{Level, Options, Problem, RunState, StartError, Supervisor};
 use mcsm_core::store::{Listed, Store};
@@ -175,6 +176,7 @@ impl World {
             java: common.java.clone(),
             catalog: Catalog::open(&paths, http.clone()),
             jobs: Arc::new(jobs),
+            plans: Arc::new(PlanStore::open(&paths)),
             http,
             paths,
         };

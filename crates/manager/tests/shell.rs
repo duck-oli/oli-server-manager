@@ -16,12 +16,14 @@ use gpui_kit::{
 };
 use mcsm_core::{
     Error,
+    backup::place::BadPlace,
     config::ParseError,
     files::LockReason,
     install::{InstallWarning, Step},
     jobs::{JobState, JobView},
     metrics::{Overview, Usage},
     model::JavaVendor,
+    plans::BadSchedule,
     run::{Orphan, Problem, RunState, StartError},
     store::{AppSettings, CloseBehavior},
 };
@@ -452,6 +454,35 @@ fn every_error() -> Vec<Error> {
         Error::HoldsServer(path()),
         Error::NotSigned,
     ]
+    .into_iter()
+    .chain(
+        [
+            BadSchedule::Name,
+            BadSchedule::Minutes,
+            BadSchedule::Time,
+            BadSchedule::Day,
+            BadSchedule::NoDays,
+            BadSchedule::NoSteps,
+            BadSchedule::Text,
+            BadSchedule::Wait,
+            BadSchedule::TooMany,
+        ]
+        .map(Error::BadSchedule),
+    )
+    .chain(
+        [
+            BadPlace::InServer,
+            BadPlace::HoldsServer,
+            BadPlace::AppFolder,
+            BadPlace::DriveRoot,
+            BadPlace::OtherServer,
+            BadPlace::Missing,
+            BadPlace::NotWritable,
+            BadPlace::Link,
+        ]
+        .map(Error::BackupPlace),
+    )
+    .collect()
 }
 
 fn every_problem() -> Vec<Problem> {

@@ -19,6 +19,7 @@ use mcsm_core::java::{JavaHome, JavaStore};
 use mcsm_core::jobs::Jobs;
 use mcsm_core::model::{JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
+use mcsm_core::plans::PlanStore;
 use mcsm_core::provider::{
     Build, Channel, GameVersion, InstallPlan, LaunchDetect, Method, Provider,
 };
@@ -179,6 +180,7 @@ impl World {
             java: Arc::new(java),
             catalog: Catalog::open(&paths, http.clone()),
             jobs: Arc::new(jobs),
+            plans: Arc::new(PlanStore::open(&paths)),
             http,
         };
         let exe = paths.java.join("mojang-25-jre/bin/java.exe");
