@@ -266,6 +266,7 @@ impl DemoBackend {
                 nav_folded: false,
                 tray_notice_shown: false,
                 look_pace: Default::default(),
+                restart_after_crash: false,
             })),
             jobs: watch::Sender::new(Vec::new()),
             catalog: watch::Sender::new(0),

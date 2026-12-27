@@ -27,6 +27,7 @@ pub mod ping;
 pub mod plans;
 pub mod provider;
 pub mod run;
+pub mod schedule;
 pub mod store;
 pub mod update;
 

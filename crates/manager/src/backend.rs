@@ -587,6 +587,7 @@ impl Backend for CoreBackend {
             nav_folded: false,
             tray_notice_shown: false,
             look_pace: Default::default(),
+            restart_after_crash: false,
         };
         blocking(&self.runtime, broke, move || store.settings())
     }

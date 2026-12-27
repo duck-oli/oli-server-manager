@@ -115,6 +115,9 @@ pub struct AppSettings {
     /// The pace of [`Supervisor`](crate::run::Supervisor) for all servers.
     #[serde(default, rename = "look_seconds")]
     pub look_pace: Pace,
+    /// Whether a server that ran and crashed is started again.
+    #[serde(default)]
+    pub restart_after_crash: bool,
 }
 
 /// What the list remembers, so a server can be removed even when its folder
@@ -275,6 +278,7 @@ impl Store {
             nav_folded: false,
             tray_notice_shown: false,
             look_pace: Pace::default(),
+            restart_after_crash: false,
         });
         if settings.servers_dir.as_os_str().is_empty() {
             settings.servers_dir = paths.servers.clone();

@@ -1,0 +1,1131 @@
+//! The schedules: when they are due and what they then do to a server. The clock
+//! is moved by hand, and the time of the runtime runs by itself.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use mcsm_core::backup::{Auto, Cause};
+use mcsm_core::paths::Paths;
+use mcsm_core::plans::{
+    AUTO_BACKUP, Days, LastRun, PlanStore, Power, RunResult, Schedule, Step, TimeOfDay, When,
+};
+use mcsm_core::run::{Problem, RunSnapshot, RunState, StartError};
+use mcsm_core::schedule::{Clock, Hands, Local, Running, Schedules, Told, WindowsClock, next};
+use mcsm_core::store::{AppSettings, Store};
+use mcsm_core::{Error, Result};
+use tempfile::TempDir;
+use tokio::sync::{broadcast, watch};
+use tokio::task::JoinHandle;
+
+const HOUR: u64 = 60 * 60;
+
+/// Hours ahead of UTC. New York has summer time from 2026-03-08 to 2026-11-01.
+#[derive(Clone, Copy)]
+enum Zone {
+    Seoul,
+    NewYork,
+}
+
+struct HandClock {
+    zone: Zone,
+    now: Mutex<SystemTime>,
+}
+
+impl HandClock {
+    fn new(zone: Zone) -> HandClock {
+        HandClock {
+            zone,
+            now: Mutex::new(UNIX_EPOCH),
+        }
+    }
+
+    fn at(&self, date: (i32, u8, u8), time: (u8, u8, u8)) -> SystemTime {
+        let local = Local {
+            year: date.0,
+            month: date.1,
+            day: date.2,
+            weekday: 0,
+            hour: time.0,
+            minute: time.1,
+            second: time.2,
+        };
+        self.system(&local).expect("there is such a day")
+    }
+
+    fn shown(&self, at: SystemTime) -> String {
+        let l = self.local(at);
+        format!(
+            "{}-{:02}-{:02} {:02}:{:02}:{:02}",
+            l.year, l.month, l.day, l.hour, l.minute, l.second
+        )
+    }
+}
+
+impl Clock for HandClock {
+    fn now(&self) -> SystemTime {
+        *self.now.lock().unwrap()
+    }
+
+    fn local(&self, at: SystemTime) -> Local {
+        let utc = at.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let hours = match self.zone {
+            Zone::Seoul => 9,
+            // 07:00 UTC on 8 March and 06:00 UTC on 1 November.
+            Zone::NewYork if (1_772_953_200..1_793_512_800).contains(&utc) => -4,
+            Zone::NewYork => -5,
+        };
+        Local::after_epoch(utc + hours * 3600)
+    }
+}
+
+fn daily(hour: u8, minute: u8) -> When {
+    When::Daily {
+        at: TimeOfDay { hour, minute },
+    }
+}
+
+fn next_shown(clock: &HandClock, when: When, date: (i32, u8, u8), time: (u8, u8, u8)) -> String {
+    clock.shown(next(&when, clock.at(date, time), clock))
+}
+
+#[test]
+fn hours_are_counted_from_midnight() {
+    let clock = HandClock::new(Zone::Seoul);
+    let every = |minutes, time| next_shown(&clock, When::Every { minutes }, (2026, 12, 27), time);
+    assert_eq!(every(180, (18, 7, 0)), "2026-12-27 21:00:00");
+    assert_eq!(every(180, (21, 0, 0)), "2026-12-28 00:00:00");
+    assert_eq!(every(180, (23, 59, 0)), "2026-12-28 00:00:00");
+    assert_eq!(every(15, (18, 7, 0)), "2026-12-27 18:15:00");
+    assert_eq!(every(720, (11, 59, 59)), "2026-12-27 12:00:00");
+}
+
+#[test]
+fn days_weeks_and_months_turn_over() {
+    let clock = HandClock::new(Zone::Seoul);
+    let at = TimeOfDay { hour: 6, minute: 0 };
+    assert_eq!(
+        next_shown(&clock, daily(6, 0), (2026, 12, 31), (6, 0, 0)),
+        "2027-01-01 06:00:00"
+    );
+    // 27 December 2026 is a Sunday.
+    let weekly = |days, date| {
+        next_shown(
+            &clock,
+            When::Weekly {
+                days: Days(days),
+                at,
+            },
+            date,
+            (7, 0, 0),
+        )
+    };
+    assert_eq!(weekly(0b000_0001, (2026, 12, 27)), "2026-12-28 06:00:00");
+    assert_eq!(weekly(0b100_0000, (2026, 12, 27)), "2027-01-03 06:00:00");
+    assert_eq!(weekly(0b001_0100, (2026, 12, 28)), "2026-12-30 06:00:00");
+
+    let monthly = |day, date| next_shown(&clock, When::Monthly { day, at }, date, (7, 0, 0));
+    assert_eq!(monthly(31, (2027, 1, 31)), "2027-02-28 06:00:00");
+    assert_eq!(monthly(31, (2028, 1, 31)), "2028-02-29 06:00:00");
+    assert_eq!(monthly(31, (2027, 2, 28)), "2027-03-31 06:00:00");
+    assert_eq!(monthly(1, (2026, 12, 1)), "2027-01-01 06:00:00");
+    assert_eq!(monthly(15, (2026, 12, 27)), "2027-01-15 06:00:00");
+}
+
+#[test]
+fn an_hour_that_does_not_exist_or_comes_twice_runs_once() {
+    let clock = HandClock::new(Zone::NewYork);
+    let runs = |when: When, from: SystemTime, to: SystemTime| {
+        let mut all = Vec::new();
+        let mut at = next(&when, from, &clock);
+        while at < to {
+            all.push(clock.shown(at));
+            at = next(&when, at, &clock);
+        }
+        all
+    };
+    // 02:00 to 03:00 is left out.
+    let (from, to) = (
+        clock.at((2026, 3, 7), (12, 0, 0)),
+        clock.at((2026, 3, 9), (12, 0, 0)),
+    );
+    assert_eq!(
+        runs(daily(2, 30), from, to),
+        ["2026-03-08 03:00:00", "2026-03-09 02:30:00"]
+    );
+    // 01:00 to 02:00 comes twice, and the first is taken.
+    let (from, to) = (
+        clock.at((2026, 10, 31), (12, 0, 0)),
+        clock.at((2026, 11, 2), (12, 0, 0)),
+    );
+    assert_eq!(
+        runs(daily(1, 30), from, to),
+        ["2026-11-01 01:30:00", "2026-11-02 01:30:00"]
+    );
+    let first = next(&daily(1, 30), from, &clock);
+    let second = first + Duration::from_secs(HOUR);
+    assert_eq!(clock.local(first), clock.local(second));
+}
+
+#[test]
+fn the_clock_of_windows_goes_there_and_back() {
+    let clock = WindowsClock;
+    let now = clock.now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    // Each month of a year, so that both halves of a summer time are in it.
+    for month in 0..12 {
+        let at = UNIX_EPOCH + Duration::from_secs(now + month * 30 * 24 * HOUR);
+        let local = clock.local(at);
+        let back = clock.system(&local).unwrap();
+        assert_eq!(clock.local(back), local);
+        assert!(at == back || at == back + Duration::from_secs(HOUR));
+    }
+    let no_day = Local {
+        month: 2,
+        day: 30,
+        ..clock.local(clock.now())
+    };
+    assert_eq!(clock.system(&no_day), None);
+}
+
+/// Stands in for the supervisor and the backups.
+struct FakeHands {
+    clock: Arc<HandClock>,
+    servers: Mutex<Vec<String>>,
+    states: Mutex<HashMap<String, watch::Sender<RunSnapshot>>>,
+    /// What was asked for, and when.
+    calls: Mutex<Vec<(SystemTime, String)>>,
+    /// What does not come to its end for now, by its name in `calls`.
+    held: Mutex<HashSet<String>>,
+    failing: Mutex<HashSet<String>>,
+}
+
+impl FakeHands {
+    fn call(&self, call: String) {
+        self.calls.lock().unwrap().push((self.clock.now(), call));
+    }
+
+    async fn finish(&self, call: &str) -> bool {
+        while self.held.lock().unwrap().contains(call) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        !self.failing.lock().unwrap().contains(call)
+    }
+
+    fn set(&self, id: &str, state: RunState) {
+        let states = self.states.lock().unwrap();
+        states[id].send_modify(|now| {
+            let run = match state {
+                RunState::Starting { .. } => Some(now.last_run.unwrap_or(0) + 1),
+                RunState::Stopped | RunState::Crashed { .. } | RunState::Unknown => None,
+                _ => now.run,
+            };
+            *now = RunSnapshot {
+                state,
+                run,
+                last_run: run.or(now.last_run),
+            };
+        });
+    }
+
+    fn turn_on(&self, id: &str) {
+        let since = self.clock.now();
+        self.set(id, RunState::Starting { since });
+        self.set(id, RunState::Running { since });
+    }
+
+    fn crash(&self, id: &str) {
+        self.set(
+            id,
+            RunState::Crashed {
+                code: Some(1),
+                report: None,
+            },
+        );
+    }
+}
+
+#[async_trait]
+impl Hands for FakeHands {
+    fn servers(&self) -> Vec<String> {
+        self.servers.lock().unwrap().clone()
+    }
+
+    fn state(&self, id: &str) -> watch::Receiver<RunSnapshot> {
+        self.states.lock().unwrap()[id].subscribe()
+    }
+
+    fn send(&self, id: &str, run: u64, line: &str) -> Result<()> {
+        assert_eq!(self.state(id).borrow().run, Some(run));
+        self.call(format!("{id}: {line}"));
+        Ok(())
+    }
+
+    async fn start(&self, id: &str) -> Result<(), StartError> {
+        let call = format!("start {id}");
+        self.call(call.clone());
+        if !self.finish(&call).await {
+            return Err(StartError::Problems(vec![Problem::EulaNotAccepted]));
+        }
+        self.turn_on(id);
+        Ok(())
+    }
+
+    async fn stop(&self, id: &str) -> Result<()> {
+        let call = format!("stop {id}");
+        self.call(call.clone());
+        let since = self.clock.now();
+        self.set(
+            id,
+            RunState::Stopping {
+                since,
+                overdue: false,
+            },
+        );
+        self.finish(&call).await;
+        self.set(id, RunState::Stopped);
+        Ok(())
+    }
+
+    async fn restart(&self, id: &str) -> Result<(), StartError> {
+        let call = format!("restart {id}");
+        self.call(call.clone());
+        if self.state(id).borrow().run.is_some() {
+            let since = self.clock.now();
+            self.set(
+                id,
+                RunState::Stopping {
+                    since,
+                    overdue: false,
+                },
+            );
+        }
+        self.finish(&call).await;
+        self.set(id, RunState::Stopped);
+        self.call(format!("started {id}"));
+        self.turn_on(id);
+        Ok(())
+    }
+
+    async fn backup(&self, id: &str, cause: Cause) -> Result<Auto> {
+        let why = match cause {
+            Cause::Every { minutes } => format!("every {minutes}"),
+            Cause::Schedule { name } => name,
+            other => panic!("{other:?}"),
+        };
+        self.call(format!("backup {id} ({why})"));
+        if !self.finish(&format!("backup {id}")).await {
+            return Err(Error::DiskFull { need: None });
+        }
+        self.call(format!("backed up {id}"));
+        Ok(Auto::Nobody)
+    }
+}
+
+struct World {
+    _dir: TempDir,
+    paths: Paths,
+    clock: Arc<HandClock>,
+    hands: Arc<FakeHands>,
+    plans: Arc<PlanStore>,
+    settings: Arc<Mutex<AppSettings>>,
+    schedules: Arc<Schedules>,
+    told: Mutex<broadcast::Receiver<Told>>,
+    work: JoinHandle<()>,
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        self.work.abort();
+    }
+}
+
+impl World {
+    /// With the servers `a` and `b`, both off, on Sunday 27 December at 05:58.
+    async fn new() -> World {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let clock = Arc::new(HandClock::new(Zone::Seoul));
+        *clock.now.lock().unwrap() = clock.at((2026, 12, 27), (5, 58, 0));
+        let servers = ["a", "b"].map(String::from);
+        let off = || watch::Sender::new(RunSnapshot::STOPPED);
+        let hands = Arc::new(FakeHands {
+            clock: clock.clone(),
+            states: Mutex::new(servers.iter().map(|id| (id.clone(), off())).collect()),
+            servers: Mutex::new(servers.to_vec()),
+            calls: Mutex::default(),
+            held: Mutex::default(),
+            failing: Mutex::default(),
+        });
+        let plans = Arc::new(PlanStore::open(&paths));
+        let settings = Arc::new(Mutex::new(Store::open(&paths).unwrap().settings()));
+        let read = settings.clone();
+        let schedules = Schedules::new(
+            plans.clone(),
+            hands.clone(),
+            clock.clone(),
+            Arc::new(move || read.lock().unwrap().clone()),
+        );
+        let world = World {
+            _dir: dir,
+            paths,
+            clock,
+            hands,
+            plans,
+            settings,
+            told: Mutex::new(schedules.told()),
+            work: tokio::spawn(schedules.clone().work()),
+            schedules,
+        };
+        settle().await;
+        world
+    }
+
+    fn put(&self, server: &str, one: Schedule) {
+        self.plans
+            .change(server, |plans| {
+                plans.schedules.retain(|old| old.id != one.id);
+                plans.schedules.push(one);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn edit(&self, server: &str, id: &str, edit: impl FnOnce(&mut Schedule)) {
+        self.plans
+            .change(server, |plans| {
+                edit(plans.schedules.iter_mut().find(|one| one.id == id).unwrap());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn delete(&self, server: &str, id: &str) {
+        self.plans
+            .change(server, |plans| {
+                plans.schedules.retain(|one| one.id != id);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    async fn go_to(&self, hour: u8, minute: u8, second: u8) {
+        // What was written before is known by then.
+        settle().await;
+        self.jump_to(hour, minute, second).await;
+    }
+
+    /// Like `go_to`, but before anyone could look at what was written.
+    async fn jump_to(&self, hour: u8, minute: u8, second: u8) {
+        let at = self.clock.at((2026, 12, 27), (hour, minute, second));
+        *self.clock.now.lock().unwrap() = at;
+        settle().await;
+    }
+
+    async fn pass(&self, seconds: u64) {
+        *self.clock.now.lock().unwrap() += Duration::from_secs(seconds);
+        settle().await;
+    }
+
+    fn hold(&self, call: &str) {
+        self.hands.held.lock().unwrap().insert(call.to_string());
+    }
+
+    async fn let_go(&self, call: &str) {
+        self.hands.held.lock().unwrap().remove(call);
+        settle().await;
+    }
+
+    /// What was asked for since the last time, without when.
+    fn calls(&self) -> Vec<String> {
+        let calls = std::mem::take(&mut *self.hands.calls.lock().unwrap());
+        calls.into_iter().map(|(_, call)| call).collect()
+    }
+
+    fn last(&self, server: &str, id: &str) -> Option<LastRun> {
+        let plans = self.plans.get(server).unwrap();
+        plans.schedules.into_iter().find(|one| one.id == id)?.last
+    }
+
+    fn result(&self, server: &str, id: &str) -> Option<RunResult> {
+        self.last(server, id).map(|last| last.result)
+    }
+
+    fn told(&self) -> Vec<Told> {
+        let mut told = self.told.lock().unwrap();
+        std::iter::from_fn(|| told.try_recv().ok()).collect()
+    }
+
+    fn running(&self) -> Vec<Running> {
+        self.schedules.running().borrow().clone()
+    }
+}
+
+/// Lets all that can happen at this time of the clock happen.
+async fn settle() {
+    tokio::time::sleep(Duration::from_secs(25)).await;
+}
+
+fn say(text: &str) -> Step {
+    Step::Say {
+        text: text.to_string(),
+    }
+}
+
+fn command(text: &str) -> Step {
+    Step::Command {
+        text: text.to_string(),
+    }
+}
+
+fn power(action: Power) -> Step {
+    Step::Power { action }
+}
+
+/// At six each day, while the server is on.
+fn at_six(id: &str, steps: Vec<Step>) -> Schedule {
+    Schedule {
+        id: id.to_string(),
+        name: format!("이름 {id}"),
+        on: true,
+        when: daily(6, 0),
+        steps,
+        only_running: true,
+        last: None,
+    }
+}
+
+fn restart_in_five() -> Schedule {
+    at_six(
+        "r",
+        vec![
+            say("곧 다시 시작"),
+            Step::Wait { seconds: 300 },
+            power(Power::Restart),
+        ],
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn steps_go_one_after_the_other() {
+    let w = World::new().await;
+    w.hands.turn_on("a");
+    w.put("a", restart_in_five());
+    w.go_to(5, 59, 59).await;
+    assert_eq!(w.calls(), [""; 0]);
+    let six = w.clock.at((2026, 12, 27), (6, 0, 0));
+    assert_eq!(w.schedules.next_of("a", "r"), Some(six));
+    assert!(w.schedules.due_within(Duration::from_secs(1)));
+    assert!(!w.schedules.due_within(Duration::ZERO));
+
+    w.go_to(6, 0, 0).await;
+    let until = six + Duration::from_secs(300);
+    assert_eq!(
+        w.running(),
+        [Running {
+            server_id: "a".to_string(),
+            schedule_id: "r".to_string(),
+            step: 1,
+            until: Some(until),
+        }]
+    );
+    w.go_to(6, 4, 59).await;
+    w.hold("restart a");
+    w.go_to(6, 5, 0).await;
+    assert_eq!(w.running()[0].step, 2);
+    assert_eq!(w.result("a", "r"), None);
+    w.let_go("restart a").await;
+
+    let calls = std::mem::take(&mut *w.hands.calls.lock().unwrap());
+    let calls: Vec<_> = calls
+        .iter()
+        .map(|(at, call)| (*at, call.as_str()))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            (six, "a: say 곧 다시 시작"),
+            (until, "restart a"),
+            (until, "started a")
+        ]
+    );
+    assert_eq!(w.running(), []);
+    assert_eq!(
+        w.last("a", "r"),
+        Some(LastRun {
+            at: six,
+            result: RunResult::Done
+        })
+    );
+    let tomorrow = six + Duration::from_secs(24 * HOUR);
+    assert_eq!(w.schedules.next_of("a", "r"), Some(tomorrow));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_step_ends_the_rest_and_is_told() {
+    let w = World::new().await;
+    w.hands.turn_on("a");
+    let steps = vec![say("백업"), Step::Backup, power(Power::Stop)];
+    w.put("a", at_six("x", steps));
+    let mut start = at_six("s", vec![power(Power::Start)]);
+    start.only_running = false;
+    w.put("b", start);
+    let failing = ["backup a", "start b"].map(String::from);
+    w.hands.failing.lock().unwrap().extend(failing);
+    w.go_to(6, 0, 0).await;
+    let mut calls = w.calls();
+    calls.sort();
+    assert_eq!(calls, ["a: say 백업", "backup a (이름 x)", "start b"]);
+    let failed = |step, kind: &str| {
+        Some(RunResult::Failed {
+            step,
+            kind: kind.to_string(),
+        })
+    };
+    assert_eq!(w.result("a", "x"), failed(1, "DiskFull"));
+    assert_eq!(w.result("b", "s"), failed(0, "EulaNotAccepted"));
+    let told = w.told();
+    for (server, schedule) in [("a", "x"), ("b", "s")] {
+        assert!(told.contains(&Told::Failed {
+            server_id: server.to_string(),
+            schedule_id: schedule.to_string(),
+        }));
+    }
+    assert_eq!(told.len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_is_off_is_skipped_only_if_wanted() {
+    let w = World::new().await;
+    w.put("a", at_six("skips", vec![power(Power::Restart)]));
+    let mut anyway = at_six("starts", vec![power(Power::Restart), say("켜짐")]);
+    anyway.only_running = false;
+    w.put("b", anyway);
+    let mut says = at_six("says", vec![say("아무도 없음"), power(Power::Start)]);
+    says.only_running = false;
+    says.when = daily(7, 0);
+    w.put("a", says);
+    w.go_to(6, 0, 0).await;
+    assert_eq!(w.calls(), ["restart b", "started b", "b: say 켜짐"]);
+    assert_eq!(w.result("a", "skips"), Some(RunResult::SkippedOff));
+    assert_eq!(w.result("b", "starts"), Some(RunResult::Done));
+    // Run by hand it is skipped as well.
+    w.schedules.run_now("a", "skips").unwrap();
+    settle().await;
+    assert_eq!(w.calls(), [""; 0]);
+    // A message to a server that is off ends it.
+    w.go_to(7, 0, 0).await;
+    assert_eq!(w.calls(), [""; 0]);
+    assert_eq!(w.result("a", "says"), Some(RunResult::Stopped));
+    assert_eq!(w.told(), []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_or_a_stop_that_is_not_needed_is_passed_over() {
+    let w = World::new().await;
+    let steps = vec![
+        power(Power::Stop),
+        power(Power::Start),
+        power(Power::Start),
+        say("켜짐"),
+    ];
+    let mut one = at_six("x", steps);
+    one.only_running = false;
+    w.put("a", one);
+    w.go_to(6, 0, 0).await;
+    assert_eq!(w.calls(), ["start a", "a: say 켜짐"]);
+    assert_eq!(w.result("a", "x"), Some(RunResult::Done));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_the_user_stops_meanwhile_is_not_started_again() {
+    let w = World::new().await;
+    w.hands.turn_on("a");
+    w.put("a", restart_in_five());
+    w.go_to(6, 0, 0).await;
+    let since = w.clock.now();
+    // One that is still stopping counts as well.
+    w.hands.set(
+        "a",
+        RunState::Stopping {
+            since,
+            overdue: false,
+        },
+    );
+    w.go_to(6, 5, 0).await;
+    w.hands.set("a", RunState::Stopped);
+    settle().await;
+    assert_eq!(w.calls(), ["a: say 곧 다시 시작"]);
+    assert_eq!(w.result("a", "r"), Some(RunResult::Stopped));
+    assert_eq!(w.told(), []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_the_schedule_stopped_itself_goes_on() {
+    let w = World::new().await;
+    w.hands.turn_on("a");
+    let steps = vec![
+        power(Power::Stop),
+        Step::Backup,
+        Step::Wait { seconds: 60 },
+        power(Power::Start),
+    ];
+    w.put("a", at_six("x", steps));
+    w.go_to(6, 0, 0).await;
+    let first = ["stop a", "backup a (이름 x)", "backed up a"];
+    assert_eq!(w.calls(), first);
+    w.pass(60).await;
+    assert_eq!(w.calls(), ["start a"]);
+    assert_eq!(w.result("a", "x"), Some(RunResult::Done));
+
+    // But not one that the user started and stopped since.
+    w.schedules.run_now("a", "x").unwrap();
+    settle().await;
+    assert_eq!(w.calls(), first);
+    w.hands.turn_on("a");
+    w.hands.set("a", RunState::Stopped);
+    w.pass(60).await;
+    assert_eq!(w.calls(), [""; 0]);
+    assert_eq!(w.result("a", "x"), Some(RunResult::Stopped));
+}
+
+#[tokio::test(start_paused = true)]
+async fn switching_off_deleting_or_stopping_ends_a_run() {
+    type End = fn(&World);
+    let ends: [End; 4] = [
+        |w| w.edit("a", "r", |one| one.on = false),
+        |w| w.delete("a", "r"),
+        |w| w.schedules.stop("a", "r"),
+        |w| w.hands.servers.lock().unwrap().retain(|id| id != "a"),
+    ];
+    for (which, end) in ends.into_iter().enumerate() {
+        let results = [Some(RunResult::Stopped), None, Some(RunResult::Stopped)];
+        // While it waits.
+        let w = World::new().await;
+        w.hands.turn_on("a");
+        w.put("a", restart_in_five());
+        w.go_to(6, 0, 0).await;
+        assert_eq!(w.calls(), ["a: say 곧 다시 시작"]);
+        end(&w);
+        w.jump_to(6, 5, 0).await;
+        assert_eq!(w.calls(), [""; 0], "{which}");
+        assert_eq!(w.running(), []);
+        if let Some(result) = results.get(which) {
+            assert_eq!(w.result("a", "r"), *result);
+        }
+
+        // While the server stops for the restart: it is not started then.
+        let w = World::new().await;
+        w.hands.turn_on("a");
+        w.put("a", at_six("r", vec![power(Power::Restart)]));
+        w.hold("restart a");
+        w.go_to(6, 0, 0).await;
+        end(&w);
+        settle().await;
+        w.let_go("restart a").await;
+        assert_eq!(w.calls(), ["restart a"], "{which}");
+        assert_eq!(w.told(), []);
+
+        // While it waits for its turn.
+        let w = World::new().await;
+        w.hands.turn_on("a");
+        w.put("a", at_six("b", vec![Step::Backup]));
+        w.put("a", at_six("r", vec![power(Power::Restart)]));
+        w.hold("backup a");
+        w.go_to(6, 0, 0).await;
+        assert_eq!(w.running().len(), 2);
+        end(&w);
+        w.let_go("backup a").await;
+        assert_eq!(w.calls(), ["backup a (이름 b)", "backed up a"], "{which}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_backup_that_goes_on_after_a_stop_still_holds_up_a_restart() {
+    let w = World::new().await;
+    w.hands.turn_on("a");
+    w.put("a", at_six("b", vec![Step::Backup, power(Power::Stop)]));
+    w.hold("backup a");
+    w.go_to(6, 0, 0).await;
+    w.schedules.stop("a", "b");
+    settle().await;
+    assert_eq!(w.result("a", "b"), Some(RunResult::Stopped));
+    w.put("a", at_six("r", vec![power(Power::Restart)]));
+    w.schedules.run_now("a", "r").unwrap();
+    settle().await;
+    assert_eq!(w.calls(), ["backup a (이름 b)"]);
+    w.let_go("backup a").await;
+    assert_eq!(w.calls(), ["backed up a", "restart a", "started a"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn editing_counts_from_the_next_time() {
+    let w = World::new().await;
+    w.hands.turn_on("a");
+    w.put("a", restart_in_five());
+    w.go_to(6, 0, 0).await;
+    // The run goes on as it was, whatever is edited.
+    w.edit("a", "r", |one| {
+        one.steps = vec![say("새 글")];
+        one.when = daily(6, 3);
+    });
+    w.go_to(6, 3, 0).await;
+    w.go_to(6, 5, 0).await;
+    assert_eq!(w.calls(), ["a: say 곧 다시 시작", "restart a", "started a"]);
+    let next = w.clock.at((2026, 12, 28), (6, 3, 0));
+    assert_eq!(w.schedules.next_of("a", "r"), Some(next));
+    // A time that is over when it is set is not made up for.
+    w.edit("a", "r", |one| one.when = daily(6, 4));
+    settle().await;
+    assert_eq!(w.calls(), [""; 0]);
+    w.edit("a", "r", |one| one.when = daily(6, 10));
+    w.go_to(6, 10, 0).await;
+    assert_eq!(w.calls(), ["a: say 새 글"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_that_is_off_can_be_run_by_hand() {
+    let w = World::new().await;
+    w.hands.turn_on("a");
+    let mut one = at_six(
+        "x",
+        vec![say("하나"), Step::Wait { seconds: 60 }, say("둘")],
+    );
+    one.on = false;
+    w.put("a", one);
+    assert_eq!(w.schedules.next_of("a", "x"), None);
+    w.go_to(6, 0, 0).await;
+    assert_eq!(w.calls(), [""; 0]);
+    w.schedules.run_now("a", "x").unwrap();
+    w.schedules.run_now("a", "x").unwrap();
+    settle().await;
+    w.pass(60).await;
+    assert_eq!(w.calls(), ["a: say 하나", "a: say 둘"]);
+    // One that is stopped before it began does nothing.
+    w.schedules.run_now("a", "x").unwrap();
+    w.schedules.stop("a", "x");
+    settle().await;
+    assert_eq!(w.calls(), [""; 0]);
+
+    w.edit("a", "x", |one| one.steps.clear());
+    assert!(matches!(
+        w.schedules.run_now("a", "x"),
+        Err(Error::BadSchedule(_))
+    ));
+    assert!(matches!(
+        w.schedules.run_now("c", "x"),
+        Err(Error::UnknownServer(_))
+    ));
+}
+
+fn every(id: &str, minutes: u32) -> Schedule {
+    Schedule {
+        when: When::Every { minutes },
+        ..at_six(id, vec![Step::Backup])
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn six_minutes_late_is_missed_but_the_automatic_backup_runs_once() {
+    let w = World::new().await;
+    w.hands.turn_on("a");
+    w.plans
+        .change("a", |plans| {
+            plans.set_auto_backup(Some(When::Every { minutes: 180 }));
+            Ok(())
+        })
+        .unwrap();
+    w.put("a", at_six("late", vec![say("늦음")]));
+    let mut in_time = at_six("in time", vec![say("맞음")]);
+    in_time.when = daily(14, 5);
+    w.put("a", in_time);
+    let mut waits = restart_in_five();
+    waits.when = daily(5, 59);
+    w.put("a", waits);
+    w.go_to(5, 59, 0).await;
+    assert_eq!(w.calls(), ["a: say 곧 다시 시작"]);
+
+    // Asleep for eight hours, in the middle of a wait.
+    w.go_to(14, 10, 0).await;
+    let mut calls = w.calls();
+    calls.sort();
+    assert_eq!(
+        calls,
+        ["a: say 맞음", "backed up a", "backup a (every 180)"]
+    );
+    assert_eq!(w.result("a", "late"), Some(RunResult::Missed));
+    assert_eq!(w.result("a", "r"), Some(RunResult::Missed));
+    assert_eq!(w.result("a", AUTO_BACKUP), Some(RunResult::SkippedNobody));
+    assert_eq!(w.told(), []);
+    let next = w.clock.at((2026, 12, 27), (15, 0, 0));
+    assert_eq!(w.schedules.next_of("a", AUTO_BACKUP), Some(next));
+
+    // Five minutes are not too late, six are.
+    w.edit("a", "late", |one| one.when = daily(14, 20));
+    w.go_to(14, 25, 0).await;
+    assert_eq!(w.calls(), ["a: say 늦음"]);
+    w.edit("a", "late", |one| one.when = daily(14, 30));
+    w.go_to(14, 36, 0).await;
+    assert_eq!(w.calls(), [""; 0]);
+    assert_eq!(w.result("a", "late"), Some(RunResult::Missed));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_that_sleep_held_up_is_missed() {
+    let w = World::new().await;
+    w.hands.turn_on("a");
+    w.put("a", at_six("x", vec![Step::Backup, power(Power::Restart)]));
+    w.hold("backup a");
+    w.go_to(6, 0, 0).await;
+    w.go_to(14, 0, 0).await;
+    w.let_go("backup a").await;
+    assert_eq!(w.calls(), ["backup a (이름 x)", "backed up a"]);
+    assert_eq!(w.result("a", "x"), Some(RunResult::Missed));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clock_set_back_does_not_repeat() {
+    let w = World::new().await;
+    w.hands.turn_on("a");
+    w.put("a", at_six("x", vec![say("여섯 시")]));
+    w.go_to(6, 1, 0).await;
+    assert_eq!(w.calls(), ["a: say 여섯 시"]);
+    w.go_to(5, 59, 0).await;
+    w.go_to(6, 1, 0).await;
+    assert_eq!(w.calls(), [""; 0]);
+
+    // One that was far ahead does not put all off until then.
+    *w.clock.now.lock().unwrap() = w.clock.at((2027, 12, 27), (12, 0, 0));
+    settle().await;
+    *w.clock.now.lock().unwrap() = w.clock.at((2026, 12, 28), (5, 0, 0));
+    settle().await;
+    let next = w.clock.at((2026, 12, 28), (6, 0, 0));
+    assert_eq!(w.schedules.next_of("a", "x"), Some(next));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clock_set_back_makes_no_wait_longer() {
+    let w = World::new().await;
+    w.hands.turn_on("a");
+    w.put("a", restart_in_five());
+    w.go_to(6, 0, 0).await;
+    w.go_to(6, 2, 0).await;
+    w.go_to(5, 32, 0).await;
+    w.calls();
+    w.pass(179).await;
+    assert_eq!(w.calls(), [""; 0]);
+    w.pass(1).await;
+    assert_eq!(w.calls(), ["restart a", "started a"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_still_going_is_not_started_twice() {
+    let w = World::new().await;
+    w.hands.turn_on("a");
+    w.put("a", every("x", 15));
+    w.hold("backup a");
+    w.go_to(6, 0, 0).await;
+    w.go_to(6, 4, 0).await;
+    w.go_to(6, 15, 0).await;
+    assert_eq!(w.calls(), ["backup a (이름 x)"]);
+    assert_eq!(w.running().len(), 1);
+    w.let_go("backup a").await;
+    assert_eq!(w.calls(), ["backed up a"]);
+    w.go_to(6, 30, 0).await;
+    assert_eq!(w.calls(), ["backup a (이름 x)", "backed up a"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn at_the_same_time_backup_goes_first_and_start_last() {
+    let w = World::new().await;
+    w.hands.turn_on("a");
+    // The other way round than they are to go.
+    w.put("a", at_six("start", vec![power(Power::Start)]));
+    w.edit("a", "start", |one| one.only_running = false);
+    w.put("a", at_six("stop", vec![power(Power::Stop)]));
+    w.put("a", at_six("command", vec![command("weather clear")]));
+    w.put("a", at_six("say", vec![say("안녕")]));
+    w.put("a", at_six("backup", vec![Step::Backup]));
+    w.go_to(6, 0, 0).await;
+    let calls = w.calls();
+    let place = |call: &str| {
+        let found = calls.iter().position(|one| one == call);
+        found.unwrap_or_else(|| panic!("{call} in {calls:?}"))
+    };
+    assert_eq!(calls.len(), 6);
+    assert!(place("backup a (이름 backup)") < place("backed up a"));
+    assert!(place("backed up a") < place("a: weather clear"));
+    assert!(place("a: say 안녕") < place("stop a"));
+    assert!(place("a: weather clear") < place("stop a"));
+    assert!(place("stop a") < place("start a"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_waits_until_the_restart_of_another_schedule_is_over() {
+    let w = World::new().await;
+    w.hands.turn_on("a");
+    w.put("a", at_six("r", vec![power(Power::Restart)]));
+    let mut later = at_six("later", vec![say("다시 켜짐")]);
+    later.when = daily(6, 1);
+    w.put("a", later);
+    w.hold("restart a");
+    w.go_to(6, 0, 0).await;
+    w.go_to(6, 1, 0).await;
+    assert_eq!(w.calls(), ["restart a"]);
+    w.let_go("restart a").await;
+    assert_eq!(w.calls(), ["started a", "a: say 다시 켜짐"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_does_not_hold_up_another_schedule() {
+    let w = World::new().await;
+    w.hands.turn_on("a");
+    w.put("a", restart_in_five());
+    let mut other = at_six("x", vec![Step::Backup, command("list")]);
+    other.when = daily(6, 1);
+    w.put("a", other);
+    w.go_to(6, 1, 0).await;
+    w.calls();
+    // Both came at once, and the wait still goes on.
+    assert_eq!(w.running().len(), 1);
+    assert_eq!(w.result("a", "x"), Some(RunResult::Done));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_whose_plans_cannot_be_read_does_not_stop_the_others() {
+    let w = World::new().await;
+    w.hands.turn_on("a");
+    w.hands.turn_on("b");
+    w.put("b", at_six("x", vec![say("b")]));
+    w.put("a", at_six("x", vec![say("a")]));
+    settle().await;
+    let file = w.paths.state.join("plans").join("a.json");
+    let good = fs::read(&file).unwrap();
+    fs::write(&file, "{").unwrap();
+    // Something was written, so that they are read again.
+    w.edit("b", "x", |one| one.name = "새 이름".to_string());
+    w.go_to(6, 0, 0).await;
+    assert_eq!(w.calls(), ["b: say b"]);
+    assert!(w.schedules.run_now("a", "x").is_err());
+    assert_eq!(fs::read(&file).unwrap(), b"{");
+    // Once it can be read again it goes on.
+    fs::write(&file, good).unwrap();
+    w.go_to(6, 2, 0).await;
+    assert_eq!(w.calls(), ["a: say a"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_app_stays_for_a_schedule_that_may_do_something() {
+    let w = World::new().await;
+    assert!(!w.schedules.keeps_app());
+    w.put("a", at_six("x", vec![say("a")]));
+    assert!(!w.schedules.keeps_app());
+    w.hands.turn_on("b");
+    assert!(!w.schedules.keeps_app());
+    w.hands.turn_on("a");
+    assert!(w.schedules.keeps_app());
+    w.hands.set("a", RunState::Stopped);
+    w.edit("a", "x", |one| one.only_running = false);
+    assert!(w.schedules.keeps_app());
+    w.edit("a", "x", |one| {
+        one.only_running = true;
+        one.steps = vec![power(Power::Restart)];
+    });
+    assert!(w.schedules.keeps_app());
+    w.edit("a", "x", |one| one.steps = vec![power(Power::Stop)]);
+    assert!(!w.schedules.keeps_app());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_crash_is_answered_after_ten_seconds_and_three_times_at_most() {
+    let w = World::new().await;
+    let revive = |on| w.settings.lock().unwrap().restart_after_crash = on;
+    // Not unless the user wants it.
+    assert!(!w.settings.lock().unwrap().restart_after_crash);
+    w.hands.turn_on("a");
+    settle().await;
+    w.hands.crash("a");
+    settle().await;
+    w.pass(11 * 60).await;
+    assert_eq!(w.calls(), [""; 0]);
+    revive(true);
+
+    for _ in 0..2 {
+        w.hands.turn_on("a");
+        settle().await;
+        w.hands.crash("a");
+        settle().await;
+        w.pass(9).await;
+        assert_eq!(w.calls(), [""; 0]);
+        w.pass(1).await;
+        assert_eq!(w.calls(), ["start a"]);
+    }
+    assert_eq!(w.told(), []);
+    // The third within ten minutes.
+    w.hands.crash("a");
+    settle().await;
+    w.pass(10).await;
+    w.pass(60).await;
+    assert_eq!(w.calls(), [""; 0]);
+    let server_id = "a".to_string();
+    assert_eq!(w.told(), [Told::CrashLoop { server_id }]);
+
+    // Later it is answered again.
+    w.pass(11 * 60).await;
+    w.hands.turn_on("a");
+    settle().await;
+    w.hands.crash("a");
+    settle().await;
+    w.pass(10).await;
+    assert_eq!(w.calls(), ["start a"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_crash_is_not_answered_against_the_user() {
+    let w = World::new().await;
+    w.settings.lock().unwrap().restart_after_crash = true;
+    let crash = async || {
+        w.hands.turn_on("a");
+        settle().await;
+        w.hands.crash("a");
+        settle().await;
+    };
+    // One that never came up.
+    let since = w.clock.now();
+    w.hands.set("a", RunState::Starting { since });
+    settle().await;
+    w.hands.crash("a");
+    settle().await;
+    w.pass(11 * 60).await;
+    // One that failed to stop in order.
+    w.hands.turn_on("a");
+    settle().await;
+    w.hands.set(
+        "a",
+        RunState::Stopping {
+            since,
+            overdue: false,
+        },
+    );
+    settle().await;
+    w.hands.crash("a");
+    settle().await;
+    w.pass(11 * 60).await;
+    // The user was faster, and then stopped it.
+    crash().await;
+    w.hands.turn_on("a");
+    w.hands.set("a", RunState::Stopped);
+    w.pass(11 * 60).await;
+    // Switched off meanwhile.
+    crash().await;
+    w.settings.lock().unwrap().restart_after_crash = false;
+    w.pass(11 * 60).await;
+    // Taken off the list meanwhile.
+    w.settings.lock().unwrap().restart_after_crash = true;
+    crash().await;
+    w.hands.servers.lock().unwrap().retain(|id| id != "a");
+    w.pass(11 * 60).await;
+    assert_eq!(w.calls(), [""; 0]);
+    assert_eq!(w.told(), []);
+}
