@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::fs::DirEntry;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -16,6 +17,7 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 use super::moment::{Moment, reached};
+use super::place::BadPlace;
 use crate::files::handles::failed;
 use crate::http::long_path;
 use crate::store::persist;
@@ -98,22 +100,26 @@ pub(super) struct Found {
     pub(super) unfinished: Vec<(PathBuf, u64)>,
 }
 
-/// Looks through the folder `dir` of the pieces. What is not the app's is not told.
+/// Looks through the folder `dir` of the pieces. What is not the app's is not told,
+/// and no folder is looked into but those the app makes there.
 pub(super) fn look(dir: &Path) -> Result<Found> {
     let mut found = Found::default();
-    for (folder, _) in entries(dir)? {
-        // A file among the folders is none of the app's.
-        if !folder.is_dir() {
+    for entry in listed(dir)? {
+        let shard = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let is_shard = shard.len() == 2 && shard.bytes().all(|byte| byte.is_ascii_hexdigit());
+        // A link is none, wherever it leads to.
+        let is_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if !is_shard || !is_folder {
             continue;
         }
-        for (path, bytes) in entries(&folder)? {
+        for (path, bytes) in entries(&entry.path())? {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            match PieceId::parse(&name) {
+            match PieceId::parse(&name.to_ascii_lowercase()) {
                 // Elsewhere it would never be looked for.
-                Some(id) if path == path_of(dir, id) => {
+                Some(id) if id.to_string().starts_with(&shard) => {
                     found.pieces.push(PieceFile { id, path, bytes });
                 }
-                None if name.starts_with(UNFINISHED) => found.unfinished.push((path, bytes)),
+                None if is_unfinished(&name) => found.unfinished.push((path, bytes)),
                 _ => {}
             }
         }
@@ -121,21 +127,41 @@ pub(super) fn look(dir: &Path) -> Result<Found> {
     Ok(found)
 }
 
-/// What is in `folder`, with the sizes; nothing if it is not there.
+/// Whether a file has the name of one that was still written to: just what
+/// `tempfile` makes, so that nothing of the user passes for one.
+pub(super) fn is_unfinished(name: &str) -> bool {
+    name.strip_prefix(UNFINISHED).is_some_and(|random| {
+        random.len() == 6 && random.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
+}
+
+/// What is in `folder`, with the sizes; nothing if it is not there. A link is
+/// refused.
 pub(super) fn entries(folder: &Path) -> Result<Vec<(PathBuf, u64)>> {
-    let unreadable = |error| failed(folder, error);
-    let entries = match std::fs::read_dir(folder) {
-        Ok(entries) => entries,
+    let sized = |entry: DirEntry| Ok((entry.path(), entry.metadata()?.len()));
+    listed(folder)?
+        .into_iter()
+        .map(|entry| sized(entry).map_err(|error| failed(folder, error)))
+        .collect()
+}
+
+fn listed(folder: &Path) -> Result<Vec<DirEntry>> {
+    refuse_link(folder)?;
+    match std::fs::read_dir(folder) {
+        Ok(entries) => entries.collect::<io::Result<_>>(),
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(unreadable(error)),
-    };
-    entries
-        .map(|entry| {
-            let entry = entry?;
-            Ok((entry.path(), entry.metadata()?.len()))
-        })
-        .collect::<io::Result<_>>()
-        .map_err(unreadable)
+        Err(error) => Err(error),
+    }
+    .map_err(|error| failed(folder, error))
+}
+
+/// Fails if a link is at `folder`, which is the app's own: what it leads to is not,
+/// and things are deleted there.
+pub(super) fn refuse_link(folder: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(folder) {
+        Ok(meta) if meta.is_symlink() => Err(Error::BackupPlace(BadPlace::Link)),
+        _ => Ok(()),
+    }
 }
 
 fn path_of(dir: &Path, id: PieceId) -> PathBuf {
@@ -315,11 +341,11 @@ impl Writer {
 }
 
 /// Makes `folder` unless it is there. The one it is in is not made: on a drive that
-/// was unplugged none is.
+/// was unplugged none is. A link that is there is refused.
 pub(super) fn make_folder(folder: &Path) -> Result<()> {
     match std::fs::create_dir(folder) {
         Err(error) if error.kind() != ErrorKind::AlreadyExists => Err(unwritten(folder, error)),
-        _ => Ok(()),
+        _ => refuse_link(folder),
     }
 }
 

@@ -2,6 +2,7 @@
 
 mod backup;
 
+use std::cell::RefCell;
 use std::fs::{self, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
@@ -9,8 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use mcsm_core::Error;
+use mcsm_core::backup::auto::Made;
 use mcsm_core::backup::keep::{Weighed, over_limit, too_old};
-use mcsm_core::backup::place::Home;
+use mcsm_core::backup::moment::{self, Moment};
+use mcsm_core::backup::place::{BadPlace, Home};
 use mcsm_core::backup::{Cause, PieceId, Progress, world};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -299,6 +302,22 @@ fn two_backups_of_one_moment_are_two() {
     assert_holds(&home, &two, &world.now(&["world"]));
     let listed = home.auto_listing().unwrap().backups;
     assert_eq!([&listed[0].id, &listed[1].id], [&two, &one]);
+
+    // The number of one that is gone is not given to a later one, which would pass
+    // for the older then.
+    home.delete_auto(&one).unwrap();
+    let three = world.back_up(&home, day(0)).info.id;
+    let listed = home.auto_listing().unwrap().backups;
+    assert_eq!([&listed[0].id, &listed[1].id], [&three, &two]);
+
+    // Nor does it look for one for ever.
+    let (moment, _) = three.split_once('-').unwrap();
+    let last = home.dir().join("auto").join("lists");
+    fs::write(last.join(format!("{moment}-{}.keep", u64::MAX)), "").unwrap();
+    assert!(matches!(
+        world.try_back_up(&home, day(0)),
+        Err(Error::Exists { .. })
+    ));
 }
 
 fn list_file(home: &Home, id: &str) -> std::path::PathBuf {
@@ -697,9 +716,299 @@ fn a_list_that_points_outside_is_refused() {
     ] {
         refused(from, to);
     }
+    // Windows counts the length of a name in units of UTF-16.
+    fs::write(&list, &whole).unwrap();
+    let fits = format!("world/{}{}", "가".repeat(253), "🌲");
+    forge(&list, "world/target", &fits);
+    home.auto_contents(&id).unwrap();
+    refused("world/target", &format!("{fits}a"));
     let piece = PieceId::of(b"x").to_string();
     refused(&piece, "../../../../secret");
     refused(&piece, &piece.to_uppercase());
+}
+
+#[test]
+fn a_list_whose_paths_cannot_be_together_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    world.write("world/target", b"x");
+    let home = world.home();
+    let id = world.back_up(&home, day(0)).info.id;
+    let list = list_file(&home, &id);
+    let whole = fs::read(&list).unwrap();
+    for more in ["world/target", "world/TARGET", "world/target/in"] {
+        fs::write(&list, &whole).unwrap();
+        let dirs = format!(r#""dirs":["world","{more}"]"#);
+        forge(&list, r#""dirs":["world"]"#, &dirs);
+        assert!(
+            matches!(home.auto_contents(&id), Err(Error::BackupDamaged(_))),
+            "{more}"
+        );
+    }
+}
+
+#[test]
+fn sweeping_stays_among_the_pieces() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    world.write("world/level.dat", b"level");
+    let home = world.home();
+    let id = world.back_up(&home, day(0)).info.id;
+    let pieces = home.dir().join("auto").join("pieces");
+    let used = used_pieces(&home).remove(0);
+    let [first, second] = {
+        let free = (0..=255u8).map(|number| format!("{number:02x}"));
+        let mut free = free.filter(|name| !used.starts_with(name.as_str()));
+        [free.next().unwrap(), free.next().unwrap()]
+    };
+    let piece = |shard: &str| format!("{shard}{}", "0".repeat(62));
+
+    // Folders that others made, or that lead elsewhere.
+    let elsewhere = dir.path().join("elsewhere");
+    let others = pieces.join("others");
+    let mut kept = Vec::new();
+    for folder in [&elsewhere, &others] {
+        fs::create_dir(folder).unwrap();
+        for name in [".tmpAbC123", &piece(&first)] {
+            kept.push(folder.join(name));
+        }
+    }
+    junction(&pieces.join(&first), &elsewhere);
+    let shard = pieces.join(&second);
+    fs::create_dir(&shard).unwrap();
+    // And files among the pieces that only begin like the app's.
+    for name in [".tmp", ".tmp-notes", ".tmpAbC1234", ".tmpAbC123.txt"] {
+        kept.push(shard.join(name));
+    }
+    let gone = [shard.join(".tmpAbC123"), shard.join(piece(&second))];
+    for path in kept.iter().chain(&gone) {
+        fs::write(path, "12345").unwrap();
+    }
+
+    assert_eq!(home.sweep().unwrap(), 10);
+    assert!(gone.iter().all(|path| !path.exists()));
+    for path in &kept {
+        assert_eq!(fs::read(path).unwrap(), b"12345", "{path:?}");
+    }
+    assert_holds(&home, &id, &world.now(&["world"]));
+}
+
+#[test]
+fn a_store_that_is_reached_through_a_link_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    world.write("world/level.dat", b"level");
+    let home = world.home();
+    let id = world.back_up(&home, day(0)).info.id;
+    let auto = home.dir().join("auto");
+    let linked =
+        |result: mcsm_core::Result<()>| matches!(result, Err(Error::BackupPlace(BadPlace::Link)));
+    for folder in [auto.clone(), auto.join("lists"), auto.join("pieces")] {
+        let aside = dir.path().join("aside");
+        fs::rename(&folder, &aside).unwrap();
+        junction(&folder, &aside);
+        assert!(linked(home.sweep().map(drop)), "{folder:?}");
+        assert!(linked(home.auto_listing().map(drop)), "{folder:?}");
+        assert!(linked(home.auto_contents(&id).map(drop)), "{folder:?}");
+        assert!(linked(home.keep_auto(&id, true)), "{folder:?}");
+        assert!(linked(home.delete_auto(&id)), "{folder:?}");
+        let made = world.try_back_up(&home, day(1)).map(drop);
+        assert!(linked(made), "{folder:?}");
+        fs::remove_dir(&folder).unwrap();
+        fs::rename(&aside, &folder).unwrap();
+    }
+    assert_holds(&home, &id, &world.now(&["world"]));
+    assert_eq!(home.auto_listing().unwrap().backups.len(), 1);
+}
+
+#[test]
+fn a_list_counts_however_its_name_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    let home = world.home();
+    world.write("world/level.dat", b"one");
+    let expected = world.now(&["world"]);
+    let id = world.back_up(&home, day(0)).info.id;
+    home.keep_auto(&id, true).unwrap();
+    world.write("world/level.dat", b"two");
+    let other = world.back_up(&home, day(1)).info.id;
+
+    let lists = home.dir().join("auto").join("lists");
+    for ending in ["json", "keep"] {
+        let from = lists.join(format!("{id}.{ending}"));
+        fs::rename(from, lists.join(format!("{id}.{}", ending.to_uppercase()))).unwrap();
+    }
+    home.delete_auto(&other).unwrap();
+    assert!(home.sweep().unwrap() > 0);
+    let listed = home.auto_listing().unwrap().backups;
+    assert_eq!((listed.len(), listed[0].kept), (1, true));
+    assert_holds(&home, &id, &expected);
+
+    // One that begins like a file of ours without a name is a list all the same.
+    fs::rename(
+        lists.join(format!("{id}.JSON")),
+        lists.join(".tmpAbC123.json"),
+    )
+    .unwrap();
+    home.sweep().unwrap();
+    assert_holds(&home, ".tmpAbC123", &expected);
+}
+
+#[test]
+fn what_is_unknown_among_the_lists_keeps_the_pieces() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    let home = world.home();
+    world.write("world/level.dat", b"level");
+    let id = world.back_up(&home, day(0)).info.id;
+    let lists = home.dir().join("auto").join("lists");
+    // The user, or a program that keeps folders the same, renamed it.
+    for name in ["a.json.bak", ".TMPabc123", ".tmpAbC1234", "a"] {
+        fs::rename(list_file(&home, &id), lists.join(name)).unwrap();
+        assert_eq!(home.auto_listing().unwrap().unreadable, 1, "{name}");
+        assert!(home.weigh().unwrap().is_none());
+        assert_eq!(home.sweep().unwrap(), 0);
+        fs::rename(lists.join(name), list_file(&home, &id)).unwrap();
+    }
+    fs::write(lists.join(".tmpAbC123"), "left").unwrap();
+    assert_eq!(home.sweep().unwrap(), 4);
+    assert_holds(&home, &id, &world.now(&["world"]));
+}
+
+#[test]
+fn a_backup_without_the_world_of_the_settings_is_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    let home = world.home();
+    for name in ["world", "world_nether", "island"] {
+        world.write(&format!("{name}/level.dat"), name.as_bytes());
+    }
+    let id = world.back_up(&home, day(0)).info.id;
+    let expected = world.now(&["world", "world_nether", "island"]);
+
+    // It would be the newest one, and in time the only one.
+    let refused = |at: u64| {
+        let made = world.try_back_up(&home, day(at));
+        assert!(matches!(made, Err(Error::NoWorld)), "{:?}", made.err());
+        assert_eq!(home.auto_listing().unwrap().backups.len(), 1);
+    };
+    fs::remove_file(world.path("world/level.dat")).unwrap();
+    fs::create_dir(world.path("world/region")).unwrap();
+    fs::write(world.path("world/session.lock"), "x").unwrap();
+    refused(1);
+    fs::remove_dir_all(world.path("world")).unwrap();
+    refused(2);
+    assert_holds(&home, &id, &expected);
+}
+
+#[test]
+fn a_folder_that_cannot_be_looked_into_is_no_folder_without_a_world() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    world.write("world/level.dat", b"level");
+    world.write("island/level.dat", b"island");
+    let island = world.path("island");
+    let access = |change: &[&str]| {
+        let done = std::process::Command::new("icacls")
+            .arg(&island)
+            .args(change)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+    };
+    // Everyone, by the number that has the same name in every language.
+    access(&["/deny", "*S-1-1-0:(OI)(CI)(RX)"]);
+    let found = world::find(&world.server.dir, "world");
+    access(&["/remove:d", "*S-1-1-0"]);
+    assert!(matches!(found, Err(Error::Io { .. })), "{found:?}");
+    let found = world::find(&world.server.dir, "world").unwrap();
+    assert_eq!(found.folders, ["world", "island"]);
+}
+
+/// Has `change` run once, when every file has been read for the first time.
+fn back_up_while(world: &World, home: &Home, change: impl Fn() + Sync) -> Made {
+    let changed = std::sync::Once::new();
+    let on = |done: u64, total: u64| {
+        if done == total {
+            changed.call_once(&change);
+        }
+    };
+    let made = world.back_up_with(home, day(0), &on, &CancellationToken::new());
+    assert!(changed.is_completed());
+    made.unwrap()
+}
+
+/// What happens to a world, and how.
+type Change<'a> = (&'a str, &'a (dyn Fn(&World) + Sync));
+
+#[test]
+fn what_was_read_and_then_became_something_else() {
+    let moved = |from: &str, to: &str, world: &World| {
+        fs::rename(world.path(from), world.path(to)).unwrap();
+    };
+    let changes: [Change; 6] = [
+        ("a file becomes a folder", &|world| {
+            fs::remove_file(world.path("world/a")).unwrap();
+            world.write("world/a/in", b"in");
+        }),
+        ("a folder becomes a file", &|world| {
+            fs::remove_dir_all(world.path("world/data")).unwrap();
+            world.write("world/data", b"data");
+        }),
+        ("a file is renamed", &|world| {
+            moved("world/a", "world/b", world);
+        }),
+        ("a file takes the place of another", &|world| {
+            moved("world/level.dat_new", "world/level.dat", world);
+        }),
+        ("a file is written again", &|world| {
+            world.write("world/a", b"another");
+        }),
+        ("all of a folder is gone", &|world| {
+            fs::remove_dir_all(world.path("world/data")).unwrap();
+        }),
+    ];
+    for (what, change) in changes {
+        println!("{what}");
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::at(dir.path());
+        world.write("world/a", b"a");
+        world.write("world/data/x", b"x");
+        world.write("world/level.dat", b"old");
+        world.write("world/level.dat_new", b"new");
+        let home = world.home();
+        let made = back_up_while(&world, &home, || change(&world));
+        assert_holds(&home, &made.info.id, &world.now(&["world"]));
+    }
+}
+
+#[test]
+fn cancelling_at_the_last_moment_leaves_no_list() {
+    thread_local! {
+        static WHEN_STAGED: RefCell<Option<CancellationToken>> = const { RefCell::new(None) };
+    }
+    moment::watch(|reached| {
+        if reached == Moment::ListUnnamed {
+            WHEN_STAGED.with_borrow(|cancel| cancel.iter().for_each(CancellationToken::cancel));
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    // Of an empty file only the end is told.
+    world.write("world/level.dat", b"");
+    let home = world.home();
+    let cancel = CancellationToken::new();
+    let stopped = world.back_up_with(&home, day(0), &|_, _| cancel.cancel(), &cancel);
+    assert!(matches!(stopped, Err(Error::Cancelled)));
+
+    let cancel = CancellationToken::new();
+    WHEN_STAGED.set(Some(cancel.clone()));
+    let stopped = world.back_up_with(&home, day(0), &|_, _| {}, &cancel);
+    WHEN_STAGED.set(None);
+    assert!(matches!(stopped, Err(Error::Cancelled)));
+    let lists = home.dir().join("auto").join("lists");
+    assert_eq!(fs::read_dir(lists).unwrap().count(), 0);
+    world.back_up(&home, day(0));
 }
 
 fn weighed(id: &str, at: SystemTime, kept: bool, pieces: &[(&str, u64)]) -> Weighed {

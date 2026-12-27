@@ -353,6 +353,68 @@ fn a_file_that_keeps_changing_fails() {
     assert!(files_in(&manual(&home)).is_empty());
 }
 
+/// What happens to a world, and how.
+type Change<'a> = (&'a str, &'a (dyn Fn(&World) + Sync));
+
+#[test]
+fn what_was_read_and_then_became_something_else() {
+    let changes: [Change; 5] = [
+        ("a file becomes a folder", &|world| {
+            fs::remove_file(world.path("plugins/a")).unwrap();
+            world.write("plugins/a/in", b"in");
+        }),
+        ("a folder becomes a file", &|world| {
+            fs::remove_dir_all(world.path("world/data")).unwrap();
+            world.write("world/data", b"data");
+        }),
+        ("a file is renamed", &|world| {
+            fs::rename(world.path("plugins/a"), world.path("plugins/b")).unwrap();
+        }),
+        ("a file takes the place of another", &|world| {
+            let new = world.path("world/level.dat_new");
+            fs::rename(new, world.path("world/level.dat")).unwrap();
+        }),
+        ("a file is written again", &|world| {
+            world.write("world/level.dat", b"another");
+        }),
+    ];
+    for (what, change) in changes {
+        println!("{what}");
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::at(dir.path());
+        world.write("plugins/a", b"a");
+        world.write("world/data/x", b"x");
+        world.write("world/level.dat", b"old");
+        world.write("world/level.dat_new", b"new");
+        let home = world.home();
+        let changed = std::sync::Once::new();
+        // Every file has been packed, and none is read back yet.
+        let on = |done: u64, total: u64| {
+            if done * 2 == total {
+                changed.call_once(|| change(&world));
+            }
+        };
+        let made = whole_with(&world, &home, "", day(0), &on, &CancellationToken::new());
+        assert!(changed.is_completed());
+        let id = made.unwrap().info.id;
+        assert_same(&holds(&home, &id), &all_in(&world.server.dir));
+        // Other programs do not see what was forgotten either.
+        let into = dir.path().join("unpacked");
+        unpack_with_windows(&manual(&home).join(id), &into);
+        assert_unpacked(&all_in(&into), &all_in(&world.server.dir));
+    }
+}
+
+#[test]
+fn a_server_that_has_no_world_yet_is_taken_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    world.write("server.jar", b"jar");
+    let home = world.home();
+    let made = whole(&world, &home, "", day(0));
+    assert_same(&holds(&home, &made.info.id), &all_in(&world.server.dir));
+}
+
 #[test]
 fn a_log_that_grows_meanwhile_is_taken_as_far_as_it_was() {
     let dir = tempfile::tempdir().unwrap();

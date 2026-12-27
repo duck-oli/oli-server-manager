@@ -2,6 +2,7 @@
 
 use std::fs::FileType;
 use std::io::ErrorKind;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::config::world_path;
@@ -42,10 +43,19 @@ pub fn find(server_dir: &Path, level_name: &str) -> Result<Worlds> {
     for entry in std::fs::read_dir(&root).map_err(unreadable)? {
         let entry = entry.map_err(unreadable)?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(OWN_PREFIX) || !entry.path().join("level.dat").is_file() {
+        let kind = entry.file_type().map_err(unreadable)?;
+        if name.starts_with(OWN_PREFIX) || kind.is_file() {
             continue;
         }
-        if is_link(entry.file_type().map_err(unreadable)?) {
+        let level = entry.path().join("level.dat");
+        match std::fs::metadata(&level) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => continue,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            // It may well be a world, which must not be missed without a word.
+            Err(error) => return Err(failed(&level, error)),
+        }
+        if is_link(kind) {
             return Err(Error::WorldIsLink(name));
         }
         folders.push(name);
@@ -66,7 +76,7 @@ pub fn find(server_dir: &Path, level_name: &str) -> Result<Worlds> {
 }
 
 /// The place `at`, with the names it has on the disk, if a folder is there.
-fn folder_at(root: &Path, at: &str) -> Result<Option<String>> {
+pub(super) fn folder_at(root: &Path, at: &str) -> Result<Option<String>> {
     let mut path = root.to_path_buf();
     let mut names: Vec<String> = Vec::new();
     for part in at.split('/') {
@@ -120,6 +130,13 @@ fn is_link(kind: FileType) -> bool {
     kind.is_symlink()
 }
 
+/// The size of a file and when it was last written, as Windows counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Seen {
+    pub(super) size: u64,
+    pub(super) modified: u64,
+}
+
 /// What is in some folders of a server.
 #[derive(Default)]
 pub(super) struct Walked {
@@ -127,10 +144,10 @@ pub(super) struct Walked {
     pub(super) dirs: Vec<String>,
     /// The junctions and symbolic links, which are not followed.
     pub(super) links: Vec<String>,
-    /// The files with their sizes as the folders have them, which can be old ones.
-    pub(super) files: Vec<(String, u64)>,
-    /// A folder that was there and could not be looked into any more.
-    pub(super) gone: Option<String>,
+    /// The files as the folders have them, which can be how they were before.
+    pub(super) files: Vec<(String, Seen)>,
+    /// The folders that were there and could not be looked into any more.
+    pub(super) gone: Vec<String>,
 }
 
 /// Looks through `folders` of the resolved server folder `root`, of which the empty
@@ -153,8 +170,12 @@ pub(super) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
         let unreadable = |error| failed(&path, error);
         let entries = match std::fs::read_dir(&path) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == ErrorKind::NotFound && !folders.contains(&at) => {
-                walked.gone = Some(at);
+            // Or a file has taken its place.
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+                    && !folders.contains(&at) =>
+            {
+                walked.gone.push(at);
                 continue;
             }
             Err(error) => return Err(unreadable(error)),
@@ -183,8 +204,12 @@ pub(super) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
             if kind.is_dir() {
                 left.push(place);
             } else {
-                let size = entry.metadata().map_err(unreadable)?.len();
-                walked.files.push((place, size));
+                let meta = entry.metadata().map_err(unreadable)?;
+                let seen = Seen {
+                    size: meta.len(),
+                    modified: meta.last_write_time(),
+                };
+                walked.files.push((place, seen));
             }
         }
         if !at.is_empty() {
