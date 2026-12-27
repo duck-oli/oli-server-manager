@@ -1723,3 +1723,44 @@ async fn a_restart_that_waits_again_leaves_a_server_alone_that_ran_meanwhile() {
         assert_eq!(w.calls(), [""; 0], "{stays_on}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_start_looks_anew_at_a_run_that_began_while_it_waited_for_a_stop() {
+    let stopping = |w: &World| {
+        let since = w.clock.now();
+        let overdue = false;
+        w.hands.set("b", RunState::Stopping { since, overdue });
+    };
+    // Someone else starts it: that is waited for.
+    let w = World::new().await;
+    w.hands.turn_on("b");
+    stopping(&w);
+    w.put("b", start_at_six());
+    w.go_to(6, 0, 0).await;
+    let since = w.clock.now();
+    w.hands.set("b", RunState::Stopped);
+    w.hands.set("b", RunState::Starting { since });
+    settle().await;
+    assert_eq!(w.result("b", "s"), None);
+    w.hands.set("b", RunState::Running { since });
+    settle().await;
+    assert_eq!(w.result("b", "s"), Some(RunResult::Done));
+    assert_eq!(w.calls(), [""; 0]);
+
+    // It is on and being stopped again: it is started once it is off.
+    let w = World::new().await;
+    w.hands.turn_on("b");
+    stopping(&w);
+    w.put("b", start_at_six());
+    w.go_to(6, 0, 0).await;
+    w.hands.set("b", RunState::Stopped);
+    w.hands.turn_on("b");
+    stopping(&w);
+    settle().await;
+    assert_eq!(w.result("b", "s"), None);
+    assert_eq!(w.calls(), [""; 0]);
+    w.hands.set("b", RunState::Stopped);
+    settle().await;
+    assert_eq!(w.calls(), ["start b"]);
+    assert_eq!(w.result("b", "s"), Some(RunResult::Done));
+}
