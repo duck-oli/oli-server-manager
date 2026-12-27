@@ -459,6 +459,13 @@ fn every_error() -> Vec<Error> {
         Error::BackupDamaged(name()),
         Error::BackupKept,
         Error::UnknownBackup(name()),
+        Error::NoRoom {
+            need: 3 << 30,
+            free: 1 << 30,
+        },
+        Error::CannotPauseSaving(name()),
+        Error::NotSaved(name()),
+        Error::SavingMayBeOff(name()),
     ]
     .into_iter()
     .chain(

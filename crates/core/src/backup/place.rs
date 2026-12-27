@@ -17,7 +17,7 @@ use crate::paths::{BACKUPS_DIR, Paths, dir_name};
 use crate::store::{Relation, check_not_ours, config_bytes, find_related, stage};
 use crate::{Error, Result};
 
-const RECORD: &str = "backup.json";
+pub(super) const RECORD: &str = "backup.json";
 const SCHEMA: u32 = 1;
 const MAX_RECORD: u64 = 64 * 1024;
 /// The folders the backups themselves are in.

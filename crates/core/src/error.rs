@@ -257,6 +257,19 @@ pub enum Error {
     /// The folder has no such backup.
     #[error("no backup {0}")]
     UnknownBackup(String),
+    /// The drive of the backups has less room than one may take.
+    #[error("a backup may take {need} bytes, and {free} are free")]
+    NoRoom { need: u64, free: u64 },
+    /// The server runs where nothing can be typed to it, so it cannot be kept from
+    /// writing to its world.
+    #[error("server {0} cannot be kept from saving")]
+    CannotPauseSaving(String),
+    /// The server did not come to say in time that its world is on the disk.
+    #[error("server {0} did not say that it has saved")]
+    NotSaved(String),
+    /// The server was told not to save, and may not have heard that it is to again.
+    #[error("server {0} may not be saving its world")]
+    SavingMayBeOff(String),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

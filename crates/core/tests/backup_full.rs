@@ -760,7 +760,7 @@ fn a_home_packs_only_the_server_it_is_of() {
 }
 
 #[test]
-fn a_world_that_is_gone_or_empty_at_the_end_fails_the_backup() {
+fn a_world_that_loses_its_files_meanwhile_fails_the_backup() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::at(dir.path());
     // Read before the world is.
@@ -780,11 +780,29 @@ fn a_world_that_is_gone_or_empty_at_the_end_fails_the_backup() {
     assert!(matches!(failed, Err(Error::NoWorld)), "{:?}", failed.err());
     assert!(files_in(&manual(&home)).is_empty());
 
-    // One that holds nothing would in time take the place of the lost one.
-    fs::create_dir(world.path("world_nether")).unwrap();
-    let failed = whole_while(&world, &home, false);
+    // Nor will an empty folder in its place do.
+    world.write("world_nether/level.dat", b"nether");
+    let calls = AtomicU64::new(0);
+    let empty = |_: u64, _: u64| {
+        if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            fs::remove_file(world.path("world_nether/level.dat")).unwrap();
+        }
+    };
+    let failed = whole_with(&world, &home, "", day(0), &empty, &cancel);
     assert!(matches!(failed, Err(Error::NoWorld)), "{:?}", failed.err());
     assert!(files_in(&manual(&home)).is_empty());
+}
+
+#[test]
+fn a_world_folder_that_never_held_a_file_is_taken_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    world.write("world/level.dat", b"level");
+    fs::create_dir(world.path("world_nether")).unwrap();
+    let home = world.home();
+    let made = whole_while(&world, &home, false).unwrap();
+    let contents = home.full_contents(&made.info.id).unwrap();
+    assert_eq!(contents.worlds(), ["world", "world_nether"]);
 }
 
 #[test]
@@ -1071,6 +1089,13 @@ fn a_comment_that_cannot_be_true_is_not_believed() {
         assert_eq!(listing.unreadable, 1, "{to}");
         fs::remove_file(&forged).unwrap();
     }
+    // One that says nothing of it left out nothing.
+    let changed = text.replacen(r#""left_out":[],"#, "", 1);
+    assert_ne!(changed, text);
+    forge(&forged, changed.as_bytes(), &["a"]);
+    let contents = home.full_contents("forged.zip").unwrap();
+    assert!(contents.left_out().is_empty());
+    drop(contents);
     // What was left out cannot be in the zip too, however it is written.
     let changed = text.replacen(r#""left_out":[]"#, r#""left_out":["A"]"#, 1);
     forge(&forged, changed.as_bytes(), &["a"]);

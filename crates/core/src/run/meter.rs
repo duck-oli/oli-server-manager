@@ -13,7 +13,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
@@ -44,6 +44,8 @@ struct State {
     usage: Option<Usage>,
     space: Space,
     run: Option<Run>,
+    /// When someone was on it last, unless someone is.
+    left: Option<SystemTime>,
     /// How many processes it has had.
     runs: u64,
     /// Whether it has its thread.
@@ -120,6 +122,11 @@ impl Attendance {
         }
     }
 
+    fn is_anyone(&self) -> bool {
+        let answer = self.answer.as_ref();
+        !self.names.is_empty() || answer.is_some_and(|answer| answer.online > 0)
+    }
+
     fn players(&self) -> Players {
         let answer = self.answer.as_ref();
         // Also those of a server that hides them: it does so from others, and who
@@ -183,6 +190,7 @@ impl Meter {
         if state.run_of(process).is_none() {
             return;
         }
+        state.note_who_left(|run| run.attendance = Attendance::new(0));
         let run = state.run.take();
         state.usage = None;
         if crashed {
@@ -212,10 +220,10 @@ impl Meter {
     /// The process printed this.
     pub(super) fn heard(&self, process: &Arc<Process>, event: LogEvent) {
         let mut state = self.lock();
-        let Some(run) = state.run_of(process) else {
+        if state.run_of(process).is_none() {
             return;
-        };
-        run.attendance.heard(&event);
+        }
+        state.note_who_left(|run| run.attendance.heard(&event));
         if let LogEvent::Joined(name) = event {
             state.history.mark(Instant::now(), MarkKind::Joined(name));
         }
@@ -225,8 +233,8 @@ impl Meter {
     /// The process was asked who is there. `None` if it gave no answer.
     fn answered(&self, process: &Arc<Process>, answer: Option<Players>) {
         let mut state = self.lock();
-        if let Some(run) = state.run_of(process) {
-            run.attendance.answer = answer;
+        if state.run_of(process).is_some() {
+            state.note_who_left(|run| run.attendance.answer = answer);
             self.publish(&state);
         }
     }
@@ -280,6 +288,28 @@ impl Meter {
         let mut state = self.lock();
         state.space.folder = folder;
         self.publish(&state);
+    }
+
+    /// When someone was last on the server, which is now if someone is.
+    pub(super) fn seen_online(&self) -> Option<SystemTime> {
+        let state = self.lock();
+        let is_anyone = state
+            .run
+            .as_ref()
+            .is_some_and(|run| run.attendance.is_anyone());
+        if is_anyone {
+            Some(SystemTime::now())
+        } else {
+            state.left
+        }
+    }
+
+    /// Whether the process said who is there when it was last asked. The log alone
+    /// does not tell: a plugin can keep it from naming who comes.
+    pub(super) fn tells_who_is_there(&self) -> bool {
+        let state = self.lock();
+        let run = state.run.as_ref();
+        run.is_some_and(|run| run.attendance.answer.is_some())
     }
 
     /// The `level-name` the process was started with.
@@ -393,6 +423,19 @@ impl Meter {
 }
 
 impl State {
+    /// Does something after which nobody may be there any more, and notes when that
+    /// was.
+    fn note_who_left(&mut self, change: impl FnOnce(&mut Run)) {
+        let Some(run) = &mut self.run else {
+            return;
+        };
+        let was_anyone = run.attendance.is_anyone();
+        change(run);
+        if was_anyone && !run.attendance.is_anyone() {
+            self.left = Some(SystemTime::now());
+        }
+    }
+
     /// What runs, if it is still this process.
     fn run_of(&mut self, process: &Arc<Process>) -> Option<&mut Run> {
         let run = self.run.as_mut();

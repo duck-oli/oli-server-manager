@@ -92,7 +92,9 @@ struct About {
     level_name: String,
     /// The size of all the files.
     bytes: u64,
-    /// What is on the disk but not in the zip.
+    /// What is on the disk but not in the zip. A zip that says nothing of it left out
+    /// nothing.
+    #[serde(default)]
     left_out: Vec<String>,
     /// Last, so that a change of it that is cut short harms nothing before.
     note: String,
@@ -445,15 +447,23 @@ fn pack_server(
     let mut packing = Packing::new(&part, p.cancel);
     let mut buffer = vec![0; CHUNK];
     let (mut dirs, mut links) = (BTreeSet::new(), BTreeSet::new());
-    // Whether a world had no file the last time it was looked through.
+    // The worlds that had files at first: one that never had any is taken as it is.
+    let mut lived_in: Option<Vec<&String>> = None;
+    // Whether one of those had none the last time it was looked through, or a world
+    // was not there at all.
     let mut world_lost = false;
     let still_gone = gather(root, &[String::new()], |mut walked| {
-        dirs.extend(walked.dirs);
-        links.extend(walked.links);
-        world_lost = !worlds.folders.iter().all(|world| {
+        let has_files = |world: &String| {
             let mut files = walked.files.iter();
             files.any(|(path, _)| is_below(path, world))
-        });
+        };
+        let all = &worlds.folders;
+        let lived_in =
+            lived_in.get_or_insert_with(|| all.iter().filter(|at| has_files(at)).collect());
+        world_lost = !lived_in.iter().all(|world| has_files(world))
+            || !all.iter().all(|world| walked.dirs.contains(world));
+        dirs.extend(walked.dirs);
+        links.extend(walked.links);
         walked
             .files
             .retain(|(path, _)| !packing.put.contains_key(path) && !left.names.contains(path));
@@ -567,7 +577,7 @@ impl<'a> LeftOut<'a> {
 
 /// A file in `folder` that a zip is written into before it gets its name. It is
 /// removed when dropped.
-fn part_in(folder: &Path, prefix: &str) -> Result<NamedTempFile> {
+pub(super) fn part_in(folder: &Path, prefix: &str) -> Result<NamedTempFile> {
     long_path(folder)
         .and_then(|folder| {
             tempfile::Builder::new()
@@ -1031,7 +1041,7 @@ fn unzipped(path: &Path, error: ZipError) -> Error {
 }
 
 /// Does the work on a thread of its own, which lets the game go first.
-fn in_background<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+pub(super) fn in_background<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     std::thread::scope(|scope| {
         let thread = scope.spawn(|| {
             give_way();

@@ -469,6 +469,30 @@ impl Supervisor {
         })
     }
 
+    /// When someone was last on a server since this app has started it, which is now
+    /// if someone is. `None` if nobody was seen there.
+    pub fn seen_online(&self, id: &str) -> Option<SystemTime> {
+        self.slot(id).meter.seen_online()
+    }
+
+    /// Whether `seen_online` can be relied on for a server that runs: it says who is
+    /// there when it is asked.
+    pub(crate) fn tells_who_is_there(&self, id: &str) -> bool {
+        self.slot(id).meter.tells_who_is_there()
+    }
+
+    /// The number and the start time of the process of this run, `None` once it is
+    /// over.
+    pub(crate) fn process_of(&self, id: &str, run: u64) -> Result<Option<(u32, u64)>> {
+        self.slot(id).process_of(run)
+    }
+
+    /// Whether all that was typed to this run has reached it within `limit`, even if
+    /// it has not read it yet, or the run is over. `send_to` does not wait for that.
+    pub(crate) fn is_written(&self, id: &str, run: u64, limit: Duration) -> bool {
+        self.slot(id).is_written(run, limit)
+    }
+
     /// The port and the address a running server was told to listen at, or else
     /// those it would be started with now. With port 0 Windows picks one at each
     /// start. The address is that of every interface if the settings name none,

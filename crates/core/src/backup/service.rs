@@ -1,0 +1,1461 @@
+//! The backups of all servers, for the screens and the schedules: one thing at a
+//! time with each server, and one server at a time that is copied.
+//!
+//! What is begun runs on a thread of its own to its end, whatever becomes of the
+//! call that asked for it: a server that was told not to save is told to again.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{self, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant, SystemTime};
+
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+use super::auto::{locked, name_of};
+use super::full::{self, FullMade, in_background, part_in};
+use super::keep::{Weighed, over_limit, too_old};
+use super::live::{Follow, Marks, POLL};
+use super::pieces::{self, PieceFile, UNFINISHED, unwritten};
+use super::place::{self, BadPlace, Home, RECORD};
+use super::world::{self, Worlds, path_of, resolved, walk};
+use super::{Auto, BackupInfo, Cause, EntryKind, Listing, Progress};
+use crate::config::{level_name, load};
+use crate::files::runs_elsewhere;
+use crate::install::pings;
+use crate::jobs::JobState;
+use crate::model::Server;
+use crate::paths::BACKUPS_DIR;
+use crate::plans::BackupPlan;
+use crate::run::{FreeDisk, RunState, Supervisor};
+use crate::store::{Changing, NewFolders, persist, write_atomic};
+use crate::{CoreCtx, Error, Result, metrics};
+
+/// How long a server may take to save its world, and to get to where it can.
+const SAVED_LIMIT: Duration = Duration::from_secs(2 * 60);
+/// How long a server that does not read its console is given to take `save-on`.
+const RESUME_LIMIT: Duration = Duration::from_secs(10);
+const GIGABYTE: u64 = 1 << 30;
+/// What is to stay free beside the backup.
+const SPARE: u64 = 256 * 1024 * 1024;
+/// How often a backup begins anew because the server ended meanwhile.
+const TRIES: u32 = 5;
+/// How often the watchers hear how far a job is.
+const SHOW: Duration = Duration::from_millis(50);
+/// How long a backup folder is waited for that is just being let go.
+const HOME_LIMIT: Duration = Duration::from_secs(2);
+const CHUNK: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Work {
+    Auto,
+    Manual,
+    Restore,
+    Export,
+    Move,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// Something else is done first, or the server is starting or stopping.
+    Waiting,
+    /// The server is writing its world to the disk.
+    Saving,
+    Copying,
+    Checking,
+    Tidying,
+    Stopping,
+    Swapping,
+}
+
+/// Something that is done with the backups of a server. One that has ended is
+/// listed until the next one of the server begins.
+#[derive(Debug, Clone)]
+pub struct BackupJob {
+    pub id: u64,
+    pub server_id: String,
+    pub work: Work,
+    pub stage: Stage,
+    pub done: u64,
+    /// `None` while no one can tell how much there is to do.
+    pub total: Option<u64>,
+    pub state: JobState,
+}
+
+/// Which of the backups of a server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Auto,
+    Manual,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Overview {
+    pub auto: Listing,
+    pub manual: Listing,
+    /// What the drive of the backups has left, `None` if that cannot be told.
+    pub free: Option<u64>,
+    /// What all of them may take, in bytes.
+    pub limit: Option<u64>,
+}
+
+impl Overview {
+    /// Whether they take more than they may. The automatic ones that can go for that
+    /// go after the next backup.
+    pub fn is_over(&self) -> bool {
+        let taken = self.auto.bytes + self.manual.bytes;
+        self.limit.is_some_and(|limit| taken > limit)
+    }
+}
+
+/// What tests replace.
+#[derive(Clone)]
+pub struct Options {
+    pub saved_limit: Duration,
+    pub resume_limit: Duration,
+    /// How many bytes the limit of a plan counts as one GB.
+    pub gigabyte: u64,
+    pub free_disk: Arc<FreeDisk>,
+    /// Called at each step, which goes on when this returns.
+    pub on_step: Arc<dyn Fn(Step) + Send + Sync>,
+}
+
+/// Moments at which something else can come between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// The server does not save or cannot be started, and nothing is copied yet.
+    Copying,
+    /// All is copied, and the server is not let go yet.
+    Copied,
+    /// All is in the new folder of the backups, and nothing of it is checked yet.
+    Moved,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            saved_limit: SAVED_LIMIT,
+            resume_limit: RESUME_LIMIT,
+            gigabyte: GIGABYTE,
+            free_disk: Arc::new(metrics::drive_free),
+            on_step: Arc::new(|_| {}),
+        }
+    }
+}
+
+/// What is kept for one server.
+#[derive(Default)]
+struct Desk {
+    /// Held by whoever does something with its backups.
+    turn: Arc<tokio::sync::Mutex<()>>,
+    /// Its backup folder, which can be open only once, while someone uses it.
+    home: Mutex<Weak<Home>>,
+    /// The folder that was tidied of what an earlier run of the app left.
+    swept: Mutex<Option<PathBuf>>,
+}
+
+pub struct Backups {
+    ctx: CoreCtx,
+    supervisor: Arc<Supervisor>,
+    options: Options,
+    desks: Mutex<HashMap<String, Arc<Desk>>>,
+    /// Held while the world of a server is copied.
+    copying: Arc<tokio::sync::Mutex<()>>,
+    /// Held while a folder is chosen for a server, so that no two get the same.
+    placing: Mutex<()>,
+    marks: Marks,
+    board: Arc<Board>,
+    changed: watch::Sender<u64>,
+    /// When this was made. Who was on a server before is not known.
+    since: SystemTime,
+}
+
+impl Backups {
+    pub fn new(ctx: CoreCtx, supervisor: Arc<Supervisor>) -> Arc<Backups> {
+        Backups::with_options(ctx, supervisor, Options::default())
+    }
+
+    pub fn with_options(
+        ctx: CoreCtx,
+        supervisor: Arc<Supervisor>,
+        options: Options,
+    ) -> Arc<Backups> {
+        Arc::new(Backups {
+            marks: Marks::open(&ctx.paths),
+            ctx,
+            supervisor,
+            options,
+            desks: Mutex::default(),
+            copying: Arc::default(),
+            placing: Mutex::default(),
+            board: Arc::default(),
+            changed: watch::Sender::new(0),
+            since: SystemTime::now(),
+        })
+    }
+
+    pub fn jobs(&self) -> watch::Receiver<Vec<BackupJob>> {
+        self.board.views.subscribe()
+    }
+
+    /// Asks a job to stop. It counts as active until it has cleaned up.
+    pub fn cancel(&self, job: u64) {
+        if let Some(cancel) = locked(&self.board.cancels).get(&job) {
+            cancel.cancel();
+        }
+    }
+
+    /// Whether a job of this server goes on or waits for its turn.
+    pub fn busy(&self, id: &str) -> bool {
+        is_busy(&self.board.views.borrow(), id)
+    }
+
+    /// Returns once no job of this server goes on. If it is off it can be started then.
+    pub async fn until_free(&self, id: &str) {
+        let mut jobs = self.jobs();
+        // The board is ours, so it does not go away.
+        let _ = jobs.wait_for(|jobs| !is_busy(jobs, id)).await;
+    }
+
+    /// Makes an automatic backup, of a running server as of one that is off, and
+    /// then deletes those that are too old or too many.
+    ///
+    /// Letting go of this while it waits for its turn gives it up. Later it changes
+    /// nothing, as with all that is asked for here.
+    pub async fn auto(self: &Arc<Self>, id: &str, cause: Cause) -> Result<Auto> {
+        let server = id.to_string();
+        self.run(id, Work::Auto, move |this, job| {
+            let made = this.auto_now(job, &server, cause)?;
+            if made == Auto::Nobody {
+                job.forget();
+            }
+            Ok(made)
+        })
+        .await
+    }
+
+    /// Makes a whole backup.
+    pub async fn manual(self: &Arc<Self>, id: &str, note: &str) -> Result<FullMade> {
+        let (server, note) = (id.to_string(), note.to_string());
+        self.run(id, Work::Manual, move |this, job| {
+            this.whole_now(job, &server, Cause::Manual, &note)
+        })
+        .await
+    }
+
+    /// What there is now, also while a backup is made. Nothing before the first one.
+    pub async fn overview(self: &Arc<Self>, id: &str) -> Result<Overview> {
+        let (this, id) = (self.clone(), id.to_string());
+        blocking(move || {
+            let plan = this.ctx.plans.get(&id)?.backup;
+            let limit = this.limit_of(&plan);
+            let Some(dir) = &plan.dir else {
+                let servers = this.ctx.store.settings().servers_dir;
+                let mut there = servers.ancestors().filter(|dir| dir.is_dir());
+                return Ok(Overview {
+                    free: there.next().and_then(|dir| (this.options.free_disk)(dir)),
+                    limit,
+                    ..Overview::default()
+                });
+            };
+            let home = this.open(&id, dir)?;
+            Ok(Overview {
+                auto: home.auto_listing()?,
+                manual: home.full_listing()?,
+                free: (this.options.free_disk)(home.dir()),
+                limit,
+            })
+        })
+        .await
+    }
+
+    pub async fn delete(self: &Arc<Self>, id: &str, tab: Tab, backup: &str) -> Result<()> {
+        let backup = backup.to_string();
+        self.edit(id, move |home| match tab {
+            Tab::Auto => {
+                home.delete_auto(&backup)?;
+                sweep(home);
+                Ok(())
+            }
+            Tab::Manual => home.delete_full(&backup),
+        })
+        .await
+    }
+
+    /// Has an automatic backup stay whatever its age and the room it takes, or not
+    /// any more.
+    pub async fn keep(self: &Arc<Self>, id: &str, backup: &str, kept: bool) -> Result<()> {
+        let backup = backup.to_string();
+        self.edit(id, move |home| home.keep_auto(&backup, kept))
+            .await
+    }
+
+    /// Changes the note of a whole backup.
+    pub async fn set_note(self: &Arc<Self>, id: &str, backup: &str, note: &str) -> Result<()> {
+        let (backup, note) = (backup.to_string(), note.to_string());
+        self.edit(id, move |home| home.set_note(&backup, &note))
+            .await
+    }
+
+    /// Writes an automatic backup as a zip to `to`, over what may be there.
+    pub async fn export(self: &Arc<Self>, id: &str, backup: &str, to: &Path) -> Result<()> {
+        let (server, backup, to) = (id.to_string(), backup.to_string(), to.to_path_buf());
+        self.run(id, Work::Export, move |this, job| {
+            let home = this.home(&server)?;
+            let mut contents = home.auto_contents(&backup)?;
+            job.stage(Stage::Copying);
+            let on = |done, total| {
+                job.show(done, total, true);
+            };
+            let progress = Progress {
+                on: &on,
+                cancel: &job.cancel,
+            };
+            full::export(&mut *contents, &to, &progress)
+        })
+        .await
+    }
+
+    /// How many automatic backups go after the next one if this is the plan and the
+    /// next one has nothing new.
+    pub async fn would_delete(self: &Arc<Self>, id: &str, plan: &BackupPlan) -> Result<usize> {
+        let (this, id, plan) = (self.clone(), id.to_string(), plan.clone());
+        blocking(move || {
+            let Some(dir) = this.ctx.plans.get(&id)?.backup.dir else {
+                return Ok(0);
+            };
+            let home = this.open(&id, &dir)?;
+            let now = SystemTime::now();
+            let (mut all, can_be_limited) = weighed(&home)?;
+            let Some(newest) = all.iter().max_by_key(|backup| backup.at) else {
+                return Ok(0);
+            };
+            all.push(Weighed {
+                id: String::new(),
+                at: now,
+                kept: false,
+                pieces: newest.pieces.clone(),
+            });
+            let old: HashSet<String> = match plan.keep_days {
+                Some(days) => too_old(&all, now, days).into_iter().collect(),
+                None => HashSet::new(),
+            };
+            all.retain(|backup| !old.contains(&backup.id));
+            let too_much = match this.limit_of(&plan) {
+                Some(limit) if can_be_limited => over_limit(&all, beside_pieces(&home)?, limit),
+                _ => Vec::new(),
+            };
+            Ok(old.len() + too_much.len())
+        })
+        .await
+    }
+
+    /// Whether a whole backup is likely to take more than all may. That it gets
+    /// smaller by packing is not counted on.
+    pub async fn manual_would_exceed(self: &Arc<Self>, id: &str) -> Result<bool> {
+        let now = self.overview(id).await?;
+        let Some(limit) = now.limit else {
+            return Ok(false);
+        };
+        let (this, id) = (self.clone(), id.to_string());
+        let more = blocking(move || this.ctx.store.with_server(&id, whole_bytes)).await?;
+        Ok(now.auto.bytes + now.manual.bytes + more > limit)
+    }
+
+    /// Changes how the backups of a server are kept. Without a folder the one there
+    /// is stays. With another one the backups there are go along if `take_along` is
+    /// set, all of them or none, or else stay where they are, unlisted.
+    pub async fn set_plan(
+        self: &Arc<Self>,
+        id: &str,
+        plan: BackupPlan,
+        take_along: bool,
+    ) -> Result<()> {
+        let (this, server) = (self.clone(), id.to_string());
+        let stays = blocking(move || {
+            let now = this.ctx.plans.get(&server)?.backup.dir;
+            let to = match (&plan.dir, &now) {
+                (Some(to), Some(now)) if !is_same_folder(to, now) => to.clone(),
+                (Some(to), None) => to.clone(),
+                _ => {
+                    // This does not wait for a backup that is being made.
+                    this.write_plan(&server, &plan, None)?;
+                    return Ok(None);
+                }
+            };
+            Ok(Some((plan, to)))
+        })
+        .await?;
+        let Some((plan, to)) = stays else {
+            return Ok(());
+        };
+        let server = id.to_string();
+        self.run(id, Work::Move, move |this, job| {
+            this.change_folder(job, &server, &plan, &to, take_along)
+        })
+        .await
+    }
+
+    /// The servers that run and may not be saving their world, because a backup could
+    /// not tell them to again.
+    pub fn maybe_not_saving(&self) -> Vec<String> {
+        self.marks.left(&self.supervisor)
+    }
+
+    /// Changes whenever what `overview` or `maybe_not_saving` gives may be different.
+    pub fn changed(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    /// Makes an automatic backup now. The caller has the turn of the server and that
+    /// of copying.
+    pub(super) fn auto_now(&self, job: &Job, id: &str, cause: Cause) -> Result<Auto> {
+        let home = self.home(id)?;
+        if matches!(cause, Cause::Every { .. }) && self.is_nobody_new(id, &home)? {
+            return Ok(Auto::Nobody);
+        }
+        self.ctx.store.with_server(id, |server| {
+            let worlds = self.worlds_of(server)?;
+            if worlds.folders.is_empty() {
+                return Err(Error::NoWorld);
+            }
+            self.check_room(home.dir(), changed_bytes(&home, server, &worlds)?)
+        })?;
+        let made = self.copy(
+            job,
+            id,
+            &Copying {
+                reads_back: false,
+                take: &|server, worlds, _, at, p| {
+                    home.back_up(server, worlds, cause.clone(), at, p)
+                },
+                discard: &|made| home.delete_auto(&made.info.id),
+            },
+        )?;
+        // Otherwise the one that is put back could be among those that go.
+        if cause != Cause::BeforeRestore {
+            job.stage(Stage::Tidying);
+            if let Err(error) = self.tidy(id, &home) {
+                tracing::warn!(server = %id, kind = kind(&error), "cannot tidy the backups");
+            }
+        }
+        Ok(Auto::Made(made.info))
+    }
+
+    /// Makes a whole backup now, like `auto_now`.
+    pub(super) fn whole_now(
+        &self,
+        job: &Job,
+        id: &str,
+        cause: Cause,
+        note: &str,
+    ) -> Result<FullMade> {
+        let home = self.home(id)?;
+        let bytes = self.ctx.store.with_server(id, whole_bytes)?;
+        self.check_room(home.dir(), bytes)?;
+        self.copy(
+            job,
+            id,
+            &Copying {
+                reads_back: true,
+                take: &|server, worlds, running, at, p| {
+                    home.back_up_whole(server, worlds, running, cause.clone(), note, at, p)
+                },
+                discard: &|made: &FullMade| home.delete_full(&made.info.id),
+            },
+        )
+    }
+
+    /// Copies a server while it does not change: while it is off and kept so, or
+    /// while it runs and does not save.
+    fn copy<T>(&self, job: &Job, id: &str, copying: &Copying<T>) -> Result<T> {
+        let mut ended = None;
+        for _ in 0..TRIES {
+            job.stage(Stage::Waiting);
+            let (run, since) = match self.settled(job, id, ended)? {
+                Found::Running(run, since) => (run, since),
+                Found::Off(_kept) => return self.copy_off(job, id, copying),
+            };
+            if let Some(taken) = self.copy_running(job, id, run, since, copying)? {
+                return Ok(taken);
+            }
+            ended = Some(run);
+        }
+        Err(Error::NotSaved(id.to_string()))
+    }
+
+    /// Waits until the server is off, and then keeps it so, or runs, other than as the
+    /// run `ended`, which is about to end.
+    fn settled(&self, job: &Job, id: &str, ended: Option<u64>) -> Result<Found<'_>> {
+        let end = Instant::now() + self.options.saved_limit;
+        loop {
+            job.check()?;
+            let now = self.supervisor.state(id).borrow().clone();
+            match (now.state, now.run) {
+                (RunState::Left { .. } | RunState::Unknown, _) => {
+                    return Err(Error::CannotPauseSaving(id.to_string()));
+                }
+                (RunState::Stopped | RunState::Crashed { .. }, _) => {
+                    let kept = self.ctx.store.reserve_change(id)?;
+                    // Otherwise it is about to be started.
+                    if !kept.running {
+                        return Ok(Found::Off(kept));
+                    }
+                }
+                (RunState::Running { since }, Some(run)) if ended != Some(run) => {
+                    return Ok(Found::Running(run, since));
+                }
+                _ => {}
+            }
+            if Instant::now() >= end {
+                return Err(Error::NotSaved(id.to_string()));
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+
+    /// The server is kept from being started.
+    fn copy_off<T>(&self, job: &Job, id: &str, copying: &Copying<T>) -> Result<T> {
+        let taken = self.ctx.store.with_server(id, |server| {
+            if self.supervisor.in_use(server) || runs_elsewhere(&server.dir) {
+                return Err(Error::CannotPauseSaving(id.to_string()));
+            }
+            let worlds = self.worlds_of(server)?;
+            job.stage(Stage::Copying);
+            (self.options.on_step)(Step::Copying);
+            let reads_back = copying.reads_back;
+            let on = |done, total| {
+                job.show(done, total, reads_back);
+            };
+            let progress = Progress {
+                on: &on,
+                cancel: &job.cancel,
+            };
+            let taken = (copying.take)(server, &worlds, false, SystemTime::now(), &progress)?;
+            // Another program may have started it meanwhile, which nothing here
+            // prevents, and written to what was still to be read.
+            if runs_elsewhere(&server.dir) {
+                (copying.discard)(&taken)?;
+                return Err(Error::CannotPauseSaving(id.to_string()));
+            }
+            Ok(taken)
+        })?;
+        (self.options.on_step)(Step::Copied);
+        Ok(taken)
+    }
+
+    /// `None` if the run ended or began to end meanwhile, and wrote to its world by
+    /// that. Nothing is left of the backup then.
+    fn copy_running<T>(
+        &self,
+        job: &Job,
+        id: &str,
+        run: u64,
+        since: SystemTime,
+        copying: &Copying<T>,
+    ) -> Result<Option<T>> {
+        let limit = self.options.saved_limit;
+        let mut follow = Follow::new(&self.supervisor, id, run, since, limit);
+        if follow.is_over() {
+            return Ok(None);
+        }
+        // From before it saves: who leaves after that has done something new.
+        let at = SystemTime::now();
+        let resume_limit = self.options.resume_limit;
+        let paused = self.marks.pause(&self.supervisor, id, run, resume_limit)?;
+        let Some(paused) = paused else {
+            return Ok(None);
+        };
+        let taken = self.copy_paused(job, id, &mut follow, at, copying);
+        // Before the server is let go, which writes to its world again.
+        let is_over = follow.is_over();
+        let resumed = paused.resume();
+        if resumed.is_err() {
+            self.has_changed();
+        }
+        if is_over {
+            if let Ok(Some(taken)) = &taken {
+                (copying.discard)(taken)?;
+            }
+            job.check()?;
+            return Ok(None);
+        }
+        resumed?;
+        taken
+    }
+
+    /// The server was told not to save.
+    fn copy_paused<T>(
+        &self,
+        job: &Job,
+        id: &str,
+        follow: &mut Follow,
+        at: SystemTime,
+        copying: &Copying<T>,
+    ) -> Result<Option<T>> {
+        job.stage(Stage::Saving);
+        self.ctx.store.with_server(id, |server| {
+            // `flush` came with the same version as the ping of today.
+            let command = match pings(&server.config.game) {
+                true => "save-all flush",
+                false => "save-all",
+            };
+            if !follow.save(command, self.options.saved_limit, &job.cancel)? {
+                return Ok(None);
+            }
+            let worlds = self.worlds_of(server)?;
+            job.stage(Stage::Copying);
+            (self.options.on_step)(Step::Copying);
+            let stop = job.cancel.child_token();
+            let follow = Mutex::new(follow);
+            let reads_back = copying.reads_back;
+            let on = |done, total| {
+                // What it writes when it ends is not to be waited for.
+                if job.show(done, total, reads_back) && locked(&follow).is_over() {
+                    stop.cancel();
+                }
+            };
+            let progress = Progress {
+                on: &on,
+                cancel: &stop,
+            };
+            let taken = (copying.take)(server, &worlds, true, at, &progress)?;
+            (self.options.on_step)(Step::Copied);
+            Ok(Some(taken))
+        })
+    }
+
+    /// The worlds of a server, of one that runs those it was started with.
+    fn worlds_of(&self, server: &Server) -> Result<Worlds> {
+        let level = match self.supervisor.world(&server.config.id) {
+            Some(level) => level,
+            None => level_name(&load(&server.dir)?).to_string(),
+        };
+        world::find(&server.dir, &level)
+    }
+
+    /// Whether it is certain that nobody was on the server since its last automatic
+    /// backup.
+    fn is_nobody_new(&self, id: &str, home: &Home) -> Result<bool> {
+        let listing = home.auto_listing()?;
+        let Some(last) = listing.backups.first() else {
+            return Ok(false);
+        };
+        // One from later than now says that the clock was wrong.
+        let is_known = (self.since..=SystemTime::now()).contains(&last.at)
+            && self.supervisor.tells_who_is_there(id);
+        let seen = self.supervisor.seen_online(id);
+        Ok(is_known && seen.is_none_or(|seen| seen < last.at))
+    }
+
+    fn check_room(&self, dir: &Path, bytes: u64) -> Result<()> {
+        let need = bytes.saturating_add(SPARE);
+        match (self.options.free_disk)(dir) {
+            Some(free) if free < need => Err(Error::NoRoom { need, free }),
+            _ => Ok(()),
+        }
+    }
+
+    fn limit_of(&self, plan: &BackupPlan) -> Option<u64> {
+        let limit = plan.limit_gb?;
+        Some(u64::from(limit).saturating_mul(self.options.gigabyte))
+    }
+
+    /// Deletes what the plan, as it is now, does not keep.
+    fn tidy(&self, id: &str, home: &Home) -> Result<()> {
+        let plan = self.ctx.plans.get(id)?.backup;
+        // One that cannot be deleted does not keep the others.
+        let delete = |ids: Vec<String>| {
+            for backup in ids {
+                if let Err(error) = home.delete_auto(&backup) {
+                    tracing::warn!(server = %id, kind = kind(&error), "cannot delete a backup");
+                }
+            }
+        };
+        if let Some(days) = plan.keep_days {
+            delete(too_old(&weighed(home)?.0, SystemTime::now(), days));
+        }
+        home.sweep()?;
+        if let Some(limit) = self.limit_of(&plan)
+            && let (all, true) = weighed(home)?
+        {
+            let too_much = over_limit(&all, beside_pieces(home)?, limit);
+            if !too_much.is_empty() {
+                delete(too_much);
+                home.sweep()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn desk(&self, id: &str) -> Arc<Desk> {
+        locked(&self.desks)
+            .entry(id.to_string())
+            .or_default()
+            .clone()
+    }
+
+    /// The backup folder of a server for whoever has its turn. The first time there
+    /// is none it is made, and the first time in this run of the app it is tidied.
+    fn home(&self, id: &str) -> Result<Arc<Home>> {
+        let home = match self.ctx.plans.get(id)?.backup.dir {
+            Some(dir) => self.open(id, &dir)?,
+            None => self.first_home(id)?,
+        };
+        let desk = self.desk(id);
+        let mut swept = locked(&desk.swept);
+        if swept.as_deref() != Some(home.dir()) {
+            sweep(&home);
+            *swept = Some(home.dir().to_path_buf());
+        }
+        Ok(home)
+    }
+
+    /// The backup folder `dir` of a server, which is there already.
+    fn open(&self, id: &str, dir: &Path) -> Result<Arc<Home>> {
+        place::check(&self.ctx.paths, &self.ctx.store.dirs(), dir)?;
+        let desk = self.desk(id);
+        let mut kept = locked(&desk.home);
+        if let Some(home) = kept.upgrade()
+            && home.dir() == dir
+        {
+            return Ok(home);
+        }
+        let end = Instant::now() + HOME_LIMIT;
+        loop {
+            match Home::open(dir, id) {
+                // Whoever had it last may be just closing it.
+                Err(Error::InUse { .. }) if Instant::now() < end => std::thread::sleep(POLL),
+                opened => {
+                    let home = Arc::new(opened?);
+                    *kept = Arc::downgrade(&home);
+                    return Ok(home);
+                }
+            }
+        }
+    }
+
+    /// Makes the default folder and notes it in the plan.
+    fn first_home(&self, id: &str) -> Result<Arc<Home>> {
+        self.ctx.store.with_server(id, |server| {
+            let _placing = locked(&self.placing);
+            let servers = self.ctx.store.settings().servers_dir;
+            let dir = place::default_dir(&servers, &server.config.name);
+            let new = self.make_home(server, &dir)?;
+            let plan = self.ctx.plans.get(id)?.backup;
+            self.move_in(id, &plan, new)
+        })
+    }
+
+    /// Makes a backup folder, which goes again unless it is moved into.
+    fn make_home(&self, server: &Server, dir: &Path) -> Result<NewHome> {
+        place::check(&self.ctx.paths, &self.ctx.store.dirs(), dir)?;
+        let mut folders = NewFolders::default();
+        folders.make(dir).map_err(|error| match error.kind() {
+            ErrorKind::StorageFull => Error::DiskFull { need: None },
+            ErrorKind::NotFound => Error::BackupPlace(BadPlace::Missing),
+            _ => Error::BackupPlace(BadPlace::NotWritable),
+        })?;
+        let had_record = std::fs::symlink_metadata(dir.join(RECORD)).is_ok();
+        let home = Home::create(dir, server)?;
+        Ok(NewHome {
+            dir: dir.to_path_buf(),
+            home: Some(Arc::new(home)),
+            had_record,
+            files: Vec::new(),
+            folders,
+        })
+    }
+
+    /// Makes `new` the folder of the server.
+    fn move_in(&self, id: &str, plan: &BackupPlan, mut new: NewHome) -> Result<Arc<Home>> {
+        let desk = self.desk(id);
+        // Whoever reads the new plan waits here and gets this one.
+        let mut kept = locked(&desk.home);
+        self.write_plan(id, plan, Some(&new.dir))?;
+        let home = new.home.take().expect("it is taken only here");
+        *kept = Arc::downgrade(&home);
+        Ok(home)
+    }
+
+    /// Writes the plan with the folder `dir`, or else with the one there is.
+    fn write_plan(&self, id: &str, plan: &BackupPlan, dir: Option<&Path>) -> Result<()> {
+        self.ctx.plans.change(id, |plans| {
+            let dir = dir.map(Path::to_path_buf).or(plans.backup.dir.take());
+            plans.backup = BackupPlan {
+                dir,
+                ..plan.clone()
+            };
+            Ok(())
+        })?;
+        self.has_changed();
+        Ok(())
+    }
+
+    fn change_folder(
+        &self,
+        job: &Job,
+        id: &str,
+        plan: &BackupPlan,
+        to: &Path,
+        take_along: bool,
+    ) -> Result<()> {
+        let from = match self.ctx.plans.get(id)?.backup.dir {
+            Some(dir) if take_along => Some(self.open(id, &dir)?),
+            _ => None,
+        };
+        let mut new = self
+            .ctx
+            .store
+            .with_server(id, |server| self.make_home(server, to))?;
+        let Some(from) = from else {
+            self.move_in(id, plan, new)?;
+            return Ok(());
+        };
+        // What no backup uses need not go along.
+        sweep(&from);
+        let parts = Parts::of(&from)?;
+        self.check_room(to, parts.bytes())?;
+        job.stage(Stage::Copying);
+        in_background(|| parts.copy(&from, &mut new, job))?;
+        (self.options.on_step)(Step::Moved);
+        job.stage(Stage::Checking);
+        in_background(|| parts.check(&from, &new, job))?;
+        job.check()?;
+        let _home = self.move_in(id, plan, new)?;
+        // From here on the backups are in the new folder, whatever stays in the old.
+        job.stage(Stage::Tidying);
+        parts.remove(from);
+        Ok(())
+    }
+
+    fn has_changed(&self) {
+        self.changed.send_modify(|count| *count += 1);
+    }
+
+    /// Runs `work` as a job, once the server and, if it is to be copied, the copying
+    /// are free for it.
+    async fn run<T: Send + 'static>(
+        self: &Arc<Self>,
+        id: &str,
+        work: Work,
+        todo: impl FnOnce(&Backups, &Job) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let job = Job::begin(&self.board, id, work);
+        let turn = self.desk(id).turn.clone();
+        let copies = matches!(work, Work::Auto | Work::Manual | Work::Restore);
+        let copying = copies.then(|| self.copying.clone());
+        let turns = async {
+            let turn = turn.lock_owned().await;
+            // Only then, so that who waits for the server holds up no other.
+            let copying = match copying {
+                Some(copying) => Some(copying.lock_owned().await),
+                None => None,
+            };
+            (turn, copying)
+        };
+        let cancel = job.cancel.clone();
+        let Some(turns) = cancel.run_until_cancelled(turns).await else {
+            job.end(Some(&Error::Cancelled));
+            return Err(Error::Cancelled);
+        };
+        let this = self.clone();
+        blocking(move || {
+            let result = todo(&this, &job);
+            this.has_changed();
+            // Whoever sees that it has ended can go on at once.
+            drop(turns);
+            job.end(result.as_ref().err());
+            result
+        })
+        .await
+    }
+
+    /// Changes something about the backups there are, once it is the server's turn.
+    async fn edit(
+        self: &Arc<Self>,
+        id: &str,
+        change: impl FnOnce(&Home) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let turn = self.desk(id).turn.clone().lock_owned().await;
+        let (this, id) = (self.clone(), id.to_string());
+        blocking(move || {
+            let _turn = turn;
+            let done = this.home(&id).and_then(|home| change(&home));
+            this.has_changed();
+            done
+        })
+        .await
+    }
+}
+
+/// How a server is when it can be copied.
+enum Found<'a> {
+    Off(Changing<'a>),
+    /// Which run, and since when.
+    Running(u64, SystemTime),
+}
+
+type Take<'a, T> = dyn Fn(&Server, &Worlds, bool, SystemTime, &Progress) -> Result<T> + 'a;
+
+/// One kind of backup.
+struct Copying<'a, T> {
+    /// Whether its progress counts every byte twice.
+    reads_back: bool,
+    /// Makes it, being told whether the server runs and when it began.
+    take: &'a Take<'a, T>,
+    /// Deletes it.
+    discard: &'a dyn Fn(&T) -> Result<()>,
+}
+
+/// Runs `work` where it may wait. It goes on if this is let go of.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let done = tokio::task::spawn_blocking(work).await;
+    done.unwrap_or_else(|_| Err(broke_off()))
+}
+
+fn broke_off() -> Error {
+    Error::Io {
+        path: PathBuf::new(),
+        source: io::Error::other("the work on the backups broke off"),
+    }
+}
+
+/// What the log gets of an error: neither a path nor a name.
+fn kind(error: &Error) -> String {
+    match error {
+        Error::Io { source, .. } => source.kind().to_string(),
+        _ => "not of the disk".to_string(),
+    }
+}
+
+/// Removes what nobody uses. If that fails it is done the next time.
+fn sweep(home: &Home) {
+    if let Err(error) = home.sweep() {
+        tracing::warn!(kind = kind(&error), "cannot tidy the pieces of the backups");
+    }
+}
+
+/// What `keep` decides by, and whether deleting for the room makes sense: while a
+/// list cannot be read it frees nothing, and only the age counts.
+fn weighed(home: &Home) -> Result<(Vec<Weighed>, bool)> {
+    if let Some(all) = home.weigh()? {
+        return Ok((all, true));
+    }
+    let backups = home.auto_listing()?.backups.into_iter();
+    let all = backups.map(|BackupInfo { id, at, kept, .. }| Weighed {
+        id,
+        at,
+        kept,
+        pieces: Vec::new(),
+    });
+    Ok((all.collect(), false))
+}
+
+/// What the backups take beside the pieces of the automatic ones.
+fn beside_pieces(home: &Home) -> Result<u64> {
+    let lists = pieces::entries(&lists_of(home.dir()))?;
+    let lists: u64 = lists.iter().map(|(_, bytes)| bytes).sum();
+    Ok(home.full_listing()?.bytes + lists)
+}
+
+fn lists_of(dir: &Path) -> PathBuf {
+    dir.join("auto").join("lists")
+}
+
+fn pieces_of(dir: &Path) -> PathBuf {
+    dir.join("auto").join("pieces")
+}
+
+/// The size of the files of the worlds that are not as they were at the last backup.
+fn changed_bytes(home: &Home, server: &Server, worlds: &Worlds) -> Result<u64> {
+    let last = home.auto_listing()?.backups.into_iter().next();
+    let contents = last.and_then(|last| home.auto_contents(&last.id).ok());
+    let known: HashMap<&str, (u64, SystemTime)> = contents
+        .iter()
+        .flat_map(|contents| contents.entries())
+        .filter_map(|entry| match entry.kind {
+            EntryKind::File { size, modified } => Some((entry.path.as_str(), (size, modified))),
+            EntryKind::Dir => None,
+        })
+        .collect();
+    let root = resolved(&server.dir)?;
+    let files = walk(&root, &worlds.folders)?.files;
+    let sizes = files.iter().map(|(path, size)| {
+        // Asked of the file itself: its folder can have an old size and time of it.
+        let now = std::fs::metadata(path_of(&root, path))
+            .and_then(|meta| Ok((meta.len(), meta.modified()?)));
+        match now {
+            Ok(now) if known.get(path.as_str()) == Some(&now) => 0,
+            Ok((size, _)) => size,
+            Err(_) => *size,
+        }
+    });
+    Ok(sizes.sum())
+}
+
+/// The size of all files of a server.
+fn whole_bytes(server: &Server) -> Result<u64> {
+    let files = walk(&resolved(&server.dir)?, &[String::new()])?.files;
+    Ok(files.iter().map(|(_, size)| size).sum())
+}
+
+/// Whether two paths lead to the same folder, however they are written.
+fn is_same_folder(a: &Path, b: &Path) -> bool {
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    a == b || real(a).is_some_and(|a| real(b) == Some(a))
+}
+
+/// A backup folder that is not in use yet. Dropping it takes back what was made
+/// there, unless its home was taken.
+struct NewHome {
+    dir: PathBuf,
+    home: Option<Arc<Home>>,
+    had_record: bool,
+    /// What was put there.
+    files: Vec<PathBuf>,
+    /// Those still empty go when this is dropped.
+    folders: NewFolders,
+}
+
+impl NewHome {
+    fn make_folder(&mut self, folder: &Path) -> Result<()> {
+        self.folders
+            .make(folder)
+            .map_err(|error| unwritten(folder, error))
+    }
+}
+
+impl Drop for NewHome {
+    fn drop(&mut self) {
+        let Some(home) = self.home.take() else {
+            return;
+        };
+        for file in &self.files {
+            let _ = std::fs::remove_file(file);
+        }
+        // It holds its record.
+        drop(home);
+        if !self.had_record {
+            let _ = std::fs::remove_file(self.dir.join(RECORD));
+        }
+    }
+}
+
+/// The files of a backup folder that the app has made there. Nothing else goes along
+/// or is removed.
+struct Parts {
+    pieces: Vec<PieceFile>,
+    /// The whole backups that are of the server.
+    zips: Vec<(String, u64)>,
+    /// The lists and the marks of those that are kept.
+    lists: Vec<(String, u64)>,
+}
+
+impl Parts {
+    fn of(home: &Home) -> Result<Parts> {
+        let lists = pieces::entries(&lists_of(home.dir()))?.into_iter();
+        let zips = home.full_listing()?.backups.into_iter();
+        Ok(Parts {
+            pieces: pieces::look(&pieces_of(home.dir()))?.pieces,
+            zips: zips.map(|zip| (zip.id, zip.new_bytes)).collect(),
+            lists: lists
+                .map(|(path, bytes)| (name_of(&path), bytes))
+                .filter(|(name, _)| is_list_or_mark(name))
+                .collect(),
+        })
+    }
+
+    fn bytes(&self) -> u64 {
+        let pieces = self.pieces.iter().map(|piece| piece.bytes);
+        let others = self.zips.iter().chain(&self.lists).map(|(_, bytes)| *bytes);
+        pieces.chain(others).sum()
+    }
+
+    /// Copies all of it. The lists come last: one that is there has its pieces.
+    fn copy(&self, from: &Home, new: &mut NewHome, job: &Job) -> Result<()> {
+        let to = new.dir.clone();
+        let total = 2 * self.bytes();
+        let mut done = 0;
+        let mut count = |bytes: u64| {
+            done += bytes;
+            job.show(done, total, false);
+        };
+        for piece in &self.pieces {
+            job.check()?;
+            let name = name_of(&piece.path);
+            let folder = pieces_of(&to).join(&name[..2]);
+            let target = folder.join(&name);
+            // From when they were here before.
+            let is_there = matches!(pieces::read(&pieces_of(&to), piece.id), Ok(Some(_)));
+            if !is_there {
+                let bytes =
+                    std::fs::read(&piece.path).map_err(|error| unwritten(&piece.path, error))?;
+                new.make_folder(&folder)?;
+                self.put(&target, &bytes, new)?;
+            }
+            count(piece.bytes);
+        }
+        for (name, _) in &self.zips {
+            let folder = to.join("manual");
+            new.make_folder(&folder)?;
+            let (source, target) = (from.dir().join("manual").join(name), folder.join(name));
+            if is_there(&target) {
+                if !is_same_file(&source, &target)? {
+                    return Err(Error::Exists { name: name.clone() });
+                }
+                count(std::fs::metadata(&target).map_or(0, |meta| meta.len()));
+                continue;
+            }
+            let unread = |error| unwritten(&source, error);
+            let mut reader = File::open(&source).map_err(unread)?;
+            let mut part = part_in(&folder, UNFINISHED)?;
+            let mut buffer = vec![0; CHUNK];
+            loop {
+                job.check()?;
+                let length = reader.read(&mut buffer).map_err(unread)?;
+                if length == 0 {
+                    break;
+                }
+                part.write_all(&buffer[..length])
+                    .map_err(|error| unwritten(&target, error))?;
+                count(length as u64);
+            }
+            part.as_file()
+                .sync_all()
+                .map_err(|error| unwritten(&target, error))?;
+            persist(part, &target).map_err(|error| unwritten(&target, error))?;
+            new.files.push(target);
+        }
+        // The marks before the lists they are for.
+        let is_list = |name: &str| name.ends_with(".json");
+        let marks = self.lists.iter().filter(|(name, _)| !is_list(name));
+        let lists = self.lists.iter().filter(|(name, _)| is_list(name));
+        for (name, bytes) in marks.chain(lists) {
+            job.check()?;
+            let folder = lists_of(&to);
+            new.make_folder(&folder)?;
+            let (source, target) = (lists_of(from.dir()).join(name), folder.join(name));
+            if !is_there(&target) {
+                let bytes = std::fs::read(&source).map_err(|error| unwritten(&source, error))?;
+                self.put(&target, &bytes, new)?;
+            } else if !is_same_file(&source, &target)? {
+                return Err(Error::Exists { name: name.clone() });
+            }
+            count(*bytes);
+        }
+        Ok(())
+    }
+
+    fn put(&self, target: &Path, bytes: &[u8], new: &mut NewHome) -> Result<()> {
+        write_atomic(target, bytes).map_err(|error| match error {
+            Error::Io { path, source } => unwritten(&path, source),
+            error => error,
+        })?;
+        new.files.push(target.to_path_buf());
+        Ok(())
+    }
+
+    /// Reads all that was copied: every piece has to be what its name says, and every
+    /// file of a zip what its sum does.
+    fn check(&self, from: &Home, new: &NewHome, job: &Job) -> Result<()> {
+        let home = new.home.as_ref().expect("it is not in use yet");
+        let total = 2 * self.bytes();
+        let mut done = self.bytes();
+        for piece in &self.pieces {
+            job.check()?;
+            if pieces::read(&pieces_of(home.dir()), piece.id)?.is_none() {
+                return Err(Error::BackupDamaged(piece.id.to_string()));
+            }
+            done += piece.bytes;
+            job.show(done, total, false);
+        }
+        for (name, bytes) in &self.zips {
+            let mut contents = home.full_contents(name)?;
+            for entry in 0..contents.entries().len() {
+                job.check()?;
+                contents.copy(entry, &mut io::sink())?;
+            }
+            done += bytes;
+            job.show(done, total, false);
+        }
+        for (name, _) in &self.lists {
+            let [old, copied] = [from.dir(), home.dir()].map(|dir| lists_of(dir).join(name));
+            if !is_same_file(&old, &copied)? {
+                return Err(Error::BackupDamaged(name.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes it from the folder it was in, and the folder's record if nothing of
+    /// the backups is left there. What cannot be removed stays: it is only in the way.
+    fn remove(self, from: Arc<Home>) {
+        let dir = from.dir().to_path_buf();
+        let (lists, pieces, manual) = (lists_of(&dir), pieces_of(&dir), dir.join("manual"));
+        // The lists first, so that none is there without its pieces.
+        let mut files: Vec<PathBuf> = self
+            .lists
+            .iter()
+            .map(|(name, _)| lists.join(name))
+            .collect();
+        let mut folders = HashSet::new();
+        for piece in self.pieces {
+            folders.extend(piece.path.parent().map(Path::to_path_buf));
+            files.push(piece.path);
+        }
+        files.extend(self.zips.iter().map(|(name, _)| manual.join(name)));
+        let mut left = 0;
+        for file in files {
+            left += usize::from(std::fs::remove_file(file).is_err());
+        }
+        if left > 0 {
+            tracing::warn!(
+                left,
+                "some of the backups that were moved stay in the old folder too"
+            );
+        }
+        // Only empty ones go.
+        for folder in folders {
+            let _ = std::fs::remove_dir(folder);
+        }
+        let parts = [pieces, lists, dir.join("auto"), manual];
+        for folder in &parts {
+            let _ = std::fs::remove_dir(folder);
+        }
+        if parts.iter().any(|folder| is_there(folder)) {
+            return;
+        }
+        drop(from);
+        // Someone may still be reading what was there.
+        let end = Instant::now() + HOME_LIMIT;
+        while std::fs::remove_file(dir.join(RECORD)).is_err() && Instant::now() < end {
+            std::thread::sleep(POLL);
+        }
+        // Another folder is the user's own.
+        if dir
+            .parent()
+            .is_some_and(|parent| parent.ends_with(BACKUPS_DIR))
+        {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+/// Whether a file among the lists has a name the app gives there.
+fn is_list_or_mark(name: &str) -> bool {
+    let id = name.strip_suffix(".json").or(name.strip_suffix(".keep"));
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    id.and_then(|id| id.split_once('-'))
+        .is_some_and(|(at, number)| at.len() >= 13 && is_number(at) && is_number(number))
+}
+
+fn is_there(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+fn is_same_file(a: &Path, b: &Path) -> Result<bool> {
+    let open = |path: &Path| {
+        let file = File::open(path).and_then(|file| Ok((file.metadata()?.len(), file)));
+        file.map_err(|error| unwritten(path, error))
+    };
+    let ((size, mut a_file), (other_size, mut b_file)) = (open(a)?, open(b)?);
+    if size != other_size {
+        return Ok(false);
+    }
+    let (mut left, mut right) = (vec![0; CHUNK], vec![0; CHUNK]);
+    loop {
+        let length = super::auto::fill(&mut a_file, &mut left).map_err(|e| unwritten(a, e))?;
+        let other = super::auto::fill(&mut b_file, &mut right).map_err(|e| unwritten(b, e))?;
+        if left[..length] != right[..other] {
+            return Ok(false);
+        }
+        if length == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+/// The jobs, for whoever watches or stops them.
+#[derive(Default)]
+struct Board {
+    views: watch::Sender<Vec<BackupJob>>,
+    cancels: Mutex<HashMap<u64, CancellationToken>>,
+    last_id: AtomicU64,
+}
+
+fn is_busy(jobs: &[BackupJob], id: &str) -> bool {
+    jobs.iter()
+        .any(|job| job.server_id == id && matches!(job.state, JobState::Active))
+}
+
+/// A job that goes on. If it is dropped before its end it was given up or broke off.
+pub(super) struct Job {
+    board: Arc<Board>,
+    id: u64,
+    pub(super) cancel: CancellationToken,
+    /// When the watchers heard of it last.
+    shown: Mutex<Option<Instant>>,
+    has_ended: bool,
+}
+
+impl Job {
+    fn begin(board: &Arc<Board>, server: &str, work: Work) -> Job {
+        let id = board.last_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let cancel = CancellationToken::new();
+        locked(&board.cancels).insert(id, cancel.clone());
+        board.views.send_modify(|jobs| {
+            let is_active = |job: &BackupJob| matches!(job.state, JobState::Active);
+            jobs.retain(|job| job.server_id != server || is_active(job));
+            jobs.push(BackupJob {
+                id,
+                server_id: server.to_string(),
+                work,
+                stage: Stage::Waiting,
+                done: 0,
+                total: None,
+                state: JobState::Active,
+            });
+        });
+        Job {
+            board: board.clone(),
+            id,
+            cancel,
+            shown: Mutex::default(),
+            has_ended: false,
+        }
+    }
+
+    /// Fails once the user has stopped it.
+    pub(super) fn check(&self) -> Result<()> {
+        match self.cancel.is_cancelled() {
+            true => Err(Error::Cancelled),
+            false => Ok(()),
+        }
+    }
+
+    pub(super) fn stage(&self, stage: Stage) {
+        *locked(&self.shown) = None;
+        self.update(|job| {
+            job.stage = stage;
+            job.done = 0;
+            job.total = None;
+        });
+    }
+
+    /// Shows how far it is, but not every time, and tells whether it did. What
+    /// `reads_back` counts every byte twice, and checks in the second half.
+    pub(super) fn show(&self, done: u64, total: u64, reads_back: bool) -> bool {
+        let mut shown = locked(&self.shown);
+        let is_new = shown.is_none_or(|shown| shown.elapsed() >= SHOW);
+        if !is_new && done < total {
+            return false;
+        }
+        *shown = Some(Instant::now());
+        self.update(|job| {
+            job.done = done;
+            job.total = Some(total);
+            if reads_back && done > total / 2 {
+                job.stage = Stage::Checking;
+            }
+        });
+        true
+    }
+
+    /// There was nothing to do, so nobody need see it.
+    fn forget(&self) {
+        self.board
+            .views
+            .send_modify(|jobs| jobs.retain(|job| job.id != self.id));
+    }
+
+    fn end(mut self, failure: Option<&Error>) {
+        self.has_ended = true;
+        self.finish(match failure {
+            None => JobState::Done,
+            Some(Error::Cancelled) => JobState::Cancelled,
+            Some(error) => JobState::Failed(Arc::new(again(error))),
+        });
+    }
+
+    fn finish(&self, state: JobState) {
+        locked(&self.board.cancels).remove(&self.id);
+        self.update(|job| job.state = state);
+    }
+
+    fn update(&self, change: impl FnOnce(&mut BackupJob)) {
+        self.board.views.send_if_modified(|jobs| {
+            let job = jobs.iter_mut().find(|job| job.id == self.id);
+            let is_there = job.is_some();
+            if let Some(job) = job {
+                change(job);
+            }
+            is_there
+        });
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        if !self.has_ended {
+            self.finish(match std::thread::panicking() {
+                true => JobState::Failed(Arc::new(broke_off())),
+                false => JobState::Cancelled,
+            });
+        }
+    }
+}
+
+/// The same error for the list of the jobs: whoever asked gets it too, and it cannot
+/// be copied as it is.
+fn again(error: &Error) -> Error {
+    match error {
+        Error::Io { path, source } => Error::Io {
+            path: path.clone(),
+            source: match source.raw_os_error() {
+                Some(code) => io::Error::from_raw_os_error(code),
+                None => source.kind().into(),
+            },
+        },
+        Error::Json { path, source } => Error::Json {
+            path: path.clone(),
+            source: serde::de::Error::custom(source),
+        },
+        Error::Cancelled => Error::Cancelled,
+        Error::DiskFull { need } => Error::DiskFull { need: *need },
+        Error::NoRoom { need, free } => Error::NoRoom {
+            need: *need,
+            free: *free,
+        },
+        Error::UnknownServer(id) => Error::UnknownServer(id.clone()),
+        Error::OtherServer(dir) => Error::OtherServer(dir.clone()),
+        Error::Busy(id) => Error::Busy(id.clone()),
+        Error::CommandsWaiting(id) => Error::CommandsWaiting(id.clone()),
+        Error::ConsoleClosed(id) => Error::ConsoleClosed(id.clone()),
+        Error::CannotPauseSaving(id) => Error::CannotPauseSaving(id.clone()),
+        Error::NotSaved(id) => Error::NotSaved(id.clone()),
+        Error::SavingMayBeOff(id) => Error::SavingMayBeOff(id.clone()),
+        Error::BackupPlace(why) => Error::BackupPlace(*why),
+        Error::NoWorld => Error::NoWorld,
+        Error::WorldIsLink(name) => Error::WorldIsLink(name.clone()),
+        Error::WorldChanging(name) => Error::WorldChanging(name.clone()),
+        Error::BackupDamaged(name) => Error::BackupDamaged(name.clone()),
+        Error::BackupKept => Error::BackupKept,
+        Error::UnknownBackup(id) => Error::UnknownBackup(id.clone()),
+        Error::BadName(name) => Error::BadName(name.clone()),
+        Error::InUse { name } => Error::InUse { name: name.clone() },
+        Error::Exists { name } => Error::Exists { name: name.clone() },
+        Error::Link { name } => Error::Link { name: name.clone() },
+        Error::Changed { name } => Error::Changed { name: name.clone() },
+        // None of the others comes from the work on backups.
+        other => Error::Io {
+            path: PathBuf::new(),
+            source: io::Error::other(other.to_string()),
+        },
+    }
+}

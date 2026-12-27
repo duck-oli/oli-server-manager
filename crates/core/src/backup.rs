@@ -12,13 +12,16 @@ use crate::model::ServerKind;
 pub mod auto;
 pub mod full;
 pub mod keep;
+mod live;
 #[doc(hidden)]
 pub mod moment;
 mod pieces;
 pub mod place;
+pub mod service;
 pub mod world;
 
 pub use pieces::PieceId;
+pub use service::{BackupJob, Backups, Overview, Stage, Tab, Work};
 
 /// Why a backup was made.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

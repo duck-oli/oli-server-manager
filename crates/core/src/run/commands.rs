@@ -96,18 +96,26 @@ impl Commands {
     /// Waits until all is written, but no longer than `limit`: a server that has
     /// closed its input is only known by trying.
     pub(super) fn settle(&self, limit: Duration) -> Result<(), Refused> {
-        let queue = self.lock();
-        let unsettled = |queue: &mut Queue| {
-            let waiting = queue.writing || !(queue.stops.is_empty() && queue.others.is_empty());
-            waiting && !queue.broken && !queue.over
-        };
-        let waited = self.changed.wait_timeout_while(queue, limit, unsettled);
-        let (queue, _) = waited.unwrap_or_else(PoisonError::into_inner);
-        if queue.broken {
+        if self.wait(limit).broken {
             Err(Refused::Closed)
         } else {
             Ok(())
         }
+    }
+
+    /// Waits like `settle`, and tells whether all is written or the server has
+    /// ended, to which nothing needs to be written any more.
+    pub(super) fn is_written(&self, limit: Duration) -> bool {
+        let queue = self.wait(limit);
+        queue.over || !(queue.broken || queue.is_waiting())
+    }
+
+    fn wait(&self, limit: Duration) -> MutexGuard<'_, Queue> {
+        let unsettled = |queue: &mut Queue| queue.is_waiting() && !queue.broken && !queue.over;
+        let waited = self
+            .changed
+            .wait_timeout_while(self.lock(), limit, unsettled);
+        waited.unwrap_or_else(PoisonError::into_inner).0
     }
 
     /// Writes the commands as they come, until the server has ended or closed its
@@ -168,6 +176,11 @@ impl Commands {
 }
 
 impl Queue {
+    /// Whether something is not written yet.
+    fn is_waiting(&self) -> bool {
+        self.writing || !(self.stops.is_empty() && self.others.is_empty())
+    }
+
     fn room(&self, bytes: usize) -> Result<(), Refused> {
         if self.broken {
             Err(Refused::Closed)
@@ -230,5 +243,18 @@ mod tests {
         assert_eq!(commands.settle(Duration::ZERO), Err(Refused::Closed));
         assert_eq!(commands.push("c".to_string()), Err(Refused::Closed));
         assert_eq!(commands.stop(StopCommand::Plain), Err(Refused::Closed));
+        assert!(!commands.is_written(Duration::ZERO));
+    }
+
+    #[test]
+    fn what_waits_is_not_written() {
+        let commands = Commands::default();
+        assert!(commands.is_written(Duration::ZERO));
+        commands.push("a".to_string()).unwrap();
+        // Unlike an error this is no reason to refuse more.
+        assert_eq!(commands.settle(Duration::ZERO), Ok(()));
+        assert!(!commands.is_written(Duration::ZERO));
+        commands.end();
+        assert!(commands.is_written(Duration::ZERO));
     }
 }

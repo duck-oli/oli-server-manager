@@ -376,6 +376,26 @@ pub fn explain(e: &Error) -> Notice {
             "백업을 찾을 수 없습니다.",
             "이미 지웠는지 백업 목록에서 확인하세요.",
         ),
+        Error::NoRoom { need, free } => Notice::new(
+            format!(
+                "백업에 {}가 필요한데 남은 공간이 {}입니다.",
+                format_size(*need),
+                format_size(*free)
+            ),
+            "공간을 비우거나 백업 폴더를 다른 드라이브로 바꾸세요.",
+        ),
+        Error::CannotPauseSaving(_) => n(
+            "구동기가 켜지 않은 서버라 백업하지 못했습니다.",
+            "서버를 끄고 구동기에서 다시 켠 뒤 백업하세요.",
+        ),
+        Error::NotSaved(_) => n(
+            "서버가 월드를 저장했다고 알리지 않아 백업하지 못했습니다.",
+            "잠시 뒤 다시 백업하고, 계속되면 서버를 끄고 백업하세요.",
+        ),
+        Error::SavingMayBeOff(_) => n(
+            "서버가 월드를 저장하지 않는 상태일 수 있습니다.",
+            "서버를 다시 시작하세요.",
+        ),
     }
 }
 
@@ -726,5 +746,9 @@ pub fn kind_of(e: &Error) -> &'static str {
         Error::BackupDamaged(_) => "backup damaged",
         Error::BackupKept => "backup kept",
         Error::UnknownBackup(_) => "unknown backup",
+        Error::NoRoom { .. } => "no room for a backup",
+        Error::CannotPauseSaving(_) => "cannot pause saving",
+        Error::NotSaved(_) => "not saved",
+        Error::SavingMayBeOff(_) => "saving may be off",
     }
 }
