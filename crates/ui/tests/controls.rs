@@ -868,7 +868,7 @@ fn tokens_hold_the_dimensions_of_design_md() {
             (tokens::CURVE_FILL_OPACITY * 100.).round()
         ),
         format!("CPU가 {WARN_AT}%를 넘은"),
-        format!("바깥 양쪽 {}분", mcsm_ui::BLEND_MINUTES),
+        format!("바깥 양쪽 {}초", (mcsm_ui::BLEND_STEPS * 10.) as u32),
         format!("서버 줄({})", one(sizes::RAIL)),
         format!("높이: 메뉴 {}", one(sizes::NAV_ITEM)),
         format!("런처의 접속 버튼 {}", one(sizes::LAUNCHER_BUTTON)),
@@ -1279,11 +1279,11 @@ fn split_bar_puts_a_large_rest_first() {
     assert!(pieces.is_sorted_by(|a, b| a.0 >= b.0));
 }
 
-/// Sixty values, `at` those minutes and gaps elsewhere.
+/// Sixty values, `at` those steps and gaps elsewhere.
 fn values_at(at: &[(usize, f32)]) -> [Option<f32>; 60] {
     let mut values = [None; 60];
-    for (minute, value) in at {
-        values[*minute] = Some(*value);
+    for (step, value) in at {
+        values[*step] = Some(*value);
     }
     values
 }
@@ -1333,12 +1333,12 @@ fn curve_says_the_value_now_and_the_highest(cx: &mut TestAppContext) {
     });
     step(cx, window, |window, _| {
         for (id, name) in [
-            ("cpu", "최근 1시간, 지금 23, 최고 92"),
-            ("off", "최근 1시간, 지금 값 없음, 최고 40"),
-            ("empty", "최근 1시간, 기록 없음"),
+            ("cpu", "최근 10분, 지금 23, 최고 92"),
+            ("off", "최근 10분, 지금 값 없음, 최고 40"),
+            ("empty", "최근 10분, 기록 없음"),
             (
                 "net",
-                "최근 1시간, 지금 0.6, 최고 2, 둘째 선은 지금 0.1, 최고 0.5",
+                "최근 10분, 지금 0.6, 최고 2, 둘째 선은 지금 0.1, 최고 0.5",
             ),
         ] {
             assert!(window.try_find_by_label(name).is_some(), "{id}: {name}");
@@ -1370,7 +1370,7 @@ fn curve_keeps_odd_values_on_the_scale(cx: &mut TestAppContext) {
     step(cx, window, |window, _| {
         assert!(
             window
-                .try_find_by_label("최근 1시간, 지금 100, 최고 100")
+                .try_find_by_label("최근 10분, 지금 100, 최고 100")
                 .is_some()
         );
         // The dot stays at the top of the curve.
@@ -1405,7 +1405,7 @@ fn curve_ends_in_a_dot_unless_the_server_is_off(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn curve_reports_the_minute_under_the_mouse(cx: &mut TestAppContext) {
+fn curve_reports_the_step_under_the_mouse(cx: &mut TestAppContext) {
     let seen: Rc<RefCell<Vec<Option<usize>>>> = Rc::default();
     let window = open(cx, {
         let seen = seen.clone();
@@ -1413,7 +1413,7 @@ fn curve_reports_the_minute_under_the_mouse(cx: &mut TestAppContext) {
             let seen = seen.clone();
             div().w(px(590.)).child(
                 usage_curve("cpu", [Some(50.); 60], None, vec![])
-                    .on_hover(move |minute, _, _| seen.borrow_mut().push(minute)),
+                    .on_hover(move |step, _, _| seen.borrow_mut().push(step)),
             )
         }
     });
@@ -1424,13 +1424,13 @@ fn curve_reports_the_minute_under_the_mouse(cx: &mut TestAppContext) {
             Modifiers::default(),
         );
         step(cx, window, |window, _| {
-            let minute = (x / 10_f32).round();
+            let at = (x / 10_f32).round();
             let dots = painted(window, color::TEXT);
             assert_eq!(dots.len(), 1);
-            assert_eq!(dots[0].center().x, px(minute * 10.));
+            assert_eq!(dots[0].center().x, px(at * 10.));
             // Now has a dot but no line.
             let lines = painted(window, color::OVER).len();
-            assert_eq!(lines, usize::from(minute < 59.));
+            assert_eq!(lines, usize::from(at < 59.));
         });
     }
     VisualTestContext::from_window(window, cx).simulate_mouse_move(
@@ -1456,8 +1456,8 @@ fn curve_can_be_walked_with_the_keyboard(cx: &mut TestAppContext) {
                 .w(px(590.))
                 .child(
                     usage_curve("cpu", [Some(50.); 60], None, vec![])
-                        .walk("CPU", |minute| format!("{minute}번째").into())
-                        .on_hover(move |minute, _, _| seen.borrow_mut().push(minute)),
+                        .walk("CPU", |step| format!("{step}번째").into())
+                        .on_hover(move |step, _, _| seen.borrow_mut().push(step)),
                 )
                 .child(button("next", "다음", BtnStyle::Secondary))
         }
@@ -1499,11 +1499,7 @@ fn curve_can_be_walked_with_the_keyboard(cx: &mut TestAppContext) {
     step(cx, window, |window, cx| window.press("left", cx));
     assert_eq!(value(cx), "58번째");
     step(cx, window, |window, _| {
-        assert_eq!(
-            painted(window, color::OVER).len(),
-            1,
-            "a line at that minute"
-        );
+        assert_eq!(painted(window, color::OVER).len(), 1, "a line at that step");
     });
     // It goes with the focus.
     step(cx, window, |window, cx| window.press("tab", cx));
@@ -1525,9 +1521,9 @@ fn curve_without_keyboard_is_not_a_tab_stop(cx: &mut TestAppContext) {
     });
 }
 
-/// The screen shows the same minute on several curves.
+/// The screen shows the same step on several curves.
 #[gpui_kit::test]
-fn curve_can_show_the_minute_of_another_curve(cx: &mut TestAppContext) {
+fn curve_can_show_the_step_of_another_curve(cx: &mut TestAppContext) {
     let window = open(cx, |_, _| {
         div()
             .w(px(590.))
@@ -1539,9 +1535,9 @@ fn curve_can_show_the_minute_of_another_curve(cx: &mut TestAppContext) {
     });
 }
 
-/// The keys go on from the minute the curve shows, wherever it was chosen.
+/// The keys go on from the step the curve shows, wherever it was chosen.
 #[gpui_kit::test]
-fn curve_keys_go_on_from_a_minute_of_another_curve(cx: &mut TestAppContext) {
+fn curve_keys_go_on_from_a_step_of_another_curve(cx: &mut TestAppContext) {
     let shown: Rc<RefCell<Option<usize>>> = Rc::new(RefCell::new(Some(30)));
     let seen: Rc<RefCell<Vec<Option<usize>>>> = Rc::default();
     let window = open(cx, {
@@ -1552,10 +1548,10 @@ fn curve_keys_go_on_from_a_minute_of_another_curve(cx: &mut TestAppContext) {
             div().w(px(590.)).child(
                 usage_curve("cpu", [Some(50.); 60], None, vec![])
                     .hovered(shown_now)
-                    .walk("CPU", |minute| format!("{minute}번째").into())
-                    .on_hover(move |minute, window, _| {
-                        seen.borrow_mut().push(minute);
-                        *shown.borrow_mut() = minute;
+                    .walk("CPU", |step| format!("{step}번째").into())
+                    .on_hover(move |step, window, _| {
+                        seen.borrow_mut().push(step);
+                        *shown.borrow_mut() = step;
                         window.refresh();
                     }),
             )
@@ -1606,8 +1602,8 @@ fn curve_can_fill_the_height_that_is_left(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn curve_marks_have_a_dot_each(cx: &mut TestAppContext) {
-    let mark = |minute, label: &str| CurveMark {
-        minute,
+    let mark = |step, label: &str| CurveMark {
+        step,
         label: label.to_owned().into(),
     };
     let window = open(cx, move |_, _| {

@@ -196,18 +196,18 @@ h1{font-size:24px;font-weight:700;line-height:1.3;margin:0;letter-spacing:-.02em
   <header><div class="ttl"><h1 id="h">현황</h1><span class="chip"><i class="dot run" id="hd"></i><span id="stxt">켜짐, 3시간 12분째</span></span></div>
   <div class="acts"><button class="btn" id="cp"><svg class="ic" aria-hidden="true"><use href="#copy"/></svg><span>주소 복사</span></button><button class="btn" id="re"><svg class="ic" aria-hidden="true"><use href="#rotate-cw"/></svg>다시 시작</button><button class="btn" id="pw"><svg class="ic" aria-hidden="true"><use href="#power"/></svg><span>끄기</span></button></div></header>
   <section id="now">
-    <div class="card ct"><div class="ch"><div class="val"><span id="v">23%</span><small id="vt">최근 1시간</small></div><div class="seg"><button aria-pressed="true" data-m="cpu">CPU</button><button aria-pressed="false" data-m="mem">메모리</button></div></div>
-      <div class="plot" id="plot" role="img" aria-label="최근 1시간 사용량"></div><div class="ev" id="ev"></div></div>
+    <div class="card ct"><div class="ch"><div class="val"><span id="v">23%</span><small id="vt">최근 10분</small></div><div class="seg"><button aria-pressed="true" data-m="cpu">CPU</button><button aria-pressed="false" data-m="mem">메모리</button></div></div>
+      <div class="plot" id="plot" role="img" aria-label="최근 10분 사용량"></div><div class="ev" id="ev"></div></div>
     <div class="two">
       <div class="card con"><div class="log mono" id="log"></div><form id="cf"><input class="mono" id="ci" aria-label="서버 명령어" placeholder="명령어 입력 (예: say 안녕하세요)"><button class="send" aria-label="보내기"><svg class="ic" aria-hidden="true"><use href="#arrow-up"/></svg></button></form></div>
       <aside class="card ppl"><div class="ph"><h2>접속자</h2><span class="dim" id="pc">4 / 20</span></div><div class="pbar"><i id="tk"></i></div><ul id="pl"></ul></aside>
     </div>
   </section>
   <section id="perf" hidden><div class="perf">
-<div class="card pc"><h2>CPU<span>최근 1시간</span></h2><div class="big"><span>23%</span></div><svg id="g1" viewBox="0 0 1000 100" preserveAspectRatio="none" role="img" aria-label="CPU 최근 1시간"></svg><p>가장 높았을 때 92%, 19분 전</p></div>
-<div class="card pc"><h2>메모리<span>최근 1시간</span></h2><div class="big"><span>4.1 / 8 GB</span></div><svg id="g2" viewBox="0 0 1000 100" preserveAspectRatio="none" role="img" aria-label="메모리 최근 1시간"></svg><p>이 PC에는 5.2 GB가 남아 있습니다</p></div>
+<div class="card pc"><h2>CPU<span>최근 10분</span></h2><div class="big"><span>23%</span></div><svg id="g1" viewBox="0 0 1000 100" preserveAspectRatio="none" role="img" aria-label="CPU 최근 10분"></svg><p>가장 높았을 때 92%, 3분 10초 전</p></div>
+<div class="card pc"><h2>메모리<span>최근 10분</span></h2><div class="big"><span>4.1 / 8 GB</span></div><svg id="g2" viewBox="0 0 1000 100" preserveAspectRatio="none" role="img" aria-label="메모리 최근 10분"></svg><p>이 PC에는 5.2 GB가 남아 있습니다</p></div>
 <div class="card pc"><h2>디스크<span>서버 폴더 크기</span></h2><div class="big"><span>2.4 GB</span></div><div class="seg4" role="img" aria-label="월드 1.9 GB, 서버 파일 310 MB, 플러그인 120 MB, 기록 85 MB"><i style="width:79%;background:#5b7bff"></i><i style="width:13%;background:#8fa3f5"></i><i style="width:5%;background:#a0a1a8"></i><i style="width:3%;background:#62646d"></i></div><div class="sz"><span><i class="k" style="background:#5b7bff"></i>월드</span><span>1.9 GB</span><span><i class="k" style="background:#8fa3f5"></i>서버 파일</span><span>310 MB</span><span><i class="k" style="background:#a0a1a8"></i>플러그인</span><span>120 MB</span><span><i class="k" style="background:#62646d"></i>기록</span><span>85 MB</span></div><p>드라이브에 212 GB가 남아 있습니다</p></div>
-<div class="card pc"><h2>네트워크<span>이 서버</span></h2><div class="big"><span><small><i class="k"></i>보내기</small>640 KB/s</span><span><small><i class="k b"></i>받기</small>85 KB/s</span></div><svg id="g4" viewBox="0 0 1000 100" preserveAspectRatio="none" role="img" aria-label="네트워크 최근 1시간"></svg><p>켠 뒤로 보낸 양 1.8 GB, 받은 양 240 MB</p></div>
+<div class="card pc"><h2>네트워크<span>이 서버</span></h2><div class="big"><span><small><i class="k"></i>보내기</small>640 KB/s</span><span><small><i class="k b"></i>받기</small>85 KB/s</span></div><svg id="g4" viewBox="0 0 1000 100" preserveAspectRatio="none" role="img" aria-label="네트워크 최근 10분"></svg><p>켠 뒤로 보낸 양 1.8 GB, 받은 양 240 MB</p></div>
 </div></section>
   <section id="app-set" hidden>
     <div class="card as"><h2>창을 닫을 때</h2><div class="opt" role="radiogroup" aria-label="창을 닫을 때" id="cb"><button role="radio" aria-checked="true"><i></i><span><b>백그라운드에서 계속 실행</b><small>창만 닫히고 서버는 계속 켜져 있습니다</small></span></button><button role="radio" aria-checked="false"><i></i><span><b>서버도 함께 끄기</b><small>월드를 저장하고 서버를 모두 끈 뒤 구동기를 끝냅니다</small></span></button></div></div>
@@ -278,7 +278,7 @@ function curve(d){const n=d.length,m=[],s=[];for(let i=0;i<n-1;i++)s.push(d[i+1]
 const h=1000/(n-1);let p='M0 '+(100-d[0]);for(let i=0;i<n-1;i++)p+=`C${X(i)+h/3} ${100-d[i]-m[i]/3} ${X(i+1)-h/3} ${100-d[i+1]+m[i+1]/3} ${X(i+1)} ${100-d[i+1]}`;return p}
 const data=()=>metric==='cpu'?cpu:mem,cur=()=>metric==='cpu'?(on?'23%':'0%'):(on?'4.1 / 8 GB':'0 / 8 GB');
 function mark(i){const d=data();$('#plot .pt').style.cssText=`left:${X(i)/10}%;top:${100-d[i]}%`;$('#plot .ln').style.left=X(i)/10+'%';$('#plot .ln').hidden=i===N-1;
-if(i===N-1){$('#v').textContent=cur();$('#vt').textContent='최근 1시간'}else{$('#v').textContent=metric==='cpu'?Math.round(d[i])+'%':(d[i]*.08).toFixed(1)+' / 8 GB';$('#vt').textContent=(N-1-i)+'분 전'}}
+if(i===N-1){$('#v').textContent=cur();$('#vt').textContent='최근 10분'}else{$('#v').textContent=metric==='cpu'?Math.round(d[i])+'%':(d[i]*.08).toFixed(1)+' / 8 GB';const s=(N-1-i)*10;$('#vt').textContent=s<60?s+'초 전':s%60?Math.floor(s/60)+'분 '+s%60+'초 전':s/60+'분 전'}}
 // time ranges where the drawn curve is above the limit
 function over(d,lim){const n=d.length,s=[],m=[];for(let i=0;i<n-1;i++)s.push(d[i+1]-d[i]);m[0]=s[0];m[n-1]=s[n-2];for(let i=1;i<n-1;i++)m[i]=s[i-1]*s[i]<=0?0:2*s[i-1]*s[i]/(s[i-1]+s[i]);
 const f=(i,t)=>{const u=1-t;return d[i]*(1+2*t)*u*u+m[i]*t*u*u+d[i+1]*t*t*(3-2*t)-m[i+1]*t*t*u},r=[];let a=d[0]>lim?0:null;

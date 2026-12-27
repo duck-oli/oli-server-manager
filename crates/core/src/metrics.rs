@@ -1,4 +1,4 @@
-//! What a server uses, and the last hour of it.
+//! What a server uses, and the last ten minutes of it.
 
 use std::collections::VecDeque;
 use std::os::windows::ffi::OsStrExt;
@@ -11,9 +11,10 @@ use crate::config::world_path;
 use crate::net_agent::NetState;
 use crate::ping::Players;
 
-/// How many minutes are kept.
-const MINUTES: usize = 60;
-const MINUTE: Duration = Duration::from_secs(60);
+/// How many steps are kept.
+const STEPS: usize = 60;
+/// Length of one step of the history.
+pub const STEP: Duration = Duration::from_secs(10);
 /// How many marks are kept at most.
 const MAX_MARKS: usize = 200;
 
@@ -64,12 +65,12 @@ pub enum MarkKind {
     Crashed,
 }
 
-/// Something that happened in the last hour.
+/// Something that happened in the last ten minutes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mark {
-    /// Counted as the minutes of the history are: it belongs to the value that
+    /// Counted as the steps of the history are: it belongs to the value that
     /// many places before the last.
-    pub minutes_ago: u32,
+    pub steps_ago: u32,
     pub kind: MarkKind,
 }
 
@@ -82,9 +83,9 @@ pub struct Overview {
     /// `None` if it does not run, or has just been started.
     pub usage: Option<Usage>,
     pub space: Space,
-    /// One value a minute, the last one is now. `None` where it did not run or the
-    /// PC slept.
-    pub history: [Option<Usage>; MINUTES],
+    /// One value per ten seconds, the last one is now. `None` where it did not
+    /// run or the PC slept.
+    pub history: [Option<Usage>; STEPS],
     /// The oldest first.
     pub marks: Vec<Mark>,
     pub players: Players,
@@ -98,7 +99,7 @@ impl Default for Overview {
             run: None,
             usage: None,
             space: Space::default(),
-            history: [None; MINUTES],
+            history: [None; STEPS],
             marks: Vec::new(),
             players: Players::default(),
             net: NetState::default(),
@@ -106,23 +107,23 @@ impl Default for Overview {
     }
 }
 
-/// The last 60 minutes.
+/// The last 10 minutes.
 ///
 /// The clock it is given goes on while the PC sleeps, so that time is a gap.
 #[derive(Debug, Clone)]
 pub struct History {
-    /// The first moment it was told of, from which the minutes are counted.
+    /// The first moment it was told of, from which the steps are counted.
     start: Option<Instant>,
-    /// Each minute has its place, which the one an hour later takes over.
-    minutes: [Minute; MINUTES],
-    /// With the minute of each, the oldest first.
+    /// Each step has its place, which the one ten minutes later takes over.
+    steps: [Step; STEPS],
+    /// With the step of each, the oldest first.
     marks: VecDeque<(u64, MarkKind)>,
 }
 
-/// The sums of what was measured in one minute, each value times the seconds it
+/// The sums of what was measured in one step, each value times the seconds it
 /// covers: looks can be closer together or further apart.
 #[derive(Debug, Clone, Copy, Default)]
-struct Minute {
+struct Step {
     /// Which one it is.
     number: u64,
     seconds: f64,
@@ -134,18 +135,19 @@ struct Minute {
     down: f64,
 }
 
-impl Minute {
-    fn add(&mut self, usage: Usage, over: Duration, net_over: Duration) {
+impl Step {
+    fn add_usage(&mut self, usage: Usage, over: Duration) {
         let over = over.as_secs_f64();
         self.seconds += over;
         self.cpu += f64::from(usage.cpu) * over;
         self.memory_mb += f64::from(usage.memory_mb) * over;
-        if let Some(net) = usage.net {
-            let over = net_over.as_secs_f64();
-            self.net_seconds += over;
-            self.up += net.up as f64 * over;
-            self.down += net.down as f64 * over;
-        }
+    }
+
+    fn add_net(&mut self, net: Net, over: Duration) {
+        let over = over.as_secs_f64();
+        self.net_seconds += over;
+        self.up += net.up as f64 * over;
+        self.down += net.down as f64 * over;
     }
 
     fn average(&self) -> Option<Usage> {
@@ -164,7 +166,7 @@ impl Default for History {
     fn default() -> History {
         History {
             start: None,
-            minutes: [Minute::default(); MINUTES],
+            steps: [Step::default(); STEPS],
             marks: VecDeque::new(),
         }
     }
@@ -172,31 +174,75 @@ impl Default for History {
 
 impl History {
     /// Takes what was measured, `None` if there was nothing to measure. It counts
-    /// in the minute of `at` for the time it covers: `over`, and its network for
-    /// `net_over`.
+    /// in every step that its time covers, from `at - over` to `at`, and its
+    /// network from `at - net_over` to `at`, in each for as long as it covers it.
     pub fn push(&mut self, at: Instant, u: Option<Usage>, over: Duration, net_over: Duration) {
-        let number = self.begin(at);
+        let last = self.begin(at);
         let Some(usage) = u else { return };
-        let minute = &mut self.minutes[place(number)];
-        // Later than what is there, or the first of all.
-        if number > minute.number {
-            *minute = Minute {
-                number,
-                ..Minute::default()
-            };
-        }
-        if number == minute.number {
-            minute.add(usage, over, net_over);
+        let end = at.saturating_duration_since(self.start.unwrap_or(at));
+        self.add_over(end, over, last, |step, part| step.add_usage(usage, part));
+        if let Some(net) = usage.net {
+            self.add_over(end, net_over, last, |step, part| step.add_net(net, part));
         }
     }
 
-    /// The average of each minute over time, the last one is that of `now`.
-    pub fn minutes(&self, now: Instant) -> [Option<Usage>; MINUTES] {
+    /// Adds `span` ending at `end` to every step it covers within the last
+    /// `STEPS`. What lies before the first moment is counted in the first place.
+    fn add_over(
+        &mut self,
+        end: Duration,
+        span: Duration,
+        last: u64,
+        add: impl Fn(&mut Step, Duration),
+    ) {
+        if span.is_zero() {
+            return;
+        }
+        let first = last.saturating_sub((STEPS - 1) as u64);
+        let before = span.saturating_sub(end);
+        if !before.is_zero() && first == 0 {
+            self.add_in(0, before, &add);
+        }
+        let from = end.saturating_sub(span);
+        if from >= end {
+            return;
+        }
+        let mut number = (from.as_secs() / STEP.as_secs()).max(first);
+        while number <= last {
+            let step_start = step_at(number);
+            if step_start >= end {
+                break;
+            }
+            let lo = from.max(step_start);
+            let hi = end.min(step_at(number + 1));
+            if hi > lo {
+                self.add_in(number, hi - lo, &add);
+            }
+            number += 1;
+        }
+    }
+
+    fn add_in(&mut self, number: u64, over: Duration, add: impl Fn(&mut Step, Duration)) {
+        let step = &mut self.steps[place(number)];
+        // Later than what is there, or the first of all.
+        if number > step.number {
+            *step = Step {
+                number,
+                ..Step::default()
+            };
+        }
+        if number == step.number {
+            add(step, over);
+        }
+    }
+
+    /// The average of each step over time, the last one is that of `now`.
+    pub fn steps(&self, now: Instant) -> [Option<Usage>; STEPS] {
         let last = self.number(now);
         std::array::from_fn(|index| {
-            let number = last.checked_sub((MINUTES - 1 - index) as u64)?;
-            let minute = &self.minutes[place(number)];
-            (minute.number == number).then(|| minute.average())?
+            let number = last.checked_sub((STEPS - 1 - index) as u64)?;
+            let step = &self.steps[place(number)];
+            (step.number == number).then(|| step.average())?
         })
     }
 
@@ -217,13 +263,13 @@ impl History {
         let last = self.number(now);
         let shown = self.marks.iter().filter(|(of, _)| is_shown(*of, last));
         let mark = |(of, kind): &(u64, MarkKind)| Mark {
-            minutes_ago: last.saturating_sub(*of) as u32,
+            steps_ago: last.saturating_sub(*of) as u32,
             kind: kind.clone(),
         };
         shown.map(mark).collect()
     }
 
-    /// The number of the minute `at` is in, which may be the first of all.
+    /// The number of the step `at` is in, which may be the first of all.
     fn begin(&mut self, at: Instant) -> u64 {
         self.start.get_or_insert(at);
         self.number(at)
@@ -231,16 +277,20 @@ impl History {
 
     fn number(&self, at: Instant) -> u64 {
         let start = self.start.unwrap_or(at);
-        at.saturating_duration_since(start).as_secs() / MINUTE.as_secs()
+        at.saturating_duration_since(start).as_secs() / STEP.as_secs()
     }
 }
 
+fn step_at(number: u64) -> Duration {
+    Duration::from_secs(number.saturating_mul(STEP.as_secs()))
+}
+
 fn place(number: u64) -> usize {
-    (number % MINUTES as u64) as usize
+    (number % STEPS as u64) as usize
 }
 
 fn is_shown(number: u64, last: u64) -> bool {
-    last.saturating_sub(number) < MINUTES as u64
+    last.saturating_sub(number) < STEPS as u64
 }
 
 /// Counts the server folder `dir`, whose world is called `level_name`. What cannot
@@ -385,23 +435,23 @@ mod tests {
         history.push(at, usage, seconds(1), seconds(1));
     }
 
-    fn minute(minutes: u64) -> Duration {
-        seconds(minutes * 60)
+    fn step(steps: u64) -> Duration {
+        seconds(steps * 10)
     }
 
     #[test]
-    fn minute_value_is_the_average() {
+    fn step_value_is_the_average() {
         let start = Instant::now();
         let mut history = History::default();
-        for (at, cpu, memory) in [(0, 10.0, 100), (10, 20.0, 200), (59, 30.0, 300)] {
+        for (at, cpu, memory) in [(0, 10.0, 100), (2, 20.0, 200), (9, 30.0, 300)] {
             push(&mut history, start + seconds(at), usage(cpu, memory));
         }
-        push(&mut history, start + seconds(60), usage(50.0, 7));
+        push(&mut history, start + seconds(11), usage(50.0, 7));
         // The first look of a new run has no value.
-        push(&mut history, start + seconds(61), None);
-        let minutes = history.minutes(start + seconds(119));
-        assert_eq!(minutes[58..], [usage(20.0, 200), usage(50.0, 7)]);
-        assert_eq!(minutes[..58], [None; 58]);
+        push(&mut history, start + seconds(12), None);
+        let steps = history.steps(start + seconds(19));
+        assert_eq!(steps[58..], [usage(20.0, 200), usage(50.0, 7)]);
+        assert_eq!(steps[..58], [None; 58]);
     }
 
     #[test]
@@ -416,12 +466,12 @@ mod tests {
             };
             push(&mut history, start, Some(usage));
         }
-        let net = history.minutes(start)[59].unwrap().net.unwrap();
+        let net = history.steps(start)[59].unwrap().net.unwrap();
         assert_eq!((net.up, net.down), (20, u64::MAX));
     }
 
-    /// Such as ten looks of a second and then one of ten seconds: the pace was
-    /// changed in the middle of the minute.
+    /// Such as five looks of a second and then one of five seconds: the pace was
+    /// changed in the middle of the step.
     #[test]
     fn a_look_counts_for_the_time_it_covers() {
         let start = Instant::now();
@@ -433,7 +483,7 @@ mod tests {
                 net: Some(Net { up, down }),
             })
         };
-        for at in 1..=10 {
+        for at in 1..=5 {
             history.push(
                 start + seconds(at),
                 with(0.0, 100, 0, 0),
@@ -442,13 +492,13 @@ mod tests {
             );
         }
         history.push(
-            start + seconds(20),
+            start + seconds(9),
             with(100.0, 300, 1000, 3000),
-            seconds(10),
-            seconds(10),
+            seconds(5),
+            seconds(5),
         );
-        let minute = history.minutes(start + seconds(20))[59];
-        assert_eq!(minute, with(50.0, 200, 500, 1500));
+        let step = history.steps(start + seconds(9))[59];
+        assert_eq!(step, with(50.0, 200, 500, 1500));
     }
 
     /// Where the network is heard of less often than it is looked at, a rate is
@@ -466,8 +516,8 @@ mod tests {
         };
         history.push(start, with(80.0, 1000), seconds(1), seconds(10));
         history.push(start, with(20.0, 4000), seconds(5), seconds(2));
-        let minute = history.minutes(start)[59];
-        assert_eq!(minute, with(30.0, 1500));
+        let step = history.steps(start)[59];
+        assert_eq!(step, with(30.0, 1500));
     }
 
     #[test]
@@ -475,60 +525,154 @@ mod tests {
         let start = Instant::now();
         let mut history = History::default();
         push(&mut history, start, None);
-        push(&mut history, start + minute(10), usage(1.0, 1));
-        push(&mut history, start + minute(25), usage(2.0, 2));
-        let minutes = history.minutes(start + minute(25));
-        assert_eq!(minutes[59], usage(2.0, 2));
-        assert_eq!(minutes[45..59], [None; 14]);
-        assert_eq!(minutes[44], usage(1.0, 1));
+        push(&mut history, start + step(10) + seconds(1), usage(1.0, 1));
+        push(&mut history, start + step(25) + seconds(1), usage(2.0, 2));
+        let steps = history.steps(start + step(25) + seconds(1));
+        assert_eq!(steps[59], usage(2.0, 2));
+        assert_eq!(steps[45..59], [None; 14]);
+        assert_eq!(steps[44], usage(1.0, 1));
         // Also while nothing new comes.
-        let minutes = history.minutes(start + minute(30));
-        assert_eq!((minutes[54], minutes[59]), (usage(2.0, 2), None));
+        let steps = history.steps(start + step(30) + seconds(1));
+        assert_eq!((steps[54], steps[59]), (usage(2.0, 2), None));
     }
 
     #[test]
-    fn stopped_minutes_are_none() {
+    fn stopped_steps_are_none() {
         let start = Instant::now();
         let mut history = History::default();
         push(&mut history, start, None);
         push(&mut history, start + seconds(10), None);
-        assert_eq!(history.minutes(start + seconds(10)), [None; 60]);
+        assert_eq!(history.steps(start + seconds(10)), [None; 60]);
     }
 
     #[test]
-    fn an_hour_is_kept_and_no_more() {
+    fn ten_minutes_are_kept_and_no_more() {
         let start = Instant::now();
         let mut history = History::default();
+        push(&mut history, start, None);
         for at in 0..=200 {
-            push(&mut history, start + minute(at), usage(1.0, at as u32));
+            push(
+                &mut history,
+                start + step(at) + seconds(1),
+                usage(1.0, at as u32),
+            );
         }
-        let minutes = history.minutes(start + minute(200));
-        let memory: Vec<u32> = minutes.iter().map(|u| u.unwrap().memory_mb).collect();
+        let steps = history.steps(start + step(200) + seconds(1));
+        let memory: Vec<u32> = steps.iter().map(|u| u.unwrap().memory_mb).collect();
         assert_eq!(memory, (141..=200).collect::<Vec<_>>());
         // Nothing of the past comes back.
-        push(&mut history, start + minute(140), usage(9.0, 9));
-        assert_eq!(history.minutes(start + minute(200)), minutes);
-        assert_eq!(history.minutes(start + minute(260)), [None; 60]);
+        push(&mut history, start + step(140) + seconds(1), usage(9.0, 9));
+        assert_eq!(history.steps(start + step(200) + seconds(1)), steps);
+        assert_eq!(history.steps(start + step(260) + seconds(1)), [None; 60]);
     }
 
     #[test]
-    fn marks_are_at_the_minute_of_their_value() {
+    fn readings_just_over_ten_seconds_apart_leave_no_gap() {
+        let start = Instant::now();
+        let mut history = History::default();
+        let gap = Duration::from_millis(10_200);
+        push(&mut history, start, None);
+        let mut at = start;
+        for n in 1..=60 {
+            at += gap;
+            history.push(at, usage(n as f32, n), gap, gap);
+        }
+        let steps = history.steps(at);
+        assert!(
+            steps.iter().all(Option::is_some),
+            "empty places: {:?}",
+            steps
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| v.is_none().then_some(i))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_long_reading_is_spread_over_the_steps_it_covers() {
+        let start = Instant::now();
+        let mut history = History::default();
+        push(&mut history, start, None);
+        let with = |cpu, memory_mb, up, down| {
+            Some(Usage {
+                cpu,
+                memory_mb,
+                net: Some(Net { up, down }),
+            })
+        };
+        // First 5 seconds in step 0, then a 20-second reading from 5s to 25s
+        // covers step 0 (5s), step 1 (10s), and step 2 (5s).
+        history.push(
+            start + seconds(5),
+            with(10.0, 100, 100, 200),
+            seconds(5),
+            seconds(5),
+        );
+        history.push(
+            start + seconds(25),
+            with(30.0, 300, 500, 600),
+            seconds(20),
+            seconds(15),
+        );
+        let steps = history.steps(start + seconds(29));
+        assert_eq!(steps[..57], [None; 57]);
+        // Step 0: cpu/mem averaged over 5s@10 + 5s@30; net has only the 5s@100,200.
+        assert_eq!(steps[57], with(20.0, 200, 100, 200));
+        // Step 1: full 10s of 30/300; net covers 10s..20s (10s) of 500,600.
+        assert_eq!(steps[58], with(30.0, 300, 500, 600));
+        // Step 2: 5s of 30/300; net covers 20s..25s (5s) of 500,600.
+        assert_eq!(steps[59], with(30.0, 300, 500, 600));
+    }
+
+    #[test]
+    fn a_stop_of_thirty_seconds_leaves_a_gap() {
+        let start = Instant::now();
+        let mut history = History::default();
+        push(&mut history, start, None);
+        push(&mut history, start + seconds(1), usage(10.0, 100));
+        push(&mut history, start + seconds(11), usage(10.0, 100));
+        // Off for 30 seconds, then back.
+        push(&mut history, start + seconds(41), usage(20.0, 200));
+        let steps = history.steps(start + seconds(41));
+        assert_eq!(steps[55], usage(10.0, 100));
+        assert_eq!(steps[56], usage(10.0, 100));
+        assert_eq!(steps[57..59], [None; 2]);
+        assert_eq!(steps[59], usage(20.0, 200));
+    }
+
+    #[test]
+    fn a_long_reading_drops_what_is_older_than_ten_minutes() {
+        let start = Instant::now();
+        let mut history = History::default();
+        push(&mut history, start, None);
+        let at = start + step(80) + seconds(5);
+        // Covers 1000 seconds back, well before start and the 10-minute window.
+        history.push(at, usage(42.0, 420), seconds(1000), seconds(1000));
+        let steps = history.steps(at);
+        assert!(steps.iter().all(|u| *u == usage(42.0, 420)));
+        // Past the window, nothing remains.
+        assert_eq!(history.steps(at + step(60)), [None; 60]);
+    }
+
+    #[test]
+    fn marks_are_at_the_step_of_their_value() {
         let start = Instant::now();
         let mut history = History::default();
         push(&mut history, start, usage(1.0, 1));
-        history.mark(start + seconds(59), MarkKind::Joined("a".into()));
-        history.mark(start + seconds(61), MarkKind::Crashed);
+        history.mark(start + seconds(9), MarkKind::Joined("a".into()));
+        history.mark(start + seconds(11), MarkKind::Crashed);
         let marks = |now| -> Vec<(u32, MarkKind)> {
             let marks = history.marks(now).into_iter();
-            marks.map(|mark| (mark.minutes_ago, mark.kind)).collect()
+            marks.map(|mark| (mark.steps_ago, mark.kind)).collect()
         };
         let joined = MarkKind::Joined("a".to_string());
         assert_eq!(
-            marks(start + seconds(62)),
+            marks(start + seconds(12)),
             [(1, joined), (0, MarkKind::Crashed)]
         );
-        assert_eq!(marks(start + minute(60)), [(59, MarkKind::Crashed)]);
-        assert_eq!(marks(start + minute(61)), []);
+        assert_eq!(marks(start + step(60)), [(59, MarkKind::Crashed)]);
+        assert_eq!(marks(start + step(61)), []);
     }
 
     #[test]

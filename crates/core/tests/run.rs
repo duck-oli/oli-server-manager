@@ -3021,7 +3021,7 @@ async fn usage_is_measured_while_it_runs() {
     assert!((0.0..=100.0).contains(&usage.cpu), "{usage:?}");
     assert!((1..1000).contains(&usage.memory_mb), "{usage:?}");
     assert_eq!(usage.net, None);
-    // The minute may just have passed.
+    // The step may just have passed, though the running server fills the last one.
     let last = |now: &Overview| now.history[59].or(now.history[58]);
     assert!(last(&seen).is_some());
 

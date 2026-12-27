@@ -148,7 +148,7 @@ impl Meter {
     /// A process of the server has been started in `dir`. Gives the number of this
     /// run.
     ///
-    /// The history goes on: it is of the server, not of a process. The minute in which
+    /// The history goes on: it is of the server, not of a process. The step in which
     /// one ended and the next began has the average of both, of the network as of the
     /// processor and the memory, and the end is marked if it was a crash. What is said
     /// of the network now is of the new process alone.
@@ -267,7 +267,7 @@ impl Meter {
         let space = &mut state.space;
         space.pc_memory_free_mb = memory_mb.unwrap_or(space.pc_memory_free_mb);
         space.drive_free = drive.or(space.drive_free);
-        // Also when neither has changed: the minutes go on.
+        // Also when neither has changed: the steps go on.
         self.publish(&state);
     }
 
@@ -365,11 +365,18 @@ impl Meter {
     fn publish(&self, state: &State) {
         let now = Instant::now();
         let run = state.run.as_ref();
+        let mut history = state.history.steps(now);
+        // The last place goes on and may have no reading yet.
+        if run.is_some()
+            && let Some(usage) = state.usage
+        {
+            history[history.len() - 1].get_or_insert(usage);
+        }
         let overview = Overview {
             run: run.map(|run| run.number),
             usage: state.usage,
             space: state.space,
-            history: state.history.minutes(now),
+            history,
             marks: state.history.marks(now),
             players: run.map_or_else(Players::default, |run| run.attendance.players()),
             net: run.map_or(NetState::Waiting, |run| match &run.net {
@@ -708,5 +715,50 @@ mod tests {
             over <= start.elapsed() + Duration::from_millis(20),
             "{over:?}"
         );
+    }
+
+    #[test]
+    fn the_last_step_is_not_empty_while_a_running_server_has_a_value() {
+        let process = Arc::new(Process::open(std::process::id(), false).unwrap().unwrap());
+        let meter = Meter::new();
+        let past = Usage {
+            cpu: 10.0,
+            memory_mb: 256,
+            net: None,
+        };
+        let current = Usage {
+            cpu: 25.0,
+            memory_mb: 512,
+            net: None,
+        };
+        let settings = AtStart {
+            world: "world".into(),
+            port: 25565,
+            address: None,
+            max_players: 20,
+            answers: true,
+        };
+        meter.begin(&process, Path::new("."), settings, Err(NoNet::Failed));
+        {
+            let mut state = meter.lock();
+            let before = Instant::now() - Duration::from_secs(15);
+            state.history.push(
+                before,
+                Some(past),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            );
+            state.usage = Some(current);
+        }
+        // Something else is published before the next reading arrives.
+        meter.has_room(Some(1024), None);
+        let overview = meter.overview.borrow().clone();
+        assert_eq!(overview.history[58], Some(past));
+        assert_eq!(overview.history[59], Some(current));
+
+        meter.end(&process, false);
+        let after = meter.overview.borrow().clone();
+        assert_eq!(after.history[58], Some(past));
+        assert_eq!(after.history[59], None);
     }
 }
