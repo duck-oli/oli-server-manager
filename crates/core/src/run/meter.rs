@@ -201,6 +201,15 @@ impl Meter {
         drop(run);
     }
 
+    /// A backup was made, also of a server that does not run.
+    pub(super) fn backed_up(&self, manual: bool) {
+        let mut state = self.lock();
+        state
+            .history
+            .mark(Instant::now(), MarkKind::Backup { manual });
+        self.publish(&state);
+    }
+
     /// What was last heard of the network of the process.
     fn counted_net(&self, process: &Arc<Process>) -> Option<Counted> {
         let mut state = self.lock();

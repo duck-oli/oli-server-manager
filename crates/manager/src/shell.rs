@@ -42,7 +42,10 @@ const MENU: [(Page, IconName); 4] = [
 ];
 
 /// The lower group of the menu, separated by `NAV_GROUP_GAP`.
-const LOWER_MENU: [(Page, IconName); 1] = [(Page::Schedule, IconName::CalendarClock)];
+const LOWER_MENU: [(Page, IconName); 2] = [
+    (Page::Backup, IconName::Archive),
+    (Page::Schedule, IconName::CalendarClock),
+];
 
 /// How often the time a server has been running is written anew.
 const TICK: Duration = Duration::from_secs(30);

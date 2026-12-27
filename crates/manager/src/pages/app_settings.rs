@@ -36,7 +36,8 @@ use crate::{
 pub const TITLE: &str = "구동기 설정";
 
 const LOCKED: &str = "이 폴더에는 쓸 수 없습니다. 다른 폴더를 고르세요";
-const ONE_DRIVE: &str = "OneDrive 안의 폴더는 월드가 손상될 수 있어 다른 폴더를 권합니다";
+pub(super) const ONE_DRIVE: &str =
+    "OneDrive 안의 폴더는 월드가 손상될 수 있어 다른 폴더를 권합니다";
 
 const CLOSE: [(CloseBehavior, &str); 2] = [
     (CloseBehavior::Background, "백그라운드에서 계속 실행"),

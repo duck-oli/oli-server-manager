@@ -90,6 +90,16 @@ impl Metric {
     }
 }
 
+/// What a mark under the curve is called.
+fn mark_label(kind: &MarkKind) -> String {
+    match kind {
+        MarkKind::Joined(name) => format!("{} 접속", plain(name)),
+        MarkKind::Crashed => "비정상 종료".to_string(),
+        MarkKind::Backup { manual: false } => "자동 백업".to_string(),
+        MarkKind::Backup { manual: true } => "수동 백업".to_string(),
+    }
+}
+
 fn gigabytes(mb: u32) -> f32 {
     mb as f32 / 1024.
 }
@@ -293,13 +303,9 @@ impl OverviewPage {
             .iter()
             .filter_map(|mark| {
                 let minute = LAST.checked_sub(mark.minutes_ago as usize)?;
-                let label = match &mark.kind {
-                    MarkKind::Joined(name) => format!("{} 접속", plain(name)),
-                    MarkKind::Crashed => "비정상 종료".to_string(),
-                };
                 Some(CurveMark {
                     minute,
-                    label: label.into(),
+                    label: mark_label(&mark.kind).into(),
                 })
             })
             .collect();
@@ -460,5 +466,17 @@ impl Render for OverviewPage {
                     .child(players),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_backup_is_named_under_the_curve_by_its_kind() {
+        let named = |manual| mark_label(&MarkKind::Backup { manual });
+        assert_eq!(named(false), "자동 백업");
+        assert_eq!(named(true), "수동 백업");
     }
 }

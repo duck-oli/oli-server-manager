@@ -245,6 +245,7 @@ pub mod size {
     pub const TAB: Pixels = px(34.);
     pub const TAB_PAD: Pixels = px(13.);
     pub const TAB_GAP: Pixels = px(4.);
+    pub const TAB_BADGE_GAP: Pixels = px(7.);
 
     pub const RADIO: Pixels = px(16.);
     pub const RADIO_DOT: Pixels = px(6.);
@@ -499,6 +500,22 @@ pub mod size {
     pub const CONTEXT_MARGIN: Pixels = px(8.);
     /// Between a tile of the rail and the field beside it.
     pub const BESIDE_GAP: Pixels = px(10.);
+
+    /// The backups page: summary card, usage bar, and backup rows.
+    pub const BACKUP_SUM_PAD_X: Pixels = px(18.);
+    pub const BACKUP_SUM_PAD_Y: Pixels = px(16.);
+    pub const BACKUP_SUM_GAP: Pixels = px(32.);
+    pub const BACKUP_USE_MAX: Pixels = px(220.);
+    pub const BACKUP_BAR_ABOVE: Pixels = px(9.);
+    pub const BACKUP_LIST_PAD: Pixels = px(8.);
+    pub const BACKUP_ROW: Pixels = px(56.);
+    pub const BACKUP_ROW_PAD_X: Pixels = px(10.);
+    pub const BACKUP_ROW_GAP: Pixels = px(14.);
+    pub const BACKUP_SIZE_COL: Pixels = px(76.);
+    pub const BACKUP_ACTIONS_COL: Pixels = px(98.);
+    pub const BACKUP_ACTIONS_GAP: Pixels = px(2.);
+    /// Above and below the rows of the settings of the backups.
+    pub const BACKUP_SETTINGS_PAD: Pixels = px(4.);
 
     /// The keyboard focus mark, and its distance from the control.
     pub const FOCUS_LINE: Pixels = px(2.);

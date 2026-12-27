@@ -27,8 +27,8 @@ pub mod update;
 pub mod win;
 
 pub use app::{
-    AppModel, CloseAction, Content, Desktop, HomeDemo, Notification, Page, Question, ScheduleDemo,
-    ServerItem, ServerView, Stuck, Update, on_close, open_main_window,
+    AppModel, BackupDemo, CloseAction, Content, Desktop, HomeDemo, Notification, Page, Question,
+    ScheduleDemo, ServerItem, ServerView, Stuck, Update, on_close, open_main_window,
 };
 pub use backend::{
     Backend, BrokenWhy, CoreBackend, FilesApi, Fut, KeptIn, NoAddress, ParentFolder, Removed,

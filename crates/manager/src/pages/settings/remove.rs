@@ -56,6 +56,8 @@ pub(crate) fn held(model: &AppModel, id: &str) -> Option<&'static str> {
 /// and a page about it is left. Nothing of another server changes.
 fn gone(model: &Entity<AppModel>, id: &str, cx: &mut App) {
     model.update(cx, |model, cx| {
+        // Its name goes with the list, which is read again below.
+        model.tell_backups_left(id, model.name_of(id), cx);
         let shown = model.selected().is_some_and(|item| item.id == id);
         if shown && model.page().of_a_server() {
             model.set_edited(false);

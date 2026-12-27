@@ -804,6 +804,8 @@ fn delete_choices(cx: &mut TestAppContext) {
     assert!(run.calls().contains(&Call::Forget(OAK.to_string())));
     assert!(!run.calls().contains(&Call::Trash(OAK.to_string())));
     assert!(!run.servers(cx).contains(&OAK.to_string()));
+    assert!(run.shows(cx, "'참나무 마을'의 백업은 남아 있습니다"));
+    run.answer(cx, "닫기");
 
     cx.update(|cx| run.model.update(cx, |model, cx| model.select(BUILD, cx)));
     cx.run_until_parked();
@@ -1800,6 +1802,7 @@ fn the_end_of_a_removal_changes_only_its_server(cx: &mut TestAppContext) {
     assert_eq!(run.selected_server(cx), BUILD);
     assert_eq!(run.value(cx, "최대 인원"), "77");
     assert!(!run.servers(cx).contains(&OAK.to_string()));
+    run.answer(cx, "닫기");
     // Leaving still asks.
     run.click(cx, "현황");
     assert!(run.shows(cx, "저장하지 않은 항목이 1개 있습니다"));

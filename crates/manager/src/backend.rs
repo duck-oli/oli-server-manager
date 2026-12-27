@@ -30,7 +30,9 @@ use crate::{
 use async_trait::async_trait;
 use mcsm_core::{
     CoreCtx, Error, Result,
-    backup::{self, Auto, BackupJob, Backups, Cause, Tab, What, Work, full::FullMade},
+    backup::{
+        self, Auto, BackupJob, Backups, Cause, Tab, What, Work, full::FullMade, place::BadPlace,
+    },
     catalog::{Cached, Catalog},
     config::{self, Change, ConfigFile, Document},
     files::{CopiedIn, FileEntry, Imported, OnConflict, RelPath, ServerFiles, TextFile, Undo},
@@ -452,11 +454,26 @@ pub trait Backend: 'static {
     fn keep_backup(&self, id: &str, backup: &str, kept: bool) -> Fut<Result<()>>;
     fn note_backup(&self, id: &str, backup: &str, note: String) -> Fut<Result<()>>;
     fn export_backup(&self, id: &str, backup: &str, to: PathBuf) -> Fut<Result<()>>;
-    fn restore_backup(&self, id: &str, tab: Tab, backup: &str, what: What) -> Fut<Result<()>>;
+    /// Without `may_stop`, a server that is on is not stopped for it, and
+    /// [`Error::AlreadyRunning`] comes instead.
+    fn restore_backup(
+        &self,
+        id: &str,
+        tab: Tab,
+        backup: &str,
+        what: What,
+        may_stop: bool,
+    ) -> Fut<Result<()>>;
     /// How many automatic backups would go with this plan.
     fn backup_plan_deletes(&self, id: &str, plan: BackupPlan) -> Fut<Result<usize>>;
     fn manual_would_exceed(&self, id: &str) -> Fut<Result<bool>>;
     fn set_backup_plan(&self, id: &str, plan: BackupPlan, take_along: bool) -> Fut<Result<()>>;
+    /// Shows a whole backup in Explorer, selected in its folder: only one that
+    /// is listed.
+    fn show_backup(&self, id: &str, backup: &str) -> Fut<std::result::Result<(), OpenError>>;
+    /// Whether a backup of the game version `backup` is from a later one than
+    /// `now`, so that its world may not open.
+    fn newer_game(&self, backup: &str, now: &str) -> Fut<bool>;
 
     fn starts_with_windows(&self) -> Fut<Result<bool>>;
     fn set_starts_with_windows(&self, on: bool) -> Fut<Result<()>>;
@@ -1457,11 +1474,23 @@ impl Backend for CoreBackend {
         self.with_backups(move |backups| async move { backups.export(&id, &backup, &to).await })
     }
 
-    fn restore_backup(&self, id: &str, tab: Tab, backup: &str, what: What) -> Fut<Result<()>> {
+    fn restore_backup(
+        &self,
+        id: &str,
+        tab: Tab,
+        backup: &str,
+        what: What,
+        may_stop: bool,
+    ) -> Fut<Result<()>> {
         let (id, backup) = (id.to_string(), backup.to_string());
-        self.with_backups(
-            move |backups| async move { backups.restore(&id, tab, &backup, what).await },
-        )
+        let supervisor = self.supervisor.clone();
+        self.with_backups(move |backups| async move {
+            // may_stop goes to the core with the merge
+            if !may_stop && !supervisor.state(&id).borrow().state.is_off() {
+                return Err(Error::AlreadyRunning(id));
+            }
+            backups.restore(&id, tab, &backup, what).await
+        })
     }
 
     fn backup_plan_deletes(&self, id: &str, plan: BackupPlan) -> Fut<Result<usize>> {
@@ -1478,6 +1507,32 @@ impl Backend for CoreBackend {
         let id = id.to_string();
         self.with_backups(
             move |backups| async move { backups.set_plan(&id, plan, take_along).await },
+        )
+    }
+
+    fn show_backup(&self, id: &str, backup: &str) -> Fut<std::result::Result<(), OpenError>> {
+        let (id, backup) = (id.to_string(), backup.to_string());
+        let place = self
+            .with_backups(move |backups| async move { backups.whole_place(&id, &backup).await });
+        let shown = self.runtime.spawn(async move {
+            let (dir, at) = place.await.map_err(|error| match error {
+                Error::UnknownBackup(_) | Error::BackupPlace(BadPlace::Missing) => OpenError::Gone,
+                Error::BackupPlace(BadPlace::Link) | Error::Link { .. } => OpenError::Link,
+                _ => OpenError::Failed,
+            })?;
+            let shown = tokio::task::spawn_blocking(move || open::open(&dir, &Place::Show(at)));
+            shown.await.unwrap_or(Err(OpenError::Failed))
+        });
+        Box::pin(async move { shown.await.unwrap_or(Err(OpenError::Failed)) })
+    }
+
+    fn newer_game(&self, backup: &str, now: &str) -> Fut<bool> {
+        let (backup, now) = (backup.to_string(), now.to_string());
+        let catalog = self.ctx.catalog.clone();
+        blocking(
+            &self.runtime,
+            || false,
+            move || backup::is_newer(&backup, &now, &catalog),
         )
     }
 
@@ -2660,6 +2715,24 @@ mod tests {
         while !is_so() {
             assert!(std::time::Instant::now() < end, "never: {what}");
             std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn only_a_listed_backup_is_shown() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let backend = CoreBackend::open(&paths_in(&temp), runtime.handle().clone()).unwrap();
+        add_with_world(&backend, &temp.path().join("a"), "a", false);
+        // Nothing was backed up yet, and then something was.
+        for made in [false, true] {
+            if made {
+                gpui_kit::block_on(backend.back_up("a", String::new())).unwrap();
+            }
+            for name in ["other.zip", "..", "../backup.json"] {
+                let shown = gpui_kit::block_on(backend.show_backup("a", name));
+                assert_eq!(shown, Err(OpenError::Gone), "{name}, {made}");
+            }
         }
     }
 

@@ -30,6 +30,10 @@
 //! schedules in progress, and `--demo schedule-open`, `--demo schedule-add`,
 //! `--demo schedule-when`, `--demo schedule-menu` show the opened row, templates
 //! dialog, time dialog, and step menu.
+//! `--demo backup`, `--demo backup-manual`, `--demo backup-running`,
+//! `--demo backup-empty`, and `--demo backup-restore` show the backup page states,
+//! `--demo backup-settings` its settings, and `--demo backup-folder` the question
+//! about a new folder for the backups.
 //! `--setup` and `--remove-data` are for the installer, see `installer.rs`.
 //!
 //! `--tray` is how Windows starts the app if the user wants that: without a window,
@@ -51,7 +55,8 @@ use mcsm_core::{
     places::{self, Kind},
 };
 use mcsm_manager::{
-    AppModel, Backend, CoreBackend, Desktop, HomeDemo, Notification, Page, ScheduleDemo, autostart,
+    AppModel, Backend, BackupDemo, CoreBackend, Desktop, HomeDemo, Notification, Page,
+    ScheduleDemo, autostart,
     demo::{DEMO_FOLDER, DemoBackend},
     explain, installer,
     logfile::LogFile,
@@ -196,6 +201,11 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "many" | "home" | "home-find" | "home-running" | "many-menu" | "many-rail-menu"
         | "many-rename" | "many-rail-rename" | "many-delete" | "many-rail-folder"
         | "many-folder-rename" | "many-drag-bar" | "many-drag-folder" => DemoBackend::many(),
+        "backup" | "backup-manual" | "backup-restore" | "backup-settings" | "backup-folder" => {
+            DemoBackend::mockup()
+        }
+        "backup-running" => DemoBackend::running_backup_mockup(),
+        "backup-empty" => DemoBackend::empty_backup_mockup(),
         _ => DemoBackend::mockup(),
     };
     let home_demo = match variant {
@@ -227,6 +237,15 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         _ => None,
     };
     let schedule = schedule_demo.is_some() || matches!(variant, "schedule" | "schedule-running");
+    let backup_demo = match variant {
+        "backup-manual" => Some(BackupDemo::Manual),
+        "backup-restore" => Some(BackupDemo::Restore),
+        "backup-settings" => Some(BackupDemo::Settings),
+        "backup-folder" => Some(BackupDemo::Folder),
+        _ => None,
+    };
+    let backup =
+        backup_demo.is_some() || matches!(variant, "backup" | "backup-running" | "backup-empty");
     let moving = variant == "moving";
     let first = move |model: &Entity<AppModel>, cx: &mut App| {
         if home {
@@ -246,6 +265,14 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
                     model.set_schedule_demo(demo, cx);
                 }
                 model.open(Page::Schedule, cx);
+            });
+        }
+        if backup {
+            model.update(cx, |model, cx| {
+                if let Some(demo) = backup_demo {
+                    model.set_backup_demo(demo, cx);
+                }
+                model.open(Page::Backup, cx);
             });
         }
         if moving {

@@ -269,6 +269,25 @@ impl Dialog {
         self
     }
 
+    /// Adds an answer that loses something, which is given as [`Dialog::consent`]
+    /// is: by a press of its own button that begins once the dialog has been
+    /// there to be seen, so that neither a stray Enter nor the second of a
+    /// double click gives it. The focus starts on the cancel button.
+    pub fn careful_action(
+        mut self,
+        label: impl Into<SharedString>,
+        style: BtnStyle,
+        handler: impl Fn(&mut Window, &mut App) -> bool + 'static,
+    ) -> Self {
+        self.actions.push(Action {
+            label: label.into(),
+            style,
+            handler: Rc::new(handler),
+            consent: true,
+        });
+        self
+    }
+
     /// Adds the answer that agrees to something for the user, which only they
     /// can give: by a press that begins on its own button once the dialog has
     /// been there for [`motion::ARM`]. A click that began and ends on it, or

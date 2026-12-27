@@ -851,6 +851,7 @@ pub struct Segmented {
     of: Option<SharedString>,
     name: Option<SharedString>,
     surface: Surface,
+    none_chosen: bool,
     on_select: Option<SelectHandler>,
 }
 
@@ -864,11 +865,19 @@ pub fn segmented(id: impl Into<ElementId>, options: &[&str], selected: usize) ->
         of: None,
         name: None,
         surface: Surface::Card,
+        none_chosen: false,
         on_select: None,
     }
 }
 
 impl Segmented {
+    /// The value is none of the choices: none is marked, and the first can
+    /// have the focus.
+    pub fn none_chosen(mut self, none: bool) -> Self {
+        self.none_chosen = none;
+        self
+    }
+
     /// What the choices are of, where several such stand together: a screen
     /// reader says it with each.
     pub fn of(mut self, name: impl Into<SharedString>) -> Self {
@@ -904,6 +913,11 @@ impl RenderOnce for Segmented {
             window,
             cx,
         );
+        let place = if self.none_chosen {
+            place.unset()
+        } else {
+            place
+        };
         let of = self.of.clone();
         let options: Vec<_> = self
             .options
@@ -1072,6 +1086,8 @@ pub struct TabItem {
     pub label: SharedString,
     /// Shown under the mouse, such as the name of the file.
     pub tooltip: Option<SharedString>,
+    /// Optional count badge displayed beside the label.
+    pub count: Option<u32>,
 }
 
 impl TabItem {
@@ -1079,11 +1095,17 @@ impl TabItem {
         Self {
             label: label.into(),
             tooltip: None,
+            count: None,
         }
     }
 
     pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
         self.tooltip = Some(tooltip.into());
+        self
+    }
+
+    pub fn count(mut self, count: Option<u32>) -> Self {
+        self.count = count;
         self
     }
 }
@@ -1168,15 +1190,43 @@ impl RenderOnce for TabRow {
 
         let row = self.items.into_iter().enumerate().map(|(ix, item)| {
             let is_selected = place.current == Some(ix);
+            let badge = item.count.map(|count| {
+                div()
+                    .flex_none()
+                    .min_w(size::BADGE_MIN)
+                    .px(size::BADGE_PAD_X)
+                    .py(size::BADGE_PAD_Y)
+                    .flex()
+                    .justify_center()
+                    .rounded(radius::BADGE)
+                    .bg(if is_selected {
+                        color::OVER
+                    } else {
+                        color::RAISED
+                    })
+                    .text(text::BADGE)
+                    .text_color(color::TEXT)
+                    .child(count.to_string())
+            });
+            let count_desc = item.count.map(|count| format!("{count}개"));
+            let description = match (&item.tooltip, &count_desc) {
+                (Some(tip), Some(count)) => Some(SharedString::from(format!("{tip}, {count}"))),
+                (Some(tip), None) => Some(tip.clone()),
+                (None, Some(count)) => Some(SharedString::from(count.clone())),
+                (None, None) => None,
+            };
             place
                 .choice(ix.into(), ix, Role::Tab, item.label.clone())
+                .when_some(description, |this, description| {
+                    this.aria_description(description)
+                })
                 .when_some(item.tooltip, |this, tooltip| {
-                    this.aria_description(tooltip.clone())
-                        .tooltip(move |window, cx| tip(tooltip.clone(), window, cx))
+                    this.tooltip(move |window, cx| tip(tooltip.clone(), window, cx))
                 })
                 .flex_none()
                 .flex()
                 .items_center()
+                .gap(size::TAB_BADGE_GAP)
                 .h(size::TAB)
                 // The row clips what is outside a tab, so the focus mark goes
                 // inside; its place is always kept.
@@ -1197,6 +1247,7 @@ impl RenderOnce for TabRow {
                     }
                 })
                 .child(item.label.clone().test_text(item.label))
+                .children(badge)
         });
 
         place

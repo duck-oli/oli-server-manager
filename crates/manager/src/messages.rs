@@ -178,15 +178,15 @@ pub fn explain(e: &Error) -> Notice {
         ),
         Error::Cancelled => n("작업을 취소했습니다.", "필요하면 다시 시도하세요."),
         Error::UnknownVersion(version) => Notice::new(
-            format!("게임 버전 {version}을(를) 찾을 수 없습니다."),
+            format!("버전 {version}을(를) 찾을 수 없습니다."),
             "버전 목록에서 다시 고르세요.",
         ),
         Error::UnknownBuild { game, build } => Notice::new(
-            format!("게임 버전 {game}의 빌드 {build}은(는) 설치할 수 없습니다."),
+            format!("버전 {game}의 빌드 {build}은(는) 설치할 수 없습니다."),
             "다른 빌드를 고르세요.",
         ),
         Error::NoBuild(game) => Notice::new(
-            format!("게임 버전 {game}에는 설치할 수 있는 파일이 없습니다."),
+            format!("버전 {game}에는 설치할 수 있는 파일이 없습니다."),
             "다른 버전을 고르세요.",
         ),
         Error::BadAnswer { .. } => n(

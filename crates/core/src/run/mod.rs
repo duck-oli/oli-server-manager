@@ -446,6 +446,11 @@ impl Supervisor {
         meter::overview(&self.slot(id))
     }
 
+    /// A backup of the server was made, whole or automatic.
+    pub(crate) fn mark_backup(&self, id: &str, manual: bool) {
+        self.slot(id).meter.backed_up(manual);
+    }
+
     /// How often processor, memory and network of the servers are read.
     pub fn pace(&self) -> Pace {
         self.shared.pace()

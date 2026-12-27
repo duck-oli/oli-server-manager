@@ -54,7 +54,7 @@ const SPIGOT_TAKES_LONG: &str = "처음에는 오래 걸립니다";
 const KIND_UNSURE: &str = "종류를 확인해 주세요";
 const KIND_MISSING: &str = "종류를 찾지 못했습니다. 직접 고르세요";
 const LOADER_MISSING: &str = "모드 로더를 찾지 못했습니다. 직접 고르세요";
-const GAME_MISSING: &str = "게임 버전을 찾지 못했습니다. 직접 고르세요";
+const GAME_MISSING: &str = "버전을 찾지 못했습니다. 직접 고르세요";
 const LAUNCH_UNSURE: &str = "실행 파일을 확인해 주세요";
 const LAUNCH_MISSING: &str = "실행 파일을 찾지 못했습니다. 직접 고르세요";
 const TRUST: &str = "서버를 켜면 이 폴더의 파일이 실행됩니다. 믿는 폴더만 추가하세요";
@@ -371,7 +371,7 @@ impl AddServerPage {
         let toggle = self.form.clone();
         let control = narrow()
             .child(
-                select("game", "게임 버전", &options, selected, Surface::Card).on_select(
+                select("game", "버전", &options, selected, Surface::Card).on_select(
                     move |ix, _, cx| {
                         let game = versions[ix].clone();
                         to.update(cx, |form, cx| form.set_game(game, cx));
@@ -396,10 +396,7 @@ impl AddServerPage {
             .children(gone)
             .children(missing.then(|| warning("game-mark", GAME_MISSING)))
             .children(empty.map(|empty| warning("no-versions", empty)));
-        row_of(
-            label("게임 버전", read.map(|read| ("list-read", read))),
-            control,
-        )
+        row_of(label("버전", read.map(|read| ("list-read", read))), control)
     }
 
     fn build_row(&self, drawn: &NewServerView, cx: &mut Context<Self>) -> Div {

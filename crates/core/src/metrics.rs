@@ -62,6 +62,10 @@ pub struct Space {
 pub enum MarkKind {
     Joined(String),
     Crashed,
+    /// A backup was made: a whole one, or an automatic one.
+    Backup {
+        manual: bool,
+    },
 }
 
 /// Something that happened in the last hour.
