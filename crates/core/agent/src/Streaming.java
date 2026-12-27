@@ -8,11 +8,16 @@ import jdk.jfr.consumer.RecordingStream;
  * and loaded by its name, so that {@link NetAgent} also works where this does not.
  */
 final class Streaming implements NetAgent.Source {
+    private static final long SETTLE_MS = 100;
+
     private final RecordingStream stream = new RecordingStream();
     private final NetAgent.Sums sums = new NetAgent.Sums();
     private volatile boolean closed;
     /** Set and read with the lock of this. */
     private boolean ended;
+    /** How often something was taken, and how often when it was last waited for. */
+    private long taken;
+    private long awaited;
 
     Streaming() {
         try {
@@ -54,6 +59,8 @@ final class Streaming implements NetAgent.Source {
         // What comes later belongs to the gap that the next recording begins with.
         if (!ended) {
             sums.take();
+            taken++;
+            notifyAll();
         }
     }
 
@@ -74,7 +81,32 @@ final class Streaming implements NetAgent.Source {
 
     @Override
     public long interval() {
-        return 2000;
+        return 1000;
+    }
+
+    /**
+     * Until something was taken, which the stream does about once a second. With a
+     * clock of its own this would now and then tell the same sums twice and then two
+     * seconds at once, which reads as none and then twice as much. If nothing comes
+     * it returns all the same, later.
+     */
+    @Override
+    public void await() {
+        synchronized (this) {
+            long end = System.nanoTime() + 2 * interval() * 1_000_000;
+            for (long left; taken == awaited && (left = end - System.nanoTime()) > 0; ) {
+                try {
+                    wait(left / 1_000_000 + 1);
+                } catch (InterruptedException ignored) {
+                    // Meant for someone else.
+                }
+            }
+        }
+        // It takes twice within a moment: both go into one telling.
+        NetAgent.pause(SETTLE_MS);
+        synchronized (this) {
+            awaited = taken;
+        }
     }
 
     @Override
