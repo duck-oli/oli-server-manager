@@ -387,9 +387,11 @@ fn the_backups_of_a_server_are_read_and_changed(cx: &mut TestAppContext) {
     });
     assert_eq!(listed(cx, Tab::Manual)[0].note, "원정 뒤");
     run.model(cx, |model, cx| {
-        model.restore_backup(OAK, Tab::Manual, &id, What::World, cx);
+        model
+            .restore_backup(OAK, Tab::Manual, &id, What::World, false, cx)
+            .detach();
     });
-    let restored = Call::RestoreBackup(OAK.into(), Tab::Manual, id.clone(), What::World);
+    let restored = Call::RestoreBackup(OAK.into(), Tab::Manual, id.clone(), What::World, false);
     assert_eq!(run.count(&restored), 1);
 
     // One that cannot be changed is told.

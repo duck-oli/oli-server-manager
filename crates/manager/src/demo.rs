@@ -103,7 +103,8 @@ pub enum Call {
     KeepBackup(String, String, bool),
     NoteBackup(String, String, String),
     ExportBackup(String, String, PathBuf),
-    RestoreBackup(String, Tab, String, What),
+    /// The last says whether the server may be stopped for it.
+    RestoreBackup(String, Tab, String, What, bool),
     SetBackupPlan(String, BackupPlan, bool),
     BackupPlanDeletes(String, BackupPlan),
     ShowBackup(String, String),
@@ -228,6 +229,8 @@ struct DemoBackups {
     newer_games: Vec<String>,
     /// How many links a whole backup is said to have gone without.
     links_left_out: usize,
+    /// Holds back the list of the backups.
+    held_listing: Option<watch::Sender<bool>>,
 }
 
 pub struct DemoBackend {
@@ -1205,6 +1208,17 @@ impl DemoBackend {
     pub fn set_not_saving(&self, servers: Vec<String>) {
         self.lock().backups.not_saving = servers;
         self.backups_changed.send_modify(|count| *count += 1);
+    }
+
+    /// From now on the list of the backups is not given until it is let go.
+    pub fn hold_backup_listing(&self) {
+        self.lock().backups.held_listing = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_backup_listing(&self) {
+        if let Some(gate) = self.lock().backups.held_listing.take() {
+            gate.send_replace(false);
+        }
     }
 
     /// How many automatic backups any new plan is said to delete.
@@ -2347,12 +2361,10 @@ impl Backend for DemoBackend {
         if let Some(error) = inner.backups.error.take() {
             return ready(Err(error));
         }
-        ready(Ok(inner
-            .backups
-            .overviews
-            .get(id)
-            .cloned()
-            .unwrap_or_default()))
+        let overview = inner.backups.overviews.get(id);
+        let overview = overview.cloned().unwrap_or_default();
+        let gate = inner.backups.held_listing.as_ref();
+        past(gate.map(watch::Sender::subscribe), Ok(overview))
     }
 
     fn backup_jobs(&self) -> watch::Receiver<Vec<BackupJob>> {
@@ -2432,9 +2444,24 @@ impl Backend for DemoBackend {
         self.backed(id, |_, _| ())
     }
 
-    fn restore_backup(&self, id: &str, tab: Tab, backup: &str, what: What) -> Fut<Result<()>> {
-        let call = Call::RestoreBackup(id.to_string(), tab, backup.to_string(), what);
+    fn restore_backup(
+        &self,
+        id: &str,
+        tab: Tab,
+        backup: &str,
+        what: What,
+        may_stop: bool,
+    ) -> Fut<Result<()>> {
+        let call = Call::RestoreBackup(id.to_string(), tab, backup.to_string(), what, may_stop);
         self.call(call);
+        let on = self
+            .lock()
+            .servers
+            .iter()
+            .any(|server| server.config.id == id && !server.state.borrow().state.is_off());
+        if on && !may_stop {
+            return ready(Err(Error::AlreadyRunning(id.to_string())));
+        }
         self.backed(id, |_, _| ())
     }
 

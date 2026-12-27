@@ -19,7 +19,7 @@ pub mod title_bar;
 pub mod tokens;
 pub mod usage_curve;
 
-pub use bar::{progress_bar, split_bar};
+pub use bar::{moving_bar, progress_bar, split_bar};
 pub use controls::{
     Badge, BtnStyle, Chip, Dot, SliderState, TabItem, breadcrumb, button, card, choice_chips, face,
     icon_button, keyboard_scroll, link, nav_item, nav_menu, radio_rows, segmented, slider,

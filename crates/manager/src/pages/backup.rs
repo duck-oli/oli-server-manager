@@ -10,9 +10,12 @@ mod text;
 use std::{path::PathBuf, time::SystemTime};
 
 use gpui_kit::{
-    AnyElement, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    AnyElement, App, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, Window, base::Selectable as _, div,
+    Styled as _, TestSupportExt as _, Window,
+    base::Selectable as _,
+    component::{WindowExt as _, dialog::DialogId},
+    div,
     prelude::FluentBuilder as _,
 };
 use mcsm_core::{
@@ -21,7 +24,7 @@ use mcsm_core::{
     plans::AUTO_BACKUP,
 };
 use mcsm_ui::{
-    BtnStyle, IconName, TabItem, button, card, icon_button, progress_bar, tabs,
+    BtnStyle, IconName, TabItem, button, card, icon_button, moving_bar, progress_bar, tabs,
     tokens::{StyledText as _, color, radius, size, text as text_style},
     with_scrollbar,
 };
@@ -29,9 +32,11 @@ use mcsm_ui::{
 use crate::{
     app::{AppModel, BackupDemo},
     downloads,
+    messages::Notice,
     shell::line,
 };
 
+use self::dialogs::Restore;
 use self::settings::{LimitField, is_empty};
 use self::text::{
     format_backup_size, format_backup_time, format_cause, format_export_name, format_free,
@@ -41,6 +46,14 @@ use self::text::{
 pub const TITLE: &str = "백업";
 
 const OVER_LIMIT: &str = "용량 제한을 넘었습니다. 필요 없는 백업을 지우거나 제한을 늘리세요";
+
+/// A question that is open, and what it is about. It closes when another server
+/// is in front, or the backup it is about is no longer listed.
+struct Question {
+    dialog: DialogId,
+    server: String,
+    backup: Option<(Tab, String)>,
+}
 
 pub struct BackupPage {
     model: Entity<AppModel>,
@@ -60,6 +73,7 @@ pub struct BackupPage {
     /// Counts what was asked of the backend before a dialog or a change: only
     /// the answer to the last counts.
     asked: u64,
+    question: Option<Question>,
     /// Of [백업 설정] and of the way back from there.
     settings_focus: FocusHandle,
     back_focus: FocusHandle,
@@ -79,6 +93,7 @@ impl BackupPage {
             limit: LimitField::new(window, cx),
             folder: None,
             asked: 0,
+            question: None,
             settings_focus: cx.focus_handle().tab_stop(true),
             back_focus: cx.focus_handle().tab_stop(true),
         };
@@ -113,7 +128,13 @@ impl BackupPage {
                     self.tab = Tab::Manual;
                     if let Some(first) = overview.manual.backups.into_iter().next() {
                         cx.defer_in(window, move |page, window, cx| {
-                            page.ask_restore(Tab::Manual, first, What::World, window, cx);
+                            let asked_for = Restore {
+                                tab: Tab::Manual,
+                                backup: first,
+                                what: What::World,
+                                is_on: false,
+                            };
+                            page.ask_restore(asked_for, window, cx);
                         });
                     }
                 }
@@ -130,8 +151,46 @@ impl BackupPage {
                 }
             }
         }
+        self.close_stale_question(window, cx);
         self.sync_settings(window, cx);
         cx.notify();
+    }
+
+    /// Whether this backup is one of those there are of the server.
+    fn is_listed(&self, server: &str, tab: Tab, backup: &str, cx: &App) -> bool {
+        let overview = self.model.read(cx).backups_of(server);
+        overview.is_some_and(|overview| {
+            let listing = match tab {
+                Tab::Auto => &overview.auto,
+                Tab::Manual => &overview.manual,
+            };
+            listing.backups.iter().any(|one| one.id == backup)
+        })
+    }
+
+    /// Notes the question just opened, to close it when it is about nothing any
+    /// more.
+    fn asks(&mut self, dialog: DialogId, server: &str, backup: Option<(Tab, &str)>) {
+        self.question = Some(Question {
+            dialog,
+            server: server.to_string(),
+            backup: backup.map(|(tab, id)| (tab, id.to_string())),
+        });
+    }
+
+    fn close_stale_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(question) = &self.question else {
+            return;
+        };
+        let stands = self.server.as_deref() == Some(question.server.as_str())
+            && question
+                .backup
+                .as_ref()
+                .is_none_or(|(tab, id)| self.is_listed(&question.server, *tab, id, cx));
+        if !stands {
+            window.close_dialog_by_id(question.dialog, cx);
+            self.question = None;
+        }
     }
 
     fn next_question(&mut self) -> u64 {
@@ -217,11 +276,39 @@ impl BackupPage {
                         ),
                     ),
             )
-            .when_some(fraction, |this, fraction| {
-                this.child(
-                    progress_bar(fraction, format!("{title} 진행").into()).id("backup-job-bar"),
-                )
+            .child({
+                let name = SharedString::from(format!("{title} 진행"));
+                match fraction {
+                    Some(fraction) => progress_bar(fraction, name),
+                    None => moving_bar(name),
+                }
+                .id("backup-job-bar")
             })
+    }
+
+    /// Why the backups cannot be read, and to look again.
+    fn cannot_read(&self, server: &str, notice: Notice) -> Div {
+        let (model, server) = (self.model.clone(), server.to_string());
+        card()
+            .flex_none()
+            .p(size::DIALOG_PAD)
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(size::DIALOG_GAP)
+            .child(line("backup-error-what", notice.what))
+            .child(
+                div()
+                    .text_color(color::DIM)
+                    .child(line("backup-error-fix", notice.fix)),
+            )
+            .child(
+                button("backup-retry", "다시 확인", BtnStyle::Secondary).on_click(
+                    move |_, _, cx| {
+                        model.update(cx, |model, cx| model.load_backups(&server, cx));
+                    },
+                ),
+            )
     }
 
     fn summary_card(
@@ -374,7 +461,6 @@ impl BackupPage {
         &self,
         tab: Tab,
         info: &BackupInfo,
-        ix: usize,
         now: SystemTime,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -385,6 +471,18 @@ impl BackupPage {
         };
         let size_str = format_backup_size(info.new_bytes);
         let id_str = info.id.clone();
+        // Keys of what the row is about, not of its place: the focus and a press
+        // under way stay with their backup when the list changes.
+        let of = format!(
+            "{}/{}/{}",
+            self.server.as_deref().unwrap_or_default(),
+            match tab {
+                Tab::Auto => "auto",
+                Tab::Manual => "manual",
+            },
+            info.id
+        );
+        let key = |part: &str| SharedString::from(format!("backup-{part}/{of}"));
 
         let actions: Div = match tab {
             Tab::Auto => {
@@ -397,24 +495,20 @@ impl BackupPage {
                 };
                 let model = self.model.clone();
                 let keep_id = id_str.clone();
-                let keep_btn = icon_button(
-                    SharedString::from(format!("backup-keep-{ix}")),
-                    IconName::Lock,
-                    &keep_label,
-                )
-                .small()
-                .selected(kept)
-                .on_click(move |_, _, cx| {
-                    if let Some(server) = &server {
-                        model.update(cx, |model, cx| {
-                            model.keep_backup(server, &keep_id, !kept, cx);
-                        });
-                    }
-                });
+                let keep_btn = icon_button(key("keep"), IconName::Lock, &keep_label)
+                    .small()
+                    .selected(kept)
+                    .on_click(move |_, _, cx| {
+                        if let Some(server) = &server {
+                            model.update(cx, |model, cx| {
+                                model.keep_backup(server, &keep_id, !kept, cx);
+                            });
+                        }
+                    });
 
                 let export_info = info.clone();
                 let export_btn = icon_button(
-                    SharedString::from(format!("backup-export-{ix}")),
+                    key("export"),
                     IconName::Upload,
                     &format!("{at}, zip으로 내보내기"),
                 )
@@ -424,16 +518,13 @@ impl BackupPage {
                 }));
 
                 let delete_info = info.clone();
-                let delete_btn = icon_button(
-                    SharedString::from(format!("backup-delete-{ix}")),
-                    IconName::Trash,
-                    &format!("{at}, 지우기"),
-                )
-                .small()
-                .disabled(kept)
-                .on_click(cx.listener(move |page, _, window, cx| {
-                    page.confirm_delete(Tab::Auto, &delete_info, window, cx);
-                }));
+                let delete_btn =
+                    icon_button(key("delete"), IconName::Trash, &format!("{at}, 지우기"))
+                        .small()
+                        .disabled(kept)
+                        .on_click(cx.listener(move |page, _, window, cx| {
+                            page.confirm_delete(Tab::Auto, &delete_info, window, cx);
+                        }));
 
                 div()
                     .w(size::BACKUP_ACTIONS_COL)
@@ -451,7 +542,7 @@ impl BackupPage {
                 let model = self.model.clone();
                 let show_id = id_str.clone();
                 let show_btn = icon_button(
-                    SharedString::from(format!("backup-show-{ix}")),
+                    key("show"),
                     IconName::FolderOpen,
                     &format!("{at}, 탐색기에서 보기"),
                 )
@@ -463,26 +554,19 @@ impl BackupPage {
                 });
 
                 let note_info = info.clone();
-                let note_btn = icon_button(
-                    SharedString::from(format!("backup-note-{ix}")),
-                    IconName::Pencil,
-                    &format!("{at}, 메모"),
-                )
-                .small()
-                .on_click(cx.listener(move |page, _, window, cx| {
-                    page.open_note_dialog(&note_info, window, cx);
-                }));
+                let note_btn = icon_button(key("note"), IconName::Pencil, &format!("{at}, 메모"))
+                    .small()
+                    .on_click(cx.listener(move |page, _, window, cx| {
+                        page.open_note_dialog(&note_info, window, cx);
+                    }));
 
                 let delete_info = info.clone();
-                let delete_btn = icon_button(
-                    SharedString::from(format!("backup-delete-{ix}")),
-                    IconName::Trash,
-                    &format!("{at}, 지우기"),
-                )
-                .small()
-                .on_click(cx.listener(move |page, _, window, cx| {
-                    page.confirm_delete(Tab::Manual, &delete_info, window, cx);
-                }));
+                let delete_btn =
+                    icon_button(key("delete"), IconName::Trash, &format!("{at}, 지우기"))
+                        .small()
+                        .on_click(cx.listener(move |page, _, window, cx| {
+                            page.confirm_delete(Tab::Manual, &delete_info, window, cx);
+                        }));
 
                 div()
                     .w(size::BACKUP_ACTIONS_COL)
@@ -498,19 +582,21 @@ impl BackupPage {
         };
 
         let restore_info = info.clone();
-        let restore_btn = button(
-            SharedString::from(format!("backup-restore-{ix}")),
-            "되살리기",
-            BtnStyle::Secondary,
-        )
-        .small()
-        .name(format!("{at}, 되살리기"))
-        .on_click(cx.listener(move |page, _, window, cx| {
-            page.ask_restore(tab, restore_info.clone(), What::World, window, cx);
-        }));
+        let restore_btn = button(key("restore"), "되살리기", BtnStyle::Secondary)
+            .small()
+            .name(format!("{at}, 되살리기"))
+            .on_click(cx.listener(move |page, _, window, cx| {
+                let asked_for = Restore {
+                    tab,
+                    backup: restore_info.clone(),
+                    what: What::World,
+                    is_on: false,
+                };
+                page.ask_restore(asked_for, window, cx);
+            }));
 
         div()
-            .id(SharedString::from(format!("backup-row-{ix}")))
+            .id(key("row"))
             .min_h(size::BACKUP_ROW)
             .px(size::BACKUP_ROW_PAD_X)
             .rounded(radius::CONTROL)
@@ -526,7 +612,7 @@ impl BackupPage {
                         div()
                             .text(text_style::LABEL)
                             .truncate()
-                            .child(line(SharedString::from(format!("backup-at-{ix}")), at)),
+                            .child(line(key("at"), at)),
                     )
                     .when(!sub.is_empty(), |this| {
                         this.child(
@@ -534,7 +620,7 @@ impl BackupPage {
                                 .text(text_style::CAPTION)
                                 .text_color(color::DIM)
                                 .truncate()
-                                .child(line(SharedString::from(format!("backup-sub-{ix}")), sub)),
+                                .child(line(key("sub"), sub)),
                         )
                     }),
             )
@@ -547,10 +633,7 @@ impl BackupPage {
                     .text(text_style::BODY)
                     .text_color(color::DIM)
                     .tabular()
-                    .child(line(
-                        SharedString::from(format!("backup-size-{ix}")),
-                        size_str,
-                    )),
+                    .child(line(key("size"), size_str)),
             )
             .child(actions)
             .child(restore_btn)
@@ -607,34 +690,31 @@ impl Render for BackupPage {
                 .child(page.settings_button(cx))
         };
 
-        if let Some(notice) = error {
-            let model = self.model.clone();
-            let said = card()
-                .p(size::DIALOG_PAD)
+        // What goes on is shown, and can be stopped, whether the list is there
+        // or not.
+        if (error.is_some() || overview.is_none())
+            && let Some(job) = &active_job
+        {
+            let job_card = self.job_card(job);
+            let said = error.map(|notice| self.cannot_read(&server, notice));
+            return div()
+                .flex_1()
                 .flex()
                 .flex_col()
-                .items_start()
-                .gap(size::DIALOG_GAP)
-                .child(line("backup-error-what", notice.what))
-                .child(
-                    div()
-                        .text_color(color::DIM)
-                        .child(line("backup-error-fix", notice.fix)),
-                )
-                .child(
-                    button("backup-retry", "다시 확인", BtnStyle::Secondary).on_click(
-                        move |_, _, cx| {
-                            model.update(cx, |model, cx| model.load_backups(&server, cx));
-                        },
-                    ),
-                );
+                .child(settings_row(self, cx))
+                .child(job_card)
+                .children(said)
+                .into_any_element();
+        }
+
+        if let Some(notice) = error {
             // The folder is chosen anew in the settings.
             return div()
                 .flex_1()
                 .flex()
                 .flex_col()
                 .child(settings_row(self, cx))
-                .child(said)
+                .child(self.cannot_read(&server, notice))
                 .into_any_element();
         }
 
@@ -737,8 +817,7 @@ impl Render for BackupPage {
         } else {
             let rows: Vec<AnyElement> = items
                 .iter()
-                .enumerate()
-                .map(|(ix, info)| self.backup_row(self.tab, info, ix, now, cx))
+                .map(|info| self.backup_row(self.tab, info, now, cx))
                 .collect();
             let list = div()
                 .id("backup-list")

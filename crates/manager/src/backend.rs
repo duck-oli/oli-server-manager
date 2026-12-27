@@ -453,7 +453,16 @@ pub trait Backend: 'static {
     fn keep_backup(&self, id: &str, backup: &str, kept: bool) -> Fut<Result<()>>;
     fn note_backup(&self, id: &str, backup: &str, note: String) -> Fut<Result<()>>;
     fn export_backup(&self, id: &str, backup: &str, to: PathBuf) -> Fut<Result<()>>;
-    fn restore_backup(&self, id: &str, tab: Tab, backup: &str, what: What) -> Fut<Result<()>>;
+    /// Without `may_stop`, a server that is on is not stopped for it, and
+    /// [`Error::AlreadyRunning`] comes instead.
+    fn restore_backup(
+        &self,
+        id: &str,
+        tab: Tab,
+        backup: &str,
+        what: What,
+        may_stop: bool,
+    ) -> Fut<Result<()>>;
     /// How many automatic backups would go with this plan.
     fn backup_plan_deletes(&self, id: &str, plan: BackupPlan) -> Fut<Result<usize>>;
     fn manual_would_exceed(&self, id: &str) -> Fut<Result<bool>>;
@@ -1459,11 +1468,23 @@ impl Backend for CoreBackend {
         self.with_backups(move |backups| async move { backups.export(&id, &backup, &to).await })
     }
 
-    fn restore_backup(&self, id: &str, tab: Tab, backup: &str, what: What) -> Fut<Result<()>> {
+    fn restore_backup(
+        &self,
+        id: &str,
+        tab: Tab,
+        backup: &str,
+        what: What,
+        may_stop: bool,
+    ) -> Fut<Result<()>> {
         let (id, backup) = (id.to_string(), backup.to_string());
-        self.with_backups(
-            move |backups| async move { backups.restore(&id, tab, &backup, what).await },
-        )
+        let supervisor = self.supervisor.clone();
+        self.with_backups(move |backups| async move {
+            // may_stop goes to the core with the merge
+            if !may_stop && !supervisor.state(&id).borrow().state.is_off() {
+                return Err(Error::AlreadyRunning(id));
+            }
+            backups.restore(&id, tab, &backup, what).await
+        })
     }
 
     fn backup_plan_deletes(&self, id: &str, plan: BackupPlan) -> Fut<Result<usize>> {

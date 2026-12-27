@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
 };
 
-use gpui_kit::Context;
+use gpui_kit::{Context, Task};
 use mcsm_core::{
     Error,
     backup::{BackupJob, Overview, Tab, What, Work},
@@ -176,6 +176,11 @@ impl AppModel {
                 continue;
             };
             tracing::warn!(server = %job.server_id, kind = kind_of(error), "a backup job failed");
+            // The server is on and was not to be stopped: whoever asked is asked
+            // anew.
+            if job.work == Work::Restore && matches!(**error, Error::AlreadyRunning(_)) {
+                continue;
+            }
             let server = self.quoted(&job.server_id);
             let title = match job.work {
                 Work::Auto | Work::Manual => format!("{server} 백업하지 못했습니다"),
@@ -341,22 +346,27 @@ impl AppModel {
         cx.notify();
     }
 
-    /// Puts a backup back into the folder of its server, which is stopped for it.
+    /// Puts a backup back into the folder of its server, which is stopped for it
+    /// if `may_stop` says that the user agreed to that. The task gives `true`
+    /// if the server turned out to be on without it, so that the user is to be
+    /// asked anew. It goes on whether the task is waited for or not, and how it
+    /// fails otherwise is told with the other backups.
     pub fn restore_backup(
         &mut self,
         id: &str,
         tab: Tab,
         backup: &str,
         what: What,
+        may_stop: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Task<bool> {
         if self.quitting() {
-            return;
+            return Task::ready(false);
         }
         tracing::info!(server = %id, "a backup is to be put back");
-        // It goes on by itself, and how it fails is told with the other backups.
-        drop(self.backend.restore_backup(id, tab, backup, what));
+        let done = self.backend.restore_backup(id, tab, backup, what, may_stop);
         cx.notify();
+        cx.spawn(async move |_, _| !may_stop && matches!(done.await, Err(Error::AlreadyRunning(_))))
     }
 
     /// Changes how the backups of a server are kept, and where.

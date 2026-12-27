@@ -25,6 +25,17 @@ fn check_note(note: &str) -> Option<&'static str> {
     (note.chars().count() > MAX_NOTE).then_some("메모는 200자까지 적을 수 있습니다")
 }
 
+/// What a restore is asked about.
+pub(super) struct Restore {
+    pub(super) tab: Tab,
+    pub(super) backup: BackupInfo,
+    /// What is chosen when the dialog opens.
+    pub(super) what: What,
+    /// The server is known to be on, also where the screen has not heard of it
+    /// yet.
+    pub(super) is_on: bool,
+}
+
 impl BackupPage {
     /// Asks the core whether a whole backup is likely to go over the limit,
     /// and then opens the dialog for one, which says so.
@@ -63,7 +74,8 @@ impl BackupPage {
         let action_input = input.clone();
         let body_error = error.clone();
         let model = self.model.clone();
-        dialog("지금 백업")
+        let of = server.clone();
+        let asked = dialog("지금 백업")
             .body(move |_, cx| {
                 let err = *body_error.read(cx);
                 div()
@@ -96,6 +108,7 @@ impl BackupPage {
                 true
             })
             .open(window, cx);
+        self.asks(asked, &of, None);
         input.update(cx, |input, cx| input.focus(window, cx));
     }
 
@@ -121,7 +134,9 @@ impl BackupPage {
         let action_input = input.clone();
         let body_error = error.clone();
         let model = self.model.clone();
-        dialog("메모")
+        let of = server.clone();
+        let of_backup = backup.id.clone();
+        let asked = dialog("메모")
             .body(move |_, cx| {
                 let err = *body_error.read(cx);
                 div().child(
@@ -145,6 +160,7 @@ impl BackupPage {
                 true
             })
             .open(window, cx);
+        self.asks(asked, &of, Some((Tab::Manual, &of_backup)));
         input.update(cx, |input, cx| input.focus(window, cx));
     }
 
@@ -165,23 +181,23 @@ impl BackupPage {
         let at = format_backup_time(backup.at, SystemTime::now());
         let backup_id = backup.id.clone();
         let model = self.model.clone();
-        dialog(format!("{at} 백업을 지울까요?"))
-            .action("지우기", BtnStyle::Danger, move |_, cx| {
+        let (of, of_backup) = (server.clone(), backup_id.clone());
+        let asked = dialog(format!("{at} 백업을 지울까요?"))
+            .careful_action("지우기", BtnStyle::Danger, move |_, cx| {
                 model.update(cx, |model, cx| {
                     model.delete_backup(&server, tab, &backup_id, cx);
                 });
                 true
             })
             .open(window, cx);
+        self.asks(asked, &of, Some((tab, &of_backup)));
     }
 
     /// Asks the core whether the world of the backup may not open, and then
     /// opens the restore dialog.
     pub(super) fn ask_restore(
         &mut self,
-        tab: Tab,
-        backup: BackupInfo,
-        initial_what: What,
+        asked_for: Restore,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -196,7 +212,7 @@ impl BackupPage {
                 .find(|item| item.id == server)
                 .and_then(|item| item.view())
                 .map(|view| view.config.game.clone());
-            now_game.map(|now| model.backend().newer_game(&backup.game, &now))
+            now_game.map(|now| model.backend().newer_game(&asked_for.backup.game, &now))
         };
         let asked = self.next_question();
         cx.spawn_in(window, async move |page, cx| {
@@ -206,7 +222,7 @@ impl BackupPage {
             };
             let _ = page.update_in(cx, |page, window, cx| {
                 if page.asked == asked && page.server.as_deref() == Some(server.as_str()) {
-                    page.open_restore_dialog(tab, backup, initial_what, newer, window, cx);
+                    page.open_restore_dialog(asked_for, newer, window, cx);
                 }
             });
         })
@@ -223,21 +239,29 @@ impl BackupPage {
     ///   reopens with [끄고 되살리기] instead of stopping silently.
     fn open_restore_dialog(
         &mut self,
-        tab: Tab,
-        backup: BackupInfo,
-        initial_what: What,
+        asked_for: Restore,
         newer: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Restore {
+            tab,
+            backup,
+            what: initial_what,
+            is_on,
+        } = asked_for;
         let Some(server) = self.server.clone() else {
             return;
         };
-        let was_running = self
-            .model
-            .read(cx)
-            .status_of(&server)
-            .is_some_and(|state| !state.is_off());
+        if !self.is_listed(&server, tab, &backup.id, cx) {
+            return;
+        }
+        let was_running = is_on
+            || self
+                .model
+                .read(cx)
+                .status_of(&server)
+                .is_some_and(|state| !state.is_off());
         let at = format_backup_time(backup.at, SystemTime::now());
         let title = format!("{at} 백업으로 되살릴까요?");
         let action_label = if was_running {
@@ -256,7 +280,8 @@ impl BackupPage {
         let backup_for_reopen = backup.clone();
         let backup_id = backup.id.clone();
 
-        dialog(title)
+        let (of, of_backup) = (server.clone(), backup_id.clone());
+        let asked = dialog(title)
             .body(move |_, cx| {
                 let selected = *body_choice.read(cx);
                 let choice = body_choice.clone();
@@ -309,7 +334,10 @@ impl BackupPage {
                         .is_some_and(|state| !state.is_off());
                     (gone, running)
                 };
-                if gone {
+                let listed = page
+                    .upgrade()
+                    .is_some_and(|page| page.read(cx).is_listed(&server, tab, &backup_id, cx));
+                if gone || !listed {
                     return true;
                 }
                 // Server started after the dialog opened: re-ask so the user
@@ -319,16 +347,43 @@ impl BackupPage {
                     let backup = backup_for_reopen.clone();
                     window.defer(cx, move |window, cx| {
                         let _ = page.update(cx, |page, cx| {
-                            page.ask_restore(tab, backup, what, window, cx);
+                            let again = Restore {
+                                tab,
+                                backup,
+                                what,
+                                is_on: true,
+                            };
+                            page.ask_restore(again, window, cx);
                         });
                     });
                     return true;
                 }
-                model.update(cx, |model, cx| {
-                    model.restore_backup(&server, tab, &backup_id, what, cx);
+                // The button that was pressed says whether it may be stopped.
+                let done = model.update(cx, |model, cx| {
+                    model.restore_backup(&server, tab, &backup_id, what, was_running, cx)
                 });
+                let (page, backup) = (page.clone(), backup_for_reopen.clone());
+                let server = server.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        if done.await {
+                            let _ = page.update_in(cx, |page, window, cx| {
+                                if page.server.as_deref() == Some(server.as_str()) {
+                                    let again = Restore {
+                                        tab,
+                                        backup,
+                                        what,
+                                        is_on: true,
+                                    };
+                                    page.ask_restore(again, window, cx);
+                                }
+                            });
+                        }
+                    })
+                    .detach();
                 true
             })
             .open(window, cx);
+        self.asks(asked, &of, Some((tab, &of_backup)));
     }
 }

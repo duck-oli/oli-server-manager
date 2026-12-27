@@ -172,9 +172,6 @@ struct Action {
     handler: ActionHandler,
     /// Only a press of its own button, once the dialog had time to be seen.
     consent: bool,
-    /// Not triggered by a stray Enter outside its own button; initial focus
-    /// starts on cancel.
-    careful: bool,
 }
 
 #[must_use = "call `open` to show the dialog"]
@@ -254,13 +251,14 @@ impl Dialog {
             style,
             handler: Rc::new(handler),
             consent: false,
-            careful: false,
         });
         self
     }
 
-    /// Adds an answer that only fires when its own button is activated, never
-    /// from Enter pressed elsewhere in the dialog. Focus starts on cancel.
+    /// Adds an answer that loses something, which is given as [`Dialog::consent`]
+    /// is: by a press of its own button that begins once the dialog has been
+    /// there to be seen, so that neither a stray Enter nor the second of a
+    /// double click gives it. The focus starts on the cancel button.
     pub fn careful_action(
         mut self,
         label: impl Into<SharedString>,
@@ -271,8 +269,7 @@ impl Dialog {
             label: label.into(),
             style,
             handler: Rc::new(handler),
-            consent: false,
-            careful: true,
+            consent: true,
         });
         self
     }
@@ -297,7 +294,6 @@ impl Dialog {
                 true
             }),
             consent: true,
-            careful: false,
         });
         self
     }
@@ -328,15 +324,13 @@ impl Dialog {
         let press = Rc::new(Cell::new(None));
         let cancel_focus = actions
             .iter()
-            .any(|action| action.consent || action.careful)
+            .any(|action| action.consent)
             .then(|| cx.focus_handle());
         let first = cancel_focus.clone();
         let id = window.open_dialog(cx, move |dialog, window, cx| {
             let confirm = actions
                 .iter()
-                .find(|action| {
-                    action.style == BtnStyle::Primary && !action.consent && !action.careful
-                })
+                .find(|action| action.style == BtnStyle::Primary && !action.consent)
                 .map(|action| action.handler.clone());
             let cancelled = {
                 let (on_cancel, close) = (on_cancel.clone(), close.clone());

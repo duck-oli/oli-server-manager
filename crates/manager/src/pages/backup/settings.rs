@@ -187,7 +187,8 @@ impl BackupPage {
         cx: &mut Context<Self>,
     ) {
         let (page, back) = (cx.entity().downgrade(), cx.entity().downgrade());
-        dialog(format!("자동 백업 {count}개가 지워집니다. 바꿀까요?"))
+        let of = server.clone();
+        let asked = dialog(format!("자동 백업 {count}개가 지워집니다. 바꿀까요?"))
             .careful_action("바꾸기", BtnStyle::Primary, move |_, cx| {
                 let _ = page.update(cx, |page, cx| page.save(&server, change, cx));
                 true
@@ -196,6 +197,7 @@ impl BackupPage {
                 let _ = back.update(cx, |page, cx| page.put_back(window, cx));
             })
             .open(window, cx);
+        self.asks(asked, &of, None);
     }
 
     /// Has the field say what the plan says again.
@@ -361,7 +363,8 @@ impl BackupPage {
             }
         };
         let shown: SharedString = dir.display().to_string().into();
-        dialog(MOVE_QUESTION)
+        let of = server.clone();
+        let asked = dialog(MOVE_QUESTION)
             .body(move |_, _| {
                 div()
                     .flex()
@@ -384,6 +387,7 @@ impl BackupPage {
             .action("그대로 두기", BtnStyle::Secondary, answer(false))
             .action("옮기기", BtnStyle::Primary, answer(true))
             .open(window, cx);
+        self.asks(asked, &of, None);
     }
 
     fn save_folder(

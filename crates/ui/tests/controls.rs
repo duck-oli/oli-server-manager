@@ -17,9 +17,10 @@ use gpui_kit::{
 use mcsm_ui::{
     Badge, BtnStyle, Chip, CurveMark, Dot, IconName, InputState, RingArc, RingState, Scale,
     Surface, TabItem, WARN_AT, WindowButtons, WindowState, bar, breadcrumb, button, card,
-    choice_chips, controls, dialog, icon_button, link, nav_item, nav_menu, number_input, popover,
-    progress_bar, progress_ring, radio_rows, ring_arc, segmented, select, server_tile, slider,
-    split_bar, status_dot, switch, tabs, text_input, title_bar, title_bar_in, toast,
+    choice_chips, controls, dialog, icon_button, link, moving_bar, nav_item, nav_menu,
+    number_input, popover, progress_bar, progress_ring, radio_rows, ring_arc, segmented, select,
+    server_tile, slider, split_bar, status_dot, switch, tabs, text_input, title_bar, title_bar_in,
+    toast,
     tokens::{self, color, motion, radius, size as sizes},
     usage_curve,
 };
@@ -339,6 +340,24 @@ fn segmented_with_none_chosen_takes_the_first_from_the_keyboard(cx: &mut TestApp
     });
     step(cx, window, |window, cx| window.press("right", cx));
     assert_eq!(selected.get(), Some(0));
+}
+
+/// How long something is being done is not always known: the bar then has a
+/// piece that moves along it, which stands where animations are off.
+#[gpui_kit::test]
+fn a_moving_bar_says_no_part_and_stands_still_without_animations(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| moving_bar("백업 진행".into()));
+    let at = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_millis(300));
+        step(cx, window, |window, _| {
+            assert_eq!(window.find_by_label("백업 진행").numeric_value(), None);
+            window.find("moving-piece").bounds().origin.x
+        })
+    };
+    cx.update(|cx| cx.set_reduce_motion(false));
+    assert_ne!(at(cx), at(cx));
+    cx.update(|cx| cx.set_reduce_motion(true));
+    assert_eq!(at(cx), at(cx));
 }
 
 #[gpui_kit::test]
@@ -1985,8 +2004,18 @@ fn careful_dialog_focuses_cancel_and_ignores_enter_outside_its_button(cx: &mut T
     step(cx, window, |window, cx| window.press("enter", cx));
     assert_eq!(runs.get(), 0);
 
-    // Tabbing to the careful button and pressing Enter runs it.
+    // A press that was on its way when the dialog came does not run it.
     step(cx, window, |window, cx| window.click("ask", cx));
+    step(cx, window, |window, cx| {
+        window.click(("dialog-action", 0usize), cx)
+    });
+    assert_eq!(runs.get(), 0);
+    step(cx, window, |window, cx| window.press("escape", cx));
+    step(cx, window, |window, cx| window.click("ask", cx));
+    cx.executor()
+        .advance_clock(motion::ARM + Duration::from_millis(1));
+
+    // Tabbing to the careful button and pressing Enter runs it.
     step(cx, window, |window, cx| window.press("tab", cx));
     step(cx, window, |window, _| {
         assert_eq!(window.find_by_label("되살리기").focused(), Some(true));

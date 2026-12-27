@@ -35,6 +35,7 @@ use mcsm_manager::{
     demo::{Call, DemoBackend},
     open_main_window,
 };
+use mcsm_ui::tokens::motion;
 
 const OAK: &str = "oak";
 const NAME: &str = "참나무 마을";
@@ -185,8 +186,15 @@ impl Run {
             .count()
     }
 
-    /// Presses the button of this name of the dialog in front.
+    /// Presses the button of this name of the dialog in front, once that has
+    /// been there long enough to have been seen.
     fn answer(&self, cx: &mut TestAppContext, label: &str) {
+        seen(cx);
+        self.answer_at_once(cx, label);
+    }
+
+    /// The same, as a press that was on its way when the dialog came.
+    fn answer_at_once(&self, cx: &mut TestAppContext, label: &str) {
         self.step(cx, |window, cx| {
             let found = window
                 .find_all_by_label(label)
@@ -253,6 +261,12 @@ impl Run {
             })
             .collect()
     }
+}
+
+/// Lets a dialog be there long enough to have been seen.
+fn seen(cx: &mut TestAppContext) {
+    cx.executor()
+        .advance_clock(motion::ARM + Duration::from_millis(1));
 }
 
 fn a11y_tree(window: &Window) -> serde_json::Value {
@@ -519,7 +533,8 @@ fn restoring_asks_and_names_the_backup(cx: &mut TestAppContext) {
             OAK.into(),
             Tab::Auto,
             "a1".into(),
-            What::World
+            What::World,
+            true
         )),
         0
     );
@@ -545,19 +560,21 @@ fn restoring_asks_and_names_the_backup(cx: &mut TestAppContext) {
             OAK.into(),
             Tab::Auto,
             "a1".into(),
-            What::World
+            What::World,
+            true
         )),
         0
     );
 
     // Clicking the button itself restores.
-    run.click(cx, "끄고 되살리기");
+    run.answer(cx, "끄고 되살리기");
     assert_eq!(
         run.count(&Call::RestoreBackup(
             OAK.into(),
             Tab::Auto,
             "a1".into(),
-            What::World
+            What::World,
+            true
         )),
         1
     );
@@ -581,7 +598,8 @@ fn restoring_asks_and_names_the_backup(cx: &mut TestAppContext) {
             OAK.into(),
             Tab::Manual,
             "m1".into(),
-            What::Whole
+            What::Whole,
+            false
         )),
         0
     );
@@ -591,24 +609,26 @@ fn restoring_asks_and_names_the_backup(cx: &mut TestAppContext) {
     run.backend
         .set_state(OAK, RunState::Running { since: started });
     cx.run_until_parked();
-    run.click(cx, "되살리기");
+    run.answer(cx, "되살리기");
     assert_eq!(
         run.count(&Call::RestoreBackup(
             OAK.into(),
             Tab::Manual,
             "m1".into(),
-            What::Whole
+            What::Whole,
+            false
         )),
         0
     );
     assert!(run.has(cx, "끄고 되살리기"));
-    run.click(cx, "끄고 되살리기");
+    run.answer(cx, "끄고 되살리기");
     assert_eq!(
         run.count(&Call::RestoreBackup(
             OAK.into(),
             Tab::Manual,
             "m1".into(),
-            What::Whole
+            What::Whole,
+            true
         )),
         1
     );
@@ -657,7 +677,7 @@ fn a_kept_backup_cannot_be_deleted(cx: &mut TestAppContext) {
 
     // Confirming deletes it.
     run.click(cx, "오늘 18:00, 지우기");
-    run.click(cx, "지우기");
+    run.answer(cx, "지우기");
     assert_eq!(
         run.count(&Call::DeleteBackup(OAK.into(), Tab::Auto, "a1".into())),
         1
@@ -740,7 +760,8 @@ fn everything_works_with_the_keyboard(cx: &mut TestAppContext) {
             OAK.into(),
             Tab::Auto,
             "a1".into(),
-            What::World
+            What::World,
+            false
         )),
         0
     );
@@ -751,13 +772,15 @@ fn everything_works_with_the_keyboard(cx: &mut TestAppContext) {
     assert!(run.focused(cx, "취소"));
     run.press(cx, "tab");
     assert!(run.focused(cx, "되살리기"));
+    seen(cx);
     run.press(cx, "enter");
     assert_eq!(
         run.count(&Call::RestoreBackup(
             OAK.into(),
             Tab::Auto,
             "a1".into(),
-            What::World
+            What::World,
+            false
         )),
         1
     );
@@ -1225,4 +1248,207 @@ fn no_scroll_bar_is_seen_where_nothing_scrolls(cx: &mut TestAppContext) {
     });
     let around = gpui_kit::px(2. * 8.);
     assert!(list <= place - around, "{list:?} in {place:?}");
+}
+
+fn restores(run: &Run) -> Vec<(String, bool)> {
+    let calls = run.backend.calls().into_iter();
+    calls
+        .filter_map(|call| match call {
+            Call::RestoreBackup(_, _, backup, _, may_stop) => Some((backup, may_stop)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The server can be on before the screen has heard of it: the backend says
+/// so, and then stopping it is asked about.
+#[gpui_kit::test]
+fn a_server_that_is_on_by_then_is_asked_about_again(cx: &mut TestAppContext) {
+    let run = launch(cx, backend_with_backups());
+    run.open_backups(cx);
+    run.click(cx, "오늘 18:00, 되살리기");
+    run.backend
+        .fail_next_backup(Error::AlreadyRunning(OAK.into()));
+    run.answer(cx, "되살리기");
+    assert_eq!(restores(&run), [("a1".to_string(), false)]);
+    assert!(run.shows(cx, "오늘 18:00 백업으로 되살릴까요?"));
+    assert!(run.has(cx, "끄고 되살리기"));
+    run.answer(cx, "끄고 되살리기");
+    assert_eq!(restores(&run).last(), Some(&("a1".to_string(), true)));
+    assert!(!run.shows(cx, "백업으로 되살릴까요?"));
+
+    // Where the core says it as a job that failed, it is not told beside that.
+    run.backend.set_backup_jobs(vec![BackupJob {
+        id: 31,
+        server_id: OAK.into(),
+        work: Work::Restore,
+        stage: Stage::Waiting,
+        done: 0,
+        total: None,
+        state: JobState::Failed(Arc::new(Error::AlreadyRunning(OAK.into()))),
+    }]);
+    cx.run_until_parked();
+    assert!(!run.shows(cx, "되살리지 못했습니다"));
+}
+
+#[gpui_kit::test]
+fn a_question_closes_with_its_server_or_its_backup(cx: &mut TestAppContext) {
+    let backend = backend_with_backups().with_server("lab", "모드 실험실");
+    backend.set_backups("lab", sample_overview());
+    let run = launch(cx, backend);
+    run.open_backups(cx);
+    let without_the_first = || {
+        let mut overview = sample_overview();
+        overview.auto.backups.remove(0);
+        overview.manual.backups.remove(0);
+        overview
+    };
+    let select = |cx: &mut TestAppContext, id: &str| {
+        cx.update(|cx| run.model.update(cx, |model, cx| model.select(id, cx)));
+        cx.run_until_parked();
+    };
+
+    for (button, question) in [
+        ("오늘 18:00, 되살리기", "오늘 18:00 백업으로 되살릴까요?"),
+        ("오늘 18:00, 지우기", "오늘 18:00 백업을 지울까요?"),
+    ] {
+        // Another server is in front.
+        run.click(cx, button);
+        assert!(run.shows(cx, question));
+        select(cx, "lab");
+        assert!(!run.shows(cx, question), "{question}");
+        select(cx, OAK);
+        assert!(!run.shows(cx, question), "{question}");
+
+        // The backup is gone.
+        run.click(cx, button);
+        assert!(run.shows(cx, question));
+        run.backend.set_backups(OAK, without_the_first());
+        cx.run_until_parked();
+        assert!(!run.shows(cx, question), "{question}");
+        run.backend.set_backups(OAK, sample_overview());
+        cx.run_until_parked();
+    }
+
+    // The note of one, and a question about no one backup.
+    run.click(cx, "수동 백업");
+    run.click(cx, "오늘 13:20, 메모");
+    run.backend.set_backups(OAK, without_the_first());
+    cx.run_until_parked();
+    assert!(!run.has(cx, "메모 입력"));
+    run.backend.set_backups(OAK, sample_overview());
+    cx.run_until_parked();
+    run.click(cx, "지금 백업");
+    assert!(run.has(cx, "메모 입력"));
+    select(cx, "lab");
+    assert!(!run.has(cx, "메모 입력"));
+    let calls = run.backend.calls();
+    assert!(restores(&run).is_empty(), "{calls:?}");
+    assert!(
+        !calls
+            .iter()
+            .any(|call| matches!(call, Call::DeleteBackup(..)))
+    );
+}
+
+/// A backup that comes in above does not take over the focus, or a press that
+/// is under way, of the one that was there.
+#[gpui_kit::test]
+fn the_controls_of_a_row_stay_with_its_backup(cx: &mut TestAppContext) {
+    let run = launch(cx, backend_with_backups());
+    run.open_backups(cx);
+    let mut newer = sample_overview();
+    newer.auto.backups.insert(
+        0,
+        auto_info("a0", local_at(0, 19, 0), Cause::OnStop, MIB, false),
+    );
+
+    run.tab_to(cx, "오늘 18:00, 지우기");
+    run.backend.set_backups(OAK, newer.clone());
+    cx.run_until_parked();
+    assert!(run.focused(cx, "오늘 18:00, 지우기"));
+
+    run.backend.set_backups(OAK, sample_overview());
+    cx.run_until_parked();
+    let at = run.step(cx, |window, _| {
+        window.find_by_label("오늘 18:00, 지우기").bounds().center()
+    });
+    let window = run.open(cx);
+    let mut visual = VisualTestContext::from_window(window, cx);
+    visual.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    run.backend.set_backups(OAK, newer);
+    cx.run_until_parked();
+    run.step(cx, |_, _| ());
+    visual.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert!(!run.shows(cx, "오늘 19:00 백업을 지울까요?"));
+}
+
+#[gpui_kit::test]
+fn a_press_on_its_way_does_not_restore_or_delete(cx: &mut TestAppContext) {
+    let run = launch(cx, backend_with_backups());
+    run.open_backups(cx);
+    let started = SystemTime::now() - Duration::from_secs(3600);
+
+    run.click(cx, "오늘 18:00, 지우기");
+    run.answer_at_once(cx, "지우기");
+    assert!(run.shows(cx, "오늘 18:00 백업을 지울까요?"));
+    run.press(cx, "escape");
+
+    // The question that comes in the place of another: the second of a double
+    // click is not its answer.
+    run.click(cx, "오늘 18:00, 되살리기");
+    run.backend
+        .set_state(OAK, RunState::Running { since: started });
+    cx.run_until_parked();
+    run.answer(cx, "되살리기");
+    assert!(run.has(cx, "끄고 되살리기"));
+    run.answer_at_once(cx, "끄고 되살리기");
+    assert!(restores(&run).is_empty());
+    run.answer(cx, "끄고 되살리기");
+    assert_eq!(restores(&run), [("a1".to_string(), true)]);
+}
+
+#[gpui_kit::test]
+fn what_goes_on_is_shown_also_without_the_list(cx: &mut TestAppContext) {
+    let saving = BackupJob {
+        id: 41,
+        server_id: OAK.into(),
+        work: Work::Auto,
+        stage: Stage::Saving,
+        done: 0,
+        total: None,
+        state: JobState::Active,
+    };
+    let shown = |run: &Run, cx: &mut TestAppContext| {
+        assert!(run.shows(cx, "서버가 월드를 저장하는 중"));
+        assert!(run.has(cx, "취소"));
+        // A bar that says no part of the whole.
+        let part = run.step(cx, |window, _| {
+            window.find_by_label("자동 백업 진행").numeric_value()
+        });
+        assert_eq!(part, None);
+    };
+
+    // The list is being read.
+    let backend = backend_with_backups();
+    backend.hold_backup_listing();
+    backend.set_backup_jobs(vec![saving.clone()]);
+    let run = launch(cx, backend);
+    run.open_backups(cx);
+    shown(&run, cx);
+    run.backend.release_backup_listing();
+    cx.run_until_parked();
+    assert!(run.shows(cx, "3시간마다"));
+
+    // It cannot be read.
+    let backend = backend_with_backups();
+    backend.fail_next_backup(Error::BackupPlace(BadPlace::Missing));
+    backend.set_backup_jobs(vec![saving]);
+    let run = launch(cx, backend);
+    run.open_backups(cx);
+    assert!(run.shows(cx, "백업 폴더를 찾을 수 없습니다."));
+    shown(&run, cx);
+    run.click(cx, "취소");
+    assert_eq!(run.count(&Call::CancelBackup(41)), 1);
 }
