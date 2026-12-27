@@ -255,6 +255,7 @@ pub struct IconBtn {
     disabled: bool,
     selected: bool,
     tab_stop: bool,
+    focus: Option<FocusHandle>,
     on_click: Option<ClickHandler>,
 }
 
@@ -273,6 +274,7 @@ pub fn icon_button(id: impl Into<ElementId>, icon: IconName, name: &str) -> Icon
         disabled: false,
         selected: false,
         tab_stop: true,
+        focus: None,
         on_click: None,
     }
 }
@@ -325,6 +327,12 @@ impl IconBtn {
         self
     }
 
+    /// Lets the caller move the focus to the button.
+    pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
+        self
+    }
+
     pub fn on_click(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -347,7 +355,9 @@ impl Selectable for IconBtn {
 
 impl RenderOnce for IconBtn {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let focus = keyed_focus(&self.id, window, cx);
+        let focus = self
+            .focus
+            .unwrap_or_else(|| keyed_focus(&self.id, window, cx));
         let name = self.name.clone();
         let front = if self.selected || self.filled {
             color::TEXT
@@ -1001,7 +1011,8 @@ impl RenderOnce for TabRow {
             place
                 .choice(ix.into(), ix, Role::Tab, item.label.clone())
                 .when_some(item.tooltip, |this, tooltip| {
-                    this.tooltip(move |window, cx| tip(tooltip.clone(), window, cx))
+                    this.aria_description(tooltip.clone())
+                        .tooltip(move |window, cx| tip(tooltip.clone(), window, cx))
                 })
                 .flex_none()
                 .flex()
@@ -1186,6 +1197,7 @@ pub struct Toggle {
     name: SharedString,
     on: bool,
     disabled: bool,
+    focus: Option<FocusHandle>,
     on_change: Option<SwitchHandler>,
 }
 
@@ -1196,6 +1208,7 @@ pub fn switch(id: impl Into<ElementId>, name: impl Into<SharedString>, on: bool)
         name: name.into(),
         on,
         disabled: false,
+        focus: None,
         on_change: None,
     }
 }
@@ -1203,6 +1216,12 @@ pub fn switch(id: impl Into<ElementId>, name: impl Into<SharedString>, on: bool)
 impl Toggle {
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Lets the caller move the focus to the switch.
+    pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
         self
     }
 
@@ -1214,7 +1233,9 @@ impl Toggle {
 
 impl RenderOnce for Toggle {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let focus = keyed_focus(&self.id, window, cx);
+        let focus = self
+            .focus
+            .unwrap_or_else(|| keyed_focus(&self.id, window, cx));
         let (track, thumb, target) = if self.on {
             (
                 color::ACCENT,
@@ -1270,6 +1291,7 @@ pub struct SlideBar {
     state: Entity<SliderState>,
     name: SharedString,
     disabled: bool,
+    focus: Option<FocusHandle>,
 }
 
 /// `state` holds the limits and the value. Write the value next to it.
@@ -1278,6 +1300,7 @@ pub fn slider(state: &Entity<SliderState>, name: impl Into<SharedString>) -> Sli
         state: state.clone(),
         name: name.into(),
         disabled: false,
+        focus: None,
     }
 }
 
@@ -1286,14 +1309,23 @@ impl SlideBar {
         self.disabled = disabled;
         self
     }
+
+    /// Lets the caller move the focus to the slider.
+    pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
+        self
+    }
 }
 
 impl RenderOnce for SlideBar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let focus = keyed_focus(&("slider", self.state.entity_id()).into(), window, cx);
+        let focus = self
+            .focus
+            .unwrap_or_else(|| keyed_focus(&("slider", self.state.entity_id()).into(), window, cx));
         let filled = relative(self.state.read(cx).percentage().end);
         let half = size::SLIDER_THUMB / 2.;
-        Slider::new(&self.state)
+        let taken = focus.clone();
+        let bar = Slider::new(&self.state)
             .disabled(self.disabled)
             .accessibility_label(self.name)
             // Unlike the other controls, this one leaves the tab order to us.
@@ -1338,7 +1370,19 @@ impl RenderOnce for SlideBar {
                                     .children(focus_mark(&focus, half, window)),
                             ),
                     ),
-            )
+            );
+        // The bar does not take the focus by itself when it is clicked, and the
+        // arrows would then move whatever had it before. Its own handlers keep
+        // the click, so it is seen on the way in.
+        let usable = !self.disabled;
+        div()
+            .w_full()
+            .capture_any_mouse_down(move |_, window, cx| {
+                if usable {
+                    window.focus(&taken, cx);
+                }
+            })
+            .child(bar)
     }
 }
 

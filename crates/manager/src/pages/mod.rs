@@ -19,6 +19,7 @@ pub type Left = Box<dyn FnOnce(bool, &mut Window, &mut App)>;
 pub mod add_server;
 pub mod app_settings;
 pub mod files;
+pub mod memory;
 pub mod overview;
 pub mod performance;
 pub mod settings;
@@ -69,6 +70,9 @@ impl Pages {
     pub fn ask_to_leave(&self, page: Page, left: Left, window: &mut Window, cx: &mut App) {
         match page {
             Page::Files => self.files.update(cx, |page, cx| {
+                page.ask_to_leave(left, window, cx);
+            }),
+            Page::Settings => self.settings.update(cx, |page, cx| {
                 page.ask_to_leave(left, window, cx);
             }),
             // No other page holds any.

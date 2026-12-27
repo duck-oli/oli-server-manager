@@ -609,6 +609,13 @@ impl DemoBackend {
         self.tree(id, |tree| tree.put(path, Held::Link, 0, SystemTime::now()));
     }
 
+    /// Takes an entry out, as another program would.
+    pub fn remove_file(&self, id: &str, path: &str) {
+        self.tree(id, |tree| {
+            tree.take(path);
+        });
+    }
+
     /// What a text file holds now.
     pub fn file_text(&self, id: &str, path: &str) -> Option<String> {
         self.tree(id, |tree| match &tree.items.get(path)?.kind {

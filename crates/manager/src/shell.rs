@@ -25,7 +25,7 @@ use crate::{
     address::CopyAddress,
     app::{AppModel, Content, Page, Question, ServerItem},
     downloads,
-    pages::Pages,
+    pages::{Pages, settings},
     win,
 };
 
@@ -624,7 +624,7 @@ impl Shell {
                 Content::Broken(notice) => Some(notice),
                 Content::Server(_) => item.unread(),
             };
-            why.map(|why| (item.name.clone(), why.clone()))
+            why.map(|why| (item.id.clone(), item.name.clone(), why.clone()))
         });
         let none = loaded && model.servers().is_empty() && page.of_a_server();
         let nothing_yet = !loaded && page.of_a_server();
@@ -665,7 +665,8 @@ impl Shell {
                     ),
             );
         }
-        if let Some((name, notice)) = broken {
+        if let Some((id, name, notice)) = broken {
+            let buttons = settings::broken_buttons(&self.model, &id, &name, cx);
             return main.child(self.header(name.into(), cx)).child(
                 card()
                     .p(size::DIALOG_PAD)
@@ -677,7 +678,8 @@ impl Shell {
                         div()
                             .text_color(color::DIM)
                             .child(line("broken-fix", notice.fix)),
-                    ),
+                    )
+                    .child(buttons),
             );
         }
         main.child(self.header(Pages::title(page).into(), cx))

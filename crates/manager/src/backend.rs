@@ -21,6 +21,7 @@ use std::{
 use crate::{
     lan::join_address,
     open::{self, OpenError, Place},
+    win,
 };
 use mcsm_core::{
     CoreCtx, Error, Result,
@@ -30,10 +31,10 @@ use mcsm_core::{
     http::Http,
     import::{self, Folder, ImportRequest},
     install::{InstallRequest, clean_leftovers},
-    java::{self, JavaStore},
+    java::{self, JavaHome, JavaNeed, JavaStore},
     jobs::{JobView, Jobs},
     metrics::Overview,
-    model::{ArclightLoader, LaunchSpec, Server, ServerConfig, ServerKind},
+    model::{ArclightLoader, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
     paths::Paths,
     provider::{Build, GameVersion},
     run::{ConsoleLine, Orphan, RunSnapshot, RunState, StartError, Supervisor},
@@ -91,6 +92,14 @@ pub enum NoAddress {
 pub enum Removed {
     Core(Undo),
     Demo(u64),
+}
+
+/// What a folder that new servers would be made in is like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParentFolder {
+    pub writable: bool,
+    /// OneDrive copies what is in it, which can damage a world.
+    pub one_drive: bool,
 }
 
 /// The methods of [`ServerFiles`], each on the thread pool.
@@ -191,6 +200,14 @@ pub trait Backend: 'static {
     fn forget(&self, id: &str) -> Fut<Result<()>>;
     fn trash(&self, id: &str) -> Fut<Result<()>>;
     fn probe_java(&self, exe: PathBuf) -> Fut<Result<u32>>;
+    /// The Java of this vendor and version that is installed.
+    fn installed_java(&self, vendor: JavaVendor, major: u32) -> Fut<Option<JavaHome>>;
+    /// Opens the folder of the app's logs with Explorer.
+    fn open_logs(&self) -> Fut<std::result::Result<(), OpenError>>;
+    /// The memory of this PC in MB.
+    fn memory_total(&self) -> Fut<u32>;
+    /// Whether a server can be made in `dir`, which need not be there yet.
+    fn check_parent(&self, dir: PathBuf) -> Fut<ParentFolder>;
     /// Where friends on the same network join this server.
     fn address(&self, id: &str) -> Fut<std::result::Result<String, NoAddress>>;
     /// Opens something of the server's folder with Explorer or the user's program
@@ -267,6 +284,71 @@ fn server(store: &Store, id: &str) -> Result<Server> {
             _ => None,
         })
         .ok_or_else(|| Error::UnknownServer(id.to_string()))
+}
+
+/// Whether a file can be made in the folder that `dir` is or would be made in,
+/// and whether OneDrive has a hand in it. Leaves nothing behind. Both the path
+/// as written and where it leads are looked at.
+fn look_at_parent(dir: &Path, one_drives: &[PathBuf]) -> ParentFolder {
+    let there = dir.ancestors().find(|folder| folder.exists());
+    // A junction or a short name can hide where it really is.
+    let leads_to = there.and_then(|there| {
+        let real = std::fs::canonicalize(there).ok()?;
+        Some(real.join(dir.strip_prefix(there).ok()?))
+    });
+    let real_roots: Vec<PathBuf> = one_drives
+        .iter()
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .collect();
+    let one_drive = lies_in_one_drive(dir, one_drives)
+        || leads_to.is_some_and(|real| lies_in_one_drive(&real, &real_roots));
+    ParentFolder {
+        writable: dir.is_absolute() && there.is_some_and(can_write),
+        one_drive,
+    }
+}
+
+/// Whether `dir` is below one of `roots` or a folder called as OneDrive's are.
+fn lies_in_one_drive(dir: &Path, roots: &[PathBuf]) -> bool {
+    let lower = |path: &Path| -> Vec<String> {
+        path.components()
+            .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    };
+    let parts = lower(dir);
+    roots
+        .iter()
+        .map(|root| lower(root))
+        .any(|root| !root.is_empty() && parts.starts_with(&root))
+        || parts
+            .iter()
+            .any(|part| part == "onedrive" || part.starts_with("onedrive - "))
+}
+
+/// Makes a file that Windows removes as soon as it is closed.
+fn can_write(folder: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    // GENERIC_WRITE and DELETE, and FILE_FLAG_DELETE_ON_CLOSE.
+    const ACCESS: u32 = 0x4000_0000 | 0x0001_0000;
+    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    static TRIED: AtomicU64 = AtomicU64::new(0);
+    let number = TRIED.fetch_add(1, Ordering::Relaxed);
+    let name = format!(".mcsm-write-test-{}-{number}", std::process::id());
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .access_mode(ACCESS)
+        .custom_flags(DELETE_ON_CLOSE)
+        .open(folder.join(name))
+        .is_ok()
+}
+
+/// The folder of a listed server, also one that cannot be read.
+fn listed_dir(store: &Store, id: &str) -> Option<PathBuf> {
+    store.servers().into_iter().find_map(|listed| match listed {
+        Listed::Ok(server) if server.config.id == id => Some(server.dir),
+        Listed::Broken { id: of, dir, .. } if of == id => Some(dir),
+        _ => None,
+    })
 }
 
 /// The icon of a server folder, if it is a plain PNG file of a sensible size.
@@ -676,6 +758,43 @@ impl Backend for CoreBackend {
         task(&self.runtime, async move { java::probe(&exe).await })
     }
 
+    fn installed_java(&self, vendor: JavaVendor, major: u32) -> Fut<Option<JavaHome>> {
+        let java = self.ctx.java.clone();
+        blocking(
+            &self.runtime,
+            || None,
+            move || java.find(vendor, major, JavaNeed::Run),
+        )
+    }
+
+    fn open_logs(&self) -> Fut<std::result::Result<(), OpenError>> {
+        let logs = self.ctx.paths.logs.clone();
+        blocking(
+            &self.runtime,
+            || Err(OpenError::Failed),
+            move || open::open(&logs, &Place::Folder(RelPath::root())),
+        )
+    }
+
+    fn memory_total(&self) -> Fut<u32> {
+        blocking(&self.runtime, || 0, win::memory_mb)
+    }
+
+    fn check_parent(&self, dir: PathBuf) -> Fut<ParentFolder> {
+        let unknown = || ParentFolder {
+            writable: false,
+            one_drive: false,
+        };
+        let one_drives = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+        blocking(&self.runtime, unknown, move || {
+            look_at_parent(&dir, &one_drives)
+        })
+    }
+
     fn address(&self, id: &str) -> Fut<std::result::Result<String, NoAddress>> {
         let (supervisor, id) = (self.supervisor.clone(), id.to_string());
         blocking(
@@ -695,7 +814,8 @@ impl Backend for CoreBackend {
             &self.runtime,
             || Err(OpenError::Failed),
             move || {
-                let dir = server(&store, &id).map_err(|_| OpenError::Gone)?.dir;
+                // A server that cannot be read can still be shown.
+                let dir = listed_dir(&store, &id).ok_or(OpenError::Gone)?;
                 open::open(&dir, &place)
             },
         )
@@ -875,6 +995,55 @@ mod tests {
             matches!(&listed[..], [ServerEntry::Broken { missing: true, .. }]),
             "{listed:?}"
         );
+    }
+
+    #[test]
+    fn a_folder_for_new_servers_is_looked_at_and_left_as_it_was() {
+        let temp = tempfile::tempdir().unwrap();
+        let count = |dir: &Path| std::fs::read_dir(dir).unwrap().count();
+        let at = look_at_parent(temp.path(), &[]);
+        assert_eq!((at.writable, at.one_drive), (true, false));
+        // One that is not there yet, and stays so.
+        let later = temp.path().join("later").join("servers");
+        assert!(look_at_parent(&later, &[]).writable);
+        assert_eq!(count(temp.path()), 0);
+
+        let file = temp.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(!look_at_parent(&file, &[]).writable);
+        assert!(!look_at_parent(&file.join("below"), &[]).writable);
+        assert!(!look_at_parent(Path::new("servers"), &[]).writable);
+
+        for named in ["OneDrive", "OneDrive - 회사"] {
+            assert!(look_at_parent(&temp.path().join(named).join("a"), &[]).one_drive);
+        }
+        let root = temp.path().join("Cloud");
+        let inside = temp.path().join("cloud").join("a");
+        assert!(look_at_parent(&inside, std::slice::from_ref(&root)).one_drive);
+        assert!(!look_at_parent(&temp.path().join("cloudy"), &[root]).one_drive);
+    }
+
+    #[test]
+    fn a_junction_does_not_hide_one_drive() {
+        let temp = tempfile::tempdir().unwrap();
+        for (real, roots) in [
+            ("OneDrive", vec![]),
+            ("Cloud", vec![temp.path().join("Cloud")]),
+        ] {
+            let real = temp.path().join(real);
+            std::fs::create_dir_all(&real).unwrap();
+            let alias = temp.path().join("alias");
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .args([&alias, &real])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(made.success());
+            let at = look_at_parent(&alias.join("servers"), &roots);
+            std::fs::remove_dir(&alias).unwrap();
+            assert!(at.one_drive, "{real:?}");
+        }
     }
 
     #[test]

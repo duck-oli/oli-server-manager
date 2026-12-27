@@ -8,6 +8,7 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    path::PathBuf,
     rc::Rc,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -187,6 +188,8 @@ pub enum Content {
 pub struct ServerItem {
     pub id: String,
     pub name: String,
+    /// Where the server is, as the user chose it.
+    pub dir: PathBuf,
     pub content: Content,
     /// The `server-icon.png` of its folder.
     pub icon: Option<Arc<Image>>,
@@ -275,6 +278,11 @@ pub struct AppModel {
     page: Page,
     /// `None` until they are read.
     settings: Option<AppSettings>,
+    /// The settings as they were last read or written: what a write that fails
+    /// puts back.
+    written_settings: Option<AppSettings>,
+    /// How often the settings of a server's Java were asked for.
+    run_settings: u64,
     /// What was chosen before the settings were read.
     changes: Vec<SettingsChange>,
     folded: Option<bool>,
@@ -345,6 +353,8 @@ impl AppModel {
                 selected: None,
                 page: Page::default(),
                 settings: None,
+                written_settings: None,
+                run_settings: 0,
                 changes: Vec::new(),
                 folded: None,
                 jobs: Vec::new(),
@@ -748,6 +758,18 @@ impl AppModel {
         cx.notify();
     }
 
+    /// Opens where the chosen server's Java is set, on the settings page.
+    pub fn open_run_settings(&mut self, cx: &mut Context<Self>) {
+        self.run_settings += 1;
+        self.open(Page::Settings, cx);
+    }
+
+    /// How often [`AppModel::open_run_settings`] was asked: the settings page
+    /// looks for a number it has not seen.
+    pub(crate) fn run_settings_asked(&self) -> u64 {
+        self.run_settings
+    }
+
     pub fn open(&mut self, page: Page, cx: &mut Context<Self>) {
         if page != self.page && self.hold_back(Leave::Open(page), cx) {
             return;
@@ -775,6 +797,7 @@ impl AppModel {
                 change(settings);
                 let settings = settings.clone();
                 self.save_settings(settings, cx);
+                cx.notify();
             }
             None => self.changes.push(Box::new(change)),
         }
@@ -1128,6 +1151,7 @@ impl AppModel {
     // What comes from the core
 
     fn apply_settings(&mut self, mut settings: AppSettings, cx: &mut Context<Self>) {
+        self.written_settings = Some(settings.clone());
         if !self.changes.is_empty() {
             for change in self.changes.drain(..) {
                 change(&mut settings);
@@ -1152,12 +1176,23 @@ impl AppModel {
             if let Some(before) = before {
                 before.await;
             }
-            let saved = backend.save_settings(settings).await;
+            let saved = backend.save_settings(settings.clone()).await;
             let _ = this.update(cx, |model, cx| {
                 model.unsaved -= 1;
-                if let Err(error) = saved {
-                    tracing::warn!(kind = kind_of(&error), "cannot save the settings");
-                    model.fail("설정을 저장하지 못했습니다", vec![explain(&error)], cx);
+                match saved {
+                    Ok(()) => model.written_settings = Some(settings),
+                    Err(error) => {
+                        tracing::warn!(kind = kind_of(&error), "cannot save the settings");
+                        // A write that follows holds this change as well; else
+                        // the screens show what is kept.
+                        if model.unsaved == 0
+                            && let Some(written) = &model.written_settings
+                        {
+                            model.settings = Some(written.clone());
+                        }
+                        model.fail("설정을 저장하지 못했습니다", vec![explain(&error)], cx);
+                        cx.notify();
+                    }
                 }
                 if model.quit_asked && model.written() {
                     model.leave(cx);
@@ -1198,6 +1233,7 @@ impl AppModel {
                     match before.remove(&id) {
                         Some(mut item) if item.view().is_some() => {
                             item.name = name;
+                            item.dir = server.dir;
                             item.icon = icon;
                             item.unread = None;
                             if let Some(view) = item.view_mut() {
@@ -1205,7 +1241,7 @@ impl AppModel {
                             }
                             item
                         }
-                        _ => self.follow(id, name, server.config, icon, cx),
+                        _ => self.follow(id, name, server.dir, server.config, icon, cx),
                     }
                 }
                 ServerEntry::Broken { id, dir, missing } => {
@@ -1217,11 +1253,13 @@ impl AppModel {
                         // A server that runs is not let go of: it has to be
                         // stopped before the app ends.
                         Some(mut item) if self.runs(&item) => {
+                            item.dir = dir;
                             item.unread = Some(Unread { name, why });
                             item
                         }
                         _ => ServerItem {
                             name,
+                            dir,
                             id,
                             content: Content::Broken(why),
                             icon: None,
@@ -1255,6 +1293,7 @@ impl AppModel {
         &mut self,
         id: String,
         name: String,
+        dir: PathBuf,
         config: ServerConfig,
         icon: Option<Arc<Image>>,
         cx: &mut Context<Self>,
@@ -1306,6 +1345,7 @@ impl AppModel {
         let item = ServerItem {
             id: id.clone(),
             name,
+            dir,
             content: Content::Server(Box::new(ServerView {
                 config,
                 state: snapshot.state.clone(),
@@ -1581,7 +1621,7 @@ impl AppModel {
         .detach();
     }
 
-    fn fail(&mut self, title: &str, notices: Vec<Notice>, cx: &mut Context<Self>) {
+    pub(crate) fn fail(&mut self, title: &str, notices: Vec<Notice>, cx: &mut Context<Self>) {
         self.ask(
             Question::Failed {
                 title: title.to_string(),

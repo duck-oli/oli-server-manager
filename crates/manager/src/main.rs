@@ -4,7 +4,8 @@
 //! server. `--demo empty` has no server, with `--demo overdue` a server does
 //! not end when it is told to, and in `--demo stopped` and `--demo crashed` the
 //! first server is off or gone by itself. In `--demo unsupported` its Java
-//! cannot measure the network.
+//! cannot measure the network. `--demo settings` has the settings files of the
+//! first server, and in `--demo settings-stopped` that server is off.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -102,6 +103,18 @@ fn main() {
         Some("crashed") => run(Rc::new(DemoBackend::crashed_mockup()), events, heard, || {}),
         Some("unsupported") => run(
             Rc::new(DemoBackend::unsupported_mockup()),
+            events,
+            heard,
+            || {},
+        ),
+        Some("settings") => run(
+            Rc::new(DemoBackend::settings_mockup()),
+            events,
+            heard,
+            || {},
+        ),
+        Some("settings-stopped") => run(
+            Rc::new(DemoBackend::stopped_settings_mockup()),
             events,
             heard,
             || {},

@@ -6,7 +6,7 @@
 //! change states themselves.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, SystemTime},
@@ -15,12 +15,13 @@ use std::{
 use mcsm_core::{
     Error, Result,
     catalog::Cached,
-    config::{Change, ConfigFile, Document, Format},
+    config::{Change, ConfigFile, Document},
     import::{Folder, Found, ImportRequest},
     install::{InstallRequest, Step},
+    java::JavaHome,
     jobs::{JobState, JobView},
     metrics::{FolderSize, Mark, MarkKind, Net, Overview, Space, Usage},
-    model::{ArclightLoader, JavaChoice, LaunchSpec, Server, ServerConfig, ServerKind},
+    model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
     net_agent::{NetState, NoNet},
     ping::Players,
     provider::{Build, GameVersion},
@@ -30,12 +31,14 @@ use mcsm_core::{
 use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::{
-    backend::{Backend, FilesApi, Fut, NoAddress, ServerEntry},
+    backend::{Backend, FilesApi, Fut, NoAddress, ParentFolder, ServerEntry},
     open::{OpenError, Place},
 };
 
+mod config;
 mod files;
 
+pub use config::ConfigCall;
 pub use files::FileCall;
 
 /// What the backend was asked to do.
@@ -65,10 +68,14 @@ pub enum Call {
     Trash(String),
     KillOrphan(String),
     Open(String, Place),
+    OpenLogs,
+    ProbeJava(PathBuf),
 }
 
 struct DemoServer {
     config: ServerConfig,
+    /// Where it is: a change of the folder for new servers moves none.
+    dir: PathBuf,
     /// `Some(missing)` for one that cannot be read.
     broken: Option<bool>,
     state: watch::Sender<RunSnapshot>,
@@ -112,6 +119,18 @@ struct Inner {
     held_address: Option<watch::Sender<bool>>,
     /// Holds what is asked to watch back in the same way.
     held_overview: Option<watch::Sender<bool>>,
+    /// What the settings files were asked for, by server.
+    settings_calls: HashMap<String, Vec<ConfigCall>>,
+    /// What the next save of a settings file answers, by server and path.
+    failing_saves: HashMap<(String, String), Error>,
+    /// What the next move to the Recycle Bin answers.
+    trash_error: Option<Error>,
+    /// What the next save of the app's settings answers.
+    settings_error: Option<Error>,
+    /// The version of a Java that is asked, if not 25.
+    probed_java: Option<Option<u32>>,
+    installed_java: Vec<(JavaVendor, u32)>,
+    folder_checks: HashMap<PathBuf, ParentFolder>,
 }
 
 pub struct DemoBackend {
@@ -202,8 +221,10 @@ impl DemoBackend {
     }
 
     fn add(&self, config: ServerConfig) {
+        let dir = self.settings_now().servers_dir.join(&config.name);
         self.lock().servers.push(DemoServer {
             config,
+            dir,
             broken: None,
             state: watch::Sender::new(RunSnapshot::STOPPED),
             run: None,
@@ -401,12 +422,11 @@ impl DemoBackend {
     }
 
     fn entries(&self) -> Vec<ServerEntry> {
-        let dir = self.settings_now().servers_dir;
         self.lock()
             .servers
             .iter()
             .map(|server| {
-                let dir = dir.join(&server.config.name);
+                let dir = server.dir.clone();
                 match server.broken {
                     Some(missing) => ServerEntry::Broken {
                         id: server.config.id.clone(),
@@ -729,13 +749,6 @@ fn mockup_overview() -> Overview {
     }
 }
 
-fn empty_document() -> Result<Document> {
-    Document::parse(Format::Properties, "").map_err(|source| Error::Parse {
-        file: "server.properties".to_string(),
-        source,
-    })
-}
-
 impl Backend for DemoBackend {
     fn servers(&self) -> Fut<Vec<ServerEntry>> {
         let held = self.lock().held.as_ref().map(watch::Sender::subscribe);
@@ -754,6 +767,9 @@ impl Backend for DemoBackend {
 
     fn save_settings(&self, settings: AppSettings) -> Fut<Result<()>> {
         self.call(Call::SaveSettings(settings.clone()));
+        if let Some(error) = self.lock().settings_error.take() {
+            return ready(Err(error));
+        }
         let held = self
             .lock()
             .held_saves
@@ -958,26 +974,31 @@ impl Backend for DemoBackend {
             .send_modify(|jobs| jobs.retain(|job| matches!(job.state, JobState::Active)));
     }
 
-    fn config_files(&self, _: &str) -> Fut<Vec<ConfigFile>> {
-        ready(Vec::new())
+    fn config_files(&self, id: &str) -> Fut<Vec<ConfigFile>> {
+        ready(self.settings_files(id))
     }
 
-    fn read_config(&self, _: &str, _: &ConfigFile) -> Fut<Result<Document>> {
-        ready(empty_document())
+    fn read_config(&self, id: &str, file: &ConfigFile) -> Fut<Result<Document>> {
+        ready(self.read_settings(id, file))
     }
 
-    fn save_config(&self, _: &str, _: &ConfigFile, _: Vec<Change>) -> Fut<Result<Document>> {
-        ready(empty_document())
+    fn save_config(
+        &self,
+        id: &str,
+        file: &ConfigFile,
+        changes: Vec<Change>,
+    ) -> Fut<Result<Document>> {
+        ready(self.save_settings_file(id, file, changes))
     }
 
     fn save_config_raw(
         &self,
-        _: &str,
-        _: &ConfigFile,
-        _: String,
-        _: String,
+        id: &str,
+        file: &ConfigFile,
+        original: String,
+        edited: String,
     ) -> Fut<Result<Document>> {
-        ready(empty_document())
+        ready(self.save_settings_text(id, file, &original, &edited))
     }
 
     fn files(&self, id: &str) -> Arc<dyn FilesApi> {
@@ -998,12 +1019,37 @@ impl Backend for DemoBackend {
 
     fn trash(&self, id: &str) -> Fut<Result<()>> {
         self.call(Call::Trash(id.to_string()));
+        if let Some(error) = self.lock().trash_error.take() {
+            return ready(Err(error));
+        }
         self.lock().servers.retain(|server| server.config.id != id);
         ready(Ok(()))
     }
 
-    fn probe_java(&self, _: PathBuf) -> Fut<Result<u32>> {
-        ready(Ok(25))
+    fn probe_java(&self, exe: PathBuf) -> Fut<Result<u32>> {
+        self.call(Call::ProbeJava(exe));
+        ready(self.probe())
+    }
+
+    fn installed_java(&self, vendor: JavaVendor, major: u32) -> Fut<Option<JavaHome>> {
+        ready(self.installed(vendor, major))
+    }
+
+    fn memory_total(&self) -> Fut<u32> {
+        ready(16384)
+    }
+
+    fn check_parent(&self, dir: PathBuf) -> Fut<ParentFolder> {
+        let fine = ParentFolder {
+            writable: true,
+            one_drive: false,
+        };
+        ready(self.lock().folder_checks.get(&dir).copied().unwrap_or(fine))
+    }
+
+    fn open_logs(&self) -> Fut<std::result::Result<(), OpenError>> {
+        self.call(Call::OpenLogs);
+        ready(self.lock().open_error.take().map_or(Ok(()), Err))
     }
 
     fn address(&self, _: &str) -> Fut<std::result::Result<String, NoAddress>> {
