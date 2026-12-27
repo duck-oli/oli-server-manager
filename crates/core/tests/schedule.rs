@@ -1664,3 +1664,62 @@ async fn a_turn_that_launched_nothing_goes_on_though_the_server_starts_by_other_
     assert_eq!(w.result("b", "r"), Some(RunResult::Missed));
     assert_eq!(w.calls(), ["start c"]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_start_does_not_miss_the_end_of_a_stop() {
+    // The server is started again before anyone saw it off.
+    let w = World::new().await;
+    let since = w.clock.now();
+    let overdue = false;
+    w.hands.turn_on("b");
+    w.hands.set("b", RunState::Stopping { since, overdue });
+    w.put("b", start_at_six());
+    w.go_to(6, 0, 0).await;
+    w.hands.set("b", RunState::Stopped);
+    w.hands.turn_on("b");
+    settle().await;
+    assert_eq!(w.result("b", "s"), Some(RunResult::Done));
+    assert_eq!(w.calls(), [""; 0]);
+
+    // One that waits for its turn does not wait for a server that others
+    // started and stop already.
+    let w = World::new().await;
+    w.put("a", start_at_six());
+    w.put("b", start_at_six());
+    w.hold("start a");
+    w.go_to(6, 0, 0).await;
+    w.hands.turn_on("b");
+    w.hands.set("b", RunState::Stopping { since, overdue });
+    settle().await;
+    assert_eq!(w.result("b", "s"), Some(RunResult::Stopped));
+    assert_eq!(w.calls(), ["start a"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_that_waits_again_leaves_a_server_alone_that_ran_meanwhile() {
+    for stays_on in [false, true] {
+        let w = World::new().await;
+        for id in ["a", "b"] {
+            w.hands.turn_on(id);
+            w.put(id, restart_at_six());
+        }
+        w.hold("stop a");
+        w.hold("start b");
+        w.go_to(6, 0, 0).await;
+        w.pass(180).await;
+        w.let_go("stop a").await;
+        w.calls();
+        w.hands.turn_on("a");
+        let result = match stays_on {
+            true => RunResult::Done,
+            false => {
+                w.hands.set("a", RunState::Stopped);
+                RunResult::Stopped
+            }
+        };
+        settle().await;
+        assert_eq!(w.result("a", "r"), Some(result), "{stays_on}");
+        w.let_go("start b").await;
+        assert_eq!(w.calls(), [""; 0], "{stays_on}");
+    }
+}

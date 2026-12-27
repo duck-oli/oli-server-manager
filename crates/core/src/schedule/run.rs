@@ -427,13 +427,26 @@ impl Schedules {
                     }
                     Power::Restart if !now.state.is_off() => {
                         self.turn_off(run, index, true).await?;
-                        match lease.is_over() {
+                        if !lease.is_over() {
+                            lease
+                        } else {
                             // It stopped for so long that others start by now.
-                            true => {
-                                let starts = run.unless_stopped(self.start_turn()).await?;
-                                self.lease(starts, id)
+                            // The server is off meanwhile, and as with a start
+                            // someone else can be faster.
+                            let ran_since = |later: &RunSnapshot| later.last_run != now.last_run;
+                            let waited = async {
+                                tokio::select! {
+                                    biased;
+                                    _ = state.wait_for(ran_since) => None,
+                                    starts = self.start_turn() => Some(starts),
+                                }
+                            };
+                            match run.unless_stopped(waited).await? {
+                                Some(starts) if !ran_since(&state.borrow()) => {
+                                    self.lease(starts, id)
+                                }
+                                _ => return self.started_by_others(run, index, state).await,
                             }
-                            false => lease,
                         }
                     }
                     Power::Start if now.last_run != before => {
@@ -448,13 +461,16 @@ impl Schedules {
     }
 
     /// Ends a start that waited while someone else started the server: it is
-    /// done, unless that one ended it again and so did not want it to run.
+    /// done, unless that one ends it again and so does not want it to run.
     async fn started_by_others(
         &self,
         run: &Run,
         index: usize,
         state: &mut watch::Receiver<RunSnapshot>,
     ) -> Going {
+        if !is_on(&state.borrow().state) {
+            return Err(RunResult::Stopped);
+        }
         self.settle(run, state).await?;
         if !is_on(&state.borrow().state) {
             return Err(RunResult::Stopped);
@@ -464,7 +480,11 @@ impl Schedules {
 
     /// Waits for a server that someone else is switching, before it is started.
     async fn settle(&self, run: &Run, state: &mut watch::Receiver<RunSnapshot>) -> Going {
-        let now = state.borrow().state.clone();
+        let RunSnapshot {
+            state: now,
+            last_run,
+            ..
+        } = state.borrow().clone();
         if matches!(now, RunState::Starting { .. }) {
             let settled = |now: &RunState| !matches!(now, RunState::Starting { .. });
             run.unless_stopped(until(state, settled)).await?;
@@ -474,7 +494,9 @@ impl Schedules {
             }
         }
         if matches!(now, RunState::Stopping { .. }) {
-            run.unless_stopped(until(state, RunState::is_off)).await?;
+            // It can be started again before anyone sees it off.
+            let ended = state.wait_for(|now| now.state.is_off() || now.last_run != last_run);
+            let _ = run.unless_stopped(ended).await?;
         }
         Ok(())
     }
