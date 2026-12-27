@@ -190,6 +190,14 @@ impl Moving {
         self.to.as_ref().map(|_| self.root().path.as_path())
     }
 
+    /// Whether `folder` is one this move is about, on either side.
+    fn has(&self, folder: &Owned) -> bool {
+        [&self.source, &self.target, self.root()]
+            .into_iter()
+            .chain(&self.leaves)
+            .any(|end| end.id == folder.id && same_name(&end.path, &folder.path))
+    }
+
     fn finish(self, app: &Path, chosen: &mut Chosen) {
         let id = self.root().id;
         let short = name_of(self.what);
@@ -1309,7 +1317,13 @@ fn to_remove(base: &Paths, what: Removal) -> Result<(Vec<RemovalTarget>, bool)> 
             // Of a move that was cut off neither end is found: where that download
             // is now is not known.
             lost = !there && moving.source.verify().is_err();
-            owned.extend(moving.leaves.iter().cloned());
+            // The chosen folder is one of them. Twice in the plan, it would be left the
+            // first time and taken the second.
+            for leaf in &moving.leaves {
+                if !owned.contains(leaf) {
+                    owned.push(leaf.clone());
+                }
+            }
         }
         owned.extend(chosen.old);
         folders.push(app.join("agent"));
@@ -1365,17 +1379,28 @@ fn check_removal_plan(base: &Paths, folders: &[RemovalTarget]) -> Result<()> {
 /// Removes the app's own folders, no server and nothing it did not make. `false` if
 /// something of it is left, such as on a drive that is away. The app must not run.
 pub fn remove(base: &Paths, what: Removal) -> Result<bool> {
-    remove_with(base, what, || {})
+    remove_with(base, what, || {}, |_| {})
 }
 
 /// `planned` runs once what is to go has been decided, so that a test can bring a
-/// drive back then.
-fn remove_with(base: &Paths, what: Removal, planned: impl FnOnce()) -> Result<bool> {
+/// drive back then. `settled_for` runs with each folder between the settling and its
+/// removal, for the same.
+fn remove_with(
+    base: &Paths,
+    what: Removal,
+    planned: impl FnOnce(),
+    mut settled_for: impl FnMut(&Path),
+) -> Result<bool> {
     let _turn = turn();
+    let app = &base.app;
+    let mut moving = if what.downloads {
+        Chosen::read(app)?.moving
+    } else {
+        None
+    };
     let (plan, lost) = to_remove(base, what)?;
     planned();
     check_removal_plan(base, &plan)?;
-    let app = &base.app;
     let (logs, state) = (app.join("logs"), app.join("state"));
     let (mut whole, mut downloads_gone) = (!lost, !lost);
     // One by one: what holds one of them does not keep the others.
@@ -1385,13 +1410,19 @@ fn remove_with(base: &Paths, what: Removal, planned: impl FnOnce()) -> Result<bo
             continue;
         }
         // Once both ends of a move are gone, nothing could tell where it was, and no
-        // installation would go through: one that is there is settled before it goes.
-        if what.downloads {
-            settled(app)?;
+        // installation would go through: they stay until the move is settled and that
+        // is written down. What cannot be written now keeps nothing else.
+        if moving.is_some()
+            && let Ok(chosen) = settled(app)
+        {
+            moving = chosen.moving;
         }
+        settled_for(&target.path);
         let record = target.path == logs || target.path == state;
         let gone = match target.owned {
-            Some(owned) => erase(app, &owned).is_ok(),
+            Some(owned) => {
+                !moving.as_ref().is_some_and(|open| open.has(&owned)) && erase(app, &owned).is_ok()
+            }
             None => std::fs::symlink_metadata(target.path)
                 .is_err_and(|error| error.kind() == ErrorKind::NotFound),
         };

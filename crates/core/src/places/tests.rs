@@ -1223,9 +1223,14 @@ fn a_download_found_only_after_the_plan_was_made_keeps_the_records() {
         downloads: true,
         records: true,
     };
-    let whole = remove_with(&home.base, all, || {
-        std::fs::rename(&aside, &to).unwrap();
-    });
+    let whole = remove_with(
+        &home.base,
+        all,
+        || {
+            std::fs::rename(&aside, &to).unwrap();
+        },
+        |_| {},
+    );
     assert!(!whole.unwrap());
     assert!(file_of(&home.base.app).is_file() && is_full(&to));
     installed_again(&home, false).unwrap();
@@ -1280,9 +1285,14 @@ fn a_source_that_is_back_only_after_the_plan_leaves_no_open_move() {
             records: true,
         };
         let source = a.join(JAVA_FOLDER);
-        let whole = remove_with(&home.base, all, || {
-            std::fs::rename(&aside, &source).unwrap();
-        });
+        let whole = remove_with(
+            &home.base,
+            all,
+            || {
+                std::fs::rename(&aside, &source).unwrap();
+            },
+            |_| {},
+        );
         // It was not found when what goes was decided, so the records stay.
         assert!(!whole.unwrap());
         assert!(!source.exists() && !open_move(&home));
@@ -1344,4 +1354,90 @@ fn after_a_removal_past_a_held_file_an_installation_goes_through() {
         drop(held);
         installed_again(&home, true).unwrap();
     }
+}
+
+#[test]
+fn a_source_that_is_back_only_after_the_settling_stays_with_its_move() {
+    for records in [false, true] {
+        let home = Home::new();
+        home.fill(&home.base.cache);
+        let (a, _, aside) = out_of_sight(&home);
+        let source = a.join(JAVA_FOLDER);
+        let what = Removal {
+            downloads: true,
+            records,
+        };
+        let back = |next: &Path| {
+            if next == source && aside.exists() {
+                std::fs::rename(&aside, &source).unwrap();
+            }
+        };
+        assert!(!remove_with(&home.base, what, || {}, back).unwrap());
+        assert!(is_full(&source), "{records}");
+        // With the records, what comes after it settles the move.
+        assert_eq!(open_move(&home), !records);
+        assert!(!home.base.cache.exists());
+        installed_again(&home, records).unwrap();
+    }
+}
+
+/// `places.json`, open in another program that lets no one replace it.
+fn hold_places(home: &Home) -> File {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(file_of(&home.base.app))
+        .unwrap()
+}
+
+#[test]
+fn while_the_places_cannot_be_written_only_the_ends_of_a_move_stay() {
+    let all = Removal {
+        downloads: true,
+        records: true,
+    };
+    for (done, midway) in [(false, false), (true, false), (false, true)] {
+        let home = Home::new();
+        home.fill(&home.base.cache);
+        let (a, to, aside) = out_of_sight(&home);
+        let end = if done { to } else { a.join(JAVA_FOLDER) };
+        let mut held = None;
+        let mut hold = || {
+            std::fs::rename(&aside, &end).unwrap();
+            held = Some(hold_places(&home));
+        };
+        // From the start, or once the first downloads are gone.
+        let whole = if midway {
+            let agent = home.base.app.join("agent");
+            let at_agent = |next: &Path| {
+                if next == agent {
+                    hold();
+                }
+            };
+            remove_with(&home.base, all, || {}, at_agent)
+        } else {
+            hold();
+            remove(&home.base, all)
+        };
+        assert!(!whole.unwrap(), "{done} {midway}");
+        assert!(!home.base.cache.exists());
+        assert!(is_full(&end) && open_move(&home), "{done} {midway}");
+        drop(held);
+        assert!(remove(&home.base, all).unwrap());
+        assert!(!end.exists() && !home.base.state.exists());
+    }
+}
+
+#[test]
+fn without_an_open_move_a_removal_needs_not_write_the_places() {
+    let home = Home::new();
+    home.fill(&home.base.java);
+    let first = home.place("first");
+    change(&home.base, Kind::Java, &first).unwrap();
+    let held = hold_places(&home);
+    assert!(remove(&home.base, DOWNLOADS).unwrap());
+    assert!(!first.join("java").exists());
+    drop(held);
+    installed_again(&home, false).unwrap();
 }
