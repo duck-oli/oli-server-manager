@@ -94,7 +94,7 @@ impl InitLimits {
 /// what is in it is looked at once, and then a server runs there. A list that is
 /// there is not written over: a long one is the server's own, and a shorter one
 /// gives `NotYet` with nothing run. No server is run in a folder whose EULA is
-/// accepted, and nothing in `dir` is removed.
+/// accepted, and nothing in `dir` is removed but the temporary files of the run.
 pub async fn init_settings(
     ctx: &CoreCtx,
     dir: &Path,
@@ -228,11 +228,15 @@ impl Lister<'_> {
             .args(base_options(config))
             .args(launch_args(&config.launch)?)
             .args(["--initSettings", "nogui"]);
+        let temp = tool::Temp::new(dir, &mut command)?;
         // Only its last lines are kept, and only to know of a full disk.
         let output = tool::Output::new(None);
         let limit = self.limits.of(config.kind);
         // However it ends: the exit code says nothing about the files.
         let ran = tokio::time::timeout(limit, tool::execute(command, &output, stragglers)).await;
+        if !stragglers.may_be_left() {
+            temp.remove().await;
+        }
         // Also with a list that is long enough: another file may be cut short.
         if output.disk_full() {
             return Err(Error::DiskFull { need: None });

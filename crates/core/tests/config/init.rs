@@ -527,7 +527,10 @@ async fn init_falls_back_to_vanilla() {
         folder.parent().map(|parent| parent.file_name()),
         Some(world.paths.tmp.file_name())
     );
-    assert_eq!(fs::read_to_string(&found).unwrap(), "server.jar");
+    assert_eq!(
+        fs::read_to_string(&found).unwrap(),
+        ".temporary\nserver.jar"
+    );
     assert!(!folder.exists());
     assert_eq!(world.scratch(), [""; 0]);
 }

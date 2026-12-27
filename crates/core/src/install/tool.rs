@@ -2,7 +2,8 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::path::Path;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -13,7 +14,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::Progress;
+use super::stage::remove_patiently;
+use super::{Progress, file_error};
 use crate::java::own_environment;
 use crate::job::{JobChild, Stragglers};
 use crate::output::Lines;
@@ -28,25 +30,70 @@ const ERROR_DISK_FULL: i32 = 112;
 /// which could hold the pipes open for good.
 const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 
+/// The folder for temporary files in the folder a program works in.
+const TEMP: &str = ".temporary";
+/// Longest path of it, in UTF-16 units. Windows tells programs no folder of more
+/// than 260, and a library that a program unpacks there has to be loaded.
+const MAX_TEMP: usize = 180;
+
+/// Where a program puts its temporary files, in the folder it works in: installers
+/// do not remove theirs. A folder that is too deep has none, and the program uses
+/// the user's.
+pub(crate) struct Temp(Option<PathBuf>);
+
+impl Temp {
+    /// Makes one in `folder` and tells `command` of it.
+    ///
+    /// By the environment alone: Java takes its `java.io.tmpdir` from there, and so
+    /// do the programs it starts. An option would lose the letters of the path that
+    /// the code page of Windows does not have.
+    pub(crate) fn new(folder: &Path, command: &mut Command) -> Result<Temp> {
+        let path = folder.join(TEMP);
+        if path.as_os_str().encode_wide().count() > MAX_TEMP {
+            return Ok(Temp(None));
+        }
+        std::fs::create_dir_all(&path).map_err(|source| file_error(&path, source))?;
+        command.env("TMP", &path).env("TEMP", &path);
+        Ok(Temp(Some(path)))
+    }
+
+    /// Removes it. Only once the program and all it started are gone.
+    pub(crate) async fn remove(self) {
+        if let Some(path) = self.0
+            && remove_patiently(&path).await.is_err()
+        {
+            tracing::warn!("cannot remove the temporary files of an installer");
+        }
+    }
+}
+
 /// Runs `java -jar <jar> <args>` in `folder` until it and all it started are
 /// gone. The lines it prints go to `tx`. If they cannot be shown to be gone,
 /// `stragglers` is marked, and an ending that was good is an error all the same.
+/// With `own_temp` its temporary files go into `folder` too, and are removed.
 pub(super) async fn run(
     java: &Path,
     jar: &str,
     args: &[OsString],
     folder: &Path,
+    own_temp: bool,
     tx: &UnboundedSender<Progress>,
     stragglers: &Stragglers,
 ) -> Result<()> {
     let mut command = command(java, folder);
     command.arg("-jar").arg(jar).args(args);
+    let temp = if own_temp {
+        Temp::new(folder, &mut command)?
+    } else {
+        Temp(None)
+    };
     let output = Output::new(Some(tx));
     let status = execute(command, &output, stragglers).await?;
     if status.success() {
         return if stragglers.may_be_left() {
             Err(Error::StillRunning)
         } else {
+            temp.remove().await;
             Ok(())
         };
     }

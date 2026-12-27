@@ -11,6 +11,8 @@
 //! orders are those in the jar or in the argument files it is started from.
 //!
 //! - `write=<file>:<text>` writes a file in the current folder.
+//! - `temp=<file>:<text>` writes one in the folder for temporary files, and says
+//!   which that is.
 //! - `result=<file>:<text>` writes a file in the folder given as `--output-dir`.
 //! - `readonly=<file>` makes a file that cannot be changed.
 //! - `remove=<file>` removes one.
@@ -75,6 +77,11 @@ fn obey(order: &str, args: &[String], output: &Path, held: &mut Vec<File>) {
     let (verb, what) = order.split_once('=').unwrap_or((order, ""));
     match verb {
         "write" => write(Path::new(""), what),
+        "temp" => {
+            let folder = std::env::temp_dir();
+            println!("temporary files go to {}", folder.display());
+            write(&folder, what);
+        }
         "result" => write(output, what),
         "readonly" => {
             write(Path::new(""), what);

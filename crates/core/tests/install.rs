@@ -620,6 +620,40 @@ async fn an_installer_runs_in_the_folder_and_leaves_no_trace() {
     );
 }
 
+/// Forge's installer leaves a folder of some MB where temporary files go, and a
+/// server that lists its settings may as well.
+#[tokio::test]
+async fn what_is_run_for_an_install_leaves_no_temporary_files() {
+    let world = World::new().await;
+    let left = format!("forge_installer-{}", uuid::Uuid::new_v4());
+    let order = format!("temp={left}/a.jar:x");
+    let own = format!("write=run.jar:{order}|say=run|write=seen");
+    let mut fake = world.installer(&[&order]).await;
+    let Method::Installer { args, .. } = &mut fake.plan.method else {
+        unreachable!()
+    };
+    args[0] = own;
+
+    let (result, progress) = world.install(&fake, request("a")).await;
+
+    let dir = result.unwrap().dir;
+    let said = logs(&progress);
+    let folder = said[0].strip_prefix("temporary files go to ").unwrap();
+    assert!(folder.contains(".installing"), "{folder}");
+    // Its own run came too, and neither shows.
+    assert_eq!(
+        names(&dir),
+        [
+            "eula.txt",
+            "run.jar",
+            "seen",
+            "server.json",
+            "server.properties"
+        ]
+    );
+    assert!(!std::env::temp_dir().join(left).exists());
+}
+
 /// The orders of a tool that starts another process and then hangs.
 fn hanging(file: &Path) -> [String; 2] {
     [format!("child={}", file.display()), "wait".to_string()]

@@ -446,7 +446,7 @@ impl Install<'_> {
             Method::Installer { args, launch } => {
                 self.step(Step::Setup);
                 let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-                tool::run(java, file, &args, dir, self.tx, stage.stragglers()).await?;
+                tool::run(java, file, &args, dir, true, self.tx, stage.stragglers()).await?;
                 for name in [file.as_str(), &format!("{file}.log"), "installer.log"] {
                     if remove_patiently(&dir.join(name)).await.is_err() {
                         tracing::warn!(file = name, "cannot remove a file of an installer");
@@ -497,7 +497,18 @@ impl Install<'_> {
                 dir.into(),
             ];
             let stragglers = stage.stragglers();
-            tool::run(java, file, &args, workshop.dir(), self.tx, stragglers).await
+            // It keeps the user's folder for temporary files, as git and Maven do
+            // that it starts.
+            tool::run(
+                java,
+                file,
+                &args,
+                workshop.dir(),
+                false,
+                self.tx,
+                stragglers,
+            )
+            .await
         }
         .await;
         // Also after a failure.
