@@ -52,6 +52,8 @@ pub struct BackupInfo {
     pub new_bytes: u64,
     /// The size of all that is in it.
     pub whole_bytes: u64,
+    /// How many files of a running server it went without.
+    pub left_out: usize,
     /// Not removed for its age or for the room it takes.
     pub kept: bool,
 }
@@ -105,6 +107,9 @@ pub trait Contents: Send {
     fn level_name(&self) -> &str;
     /// All that is in it, a folder before what is in it.
     fn entries(&self) -> &[Entry];
+    /// What was there and could not be taken, with `/` between the names. When
+    /// the backup is put back, what is at these places now is to stay.
+    fn left_out(&self) -> &[String];
     /// Writes out the file that is `entry` of `entries`; of a folder nothing is
     /// written. [`Error::BackupDamaged`](crate::Error::BackupDamaged) if it is not
     /// what was stored, and then a part of it may have been written.

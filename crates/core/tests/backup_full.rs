@@ -10,7 +10,7 @@ use std::io::{self, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use mcsm_core::backup::full::{FullMade, export};
@@ -52,6 +52,7 @@ fn whole_with(
     home.back_up_whole(
         &world.server,
         &worlds_of(world),
+        false,
         Cause::Manual,
         note,
         at,
@@ -287,7 +288,15 @@ fn links_are_named_and_left_out() {
         on: &|_, _| {},
         cancel: &cancel,
     };
-    let refused = home.back_up_whole(&world.server, &worlds, Cause::Manual, "", day(1), &progress);
+    let refused = home.back_up_whole(
+        &world.server,
+        &worlds,
+        false,
+        Cause::Manual,
+        "",
+        day(1),
+        &progress,
+    );
     assert!(
         matches!(&refused, Err(Error::WorldIsLink(name)) if name == "linked"),
         "{:?}",
@@ -623,6 +632,139 @@ fn a_damaged_zip_is_refused() {
     );
 }
 
+/// A backup of the server while it runs, or of the stopped one.
+fn whole_while(world: &World, home: &Home, running: bool) -> Result<FullMade> {
+    let cancel = CancellationToken::new();
+    let progress = Progress {
+        on: &|_, _| {},
+        cancel: &cancel,
+    };
+    home.back_up_whole(
+        &world.server,
+        &worlds_of(world),
+        running,
+        Cause::Manual,
+        "",
+        day(0),
+        &progress,
+    )
+}
+
+/// Keeps others from reading the file, as some databases do: the first way from
+/// opening it, the second from reading what is in it.
+fn held(path: &Path, from_opening: bool) -> File {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    if from_opening {
+        options.share_mode(0);
+    }
+    let file = options.open(path).unwrap();
+    if !from_opening {
+        file.lock().unwrap();
+    }
+    file
+}
+
+/// Does `work` while a thread keeps appending to the file.
+fn while_appended_to<T>(path: &Path, work: impl FnOnce() -> T) -> T {
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let stop = AtomicBool::new(false);
+    let mut file = OpenOptions::new().append(true).open(path).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                file.write_all(&[7; 64]).unwrap();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let _stop = Stop(&stop);
+        work()
+    })
+}
+
+#[test]
+fn a_running_server_is_backed_up_without_what_a_plugin_holds_or_keeps_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    lived_in(&world);
+    let expected = all_in(&world.server.dir);
+    world.write("plugins/db/shut.db", b"shut");
+    // What can be read of it at first is taken back.
+    world.write("plugins/db/locked.mv.db", &noise(3, 3 * PIECE));
+    world.write("plugins/db/busy.db", &noise(4, 8 * PIECE));
+    let left = [
+        "plugins/db/busy.db",
+        "plugins/db/locked.mv.db",
+        "plugins/db/shut.db",
+    ];
+
+    let home = world.home();
+    let made = {
+        let _shut = held(&world.path("plugins/db/shut.db"), true);
+        let _locked = held(&world.path("plugins/db/locked.mv.db"), false);
+        while_appended_to(&world.path("plugins/db/busy.db"), || {
+            whole_while(&world, &home, true).unwrap()
+        })
+    };
+    assert_eq!(made.left_out, left);
+    assert!(made.links_left_out.is_empty());
+    assert_eq!(made.info.left_out, 3);
+    assert_eq!(home.full_listing().unwrap().backups[0], made.info);
+
+    let contents = home.full_contents(&made.info.id).unwrap();
+    assert_eq!(contents.left_out(), left);
+    let mut expected = expected;
+    expected.insert("plugins/db".to_string(), None);
+    assert_same(&holds(&home, &made.info.id), &expected);
+    let zip = manual(&home).join(&made.info.id);
+    let into = dir.path().join("unpacked");
+    unpack_with_windows(&zip, &into);
+    assert_unpacked(&all_in(&into), &expected);
+    // Nothing of what was taken back stays at the end of the zip.
+    assert!(fs::metadata(&zip).unwrap().len() < 4 * PIECE as u64);
+
+    // The names stay when the note is changed.
+    home.set_note(&made.info.id, "note").unwrap();
+    assert_eq!(home.full_listing().unwrap().backups[0].left_out, 3);
+}
+
+#[test]
+fn what_is_held_or_keeps_changing_fails_a_backup_of_a_world_and_of_a_stopped_server() {
+    for (at, running) in [
+        ("world/data/held.db", true),
+        ("plugins/held.db", false),
+        ("world/data/held.db", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::at(dir.path());
+        world.write("world/level.dat", b"level");
+        world.write(at, &noise(1, 8 * PIECE));
+        let home = world.home();
+
+        for from_opening in [true, false] {
+            let _held = held(&world.path(at), from_opening);
+            let failed = whole_while(&world, &home, running);
+            assert!(
+                matches!(&failed, Err(Error::InUse { name }) if name == "held.db"),
+                "{at} {running}: {:?}",
+                failed.err()
+            );
+        }
+        let failed = while_appended_to(&world.path(at), || whole_while(&world, &home, running));
+        assert!(
+            matches!(&failed, Err(Error::WorldChanging(name)) if name == at),
+            "{at} {running}: {:?}",
+            failed.err()
+        );
+        assert!(files_in(&manual(&home)).is_empty(), "{at} {running}");
+    }
+}
+
 /// The comment of a whole backup of a server that has no world, and where to put
 /// a zip that carries it.
 fn comment_of_ours(world: &World, home: &Home) -> (Vec<u8>, PathBuf) {
@@ -719,11 +861,18 @@ fn a_comment_that_cannot_be_true_is_not_believed() {
     let home = world.home();
     let (comment, forged) = comment_of_ours(&world, &home);
     let text = String::from_utf8(comment).unwrap();
+    let names: Vec<String> = (0..501).map(|number| format!(r#""{number}""#)).collect();
+    let too_many = format!(r#""left_out":[{}]"#, names.join(","));
     for (from, to) in [
         (r#""worlds":[]"#, r#""worlds":["../x"]"#),
         (r#""level_name":"world""#, r#""level_name":"C:/x""#),
         (r#""schema":1"#, r#""schema":2"#),
         (r#""at":"#, r#""at":99999999999999999999"#),
+        (r#""left_out":[]"#, r#""left_out":["../x"]"#),
+        (r#""left_out":[]"#, r#""left_out":["a/../../x"]"#),
+        (r#""left_out":[]"#, r#""left_out":["C:/x"]"#),
+        (r#""left_out":[]"#, r#""left_out":["/x"]"#),
+        (r#""left_out":[]"#, &too_many),
     ] {
         let changed = text.replacen(from, to, 1);
         assert_ne!(changed, text, "{from}");
@@ -732,6 +881,11 @@ fn a_comment_that_cannot_be_true_is_not_believed() {
         assert_eq!(listing.unreadable, 1, "{to}");
         fs::remove_file(&forged).unwrap();
     }
+    // What was left out cannot be in the zip too, however it is written.
+    let changed = text.replacen(r#""left_out":[]"#, r#""left_out":["A"]"#, 1);
+    forge(&forged, changed.as_bytes(), &["a"]);
+    let refused = home.full_contents("forged.zip").map(|_| ());
+    assert!(matches!(refused, Err(Error::BadName(_))), "{refused:?}");
     // A world that is not in the zip would leave nothing in place of the one there
     // is when only the worlds are put back.
     let changed = text.replacen(r#""worlds":[]"#, r#""worlds":["world"]"#, 1);
@@ -762,6 +916,8 @@ fn an_exported_backup_equals_the_world() {
         on: &see,
         cancel: &cancel,
     };
+    assert_eq!(home.auto_listing().unwrap().backups[0].left_out, 0);
+    assert!(home.auto_contents(&id).unwrap().left_out().is_empty());
     export(&mut *home.auto_contents(&id).unwrap(), &to, &progress).unwrap();
     let (done, total) = *last.lock().unwrap();
     assert!(done == total && total > 6 * PIECE as u64);
@@ -796,6 +952,10 @@ impl Made {
 
 impl Contents for Made {
     fn worlds(&self) -> &[String] {
+        &[]
+    }
+
+    fn left_out(&self) -> &[String] {
         &[]
     }
 

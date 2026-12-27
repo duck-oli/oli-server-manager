@@ -136,6 +136,7 @@ impl List {
             game: self.game.clone(),
             new_bytes: self.new_bytes,
             whole_bytes: self.whole_bytes(),
+            left_out: 0,
             kept,
         }
     }
@@ -588,18 +589,21 @@ impl Reader<'_> {
     fn read_worlds(&self, folders: &[String]) -> Result<(Vec<String>, Vec<Listed>)> {
         let mut dirs = BTreeSet::new();
         let mut files: BTreeMap<String, Listed> = BTreeMap::new();
-        gather(self.root, folders, |mut walked| {
+        let still_gone = gather(self.root, folders, |mut walked| {
             dirs.extend(walked.dirs);
             walked.files.retain(|(path, _)| !files.contains_key(path));
             if walked.files.is_empty() {
-                return Ok((false, None));
+                return Ok((false, Vec::new()));
             }
             self.meter
                 .expect(walked.files.iter().map(|(_, size)| size).sum());
             let (read, gone) = self.read_files(&walked.files)?;
             files.extend(read.into_iter().map(|file| (file.path.clone(), file)));
-            Ok((true, gone))
+            Ok((true, gone.into_iter().collect()))
         })?;
+        if let Some(name) = still_gone.into_iter().next() {
+            return Err(Error::WorldChanging(name));
+        }
         self.check()?;
         if files.is_empty() {
             return Err(Error::NoWorld);
@@ -737,33 +741,33 @@ impl Reader<'_> {
 /// Looks through `folders` of the resolved server folder `root` and has `found`
 /// take what is new, again until nothing in them is: the game writes a file under
 /// another name and then renames it, so one that is gone is there as another.
-/// `found` tells whether anything was new, and names a file that was gone.
+/// `found` tells whether anything was new, and names the files that were gone.
+///
+/// Returns what was still going away when it looked the last time, which is for
+/// the caller to fail for or to go without.
 pub(super) fn gather(
     root: &Path,
     folders: &[String],
-    mut found: impl FnMut(Walked) -> Result<(bool, Option<String>)>,
-) -> Result<()> {
+    mut found: impl FnMut(Walked) -> Result<(bool, Vec<String>)>,
+) -> Result<Vec<String>> {
     for tried in 1.. {
         let mut walked = world::walk(root, folders)?;
-        let folder_gone = walked.gone.take();
-        let (new, gone) = found(walked)?;
-        if !new && folder_gone.is_none() {
+        let folders_gone = std::mem::take(&mut walked.gone);
+        let (new, mut gone) = found(walked)?;
+        if !new && folders_gone.is_empty() {
             break;
         }
-        let gone = gone.or(folder_gone);
+        gone.extend(folders_gone);
         if tried == TRIES {
-            match gone {
-                Some(name) => return Err(Error::WorldChanging(name)),
-                // New ones come faster than they are read. What was there when
-                // this began is taken.
-                None => break,
-            }
+            // Otherwise new ones come faster than they are read. What was there
+            // when this began is taken.
+            return Ok(gone);
         }
-        if gone.is_some() {
+        if !gone.is_empty() {
             std::thread::sleep(PAUSE);
         }
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
 /// Has `once` take the file `path`, which is at `at`, until it does not change
@@ -881,6 +885,10 @@ impl Contents for AutoContents {
 
     fn entries(&self) -> &[Entry] {
         &self.entries
+    }
+
+    fn left_out(&self) -> &[String] {
+        &[]
     }
 
     fn copy(&mut self, entry: usize, to: &mut dyn Write) -> Result<()> {

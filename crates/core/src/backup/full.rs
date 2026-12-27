@@ -50,6 +50,8 @@ const NOTE: &[u8] = br#","note":""#;
 const END: usize = 22;
 const END_MARK: &[u8] = b"PK\x05\x06";
 const MAX_COMMENT: usize = u16::MAX as usize;
+/// The most files a comment names as left out.
+const MAX_LEFT_OUT: usize = 500;
 /// More than any disk holds. Sizes that add up to no more can be counted with.
 const MAX_BYTES: u64 = u64::MAX / 4;
 /// From this size on a file is written as one that may pass 4 GB, also when
@@ -67,6 +69,8 @@ pub struct FullMade {
     pub info: BackupInfo,
     /// The links in the server folder, which were not followed.
     pub links_left_out: Vec<String>,
+    /// The files of a running server that it could not take.
+    pub left_out: Vec<String>,
 }
 
 /// What the comment of a whole backup says.
@@ -84,6 +88,8 @@ struct About {
     level_name: String,
     /// The size of all the files.
     bytes: u64,
+    /// What is on the disk but not in the zip.
+    left_out: Vec<String>,
     /// Last, so that a change of it that is cut short harms nothing before.
     note: String,
 }
@@ -110,7 +116,9 @@ impl About {
         let sound = about.schema == SCHEMA
             && about.at <= MAX_MILLIS
             && world_path(&about.level_name).as_ref() == Some(&about.level_name)
-            && about.worlds.iter().all(is_place);
+            && about.worlds.iter().all(is_place)
+            && about.left_out.len() <= MAX_LEFT_OUT
+            && about.left_out.iter().all(is_place);
         sound.then_some(about)
     }
 
@@ -124,6 +132,7 @@ impl About {
             game: self.game,
             new_bytes: on_disk,
             whole_bytes: self.bytes,
+            left_out: self.left_out.len(),
             kept: false,
         }
     }
@@ -134,14 +143,20 @@ impl Home {
     /// `session.lock` of the worlds and what the app itself is putting together.
     /// Links are not followed. The zip gets its name when all of it was read back.
     ///
+    /// Of a `running` server, a file outside the worlds that a plugin keeps from
+    /// being read, or keeps writing, is left out and named. Every other such file
+    /// fails the backup.
+    ///
     /// The caller has stopped the server from saving, or keeps it from starting,
     /// and gives the worlds as `world::find` does. What a server only appends to,
     /// its logs, is taken as far as it went when it was opened. The progress
     /// counts every byte twice: when it is packed and when it is read back.
+    #[expect(clippy::too_many_arguments)]
     pub fn back_up_whole(
         &self,
         server: &Server,
         worlds: &Worlds,
+        running: bool,
         cause: Cause,
         note: &str,
         at: SystemTime,
@@ -163,9 +178,11 @@ impl Home {
             worlds: Vec::new(),
             level_name: worlds.level_name.clone(),
             bytes: 0,
+            left_out: Vec::new(),
             note: shortened(note),
         };
-        in_background(|| pack_server(&folder, &root, worlds, about, p))
+        let left = LeftOut::new(running, &worlds.folders);
+        in_background(|| pack_server(&folder, &root, worlds, left, about, p))
     }
 
     /// The whole backups, and what they take with what is left of unfinished ones.
@@ -197,7 +214,7 @@ impl Home {
         let (path, about) = self.existing_full(id)?;
         let file = open(&path).map_err(|error| failed(&path, error))?;
         let made = from_millis(about.at);
-        let mut contents = ZipContents::read(file, id, made)?;
+        let mut contents = ZipContents::read(file, id, made, about.left_out)?;
         // Putting back a world that is not there would only take the one away.
         if !about.worlds.iter().all(|world| contents.has_folder(world)) {
             return Err(Error::BackupDamaged(id.to_string()));
@@ -330,7 +347,7 @@ pub fn export(contents: &mut dyn Contents, to: &Path, p: &Progress) -> Result<()
             packing.put.insert(path, Some(size));
         }
         let put = packing.finish(Vec::new())?;
-        read_back(&part, &put, &meter, p.cancel)?;
+        read_back(&part, &put, Vec::new(), &meter, p.cancel)?;
         meter.finish();
         persist(part, to).map_err(|error| unwritten(to, error))?;
         settle(to);
@@ -343,6 +360,7 @@ fn pack_server(
     folder: &Path,
     root: &Path,
     worlds: &Worlds,
+    mut left: LeftOut,
     mut about: About,
     p: &Progress,
 ) -> Result<FullMade> {
@@ -351,17 +369,17 @@ fn pack_server(
     let mut packing = Packing::new(&part, p.cancel);
     let mut buffer = vec![0; CHUNK];
     let (mut dirs, mut links) = (BTreeSet::new(), BTreeSet::new());
-    gather(root, &[String::new()], |mut walked| {
+    let still_gone = gather(root, &[String::new()], |mut walked| {
         dirs.extend(walked.dirs);
         links.extend(walked.links);
         walked
             .files
-            .retain(|(path, _)| !packing.put.contains_key(path));
+            .retain(|(path, _)| !packing.put.contains_key(path) && !left.names.contains(path));
         if walked.files.is_empty() {
-            return Ok((false, None));
+            return Ok((false, Vec::new()));
         }
         meter.expect(2 * walked.files.iter().map(|(_, size)| size).sum::<u64>());
-        let mut gone = None;
+        let mut gone = Vec::new();
         for (path, _) in walked.files {
             let at = world::path_of(root, &path);
             // A log of the server, not a file of a world that only looks like one.
@@ -374,13 +392,20 @@ fn pack_server(
                 &at,
                 || {},
                 || packing.take_in(&path, &at, appended, &mut buffer, &meter),
-            )?;
-            if taken.is_none() {
-                gone = Some(path);
+            );
+            match taken {
+                Ok(Some(())) => {}
+                Ok(None) => gone.push(path),
+                Err(why) => left.leave(&path, why)?,
             }
         }
         Ok((true, gone))
     })?;
+    for name in still_gone {
+        left.leave(&name, Error::WorldChanging(name.clone()))?;
+    }
+    // What is in the zip as a folder needs no naming.
+    left.names.retain(|name| !dirs.contains(name));
     // It would look like a whole backup without being one.
     let linked = |world: &&String| links.iter().any(|link| is_below(world, link));
     if let Some(world) = worlds.folders.iter().find(linked) {
@@ -393,11 +418,14 @@ fn pack_server(
     about.worlds = worlds.folders.clone();
     about.worlds.retain(|world| dirs.contains(world));
     about.bytes = packing.put.values().flatten().sum();
-    let comment = about
-        .to_comment()
-        .ok_or_else(|| unwritten(part.path(), ErrorKind::InvalidData.into()))?;
+    about.left_out = left.names.into_iter().collect();
+    let comment = about.to_comment().ok_or_else(|| {
+        // Long names can fill it before there are 500.
+        let too_long = || unwritten(part.path(), ErrorKind::InvalidData.into());
+        left.first.take().unwrap_or_else(too_long)
+    })?;
     let put = packing.finish(comment)?;
-    read_back(&part, &put, &meter, p.cancel)?;
+    read_back(&part, &put, about.left_out.clone(), &meter, p.cancel)?;
     meter.finish();
     let on_disk = part
         .as_file()
@@ -405,10 +433,49 @@ fn pack_server(
         .map_err(|error| failed(part.path(), error))?
         .len();
     let id = publish(part, folder, from_millis(about.at))?;
+    let left_out = about.left_out.clone();
     Ok(FullMade {
         info: about.info(id, on_disk),
         links_left_out: links.into_iter().collect(),
+        left_out,
     })
+}
+
+/// The files that a backup goes without.
+struct LeftOut<'a> {
+    running: bool,
+    worlds: &'a [String],
+    names: BTreeSet<String>,
+    /// Why the first of them is left out.
+    first: Option<Error>,
+}
+
+impl<'a> LeftOut<'a> {
+    fn new(running: bool, worlds: &'a [String]) -> LeftOut<'a> {
+        LeftOut {
+            running,
+            worlds,
+            names: BTreeSet::new(),
+            first: None,
+        }
+    }
+
+    /// Leaves out `path`, which could not be taken for `why`. Fails with that
+    /// where nothing may be left out.
+    fn leave(&mut self, path: &str, why: Error) -> Result<()> {
+        let held_or_changing = matches!(why, Error::InUse { .. } | Error::WorldChanging(_));
+        // Of a world nothing is missed, nor of what one is in.
+        let of_a_world = self
+            .worlds
+            .iter()
+            .any(|world| is_below(path, world) || is_below(world, path));
+        if !self.running || !held_or_changing || of_a_world || self.names.len() == MAX_LEFT_OUT {
+            return Err(why);
+        }
+        self.names.insert(path.to_string());
+        self.first.get_or_insert(why);
+        Ok(())
+    }
 }
 
 /// A file in `folder` that a zip is written into before it gets its name. It is
@@ -454,16 +521,17 @@ fn publish(mut part: NamedTempFile, folder: &Path, at: SystemTime) -> Result<Str
 
 /// Reads the zip that was written to the end of every file, which checks their
 /// CRCs, and sees that it holds just what was `put` in, under names that are
-/// taken when it is opened again.
+/// taken when it is opened again, with those `left_out` beside them.
 fn read_back(
     part: &NamedTempFile,
     put: &BTreeMap<String, Option<u64>>,
+    left_out: Vec<String>,
     meter: &Meter,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let name = name_of(part.path());
     let file = File::open(part.path()).map_err(|error| failed(part.path(), error))?;
-    let mut contents = ZipContents::read(file, &name, SystemTime::UNIX_EPOCH)?;
+    let mut contents = ZipContents::read(file, &name, SystemTime::UNIX_EPOCH, left_out)?;
     let found = contents.entries.iter().map(|entry| {
         let size = match entry.kind {
             EntryKind::File { size, .. } => Some(size),
@@ -672,12 +740,13 @@ struct ZipContents {
     entries: Vec<Entry>,
     /// Where each entry is in the zip.
     places: Vec<usize>,
+    left_out: Vec<String>,
 }
 
 impl ZipContents {
     /// Looks at every name and size in the zip, which is called `id` when it is
     /// damaged. What has no time of its own gets `made`. It names no worlds.
-    fn read(file: File, id: &str, made: SystemTime) -> Result<ZipContents> {
+    fn read(file: File, id: &str, made: SystemTime, left_out: Vec<String>) -> Result<ZipContents> {
         let damaged = || Error::BackupDamaged(id.to_string());
         let mut zip = ZipArchive::new(BufReader::new(file)).map_err(|_| damaged())?;
         // Of two of one name the reader keeps only the last.
@@ -723,6 +792,8 @@ impl ZipContents {
             let is_file = matches!(entry.kind, EntryKind::File { .. });
             (Path::new(&entry.path), is_file)
         });
+        // Nor is anything where a file that was left out is to stay.
+        let paths = paths.chain(left_out.iter().map(|path| (Path::new(path), true)));
         // As Windows takes them: none lands on another.
         if let Err(path) = Places::of(paths) {
             return Err(Error::BadName(path.display().to_string()));
@@ -736,6 +807,7 @@ impl ZipContents {
             level_name: String::new(),
             entries,
             places,
+            left_out,
         })
     }
 
@@ -756,6 +828,10 @@ impl Contents for ZipContents {
 
     fn entries(&self) -> &[Entry] {
         &self.entries
+    }
+
+    fn left_out(&self) -> &[String] {
+        &self.left_out
     }
 
     fn copy(&mut self, entry: usize, to: &mut dyn Write) -> Result<()> {
@@ -856,4 +932,60 @@ fn in_background<T: Send>(work: impl FnOnce() -> T + Send) -> T {
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held(name: &str) -> Error {
+        Error::InUse {
+            name: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn only_a_running_server_goes_without_a_file_and_never_without_one_of_a_world() {
+        let worlds = ["world".to_string(), "maps/a".to_string()];
+        let mut left = LeftOut::new(true, &worlds);
+        left.leave("plugins/a.db", held("a.db")).unwrap();
+        // Only its name begins like a world.
+        let changing = Error::WorldChanging("worlds/a.db".to_string());
+        left.leave("worlds/a.db", changing).unwrap();
+        // Also what holds a world.
+        for path in ["world", "world/a.db", "maps/a/b", "maps"] {
+            assert!(left.leave(path, held(path)).is_err(), "{path}");
+        }
+        // Another trouble is none to go on from.
+        assert!(left.leave("plugins/b.db", Error::Cancelled).is_err());
+        let mut stopped = LeftOut::new(false, &worlds);
+        assert!(stopped.leave("plugins/a.db", held("a.db")).is_err());
+        assert_eq!(
+            left.names.into_iter().collect::<Vec<_>>(),
+            ["plugins/a.db", "worlds/a.db"]
+        );
+    }
+
+    #[test]
+    fn no_more_than_500_files_are_left_out() {
+        let mut left = LeftOut::new(true, &[]);
+        for number in 0..500 {
+            left.leave(&number.to_string(), held("first")).unwrap();
+        }
+        let failed = left.leave("500", held("500"));
+        assert!(matches!(failed, Err(Error::InUse { name }) if name == "500"));
+        assert_eq!(left.names.len(), 500);
+    }
+
+    #[test]
+    fn what_still_goes_away_the_last_time_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = world::resolved(dir.path()).unwrap();
+        let mut times = 0;
+        let gone = gather(&root, &[String::new()], |_| {
+            times += 1;
+            Ok((true, vec![format!("journal {times}")]))
+        });
+        assert_eq!(gone.unwrap(), ["journal 3"]);
+    }
 }

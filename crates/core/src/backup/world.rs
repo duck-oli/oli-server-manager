@@ -129,8 +129,8 @@ pub(super) struct Walked {
     pub(super) links: Vec<String>,
     /// The files with their sizes as the folders have them, which can be old ones.
     pub(super) files: Vec<(String, u64)>,
-    /// A folder that was there and could not be looked into any more.
-    pub(super) gone: Option<String>,
+    /// The folders that were there and could not be looked into any more.
+    pub(super) gone: Vec<String>,
 }
 
 /// Looks through `folders` of the resolved server folder `root`, of which the empty
@@ -154,7 +154,7 @@ pub(super) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
         let entries = match std::fs::read_dir(&path) {
             Ok(entries) => entries,
             Err(error) if error.kind() == ErrorKind::NotFound && !folders.contains(&at) => {
-                walked.gone = Some(at);
+                walked.gone.push(at);
                 continue;
             }
             Err(error) => return Err(unreadable(error)),
