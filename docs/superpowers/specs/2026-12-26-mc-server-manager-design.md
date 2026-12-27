@@ -195,9 +195,10 @@ Windows 작업 관리자의 같은 화면에서 이름을 가져왔다. CPU, 메
 |---|---|
 | 모두 | `server.properties` |
 | Spigot, Paper, Purpur, Arclight | `bukkit.yml`, `spigot.yml`, `commands.yml` |
-| Paper, Purpur | `config/paper-global.yml`, `config/paper-world-defaults.yml`, 옛 버전은 `paper.yml` |
+| Paper, Purpur, Arclight | `config/paper-global.yml`, `config/paper-world-defaults.yml` |
+| Paper, Purpur의 옛 버전 | `paper.yml` |
 | Purpur / Arclight | `purpur.yml` / `arclight.conf` |
-| Forge, NeoForge | `config/fml.toml`과 이름에 forge가 든 `config/*.toml`, `<월드>/serverconfig/*.toml` |
+| Forge, NeoForge, 이 둘로 도는 Arclight | `config/fml.toml`과 이름에 forge가 든 `config/*.toml`, `<월드>/serverconfig/*.toml` |
 
 - `server.properties`는 모든 항목에 쉬운 이름과 설명을 붙이고 자주 쓰는 것을 위에 둔다. 다른 파일은 원래 이름을 쓰고, 파일에 적힌 설명을 그대로 보여준다.
 - 칸으로 나타내기 어려운 값과 `arclight.conf`는 "원문 보기"에서 글로 고친다. 형식이 틀리면 저장하지 않고 줄 번호를 알린다.

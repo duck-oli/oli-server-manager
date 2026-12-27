@@ -60,7 +60,7 @@ const START_LIMIT: Duration = Duration::from_secs(5 * 60);
 const STOP_LIMIT: Duration = Duration::from_secs(2 * 60);
 /// How much memory of the PC, in MB, has to be free before a server is started, and
 /// how long that is waited for: others work on this PC too.
-const FREE_MEMORY: u64 = 4096;
+const FREE_MEMORY: u64 = 3584;
 const MEMORY_LIMIT: Duration = Duration::from_secs(5 * 60);
 /// How long everything else that has to happen is waited for.
 const PATIENCE: Duration = Duration::from_secs(45);
@@ -1081,9 +1081,15 @@ fn order(kind: ServerKind, game: &str, memory_mb: u32) -> Order {
 /// The newest version of a kind, in every way.
 async fn newest_whole(world: &World, kind: ServerKind, loader: Option<ArclightLoader>) {
     let game = newest(&world.ctx.http, kind, loader).await;
+    // After a build of Spigot there may be less memory left than before.
+    let memory_mb = if kind == ServerKind::Spigot {
+        1536
+    } else {
+        2048
+    };
     let order = Order {
         loader,
-        ..order(kind, &game, 2048)
+        ..order(kind, &game, memory_mb)
     };
     let (installed, _) = whole(world, order).await;
     assert!(installed.entries >= ENOUGH, "{}", installed.entries);

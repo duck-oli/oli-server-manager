@@ -1040,6 +1040,38 @@ fn raw_save_of_server_properties() {
     );
 }
 
+/// Arclight on each of its loaders, with what 26.1.2 really leaves there.
+#[test]
+fn discover_what_arclight_has() {
+    let common = [
+        "server.properties",
+        "bukkit.yml",
+        "spigot.yml",
+        "commands.yml",
+        "config/paper-global.yml",
+        "config/paper-world-defaults.yml",
+        "arclight.conf",
+    ];
+    for loader in [
+        &[][..],
+        &["config/fml.toml", "config/forge-common.toml"],
+        &[
+            "config/fml.toml",
+            "config/neoforge-common.toml",
+            "config/neoforge-server.toml",
+        ],
+    ] {
+        let expected = [&common[..], loader].concat();
+        let files: Vec<_> = expected.iter().map(|path| (*path, "")).collect();
+        let dir = server(&files);
+        put(dir.path(), "help.yml", "");
+        put(dir.path(), "permissions.yml", "");
+        let found = discover(dir.path(), ServerKind::Arclight);
+        let found: Vec<&str> = found.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(found, expected);
+    }
+}
+
 #[test]
 fn discover_by_kind() {
     let every = [
@@ -1106,7 +1138,7 @@ fn discover_by_kind() {
     );
     assert_eq!(
         found(ServerKind::Arclight),
-        [&bukkit[..], &["arclight.conf"]].concat()
+        [&bukkit[..], &paper[..2], &["arclight.conf"], &forge[1..]].concat()
     );
 
     let formats: Vec<Format> = discover(dir.path(), ServerKind::Arclight)
@@ -1120,7 +1152,15 @@ fn discover_by_kind() {
             Format::Yaml,
             Format::Yaml,
             Format::Yaml,
-            Format::Raw
+            Format::Yaml,
+            Format::Yaml,
+            Format::Raw,
+            Format::Toml,
+            Format::Toml,
+            Format::Toml,
+            Format::Toml,
+            Format::Toml,
+            Format::Toml,
         ]
     );
     let files = discover(dir.path(), ServerKind::Forge);
