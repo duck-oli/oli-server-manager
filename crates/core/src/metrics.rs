@@ -114,6 +114,8 @@ impl Default for Overview {
 pub struct History {
     /// The first moment it was told of, from which the steps are counted.
     start: Option<Instant>,
+    /// When the last reading was, and over how long.
+    read: Option<(Instant, Duration)>,
     /// Each step has its place, which the one ten minutes later takes over.
     steps: [Step; STEPS],
     /// With the step of each, the oldest first.
@@ -166,6 +168,7 @@ impl Default for History {
     fn default() -> History {
         History {
             start: None,
+            read: None,
             steps: [Step::default(); STEPS],
             marks: VecDeque::new(),
         }
@@ -179,6 +182,7 @@ impl History {
     pub fn push(&mut self, at: Instant, u: Option<Usage>, over: Duration, net_over: Duration) {
         let last = self.begin(at);
         let Some(usage) = u else { return };
+        self.read = Some((at, over));
         let end = at.saturating_duration_since(self.start.unwrap_or(at));
         self.add_over(end, over, last, |step, part| step.add_usage(usage, part));
         if let Some(net) = usage.net {
@@ -243,6 +247,17 @@ impl History {
             let number = last.checked_sub((STEPS - 1 - index) as u64)?;
             let step = &self.steps[place(number)];
             (step.number == number).then(|| step.average())?
+        })
+    }
+
+    /// Whether the step before that of `now` is over without a reading only because
+    /// the next one has not come yet: the last was before that step, and is no
+    /// longer ago than one interval of reading and one step. The interval is the
+    /// time the last one covers, and none is longer than a step.
+    pub(crate) fn awaits_reading(&self, now: Instant) -> bool {
+        self.read.is_some_and(|(at, over)| {
+            self.number(at) + 1 < self.number(now)
+                && now.saturating_duration_since(at) <= over.min(STEP) + STEP
         })
     }
 

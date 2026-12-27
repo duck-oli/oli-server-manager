@@ -366,11 +366,16 @@ impl Meter {
         let now = Instant::now();
         let run = state.run.as_ref();
         let mut history = state.history.steps(now);
-        // The last place goes on and may have no reading yet.
+        // The last place goes on and may have no reading yet, and the one before may
+        // be over before the next reading has come.
         if run.is_some()
             && let Some(usage) = state.usage
         {
-            history[history.len() - 1].get_or_insert(usage);
+            let [.., before, last] = &mut history;
+            last.get_or_insert(usage);
+            if state.history.awaits_reading(now) {
+                before.get_or_insert(usage);
+            }
         }
         let overview = Overview {
             run: run.map(|run| run.number),
@@ -760,5 +765,65 @@ mod tests {
         let after = meter.overview.borrow().clone();
         assert_eq!(after.history[58], Some(past));
         assert_eq!(after.history[59], None);
+    }
+
+    /// A meter whose process runs and was read at these times, in milliseconds since
+    /// the first moment of the history, over so long, with something else published
+    /// 20.05 s after that moment.
+    fn published(readings: &[(u64, u64)]) -> (Meter, Arc<Process>) {
+        let process = Arc::new(Process::open(std::process::id(), false).unwrap().unwrap());
+        let meter = Meter::new();
+        let settings = AtStart {
+            world: "world".into(),
+            port: 25565,
+            address: None,
+            max_players: 20,
+            answers: true,
+        };
+        meter.begin(&process, Path::new("."), settings, Err(NoNet::Failed));
+        {
+            let mut state = meter.lock();
+            let start = Instant::now() - Duration::from_millis(20_050);
+            state
+                .history
+                .push(start, None, Duration::ZERO, Duration::ZERO);
+            for &(at, over) in readings {
+                let usage = Usage {
+                    cpu: 10.0,
+                    memory_mb: 256,
+                    net: None,
+                };
+                let at = start + Duration::from_millis(at);
+                let over = Duration::from_millis(over);
+                state.history.push(at, Some(usage), over, over);
+                state.usage = Some(usage);
+            }
+        }
+        meter.has_room(Some(1024), None);
+        (meter, process)
+    }
+
+    /// Whether the place that is over last shows something.
+    fn is_shown(meter: &Meter) -> bool {
+        meter.overview.borrow().history[58].is_some()
+    }
+
+    #[test]
+    fn a_place_that_is_over_shows_the_last_reading_until_the_next_comes() {
+        // The next one, ten seconds after this, is at 20.15 s.
+        let (meter, process) = published(&[(9_950, 10_200)]);
+        assert!(is_shown(&meter));
+        // A stop is a gap again.
+        meter.end(&process, false);
+        assert!(!is_shown(&meter));
+    }
+
+    #[test]
+    fn a_reading_that_is_overdue_leaves_its_place_empty() {
+        // One a second, and none for longer than that and a step: stopped short,
+        // held up or asleep.
+        assert!(!is_shown(&published(&[(8_000, 1_000)]).0));
+        // What is empty before the last reading stays so.
+        assert!(!is_shown(&published(&[(20_040, 30)]).0));
     }
 }
