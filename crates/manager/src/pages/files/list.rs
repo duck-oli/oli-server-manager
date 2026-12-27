@@ -208,8 +208,10 @@ impl FilesPage {
             (_, Some(lock)) => Some(reason(lock).to_string()),
             _ => folder.clone(),
         };
-        let mut described = vec![kind_word(entry.kind)];
-        described.extend(lock.map(reason));
+        let mut described = vec![kind_word(entry.kind).to_string()];
+        described.extend(lock.map(|lock| reason(lock).to_string()));
+        // Where a hit of a search is, to tell same names apart.
+        described.extend(folder.as_ref().map(|folder| format!("{folder} 폴더")));
         let described = described.join(", ");
 
         let kind_icon = match entry.kind {
@@ -273,16 +275,20 @@ impl FilesPage {
                 .tabular()
                 .child(value)
         };
+        // Seen under the pointer, and with the focus in the list at this row.
+        let in_reach = at_cursor && self.focus.contains_focused(window, cx);
+        let off = lock.is_some() || self.server.as_deref().is_some_and(|id| self.busy(id));
         let actions = (!searching).then(|| {
-            let locked = lock.is_some();
             let (rename_of, remove_of) = (name.clone(), name.clone());
             div()
+                .id(SharedString::from(format!("actions:{name}")))
+                .test_support()
                 .w(size::FILE_ACTIONS)
                 .flex_none()
                 .flex()
                 .justify_end()
                 .gap(size::FILE_ACTIONS_GAP)
-                .when(!at_cursor, |this| {
+                .when(!in_reach, |this| {
                     this.opacity(0.)
                         .group_hover(group.clone(), |style| style.opacity(1.))
                 })
@@ -294,7 +300,7 @@ impl FilesPage {
                     )
                     .small()
                     .tab_stop(at_cursor)
-                    .disabled(locked)
+                    .disabled(off)
                     .on_click(cx.listener(move |page, _, window, cx| {
                         cx.stop_propagation();
                         page.start_rename(&rename_of, window, cx);
@@ -308,7 +314,7 @@ impl FilesPage {
                     )
                     .small()
                     .tab_stop(at_cursor)
-                    .disabled(locked)
+                    .disabled(off)
                     .on_click(cx.listener(move |page, _, window, cx| {
                         cx.stop_propagation();
                         page.remove_chosen(Some(&remove_of), window, cx);

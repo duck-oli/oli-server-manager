@@ -437,7 +437,7 @@ pub fn explain_open(e: OpenError, place: &Place) -> Notice {
             "보고서 폴더를 열어 확인하세요.",
         ),
         OpenError::Runs => Notice::new(
-            "실행되는 파일이라 열지 않았습니다.",
+            "실행될 수 있는 파일이라 열지 않았습니다.",
             "탐색기에서 확인하세요.",
         ),
         OpenError::Failed => Notice::new(
@@ -456,6 +456,38 @@ pub fn explain_open_entry(e: OpenError, place: &Place) -> Notice {
         e
     };
     explain_open(e, place)
+}
+
+/// A change was given up: `name` is not the one the user chose any more.
+pub(crate) fn explain_changed_since(name: &str) -> Notice {
+    Notice::new(
+        format!("{}이(가) 그사이 바뀌어 그만두었습니다.", file_name(name)),
+        "확인하고 다시 하세요.",
+    )
+}
+
+/// The same, for the server was started or stopped meanwhile.
+pub(crate) fn explain_run_since() -> Notice {
+    Notice::new(
+        "서버가 켜지거나 꺼져서 그만두었습니다.",
+        "확인하고 다시 하세요.",
+    )
+}
+
+/// A file was not read anew, for its text was changed while it was read.
+pub(crate) fn explain_edited_since() -> Notice {
+    Notice::new(
+        "그사이 글이 바뀌어 새로 불러오지 않았습니다.",
+        "다시 눌러 주세요.",
+    )
+}
+
+/// What of an import is in the folder, and what is not.
+pub(crate) fn explain_half_import(added: &[String], missed: &[String]) -> Notice {
+    Notice::new(
+        format!("넣은 것: {}", added.join(", ")),
+        format!("넣지 못한 것: {}", missed.join(", ")),
+    )
 }
 
 /// Why there is no address to copy.

@@ -5,7 +5,7 @@
 //! rules of what may be changed are that of the backend; the page shows what it
 //! says and asks the user what it wants asked.
 
-use std::{sync::Arc, time::Duration};
+use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, ExternalPaths, FocusHandle,
@@ -13,17 +13,18 @@ use gpui_kit::{
     ParentElement as _, PathPromptOptions, PlatformInput, Render, Role, ScrollStrategy,
     SharedString, StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _,
     UniformListScrollHandle, Window, component::input::InputEvent, div, point,
-    prelude::FluentBuilder as _, uniform_list,
+    prelude::FluentBuilder as _, px, uniform_list,
 };
 use mcsm_core::{
     files::{FileEntry, RelPath},
-    run::RunState,
+    run::{RunSnapshot, RunState},
 };
 use mcsm_ui::{
-    BtnStyle, IconName, InputState, Surface, breadcrumb, button, card, focus_mark, icon_button,
-    text_input,
+    BtnStyle, IconName, InputState, Surface, ToastId, breadcrumb, button, card, close_toast,
+    focus_mark, icon_button, text_input, toast,
     tokens::{color, radius, size},
 };
+use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 
 use crate::{
     app::{AppModel, Page},
@@ -50,6 +51,24 @@ const SEARCH_AFTER: Duration = Duration::from_millis(300);
 /// The most hits of a search.
 const SEARCH_HITS: usize = 200;
 
+/// What is said to who starts a second change of a folder.
+const BUSY: &str = "다른 작업이 끝난 뒤 다시 하세요";
+
+/// A folder of one server: where something was begun, which is where its
+/// result belongs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Spot {
+    server: String,
+    dir: RelPath,
+}
+
+/// Whether a server is off, and which of its runs this is. A start or a stop
+/// changes it.
+type Life = (bool, Option<u64>);
+
+/// The right to change the folder of one server, held by one change at a time.
+type Turn = OwnedMutexGuard<()>;
+
 /// A field to type the new name of an entry in.
 struct Rename {
     name: String,
@@ -63,6 +82,8 @@ struct Search {
     /// What was found, and the name it was found for.
     results: Vec<(RelPath, FileEntry)>,
     answered: Option<String>,
+    /// Why the latest search did not work.
+    failed: Option<Notice>,
     /// Number of the latest search.
     asked: u64,
     _wait: Task<()>,
@@ -76,6 +97,9 @@ struct Batch {
     removed: Vec<Removed>,
 }
 
+/// The entries still available to undo, shared by the notice and the keyboard.
+type Undoable = Rc<RefCell<Batch>>;
+
 pub struct FilesPage {
     model: Entity<AppModel>,
     /// The server whose folder is shown, and whether it runs.
@@ -87,14 +111,13 @@ pub struct FilesPage {
     loaded: bool,
     /// Why `dir` cannot be read.
     unreadable: Option<Notice>,
-    /// Number of the latest list asked for: only its answer counts.
-    asked: u64,
-    /// The folder a list is being read of.
-    reading: Option<RelPath>,
+    /// The folders a list is out for, one for each at most, and whether
+    /// something changed since it was asked for.
+    reading: Vec<(Spot, bool)>,
     selection: Selection,
     /// A name to choose, or to rename, once the list holds it.
     choose: Option<String>,
-    name_next: Option<String>,
+    name_next: Option<(Spot, String)>,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
     rename: Option<Rename>,
@@ -105,8 +128,14 @@ pub struct FilesPage {
     /// Whether the page was in front and the window seen, at the last look.
     seen: bool,
     importing: bool,
-    /// What [`되돌리기`] brings back.
-    undo: Option<Batch>,
+    /// One for each server whose folder was changed.
+    gates: HashMap<String, Arc<Mutex<()>>>,
+    /// The last removal of each server.
+    undos: HashMap<String, Undoable>,
+    /// The notice of a removal that is shown, and its server.
+    notice: Option<(String, ToastId)>,
+    /// The server that is chosen, as of the last look.
+    chosen_server: Option<String>,
     _tick: Task<()>,
 }
 
@@ -120,9 +149,7 @@ impl FilesPage {
             loop {
                 cx.background_executor().timer(READ_EVERY).await;
                 let read = page.update_in(cx, |page, window, cx| {
-                    if page.front(window, cx) {
-                        page.read(false, window, cx);
-                    }
+                    page.poll(window, cx);
                 });
                 if read.is_err() {
                     break;
@@ -136,8 +163,7 @@ impl FilesPage {
             entries: Vec::new(),
             loaded: false,
             unreadable: None,
-            asked: 0,
-            reading: None,
+            reading: Vec::new(),
             selection: Selection::default(),
             choose: None,
             name_next: None,
@@ -149,7 +175,10 @@ impl FilesPage {
             opening: 0,
             seen: false,
             importing: false,
-            undo: None,
+            gates: HashMap::new(),
+            undos: HashMap::new(),
+            notice: None,
+            chosen_server: None,
             _tick: tick,
             model,
         };
@@ -157,10 +186,19 @@ impl FilesPage {
         page
     }
 
+    /// Whether the shell shows this page: not another one, nor something else
+    /// in its place, such as the card of a server that cannot be read.
+    fn in_place(&self, cx: &App) -> bool {
+        let model = self.model.read(cx);
+        let readable = model
+            .selected()
+            .is_some_and(|item| item.view().is_some() && item.unread().is_none());
+        model.page() == Page::Files && !model.quitting() && readable
+    }
+
     /// Whether the user can see this page.
     fn front(&self, window: &Window, cx: &App) -> bool {
-        let model = self.model.read(cx);
-        model.page() == Page::Files && !model.quitting() && window.is_visible()
+        self.in_place(cx) && window.is_visible()
     }
 
     /// Takes over what became of the chosen server.
@@ -172,13 +210,31 @@ impl FilesPage {
             !matches!(view.state, RunState::Stopped | RunState::Crashed { .. })
         });
         let front = self.front(window, cx);
+        let chosen = self.selected_server(cx);
+        // A file that was asked for does not open over another page, or what
+        // stands in the place of this one.
+        if !self.in_place(cx) {
+            self.opening += 1;
+        }
+        if chosen != self.chosen_server {
+            self.chosen_server = chosen;
+            // The notice of a removal does not stay over another server.
+            if let Some((server, notice)) = self.notice.take() {
+                if self.chosen_server.as_ref() == Some(&server) {
+                    self.notice = Some((server, notice));
+                } else {
+                    close_toast(notice, window, cx);
+                }
+            }
+        }
 
-        // Text that is not saved stays, whatever became of its server.
-        let held = self.open.as_ref().is_some_and(Open::dirty);
+        // Text that is not clean stays, whatever became of its server.
+        let held = self.open.as_ref().is_some_and(|open| !open.clean());
         let other = id != self.server && !held;
         if other && id.is_some() {
             self.server = id.clone();
             self.forget_folder();
+            self.tell_edited(cx);
         }
         let same = id == self.server;
         let changed = same && running != self.running;
@@ -187,8 +243,8 @@ impl FilesPage {
         }
         let appeared = front && !self.seen;
         self.seen = front;
-        if front && (appeared || other || changed) {
-            self.read(true, window, cx);
+        if appeared || other || changed {
+            self.refresh(window, cx);
         }
         cx.notify();
     }
@@ -199,8 +255,6 @@ impl FilesPage {
         self.entries.clear();
         self.loaded = false;
         self.unreadable = None;
-        self.reading = None;
-        self.asked += 1;
         self.selection = Selection::default();
         self.choose = None;
         self.name_next = None;
@@ -218,34 +272,79 @@ impl FilesPage {
         Some((id, files))
     }
 
-    /// Reads the folder. Without `force` not while it is being read already.
-    fn read(&mut self, force: bool, window: &mut Window, cx: &mut Context<Self>) {
-        // The list is not on the screen then.
-        if self.open.is_some() || self.search.is_some() {
-            return;
+    /// The folder that is shown.
+    fn here(&self) -> Option<Spot> {
+        let server = self.server.clone()?;
+        Some(Spot {
+            server,
+            dir: self.dir.clone(),
+        })
+    }
+
+    fn shows(&self, spot: &Spot) -> bool {
+        self.server.as_ref() == Some(&spot.server) && self.dir == spot.dir
+    }
+
+    /// Whether the list is on the screen.
+    fn listing(&self, window: &Window, cx: &App) -> bool {
+        self.front(window, cx) && self.open.is_none() && self.search.is_none()
+    }
+
+    fn out_for(&mut self, spot: &Spot) -> Option<&mut (Spot, bool)> {
+        self.reading.iter_mut().find(|(of, _)| of == spot)
+    }
+
+    /// The look that is taken every so often.
+    fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let listing = self.listing(window, cx);
+        if let Some(here) = self.here().filter(|_| listing)
+            && self.out_for(&here).is_none()
+        {
+            self.read(here, window, cx);
         }
-        if !force && self.reading.as_ref() == Some(&self.dir) {
-            return;
-        }
-        let Some((_, files)) = self.files(cx) else {
+    }
+
+    /// The list on the screen may not be that of the folder any more. While a
+    /// list is out, one more is read after it; while the list is not seen,
+    /// none: it is read when it is seen again.
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let listing = self.listing(window, cx);
+        let Some(here) = self.here().filter(|_| listing) else {
             return;
         };
-        self.asked += 1;
-        let asked = self.asked;
-        self.reading = Some(self.dir.clone());
-        let listed = files.list(self.dir.clone());
-        let done = move |page: &mut Self, listed, window: &mut Window, cx: &mut Context<Self>| {
-            if page.asked == asked {
-                page.reading = None;
-                page.apply(listed, window, cx);
+        match self.out_for(&here) {
+            Some((_, again)) => *again = true,
+            None => self.read(here, window, cx),
+        }
+    }
+
+    fn read(&mut self, spot: Spot, window: &mut Window, cx: &mut Context<Self>) {
+        let files = self.model.read(cx).backend().files(&spot.server);
+        self.reading.push((spot.clone(), false));
+        let listed = files.list(spot.dir.clone());
+        let done = move |page: &mut Self,
+                         listed: mcsm_core::Result<Vec<FileEntry>>,
+                         window: &mut Window,
+                         cx: &mut Context<Self>| {
+            let out = page.reading.iter().position(|(of, _)| *of == spot);
+            let again = out.is_some_and(|at| page.reading.remove(at).1);
+            if !page.shows(&spot) || page.search.is_some() {
+                return;
+            }
+            page.apply(listed, again, window, cx);
+            if again {
+                page.refresh(window, cx);
             }
         };
         self.then(listed, done, window, cx);
     }
 
+    /// Takes over a list. `stale`: something changed after it was asked for, so
+    /// a name that is waited for may not be in it yet.
     fn apply(
         &mut self,
         listed: mcsm_core::Result<Vec<FileEntry>>,
+        stale: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -259,11 +358,14 @@ impl FilesPage {
                 }
                 self.loaded = true;
                 self.unreadable = None;
-                if let Some(name) = self.choose.take()
-                    && let Some(ix) = self.position(&name)
-                {
-                    self.selection.only(&name);
-                    self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+                if let Some(name) = self.choose.clone() {
+                    if let Some(ix) = self.position(&name) {
+                        self.choose = None;
+                        self.selection.only(&name);
+                        self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+                    } else if !stale {
+                        self.choose = None;
+                    }
                 }
                 if self
                     .rename
@@ -272,11 +374,18 @@ impl FilesPage {
                 {
                     self.rename = None;
                 }
-                if let Some(name) = self.name_next.take()
-                    && let Some(ix) = self.position(&name)
-                {
-                    self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
-                    self.start_rename(&name, window, cx);
+                if let Some((spot, name)) = self.name_next.clone() {
+                    let found = self.position(&name);
+                    if found.is_some() || !stale {
+                        self.name_next = None;
+                    }
+                    if let Some(ix) = found
+                        && self.still_at(&spot, cx)
+                        && self.open.is_none()
+                    {
+                        self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+                        self.start_rename(&name, window, cx);
+                    }
                 }
             }
             // The folder is gone: the one that held it is shown.
@@ -288,7 +397,7 @@ impl FilesPage {
                 self.entries.clear();
                 self.loaded = false;
                 self.selection = Selection::default();
-                self.read(true, window, cx);
+                self.refresh(window, cx);
             }
             Err(error) => {
                 tracing::warn!(kind = kind_of(&error), "cannot read a folder");
@@ -353,7 +462,7 @@ impl FilesPage {
         self.choose = choose;
         self.name_next = None;
         self.focus.focus(window, cx);
-        self.read(true, window, cx);
+        self.refresh(window, cx);
         cx.notify();
     }
 
@@ -385,14 +494,17 @@ impl FilesPage {
     fn changed(&mut self, server: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.model.read(cx).backend().recount(server);
         if self.server.as_deref() == Some(server) {
-            self.read(true, window, cx);
+            self.refresh(window, cx);
         }
     }
 
-    fn open_place(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.server.clone() else {
-            return;
-        };
+    fn open_place(
+        &mut self,
+        id: String,
+        place: Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let opened = self.model.read(cx).backend().open(&id, place.clone());
         let done = move |page: &mut Self, opened, window: &mut Window, cx: &mut Context<Self>| {
             if let Err(error) = opened {
@@ -404,6 +516,61 @@ impl FilesPage {
         self.then(opened, done, window, cx);
     }
 
+    // One change at a time
+
+    fn gate(&mut self, server: &str) -> Arc<Mutex<()>> {
+        self.gates.entry(server.to_string()).or_default().clone()
+    }
+
+    /// Whether a change of the folder of `server` is under way.
+    fn busy(&self, server: &str) -> bool {
+        let gate = self.gates.get(server);
+        gate.is_some_and(|gate| gate.try_lock().is_err())
+    }
+
+    /// Says so, if the folder that is shown is being changed.
+    fn refuse_while_busy(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let busy = self.server.as_deref().is_some_and(|id| self.busy(id));
+        if busy {
+            toast(BUSY).show(window, cx);
+        }
+        busy
+    }
+
+    /// Takes the turn to change the folder of `server`, or says that another
+    /// change is under way. Whoever drops it has the page drawn again.
+    fn turn(&mut self, server: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<Turn> {
+        let turn = self.gate(server).try_lock_owned().ok();
+        match &turn {
+            Some(_) => cx.notify(),
+            None => toast(BUSY).show(window, cx),
+        }
+        turn
+    }
+
+    /// The state of `server` as it is at any time from now on.
+    fn state_of(&self, server: &str, cx: &App) -> watch::Receiver<RunSnapshot> {
+        self.model.read(cx).backend().state(server)
+    }
+
+    fn selected_server(&self, cx: &App) -> Option<String> {
+        self.model.read(cx).selected().map(|item| item.id.clone())
+    }
+
+    /// Where something was begun, to be said if that is not what is on the
+    /// screen.
+    fn elsewhere(&self, spot: &Spot, cx: &App) -> Option<String> {
+        if self.shows(spot) {
+            return None;
+        }
+        let name = self.model.read(cx).name_of(&spot.server);
+        let folder = match spot.dir.as_str() {
+            "" => "서버 폴더".to_string(),
+            dir => format!("{dir} 폴더"),
+        };
+        Some(format!("{name}의 {folder}에서 하던 일입니다."))
+    }
+
     // Search
 
     fn start_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -412,6 +579,8 @@ impl FilesPage {
             return;
         }
         self.rename = None;
+        // A file still being read for the editor does not open over the hits.
+        self.opening += 1;
         self.selection = Selection::default();
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("이름으로 찾기"));
         let heard = cx.subscribe_in(&input, window, |page, _, event, window, cx| match event {
@@ -431,6 +600,7 @@ impl FilesPage {
             input,
             results: Vec::new(),
             answered: None,
+            failed: None,
             asked: 0,
             _wait: Task::ready(()),
             _heard: heard,
@@ -444,7 +614,7 @@ impl FilesPage {
         }
         self.selection = Selection::default();
         self.focus.focus(window, cx);
-        self.read(true, window, cx);
+        self.refresh(window, cx);
         cx.notify();
     }
 
@@ -462,21 +632,30 @@ impl FilesPage {
         if query.is_empty() {
             search.results.clear();
             search.answered = None;
+            search.failed = None;
             cx.notify();
             return;
         }
         search._wait = cx.spawn_in(window, async move |page, cx| {
             cx.background_executor().timer(SEARCH_AFTER).await;
+            let current = page.update(cx, |page, cx| {
+                page.in_place(cx) && page.search.as_ref().is_some_and(|s| s.asked == asked)
+            });
+            if !current.unwrap_or(false) {
+                return;
+            }
             let found = files.search(query.clone(), SEARCH_HITS).await;
             let _ = page.update(cx, |page, cx| {
                 let Some(search) = page.search.as_mut().filter(|s| s.asked == asked) else {
                     return;
                 };
+                search.failed = None;
                 match found {
                     Ok(found) => search.results = found,
                     Err(error) => {
                         tracing::warn!(kind = kind_of(&error), "cannot search a folder");
                         search.results.clear();
+                        search.failed = Some(explain(&error));
                     }
                 }
                 search.answered = Some(query);
@@ -675,6 +854,7 @@ impl FilesPage {
                 page.start_search(window, cx);
             }
         }));
+        let busy = self.server.as_deref().is_some_and(|id| self.busy(id));
         div()
             .flex()
             .flex_none()
@@ -694,18 +874,22 @@ impl FilesPage {
             .child(
                 button("new-folder", "새 폴더", BtnStyle::Secondary)
                     .icon(IconName::FolderPlus)
+                    .disabled(busy)
                     .on_click(cx.listener(|page, _, window, cx| page.new_folder(window, cx))),
             )
             .child(
                 button("import", "파일 넣기", BtnStyle::Secondary)
                     .icon(IconName::Upload)
+                    .disabled(busy)
                     .on_click(cx.listener(|page, _, window, cx| page.pick_files(window, cx))),
             )
             .child(
                 button("explorer", "탐색기로 열기", BtnStyle::Secondary)
                     .icon(IconName::FolderOpen)
                     .on_click(cx.listener(|page, _, window, cx| {
-                        page.open_place(Place::Folder(page.dir.clone()), window, cx);
+                        if let Some(id) = page.server.clone() {
+                            page.open_place(id, Place::Folder(page.dir.clone()), window, cx);
+                        }
                     })),
             )
     }
@@ -718,18 +902,22 @@ impl FilesPage {
                 .text_color(color::DIM)
                 .child(line(id, what))
         };
+        let failed = |why: &Notice| {
+            div()
+                .child(said("unreadable", why.what.clone()))
+                .child(said("unreadable-fix", why.fix.clone()))
+                .into_any_element()
+        };
         if let Some(search) = &self.search {
+            if let Some(why) = &search.failed {
+                return Some(failed(why));
+            }
             let answered = search.answered.is_some();
             return (answered && search.results.is_empty())
                 .then(|| said("empty-search", "찾는 이름이 없습니다".into()).into_any_element());
         }
         if let Some(why) = &self.unreadable {
-            return Some(
-                div()
-                    .child(said("unreadable", why.what.clone()))
-                    .child(said("unreadable-fix", why.fix.clone()))
-                    .into_any_element(),
-            );
+            return Some(failed(why));
         }
         (self.loaded && self.entries.is_empty()).then(|| {
             said(
@@ -738,6 +926,20 @@ impl FilesPage {
             )
             .into_any_element()
         })
+    }
+
+    /// Whether the line the keyboard stands at is one of those on the screen.
+    fn cursor_seen(&self) -> bool {
+        let keys = self.keys();
+        let cursor = self.selection.cursor();
+        let Some(ix) = cursor.and_then(|cursor| keys.iter().position(|key| key == cursor)) else {
+            return false;
+        };
+        let handle = self.scroll.0.borrow().base_handle.clone();
+        let height = handle.bounds().size.height;
+        let top = size::FILE_ROW * ix as f32 + handle.offset().y;
+        // Before the first frame nothing is scrolled.
+        height <= px(0.) || (top + size::FILE_ROW > px(0.) && top < height)
     }
 
     fn list_view(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -753,7 +955,8 @@ impl FilesPage {
         )
         .size_full()
         .track_scroll(&self.scroll);
-        let marked = self.selection.cursor().is_none();
+        // The list shows the focus where no line can.
+        let marked = !self.cursor_seen();
         let list = div()
             .id("file-list")
             .test_support()
@@ -785,27 +988,39 @@ impl FilesPage {
                     .on_drag_move::<ExternalPaths>(|_, window, cx| pointer_is_back(window, cx))
                     .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(color::RAIL))
                     .on_drop(cx.listener(|page, dropped: &ExternalPaths, window, cx| {
-                        page.import(dropped.paths().to_vec(), window, cx);
+                        page.import_here(dropped.paths().to_vec(), window, cx);
                     }))
                     .child(list)
                     // No line shows the focus while none is chosen.
                     .when(marked, |this| {
-                        this.children(focus_mark(&self.focus, radius::CARD, window))
+                        let mark = focus_mark(&self.focus, radius::CARD, window);
+                        this.children(mark.map(|mark| mark.id("list-mark").test_support()))
                     }),
             )
             .into_any_element()
     }
 
+    /// Copies `sources` into the folder that is shown.
+    fn import_here(&mut self, sources: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if let (Some(spot), Some((_, files))) = (self.here(), self.files(cx)) {
+            self.import(spot, files, sources, window, cx);
+        }
+    }
+
     fn pick_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // They go where they were asked for, wherever the user is by then.
+        let (Some(spot), Some((_, files))) = (self.here(), self.files(cx)) else {
+            return;
+        };
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
             prompt: Some("넣기".into()),
         });
-        let done = |page: &mut Self, chosen, window: &mut Window, cx: &mut Context<Self>| {
+        let done = move |page: &mut Self, chosen, window: &mut Window, cx: &mut Context<Self>| {
             if let Ok(Ok(Some(paths))) = chosen {
-                page.import(paths, window, cx);
+                page.import(spot, files, paths, window, cx);
             }
         };
         self.then(chosen, done, window, cx);

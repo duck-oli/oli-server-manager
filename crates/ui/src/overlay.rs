@@ -429,10 +429,15 @@ impl Toast {
     /// If the window was opened in another way, such as `App::open_window`
     /// without a `Root`.
     pub fn show(self, window: &mut Window, cx: &mut App) {
-        let Some(host) = Root::read(window, cx).plugin::<ToastHost>() else {
-            return;
-        };
-        host.update(cx, |host, cx| {
+        self.show_numbered(window, cx);
+    }
+
+    /// The same, and gives what to take the notice back by, with
+    /// [`close_toast`].
+    pub fn show_numbered(self, window: &mut Window, cx: &mut App) -> Option<ToastId> {
+        let host = Root::read(window, cx).plugin::<ToastHost>()?;
+        Some(host.update(cx, |host, cx| {
+            host.shown += 1;
             host.toast = Some(self);
             // Replacing the task stops the time of the notice before.
             host.hide = Some(cx.spawn(async move |host, cx| {
@@ -440,13 +445,33 @@ impl Toast {
                 _ = host.update(cx, |host, cx| host.close(cx));
             }));
             cx.notify();
-        });
+            ToastId(host.shown)
+        }))
     }
+}
+
+/// Which notice, of all that were shown in a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToastId(u64);
+
+/// Takes the notice `id` away, if it is still the one that is shown.
+pub fn close_toast(id: ToastId, window: &mut Window, cx: &mut App) {
+    let Some(host) = Root::read(window, cx).plugin::<ToastHost>() else {
+        return;
+    };
+    host.update(cx, |host, cx| {
+        if host.shown == id.0 {
+            host.hide = None;
+            host.close(cx);
+        }
+    });
 }
 
 #[derive(Default)]
 struct ToastHost {
     toast: Option<Toast>,
+    /// How many notices were shown.
+    shown: u64,
     hide: Option<Task<()>>,
 }
 

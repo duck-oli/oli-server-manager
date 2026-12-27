@@ -29,7 +29,7 @@ pub use controls::{focus_mark, keyed_focus, tip};
 pub use curve::{BLEND_MINUTES, WARN_AT};
 pub use fields::{InputState, Surface, number_input, select, text_input};
 pub use icons::{IconName, assets, icon};
-pub use overlay::{Dialog, dialog, popover, toast};
+pub use overlay::{Dialog, ToastId, close_toast, dialog, popover, toast};
 pub use rail::server_tile;
 pub use ring::{RingArc, RingState, progress_ring, ring_arc};
 pub use title_bar::{

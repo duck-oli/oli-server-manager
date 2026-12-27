@@ -777,6 +777,7 @@ pub struct Segmented {
     id: ElementId,
     options: Vec<SharedString>,
     selected: usize,
+    of: Option<SharedString>,
     on_select: Option<SelectHandler>,
 }
 
@@ -786,11 +787,19 @@ pub fn segmented(id: impl Into<ElementId>, options: &[&str], selected: usize) ->
         id: id.into(),
         options: options.iter().map(SharedString::new).collect(),
         selected,
+        of: None,
         on_select: None,
     }
 }
 
 impl Segmented {
+    /// What the choices are of, where several such stand together: a screen
+    /// reader says it with each.
+    pub fn of(mut self, name: impl Into<SharedString>) -> Self {
+        self.of = Some(name.into());
+        self
+    }
+
     pub fn on_select(mut self, handler: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
         self.on_select = Some(Rc::new(handler));
         self
@@ -807,6 +816,7 @@ impl RenderOnce for Segmented {
             window,
             cx,
         );
+        let of = self.of.clone();
         let options: Vec<_> = self
             .options
             .into_iter()
@@ -814,8 +824,12 @@ impl RenderOnce for Segmented {
             .map(|(ix, label)| {
                 let id = ElementId::from((self.id.clone(), ix.to_string()));
                 let selected = place.current == Some(ix);
+                let name = match &of {
+                    Some(of) => format!("{label}, {of}").into(),
+                    None => label.clone(),
+                };
                 place
-                    .radio(id, ix, label.clone())
+                    .radio(id, ix, name)
                     .relative()
                     .flex()
                     .items_center()
@@ -840,6 +854,7 @@ impl RenderOnce for Segmented {
         place
             .row(self.id, Role::RadioGroup)
             .aria_orientation(Orientation::Horizontal)
+            .when_some(self.of, |this, of| this.aria_label(of))
             .flex()
             .flex_none()
             .p(size::SEGMENTED_PAD)

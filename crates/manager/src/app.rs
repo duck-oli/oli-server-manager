@@ -1598,7 +1598,7 @@ impl AppModel {
     }
 
     fn apply_state(&mut self, id: &str, snapshot: RunSnapshot, cx: &mut Context<Self>) {
-        let RunSnapshot { state, run } = snapshot;
+        let RunSnapshot { state, run, .. } = snapshot;
         let Some(view) = self.view_of(id) else {
             return;
         };
