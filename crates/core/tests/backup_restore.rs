@@ -1168,6 +1168,43 @@ async fn a_world_put_there_by_hand_is_not_taken_for_the_one_that_came() {
 }
 
 #[tokio::test]
+async fn settings_that_someone_wrote_meanwhile_are_kept_beside_the_old_ones() {
+    let world = World::new();
+    let (dir, _, before) = broken_off(&world, "world").await;
+    // The restore had written the settings anew when it ended, and someone has
+    // written them since: they are neither as they were nor as it wrote them.
+    let file = world.place.record("a");
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    record["files"] = serde_json::json!([{
+        "name": "server.properties",
+        "before": b"level-name=world\n",
+        "after": b"level-name=other\n",
+    }]);
+    fs::write(&file, record.to_string()).unwrap();
+    write(&dir, "server.properties", b"level-name=other\nmotd=mine\n");
+    // A name that is taken is not written over.
+    write(&dir, "server.properties.edited", b"theirs");
+
+    let recovered = world.backups().recover();
+    assert!(
+        matches!(recovered.as_slice(), [(id, Ok(()))] if id == "a"),
+        "{recovered:?}"
+    );
+    // The folder is whole: the worlds and the settings are those from before.
+    let written = [
+        "server.properties",
+        "server.properties.edited",
+        "server.properties.edited-2",
+    ];
+    let rest = |all: &Snapshot| without(all, &written);
+    assert_same(&rest(&all_in(&dir)), &rest(&before));
+    let read = |name: &str| fs::read(dir.join(name)).unwrap();
+    assert_eq!(read(written[0]), b"level-name=world\n");
+    assert_eq!(read(written[1]), b"theirs");
+    assert_eq!(read(written[2]), b"level-name=other\nmotd=mine\n");
+}
+
+#[tokio::test]
 async fn the_folders_on_the_way_stay_what_they_are_while_a_world_is_moved() {
     let world = World::new();
     let (dir, backup, before) = broken_off(&world, "worlds/main").await;

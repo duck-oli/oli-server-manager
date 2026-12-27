@@ -1441,13 +1441,18 @@ fn take_back(
     }
     for file in record.files.iter().rev() {
         let path = root.join(&file.name);
-        // Only what was written here: it is still as it was, or someone's own.
-        if read_whole(&path, MAX_SETTINGS)?.as_ref() != Some(&file.after) {
+        let now = read_whole(&path, MAX_SETTINGS)?;
+        if now == file.before {
             continue;
+        }
+        // Neither as it was nor as it was written here: someone's own, which
+        // is kept beside. With the one from before the folder is whole.
+        if now.as_ref().is_some_and(|now| *now != file.after) {
+            moved(&path, &free_beside(&path)?, limit)?;
         }
         match &file.before {
             Some(before) => write_atomic(&path, before)?,
-            None => std::fs::remove_file(&path).map_err(|error| failed(&path, error))?,
+            None => remove_file(&path)?,
         }
     }
     for unit in units.iter().rev() {
@@ -1479,6 +1484,27 @@ fn take_back(
         }
     }
     Ok(())
+}
+
+/// A name beside the file at `path` that nothing has, for what someone wrote
+/// there.
+fn free_beside(path: &Path) -> Result<PathBuf> {
+    let name = name_of(path);
+    let mut free = path.with_file_name(format!("{name}.edited"));
+    let mut nth = 1;
+    while is_there(&free)? {
+        nth += 1;
+        free = path.with_file_name(format!("{name}.edited-{nth}"));
+    }
+    Ok(free)
+}
+
+/// Removes a file, if it is there.
+fn remove_file(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(failed(path, error)),
+        _ => Ok(()),
+    }
 }
 
 /// Notes that the folder is whole, removes what is left in it and then the record.
