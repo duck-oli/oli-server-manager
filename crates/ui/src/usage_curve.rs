@@ -48,7 +48,9 @@ struct Pointed {
     _blur: Option<Subscription>,
 }
 
-/// Points at `minute` and tells whoever wants to know, if that is new.
+/// Points at `minute` and tells whoever wants to know, if that is new: another
+/// minute than the curve pointed at, or than the one it shows, which can have
+/// been chosen or left elsewhere.
 fn point_at(
     pointed: &Entity<Pointed>,
     minute: Option<usize>,
@@ -62,7 +64,9 @@ fn point_at(
             return None;
         }
         pointed.by_keys = by_keys && minute.is_some();
-        if pointed.minute == minute {
+        // Leaving is only told by a curve that pointed at something.
+        let is_new = pointed.minute != minute || (minute.is_some() && pointed.shown != minute);
+        if !is_new {
             return None;
         }
         pointed.minute = minute;

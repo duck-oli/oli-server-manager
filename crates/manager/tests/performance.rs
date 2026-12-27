@@ -263,6 +263,10 @@ fn units() {
     assert_eq!(rate(999_400_000), "999 MB/s");
     assert_eq!(rate(999_600_000), "1.0 GB/s");
     assert_eq!(rate(2_500_000_000), "2.5 GB/s");
+    // No server gets there, so only the width counts.
+    assert_eq!(rate(999_400_000_000), "999 GB/s");
+    assert_eq!(rate(999_600_000_000), "999 GB/s");
+    assert_eq!(rate(u64::MAX), "999 GB/s");
 }
 
 #[test]
@@ -320,7 +324,7 @@ fn four_cards_at_once(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_four_cards_are_of_one_size(cx: &mut TestAppContext) {
     let run = mockup(cx);
-    for (width, height) in [(1100., 720.), (940., 600.)] {
+    for (width, height) in [(1600., 1000.), (1100., 720.), (940., 600.)] {
         run.resize(cx, width, height);
         let cards: Vec<_> = ["cpu-card", "memory-card", "disk-card", "net-card"]
             .map(|id| run.bounds(cx, id).size)
@@ -697,7 +701,7 @@ fn both_rates_stay_inside_their_card(cx: &mut TestAppContext) {
     let run = mockup(cx);
     for (width, height) in [(940., 600.), (1079., 720.), (1080., 720.), (1100., 720.)] {
         run.resize(cx, width, height);
-        for bytes in [999_000, 99_900_000, 999_000_000, 999_000_000_000] {
+        for bytes in [999_000, 99_900_000, 999_000_000, 999_000_000_000, u64::MAX] {
             let mut overview = run.overview(cx, OAK);
             overview.net = NetState::Measuring {
                 rate: Some(Net {
@@ -888,4 +892,45 @@ fn why_nothing_is_measured_has_no_time(cx: &mut TestAppContext) {
     run.move_to(cx, at);
     run.says(cx, "cpu-note", "19분 전");
     run.says(cx, "net-note", "이 서버");
+}
+
+#[gpui_kit::test]
+fn the_grid_ends_at_the_bottom_of_the_page(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    for (width, height) in [(1100., 720.), (1600., 1000.), (940., 600.)] {
+        run.resize(cx, width, height);
+        let end = px(height) - sizes::PAGE_PAD_BOTTOM;
+        for card in ["disk-card", "net-card"] {
+            let at = run.bounds(cx, card).bottom();
+            assert!(
+                (at - end).abs() <= px(1.),
+                "{card} at {width}x{height} ends at {at:?}, the page at {end:?}"
+            );
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn the_mouse_chooses_again_what_escape_left(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    run.tab_to(cx, "perf-cpu-oak");
+    let at = run.at(cx, "perf-memory-oak", 40);
+    run.move_to(cx, at);
+    run.press(cx, "escape");
+    // It stays left as long as the mouse rests.
+    run.says(cx, "cpu-note", "최근 1시간");
+    run.says(cx, "memory-note", "최근 1시간");
+    // A move, though still within that minute.
+    run.move_to(cx, at + point(px(1.), px(0.)));
+    run.says(cx, "cpu-note", "19분 전");
+    run.says(cx, "memory-note", "19분 전");
+
+    // The curve below has the same minute there.
+    let below = run.at(cx, "perf-net-oak", 40);
+    run.move_to(cx, below);
+    run.says(cx, "net-note", "이 서버, 19분 전");
+    run.move_to(cx, below + point(px(1.), px(0.)));
+    run.says(cx, "net-note", "이 서버, 19분 전");
+    run.move_to(cx, point(px(0.), px(0.)));
+    run.says(cx, "cpu-note", "최근 1시간");
 }

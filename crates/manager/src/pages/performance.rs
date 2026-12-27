@@ -43,7 +43,7 @@ const MIN_NET_TOP: f32 = 1_000_000.;
 type History = [Option<Usage>; MINUTES];
 
 /// A rate of the network, such as "640 KB/s" or "1.8 MB/s". Counted in
-/// thousands, and short however fast.
+/// thousands, and short however fast: it says no more than "999 GB/s".
 pub fn rate(bytes_per_s: u64) -> String {
     let kb = bytes_per_s as f64 / 1e3;
     if kb.round() < 1000. {
@@ -53,7 +53,8 @@ pub fn rate(bytes_per_s: u64) -> String {
     let (value, unit) = if mb.round() < 1000. {
         (mb, "MB/s")
     } else {
-        (mb / 1e3, "GB/s")
+        // No server gets there, so only the width counts.
+        ((mb / 1e3).min(999.), "GB/s")
     };
     if value < 99.95 {
         format!("{value:.1} {unit}")
@@ -726,13 +727,8 @@ impl Render for PerformancePage {
         let window_size = window.viewport_size();
         let short = window_size.height < sizes::PERF_SHORT_BELOW;
         let narrow = window_size.width < sizes::PERF_NARROW_BELOW;
-        let row = || {
-            div()
-                .flex()
-                .flex_1()
-                .max_h(sizes::PERF_CARD_MAX)
-                .gap(sizes::CARD_GAP)
-        };
+        // Two rows share the height of the page.
+        let row = || div().flex().flex_1().gap(sizes::CARD_GAP);
         let cpu = self.usage_card(Metric::Cpu, &id, &reading, short, cx);
         let memory = self.usage_card(Metric::Memory, &id, &reading, short, cx);
         let disk = self.disk_card(&reading, short);
