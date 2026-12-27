@@ -145,6 +145,8 @@ pub enum Step {
     /// Something in the folder of a server is about to make room for what a backup
     /// has in its place.
     Swapping,
+    /// It was looked at for the last time where it is, and is moved now.
+    Moving,
     /// The backups of one server that are over the limit of all servers are about
     /// to be deleted.
     Deleting,

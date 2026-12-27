@@ -665,9 +665,9 @@ async fn a_file_held_by_another_program_puts_all_back() {
 
 #[tokio::test]
 async fn a_region_written_late_survives() {
-    // After what is there was backed up, and when the first world is exchanged
-    // already.
-    for (late, nth) in [(Step::Copied, 1), (Step::Swapping, 2)] {
+    // After what is there was backed up, when the first world is exchanged
+    // already, and after the last look at it where it is.
+    for (late, nth) in [(Step::Copied, 1), (Step::Swapping, 2), (Step::Moving, 2)] {
         let world = World::new();
         let dir = world.add("a");
         write(&dir, "world/level.dat", b"level");

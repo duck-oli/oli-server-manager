@@ -627,10 +627,11 @@ fn held_in(contents: &dyn Contents) -> Held {
 /// Fails unless all that is at the place `at`, which is about to go, is what the
 /// backup holds of it: nothing new, nothing gone, and every file of the size and
 /// the time it has there. Only the lock of the game, which says nothing, may go
-/// without being in it.
-fn unchanged(root: &Path, at: &str, held: &Held) -> Result<()> {
+/// without being in it. It is looked at in `from`: the folder of the server
+/// `root`, or where it was put aside.
+fn unchanged(from: &Path, root: &Path, at: &str, held: &Held) -> Result<()> {
     let changed = |at: &str| Error::ChangedOnDisk(path_of(root, at));
-    let place = path_of(root, at);
+    let (root, place) = (from, path_of(from, at));
     let found = std::fs::symlink_metadata(&place).map_err(|error| failed(&place, error))?;
     let walked = if found.is_dir() && !is_link(&found) {
         walk(root, &[at.to_string()])?
@@ -737,7 +738,7 @@ fn prepared(
     let units = plan(root, &new, asked.what, &coming, &going, &kept)?;
     // What goes is deleted in the end: all of it has to be in that backup as it is.
     for unit in units.iter().filter(|unit| unit.was_there) {
-        unchanged(root, &unit.at, &held)?;
+        unchanged(root, root, &unit.at, &held)?;
     }
     let files = match asked.what {
         What::World => level_named(server, root, &coming.level_name)?,
@@ -1307,10 +1308,14 @@ fn exchange(this: &Backups, root: &Path, record: &Record, held: &Held) -> Result
             let folder = aside.parent().unwrap_or(&old);
             std::fs::create_dir_all(folder).map_err(|error| unwritten(folder, error))?;
             // Once more, now that it goes: something may have been written since.
-            unchanged(root, &unit.at, held)?;
+            unchanged(root, root, &unit.at, held)?;
+            (this.options.on_step)(Step::Moving);
             reached(Moment::Moving);
             moved(&place, &aside, limit)?;
             reached(Moment::Moved);
+            // And now that nothing finds it any more: what was written while it
+            // went is not deleted with it.
+            unchanged(&old, root, &unit.at, held)?;
         }
         if let Some(comes) = &unit.comes {
             reached(Moment::Moving);
