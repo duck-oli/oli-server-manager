@@ -17,6 +17,7 @@ use mcsm_core::java::JavaStore;
 use mcsm_core::jobs::{JobState, Jobs};
 use mcsm_core::model::{ArclightLoader, JavaChoice, LaunchSpec, Server, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
+use mcsm_core::plans::{PlanStore, Plans};
 use mcsm_core::provider::{Build, GameVersion, InstallPlan, Method, Provider};
 use mcsm_core::run::command_line;
 use mcsm_core::store::{Listed, Store};
@@ -101,6 +102,7 @@ impl World {
             java: Arc::new(java),
             catalog: Catalog::open(&paths, http.clone()),
             jobs: Arc::new(jobs),
+            plans: Arc::new(PlanStore::open(&paths)),
             http,
         };
         let world = World {
@@ -529,6 +531,21 @@ async fn forgotten_server_comes_back() {
     assert_eq!(std::fs::read(dir.join("server.json")).unwrap(), written);
     assert!(world.listed().contains(&added));
     assert_eq!(world.listed()[0].dir, other);
+}
+
+#[tokio::test]
+async fn an_added_folder_is_given_no_plans() {
+    let world = World::new().await;
+    let (dir, req) = paper_folder(&world, "a");
+    let added = world.import(req).await.0.unwrap();
+    let plans = || world.ctx.plans.get(&added.config.id).unwrap();
+    assert_eq!(plans(), Plans::default());
+
+    // Nor is one that is listed again.
+    world.ctx.store.forget(&added.config.id).unwrap();
+    world.ctx.store.relist(&dir, &seen(&dir)).unwrap();
+    assert_eq!(plans(), Plans::default());
+    assert!(!world.paths.state.join("plans").exists());
 }
 
 #[tokio::test]

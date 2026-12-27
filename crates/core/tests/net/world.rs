@@ -15,6 +15,7 @@ use mcsm_core::jobs::Jobs;
 use mcsm_core::metrics::Overview;
 use mcsm_core::model::{JavaChoice, JavaVendor, LaunchSpec, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
+use mcsm_core::plans::PlanStore;
 use mcsm_core::run::{Options, RunState, Supervisor};
 use mcsm_core::store::Store;
 use tempfile::TempDir;
@@ -126,6 +127,7 @@ impl World {
             java: Arc::new(java),
             catalog: Catalog::open(&paths, http.clone()),
             jobs: Arc::new(Jobs::new()),
+            plans: Arc::new(PlanStore::open(&paths)),
             http,
         };
         let program_data = dir.path().join("pd");
