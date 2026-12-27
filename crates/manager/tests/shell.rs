@@ -484,7 +484,7 @@ fn every_problem() -> Vec<Problem> {
             file: "server.jar".into(),
         },
         Problem::Log4jFile {
-            file: "log4j2_17-111.xml".into(),
+            file: "oli-log4j2-1.7.xml".into(),
         },
         Problem::EulaNotAccepted,
     ]

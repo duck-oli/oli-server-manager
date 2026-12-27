@@ -402,8 +402,8 @@ impl Store {
 
     /// Lists a folder that already has a `server.json` of ours, under its
     /// resolved path. One whose id is listed already, or is that of a server
-    /// running from another folder, is a copy: it gets an id of its own, which is
-    /// the only case in which the file is written. A folder too long to start in
+    /// running from another folder, is a copy: it gets an id of its own. So does one
+    /// whose id is none the app would give. The file is written in no other case. A folder too long to start in
     /// is refused, and so is a `server.json` that is a link or too large, or would
     /// be too large once the new id is in it.
     ///
@@ -449,7 +449,9 @@ impl Store {
             // A server runs that has this id, and none in this folder.
             let elsewhere =
                 self.records.hold(&config.id, &dir)? && !self.records.hold(&id, &dir)?;
-            if !(listed || elsewhere) {
+            // It comes into the log and into the names of files.
+            let plain = is_plain_id(&config.id);
+            if plain && !(listed || elsewhere) {
                 return self.adopt_unless(&dir, || still(&before));
             }
             // Nothing is written for a folder that would be refused.
@@ -1002,6 +1004,12 @@ impl Place {
                     .any(|folder| disk.identity(folder) == Some(wanted))
             })
     }
+}
+
+/// Whether this can be an id of the app's own, and not a text that someone wrote.
+fn is_plain_id(id: &str) -> bool {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-';
+    (1..=64).contains(&id.len()) && id.bytes().all(plain)
 }
 
 fn is_ready(server_file: &Map<String, Value>) -> bool {

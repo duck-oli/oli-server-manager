@@ -1192,9 +1192,9 @@ async fn live_vanilla_1_12_2() {
         let (installed, _) = whole(&world, order).await;
         let Server { dir, config } = &installed.server;
         assert_eq!(installed.source, "NotYet");
-        // Mojang's file against the hole in Log4j is there and does its work: a
-        // text to be looked up is only a text.
-        assert!(dir.join("log4j2_112-116.xml").is_file());
+        // The app's file against the hole in Log4j is there and does its work: a text
+        // to be looked up is only a text.
+        assert!(dir.join("oli-log4j2-1.12.xml").is_file());
         world.start(&config.id).await;
         let harmless = "${date:yyyy}";
         let said = world
@@ -1528,12 +1528,12 @@ async fn live_forge() {
     live("forge", false, |world| forge_like(world, ServerKind::Forge)).await;
 }
 
-/// Old Forge runs with Mojang's file against the hole in Log4j, gets ready with it
+/// Old Forge runs with the app's file against the hole in Log4j, gets ready with it
 /// and does not look a text up: that file drops a line with one.
 async fn old_forge(world: Arc<World>, game: &'static str) {
     let (installed, _) = whole(&world, order(ServerKind::Forge, game, 2048)).await;
     let Server { dir, config } = &installed.server;
-    assert!(dir.join("log4j2_17-111.xml").is_file());
+    assert!(dir.join("oli-log4j2-1.7.xml").is_file());
     world.start(&config.id).await;
     let supervisor = &world.supervisor;
     supervisor

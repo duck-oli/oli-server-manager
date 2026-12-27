@@ -532,6 +532,63 @@ async fn forgotten_server_comes_back() {
 }
 
 #[tokio::test]
+async fn an_id_that_is_a_text_of_others_is_not_taken() {
+    let world = World::new().await;
+    let (dir, req) = paper_folder(&world, "a");
+    let added = world.import(req).await.0.unwrap();
+    let long = "x".repeat(65);
+    let kept = "Ab-9".repeat(16);
+    for (id, stays) in [
+        (r"C:\Users\someone", false),
+        ("../a", false),
+        ("a b", false),
+        ("a\nb", false),
+        ("서버", false),
+        ("", false),
+        (&long, false),
+        (&kept, true),
+    ] {
+        world
+            .ctx
+            .store
+            .forget(&world.listed()[0].config.id)
+            .unwrap();
+        let mut config = added.config.clone();
+        config.id = id.to_string();
+        let text = serde_json::to_vec(&config).unwrap();
+        std::fs::write(dir.join("server.json"), text).unwrap();
+
+        let back = world.ctx.store.relist(&dir, &seen(&dir)).unwrap();
+
+        assert_eq!(back.config.id == id, stays, "{id:?}");
+        if !stays {
+            assert_eq!(back.config.id.len(), 36, "{id:?}");
+        }
+        assert_eq!(world.listed(), [back]);
+    }
+}
+
+/// Nothing is written or asked for against the hole in Log4j: that is for the start.
+#[tokio::test]
+async fn an_old_server_is_added_with_its_own_log4j_files() {
+    let world = World::new().await;
+    for (name, kind, game) in [
+        ("a", ServerKind::Forge, "1.7.10"),
+        ("b", ServerKind::Vanilla, "1.12.2"),
+    ] {
+        let (dir, mut req) = paper_folder(&world, name);
+        for theirs in ["log4j2_17-111.xml", "log4j2_112-116.xml"] {
+            std::fs::write(dir.join(theirs), "<theirs/>").unwrap();
+        }
+        let before = snapshot(&dir);
+        req.kind = kind;
+        req.game = game.to_string();
+        world.import(req).await.0.unwrap();
+        assert_only_new(&dir, &before, &["server.json"]);
+    }
+}
+
+#[tokio::test]
 async fn copied_folder_gets_its_own_id() {
     let world = World::new().await;
     let (dir, req) = paper_folder(&world, "a");

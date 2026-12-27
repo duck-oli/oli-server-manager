@@ -438,10 +438,10 @@ pub fn explain_problem(p: &Problem) -> Notice {
         ),
         Problem::Log4jFile { file } => Notice::new(
             format!(
-                "Log4j 보안 구멍을 막는 {} 파일을 받지 못해 서버를 켜지 않았습니다.",
+                "Log4j 보안 구멍을 막는 {} 파일을 만들지 못해 서버를 켜지 않았습니다.",
                 file_name(file)
             ),
-            "인터넷 연결을 확인하고 다시 켜세요. 계속되면 서버 폴더에서 이 파일을 지우세요.",
+            "서버 폴더에 쓸 수 있는지 확인하고, 같은 이름의 파일이나 폴더가 있으면 지우세요.",
         ),
         Problem::EulaNotAccepted => Notice::new(
             "Minecraft EULA에 동의하지 않아 서버를 켤 수 없습니다.",

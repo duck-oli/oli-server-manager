@@ -131,7 +131,7 @@ Windows 설정의 "설치된 앱"에서 "oli server manager"를 제거합니다.
 
 | 누구에게 | 무엇을 |
 |---|---|
-| Mojang (`piston-meta.mojang.com`, `piston-data.mojang.com`, `launcher.mojang.com`) | 버전 목록, Vanilla 서버, Java, 옛 Vanilla와 Forge 서버의 보안 설정 파일 |
+| Mojang (`piston-meta.mojang.com`, `piston-data.mojang.com`, `launcher.mojang.com`) | 버전 목록, Vanilla 서버, Java |
 | Adoptium (`api.adoptium.net`, `github.com`) | Java |
 | PaperMC (`fill.papermc.io`, `fill-data.papermc.io`) | Paper |
 | Purpur (`api.purpurmc.org`) | Purpur |

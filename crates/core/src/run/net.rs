@@ -64,7 +64,8 @@ fn excludes_agents(dir: &Path, config: &ServerConfig) -> bool {
     if exclude_agents(&options) {
         return true;
     }
-    options.extend(launch_args(&config.launch).unwrap_or_default());
+    let (before, program) = launch_args(&config.launch).unwrap_or_default();
+    options.extend(before.into_iter().chain(program));
     arg_files(&options).any(|file| {
         let text = match read_up_to(&dir.join(file), MAX_ARG_FILE) {
             Ok(text) => text,

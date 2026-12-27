@@ -351,34 +351,16 @@ fn junction(link: &Path, to: &Path) {
 
 #[test]
 fn log4j_fix_by_version() {
-    // the object id in each URL is also the file's SHA-1
-    let sha = |g| match log4j_fix(ServerKind::Vanilla, g) {
-        Some(Log4jFix::ConfigFile { artifact }) => {
-            let Some(Hash::Sha1(sha)) = &artifact.hash else {
-                panic!("{artifact:?}")
-            };
-            assert_eq!(
-                artifact.url,
-                format!(
-                    "https://launcher.mojang.com/v1/objects/{sha}/{}",
-                    artifact.file_name
-                )
-            );
-            artifact.hash
-        }
-        _ => None,
+    // The app's own names, which no server and no user has.
+    let name = |g| match log4j_fix(ServerKind::Vanilla, g) {
+        Some(Log4jFix::ConfigFile { name, .. }) => name,
+        other => panic!("{g}: {other:?}"),
     };
-    let old = Some(Hash::Sha1(
-        "4bb89a97a66f350bc9f73b3ca8509632682aea2e".into(),
-    ));
-    let new = Some(Hash::Sha1(
-        "02937d122c86ce73319ef9975b58896fc1b491d1".into(),
-    ));
     for g in ["1.7", "1.7.10", "1.8.9", "1.11.2", "1.9-pre4", "13w36a"] {
-        assert_eq!(sha(g), old, "{g}");
+        assert_eq!(name(g), "oli-log4j2-1.7.xml", "{g}");
     }
     for g in ["1.12", "1.12.2", "1.16.5", "1.14.2 Pre-Release 4", "20w14a"] {
-        assert_eq!(sha(g), new, "{g}");
+        assert_eq!(name(g), "oli-log4j2-1.12.xml", "{g}");
     }
     for g in ["1.17", "1.17.1", "1.18", "1.18-rc1", "21w40a"] {
         let fix = log4j_fix(ServerKind::Vanilla, g);

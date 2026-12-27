@@ -13,18 +13,17 @@ use uuid::Uuid;
 
 use crate::config::{ENOUGH, Properties};
 use crate::files::handles::{Identity, identity, is_link, move_new};
-use crate::http::{Artifact, long_path};
+use crate::http::long_path;
 use crate::install::{
-    InstallWarning, Log4jFix, Meter, Progress, Step, TILE_COLORS, Tools, log4j_fix,
-    may_have_log4j_hole, relative,
+    InstallWarning, Meter, Progress, Step, TILE_COLORS, Tools, may_have_log4j_hole, relative,
 };
 use crate::java::{JavaNeed, probe, resolve};
 use crate::model::{ArclightLoader, JavaChoice, LaunchSpec, Server, ServerConfig, ServerKind};
 use crate::paths::{Paths, simplified};
 use crate::run::can_start_in;
 use crate::store::{
-    MAX_CONFIG, Relation, SERVER_FILE, Store, check_not_ours, config_bytes, find_related, stage,
-    write_atomic_if,
+    MAX_CONFIG, Relation, SERVER_FILE, Store, check_not_ours, config_bytes, find_related,
+    read_up_to, stage, write_atomic_if,
 };
 use crate::{CoreCtx, Error, Result};
 
@@ -210,7 +209,7 @@ pub(crate) async fn import_from(
         tx: &tx,
         cancel: &cancel,
     };
-    import.run(log4j_fix(req.kind, &req.game)).await
+    import.run().await
 }
 
 struct Import<'a> {
@@ -224,16 +223,14 @@ struct Import<'a> {
 struct Ready {
     dir: PathBuf,
     java_major: u32,
-    /// The file against the hole in Log4j, if the folder lacks it.
-    log4j: Option<(String, Vec<u8>)>,
 }
 
 impl Import<'_> {
-    async fn run(&self, fix: Option<Log4jFix>) -> Result<Server> {
+    async fn run(&self) -> Result<Server> {
         self.wanted()?;
         let ready = self
             .cancel
-            .run_until_cancelled(self.prepare(fix))
+            .run_until_cancelled(self.prepare())
             .await
             .unwrap_or(Err(Error::Cancelled))?;
         self.send(Progress::Step(Step::Finish));
@@ -244,7 +241,7 @@ impl Import<'_> {
 
     /// Checks the folder and gets what has to be downloaded. Nothing of the
     /// folder is written.
-    async fn prepare(&self, fix: Option<Log4jFix>) -> Result<Ready> {
+    async fn prepare(&self) -> Result<Ready> {
         self.tools.paths.present()?;
         let dir = folder(&self.req.dir)?;
         // Nothing is prepared for another folder than the user was asked about.
@@ -256,23 +253,11 @@ impl Import<'_> {
         if may_have_log4j_hole(self.req.kind, &self.req.game) {
             self.send(Progress::Warning(InstallWarning::OldLog4j));
         }
-        let missing = match fix {
-            Some(Log4jFix::ConfigFile { artifact }) => missing(&dir, artifact)?,
-            _ => None,
-        };
 
         self.send(Progress::Step(Step::Java));
         let java_major = self.java_major(&dir, &launch).await?;
         self.get_java(java_major).await?;
-        let log4j = match missing {
-            Some(artifact) => Some(self.download(&artifact).await?),
-            None => None,
-        };
-        Ok(Ready {
-            dir,
-            java_major,
-            log4j,
-        })
+        Ok(Ready { dir, java_major })
     }
 
     /// Whether the server can be added at `dir`, as the folder is now. Returns
@@ -365,29 +350,10 @@ impl Import<'_> {
         Ok(())
     }
 
-    /// The name and the bytes of a file, downloaded away from the folder it is
-    /// for.
-    async fn download(&self, artifact: &Artifact) -> Result<(String, Vec<u8>)> {
-        let tmp = &self.tools.paths.tmp;
-        std::fs::create_dir_all(tmp).map_err(|source| failed(tmp, source))?;
-        let scratch = tempfile::tempdir_in(tmp).map_err(|source| failed(tmp, source))?;
-        let file = scratch.path().join(&artifact.file_name);
-        self.tools
-            .http
-            .download(artifact, &file, &|_, _| {}, self.cancel)
-            .await?;
-        let bytes = std::fs::read(&file).map_err(|source| failed(&file, source))?;
-        Ok((artifact.file_name.clone(), bytes))
-    }
-
     /// Writes what the server needs and lists it, which is the last. Whatever
     /// goes wrong takes what was written back.
     fn write(&self, ready: Ready) -> Result<Server> {
-        let Ready {
-            dir,
-            java_major,
-            log4j,
-        } = ready;
+        let Ready { dir, java_major } = ready;
         let store = &self.tools.store;
         // Until the server is listed, no other import and no `relist` writes.
         let _listing = store.listing();
@@ -423,7 +389,6 @@ impl Import<'_> {
             settings_ready: entries >= ENOUGH,
         };
         let writes = Writes {
-            log4j,
             eula: eula.into_yes(),
             broken,
             config: config_bytes(&dir.join(SERVER_FILE), &config)?,
@@ -443,8 +408,6 @@ impl Import<'_> {
 /// What an import writes into a folder, all of it made before the first is
 /// written.
 struct Writes {
-    /// The name and the bytes of the file against the hole in Log4j.
-    log4j: Option<(String, Vec<u8>)>,
     eula: Option<EulaWrite>,
     /// The bytes of a broken `server.json` to set aside.
     broken: Option<Vec<u8>>,
@@ -456,9 +419,6 @@ struct Writes {
 fn write_into(dir: &Path, seen: &Seen, writes: Writes) -> Result<Changes> {
     seen.same_folder(dir)?;
     let mut changes = Changes::default();
-    if let Some((name, bytes)) = writes.log4j {
-        changes.create(dir.join(name), bytes)?;
-    }
     if let Some(eula) = writes.eula {
         changes.eula(dir, eula)?;
     }
@@ -661,31 +621,6 @@ enum EulaWrite {
     Replace { before: Vec<u8>, after: Vec<u8> },
 }
 
-/// The artifact, if the folder has no file of its name. One that is there and is
-/// something else is in the way.
-fn missing(dir: &Path, artifact: Artifact) -> Result<Option<Artifact>> {
-    let name = || artifact.file_name.clone();
-    let file = dir.join(&artifact.file_name);
-    match std::fs::symlink_metadata(&file) {
-        Ok(found) if is_link(&found) => Err(Error::Link { name: name() }),
-        Ok(_) => {
-            let same = match &artifact.hash {
-                Some(hash) => std::fs::File::open(&file)
-                    .and_then(|file| hash.matches(file))
-                    .map_err(|source| failed(&file, source))?,
-                None => true,
-            };
-            if same {
-                Ok(None)
-            } else {
-                Err(Error::Exists { name: name() })
-            }
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Some(artifact)),
-        Err(source) => Err(failed(&file, source)),
-    }
-}
-
 /// One thing that was done to the folder.
 enum Change {
     Created {
@@ -817,10 +752,11 @@ impl Drop for Changes {
 
 /// Fails unless the file still holds `bytes`.
 fn still(file: &Path, bytes: &[u8]) -> Result<()> {
-    match std::fs::read(file) {
+    // No more of it is read than it may hold: it can have grown to any size.
+    match read_up_to(file, bytes.len() as u64) {
         Ok(found) if found == bytes => Ok(()),
-        Ok(_) => Err(Error::ChangedOnDisk(file.to_path_buf())),
-        Err(source) => Err(failed(file, source)),
+        Err(source) if source.kind() != ErrorKind::FileTooLarge => Err(failed(file, source)),
+        _ => Err(Error::ChangedOnDisk(file.to_path_buf())),
     }
 }
 
@@ -839,17 +775,10 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use sha1::{Digest, Sha1};
-    use wiremock::matchers::path;
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
     use super::*;
     use crate::config::InitLimits;
-    use crate::http::{Hash, Http};
+    use crate::http::Http;
     use crate::java::JavaStore;
-    use crate::run::command_line;
-
-    const FIX: &str = "log4j2_112-116.xml";
 
     /// The tools of an app under `root`, which has a Java 8 of Adoptium's. No
     /// version is known to the provider.
@@ -889,77 +818,6 @@ mod tests {
             eula_accepted: true,
             seen: Seen::of(dir).unwrap_or_else(|_| Seen::stand_in(0)),
         }
-    }
-
-    /// Not through `import`, which would take the file from Mojang.
-    #[tokio::test]
-    async fn old_vanilla_gets_the_log4j_fix() {
-        let root = tempfile::tempdir().unwrap();
-        let tools = tools(root.path());
-        let server = MockServer::start().await;
-        Mock::given(path("/fix.xml"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("<fix/>"))
-            .mount(&server)
-            .await;
-        let hash: String = Sha1::digest("<fix/>")
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let fix = Log4jFix::ConfigFile {
-            artifact: Artifact {
-                url: format!("{}/fix.xml", server.uri()),
-                file_name: FIX.to_string(),
-                hash: Some(Hash::Sha1(hash)),
-                size: None,
-            },
-        };
-        let dir = root.path().join("server");
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::write(dir.join("server.jar"), "").unwrap();
-        std::fs::write(dir.join(EULA_FILE), "eula=true\n").unwrap();
-        let req = ImportRequest {
-            eula_accepted: false,
-            ..request(&dir, "server.jar")
-        };
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let cancel = CancellationToken::new();
-        let import = Import {
-            tools: &tools,
-            req: &req,
-            tx: &tx,
-            cancel: &cancel,
-        };
-        let add = || import.run(Some(fix.clone()));
-
-        // Something else by that name is in the way, and stays.
-        std::fs::write(dir.join(FIX), "<mine/>").unwrap();
-        let refused = add().await;
-        assert!(matches!(refused, Err(Error::Exists { .. })), "{refused:?}");
-        assert_eq!(std::fs::read(dir.join(FIX)).unwrap(), b"<mine/>");
-        std::fs::remove_file(dir.join(FIX)).unwrap();
-
-        // What is written for a server that cannot be listed is taken back.
-        let list = tools.paths.state.join("servers.json");
-        std::fs::create_dir(&list).unwrap();
-        assert!(add().await.is_err());
-        assert!(!dir.join(FIX).exists());
-        assert!(!dir.join(SERVER_FILE).exists());
-        std::fs::remove_dir(&list).unwrap();
-
-        let added = add().await.unwrap();
-
-        assert_eq!(std::fs::read(dir.join(FIX)).unwrap(), b"<fix/>");
-        assert_eq!(added.config.java_major, 8);
-        let line = command_line(&added.config, None).unwrap();
-        let option = format!("-Dlog4j.configurationFile={FIX}");
-        assert!(line.contains(&option), "{line:?}");
-
-        // One that is there already is not downloaded again.
-        tools.store.forget(&added.config.id).unwrap();
-        std::fs::remove_file(dir.join(SERVER_FILE)).unwrap();
-        let asked = server.received_requests().await.unwrap().len();
-        add().await.unwrap();
-        assert_eq!(server.received_requests().await.unwrap().len(), asked);
     }
 
     /// Mojang has no such version.
@@ -1074,7 +932,7 @@ mod tests {
                 tx: &tx,
                 cancel: &cancel,
             };
-            let ready = import.prepare(None).await.unwrap();
+            let ready = import.prepare().await.unwrap();
 
             match case {
                 "replaced" => {
@@ -1161,7 +1019,7 @@ mod tests {
             tx: &tx,
             cancel: &cancel,
         };
-        let ready = import.prepare(None).await.unwrap();
+        let ready = import.prepare().await.unwrap();
         tools.store.save_settings(&tools.store.settings()).unwrap();
         let settings = tools.paths.state.join("settings.json");
 
@@ -1199,8 +1057,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let tools = tools(root.path());
             let dir = simplified(std::fs::canonicalize(root.path()).unwrap()).join("server");
-            // Accepted already, and vanilla of this request needs no file for
-            // Log4j: the broken `server.json` is what is touched first.
+            // Accepted already: the broken `server.json` is what is touched first.
             let make = |dir: &Path| {
                 server_folder(dir);
                 std::fs::write(dir.join(EULA_FILE), "eula=true\n").unwrap();
@@ -1216,7 +1073,7 @@ mod tests {
                 tx: &tx,
                 cancel: &cancel,
             };
-            let ready = import.prepare(None).await.unwrap();
+            let ready = import.prepare().await.unwrap();
 
             let reads = std::rc::Rc::new(std::cell::Cell::new(0));
             let (count, chosen) = (reads.clone(), dir.clone());
@@ -1269,10 +1126,7 @@ mod tests {
             tx: &tx,
             cancel: &cancel,
         };
-        let mut ready = import.prepare(None).await.unwrap();
-        if earlier_writes {
-            ready.log4j = Some((FIX.to_string(), b"<fix/>".to_vec()));
-        }
+        let ready = import.prepare().await.unwrap();
         let config = ServerConfig {
             schema: 1,
             id: "repaired".to_string(),
@@ -1340,7 +1194,7 @@ mod tests {
             tx: &tx,
             cancel: &cancel,
         };
-        let ready = import.prepare(None).await.unwrap();
+        let ready = import.prepare().await.unwrap();
         let blocked = |done: bool| {
             assert!(!done, "did not wait");
         };

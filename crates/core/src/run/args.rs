@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::install::{Log4jFix, log4j_fix, relative};
+use crate::install::{log4j_option, relative};
 use crate::model::{LaunchSpec, ServerConfig};
 use crate::provider::bad_answer;
 use crate::{Error, Result};
@@ -28,25 +28,20 @@ const FIXED: [&str; 8] = [
 pub fn command_line(cfg: &ServerConfig, agent: Option<&str>) -> Result<Vec<String>> {
     let memory = cfg.memory_mb;
     let memory = [format!("-Xms{memory}M"), format!("-Xmx{memory}M")];
-    let mut launch = launch_args(&cfg.launch)?;
     // Argument files before the one with the program, such as Forge's
     // `user_jvm_args.txt`, may name a memory of their own: ours comes after them,
     // so that it counts. So do all the other options that are set in this app, on
-    // purpose. A jar is started from two words, which stay together.
-    let first = match &cfg.launch {
-        LaunchSpec::ArgFiles { files } => files.len().saturating_sub(1),
-        LaunchSpec::Jar { .. } => 0,
-    };
-    let program = launch.split_off(first);
-    let mut line = if first == 0 {
+    // purpose.
+    let (before, program) = launch_args(&cfg.launch)?;
+    let mut line = if before.is_empty() {
         memory.to_vec()
     } else {
         Vec::new()
     };
-    line.extend(base_options(cfg));
+    line.extend(base_options());
     line.extend(agent.map(String::from));
-    if first > 0 {
-        line.append(&mut launch);
+    if !before.is_empty() {
+        line.extend(before);
         line.extend(memory);
     }
     let own = split_args(&cfg.jvm_args)?;
@@ -54,34 +49,31 @@ pub fn command_line(cfg: &ServerConfig, agent: Option<&str>) -> Result<Vec<Strin
         relative(file, SOURCE)?;
     }
     line.extend(own);
+    // After all that could say otherwise.
+    line.extend(log4j_option(cfg));
     line.extend(program);
     line.push("nogui".to_string());
     Ok(line)
 }
 
-/// What Java is told about the server itself, whatever the run is for: UTF-8, a
-/// console that is a pipe and what closes the hole in an old Log4j.
-pub(crate) fn base_options(cfg: &ServerConfig) -> Vec<String> {
-    let mut options = FIXED.map(String::from).to_vec();
-    match log4j_fix(cfg.kind, &cfg.game) {
-        Some(Log4jFix::ConfigFile { artifact }) => {
-            let name = artifact.file_name;
-            options.push(format!("-Dlog4j.configurationFile={name}"));
-        }
-        Some(Log4jFix::Flag) => options.push("-Dlog4j2.formatMsgNoLookups=true".to_string()),
-        None => {}
-    }
-    options
+/// What Java is told whatever server it runs: UTF-8, and a console that is a pipe.
+pub(crate) fn base_options() -> impl Iterator<Item = String> {
+    FIXED.into_iter().map(String::from)
 }
 
-/// What starts the server: its jar or its argument files.
-pub(crate) fn launch_args(launch: &LaunchSpec) -> Result<Vec<String>> {
+/// What starts the server: its jar or its argument files. The first part is the files
+/// before the one with the program, the second the program. Options go between them.
+pub(crate) fn launch_args(launch: &LaunchSpec) -> Result<(Vec<String>, Vec<String>)> {
     match launch {
-        LaunchSpec::Jar { file } => Ok(vec!["-jar".to_string(), launch_file(file)?]),
-        LaunchSpec::ArgFiles { files } => files
-            .iter()
-            .map(|file| Ok(format!("@{}", launch_file(file)?)))
-            .collect(),
+        LaunchSpec::Jar { file } => Ok((Vec::new(), vec!["-jar".to_string(), launch_file(file)?])),
+        LaunchSpec::ArgFiles { files } => {
+            let mut files = files
+                .iter()
+                .map(|file| Ok(format!("@{}", launch_file(file)?)))
+                .collect::<Result<Vec<_>>>()?;
+            let program = files.split_off(files.len().saturating_sub(1));
+            Ok((files, program))
+        }
     }
 }
 
