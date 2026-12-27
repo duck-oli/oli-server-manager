@@ -615,10 +615,12 @@ impl AppModel {
                 // Asked now: the page may not have heard of the end yet.
                 let over = model.backend.run_of(&of) != run;
                 let line = model.command_line_mut(&of);
-                if over {
-                    line.given_back();
-                } else {
-                    line.answered(answer.map_err(|error| explain_command(&error)));
+                match answer {
+                    // Why a run that is over refused says nothing of the next one.
+                    Err(_) if over => line.given_back(),
+                    // What was accepted was sent, also if its run is over by now:
+                    // left in the field, a `stop` would go to the next one.
+                    answer => line.answered(answer.map_err(|error| explain_command(&error))),
                 }
                 cx.notify();
             });

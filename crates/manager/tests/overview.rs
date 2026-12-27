@@ -1195,7 +1195,7 @@ fn a_command_goes_to_the_run_it_was_typed_for(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn an_answer_about_an_earlier_run_only_gives_the_field_back(cx: &mut TestAppContext) {
+fn a_refusal_about_an_earlier_run_only_gives_the_field_back(cx: &mut TestAppContext) {
     let run = mockup(cx);
     run.backend.hold_sends();
     run.click(cx, INPUT);
@@ -1221,18 +1221,60 @@ fn an_answer_about_an_earlier_run_only_gives_the_field_back(cx: &mut TestAppCont
     assert!(!run.shows(cx, NOT_READ));
     run.set_state(cx, OAK, running());
 
-    // Accepted by the run before: the text stays, and is not one of before.
+    // Accepted by the run before: it was sent, whatever became of the run.
     run.press(cx, "enter");
     run.backend.begin_run(OAK);
     run.set_state(cx, OAK, running());
     run.backend.answer_send(OAK, Ok(()));
     cx.run_until_parked();
-    assert_eq!(run.value(cx), "one");
+    assert_eq!(run.value(cx), "");
     run.press(cx, "up");
     assert_eq!(run.value(cx), "one");
-    run.press(cx, "end");
-    run.type_text(cx, "!");
-    assert_eq!(run.value(cx), "one!", "the field is the user's again");
+}
+
+#[gpui_kit::test]
+fn a_stop_typed_by_hand_is_not_left_for_the_next_run(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    run.backend.hold_sends();
+    run.click(cx, INPUT);
+    run.type_text(cx, "stop");
+    run.press(cx, "enter");
+    // The server has ended before the answer is there.
+    run.set_state(cx, OAK, RunState::Stopped);
+    run.backend.answer_send(OAK, Ok(()));
+    cx.run_until_parked();
+    assert_eq!(run.value(cx), "");
+
+    run.set_state(cx, OAK, running());
+    run.click(cx, INPUT);
+    run.press(cx, "enter");
+    assert_eq!(run.sent(), ["stop"], "Enter sends nothing to the next run");
+    run.press(cx, "up");
+    assert_eq!(run.value(cx), "stop");
+}
+
+#[gpui_kit::test]
+fn an_answer_about_an_earlier_run_counts_for_its_server_from_elsewhere(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    run.set_state(cx, LAB, running());
+    run.backend.hold_sends();
+    for (answer, left) in [
+        (Ok(()), ""),
+        (Err(Error::CommandsWaiting("a".into())), "one"),
+    ] {
+        run.click(cx, INPUT);
+        run.type_text(cx, "one");
+        run.press(cx, "enter");
+        run.click(cx, "모드 실험실, 켜짐");
+        run.backend.begin_run(OAK);
+        run.set_state(cx, OAK, running());
+        run.backend.answer_send(OAK, answer);
+        cx.run_until_parked();
+        assert_eq!(run.value(cx), "", "nothing of another server");
+        run.click(cx, "참나무 마을, 켜짐");
+        assert_eq!(run.value(cx), left);
+        assert!(!run.shows(cx, NOT_READ));
+    }
 }
 
 #[gpui_kit::test]

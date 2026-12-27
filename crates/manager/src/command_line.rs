@@ -79,8 +79,8 @@ impl CommandLine {
         waits
     }
 
-    /// The run the command was for is over, so its answer says nothing: the
-    /// field is the user's again, with the text in it.
+    /// Refused by a run that is over, so the reason is of no use: the field is
+    /// the user's again, with the text in it.
     pub(crate) fn given_back(&mut self) {
         self.waiting = None;
     }
