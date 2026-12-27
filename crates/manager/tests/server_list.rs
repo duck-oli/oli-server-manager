@@ -1987,6 +1987,7 @@ fn the_mark_is_on_the_folder_that_hides_the_chosen_server(cx: &mut TestAppContex
     cx.run_until_parked();
     assert!(run.has_id(cx, "folder-g-mark"));
     assert!(!run.has_id(cx, "server-a-mark"));
+    assert_eq!(run.bounds(cx, "folder-g-mark").left(), px(0.));
     let of = run.node(cx, "지난 시즌 폴더, 서버 2개, 켜짐 0");
     assert_eq!(of["description"], "고른 서버");
 
@@ -1994,6 +1995,10 @@ fn the_mark_is_on_the_folder_that_hides_the_chosen_server(cx: &mut TestAppContex
     run.click_id(cx, "folder-g");
     assert!(run.has_id(cx, "server-c-mark"));
     assert!(!run.has_id(cx, "folder-g-mark"));
+    // At the window's edge in a folder too, and the tile in the middle.
+    assert_eq!(run.bounds(cx, "server-c-mark").left(), px(0.));
+    assert_eq!(run.bounds(cx, "server-c").center().x, px(32.));
+    assert_eq!(run.bounds(cx, "server-a").center().x, px(32.));
 
     // A page of no server has no chosen one.
     run.click(cx, "홈");

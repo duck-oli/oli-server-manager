@@ -488,32 +488,47 @@ impl Shell {
 
     /// The servers that are being made come after those that are listed, which
     /// is where they will be. They are not dragged.
-    fn made(&self, cx: &App) -> Vec<AnyElement> {
-        let model = self.model.read(cx);
-        model
+    fn made(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let jobs: Vec<_> = self
+            .model
+            .read(cx)
             .making()
+            .map(|job| (job.id, job.title.clone()))
+            .collect();
+        jobs.into_iter()
             .enumerate()
-            .map(|(ix, job)| {
+            .map(|(ix, (id, title))| {
+                let key = format!("job-{id}");
+                let focus = self.focus_of(&key, cx);
+                let model = self.model.read(cx);
                 let color = (model.servers().len() + ix) % color::SERVER_TILES.len();
-                let doing = if model.add_form().read(cx).adds_folder(job.id) {
+                let doing = if model.add_form().read(cx).adds_folder(id) {
                     "추가하는 중"
                 } else {
                     "만드는 중"
                 };
-                let chosen = model.watching().is_some_and(|other| other.id == job.id);
-                let (model, id) = (self.model.clone(), job.id);
-                server_tile(
-                    format!("job-{id}"),
-                    job.title.chars().take(1).collect::<String>(),
+                let chosen = model.watching().is_some_and(|job| job.id == id);
+                let watched = self.model.clone();
+                let tile = server_tile(
+                    key.clone(),
+                    title.chars().take(1).collect::<String>(),
                     color::SERVER_TILES[color],
                     Dot::Wait,
                     chosen,
-                    format!("{}, {doing}", job.title),
+                    format!("{title}, {doing}"),
                 )
+                .track_focus(&focus)
                 .on_click(move |_, _, cx| {
-                    model.update(cx, |model, cx| model.watch_job(id, cx));
-                })
-                .into_any_element()
+                    watched.update(cx, |model, cx| model.watch_job(id, cx));
+                });
+                let drawn = self.rail.drawn.clone();
+                div()
+                    .flex_none()
+                    .on_prepaint(move |bounds, _, _| {
+                        drawn.borrow_mut().rows.insert(key.clone(), bounds);
+                    })
+                    .child(tile)
+                    .into_any_element()
             })
             .collect()
     }

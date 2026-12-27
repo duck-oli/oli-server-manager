@@ -356,8 +356,7 @@ impl HomePage {
         }
         self.demo_applied = true;
         match demo {
-            // The row or the tile opens its menu itself.
-            // The row of servers shows these itself.
+            // The row, the tile or the row of servers shows these itself.
             HomeDemo::Menu
             | HomeDemo::RailMenu
             | HomeDemo::RailRename
