@@ -579,7 +579,8 @@ async fn only_one_tidying_of_all_servers_goes_on_at_a_time() {
         world.backups.auto("x", EVERY),
         world.backups.auto("y", EVERY)
     );
-    (x.unwrap(), y.unwrap());
+    x.unwrap();
+    y.unwrap();
     assert_eq!(most.load(Ordering::SeqCst), 1);
     assert_eq!(world.count(&["a", "b"]).await, 2);
 }
