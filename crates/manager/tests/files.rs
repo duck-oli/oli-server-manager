@@ -1882,6 +1882,30 @@ fn a_yes_to_deleting_for_good_is_not_used_on_another_file(cx: &mut TestAppContex
     assert!(run.shows(cx, "eula.txt이(가) 그사이 바뀌어 그만두었습니다"));
 }
 
+/// Whatever takes the user to another server, its page shows its own files, and what
+/// was typed is there again at its own server.
+#[gpui_kit::test]
+fn an_editor_is_never_shown_under_another_server(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.click(cx, "server.properties");
+    run.type_text(cx, "#kept\n");
+    let choose = |cx: &mut TestAppContext, id: &str| {
+        run.model.update(cx, |model, cx| {
+            model.set_edited(false);
+            model.select(id, cx);
+        });
+        cx.run_until_parked();
+    };
+    choose(cx, "build");
+    assert!(!run.has(cx, "파일 닫기"));
+    assert!(!run.shows(cx, "저장하지 않음"));
+    assert_eq!(run.location(cx), "건축 서버");
+    choose(cx, OAK);
+    assert!(run.editor(cx).starts_with("#kept\n"));
+    run.click(cx, "현황");
+    assert!(run.shows(cx, "저장하지 않은 내용이 있습니다"));
+}
+
 // A card in the place of the page
 
 #[gpui_kit::test]

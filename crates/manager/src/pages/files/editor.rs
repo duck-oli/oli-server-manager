@@ -65,6 +65,11 @@ impl Open {
         !self.dirty && !self.changed && !self.busy()
     }
 
+    /// Whether it is a file of this server.
+    pub(super) fn is_of(&self, server: Option<&str>) -> bool {
+        server == Some(self.server.as_str())
+    }
+
     /// Whether something is being written or read for it.
     fn busy(&self) -> bool {
         self.writing || self.reading
@@ -389,7 +394,8 @@ impl FilesPage {
 
     /// The open file, if it is still the one of `number`.
     fn still_open(&mut self, number: u64) -> Option<&mut Open> {
-        self.open.as_mut().filter(|open| open.number == number)
+        let mut all = self.open.iter_mut().chain(&mut self.kept);
+        all.find(|open| open.number == number)
     }
 
     fn ask_about_syntax(

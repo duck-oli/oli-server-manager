@@ -124,6 +124,8 @@ pub struct FilesPage {
     rename: Option<Rename>,
     search: Option<Search>,
     open: Option<Open>,
+    /// Files with text that is not clean, of servers that are not shown.
+    kept: Vec<editor::Open>,
     /// Number of the latest file that was asked to be opened.
     opening: u64,
     /// Whether the page was in front and the window seen, at the last look.
@@ -173,6 +175,7 @@ impl FilesPage {
             rename: None,
             search: None,
             open: None,
+            kept: Vec::new(),
             opening: 0,
             seen: false,
             importing: false,
@@ -229,12 +232,17 @@ impl FilesPage {
             }
         }
 
-        // Text that is not clean stays, whatever became of its server.
-        let held = self.open.as_ref().is_some_and(|open| !open.clean());
-        let other = id != self.server && !held;
+        let other = id != self.server;
         if other && id.is_some() {
+            // Text that is not clean stays, whatever became of its server, but is
+            // shown only under that one.
+            if let Some(open) = self.open.take_if(|open| !open.clean()) {
+                self.kept.push(open);
+            }
             self.server = id.clone();
             self.forget_folder();
+            let back = self.kept.iter().position(|open| open.is_of(id.as_deref()));
+            self.open = back.map(|at| self.kept.remove(at));
             self.tell_edited(cx);
         }
         let same = id == self.server;

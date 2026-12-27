@@ -81,6 +81,10 @@ impl Page {
 enum Leave {
     Open(Page),
     Select(String),
+    /// The overview of this server.
+    Show(String),
+    /// How this job is getting on.
+    Watch(u64),
     Close,
     Quit,
 }
@@ -815,6 +819,12 @@ impl AppModel {
         match leave {
             Leave::Open(page) => self.open(page, cx),
             Leave::Select(id) => self.select(&id, cx),
+            Leave::Show(id) => self.show(&id, cx),
+            Leave::Watch(id) => {
+                self.watch_job(id, cx);
+                // It can have ended while the user was asked.
+                self.show_arrived(cx);
+            }
             Leave::Close => self.close_requested(window, cx),
             Leave::Quit => self.quit_from_tray(cx),
         }
@@ -855,6 +865,16 @@ impl AppModel {
         cx.notify();
     }
 
+    /// Chooses a server and opens its overview, in one step.
+    pub fn show(&mut self, id: &str, cx: &mut Context<Self>) {
+        let moves = self.selected.as_deref() != Some(id) || self.page != Page::Overview;
+        if moves && self.hold_back(Leave::Show(id.to_string()), cx) {
+            return;
+        }
+        self.select(id, cx);
+        self.open(Page::Overview, cx);
+    }
+
     /// Opens where the chosen server's Java is set, on the settings page.
     pub fn open_run_settings(&mut self, cx: &mut Context<Self>) {
         self.run_settings += 1;
@@ -879,6 +899,9 @@ impl AppModel {
 
     /// Shows how a server that is being made is getting on.
     pub fn watch_job(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.page != Page::AddServer && self.hold_back(Leave::Watch(id), cx) {
+            return;
+        }
         self.page = Page::AddServer;
         self.watching = Some(id);
         cx.notify();
@@ -1477,6 +1500,10 @@ impl AppModel {
             .filter(|job| matches!(job.state, JobState::Done))
             .map(|job| job.id);
         self.arrived.extend(done);
+        self.show_arrived(cx);
+    }
+
+    fn show_arrived(&mut self, cx: &mut Context<Self>) {
         let Some(job) = self.watching() else {
             return;
         };
@@ -1486,8 +1513,7 @@ impl AppModel {
             .filter(|server| self.servers.iter().any(|item| item.id == *server));
         if let (JobState::Done, true, Some(server)) = (&job.state, job.warnings.is_empty(), listed)
         {
-            self.select(&server, cx);
-            self.page = Page::Overview;
+            self.show(&server, cx);
         }
     }
 

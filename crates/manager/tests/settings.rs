@@ -17,6 +17,8 @@ use gpui_kit::{
 use mcsm_core::{
     Error,
     config::{Change, Value},
+    install::Step,
+    jobs::{JobState, JobView},
     model::{JavaChoice, JavaVendor, ServerKind},
     run::RunState,
     store::{CloseBehavior, Pace},
@@ -1788,6 +1790,72 @@ fn the_end_of_a_removal_changes_only_its_server(cx: &mut TestAppContext) {
     // Leaving still asks.
     run.click(cx, "현황");
     assert!(run.shows(cx, "저장하지 않은 항목이 1개 있습니다"));
+}
+
+/// A server that is being made, which becomes the one of `server`.
+fn making(id: u64, state: JobState, server: &str) -> JobView {
+    let server_id = matches!(state, JobState::Done).then(|| server.to_string());
+    JobView {
+        id,
+        title: "겨울 서버".to_string(),
+        step: Step::Download,
+        done: 1,
+        total: Some(2),
+        state,
+        server_id,
+        warnings: Vec::new(),
+    }
+}
+
+fn set_jobs(run: &Run, cx: &mut TestAppContext, jobs: Vec<JobView>) {
+    run.backend.set_jobs(jobs);
+    cx.run_until_parked();
+}
+
+// Leaving for a server that is being made
+
+#[gpui_kit::test]
+fn watching_a_job_asks_about_what_is_not_saved(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    set_jobs(&run, cx, vec![making(7, JobState::Active, "")]);
+    run.click(cx, "게임");
+    run.fill(cx, "최대 인원", "77");
+    run.click(cx, "겨울 서버, 만드는 중");
+    assert_eq!(run.page(cx), Page::Settings);
+    assert!(run.shows(cx, "저장하지 않은 항목이 1개 있습니다"));
+    run.answer(cx, "계속 고치기");
+    assert_eq!(run.page(cx), Page::Settings);
+    assert_eq!(run.value(cx, "최대 인원"), "77");
+
+    run.click(cx, "겨울 서버, 만드는 중");
+    run.answer(cx, "저장");
+    assert_eq!(run.page(cx), Page::AddServer);
+    assert!(run.text_of(OAK, PROPERTIES).contains("max-players=77"));
+}
+
+/// The job ends while the question is open: nothing moves before the answer, and
+/// after it the user is where the end leads to.
+#[gpui_kit::test]
+fn a_job_that_ends_during_the_question_changes_nothing_before_the_answer(cx: &mut TestAppContext) {
+    for answer in ["계속 고치기", "버리기"] {
+        let run = settings(cx);
+        set_jobs(&run, cx, vec![making(7, JobState::Active, "")]);
+        run.click(cx, "게임");
+        run.fill(cx, "최대 인원", "77");
+        run.click(cx, "겨울 서버, 만드는 중");
+        set_jobs(&run, cx, vec![making(7, JobState::Done, BUILD)]);
+        assert_eq!(run.page(cx), Page::Settings, "{answer}");
+        assert_eq!(run.selected_server(cx), OAK, "{answer}");
+        run.answer(cx, answer);
+        if answer == "계속 고치기" {
+            assert_eq!(run.page(cx), Page::Settings);
+            assert_eq!(run.value(cx, "최대 인원"), "77");
+        } else {
+            assert_eq!(run.page(cx), Page::Overview);
+            assert_eq!(run.selected_server(cx), BUILD);
+        }
+        assert!(!run.text_of(OAK, PROPERTIES).contains("max-players=77"));
+    }
 }
 
 // The warning of the raw view
