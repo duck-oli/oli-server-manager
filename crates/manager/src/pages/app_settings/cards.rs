@@ -39,9 +39,11 @@ const GIB: u64 = 1024 * 1024 * 1024;
 pub(super) struct WithWindows {
     /// `None` until it was read: the switch cannot be used until then.
     on: Option<bool>,
+    /// It is being read, also again: it is not written meanwhile.
+    reading: bool,
     /// It is being written, so it is not read meanwhile: the answer could be of before.
     setting: bool,
-    /// Counts the reads and writes: only the answer to the latest read counts.
+    /// Counts the reads: only the answer to the latest counts.
     asked: u64,
     /// That it cannot be read was said once.
     told: bool,
@@ -174,6 +176,7 @@ impl AppSettingsPage {
         if self.with_windows.setting {
             return;
         }
+        self.with_windows.reading = true;
         self.with_windows.asked += 1;
         let number = self.with_windows.asked;
         let on = self.model.read(cx).backend().starts_with_windows();
@@ -183,6 +186,7 @@ impl AppSettingsPage {
                 if page.with_windows.asked != number {
                     return;
                 }
+                page.with_windows.reading = false;
                 match on {
                     Ok(on) => page.with_windows.on = Some(on),
                     Err(error) => {
@@ -207,12 +211,11 @@ impl AppSettingsPage {
     /// Shows the switch as asked for at once, and puts it back if Windows refuses.
     fn start_with_windows(&mut self, on: bool, cx: &mut Context<Self>) {
         let state = &mut self.with_windows;
-        if state.setting || state.on.is_none() {
+        if state.reading || state.setting || state.on.is_none() {
             return;
         }
         let before = state.on.replace(on);
         state.setting = true;
-        state.asked += 1;
         let model = self.model.clone();
         let set = model.read(cx).backend().set_starts_with_windows(on);
         cx.spawn(async move |page, cx| {
@@ -453,7 +456,7 @@ impl AppSettingsPage {
         let state = &self.with_windows;
         let page = cx.entity().downgrade();
         let with_windows = switch("start-with-windows", WITH_WINDOWS, state.on == Some(true))
-            .disabled(state.on.is_none() || state.setting)
+            .disabled(state.on.is_none() || state.reading || state.setting)
             .on_change(move |on, _, cx| {
                 let _ = page.update(cx, |page, cx| page.start_with_windows(on, cx));
             });
