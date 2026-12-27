@@ -1095,3 +1095,41 @@ fn a_download_that_stays_keeps_the_records_that_say_it_is_ours() {
     assert!(remove(&home.base, all).unwrap());
     assert!(!first.join("java").exists() && !home.base.state.exists());
 }
+
+#[test]
+fn a_rename_of_which_neither_end_is_found_keeps_the_records() {
+    let home = Home::new();
+    let place = home.place("d");
+    let new = place.join(JAVA_FOLDER);
+    home.fill(&home.base.java);
+    let source = Owned::read(&home.base.java).unwrap();
+    std::fs::rename(&home.base.java, &new).unwrap();
+    home.note(&Chosen {
+        moving: Some(Moving {
+            what: Kind::Java,
+            to: Some(place.clone()),
+            target: Owned {
+                path: new.clone(),
+                id: source.id,
+            },
+            source,
+            wrapper: None,
+            leaves: Vec::new(),
+            copy: false,
+        }),
+        ..Chosen::default()
+    });
+    // It is not found where the journal says it went.
+    let aside = place.join("aside");
+    std::fs::rename(&new, &aside).unwrap();
+    let all = Removal {
+        downloads: true,
+        records: true,
+    };
+    assert!(!remove(&home.base, all).unwrap());
+    assert!(file_of(&home.base.app).is_file());
+    // Found again, it goes, and the records with it.
+    std::fs::rename(&aside, &new).unwrap();
+    assert!(remove(&home.base, all).unwrap());
+    assert!(!new.exists() && !home.base.state.exists());
+}

@@ -1343,7 +1343,13 @@ pub fn remove(base: &Paths, what: Removal) -> Result<bool> {
     check_removal_plan(base, &plan)?;
     let app = &base.app;
     let (logs, state) = (app.join("logs"), app.join("state"));
-    let (mut whole, mut downloads_gone) = (true, true);
+    // A move that was cut off, of which neither end is found: where that download
+    // is now is not known.
+    let lost = what.downloads
+        && Chosen::read(app)?.moving.is_some_and(|moving| {
+            !moving.copy && moving.source.verify().is_err() && moving.target.verify().is_err()
+        });
+    let (mut whole, mut downloads_gone) = (!lost, !lost);
     // One by one: what holds one of them does not keep the others.
     for target in plan {
         // The state says which folders are the app's: it stays while a download does.
