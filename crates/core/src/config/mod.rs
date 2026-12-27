@@ -331,9 +331,10 @@ pub fn unpointed(text: &str) -> Option<&str> {
 
 /// Whether `text` says a whole number that a 64-bit float, which a decimal of a
 /// file is, would round.
+/// A trailing point is equivalent to a zero fractional part for this check.
 /// With an exponent it is a decimal by the writer's own choice, and not looked at.
 pub fn rounds(text: &str) -> bool {
-    let Some(number) = unpointed(text) else {
+    let Some(number) = unpointed(text).or_else(|| text.strip_suffix('.')) else {
         return false;
     };
     let digits = number.strip_prefix(['+', '-']).unwrap_or(number);
@@ -1029,6 +1030,15 @@ fn rewrite<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounds_whole_numbers_with_a_trailing_point() {
+        assert!(rounds("9007199254740993."));
+        assert!(rounds("-9007199254740993."));
+        assert!(!rounds("9007199254740992."));
+        assert!(!rounds("5."));
+        assert!(!rounds("9007199254740993.e0"));
+    }
 
     #[test]
     fn file_that_keeps_changing_is_not_overwritten() {

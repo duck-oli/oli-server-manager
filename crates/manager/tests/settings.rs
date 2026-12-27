@@ -3053,12 +3053,12 @@ fn a_decimal_draft_has_no_place_in_a_toml_entry_that_holds_a_whole_number_now(
 #[gpui_kit::test]
 fn a_save_that_finds_a_whole_number_sends_no_decimal(cx: &mut TestAppContext) {
     let run = fml(cx, "n = 1.0\n");
-    run.fill(cx, "n", "5.5");
+    run.fill(cx, "n", "5.");
     run.backend.put_file(OAK, FML, "n = 1\n");
     run.click(cx, "저장");
 
     assert_eq!(run.saves(OAK), []);
-    assert_eq!(run.value(cx, "n"), "5.5");
+    assert_eq!(run.value(cx, "n"), "5.");
     assert!(run.shows(cx, WHOLE), "{:?}", run.names(cx));
     assert!(run.shows(cx, UNSAVABLE_ONE), "{:?}", run.names(cx));
     assert!(!run.shows(cx, "저장했습니다"));
@@ -3126,6 +3126,26 @@ fn the_same_number_in_a_yaml_file(cx: &mut TestAppContext) {
     assert_eq!(run.value(cx, "rate"), TOO_EXACT);
     assert!(run.shows(cx, TOO_LARGE), "{:?}", run.names(cx));
     assert!(run.shows(cx, &count(1)), "{:?}", run.names(cx));
+}
+
+#[gpui_kit::test]
+fn a_trailing_point_draft_that_would_round_is_not_written_in_yaml(cx: &mut TestAppContext) {
+    let backend = stopped_demo();
+    backend.put_file(OAK, GLOBAL, "rate: 1.5\n");
+    let run = launch(cx, backend);
+    run.click(cx, "설정");
+    run.click(cx, "Paper 전체");
+    let typed = format!("{TOO_EXACT}.");
+    run.fill(cx, "rate", &typed);
+    run.click(cx, "저장");
+
+    assert_eq!(run.text_of(OAK, GLOBAL), "rate: 1.5\n");
+    assert_eq!(run.value(cx, "rate"), typed);
+    assert!(run.shows(cx, TOO_LARGE), "{:?}", run.names(cx));
+
+    run.fill(cx, "rate", "5.");
+    run.click(cx, "저장");
+    assert_eq!(run.text_of(OAK, GLOBAL), "rate: 5.\n");
 }
 
 #[gpui_kit::test]

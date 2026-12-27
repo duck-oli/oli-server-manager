@@ -554,6 +554,7 @@ fn a_decimal_takes_no_whole_number_it_would_round() {
             Value::Int(-9007199254740993),
             float("9007199254740993"),
             float("9007199254740993.0"),
+            float("9007199254740993."),
             float("99999999999999999999"),
         ] {
             let refused = d.set(&p(["a"]), value.clone());
@@ -568,6 +569,18 @@ fn a_decimal_takes_no_whole_number_it_would_round() {
         // With an exponent it is a decimal by the writer's own choice.
         d.set(&p(["a"]), float("9007199254740993e0")).unwrap();
     }
+}
+
+#[test]
+fn a_trailing_point_is_valid_only_in_yaml() {
+    let mut yaml = yaml("a: 1.5\n");
+    yaml.set(&p(["a"]), float("5.")).unwrap();
+    assert_eq!(yaml.text(), "a: 5.\n");
+
+    let mut toml = toml("a = 1.5\n");
+    let result = toml.set(&p(["a"]), float("5."));
+    assert!(matches!(result, Err(Error::BadValue { .. })), "{result:?}");
+    assert_eq!(toml.text(), "a = 1.5\n");
 }
 
 #[test]
