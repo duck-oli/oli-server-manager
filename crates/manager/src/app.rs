@@ -1355,8 +1355,10 @@ impl AppModel {
         self.leave(cx);
     }
 
+    /// Whether all that the user changed of the settings and the schedules is on
+    /// the disk.
     fn written(&self) -> bool {
-        self.unsaved.is_empty() && self.changes.is_empty()
+        self.unsaved.is_empty() && self.changes.is_empty() && !self.schedules_unsaved()
     }
 
     /// Ends the app, once that is decided, unless something has come up since

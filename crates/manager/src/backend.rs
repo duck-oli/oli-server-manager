@@ -201,14 +201,7 @@ pub enum Template {
 pub(crate) fn apply_schedule_change(plans: &mut Plans, change: ScheduleChange) -> Result<()> {
     match change {
         ScheduleChange::Add(template) => {
-            let mut n = 1u64;
-            let id = loop {
-                let candidate = format!("schedule-{n}");
-                if !plans.schedules.iter().any(|one| one.id == candidate) {
-                    break candidate;
-                }
-                n += 1;
-            };
+            let id = Schedule::new_id();
             let schedule = match template {
                 Template::DailyRestart => Schedule {
                     id,
@@ -2853,6 +2846,21 @@ mod tests {
         assert!(gpui_kit::block_on(backend.recovered()).is_empty());
         // No run of the server has ended, so there is nothing to wait for.
         gpui_kit::block_on(backend.settled("a"));
+    }
+
+    #[test]
+    fn a_new_schedule_gets_an_id_that_was_never_used() {
+        let mut plans = Plans::default();
+        plans.set_auto_backup(Some(When::Every { minutes: 180 }));
+        let add = |plans: &mut Plans| {
+            apply_schedule_change(plans, ScheduleChange::Add(Template::Empty)).unwrap();
+            plans.schedules.last().unwrap().id.clone()
+        };
+        let first = add(&mut plans);
+        apply_schedule_change(&mut plans, ScheduleChange::Delete(first.clone())).unwrap();
+        // A run of the one that was deleted may still go on under its id.
+        assert_ne!(add(&mut plans), first);
+        assert_eq!(plans.schedules[0].id, mcsm_core::plans::AUTO_BACKUP);
     }
 
     #[test]

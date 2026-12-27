@@ -1259,12 +1259,14 @@ impl DemoBackend {
                 server_id: "oak".to_string(),
                 schedule_id: "daily-restart".to_string(),
                 step: 1,
+                doing: ScheduleStep::Wait { seconds: 300 },
                 until: Some(SystemTime::now() + Duration::from_secs(3 * 60 + 12)),
             },
             Running {
                 server_id: "oak".to_string(),
                 schedule_id: AUTO_BACKUP.to_string(),
                 step: 0,
+                doing: ScheduleStep::Backup,
                 until: None,
             },
         ]);
@@ -2433,12 +2435,12 @@ impl Backend for DemoBackend {
         if let Err(error) = found.check() {
             return ready(Err(error));
         }
-        if found.steps.is_empty() {
+        let Some(doing) = found.steps.first().cloned() else {
             return ready(Err(Error::BadSchedule(BadSchedule::NoSteps)));
-        }
-        let until = match found.steps.first() {
-            Some(ScheduleStep::Wait { seconds }) => {
-                Some(SystemTime::now() + Duration::from_secs(u64::from(*seconds)))
+        };
+        let until = match doing {
+            ScheduleStep::Wait { seconds } => {
+                Some(SystemTime::now() + Duration::from_secs(u64::from(seconds)))
             }
             _ => None,
         };
@@ -2451,6 +2453,7 @@ impl Backend for DemoBackend {
                     server_id: id.to_string(),
                     schedule_id: schedule.to_string(),
                     step: 0,
+                    doing,
                     until,
                 });
             }

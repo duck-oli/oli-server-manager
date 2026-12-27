@@ -550,9 +550,15 @@ async fn steps_go_one_after_the_other() {
             server_id: "a".to_string(),
             schedule_id: "r".to_string(),
             step: 1,
+            doing: Step::Wait { seconds: 300 },
             until: Some(until),
         }]
     );
+    // What is edited meanwhile is not what the run does.
+    w.put("a", at_six("r", vec![power(Power::Restart)]));
+    settle().await;
+    assert_eq!(w.running()[0].doing, Step::Wait { seconds: 300 });
+    w.put("a", restart_in_five());
     w.go_to(6, 4, 59).await;
     w.hold("stop a");
     w.go_to(6, 5, 0).await;
