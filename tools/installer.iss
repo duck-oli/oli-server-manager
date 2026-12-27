@@ -167,10 +167,9 @@ begin
     exit;
   ProgramBefore := RemoveBackslashUnlessRoot(ProgramBefore);
   Uninstaller := RemoveQuotes(Uninstaller);
-  if FileExists(AddBackslash(ProgramBefore) + '{#ExeName}')
-    and FileExists(Uninstaller)
-    and FileExists(ChangeFileExt(Uninstaller, '.dat'))
-  then
+  { The exe can be gone, such as taken by a virus scanner: the installation is still
+    there, and this puts it back. }
+  if FileExists(Uninstaller) and FileExists(ChangeFileExt(Uninstaller, '.dat')) then
   begin
     ProgramBeforeId := ProgramId(ProgramBefore);
     if (ProgramBeforeId <> RecordedId)
