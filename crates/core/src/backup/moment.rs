@@ -15,6 +15,10 @@ pub enum Moment {
     ListUnnamed,
     /// A piece that no list uses is gone, and others are not yet.
     PieceDeleted,
+    /// `.mcsm-restore` is made for a backup that is put back, and nothing is in it.
+    Begun,
+    /// It says which restore it is of, and nothing is unpacked yet.
+    Owned,
     /// A file of a backup that is put back is unpacked, and others are not yet.
     Unpacked,
     /// All is unpacked and what is there is backed up. Nothing says yet what is
@@ -33,6 +37,8 @@ pub enum Moment {
     /// A part of what was put aside or left of the unpacking is gone, and the rest
     /// is not.
     PartCleared,
+    /// Nothing is left of `.mcsm-restore`, and its record is still there.
+    Cleared,
     /// Of one that was broken off, something is back where it was.
     MovedBack,
 }

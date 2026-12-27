@@ -1532,13 +1532,8 @@ impl Backend for CoreBackend {
         may_stop: bool,
     ) -> Fut<Result<()>> {
         let (id, backup) = (id.to_string(), backup.to_string());
-        let supervisor = self.supervisor.clone();
         self.with_backups(move |backups| async move {
-            // may_stop goes to the core with the merge
-            if !may_stop && !supervisor.state(&id).borrow().state.is_off() {
-                return Err(Error::AlreadyRunning(id));
-            }
-            backups.restore(&id, tab, &backup, what).await
+            backups.restore(&id, tab, &backup, what, may_stop).await
         })
     }
 
