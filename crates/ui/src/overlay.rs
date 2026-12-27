@@ -4,8 +4,8 @@ use std::{cell::Cell, rc::Rc, time::Instant};
 
 use gpui_kit::{
     Anchor, AnyElement, App, ClickEvent, Context, ElementId, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Pixels, Render, RenderOnce, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window,
+    KeyboardButton, MouseButton, ParentElement as _, Pixels, Render, RenderOnce, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window,
     base::{Popover, Root, RootPlugin, Selectable, TOP_PRIORITY},
     component::{WindowExt as _, dialog::DialogId},
     deferred, div,
@@ -24,7 +24,8 @@ pub(crate) fn init(cx: &mut App) {
 /// What a press that may answer with consent was made with.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Press {
-    Key,
+    /// The key that went down, which has to be the one that comes up.
+    Key(KeyboardButton),
     Mouse,
 }
 
@@ -37,13 +38,16 @@ fn watch_press(button: Btn, press: Rc<Cell<Option<Press>>>, came: Instant) -> im
         .flex()
         .on_key_down(move |event, _, cx| {
             let stroke = &event.keystroke;
-            let activates =
-                matches!(stroke.key.as_str(), "enter" | "space") && !stroke.modifiers.modified();
-            if !activates {
-                key.set(None);
-            } else if !event.is_held {
+            let activates = match stroke.key.as_str() {
+                "enter" => Some(KeyboardButton::Enter),
+                "space" => Some(KeyboardButton::Space),
+                _ => None,
+            };
+            match activates.filter(|_| !stroke.modifiers.modified()) {
+                None => key.set(None),
                 // A repeat is of a press that began before, wherever that was.
-                key.set(seen(cx).then_some(Press::Key));
+                Some(_) if event.is_held => {}
+                Some(with) => key.set(seen(cx).then_some(Press::Key(with))),
             }
         })
         // After the button has answered to it.
@@ -312,7 +316,9 @@ impl Dialog {
                         .on_click(move |event, window, cx| {
                             let pressed = began.take();
                             let own = match event {
-                                ClickEvent::Keyboard(_) => pressed == Some(Press::Key),
+                                // GPUI makes a click of whichever of Enter and
+                                // Space comes up, also of one down from before.
+                                ClickEvent::Keyboard(up) => pressed == Some(Press::Key(up.button)),
                                 ClickEvent::Mouse(_) => {
                                     pressed == Some(Press::Mouse) && event.click_count() == 1
                                 }

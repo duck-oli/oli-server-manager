@@ -190,6 +190,11 @@ impl Shell {
         let Some((number, question)) = question else {
             return;
         };
+        // One dialog of consent at a time: this one waits until the page's is
+        // gone, which the model is told.
+        if matches!(question, Question::Eula { .. }) && window.has_active_dialog(cx) {
+            return;
+        }
         let id = self.open_dialog(number, question, window, cx);
         self.asked = Some((number, id));
     }

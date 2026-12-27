@@ -443,6 +443,19 @@ impl DemoBackend {
         self.lock().adding.builds_fail = fail;
     }
 
+    /// Reading builds from now on takes until the gate says `false`, and ends
+    /// as it would have when it was asked.
+    pub fn hold_builds(&self) -> watch::Sender<bool> {
+        let gate = watch::Sender::new(true);
+        self.lock().adding.held_builds = Some(gate.clone());
+        gate
+    }
+
+    /// Builds asked for from now on are answered at once again.
+    pub fn stop_holding_builds(&self) {
+        self.lock().adding.held_builds = None;
+    }
+
     /// How many times the lines of an installer were read.
     pub fn output_reads(&self) -> usize {
         self.lock().adding.output_reads
@@ -728,6 +741,7 @@ struct Adding {
     held_probe: Option<watch::Sender<bool>>,
     held_parents: Option<watch::Sender<bool>>,
     builds_fail: bool,
+    held_builds: Option<watch::Sender<bool>>,
     output_reads: usize,
     held: HashMap<PathBuf, watch::Sender<bool>>,
     memory: Option<u32>,
@@ -1035,10 +1049,18 @@ impl Backend for DemoBackend {
         if self.lock().adding.hangs {
             return Box::pin(std::future::pending());
         }
-        if self.lock().adding.builds_fail {
-            return ready(Err(Error::Offline));
-        }
-        ready(Ok(()))
+        let (fails, held) = {
+            let inner = self.lock();
+            let held = inner.adding.held_builds.as_ref();
+            (inner.adding.builds_fail, held.map(watch::Sender::subscribe))
+        };
+        let answer = if fails { Err(Error::Offline) } else { Ok(()) };
+        Box::pin(async move {
+            if let Some(mut held) = held {
+                let _ = held.wait_for(|held| !*held).await;
+            }
+            answer
+        })
     }
 
     fn refresh_catalog(&self) {

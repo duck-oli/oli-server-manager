@@ -5,8 +5,9 @@
 mod form;
 mod progress;
 
-use std::{path::PathBuf, time::Duration, time::SystemTime};
+use std::{cell::RefCell, path::PathBuf, time::Duration, time::SystemTime};
 
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, ParentElement as _, PathPromptOptions, Render, ScrollHandle, SharedString,
@@ -14,7 +15,6 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 use mcsm_core::{
-    install::InstallRequest,
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, ServerConfig, ServerKind},
     provider::Channel,
 };
@@ -127,10 +127,11 @@ fn mono(id: impl Into<SharedString>, text_: impl Into<SharedString>) -> Div {
 
 /// What opens the dialog of Windows, without holding up the screen. `chosen`
 /// gets the path that was taken, if one was; `form` is told if the dialog did
-/// not open.
+/// not open, for what `ticket` was taken for.
 fn ask_path(
     directories: bool,
     form: Entity<AddForm>,
+    ticket: Ticket,
     cx: &mut App,
     chosen: impl FnOnce(PathBuf, &mut App) + 'static,
 ) {
@@ -149,7 +150,7 @@ fn ask_path(
         // Its text can name a folder of the user.
         Ok(Err(_)) => {
             tracing::warn!("cannot open the dialog for files");
-            cx.update(|cx| form.update(cx, |form, cx| form.picker_failed(cx)));
+            cx.update(|cx| form.update(cx, |form, cx| form.picker_failed(ticket, cx)));
         }
         _ => {}
     })
@@ -167,13 +168,19 @@ fn pick(
 ) {
     let ticket = form.update(cx, |form, _| form.ticket(field));
     let to = form.clone();
-    ask_path(directories, form.clone(), cx, move |path, cx| {
+    ask_path(directories, form.clone(), ticket, cx, move |path, cx| {
         to.update(cx, |form, cx| {
             if form.holds(ticket) {
                 chosen(form, path, ticket, cx);
             }
         });
     });
+}
+
+/// Tells the model that a dialog of consent of this page is gone, so that the
+/// shell puts up one that waited for it.
+fn dialog_gone(model: &Entity<AppModel>, cx: &mut App) {
+    model.update(cx, |_, cx| cx.notify());
 }
 
 /// The slider of the memory, for a PC with this much to give.
@@ -733,7 +740,7 @@ impl AddServerPage {
                     subject(needs)
                 )
             });
-        let error = form.java_error.clone();
+        let error = form.java_error().cloned();
         let checking = form.java_checking();
 
         let to = self.form.clone();
@@ -912,7 +919,7 @@ impl AddServerPage {
         let (more, parent_note) = more.unzip();
         let form = self.form.read(cx);
         let mut notes = Vec::new();
-        if form.picker_error {
+        if form.picker_error() {
             notes.push(warning("no-picker", NO_PICKER));
         }
         if form.folder_changed && form.mode == Mode::Existing {
@@ -960,6 +967,13 @@ impl AddServerPage {
         let can = self.form.read(cx).can_make();
         let (to, model) = (self.form.clone(), self.model.clone());
         let name = self.name.clone();
+        let default = model
+            .read(cx)
+            .settings()
+            .map(|settings| settings.servers_dir.clone());
+        // Taken as the button is drawn: a click asks for what was on the
+        // screen with it, whatever the lists and settings say by then.
+        let drawn = self.form.read(cx).install_request(default.as_deref());
         button("create", "서버 만들기", BtnStyle::Primary)
             .disabled(!can)
             .on_click(move |_, window, cx| {
@@ -967,28 +981,29 @@ impl AddServerPage {
                     form.tried = true;
                     cx.notify();
                 });
-                let default = model
-                    .read(cx)
-                    .settings()
-                    .map(|settings| settings.servers_dir.clone());
-                // What the screen shows now is what the dialog asks about.
-                let Some((request, draft)) = to.read(cx).install_request(default.as_deref()) else {
+                let Some((request, draft)) = drawn.clone() else {
                     if to.read(cx).name_error().is_some() {
                         name.update(cx, |name, cx| name.focus(window, cx));
                     }
                     return;
                 };
-                let (to, model) = (to.clone(), model.clone());
+                // A second press before the dialog is drawn finds it open.
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                let asked = RefCell::new(Some((request, draft)));
+                let (to, model, cancelled) = (to.clone(), model.clone(), model.clone());
                 eula_dialog()
+                    .on_cancel(move |_, cx| dialog_gone(&cancelled, cx))
                     .consent("동의하고 만들기", move |_, cx| {
                         if model.read(cx).quitting() {
                             return;
                         }
-                        let request = InstallRequest {
-                            eula_accepted: true,
-                            ..request.clone()
+                        // Taken out, so that it is asked for once.
+                        let Some((mut request, draft)) = asked.borrow_mut().take() else {
+                            return;
                         };
-                        let draft = draft.clone();
+                        request.eula_accepted = true;
                         let job = to.update(cx, |form, cx| form.install(request, draft, cx));
                         model.update(cx, |model, cx| model.watch_job(job, cx));
                     })
@@ -1011,14 +1026,20 @@ impl AddServerPage {
                 let Some((request, draft)) = to.read(cx).import_request() else {
                     return;
                 };
-                let (to, model) = (to.clone(), model.clone());
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                let asked = RefCell::new(Some((request, draft)));
+                let (to, cancelled) = (to.clone(), model.clone());
+                let model = model.clone();
                 let start = move |eula_accepted, cx: &mut App| {
                     if model.read(cx).quitting() {
                         return;
                     }
-                    let mut request = request.clone();
+                    let Some((mut request, draft)) = asked.borrow_mut().take() else {
+                        return;
+                    };
                     request.eula_accepted = eula_accepted;
-                    let draft = draft.clone();
                     let job = to.update(cx, |form, cx| form.add(request, draft, cx));
                     model.update(cx, |model, cx| model.watch_job(job, cx));
                 };
@@ -1027,6 +1048,7 @@ impl AddServerPage {
                     start(false, cx);
                 } else {
                     eula_dialog()
+                        .on_cancel(move |_, cx| dialog_gone(&cancelled, cx))
                         .consent("동의하고 추가", move |_, cx| start(true, cx))
                         .open(window, cx);
                 }

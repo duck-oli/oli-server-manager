@@ -1,6 +1,7 @@
 //! The server list, each server's `server.json`, and the app settings.
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::io::{ErrorKind, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use serde_json::{Map, Value};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
-use crate::files::handles::{Identity, identity};
+use crate::files::handles::{Identity, hold, identity, is_at};
 use crate::http::long_path;
 use crate::import::Seen;
 use crate::model::{JavaVendor, Server, ServerConfig};
@@ -315,25 +316,30 @@ impl Store {
     /// user was shown.
     pub fn relist(&self, dir: &Path, seen: &Seen) -> Result<Server> {
         let _listing = self.listing();
-        let dir = simplified(std::fs::canonicalize(dir).map_err(io_error(dir))?);
+        // A folder or a `server.json` that is gone, or that cannot be read, is
+        // not what was shown either.
+        let changed = |dir: &Path| Error::ChangedOnDisk(dir.join(SERVER_FILE));
+        let dir = simplified(std::fs::canonicalize(dir).map_err(|_| changed(dir))?);
         seen.same_folder(&dir)?;
         crate::import::check_suitable(&self.paths, &self.settings().servers_dir, &dir)?;
         if !can_start_in(&dir) {
             return Err(Error::PathTooLong(dir));
         }
         let file = dir.join(SERVER_FILE);
-        let before = crate::import::read_config(&dir)?
-            .ok_or_else(|| io_error(&file)(ErrorKind::NotFound.into()))?;
-        if !seen.showed(&before) {
-            return Err(Error::ChangedOnDisk(file));
-        }
+        let before = crate::import::read_config(&dir)
+            .ok()
+            .flatten()
+            .filter(|before| seen.showed(before))
+            .ok_or_else(|| changed(&dir))?;
         let config: ServerConfig = parse_json(&file, &before)?;
         let listed = self.lock().entries.iter().any(|e| e.id == config.id);
         let id = Uuid::new_v4().to_string();
         // A server runs that has this id, and none in this folder.
         let elsewhere = self.records.hold(&config.id, &dir)? && !self.records.hold(&id, &dir)?;
         if !(listed || elsewhere) {
-            return self.adopt_unless(&dir, || seen.same_with(&dir, &before));
+            return self
+                .adopt_unless(&dir, || seen.same_with(&dir, &before))
+                .map_err(|error| seen.same_with(&dir, &before).err().unwrap_or(error));
         }
         // Nothing is written for a folder that would be refused.
         self.check_folder(&dir)?;
@@ -344,11 +350,13 @@ impl Store {
         let after = config_bytes(&file, &written)?;
         let still = |bytes: &[u8]| seen.same_with(&dir, bytes);
         write_atomic_if(&file, &after, || still(&before))?;
-        self.adopt_unless(&dir, || still(&after)).inspect_err(|_| {
-            if write_atomic_if(&file, &before, || still(&after)).is_err() {
-                tracing::warn!(file = SERVER_FILE, "cannot take back the new id");
-            }
-        })
+        self.adopt_unless(&dir, || still(&after))
+            .map_err(|error| still(&after).err().unwrap_or(error))
+            .inspect_err(|_| {
+                if write_atomic_if(&file, &before, || still(&after)).is_err() {
+                    tracing::warn!(file = SERVER_FILE, "cannot take back the new id");
+                }
+            })
     }
 
     /// Whether a server could be listed at `dir`, a resolved path that need not
@@ -405,11 +413,15 @@ impl Store {
     }
 
     /// Writes the user's own yes to the EULA into the `eula.txt` of a listed
-    /// server, which is not running, and keeps what else is in the file.
+    /// server, which is not running, and keeps what else is in the file. A
+    /// folder that does not hold that server any more is not written to.
     pub fn accept_eula(&self, id: &str) -> Result<()> {
         let _listing = self.listing();
         // Kept meanwhile, so that it is neither started nor trashed.
         let (Entry { dir, .. }, _reservation) = Store::reserve(self, id, Use::Running)?;
+        // Held from before it is looked at until it is written to, so that it
+        // stays the folder that was looked at.
+        let _held = hold_server(&dir, id)?;
         crate::import::write_yes(&dir)
     }
 
@@ -846,6 +858,38 @@ fn load(entry: Entry) -> Listed {
             reason: error.to_string(),
         },
     }
+}
+
+/// Holds the folder of a listed server, which cannot be renamed or replaced
+/// while the handle is open. Fails unless it is reached through no link and its
+/// `server.json` has the listed id.
+fn hold_server(dir: &Path, id: &str) -> Result<File> {
+    let changed = || Error::Changed {
+        name: dir
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let real = simplified(std::fs::canonicalize(dir).map_err(|_| changed())?);
+    // With a link on the way it is elsewhere, not only spelled otherwise.
+    if real.to_string_lossy().to_lowercase() != dir.to_string_lossy().to_lowercase() {
+        return Err(changed());
+    }
+    let held = hold(&real)?;
+    if !is_at(&held, &real).map_err(io_error(dir))? {
+        return Err(changed());
+    }
+    let file = real.join(SERVER_FILE);
+    let config: ServerConfig = crate::import::read_config(&real)
+        .ok()
+        .flatten()
+        .and_then(|bytes| parse_json(&file, &bytes).ok())
+        .ok_or_else(changed)?;
+    if config.id != id {
+        return Err(changed());
+    }
+    Ok(held)
 }
 
 fn read_server(entry: Entry) -> Result<Server> {

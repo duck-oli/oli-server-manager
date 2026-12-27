@@ -1642,6 +1642,28 @@ fn a_key_held_over_the_opening_does_not_consent(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_press_consents_only_with_the_key_that_began_it(cx: &mut TestAppContext) {
+    for (before, on) in [("space", "enter"), ("enter", "space")] {
+        let (window, agreements) = consent_page(cx);
+        key_down(cx, window, before, false);
+        to_consent(cx, window);
+        cx.executor().advance_clock(motion::ARM * 2);
+        // One key goes down on the button, the other one, down from before,
+        // comes up.
+        key_down(cx, window, on, false);
+        key_up(cx, window, before);
+        assert_eq!(agreements.get(), 0, "{before} up after {on} down");
+        // That ended the press.
+        key_up(cx, window, on);
+        assert_eq!(agreements.get(), 0, "{on} up after {before} up");
+
+        key_down(cx, window, on, false);
+        key_up(cx, window, on);
+        assert_eq!(agreements.get(), 1, "{on}");
+    }
+}
+
+#[gpui_kit::test]
 fn a_click_consents_if_it_began_on_the_button_once_it_was_there(cx: &mut TestAppContext) {
     let (window, agreements) = consent_page(cx);
     step(cx, window, |window, cx| window.click("ask", cx));

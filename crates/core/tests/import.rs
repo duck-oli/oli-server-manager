@@ -1923,3 +1923,86 @@ async fn the_eula_of_a_listed_server_is_accepted_when_asked_for() {
         "{unknown:?}"
     );
 }
+
+#[tokio::test]
+async fn the_eula_is_written_only_into_the_server_that_was_asked_about() {
+    let world = World::new().await;
+    let (dir, req) = paper_folder(&world, "a");
+    let id = world.import(req).await.0.unwrap().config.id;
+    let ours = std::fs::read(dir.join("server.json")).unwrap();
+    let moved = dir.with_file_name("moved");
+    std::fs::rename(&dir, &moved).unwrap();
+    let refused = |name: &str| {
+        let refused = world.ctx.store.accept_eula(&id);
+        assert!(
+            matches!(refused, Err(Error::Changed { .. })),
+            "{name}: {refused:?}"
+        );
+    };
+
+    // Another folder at the path: without a `server.json`, with that of another
+    // server, and with one that cannot be read.
+    let mut another: serde_json::Value = serde_json::from_slice(&ours).unwrap();
+    another["id"] = "another".into();
+    let another = another.to_string();
+    for (name, config) in [
+        ("none", None),
+        ("another", Some(another.as_bytes())),
+        ("broken", Some(&b"{"[..])),
+    ] {
+        put(&dir, &[("paper.jar", b"other")]);
+        if let Some(config) = config {
+            put(&dir, &[("server.json", config)]);
+        }
+        refused(name);
+        assert!(!dir.join("eula.txt").exists(), "{name}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    put(&dir.join("server.json"), &[]);
+    refused("a folder for a file");
+    assert!(!dir.join("eula.txt").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // A link stands there, also to the server itself.
+    std::fs::write(moved.join("eula.txt"), "eula=false\n").unwrap();
+    junction(&dir, &moved);
+    refused("a link");
+    assert_eq!(
+        std::fs::read(moved.join("eula.txt")).unwrap(),
+        b"eula=false\n"
+    );
+    std::fs::remove_dir(&dir).unwrap();
+
+    // A copy of the same server, put back, is that server.
+    put(&dir, &[("server.json", &ours)]);
+    world.ctx.store.accept_eula(&id).unwrap();
+    assert_eq!(std::fs::read(dir.join("eula.txt")).unwrap(), b"eula=true\n");
+}
+
+#[tokio::test]
+async fn a_server_json_that_is_gone_or_unreadable_counts_as_changed() {
+    let world = World::new().await;
+    let (dir, req) = paper_folder(&world, "a");
+    let added = world.import(req).await.0.unwrap();
+    world.ctx.store.forget(&added.config.id).unwrap();
+    let file = dir.join("server.json");
+    let written = std::fs::read(&file).unwrap();
+    let refused = |shown: &Seen, name: &str| {
+        let refused = world.ctx.store.relist(&dir, shown);
+        assert!(
+            matches!(refused, Err(Error::ChangedOnDisk(_))),
+            "{name}: {refused:?}"
+        );
+    };
+    let shown = inspect(&world.paths, &world.ctx.store, &dir).unwrap().0;
+
+    std::fs::remove_file(&file).unwrap();
+    refused(&shown, "gone");
+    std::fs::create_dir(&file).unwrap();
+    refused(&shown, "a folder in its place");
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, &written).unwrap();
+    std::fs::rename(&dir, dir.with_file_name("moved")).unwrap();
+    refused(&shown, "the whole folder gone");
+    assert_eq!(world.listed(), []);
+}

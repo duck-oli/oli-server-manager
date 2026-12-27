@@ -84,7 +84,7 @@ impl Seen {
     /// which are what was seen or what was made of it since.
     pub(crate) fn same_with(&self, dir: &Path, bytes: &[u8]) -> Result<()> {
         self.same_folder(dir)?;
-        if read_config(dir)?.as_deref() == Some(bytes) {
+        if read_config(dir).ok().flatten().as_deref() == Some(bytes) {
             Ok(())
         } else {
             Err(Error::ChangedOnDisk(dir.join(SERVER_FILE)))
@@ -1365,6 +1365,81 @@ mod tests {
             drop(held);
             relisting.join().unwrap().unwrap();
         });
+    }
+
+    /// A server that is listed at `dir`, and its id.
+    fn listed(tools: &Tools, dir: &Path) -> String {
+        std::fs::create_dir(dir).unwrap();
+        let config = ServerConfig {
+            schema: 1,
+            id: "listed".to_string(),
+            name: "a".to_string(),
+            kind: ServerKind::Vanilla,
+            loader: None,
+            game: "1.20.1".to_string(),
+            build: "1.20.1".to_string(),
+            java: JavaChoice::Auto,
+            java_major: 17,
+            memory_mb: 1024,
+            jvm_args: String::new(),
+            launch: LaunchSpec::Jar {
+                file: "server.jar".to_string(),
+            },
+            color: 0,
+            settings_ready: true,
+        };
+        tools.store.add(dir, &config).unwrap();
+        config.id
+    }
+
+    #[test]
+    fn a_folder_is_held_while_its_eula_is_accepted() {
+        let root = tempfile::tempdir().unwrap();
+        let tools = tools(root.path());
+        let dir = root.path().join("server");
+        let id = listed(&tools, &dir);
+
+        let looked = std::rc::Rc::new(std::cell::Cell::new((0, 0)));
+        let (seen, chosen) = (looked.clone(), dir.clone());
+        let aside = root.path().join("aside");
+        ON_CONFIG_READ.set(Some(Box::new(move || {
+            let (reads, moves) = seen.get();
+            let moved = std::fs::rename(&chosen, &aside).is_ok();
+            if moved {
+                std::fs::rename(&aside, &chosen).unwrap();
+            }
+            seen.set((reads + 1, moves + i32::from(moved)));
+        })));
+        let accepted = tools.store.accept_eula(&id);
+        ON_CONFIG_READ.set(None);
+        accepted.unwrap();
+
+        let (reads, moves) = looked.get();
+        assert!(reads > 0, "the server.json is looked at");
+        assert_eq!(moves, 0, "the folder cannot be moved away meanwhile");
+    }
+
+    #[test]
+    fn a_server_json_that_goes_while_listing_counts_as_changed() {
+        let root = tempfile::tempdir().unwrap();
+        let tools = tools(root.path());
+        let dir = root.path().join("server");
+        let id = listed(&tools, &dir);
+        tools.store.forget(&id).unwrap();
+        let shown = Seen::of(&dir).unwrap();
+
+        let file = dir.join(SERVER_FILE);
+        ON_CONFIG_READ.set(Some(Box::new(move || {
+            let _ = std::fs::remove_file(&file);
+        })));
+        let refused = tools.store.relist(&dir, &shown);
+        ON_CONFIG_READ.set(None);
+
+        assert!(
+            matches!(refused, Err(Error::ChangedOnDisk(_))),
+            "{refused:?}"
+        );
+        assert_eq!(tools.store.servers(), []);
     }
 
     #[test]

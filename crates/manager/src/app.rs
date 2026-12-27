@@ -1260,9 +1260,9 @@ impl AppModel {
             .map(|job| job.id)
             .collect();
         // What was kept about a job goes with it from the list.
+        self.add.update(cx, |form, _| form.keep_only(&jobs));
         for gone in &self.jobs {
             if !jobs.iter().any(|job| job.id == gone.id) {
-                self.add.update(cx, |form, _| form.forget(gone.id));
                 self.seen.remove(&gone.id);
                 self.retried.remove(&gone.id);
                 self.arrived.remove(&gone.id);

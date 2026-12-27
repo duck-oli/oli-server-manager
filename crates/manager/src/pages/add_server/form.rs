@@ -15,6 +15,7 @@ use mcsm_core::{
     Error,
     import::{Folder, Found, ImportRequest, Seen},
     install::InstallRequest,
+    jobs::JobView,
     model::{ArclightLoader, JavaChoice, LaunchSpec, ServerConfig, ServerKind},
     provider::{Build, default_build},
 };
@@ -325,6 +326,8 @@ pub struct Ticket {
     turn: u64,
     mode: Mode,
     looked: u64,
+    /// How often that form had started anew.
+    reset: u64,
 }
 
 pub struct AddForm {
@@ -336,6 +339,9 @@ pub struct AddForm {
     looked: u64,
     /// How many times each field was asked or set: see [`Ticket`].
     turns: [u64; 4],
+    /// How often each form, by [`Mode`], started anew: what was asked for it
+    /// before does not count any more.
+    resets: [u64; 2],
     /// The Java whose version is being asked.
     java_pending: Option<Ticket>,
     /// In MB, once Windows was asked.
@@ -345,10 +351,12 @@ pub struct AddForm {
     parent_seen: Option<(PathBuf, u64, Option<ParentFolder>)>,
     parent_checks: u64,
     builds_asked: Option<BuildKey>,
-    builds_failed: Option<(BuildKey, Notice)>,
+    /// Why builds could not be read, by what was asked for.
+    builds_failed: HashMap<BuildKey, Notice>,
     /// A chosen build that the list no longer has.
     pub dropped_build: Option<String>,
-    pub java_error: Option<Notice>,
+    /// Why the Java picked for each form, by [`Mode`], was not taken.
+    java_errors: [Option<Notice>; 2],
     /// The jar that was picked is not in the folder.
     pub jar_outside: bool,
     /// [서버 만들기] was pressed, so a missing name is said.
@@ -358,8 +366,8 @@ pub struct AddForm {
     pub relist_failed: Option<Notice>,
     /// The folder was another one than was shown, and was looked into anew.
     pub folder_changed: bool,
-    /// A dialog of Windows did not open.
-    pub picker_error: bool,
+    /// A dialog of Windows did not open, for that form.
+    picker_errors: [bool; 2],
     records: HashMap<u64, Record>,
     _catalog: Task<()>,
 }
@@ -392,20 +400,21 @@ impl AddForm {
             folder: None,
             looked: 0,
             turns: [0; 4],
+            resets: [0; 2],
             java_pending: None,
             memory_total: None,
             parent_seen: None,
             parent_checks: 0,
             builds_asked: None,
-            builds_failed: None,
+            builds_failed: HashMap::new(),
             dropped_build: None,
-            java_error: None,
+            java_errors: [None, None],
             jar_outside: false,
             tried: false,
             relisting: None,
             relist_failed: None,
             folder_changed: false,
-            picker_error: false,
+            picker_errors: [false; 2],
             records: HashMap::new(),
             _catalog: catalog,
         }
@@ -520,8 +529,17 @@ impl AddForm {
 
     /// Why the builds of the chosen version could not be read.
     pub fn builds_failed(&self) -> Option<&Notice> {
-        let (key, why) = self.builds_failed.as_ref()?;
-        (self.build_key().as_ref() == Some(key)).then_some(why)
+        self.builds_failed.get(&self.build_key()?)
+    }
+
+    /// Why the Java that was picked for the form at hand was not taken.
+    pub fn java_error(&self) -> Option<&Notice> {
+        self.java_errors[self.mode as usize].as_ref()
+    }
+
+    /// Whether a dialog of Windows did not open for the form at hand.
+    pub fn picker_error(&self) -> bool {
+        self.picker_errors[self.mode as usize]
     }
 
     fn build_key(&self) -> Option<BuildKey> {
@@ -720,17 +738,23 @@ impl AddForm {
             return;
         }
         self.builds_asked = key.clone();
-        self.builds_failed = None;
         let Some(key) = key else {
             return;
         };
+        self.builds_failed.remove(&key);
         let read = self.backend.refresh_builds(key.0, key.1, &key.2);
         cx.spawn(async move |this, cx| {
             let read = read.await;
             let _ = this.update(cx, |form, cx| {
-                if let Err(error) = read {
-                    tracing::warn!(kind = kind_of(&error), "cannot read the builds");
-                    form.builds_failed = Some((key, explain(&error)));
+                // Kept for what was asked, whatever is shown by now.
+                match read {
+                    Ok(()) => {
+                        form.builds_failed.remove(&key);
+                    }
+                    Err(error) => {
+                        tracing::warn!(kind = kind_of(&error), "cannot read the builds");
+                        form.builds_failed.insert(key, explain(&error));
+                    }
                 }
                 cx.notify();
             });
@@ -760,7 +784,6 @@ impl AddForm {
     /// Reads the builds once more, after that did not work.
     pub fn retry_builds(&mut self, cx: &mut Context<Self>) {
         self.builds_asked = None;
-        self.builds_failed = None;
         self.ask_builds(cx);
         cx.notify();
     }
@@ -770,7 +793,6 @@ impl AddForm {
     pub fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.mode = mode;
         self.tried = false;
-        self.java_error = None;
         cx.notify();
     }
 
@@ -875,19 +897,21 @@ impl AddForm {
     /// To be taken when something is asked whose answer comes later.
     pub fn ticket(&mut self, field: Field) -> Ticket {
         self.turns[field as usize] += 1;
-        self.picker_error = false;
+        self.picker_errors[self.mode as usize] = false;
         Ticket {
             field,
             turn: self.turns[field as usize],
             mode: self.mode,
             looked: self.looked,
+            reset: self.resets[self.mode as usize],
         }
     }
 
-    /// Whether nothing else was asked or set since, and a folder's answer is
-    /// still for the same folder.
+    /// Whether nothing else was asked or set since, the form has not started
+    /// anew, and a folder's answer is still for the same folder.
     pub fn holds(&self, ticket: Ticket) -> bool {
         self.turns[ticket.field as usize] == ticket.turn
+            && self.resets[ticket.mode as usize] == ticket.reset
             && (ticket.mode == Mode::New || ticket.looked == self.looked)
     }
 
@@ -896,10 +920,26 @@ impl AddForm {
         self.turns[field as usize] += 1;
     }
 
+    /// Voids what is still under way for a form that starts anew, and what was
+    /// said of it.
+    fn reset(&mut self, mode: Mode) {
+        self.resets[mode as usize] += 1;
+        self.java_errors[mode as usize] = None;
+        self.picker_errors[mode as usize] = false;
+        match mode {
+            Mode::New => self.dropped_build = None,
+            Mode::Existing => {
+                self.jar_outside = false;
+                self.relist_failed = None;
+                self.folder_changed = false;
+            }
+        }
+    }
+
     pub fn set_java(&mut self, java: Java, cx: &mut Context<Self>) {
         self.settled(Field::Java);
         self.java_pending = None;
-        self.java_error = None;
+        self.java_errors[self.mode as usize] = None;
         self.give_java(self.mode, java);
         cx.notify();
     }
@@ -922,7 +962,7 @@ impl AddForm {
         }
         let probed = self.backend.probe_java(exe.clone());
         self.java_pending = Some(ticket);
-        self.java_error = None;
+        self.java_errors[ticket.mode as usize] = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let major = probed.await;
@@ -945,7 +985,7 @@ impl AddForm {
                     }
                     Err(error) => {
                         tracing::warn!(kind = kind_of(&error), "cannot use the chosen Java");
-                        form.java_error = Some(explain(&error));
+                        form.java_errors[ticket.mode as usize] = Some(explain(&error));
                     }
                 }
             });
@@ -980,8 +1020,8 @@ impl AddForm {
         self.jar_outside = false;
         self.relist_failed = None;
         self.folder_changed = false;
-        self.picker_error = false;
-        self.java_error = None;
+        self.picker_errors[Mode::Existing as usize] = false;
+        self.java_errors[Mode::Existing as usize] = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
@@ -1068,6 +1108,7 @@ impl AddForm {
                         let show = still && form.mode == Mode::Existing;
                         if still {
                             form.folder = None;
+                            form.reset(Mode::Existing);
                         }
                         cx.emit(Listed {
                             id: server.config.id,
@@ -1093,9 +1134,11 @@ impl AddForm {
     }
 
     /// A dialog of Windows did not open.
-    pub fn picker_failed(&mut self, cx: &mut Context<Self>) {
-        self.picker_error = true;
-        cx.notify();
+    pub fn picker_failed(&mut self, ticket: Ticket, cx: &mut Context<Self>) {
+        if self.holds(ticket) {
+            self.picker_errors[ticket.mode as usize] = true;
+            cx.notify();
+        }
     }
 
     // Jobs
@@ -1158,9 +1201,13 @@ impl AddForm {
     /// changed since.
     pub fn made(&mut self, job: u64, cx: &mut Context<Self>) {
         match self.records.remove(&job).map(|record| record.draft) {
-            Some(Draft::New(made)) if made == self.new => self.new = NewServer::default(),
+            Some(Draft::New(made)) if made == self.new => {
+                self.new = NewServer::default();
+                self.reset(Mode::New);
+            }
             Some(Draft::Existing(added)) if self.existing() == Some(&added) => {
                 self.folder = None;
+                self.reset(Mode::Existing);
             }
             _ => return,
         }
@@ -1181,9 +1228,12 @@ impl AddForm {
         }
     }
 
-    /// A job is off the list: what it was made of is not needed any more.
-    pub fn forget(&mut self, job: u64) {
-        self.records.remove(&job);
+    /// Takes the list of jobs as it was read after all these were made: what a
+    /// job that is not on it was made of is not needed any more, whether or not
+    /// the page ever saw that job.
+    pub fn keep_only(&mut self, listed: &[JobView]) {
+        self.records
+            .retain(|id, _| listed.iter().any(|job| job.id == *id));
     }
 
     /// The kind of server a job makes or adds.
@@ -1206,12 +1256,24 @@ impl AddForm {
 
     /// Fills the page with what a job was made of.
     pub fn restore(&mut self, job: u64, cx: &mut Context<Self>) {
-        match self.records.get(&job).map(|record| record.draft.clone()) {
-            Some(Draft::New(new)) => {
+        let Some(record) = self.records.get(&job).cloned() else {
+            return;
+        };
+        match record.draft {
+            Draft::New(mut new) => {
+                // The build and the folder of the request, as if the user had
+                // chosen them: what was left open then may be another by now.
+                if let Request::Install(asked) = record.asked {
+                    new.build = asked.build;
+                    new.parent = asked.parent_dir;
+                    new.chosen_from = Some((asked.kind, asked.loader));
+                }
+                self.reset(Mode::New);
                 self.mode = Mode::New;
                 self.new = new;
             }
-            Some(Draft::Existing(existing)) => {
+            Draft::Existing(existing) => {
+                self.reset(Mode::Existing);
                 self.mode = Mode::Existing;
                 // What is being looked at does not take its place any more.
                 self.looked += 1;
@@ -1220,15 +1282,8 @@ impl AddForm {
                     look: Look::Server(existing),
                 });
             }
-            None => return,
         }
-        for field in [Field::Java, Field::Jar, Field::Parent, Field::Folder] {
-            self.settled(field);
-        }
-        self.java_pending = None;
-        self.folder_changed = false;
         self.tried = false;
-        self.dropped_build = None;
         cx.notify();
     }
 }

@@ -27,7 +27,7 @@ use mcsm_manager::{
     AppModel, Desktop, Notification, Page, ParentFolder,
     demo::{Call, DemoBackend},
     open_main_window,
-    pages::add_server::{plain_line, suggested_memory},
+    pages::add_server::{Field, plain_line, suggested_memory},
     win::local_time,
 };
 
@@ -1863,7 +1863,10 @@ fn what_could_not_be_had_can_be_asked_for_again(cx: &mut TestAppContext) {
     // A dialog of Windows that did not open says so.
     cx.update(|cx| {
         let form = run.model.read(cx).add_form().clone();
-        form.update(cx, |form, cx| form.picker_failed(cx));
+        form.update(cx, |form, cx| {
+            let ticket = form.ticket(Field::Folder);
+            form.picker_failed(ticket, cx)
+        });
     });
     cx.run_until_parked();
     assert!(run.shows(cx, "고르는 창을 열지 못했습니다. 다시 눌러 보세요."));
@@ -1895,4 +1898,213 @@ fn what_a_cleared_job_was_made_of_is_forgotten(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(!can_restore(cx, again));
+}
+
+/// A click on what is drawn now, with nothing drawn anew before it.
+fn click_drawn(window: &mut Window, cx: &mut App, name: &str) {
+    let position = window.find_by_label(name).bounds().center();
+    let down = MouseDownEvent {
+        button: MouseButton::Left,
+        position,
+        click_count: 1,
+        ..Default::default()
+    };
+    let up = MouseUpEvent {
+        button: MouseButton::Left,
+        position,
+        click_count: 1,
+        ..Default::default()
+    };
+    window.dispatch_event(PlatformInput::MouseDown(down), cx);
+    window.dispatch_event(PlatformInput::MouseUp(up), cx);
+}
+
+#[gpui_kit::test]
+fn the_request_has_the_build_and_folder_that_were_drawn(cx: &mut TestAppContext) {
+    let demo = DemoBackend::empty_mockup();
+    let lists = |demo: &DemoBackend, ids: &[&str]| {
+        let builds = ids.iter().map(|id| build(id, Channel::Stable)).collect();
+        demo.set_builds(ServerKind::Paper, None, "26.4.1", Some(builds));
+        demo.catalog_changes();
+    };
+    lists(&demo, &["90"]);
+    let run = launch(cx, demo);
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    let drawn = run.backend.settings_now().servers_dir;
+
+    // A newer list and another folder, which the screen has not shown yet.
+    run.step(cx, |window, cx| {
+        lists(&run.backend, &["91", "90"]);
+        run.model.update(cx, |model, cx| {
+            model.change_settings(|s| s.servers_dir = PathBuf::from(r"D:\later"), cx);
+        });
+        click_drawn(window, cx, "서버 만들기");
+    });
+    run.wait_for_dialog(cx);
+    run.click(cx, "동의하고 만들기");
+    assert_eq!(run.installs()[0].build.as_deref(), Some("90"));
+    assert_eq!(run.installs()[0].parent_dir, Some(drawn.clone()));
+
+    // What comes back after it failed is what was asked for.
+    let job = run.backend.jobs_now()[0].id;
+    run.backend.fail_job(job, Error::Offline);
+    cx.run_until_parked();
+    run.click(cx, "고쳐서 다시 만들기");
+    run.click(cx, "더 보기");
+    assert!(run.shows(cx, "빌드 90"));
+    assert!(run.shows(cx, &drawn.display().to_string()));
+    assert!(!run.shows(cx, r"D:\later"));
+    run.make(cx);
+    assert_eq!(run.installs()[1].build.as_deref(), Some("90"));
+    assert_eq!(run.installs()[1].parent_dir, Some(drawn));
+}
+
+#[gpui_kit::test]
+fn a_reset_form_takes_no_late_java(cx: &mut TestAppContext) {
+    let demo = DemoBackend::empty_mockup();
+    demo.set_java_major(Some(17));
+    let gate = demo.hold_probe();
+    let run = launch(cx, demo);
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.make(cx);
+    let job = run.backend.jobs_now()[0].id;
+    // Still the same choices, and a Java is being asked its version.
+    run.add_page(cx);
+    run.click(cx, "더 보기");
+    run.choose(cx, "Java", "이 PC의 Java 고르기");
+    cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(r"C:\jdk\java.exe")]));
+    cx.run_until_parked();
+    run.backend.finish_job(job, Vec::new());
+    cx.run_until_parked();
+    run.add_page(cx);
+    assert_eq!(run.value(cx, "이름"), "", "the form is a new one");
+    assert!(!run.shows(cx, "Java를 확인하는 중입니다"));
+    gate.send_replace(false);
+    cx.run_until_parked();
+    assert!(!run.shows(cx, r"C:\jdk\java.exe"));
+}
+
+#[gpui_kit::test]
+fn an_error_stays_with_the_form_it_came_from(cx: &mut TestAppContext) {
+    const NO_JAVA: &str = "고른 파일은 쓸 수 있는 Java가 아닙니다.";
+    let demo = with_folder(Folder::Server(found()));
+    demo.set_java_major(None);
+    let gate = demo.hold_probe();
+    let run = launch(cx, demo);
+    run.add_page(cx);
+    run.click(cx, "더 보기");
+    run.choose(cx, "Java", "이 PC의 Java 고르기");
+    cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(r"C:\jdk\notes.txt")]));
+    cx.run_until_parked();
+    run.click(cx, "있는 폴더 추가");
+    run.pick_folder(cx, OLD);
+    gate.send_replace(false);
+    cx.run_until_parked();
+    assert!(!run.shows(cx, NO_JAVA), "it was not asked for this folder");
+    run.click(cx, "새로 만들기");
+    assert!(run.shows(cx, NO_JAVA));
+    // And looking at the other one does not take it away.
+    run.click(cx, "있는 폴더 추가");
+    run.click(cx, "새로 만들기");
+    assert!(run.shows(cx, NO_JAVA));
+}
+
+#[gpui_kit::test]
+fn there_is_one_dialog_of_consent_and_one_request_from_it(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    press_twice(&run, cx, "서버 만들기");
+    run.wait_for_dialog(cx);
+    run.click(cx, "동의하고 만들기");
+    assert_eq!(run.installs().len(), 1);
+    assert!(!run.shows(cx, EULA_TITLE), "no second dialog under it");
+
+    // Its button takes the request with it, also once the first job is over.
+    run.add_page(cx);
+    run.type_into(cx, "이름", "둘째 서버");
+    run.click(cx, "서버 만들기");
+    run.wait_for_dialog(cx);
+    run.step(cx, |window, cx| {
+        click_drawn(window, cx, "동의하고 만들기");
+        let form = run.model.read(cx).add_form().clone();
+        let job = run.backend.jobs_now().last().unwrap().id;
+        form.update(cx, |form, _| form.ended(job));
+        click_drawn(window, cx, "동의하고 만들기");
+    });
+    assert_eq!(run.installs().len(), 2);
+}
+
+#[gpui_kit::test]
+fn a_folder_is_asked_about_in_one_dialog(cx: &mut TestAppContext) {
+    let run = launch(cx, with_folder(Folder::Server(found())));
+    run.add_folder(cx, OLD);
+    press_twice(&run, cx, "이 폴더의 서버 추가");
+    run.wait_for_dialog(cx);
+    run.click(cx, "동의하고 추가");
+    assert_eq!(run.backend.imports().len(), 1);
+    assert!(!run.shows(cx, EULA_TITLE));
+}
+
+#[gpui_kit::test]
+fn the_question_of_a_refused_start_waits_for_the_other_consent(cx: &mut TestAppContext) {
+    let demo = DemoBackend::empty_mockup().with_server("a", "참새");
+    demo.fail_next_start(StartError::Problems(vec![Problem::EulaNotAccepted]));
+    let run = launch(cx, demo);
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.click(cx, "서버 만들기");
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.start("a", false, cx))
+    });
+    cx.run_until_parked();
+    assert!(!run.has(cx, "동의하고 켜기"));
+    assert!(run.has(cx, "동의하고 만들기"));
+    run.press(cx, "escape");
+    assert!(run.has(cx, "동의하고 켜기"), "then it is asked");
+}
+
+#[gpui_kit::test]
+fn an_old_failure_to_read_builds_leaves_the_shown_one(cx: &mut TestAppContext) {
+    let demo = DemoBackend::empty_mockup();
+    demo.set_builds(ServerKind::Paper, None, "1.21.11", None);
+    let run = launch(cx, demo);
+    run.add_page(cx);
+    run.backend.fail_builds(true);
+    let gate = run.backend.hold_builds();
+    run.choose(cx, "게임 버전", "1.12.2");
+    run.backend.stop_holding_builds();
+    run.choose(cx, "게임 버전", "1.21.11");
+    assert!(run.shows(cx, "빌드 목록을 받지 못했습니다"));
+    gate.send_replace(false);
+    cx.run_until_parked();
+    assert!(run.shows(cx, "빌드 목록을 받지 못했습니다"));
+    assert!(run.has(cx, "빌드 목록 다시 받기"));
+}
+
+#[gpui_kit::test]
+fn a_job_gone_before_it_was_seen_leaves_nothing(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.click(cx, "서버 만들기");
+    run.wait_for_dialog(cx);
+    let job = run.step(cx, |window, cx| {
+        click_drawn(window, cx, "동의하고 만들기");
+        let job = run.backend.jobs_now()[0].id;
+        run.backend.fail_job(job, Error::Offline);
+        run.backend.set_jobs(Vec::new());
+        job
+    });
+    cx.read(|cx| {
+        let form = run.model.read(cx).add_form().read(cx);
+        assert!(!form.can_restore(job));
+    });
+    // And the same can be asked for again.
+    run.add_page(cx);
+    run.make(cx);
+    assert_eq!(run.installs().len(), 2);
 }
