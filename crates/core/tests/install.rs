@@ -2085,7 +2085,8 @@ async fn a_folder_that_is_added_keeps_its_port() {
         .unwrap();
     jar.write_all(br#"{"java_version":25}"#).unwrap();
     std::fs::write(dir.join("server.jar"), jar.finish().unwrap().into_inner()).unwrap();
-    std::fs::write(dir.join("server.properties"), "server-port=25565\n").unwrap();
+    // A port of its own, which is the one the next new server would get.
+    std::fs::write(dir.join("server.properties"), "server-port=25566\n").unwrap();
     let (tx, _rx) = mpsc::unbounded_channel();
     let add = ImportRequest {
         seen: Seen::of(&dir).unwrap(),
@@ -2109,10 +2110,10 @@ async fn a_folder_that_is_added_keeps_its_port() {
 
     assert_eq!(
         std::fs::read_to_string(added.dir.join("server.properties")).unwrap(),
-        "server-port=25565\n"
+        "server-port=25566\n"
     );
-    // And the next new one stays off it.
-    assert_eq!(port_of(&world.made(&fake, "b").await), "25566");
+    // And the next new one passes it over.
+    assert_eq!(port_of(&world.made(&fake, "b").await), "25567");
 }
 
 #[tokio::test]
