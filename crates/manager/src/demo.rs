@@ -192,6 +192,7 @@ struct Inner {
     // Schedules
     schedules: DemoSchedules,
     backups: DemoBackups,
+    cards: DemoCards,
 }
 
 #[derive(Default)]
@@ -219,6 +220,31 @@ struct DemoBackups {
     starts_with_windows: bool,
     /// Holds back the word that the end of a run is seen to.
     held_settling: Option<watch::Sender<bool>>,
+}
+
+/// What the cards "서버" and "백업" of the app's settings are answered with.
+#[derive(Default)]
+struct DemoCards {
+    /// Holds back whether Windows starts the app.
+    held_autostart: Option<watch::Sender<bool>>,
+    autostart_unreadable: bool,
+}
+
+impl DemoBackend {
+    /// Whether Windows starts the app is not answered until it is let go.
+    pub fn hold_autostart(&self) {
+        self.lock().cards.held_autostart = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_autostart(&self) {
+        if let Some(gate) = self.lock().cards.held_autostart.take() {
+            gate.send_replace(false);
+        }
+    }
+
+    pub fn fail_autostart_reads(&self, fail: bool) {
+        self.lock().cards.autostart_unreadable = fail;
+    }
 }
 
 pub struct DemoBackend {
@@ -2435,7 +2461,18 @@ impl Backend for DemoBackend {
     }
 
     fn starts_with_windows(&self) -> Fut<Result<bool>> {
-        ready(Ok(self.lock().backups.starts_with_windows))
+        let inner = self.lock();
+        let gate = inner.cards.held_autostart.as_ref();
+        let gate = gate.map(watch::Sender::subscribe);
+        let answer = if inner.cards.autostart_unreadable {
+            Err(Error::Io {
+                path: PathBuf::new(),
+                source: std::io::ErrorKind::PermissionDenied.into(),
+            })
+        } else {
+            Ok(inner.backups.starts_with_windows)
+        };
+        past(gate, answer)
     }
 
     fn set_starts_with_windows(&self, on: bool) -> Fut<Result<()>> {

@@ -1,5 +1,5 @@
 //! The settings of the app itself: its version and newer ones, what closing the
-//! window does, how often the servers are read, which Java, where new servers are
+//! window does, what is done for every server, how often the servers are read, which Java, where new servers are
 //! made, where Java and the cache are, and the folder of the logs.
 //!
 //! What is chosen is written at once; the model writes one after the other and
@@ -19,7 +19,7 @@ use mcsm_core::{
     store::{AppSettings, CloseBehavior, Pace},
 };
 use mcsm_ui::{
-    BtnStyle, IconName, button, card, radio_rows, segmented,
+    BtnStyle, IconName, button, card, radio_rows, segmented, switch,
     tokens::{StyledText as _, color, radius, size, text},
     with_scrollbar,
 };
@@ -27,7 +27,7 @@ use mcsm_ui::{
 use crate::{
     app::{AppModel, Page},
     backend::{Fut, ParentFolder},
-    messages::Notice,
+    messages::{Notice, explain, kind_of},
     open::OpenError,
     pages::{OWN_FOLDER, update},
     shell::line,
@@ -51,6 +51,10 @@ const JAVA: [(JavaVendor, &str, &str); 2] = [
     (JavaVendor::Adoptium, "Adoptium", ""),
 ];
 
+const REVIVE: &str = "비정상 종료되면 다시 켜기";
+const WITH_WINDOWS: &str = "Windows를 켤 때 구동기도 켜기";
+const WITH_WINDOWS_NOTE: &str = "예약은 구동기가 켜져 있어야 동작합니다";
+
 const PACE_TITLE: &str = "성능 정보를 읽는 간격";
 /// In the order of [`Pace::ALL`].
 const PACES: [&str; 3] = ["1초", "5초", "10초"];
@@ -61,7 +65,20 @@ const OWN_PLACE: &str = r"%LOCALAPPDATA%\mc-server-manager";
 const MOVES: &str = "바꾸면 받아 둔 것을 옮기고 구동기를 다시 켭니다";
 
 /// The parts of the page, from the top.
-const PARTS: usize = 7;
+const PARTS: usize = 8;
+
+/// Whether Windows starts the app, which is kept by Windows and not in the settings.
+#[derive(Default)]
+struct WithWindows {
+    /// `None` until it was read: the switch cannot be used until then.
+    on: Option<bool>,
+    /// It is being written, so it is not read meanwhile: the answer could be of before.
+    setting: bool,
+    /// Counts the reads and writes: only the answer to the latest read counts.
+    asked: u64,
+    /// That it cannot be read was said once.
+    told: bool,
+}
 
 pub struct AppSettingsPage {
     model: Entity<AppModel>,
@@ -78,6 +95,7 @@ pub struct AppSettingsPage {
     picked: u64,
     /// Why a folder that was picked was not taken.
     refused: Option<&'static str>,
+    with_windows: WithWindows,
     parts: [FocusHandle; PARTS],
     scroll: ScrollHandle,
     focused: Option<usize>,
@@ -94,6 +112,7 @@ impl AppSettingsPage {
             checks: 0,
             picked: 0,
             refused: None,
+            with_windows: WithWindows::default(),
             parts: std::array::from_fn(|_| cx.focus_handle()),
             scroll: ScrollHandle::new(),
             focused: None,
@@ -119,6 +138,7 @@ impl AppSettingsPage {
             cx.defer(move |cx| {
                 model.update(cx, |model, cx| model.look_at_places(false, cx));
             });
+            self.look_with_windows(cx);
         }
         let unknown = dir.filter(|dir| {
             front
@@ -153,6 +173,104 @@ impl AppSettingsPage {
     fn change(&self, change: impl FnOnce(&mut AppSettings) + 'static, cx: &mut App) {
         self.model
             .update(cx, |model, cx| model.change_settings(change, cx));
+    }
+
+    fn look_with_windows(&mut self, cx: &mut Context<Self>) {
+        if self.with_windows.setting {
+            return;
+        }
+        self.with_windows.asked += 1;
+        let number = self.with_windows.asked;
+        let on = self.model.read(cx).backend().starts_with_windows();
+        cx.spawn(async move |page, cx| {
+            let on = on.await;
+            let _ = page.update(cx, |page, cx| {
+                if page.with_windows.asked != number {
+                    return;
+                }
+                match on {
+                    Ok(on) => page.with_windows.on = Some(on),
+                    Err(error) => {
+                        tracing::warn!(
+                            kind = kind_of(&error),
+                            "cannot read the start with Windows"
+                        );
+                        page.with_windows.on = None;
+                        if !std::mem::replace(&mut page.with_windows.told, true) {
+                            page.model.update(cx, |model, cx| {
+                                model.fail("설정을 읽지 못했습니다", vec![explain(&error)], cx);
+                            });
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Shows the switch as asked for at once, and puts it back if Windows refuses.
+    fn start_with_windows(&mut self, on: bool, cx: &mut Context<Self>) {
+        let state = &mut self.with_windows;
+        if state.setting || state.on.is_none() {
+            return;
+        }
+        let before = state.on.replace(on);
+        state.setting = true;
+        state.asked += 1;
+        let model = self.model.clone();
+        let set = model.read(cx).backend().set_starts_with_windows(on);
+        cx.spawn(async move |page, cx| {
+            let set = set.await;
+            let _ = page.update(cx, |page, cx| {
+                page.with_windows.setting = false;
+                if set.is_err() {
+                    page.with_windows.on = before;
+                }
+                cx.notify();
+            });
+            // Told also if the window has closed meanwhile.
+            if let Err(error) = set {
+                tracing::warn!(kind = kind_of(&error), "cannot set the start with Windows");
+                cx.update(|cx| {
+                    model.update(cx, |model, cx| {
+                        model.fail("설정을 저장하지 못했습니다", vec![explain(&error)], cx);
+                    });
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// What is done for all servers.
+    fn server(&self, settings: &AppSettings, cx: &mut Context<Self>) -> Div {
+        let page = cx.entity().downgrade();
+        let revive = switch("restart-after-crash", REVIVE, settings.restart_after_crash).on_change(
+            move |on, _, cx| {
+                let _ = page.update(cx, |page, cx| {
+                    page.change(move |settings| settings.restart_after_crash = on, cx);
+                });
+            },
+        );
+        let state = &self.with_windows;
+        let page = cx.entity().downgrade();
+        let with_windows = switch("start-with-windows", WITH_WINDOWS, state.on == Some(true))
+            .disabled(state.on.is_none() || state.setting)
+            .on_change(move |on, _, cx| {
+                let _ = page.update(cx, |page, cx| page.start_with_windows(on, cx));
+            });
+        let note = line("start-with-windows-note", WITH_WINDOWS_NOTE);
+        div()
+            .flex()
+            .flex_col()
+            .gap(size::CONTROL_GAP)
+            .child(setting_row(REVIVE, None::<Div>, revive))
+            .child(setting_row(
+                WITH_WINDOWS,
+                Some(div().child(note)),
+                with_windows,
+            ))
     }
 
     /// Lets the user pick where new servers are made, and takes it if it can
@@ -343,6 +461,36 @@ impl AppSettingsPage {
     }
 }
 
+/// The name of a setting with what goes with it below, and its control at the right.
+fn setting_row(
+    name: &'static str,
+    under: Option<impl IntoElement>,
+    control: impl IntoElement,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(size::FORM_ROW_GAP)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(div().text(text::LABEL).child(name))
+                .when_some(under, |this, under| {
+                    this.child(
+                        div()
+                            .text(text::CAPTION)
+                            .text_color(color::DIM)
+                            .child(under),
+                    )
+                }),
+        )
+        .child(control)
+}
+
 /// Where something is, and the button that changes it.
 fn folder_row(dir: impl IntoElement, change: impl IntoElement) -> Div {
     div()
@@ -487,6 +635,7 @@ impl Render for AppSettingsPage {
         let cards = [
             titled("update", "버전", update::body(&self.model, cx)),
             titled("close", "창을 닫을 때", close),
+            titled("server", "서버", self.server(&settings, cx)),
             titled("pace", PACE_TITLE, pace),
             titled("vendor", "Java", java),
             titled("folder", "새 서버를 만들 폴더", self.folder(&settings, cx)),

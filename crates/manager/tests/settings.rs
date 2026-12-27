@@ -3481,3 +3481,162 @@ fn the_tabs_and_the_choices_of_app_settings_have_names(cx: &mut TestAppContext) 
     run.click(cx, "구동기 설정");
     assert_eq!(of(cx, Role::RadioGroup), ["창을 닫을 때", PACE, "Java"]);
 }
+
+// The cards "서버" and "백업" of the app's settings.
+
+const REVIVE: &str = "비정상 종료되면 다시 켜기";
+const WITH_WINDOWS: &str = "Windows를 켤 때 구동기도 켜기";
+const WITH_WINDOWS_NOTE: &str = "예약은 구동기가 켜져 있어야 동작합니다";
+const NOT_SAVED: &str = "설정을 저장하지 못했습니다";
+const NOT_READ: &str = "설정을 읽지 못했습니다";
+
+fn refused() -> Error {
+    Error::Io {
+        path: PathBuf::new(),
+        source: std::io::ErrorKind::PermissionDenied.into(),
+    }
+}
+
+/// The app's settings, on a backend that may have been told what to answer.
+fn app_settings(cx: &mut TestAppContext, backend: Rc<DemoBackend>) -> Run {
+    let run = launch_with(cx, backend);
+    run.click(cx, "구동기 설정");
+    run
+}
+
+/// Leaves the app's settings and comes back.
+fn open_again(run: &Run, cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        run.model.update(cx, |model, cx| {
+            model.open(Page::Overview, cx);
+        });
+    });
+    cx.run_until_parked();
+    run.click(cx, "구동기 설정");
+}
+
+fn count_of(run: &Run, call: &Call) -> usize {
+    run.calls().iter().filter(|other| *other == call).count()
+}
+
+#[gpui_kit::test]
+fn both_switches_are_in_the_settings_of_the_app(cx: &mut TestAppContext) {
+    let backend = Rc::new(DemoBackend::settings_mockup());
+    let run = app_settings(cx, backend.clone());
+    let headings = run.step(cx, |window, _| {
+        window
+            .find_all_by_role(Role::Heading)
+            .iter()
+            .map(|heading| heading.label().unwrap_or_default().to_string())
+            .collect::<Vec<_>>()
+    });
+    let at = |title: &str| headings.iter().position(|heading| heading == title);
+    assert_eq!(
+        at("서버"),
+        at("창을 닫을 때").map(|ix| ix + 1),
+        "{headings:?}"
+    );
+    assert!(run.shows(cx, WITH_WINDOWS_NOTE), "{:?}", run.names(cx));
+    assert!(!run.checked(cx, REVIVE));
+    assert!(!run.checked(cx, WITH_WINDOWS));
+
+    run.click(cx, REVIVE);
+    assert!(run.checked(cx, REVIVE));
+    assert!(run.backend.settings_now().restart_after_crash);
+
+    run.click(cx, WITH_WINDOWS);
+    assert!(run.checked(cx, WITH_WINDOWS));
+    assert_eq!(count_of(&run, &Call::StartWithWindows(true)), 1);
+
+    // Opened anew, both are as they were left.
+    let again = app_settings(cx, backend);
+    assert!(again.checked(cx, REVIVE));
+    assert!(again.checked(cx, WITH_WINDOWS));
+    again.click(cx, REVIVE);
+    again.click(cx, WITH_WINDOWS);
+    assert!(!again.backend.settings_now().restart_after_crash);
+    assert_eq!(count_of(&again, &Call::StartWithWindows(false)), 1);
+}
+
+#[gpui_kit::test]
+fn the_switch_of_windows_cannot_be_used_until_the_answer_is_there(cx: &mut TestAppContext) {
+    let backend = Rc::new(DemoBackend::settings_mockup());
+    backend.hold_autostart();
+    let run = app_settings(cx, backend);
+    assert!(run.disabled(cx, WITH_WINDOWS));
+    run.click(cx, WITH_WINDOWS);
+    assert_eq!(count_of(&run, &Call::StartWithWindows(true)), 0);
+
+    run.backend.release_autostart();
+    cx.run_until_parked();
+    assert!(!run.disabled(cx, WITH_WINDOWS));
+    run.click(cx, WITH_WINDOWS);
+    assert_eq!(count_of(&run, &Call::StartWithWindows(true)), 1);
+}
+
+#[gpui_kit::test]
+fn a_switch_that_cannot_be_set_goes_back(cx: &mut TestAppContext) {
+    let run = app_settings(cx, Rc::new(DemoBackend::settings_mockup()));
+
+    run.backend.fail_next_backup(refused());
+    run.click(cx, WITH_WINDOWS);
+    assert!(run.shows(cx, NOT_SAVED), "{:?}", run.names(cx));
+    run.answer(cx, "닫기");
+    assert!(!run.shows(cx, NOT_SAVED), "told once");
+    assert!(!run.checked(cx, WITH_WINDOWS));
+    assert!(!run.disabled(cx, WITH_WINDOWS));
+
+    run.backend.fail_next_settings_save(refused());
+    run.click(cx, REVIVE);
+    assert!(run.shows(cx, NOT_SAVED), "{:?}", run.names(cx));
+    run.answer(cx, "닫기");
+    assert!(!run.checked(cx, REVIVE));
+    assert!(!run.backend.settings_now().restart_after_crash);
+}
+
+#[gpui_kit::test]
+fn a_switch_of_windows_that_cannot_be_read_is_told_once(cx: &mut TestAppContext) {
+    let backend = Rc::new(DemoBackend::settings_mockup());
+    backend.fail_autostart_reads(true);
+    let run = app_settings(cx, backend);
+    assert!(run.shows(cx, NOT_READ), "{:?}", run.names(cx));
+    run.answer(cx, "닫기");
+    assert!(run.disabled(cx, WITH_WINDOWS));
+    assert!(!run.checked(cx, WITH_WINDOWS));
+
+    open_again(&run, cx);
+    assert!(!run.shows(cx, NOT_READ), "told once: {:?}", run.names(cx));
+    assert!(run.disabled(cx, WITH_WINDOWS));
+
+    // It is asked for again each time the page comes up.
+    run.backend.fail_autostart_reads(false);
+    open_again(&run, cx);
+    assert!(!run.disabled(cx, WITH_WINDOWS));
+}
+
+#[gpui_kit::test]
+fn the_card_of_the_server_works_with_the_keyboard(cx: &mut TestAppContext) {
+    let run = app_settings(cx, Rc::new(DemoBackend::settings_mockup()));
+    tab_to(&run, cx, REVIVE);
+    run.press(cx, "space");
+    assert!(run.backend.settings_now().restart_after_crash);
+    run.press(cx, "enter");
+    assert!(!run.backend.settings_now().restart_after_crash);
+
+    tab_to(&run, cx, WITH_WINDOWS);
+    run.press(cx, "space");
+    assert_eq!(count_of(&run, &Call::StartWithWindows(true)), 1);
+    assert!(run.focused(cx, WITH_WINDOWS), "the focus stays");
+    run.press(cx, "space");
+    assert_eq!(count_of(&run, &Call::StartWithWindows(false)), 1);
+}
+
+fn tab_to(run: &Run, cx: &mut TestAppContext, name: &str) {
+    for _ in 0..60 {
+        run.press(cx, "tab");
+        if run.focused(cx, name) {
+            return;
+        }
+    }
+    panic!("Tab does not reach {name}");
+}
