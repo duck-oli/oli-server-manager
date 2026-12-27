@@ -385,11 +385,11 @@ fn files_in(dir: &Path) -> usize {
 #[tokio::test]
 async fn a_server_that_is_busy_or_away_is_neither_counted_nor_touched() {
     let world = World::new();
-    for id in ["a", "busy", "away", "torn", "open"] {
+    for id in ["a", "busy", "away", "torn", "open", "gone"] {
         world.fill(id, 3).await;
     }
     let all = world.backups.total_bytes().await;
-    let one = all / 5;
+    let one = all / 6;
     assert!(one > 3 * REGION as u64, "{all}");
 
     // Its backups are being taken to another folder.
@@ -421,8 +421,16 @@ async fn a_server_that_is_busy_or_away_is_neither_counted_nor_touched() {
     fs::create_dir_all(record.parent().unwrap()).unwrap();
     let unfinished = r#"{"schema":1,"id":"8e5a4b0e-3f0b-4c57-9d0c-6a1f5a1f0c11","done":false,"units":[],"files":[]}"#;
     fs::write(&record, unfinished).unwrap();
+    // And into the folder of this one, which is on a drive that is not there now.
+    let record_gone = record.with_file_name("gone.json");
+    fs::write(&record_gone, unfinished).unwrap();
+    let (gone, kept) = (
+        world.paths.servers.join("gone"),
+        world.dir.path().join("kept"),
+    );
+    fs::rename(&gone, &kept).unwrap();
 
-    // All five are over this, but what can be counted is not.
+    // All six are over this, but what can be counted is not.
     let limit = u32::try_from(one + one / 2).unwrap();
     assert_eq!(world.backups.total_deletes(limit).await.unwrap(), 0);
     world.limit(Some(limit));
@@ -440,9 +448,12 @@ async fn a_server_that_is_busy_or_away_is_neither_counted_nor_touched() {
     fs::rename(&aside, &away).unwrap();
     fs::remove_file(&torn).unwrap();
     fs::remove_file(&record).unwrap();
-    assert_eq!(world.count(&["busy", "away", "torn", "open"]).await, 12);
+    fs::remove_file(&record_gone).unwrap();
+    fs::rename(&kept, &gone).unwrap();
+    let others = ["busy", "away", "torn", "open", "gone"];
+    assert_eq!(world.count(&others).await, 15);
     // Now they are counted, and theirs go as well.
-    assert_eq!(world.backups.total_deletes(1).await.unwrap(), 8);
+    assert_eq!(world.backups.total_deletes(1).await.unwrap(), 10);
 }
 
 #[tokio::test]

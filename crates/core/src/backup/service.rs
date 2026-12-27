@@ -1147,13 +1147,15 @@ impl Backups {
     /// all under its turn. Those of a server that has one from later than now all
     /// count as kept. `None` of a server that is neither counted nor touched:
     /// its turn cannot be had at once, it has no backups, its folder is away, not
-    /// all of its lists can be read, or a backup is put back into its folder and
-    /// what was there may be only in these.
+    /// all of its lists can be read, or a backup is put back into its folder,
+    /// wherever that is now, and what was there may be only in these.
     fn counted<T>(&self, id: &str, then: impl FnOnce(&Home, Vec<Weighed>, u64) -> T) -> Option<T> {
         let desk = self.desk(id);
         let _turn = desk.turn.try_lock().ok()?;
         let server = self.ctx.store.dir(id)?;
-        if restore::is_unfinished(&self.ctx.paths.state, id, &server) {
+        // Also while its folder is away, of which nothing is asked.
+        let state = &self.ctx.paths.state;
+        if restore::is_open(state, id) || restore::is_unfinished(state, id, &server) {
             return None;
         }
         let dir = self.ctx.plans.get(id).ok()?.backup.dir?;

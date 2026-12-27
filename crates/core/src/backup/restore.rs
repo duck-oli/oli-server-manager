@@ -256,6 +256,19 @@ pub(crate) fn is_unfinished(state: &Path, id: &str, dir: &Path) -> bool {
     }
 }
 
+/// Whether a record says that a backup is being put back into the folder of the
+/// server `id`, or one that cannot be read may say so. What was there may be only
+/// in its backups then, wherever its folder is by now.
+pub(crate) fn is_open(state: &Path, id: &str) -> bool {
+    let Some(file) = record_file(state, id) else {
+        return false;
+    };
+    !matches!(
+        read_record(&file, id),
+        Ok(None) | Ok(Some(Record { done: true, .. }))
+    )
+}
+
 /// How far putting a backup back into the folder of a server is.
 enum Standing {
     /// Nothing is left of any.
