@@ -722,15 +722,56 @@ async fn a_world_that_vanished_before_its_turn_does_not_hold_up_the_others() {
         .backups()
         .restore("a", Tab::Auto, &backup.id, What::World, true)
         .await;
-    assert!(
-        matches!(failed, Err(Error::ChangedOnDisk(_))),
-        "{failed:?}"
-    );
+    assert!(matches!(failed, Err(Error::ChangedOnDisk(_))), "{failed:?}");
     // The world that was exchanged already is back, and nothing is left open.
     assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"played on");
     assert!(!dir.join(SCRATCH).exists());
     assert!(!world.place.record("a").exists());
     assert!(world.backups().recover().is_empty());
+}
+
+#[tokio::test]
+async fn a_lock_that_is_not_the_games_is_a_file_like_any_other() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "world/data/session.lock", b"theirs");
+    let backup = world.auto("a").await;
+    write(&dir, "world/level.dat", b"played on");
+    fs::remove_file(dir.join("world/data/session.lock")).unwrap();
+
+    // It is in the backup, and comes back with it.
+    let backups = world.backups();
+    let restored = backups.restore("a", Tab::Auto, &backup.id, What::World, true);
+    restored.await.unwrap();
+    let lock = dir.join("world/data/session.lock");
+    assert_eq!(fs::read(&lock).unwrap(), b"theirs");
+
+    // And one that was written late is not deleted with the world it is in.
+    let late = lock.clone();
+    world.on_step(move |step| {
+        if step == Step::Copied {
+            fs::write(&late, b"written late").unwrap();
+        }
+    });
+    let failed = backups.restore("a", Tab::Auto, &backup.id, What::World, true);
+    let failed = failed.await;
+    assert!(matches!(failed, Err(Error::ChangedOnDisk(_))), "{failed:?}");
+    assert_eq!(fs::read(&lock).unwrap(), b"written late");
+
+    // Nor is one right in the folder of the server, when all of it goes back.
+    let whole = backups.manual("a", "").await.unwrap().info;
+    let late = dir.join("session.lock");
+    let lock = late.clone();
+    world.on_step(move |step| {
+        if step == Step::Copied {
+            fs::write(&late, b"written late").unwrap();
+        }
+    });
+    let failed = backups.restore("a", Tab::Manual, &whole.id, What::Whole, true);
+    let failed = failed.await;
+    assert!(matches!(failed, Err(Error::ChangedOnDisk(_))), "{failed:?}");
+    assert_eq!(fs::read(&lock).unwrap(), b"written late");
 }
 
 #[tokio::test]
@@ -1019,7 +1060,10 @@ async fn a_folder_that_cannot_be_opened_keeps_its_record() {
     record["done"] = true.into();
     fs::write(&file, record.to_string()).unwrap();
     let mut theirs = OpenOptions::new();
-    let theirs = theirs.read(true).share_mode(0).custom_flags(BACKUP_SEMANTICS);
+    let theirs = theirs
+        .read(true)
+        .share_mode(0)
+        .custom_flags(BACKUP_SEMANTICS);
     let theirs = theirs.open(dir.join(SCRATCH)).unwrap();
 
     // What was put aside is still there, and so the record stays that it is of.
@@ -1237,7 +1281,10 @@ async fn the_folders_on_the_way_stay_what_they_are_while_a_world_is_moved() {
     // And there: the world and its nether.
     let restored = backups.restore("a", Tab::Auto, &backup.id, What::World, true);
     restored.await.unwrap();
-    assert_eq!(fs::read(dir.join("worlds/main/level.dat")).unwrap(), b"level");
+    assert_eq!(
+        fs::read(dir.join("worlds/main/level.dat")).unwrap(),
+        b"level"
+    );
     assert_eq!(tried(), [false, false]);
 }
 

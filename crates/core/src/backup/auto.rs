@@ -322,7 +322,13 @@ impl Home {
         let staged = reader
             .read_worlds(&worlds.folders)
             .and_then(|(dirs, files)| {
-                if !files.iter().any(|file| is_below(&file.path, &main)) {
+                // A lock alone is no world: the game makes it before all else.
+                let is_lock = |path: &str| {
+                    let name = path.rsplit('/').next().unwrap_or(path);
+                    name.eq_ignore_ascii_case(world::LOCK_FILE)
+                };
+                let of_world = |file: &Listed| is_below(&file.path, &main) && !is_lock(&file.path);
+                if !files.iter().any(of_world) {
                     return Err(Error::NoWorld);
                 }
                 let mut list = List {

@@ -29,7 +29,7 @@ use super::live::POLL;
 use super::moment::{Moment, reached};
 use super::place::Home;
 use super::service::{Backups, Job, Stage, Step, Tab};
-use super::world::{LOCK_FILE, Seen, Walked, is_below, path_of, resolved, walk};
+use super::world::{LEVEL_FILES, LOCK_FILE, Seen, Walked, is_below, path_of, resolved, walk};
 use super::{Auto, Cause, Contents, Entry, EntryKind};
 use crate::catalog::Catalog;
 use crate::config::{level_name, load, world_path};
@@ -634,8 +634,9 @@ fn held_in(contents: &dyn Contents) -> Held {
 
 /// Fails unless all that is at the place `at`, which is about to go, is what the
 /// backup holds of it: nothing new, nothing gone, and every file of the size and
-/// the time it has there. Only the lock of the game, which says nothing, may go
-/// without being in it. It is looked at in `from`: the folder of the server
+/// the time it has there. Only the lock of the game, which says nothing and is
+/// right beside the `level.dat` of a world, may go without being in it. It is
+/// looked at in `from`: the folder of the server
 /// `root`, or where it was put aside.
 fn unchanged(from: &Path, root: &Path, at: &str, held: &Held) -> Result<()> {
     let changed = |at: &str| Error::ChangedOnDisk(path_of(root, at));
@@ -647,7 +648,7 @@ fn unchanged(from: &Path, root: &Path, at: &str, held: &Held) -> Result<()> {
     };
     let walked = if found.is_dir() && !is_link(&found) {
         walk(root, &[at.to_string()])?
-    } else if last(at).eq_ignore_ascii_case(LOCK_FILE) {
+    } else if is_game_lock(at, held) {
         return Ok(());
     } else {
         let seen = Seen {
@@ -680,6 +681,21 @@ fn unchanged(from: &Path, root: &Path, at: &str, held: &Held) -> Result<()> {
         return Err(changed(at));
     }
     Ok(())
+}
+
+/// Whether the file at the place `at` is the lock of the game, which the backup
+/// passed over: one that it does not hold, right beside a `level.dat` or
+/// `level.dat_old` that it holds.
+fn is_game_lock(at: &str, held: &Held) -> bool {
+    let (folder, name) = at.rsplit_once('/').unwrap_or(("", at));
+    let is_level = |path: &String| {
+        let (of, name) = path.rsplit_once('/').unwrap_or(("", path));
+        of == folder
+            && LEVEL_FILES
+                .iter()
+                .any(|level| name.eq_ignore_ascii_case(level))
+    };
+    name.eq_ignore_ascii_case(LOCK_FILE) && !held.contains_key(at) && held.keys().any(is_level)
 }
 
 /// Unpacks the backup into `.mcsm-restore`, which was just made, backs up what is
@@ -1409,13 +1425,7 @@ fn exchange(
 /// [`Error::RestoreUnfinished`]. So is nothing through a link on the way. And so
 /// it is if something else is where what came was moved to: that is someone's
 /// own, and is neither moved out of the way nor deleted.
-fn take_back(
-    this: &Backups,
-    root: &Path,
-    record: &Record,
-    begun: usize,
-    id: &str,
-) -> Result<()> {
+fn take_back(this: &Backups, root: &Path, record: &Record, begun: usize, id: &str) -> Result<()> {
     let units = &record.units[..begun];
     let limit = this.options.held_limit;
     let scratch = root.join(RESTORE_DIR);
