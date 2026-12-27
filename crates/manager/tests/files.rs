@@ -2126,6 +2126,9 @@ fn a_list_longer_than_its_card_has_a_scroll_bar(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_new_version_of_the_app_waits_for_a_change_of_files_on_any_page(cx: &mut TestAppContext) {
     let run = files(cx);
+    run.backend.set_state(OAK, RunState::Stopped);
+    run.backend.set_jobs(Vec::new());
+    cx.run_until_parked();
     let holds = |cx: &mut TestAppContext| cx.read(|cx| run.model.read(cx).holds_update(cx));
     run.backend.hold_file_changes();
     run.click(cx, "휴지통으로 보내기, whitelist.json");
