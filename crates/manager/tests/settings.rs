@@ -19,7 +19,7 @@ use mcsm_core::{
     config::{Change, Value},
     model::{JavaChoice, JavaVendor, ServerKind},
     run::RunState,
-    store::CloseBehavior,
+    store::{CloseBehavior, Pace},
 };
 use mcsm_manager::{
     AppModel, Desktop, Notification, Page, ParentFolder, Place,
@@ -1130,6 +1130,63 @@ fn a_write_of_app_settings_that_fails_puts_the_control_back(cx: &mut TestAppCont
     );
     run.answer(cx, "닫기");
     assert!(run.checked(cx, "백그라운드에서 계속 실행"));
+}
+
+const PACE: &str = "성능 정보를 읽는 간격";
+
+#[gpui_kit::test]
+fn how_often_the_readings_come_is_chosen_in_the_app_settings(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    run.click(cx, "구동기 설정");
+    assert_eq!(run.backend.settings_now().look_pace, Pace::FiveSeconds);
+    assert!(run.checked(cx, "5초"));
+    assert!(run.shows(cx, "짧게 하면 숫자가 빨리 바뀌고 PC를 조금 더 씁니다"));
+    // A card of its own, after the one about closing and before the one of Java.
+    let (tops, groups) = run.step(cx, |window, _| {
+        let headings = window.find_all_by_role(Role::Heading);
+        let top = |name| {
+            let found = headings.iter().find(|one| one.label() == Some(name));
+            found.map(|one| one.bounds().top())
+        };
+        let tops = ["창을 닫을 때", PACE, "Java"].map(top);
+        let groups: Vec<String> = window
+            .find_all_by_role(Role::RadioGroup)
+            .iter()
+            .filter_map(|group| group.label().map(str::to_string))
+            .collect();
+        (tops, groups)
+    });
+    assert!(tops.iter().all(Option::is_some), "{tops:?}");
+    assert!(tops[0] < tops[1] && tops[1] < tops[2], "{tops:?}");
+    assert!(groups.iter().any(|name| name == PACE), "{groups:?}");
+
+    for (name, pace) in [("1초", Pace::Second), ("10초", Pace::TenSeconds)] {
+        run.click(cx, name);
+        assert!(run.checked(cx, name));
+        assert!(!run.checked(cx, "5초"));
+        assert_eq!(run.backend.settings_now().look_pace, pace);
+    }
+}
+
+#[gpui_kit::test]
+fn a_pace_that_cannot_be_written_is_put_back(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    run.click(cx, "구동기 설정");
+    run.backend.fail_next_settings_save(Error::Io {
+        path: PathBuf::new(),
+        source: std::io::ErrorKind::PermissionDenied.into(),
+    });
+    run.click(cx, "1초");
+
+    assert!(
+        run.shows(cx, "설정을 저장하지 못했습니다"),
+        "{:?}",
+        run.names(cx)
+    );
+    run.answer(cx, "닫기");
+    assert!(run.checked(cx, "5초"));
+    assert!(!run.checked(cx, "1초"));
+    assert_eq!(run.backend.settings_now().look_pace, Pace::FiveSeconds);
 }
 
 #[gpui_kit::test]
@@ -3185,5 +3242,5 @@ fn the_tabs_and_the_choices_of_app_settings_have_names(cx: &mut TestAppContext) 
     };
     assert_eq!(of(cx, Role::TabList), ["설정 파일"]);
     run.click(cx, "구동기 설정");
-    assert_eq!(of(cx, Role::RadioGroup), ["창을 닫을 때", "Java"]);
+    assert_eq!(of(cx, Role::RadioGroup), ["창을 닫을 때", PACE, "Java"]);
 }

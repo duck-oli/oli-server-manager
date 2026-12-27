@@ -701,6 +701,9 @@ mod tests {
         };
         assert!(usage.cpu <= 100.0 && usage.memory_mb > 0, "{usage:?}");
         // As long as it took, in steps of Windows' clock.
-        assert!(over <= start.elapsed() + Duration::from_millis(20), "{over:?}");
+        assert!(
+            over <= start.elapsed() + Duration::from_millis(20),
+            "{over:?}"
+        );
     }
 }

@@ -1,5 +1,6 @@
-//! The settings of the app itself: what closing the window does, which Java,
-//! where new servers are made, the folder of the logs and the version.
+//! The settings of the app itself: what closing the window does, how often the
+//! servers are read, which Java, where new servers are made, the folder of the
+//! logs and the version.
 //!
 //! What is chosen is written at once; the model writes one after the other and
 //! puts back what a failed write did not keep.
@@ -14,10 +15,10 @@ use gpui_kit::{
 };
 use mcsm_core::{
     model::JavaVendor,
-    store::{AppSettings, CloseBehavior},
+    store::{AppSettings, CloseBehavior, Pace},
 };
 use mcsm_ui::{
-    BtnStyle, IconName, button, card, radio_rows,
+    BtnStyle, IconName, button, card, radio_rows, segmented,
     tokens::{StyledText as _, color, radius, size, text},
     with_scrollbar,
 };
@@ -60,8 +61,13 @@ const JAVA: [(JavaVendor, &str, &str); 2] = [
     ),
 ];
 
+const PACE_TITLE: &str = "성능 정보를 읽는 간격";
+const PACE_HELP: &str = "짧게 하면 숫자가 빨리 바뀌고 PC를 조금 더 씁니다";
+/// In the order of [`Pace::ALL`].
+const PACES: [&str; 3] = ["1초", "5초", "10초"];
+
 /// The parts of the page, from the top.
-const PARTS: usize = 4;
+const PARTS: usize = 5;
 
 pub struct AppSettingsPage {
     model: Entity<AppModel>,
@@ -340,6 +346,34 @@ impl Render for AppSettingsPage {
                 });
             });
 
+        let page = cx.entity().downgrade();
+        let chosen = Pace::ALL
+            .iter()
+            .position(|pace| *pace == settings.look_pace)
+            .unwrap_or_default();
+        let pace = segmented("pace", &PACES, chosen)
+            .name(PACE_TITLE)
+            .on_select(move |ix, _, cx| {
+                let _ = page.update(cx, |page, cx| {
+                    if let Some(pace) = Pace::ALL.get(ix) {
+                        let pace = *pace;
+                        page.change(move |settings| settings.look_pace = pace, cx);
+                    }
+                });
+            });
+        let pace = div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(size::FORM_GAP)
+            .child(pace)
+            .child(
+                div()
+                    .text(text::CAPTION)
+                    .text_color(color::DIM)
+                    .child(line("pace-help", PACE_HELP)),
+            );
+
         let about = div()
             .flex()
             .items_center()
@@ -358,6 +392,7 @@ impl Render for AppSettingsPage {
 
         let cards = [
             titled("close", "창을 닫을 때", close),
+            titled("pace", PACE_TITLE, pace),
             titled("vendor", "Java", java),
             titled("folder", "새 서버를 만들 폴더", self.folder(&settings, cx)),
             div().child(about),

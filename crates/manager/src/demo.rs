@@ -203,6 +203,7 @@ impl DemoBackend {
                 close: CloseBehavior::Background,
                 nav_folded: false,
                 tray_notice_shown: false,
+                look_pace: Default::default(),
             })),
             jobs: watch::Sender::new(Vec::new()),
             catalog: watch::Sender::new(0),
@@ -275,6 +276,12 @@ impl DemoBackend {
             server.runs += 1;
             server.run = Some(server.runs);
         });
+    }
+
+    /// Whether someone keeps what `overview` gave for this server.
+    pub fn is_watched(&self, id: &str) -> bool {
+        let watched = self.with_server_mut(id, |server| server.overview.receiver_count() > 0);
+        watched.unwrap_or_default()
     }
 
     /// Tells the watchers, as what is of the run the server has now.

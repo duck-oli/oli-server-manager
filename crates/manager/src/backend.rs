@@ -536,13 +536,18 @@ impl Backend for CoreBackend {
             close: Default::default(),
             nav_folded: false,
             tray_notice_shown: false,
+            look_pace: Default::default(),
         };
         blocking(&self.runtime, broke, move || store.settings())
     }
 
     fn save_settings(&self, settings: AppSettings) -> Fut<Result<()>> {
-        let store = self.ctx.store.clone();
-        result(&self.runtime, move || store.save_settings(&settings))
+        let (store, supervisor) = (self.ctx.store.clone(), self.supervisor.clone());
+        result(&self.runtime, move || {
+            store.save_settings(&settings)?;
+            supervisor.set_pace(settings.look_pace);
+            Ok(())
+        })
     }
 
     fn state(&self, id: &str) -> watch::Receiver<RunSnapshot> {
@@ -995,7 +1000,10 @@ impl FilesApi for CoreFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mcsm_core::{run::Problem, store::CloseBehavior};
+    use mcsm_core::{
+        run::Problem,
+        store::{CloseBehavior, Pace},
+    };
 
     fn core() -> (tempfile::TempDir, tokio::runtime::Runtime, CoreBackend) {
         let temp = tempfile::tempdir().unwrap();
@@ -1128,6 +1136,24 @@ mod tests {
         settings.nav_folded = true;
         gpui_kit::block_on(backend.save_settings(settings.clone())).unwrap();
         assert_eq!(gpui_kit::block_on(backend.settings()), settings);
+    }
+
+    #[test]
+    fn the_pace_that_is_written_is_the_one_the_servers_are_read_at() {
+        let (temp, _runtime, backend) = core();
+        let mut settings = gpui_kit::block_on(backend.settings());
+        assert_eq!(backend.supervisor.pace(), Pace::FiveSeconds);
+        settings.look_pace = Pace::Second;
+        gpui_kit::block_on(backend.save_settings(settings.clone())).unwrap();
+        assert_eq!(backend.supervisor.pace(), Pace::Second);
+
+        // A write that fails changes nothing: a folder is where the file goes.
+        let file = find(temp.path(), "settings.json").unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        settings.look_pace = Pace::TenSeconds;
+        assert!(gpui_kit::block_on(backend.save_settings(settings)).is_err());
+        assert_eq!(backend.supervisor.pace(), Pace::Second);
     }
 
     #[test]

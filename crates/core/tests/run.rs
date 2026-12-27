@@ -2738,7 +2738,11 @@ async fn a_faster_pace_leaves_the_drive_and_the_players_at_their_own() {
     let most = start.elapsed().as_millis() / slow.as_millis() + 2;
     let drove = drives.load(Ordering::SeqCst) - drove;
     let pinged = answering.asked.try_iter().count();
-    assert!(u128::from(drove) <= most, "{drove} in {:?}", start.elapsed());
+    assert!(
+        u128::from(drove) <= most,
+        "{drove} in {:?}",
+        start.elapsed()
+    );
     assert!(pinged as u128 <= most, "{pinged} in {:?}", start.elapsed());
 }
 

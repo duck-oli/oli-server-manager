@@ -1312,7 +1312,10 @@ mod tests {
             (r#"{"look_seconds":1.5}"#, Pace::FiveSeconds),
             (r#"{"look_seconds":"1"}"#, Pace::FiveSeconds),
             (r#"{"look_seconds":null}"#, Pace::FiveSeconds),
-            (r#"{"look_seconds":99999999999999999999}"#, Pace::FiveSeconds),
+            (
+                r#"{"look_seconds":99999999999999999999}"#,
+                Pace::FiveSeconds,
+            ),
         ] {
             std::fs::write(&file, written).unwrap();
             let store = Store::open(&paths).unwrap();
