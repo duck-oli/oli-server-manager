@@ -663,13 +663,13 @@ impl Store {
     /// Reads a server that is to run and keeps it for that: until the reservation
     /// is dropped it can be neither reserved again nor removed. One whose folder is
     /// between how it was and a backup is not started: its worlds may not be of one
-    /// time.
+    /// time. That is told by its record and by what was put aside in the folder.
     pub(crate) fn reserve_run(
         self: &Arc<Self>,
         id: &str,
     ) -> Result<(Server, Reservation<Arc<Store>>)> {
         let (entry, reservation) = Store::reserve(self.clone(), id, Use::Running)?;
-        if is_unfinished(&self.paths.state, id) {
+        if is_unfinished(&self.paths.state, id, &entry.dir) {
             return Err(Error::RestoreUnfinished(id.to_string()));
         }
         Ok((read_server(entry)?, reservation))

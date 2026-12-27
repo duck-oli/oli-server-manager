@@ -204,16 +204,20 @@ fn write_record(file: &Path, record: &Record) -> Result<()> {
     written.sync_all().map_err(io)
 }
 
-/// Whether the folder of the server `id` is between how it was and a backup, or may
-/// be for all that can be read: it is not started then.
-pub(crate) fn is_unfinished(state: &Path, id: &str) -> bool {
+/// Whether the folder `dir` of the server `id` is between how it was and a backup,
+/// or may be for all that can be read: it is not started then. Whoever starts a
+/// server, takes a restore back or begins one is told by `standing`.
+pub(crate) fn is_unfinished(state: &Path, id: &str, dir: &Path) -> bool {
     let Some(file) = record_file(state, id) else {
         return false;
     };
-    match read_record(&file, id) {
-        Ok(record) => record.is_some_and(|record| !record.done),
-        Err(_) => true,
-    }
+    // Of a folder that is away nothing is asked. The record stays for when it
+    // is back.
+    is_there(dir).unwrap_or(true)
+        && !matches!(
+            standing(&file, id, dir),
+            Standing::Clear | Standing::Whole(_)
+        )
 }
 
 /// How far putting a backup back into the folder of a server is.

@@ -978,8 +978,40 @@ async fn what_another_restore_left_is_not_taken_for_this_one() {
             assert_unfinished(&world.backups().recover());
             assert_same(&all_in(&dir), &left);
             assert!(world.place.record("a").exists());
+            let started = world.place.supervisor.start("a", false).await;
+            assert!(
+                matches!(started, Err(StartError::Other(Error::RestoreUnfinished(_)))),
+                "{done}: {started:?}"
+            );
         }
     }
+}
+
+#[tokio::test]
+async fn what_is_put_aside_without_a_record_keeps_the_server_off() {
+    let world = World::new();
+    let (dir, backup, _) = broken_off(&world, "world").await;
+    fs::remove_file(world.place.record("a")).unwrap();
+    let left = all_in(&dir);
+
+    // Whoever is asked says the same, also after it could not be made whole twice.
+    let backups = world.backups();
+    for _ in 0..3 {
+        let started = world.place.supervisor.start("a", false).await;
+        assert!(
+            matches!(started, Err(StartError::Other(Error::RestoreUnfinished(_)))),
+            "{started:?}"
+        );
+        assert_unfinished(&backups.recover());
+    }
+    let again = backups
+        .restore("a", Tab::Auto, &backup.id, What::World)
+        .await;
+    assert!(
+        matches!(again, Err(Error::RestoreUnfinished(_))),
+        "{again:?}"
+    );
+    assert_same(&all_in(&dir), &left);
 }
 
 #[tokio::test]
