@@ -39,7 +39,7 @@ mod save;
 mod search;
 
 pub use remove::{AskFirst, broken_buttons};
-pub(crate) use remove::{ask_removal, held, no_inline, once};
+pub(crate) use remove::{forget, held, no_inline, once, trash};
 pub(crate) use run::wrong_name;
 
 use file::{FileTab, Lost, tab_label};

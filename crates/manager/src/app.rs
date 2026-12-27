@@ -400,6 +400,8 @@ pub struct AppModel {
     home_overviews: HashMap<String, Task<()>>,
     /// Whether the window was closed to the notification area.
     hidden: bool,
+    /// The window is there but no part of it is shown.
+    minimized: bool,
     saving: Option<Task<()>>,
     /// What was chosen on the page for adding a server.
     add: Entity<AddForm>,
@@ -486,6 +488,7 @@ impl AppModel {
                 overview: None,
                 home_overviews: HashMap::new(),
                 hidden: false,
+                minimized: false,
                 saving: None,
                 add,
                 watching: None,
@@ -1009,6 +1012,7 @@ impl AppModel {
         }
         self.page = Page::AddServer;
         self.watching = Some(id);
+        self.watch_overview(cx);
         cx.notify();
     }
 
@@ -1217,6 +1221,8 @@ impl AppModel {
                     self.overview = None;
                     self.home_overviews.clear();
                     self.hidden = true;
+                    // The next window is not the minimized one.
+                    self.minimized = false;
                     if notify {
                         self.desktop.notify(Notification::StillRunning);
                         self.change_settings(|s| s.tray_notice_shown = true, cx);
@@ -1282,6 +1288,12 @@ impl AppModel {
         if self.intent == Intent::QuitAfterDownloads && !self.quit_asked {
             self.intent = Intent::Run;
         }
+    }
+
+    /// The window is minimized, or is seen again.
+    pub(crate) fn window_minimized(&mut self, minimized: bool, cx: &mut Context<Self>) {
+        self.minimized = minimized;
+        self.watch_overview(cx);
     }
 
     /// Opens the window, or brings it forward.
@@ -1356,7 +1368,7 @@ impl AppModel {
     }
 
     fn written(&self) -> bool {
-        self.unsaved.is_empty() && self.changes.is_empty()
+        self.unsaved.is_empty() && self.changes.is_empty() && self.layout.pending.is_empty()
     }
 
     /// Ends the app, once that is decided, unless something has come up since
@@ -1631,9 +1643,6 @@ impl AppModel {
         self.watch_overview(cx);
         self.read_address(cx);
         self.load_selected_schedules(cx);
-        if self.page == Page::Home {
-            self.watch_overview(cx);
-        }
         self.update_live(cx);
         cx.notify();
     }
@@ -1757,7 +1766,8 @@ impl AppModel {
                 .servers
                 .iter()
                 .filter(|item| {
-                    item.view().is_some()
+                    !self.minimized
+                        && item.view().is_some()
                         && matches!(self.status(item), Some(RunState::Running { .. }))
                 })
                 .map(|item| item.id.clone())

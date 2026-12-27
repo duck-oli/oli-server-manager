@@ -8,7 +8,8 @@ use std::{
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, Modifiers, MouseButton, MouseDownEvent,
-    MouseUpEvent, Pixels, PlatformInput, Point, TestAppContext, VisualTestContext, Window,
+    MouseUpEvent, Pixels, PlatformInput, Point, SharedString, TestAppContext, VisualTestContext,
+    Window, WindowVisibility, px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
@@ -52,6 +53,7 @@ impl Desktop for FakeDesktop {
 }
 
 struct Run {
+    desktop: Rc<FakeDesktop>,
     backend: Rc<DemoBackend>,
     model: Entity<AppModel>,
 }
@@ -62,12 +64,16 @@ fn launch(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
     let backend = Rc::new(backend);
     let desktop = Rc::new(FakeDesktop::default());
     let model = cx.update(|cx| {
-        let model = AppModel::launch(backend.clone(), desktop, cx);
+        let model = AppModel::launch(backend.clone(), desktop.clone(), cx);
         open_main_window(&model, cx);
         model
     });
     cx.run_until_parked();
-    let run = Run { backend, model };
+    let run = Run {
+        desktop,
+        backend,
+        model,
+    };
     if let Some(window) = run.window(cx) {
         cx.update_window(window, |_, window, _| window.activate_window())
             .unwrap();
@@ -169,8 +175,14 @@ impl Run {
         }
     }
 
+    /// Presses it at once, without the time it takes to look.
+    fn click_id_of_answer(&self, cx: &mut TestAppContext, number: usize) {
+        self.step(cx, |window, cx| window.click(("dialog-action", number), cx));
+    }
+
     /// Presses the answer of this number of the window that asks.
     fn answer(&self, cx: &mut TestAppContext, number: usize) {
+        cx.executor().advance_clock(Duration::from_millis(600));
         self.step(cx, |window, cx| window.click(("dialog-action", number), cx));
     }
 
@@ -840,6 +852,10 @@ fn a_row_starts_and_stops_its_own_server(cx: &mut TestAppContext) {
         cx.read(|cx| run.model.read(cx).question().map(|(_, q)| q.clone())),
         Some(Question::Eula { ref id, .. }) if id == "b"
     ));
+    assert_eq!(
+        run.title(cx).as_deref(),
+        Some("'둘' · Minecraft EULA에 동의하시겠어요?")
+    );
     cx.executor().advance_clock(Duration::from_millis(600));
     run.click(cx, "동의하고 켜기");
     assert!(
@@ -855,6 +871,10 @@ fn a_row_starts_and_stops_its_own_server(cx: &mut TestAppContext) {
             free_mb: 1024,
         }]));
     run.click(cx, "둘 켜기");
+    assert_eq!(
+        run.title(cx).as_deref(),
+        Some("'둘' · 메모리가 부족한데 그래도 켤까요?")
+    );
     run.click(cx, "그래도 켜기");
     assert!(run.backend.calls().contains(&Call::Start("b".into(), true)));
 
@@ -960,24 +980,24 @@ fn home_works_with_the_keyboard(cx: &mut TestAppContext) {
     };
     run.tab_to(cx, "모드 서버 메뉴");
     run.press(cx, "enter");
-    assert!(menu_focus(cx, "menu-power"));
+    assert!(menu_focus(cx, "menu-start"));
     run.press(cx, "down");
     assert!(menu_focus(cx, "menu-address"));
     run.press(cx, "up");
     run.press(cx, "up");
     assert!(menu_focus(cx, "menu-delete"));
     run.press(cx, "home");
-    assert!(menu_focus(cx, "menu-power"));
+    assert!(menu_focus(cx, "menu-start"));
     run.press(cx, "end");
     assert!(menu_focus(cx, "menu-delete"));
     run.press(cx, "escape");
-    assert!(!run.has_id(cx, "menu-power"));
+    assert!(!run.has_id(cx, "menu-start"));
     assert!(run.focused(cx, "모드 서버 메뉴"));
     for key in ["menu", "shift-f10"] {
         run.press(cx, key);
-        assert!(run.has_id(cx, "menu-power"), "{key}");
+        assert!(run.has_id(cx, "menu-start"), "{key}");
         run.press(cx, "tab");
-        assert!(!run.has_id(cx, "menu-power"), "{key}");
+        assert!(!run.has_id(cx, "menu-start"), "{key}");
         assert!(run.focused(cx, "모드 서버 메뉴"), "{key}");
     }
 
@@ -992,7 +1012,7 @@ fn home_works_with_the_keyboard(cx: &mut TestAppContext) {
     run.press(cx, "enter");
     assert_eq!(run.name_of(cx, "b"), "모드 마을");
     assert!(run.focused(cx, "모드 마을 메뉴"), "the focus is lost");
-    assert!(!run.has_id(cx, "menu-power"), "Enter pressed ⋯ again");
+    assert!(!run.has_id(cx, "menu-start"), "Enter pressed ⋯ again");
 
     // A folder, by its heading.
     run.change(cx, LayoutChange::new_group("b"));
@@ -1019,7 +1039,7 @@ fn home_works_with_the_keyboard(cx: &mut TestAppContext) {
     // A tile of the row of servers.
     run.tab_to(cx, "참나무 마을, 켜짐");
     run.press(cx, "menu");
-    assert!(menu_focus(cx, "menu-power"));
+    assert!(menu_focus(cx, "menu-stop"));
     run.press(cx, "escape");
     assert!(run.focused(cx, "참나무 마을, 켜짐"));
 
@@ -1274,15 +1294,16 @@ fn the_menu_looks_at_the_state_again_when_it_is_used(cx: &mut TestAppContext) {
 
     // Stopped after the menu opened: [끄기] neither stops nor starts it.
     open(cx, "하나 메뉴");
-    assert_eq!(run.entry(cx, "menu-power"), ("끄기".to_string(), None));
+    assert_eq!(run.entry(cx, "menu-stop"), ("끄기".to_string(), None));
+    assert!(!run.has_id(cx, "menu-start"));
     run.set_state(cx, "a", RunState::Stopped);
-    used(cx, "menu-power");
+    used(cx, "menu-stop");
     assert_eq!(run.orders(), []);
 
     // Started after it opened: [켜기] does nothing, and neither does deleting.
     open(cx, "하나 메뉴");
     run.set_state(cx, "a", running_for(0));
-    used(cx, "menu-power");
+    used(cx, "menu-start");
     assert_eq!(run.orders(), []);
     run.set_state(cx, "a", RunState::Stopped);
     open(cx, "하나 메뉴");
@@ -1297,14 +1318,14 @@ fn the_menu_looks_at_the_state_again_when_it_is_used(cx: &mut TestAppContext) {
 
     // What still fits is done, to the server of the menu.
     open(cx, "둘 메뉴");
-    used(cx, "menu-power");
+    used(cx, "menu-start");
     assert_eq!(run.orders(), [Call::Start("b".into(), false)]);
     run.set_state(cx, "b", running_for(1));
     open(cx, "둘 메뉴");
     used(cx, "menu-restart");
     assert_eq!(run.orders().last(), Some(&Call::Restart("b".into())));
     open(cx, "둘 메뉴");
-    used(cx, "menu-power");
+    used(cx, "menu-stop");
     assert_eq!(run.orders().last(), Some(&Call::Stop("b".into())));
 }
 
@@ -1328,7 +1349,7 @@ fn what_cannot_be_done_now_is_dimmed_with_its_reason(cx: &mut TestAppContext) {
     let said = |text: &str| Some(text.to_string());
 
     run.right_click(cx, "home-row-on");
-    for entry in ["menu-power", "menu-restart", "menu-address", "menu-rename"] {
+    for entry in ["menu-stop", "menu-restart", "menu-address", "menu-rename"] {
         assert_eq!(why(cx, entry), None, "{entry}");
     }
     assert_eq!(
@@ -1348,7 +1369,7 @@ fn what_cannot_be_done_now_is_dimmed_with_its_reason(cx: &mut TestAppContext) {
     run.right_click(cx, "home-row-unknown");
     let checking = said("서버가 켜져 있는지 확인하고 있습니다");
     assert_eq!(
-        run.entry(cx, "menu-power"),
+        run.entry(cx, "menu-start"),
         ("켜기".to_string(), checking.clone())
     );
     assert!(!run.has_id(cx, "menu-restart"));
@@ -1358,7 +1379,7 @@ fn what_cannot_be_done_now_is_dimmed_with_its_reason(cx: &mut TestAppContext) {
     run.right_click(cx, "home-row-left");
     let left = said("구동기 밖에서 켜져 있습니다");
     assert_eq!(
-        run.entry(cx, "menu-power"),
+        run.entry(cx, "menu-stop"),
         ("끄기".to_string(), left.clone())
     );
     assert_eq!(why(cx, "menu-restart"), left);
@@ -1367,14 +1388,19 @@ fn what_cannot_be_done_now_is_dimmed_with_its_reason(cx: &mut TestAppContext) {
 
     // One that cannot be read can only be opened and deleted.
     run.right_click(cx, "home-row-broken");
-    for entry in ["menu-power", "menu-address", "menu-rename", "menu-folder"] {
+    for entry in [
+        "menu-start",
+        "menu-address",
+        "menu-rename",
+        "menu-new-folder",
+    ] {
         let why = why(cx, entry).unwrap_or_default();
         assert!(why.contains("server.json"), "{entry}: {why}");
     }
     assert_eq!(why(cx, "menu-explorer"), None);
     assert_eq!(why(cx, "menu-delete"), None);
     // A dimmed one does nothing.
-    run.click_id(cx, "menu-power");
+    run.click_id(cx, "menu-start");
     assert_eq!(run.orders(), []);
     run.press(cx, "escape");
 
@@ -1382,15 +1408,15 @@ fn what_cannot_be_done_now_is_dimmed_with_its_reason(cx: &mut TestAppContext) {
     run.right_click(cx, "home-row-going");
     run.click_id(cx, "menu-delete");
     run.answer(cx, 1);
-    run.answer(cx, 0);
+    assert_eq!(run.title(cx), None);
     run.right_click(cx, "home-row-going");
     let going = said("서버를 삭제하고 있습니다");
     for entry in [
-        "menu-power",
+        "menu-start",
         "menu-address",
         "menu-rename",
         "menu-explorer",
-        "menu-folder",
+        "menu-new-folder",
         "menu-delete",
     ] {
         assert_eq!(why(cx, entry), going, "{entry}");
@@ -1417,8 +1443,8 @@ fn the_menu_copies_the_address_opens_the_folder_and_moves_between_folders(cx: &m
     assert!(run.backend.calls().contains(&opened));
 
     run.right_click(cx, "home-row-a");
-    assert_eq!(run.entry(cx, "menu-folder").0, "새 폴더에 넣기");
-    run.click_id(cx, "menu-folder");
+    assert_eq!(run.entry(cx, "menu-new-folder").0, "새 폴더에 넣기");
+    run.click_id(cx, "menu-new-folder");
     let items = run.backend.layout_now().items;
     let Item::Group(group) = &items[0] else {
         panic!("expected a folder, got {items:?}");
@@ -1426,8 +1452,8 @@ fn the_menu_copies_the_address_opens_the_folder_and_moves_between_folders(cx: &m
     assert_eq!(group.servers, ["a"]);
 
     run.right_click(cx, "home-row-a");
-    assert_eq!(run.entry(cx, "menu-folder").0, "폴더에서 빼기");
-    run.click_id(cx, "menu-folder");
+    assert_eq!(run.entry(cx, "menu-leave-folder").0, "폴더에서 빼기");
+    run.click_id(cx, "menu-leave-folder");
     assert_eq!(run.layout_servers(cx), ["a", "b"]);
     assert!(
         run.backend
@@ -1471,20 +1497,14 @@ fn deleting_from_the_menu_asks_as_the_settings_do(cx: &mut TestAppContext) {
     assert_eq!(run.title(cx), None);
     assert_eq!(run.orders(), []);
 
-    // From there on as the settings of the server ask.
+    // One answer does it: no other question comes. Not one that was pressed
+    // before the window had been there to be seen.
     run.click(cx, "둘 메뉴");
     run.click_id(cx, "menu-delete");
-    run.answer(cx, 0);
-    assert_eq!(run.title(cx).as_deref(), Some("'둘'을 목록에서 뺄까요?"));
-    assert!(run.shows(cx, "파일은 그대로 남습니다"));
-    run.press(cx, "enter");
+    run.click_id_of_answer(cx, 0);
     assert_eq!(run.orders(), []);
-    if run.title(cx).is_none() {
-        run.click(cx, "둘 메뉴");
-        run.click_id(cx, "menu-delete");
-        run.answer(cx, 0);
-    }
     run.answer(cx, 0);
+    assert_eq!(run.title(cx), None);
     assert_eq!(run.orders(), [Call::Forget("b".into())]);
     assert_eq!(run.server_ids(cx), ["a", "c"]);
     assert_eq!(cx.read(|cx| run.model.read(cx).page()), Page::Home);
@@ -1492,12 +1512,7 @@ fn deleting_from_the_menu_asks_as_the_settings_do(cx: &mut TestAppContext) {
     run.click(cx, "하나 메뉴");
     run.click_id(cx, "menu-delete");
     run.answer(cx, 1);
-    assert_eq!(
-        run.title(cx).as_deref(),
-        Some("'하나'를 휴지통으로 보낼까요?")
-    );
-    assert!(run.shows(cx, "폴더를 통째로 휴지통에 넣고, 서버 목록에서도 뺍니다."));
-    run.answer(cx, 0);
+    assert_eq!(run.title(cx), None);
     assert_eq!(run.orders().last(), Some(&Call::Trash("a".into())));
     assert_eq!(run.server_ids(cx), ["c"]);
 }
@@ -1520,13 +1535,12 @@ fn settings_that_are_not_saved_are_asked_about_before_deleting(cx: &mut TestAppC
     // Another server takes nothing of this one with it.
     run.right_click(cx, "server-b");
     run.click_id(cx, "menu-delete");
-    run.answer(cx, 0);
-    assert_eq!(run.title(cx).as_deref(), Some("'둘'을 목록에서 뺄까요?"));
+    assert_eq!(run.title(cx).as_deref(), Some("'둘'을 삭제할까요?"));
     run.click_id(cx, "dialog-cancel");
 
+    // Of this one it is asked before the window that deletes opens.
     run.right_click(cx, "server-a");
     run.click_id(cx, "menu-delete");
-    run.answer(cx, 1);
     assert_eq!(run.title(cx).as_deref(), Some(unsaved));
     run.click_id(cx, "dialog-cancel");
     assert_eq!(run.title(cx), None);
@@ -1534,14 +1548,12 @@ fn settings_that_are_not_saved_are_asked_about_before_deleting(cx: &mut TestAppC
 
     run.right_click(cx, "server-a");
     run.click_id(cx, "menu-delete");
+    run.answer(cx, 0);
+    assert_eq!(run.title(cx).as_deref(), Some("'하나'를 삭제할까요?"));
+    assert_eq!(run.orders(), []);
     run.answer(cx, 1);
-    run.answer(cx, 0);
-    assert_eq!(
-        run.title(cx).as_deref(),
-        Some("'하나'를 휴지통으로 보낼까요?")
-    );
-    run.answer(cx, 0);
-    assert_eq!(run.orders(), [Call::Trash("a".into())]);
+    assert_eq!(run.title(cx), None);
+    assert_eq!(run.orders().last(), Some(&Call::Trash("a".into())));
     assert_eq!(cx.read(|cx| run.model.read(cx).page()), Page::Overview);
     assert_eq!(run.server_ids(cx), ["b"]);
 }
@@ -1608,4 +1620,209 @@ fn another_window_in_front_leaves_the_name_being_typed(cx: &mut TestAppContext) 
     go_to_another_window(&run, cx);
     assert!(run.renames().is_empty());
     assert_eq!(run.value(cx, "서버 이름"), "아직 적는 중");
+}
+
+#[gpui_kit::test]
+fn an_order_that_is_not_saved_yet_holds_quitting_and_the_update(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new()
+        .with_server("a", "하나")
+        .with_server("b", "둘");
+    let run = launch(cx, backend);
+    run.backend.hold_layout_saves();
+    run.change(cx, LayoutChange::new_group("a"));
+    run.change(cx, LayoutChange::new_group("b"));
+    cx.run_until_parked();
+    let held = cx.read(|cx| run.model.read(cx).holds_update(cx));
+    assert_eq!(held, Some("잠시 뒤 바꿉니다"));
+
+    cx.update(|cx| run.model.update(cx, |model, cx| model.quit_from_tray(cx)));
+    cx.run_until_parked();
+    assert_eq!(run.desktop.quits.get(), 0);
+    run.backend.release_next_layout_save();
+    cx.run_until_parked();
+    assert_eq!(run.desktop.quits.get(), 0, "one is still on the way");
+    run.backend.release_next_layout_save();
+    cx.run_until_parked();
+    assert_eq!(run.desktop.quits.get(), 1);
+    let folders = run.backend.layout_now().items;
+    assert!(folders.iter().all(|item| matches!(item, Item::Group(_))));
+}
+
+#[gpui_kit::test]
+fn nothing_is_moved_before_the_saved_order_is_read(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new()
+        .with_server("a", "하나")
+        .with_server("b", "둘")
+        .with_server("c", "셋");
+    let saved = Layout {
+        items: vec![
+            Item::Group(Group {
+                id: "group-g".to_string(),
+                name: "모드".to_string(),
+                open: true,
+                servers: vec!["b".to_string()],
+            }),
+            Item::Server("a".to_string()),
+            Item::Server("c".to_string()),
+        ],
+    };
+    backend.set_layout(saved.clone());
+    let read = backend.hold_layout_read();
+    let run = launch(cx, backend);
+    let after_b = LayoutChange::Move {
+        id: "a".to_string(),
+        to: Spot::After("b".to_string()),
+    };
+
+    // Shown loose, a and b would look like neighbors, which they are not.
+    run.change(cx, after_b.clone());
+    run.change(cx, LayoutChange::new_group("c"));
+    cx.run_until_parked();
+    assert_eq!(run.layout_servers(cx), ["a", "b", "c"]);
+    let _ = read.send(());
+    cx.run_until_parked();
+    assert_eq!(run.backend.layout_now(), saved);
+    assert_eq!(
+        cx.read(|cx| run.model.read(cx).layout().clone()),
+        saved,
+        "what was done before is not done later"
+    );
+
+    run.change(cx, after_b);
+    cx.run_until_parked();
+    assert_eq!(run.layout_servers(cx), ["b", "a", "c"]);
+}
+
+#[gpui_kit::test]
+fn a_folder_name_with_a_line_break_is_refused_in_korean(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new().with_server("a", "하나");
+    let run = launch(cx, backend);
+    run.change(cx, LayoutChange::new_group("a"));
+    cx.run_until_parked();
+    let Item::Group(group) = run.backend.layout_now().items.remove(0) else {
+        panic!("no folder");
+    };
+    run.change(
+        cx,
+        LayoutChange::Rename {
+            group: group.id,
+            name: "두\u{2028}줄".to_string(),
+        },
+    );
+    cx.run_until_parked();
+    assert!(run.shows(cx, "폴더 이름으로 쓸 수 없습니다"));
+    assert!(!run.shows(cx, "group_name"));
+}
+
+/// The left button goes down, or comes up, at a point of the window.
+fn left_button(window: &mut Window, position: Point<Pixels>, down: bool, cx: &mut App) {
+    let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+    let event = if down {
+        PlatformInput::MouseDown(MouseDownEvent {
+            button,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        })
+    } else {
+        PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position,
+            modifiers,
+            click_count: 1,
+        })
+    };
+    window.dispatch_event(event, cx);
+}
+
+#[gpui_kit::test]
+fn a_press_on_the_power_button_does_only_what_it_said(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new().with_server("a", "하나");
+    backend.set_state("a", running_for(10));
+    let run = launch(cx, backend);
+    run.click(cx, "홈");
+    let press = |cx: &mut TestAppContext, name: &str, then: RunState| {
+        let at = run.step(cx, |window, cx| {
+            let at = window.find_by_label(name).bounds().center();
+            left_button(window, at, true, cx);
+            at
+        });
+        run.set_state(cx, "a", then);
+        run.step(cx, |window, cx| left_button(window, at, false, cx));
+    };
+
+    press(cx, "하나 끄기", RunState::Stopped);
+    assert_eq!(run.orders(), []);
+    press(cx, "하나 켜기", running_for(0));
+    assert_eq!(run.orders(), []);
+
+    // A press that nothing came between does what it says.
+    run.click(cx, "하나 끄기");
+    assert_eq!(run.orders(), [Call::Stop("a".into())]);
+
+    // The keyboard stays on the button while it becomes another.
+    run.tab_to(cx, "하나 끄기");
+    run.set_state(cx, "a", RunState::Stopped);
+    assert!(run.focused(cx, "하나 켜기"));
+}
+
+#[gpui_kit::test]
+fn home_stops_watching_on_a_job_and_while_minimized(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new().with_server("a", "하나");
+    backend.set_state("a", running_for(10));
+    let run = launch(cx, backend);
+    run.click(cx, "홈");
+    assert!(run.backend.is_watched("a"));
+
+    let window = run.open(cx);
+    cx.simulate_window_visibility_change(window, WindowVisibility::Hidden);
+    cx.run_until_parked();
+    assert!(!run.backend.is_watched("a"));
+    // Also one that starts while no one sees it.
+    run.set_state(cx, "a", RunState::Stopped);
+    run.set_state(cx, "a", running_for(0));
+    assert!(!run.backend.is_watched("a"));
+    cx.simulate_window_visibility_change(window, WindowVisibility::Visible);
+    cx.run_until_parked();
+    assert!(run.backend.is_watched("a"));
+
+    cx.update(|cx| run.model.update(cx, |model, cx| model.watch_job(1, cx)));
+    cx.run_until_parked();
+    assert!(!run.backend.is_watched("a"));
+}
+
+#[gpui_kit::test]
+fn tab_scrolls_the_home_list_to_what_has_the_focus(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::many());
+    let window = run.open(cx);
+    cx.simulate_window_resize(window, size(px(940.), px(600.)));
+    run.click(cx, "홈");
+    let order = run.layout_servers(cx);
+    let (first, last) = (order[0].clone(), order[order.len() - 1].clone());
+
+    let reach = |cx: &mut TestAppContext, key: &str, id: String| {
+        let id = SharedString::from(id);
+        for _ in 0..200 {
+            run.press(cx, key);
+            let found = run.step(cx, |window, _| {
+                let node = window.try_find(id.clone())?;
+                (node.focused() == Some(true)).then(|| node.bounds())
+            });
+            if let Some(found) = found {
+                return found;
+            }
+        }
+        panic!("{key} does not reach {id}");
+    };
+    let top = run.step(cx, |window, _| {
+        window.find_by_label("서버 찾기").bounds().bottom()
+    });
+    for (key, id) in [("tab", &last), ("shift-tab", &first)] {
+        let row = reach(cx, key, format!("home-row-{id}"));
+        assert!(
+            row.top() >= top && row.bottom() <= px(600.),
+            "{key}: {row:?} under {top:?}"
+        );
+    }
 }

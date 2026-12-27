@@ -233,6 +233,7 @@ struct DemoLayout {
     change_error: Option<Error>,
     hold_changes: bool,
     waiting_changes: VecDeque<oneshot::Sender<()>>,
+    held_read: Option<oneshot::Receiver<()>>,
 }
 
 pub struct DemoBackend {
@@ -1385,6 +1386,13 @@ impl DemoBackend {
 
     pub fn fail_next_layout_change(&self, error: Error) {
         self.lock().layout.change_error = Some(error);
+    }
+
+    /// The next read of the layout answers only once this is sent to.
+    pub fn hold_layout_read(&self) -> oneshot::Sender<()> {
+        let (tx, rx) = oneshot::channel();
+        self.lock().layout.held_read = Some(rx);
+        tx
     }
 
     pub fn hold_layout_saves(&self) {
@@ -2630,7 +2638,15 @@ impl Backend for DemoBackend {
     // Layout
 
     fn layout(&self) -> Fut<Layout> {
-        ready(self.layout_now())
+        let read = self.layout_now();
+        let held = self.lock().layout.held_read.take();
+        match held {
+            Some(held) => Box::pin(async move {
+                let _ = held.await;
+                read
+            }),
+            None => ready(read),
+        }
     }
 
     fn change_layout(&self, change: LayoutChange) -> Fut<Result<Layout>> {

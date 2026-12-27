@@ -104,6 +104,10 @@ pub fn explain(e: &Error) -> Notice {
             ),
             "그 줄을 고친 뒤 다시 시도하세요.",
         ),
+        Error::BadValue { key, .. } if key == "group_name" => n(
+            "폴더 이름으로 쓸 수 없습니다.",
+            "줄 바꿈 없이 64자까지 적어 주세요.",
+        ),
         Error::BadValue { key, .. } => Notice::new(
             format!("{key} 값을 바꿀 수 없습니다."),
             "다른 값을 넣어 주세요.",

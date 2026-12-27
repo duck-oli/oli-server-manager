@@ -28,7 +28,7 @@ use crate::{
     address::CopyAddress,
     app::{AppModel, Content, HomeDemo, Page, Question, ServerItem},
     downloads,
-    eula::eula_dialog,
+    eula::{self, eula_dialog},
     pages::{Pages, home, settings, subject},
     server_menu::{MenuAt, Named, Open, Rename, Side, menu_area, name_beside, server_menu},
     win,
@@ -128,6 +128,13 @@ impl Shell {
                     .model
                     .update(cx, |model, cx| model.window_returned(cx));
             }
+        })
+        .detach();
+        cx.observe_window_visibility(window, |shell, visibility, _, cx| {
+            let minimized = !visibility.is_visible();
+            shell
+                .model
+                .update(cx, |model, cx| model.window_minimized(minimized, cx));
         })
         .detach();
         cx.observe_in(&model, window, |shell, _, window, cx| {
@@ -286,8 +293,8 @@ impl Shell {
                     Some(("강제로 끄기", BtnStyle::Secondary)),
                 )
             }
-            Question::LowMemory { notices, .. } => (
-                "메모리가 부족한데 그래도 켤까요?".to_string(),
+            Question::LowMemory { id, notices } => (
+                format!("'{}' · 메모리가 부족한데 그래도 켤까요?", model.name_of(id)),
                 notices
                     .iter()
                     .flat_map(|n| [n.what.clone(), n.fix.clone()])
@@ -331,9 +338,11 @@ impl Shell {
                 None,
             ),
             // With the dialog of its own, whose yes only a press gives.
-            Question::Eula { .. } => {
+            Question::Eula { id, .. } => {
                 let refused = answer.clone();
+                let title = format!("'{}' · {}", model.name_of(id), eula::TITLE);
                 return eula_dialog()
+                    .title(title)
                     .on_cancel(move |_, cx| refused(false, cx))
                     .consent("동의하고 켜기", move |_, cx| answer(true, cx))
                     .open(window, cx);

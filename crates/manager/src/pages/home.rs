@@ -668,11 +668,16 @@ impl HomePage {
         let action_server_id = id.clone();
         let is_start = matches!(row.action, RowAction::Start { .. });
         let is_force = matches!(row.action, RowAction::ForceStop);
+        // What it does is part of its key, so a press that began on [끄기] does
+        // nothing once [켜기] is there. The keyboard stays on it all the same.
+        let power_id = SharedString::from(format!("home-power-{id}"));
+        let power_focus = keyed_focus(&power_id.into(), window, cx);
         let action_btn = button(
-            SharedString::from(format!("home-power-{id}")),
+            SharedString::from(format!("home-power-{label}-{id}")),
             label,
             BtnStyle::Secondary,
         )
+        .track_focus(&power_focus)
         .name(format!("{} {label}", row.name))
         .small()
         .disabled(disabled)

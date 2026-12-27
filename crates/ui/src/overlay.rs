@@ -231,6 +231,11 @@ impl Dialog {
         self
     }
 
+    pub fn title(mut self, title: impl Into<SharedString>) -> Self {
+        self.title = title.into();
+        self
+    }
+
     pub fn cancel_label(mut self, label: impl Into<SharedString>) -> Self {
         self.cancel = label.into();
         self
@@ -272,17 +277,28 @@ impl Dialog {
     /// down before. The focus starts on the cancel button, and the dialog
     /// closes with the answer.
     pub fn consent(
-        mut self,
+        self,
         label: impl Into<SharedString>,
         handler: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
+        self.guarded(label, BtnStyle::Primary, move |window, cx| {
+            handler(window, cx);
+            true
+        })
+    }
+
+    /// [`Dialog::action`], with the guard of [`Dialog::consent`]: for what
+    /// cannot be taken back.
+    pub fn guarded(
+        mut self,
+        label: impl Into<SharedString>,
+        style: BtnStyle,
+        handler: impl Fn(&mut Window, &mut App) -> bool + 'static,
+    ) -> Self {
         self.actions.push(Action {
             label: label.into(),
-            style: BtnStyle::Primary,
-            handler: Rc::new(move |window, cx| {
-                handler(window, cx);
-                true
-            }),
+            style,
+            handler: Rc::new(handler),
             consent: true,
         });
         self
@@ -523,6 +539,7 @@ impl ContextMenu {
             focus.focus(window, cx);
         }
         host.update(cx, |host, cx| {
+            host.menus += 1;
             host.open = Some(Layer::Menu {
                 name: self.name,
                 lines: self.lines,
@@ -587,6 +604,8 @@ enum Layer {
 #[derive(Default)]
 struct LayerHost {
     open: Option<Layer>,
+    /// How many menus have been opened.
+    menus: usize,
 }
 
 impl LayerHost {
@@ -673,7 +692,9 @@ impl Render for LayerHost {
                     })
                     .collect();
                 let menu = div()
-                    .id("context-menu")
+                    // Each menu has keys of its own: a press that began on an
+                    // entry of one does nothing on that of another.
+                    .id(("context-menu", self.menus))
                     .test_support()
                     .role(Role::Menu)
                     .aria_label(name.clone())

@@ -10,7 +10,7 @@ use gpui_kit::{
         TestTextExt as _, Transition, transition,
     },
     component::{
-        scroll::{Scrollbar, ScrollbarHandle},
+        scroll::{Scrollbar, ScrollbarAxis, ScrollbarHandle},
         tooltip::Tooltip,
     },
     div, point,
@@ -1542,7 +1542,10 @@ pub fn with_scrollbar<H: ScrollbarHandle + Clone>(
     handle: &H,
     inset: Pixels,
 ) -> Div {
-    div()
+    // Tab brings what it reaches into view: gpui asks the parent of the region.
+    let revealing =
+        Scrollbar::bind_scroll_parent(div(), Rc::new(handle.clone()), ScrollbarAxis::Vertical);
+    revealing
         .relative()
         .min_h_0()
         .flex()

@@ -140,7 +140,7 @@ pub(crate) fn ask_removal(
 
 /// Moves the folder of `id` to the Recycle Bin. The core reads the server
 /// first, and leaves a folder it cannot read as this one.
-fn trash(model: &Entity<AppModel>, id: String, inline: Inline, cx: &mut App) {
+pub(crate) fn trash(model: &Entity<AppModel>, id: String, inline: Inline, cx: &mut App) {
     let read = model.read(cx);
     // It can have been started since the question came up.
     if !removable(read, &id) {
@@ -203,7 +203,7 @@ fn trash_failed(model: &Entity<AppModel>, id: &str, error: Error, inline: &Inlin
 
 /// Takes the server off the list, and then looks into the folder `anew`, if any, on
 /// the page for adding a server.
-fn forget(model: &Entity<AppModel>, id: String, anew: Option<PathBuf>, cx: &mut App) {
+pub(crate) fn forget(model: &Entity<AppModel>, id: String, anew: Option<PathBuf>, cx: &mut App) {
     let read = model.read(cx);
     // It can have been started since the question came up.
     if !removable(read, &id) {

@@ -323,14 +323,14 @@ pub fn server_menu(
 
 fn entry(act: Act, on_use: impl Fn(&mut Window, &mut App) + 'static) -> MenuEntry {
     let (id, label, icon) = match act {
-        Act::Start => ("menu-power", "켜기", IconName::Power),
-        Act::Stop => ("menu-power", "끄기", IconName::Power),
+        Act::Start => ("menu-start", "켜기", IconName::Power),
+        Act::Stop => ("menu-stop", "끄기", IconName::Power),
         Act::Restart => ("menu-restart", "다시 시작", IconName::RotateCw),
         Act::Address => ("menu-address", "주소 복사", IconName::Globe),
         Act::Rename => ("menu-rename", "이름 바꾸기", IconName::Pencil),
         Act::Explorer => ("menu-explorer", "탐색기로 열기", IconName::FolderOpen),
-        Act::LeaveFolder => ("menu-folder", "폴더에서 빼기", IconName::Folder),
-        Act::NewFolder => ("menu-folder", "새 폴더에 넣기", IconName::FolderPlus),
+        Act::LeaveFolder => ("menu-leave-folder", "폴더에서 빼기", IconName::Folder),
+        Act::NewFolder => ("menu-new-folder", "새 폴더에 넣기", IconName::FolderPlus),
         Act::Delete => ("menu-delete", "삭제", IconName::Trash),
     };
     let entry = menu_entry(id, label, icon, on_use);
@@ -719,8 +719,8 @@ impl Render for NameField {
 
 // Deleting
 
-/// The window that offers both ways of deleting a server; from there on they
-/// are those of the settings of the server.
+/// Asks about deleting the server: what is not saved about it first, then the
+/// one window with both ways.
 pub(crate) fn ask_delete(
     model: &Entity<AppModel>,
     id: &str,
@@ -729,33 +729,39 @@ pub(crate) fn ask_delete(
     cx: &mut App,
 ) {
     let read = model.read(cx);
+    // Only the page about this server holds what would be lost.
+    let shown = read.page().of_a_server() && read.selected().is_some_and(|item| item.id == id);
+    let (model, id) = (model.clone(), id.to_string());
+    let then: Left = settings::once(move |window, cx| delete_window(&model, id, window, cx));
+    if shown {
+        ask_first(then, window, cx);
+    } else {
+        then(true, window, cx);
+    }
+}
+
+/// Each answer is the last one, so it takes a press made after a look.
+fn delete_window(model: &Entity<AppModel>, id: String, window: &mut Window, cx: &mut App) {
+    let read = model.read(cx);
     let Some(item) = read.servers().iter().find(|item| item.id == id) else {
         return;
     };
     let (name, folder) = (item.name.clone(), item.dir.display().to_string());
-    let choose = |trash: bool| {
-        let (model, id, ask_first) = (model.clone(), id.to_string(), ask_first.clone());
-        move |window: &mut Window, cx: &mut App| {
-            let shown = {
-                let read = model.read(cx);
-                read.page().of_a_server() && read.selected().is_some_and(|item| item.id == id)
-            };
-            let (model, id) = (model.clone(), id.clone());
-            let then: Left = settings::once(move |window, cx| {
-                settings::ask_removal(&model, &id, trash, settings::no_inline(), window, cx);
-            });
-            // Only the page about this server holds what would be lost.
-            if shown {
-                ask_first(then, window, cx);
-            } else {
-                then(true, window, cx);
-            }
-            true
-        }
-    };
+    let (forgot, forgotten) = (model.clone(), id.clone());
+    let model = model.clone();
     dialog(format!("'{name}'{} 삭제할까요?", object(&name)))
         .text(folder)
-        .action("목록에서 빼기", BtnStyle::Secondary, choose(false))
-        .action("휴지통으로 보내기", BtnStyle::Danger, choose(true))
+        .guarded("목록에서 빼기", BtnStyle::Secondary, move |_, cx| {
+            settings::forget(&forgot, forgotten.clone(), None, cx);
+            true
+        })
+        .guarded(
+            "휴지통으로 보내기",
+            BtnStyle::Danger,
+            move |_, cx| {
+                settings::trash(&model, id.clone(), settings::no_inline(), cx);
+                true
+            },
+        )
         .open(window, cx);
 }

@@ -36,7 +36,7 @@ pub(super) struct LayoutState {
     /// Whether `confirmed` has been populated from the backend at least once.
     loaded: bool,
     /// Queued changes not yet confirmed by the backend, oldest first.
-    pending: VecDeque<LayoutChange>,
+    pub(super) pending: VecDeque<LayoutChange>,
     /// Active drain task while `pending` is non-empty.
     draining: Option<Task<()>>,
     /// Request counter so stale reads do not overwrite newer state.
@@ -100,7 +100,9 @@ impl AppModel {
     /// earlier changes. A failed save reverts only that change and notifies the
     /// user.
     pub fn change_layout(&mut self, change: LayoutChange, cx: &mut Context<Self>) {
-        if self.quitting() {
+        // What the screen shows before the saved layout is read is not the
+        // order that a change would be saved against.
+        if self.quitting() || !self.layout.loaded {
             return;
         }
         // Any earlier read in flight is now stale.
@@ -133,19 +135,18 @@ impl AppModel {
                     model.layout.pending.pop_front();
                     match saved {
                         Ok(layout) => {
-                            model.layout.loaded = true;
                             model.layout.confirmed = layout;
                         }
                         Err(error) => {
                             tracing::warn!(kind = kind_of(&error), "cannot save the layout");
                             model.fail("순서를 저장하지 못했습니다", vec![explain(&error)], cx);
-                            if !model.layout.loaded && model.layout.pending.is_empty() {
-                                model.load_layout(cx);
-                            }
                         }
                     }
                     model.sync_layout();
                     cx.notify();
+                    if model.quit_asked && model.written() {
+                        model.leave(cx);
+                    }
                 });
                 if updated.is_err() {
                     break;
