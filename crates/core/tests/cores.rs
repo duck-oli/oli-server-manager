@@ -1,6 +1,8 @@
 //! The cores that are kept: what goes in, what comes out, and what goes away.
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,6 +11,7 @@ use std::time::{Duration, SystemTime};
 use mcsm_core::cores::{CoreKey, CoreList, Cores};
 use mcsm_core::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
+use mcsm_core::places::{self, Kind};
 use mcsm_core::store::Store;
 use mcsm_core::{Error, Result};
 use tempfile::TempDir;
@@ -639,4 +642,266 @@ fn the_folder_of_the_cores_cannot_hold_a_server() {
     };
     let added = store.add(&paths.cores().join("a"), &config);
     assert!(matches!(added, Err(Error::OwnFolder(_))), "{added:?}");
+}
+
+/// Keeps `file` open so that no one else can open it, or with `share` 3, so that
+/// no one can rename or delete it.
+fn hold_open(file: &Path, share: u32) -> File {
+    let mut options = File::options();
+    options.read(true).share_mode(share).open(file).unwrap()
+}
+
+/// Lets go of `held` a moment later.
+fn release_soon(held: File) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        drop(held);
+    })
+}
+
+fn icacls(file: &Path, change: &[&str]) {
+    let done = std::process::Command::new("icacls")
+        .arg(file)
+        .args(change)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+}
+
+/// Everyone, whatever the language of Windows calls them.
+const DENY_READ: [&str; 2] = ["/deny", "*S-1-1-0:(RD)"];
+const ALLOW_READ: [&str; 2] = ["/remove:d", "*S-1-1-0"];
+
+/// A store with the core of `CORE`, and its key.
+fn stored(tmp: &TempDir, paths: &Paths) -> (Arc<Cores>, CoreKey) {
+    let cores = Cores::open(paths);
+    let key = key("26.4.1");
+    keep(&cores, &installed(tmp, "from"), &key).unwrap();
+    (cores, key)
+}
+
+#[test]
+fn a_file_that_is_held_for_a_moment_is_waited_for() {
+    let (tmp, paths) = sandbox();
+    let (cores, key) = stored(&tmp, &paths);
+    let release = release_soon(hold_open(&core_folder(&paths).join("files/server.jar"), 0));
+
+    let to = empty_dir(&tmp, "to");
+    copy(&cores, &key, &to).unwrap();
+
+    release.join().unwrap();
+    assert_eq!(files_of(&to), made(&CORE));
+}
+
+#[test]
+fn a_locked_file_is_no_damage() {
+    let (tmp, paths) = sandbox();
+    let (cores, key) = stored(&tmp, &paths);
+    let file = core_folder(&paths).join("files/server.jar");
+    let lock = File::options().read(true).write(true).open(file).unwrap();
+    lock.lock().unwrap();
+
+    let copied = copy(&cores, &key, &empty_dir(&tmp, "to"));
+
+    assert!(matches!(copied, Err(Error::InUse { .. })), "{copied:?}");
+    drop(lock);
+    copy(&cores, &key, &empty_dir(&tmp, "after")).unwrap();
+}
+
+#[test]
+fn a_file_that_may_not_be_read_is_no_damage() {
+    let (tmp, paths) = sandbox();
+    let (cores, key) = stored(&tmp, &paths);
+    // icacls takes no `/`.
+    let file = core_folder(&paths).join("files").join("server.jar");
+    icacls(&file, &DENY_READ);
+
+    let copied = copy(&cores, &key, &empty_dir(&tmp, "to"));
+
+    assert!(file.exists(), "the core is gone: {copied:?}");
+    icacls(&file, &ALLOW_READ);
+    assert!(matches!(copied, Err(Error::Io { .. })), "{copied:?}");
+    copy(&cores, &key, &empty_dir(&tmp, "after")).unwrap();
+}
+
+#[test]
+fn a_list_that_may_not_be_read_is_no_damage() {
+    let (tmp, paths) = sandbox();
+    let (cores, key) = stored(&tmp, &paths);
+    let file = core_folder(&paths).join("core.json");
+    icacls(&file, &DENY_READ);
+
+    cores.expire(SystemTime::now());
+    assert!(file.exists(), "it did not expire");
+    let copied = copy(&cores, &key, &empty_dir(&tmp, "to"));
+
+    icacls(&file, &ALLOW_READ);
+    assert!(matches!(copied, Err(Error::Io { .. })), "{copied:?}");
+    assert!(cores.has(&key, None));
+}
+
+#[test]
+fn nothing_is_kept_without_a_file_to_start() {
+    let (tmp, paths) = sandbox();
+    let cores = Cores::open(&paths);
+    let from = installed(&tmp, "from");
+    let none = LaunchSpec::ArgFiles { files: Vec::new() };
+
+    let kept = cores.keep(&from, &key("26.4.1"), &none, 25, None);
+
+    assert!(matches!(kept, Err(Error::NothingToStart)), "{kept:?}");
+    assert_eq!(left_in_store(&paths), 0);
+}
+
+#[test]
+fn a_list_that_could_not_be_copied_and_started_is_damaged() {
+    let (tmp, paths) = sandbox();
+    let cores = Cores::open(&paths);
+    let key = key("26.4.1");
+    let launch = |launch: LaunchSpec| serde_json::to_value(launch).unwrap();
+    let named = |path: &str, list: &serde_json::Value| {
+        let mut file = list["list"]["files"][0].clone();
+        file["path"] = path.into();
+        file
+    };
+    type Edit<'a> = &'a dyn Fn(&mut serde_json::Value);
+    let cases: [(&str, Edit); 5] = [
+        ("nothing to start", &|list| {
+            list["list"]["launch"] = launch(LaunchSpec::ArgFiles { files: Vec::new() });
+        }),
+        ("what starts it is not in it", &|list| {
+            list["list"]["launch"] = launch(jar("other.jar"));
+        }),
+        ("twice but for case", &|list| {
+            let again = named("SERVER.JAR", list);
+            let server = named("server.jar", list);
+            let files = list["list"]["files"].as_array_mut().unwrap();
+            files.extend([server, again]);
+        }),
+        ("the same path twice", &|list| {
+            let again = list["list"]["files"][0].clone();
+            list["list"]["files"].as_array_mut().unwrap().push(again);
+        }),
+        ("one lies in the other", &|list| {
+            let inside = named("Libraries/ORG", list);
+            list["list"]["files"].as_array_mut().unwrap().push(inside);
+        }),
+    ];
+    for (number, (what, edit)) in cases.into_iter().enumerate() {
+        keep(&cores, &installed(&tmp, &format!("from{number}")), &key).unwrap();
+        edit_list(&paths, edit);
+
+        assert!(!cores.has(&key, None), "{what}");
+        assert_damaged(copy(&cores, &key, &empty_dir(&tmp, &format!("to{number}"))));
+        assert_eq!(left_in_store(&paths), 0, "{what}");
+    }
+}
+
+/// The paths of an app whose user keeps the cache below `tmp/usb`.
+fn chosen_cache(tmp: &TempDir, base: &Paths) -> Paths {
+    places::change(base, Kind::Cache, &tmp.path().join("usb")).unwrap();
+    places::open(base).unwrap()
+}
+
+#[test]
+fn a_cache_that_is_not_ours_any_more_is_left_alone() {
+    let (tmp, base) = sandbox();
+    let paths = chosen_cache(&tmp, &base);
+    let (cores, key) = stored(&tmp, &paths);
+    write(&paths.cores().join("tmp-left"), "file", "half");
+    // Another folder where ours was, with the same in it.
+    std::fs::rename(tmp.path().join("usb"), tmp.path().join("away")).unwrap();
+    std::fs::create_dir_all(&paths.cache).unwrap();
+    let ours = tmp
+        .path()
+        .join("away")
+        .join(paths.cores().strip_prefix(tmp.path().join("usb")).unwrap());
+    std::fs::rename(ours, paths.cores()).unwrap();
+
+    assert!(!cores.has(&key, None));
+    assert_eq!(cores.totals(), (0, 0));
+    cores.expire(SystemTime::now() + 31 * DAY);
+    Cores::open(&paths);
+    let emptied = cores.empty();
+
+    assert!(emptied.is_err(), "{emptied:?}");
+    assert_eq!(left_in_store(&paths), 2);
+}
+
+#[test]
+fn emptying_says_that_the_drive_is_away() {
+    let (tmp, base) = sandbox();
+    let paths = chosen_cache(&tmp, &base);
+    let (cores, _) = stored(&tmp, &paths);
+    std::fs::rename(tmp.path().join("usb"), tmp.path().join("away")).unwrap();
+
+    let emptied = cores.empty();
+
+    let away = matches!(emptied, Err(Error::PlaceAway(Kind::Cache)));
+    assert!(away, "{emptied:?}");
+}
+
+#[test]
+fn nothing_is_written_through_a_target_that_is_a_link() {
+    let (tmp, paths) = sandbox();
+    let (cores, key) = stored(&tmp, &paths);
+    let elsewhere = empty_dir(&tmp, "elsewhere");
+    let to = tmp.path().join("to");
+    junction(&to, &elsewhere);
+
+    let copied = copy(&cores, &key, &to);
+
+    assert!(matches!(copied, Err(Error::Link { .. })), "{copied:?}");
+    assert_eq!(files_of(&elsewhere), made(&[]));
+    assert!(cores.has(&key, None));
+}
+
+#[test]
+fn the_folder_of_a_core_that_is_a_link_is_none() {
+    let (tmp, paths) = sandbox();
+    let (cores, key) = stored(&tmp, &paths);
+    let folder = core_folder(&paths);
+    let elsewhere = tmp.path().join("elsewhere");
+    std::fs::rename(&folder, &elsewhere).unwrap();
+    junction(&folder, &elsewhere);
+
+    assert!(!cores.has(&key, None));
+    assert_eq!(cores.totals(), (0, 0));
+    assert_damaged(copy(&cores, &key, &empty_dir(&tmp, "to")));
+
+    assert_eq!(left_in_store(&paths), 0);
+    assert!(
+        elsewhere.join("files/server.jar").is_file(),
+        "it is not ours"
+    );
+}
+
+#[test]
+fn what_is_left_over_goes_when_cores_expire() {
+    let (tmp, paths) = sandbox();
+    let (cores, key) = stored(&tmp, &paths);
+    let left = paths.cores().join("tmp-0123");
+    write(&left, "files/server.jar", "half");
+
+    cores.expire(SystemTime::now());
+
+    assert!(!left.exists());
+    assert!(cores.has(&key, None));
+}
+
+#[test]
+fn a_core_that_is_held_for_a_moment_still_makes_way() {
+    let (tmp, paths) = sandbox();
+    let cores = Cores::open(&paths);
+    let key = key("26.4.1");
+    let from = installed(&tmp, "from");
+    let kept = |published| cores.keep(&from, &key, &jar("server.jar"), 25, published);
+    kept(Some("aa")).unwrap();
+    let release = release_soon(hold_open(&core_folder(&paths).join("files/server.jar"), 3));
+
+    kept(Some("bb")).unwrap();
+
+    release.join().unwrap();
+    assert!(cores.has(&key, Some("bb")));
+    core_folder(&paths);
 }

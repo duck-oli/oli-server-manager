@@ -8,7 +8,7 @@
 
 mod places;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::files::handles::{hold, is_at, is_link, move_new, open_plain};
+use crate::files::handles::{failed, hold, is_at, is_link, move_new, open_plain};
 use crate::http::long_path;
 use crate::install::{file_error, launch_files, remove};
 use crate::model::{ArclightLoader, LaunchSpec, ServerKind};
@@ -40,10 +40,16 @@ const TEMP_PREFIX: &str = "tmp-";
 const UNUSED_LIMIT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// The largest `core.json` that is read.
 const LIST_LIMIT: u64 = 16 << 20;
-/// How long a core waits for its name while something, such as a virus scanner,
-/// holds one of its new files open.
+/// How long something that holds a file or a folder of the store, such as a virus
+/// scanner, is waited for.
 const HELD_LIMIT: Duration = Duration::from_secs(5);
 const HELD_POLL: Duration = Duration::from_millis(100);
+
+#[cfg(test)]
+thread_local! {
+    /// For each folder removed on this thread, whether `busy` was held then.
+    static REMOVALS: std::cell::RefCell<Vec<bool>> = Default::default();
+}
 
 /// What makes one core another than the next.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -109,14 +115,28 @@ struct Claim<'a> {
     name: String,
 }
 
+impl Claim<'_> {
+    /// Ends the claim while `busy` is held already, so that what is done with the
+    /// folder next is done before anyone can take it up or fill its name.
+    fn release(mut self, busy: &mut HashMap<String, usize>) {
+        uncount(busy, &std::mem::take(&mut self.name));
+    }
+}
+
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        let mut busy = self.cores.lock();
-        if let Some(count) = busy.get_mut(&self.name) {
-            *count -= 1;
-            if *count == 0 {
-                busy.remove(&self.name);
-            }
+        // Without a name it was released.
+        if !self.name.is_empty() {
+            uncount(&mut self.cores.lock(), &self.name);
+        }
+    }
+}
+
+fn uncount(busy: &mut HashMap<String, usize>, name: &str) {
+    if let Some(count) = busy.get_mut(name) {
+        *count -= 1;
+        if *count == 0 {
+            busy.remove(name);
         }
     }
 }
@@ -130,7 +150,9 @@ impl Cores {
         });
         if let Ok(Some((_held, root))) = cores.root() {
             for name in names(&root).unwrap_or_default() {
-                if name.starts_with(TEMP_PREFIX) && cores.discard(&root, &name).is_err() {
+                if name.starts_with(TEMP_PREFIX)
+                    && cores.discard_if(&root, &name, |_| true).is_err()
+                {
                     tracing::warn!("what was left of a core stays for now");
                 }
             }
@@ -142,9 +164,11 @@ impl Cores {
     /// checksum from the publisher, such as offline, what is kept will do. Whether
     /// its files are whole is found out when they are copied.
     pub fn has(&self, key: &CoreKey, published: Option<&str>) -> bool {
-        let folder = self.paths.cores().join(folder_name(key));
-        self.paths.kind_present(Kind::Cache).is_ok()
-            && read(&folder).is_some_and(|entry| will_do(&entry.list, key, published))
+        let Ok(Some((_held, root))) = self.root() else {
+            return false;
+        };
+        read(&root.join(folder_name(key)), HELD_LIMIT)
+            .is_ok_and(|entry| will_do(&entry.list, key, published))
     }
 
     /// Takes in the core that an install has just made in `from`. Of one that is
@@ -184,7 +208,8 @@ impl Cores {
     /// Copies the core into the folder `to`, where none of its files is yet, and
     /// checks each while it is read. `on` is told how many bytes of how many are
     /// done. `CoreDamaged` if the core is not there or not as it was stored: it is
-    /// removed then, and what was copied stays in `to`. Takes its time.
+    /// removed then, and what was copied stays in `to`. A file of it that only
+    /// cannot be opened or read is an error of its own. Takes its time.
     pub fn copy_into(
         &self,
         key: &CoreKey,
@@ -192,20 +217,33 @@ impl Cores {
         on: &dyn Fn(u64, u64),
         cancel: &CancellationToken,
     ) -> Result<CoreList> {
-        self.paths.kind_present(Kind::Cache)?;
+        self.copy_into_with(key, to, on, cancel, || {})
+    }
+
+    /// `after` runs once the claim on a damaged core has ended, so that a test
+    /// can do what another thread may do then.
+    fn copy_into_with(
+        &self,
+        key: &CoreKey,
+        to: &Path,
+        on: &dyn Fn(u64, u64),
+        cancel: &CancellationToken,
+        after: impl FnOnce(),
+    ) -> Result<CoreList> {
         let Some((_held, root)) = self.root()? else {
             return Err(Error::CoreDamaged);
         };
         let name = folder_name(key);
         let folder = root.join(&name);
         let claim = self.claim(name.clone());
-        let copied = match read(&folder).filter(|entry| entry.list.key == *key) {
-            Some(entry) => {
-                let files = folder.join(FILES_DIR);
-                copy_files(&files, to, &entry.list.files, on, cancel).map(|()| entry)
+        let copied = read(&folder, HELD_LIMIT).and_then(|entry| {
+            if entry.list.key != *key {
+                return Err(Fault::Store);
             }
-            None => Err(Fault::Store),
-        };
+            let files = folder.join(FILES_DIR);
+            copy_files(&files, to, &entry.list.files, on, cancel)?;
+            Ok(entry)
+        });
         match copied {
             Ok(mut entry) => {
                 entry.used = SystemTime::now();
@@ -215,9 +253,22 @@ impl Cores {
                 Ok(entry.list)
             }
             Err(Fault::Store) => {
-                drop(claim);
-                if self.discard_unused(&root, &name).is_err() {
-                    tracing::warn!("a damaged core stays for now");
+                // The drive may have gone meanwhile, which says nothing of the core.
+                self.paths.kind_present(Kind::Cache)?;
+                let aside = {
+                    let mut busy = self.lock();
+                    claim.release(&mut busy);
+                    if busy.contains_key(&name) {
+                        Ok(None)
+                    } else {
+                        self.set_aside(&mut busy, &root, &name, true)
+                    }
+                };
+                after();
+                match aside {
+                    Ok(Some(aside)) => self.remove_aside(&root, aside),
+                    Ok(None) => {}
+                    Err(_) => tracing::warn!("a damaged core stays for now"),
                 }
                 Err(Error::CoreDamaged)
             }
@@ -234,7 +285,7 @@ impl Cores {
             .unwrap_or_default()
             .iter()
             .filter(|name| !name.starts_with(TEMP_PREFIX))
-            .filter_map(|name| read(&root.join(name)))
+            .filter_map(|name| read(&root.join(name), HELD_LIMIT).ok())
             .fold((0, 0), |(count, bytes), entry| {
                 (
                     count + 1,
@@ -243,24 +294,23 @@ impl Cores {
             })
     }
 
-    /// Removes the cores that nothing has used for 30 days, and those that
-    /// cannot be read.
+    /// Removes the cores that nothing has used for 30 days, those that are
+    /// damaged, and what is left over of cores that are not being filled now.
     pub fn expire(&self, now: SystemTime) {
         let Ok(Some((_held, root))) = self.root() else {
             return;
         };
+        let unused = |folder: &Path| match read(folder, Duration::ZERO) {
+            Ok(entry) => now
+                .duration_since(entry.used)
+                .is_ok_and(|idle| idle > UNUSED_LIMIT),
+            // One that only cannot be opened now stays.
+            Err(fault) => matches!(fault, Fault::Store),
+        };
         for name in names(&root).unwrap_or_default() {
-            if name.starts_with(TEMP_PREFIX) {
-                continue;
-            }
-            // Held so that nobody takes it up between the look and the removal.
-            let busy = self.lock();
-            let unused = !busy.contains_key(&name)
-                && read(&root.join(&name)).is_none_or(|entry| {
-                    now.duration_since(entry.used)
-                        .is_ok_and(|idle| idle > UNUSED_LIMIT)
-                });
-            if unused && self.discard(&root, &name).is_err() {
+            let left_over = name.starts_with(TEMP_PREFIX);
+            let gone = self.discard_if(&root, &name, |folder| left_over || unused(folder));
+            if gone.is_err() {
                 tracing::warn!("a core that is used no more stays for now");
             }
         }
@@ -273,7 +323,7 @@ impl Cores {
         };
         let mut result = Ok(());
         for name in names(&root)? {
-            result = result.and(self.discard_unused(&root, &name));
+            result = result.and(self.discard_if(&root, &name, |_| true));
         }
         result
     }
@@ -281,6 +331,9 @@ impl Cores {
     /// The folder of the store, held so that it stays the folder it is, and where
     /// it really is. `None` while there is none.
     fn root(&self) -> Result<Option<(File, PathBuf)>> {
+        // In a folder that is not ours any more nothing is counted, used or
+        // removed.
+        self.paths.kind_present(Kind::Cache)?;
         let store = self.paths.cores();
         let held = match hold(&store) {
             Err(Error::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
@@ -304,65 +357,102 @@ impl Cores {
         let at = root.join(&name);
         let start = Instant::now();
         loop {
-            {
-                let busy = self.lock();
-                if let Some(there) = read(&at)
-                    && will_do(&there.list, &list.key, list.published.as_deref())
-                {
-                    return Ok(there.list);
+            let mut aside = None;
+            let named = {
+                let mut busy = self.lock();
+                match read(&at, Duration::ZERO) {
+                    Ok(there) if will_do(&there.list, &list.key, list.published.as_deref()) => {
+                        Ok(there.list)
+                    }
+                    // It cannot be told what is there, so it stays.
+                    Err(Fault::Other(error)) => Err(error),
+                    // One that is being copied from cannot make way: the new one
+                    // is not kept then.
+                    _ if busy.contains_key(&name) => Ok(list.clone()),
+                    _ => self
+                        .set_aside(&mut busy, root, &name, false)
+                        .and_then(|old| {
+                            aside = old;
+                            move_new(filled, &at)
+                        })
+                        .map(|()| list.clone()),
                 }
-                // One that is being copied from cannot make way: the new one is
-                // not kept then.
-                if busy.contains_key(&name) {
-                    return Ok(list);
-                }
-                self.discard(root, &name)?;
-                match move_new(filled, &at) {
-                    Ok(()) => return Ok(list),
-                    Err(error) if start.elapsed() >= HELD_LIMIT => return Err(error),
-                    Err(_) => {}
-                }
+            };
+            if let Some(aside) = aside {
+                self.remove_aside(root, aside);
             }
-            std::thread::sleep(HELD_POLL);
+            // Something, such as a virus scanner, may hold a file for a moment.
+            match named {
+                Err(_) if start.elapsed() < HELD_LIMIT => std::thread::sleep(HELD_POLL),
+                named => return named,
+            }
         }
     }
 
-    fn discard_unused(&self, root: &Path, name: &str) -> Result<()> {
-        let busy = self.lock();
-        if busy.contains_key(name) {
-            return Ok(());
+    /// Removes the folder `name` of the store if no one has a claim on it and
+    /// `gone` says so of it.
+    fn discard_if(&self, root: &Path, name: &str, gone: impl FnOnce(&Path) -> bool) -> Result<()> {
+        let aside = {
+            let mut busy = self.lock();
+            if busy.contains_key(name) || !gone(&root.join(name)) {
+                return Ok(());
+            }
+            self.set_aside(&mut busy, root, name, true)
+        };
+        if let Some(aside) = aside? {
+            self.remove_aside(root, aside);
         }
-        self.discard(root, name)
+        Ok(())
     }
 
-    /// Removes the folder `name` of the store, if there is one. It loses its name
-    /// first, so that no core is ever seen half removed; what cannot be removed
-    /// then goes at the next start. Links are removed, never followed.
-    fn discard(&self, root: &Path, name: &str) -> Result<()> {
+    /// Takes its name from the folder `name` of the store, if there is one, so
+    /// that no core is ever seen half removed. Gives what is then to be removed,
+    /// claimed so that no one else removes it, to `remove_aside` once `busy` is let
+    /// go. With `unlist`, one whose name cannot be taken loses its list, and is
+    /// a core no more.
+    fn set_aside(
+        &self,
+        busy: &mut HashMap<String, usize>,
+        root: &Path,
+        name: &str,
+        unlist: bool,
+    ) -> Result<Option<Claim<'_>>> {
         let at = root.join(name);
         if std::fs::symlink_metadata(&at).is_err_and(|error| error.kind() == ErrorKind::NotFound) {
-            return Ok(());
+            return Ok(None);
         }
         if !may_remove(&self.paths.state, &at, false) {
             return Err(Error::HoldsServer(at));
         }
         let aside = if name.starts_with(TEMP_PREFIX) {
-            at
+            name.to_string()
         } else {
-            let aside = root.join(format!("{TEMP_PREFIX}{}", Uuid::new_v4()));
-            if let Err(error) = move_new(&at, &aside) {
-                // Without its list it is no core any more. Not through a link.
-                if hold(&at).is_ok() {
+            let aside = format!("{TEMP_PREFIX}{}", Uuid::new_v4());
+            if let Err(error) = move_new(&at, &root.join(&aside)) {
+                // Not through a link.
+                if unlist && hold(&at).is_ok() {
                     let _ = std::fs::remove_file(at.join(LIST_FILE));
                 }
                 return Err(error);
             }
             aside
         };
-        if remove(&aside).is_err() {
+        *busy.entry(aside.clone()).or_default() += 1;
+        Ok(Some(Claim {
+            cores: self,
+            name: aside,
+        }))
+    }
+
+    /// Removes what `set_aside` gave. What cannot be removed now goes later.
+    /// Links are removed, never followed. A tree takes a while, so `busy` is not
+    /// held.
+    fn remove_aside(&self, root: &Path, aside: Claim<'_>) {
+        #[cfg(test)]
+        REMOVALS.with_borrow_mut(|held| held.push(self.busy.try_lock().is_err()));
+        if remove(&root.join(&aside.name)).is_err() {
             tracing::warn!("what was left of a core stays for now");
         }
-        Ok(())
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, usize>> {
@@ -398,25 +488,78 @@ fn names(root: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// The list of the core in `folder`. `None` if there is none that can be
-/// believed.
-fn read(folder: &Path) -> Option<Entry> {
-    let file = open_plain(&folder.join(LIST_FILE)).ok()?;
-    if is_link(&file.metadata().ok()?) {
-        return None;
+/// Does `work` again for as long as `limit` while it fails for what says nothing
+/// of what is there: something holds it, or it may not be opened just now. What
+/// is not there is not waited for.
+fn patiently<T>(limit: Duration, mut work: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let start = Instant::now();
+    loop {
+        match work() {
+            Err(error) if error.kind() != ErrorKind::NotFound && start.elapsed() < limit => {
+                std::thread::sleep(HELD_POLL);
+            }
+            done => return done,
+        }
     }
-    let mut bytes = Vec::new();
-    file.take(LIST_LIMIT).read_to_end(&mut bytes).ok()?;
-    let entry: Entry = serde_json::from_slice(&bytes).ok()?;
-    sound(&entry.list).then_some(entry)
 }
 
-/// Whether all that a list names is a file of a core, inside the folder it is
-/// copied to.
+/// What failing to open or read something of the store says of the core: only
+/// what is missing is surely damaged.
+fn fault_of(path: &Path, error: io::Error) -> Fault {
+    match error.kind() {
+        ErrorKind::NotFound => Fault::Store,
+        _ => Fault::Other(failed(path, error)),
+    }
+}
+
+/// The list of the core in `folder`. What something holds is waited for as long
+/// as `limit`.
+fn read(folder: &Path, limit: Duration) -> Result<Entry, Fault> {
+    let path = folder.join(LIST_FILE);
+    let unread = |error| fault_of(&path, error);
+    let there = patiently(limit, || std::fs::symlink_metadata(folder)).map_err(unread)?;
+    // What a link leads to is no core of ours.
+    if is_link(&there) || !there.is_dir() {
+        return Err(Fault::Store);
+    }
+    let bytes = patiently(limit, || {
+        let file = open_plain(&path)?;
+        let meta = file.metadata()?;
+        if is_link(&meta) || !meta.is_file() {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        file.take(LIST_LIMIT).read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
+    })
+    .map_err(unread)?;
+    bytes
+        .and_then(|bytes| serde_json::from_slice::<Entry>(&bytes).ok())
+        .filter(|entry| sound(&entry.list))
+        .ok_or(Fault::Store)
+}
+
+/// Whether a list names what can be copied into a folder and started there: every
+/// path one of a core inside that folder, and every file it is started from.
 fn sound(list: &CoreList) -> bool {
     let started = launch_files(&list.launch);
-    !list.files.is_empty()
-        && started.iter().all(|file| is_plain(file) && !is_users(file))
+    let names: HashSet<String> = list
+        .files
+        .iter()
+        .map(|file| file.path.to_lowercase())
+        .collect();
+    let listed = |file: &String| names.contains(&file.to_lowercase());
+    // No two are one on a disk of Windows, and none lies in another.
+    let apart = |name: &String| {
+        let mut above = name.match_indices('/').map(|(at, _)| &name[..at]);
+        !above.any(|above| names.contains(above))
+    };
+    !started.is_empty()
+        && started
+            .iter()
+            .all(|file| is_plain(file) && !is_users(file) && listed(file))
+        && names.len() == list.files.len()
+        && names.iter().all(apart)
         && list
             .files
             .iter()
@@ -470,7 +613,7 @@ fn fill(from: &Path, into: &Path, mut list: CoreList) -> Result<CoreList> {
     }
     let paths = core_files(&from, list.key.kind, started)?;
     let found = |file: &String| paths.iter().any(|path| path.eq_ignore_ascii_case(file));
-    if paths.is_empty() || !started.iter().all(found) {
+    if started.is_empty() || !started.iter().all(found) {
         return Err(Error::NothingToStart);
     }
     for path in paths {
@@ -522,6 +665,11 @@ fn take_in(from: &Path, store: &Path, path: String) -> Result<CoreFile> {
         std::fs::create_dir_all(folder).map_err(unwritten)?;
     }
     let mut reading = open_plain(&source).map_err(unread)?;
+    // It was a plain file when it was listed, and has to be one still.
+    let meta = reading.metadata().map_err(unread)?;
+    if !meta.is_file() || is_link(&meta) {
+        return Err(Error::Link { name: path });
+    }
     let mut writing = File::create_new(&target).map_err(unwritten)?;
     let (size, sha256) = in_pieces(&mut reading, unread, |piece| {
         writing.write_all(piece).map_err(unwritten)
@@ -543,6 +691,8 @@ fn copy_files(
     on: &dyn Fn(u64, u64),
     cancel: &CancellationToken,
 ) -> Result<(), Fault> {
+    // Held before it is resolved: a link here would lead elsewhere.
+    let _given = hold(to)?;
     let to = std::fs::canonicalize(to).map_err(|source| file_error(to, source))?;
     // The folders that are written in, each held so that it stays what it is.
     let mut held = HashMap::from([(to.clone(), hold(&to)?)]);
@@ -552,7 +702,8 @@ fn copy_files(
         if cancel.is_cancelled() {
             return Err(Error::Cancelled.into());
         }
-        let reading = stored(&below(store, &file.path), file.size).ok_or(Fault::Store)?;
+        let source = below(store, &file.path);
+        let reading = stored(&source, file.size)?;
         let target = below(&to, &file.path);
         let mut folder = to.clone();
         let above = file.path.rsplit_once('/').map(|(above, _)| above);
@@ -579,7 +730,7 @@ fn copy_files(
         let mut reading = reading.take(file.size.saturating_add(1));
         let read = in_pieces(
             &mut reading,
-            |_| Fault::Store,
+            |error| fault_of(&source, error),
             |piece| {
                 if cancel.is_cancelled() {
                     return Err(Error::Cancelled.into());
@@ -599,13 +750,20 @@ fn copy_files(
     Ok(())
 }
 
-/// A file of the store, `None` unless it is a file of this size that is reached
-/// through no link.
-fn stored(path: &Path, size: u64) -> Option<File> {
-    let file = open_plain(path).ok()?;
-    let meta = file.metadata().ok()?;
-    let plain = meta.is_file() && !is_link(&meta) && meta.len() == size;
-    (plain && is_at(&file, path).ok()?).then_some(file)
+/// A file of the store: one of this size that is reached through no link.
+fn stored(path: &Path, size: u64) -> Result<File, Fault> {
+    let (file, meta, there) = patiently(HELD_LIMIT, || {
+        let file = open_plain(path)?;
+        let meta = file.metadata()?;
+        let there = is_at(&file, path)?;
+        Ok((file, meta, there))
+    })
+    .map_err(|error| fault_of(path, error))?;
+    if there && meta.is_file() && !is_link(&meta) && meta.len() == size {
+        Ok(file)
+    } else {
+        Err(Fault::Store)
+    }
 }
 
 /// Reads all of `from` in pieces, and gives how long it was and its checksum.
@@ -618,12 +776,141 @@ fn in_pieces<E>(
     let mut buffer = vec![0u8; 64 * 1024];
     let mut length = 0;
     loop {
-        let read = from.read(&mut buffer).map_err(&unread)?;
+        let read = patiently(HELD_LIMIT, || from.read(&mut buffer)).map_err(&unread)?;
         if read == 0 {
             return Ok((length, digest.finalize().into()));
         }
         digest.update(&buffer[..read]);
         length += read as u64;
         piece(&buffer[..read])?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    struct Home {
+        root: TempDir,
+        paths: Paths,
+        cores: Arc<Cores>,
+    }
+
+    fn home() -> Home {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(&root.path().join("home"), &root.path().join("local"));
+        let cores = Cores::open(&paths);
+        std::fs::create_dir(root.path().join("from")).unwrap();
+        std::fs::write(root.path().join("from/server.jar"), "the server").unwrap();
+        Home { root, paths, cores }
+    }
+
+    fn key(game: &str) -> CoreKey {
+        CoreKey {
+            kind: ServerKind::Paper,
+            loader: None,
+            game: game.to_string(),
+            build: "7".to_string(),
+        }
+    }
+
+    impl Home {
+        fn keep(&self, game: &str, published: &str) {
+            let launch = LaunchSpec::Jar {
+                file: "server.jar".to_string(),
+            };
+            let from = self.root.path().join("from");
+            self.cores
+                .keep(&from, &key(game), &launch, 25, Some(published))
+                .unwrap();
+        }
+
+        fn damage(&self, game: &str) {
+            let folder = self.paths.cores().join(folder_name(&key(game)));
+            std::fs::write(folder.join("files/server.jar"), "THE SERVER").unwrap();
+        }
+
+        /// Copies a core out, with `after` for `copy_into_with`.
+        fn copy(&self, game: &str, after: impl FnOnce()) -> Result<CoreList> {
+            let to = tempfile::tempdir_in(self.root.path()).unwrap();
+            let cancel = CancellationToken::new();
+            self.cores
+                .copy_into_with(&key(game), to.path(), &|_, _| {}, &cancel, after)
+        }
+    }
+
+    #[test]
+    fn a_core_kept_while_a_damaged_one_is_dropped_stays() {
+        let home = home();
+        home.keep("26.4.1", "aa");
+        home.damage("26.4.1");
+
+        let copied = home.copy("26.4.1", || home.keep("26.4.1", "bb"));
+
+        assert!(matches!(copied, Err(Error::CoreDamaged)), "{copied:?}");
+        assert!(home.cores.has(&key("26.4.1"), Some("bb")));
+    }
+
+    #[test]
+    fn no_folder_is_removed_while_the_lock_is_held() {
+        let home = home();
+        let removed = |what: &str, work: &dyn Fn()| {
+            REMOVALS.take();
+            work();
+            let held = REMOVALS.take();
+            assert!(!held.is_empty(), "{what} removed nothing");
+            assert!(held.iter().all(|held| !held), "{what}: {held:?}");
+        };
+
+        home.keep("26.4.1", "aa");
+        removed("expire", &|| {
+            let later = SystemTime::now() + 2 * UNUSED_LIMIT;
+            home.cores.expire(later);
+        });
+        home.keep("26.4.1", "aa");
+        removed("empty", &|| home.cores.empty().unwrap());
+        home.keep("26.4.1", "aa");
+        removed("making way", &|| home.keep("26.4.1", "bb"));
+        home.damage("26.4.1");
+        removed("damage", &|| assert!(home.copy("26.4.1", || {}).is_err()));
+    }
+
+    #[test]
+    fn only_a_folder_that_is_being_filled_is_no_leftover() {
+        let home = home();
+        home.keep("26.4.1", "aa");
+        let name = format!("{TEMP_PREFIX}filling");
+        let filling = home.paths.cores().join(&name);
+        std::fs::create_dir(&filling).unwrap();
+        let claim = home.cores.claim(name);
+
+        home.cores.expire(SystemTime::now());
+        assert!(filling.exists());
+
+        drop(claim);
+        home.cores.expire(SystemTime::now());
+        assert!(!filling.exists());
+    }
+
+    #[test]
+    fn what_is_taken_in_is_no_link() {
+        let home = home();
+        let from = home.root.path().join("from");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([&from.join("link.jar"), &home.root.path().join("home")])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+
+        let taken = take_in(
+            &from,
+            &home.root.path().join("into"),
+            "link.jar".to_string(),
+        );
+
+        assert!(matches!(taken, Err(Error::Link { .. })), "{taken:?}");
     }
 }
