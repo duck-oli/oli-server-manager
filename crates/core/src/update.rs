@@ -18,7 +18,9 @@ use std::str::FromStr;
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
-use windows_sys::Win32::Foundation::GENERIC_READ;
+use windows_sys::Win32::Foundation::{
+    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, GENERIC_READ,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_SHARE_READ,
@@ -263,9 +265,12 @@ impl Places {
         }
         // With a second name the exe can be replaced in one step although it runs,
         // so that there is an app under its name whenever the PC loses its power.
-        let linked = std::fs::hard_link(&self.exe, &self.old).is_ok();
+        let linked = match std::fs::hard_link(&self.exe, &self.old) {
+            Ok(()) => true,
+            Err(error) if has_no_links(&error) => false,
+            Err(source) => return Err(io_error(&self.old, source)),
+        };
         if !linked {
-            // Not every file system has such names, such as that of a USB stick.
             std::fs::rename(&self.exe, &self.old).map_err(|source| io_error(&self.exe, source))?;
         }
         // Through the handle that was read, which lets no one else write.
@@ -307,6 +312,18 @@ fn gone(path: &Path) -> bool {
         Ok(()) => true,
         Err(error) => error.kind() == io::ErrorKind::NotFound,
     }
+}
+
+/// Whether a file system knows no second names, such as that of many USB sticks.
+fn has_no_links(error: &io::Error) -> bool {
+    let none = [
+        ERROR_INVALID_FUNCTION,
+        ERROR_NOT_SUPPORTED,
+        ERROR_INVALID_PARAMETER,
+    ];
+    error
+        .raw_os_error()
+        .is_some_and(|code| none.contains(&code.cast_unsigned()))
 }
 
 fn io_error(path: &Path, source: io::Error) -> Error {

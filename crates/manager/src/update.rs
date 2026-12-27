@@ -9,7 +9,7 @@ use std::{
     io,
     os::windows::{io::AsRawHandle as _, process::CommandExt as _},
     process::{Child, Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use mcsm_core::{
@@ -32,6 +32,9 @@ use crate::{
 /// How long the new version may take to say that it is up. It is not ended if
 /// it takes longer: it may be slow, and may have servers by then.
 const UP_LIMIT: Duration = Duration::from_secs(120);
+/// How long one the user started is watched. Longer than it may take to open its
+/// window.
+const TRIAL: Duration = Duration::from_secs(40);
 const UPDATED: &str = "--updated";
 const FAILED: &str = "--update-failed";
 
@@ -132,10 +135,15 @@ pub enum Became {
 /// keeps the user from starting this one again, which would then be taken for the
 /// new one.
 pub fn exchange(of: &Exchange, guard: Guard) -> Became {
-    exchange_within(of, guard, APP_ID, UP_LIMIT)
+    exchange_within(of, guard, APP_ID, [UP_LIMIT, TRIAL])
 }
 
-fn exchange_within(of: &Exchange, guard: Guard, app: &str, limit: Duration) -> Became {
+fn exchange_within(
+    of: &Exchange,
+    guard: Guard,
+    app: &str,
+    [limit, trial]: [Duration; 2],
+) -> Became {
     let places = &of.places;
     let version = of.release.version;
     if let Err(error) = persist(|| places.swap(&of.release)) {
@@ -155,8 +163,13 @@ fn exchange_within(of: &Exchange, guard: Guard, app: &str, limit: Duration) -> B
     let mut became = child.map_or(Became::TakenBack, |child| wait(&event, &child, limit));
     let mut again = None;
     if became == Became::TakenBack {
-        // Nor may one start while it is taken back. If one runs, which the user
-        // started meanwhile, it is the new one and works.
+        // The user may have started the new one again meanwhile. It works if it is
+        // still there when it would have given up.
+        let since = Instant::now();
+        while single::runs(app) && since.elapsed() < trial {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        // Nor may one start while it is taken back.
         match single::acquire(app, || {}) {
             Ok(Instance::Second) => became = Became::Up,
             Ok(Instance::First(guard)) => again = Some(guard),
@@ -245,6 +258,8 @@ mod tests {
         (exe, of)
     }
 
+    const LIMITS: [Duration; 2] = [Duration::from_secs(20), Duration::from_secs(1)];
+
     fn first(app: &str) -> Guard {
         match single::acquire(app, || {}) {
             Ok(Instance::First(guard)) => guard,
@@ -254,7 +269,7 @@ mod tests {
 
     fn run(of: &Exchange, name: &str) -> Became {
         let app = format!("mcsm-test-{}-{name}", std::process::id());
-        let became = exchange_within(of, first(&app), &app, Duration::from_secs(20));
+        let became = exchange_within(of, first(&app), &app, LIMITS);
         // It is let go of in the end, for whichever version runs.
         first(&app);
         became
@@ -287,9 +302,27 @@ mod tests {
         let app = format!("mcsm-test-{}-meanwhile", std::process::id());
         let ours = first(&format!("{app}-before"));
         let _users = first(&app);
-        let became = exchange_within(&of, ours, &app, Duration::from_secs(20));
+        let became = exchange_within(&of, ours, &app, LIMITS);
         assert_eq!(became, Became::Up);
         assert_ne!(std::fs::read(&exe).unwrap(), b"old");
+    }
+
+    #[test]
+    fn one_the_user_has_started_that_ends_too_is_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exe, of) = places(dir.path());
+        let app = format!("mcsm-test-{}-ends-too", std::process::id());
+        let ours = first(&format!("{app}-before"));
+        let users = first(&app);
+        let ends = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3));
+            drop(users);
+        });
+        let limits = [Duration::from_secs(20), Duration::from_secs(15)];
+        let became = exchange_within(&of, ours, &app, limits);
+        ends.join().unwrap();
+        assert_eq!(became, Became::TakenBack);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
     }
 
     #[test]
