@@ -281,12 +281,14 @@ impl Catalog {
         match read_source(f, key, &known, &self.requests, order).await {
             Ok(mut fresh) => {
                 if let Some(error) = fresh.failed.take() {
-                    tracing::warn!(kind, %error, "cannot read all build lists");
+                    tracing::warn!(kind, error = error.kind(), "cannot read all build lists");
                 }
                 self.apply(key, fresh, order, started);
                 self.publish(key).await;
             }
-            Err(error) => tracing::warn!(kind, %error, "cannot read the version list"),
+            Err(error) => {
+                tracing::warn!(kind, error = error.kind(), "cannot read the version list");
+            }
         }
     }
 

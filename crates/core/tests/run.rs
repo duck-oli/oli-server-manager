@@ -1432,6 +1432,20 @@ async fn every_problem_is_told_at_once() {
     assert!(!dir.join("eula.txt").exists());
 }
 
+#[tokio::test]
+async fn an_eula_file_that_is_too_large_is_not_read() {
+    let world = World::new().await;
+    let dir = world.add("a", "");
+    let text = format!("eula=true\n#{}", "x".repeat(64 * 1024));
+    std::fs::write(dir.join("eula.txt"), text).unwrap();
+    let result = world.start("a").await;
+    assert!(
+        matches!(&result, Err(StartError::Other(Error::Io { source, .. }))
+            if source.kind() == std::io::ErrorKind::FileTooLarge),
+        "{result:?}"
+    );
+}
+
 /// Without it an old server would run with the hole in its Log4j open.
 #[tokio::test]
 async fn a_missing_log4j_file_blocks_start() {
@@ -2364,9 +2378,10 @@ async fn where_a_server_listens_is_that_of_the_run_or_of_the_next_start() {
         ("", 25565, at("0.0.0.0")),
         ("server-port=x\nserver-ip=", 25565, at("0.0.0.0")),
         ("server-ip=127.0.0.2", 25565, at("127.0.0.2")),
-        ("server-ip=localhost", 25565, at("127.0.0.1")),
-        // No such address can be found.
-        ("server-ip=no.such.name.invalid", 25565, None),
+        ("server-ip=\\:\\:1", 25565, at("::1")),
+        ("server-ip=fe80\\:\\:1%1", 25565, at("fe80::1")),
+        // A name is looked up at a start only: who made the folder would hear of it.
+        ("server-ip=localhost", 25565, None),
         // Windows picks a port then, which no one can tell before.
         ("server-port=0", 0, None),
     ] {

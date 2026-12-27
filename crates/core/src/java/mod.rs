@@ -502,7 +502,7 @@ async fn ask_version(java_exe: &Path, command: std::process::Command) -> Result<
     let Ok((status, out, err)) = answered else {
         // Waited for, so that nothing is left running.
         if let Err(source) = child.kill().await {
-            tracing::warn!(%source, "cannot stop a Java that did not answer");
+            tracing::warn!(kind = %source.kind(), "cannot stop a Java that did not answer");
         }
         return Err(not_java());
     };

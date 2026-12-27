@@ -531,6 +531,9 @@ pub fn explain_no_address(e: NoAddress) -> &'static str {
         NoAddress::NotThisPc => {
             "서버 설정의 server-ip가 이 PC에 없는 주소입니다. 값을 비우면 접속할 수 있습니다"
         }
+        NoAddress::Name => {
+            "서버 설정의 server-ip가 숫자로 된 주소가 아닙니다. 값을 비우면 접속할 수 있습니다"
+        }
         NoAddress::OnlyThisLink => {
             "서버 설정의 server-ip가 친구가 쓸 수 없는 주소입니다. 값을 비우면 접속할 수 있습니다"
         }
@@ -539,70 +542,5 @@ pub fn explain_no_address(e: NoAddress) -> &'static str {
 
 /// What the log gets of an error: never its text, which can hold a path.
 pub fn kind_of(e: &Error) -> &'static str {
-    match e {
-        Error::MissingEnv(_) => "missing environment variable",
-        Error::Io { .. } => "io",
-        Error::Json { .. } => "json",
-        Error::ChangedOnDisk(_) => "changed on disk",
-        Error::Parse { .. } => "parse",
-        Error::BadValue { .. } => "bad value",
-        Error::OtherServer(_) => "other server",
-        Error::UnknownServer(_) => "unknown server",
-        Error::AlreadyListed(_) => "already listed",
-        Error::Nested { .. } => "nested folders",
-        Error::ConfigExists(_) => "config exists",
-        Error::Busy(_) => "busy",
-        Error::Changing(_) => "changing",
-        Error::RunSince(_) => "run since",
-        Error::AlreadyRunning(_) => "already running",
-        Error::RunsElsewhere(_) => "runs elsewhere",
-        Error::NotRunning(_) => "not running",
-        Error::CommandsWaiting(_) => "commands waiting",
-        Error::ConsoleClosed(_) => "console closed",
-        Error::Trash { .. } => "recycle bin",
-        Error::Offline => "offline",
-        Error::HttpStatus(_) => "http status",
-        Error::Request(_) => "request",
-        Error::HashMismatch { .. } => "hash mismatch",
-        Error::DiskFull { .. } => "disk full",
-        Error::Cancelled => "cancelled",
-        Error::UnknownVersion(_) => "unknown version",
-        Error::UnknownBuild { .. } => "unknown build",
-        Error::NoBuild(_) => "no build",
-        Error::BadAnswer { .. } => "bad answer",
-        Error::BadBundle { .. } => "bad bundle",
-        Error::MissingLoader => "missing loader",
-        Error::NoJava { .. } => "no java",
-        Error::NotJava(_) => "not java",
-        Error::BadName(_) => "bad name",
-        Error::RootFolder => "root folder",
-        Error::Link { .. } => "link",
-        Error::Exists { .. } => "exists",
-        Error::Locked { .. } => "locked",
-        Error::Unconfirmed { .. } => "unconfirmed",
-        Error::NoRecycleBin { .. } => "no recycle bin",
-        Error::RootChanged(_) => "root changed",
-        Error::Changed { .. } => "changed",
-        Error::OtherFolder => "other folder",
-        Error::NotTakenBack { .. } => "not taken back",
-        Error::BinWouldTake { .. } => "bin would take",
-        Error::NotDeleted { .. } => "not deleted",
-        Error::LeftInRecycleBin { .. } => "left in the recycle bin",
-        Error::InUse { .. } => "in use",
-        Error::NotText { .. } => "not text",
-        Error::NeedsUtf8 { .. } => "needs utf-8",
-        Error::IntoItself { .. } => "into itself",
-        Error::EulaNotAccepted => "eula not accepted",
-        Error::FolderNotWritable(_) => "folder not writable",
-        Error::PathTooLong(_) => "path too long",
-        Error::UnsafeFolder(_) => "unsafe folder",
-        Error::InstallerFailed { .. } => "installer failed",
-        Error::StillRunning => "still running",
-        Error::NothingToStart => "nothing to start",
-        Error::NotAServer(_) => "not a server",
-        Error::UnsuitableFolder(_) => "unsuitable folder",
-        Error::OwnFolder(_) => "own folder",
-        Error::HoldsServer(_) => "holds a server",
-        Error::NotSigned => "not signed",
-    }
+    e.kind()
 }

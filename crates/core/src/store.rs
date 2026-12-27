@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -31,7 +31,7 @@ pub(crate) const SERVER_FILE: &str = "server.json";
 const LIST_FILE: &str = "servers.json";
 const SETTINGS_FILE: &str = "settings.json";
 const RUN_FILE: &str = "run.json";
-/// The largest `server.json` that is read when a folder is listed.
+/// The largest `server.json` that is read or written.
 pub(crate) const MAX_CONFIG: u64 = 1 << 20;
 /// The key of `ServerConfig::settings_ready` in `server.json`.
 const SETTINGS_READY: &str = "settings_ready";
@@ -588,12 +588,10 @@ impl Store {
         // Not under the lock: moving a large world takes a while.
         if folder_exists(&dir)? {
             // Looked at now that nothing else takes the server.
-            let file = dir.join(SERVER_FILE);
-            let config: ServerConfig =
-                read_json(&file)?.ok_or_else(|| io_error(&file)(ErrorKind::NotFound.into()))?;
-            if config.id != id {
-                return Err(Error::OtherServer(dir));
-            }
+            read_server(Entry {
+                id: id.to_string(),
+                dir: dir.clone(),
+            })?;
             if runs_elsewhere(&dir) {
                 return Err(Error::RunsElsewhere(id.to_string()));
             }
@@ -998,7 +996,7 @@ fn edit_server_json(
     mut edit: impl FnMut(&mut Map<String, Value>) -> Result<bool>,
 ) -> Result<()> {
     for _ in 0..5 {
-        let before = read_bytes(path)?;
+        let before = read_server_json(path)?;
         let mut written = match before.as_deref().map(|bytes| parse_json(path, bytes)) {
             Some(Ok(written)) => written,
             None | Some(Err(Error::Json { .. })) if repair => Map::new(),
@@ -1014,8 +1012,8 @@ fn edit_server_json(
         if !edit(&mut written)? {
             return Ok(());
         }
-        let saved = write_atomic_if(path, &to_json(path, &written)?, || {
-            if read_bytes(path)? == before {
+        let saved = write_atomic_if(path, &config_bytes(path, &written)?, || {
+            if read_server_json(path)? == before {
                 Ok(())
             } else {
                 Err(Error::ChangedOnDisk(path.to_path_buf()))
@@ -1113,8 +1111,23 @@ pub(crate) fn stage(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
     Ok(temp)
 }
 
-fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
-    match std::fs::read(path) {
+/// All of a file that is no longer than `limit`.
+pub(crate) fn read_up_to(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
+    Ok(bytes)
+}
+
+/// The bytes of a `server.json`, `None` when the file does not exist.
+fn read_server_json(path: &Path) -> Result<Option<Vec<u8>>> {
+    found(path, read_up_to(path, MAX_CONFIG))
+}
+
+fn found(path: &Path, read: std::io::Result<Vec<u8>>) -> Result<Option<Vec<u8>>> {
+    match read {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(io_error(path)(error)),
@@ -1130,7 +1143,7 @@ fn parse_json<T: DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T> {
 
 /// `None` when the file does not exist.
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    read_bytes(path)?
+    found(path, std::fs::read(path))?
         .map(|bytes| parse_json(path, &bytes))
         .transpose()
 }
@@ -1139,8 +1152,7 @@ pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     write_atomic(path, &to_json(path, value)?)
 }
 
-/// The bytes of a `server.json` for a folder that is being listed. Larger than it
-/// is read, it is not written.
+/// The bytes of a `server.json`. Larger than it is read, it is not written.
 pub(crate) fn config_bytes<T: Serialize>(file: &Path, config: &T) -> Result<Vec<u8>> {
     let bytes = to_json(file, config)?;
     if bytes.len() as u64 > MAX_CONFIG {
@@ -1210,8 +1222,9 @@ fn folder_of(file: &Path) -> PathBuf {
 
 fn read_server(entry: Entry) -> Result<Server> {
     let file = entry.dir.join(SERVER_FILE);
-    let config: ServerConfig =
-        read_json(&file)?.ok_or_else(|| io_error(&file)(ErrorKind::NotFound.into()))?;
+    let bytes =
+        read_server_json(&file)?.ok_or_else(|| io_error(&file)(ErrorKind::NotFound.into()))?;
+    let config: ServerConfig = parse_json(&file, &bytes)?;
     if config.id != entry.id {
         return Err(Error::OtherServer(entry.dir));
     }
@@ -1675,6 +1688,40 @@ mod tests {
         assert_eq!((server.dir, server.config), (dir.clone(), config("a")));
         assert_eq!(std::fs::read(dir.join("server.json")).unwrap(), before);
         assert_eq!(listed_ok(&Store::open(&paths).unwrap())[0].0, dir);
+    }
+
+    #[test]
+    fn a_server_json_that_is_too_large_is_not_read() {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        let dir = resolved(&tmp).join("a");
+        store.add(&dir, &config("a")).unwrap();
+        let file = dir.join(SERVER_FILE);
+        let text = std::fs::read_to_string(&file).unwrap();
+        let padded = |length: usize| format!("{text}{}", " ".repeat(length - text.len()));
+
+        std::fs::write(&file, padded(MAX_CONFIG as usize)).unwrap();
+        assert_eq!(listed_ok(&store).len(), 1);
+
+        let large = padded(MAX_CONFIG as usize + 1);
+        std::fs::write(&file, &large).unwrap();
+        assert!(matches!(store.servers()[..], [Listed::Broken { .. }]));
+        let refused = |result: Result<()>| match result {
+            Err(Error::Io { source, .. }) => source.kind() == ErrorKind::FileTooLarge,
+            _ => false,
+        };
+        assert!(refused(store.update(&config("a"))));
+        assert!(refused(store.change("a", |config| config.memory_mb = 1)));
+        assert!(refused(store.trash("a")));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), large);
+
+        // One that could not be read again is not written.
+        std::fs::write(&file, &text).unwrap();
+        let options = "x".repeat(MAX_CONFIG as usize);
+        assert!(refused(
+            store.change("a", |config| config.jvm_args = options.clone())
+        ));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
     }
 
     #[test]

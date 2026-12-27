@@ -134,6 +134,8 @@ pub enum NoAddress {
     OnlyThisPc,
     /// `server-ip` is not an address of this PC.
     NotThisPc,
+    /// `server-ip` is a name, of which no address is known.
+    Name,
     /// `server-ip` is an address that counts on one link only.
     OnlyThisLink,
 }

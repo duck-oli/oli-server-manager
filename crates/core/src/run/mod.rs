@@ -472,9 +472,10 @@ impl Supervisor {
     /// The port and the address a running server was told to listen at, or else
     /// those it would be started with now. With port 0 Windows picks one at each
     /// start. The address is that of every interface if the settings name none,
-    /// and `None` if it cannot be told, as with a name that is not found.
+    /// and `None` if it cannot be told, as with a name: that is looked up at a start
+    /// only.
     ///
-    /// Reads files and may look up a name, unless the server runs.
+    /// Reads files, unless the server runs.
     pub fn listening(&self, id: &str) -> Result<(u16, Option<IpAddr>)> {
         if let Some(listening) = self.slot(id).meter.listening() {
             return Ok(listening);
