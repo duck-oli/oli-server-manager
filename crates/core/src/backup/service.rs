@@ -299,6 +299,19 @@ impl Backups {
         .await
     }
 
+    /// Where the folder of the backups of a server is, written as other programs
+    /// of Windows take it. One that is not there, or is a link, is told as such.
+    pub async fn folder_place(self: &Arc<Self>, id: &str) -> Result<PathBuf> {
+        let (this, id) = (self.clone(), id.to_string());
+        blocking(move || {
+            let dir = this.ctx.plans.get(&id)?.backup.dir;
+            let dir = dir.ok_or(Error::BackupPlace(BadPlace::Missing))?;
+            let home = this.open(&id, &dir)?;
+            Ok(simplified(resolved(home.dir())?))
+        })
+        .await
+    }
+
     /// What there is now, also while a backup is made. Nothing before the first one.
     pub async fn overview(self: &Arc<Self>, id: &str) -> Result<Overview> {
         let (this, id) = (self.clone(), id.to_string());

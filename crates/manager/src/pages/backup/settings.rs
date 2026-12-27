@@ -607,6 +607,21 @@ impl BackupPage {
             .on_click(cx.listener(move |page, _, window, cx| {
                 page.pick_backup_folder(of.clone(), window, cx);
             }));
+        // Before the first backup there may be no folder to open.
+        let open_folder = plan.dir.is_some().then(|| {
+            let (model, of) = (self.model.clone(), server.to_string());
+            button("backup-folder-open", "열기", BtnStyle::Secondary)
+                .icon(IconName::FolderOpen)
+                .name("백업 폴더 열기")
+                .on_click(move |_, _, cx| {
+                    model.update(cx, |model, cx| model.open_backup_folder(&of, cx));
+                })
+        });
+        let folder_buttons = div()
+            .flex()
+            .gap(size::CONTROL_GAP)
+            .child(change_folder)
+            .children(open_folder);
         let one_drive = self
             .folder
             .as_ref()
@@ -647,7 +662,7 @@ impl BackupPage {
                 .child(row("서버를 끌 때 백업", None::<Div>, on_stop))
                 .child(row("오래된 자동 백업 지우기", None::<Div>, days_choice))
                 .child(row("전체 용량 제한", None::<Div>, limit))
-                .child(row("백업 폴더", Some(folder_said), change_folder)),
+                .child(row("백업 폴더", Some(folder_said), folder_buttons)),
         )
     }
 }

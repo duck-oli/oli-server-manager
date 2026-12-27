@@ -468,6 +468,8 @@ pub trait Backend: 'static {
     /// Shows a whole backup in Explorer, selected in its folder: only one that
     /// is listed.
     fn show_backup(&self, id: &str, backup: &str) -> Fut<std::result::Result<(), OpenError>>;
+    /// Opens the folder of the backups of a server in Explorer.
+    fn open_backup_folder(&self, id: &str) -> Fut<std::result::Result<(), OpenError>>;
     /// Whether a backup of the game version `backup` is from a later one than
     /// `now`, so that its world may not open.
     fn newer_game(&self, backup: &str, now: &str) -> Fut<bool>;
@@ -814,6 +816,23 @@ impl CoreBackend {
             drop(in_hand);
             done
         })
+    }
+
+    /// Opens what the backups say is there, once they have said where.
+    fn open_of_backups(
+        &self,
+        place: Fut<Result<(PathBuf, Place)>>,
+    ) -> Fut<std::result::Result<(), OpenError>> {
+        let opened = self.runtime.spawn(async move {
+            let (dir, place) = place.await.map_err(|error| match error {
+                Error::UnknownBackup(_) | Error::BackupPlace(BadPlace::Missing) => OpenError::Gone,
+                Error::BackupPlace(BadPlace::Link) | Error::Link { .. } => OpenError::Link,
+                _ => OpenError::Failed,
+            })?;
+            let opened = tokio::task::spawn_blocking(move || open::open(&dir, &place));
+            opened.await.unwrap_or(Err(OpenError::Failed))
+        });
+        Box::pin(async move { opened.await.unwrap_or(Err(OpenError::Failed)) })
     }
 
     /// Reads anew when the schedules are due, after something of them changed.
@@ -1556,18 +1575,18 @@ impl Backend for CoreBackend {
 
     fn show_backup(&self, id: &str, backup: &str) -> Fut<std::result::Result<(), OpenError>> {
         let (id, backup) = (id.to_string(), backup.to_string());
-        let place = self
-            .with_backups(move |backups| async move { backups.whole_place(&id, &backup).await });
-        let shown = self.runtime.spawn(async move {
-            let (dir, at) = place.await.map_err(|error| match error {
-                Error::UnknownBackup(_) | Error::BackupPlace(BadPlace::Missing) => OpenError::Gone,
-                Error::BackupPlace(BadPlace::Link) | Error::Link { .. } => OpenError::Link,
-                _ => OpenError::Failed,
-            })?;
-            let shown = tokio::task::spawn_blocking(move || open::open(&dir, &Place::Show(at)));
-            shown.await.unwrap_or(Err(OpenError::Failed))
-        });
-        Box::pin(async move { shown.await.unwrap_or(Err(OpenError::Failed)) })
+        self.open_of_backups(self.with_backups(move |backups| async move {
+            let (dir, at) = backups.whole_place(&id, &backup).await?;
+            Ok((dir, Place::Show(at)))
+        }))
+    }
+
+    fn open_backup_folder(&self, id: &str) -> Fut<std::result::Result<(), OpenError>> {
+        let id = id.to_string();
+        self.open_of_backups(self.with_backups(move |backups| async move {
+            let dir = backups.folder_place(&id).await?;
+            Ok((dir, Place::Folder(RelPath::root())))
+        }))
     }
 
     fn newer_game(&self, backup: &str, now: &str) -> Fut<bool> {
@@ -2897,6 +2916,35 @@ mod tests {
         gpui_kit::block_on(backend.servers());
         let work = backend.backup_work();
         until("nothing is in hand", || *work.borrow() == 0);
+    }
+
+    /// Opening one that is there would bring up Explorer, so only those that are
+    /// not opened are asked for.
+    #[test]
+    fn the_folder_of_the_backups_is_not_opened_when_it_is_away_or_a_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let backend = CoreBackend::open(&paths_in(&temp), runtime.handle().clone()).unwrap();
+        add_with_world(&backend, &temp.path().join("a"), "a", false);
+        let open = || gpui_kit::block_on(backend.open_backup_folder("a"));
+        assert_eq!(open(), Err(OpenError::Gone), "there is none yet");
+
+        gpui_kit::block_on(backend.back_up("a", String::new())).unwrap();
+        let dir = backend.ctx.plans.get("a").unwrap().backup.dir.unwrap();
+        let away = temp.path().join("away");
+        std::fs::rename(&dir, &away).unwrap();
+        assert_eq!(open(), Err(OpenError::Gone), "it was moved");
+
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&dir, &away])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let opened = open();
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(opened, Err(OpenError::Link));
     }
 
     #[test]

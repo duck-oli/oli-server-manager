@@ -813,6 +813,42 @@ fn plans_in(dir: &str) -> Plans {
 const ONE_DRIVE: &str = "OneDrive 안의 폴더는 월드가 손상될 수 있어 다른 폴더를 권합니다";
 
 #[gpui_kit::test]
+fn the_folder_of_the_backups_is_opened_from_its_settings(cx: &mut TestAppContext) {
+    let backend = backend_with_backups();
+    backend.set_plans(OAK, plans_in(r"D:\old"));
+    let run = launch(cx, backend);
+    run.open_settings(cx);
+
+    run.click(cx, "백업 폴더 열기");
+    assert_eq!(run.count(&Call::OpenBackupFolder(OAK.into())), 1);
+    run.tab_to(cx, "백업 폴더 열기");
+    run.press(cx, "enter");
+    assert_eq!(run.count(&Call::OpenBackupFolder(OAK.into())), 2);
+
+    for (error, said) in [
+        (OpenError::Gone, "파일을 찾을 수 없습니다."),
+        (OpenError::Link, "바로가기라서 열지 않았습니다."),
+    ] {
+        run.backend.fail_next_open(error);
+        run.click(cx, "백업 폴더 열기");
+        assert!(run.shows(cx, said), "{:?}", run.names(cx));
+        run.answer(cx, "닫기");
+    }
+}
+
+#[gpui_kit::test]
+fn there_is_no_folder_to_open_before_there_is_one(cx: &mut TestAppContext) {
+    let backend = backend_with_backups();
+    let mut plans = plans_in(r"D:\old");
+    plans.backup.dir = None;
+    backend.set_plans(OAK, plans);
+    let run = launch(cx, backend);
+    run.open_settings(cx);
+    assert!(run.has(cx, "백업 폴더 바꾸기"));
+    assert!(!run.has(cx, "백업 폴더 열기"));
+}
+
+#[gpui_kit::test]
 fn the_settings_save_each_change_at_once(cx: &mut TestAppContext) {
     let backend = backend_with_backups();
     backend.set_plans(OAK, plans_in(r"D:\minecraft-backup\참나무 마을"));

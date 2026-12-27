@@ -109,6 +109,7 @@ pub enum Call {
     SetBackupPlan(String, BackupPlan, bool),
     BackupPlanDeletes(String, BackupPlan),
     ShowBackup(String, String),
+    OpenBackupFolder(String),
     NewerGame(String, String),
     StartWithWindows(bool),
     // Layout
@@ -2800,6 +2801,11 @@ impl Backend for DemoBackend {
 
     fn show_backup(&self, id: &str, backup: &str) -> Fut<std::result::Result<(), OpenError>> {
         self.call(Call::ShowBackup(id.to_string(), backup.to_string()));
+        ready(self.lock().open_error.take().map_or(Ok(()), Err))
+    }
+
+    fn open_backup_folder(&self, id: &str) -> Fut<std::result::Result<(), OpenError>> {
+        self.call(Call::OpenBackupFolder(id.to_string()));
         ready(self.lock().open_error.take().map_or(Ok(()), Err))
     }
 

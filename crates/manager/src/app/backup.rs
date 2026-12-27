@@ -24,7 +24,7 @@ use super::{AppModel, Notification};
 use crate::{
     backend::Fut,
     messages::{Notice, explain, explain_open, kind_of},
-    open::Place,
+    open::{OpenError, Place},
 };
 
 /// Initial UI state for the `--demo backup-*` screenshots.
@@ -442,11 +442,22 @@ impl AppModel {
     /// Shows a whole backup in Explorer.
     pub fn show_backup(&mut self, id: &str, backup: &str, cx: &mut Context<Self>) {
         let shown = self.backend.show_backup(id, backup);
+        self.tell_unopened(shown, cx);
+    }
+
+    /// Opens the folder of a server's backups in Explorer.
+    pub fn open_backup_folder(&mut self, id: &str, cx: &mut Context<Self>) {
+        let opened = self.backend.open_backup_folder(id);
+        self.tell_unopened(opened, cx);
+    }
+
+    /// Says so if what was asked of Explorer did not open.
+    fn tell_unopened(&mut self, opened: Fut<Result<(), OpenError>>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let Err(error) = shown.await else {
+            let Err(error) = opened.await else {
                 return;
             };
-            tracing::warn!(?error, "cannot show a backup");
+            tracing::warn!(?error, "cannot open what is of the backups");
             let _ = this.update(cx, |model, cx| {
                 let notice = explain_open(error, &Place::Show(RelPath::root()));
                 model.fail("열지 못했습니다", vec![notice], cx);
