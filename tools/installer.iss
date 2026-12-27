@@ -300,26 +300,27 @@ begin
     Folder.Values[0] := AddBackslash(Picked) + '{#AppName}';
 end;
 
-{ Whether every /DIR says from the drive or the server on where it is. What was typed is
-  looked at: Inno has made the rest a full path below the working folder by now. }
+{ Whether /DIR says from the drive or the server on where it is: the last one, which is
+  the one Inno takes. What was typed is looked at: Inno has made it a full path below the
+  working folder by now. }
 function DirIsFull(): Boolean;
 var
   I: Integer;
-  Arg, Start: String;
+  Named: Boolean;
+  Dir, Start: String;
 begin
-  Result := True;
+  Named := False;
   for I := 1 to ParamCount do
-  begin
-    Arg := ParamStr(I);
-    if CompareText(Copy(Arg, 1, 5), '/DIR=') <> 0 then
-      continue;
-    Delete(Arg, 1, 5);
-    if CompareText(Copy(Arg, 1, 7), 'expand:') = 0 then
-      Arg := ExpandConstant(Copy(Arg, 8, Length(Arg)));
-    Start := Copy(Arg, 2, 2);
-    Result := Result and ((Start = ':\') or (Start = ':/')
-      or (Copy(Arg, 1, 2) = '\\') or (Copy(Arg, 1, 2) = '//'));
-  end;
+    if CompareText(Copy(ParamStr(I), 1, 5), '/DIR=') = 0 then
+    begin
+      Named := True;
+      Dir := Copy(ParamStr(I), 6, Length(ParamStr(I)));
+    end;
+  if Named and (CompareText(Copy(Dir, 1, 7), 'expand:') = 0) then
+    Dir := ExpandConstant(Copy(Dir, 8, Length(Dir)));
+  Start := Copy(Dir, 2, 2);
+  Result := not Named or (Start = ':\') or (Start = ':/')
+    or (Copy(Dir, 1, 2) = '\\') or (Copy(Dir, 1, 2) = '//');
 end;
 
 { Before anything is shown or written. }
