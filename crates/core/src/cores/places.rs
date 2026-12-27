@@ -1,6 +1,11 @@
 //! Which places of a server's folder hold its core: what was downloaded, what
 //! an installer made of it, and what the server unpacks when it first runs.
 //! Settings, worlds, logs, `eula.txt` and `server.json` are none of it.
+//!
+//! Held against the newest server of each of the nine kinds on 2026-12-28 with the
+//! test `where_the_cores_of_the_nine_kinds_are` in `install.rs`. What stays out is
+//! made anew at the next start: `.cache` (NeoForge, Quilt, Arclight), `config`, the
+//! `.properties` of the launchers of Fabric and Quilt, and the logs of installers.
 
 use crate::model::ServerKind;
 
