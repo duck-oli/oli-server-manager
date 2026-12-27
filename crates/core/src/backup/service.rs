@@ -21,7 +21,7 @@ use super::keep::{Weighed, over_limit, over_total, too_old};
 use super::live::{Follow, Marks, POLL};
 use super::pieces::{self, PieceFile, UNFINISHED, unwritten};
 use super::place::{self, BadPlace, Home, RECORD};
-use super::restore::{self, What};
+use super::restore::{self, Asked, What};
 use super::world::{self, Worlds, path_of, resolved, walk};
 use super::{Auto, BackupInfo, Cause, EntryKind, Listing, Progress};
 use crate::config::{level_name, load};
@@ -440,17 +440,30 @@ impl Backups {
     /// `recover`, or asking for this again, has made it so.
     ///
     /// While the server is stopped for this, [`Self::jobs`] shows it as
-    /// [`Stage::Stopping`]: that stop is none to back up after.
+    /// [`Stage::Stopping`]: that stop is none to back up after. Unless it
+    /// `may_stop` the server, one that is on when its turn comes is left on:
+    /// that is [`Error::AlreadyRunning`], and nothing is changed.
     pub async fn restore(
         self: &Arc<Self>,
         id: &str,
         tab: Tab,
         backup: &str,
         what: What,
+        may_stop: bool,
     ) -> Result<()> {
         let (server, backup) = (id.to_string(), backup.to_string());
         self.run(id, Work::Restore, move |this, job| {
-            restore::restore(this, job, &server, tab, &backup, what)
+            restore::restore(
+                this,
+                job,
+                &server,
+                Asked {
+                    tab,
+                    backup: &backup,
+                    what,
+                },
+                may_stop,
+            )
         })
         .await
     }

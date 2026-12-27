@@ -1454,9 +1454,9 @@ impl Backend for CoreBackend {
 
     fn restore_backup(&self, id: &str, tab: Tab, backup: &str, what: What) -> Fut<Result<()>> {
         let (id, backup) = (id.to_string(), backup.to_string());
-        self.with_backups(
-            move |backups| async move { backups.restore(&id, tab, &backup, what).await },
-        )
+        self.with_backups(move |backups| async move {
+            backups.restore(&id, tab, &backup, what, true).await
+        })
     }
 
     fn backup_plan_deletes(&self, id: &str, plan: BackupPlan) -> Fut<Result<usize>> {

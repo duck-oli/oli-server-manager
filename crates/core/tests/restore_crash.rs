@@ -106,7 +106,9 @@ fn child() {
         place.backups.recover();
     } else {
         let backup = std::env::var(BACKUP).unwrap();
-        let restoring = place.backups.restore("a", Tab::Auto, &backup, What::World);
+        let restoring = place
+            .backups
+            .restore("a", Tab::Auto, &backup, What::World, true);
         Runtime::new().unwrap().block_on(restoring).unwrap();
     }
     panic!("the moment never came");
@@ -256,7 +258,9 @@ fn ends_at(ends: &[End], left: Left) {
     assert!(place.backups.recover().is_empty(), "{name}");
 
     // And from there the backup goes back whole.
-    let restoring = place.backups.restore("a", Tab::Auto, &backup, What::World);
+    let restoring = place
+        .backups
+        .restore("a", Tab::Auto, &backup, What::World, true);
     runtime.block_on(restoring).unwrap();
     assert_same(&all_in(&dir), &then, &name);
 }

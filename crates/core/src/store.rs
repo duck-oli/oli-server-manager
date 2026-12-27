@@ -2026,10 +2026,12 @@ mod tests {
         let record = paths.state.join("restoring").join("a.json");
         std::fs::create_dir_all(record.parent().unwrap()).unwrap();
         let id = Uuid::new_v4();
-        let unfinished = format!(r#"{{"schema":1,"id":"{id}","done":false,"units":[],"files":[]}}"#);
+        let unfinished =
+            format!(r#"{{"schema":1,"id":"{id}","done":false,"units":[],"files":[]}}"#);
         std::fs::write(&record, unfinished).unwrap();
 
-        let refused = |result: Result<()>| matches!(result, Err(Error::RestoreUnfinished(id)) if id == "a");
+        let refused =
+            |result: Result<()>| matches!(result, Err(Error::RestoreUnfinished(id)) if id == "a");
         assert!(refused(store.forget("a")));
         assert!(refused(store.trash("a")));
         assert!(calls.lock().unwrap().is_empty());

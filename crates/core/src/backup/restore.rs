@@ -325,10 +325,10 @@ pub(super) fn restore(
     this: &Backups,
     job: &Job,
     id: &str,
-    tab: Tab,
-    backup: &str,
-    what: What,
+    asked: Asked,
+    may_stop: bool,
 ) -> Result<()> {
+    let Asked { tab, backup, what } = asked;
     if (tab, what) == (Tab::Auto, What::Whole) {
         return Err(Error::BadValue {
             key: "what".to_string(),
@@ -342,7 +342,14 @@ pub(super) fn restore(
     if this.ctx.plans.get(id)?.backup.dir.is_none() {
         return Err(Error::UnknownBackup(backup.to_string()));
     }
-    let _kept = stopped(this, job, id)?;
+    // Before the server is stopped for it: for one that is not there none is.
+    // What it holds is read when it is unpacked.
+    let home = this.home(id)?;
+    match tab {
+        Tab::Auto => home.auto_contents(backup).map(drop)?,
+        Tab::Manual => home.full_contents(backup).map(drop)?,
+    }
+    let _kept = stopped(this, job, id, may_stop)?;
     job.stage(Stage::Waiting);
     let unfinished = || Error::RestoreUnfinished(id.to_string());
     // Not over one that was broken off: what that put aside would be lost.
@@ -350,7 +357,6 @@ pub(super) fn restore(
         tracing::warn!(server = %id, kind = error.kind(), "cannot take back what was broken off");
         unfinished()
     })?;
-    let home = this.home(id)?;
     let limit = this.options.held_limit;
     this.ctx.store.with_server(id, |server| {
         refuse_running(this, server)?;
@@ -359,7 +365,6 @@ pub(super) fn restore(
         // there under that name is not the app's, and stays.
         make_folder(&root.join(RESTORE_DIR))?;
         reached(Moment::Begun);
-        let asked = Asked { tab, backup, what };
         let prepared = prepared(this, job, &home, server, &root, &asked);
         let record = prepared.and_then(|(mut record, held)| {
             reached(Moment::Unrecorded);
@@ -508,8 +513,9 @@ fn refuse_running(this: &Backups, server: &Server) -> Result<()> {
     Ok(())
 }
 
-/// Stops the server if it runs, and keeps it from being started.
-fn stopped<'a>(this: &'a Backups, job: &Job, id: &str) -> Result<Changing<'a>> {
+/// Stops the server if it runs and `may_stop` says that it may be, and keeps it
+/// from being started.
+fn stopped<'a>(this: &'a Backups, job: &Job, id: &str, may_stop: bool) -> Result<Changing<'a>> {
     for _ in 0..STOPS {
         job.check()?;
         let now = this.supervisor.state(id).borrow().state.clone();
@@ -525,6 +531,9 @@ fn stopped<'a>(this: &'a Backups, job: &Job, id: &str) -> Result<Changing<'a>> {
             }
             _ => {}
         }
+        if !may_stop {
+            break;
+        }
         job.stage(Stage::Stopping);
         let stop = job.cancel.run_until_cancelled(this.supervisor.stop(id));
         let stop = tokio::runtime::Handle::current().block_on(stop);
@@ -535,10 +544,10 @@ fn stopped<'a>(this: &'a Backups, job: &Job, id: &str) -> Result<Changing<'a>> {
 }
 
 /// Which backup is asked for, and how much of it.
-struct Asked<'a> {
-    tab: Tab,
-    backup: &'a str,
-    what: What,
+pub(super) struct Asked<'a> {
+    pub(super) tab: Tab,
+    pub(super) backup: &'a str,
+    pub(super) what: What,
 }
 
 /// What of a backup was unpacked.
@@ -672,7 +681,10 @@ fn prepared(
                 match this.auto_now(job, id, Cause::BeforeRestore) {
                     Ok(Auto::Made(made)) => {
                         let contents = home.auto_contents(&made.id)?;
-                        (Kept::Worlds(contents.worlds().to_vec()), held_in(&*contents))
+                        (
+                            Kept::Worlds(contents.worlds().to_vec()),
+                            held_in(&*contents),
+                        )
                     }
                     Ok(Auto::Nobody) => return Err(Error::NoWorld),
                     // The world that the settings name is gone or empty, and the
