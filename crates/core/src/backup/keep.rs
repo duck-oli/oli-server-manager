@@ -87,9 +87,14 @@ pub fn over_total(
         let removable = removable(backups).into_iter();
         may_go.extend(removable.map(|backup| (server, backup)));
     }
-    // Those of one moment stay in the order of their servers.
-    may_go.sort_by(|(_, a), (_, b)| {
-        (a.at, super::auto::order(&a.id)).cmp(&(b.at, super::auto::order(&b.id)))
+    // Of those of one moment the id of the server decides, not the order they
+    // are given in: what is planned first is then also what goes first.
+    may_go.sort_by(|(of, a), (other, b)| {
+        (a.at, super::auto::order(&a.id), &all[*of].0).cmp(&(
+            b.at,
+            super::auto::order(&b.id),
+            &all[*other].0,
+        ))
     });
     let mut gone = Vec::new();
     for (server, backup) in may_go {

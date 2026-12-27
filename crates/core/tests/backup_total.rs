@@ -3,13 +3,14 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mcsm_core::backup::keep::{Weighed, over_total};
+use mcsm_core::backup::place::Home;
 use mcsm_core::backup::service::{Options, Step};
-use mcsm_core::backup::{Auto, Backups, Cause, PieceId, Tab};
+use mcsm_core::backup::{Auto, Backups, Cause, PieceId, Progress, Tab, world};
 use mcsm_core::catalog::Catalog;
 use mcsm_core::http::Http;
 use mcsm_core::java::JavaStore;
@@ -18,9 +19,10 @@ use mcsm_core::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
 use mcsm_core::plans::{BackupPlan, PlanStore};
 use mcsm_core::run::Supervisor;
-use mcsm_core::store::{AppSettings, Store};
+use mcsm_core::store::{AppSettings, Listed, Store};
 use mcsm_core::{CoreCtx, Error};
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 
 /// How long a test waits for what has to happen.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -82,6 +84,23 @@ fn the_oldest_of_all_servers_go_first() {
 }
 
 #[test]
+fn of_one_moment_the_id_of_the_server_decides() {
+    let both = |first: &str, second: &str| {
+        [first, second].map(|server| {
+            let backups = vec![
+                weighed("x1", hour(0), false, &[("x1", 100)]),
+                weighed("x2", hour(5), false, &[("x2", 100)]),
+            ];
+            (server.to_string(), backups)
+        })
+    };
+    // Whatever order they are counted in, which changes while they are deleted.
+    assert_eq!(gone(&both("a", "b"), 0, 399), ["a/x1"]);
+    assert_eq!(gone(&both("b", "a"), 0, 399), ["a/x1"]);
+    assert_eq!(gone(&both("b", "a"), 0, 0), ["a/x1", "b/x1"]);
+}
+
+#[test]
 fn the_newest_of_each_server_the_kept_and_the_manual_stay() {
     let all = [
         (
@@ -134,8 +153,12 @@ struct World {
     unsettled: Arc<AtomicBool>,
     /// Where a change of the folder is held, once.
     held: Arc<std::sync::Mutex<Option<Held>>>,
+    /// Called before the backups of each server go for the limit of all.
+    deleting: Arc<std::sync::Mutex<Option<Hook>>>,
     dir: TempDir,
 }
+
+type Hook = Arc<dyn Fn() + Send + Sync>;
 
 /// Tells that it is reached, and then waits.
 type Held = (mpsc::Sender<()>, mpsc::Receiver<()>);
@@ -158,7 +181,8 @@ impl World {
         };
         let unsettled = Arc::new(AtomicBool::new(false));
         let held: Arc<std::sync::Mutex<Option<Held>>> = Arc::default();
-        let (fails, holds) = (unsettled.clone(), held.clone());
+        let deleting: Arc<std::sync::Mutex<Option<Hook>>> = Arc::default();
+        let (fails, holds, hooked) = (unsettled.clone(), held.clone(), deleting.clone());
         let options = Options {
             gigabyte: 1,
             free_disk: Arc::new(|_| Some(1 << 40)),
@@ -167,6 +191,14 @@ impl World {
                 false => file.sync_all(),
             }),
             on_step: Arc::new(move |step| {
+                // Not kept locked: it can wait, and two can be in it.
+                let hook = match step {
+                    Step::Deleting => hooked.lock().unwrap().clone(),
+                    _ => None,
+                };
+                if let Some(hook) = hook {
+                    hook();
+                }
                 let held = match step {
                     Step::Moved => holds.lock().unwrap().take(),
                     _ => None,
@@ -186,8 +218,32 @@ impl World {
             paths,
             unsettled,
             held,
+            deleting,
             dir,
         }
+    }
+
+    fn on_deleting(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.deleting.lock().unwrap() = Some(Arc::new(hook));
+    }
+
+    /// One more automatic backup of a server, dated `at`.
+    fn make_at(&self, id: &str, at: SystemTime) {
+        let home = Home::open(&self.backups_of(id), id).unwrap();
+        let servers = self.ctx.store.servers().into_iter();
+        let mut servers = servers.filter_map(|listed| match listed {
+            Listed::Ok(server) if server.config.id == id => Some(server),
+            _ => None,
+        });
+        let server = servers.next().unwrap();
+        let worlds = world::find(&server.dir, "world").unwrap();
+        let cancel = CancellationToken::new();
+        let progress = Progress {
+            on: &|_, _| {},
+            cancel: &cancel,
+        };
+        home.back_up(&server, &worlds, EVERY, at, &progress)
+            .unwrap();
     }
 
     /// A server that is off and has a small world. Only the limit of all takes
@@ -354,8 +410,8 @@ async fn a_server_that_is_busy_or_away_is_neither_counted_nor_touched() {
     assert_eq!(world.ids("a").await.len(), 4);
 
     // And of what is over only theirs go that can be.
-    assert_eq!(world.backups.total_deletes(0).await.unwrap(), 3);
-    world.limit(Some(0));
+    assert_eq!(world.backups.total_deletes(1).await.unwrap(), 3);
+    world.limit(Some(1));
     let newest = world.make("a", EVERY).await;
     assert_eq!(world.ids("a").await, [newest]);
 
@@ -366,7 +422,7 @@ async fn a_server_that_is_busy_or_away_is_neither_counted_nor_touched() {
     fs::remove_file(&record).unwrap();
     assert_eq!(world.count(&["busy", "away", "torn", "open"]).await, 12);
     // Now they are counted, and theirs go as well.
-    assert_eq!(world.backups.total_deletes(0).await.unwrap(), 8);
+    assert_eq!(world.backups.total_deletes(1).await.unwrap(), 8);
 }
 
 #[tokio::test]
@@ -374,8 +430,8 @@ async fn nothing_goes_after_a_backup_that_failed() {
     let world = World::new();
     world.fill("a", 3).await;
     world.fill("b", 3).await;
-    world.limit(Some(0));
-    assert_eq!(world.backups.total_deletes(0).await.unwrap(), 4);
+    world.limit(Some(1));
+    assert_eq!(world.backups.total_deletes(1).await.unwrap(), 4);
 
     // The list of this one may not be on the disk.
     world.unsettled.store(true, Ordering::Relaxed);
@@ -402,7 +458,7 @@ async fn nothing_goes_after_a_backup_that_failed() {
     let before = world.ids("b").await[0].clone();
     world.limit(None);
     world.make("b", EVERY).await;
-    world.limit(Some(0));
+    world.limit(Some(1));
     world.fill("c", 1).await;
     let (a, b) = (world.ids("a").await, world.ids("b").await);
     assert_eq!((a.len(), b.len()), (1, 2), "{a:?} {b:?}");
@@ -431,7 +487,8 @@ async fn total_deletes_tells_what_then_goes() {
     for (number, over) in [-1, 1, 7, 200].into_iter().enumerate() {
         let all = world.backups.total_bytes().await;
         let limit = all.saturating_add_signed(-over * REGION as i64 / 2);
-        let limit = u32::try_from(limit).unwrap();
+        // Not 0, which is no limit.
+        let limit = u32::try_from(limit.max(1)).unwrap();
         let before = world.count(&servers).await;
         let said = world.backups.total_deletes(limit).await.unwrap();
         // Asking changes nothing, and neither does the limit by itself.
@@ -454,7 +511,7 @@ async fn total_deletes_tells_what_then_goes() {
     // What they used went too.
     let all = world.backups.total_bytes().await;
     assert!(all < whole.bytes + 7 * region, "{all}");
-    assert!(world.backups.total_deletes(0).await.unwrap() == 0);
+    assert!(world.backups.total_deletes(1).await.unwrap() == 0);
 }
 
 #[tokio::test]
@@ -479,4 +536,85 @@ async fn without_a_limit_nothing_changes() {
     world.backups.delete("b", Tab::Auto, &oldest).await.unwrap();
     let now = world.backups.total_bytes().await;
     assert!(now + REGION as u64 <= all, "{now} of {all}");
+}
+
+#[tokio::test]
+async fn nothing_goes_of_a_server_with_a_backup_from_later_than_now() {
+    let world = World::new();
+    world.fill("a", 3).await;
+    world.fill("b", 3).await;
+    // The clock was set back since: which of them is the newest, or the one made
+    // before the last restore, their dates do not tell.
+    world.make_at("a", SystemTime::now() + 24 * HOUR);
+
+    // What `a` takes is counted: `b` alone would be under this.
+    let b = world.backups.overview("b").await.unwrap().auto.bytes;
+    let limit = u32::try_from(b + 1).unwrap();
+    assert_eq!(world.backups.total_deletes(limit).await.unwrap(), 2);
+    world.limit(Some(limit));
+    world.trigger("new").await;
+    assert_eq!(world.ids("a").await.len(), 4);
+    assert_eq!(world.ids("b").await.len(), 1);
+}
+
+#[tokio::test]
+async fn only_one_tidying_of_all_servers_goes_on_at_a_time() {
+    let world = World::new();
+    world.fill("a", 3).await;
+    world.fill("b", 3).await;
+    world.limit(Some(1));
+    world.add("x");
+    world.add("y");
+
+    // Each waits before it deletes. Another one that had counted by then would
+    // be here at the same time.
+    let (inside, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (now, seen) = (inside.clone(), most.clone());
+    world.on_deleting(move || {
+        seen.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(300));
+        now.fetch_sub(1, Ordering::SeqCst);
+    });
+    let (x, y) = tokio::join!(
+        world.backups.auto("x", EVERY),
+        world.backups.auto("y", EVERY)
+    );
+    (x.unwrap(), y.unwrap());
+    assert_eq!(most.load(Ordering::SeqCst), 1);
+    assert_eq!(world.count(&["a", "b"]).await, 2);
+}
+
+#[tokio::test]
+async fn a_limit_that_is_taken_away_meanwhile_deletes_nothing_more() {
+    for none in [None, Some(0)] {
+        let world = World::new();
+        world.fill("a", 3).await;
+        world.fill("b", 3).await;
+        world.limit(Some(1));
+
+        // The user takes it away when the backups of the first server are gone.
+        let (store, servers) = (world.ctx.store.clone(), AtomicUsize::new(0));
+        world.on_deleting(move || {
+            if servers.fetch_add(1, Ordering::SeqCst) == 1 {
+                let backups_limit_gb = none;
+                let settings = AppSettings {
+                    backups_limit_gb,
+                    ..store.settings()
+                };
+                store.save_settings(&settings).unwrap();
+            }
+        });
+        world.trigger("new").await;
+        assert_eq!(world.count(&["a", "b"]).await, 4, "{none:?}");
+    }
+}
+
+#[tokio::test]
+async fn zero_is_no_limit() {
+    let world = World::new();
+    world.fill("a", 3).await;
+    assert_eq!(world.backups.total_deletes(0).await.unwrap(), 0);
+    world.limit(Some(0));
+    world.trigger("new").await;
+    assert_eq!(world.ids("a").await.len(), 3);
 }
