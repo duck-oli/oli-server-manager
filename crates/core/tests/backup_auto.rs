@@ -794,6 +794,32 @@ fn sweeping_stays_among_the_pieces() {
 }
 
 #[test]
+fn sweep_preserves_pieces_with_noncanonical_spelling() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    let home = world.home();
+    world.write("world/level.dat", b"level");
+    let id = world.back_up(&home, day(0)).info.id;
+    home.delete_auto(&id).unwrap();
+    assert!(home.sweep().unwrap() > 0);
+
+    let pieces = home.dir().join("auto/pieces");
+    let canonical = pieces.join("ab").join(format!("ab{}", "0".repeat(62)));
+    let uppercase_file = pieces.join("ab").join(format!("ab{}", "A".repeat(62)));
+    let uppercase_shard = pieces.join("CD").join(format!("cd{}", "b".repeat(62)));
+    for path in [&canonical, &uppercase_file, &uppercase_shard] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"piece").unwrap();
+    }
+
+    home.sweep().unwrap();
+
+    assert!(!canonical.exists());
+    assert_eq!(fs::read(uppercase_file).unwrap(), b"piece");
+    assert_eq!(fs::read(uppercase_shard).unwrap(), b"piece");
+}
+
+#[test]
 fn a_store_that_is_reached_through_a_link_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::at(dir.path());
@@ -852,6 +878,92 @@ fn a_list_counts_however_its_name_is_written() {
     .unwrap();
     home.sweep().unwrap();
     assert_holds(&home, ".tmpAbC123", &expected);
+}
+
+#[test]
+fn case_colliding_lists_are_unreadable_and_cannot_be_deleted_by_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    let home = world.home();
+    let lists = home.dir().join("auto/lists");
+    fs::create_dir_all(&lists).unwrap();
+    let enabled = std::process::Command::new("fsutil")
+        .args(["file", "setCaseSensitiveInfo"])
+        .arg(&lists)
+        .arg("enable")
+        .output();
+    if !enabled.as_ref().is_ok_and(|output| output.status.success()) {
+        eprintln!("skipping case-sensitive lists test: {enabled:?}");
+        return;
+    }
+
+    world.write("world/level.dat", b"one");
+    let id = world.back_up(&home, day(0)).info.id;
+    world.write("world/level.dat", b"two");
+    let other = world.back_up(&home, day(1)).info.id;
+    let other_expected = world.now(&["world"]);
+    let lower = list_file(&home, &id);
+    let upper = lists.join(format!("{id}.JSON"));
+    let first = fs::read(&lower).unwrap();
+    let second = fs::read(list_file(&home, &other)).unwrap();
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&upper)
+        .unwrap();
+    std::io::Write::write_all(&mut file, &second).unwrap();
+    drop(file);
+
+    let listing = home.auto_listing().unwrap();
+    let opened = home.auto_contents(&id);
+    let deleted = home.delete_auto(&id);
+    assert!(deleted.is_err(), "delete accepted an ambiguous ID");
+    assert!(opened.is_err(), "open accepted an ambiguous ID");
+    assert_eq!(listing.unreadable, 2);
+    assert_eq!(listing.backups.len(), 1);
+    assert_eq!(listing.backups[0].id, other);
+    assert_eq!(fs::read(&lower).unwrap(), first);
+    assert_eq!(fs::read(&upper).unwrap(), second);
+    assert!(home.weigh().unwrap().is_none());
+    assert_eq!(home.sweep().unwrap(), 0);
+
+    fs::remove_file(&lower).unwrap();
+    assert!(!lower.exists());
+    assert_holds(&home, &id, &other_expected);
+    home.delete_auto(&id).unwrap();
+    assert!(!upper.exists());
+    assert_holds(&home, &other, &other_expected);
+}
+
+#[test]
+fn a_nonempty_keep_file_is_unreadable_and_prevents_piece_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    let home = world.home();
+    world.write("world/level.dat", b"first");
+    let first = world.back_up(&home, day(0)).info.id;
+    world.write("world/level.dat", b"second");
+    let second = world.back_up(&home, day(1)).info.id;
+    let marker = list_file(&home, &second).with_extension("keep");
+    fs::rename(list_file(&home, &first), &marker).unwrap();
+    let pieces = piece_files(&home);
+
+    let listing = home.auto_listing().unwrap();
+    assert_eq!(listing.unreadable, 1);
+    assert!(!listing.backups[0].kept);
+    assert!(home.weigh().unwrap().is_none());
+    assert_eq!(home.sweep().unwrap(), 0);
+    assert!(pieces.values().all(|path| path.exists()));
+    let renamed = fs::read(&marker).unwrap();
+    assert!(home.keep_auto(&second, true).is_err());
+    assert!(home.keep_auto(&second, false).is_err());
+    assert_eq!(fs::read(&marker).unwrap(), renamed);
+
+    fs::write(marker, b"").unwrap();
+    let listing = home.auto_listing().unwrap();
+    assert_eq!(listing.unreadable, 0);
+    assert!(listing.backups[0].kept);
+    assert!(home.sweep().unwrap() > 0);
 }
 
 #[test]

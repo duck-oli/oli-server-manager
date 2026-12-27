@@ -105,8 +105,12 @@ pub(super) struct Found {
 pub(super) fn look(dir: &Path) -> Result<Found> {
     let mut found = Found::default();
     for entry in listed(dir)? {
-        let shard = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        let is_shard = shard.len() == 2 && shard.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let name = entry.file_name();
+        let shard = name.to_string_lossy();
+        let is_shard = shard.len() == 2
+            && shard
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
         // A link is none, wherever it leads to.
         let is_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
         if !is_shard || !is_folder {
@@ -114,9 +118,9 @@ pub(super) fn look(dir: &Path) -> Result<Found> {
         }
         for (path, bytes) in entries(&entry.path())? {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            match PieceId::parse(&name.to_ascii_lowercase()) {
+            match PieceId::parse(&name) {
                 // Elsewhere it would never be looked for.
-                Some(id) if id.to_string().starts_with(&shard) => {
+                Some(id) if name.starts_with(shard.as_ref()) => {
                     found.pieces.push(PieceFile { id, path, bytes });
                 }
                 None if is_unfinished(&name) => found.unfinished.push((path, bytes)),

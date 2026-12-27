@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -460,6 +460,12 @@ impl Home {
         let _changing = self.change();
         self.existing(id)?;
         let mark = self.mark_path(id);
+        match std::fs::symlink_metadata(&mark) {
+            Ok(meta) if !keep_marker(&meta) => return Err(Error::BackupDamaged(name_of(&mark))),
+            Ok(_) if kept => return Ok(()),
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(failed(&mark, error)),
+            _ => {}
+        }
         if kept {
             return write_atomic(&mark, b"");
         }
@@ -535,7 +541,10 @@ impl Home {
 
     fn is_kept(&self, id: &str) -> bool {
         // If that cannot be told, it is.
-        !is_free(&self.mark_path(id))
+        match std::fs::symlink_metadata(self.mark_path(id)) {
+            Ok(meta) => keep_marker(&meta),
+            Err(error) => error.kind() != ErrorKind::NotFound,
+        }
     }
 
     /// The path of the list with this id, which comes from outside.
@@ -545,9 +554,15 @@ impl Home {
             return Err(unknown());
         }
         self.refuse_links()?;
-        let path = self.list_path(id);
-        if is_free(&path) {
-            return Err(unknown());
+        let mut matching = pieces::entries(&self.lists_dir())?
+            .into_iter()
+            .map(|(path, _)| path)
+            .filter(|path| {
+                matches!(Named::of(path.file_name().unwrap_or_default()), Named::List(name) if name == id)
+            });
+        let path = matching.next().ok_or_else(unknown)?;
+        if matching.next().is_some() {
+            return Err(Error::BackupDamaged(id.to_string()));
         }
         Ok(path)
     }
@@ -561,19 +576,35 @@ impl Home {
     fn lists(&self) -> Result<Lists> {
         self.refuse_links()?;
         let mut lists = Lists::default();
+        let mut paths = HashMap::<String, Vec<PathBuf>>::new();
         for (path, bytes) in pieces::entries(&self.lists_dir())? {
             lists.bytes += bytes;
             match Named::of(path.file_name().unwrap_or_default()) {
                 Named::List(id) => {
                     lists.ids.push(id.clone());
-                    match read_list(&path, &id) {
-                        Ok(list) => lists.readable.push((id, list)),
-                        Err(_) => lists.unreadable += 1,
+                    paths.entry(id).or_default().push(path);
+                }
+                Named::Mark(id) => {
+                    lists.ids.push(id);
+                    if bytes != 0
+                        || !std::fs::symlink_metadata(&path).is_ok_and(|meta| keep_marker(&meta))
+                    {
+                        lists.unreadable += 1;
                     }
                 }
-                Named::Mark(id) => lists.ids.push(id),
                 Named::Unfinished => lists.unfinished.push((path, bytes)),
                 Named::Unknown => lists.unreadable += 1,
+            }
+        }
+        for (id, paths) in paths {
+            // A row is addressed by its ID, which cannot distinguish these paths.
+            let [path] = paths.as_slice() else {
+                lists.unreadable += paths.len();
+                continue;
+            };
+            match read_list(path, &id) {
+                Ok(list) => lists.readable.push((id, list)),
+                Err(_) => lists.unreadable += 1,
             }
         }
         Ok(lists)
@@ -620,8 +651,8 @@ pub(super) fn give_way() {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
 }
 
-fn is_free(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
+fn keep_marker(meta: &Metadata) -> bool {
+    meta.is_file() && meta.len() == 0
 }
 
 pub(super) fn name_of(path: &Path) -> String {

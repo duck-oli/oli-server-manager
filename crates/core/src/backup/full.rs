@@ -354,6 +354,14 @@ fn pack_server(
     let still_gone = gather(root, &[String::new()], |mut walked| {
         dirs = walked.dirs.into_iter().collect();
         links = walked.links.into_iter().collect();
+        for world in &worlds.folders {
+            if links.iter().any(|link| is_below(world, link)) {
+                return Err(Error::WorldIsLink(world.clone()));
+            }
+            if !dirs.contains(world) {
+                return Err(Error::WorldChanging(world.clone()));
+            }
+        }
         packing.follow(root, &worlds.folders, &walked.files)?;
         walked
             .files
@@ -385,17 +393,11 @@ fn pack_server(
     if let Some(name) = still_gone.into_iter().next() {
         return Err(Error::WorldChanging(name));
     }
-    // It would look like a whole backup without being one.
-    let linked = |world: &&String| links.iter().any(|link| is_below(world, link));
-    if let Some(world) = worlds.folders.iter().find(linked) {
-        return Err(Error::WorldIsLink(world.clone()));
-    }
     for path in &dirs {
         packing.check()?;
         packing.dir(path)?;
     }
     about.worlds = worlds.folders.clone();
-    about.worlds.retain(|world| dirs.contains(world));
     about.bytes = packing.put.values().flatten().sum();
     let comment = about
         .to_comment()

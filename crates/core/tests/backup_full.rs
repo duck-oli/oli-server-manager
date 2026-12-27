@@ -406,6 +406,40 @@ fn what_was_read_and_then_became_something_else() {
 }
 
 #[test]
+fn a_discovered_world_that_goes_away_between_passes_fails_the_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    world.write("server.jar", b"jar");
+    world.write("world/level.dat", b"main");
+    world.write("island/level.dat", b"island");
+    let home = world.home();
+    let added = std::sync::Once::new();
+    let moved = std::sync::Once::new();
+    let on = |done, total| {
+        if done * 2 == total {
+            if added.is_completed() {
+                moved.call_once(|| {
+                    fs::rename(world.path("island"), dir.path().join("aside")).unwrap();
+                });
+            } else {
+                // Give the next pass a file to read after the world files close.
+                added.call_once(|| world.write("new.txt", b"new"));
+            }
+        }
+    };
+
+    let result = whole_with(&world, &home, "", day(0), &on, &CancellationToken::new());
+
+    assert!(moved.is_completed());
+    assert!(
+        matches!(&result, Err(Error::WorldChanging(name)) if name == "island")
+            || matches!(&result, Err(Error::NoWorld)),
+        "{result:?}"
+    );
+    assert!(files_in(&manual(&home)).is_empty());
+}
+
+#[test]
 fn a_server_that_has_no_world_yet_is_taken_whole() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::at(dir.path());
