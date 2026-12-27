@@ -123,6 +123,7 @@ target\release\mcsm-manager.exe --demo
 - 요청에는 앱 이름과 버전(`mc-server-manager/0.1.0`)만 적습니다. 다른 인터넷 요청처럼 받는 쪽은 내 IP 주소를 볼 수 있습니다.
 - 사용 기록을 모아 보내는 기능은 없습니다.
 - Fabric, Quilt, Forge, NeoForge의 설치 프로그램과 BuildTools, 그리고 켜진 서버는 각자 만든 곳의 프로그램입니다. 필요한 파일을 스스로 더 받거나 다른 곳에 연결할 수 있습니다.
+- Spigot을 만들 때 BuildTools는 `%USERPROFILE%\.m2`에 라이브러리를 약 170MB 받아 두고, `%USERPROFILE%\.config\jgit\config`에 설정 몇 줄을 적습니다. 앱은 이 둘을 지우지 않습니다. Maven이나 JGit을 쓰는 다른 프로그램이 없으면 지워도 됩니다. Spigot을 다시 만들면 또 생깁니다.
 - 받은 파일은 제공하는 곳이 알려준 해시와 비교하고, 다르면 버립니다. BuildTools는 해시가 공개되지 않아 비교하지 못합니다. 만들어진 Spigot의 해시가 다르거나 비교할 값이 없으면 알려줍니다.
 
 ## 앱에 넣은 것과 라이선스
