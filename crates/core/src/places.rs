@@ -1179,15 +1179,22 @@ fn take_with(base: &Paths, wanted: &Spots, settled: impl FnOnce()) -> Result<()>
     // A move that was cut off is settled before anything is compared with what is
     // there: where that fails, no wish is taken. A damaged file has nothing to
     // settle, and is put aside below.
-    match open(base) {
-        Err(Error::PlacesDamaged) => {}
-        done => {
-            done?;
-        }
-    }
+    let still_open = match open(base) {
+        Err(Error::PlacesDamaged) => None,
+        done => done?.chosen.moving.map(|moving| moving.what),
+    };
     settled();
+    let named = [&wanted.servers, &wanted.java, &wanted.cache]
+        .iter()
+        .any(|place| !place.as_os_str().is_empty());
+    // A move that is still open says neither where its folder is nor where it will be.
+    if let Some(what) = still_open
+        && named
+    {
+        return Err(Error::PlaceAway(what));
+    }
     let mut present = Spots::present(base);
-    let named = wanted;
+    let given = wanted;
     let mut wanted = wanted.clone();
     for (place, now) in [
         (&mut wanted.servers, &present.servers),
@@ -1213,7 +1220,7 @@ fn take_with(base: &Paths, wanted: &Spots, settled: impl FnOnce()) -> Result<()>
     for kind in [Kind::Java, Kind::Cache] {
         // One that is left is never handed to `change`: what settles only now would
         // be taken back, to the place it was seen in before.
-        if named.of(kind).as_os_str().is_empty() {
+        if given.of(kind).as_os_str().is_empty() {
             continue;
         }
         let parent = wanted.of(kind);

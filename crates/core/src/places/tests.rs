@@ -1196,3 +1196,21 @@ fn a_move_that_can_be_settled_only_later_is_not_taken_back() {
         assert!(is_full(&to) && !a.join(JAVA_FOLDER).exists());
     }
 }
+
+#[test]
+fn while_a_move_is_still_open_no_wish_is_taken() {
+    let home = Home::new();
+    let _ = out_of_sight(&home);
+    let before = std::fs::read(file_of(&home.base.app)).unwrap();
+    let mut wanted = as_it_is();
+    wanted.servers = home.place("servers");
+    let result = take(&home.base, &wanted);
+    assert!(
+        matches!(result, Err(Error::PlaceAway(Kind::Java))),
+        "{result:?}"
+    );
+    assert!(!home.base.state.join(SETTINGS_FILE).exists());
+    assert_eq!(std::fs::read(file_of(&home.base.app)).unwrap(), before);
+    // Without one setup goes on.
+    take(&home.base, &as_it_is()).unwrap();
+}
