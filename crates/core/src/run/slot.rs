@@ -26,7 +26,7 @@ use super::commands::{Commands, Refused, StopCommand};
 use super::console::Console;
 use super::counter::Counter;
 use super::log::{LogEvent, event_of};
-use super::meter::{Meter, look_after};
+use super::meter::{Meter, ask, look_after};
 use super::preflight::AtStart;
 use super::process::{Process, Record, Records, time, warn};
 use super::{FreeDisk, Options, RunSnapshot, RunState, Step};
@@ -40,6 +40,8 @@ use crate::{Error, Result};
 const MAX_LINE: usize = 16 * 1024;
 /// How often the port of a server that is starting is looked at.
 const PORT_POLL: Duration = Duration::from_millis(500);
+/// How often one that listens there by now is asked whether it is ready.
+const ANSWER_POLL: Duration = Duration::from_secs(2);
 /// How often a process that could not be recorded is tried again.
 const RECORD_POLL: Duration = Duration::from_secs(1);
 /// How long a command is waited for. It is written at once unless the server does
@@ -379,6 +381,29 @@ impl Slot {
         }
     }
 
+    /// Looks whether a server that did not say that it is ready is. The process, or one
+    /// it started, has to listen at `address`: another program there can be a server
+    /// too. That comes before a world is loaded or made, which can take minutes, and
+    /// only after it do servers answer. Those that never do are ready once they listen.
+    ///
+    /// Gives whether it listens, as far as that was looked at.
+    pub(super) fn look_if_ready(
+        &self,
+        process: &Arc<Process>,
+        address: SocketAddr,
+        answers: impl FnOnce() -> bool,
+    ) -> bool {
+        let is_starting = self.is_starting(&self.lock(), process);
+        // Asking Windows takes a while, which is not for the lock.
+        if !is_starting || !process.listens_at(address) {
+            return false;
+        }
+        if !self.meter.answers() || answers() {
+            self.ready(process);
+        }
+        true
+    }
+
     fn is_starting(&self, phase: &Phase, process: &Arc<Process>) -> bool {
         matches!(self.state.borrow().state, RunState::Starting { .. }) && is_of(phase, process)
     }
@@ -417,6 +442,7 @@ impl Slot {
     fn keep_time(&self, process: &Arc<Process>, address: Option<SocketAddr>) {
         let mut next_look = Instant::now();
         let mut next_write = Instant::now() + RECORD_POLL;
+        let mut runtime = None;
         let mut phase = self.lock();
         while let Phase::Live(live) = &*phase
             && Arc::ptr_eq(&live.process, process)
@@ -445,10 +471,9 @@ impl Slot {
                 (RunState::Starting { .. }, _, Some(address)) => {
                     if now >= next_look {
                         drop(phase);
-                        if process.listens_at(address) {
-                            self.ready(process);
-                        }
-                        next_look = Instant::now() + PORT_POLL;
+                        let answers = || ask(&mut runtime, address).is_some();
+                        let listens = self.look_if_ready(process, address, answers);
+                        next_look = Instant::now() + if listens { ANSWER_POLL } else { PORT_POLL };
                         phase = self.lock();
                         continue;
                     }

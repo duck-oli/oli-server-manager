@@ -236,6 +236,10 @@ impl Install<'_> {
         self.check_length(&order.plan, stage)?;
         let java = self.download(&order, stage.dir()).await?;
         let launch = self.set_up(&order.plan, &java.setup, stage).await?;
+        // An installer says only now what the server is started from.
+        for file in launch_files(&launch) {
+            stage.check_length(&self.tools.store, &self.req.name, None, file)?;
+        }
         let mut config = ServerConfig {
             schema: 1,
             id: Uuid::new_v4().to_string(),
@@ -298,8 +302,10 @@ impl Install<'_> {
             Method::RunJar => (None, file),
             Method::Installer { launch, .. } => match launch {
                 LaunchDetect::Jar(jar) => (Some(file), jar.as_str()),
-                // The one of its files whose name is known by now.
-                LaunchDetect::ForgeLike => (Some(file), "user_jvm_args.txt"),
+                LaunchDetect::ForgeLike => {
+                    built = forge_file(self.req.kind, &self.req.game, file);
+                    (Some(file), built.as_str())
+                }
             },
             // It runs in a folder of its own.
             Method::BuildTools { rev, .. } => {
@@ -454,11 +460,10 @@ impl Install<'_> {
                     .await?
             }
         };
-        let files = match &launch {
-            LaunchSpec::Jar { file } => std::slice::from_ref(file),
-            LaunchSpec::ArgFiles { files } => files,
-        };
-        if files.iter().any(|file| !dir.join(file).is_file()) {
+        if launch_files(&launch)
+            .iter()
+            .any(|file| !dir.join(file).is_file())
+        {
             return Err(Error::NothingToStart);
         }
         Ok(launch)
@@ -555,6 +560,31 @@ fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
 /// What BuildTools calls the server it builds.
 fn spigot_jar(rev: &str) -> String {
     format!("spigot-{rev}.jar")
+}
+
+/// What a server is started from.
+pub(crate) fn launch_files(launch: &LaunchSpec) -> &[String] {
+    match launch {
+        LaunchSpec::Jar { file } => std::slice::from_ref(file),
+        LaunchSpec::ArgFiles { files } => files,
+    }
+}
+
+/// The file with the longest path that a server of Forge or NeoForge is started from,
+/// as far as the name of its installer tells it: `<name>-<version>-installer.jar`.
+fn forge_file(kind: ServerKind, game: &str, installer: &str) -> String {
+    let version = installer.strip_suffix("-installer.jar");
+    match version.and_then(|name| name.split_once('-')) {
+        // Before 1.17 it is a jar in the folder itself.
+        Some((name, version)) if log4j_era(game).is_none_or(|era| era >= (1, 17, 0)) => {
+            let group = match kind {
+                ServerKind::NeoForge => "neoforged",
+                _ => "minecraftforge",
+            };
+            format!("libraries/net/{group}/{name}/{version}/win_args.txt")
+        }
+        _ => "user_jvm_args.txt".to_string(),
+    }
 }
 
 /// Adds up the progress of several downloads that follow one another.
@@ -680,6 +710,18 @@ pub fn log4j_fix(kind: ServerKind, game: &str) -> Option<Log4jFix> {
         (1, 17, _) | (1, 18, 0) => Some(Log4jFix::Flag),
         _ => None,
     }
+}
+
+/// Whether a server of this version answers the ping of today, which came with the
+/// trial `13w41a` of 1.7. One whose version says nothing is taken for a newer one.
+pub(crate) fn pings(game: &str) -> bool {
+    if let Some((year, rest)) = game.split_once('w')
+        && let (Ok(year), Some(Ok(week))) =
+            (year.parse::<u32>(), rest.get(..2).map(str::parse::<u32>))
+    {
+        return (year, week) >= (13, 41);
+    }
+    log4j_era(game).is_none_or(|era| era >= (1, 7, 0))
 }
 
 /// The release a version is, or was a trial of, as three numbers.

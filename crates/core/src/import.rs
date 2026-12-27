@@ -277,16 +277,17 @@ impl Import<'_> {
         store.check_folder(dir)?;
         // A server that still runs there, under whatever id.
         store.check_left(&Uuid::new_v4().to_string(), dir)?;
-        if !can_start_in(dir) {
-            return Err(Error::PathTooLong(dir.to_path_buf()));
-        }
         let broken = match saved(dir)? {
             // That one is listed with `Store::relist`.
             Saved::Ours(..) => return Err(Error::ConfigExists(dir.to_path_buf())),
             Saved::Broken(bytes) => Some(bytes),
             Saved::None => None,
         };
-        Ok((check_launch(dir, &self.req.launch)?, broken))
+        let launch = check_launch(dir, &self.req.launch)?;
+        if !can_start_in(dir, &launch) {
+            return Err(Error::PathTooLong(dir.to_path_buf()));
+        }
+        Ok((launch, broken))
     }
 
     fn wanted(&self) -> Result<()> {

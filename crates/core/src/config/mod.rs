@@ -724,14 +724,13 @@ pub fn discover(server_dir: &Path, kind: ServerKind) -> Vec<ConfigFile> {
             yaml(path);
         }
     }
-    if matches!(kind, Paper | Purpur) {
-        for path in [
-            "config/paper-global.yml",
-            "config/paper-world-defaults.yml",
-            "paper.yml",
-        ] {
+    if matches!(kind, Paper | Purpur | Arclight) {
+        for path in ["config/paper-global.yml", "config/paper-world-defaults.yml"] {
             yaml(path);
         }
+    }
+    if matches!(kind, Paper | Purpur) {
+        yaml("paper.yml");
     }
     if kind == Purpur {
         yaml("purpur.yml");
@@ -739,7 +738,8 @@ pub fn discover(server_dir: &Path, kind: ServerKind) -> Vec<ConfigFile> {
     if kind == Arclight {
         add("arclight.conf".to_string(), Format::Raw);
     }
-    if matches!(kind, Forge | NeoForge) {
+    // Arclight has them where Forge or NeoForge is its loader.
+    if matches!(kind, Forge | NeoForge | Arclight) {
         add("config/fml.toml".to_string(), Format::Toml);
         for name in toml_files(&server_dir.join("config")) {
             if name.to_lowercase().contains("forge") {

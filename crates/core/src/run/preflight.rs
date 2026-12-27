@@ -12,7 +12,7 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 
 use super::args::{SOURCE, arg_files, split_args};
 use crate::config::{Properties, level_name, load};
-use crate::install::{Log4jFix, inside, log4j_fix};
+use crate::install::{Log4jFix, inside, launch_files, log4j_fix, pings};
 use crate::model::{JavaChoice, LaunchSpec, Server};
 use crate::{Error, Result};
 
@@ -21,6 +21,9 @@ const DEFAULT_MAX_PLAYERS: u32 = 20;
 /// Longest folder Windows starts a process in, in UTF-16 units, whatever else it
 /// allows long paths for.
 const MAX_FOLDER: usize = 258;
+/// Longest path of a file that Java's launcher opens, in UTF-16 units: the jar and
+/// the files of arguments. That is so too where Windows allows programs more.
+const MAX_LAUNCH_FILE: usize = 259;
 
 /// Why a server was not started.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,14 +68,27 @@ pub(super) struct AtStart {
     pub(super) address: Option<SocketAddr>,
     /// The port it was told to listen at. With 0 Windows picks one.
     pub(super) port: u16,
+    /// Whether it answers who wants to know how it stands, once it is ready.
+    pub(super) answers: bool,
     /// Its `level-name`, as it is written there.
     pub(super) world: String,
     pub(super) max_players: u32,
 }
 
-/// Whether Windows can start a process in `dir`, a full path. The long prefix some
-/// paths are spelled with does not count.
-pub(crate) fn can_start_in(dir: &Path) -> bool {
+/// Whether Java can be started in `dir`, a full path, with what is there: Windows
+/// has to take the folder, and Java's launcher the path of each of its files.
+pub(crate) fn can_start_in(dir: &Path, launch: &LaunchSpec) -> bool {
+    length(dir) <= MAX_FOLDER && launch_files(launch).iter().all(|file| opens(dir, file))
+}
+
+/// Whether Java's launcher can open `file`, a path from `dir`.
+fn opens(dir: &Path, file: &str) -> bool {
+    length(dir) + 1 + file.encode_utf16().count() <= MAX_LAUNCH_FILE
+}
+
+/// How long a full path is, in UTF-16 units. The long prefix some are spelled with
+/// does not count.
+fn length(dir: &Path) -> usize {
     let units: Vec<u16> = dir.as_os_str().encode_wide().collect();
     let starts = |prefix: &str| {
         units
@@ -89,7 +105,7 @@ pub(crate) fn can_start_in(dir: &Path) -> bool {
     } else {
         0
     };
-    units.len() - prefix <= MAX_FOLDER
+    units.len() - prefix
 }
 
 /// Reads the server's files, and changes none. May have to look up the name of an
@@ -97,16 +113,18 @@ pub(crate) fn can_start_in(dir: &Path) -> bool {
 pub(super) fn inspect(server: &Server) -> Result<Inspected> {
     let Server { dir, config } = server;
     let mut problems = Vec::new();
-    let mut files = match &config.launch {
-        LaunchSpec::Jar { file } => vec![file.clone()],
-        LaunchSpec::ArgFiles { files } => files.clone(),
-    };
+    let mut files = launch_files(&config.launch).to_vec();
     // Without it the server would run with the hole it closes.
     if let Some(Log4jFix::ConfigFile { artifact }) = log4j_fix(config.kind, &config.game) {
         files.push(artifact.file_name);
     }
     // Java ends at once if one of these is missing.
-    files.extend(arg_files(&split_args(&config.jvm_args)?).map(String::from));
+    for file in arg_files(&split_args(&config.jvm_args)?) {
+        if !opens(dir, file) {
+            return Err(Error::PathTooLong(dir.clone()));
+        }
+        files.push(file.to_string());
+    }
     for file in files {
         if !dir.join(inside(dir, &file, SOURCE)?).is_file() {
             problems.push(Problem::FilesMissing { file });
@@ -144,12 +162,20 @@ pub(super) fn inspect(server: &Server) -> Result<Inspected> {
         settings: AtStart {
             address: address(&settings),
             port: port(&settings),
+            answers: answers(&config.game, &settings),
             world: level_name(&settings).to_string(),
             max_players: max_players
                 .and_then(|max| max.parse().ok())
                 .unwrap_or(DEFAULT_MAX_PLAYERS),
         },
     })
+}
+
+/// Whether a server of this version, with these settings, answers a ping.
+fn answers(game: &str, settings: &Properties) -> bool {
+    // Minecraft takes all but `true` for no.
+    let off = |value: &str| !value.eq_ignore_ascii_case("true");
+    pings(game) && !settings.get("enable-status").is_some_and(off)
 }
 
 /// Where the server in `dir` is told to listen when it is started next: the port,
@@ -266,12 +292,42 @@ mod tests {
     }
 
     #[test]
+    fn which_servers_answer() {
+        let with = |game: &str, text: &str| answers(game, &Properties::parse(text.as_bytes()));
+        for game in ["1.7", "1.7.10", "13w41a", "14w02a", "26.4.1", "", "mine"] {
+            assert!(with(game, ""), "{game}");
+            assert!(with(game, "enable-status=TRUE"), "{game}");
+            assert!(!with(game, "enable-status=false"), "{game}");
+        }
+        for game in ["1.2.5", "1.6.4", "13w40b", "12w30a"] {
+            assert!(!with(game, ""), "{game}");
+        }
+    }
+
+    #[test]
     fn the_long_prefix_does_not_count() {
         for (prefix, plain) in [("", 0), (r"\\?\", 0), (r"\\?\UNC\", 2)] {
             let dir =
                 |units: usize| PathBuf::from(format!("{prefix}{}", "가".repeat(units - plain)));
-            assert!(can_start_in(&dir(258)), "{prefix}");
-            assert!(!can_start_in(&dir(259)), "{prefix}");
+            assert_eq!(length(&dir(258)), 258, "{prefix}");
+        }
+    }
+
+    #[test]
+    fn java_has_to_open_what_it_starts() {
+        let dir = |units: usize| PathBuf::from("가".repeat(units));
+        let jar = |file: &str| LaunchSpec::Jar { file: file.into() };
+        let files = |files: [&str; 2]| LaunchSpec::ArgFiles {
+            files: files.map(String::from).to_vec(),
+        };
+        // With the separator before it.
+        for (longest, launch) in [
+            (248, jar("server.jar")),
+            (251, jar("서버의.jar")),
+            (236, files(["a.txt", "libraries/win_args.txt"])),
+        ] {
+            assert!(can_start_in(&dir(longest), &launch), "{launch:?}");
+            assert!(!can_start_in(&dir(longest + 1), &launch), "{launch:?}");
         }
     }
 

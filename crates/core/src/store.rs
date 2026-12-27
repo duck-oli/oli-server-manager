@@ -347,10 +347,10 @@ impl Store {
         let mut with_new_id = None;
         let result = (|| {
             crate::import::check_suitable(&self.paths, &self.settings().servers_dir, &dir)?;
-            if !can_start_in(&dir) {
+            let config: ServerConfig = parse_json(&file, &before)?;
+            if !can_start_in(&dir, &config.launch) {
                 return Err(Error::PathTooLong(dir.clone()));
             }
-            let config: ServerConfig = parse_json(&file, &before)?;
             let listed = self.lock().entries.iter().any(|e| e.id == config.id);
             let id = Uuid::new_v4().to_string();
             // A server runs that has this id, and none in this folder.

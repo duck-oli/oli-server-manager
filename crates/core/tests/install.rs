@@ -1250,12 +1250,13 @@ fn a_refused_launch_names_where_it_came_from() {
 async fn an_install_works_as_deep_as_programs_can_be_started() {
     let world = World::new().await;
     // `/.installing/<uuid>/setup.jar` adds 59 characters: 259 in all.
-    let lib = format!("libraries/{}/win_args.txt", "l".repeat(60));
+    let lib = format!("libraries/{}/deep.jar", "l".repeat(60));
     let mut fake = world
         .installer(&[
             "write=user_jvm_args.txt",
             &format!("write={lib}"),
-            &format!("write=run.bat:java @user_jvm_args.txt @{lib} %*"),
+            "write=libraries/win_args.txt",
+            "write=run.bat:java @user_jvm_args.txt @libraries/win_args.txt %*",
         ])
         .await;
     let Method::Installer { launch, .. } = &mut fake.plan.method else {
@@ -1302,6 +1303,46 @@ async fn a_folder_too_deep_fails_before_the_download() {
     }
     assert_eq!(world.requests().await, before);
     assert!(world.installing().is_empty());
+}
+
+/// Forge is started from a file far below the server's folder, which Java has to open.
+#[tokio::test]
+async fn a_server_that_java_could_not_open_is_not_installed() {
+    let world = World::new().await;
+    let version = "26.4.1-68.0.2";
+    let lib = format!("libraries/net/minecraftforge/forge/{version}/win_args.txt");
+    let mut fake = world
+        .installer(&[
+            "write=user_jvm_args.txt",
+            &format!("write={lib}"),
+            &format!("write=run.bat:java @user_jvm_args.txt @{lib} %*"),
+        ])
+        .await;
+    let Method::Installer { launch, .. } = &mut fake.plan.method else {
+        unreachable!()
+    };
+    *launch = LaunchDetect::ForgeLike;
+    // With a name so long that the installer itself is not what does not fit.
+    let name = "a".repeat(30);
+    let longest = 259 - format!("/{name} (99)/{lib}").len();
+    let mut req = request(&name);
+    for (length, known) in [(longest + 1, false), (longest + 1, true), (longest, true)] {
+        if known {
+            // As Forge calls it: by that it can be told before anything is downloaded.
+            fake.plan.artifact.file_name = format!("forge-{version}-installer.jar");
+        }
+        let parent = deep(world.dir.path(), length);
+        req.parent_dir = Some(parent.clone());
+        let before = world.requests().await;
+        let (result, _) = world.install(&fake, req.clone()).await;
+        if length == longest {
+            assert!(result.unwrap().dir.join(&lib).is_file());
+            continue;
+        }
+        assert!(matches!(result, Err(Error::PathTooLong(_))), "{result:?}");
+        assert!(!parent.exists());
+        assert_eq!(world.requests().await == before, known);
+    }
 }
 
 #[tokio::test]

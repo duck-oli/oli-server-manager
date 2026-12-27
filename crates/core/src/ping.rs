@@ -33,10 +33,17 @@ pub struct Players {
 ///
 /// What answers may be anything, so nothing it says is relied on.
 pub async fn ping(address: SocketAddr) -> Result<Players> {
-    ping_within(address, LIMIT).await
+    players_of(&status_within(address, LIMIT).await?)
 }
 
-async fn ping_within(address: SocketAddr, limit: Duration) -> Result<Players> {
+/// `ping` that takes any answer of Minecraft. `None` in it if the answer does not
+/// say who is there, which some servers leave out.
+pub(crate) async fn answer(address: SocketAddr) -> Result<Option<Players>> {
+    let status = status_within(address, LIMIT).await?;
+    Ok(players_of(&status).ok())
+}
+
+async fn status_within(address: SocketAddr, limit: Duration) -> Result<Value> {
     let asked = tokio::time::timeout(limit, ask(address)).await;
     read_status(&asked.map_err(|_| Error::Offline)??)
 }
@@ -83,7 +90,7 @@ fn request(address: SocketAddr) -> Vec<u8> {
     request
 }
 
-fn read_status(packet: &[u8]) -> Result<Players> {
+fn read_status(packet: &[u8]) -> Result<Value> {
     let number = |bytes| varint(bytes)?.ok_or_else(|| bad("it breaks off"));
     let (0, text) = number(packet)? else {
         return Err(bad("it is something else"));
@@ -92,6 +99,14 @@ fn read_status(packet: &[u8]) -> Result<Players> {
     // What may follow the text is of no use here, and nothing depends on it.
     let json = text.get(..length).ok_or_else(|| bad("it breaks off"))?;
     let status: Value = serde_json::from_slice(json).map_err(|_| bad("it is no JSON"))?;
+    if status.is_object() {
+        Ok(status)
+    } else {
+        Err(bad("it is no status"))
+    }
+}
+
+fn players_of(status: &Value) -> Result<Players> {
     let players = &status["players"];
     let count = |key: &str| {
         let count = players[key]
@@ -185,8 +200,8 @@ mod tests {
             (request, open.then_some(stream))
         };
         let limit = Duration::from_millis(if open { 300 } else { 30_000 });
-        let (players, (request, _)) = tokio::join!(ping_within(address, limit), serve);
-        (players, request)
+        let (status, (request, _)) = tokio::join!(status_within(address, limit), serve);
+        (status.and_then(|status| players_of(&status)), request)
     }
 
     #[tokio::test]
@@ -252,6 +267,7 @@ mod tests {
             ("no JSON", status("{")),
             ("too deep", status(&"[".repeat(100_000))),
             ("no players", status("{}")),
+            ("no status", status("[]")),
             (
                 "no numbers",
                 status(r#"{"players":{"max":"a","online":4}}"#),

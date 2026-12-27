@@ -430,7 +430,7 @@ impl Supervisor {
         cancel: &CancellationToken,
     ) -> Result<(Command, AtStart, Result<NetAgent, NoNet>), StartError> {
         let config = &server.config;
-        if !can_start_in(&server.dir) {
+        if !can_start_in(&server.dir, &config.launch) {
             return Err(Error::PathTooLong(server.dir.clone()).into());
         }
         // What is wrong with it is told before anything is downloaded.
