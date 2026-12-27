@@ -125,12 +125,13 @@ pub fn on_close(
     notice_shown: bool,
     keeps: bool,
 ) -> CloseAction {
+    // A schedule that starts a server is only done by an app that is there,
+    // whatever else goes on.
+    if running == 0 && keeps {
+        return CloseAction::HideToTray { notify: false };
+    }
     if running == 0 && active_jobs == 0 {
-        // A schedule that starts a server is only done by an app that is there.
-        return match keeps {
-            true => CloseAction::HideToTray { notify: false },
-            false => CloseAction::Quit,
-        };
+        return CloseAction::Quit;
     }
     match behavior {
         CloseBehavior::Background => CloseAction::HideToTray {
@@ -1376,12 +1377,14 @@ impl AppModel {
         !self.live().is_empty() || self.held_by_downloads() || self.held_by_backups()
     }
 
-    /// Whether a backup holds up the end of the app: one that goes on, or one
-    /// that a server that was told to stop may still get.
+    /// Whether a backup holds up the end of the app: one that goes on or was
+    /// asked for, or one that a server that was told to stop may still get. The
+    /// backend is asked itself: what the screen has of it can be behind.
     pub fn held_by_backups(&self) -> bool {
         // Windows does not wait for it. What is cut off is made up for or taken
         // back at the next start.
-        !self.session && (self.settling > 0 || self.backing_up())
+        let held = self.settling > 0 || self.backing_up() || self.backups_in_hand();
+        !self.session && held
     }
 
     /// A server has ended. Until the backend has seen to that, which may be by

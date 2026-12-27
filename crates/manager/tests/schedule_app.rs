@@ -8,12 +8,14 @@ use std::{
 };
 
 use gpui_kit::{App, AppContext as _, Entity, TestAppContext, Window};
+use mcsm_core::store::CloseBehavior;
 use mcsm_core::{
     plans::{LastRun, Plans, Power, RunResult, Schedule, Step, TimeOfDay, When},
     schedule::Told,
 };
 use mcsm_manager::{
-    AppModel, Desktop, Notification, Question, demo::DemoBackend, open_main_window,
+    AppModel, CloseAction, Desktop, Notification, Question, demo::DemoBackend, on_close,
+    open_main_window,
 };
 
 const OAK: &str = "oak";
@@ -247,4 +249,44 @@ fn without_a_window_a_schedule_that_failed_is_told_beside_the_icon(cx: &mut Test
     // Both wait for the window.
     run.show(cx);
     assert_eq!(run.told(cx).len(), 2);
+}
+
+#[gpui_kit::test]
+fn with_downloads_too_the_app_stays_for_a_schedule(cx: &mut TestAppContext) {
+    let stays = CloseAction::HideToTray { notify: false };
+    for behavior in [CloseBehavior::Background, CloseBehavior::StopServers] {
+        assert_eq!(on_close(behavior, 0, 1, true, true), stays);
+    }
+    // No server is on and something is downloaded: closing does not even ask.
+    let run = launch(cx);
+    run.backend.set_schedules_keep_app(true);
+    run.model.update(cx, |model, cx| {
+        model.change_settings(|settings| settings.close = CloseBehavior::StopServers, cx);
+    });
+    cx.run_until_parked();
+    let mut job = DemoBackend::mockup().jobs_now().remove(0);
+    job.server_id = None;
+    run.backend.set_jobs(vec![job]);
+    cx.run_until_parked();
+    run.close(cx);
+    assert!(!run.has_window(cx));
+    assert_eq!(run.desktop.quits.get(), 0);
+    assert!(cx.read(|cx| run.model.read(cx).question().is_none()));
+}
+
+#[gpui_kit::test]
+fn the_app_leaves_only_when_the_backend_has_no_backup_in_hand(cx: &mut TestAppContext) {
+    let run = launch(cx);
+    // One was asked for and has not begun: it is on no list yet.
+    run.backend.set_backup_work(1);
+    cx.run_until_parked();
+    let holds = cx.read(|cx| run.model.read(cx).holds_update(cx));
+    assert_eq!(holds, Some("백업이 끝나면 바꿉니다"));
+    run.model.update(cx, |model, cx| model.quit_from_tray(cx));
+    cx.run_until_parked();
+    assert_eq!(run.desktop.quits.get(), 0);
+
+    run.backend.set_backup_work(0);
+    cx.run_until_parked();
+    assert_eq!(run.desktop.quits.get(), 1);
 }

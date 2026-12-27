@@ -235,6 +235,7 @@ impl FakeHands {
                 state,
                 run,
                 last_run: run.or(now.last_run),
+                killed: false,
             };
         });
     }

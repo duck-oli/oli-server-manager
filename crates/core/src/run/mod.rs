@@ -116,6 +116,9 @@ pub struct RunSnapshot {
     pub run: Option<u64>,
     /// The latest process start, even after the process has ended.
     pub last_run: Option<u64>,
+    /// Whether that run was ended by force, with `kill` or `kill_stopping`: it
+    /// is `Stopped` like one that ended by itself, but did not save its world.
+    pub killed: bool,
 }
 
 impl RunSnapshot {
@@ -123,6 +126,7 @@ impl RunSnapshot {
         state: RunState::Stopped,
         run: None,
         last_run: None,
+        killed: false,
     };
 }
 

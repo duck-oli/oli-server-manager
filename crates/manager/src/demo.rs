@@ -246,6 +246,7 @@ pub struct DemoBackend {
     told: broadcast::Sender<Told>,
     backup_jobs: watch::Sender<Vec<BackupJob>>,
     backups_changed: watch::Sender<u64>,
+    backup_work: watch::Sender<usize>,
 }
 
 fn set_state_in(inner: &Mutex<Inner>, id: &str, state: RunState) {
@@ -263,6 +264,7 @@ fn set_state_in(inner: &Mutex<Inner>, id: &str, state: RunState) {
         state,
         run: server.run,
         last_run: (server.runs != 0).then_some(server.runs),
+        killed: false,
     });
 }
 
@@ -454,6 +456,7 @@ impl DemoBackend {
             told: broadcast::Sender::new(16),
             backup_jobs: watch::Sender::new(Vec::new()),
             backups_changed: watch::Sender::new(0),
+            backup_work: watch::Sender::new(0),
         }
     }
 
@@ -1190,6 +1193,12 @@ impl DemoBackend {
 
     pub fn set_backup_jobs(&self, jobs: Vec<BackupJob>) {
         self.backup_jobs.send_replace(jobs);
+    }
+
+    /// How much the backend has in hand of the backups, also what it was asked
+    /// for and has not begun, which is on no list.
+    pub fn set_backup_work(&self, work: usize) {
+        self.backup_work.send_replace(work);
     }
 
     pub fn backup_jobs_now(&self) -> Vec<BackupJob> {
@@ -2513,6 +2522,10 @@ impl Backend for DemoBackend {
 
     fn backups_changed(&self) -> watch::Receiver<u64> {
         self.backups_changed.subscribe()
+    }
+
+    fn backup_work(&self) -> watch::Receiver<usize> {
+        self.backup_work.subscribe()
     }
 
     fn back_up(&self, id: &str, note: String) -> Fut<Result<FullMade>> {

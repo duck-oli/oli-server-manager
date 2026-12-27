@@ -702,6 +702,7 @@ async fn stop_is_graceful() {
         stopping.await.unwrap();
     }
     assert_eq!(world.now("a"), RunState::Stopped);
+    assert!(!world.supervisor.state("a").borrow().killed);
     // It said so itself: it was not ended from outside.
     assert_eq!(runs(&dir).last().unwrap().0, "end");
     gone(&world).await;
@@ -732,6 +733,7 @@ async fn stop_overdue_never_kills() {
     world.supervisor.kill("a").unwrap();
     stopping.await.unwrap().unwrap();
     assert_eq!(world.now("a"), RunState::Stopped);
+    assert!(world.supervisor.state("a").borrow().killed);
     gone(&world).await;
 }
 
@@ -773,6 +775,8 @@ async fn kill_stopping_ends_only_the_stop_it_names() {
     world.supervisor.kill_stopping("a", since).unwrap();
     stopping.await.unwrap().unwrap();
     assert_eq!(world.now("a"), RunState::Stopped);
+    // It says so, for whoever would back up a server that stopped.
+    assert!(world.supervisor.state("a").borrow().killed);
     gone(&world).await;
 }
 
