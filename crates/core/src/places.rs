@@ -1322,14 +1322,22 @@ pub fn remove(base: &Paths, what: Removal) -> Result<bool> {
     let plan = to_remove(base, what)?;
     check_removal_plan(base, &plan)?;
     let app = &base.app;
-    let mut whole = true;
+    let (logs, state) = (app.join("logs"), app.join("state"));
+    let (mut whole, mut downloads_gone) = (true, true);
     // One by one: what holds one of them does not keep the others.
     for target in plan {
-        whole &= match target.owned {
+        // The state says which folders are the app's: it stays while a download does.
+        if !downloads_gone && target.path == state {
+            continue;
+        }
+        let record = target.path == logs || target.path == state;
+        let gone = match target.owned {
             Some(owned) => erase(app, &owned).is_ok(),
             None => std::fs::symlink_metadata(target.path)
                 .is_err_and(|error| error.kind() == ErrorKind::NotFound),
         };
+        whole &= gone;
+        downloads_gone &= gone || record;
     }
     if what.records && !is_a_link(app) {
         let gone = std::fs::remove_file(app.join(NOTICES));

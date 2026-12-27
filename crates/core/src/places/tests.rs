@@ -1068,3 +1068,30 @@ fn a_world_without_a_file_of_the_app_keeps_a_recorded_folder() {
         assert_eq!(home.paths().chosen(Kind::Cache), Some(first.as_path()));
     }
 }
+
+#[test]
+fn a_download_that_stays_keeps_the_records_that_say_it_is_ours() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let home = Home::new();
+    home.fill(&home.base.java);
+    let first = home.place("first");
+    change(&home.base, Kind::Java, &first).unwrap();
+    // Open in another program, which lets no one delete it.
+    let file = first.join("java").join("mojang-25-jre/bin/java.exe");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&file)
+        .unwrap();
+    let all = Removal {
+        downloads: true,
+        records: true,
+    };
+    assert!(!remove(&home.base, all).unwrap());
+    assert!(home.base.state.join("places.json").is_file());
+    // So setup into the same folder knows it, and the next removal takes it.
+    assert_eq!(home.paths().java, first.join("java"));
+    drop(held);
+    assert!(remove(&home.base, all).unwrap());
+    assert!(!first.join("java").exists() && !home.base.state.exists());
+}
