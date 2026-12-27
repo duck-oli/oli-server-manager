@@ -108,6 +108,8 @@ pub mod radius {
     /// A button inside a line of a popup.
     pub const TINY: Pixels = px(7.);
     pub const SPLIT: Pixels = px(5.);
+    /// A choice among many, such as the kinds of server.
+    pub const CHIP: Pixels = px(8.);
     /// The right side of the mark at the edge of the rail.
     pub const RAIL_MARK: Pixels = px(4.);
     /// More than half of anything: a circle or a pill.
@@ -289,6 +291,31 @@ pub mod size {
     pub const TOOLTIP_PAD_X: Pixels = px(8.);
     pub const TOOLTIP_PAD_Y: Pixels = px(4.);
 
+    /// A choice among many that wrap onto more lines.
+    pub const CHOICE_CHIP: Pixels = px(32.);
+    pub const CHOICE_CHIP_PAD: Pixels = px(11.);
+    pub const CHOICE_CHIP_GAP: Pixels = px(6.);
+
+    /// A card of settings for something new: one line each, the name on the
+    /// left and the control on the right.
+    pub const FORM_PAD_X: Pixels = px(18.);
+    pub const FORM_PAD_Y: Pixels = px(8.);
+    pub const FORM_ROW: Pixels = px(60.);
+    /// Above and below what a line holds, when it is taller than the line.
+    pub const FORM_ROW_PAD: Pixels = px(8.);
+    pub const FORM_ROW_GAP: Pixels = px(24.);
+    pub const FORM_CONTROL: Pixels = px(270.);
+    /// The name of a line whose control takes the rest of it.
+    pub const FORM_LABEL: Pixels = px(120.);
+    /// Between the parts of one control.
+    pub const FORM_GAP: Pixels = px(8.);
+    /// Between a card and what goes with it outside of it.
+    pub const FORM_BAR_ABOVE: Pixels = px(16.);
+    /// The number next to a slider.
+    pub const SLIDER_VALUE: Pixels = px(54.);
+    /// The most an installer's lines take before they scroll.
+    pub const OUTPUT_LINES: Pixels = px(220.);
+
     /// The keyboard focus mark, and its distance from the control.
     pub const FOCUS_LINE: Pixels = px(2.);
     pub const FOCUS_GAP: Pixels = px(2.);
@@ -316,6 +343,9 @@ pub mod motion {
     pub const RING_TURN: Duration = Duration::from_millis(1200);
     /// How long a notice stays.
     pub const TOAST: Duration = Duration::from_secs(6);
+    /// How long after a dialog came its button that agrees to something does
+    /// not answer yet.
+    pub const ARM: Duration = Duration::from_millis(500);
 }
 
 pub const FONT: &str = "Pretendard";

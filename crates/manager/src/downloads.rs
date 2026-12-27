@@ -69,7 +69,7 @@ fn amounts(done: u64, total: u64) -> String {
 }
 
 /// What a job that goes on does.
-fn doing(job: &JobView) -> String {
+pub(crate) fn doing(job: &JobView) -> String {
     let what = match job.step {
         Step::Java => "Java 받는 중",
         Step::Download => "서버 파일 받는 중",

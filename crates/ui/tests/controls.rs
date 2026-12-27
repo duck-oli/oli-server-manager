@@ -6,20 +6,20 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, IntoElement, Modifiers,
-    ParentElement as _, Pixels, Render, Rgba, Role, Styled as _, TestAppContext, VisualTestContext,
-    Window,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, ElementId, IntoElement,
+    Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels, Render, Rgba,
+    Role, Styled as _, TestAppContext, VisualTestContext, Window,
     base::Root,
     div, px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_ui::{
-    Badge, BtnStyle, CurveMark, Dot, IconName, InputState, RingArc, RingState, Scale, Surface,
-    TabItem, WARN_AT, WindowButtons, WindowState, bar, breadcrumb, button, card, controls, dialog,
-    icon_button, nav_item, nav_menu, number_input, popover, progress_bar, progress_ring,
-    radio_rows, ring_arc, segmented, select, slider, split_bar, status_dot, switch, tabs,
-    text_input, title_bar, title_bar_in, toast,
-    tokens::{self, color, radius, size as sizes},
+    Badge, BtnStyle, Chip, CurveMark, Dot, IconName, InputState, RingArc, RingState, Scale,
+    Surface, TabItem, WARN_AT, WindowButtons, WindowState, bar, breadcrumb, button, card,
+    choice_chips, controls, dialog, icon_button, link, nav_item, nav_menu, number_input, popover,
+    progress_bar, progress_ring, radio_rows, ring_arc, segmented, select, slider, split_bar,
+    status_dot, switch, tabs, text_input, title_bar, title_bar_in, toast,
+    tokens::{self, color, motion, radius, size as sizes},
     usage_curve,
 };
 
@@ -1421,4 +1421,140 @@ fn curve_marks_have_a_dot_each(cx: &mut TestAppContext) {
         assert_eq!(at, vec![px(200.), px(210.), px(590.)]);
         window.hover("cpu", cx);
     });
+}
+
+#[gpui_kit::test]
+fn consent_is_given_by_its_own_button_once_it_was_seen(cx: &mut TestAppContext) {
+    let (agreed, agreements) = counter();
+    let window = open(cx, move |_, _| {
+        let agreed = agreed.clone();
+        button("ask", "묻기", BtnStyle::Primary).on_click(move |_, window, cx| {
+            let agreed = agreed.clone();
+            dialog("동의할까요?")
+                .body(|_, _| link("terms", "약관 읽어 보기"))
+                .consent("동의", move |_, _| agreed.set(agreed.get() + 1))
+                .open(window, cx);
+        })
+    });
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ask = |cx: &mut TestAppContext| {
+        step(cx, window, |window, cx| window.click("ask", cx));
+        step(cx, window, |window, _| {
+            assert_eq!(
+                window.find_by_label("취소").focused(),
+                Some(true),
+                "the focus starts on the harmless answer, not on the link"
+            );
+        });
+    };
+    let seen = motion::ARM + Duration::from_millis(1);
+
+    // Enter does not agree, wherever the focus is.
+    ask(cx);
+    cx.executor().advance_clock(seen);
+    step(cx, window, |window, cx| window.press("enter", cx));
+    assert_eq!(agreements.get(), 0);
+    step(cx, window, |window, cx| window.press("escape", cx));
+
+    // A click that was on its way when the dialog came.
+    ask(cx);
+    step(cx, window, |window, cx| {
+        window.click(("dialog-action", 0usize), cx)
+    });
+    assert_eq!(agreements.get(), 0);
+
+    // The second of a double click, however late.
+    cx.executor().advance_clock(seen);
+    let at = step(cx, window, |window, _| {
+        window.find(("dialog-action", 0usize)).bounds().center()
+    });
+    let mut visual = VisualTestContext::from_window(window, cx);
+    visual.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: at,
+        click_count: 2,
+        ..Default::default()
+    });
+    visual.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: at,
+        click_count: 2,
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert_eq!(agreements.get(), 0);
+
+    step(cx, window, |window, cx| {
+        window.click(("dialog-action", 0usize), cx)
+    });
+    step(cx, window, |window, _| {
+        assert!(window.try_find_by_label("동의").is_none(), "it closed");
+    });
+    assert_eq!(agreements.get(), 1);
+}
+
+#[gpui_kit::test]
+fn choice_chips_start_with_nothing_chosen_and_take_arrows_and_clicks(cx: &mut TestAppContext) {
+    let chosen = Rc::new(Cell::new(None::<usize>));
+    let window = open(cx, {
+        let chosen = chosen.clone();
+        move |_, _| {
+            let to = chosen.clone();
+            choice_chips(
+                "kinds",
+                vec![
+                    Chip::new("하나").description("첫째입니다"),
+                    Chip::new("둘").name("둘째 것"),
+                    Chip::new("셋"),
+                ],
+                chosen.get(),
+            )
+            .on_select(move |ix, _, _| to.set(Some(ix)))
+        }
+    });
+    listen(cx, window);
+    step(cx, window, |window, _| {
+        for name in ["하나", "둘째 것", "셋"] {
+            assert_eq!(window.find_by_label(name).selected(), Some(false), "{name}");
+        }
+        let tree = a11y_tree(window);
+        let first = a11y_node(&tree, "하나").unwrap().to_string();
+        assert!(first.contains("첫째입니다"), "{first}");
+    });
+
+    // Tab reaches the row although nothing is chosen, and an arrow chooses.
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, cx| {
+        assert_eq!(window.find_by_label("하나").focused(), Some(true));
+        window.press("right", cx);
+    });
+    assert_eq!(chosen.get(), Some(0));
+    step(cx, window, |window, cx| window.press("right", cx));
+    assert_eq!(chosen.get(), Some(1));
+    step(cx, window, |window, cx| {
+        window.click((ElementId::from("kinds"), "2".to_string()), cx)
+    });
+    assert_eq!(chosen.get(), Some(2));
+    step(cx, window, |window, _| {
+        assert_eq!(window.find_by_label("셋").selected(), Some(true));
+    });
+}
+
+#[gpui_kit::test]
+fn a_link_is_read_as_one_and_works_with_the_keyboard(cx: &mut TestAppContext) {
+    let (opened, opens) = counter();
+    let window = open(cx, move |_, _| {
+        let opened = opened.clone();
+        link("terms", "약관 읽어 보기").on_click(move |_, _, _| opened.set(opened.get() + 1))
+    });
+    listen(cx, window);
+    step(cx, window, |window, _| {
+        let tree = a11y_tree(window);
+        let node = a11y_node(&tree, "약관 읽어 보기").unwrap().to_string();
+        assert!(node.to_lowercase().contains("link"), "{node}");
+    });
+    assert_eq!(opens.get(), 0);
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, cx| window.press("enter", cx));
+    assert_eq!(opens.get(), 1);
 }

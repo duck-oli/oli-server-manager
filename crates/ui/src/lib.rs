@@ -21,8 +21,8 @@ pub mod usage_curve;
 
 pub use bar::{progress_bar, split_bar};
 pub use controls::{
-    Badge, BtnStyle, Dot, SliderState, TabItem, breadcrumb, button, card, icon_button, nav_item,
-    nav_menu, radio_rows, segmented, slider, status_dot, switch, tabs,
+    Badge, BtnStyle, Chip, Dot, SliderState, TabItem, breadcrumb, button, card, choice_chips,
+    icon_button, link, nav_item, nav_menu, radio_rows, segmented, slider, status_dot, switch, tabs,
 };
 pub use controls::{focus_mark, keyed_focus};
 pub use curve::{BLEND_MINUTES, WARN_AT};

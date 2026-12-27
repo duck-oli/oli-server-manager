@@ -31,6 +31,7 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::{
     backend::{Backend, ServerEntry},
     messages::{Notice, explain, explain_broken, explain_start, kind_of},
+    pages::add_server::{AddForm, Listed as FolderListed},
     shell::Shell,
 };
 
@@ -256,6 +257,12 @@ pub struct AppModel {
     /// Watches what the chosen server uses, while a window shows it.
     overview: Option<(String, Task<()>)>,
     saving: Option<Task<()>>,
+    /// What was chosen on the page for adding a server.
+    add: Entity<AddForm>,
+    /// The job that page shows instead of its form.
+    watching: Option<u64>,
+    /// The finished jobs whose server a list read since has, or never will.
+    arrived: HashSet<u64>,
 }
 
 impl AppModel {
@@ -268,6 +275,14 @@ impl AppModel {
         cx: &mut App,
     ) -> Entity<AppModel> {
         cx.new(|cx| {
+            let add = cx.new(|cx| AddForm::new(backend.clone(), cx));
+            cx.subscribe(
+                &add,
+                |model: &mut AppModel, _, listed: &FolderListed, cx| {
+                    model.folder_listed(&listed.0, cx);
+                },
+            )
+            .detach();
             let mut model = AppModel {
                 backend,
                 desktop,
@@ -298,6 +313,9 @@ impl AppModel {
                 window: None,
                 overview: None,
                 saving: None,
+                add,
+                watching: None,
+                arrived: HashSet::new(),
             };
             model.start_up(cx);
             model
@@ -446,6 +464,25 @@ impl AppModel {
             .filter(|job| !self.retried.contains(&job.id))
     }
 
+    pub fn add_form(&self) -> &Entity<AddForm> {
+        &self.add
+    }
+
+    /// The job whose progress is the page at hand.
+    pub fn watching(&self) -> Option<&JobView> {
+        let watched = self.watching.filter(|_| self.page == Page::AddServer)?;
+        self.downloads().find(|job| job.id == watched)
+    }
+
+    /// The jobs whose server is not in the list yet.
+    pub fn making(&self) -> impl Iterator<Item = &JobView> {
+        self.downloads().filter(|job| match job.state {
+            JobState::Active => true,
+            JobState::Done => job.server_id.is_some() && !self.arrived.contains(&job.id),
+            JobState::Failed(_) | JobState::Cancelled => false,
+        })
+    }
+
     fn active_jobs(&self) -> usize {
         self.jobs
             .iter()
@@ -471,6 +508,7 @@ impl AppModel {
 
     pub fn select(&mut self, id: &str, cx: &mut Context<Self>) {
         self.selected = Some(id.to_string());
+        self.watching = None;
         if !self.page.of_a_server() {
             self.page = Page::Overview;
         }
@@ -485,7 +523,23 @@ impl AppModel {
 
     pub fn open(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
+        self.watching = None;
         cx.notify();
+    }
+
+    /// Shows how a server that is being made is getting on.
+    pub fn watch_job(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.page = Page::AddServer;
+        self.watching = Some(id);
+        cx.notify();
+    }
+
+    /// A folder was listed again. It is shown if the user is still there.
+    fn folder_listed(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.reload(cx);
+        if self.page == Page::AddServer && self.watching.is_none() {
+            self.select(id, cx);
+        }
     }
 
     pub fn toggle_fold(&mut self, cx: &mut Context<Self>) {
@@ -544,7 +598,12 @@ impl AppModel {
             return;
         }
         self.retried.insert(id);
-        self.backend.retry_job(id);
+        if let Some(again) = self.backend.retry_job(id) {
+            self.add.update(cx, |form, _| form.retried(id, again));
+            if self.watching == Some(id) {
+                self.watching = Some(again);
+            }
+        }
         cx.notify();
     }
 
@@ -968,6 +1027,7 @@ impl AppModel {
             }
         }
         self.loaded = true;
+        self.arrive(cx);
         // This list is the newest, so what it does not have is not there.
         if self.selected().is_none() {
             self.selected = self.servers.first().map(|item| item.id.clone());
@@ -975,6 +1035,29 @@ impl AppModel {
         self.watch_overview(cx);
         self.update_live(cx);
         cx.notify();
+    }
+
+    /// What was made is listed now. If it was being watched and there is
+    /// nothing to say about it, it is shown.
+    fn arrive(&mut self, cx: &mut Context<Self>) {
+        let done = self
+            .jobs
+            .iter()
+            .filter(|job| matches!(job.state, JobState::Done))
+            .map(|job| job.id);
+        self.arrived.extend(done);
+        let Some(job) = self.watching() else {
+            return;
+        };
+        let listed = job
+            .server_id
+            .clone()
+            .filter(|server| self.servers.iter().any(|item| item.id == *server));
+        if let (JobState::Done, true, Some(server)) = (&job.state, job.warnings.is_empty(), listed)
+        {
+            self.select(&server, cx);
+            self.page = Page::Overview;
+        }
     }
 
     /// Takes a server into the list and listens to it.
@@ -1142,16 +1225,23 @@ impl AppModel {
     }
 
     fn apply_jobs(&mut self, jobs: Vec<JobView>, cx: &mut Context<Self>) {
-        let made = jobs.iter().any(|job| {
-            job.server_id.is_some()
-                && matches!(job.state, JobState::Done)
-                && !self
-                    .jobs
-                    .iter()
-                    .any(|old| old.id == job.id && matches!(old.state, JobState::Done))
-        });
+        let made: Vec<u64> = jobs
+            .iter()
+            .filter(|job| {
+                job.server_id.is_some()
+                    && matches!(job.state, JobState::Done)
+                    && !self
+                        .jobs
+                        .iter()
+                        .any(|old| old.id == job.id && matches!(old.state, JobState::Done))
+            })
+            .map(|job| job.id)
+            .collect();
         self.jobs = jobs;
-        if made {
+        for job in &made {
+            self.add.update(cx, |form, cx| form.made(*job, cx));
+        }
+        if !made.is_empty() {
             self.reload(cx);
         }
         self.check_quit(cx);

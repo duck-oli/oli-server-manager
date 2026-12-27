@@ -120,6 +120,8 @@ struct Action {
     label: SharedString,
     style: BtnStyle,
     handler: ActionHandler,
+    /// Only a press of its own button, once the dialog had time to be seen.
+    consent: bool,
 }
 
 #[must_use = "call `open` to show the dialog"]
@@ -182,6 +184,29 @@ impl Dialog {
             label: label.into(),
             style,
             handler: Rc::new(handler),
+            consent: false,
+        });
+        self
+    }
+
+    /// Adds the answer that agrees to something for the user, which only they
+    /// can give: by its own button. Enter elsewhere does not, nor does a click
+    /// or key that was on its way when the dialog came: the button answers
+    /// after [`motion::ARM`], and not to the second of a double click. The
+    /// focus starts on the cancel button, and the dialog closes with the answer.
+    pub fn consent(
+        mut self,
+        label: impl Into<SharedString>,
+        handler: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.actions.push(Action {
+            label: label.into(),
+            style: BtnStyle::Primary,
+            handler: Rc::new(move |window, cx| {
+                handler(window, cx);
+                true
+            }),
+            consent: true,
         });
         self
     }
@@ -206,10 +231,16 @@ impl Dialog {
                 }
             }
         };
+        let came = cx.background_executor().now();
+        let cancel_focus = actions
+            .iter()
+            .any(|action| action.consent)
+            .then(|| cx.focus_handle());
+        let first = cancel_focus.clone();
         let id = window.open_dialog(cx, move |dialog, window, cx| {
             let confirm = actions
                 .iter()
-                .find(|action| action.style == BtnStyle::Primary)
+                .find(|action| action.style == BtnStyle::Primary && !action.consent)
                 .map(|action| action.handler.clone());
             let cancelled = {
                 let (on_cancel, close) = (on_cancel.clone(), close.clone());
@@ -225,15 +256,27 @@ impl Dialog {
                 .justify_end()
                 .gap(size::CONTROL_GAP)
                 .child(
-                    button("dialog-cancel", cancel.clone(), BtnStyle::Secondary).on_click({
-                        let cancelled = cancelled.clone();
-                        move |_, window, cx| cancelled(window, cx)
-                    }),
+                    button("dialog-cancel", cancel.clone(), BtnStyle::Secondary)
+                        .map(|this| match &cancel_focus {
+                            Some(focus) => this.track_focus(focus),
+                            None => this,
+                        })
+                        .on_click({
+                            let cancelled = cancelled.clone();
+                            move |_, window, cx| cancelled(window, cx)
+                        }),
                 )
                 .children(actions.iter().cloned().enumerate().map(|(ix, action)| {
                     let close = close.clone();
                     button(("dialog-action", ix), action.label, action.style).on_click(
-                        move |_, window, cx| {
+                        move |event, window, cx| {
+                            let early = || {
+                                let shown = cx.background_executor().now() - came;
+                                event.click_count() > 1 || shown < motion::ARM
+                            };
+                            if action.consent && early() {
+                                return;
+                            }
                             if (action.handler)(window, cx) {
                                 close(window, cx);
                             }
@@ -241,8 +284,15 @@ impl Dialog {
                     )
                 }));
             let close = close.clone();
+            let heading = div()
+                .id("dialog-title")
+                .test_support()
+                .role(Role::Heading)
+                .aria_label(title.clone())
+                .text(text::SERVER_NAME)
+                .child(title.clone());
             dialog
-                .title(div().text(text::SERVER_NAME).child(title.clone()))
+                .title(heading)
                 .close_button(false)
                 .overlay_closable(false)
                 .centered()
@@ -269,6 +319,10 @@ impl Dialog {
                 .footer(footer)
         });
         own_id.set(Some(id));
+        // Focused by us, so the dialog leaves it there.
+        if let Some(focus) = first {
+            focus.focus(window, cx);
+        }
         id
     }
 }
