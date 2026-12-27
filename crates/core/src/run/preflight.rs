@@ -21,6 +21,9 @@ const DEFAULT_MAX_PLAYERS: u32 = 20;
 /// Longest folder Windows starts a process in, in UTF-16 units, whatever else it
 /// allows long paths for.
 const MAX_FOLDER: usize = 258;
+/// Longest path of a file that Java's launcher opens, in UTF-16 units: the jar and
+/// the files of arguments. That is so too where Windows allows programs more.
+pub(crate) const MAX_LAUNCH_FILE: usize = 259;
 
 /// Why a server was not started.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,9 +73,24 @@ pub(super) struct AtStart {
     pub(super) max_players: u32,
 }
 
-/// Whether Windows can start a process in `dir`, a full path. The long prefix some
-/// paths are spelled with does not count.
-pub(crate) fn can_start_in(dir: &Path) -> bool {
+/// Whether Java can be started in `dir`, a full path, with what is there: Windows
+/// has to take the folder, and Java's launcher the path of each of its files.
+pub(crate) fn can_start_in(dir: &Path, launch: &LaunchSpec) -> bool {
+    let files = match launch {
+        LaunchSpec::Jar { file } => std::slice::from_ref(file),
+        LaunchSpec::ArgFiles { files } => files,
+    };
+    length(dir) <= MAX_FOLDER && files.iter().all(|file| opens(dir, file))
+}
+
+/// Whether Java's launcher can open `file`, a path from `dir`.
+fn opens(dir: &Path, file: &str) -> bool {
+    length(dir) + 1 + file.encode_utf16().count() <= MAX_LAUNCH_FILE
+}
+
+/// How long a full path is, in UTF-16 units. The long prefix some are spelled with
+/// does not count.
+fn length(dir: &Path) -> usize {
     let units: Vec<u16> = dir.as_os_str().encode_wide().collect();
     let starts = |prefix: &str| {
         units
@@ -89,7 +107,7 @@ pub(crate) fn can_start_in(dir: &Path) -> bool {
     } else {
         0
     };
-    units.len() - prefix <= MAX_FOLDER
+    units.len() - prefix
 }
 
 /// Reads the server's files, and changes none. May have to look up the name of an
@@ -106,7 +124,12 @@ pub(super) fn inspect(server: &Server) -> Result<Inspected> {
         files.push(artifact.file_name);
     }
     // Java ends at once if one of these is missing.
-    files.extend(arg_files(&split_args(&config.jvm_args)?).map(String::from));
+    for file in arg_files(&split_args(&config.jvm_args)?) {
+        if !opens(dir, file) {
+            return Err(Error::PathTooLong(dir.clone()));
+        }
+        files.push(file.to_string());
+    }
     for file in files {
         if !dir.join(inside(dir, &file, SOURCE)?).is_file() {
             problems.push(Problem::FilesMissing { file });
@@ -270,8 +293,25 @@ mod tests {
         for (prefix, plain) in [("", 0), (r"\\?\", 0), (r"\\?\UNC\", 2)] {
             let dir =
                 |units: usize| PathBuf::from(format!("{prefix}{}", "가".repeat(units - plain)));
-            assert!(can_start_in(&dir(258)), "{prefix}");
-            assert!(!can_start_in(&dir(259)), "{prefix}");
+            assert_eq!(length(&dir(258)), 258, "{prefix}");
+        }
+    }
+
+    #[test]
+    fn java_has_to_open_what_it_starts() {
+        let dir = |units: usize| PathBuf::from("가".repeat(units));
+        let jar = |file: &str| LaunchSpec::Jar { file: file.into() };
+        let files = |files: [&str; 2]| LaunchSpec::ArgFiles {
+            files: files.map(String::from).to_vec(),
+        };
+        // With the separator before it.
+        for (longest, launch) in [
+            (248, jar("server.jar")),
+            (251, jar("서버의.jar")),
+            (236, files(["a.txt", "libraries/win_args.txt"])),
+        ] {
+            assert!(can_start_in(&dir(longest), &launch), "{launch:?}");
+            assert!(!can_start_in(&dir(longest + 1), &launch), "{launch:?}");
         }
     }
 

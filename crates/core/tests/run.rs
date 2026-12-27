@@ -1448,7 +1448,8 @@ async fn a_link_out_of_the_folder_is_refused() {
     );
 }
 
-/// Windows starts no process in a folder longer than this.
+/// Java's launcher does not open a jar whose whole path is longer than 259: that is
+/// `\server.jar` in a folder of 248.
 #[tokio::test]
 async fn a_folder_that_is_too_long_is_told() {
     let world = World::new().await;
@@ -1461,11 +1462,11 @@ async fn a_folder_that_is_too_long_is_told() {
         dir.push("e".repeat(left - left / 2 - 1));
         dir
     };
-    let fits = long(258);
+    let fits = long(248);
     world.add_at(&fits, &config("fits", ""), free_port());
     world.run("fits").await;
 
-    for units in [259, 300] {
+    for units in [249, 258, 259, 300] {
         let dir = long(units);
         let id = format!("a{units}");
         world.add_at(&dir, &config(&id, ""), free_port());
