@@ -1085,7 +1085,7 @@ fn saved_options_for_java_are_shown(cx: &mut TestAppContext) {
     run.add_folder(cx, OLD);
     assert!(run.shows(cx, "-javaagent:tool.jar"));
     assert!(run.shows(cx, r"C:\somewhere\java.exe"));
-    assert!(run.shows(cx, "믿을 수 있는 폴더인지 확인하세요"));
+    assert!(run.shows(cx, "믿는 폴더만 추가하세요"));
 }
 
 #[gpui_kit::test]
@@ -1455,10 +1455,63 @@ fn the_eula_is_not_asked_while_something_else_is_in_the_way(cx: &mut TestAppCont
     assert!(run.shows(cx, "켜기를 누르면 뜨는 창에서 동의하세요."));
 }
 
+/// Said of every folder that is added.
+const TRUST: &str = "서버를 켜면 이 폴더의 파일이 실행됩니다. 믿는 폴더만 추가하세요";
+
+#[gpui_kit::test]
+fn what_an_added_folder_can_do_is_said_before(cx: &mut TestAppContext) {
+    const OLD_BUILD: &str =
+        "오래된 빌드라면 Log4j 보안 구멍이 있을 수 있습니다. 이 버전의 최신 빌드를 쓰세요.";
+    let old = Some("1.16.5".to_string());
+    let folders = [
+        (Folder::Server(found()), false),
+        (
+            Folder::Server(Found {
+                game: old.clone(),
+                ..found()
+            }),
+            true,
+        ),
+        // The app closes the hole itself.
+        (
+            Folder::Server(Found {
+                kind: Some(ServerKind::Vanilla),
+                game: old.clone(),
+                ..found()
+            }),
+            false,
+        ),
+        (
+            Folder::Server(Found {
+                kind: None,
+                game: old,
+                ..found()
+            }),
+            false,
+        ),
+        (Folder::Saved(saved_config()), false),
+        (
+            Folder::Saved(ServerConfig {
+                game: "1.16.5".to_string(),
+                ..saved_config()
+            }),
+            true,
+        ),
+    ];
+    let run = launch_sized(cx, with_folder(folders[0].0.clone()), px(940.), px(600.));
+    for (folder, warned) in folders {
+        run.backend.set_folder(OLD, Ok(folder.clone()));
+        run.add_folder(cx, OLD);
+        assert!(inside(&run, cx, TRUST, None), "{folder:?}");
+        assert_eq!(run.has(cx, OLD_BUILD), warned, "{folder:?}");
+        if warned {
+            assert!(inside(&run, cx, OLD_BUILD, None), "{folder:?}");
+        }
+    }
+}
+
 #[gpui_kit::test]
 fn a_saved_folder_shows_all_that_will_be_run(cx: &mut TestAppContext) {
-    const TRUST: &str =
-        "이 폴더에 저장된 설정이며 서버를 켤 때 실행됩니다. 믿을 수 있는 폴더인지 확인하세요";
     let config = ServerConfig {
         jvm_args: (1..40)
             .map(|n| format!("-Dnumber{n}=1"))

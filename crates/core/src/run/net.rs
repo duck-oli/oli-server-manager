@@ -3,6 +3,7 @@
 //! The server comes first: whatever could keep it from starting, or show in its
 //! console, means that it starts without.
 
+use std::io::ErrorKind;
 use std::path::Path;
 
 use super::args::{arg_files, exclude_agents, launch_args, split_args};
@@ -10,6 +11,10 @@ use crate::java::{arg_file_words, starts_with};
 use crate::model::{JavaChoice, Server, ServerConfig};
 use crate::net_agent::{NetAgent, NoNet, agent_folder, clean, hold_shared, shared_folder};
 use crate::paths::Paths;
+use crate::store::read_up_to;
+
+/// The largest argument file that is looked into. Forge's have a few thousand bytes.
+const MAX_ARG_FILE: u64 = 1 << 20;
 
 /// What hears of the network of a server that the Java at `exe` is to run, and the
 /// option that Java needs for it. `Err` if it cannot be measured.
@@ -36,7 +41,7 @@ pub(super) async fn equip(
             return Err(NoNet::Options);
         }
         let agent = NetAgent::listen().map_err(|error| {
-            tracing::warn!(%error, "cannot listen for what a server sends");
+            tracing::warn!(kind = %error.kind(), "cannot listen for what a server sends");
             NoNet::Failed
         })?;
         let option = agent.jvm_arg(&paths, &server.dir, shared);
@@ -59,9 +64,15 @@ fn excludes_agents(dir: &Path, config: &ServerConfig) -> bool {
     if exclude_agents(&options) {
         return true;
     }
-    options.extend(launch_args(&config.launch).unwrap_or_default());
+    let (before, program) = launch_args(&config.launch).unwrap_or_default();
+    options.extend(before.into_iter().chain(program));
     arg_files(&options).any(|file| {
-        let text = std::fs::read(dir.join(file)).unwrap_or_default();
+        let text = match read_up_to(&dir.join(file), MAX_ARG_FILE) {
+            Ok(text) => text,
+            // It could say anything.
+            Err(error) if error.kind() == ErrorKind::FileTooLarge => return true,
+            Err(_) => Vec::new(),
+        };
         // Java does not look into the files that are named in one.
         exclude_agents(&arg_file_words(&String::from_utf8_lossy(&text)))
     })
@@ -130,6 +141,17 @@ mod tests {
                 assert_eq!(excluded(dir.path(), ""), expected, "{option} in a file");
             }
         }
+    }
+
+    #[test]
+    fn an_argument_file_too_large_to_be_read_goes_without_an_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("user_jvm_args.txt");
+        let text = |length: usize| format!("#{}", "x".repeat(length - 1));
+        std::fs::write(&file, text(MAX_ARG_FILE as usize)).unwrap();
+        assert!(!excluded(dir.path(), ""));
+        std::fs::write(&file, text(MAX_ARG_FILE as usize + 1)).unwrap();
+        assert!(excluded(dir.path(), ""));
     }
 
     #[test]

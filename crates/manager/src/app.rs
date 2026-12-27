@@ -6,6 +6,7 @@
 //! [`Backend`]; files and the network are not its business. It never ends a
 //! server: [`AppModel::answer`] does, when the user says so.
 
+mod places;
 mod update;
 
 pub use update::Update;
@@ -394,6 +395,7 @@ pub struct AppModel {
     /// question.
     leaving: Option<(u64, Leave)>,
     updates: update::Updates,
+    places: places::Places,
     /// Whoever changes the files of a server keeps a copy of this meanwhile.
     at_work: Rc<()>,
 }
@@ -459,6 +461,7 @@ impl AppModel {
                 edited: false,
                 leaving: None,
                 updates: update::Updates::default(),
+                places: places::Places::default(),
                 at_work: Rc::default(),
             };
             model.start_up(cx);
@@ -486,6 +489,7 @@ impl AppModel {
         .detach();
 
         self.reload(cx);
+        self.look_at_places(true, cx);
         self.follow_updates(cx);
 
         let mut jobs = self.backend.jobs();

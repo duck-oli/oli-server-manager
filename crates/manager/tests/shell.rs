@@ -22,6 +22,7 @@ use mcsm_core::{
     jobs::{JobState, JobView},
     metrics::{Overview, Usage},
     model::JavaVendor,
+    places::{Kind, Refused, Spot},
     run::{Orphan, Problem, RunState, StartError},
     store::{AppSettings, CloseBehavior},
 };
@@ -450,6 +451,17 @@ fn every_error() -> Vec<Error> {
         Error::UnsuitableFolder(path()),
         Error::OwnFolder(path()),
         Error::HoldsServer(path()),
+        Error::PlaceAway(Kind::Java),
+        Error::PlaceAway(Kind::Cache),
+        Error::PlacesDamaged,
+        Error::BadPlace(Refused::NotFull(Spot::Java)),
+        Error::BadPlace(Refused::Root(Spot::Program)),
+        Error::BadPlace(Refused::NoDrive(Spot::Cache)),
+        Error::BadPlace(Refused::Locked(Spot::Servers)),
+        Error::BadPlace(Refused::Nested(Spot::Java, Spot::App)),
+        Error::BadPlace(Refused::Nested(Spot::Program, Spot::Server)),
+        Error::BadPlace(Refused::Taken(Spot::Java)),
+        Error::BadPlace(Refused::Runs("겨울".into())),
         Error::NotSigned,
     ]
 }
@@ -471,6 +483,9 @@ fn every_problem() -> Vec<Problem> {
         Problem::FilesMissing {
             file: "server.jar".into(),
         },
+        Problem::Log4jFile {
+            file: "oli-log4j2-1.7.xml".into(),
+        },
         Problem::EulaNotAccepted,
     ]
 }
@@ -484,6 +499,7 @@ fn every_error_has_what_and_fix() {
             InstallWarning::SpigotHashDiffers,
             InstallWarning::JavaFromOtherVendor(JavaVendor::Adoptium),
             InstallWarning::NotVerified,
+            InstallWarning::OldLog4j,
         ]
         .iter()
         .map(explain_warning),

@@ -23,6 +23,7 @@ pub mod net_agent;
 mod output;
 pub mod paths;
 pub mod ping;
+pub mod places;
 pub mod provider;
 pub mod run;
 pub mod store;

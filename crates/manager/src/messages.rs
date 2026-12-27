@@ -10,6 +10,7 @@ use mcsm_core::{
     files::LockReason,
     install::InstallWarning,
     model::JavaVendor,
+    places::{Kind, Refused, Spot},
     run::{Problem, StartError},
 };
 use mcsm_ui::bar::format_size;
@@ -338,9 +339,73 @@ pub fn explain(e: &Error) -> Notice {
             "새 버전이 이 앱을 만든 사람의 것인지 확인하지 못했습니다.",
             "받지 않았습니다. 나중에 다시 확인하세요.",
         ),
+        Error::PlaceAway(Kind::Java) => n(
+            "Java 폴더를 찾을 수 없습니다.",
+            "드라이브를 연결하거나 구동기 설정에서 다른 폴더를 고르세요.",
+        ),
+        Error::PlaceAway(Kind::Cache) => n(
+            "캐시 폴더를 찾을 수 없습니다.",
+            "드라이브를 연결하거나 구동기 설정에서 다른 폴더를 고르세요.",
+        ),
+        Error::PlacesDamaged => n(
+            "Java와 캐시 폴더의 위치를 적어 둔 파일이 손상되었습니다.",
+            "설치 파일을 다시 실행해 위치를 골라 주세요.",
+        ),
+        Error::BadPlace(why) => explain_place(why),
         Error::HoldsServer(_) => n(
             "구동기가 비우려던 폴더에 서버가 있어 그대로 두고 멈췄습니다.",
             "그 서버의 폴더를 다른 곳으로 옮긴 뒤 다시 시도하세요.",
+        ),
+    }
+}
+
+fn spot(spot: Spot) -> &'static str {
+    match spot {
+        Spot::Program => "구동기",
+        Spot::Servers => "서버",
+        Spot::Java => "Java",
+        Spot::Cache => "캐시 파일",
+        Spot::App => "구동기 정보",
+        Spot::Server => "등록된 서버",
+    }
+}
+
+/// Why a place the user chose cannot be taken.
+fn explain_place(why: &Refused) -> Notice {
+    let of = |what: Spot, said: &str, fix: &str| Notice::new(format!("{} {said}", spot(what)), fix);
+    match why {
+        Refused::NotFull(what) => of(
+            *what,
+            "위치가 올바르지 않습니다.",
+            r"C:\처럼 드라이브부터 적어 주세요.",
+        ),
+        Refused::Root(what) => of(
+            *what,
+            "위치로 드라이브 자체는 쓸 수 없습니다.",
+            "드라이브 안의 폴더를 고르세요.",
+        ),
+        Refused::NoDrive(what) => of(
+            *what,
+            "위치의 드라이브를 찾을 수 없습니다.",
+            "드라이브를 연결하거나 다른 폴더를 고르세요.",
+        ),
+        Refused::Locked(what) => of(
+            *what,
+            "위치에 쓸 수 없거나 관리자 권한이 필요합니다.",
+            "다른 폴더를 고르세요.",
+        ),
+        Refused::Nested(inner, outer) => Notice::new(
+            format!("{} 위치가 {} 위치와 겹칩니다.", spot(*inner), spot(*outer)),
+            "서로의 안에 들어가지 않는 폴더를 고르세요.",
+        ),
+        Refused::Taken(what) => of(
+            *what,
+            "위치에 구동기가 만든 폴더가 이미 있습니다.",
+            "다른 폴더를 고르세요.",
+        ),
+        Refused::Runs(server) => Notice::new(
+            format!("'{server}' 서버가 켜져 있습니다."),
+            "서버를 끈 뒤 다시 하세요.",
         ),
     }
 }
@@ -370,6 +435,13 @@ pub fn explain_problem(p: &Problem) -> Notice {
         Problem::FilesMissing { file } => Notice::new(
             format!("서버를 켜는 데 필요한 {} 파일이 없습니다.", file_name(file)),
             "파일을 되돌려 놓거나 서버를 새로 만드세요.",
+        ),
+        Problem::Log4jFile { file } => Notice::new(
+            format!(
+                "Log4j 보안 구멍을 막는 {} 파일을 만들지 못해 서버를 켜지 않았습니다.",
+                file_name(file)
+            ),
+            "서버 폴더에 쓸 수 있는지 확인하고, 같은 이름의 파일이나 폴더가 있으면 지우세요.",
         ),
         Problem::EulaNotAccepted => Notice::new(
             "Minecraft EULA에 동의하지 않아 서버를 켤 수 없습니다.",
@@ -402,6 +474,10 @@ pub fn explain_warning(w: &InstallWarning) -> Notice {
         InstallWarning::NotVerified => Notice::new(
             "배포하는 곳이 확인값을 주지 않아 파일을 확인하지 못했습니다.",
             "믿을 수 있는 곳인지 확인하세요.",
+        ),
+        InstallWarning::OldLog4j => Notice::new(
+            "오래된 빌드라면 Log4j 보안 구멍이 있을 수 있습니다.",
+            "이 버전의 최신 빌드를 쓰세요.",
         ),
     }
 }
@@ -531,6 +607,9 @@ pub fn explain_no_address(e: NoAddress) -> &'static str {
         NoAddress::NotThisPc => {
             "서버 설정의 server-ip가 이 PC에 없는 주소입니다. 값을 비우면 접속할 수 있습니다"
         }
+        NoAddress::Name => {
+            "서버 설정의 server-ip가 숫자로 된 주소가 아닙니다. 값을 비우면 접속할 수 있습니다"
+        }
         NoAddress::OnlyThisLink => {
             "서버 설정의 server-ip가 친구가 쓸 수 없는 주소입니다. 값을 비우면 접속할 수 있습니다"
         }
@@ -539,70 +618,5 @@ pub fn explain_no_address(e: NoAddress) -> &'static str {
 
 /// What the log gets of an error: never its text, which can hold a path.
 pub fn kind_of(e: &Error) -> &'static str {
-    match e {
-        Error::MissingEnv(_) => "missing environment variable",
-        Error::Io { .. } => "io",
-        Error::Json { .. } => "json",
-        Error::ChangedOnDisk(_) => "changed on disk",
-        Error::Parse { .. } => "parse",
-        Error::BadValue { .. } => "bad value",
-        Error::OtherServer(_) => "other server",
-        Error::UnknownServer(_) => "unknown server",
-        Error::AlreadyListed(_) => "already listed",
-        Error::Nested { .. } => "nested folders",
-        Error::ConfigExists(_) => "config exists",
-        Error::Busy(_) => "busy",
-        Error::Changing(_) => "changing",
-        Error::RunSince(_) => "run since",
-        Error::AlreadyRunning(_) => "already running",
-        Error::RunsElsewhere(_) => "runs elsewhere",
-        Error::NotRunning(_) => "not running",
-        Error::CommandsWaiting(_) => "commands waiting",
-        Error::ConsoleClosed(_) => "console closed",
-        Error::Trash { .. } => "recycle bin",
-        Error::Offline => "offline",
-        Error::HttpStatus(_) => "http status",
-        Error::Request(_) => "request",
-        Error::HashMismatch { .. } => "hash mismatch",
-        Error::DiskFull { .. } => "disk full",
-        Error::Cancelled => "cancelled",
-        Error::UnknownVersion(_) => "unknown version",
-        Error::UnknownBuild { .. } => "unknown build",
-        Error::NoBuild(_) => "no build",
-        Error::BadAnswer { .. } => "bad answer",
-        Error::BadBundle { .. } => "bad bundle",
-        Error::MissingLoader => "missing loader",
-        Error::NoJava { .. } => "no java",
-        Error::NotJava(_) => "not java",
-        Error::BadName(_) => "bad name",
-        Error::RootFolder => "root folder",
-        Error::Link { .. } => "link",
-        Error::Exists { .. } => "exists",
-        Error::Locked { .. } => "locked",
-        Error::Unconfirmed { .. } => "unconfirmed",
-        Error::NoRecycleBin { .. } => "no recycle bin",
-        Error::RootChanged(_) => "root changed",
-        Error::Changed { .. } => "changed",
-        Error::OtherFolder => "other folder",
-        Error::NotTakenBack { .. } => "not taken back",
-        Error::BinWouldTake { .. } => "bin would take",
-        Error::NotDeleted { .. } => "not deleted",
-        Error::LeftInRecycleBin { .. } => "left in the recycle bin",
-        Error::InUse { .. } => "in use",
-        Error::NotText { .. } => "not text",
-        Error::NeedsUtf8 { .. } => "needs utf-8",
-        Error::IntoItself { .. } => "into itself",
-        Error::EulaNotAccepted => "eula not accepted",
-        Error::FolderNotWritable(_) => "folder not writable",
-        Error::PathTooLong(_) => "path too long",
-        Error::UnsafeFolder(_) => "unsafe folder",
-        Error::InstallerFailed { .. } => "installer failed",
-        Error::StillRunning => "still running",
-        Error::NothingToStart => "nothing to start",
-        Error::NotAServer(_) => "not a server",
-        Error::UnsuitableFolder(_) => "unsuitable folder",
-        Error::OwnFolder(_) => "own folder",
-        Error::HoldsServer(_) => "holds a server",
-        Error::NotSigned => "not signed",
-    }
+    e.kind()
 }

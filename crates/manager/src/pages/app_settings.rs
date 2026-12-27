@@ -1,6 +1,6 @@
 //! The settings of the app itself: its version and newer ones, what closing the
 //! window does, how often the servers are read, which Java, where new servers are
-//! made, and the folder of the logs.
+//! made, where Java and the cache are, and the folder of the logs.
 //!
 //! What is chosen is written at once; the model writes one after the other and
 //! puts back what a failed write did not keep.
@@ -15,6 +15,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     model::JavaVendor,
+    places::Kind,
     store::{AppSettings, CloseBehavior, Pace},
 };
 use mcsm_ui::{
@@ -67,8 +68,13 @@ const PACE_HELP: &str = "짧게 하면 숫자가 빨리 바뀌고 PC를 조금 �
 /// In the order of [`Pace::ALL`].
 const PACES: [&str; 3] = ["1초", "5초", "10초"];
 
+/// Where Java and the cache are if the user chose nothing. Not as it is on the disk,
+/// which can name the user.
+const OWN_PLACE: &str = r"%LOCALAPPDATA%\mc-server-manager";
+const MOVES: &str = "바꾸면 받아 둔 것을 옮기고 구동기를 다시 켭니다";
+
 /// The parts of the page, from the top.
-const PARTS: usize = 6;
+const PARTS: usize = 7;
 
 pub struct AppSettingsPage {
     model: Entity<AppModel>,
@@ -121,6 +127,11 @@ impl AppSettingsPage {
         if appeared {
             self.refused = None;
             self.checked = None;
+            // A drive can have come back. Not from in here: the model is just told of.
+            let model = self.model.clone();
+            cx.defer(move |cx| {
+                model.update(cx, |model, cx| model.look_at_places(false, cx));
+            });
         }
         let unknown = dir.filter(|dir| {
             front
@@ -198,6 +209,92 @@ impl AppSettingsPage {
         .detach();
     }
 
+    /// Lets the user pick where Java or the cache is kept.
+    fn pick_place(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("고르기".into()),
+        });
+        let model = self.model.clone();
+        cx.spawn(async move |_, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            if let Some(dir) = paths.into_iter().next() {
+                cx.update(|cx| model.update(cx, |model, cx| model.move_place(kind, dir, cx)));
+            }
+        })
+        .detach();
+    }
+
+    /// Where Java and the cache are, each with what is wrong with it, and what changing
+    /// them does or waits for.
+    fn places(&self, cx: &mut Context<Self>) -> Div {
+        let held = self.model.read(cx).holds_places(cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap(size::FORM_GAP)
+            .child(self.place(Kind::Java, held.is_some(), cx))
+            .child(self.place(Kind::Cache, held.is_some(), cx))
+            .child(
+                div()
+                    .text(text::CAPTION)
+                    .text_color(color::DIM)
+                    .child(line("places-said", held.unwrap_or(MOVES))),
+            )
+    }
+
+    fn place(&self, kind: Kind, held: bool, cx: &mut Context<Self>) -> Div {
+        let (label, button_id, line_id, wrong_id, name) = match kind {
+            Kind::Java => (
+                "Java 폴더",
+                "change-java",
+                "java-dir",
+                "java-wrong",
+                "Java 폴더 바꾸기",
+            ),
+            Kind::Cache => (
+                "캐시 폴더",
+                "change-cache",
+                "cache-dir",
+                "cache-wrong",
+                "캐시 폴더 바꾸기",
+            ),
+        };
+        let kept = self.model.read(cx).kept_in(kind);
+        let dir = kept
+            .and_then(|kept| kept.chosen.as_ref())
+            .map_or_else(|| OWN_PLACE.to_string(), |dir| dir.display().to_string());
+        let wrong = kept.and_then(|kept| kept.wrong.as_ref());
+        let wrong = wrong.map(|wrong| format!("{} {}", wrong.what, wrong.fix));
+        let change = button(button_id, "바꾸기", BtnStyle::Secondary)
+            .name(name)
+            .disabled(held || kept.is_none())
+            .on_click(cx.listener(move |page, _, _, cx| page.pick_place(kind, cx)));
+        div()
+            .flex()
+            .flex_col()
+            .gap(size::FORM_GAP)
+            .child(
+                div()
+                    .text(text::CAPTION)
+                    .text_color(color::DIM)
+                    .child(label),
+            )
+            .child(folder_row(line(line_id, dir), change))
+            .when_some(wrong, |this, wrong| {
+                this.child(
+                    div()
+                        .text(text::CAPTION)
+                        .text_color(color::FAIL)
+                        .child(line(wrong_id, wrong)),
+                )
+            })
+    }
+
     /// Says so if `opened` did not work: "기록 폴더를" could not be opened.
     fn opening(
         &self,
@@ -240,32 +337,14 @@ impl AppSettingsPage {
             .flex()
             .flex_col()
             .gap(size::FORM_GAP)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(size::CONTROL_GAP)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h(size::CONTROL)
-                            .flex()
-                            .items_center()
-                            .px(size::FIELD_PAD)
-                            .rounded(radius::CONTROL)
-                            .bg(color::MAIN)
-                            .text(text::CONSOLE)
-                            .child(line("servers-dir", dir)),
-                    )
-                    .child(
-                        button("change-dir", "바꾸기", BtnStyle::Secondary)
-                            .name("만들 폴더 바꾸기")
-                            .on_click(cx.listener(|page, _, window, cx| {
-                                page.pick_folder(window, cx);
-                            })),
-                    ),
-            )
+            .child(folder_row(
+                line("servers-dir", dir),
+                button("change-dir", "바꾸기", BtnStyle::Secondary)
+                    .name("만들 폴더 바꾸기")
+                    .on_click(cx.listener(|page, _, window, cx| {
+                        page.pick_folder(window, cx);
+                    })),
+            ))
             .when_some(warning, |this, (said, shade)| {
                 this.child(
                     div()
@@ -275,6 +354,28 @@ impl AppSettingsPage {
                 )
             })
     }
+}
+
+/// Where something is, and the button that changes it.
+fn folder_row(dir: impl IntoElement, change: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(size::CONTROL_GAP)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h(size::CONTROL)
+                .flex()
+                .items_center()
+                .px(size::FIELD_PAD)
+                .rounded(radius::CONTROL)
+                .bg(color::MAIN)
+                .text(text::CONSOLE)
+                .child(dir),
+        )
+        .child(change)
 }
 
 /// Why no server can be made in a folder, if so.
@@ -412,6 +513,7 @@ impl Render for AppSettingsPage {
             titled("pace", PACE_TITLE, pace),
             titled("vendor", "Java", java),
             titled("folder", "새 서버를 만들 폴더", self.folder(&settings, cx)),
+            titled("places", "Java와 캐시 폴더", self.places(cx)),
             div().child(about),
         ];
         let cards = div()

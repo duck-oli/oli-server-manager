@@ -1,10 +1,17 @@
-"""Builds a version of the app, signs it and puts it on GitHub as a draft.
+"""Builds a version of the app and its installer, signs it and puts it on GitHub as a
+draft.
 
     python tools/release.py                     builds and signs only
     python tools/release.py --upload NOTES.md   also makes the draft release
+    python tools/release.py --upload NOTES.md --prerelease
+                                                the same, marked as a pre-release
 
 A draft is not seen by the apps that are out: they get the version once someone
-publishes it on GitHub. The version is that of `Cargo.toml`.
+publishes it on GitHub. A pre-release they do not get even then, only who downloads it
+there. The version is that of `Cargo.toml`.
+
+People download the installer, the apps that are out the bare exe. The installer needs
+Inno Setup 6, for all users of this PC or for this one.
 
 The key is made once with `cargo run -p mcsm-core --example sign_update`. It is
 only on this PC, in %USERPROFILE%\\.oli-release. Without it the apps that are out
@@ -12,9 +19,11 @@ take no new version any more, so keep a copy somewhere safe.
 """
 
 import argparse
+import hashlib
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -24,7 +33,10 @@ REPO = "duck-oli/oli-server-manager"
 KEY = Path.home() / ".oli-release" / "update-key.pk8"
 # As in `crates/core/src/update.rs`.
 EXE = "oli-server-manager.exe"
-FILES = [EXE, "update.json", "update.json.sig"]
+SETUP = "oli-server-manager-setup.exe"
+FILES = [SETUP, EXE, "update.json", "update.json.sig"]
+# LOAD_LIBRARY_SEARCH_SYSTEM32, which `crates/manager/build.rs` sets.
+SYSTEM32_ONLY = 0x800
 
 
 def run(*command, env=None):
@@ -76,25 +88,86 @@ def build():
     return target / "release" / "mcsm-manager.exe"
 
 
+def inno():
+    """The compiler of Inno Setup."""
+    for folder, below in (("LOCALAPPDATA", "Programs"), ("ProgramFiles(x86)", ""),
+                          ("ProgramFiles", "")):
+        found = Path(os.environ.get(folder, ""), below, "Inno Setup 6", "ISCC.exe")
+        if folder in os.environ and found.is_file():
+            return found
+    sys.exit("Inno Setup 6 is not on this PC")
+
+
+def build_setup(compiler, number, out):
+    """The installer around the very exe that is signed."""
+    # What an earlier run left must not be taken for this one.
+    (out / SETUP).unlink(missing_ok=True)
+    run(str(compiler), "/Q", f"/DVersion={number}", f"/DExe={out / EXE}", f"/O{out}",
+        str(ROOT / "tools" / "installer.iss"))
+    check_name(out / SETUP)
+    return hashlib.sha256((out / SETUP).read_bytes()).hexdigest()
+
+
+def dll_flags(data):
+    """Where Windows looks for the DLLs that an exe of 64 bits names, as its header
+    says. 0 is everywhere, beside the exe first."""
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    sections, optional_size = struct.unpack_from("<H12xH", data, pe + 6)
+    optional = pe + 24
+    if data[pe:pe + 4] != b"PE\0\0" or data[optional:optional + 2] != b"\x0b\x02":
+        sys.exit("this is no exe of 64 bits")
+    # Entry 10 of the directories: the load configuration.
+    config = struct.unpack_from("<I", data, optional + 112 + 10 * 8)[0]
+    for number in range(sections):
+        at = optional + optional_size + number * 40
+        size, start, _, raw = struct.unpack_from("<4I", data, at + 8)
+        if config and start <= config < start + size:
+            # Its field `DependentLoadFlags`.
+            return struct.unpack_from("<H", data, config - start + raw + 78)[0]
+    return 0
+
+
 def check(exe):
     """Looks at the very file that is signed."""
-    data = exe.read_bytes().lower()
-    if b"mcsm_update_feed" in data:
+    data = exe.read_bytes()
+    if dll_flags(data) != SYSTEM32_ONLY:
+        sys.exit("the exe would load a DLL that lies beside it")
+    if b"mcsm_update_feed" in data.lower():
         sys.exit("this exe takes updates from anywhere: it is for trying out only")
+    check_name(exe)
+
+
+def check_name(file):
+    data = file.read_bytes().lower()
     name = Path.home().name.lower()
     for spelled in (name.encode(), name.encode("utf-16-le")):
         if spelled in data:
-            sys.exit("the exe holds the name of the user of this PC")
+            sys.exit(f"{file.name} holds the name of the user of this PC")
+
+
+def draft(tag, out, notes, digest, prerelease):
+    told = out / "notes.md"
+    told.write_text(f"{notes.read_text(encoding='utf-8-sig').rstrip()}\n\n"
+                    f"`{SETUP}` SHA-256: `{digest}`\n", encoding="utf-8")
+    run("gh", "release", "create", tag, *(str(out / name) for name in FILES),
+        "--repo", REPO, "--target", ask("git", "rev-parse", "HEAD"), "--draft",
+        *(["--prerelease"] if prerelease else []),
+        "--title", tag, "--notes-file", str(told))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--upload", metavar="NOTES", type=Path)
-    notes = parser.parse_args().upload
+    parser.add_argument("--prerelease", action="store_true")
+    given = parser.parse_args()
+    notes = given.upload
+    if given.prerelease and not notes:
+        sys.exit("--prerelease goes with --upload")
     if not KEY.is_file():
         sys.exit("the key is not on this PC")
     if notes and not notes.is_file():
         sys.exit("there are no such notes")
+    compiler = inno()
     number = version()
     tag = f"v{number}"
     if notes:
@@ -106,11 +179,11 @@ def main():
     check(out / EXE)
     run("cargo", "run", "--quiet", "--locked", "--package", "mcsm-core", "--example",
         "sign_update", "--", "sign", str(KEY), str(out / EXE), number, str(out))
+    digest = build_setup(compiler, number, out)
     print(f"{tag} is in {out.relative_to(ROOT)}")
+    print(f"SHA-256 of {SETUP}: {digest}")
     if notes:
-        run("gh", "release", "create", tag, *(str(out / name) for name in FILES),
-            "--repo", REPO, "--target", ask("git", "rev-parse", "HEAD"), "--draft",
-            "--title", tag, "--notes-file", str(notes))
+        draft(tag, out, notes, digest, given.prerelease)
         print("It is a draft: publish it on GitHub to give it to everyone.")
 
 

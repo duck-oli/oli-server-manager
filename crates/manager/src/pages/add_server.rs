@@ -16,6 +16,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 use mcsm_core::{
+    install::{InstallWarning, may_have_log4j_hole},
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, ServerConfig, ServerKind},
     provider::Channel,
 };
@@ -35,6 +36,7 @@ use super::{
 use crate::{
     app::AppModel,
     eula::eula_dialog,
+    messages::explain_warning,
     shell::{kind_name, line},
     win,
 };
@@ -55,8 +57,7 @@ const LOADER_MISSING: &str = "모드 로더를 찾지 못했습니다. 직접 �
 const GAME_MISSING: &str = "게임 버전을 찾지 못했습니다. 직접 고르세요";
 const LAUNCH_UNSURE: &str = "실행 파일을 확인해 주세요";
 const LAUNCH_MISSING: &str = "실행 파일을 찾지 못했습니다. 직접 고르세요";
-const TRUST: &str =
-    "이 폴더에 저장된 설정이며 서버를 켤 때 실행됩니다. 믿을 수 있는 폴더인지 확인하세요";
+const TRUST: &str = "서버를 켜면 이 폴더의 파일이 실행됩니다. 믿는 폴더만 추가하세요";
 const FOLDER_CHANGED: &str = "그 사이에 폴더가 바뀌어 다시 살펴봤습니다. 내용을 확인해 주세요.";
 const NO_PICKER: &str = "고르는 창을 열지 못했습니다. 다시 눌러 보세요.";
 const OLD_JAVA_8: &str =
@@ -854,11 +855,24 @@ impl AddServerPage {
             notes.push(warning("folder-changed", FOLDER_CHANGED));
         }
         notes.extend(parent_note.flatten().map(|n| warning("parent-mark", n)));
+        // What is run is the folder's own, whoever made it.
+        let added = match form.folder.as_ref().map(|chosen| &chosen.look) {
+            _ if form.mode == Mode::New => None,
+            Some(Look::Saved(saved)) => Some(Some((saved.1.kind, saved.1.game.as_str()))),
+            Some(Look::Server(_)) => Some(form.kind().zip(form.game())),
+            _ => None,
+        };
+        if let Some(server) = added {
+            if server.is_some_and(|(kind, game)| may_have_log4j_hole(kind, game)) {
+                let why = explain_warning(&InstallWarning::OldLog4j);
+                notes.push(warning("old-log4j", format!("{} {}", why.what, why.fix)));
+            }
+            notes.push(warning("trust", TRUST));
+        }
         let button_ = match form.mode {
             Mode::New => drawn.map(|drawn| self.make_button(drawn)),
             Mode::Existing => match form.folder.as_ref().map(|chosen| &chosen.look) {
                 Some(Look::Saved(_)) => {
-                    notes.push(warning("saved-trust", TRUST));
                     notes.extend(form.relist_failed.as_ref().map(|why| {
                         let said = format!("{} {}", why.what, why.fix);
                         caption("action-failed", said).text_color(color::FAIL)

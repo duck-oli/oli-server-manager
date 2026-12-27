@@ -20,10 +20,11 @@ use crate::{APP_ID, Result};
 const NAMES: usize = 8;
 
 /// Where the builds of Spigot `rev` are made, each in a new folder of its own.
+/// `own` is the app's folder for that.
 /// BuildTools fails in folders with spaces or letters beyond ASCII, so a user
 /// with such a name gets a folder all users share.
-pub fn build_dir(local: &Path, program_data: &Path, rev: &str) -> PathBuf {
-    Site::choose(local, program_data, rev).dir
+pub fn build_dir(own: &Path, program_data: &Path, rev: &str) -> PathBuf {
+    Site::choose(own, program_data, rev).dir
 }
 
 /// The folder of a version and whether it is in a place all accounts of the PC
@@ -35,13 +36,17 @@ pub(super) struct Site {
 }
 
 impl Site {
-    pub(super) fn choose(local: &Path, program_data: &Path, rev: &str) -> Site {
-        let plain = local
+    pub(super) fn choose(own: &Path, program_data: &Path, rev: &str) -> Site {
+        let plain = own
             .to_str()
             .is_some_and(|path| path.is_ascii() && !path.contains(' '));
-        let root = if plain { local } else { program_data };
+        let root = if plain {
+            own.to_path_buf()
+        } else {
+            program_data.join(APP_ID).join("buildtools")
+        };
         Site {
-            dir: root.join(APP_ID).join("buildtools").join(rev),
+            dir: root.join(rev),
             shared: (!plain).then(|| program_data.to_path_buf()),
         }
     }
@@ -173,7 +178,11 @@ mod tests {
 
     /// Where a user whose name has a space builds, with `root` as ProgramData.
     fn shared(root: &Path) -> Site {
-        Site::choose(Path::new("C:/Users/a b/AppData/Local"), root, "1.0")
+        Site::choose(
+            Path::new("C:/Users/a b/AppData/Local/app/buildtools"),
+            root,
+            "1.0",
+        )
     }
 
     fn open(home: &Home, site: &Site) -> Result<Workshop> {

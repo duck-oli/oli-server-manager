@@ -12,7 +12,7 @@ use gpui_kit::{
 use mcsm_core::{
     files::RelPath,
     model::{JavaChoice, JavaVendor, ServerConfig},
-    run::{command_line, split_args},
+    run::{command_line, split_args, validate_jvm_operands},
 };
 use mcsm_ui::{
     BtnStyle, IconName, InputState, Surface, button, card, text_input,
@@ -46,8 +46,11 @@ fn wrong_name(name: &str) -> Option<&'static str> {
 
 /// What is wrong with these JVM options for this server.
 fn wrong_options(config: &ServerConfig, options: &str) -> Option<&'static str> {
-    if split_args(options).is_err() {
+    let Ok(words) = split_args(options) else {
         return Some("따옴표를 닫아 주세요");
+    };
+    if validate_jvm_operands(&words).is_err() {
+        return Some("값이 빠진 Java 옵션이 있습니다");
     }
     let new = ServerConfig {
         jvm_args: options.to_string(),

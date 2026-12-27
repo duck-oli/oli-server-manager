@@ -410,6 +410,12 @@ impl Records {
         Ok(records)
     }
 
+    /// The servers whose processes still run.
+    pub(crate) fn alive_ids(&self) -> Result<Vec<String>> {
+        let alive = self.alive()?;
+        Ok(alive.into_iter().map(|record| record.server_id).collect())
+    }
+
     /// Writes the file with what it holds and the processes started now. Fails if
     /// it cannot be written.
     pub(super) fn save(&self) -> Result<()> {

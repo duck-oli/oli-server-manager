@@ -26,6 +26,7 @@ use futures_util::future::join_all;
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::install::{Log4jFix, log4j_fix, write_log4j_file};
 use crate::java::{JavaNeed, own_environment, resolve};
 use crate::metrics::{self, Overview};
 use crate::model::{JAVA_OWN_MB, JavaChoice, Server};
@@ -40,7 +41,7 @@ use slot::{Claim, Preparation, Shared, Slot};
 
 use args::fits_windows;
 pub(crate) use args::{base_options, launch_args};
-pub use args::{command_line, split_args};
+pub use args::{command_line, split_args, validate_jvm_operands};
 pub use console::ConsoleLine;
 pub(crate) use log::is_name;
 pub use log::{Level, LogEvent, decode_line, event_of, level_of, message_of};
@@ -349,6 +350,7 @@ impl Supervisor {
             .ok_or(Error::Cancelled)??;
         // Much can have happened since it was read, such as the download of a Java.
         let _held = self.ctx.store.hold(&server)?;
+        close_log4j(&server)?;
         preparation.launch(command, &server.dir, settings, net, ignore_low_memory)?;
         Ok(())
     }
@@ -472,9 +474,10 @@ impl Supervisor {
     /// The port and the address a running server was told to listen at, or else
     /// those it would be started with now. With port 0 Windows picks one at each
     /// start. The address is that of every interface if the settings name none,
-    /// and `None` if it cannot be told, as with a name that is not found.
+    /// and `None` if it cannot be told, as with a name: that is looked up at a start
+    /// only.
     ///
-    /// Reads files and may look up a name, unless the server runs.
+    /// Reads files, unless the server runs.
     pub fn listening(&self, id: &str) -> Result<(u16, Option<IpAddr>)> {
         if let Some(listening) = self.slot(id).meter.listening() {
             return Ok(listening);
@@ -595,6 +598,8 @@ impl Supervisor {
         ignore_low_memory: bool,
         cancel: &CancellationToken,
     ) -> Result<(Command, AtStart, Result<NetAgent, NoNet>), StartError> {
+        // Before all else: without its folders the app would put Java elsewhere.
+        self.ctx.paths.present()?;
         let config = &server.config;
         if !can_start_in(&server.dir, &config.launch) {
             return Err(Error::PathTooLong(server.dir.clone()).into());
@@ -686,6 +691,22 @@ impl Supervisor {
             Err(StartError::Problems(problems))
         }
     }
+}
+
+/// Writes what closes the hole in an old Log4j into the server's folder. Without it the
+/// server would run with that open, so it is not started.
+fn close_log4j(server: &Server) -> Result<(), StartError> {
+    let Server { dir, config } = server;
+    write_log4j_file(dir, config).map_err(|error| {
+        warn(&error, "cannot write what closes the hole in Log4j");
+        match log4j_fix(config.kind, &config.game) {
+            Some(Log4jFix::ConfigFile { name, .. }) => {
+                let file = name.to_string();
+                StartError::Problems(vec![Problem::Log4jFile { file }])
+            }
+            _ => error.into(),
+        }
+    })
 }
 
 /// Runs `work` on a thread of its own.

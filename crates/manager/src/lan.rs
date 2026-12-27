@@ -50,7 +50,7 @@ pub fn lan_address(port: u16) -> Option<String> {
 }
 
 /// Where friends join a server that was told to listen at `ip` and `port`.
-/// `None` for an address that could not be found. Asks Windows.
+/// `None` for a name whose address is not known. Asks Windows.
 pub(crate) fn join_address(port: u16, ip: Option<IpAddr>) -> Result<String, NoAddress> {
     joined(port, ip, choose(&interfaces()), &own_addresses())
 }
@@ -63,7 +63,7 @@ fn joined(
     lan: Option<Ipv4Addr>,
     own: &[IpAddr],
 ) -> Result<String, NoAddress> {
-    let ip = ip.ok_or(NoAddress::NotThisPc)?.to_canonical();
+    let ip = ip.ok_or(NoAddress::Name)?.to_canonical();
     let ip = if ip.is_unspecified() {
         lan.ok_or(NoAddress::NoNetwork)?.into()
     } else if ip.is_loopback() {
@@ -277,9 +277,9 @@ mod tests {
         for ip in ["fe80::1", "169.254.3.4", "::ffff:169.254.3.4"] {
             assert_eq!(of(Some(ip)), Err(NoAddress::OnlyThisLink), "{ip}");
         }
-        // One this PC does not have, and a name that was not found.
+        // One this PC does not have, and a name.
         assert_eq!(of(Some("192.168.0.99")), Err(NoAddress::NotThisPc));
-        assert_eq!(of(None), Err(NoAddress::NotThisPc));
+        assert_eq!(of(None), Err(NoAddress::Name));
         // Without a network there is none to give for every address.
         let every = Some("0.0.0.0".parse().unwrap());
         assert_eq!(joined(1, every, None, &own), Err(NoAddress::NoNetwork));

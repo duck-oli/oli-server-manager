@@ -24,6 +24,7 @@ use mcsm_core::{
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
     net_agent::{NetState, NoNet},
     ping::Players,
+    places::Kind,
     provider::{Build, Channel, GameVersion},
     run::{ConsoleLine, Level, Orphan, Problem, RunSnapshot, RunState, StartError},
     store::{AppSettings, CloseBehavior},
@@ -33,8 +34,10 @@ use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::{
     backend::{
-        Backend, BrokenWhy, FilesApi, Fut, NoAddress, ParentFolder, ServerChanges, ServerEntry,
+        Backend, BrokenWhy, FilesApi, Fut, KeptIn, NoAddress, ParentFolder, ServerChanges,
+        ServerEntry,
     },
+    messages::explain,
     open::{OpenError, Place},
 };
 
@@ -79,6 +82,8 @@ pub enum Call {
     FetchUpdate(String),
     CancelUpdate,
     ArmUpdate(String),
+    MovePlace(Kind, PathBuf),
+    ArmRestart,
 }
 
 struct DemoServer {
@@ -158,6 +163,10 @@ struct Inner {
     fetch_error: Option<Error>,
     /// How much of it has arrived, once its fetching is held, and what holds it.
     held_fetch: Option<(watch::Sender<u64>, watch::Sender<bool>)>,
+    kept: [KeptIn; 2],
+    /// What the next move of Java or the cache answers, and what holds it.
+    move_error: Option<Error>,
+    held_move: Option<watch::Sender<bool>>,
 }
 
 pub struct DemoBackend {
@@ -253,6 +262,66 @@ impl DemoBackend {
         let backend = DemoBackend::mockup();
         backend.set_update(Some("0.2.0"));
         backend
+    }
+
+    /// Java and the cache are kept here.
+    pub fn set_kept(&self, kept: [KeptIn; 2]) {
+        self.lock().kept = kept;
+    }
+
+    pub fn fail_next_move(&self, error: Error) {
+        self.lock().move_error = Some(error);
+    }
+
+    pub fn hold_move(&self) {
+        self.lock().held_move = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_move(&self) {
+        if let Some(gate) = self.lock().held_move.take() {
+            gate.send_replace(false);
+        }
+    }
+
+    /// No server runs, and the user has Java and the cache kept elsewhere.
+    pub fn places_mockup() -> DemoBackend {
+        let backend = DemoBackend::stopped_mockup();
+        for id in backend.server_ids() {
+            backend.set_state(&id, RunState::Stopped);
+        }
+        backend.set_jobs(Vec::new());
+        backend.set_kept([r"D:\게임\자바", r"D:\게임"].map(|dir| KeptIn {
+            chosen: Some(dir.into()),
+            wrong: None,
+        }));
+        backend
+    }
+
+    /// The same without their drive.
+    pub fn away_mockup() -> DemoBackend {
+        let backend = DemoBackend::places_mockup();
+        for (kept, kind) in backend
+            .lock()
+            .kept
+            .iter_mut()
+            .zip([Kind::Java, Kind::Cache])
+        {
+            kept.wrong = Some(explain(&Error::PlaceAway(kind)));
+        }
+        backend
+    }
+
+    /// The same, where moving them takes long.
+    pub fn moving_mockup() -> DemoBackend {
+        let backend = DemoBackend::places_mockup();
+        backend.hold_move();
+        backend
+    }
+
+    fn server_ids(&self) -> Vec<String> {
+        let inner = self.lock();
+        let ids = inner.servers.iter().map(|server| server.config.id.clone());
+        ids.collect()
     }
 
     /// With no server, no job and the settings of a first start.
@@ -1782,6 +1851,24 @@ impl Backend for DemoBackend {
 
     fn arm_update(&self, release: &Release) {
         self.call(Call::ArmUpdate(release.version.to_string()));
+    }
+
+    fn kept_in(&self) -> Fut<[KeptIn; 2]> {
+        ready(self.lock().kept.clone())
+    }
+
+    fn move_place(&self, kind: Kind, to: PathBuf) -> Fut<Result<()>> {
+        self.call(Call::MovePlace(kind, to));
+        let mut inner = self.lock();
+        let moved = inner.move_error.take().map_or(Ok(()), Err);
+        past(
+            inner.held_move.as_ref().map(watch::Sender::subscribe),
+            moved,
+        )
+    }
+
+    fn arm_restart(&self) {
+        self.call(Call::ArmRestart);
     }
 
     fn kill_orphan(&self, orphan: &Orphan) -> Fut<Result<()>> {
