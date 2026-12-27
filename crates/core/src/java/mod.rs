@@ -31,6 +31,10 @@ pub(crate) use arg_file::arg_file_words;
 pub use mojang::mojang_component;
 
 const ADOPTIUM_API: &str = "https://api.adoptium.net";
+/// Most bytes the files of one Java may have together: several times the largest JDK.
+const MAX_UNPACKED: u64 = 2 << 30;
+/// Most files and folders of one Java. The largest JDK has a few thousand.
+const MAX_ENTRIES: usize = 20_000;
 /// How long `java -version` may take.
 const PROBE_LIMIT: Duration = Duration::from_secs(10);
 /// How much of each stream of `java -version` is read for the version.

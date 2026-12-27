@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use md5::Md5;
+use reqwest::Url;
+use reqwest::redirect::Policy;
 use sha1::Sha1;
 use sha2::Sha256;
 use sha2::digest::DynDigest;
@@ -31,6 +33,13 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the size of a file may take to learn: without it the progress shows
 /// no full size, and nothing else is lost.
 const SIZE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a request may be sent on to another address.
+const MAX_REDIRECTS: usize = 10;
+/// The longest answer that is read into memory. The longest list there is has a few
+/// MB.
+pub(crate) const MAX_ANSWER: u64 = 64 << 20;
+/// The largest file that is downloaded if its publisher does not say its size.
+const MAX_FILE: u64 = 2 << 30;
 
 /// What the rest of the core needs for small requests, so tests can fake it.
 #[async_trait]
@@ -83,6 +92,8 @@ pub struct Artifact {
 pub struct Http {
     client: reqwest::Client,
     retry_delays: [Duration; 3],
+    max_answer: u64,
+    max_file: u64,
 }
 
 impl Http {
@@ -91,12 +102,29 @@ impl Http {
             .user_agent(format!("{APP_ID}/{}", env!("CARGO_PKG_VERSION")))
             .connect_timeout(TIMEOUT)
             .read_timeout(TIMEOUT)
+            .redirect(Policy::custom(|attempt| {
+                if may_follow(attempt.previous(), attempt.url()) {
+                    attempt.follow()
+                } else {
+                    attempt.error("an address that is not followed")
+                }
+            }))
             .build()
             .map_err(request_error)?;
         Ok(Http {
             client,
             retry_delays: RETRY_DELAYS,
+            max_answer: MAX_ANSWER,
+            max_file: MAX_FILE,
         })
+    }
+
+    /// Replaces the most bytes of an answer and of a file of unknown size, so that
+    /// tests need not send so many.
+    pub fn with_limits(mut self, answer: u64, file: u64) -> Http {
+        self.max_answer = answer;
+        self.max_file = file;
+        self
     }
 
     /// Replaces the waits between retries, so that tests need not wait.
@@ -181,10 +209,14 @@ impl Http {
         let mut digest = a.hash.as_ref().map(Hash::digest);
         let mut done = 0u64;
         while let Some(chunk) = response.chunk().await.map_err(request_error)? {
-            // More than was promised is the wrong file, and could fill the disk.
-            if a.size.is_some_and(|size| done + chunk.len() as u64 > size) {
-                return Err(Error::HashMismatch {
-                    file: a.file_name.clone(),
+            // More than was promised is the wrong file, and could fill the disk. So
+            // could one of which nothing was promised.
+            if done + chunk.len() as u64 > a.size.unwrap_or(self.max_file) {
+                return Err(match a.size {
+                    Some(_) => Error::HashMismatch {
+                        file: a.file_name.clone(),
+                    },
+                    None => too_long(&a.url),
                 });
             }
             file.write_all(&chunk).map_err(failed)?;
@@ -219,35 +251,49 @@ impl Http {
     pub(crate) async fn small(&self, url: &str, max: usize) -> Result<Vec<u8>> {
         // As a whole: an answer that trickles in is none.
         let request = self.client.get(url).timeout(TIMEOUT);
+        self.body(url, request, max as u64).await
+    }
+
+    /// An answer of at most `max` bytes.
+    async fn body(&self, url: &str, request: reqwest::RequestBuilder, max: u64) -> Result<Vec<u8>> {
         let mut response = self.send(request).await?;
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(request_error)? {
-            if body.len() + chunk.len() > max {
-                return Err(Error::BadAnswer {
-                    url: url.to_string(),
-                    reason: "it is too long".to_string(),
-                });
+            if (body.len() + chunk.len()) as u64 > max {
+                return Err(too_long(url));
             }
             body.extend_from_slice(&chunk);
         }
         Ok(body)
-    }
-
-    async fn body(&self, request: reqwest::RequestBuilder) -> Result<Vec<u8>> {
-        let response = self.send(request).await?;
-        let body = response.bytes().await.map_err(request_error)?;
-        Ok(body.to_vec())
     }
 }
 
 #[async_trait]
 impl Fetch for Http {
     async fn get(&self, url: &str) -> Result<Vec<u8>> {
-        self.body(self.client.get(url)).await
+        self.body(url, self.client.get(url), self.max_answer).await
     }
 
     async fn post_json(&self, url: &str, body: &serde_json::Value) -> Result<Vec<u8>> {
-        self.body(self.client.post(url).json(body)).await
+        let request = self.client.post(url).json(body);
+        self.body(url, request, self.max_answer).await
+    }
+}
+
+/// Whether a request that came by `previous`, the first of all being what was asked
+/// for, may go on to `next`. What began with https stays with it: otherwise anyone
+/// on the way could answer in the place of the publisher.
+fn may_follow(previous: &[Url], next: &Url) -> bool {
+    let secure = previous
+        .first()
+        .is_some_and(|first| first.scheme() == "https");
+    previous.len() <= MAX_REDIRECTS && (!secure || next.scheme() == "https")
+}
+
+fn too_long(url: &str) -> Error {
+    Error::BadAnswer {
+        url: url.to_string(),
+        reason: "it is too long".to_string(),
     }
 }
 
@@ -357,5 +403,33 @@ mod tests {
         let paths = Paths::with_roots(Path::new("home"), Path::new("local"));
         let delays = Http::new(&paths).unwrap().retry_delays;
         assert_eq!(delays.map(|delay| delay.as_secs()), [1, 2, 4]);
+    }
+
+    #[test]
+    fn answers_end_at_64_mb_and_files_at_2_gb() {
+        let paths = Paths::with_roots(Path::new("home"), Path::new("local"));
+        let http = Http::new(&paths).unwrap();
+        assert_eq!(http.max_answer, 64 * 1024 * 1024);
+        assert_eq!(http.max_file, 2 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn what_began_with_https_stays_with_it() {
+        let urls =
+            |urls: &[&str]| -> Vec<Url> { urls.iter().map(|url| url.parse().unwrap()).collect() };
+        let follows =
+            |before: &[&str], next: &str| may_follow(&urls(before), &next.parse().unwrap());
+        assert!(follows(&["https://a.net"], "https://b.net"));
+        assert!(!follows(&["https://a.net"], "http://a.net"));
+        assert!(!follows(&["https://a.net"], "ftp://a.net"));
+        assert!(!follows(
+            &["https://a.net", "https://b.net"],
+            "http://b.net"
+        ));
+        // The servers of the tests.
+        assert!(follows(&["http://a.net"], "http://b.net"));
+        assert!(follows(&["http://a.net"], "https://b.net"));
+        assert!(follows(&["https://a.net"; 10], "https://a.net"));
+        assert!(!follows(&["https://a.net"; 11], "https://a.net"));
     }
 }

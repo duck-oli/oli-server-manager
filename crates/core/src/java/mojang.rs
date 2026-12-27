@@ -10,8 +10,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use super::{Places, Stage, file_error, lock, onward, relative};
-use crate::http::{Artifact, Hash, Http, part_name};
+use super::{MAX_ENTRIES, MAX_UNPACKED, Places, Stage, file_error, lock, onward, relative};
+use crate::http::{Artifact, Hash, Http, MAX_ANSWER, part_name};
 use crate::provider::{bad_answer, checksum};
 use crate::{Error, Result};
 
@@ -92,6 +92,10 @@ pub(super) fn manifest(url: &str, all_json: &[u8], major: u32) -> Result<Option<
     let Some((_, release)) = runtime(url, all_json, major)? else {
         return Ok(None);
     };
+    // It is read into memory as a whole.
+    if release.manifest.size > MAX_ANSWER {
+        return Err(bad_answer(url, "the list of files is too long"));
+    }
     artifact(url, release.manifest, "manifest.json".to_string()).map(Some)
 }
 
@@ -135,6 +139,9 @@ pub(super) struct Tree {
 fn tree(url: &str, body: &[u8]) -> Result<Tree> {
     let manifest: Manifest =
         serde_json::from_slice(body).map_err(|error| bad_answer(url, error))?;
+    if manifest.files.len() > MAX_ENTRIES {
+        return Err(bad_answer(url, "too many files"));
+    }
     let mut tree = Tree {
         folders: Vec::new(),
         files: Vec::new(),
@@ -171,6 +178,9 @@ fn tree(url: &str, body: &[u8]) -> Result<Tree> {
             Entry::Directory => tree.folders.push(path),
             Entry::Link => {}
         }
+    }
+    if tree.total > MAX_UNPACKED {
+        return Err(bad_answer(url, "the files are too large"));
     }
     Ok(tree)
 }
@@ -231,4 +241,66 @@ pub(super) async fn install(
             Error::DiskFull { .. } => Error::DiskFull { need: Some(total) },
             other => other,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHA1: &str = "a9993e364706816aba3e25717850c26c9cd0d89d";
+
+    fn list_of(sizes: impl Iterator<Item = u64>) -> Vec<u8> {
+        let files: serde_json::Map<String, Value> = sizes
+            .enumerate()
+            .map(|(number, size)| {
+                let raw = serde_json::json!({
+                    "url": "https://a.net/file", "sha1": SHA1, "size": size
+                });
+                let file = serde_json::json!({ "type": "file", "downloads": { "raw": raw } });
+                (format!("lib/{number}"), file)
+            })
+            .collect();
+        serde_json::to_vec(&serde_json::json!({ "files": files })).unwrap()
+    }
+
+    #[test]
+    fn a_list_that_asks_for_too_much_is_refused() {
+        let read = |sizes: &[u64]| tree("https://a.net", &list_of(sizes.iter().copied()));
+        assert_eq!(read(&[1 << 30, 1 << 30]).unwrap().total, 2 << 30);
+        for sizes in [&[1 << 30, (1 << 30) + 1][..], &[u64::MAX, u64::MAX]] {
+            let refused = read(sizes).err();
+            assert!(
+                matches!(refused, Some(Error::BadAnswer { .. })),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_list_with_too_many_entries_is_refused() {
+        let read = |count: usize| tree("https://a.net", &list_of(std::iter::repeat_n(1, count)));
+        assert_eq!(read(20_000).unwrap().files.len(), 20_000);
+        let refused = read(20_001).err();
+        assert!(
+            matches!(refused, Some(Error::BadAnswer { .. })),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_list_too_long_to_be_read_is_not_downloaded() {
+        let manifest = |size: u64| {
+            let all = serde_json::json!({ "windows-x64": { "jre-legacy": [{
+                "manifest": { "url": "https://a.net/list", "sha1": SHA1, "size": size },
+                "version": { "name": "8u51", "released": "2015" }
+            }] } });
+            manifest("https://a.net", &serde_json::to_vec(&all).unwrap(), 8)
+        };
+        assert!(manifest(MAX_ANSWER).unwrap().is_some());
+        let refused = manifest(MAX_ANSWER + 1);
+        assert!(
+            matches!(refused, Err(Error::BadAnswer { .. })),
+            "{refused:?}"
+        );
+    }
 }
