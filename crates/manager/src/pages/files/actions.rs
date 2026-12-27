@@ -7,7 +7,7 @@
 use std::{
     cell::RefCell,
     collections::HashSet,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -15,17 +15,18 @@ use std::{
 
 use gpui_kit::{
     AppContext as _, AsyncWindowContext, Context, InteractiveElement as _, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, component::input::InputEvent,
-    div,
+    StatefulInteractiveElement as _, Styled as _, Window, component::input::InputEvent, div,
 };
 use mcsm_core::{
     Error, Result,
     files::{EntryKind, FileEntry, Guard, Imported, MAX_TEXT_BYTES, OnConflict, RelPath},
+    run::{RunSnapshot, RunState},
 };
 use mcsm_ui::{
     BtnStyle, InputState, dialog, segmented, toast,
-    tokens::{color, size},
+    tokens::{StyledText as _, color, size, text},
 };
+use tokio::sync::watch;
 
 use super::{Batch, FilesPage, Life, Rename, Spot, Undoable, list::reason};
 use crate::{
@@ -51,7 +52,39 @@ struct Chosen {
     /// The entries of `dir` the user chose, as they were then. None for what
     /// takes nothing out of the folder.
     entries: Vec<FileEntry>,
+    /// They are also to be as they were written then: what is replaced.
+    as_written: bool,
+    /// The server's state as it is at any time, and as it was when the user
+    /// chose.
+    state: watch::Receiver<RunSnapshot>,
     life: Life,
+}
+
+/// What stands for a server being off, and which of its runs it is, now.
+fn life(state: &watch::Receiver<RunSnapshot>) -> Life {
+    let now = state.borrow();
+    let off = matches!(now.state, RunState::Stopped | RunState::Crashed { .. });
+    (off, now.run)
+}
+
+/// Why something is not tried again, or not at all.
+enum Stop {
+    /// The server was started or stopped since the user chose.
+    Run,
+    /// The entry of this name is not the one that was chosen.
+    Entry(String),
+    /// The folder cannot be read to know.
+    Unread(Notice),
+}
+
+impl Stop {
+    fn why(self) -> Notice {
+        match self {
+            Stop::Run => explain_run_since(),
+            Stop::Entry(name) => explain_changed_since(&name),
+            Stop::Unread(why) => why,
+        }
+    }
 }
 
 impl Chosen {
@@ -70,65 +103,64 @@ impl Chosen {
         only
     }
 
-    /// Why it may not be tried again: what it would act on is not what the user
-    /// chose any more.
-    async fn another(
-        &self,
-        page: &WeakEntity<FilesPage>,
-        cx: &mut AsyncWindowContext,
-    ) -> Option<Notice> {
-        let life = page
-            .update(cx, |page, cx| page.life(&self.server, cx))
-            .ok()?;
-        if life != self.life {
-            return Some(explain_run_since());
-        }
+    /// Whether the folder still holds what the user chose.
+    async fn stands(&self) -> std::result::Result<(), Stop> {
         if self.entries.is_empty() {
-            return None;
+            return Ok(());
         }
-        match self.files.list(self.dir.clone()).await {
-            Ok(now) => self
-                .entries
-                .iter()
-                .find(|was| !now.iter().any(|is| still_the_one(was, is)))
-                .map(|was| explain_changed_since(&was.name)),
-            Err(error) => Some(explain(&error)),
+        let now = self.files.list(self.dir.clone()).await;
+        let now = now.map_err(|error| Stop::Unread(explain(&error)))?;
+        let gone = self
+            .entries
+            .iter()
+            .find(|was| !now.iter().any(|is| self.still_the_one(was, is)));
+        match gone {
+            Some(was) => Err(Stop::Entry(was.name.clone())),
+            None => Ok(()),
         }
     }
-}
 
-/// Whether `is` is still what was chosen as `was`.
-fn still_the_one(was: &FileEntry, is: &FileEntry) -> bool {
-    is.name.to_lowercase() == was.name.to_lowercase()
-        && is.kind == was.kind
-        && is.guard == was.guard
-        && (was.kind == EntryKind::Dir || is.size == was.size)
+    /// Whether `is` is still what was chosen as `was`.
+    fn still_the_one(&self, was: &FileEntry, is: &FileEntry) -> bool {
+        is.name.to_lowercase() == was.name.to_lowercase()
+            && is.kind == was.kind
+            && is.guard == was.guard
+            && (was.kind == EntryKind::Dir || is.size == was.size)
+            && (!self.as_written || is.modified == was.modified)
+    }
 }
 
 /// What became of something that was tried until it was not in use.
 enum Tried<T> {
     Done(Result<T>),
-    GaveUp(Notice),
+    Stopped(Stop),
 }
 
 /// Asks again while something is in use for a moment. Before each new try the
-/// folder is looked at again; `new_try` says that the first one is such a one.
+/// folder is looked at again, and before the first one too where `look` says
+/// that a question stood between the choice and it. The server's run is looked
+/// at last, right before each call.
 async fn patiently<T>(
-    page: &WeakEntity<FilesPage>,
-    cx: &mut AsyncWindowContext,
+    cx: &AsyncWindowContext,
     chosen: &Chosen,
-    mut new_try: bool,
+    mut look: bool,
     mut call: impl FnMut() -> Fut<Result<T>>,
 ) -> Tried<T> {
     let mut left = RETRIES;
     loop {
-        if new_try && let Some(why) = chosen.another(page, cx).await {
-            return Tried::GaveUp(why);
+        let stands = if look { chosen.stands().await } else { Ok(()) };
+        // After the folder was read, so right before the call. It also says why
+        // the guard of an entry is another one.
+        if life(&chosen.state) != chosen.life {
+            return Tried::Stopped(Stop::Run);
+        }
+        if let Err(stop) = stands {
+            return Tried::Stopped(stop);
         }
         match call().await {
             Err(Error::InUse { .. }) if left > 0 => {
                 left -= 1;
-                new_try = true;
+                look = true;
                 cx.background_executor().timer(RETRY_EVERY).await;
             }
             done => return Tried::Done(done),
@@ -166,7 +198,7 @@ impl Moved {
             }
             Tried::Done(Err(Error::NoRecycleBin { .. })) => self.refused.push(path.clone()),
             Tried::Done(Err(error)) => self.fail(&error),
-            Tried::GaveUp(why) => self.failed.push(why),
+            Tried::Stopped(stop) => self.failed.push(stop.why()),
         }
     }
 
@@ -184,9 +216,20 @@ struct Taken {
     files: Arc<dyn FilesApi>,
     sources: Vec<PathBuf>,
     into: RelPath,
-    names: Vec<String>,
-    /// The folder as it was when the user was asked.
+    /// What the user is asked about.
+    choices: Vec<Choice>,
+    /// The folder as it was when the user was asked, and the server's run then.
     there: Vec<FileEntry>,
+    life: Option<Life>,
+}
+
+/// One incoming file whose name is taken in the folder.
+#[derive(Clone)]
+struct Choice {
+    /// Its place among the sources. None for what the core names otherwise than
+    /// any of them, by the long name of a short one, which cannot replace.
+    source: Option<usize>,
+    name: String,
 }
 
 fn named(source: &Path) -> String {
@@ -196,24 +239,93 @@ fn named(source: &Path) -> String {
         .unwrap_or_default()
 }
 
+fn same_name(one: &str, other: &str) -> bool {
+    one.to_lowercase() == other.to_lowercase()
+}
+
 impl Taken {
-    /// The sources that replace what has one of the names of `replaced`, one
-    /// for each, and all the others.
-    fn split(&self, replaced: &[String]) -> (Vec<PathBuf>, Vec<PathBuf>) {
-        let mut wanted: HashSet<String> = replaced.iter().map(|n| n.to_lowercase()).collect();
-        self.sources
+    /// A choice for each source whose name stands in the folder. Sources that
+    /// only have each other's name replace nothing: they are kept both.
+    fn choices_of(&self, conflicts: &[String]) -> Vec<Choice> {
+        let names: Vec<String> = self.sources.iter().map(|source| named(source)).collect();
+        let stands = |name: &str| self.there.iter().any(|entry| same_name(&entry.name, name));
+        let mut choices: Vec<Choice> = names
             .iter()
-            .cloned()
-            .partition(|source| wanted.remove(&named(source).to_lowercase()))
+            .enumerate()
+            .filter(|(_, name)| stands(name))
+            .map(|(at, name)| Choice {
+                source: Some(at),
+                name: name.clone(),
+            })
+            .collect();
+        choices.extend(
+            conflicts
+                .iter()
+                .filter(|taken| !names.iter().any(|name| same_name(name, taken)))
+                .map(|name| Choice {
+                    source: None,
+                    name: name.clone(),
+                }),
+        );
+        choices
+    }
+
+    /// What tells the choice `of` from the others of its name: as much of the
+    /// end of the folder it comes from as it takes. None for a name that only
+    /// one choice has.
+    fn comes_from(&self, of: usize) -> Option<String> {
+        let folder = |choice: &Choice| -> Vec<String> {
+            let parent = choice.source.and_then(|at| self.sources[at].parent());
+            parent
+                .into_iter()
+                .flat_map(Path::components)
+                .filter(|part| !matches!(part, Component::RootDir))
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect()
+        };
+        let mine = folder(&self.choices[of]);
+        let others: Vec<Vec<String>> = self
+            .choices
+            .iter()
+            .enumerate()
+            .filter(|(at, other)| *at != of && same_name(&other.name, &self.choices[of].name))
+            .map(|(_, other)| folder(other))
+            .collect();
+        if others.is_empty() || mine.is_empty() {
+            return None;
+        }
+        let end = |parts: &[String], length: usize| {
+            parts[parts.len().saturating_sub(length)..].join("\\")
+        };
+        let apart = (1..=mine.len()).find(|&length| {
+            others
+                .iter()
+                .all(|other| !same_name(&end(other, length), &end(&mine, length)))
+        });
+        Some(match apart {
+            Some(length) => end(&mine, length),
+            // The same folder: nothing but the place is left.
+            None => format!("{} ({})", end(&mine, mine.len()), of + 1),
+        })
+    }
+
+    /// The sources at the places `replaced`, and all the others.
+    fn split(&self, replaced: &[usize]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let (replacing, keeping): (Vec<_>, Vec<_>) = self
+            .sources
+            .iter()
+            .enumerate()
+            .partition(|(at, _)| replaced.contains(at));
+        let paths = |of: Vec<(usize, &PathBuf)>| of.into_iter().map(|(_, p)| p.clone()).collect();
+        (paths(replacing), paths(keeping))
     }
 
     /// Whether what stands under `name` is not what stood there when the user
     /// was asked about it.
     fn differs(&self, now: &[FileEntry], name: &str) -> bool {
-        let name = name.to_lowercase();
         let of = |list: &[FileEntry]| {
             list.iter()
-                .find(|entry| entry.name.to_lowercase() == name)
+                .find(|entry| same_name(&entry.name, name))
                 .map(|entry| (entry.kind, entry.size, entry.modified, entry.guard))
         };
         of(&self.there) != of(now)
@@ -339,12 +451,15 @@ impl FilesPage {
     /// What is chosen in the folder that is shown, as it is now.
     fn chosen(&self, entries: Vec<FileEntry>, cx: &Context<Self>) -> Option<Chosen> {
         let (server, files) = self.files(cx)?;
+        let state = self.state_of(&server, cx);
         Some(Chosen {
-            life: self.life(&server, cx),
+            life: life(&state),
+            state,
             server,
             files,
             dir: self.dir.clone(),
             entries,
+            as_written: false,
         })
     }
 
@@ -422,6 +537,8 @@ impl FilesPage {
             _ => name.len(),
         };
         self.selection.only(name);
+        // Nor does a file still being read for the editor open over the field.
+        self.opening += 1;
         let value = name.to_string();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
         let heard = cx.subscribe_in(&input, window, |page, input, event, window, cx| {
@@ -468,7 +585,7 @@ impl FilesPage {
             return;
         };
         if !world {
-            self.rename_to(chosen, new, window, cx);
+            self.rename_to(chosen, new, false, window, cx);
             return;
         }
         let page = cx.entity().downgrade();
@@ -481,7 +598,9 @@ impl FilesPage {
             .text("설정의 월드 이름은 그대로라서, 서버를 켜면 없는 월드는 새로 만들어집니다.")
             .action("이름 바꾸기", BtnStyle::Primary, move |window, cx| {
                 let (chosen, new) = (chosen.clone(), new.clone());
-                let _ = page.update(cx, |page, cx| page.rename_to(chosen, new, window, cx));
+                let _ = page.update(cx, |page, cx| {
+                    page.rename_to(chosen, new, true, window, cx);
+                });
                 true
             })
             .open(window, cx);
@@ -491,6 +610,7 @@ impl FilesPage {
         &mut self,
         chosen: Chosen,
         new: String,
+        asked: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -506,7 +626,7 @@ impl FilesPage {
         };
         cx.spawn_in(window, async move |page, cx| {
             let call = || chosen.files.rename(from.clone(), new.clone());
-            let renamed = patiently(&page, cx, &chosen, false, call).await;
+            let renamed = patiently(cx, &chosen, asked, call).await;
             drop(turn);
             let _ = page.update_in(cx, |page, window, cx| {
                 cx.notify();
@@ -521,7 +641,7 @@ impl FilesPage {
                         tracing::warn!(kind = kind_of(&error), "cannot rename");
                         Some(explain(&error))
                     }
-                    Tried::GaveUp(why) => Some(why),
+                    Tried::Stopped(stop) => Some(stop.why()),
                 };
                 page.changed(&spot.server, window, cx);
                 if let Some(why) = why {
@@ -624,7 +744,8 @@ impl FilesPage {
             let (files, confirmed) = (&chosen.files, removal.confirmed);
             let paths = chosen.paths();
             let call = || files.trash(paths.clone(), confirmed);
-            let all = patiently(&page, cx, chosen, false, call).await;
+            // A yes to a world stands between the choice and this.
+            let all = patiently(cx, chosen, confirmed, call).await;
             let mut moved = Moved::default();
             match all {
                 Tried::Done(Ok(removed)) => {
@@ -641,12 +762,12 @@ impl FilesPage {
                     for path in &paths {
                         let one = chosen.only(&[path.name()]);
                         let call = || files.trash(vec![path.clone()], confirmed);
-                        let tried = patiently(&page, cx, &one, true, call).await;
+                        let tried = patiently(cx, &one, true, call).await;
                         moved.add(path, tried);
                     }
                 }
                 Tried::Done(Err(error)) => moved.fail(&error),
-                Tried::GaveUp(why) => moved.failed.push(why),
+                Tried::Stopped(stop) => moved.failed.push(stop.why()),
             }
             drop(turn);
             let _ = page.update_in(cx, |page, window, cx| {
@@ -782,7 +903,7 @@ impl FilesPage {
                     .files
                     .delete_for_good(refused.clone(), removal.confirmed)
             };
-            let deleted = patiently(&page, cx, &chosen, false, call).await;
+            let deleted = patiently(cx, &chosen, true, call).await;
             drop(turn);
             let _ = page.update_in(cx, |page, window, cx| {
                 cx.notify();
@@ -793,7 +914,7 @@ impl FilesPage {
                         tracing::warn!(kind = kind_of(&error), "cannot delete for good");
                         explain(&error)
                     }
-                    Tried::GaveUp(why) => why,
+                    Tried::Stopped(stop) => stop.why(),
                 };
                 page.fail("지우지 못했습니다", vec![why], window, cx);
             });
@@ -826,24 +947,27 @@ impl FilesPage {
         else {
             return;
         };
+        let state = self.state_of(&server, cx);
         let chosen = Chosen {
-            life: self.life(&server, cx),
+            life: life(&state),
+            state,
             server,
             files,
             dir: RelPath::root(),
             entries: Vec::new(),
+            as_written: false,
         };
         cx.spawn_in(window, async move |page, cx| {
             let mut failed = Vec::new();
             for removed in removed.iter().rev() {
                 let call = || chosen.files.undo(removed.clone());
-                match patiently(&page, cx, &chosen, false, call).await {
+                match patiently(cx, &chosen, false, call).await {
                     Tried::Done(Ok(())) => {}
                     Tried::Done(Err(error)) => {
                         tracing::warn!(kind = kind_of(&error), "cannot bring back");
                         failed.push(explain(&error));
                     }
-                    Tried::GaveUp(why) => failed.push(why),
+                    Tried::Stopped(stop) => failed.push(stop.why()),
                 }
             }
             drop(turn);
@@ -878,8 +1002,9 @@ impl FilesPage {
             files,
             sources,
             into: spot.dir,
-            names: Vec::new(),
+            choices: Vec::new(),
             there: Vec::new(),
+            life: None,
         };
         self.copy_in(taken, vec![(None, OnConflict::Ask)], window, cx);
     }
@@ -897,12 +1022,16 @@ impl FilesPage {
             return;
         };
         self.importing = true;
+        let state = self.state_of(&taken.server, cx);
         let chosen = Chosen {
-            life: self.life(&taken.server, cx),
+            // Of the question, where there was one.
+            life: taken.life.unwrap_or_else(|| life(&state)),
+            state,
             server: taken.server.clone(),
             files: taken.files.clone(),
             dir: taken.into.clone(),
             entries: Vec::new(),
+            as_written: false,
         };
         cx.spawn_in(window, async move |page, cx| {
             let mut added = Vec::new();
@@ -910,6 +1039,7 @@ impl FilesPage {
             let mut skipped = Vec::new();
             let mut failed = None;
             let mut conflicts = Vec::new();
+            let mut anew = false;
             let mut steps = steps.into_iter();
             for (sources, on_conflict) in steps.by_ref() {
                 let sources = sources.unwrap_or_else(|| taken.sources.clone());
@@ -920,7 +1050,18 @@ impl FilesPage {
                     let into = taken.into.clone();
                     taken.files.import(sources.clone(), into, on_conflict)
                 };
-                let why = match patiently(&page, cx, &chosen, false, call).await {
+                // What is replaced has to be what the user was asked about, at
+                // every try.
+                let replacing = on_conflict == OnConflict::Replace;
+                let mut step = chosen.clone();
+                if replacing {
+                    let names: Vec<String> = sources.iter().map(|source| named(source)).collect();
+                    step.entries = taken.there.clone();
+                    step.entries
+                        .retain(|entry| names.iter().any(|name| same_name(name, &entry.name)));
+                    step.as_written = true;
+                }
+                let why = match patiently(cx, &step, replacing, call).await {
                     Tried::Done(Ok(Imported::Done {
                         added: new,
                         skipped: left,
@@ -937,7 +1078,12 @@ impl FilesPage {
                         tracing::warn!(kind = kind_of(&error), "cannot copy files in");
                         explain(&error)
                     }
-                    Tried::GaveUp(why) => why,
+                    // It is the first step: nothing was added yet.
+                    Tried::Stopped(Stop::Entry(_)) if replacing => {
+                        anew = true;
+                        break;
+                    }
+                    Tried::Stopped(stop) => stop.why(),
                 };
                 failed = Some(why);
                 missed.extend(sources.iter().map(|source| named(source)));
@@ -956,12 +1102,23 @@ impl FilesPage {
             let _ = page.update_in(cx, |page, window, cx| {
                 page.importing = false;
                 cx.notify();
+                if anew {
+                    taken.life = None;
+                    page.copy_in(taken, vec![(None, OnConflict::Ask)], window, cx);
+                    return;
+                }
                 if !conflicts.is_empty() {
                     match there {
                         Ok(there) => {
-                            taken.names = conflicts;
                             taken.there = there;
-                            page.ask_about_taken(taken, window, cx);
+                            taken.life = Some(life(&page.state_of(&taken.server, cx)));
+                            taken.choices = taken.choices_of(&conflicts);
+                            if taken.choices.is_empty() {
+                                let both = vec![(None, OnConflict::KeepBoth)];
+                                page.copy_in(taken, both, window, cx);
+                            } else {
+                                page.ask_about_taken(taken, window, cx);
+                            }
                         }
                         Err(error) => {
                             tracing::warn!(kind = kind_of(&error), "cannot read a folder");
@@ -1000,16 +1157,16 @@ impl FilesPage {
         let elsewhere = self.elsewhere(&spot, cx);
         let page = cx.entity().downgrade();
         let apply = move |taken: Taken,
-                          replaced: Vec<String>,
+                          replaced: Vec<usize>,
                           window: &mut Window,
                           cx: &mut gpui_kit::App| {
             let _ = page.update(cx, |page, cx| {
                 page.replace_and_keep(taken, replaced, window, cx);
             });
         };
-        if let [name] = &taken.names[..] {
-            let said = format!("{name}이(가) 이미 있습니다.");
-            let replaced = taken.names.clone();
+        if let [choice] = &taken.choices[..] {
+            let said = format!("{}이(가) 이미 있습니다.", choice.name);
+            let replaced: Vec<usize> = choice.source.into_iter().collect();
             let both = taken.clone();
             let replace = apply.clone();
             dialog("같은 이름이 있습니다. 어떻게 넣을까요?")
@@ -1039,14 +1196,24 @@ impl FilesPage {
             return;
         }
         // Whether each is replaced. Keeping both loses nothing.
-        let choices = Rc::new(RefCell::new(vec![false; taken.names.len()]));
-        let names = taken.names.clone();
-        let shown = choices.clone();
+        let picked = Rc::new(RefCell::new(vec![false; taken.choices.len()]));
+        let rows: Vec<(String, Option<String>)> = taken
+            .choices
+            .iter()
+            .enumerate()
+            .map(|(at, choice)| (choice.name.clone(), taken.comes_from(at)))
+            .collect();
+        let shown = picked.clone();
         dialog("같은 이름이 있습니다. 어떻게 넣을까요?")
             .body(move |_, _| {
-                let rows = names.iter().enumerate().map(|(ix, name)| {
-                    let chosen = shown.clone();
+                let lines = rows.iter().enumerate().map(|(ix, (name, from))| {
+                    let (picked, rows) = (shown.clone(), rows.clone());
                     let replace = usize::from(shown.borrow()[ix]);
+                    let from = from.as_ref().map(|folder| format!("{folder} 폴더"));
+                    let of = match &from {
+                        Some(from) => format!("{name}, {from}"),
+                        None => name.clone(),
+                    };
                     div()
                         .flex()
                         .items_center()
@@ -1055,14 +1222,34 @@ impl FilesPage {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
-                                .child(line(("files-line", ix), name.clone())),
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .child(line(("files-line", ix), name.clone())),
+                                )
+                                .children(from.map(|from| {
+                                    div()
+                                        .truncate()
+                                        .text(text::CAPTION)
+                                        .text_color(color::DIM)
+                                        .child(line(("files-from", ix), from))
+                                })),
                         )
                         .child(
                             segmented(("choice", ix), &["둘 다 두기", "바꾸기"], replace)
-                                .of(name.clone())
+                                .of(of)
                                 .on_select(move |option, window, _| {
-                                    chosen.borrow_mut()[ix] = option == 1;
+                                    let mut picked = picked.borrow_mut();
+                                    picked[ix] = option == 1;
+                                    // Only one of a name can take its place.
+                                    if option == 1 {
+                                        let name = &rows[ix].0;
+                                        for (other, row) in rows.iter().enumerate() {
+                                            if other != ix && same_name(&row.0, name) {
+                                                picked[other] = false;
+                                            }
+                                        }
+                                    }
                                     window.refresh();
                                 }),
                         )
@@ -1089,16 +1276,16 @@ impl FilesPage {
                             .flex()
                             .flex_col()
                             .gap(size::CONTROL_GAP)
-                            .children(rows),
+                            .children(lines),
                     )
             })
             .action("넣기", BtnStyle::Primary, move |window, cx| {
                 let replaced = taken
-                    .names
+                    .choices
                     .iter()
-                    .zip(choices.borrow().iter())
+                    .zip(picked.borrow().iter())
                     .filter(|(_, replace)| **replace)
-                    .map(|(name, _)| name.clone())
+                    .filter_map(|(choice, _)| choice.source)
                     .collect();
                 apply(taken.clone(), replaced, window, cx);
                 true
@@ -1109,7 +1296,7 @@ impl FilesPage {
     fn replace_and_keep(
         &mut self,
         taken: Taken,
-        replaced: Vec<String>,
+        replaced: Vec<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1126,7 +1313,7 @@ impl FilesPage {
     fn check_and_replace(
         &mut self,
         taken: Taken,
-        replaced: Vec<String>,
+        replaced: Vec<usize>,
         worlds_too: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1144,18 +1331,22 @@ impl FilesPage {
                     return;
                 }
             };
-            if replaced.iter().any(|name| taken.differs(&now, name)) {
+            let names: Vec<String> = replaced
+                .iter()
+                .map(|&at| named(&taken.sources[at]))
+                .collect();
+            if names.iter().any(|name| taken.differs(&now, name)) {
+                let mut taken = taken;
+                taken.life = None;
                 page.copy_in(taken, vec![(None, OnConflict::Ask)], window, cx);
                 return;
             }
-            let worlds: Vec<&str> = replaced
+            let worlds: Vec<&str> = names
                 .iter()
                 .map(String::as_str)
                 .filter(|name| {
-                    let name = name.to_lowercase();
-                    now.iter().any(|entry| {
-                        entry.name.to_lowercase() == name && entry.guard == Guard::Confirm
-                    })
+                    now.iter()
+                        .any(|entry| same_name(&entry.name, name) && entry.guard == Guard::Confirm)
                 })
                 .collect();
             if worlds_too || worlds.is_empty() {
@@ -1181,7 +1372,7 @@ impl FilesPage {
     fn import_chosen(
         &mut self,
         taken: Taken,
-        replaced: &[String],
+        replaced: &[usize],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {

@@ -327,12 +327,16 @@ impl Run {
 
     /// Lets go of files over the list, as Explorer does.
     fn drop_files(&self, cx: &mut TestAppContext, names: &[&str]) {
-        let paths = ExternalPaths(
-            names
-                .iter()
-                .map(|name| PathBuf::from(format!(r"D:\받은 것\{name}")))
-                .collect(),
-        );
+        let paths: Vec<String> = names
+            .iter()
+            .map(|name| format!(r"D:\받은 것\{name}"))
+            .collect();
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        self.drop_paths(cx, &paths);
+    }
+
+    fn drop_paths(&self, cx: &mut TestAppContext, paths: &[&str]) {
+        let paths = ExternalPaths(paths.iter().map(PathBuf::from).collect());
         // Each is its own message of Windows, with frames in between.
         let position = self.step(cx, |window, cx| {
             let position = window.find_by_label("파일 목록").bounds().center();
@@ -1343,9 +1347,7 @@ fn reloading_keeps_the_text_until_the_new_one_is_there(cx: &mut TestAppContext) 
     let run = conflicted(cx);
     run.backend.hold_file_reads();
     run.click(cx, "새로 불러오기");
-    // No typing meanwhile, and no leaving.
-    run.edit(cx, "#typed\n");
-    assert!(run.editor(cx).starts_with("#mine\n"));
+    // No leaving meanwhile.
     run.click(cx, "현황");
     assert_eq!(run.page(cx), Page::Files);
     assert!(!run.shows(cx, ASKS));
@@ -1716,4 +1718,207 @@ fn who_waits_to_leave_hears_why_the_save_failed(cx: &mut TestAppContext) {
     run.answer(cx, "저장");
     assert_eq!(run.page(cx), Page::Overview);
     assert!(run.text_of("server.properties").starts_with("#1\n"));
+}
+
+// Round 2
+
+#[gpui_kit::test]
+fn what_is_changed_during_a_reload_is_not_exchanged(cx: &mut TestAppContext) {
+    let run = conflicted(cx);
+    run.backend.hold_file_reads();
+    run.click(cx, "새로 불러오기");
+    run.edit(cx, "#typed\n");
+    assert!(run.editor(cx).starts_with("#typed\n#mine\n"));
+    run.backend.release_file_reads();
+    cx.run_until_parked();
+    assert!(run.shows(cx, "그사이 글이 바뀌어 새로 불러오지 않았습니다"));
+    assert!(run.shows(cx, "다른 곳에서 이 파일이 바뀌었습니다"));
+    assert!(run.editor(cx).starts_with("#typed\n#mine\n"));
+
+    // Who waits to leave is asked.
+    run.backend.hold_file_reads();
+    run.click(cx, "새로 불러오기");
+    run.edit(cx, "#again\n");
+    run.click(cx, "현황");
+    run.backend.release_file_reads();
+    cx.run_until_parked();
+    assert_eq!(run.page(cx), Page::Files);
+    assert!(run.shows(cx, ASKS));
+    assert!(run.shows(cx, "그사이 글이 바뀌어 새로 불러오지 않았습니다"));
+}
+
+#[gpui_kit::test]
+fn a_reload_that_fails_keeps_the_undo_steps(cx: &mut TestAppContext) {
+    let run = conflicted(cx);
+    run.backend.hold_file_reads();
+    run.backend.put_data(OAK, "server.properties", 100);
+    run.click(cx, "새로 불러오기");
+    run.backend.release_file_reads();
+    cx.run_until_parked();
+    run.answer(cx, "닫기");
+    run.click(cx, EDITOR);
+    for _ in 0..3 {
+        run.press(cx, "ctrl-z");
+    }
+    assert!(run.editor(cx).starts_with("motd="));
+}
+
+#[gpui_kit::test]
+fn a_late_file_does_not_take_the_place_of_a_search_or_a_name(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.backend.hold_file_reads();
+    run.click(cx, "eula.txt");
+    run.click(cx, "이름으로 찾기");
+    run.backend.release_file_reads();
+    cx.run_until_parked();
+    assert!(run.has(cx, "찾기 닫기"));
+    assert!(!run.has(cx, "파일 닫기"));
+    run.press(cx, "escape");
+
+    run.backend.hold_file_reads();
+    run.click(cx, "eula.txt");
+    run.press(cx, "f2");
+    run.backend.release_file_reads();
+    cx.run_until_parked();
+    assert!(!run.has(cx, "파일 닫기"));
+}
+
+/// The files page with a question about `eula.txt`, which is dropped on it.
+fn asked_about_eula(cx: &mut TestAppContext) -> Run {
+    let run = files(cx);
+    run.drop_files(cx, &["eula.txt"]);
+    run
+}
+
+#[gpui_kit::test]
+fn a_later_try_to_replace_asks_anew_about_another_file(cx: &mut TestAppContext) {
+    let run = asked_about_eula(cx);
+    run.backend.hold_in_use(OAK, "eula.txt", 3);
+    run.answer(cx, "바꾸기");
+    run.backend
+        .put_file(OAK, "eula.txt", "eula=true\n# others\n");
+    run.later(cx, 2000);
+    assert_eq!(run.text_of("eula.txt"), "eula=true\n# others\n");
+    assert!(run.shows(cx, "eula.txt이(가) 이미 있습니다"));
+    run.answer(cx, "바꾸기");
+    run.later(cx, 2000);
+    assert_eq!(run.text_of("eula.txt"), "");
+}
+
+#[gpui_kit::test]
+fn a_server_that_starts_while_the_folder_is_looked_at_stops_the_try(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    run.backend.hold_in_use(OAK, "eula.txt", 3);
+    run.click(cx, "휴지통으로 보내기, eula.txt");
+    run.backend.hold_file_lists();
+    run.later(cx, 200);
+    run.set_state(cx, running());
+    run.backend.release_file_lists();
+    cx.run_until_parked();
+    run.later(cx, 2000);
+    assert!(run.there("eula.txt"));
+    assert!(run.shows(cx, "서버가 켜지거나 꺼져서 그만두었습니다"));
+    assert_eq!(run.changes().len(), 1);
+}
+
+#[gpui_kit::test]
+fn a_yes_to_a_world_is_not_used_after_the_server_started(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    run.click(cx, "이름 바꾸기, world");
+    run.press(cx, "ctrl-a");
+    run.type_text(cx, "old");
+    run.press(cx, "enter");
+    run.set_state(cx, running());
+    run.answer(cx, "이름 바꾸기");
+    assert!(run.changes().is_empty(), "{:?}", run.changes());
+    assert!(run.shows(cx, "서버가 켜지거나 꺼져서 그만두었습니다"));
+}
+
+#[gpui_kit::test]
+fn a_yes_to_a_world_is_not_used_on_something_else(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    run.click(cx, "휴지통으로 보내기, world");
+    run.backend.put_data(OAK, "world", 100);
+    run.answer(cx, "휴지통으로 보내기");
+    assert!(run.changes().is_empty(), "{:?}", run.changes());
+    assert!(run.shows(cx, "world이(가) 그사이 바뀌어 그만두었습니다"));
+}
+
+#[gpui_kit::test]
+fn a_yes_to_deleting_for_good_is_not_used_on_another_file(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.backend.refuse_bin(OAK, "eula.txt");
+    run.click(cx, "휴지통으로 보내기, eula.txt");
+    run.backend
+        .put_file(OAK, "eula.txt", "eula=true\n# another\n");
+    run.answer(cx, "완전히 지우기");
+    assert!(run.there("eula.txt"));
+    assert!(run.shows(cx, "eula.txt이(가) 그사이 바뀌어 그만두었습니다"));
+}
+
+// A card in the place of the page
+
+#[gpui_kit::test]
+fn nothing_is_read_behind_the_card_of_a_server_that_cannot_be_read(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.backend.break_server("lab", false);
+    run.model.update(cx, |model, cx| model.reload(cx));
+    cx.run_until_parked();
+    run.click(cx, "모드 실험실, 열 수 없음");
+    let read = run.lists();
+    run.later(cx, 6000);
+    assert_eq!(run.lists(), read, "the chosen server has no files page");
+    run.click(cx, "참나무 마을, 켜짐");
+    assert_eq!(run.lists(), read + 1);
+
+    // One that runs and can no longer be read has a card too.
+    run.backend.break_server(OAK, false);
+    run.model.update(cx, |model, cx| model.reload(cx));
+    cx.run_until_parked();
+    let read = run.lists();
+    run.later(cx, 6000);
+    assert_eq!(run.lists(), read);
+}
+
+// Two of one name
+
+const ONE: &str = r"D:\받은 것\하나\eula.txt";
+const TWO: &str = r"D:\받은 것\둘\eula.txt";
+
+fn replaced(run: &Run) -> Vec<PathBuf> {
+    run.backend
+        .imports(OAK)
+        .into_iter()
+        .filter(|(_, on_conflict)| *on_conflict == OnConflict::Replace)
+        .flat_map(|(sources, _)| sources)
+        .collect()
+}
+
+#[gpui_kit::test]
+fn two_files_of_one_name_are_each_a_choice(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.drop_paths(cx, &[ONE, TWO]);
+    assert!(run.shows(cx, "하나 폴더") && run.shows(cx, "둘 폴더"));
+    assert!(run.has(cx, "둘 다 두기, eula.txt, 하나 폴더"));
+    run.click(cx, "바꾸기, eula.txt, 둘 폴더");
+    run.answer(cx, "넣기");
+    assert_eq!(replaced(&run), [PathBuf::from(TWO)]);
+    assert!(run.there("eula (2).txt"));
+}
+
+#[gpui_kit::test]
+fn only_one_of_two_files_of_one_name_replaces(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.drop_paths(cx, &[ONE, TWO]);
+    run.click(cx, "바꾸기, eula.txt, 둘 폴더");
+    run.click(cx, "바꾸기, eula.txt, 하나 폴더");
+    run.answer(cx, "넣기");
+    assert_eq!(replaced(&run), [PathBuf::from(ONE)]);
+}
+
+#[gpui_kit::test]
+fn two_new_files_of_one_name_are_both_kept_without_a_question(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.drop_paths(cx, &[r"D:\하나\new.txt", r"D:\둘\new.txt"]);
+    assert!(run.there("new.txt") && run.there("new (2).txt"));
 }

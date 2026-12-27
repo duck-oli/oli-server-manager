@@ -19,15 +19,14 @@ use mcsm_core::{
     files::{RelPath, TextEncoding, TextFile, check_syntax},
 };
 use mcsm_ui::{
-    BtnStyle, button, card, dialog,
+    BtnStyle, button, card, dialog, toast,
     tokens::{StyledText as _, color, size, text},
 };
 
 use super::{FilesPage, Spot};
 use crate::{
-    app::Page,
     backend::FilesApi,
-    messages::{Notice, explain, kind_of},
+    messages::{Notice, explain, explain_edited_since, kind_of},
     pages::Left,
     shell::line,
 };
@@ -146,9 +145,9 @@ impl FilesPage {
         self.then(read, done, window, cx);
     }
 
-    /// Whether the page is in front and shows the folder of `spot`.
+    /// Whether the page is in its place and shows the folder of `spot`.
     pub(super) fn still_at(&self, spot: &Spot, cx: &App) -> bool {
-        self.model.read(cx).page() == Page::Files && self.shows(spot)
+        self.in_place(cx) && self.shows(spot)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -574,7 +573,9 @@ impl FilesPage {
         }
     }
 
-    /// Takes the file as it is on disk now. The text stays until that is here.
+    /// Takes the file as it is on disk now. The text stays until that is here,
+    /// and for good if it was changed meanwhile. The editor is left as it is:
+    /// made read-only, it would drop its undo steps.
     fn read_anew(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = self.open.as_mut().filter(|open| !open.busy()) else {
             return;
@@ -582,6 +583,7 @@ impl FilesPage {
         open.reading = true;
         let number = open.number;
         let (files, path, server) = (open.files.clone(), open.path.clone(), open.server.clone());
+        let asked_over = open.state.read(cx).value();
         let read = files.read_text(path.clone());
         self.tell_edited(cx);
         cx.notify();
@@ -594,28 +596,29 @@ impl FilesPage {
             };
             open.reading = false;
             let leaving = open.leaving.take();
-            match read {
-                Ok(file) => {
+            let edited = open.state.read(cx).value() != asked_over;
+            let why = match read {
+                Ok(file) if !edited => {
                     page.opening += 1;
                     page.show_text(page.opening, path, server, files, file, window, cx);
                     if let Some(leaving) = leaving {
                         leaving.then.run(true, window, cx);
                     }
+                    return;
                 }
+                Ok(_) => explain_edited_since(),
                 Err(error) => {
                     tracing::warn!(kind = kind_of(&error), "cannot read a file anew");
-                    page.tell_edited(cx);
-                    cx.notify();
-                    match leaving {
-                        Some(leaving) => {
-                            page.question(leaving.then, Some(explain(&error)), window, cx);
-                        }
-                        None => {
-                            let why = vec![explain(&error)];
-                            page.fail("새로 불러오지 못했습니다", why, window, cx);
-                        }
-                    }
+                    explain(&error)
                 }
+            };
+            page.tell_edited(cx);
+            cx.notify();
+            match leaving {
+                Some(leaving) => page.question(leaving.then, Some(why), window, cx),
+                // The text is the user's own doing: a word is enough.
+                None if edited => toast(why.what).show(window, cx),
+                None => page.fail("새로 불러오지 못했습니다", vec![why], window, cx),
             }
         };
         self.then(read, done, window, cx);
@@ -627,7 +630,7 @@ impl FilesPage {
         };
         let value = open.state.read(cx).value().to_string();
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(value));
-        mcsm_ui::toast("내용을 복사했습니다").show(window, cx);
+        toast("내용을 복사했습니다").show(window, cx);
     }
 
     fn on_editor_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -744,9 +747,6 @@ impl FilesPage {
                         Editor::new(&open.state)
                             .appearance(false)
                             .bordered(false)
-                            // What is typed while the file is read anew would
-                            // be lost.
-                            .readonly(open.reading)
                             .h(relative(1.))
                             .aria_label("파일 내용")
                             .text(text::CONSOLE),

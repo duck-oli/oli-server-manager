@@ -64,6 +64,8 @@ struct Tree {
     /// What the file the server is started with is called.
     launch: String,
     calls: Vec<FileCall>,
+    /// What each import was given.
+    imports: Vec<(Vec<PathBuf>, OnConflict)>,
     bin: HashMap<u64, Taken>,
     moved: u64,
     /// The bin refused these.
@@ -489,6 +491,7 @@ impl FilesApi for DemoFiles {
             .collect();
         let call = FileCall::Import(names.clone(), into.as_str().into(), on_conflict);
         self.with(call, |tree, running| {
+            tree.imports.push((sources, on_conflict));
             let refused = names.iter().any(|name| tree.no_import.contains(name));
             if refused && on_conflict != OnConflict::Ask {
                 return Err(Error::Io {
@@ -512,6 +515,7 @@ impl FilesApi for DemoFiles {
                         OnConflict::Replace if twin => return Err(Error::Exists { name }),
                         OnConflict::Replace => {
                             unlocked(guard(&tree.launch, running, at.as_str()), &name)?;
+                            tree.in_use(at.as_str())?;
                         }
                         OnConflict::KeepBoth => name = tree.free_name(&into, &name),
                     }
@@ -667,7 +671,13 @@ impl DemoBackend {
         self.tree(id, |tree| tree.calls.clone())
     }
 
-    /// The next `times` renames and removals of this meet another program.
+    /// The sources of every import, and what was to happen with taken names.
+    pub fn imports(&self, id: &str) -> Vec<(Vec<PathBuf>, OnConflict)> {
+        self.tree(id, |tree| tree.imports.clone())
+    }
+
+    /// The next `times` renames, removals and replacements of this meet another
+    /// program.
     pub fn hold_in_use(&self, id: &str, path: &str, times: u32) {
         self.tree(id, |tree| tree.busy.insert(path.to_string(), times));
     }

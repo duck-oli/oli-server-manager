@@ -474,6 +474,14 @@ pub(crate) fn explain_run_since() -> Notice {
     )
 }
 
+/// A file was not read anew, for its text was changed while it was read.
+pub(crate) fn explain_edited_since() -> Notice {
+    Notice::new(
+        "그사이 글이 바뀌어 새로 불러오지 않았습니다.",
+        "다시 눌러 주세요.",
+    )
+}
+
 /// What of an import is in the folder, and what is not.
 pub(crate) fn explain_half_import(added: &[String], missed: &[String]) -> Notice {
     Notice::new(

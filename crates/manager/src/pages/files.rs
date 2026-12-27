@@ -17,14 +17,14 @@ use gpui_kit::{
 };
 use mcsm_core::{
     files::{FileEntry, RelPath},
-    run::RunState,
+    run::{RunSnapshot, RunState},
 };
 use mcsm_ui::{
     BtnStyle, IconName, InputState, Surface, ToastId, breadcrumb, button, card, close_toast,
     focus_mark, icon_button, text_input, toast,
     tokens::{color, radius, size},
 };
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 
 use crate::{
     app::{AppModel, Page},
@@ -187,16 +187,24 @@ impl FilesPage {
         page
     }
 
+    /// Whether the shell shows this page: not another one, nor something else
+    /// in its place, such as the card of a server that cannot be read.
+    fn in_place(&self, cx: &App) -> bool {
+        let model = self.model.read(cx);
+        let readable = model
+            .selected()
+            .is_some_and(|item| item.view().is_some() && item.unread().is_none());
+        model.page() == Page::Files && !model.quitting() && readable
+    }
+
     /// Whether the user can see this page.
     fn front(&self, window: &Window, cx: &App) -> bool {
-        let model = self.model.read(cx);
-        model.page() == Page::Files && !model.quitting() && window.is_visible()
+        self.in_place(cx) && window.is_visible()
     }
 
     /// Takes over what became of the chosen server.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let model = self.model.read(cx);
-        let model_page = model.page();
         let selected = model.selected().filter(|item| item.view().is_some());
         let id = selected.map(|item| item.id.clone());
         let running = selected.and_then(|item| item.view()).is_some_and(|view| {
@@ -204,8 +212,9 @@ impl FilesPage {
         });
         let front = self.front(window, cx);
         let chosen = self.selected_server(cx);
-        // A file that was asked for does not open over another page.
-        if model_page != Page::Files {
+        // A file that was asked for does not open over another page, or what
+        // stands in the place of this one.
+        if !self.in_place(cx) {
             self.opening += 1;
         }
         if chosen != self.chosen_server {
@@ -540,11 +549,9 @@ impl FilesPage {
         turn
     }
 
-    fn life(&self, server: &str, cx: &App) -> Life {
-        let state = self.model.read(cx).backend().state(server);
-        let now = state.borrow();
-        let off = matches!(now.state, RunState::Stopped | RunState::Crashed { .. });
-        (off, now.run)
+    /// The state of `server` as it is at any time from now on.
+    fn state_of(&self, server: &str, cx: &App) -> watch::Receiver<RunSnapshot> {
+        self.model.read(cx).backend().state(server)
     }
 
     fn selected_server(&self, cx: &App) -> Option<String> {
@@ -573,6 +580,8 @@ impl FilesPage {
             return;
         }
         self.rename = None;
+        // A file still being read for the editor does not open over the hits.
+        self.opening += 1;
         self.selection = Selection::default();
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("이름으로 찾기"));
         let heard = cx.subscribe_in(&input, window, |page, _, event, window, cx| match event {
