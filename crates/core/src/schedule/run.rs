@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::{LATE, Schedules, Told};
+use super::{Clock, LATE, Schedules, Told};
 use crate::Error;
 use crate::backup::{Auto, Cause};
 use crate::plans::{AUTO_BACKUP, LastRun, Power, RunResult, Schedule, Step, When};
@@ -404,24 +404,45 @@ impl Schedules {
                 }
                 // Messages to the server go on while it waits, and a restart
                 // leaves it on until then.
+                let before = state.borrow().last_run;
                 let starts = turn.resting(self.start_turn());
-                let starts = run.unless_stopped(starts).await?;
-                let start = async {
-                    // Much can have been changed while it waited.
-                    let now = self.look(run, index, state, seen).await?.state;
-                    match action {
-                        Power::Restart if matches!(now, RunState::Left { .. }) => {
-                            return Err(ended_by(index, &Error::RunsElsewhere(id.clone())));
-                        }
-                        Power::Restart if !now.is_off() => {
-                            self.turn_off(run, index, true).await?;
-                        }
-                        Power::Restart => {}
-                        _ => self.settle(run, state).await?,
+                let waited = async {
+                    tokio::select! {
+                        biased;
+                        () = until(state, is_on), if action == Power::Start => None,
+                        starts = starts => Some(starts),
                     }
-                    self.turn_on(run, index, state).await
                 };
-                self.within_turn(starts, start).await
+                let Some(starts) = run.unless_stopped(waited).await? else {
+                    // Someone else started it, so it is done.
+                    return self.is_wanted(run, index).await;
+                };
+                let lease = self.lease(starts, id);
+                // Much can have been changed while it waited.
+                let now = self.look(run, index, state, seen).await?;
+                let _lease = match action {
+                    Power::Restart if matches!(now.state, RunState::Left { .. }) => {
+                        return Err(ended_by(index, &Error::RunsElsewhere(id.clone())));
+                    }
+                    Power::Restart if !now.state.is_off() => {
+                        self.turn_off(run, index, true).await?;
+                        match lease.is_over() {
+                            // It stopped for so long that others start by now.
+                            true => {
+                                let starts = run.unless_stopped(self.start_turn()).await?;
+                                self.lease(starts, id)
+                            }
+                            false => lease,
+                        }
+                    }
+                    // It was on meanwhile, and whoever ended that did not want
+                    // it to run.
+                    Power::Start if now.last_run != before => {
+                        return self.is_wanted(run, index).await;
+                    }
+                    _ => lease,
+                };
+                self.turn_on(run, index, state).await
             }
         }
     }
@@ -468,25 +489,33 @@ impl Schedules {
         }
     }
 
-    /// Lets this much time go by on the clock and tells how much more it was. A
-    /// clock that is set back makes it no longer. `show` is told when it is over.
     pub(super) async fn pass(&self, length: Duration, show: impl Fn(SystemTime)) -> Duration {
-        let mut last = self.clock.now();
-        let mut until = last + length;
-        show(until);
-        loop {
-            let now = self.clock.now();
-            if let Ok(back) = last.duration_since(now)
-                && !back.is_zero()
-            {
-                until -= back;
-                show(until);
-            }
-            last = now;
-            match until.duration_since(now) {
-                Ok(left) if !left.is_zero() => tokio::time::sleep(nap(left)).await,
-                _ => return now.duration_since(until).unwrap_or_default(),
-            }
+        pass(&*self.clock, length, show).await
+    }
+}
+
+/// Lets this much time go by on the clock and tells how much more it was. A
+/// clock that is set back makes it no longer. `show` is told when it is over.
+pub(super) async fn pass(
+    clock: &dyn Clock,
+    length: Duration,
+    show: impl Fn(SystemTime),
+) -> Duration {
+    let mut last = clock.now();
+    let mut until = last + length;
+    show(until);
+    loop {
+        let now = clock.now();
+        if let Ok(back) = last.duration_since(now)
+            && !back.is_zero()
+        {
+            until -= back;
+            show(until);
+        }
+        last = now;
+        match until.duration_since(now) {
+            Ok(left) if !left.is_zero() => tokio::time::sleep(nap(left)).await,
+            _ => return now.duration_since(until).unwrap_or_default(),
         }
     }
 }

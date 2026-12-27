@@ -87,7 +87,8 @@ impl Schedules {
         if !self.wants_revival() {
             return None;
         }
-        match self.within_turn(starts, self.hands.start(id)).await {
+        let _lease = self.lease(starts, id);
+        match self.hands.start(id).await {
             // It can crash again before anyone looks.
             Ok(()) => state.borrow().last_run,
             Err(error) => {

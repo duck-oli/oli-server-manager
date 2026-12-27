@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use tokio::sync::{Notify, OwnedMutexGuard, broadcast, watch};
+use tokio::sync::{Notify, OwnedMutexGuard, broadcast, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -24,11 +24,11 @@ use crate::backup::{Auto, Cause};
 use crate::plans::{
     AUTO_BACKUP, BadSchedule, LastRun, PlanStore, Plans, Power, RunResult, Schedule, Step,
 };
-use crate::run::{RunSnapshot, StartError};
+use crate::run::{RunSnapshot, RunState, StartError};
 use crate::store::AppSettings;
 use crate::{Error, Result};
 
-use run::{Kind, Lane, Run, is_on, kind_of, nap};
+use run::{Kind, Lane, Run, is_on, kind_of, nap, pass};
 pub use when::{Clock, Local, WindowsClock, next};
 
 /// What is later than this is not done any more.
@@ -168,6 +168,18 @@ impl Planned {
 }
 
 type StartTurn = OwnedMutexGuard<()>;
+
+/// The turn of the one who starts a server. Dropped, it lets the next server go
+/// once this one is not starting any more.
+struct Lease(oneshot::Sender<()>);
+
+impl Lease {
+    /// Whether the others wait no more: what is started now is started with
+    /// theirs.
+    fn is_over(&self) -> bool {
+        self.0.is_closed()
+    }
+}
 
 struct Active {
     number: u64,
@@ -517,18 +529,35 @@ impl Schedules {
         self.starts.clone().lock_owned().await
     }
 
-    /// Does `work` and keeps the turn until it is over, but no longer than
-    /// `START_TURN`: a server that is not ready by then goes on starting, and
-    /// only the others wait no more.
-    async fn within_turn<T>(&self, turn: StartTurn, work: impl Future<Output = T>) -> T {
-        let mut work = std::pin::pin!(work);
-        tokio::select! {
-            biased;
-            done = &mut work => return done,
-            _ = self.pass(START_TURN, |_| {}) => {}
-        }
-        drop(turn);
-        work.await
+    /// Gives the turn to the one who starts this server now, for `START_TURN`
+    /// at most: a server that is not ready by then goes on starting, and only
+    /// the others wait no more.
+    fn lease(&self, turn: StartTurn, id: &str) -> Lease {
+        let (lease, dropped) = oneshot::channel::<()>();
+        let clock = self.clock.clone();
+        let mut state = self.hands.state(id);
+        // Not with the one who starts: a server that it launched and then let
+        // go of is still starting.
+        tokio::spawn(async move {
+            let _turn = turn;
+            let settled = async {
+                let _ = dropped.await;
+                let is_starting =
+                    |now: &RunSnapshot| matches!(now.state, RunState::Starting { .. });
+                if is_starting(&state.borrow()) {
+                    let is_settled = |now: &RunSnapshot| {
+                        matches!(now.state, RunState::Running { .. }) || now.state.is_off()
+                    };
+                    // Without a sender it stays as it is.
+                    let _ = state.wait_for(is_settled).await;
+                }
+            };
+            tokio::select! {
+                () = settled => {}
+                _ = pass(&*clock, START_TURN, |_| {}) => {}
+            }
+        });
+        Lease(lease)
     }
 
     fn sleeps(&self) -> u64 {
