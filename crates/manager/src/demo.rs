@@ -25,7 +25,7 @@ use mcsm_core::{
     net_agent::NetState,
     ping::Players,
     provider::{Build, GameVersion},
-    run::{ConsoleLine, Level, Orphan, RunState, StartError},
+    run::{ConsoleLine, Level, Orphan, RunSnapshot, RunState, StartError},
     store::{AppSettings, CloseBehavior},
 };
 use tokio::sync::{broadcast, oneshot, watch};
@@ -68,7 +68,7 @@ struct DemoServer {
     config: ServerConfig,
     /// `Some(missing)` for one that cannot be read.
     broken: Option<bool>,
-    state: watch::Sender<RunState>,
+    state: watch::Sender<RunSnapshot>,
     /// The number of the run it has, and how many it has had.
     run: Option<u64>,
     runs: u64,
@@ -199,7 +199,7 @@ impl DemoBackend {
         self.lock().servers.push(DemoServer {
             config,
             broken: None,
-            state: watch::Sender::new(RunState::Stopped),
+            state: watch::Sender::new(RunSnapshot::STOPPED),
             run: None,
             runs: 0,
             overview: watch::Sender::new(Overview::default()),
@@ -218,12 +218,18 @@ impl DemoBackend {
     }
 
     pub fn set_state(&self, id: &str, state: RunState) {
-        if matches!(state, RunState::Stopped | RunState::Crashed { .. }) {
-            self.with_server_mut(id, |server| server.run = None);
-        } else if self.run_of(id).is_none() {
-            self.begin_run(id);
-        }
-        self.with_server_mut(id, |server| server.state.send_replace(state));
+        self.with_server_mut(id, |server| {
+            if matches!(state, RunState::Stopped | RunState::Crashed { .. }) {
+                server.run = None;
+            } else if server.run.is_none() {
+                server.runs += 1;
+                server.run = Some(server.runs);
+            }
+            server.state.send_replace(RunSnapshot {
+                state,
+                run: server.run,
+            });
+        });
     }
 
     /// The server has another process, of which no state has told yet.
@@ -422,7 +428,9 @@ impl DemoBackend {
                 return Err(Error::UnknownServer(id));
             };
             let _ = state
-                .wait_for(|s| matches!(s, RunState::Stopped | RunState::Crashed { .. }))
+                .wait_for(|snapshot| {
+                    matches!(snapshot.state, RunState::Stopped | RunState::Crashed { .. })
+                })
                 .await;
             Ok(())
         })
@@ -785,9 +793,9 @@ impl Backend for DemoBackend {
         })
     }
 
-    fn state(&self, id: &str) -> watch::Receiver<RunState> {
+    fn state(&self, id: &str) -> watch::Receiver<RunSnapshot> {
         self.with_server_mut(id, |server| server.state.subscribe())
-            .unwrap_or_else(|| watch::channel(RunState::Stopped).1)
+            .unwrap_or_else(|| watch::channel(RunSnapshot::STOPPED).1)
     }
 
     fn overview(&self, id: &str) -> Fut<watch::Receiver<Overview>> {
@@ -851,16 +859,12 @@ impl Backend for DemoBackend {
         ready(Ok(()))
     }
 
-    fn run_of(&self, id: &str) -> Option<u64> {
-        self.with_server_mut(id, |server| server.run).flatten()
-    }
-
     fn send(&self, id: &str, run: Option<u64>, command: &str) -> Fut<Result<()>> {
         self.call(Call::Send(id.to_string(), command.to_string()));
         if let Some(error) = self.lock().send_error.take() {
             return ready(Err(error));
         }
-        if run.is_none() || run != self.run_of(id) {
+        if run.is_none() || run != self.with_server_mut(id, |server| server.run).flatten() {
             return ready(Err(Error::NotRunning(id.to_string())));
         }
         if let Some(waiting) = &mut self.lock().held_sends {

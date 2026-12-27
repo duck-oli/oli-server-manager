@@ -36,7 +36,7 @@ use mcsm_core::{
     model::{ArclightLoader, LaunchSpec, Server, ServerConfig, ServerKind},
     paths::Paths,
     provider::{Build, GameVersion},
-    run::{ConsoleLine, Orphan, RunState, StartError, Supervisor},
+    run::{ConsoleLine, Orphan, RunSnapshot, RunState, StartError, Supervisor},
     store::{AppSettings, Listed, Store},
 };
 use tokio::{
@@ -111,7 +111,7 @@ pub trait Backend: 'static {
     fn save_settings(&self, settings: AppSettings) -> Fut<Result<()>>;
 
     /// What `borrow` gives must be copied and let go at once.
-    fn state(&self, id: &str) -> watch::Receiver<RunState>;
+    fn state(&self, id: &str) -> watch::Receiver<RunSnapshot>;
     /// A server is looked at as long as someone keeps the receiver.
     fn overview(&self, id: &str) -> Fut<watch::Receiver<Overview>>;
     fn console(&self, id: &str) -> (Vec<ConsoleLine>, broadcast::Receiver<ConsoleLine>);
@@ -127,9 +127,6 @@ pub trait Backend: 'static {
     /// Ends a server only if it is still stopping since `since`. Only ever on
     /// the user's own word: the world can be damaged.
     fn kill_stopping(&self, id: &str, since: SystemTime) -> Fut<Result<()>>;
-    /// The number of the run a server has, as `Overview::run` names it. `None`
-    /// if it has no process. Returns at once.
-    fn run_of(&self, id: &str) -> Option<u64>;
     /// Types a line into the console of the run `run`, and of no other.
     fn send(&self, id: &str, run: Option<u64>, command: &str) -> Fut<Result<()>>;
     /// Tells all servers to stop and waits, at most for `limit`. None is ended.
@@ -372,7 +369,7 @@ impl CoreBackend {
     }
 
     fn live(supervisor: &Supervisor, id: &str) -> bool {
-        let state = supervisor.state(id).borrow().clone();
+        let state = supervisor.state(id).borrow().state.clone();
         !matches!(state, RunState::Stopped | RunState::Crashed { .. })
     }
 
@@ -426,7 +423,7 @@ impl Backend for CoreBackend {
         result(&self.runtime, move || store.save_settings(&settings))
     }
 
-    fn state(&self, id: &str) -> watch::Receiver<RunState> {
+    fn state(&self, id: &str) -> watch::Receiver<RunSnapshot> {
         self.supervisor.state(id)
     }
 
@@ -475,10 +472,6 @@ impl Backend for CoreBackend {
     fn kill_stopping(&self, id: &str, since: SystemTime) -> Fut<Result<()>> {
         let (supervisor, id) = (self.supervisor.clone(), id.to_string());
         result(&self.runtime, move || supervisor.kill_stopping(&id, since))
-    }
-
-    fn run_of(&self, id: &str) -> Option<u64> {
-        self.supervisor.run_of(id)
     }
 
     fn send(&self, id: &str, run: Option<u64>, command: &str) -> Fut<Result<()>> {
@@ -947,7 +940,7 @@ mod tests {
                     matches!(result, Err(StartError::Other(Error::Cancelled))),
                     "{how}, {asked}: {result:?}"
                 );
-                assert_eq!(*backend.state("a").borrow(), RunState::Stopped);
+                assert_eq!(backend.state("a").borrow().state, RunState::Stopped);
             }
         }
         // A start that is asked for after a stop goes on, and finds that there

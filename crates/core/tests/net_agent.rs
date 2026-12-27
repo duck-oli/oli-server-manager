@@ -467,7 +467,7 @@ async fn a_server_that_hangs_is_ended_before_its_folders_go() {
     let dir = world.dir.path().to_path_buf();
     world.do_not_tell();
     drop(world);
-    let state = state.borrow().clone();
+    let state = state.borrow().state.clone();
     assert!(!matches!(state, RunState::Running { .. }), "{state:?}");
     assert!(!dir.exists());
 }

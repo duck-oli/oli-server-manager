@@ -292,9 +292,11 @@ mod tests {
             .args(["file", "setCaseSensitiveInfo"])
             .arg(&base)
             .arg("enable")
-            .output()
-            .unwrap();
-        assert!(told.status.success(), "no case-sensitive folder: {told:?}");
+            .output();
+        if !told.as_ref().is_ok_and(|output| output.status.success()) {
+            eprintln!("skipping case-only junction test: cannot enable case sensitivity: {told:?}");
+            return;
+        }
         std::fs::create_dir_all(base.join("A").join("server").join("logs")).unwrap();
         junction(&base.join("a"), &base.join("A"));
 

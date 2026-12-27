@@ -173,12 +173,6 @@ impl Meter {
         number
     }
 
-    /// The number of the run there is.
-    pub(super) fn run(&self) -> Option<u64> {
-        let state = self.lock();
-        state.run.as_ref().map(|run| run.number)
-    }
-
     /// The process has ended.
     pub(super) fn end(&self, process: &Arc<Process>, crashed: bool) {
         let mut state = self.lock();

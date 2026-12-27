@@ -21,8 +21,8 @@ use mcsm_core::metrics::{FolderSize, MarkKind, Overview};
 use mcsm_core::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
 use mcsm_core::run::{
-    ConsoleLine, Level, Options, Orphan, Problem, RunState, StartError, Step, Supervisor,
-    command_line, split_args,
+    ConsoleLine, Level, Options, Orphan, Problem, RunSnapshot, RunState, StartError, Step,
+    Supervisor, command_line, split_args,
 };
 use mcsm_core::store::{Listed, Store};
 use mcsm_core::{CoreCtx, Error, Result};
@@ -212,7 +212,7 @@ impl World {
     }
 
     fn now(&self, id: &str) -> RunState {
-        self.supervisor.state(id).borrow().clone()
+        self.supervisor.state(id).borrow().state.clone()
     }
 
     async fn problems(&self, id: &str) -> Vec<Problem> {
@@ -350,12 +350,12 @@ fn config(id: &str, jvm_args: &str) -> ServerConfig {
 }
 
 async fn until(
-    state: &mut watch::Receiver<RunState>,
-    done: impl FnMut(&RunState) -> bool,
+    state: &mut watch::Receiver<RunSnapshot>,
+    mut done: impl FnMut(&RunState) -> bool,
 ) -> RunState {
     let last = state.clone();
-    match tokio::time::timeout(PATIENCE, state.wait_for(done)).await {
-        Ok(found) => found.unwrap().clone(),
+    match tokio::time::timeout(PATIENCE, state.wait_for(|snapshot| done(&snapshot.state))).await {
+        Ok(found) => found.unwrap().state.clone(),
         Err(_) => panic!("still {:?}", *last.borrow()),
     }
 }
@@ -2098,19 +2098,82 @@ async fn where_a_server_listens_is_that_of_the_run_or_of_the_next_start() {
     ));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_state_watch_keeps_each_live_state_with_its_run_number() {
+    let world = World::new().await;
+    let dir = world.add("a", "--ready-when ready --stop-when stop");
+    let mut watch = world.supervisor.state("a");
+    assert_eq!(watch.borrow().run, None);
+    world.start("a").await.unwrap();
+
+    for run in 1..=4 {
+        let starting = watch.borrow_and_update().clone();
+        assert!(matches!(starting.state, RunState::Starting { .. }));
+        assert_eq!(starting.run, Some(run));
+
+        std::fs::write(dir.join("ready"), "").unwrap();
+        let running = tokio::time::timeout(
+            PATIENCE,
+            watch.wait_for(|snapshot| matches!(snapshot.state, RunState::Running { .. })),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .clone();
+        assert_eq!(running.run, Some(run));
+        std::fs::remove_file(dir.join("ready")).unwrap();
+
+        world.supervisor.send("a", "stop").unwrap();
+        let stopping = watch.borrow_and_update().clone();
+        assert!(matches!(stopping.state, RunState::Stopping { .. }));
+        assert_eq!(stopping.run, Some(run));
+        std::fs::write(dir.join("stop"), "").unwrap();
+        if run < 4 {
+            let supervisor = world.supervisor.clone();
+            let restart = tokio::spawn(async move { supervisor.restart("a").await });
+            tokio::time::timeout(
+                PATIENCE,
+                watch.wait_for(|snapshot| {
+                    match snapshot.state {
+                        RunState::Stopping { .. } => assert_eq!(snapshot.run, Some(run)),
+                        RunState::Stopped => assert_eq!(snapshot.run, None),
+                        RunState::Starting { .. } => {
+                            assert_eq!(snapshot.run, Some(run + 1));
+                            return true;
+                        }
+                        _ => panic!("unexpected state during restart: {snapshot:?}"),
+                    }
+                    false
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            restart.await.unwrap().unwrap();
+            std::fs::remove_file(dir.join("stop")).unwrap();
+        }
+    }
+
+    world.supervisor.stop("a").await.unwrap();
+    let stopped = watch.borrow_and_update().clone();
+    assert_eq!(stopped.state, RunState::Stopped);
+    assert_eq!(stopped.run, None);
+}
+
 #[tokio::test]
 async fn a_command_for_a_run_that_is_over_never_reaches_the_next() {
     let world = World::new().await;
     world.add("a", "");
-    assert_eq!(world.supervisor.run_of("a"), None);
+    let state = world.supervisor.state("a");
+    assert_eq!(state.borrow().run, None);
 
     world.start("a").await.unwrap();
-    let first = world.supervisor.run_of("a").unwrap();
+    let first = state.borrow().run.unwrap();
     world
         .until("a", |state| matches!(state, RunState::Running { .. }))
         .await;
     // It is the same run from the start to the end.
-    assert_eq!(world.supervisor.run_of("a"), Some(first));
+    assert_eq!(state.borrow().run, Some(first));
     world
         .seen("a", |overview| overview.run == Some(first))
         .await;
@@ -2120,7 +2183,7 @@ async fn a_command_for_a_run_that_is_over_never_reaches_the_next() {
     world
         .until("a", |state| matches!(state, RunState::Running { .. }))
         .await;
-    let second = world.supervisor.run_of("a").unwrap();
+    let second = state.borrow().run.unwrap();
     assert!(second > first);
     assert!(matches!(
         world.supervisor.send_to("a", first, "echo late"),
@@ -2138,7 +2201,7 @@ async fn a_command_for_a_run_that_is_over_never_reaches_the_next() {
         .await;
 
     world.supervisor.stop("a").await.unwrap();
-    assert_eq!(world.supervisor.run_of("a"), None);
+    assert_eq!(state.borrow().run, None);
     world.seen("a", |overview| overview.run.is_none()).await;
     assert!(matches!(
         world.supervisor.send_to("a", second, "echo late"),

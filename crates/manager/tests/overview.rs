@@ -543,10 +543,6 @@ fn a_refused_command_stays_with_its_reason(cx: &mut TestAppContext) {
             Error::ConsoleClosed("a".into()),
             "서버가 더 이상 명령을 받지 않습니다. 끄기를 다시 누르고, 그래도 안 되면 강제로 끄세요.",
         ),
-        (
-            Error::NotRunning("a".into()),
-            "서버가 꺼져 있습니다. 서버를 켠 뒤 다시 시도하세요.",
-        ),
     ];
     let run = mockup(cx);
     run.click(cx, INPUT);
@@ -944,20 +940,22 @@ fn a_command_and_its_refusal_belong_to_the_server(cx: &mut TestAppContext) {
     assert_eq!(run.sent(), ["one", "two"]);
 
     // The answers come the other way round.
-    let not_running = Error::NotRunning("a".into());
-    run.backend.answer_send(LAB, Err(not_running));
+    let closed = Error::ConsoleClosed("a".into());
+    let console_closed =
+        "서버가 더 이상 명령을 받지 않습니다. 끄기를 다시 누르고, 그래도 안 되면 강제로 끄세요.";
+    run.backend.answer_send(LAB, Err(closed));
     cx.run_until_parked();
     assert_eq!(run.value(cx), "two");
-    assert!(run.shows(cx, NOT_RUNNING));
+    assert!(run.shows(cx, console_closed));
     let not_read = Error::CommandsWaiting("a".into());
     run.backend.answer_send(OAK, Err(not_read));
     cx.run_until_parked();
     assert_eq!(run.value(cx), "two");
-    assert!(run.shows(cx, NOT_RUNNING) && !run.shows(cx, NOT_READ));
+    assert!(run.shows(cx, console_closed) && !run.shows(cx, NOT_READ));
 
     run.click(cx, "참나무 마을, 켜짐");
     assert_eq!(run.value(cx), "one");
-    assert!(run.shows(cx, NOT_READ) && !run.shows(cx, NOT_RUNNING));
+    assert!(run.shows(cx, NOT_READ) && !run.shows(cx, console_closed));
 
     run.open_page(cx, Page::Performance);
     run.open_page(cx, Page::Overview);
@@ -1166,6 +1164,8 @@ fn readings_of_a_run_that_ended_while_starting_are_not_shown(cx: &mut TestAppCon
 fn readings_that_come_before_the_state_of_their_run_wait_for_it(cx: &mut TestAppContext) {
     let run = mockup(cx);
     let overview = run.overview(cx, OAK);
+    // An update from the old run is waiting when readings from the new run arrive.
+    run.backend.set_state(OAK, running());
     run.backend.begin_run(OAK);
     run.set_overview(cx, OAK, overview);
     assert!(
@@ -1173,6 +1173,19 @@ fn readings_that_come_before_the_state_of_their_run_wait_for_it(cx: &mut TestApp
         "of another run"
     );
     run.set_state(cx, OAK, running());
+    assert!(run.has(cx, "23%") && run.has(cx, "민들레"));
+}
+
+#[gpui_kit::test]
+fn a_new_state_waits_for_readings_from_its_own_run(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let overview = run.overview(cx, OAK);
+    run.backend.begin_run(OAK);
+    run.set_state(cx, OAK, running());
+    assert!(!run.has(cx, "23%") && !run.has(cx, "민들레"));
+    assert!(run.has(cx, "CPU 최근 1시간, 지금 —, 최고 92%"));
+
+    run.set_overview(cx, OAK, overview);
     assert!(run.has(cx, "23%") && run.has(cx, "민들레"));
 }
 
@@ -1195,6 +1208,25 @@ fn a_command_goes_to_the_run_it_was_typed_for(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_not_running_refusal_gives_back_the_text_before_the_exit_state_arrives(
+    cx: &mut TestAppContext,
+) {
+    let run = mockup(cx);
+    run.backend.hold_sends();
+    run.click(cx, INPUT);
+    run.type_text(cx, "one");
+    run.press(cx, "enter");
+
+    // The backend knows the process has exited before the watch reports it.
+    run.backend
+        .answer_send(OAK, Err(Error::NotRunning("a".into())));
+    cx.run_until_parked();
+    assert_eq!(run.value(cx), "one");
+    assert!(!run.shows(cx, NOT_RUNNING));
+    assert!(!run.shows(cx, NOT_READ));
+}
+
+#[gpui_kit::test]
 fn a_refusal_about_an_earlier_run_only_gives_the_field_back(cx: &mut TestAppContext) {
     let run = mockup(cx);
     run.backend.hold_sends();
@@ -1212,14 +1244,14 @@ fn a_refusal_about_an_earlier_run_only_gives_the_field_back(cx: &mut TestAppCont
     run.set_state(cx, OAK, running());
     assert!(!run.shows(cx, NOT_READ));
 
-    // Refused after a restart that the page has not heard of yet.
+    // Refused after a restart whose state the page has not applied yet.
     run.click(cx, INPUT);
     run.press(cx, "enter");
     run.backend.begin_run(OAK);
+    run.backend.set_state(OAK, running());
     run.backend.answer_send(OAK, Err(not_read()));
     cx.run_until_parked();
     assert!(!run.shows(cx, NOT_READ));
-    run.set_state(cx, OAK, running());
 
     // Accepted by the run before: it was sent, whatever became of the run.
     run.press(cx, "enter");

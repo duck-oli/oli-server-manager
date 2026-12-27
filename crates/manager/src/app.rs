@@ -24,7 +24,7 @@ use mcsm_core::{
     model::ServerConfig,
     net_agent::NetState,
     ping::Players,
-    run::{ConsoleLine, Orphan, Problem, RunState, StartError},
+    run::{ConsoleLine, Orphan, Problem, RunSnapshot, RunState, StartError},
     store::{AppSettings, CloseBehavior},
 };
 use mcsm_ui::{Dot, tokens::size as sizes, window_options};
@@ -612,12 +612,17 @@ impl AppModel {
                 tracing::warn!(server = %of, kind = kind_of(error), "a command was not taken");
             }
             let _ = this.update(cx, |model, cx| {
-                // Asked now: the page may not have heard of the end yet.
-                let over = model.backend.run_of(&of) != run;
+                let give_back = match &answer {
+                    // The process can have exited before its final state is published.
+                    Err(Error::NotRunning(_)) => true,
+                    // The page may still be showing the run that was just replaced.
+                    Err(_) => model.backend.state(&of).borrow().run != run,
+                    Ok(()) => false,
+                };
                 let line = model.command_line_mut(&of);
                 match answer {
                     // Why a run that is over refused says nothing of the next one.
-                    Err(_) if over => line.given_back(),
+                    Err(_) if give_back => line.given_back(),
                     // What was accepted was sent, also if its run is over by now:
                     // left in the field, a `stop` would go to the next one.
                     answer => line.answered(answer.map_err(|error| explain_command(&error))),
@@ -1181,16 +1186,15 @@ impl AppModel {
         cx: &mut Context<Self>,
     ) -> ServerItem {
         let mut states = self.backend.state(&id);
-        let state = states.borrow_and_update().clone();
-        let run = self.backend.run_of(&id);
+        let snapshot = states.borrow_and_update().clone();
         let (lines, mut new_lines) = self.backend.console(&id);
 
         let of = id.clone();
         let state_watch = cx.spawn(async move |this, cx| {
             while states.changed().await.is_ok() {
-                let state = states.borrow_and_update().clone();
+                let snapshot = states.borrow_and_update().clone();
                 if this
-                    .update(cx, |model, cx| model.apply_state(&of, state, cx))
+                    .update(cx, |model, cx| model.apply_state(&of, snapshot, cx))
                     .is_err()
                 {
                     break;
@@ -1230,10 +1234,10 @@ impl AppModel {
             name,
             content: Content::Server(Box::new(ServerView {
                 config,
-                state: state.clone(),
+                state: snapshot.state.clone(),
                 overview: Overview::default(),
                 console: lines.into(),
-                run,
+                run: snapshot.run,
                 told: Overview::default(),
             })),
             icon,
@@ -1241,10 +1245,10 @@ impl AppModel {
             _watches: vec![state_watch, console_watch],
         };
         // Once it is in the list, what its state asks for is done.
-        if matches!(state, RunState::Stopping { overdue: true, .. }) {
+        if matches!(snapshot.state, RunState::Stopping { overdue: true, .. }) {
             let model = cx.entity();
             cx.defer(move |cx| {
-                model.update(cx, |model, cx| model.apply_state(&id, state, cx));
+                model.update(cx, |model, cx| model.apply_state(&id, snapshot, cx));
             });
         }
         item
@@ -1315,8 +1319,8 @@ impl AppModel {
         cx.notify();
     }
 
-    fn apply_state(&mut self, id: &str, state: RunState, cx: &mut Context<Self>) {
-        let run = self.backend.run_of(id);
+    fn apply_state(&mut self, id: &str, snapshot: RunSnapshot, cx: &mut Context<Self>) {
+        let RunSnapshot { state, run } = snapshot;
         let Some(view) = self.view_of(id) else {
             return;
         };

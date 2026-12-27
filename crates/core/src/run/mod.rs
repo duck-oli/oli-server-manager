@@ -77,6 +77,21 @@ pub enum RunState {
     },
 }
 
+/// A server's state and the run it describes, published together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunSnapshot {
+    pub state: RunState,
+    /// Increases with each process start. `None` when the state is stopped or crashed.
+    pub run: Option<u64>,
+}
+
+impl RunSnapshot {
+    pub const STOPPED: Self = Self {
+        state: RunState::Stopped,
+        run: None,
+    };
+}
+
 /// Why a server was not started. Its state stays as it was.
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
@@ -227,7 +242,7 @@ impl Supervisor {
         self.type_into(id, command, None)
     }
 
-    /// `send` to one run of the server, as `run_of` numbered it. Once that run is
+    /// `send` to one run of the server, as [`Self::state`] numbered it. Once that run is
     /// over this is refused as not running, and never reaches a later one.
     pub fn send_to(&self, id: &str, run: u64, command: &str) -> Result<()> {
         self.type_into(id, command, Some(run))
@@ -243,18 +258,11 @@ impl Supervisor {
         self.slot(id).send(command, run)
     }
 
-    /// The number of the run a server has: it grows with every start of a process
-    /// and stays from `Starting` to its end. `None` if it has no process. It is
-    /// there before the state says `Starting`, and gone before it says the end.
-    pub fn run_of(&self, id: &str) -> Option<u64> {
-        self.slot(id).meter.run()
-    }
-
-    /// How a server stands, now and from now on.
+    /// How a server stands and which run it describes, now and from now on.
     ///
     /// What `borrow` gives must be let go before anything of the supervisor is
     /// called: a new state waits for it, and the calls about this server with it.
-    pub fn state(&self, id: &str) -> watch::Receiver<RunState> {
+    pub fn state(&self, id: &str) -> watch::Receiver<RunSnapshot> {
         self.slot(id).state()
     }
 
