@@ -228,6 +228,9 @@ pub enum Error {
     /// it stays.
     #[error("there is a server in {0}, which was to be removed")]
     HoldsServer(PathBuf),
+    /// What is offered as a new version of the app was not signed by who makes it.
+    #[error("the new version is not signed by who makes the app")]
+    NotSigned,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

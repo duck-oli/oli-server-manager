@@ -6,6 +6,10 @@
 //! [`Backend`]; files and the network are not its business. It never ends a
 //! server: [`AppModel::answer`] does, when the user says so.
 
+mod update;
+
+pub use update::Update;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
@@ -389,6 +393,9 @@ pub struct AppModel {
     /// What waits for that page to have asked the user, by the number of the
     /// question.
     leaving: Option<(u64, Leave)>,
+    updates: update::Updates,
+    /// Whoever changes the files of a server keeps a copy of this meanwhile.
+    at_work: Rc<()>,
 }
 
 impl AppModel {
@@ -451,6 +458,8 @@ impl AppModel {
                 command_lines: HashMap::new(),
                 edited: false,
                 leaving: None,
+                updates: update::Updates::default(),
+                at_work: Rc::default(),
             };
             model.start_up(cx);
             model
@@ -477,6 +486,7 @@ impl AppModel {
         .detach();
 
         self.reload(cx);
+        self.follow_updates(cx);
 
         let mut jobs = self.backend.jobs();
         let now = jobs.borrow_and_update().clone();
@@ -824,6 +834,12 @@ impl AppModel {
 
     /// The page in front says whether it holds text that is not saved. While it
     /// does, leaving the page, the window or the app waits for its question.
+    /// To be kept as long as files of a server are being changed: the app does not
+    /// end by itself meanwhile.
+    pub(crate) fn at_work(&self) -> Rc<()> {
+        self.at_work.clone()
+    }
+
     pub fn set_edited(&mut self, edited: bool) {
         self.edited = edited;
     }

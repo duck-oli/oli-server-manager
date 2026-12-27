@@ -17,6 +17,7 @@ pub mod memory;
 pub mod overview;
 pub mod performance;
 pub mod settings;
+mod update;
 
 fn vendor_name(vendor: JavaVendor) -> &'static str {
     match vendor {

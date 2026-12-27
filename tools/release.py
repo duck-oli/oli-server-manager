@@ -1,0 +1,118 @@
+"""Builds a version of the app, signs it and puts it on GitHub as a draft.
+
+    python tools/release.py                     builds and signs only
+    python tools/release.py --upload NOTES.md   also makes the draft release
+
+A draft is not seen by the apps that are out: they get the version once someone
+publishes it on GitHub. The version is that of `Cargo.toml`.
+
+The key is made once with `cargo run -p mcsm-core --example sign_update`. It is
+only on this PC, in %USERPROFILE%\\.oli-release. Without it the apps that are out
+take no new version any more, so keep a copy somewhere safe.
+"""
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+REPO = "duck-oli/oli-server-manager"
+KEY = Path.home() / ".oli-release" / "update-key.pk8"
+# As in `crates/core/src/update.rs`.
+EXE = "oli-server-manager.exe"
+FILES = [EXE, "update.json", "update.json.sig"]
+
+
+def run(*command, env=None):
+    if subprocess.run(command, cwd=ROOT, env=env).returncode != 0:
+        sys.exit(f"{command[0]} {command[1]} failed")
+
+
+def ask(*command):
+    done = subprocess.run(command, cwd=ROOT, capture_output=True, encoding="utf-8")
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def version():
+    text = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    found = re.search(r'^\[workspace\.package\]\nversion = "(\d+\.\d+\.\d+)"$', text, re.M)
+    return found[1] if found else sys.exit("no version in Cargo.toml")
+
+
+def check_source(tag):
+    """What goes out is what everyone can read on GitHub."""
+    if ask("git", "status", "--porcelain") != "":
+        sys.exit("there are changes that are not committed")
+    run("git", "fetch", "--quiet", "origin", "master")
+    if ask("git", "rev-parse", "HEAD") != ask("git", "rev-parse", "origin/master"):
+        sys.exit("this is not the master of GitHub")
+    if ask("gh", "release", "view", tag, "--repo", REPO, "--json", "tagName") is not None:
+        sys.exit(f"{tag} is there already")
+
+
+def build():
+    """The exe without the names of folders of this PC, and with what it needs of
+    the Visual C++ runtime in it."""
+    cargo = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+    flags = [
+        f"--remap-path-prefix={cargo}=cargo",
+        f"--remap-path-prefix={ROOT}=app",
+        "-Clink-arg=/PDBALTPATH:%_PDB%",
+        "-Ctarget-feature=+crt-static",
+    ]
+    # The same for what is written in C, which names its own files too.
+    env = os.environ | {
+        "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags),
+        "CFLAGS_x86_64_pc_windows_msvc": f"/d1trimfile:{Path.home()}\\",
+    }
+    # A folder nothing else is built into.
+    target = ROOT / "target" / "release-only"
+    run("cargo", "build", "--release", "--locked", "--package", "mcsm-manager",
+        "--target-dir", str(target), env=env)
+    return target / "release" / "mcsm-manager.exe"
+
+
+def check(exe):
+    """Looks at the very file that is signed."""
+    data = exe.read_bytes().lower()
+    if b"mcsm_update_feed" in data:
+        sys.exit("this exe takes updates from anywhere: it is for trying out only")
+    name = Path.home().name.lower()
+    for spelled in (name.encode(), name.encode("utf-16-le")):
+        if spelled in data:
+            sys.exit("the exe holds the name of the user of this PC")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--upload", metavar="NOTES", type=Path)
+    notes = parser.parse_args().upload
+    if not KEY.is_file():
+        sys.exit("the key is not on this PC")
+    if notes and not notes.is_file():
+        sys.exit("there are no such notes")
+    number = version()
+    tag = f"v{number}"
+    if notes:
+        check_source(tag)
+    exe = build()
+    out = ROOT / "target" / "releases" / tag
+    out.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(exe, out / EXE)
+    check(out / EXE)
+    run("cargo", "run", "--quiet", "--locked", "--package", "mcsm-core", "--example",
+        "sign_update", "--", "sign", str(KEY), str(out / EXE), number, str(out))
+    print(f"{tag} is in {out.relative_to(ROOT)}")
+    if notes:
+        run("gh", "release", "create", tag, *(str(out / name) for name in FILES),
+            "--repo", REPO, "--target", ask("git", "rev-parse", "HEAD"), "--draft",
+            "--title", tag, "--notes-file", str(notes))
+        print("It is a draft: publish it on GitHub to give it to everyone.")
+
+
+if __name__ == "__main__":
+    main()

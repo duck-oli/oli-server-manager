@@ -9,8 +9,8 @@ use windows_sys::Win32::{
     System::{
         RemoteDesktop::ProcessIdToSessionId,
         Threading::{
-            CreateEventW, CreateMutexW, GetCurrentProcessId, INFINITE, SetEvent,
-            WaitForMultipleObjects,
+            CreateEventW, CreateMutexW, GetCurrentProcessId, INFINITE, OpenMutexW,
+            SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects,
         },
     },
     UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow},
@@ -94,6 +94,13 @@ impl Drop for Guard {
     }
 }
 
+/// Whether one runs, which hears nothing of being asked.
+pub fn runs(app: &str) -> bool {
+    let name = wide(&names(app, session()).0);
+    // SAFETY: the name ends in a zero and outlives the call.
+    made(unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) }).is_ok()
+}
+
 /// `on_wake` is called, on a thread of its own, each time a second start asks
 /// for the window of this one.
 pub fn acquire(app: &str, on_wake: impl Fn() + Send + 'static) -> io::Result<Instance> {
@@ -154,6 +161,7 @@ mod tests {
         let (woke, waked) = mpsc::channel();
         let first = acquire(&app, move || woke.send(()).unwrap()).unwrap();
         assert!(matches!(first, Instance::First(_)));
+        assert!(runs(&app));
         assert!(waked.try_recv().is_err());
 
         let second = acquire(&app, || panic!("a second one waits for no one")).unwrap();
@@ -161,6 +169,7 @@ mod tests {
         waked.recv_timeout(Duration::from_secs(10)).unwrap();
 
         drop(first);
+        assert!(!runs(&app));
         // The next start is the first again.
         assert!(matches!(acquire(&app, || ()).unwrap(), Instance::First(_)));
     }

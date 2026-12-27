@@ -334,6 +334,10 @@ pub fn explain(e: &Error) -> Notice {
             "구동기가 쓰는 폴더라 서버를 둘 수 없습니다.",
             "다른 폴더를 고르세요.",
         ),
+        Error::NotSigned => n(
+            "새 버전이 이 앱을 만든 사람의 것인지 확인하지 못했습니다.",
+            "받지 않았습니다. 나중에 다시 확인하세요.",
+        ),
         Error::HoldsServer(_) => n(
             "구동기가 비우려던 폴더에 서버가 있어 그대로 두고 멈췄습니다.",
             "그 서버의 폴더를 다른 곳으로 옮긴 뒤 다시 시도하세요.",
@@ -599,5 +603,6 @@ pub fn kind_of(e: &Error) -> &'static str {
         Error::UnsuitableFolder(_) => "unsuitable folder",
         Error::OwnFolder(_) => "own folder",
         Error::HoldsServer(_) => "holds a server",
+        Error::NotSigned => "not signed",
     }
 }

@@ -27,6 +27,7 @@ use mcsm_core::{
     provider::{Build, Channel, GameVersion},
     run::{ConsoleLine, Level, Orphan, Problem, RunSnapshot, RunState, StartError},
     store::{AppSettings, CloseBehavior},
+    update::Release,
 };
 use tokio::sync::{broadcast, oneshot, watch};
 
@@ -74,6 +75,10 @@ pub enum Call {
     OpenLogs,
     OpenNotices,
     ProbeJava(PathBuf),
+    LookForUpdate,
+    FetchUpdate(String),
+    CancelUpdate,
+    ArmUpdate(String),
 }
 
 struct DemoServer {
@@ -146,6 +151,13 @@ struct Inner {
     held_checks: HashMap<PathBuf, VecDeque<watch::Sender<bool>>>,
     /// The folders that were checked, in the order they were asked.
     checked_folders: Vec<PathBuf>,
+    /// The version that is newer, if any.
+    update: Option<Release>,
+    /// What the next look for one or its fetching answers.
+    look_error: Option<Error>,
+    fetch_error: Option<Error>,
+    /// How much of it has arrived, once its fetching is held, and what holds it.
+    held_fetch: Option<(watch::Sender<u64>, watch::Sender<bool>)>,
 }
 
 pub struct DemoBackend {
@@ -199,6 +211,50 @@ impl Default for DemoBackend {
 }
 
 impl DemoBackend {
+    /// There is a newer version of the app, or none.
+    pub fn set_update(&self, version: Option<&str>) {
+        // As large as the real one, for the screen.
+        self.lock().update = version
+            .and_then(|version| version.parse().ok())
+            .map(|version| {
+                let mut release = Release::made_up(version, b"new");
+                release.size = 55 * 1024 * 1024;
+                release
+            });
+    }
+
+    pub fn fail_next_look(&self, error: Error) {
+        self.lock().look_error = Some(error);
+    }
+
+    pub fn fail_next_fetch(&self, error: Error) {
+        self.lock().fetch_error = Some(error);
+    }
+
+    /// Fetching the new version goes on until it is let go, and has got so far.
+    pub fn hold_fetch(&self, done: u64) {
+        self.lock().held_fetch = Some((watch::Sender::new(done), watch::Sender::new(true)));
+    }
+
+    pub fn fetched(&self, done: u64) {
+        if let Some((far, _)) = &self.lock().held_fetch {
+            far.send_replace(done);
+        }
+    }
+
+    pub fn release_fetch(&self) {
+        if let Some((_, gate)) = self.lock().held_fetch.take() {
+            gate.send_replace(false);
+        }
+    }
+
+    /// The mockup with a newer version of the app.
+    pub fn update_mockup() -> DemoBackend {
+        let backend = DemoBackend::mockup();
+        backend.set_update(Some("0.2.0"));
+        backend
+    }
+
     /// With no server, no job and the settings of a first start.
     pub fn new() -> DemoBackend {
         DemoBackend {
@@ -1699,6 +1755,33 @@ impl Backend for DemoBackend {
     fn orphans(&self) -> Fut<Vec<Orphan>> {
         self.call(Call::Orphans);
         ready(self.lock().orphans.clone())
+    }
+
+    fn look_for_update(&self) -> Fut<Result<Option<Release>>> {
+        self.call(Call::LookForUpdate);
+        let mut inner = self.lock();
+        ready(match inner.look_error.take() {
+            Some(error) => Err(error),
+            None => Ok(inner.update.clone()),
+        })
+    }
+
+    fn fetch_update(&self, release: &Release) -> (watch::Receiver<u64>, Fut<Result<()>>) {
+        self.call(Call::FetchUpdate(release.version.to_string()));
+        let mut inner = self.lock();
+        let fetched = inner.fetch_error.take().map_or(Ok(()), Err);
+        match &inner.held_fetch {
+            Some((done, gate)) => (done.subscribe(), past(Some(gate.subscribe()), fetched)),
+            None => (watch::channel(release.size).1, ready(fetched)),
+        }
+    }
+
+    fn cancel_update(&self) {
+        self.call(Call::CancelUpdate);
+    }
+
+    fn arm_update(&self, release: &Release) {
+        self.call(Call::ArmUpdate(release.version.to_string()));
     }
 
     fn kill_orphan(&self, orphan: &Orphan) -> Fut<Result<()>> {

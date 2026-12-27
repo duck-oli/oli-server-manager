@@ -181,6 +181,12 @@ impl Http {
         let mut digest = a.hash.as_ref().map(Hash::digest);
         let mut done = 0u64;
         while let Some(chunk) = response.chunk().await.map_err(request_error)? {
+            // More than was promised is the wrong file, and could fill the disk.
+            if a.size.is_some_and(|size| done + chunk.len() as u64 > size) {
+                return Err(Error::HashMismatch {
+                    file: a.file_name.clone(),
+                });
+            }
             file.write_all(&chunk).map_err(failed)?;
             if let Some((digest, _)) = &mut digest {
                 digest.update(&chunk);
@@ -207,6 +213,24 @@ impl Http {
             return Err(Error::HttpStatus(status.as_u16()));
         }
         Ok(response)
+    }
+
+    /// A small answer. One of more than `max` bytes is refused, without reading on.
+    pub(crate) async fn small(&self, url: &str, max: usize) -> Result<Vec<u8>> {
+        // As a whole: an answer that trickles in is none.
+        let request = self.client.get(url).timeout(TIMEOUT);
+        let mut response = self.send(request).await?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(request_error)? {
+            if body.len() + chunk.len() > max {
+                return Err(Error::BadAnswer {
+                    url: url.to_string(),
+                    reason: "it is too long".to_string(),
+                });
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
     }
 
     async fn body(&self, request: reqwest::RequestBuilder) -> Result<Vec<u8>> {

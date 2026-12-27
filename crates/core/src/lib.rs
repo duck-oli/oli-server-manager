@@ -26,6 +26,7 @@ pub mod ping;
 pub mod provider;
 pub mod run;
 pub mod store;
+pub mod update;
 
 pub use error::{Error, Result};
 

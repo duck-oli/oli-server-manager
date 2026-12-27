@@ -1,0 +1,336 @@
+//! Puts a new version of the app in place once this one is over, and brings this
+//! one back if the new one does not come up.
+//!
+//! The version that ends stays for a while without a window: the new one tells it
+//! through an event of Windows that it has come up. One that ends without having
+//! said so is taken back.
+
+use std::{
+    io,
+    os::windows::{io::AsRawHandle as _, process::CommandExt as _},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use mcsm_core::{
+    APP_ID, Error, Result,
+    update::{Places, Release},
+};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
+    System::Threading::{
+        CreateEventW, EVENT_MODIFY_STATE, OpenEventW, SetEvent, WaitForMultipleObjects,
+    },
+};
+
+use crate::{
+    messages::kind_of,
+    single::{self, Guard, Instance},
+    win::wide,
+};
+
+/// How long the new version may take to say that it is up. It is not ended if
+/// it takes longer: it may be slow, and may have servers by then.
+const UP_LIMIT: Duration = Duration::from_secs(120);
+/// How long one the user started is watched. Longer than it may take to open its
+/// window.
+const TRIAL: Duration = Duration::from_secs(40);
+const UPDATED: &str = "--updated";
+const FAILED: &str = "--update-failed";
+
+/// What is to be put in place once the app is over.
+#[derive(Debug, Clone)]
+pub struct Exchange {
+    pub places: Places,
+    pub release: Release,
+}
+
+/// How this start of the app came about.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Origin {
+    #[default]
+    User,
+    /// By the version before, the process with this id, which waits to hear that
+    /// all is well.
+    Updated(u32),
+    /// Back from a version that did not come up, or could not be put in place.
+    Failed,
+}
+
+impl Origin {
+    pub fn of(mut args: impl Iterator<Item = String>) -> Origin {
+        match args.next().as_deref() {
+            Some(UPDATED) => args
+                .next()
+                .and_then(|id| id.parse().ok())
+                .map_or(Origin::User, Origin::Updated),
+            Some(FAILED) => Origin::Failed,
+            _ => Origin::User,
+        }
+    }
+
+    /// Tells the version before that this one is up. Does nothing if none waits.
+    pub fn say_up(self) {
+        let Origin::Updated(id) = self else {
+            return;
+        };
+        let name = wide(&event_name(id));
+        // SAFETY: the name ends in a zero and outlives the call. The handle is
+        // used and closed only here.
+        unsafe {
+            let event = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+            if !event.is_null() {
+                SetEvent(event);
+                CloseHandle(event);
+            }
+        }
+    }
+}
+
+fn event_name(process: u32) -> String {
+    format!(r"Local\{APP_ID}-{process}-updated")
+}
+
+struct Event(HANDLE);
+
+impl Event {
+    /// What a version started by this process says it is up with.
+    fn new() -> io::Result<Event> {
+        let name = wide(&event_name(std::process::id()));
+        // SAFETY: the name ends in a zero and outlives the call. The event stays
+        // set once it is.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+        if event.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Event(event))
+        }
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        // SAFETY: the handle is this value's own and closed only here.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+/// What became of the new version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Became {
+    Up,
+    /// It neither said that it is up nor ended.
+    Slow,
+    /// This version was started again.
+    TakenBack,
+}
+
+/// Puts the new version in place and starts it. Only for when this one has let
+/// go of the servers: the two must not manage the same ones. Returns when it is
+/// known how that went.
+///
+/// `guard` is that of the only instance. Until the new version is in place it
+/// keeps the user from starting this one again, which would then be taken for the
+/// new one.
+pub fn exchange(of: &Exchange, guard: Guard) -> Became {
+    exchange_within(of, guard, APP_ID, [UP_LIMIT, TRIAL])
+}
+
+fn exchange_within(
+    of: &Exchange,
+    guard: Guard,
+    app: &str,
+    [limit, trial]: [Duration; 2],
+) -> Became {
+    let places = &of.places;
+    let version = of.release.version;
+    if let Err(error) = persist(|| places.swap(&of.release)) {
+        tracing::error!(kind = kind_of(&error), %version, "the new version cannot be put in place");
+        drop(guard);
+        start(places, &[FAILED]);
+        return Became::TakenBack;
+    }
+    let event = Event::new();
+    drop(guard);
+    // Without the event the new version would be taken back for nothing.
+    let Ok(event) = event else {
+        start(places, &[]);
+        return Became::Slow;
+    };
+    let child = start(places, &[UPDATED, &std::process::id().to_string()]);
+    let mut became = child.map_or(Became::TakenBack, |child| wait(&event, &child, limit));
+    let mut again = None;
+    if became == Became::TakenBack {
+        // The user may have started the new one again meanwhile. It works if it is
+        // still there when it would have given up.
+        let since = Instant::now();
+        while single::runs(app) && since.elapsed() < trial {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        // Nor may one start while it is taken back.
+        match single::acquire(app, || {}) {
+            Ok(Instance::Second) => became = Became::Up,
+            Ok(Instance::First(guard)) => again = Some(guard),
+            Err(_) => {}
+        }
+    }
+    match became {
+        Became::Up => tracing::info!(%version, "the new version is up"),
+        Became::Slow => tracing::warn!(%version, "the new version says nothing"),
+        Became::TakenBack => {
+            tracing::error!(%version, "the new version did not come up and is taken back");
+            if let Err(error) = persist(|| places.undo()) {
+                let kind = kind_of(&error);
+                tracing::error!(kind, "the version before cannot be put back");
+            }
+            drop(again);
+            start(places, &[FAILED]);
+        }
+    }
+    became
+}
+
+/// Tries a few times what a virus scanner that reads a new file can hinder.
+fn persist(work: impl Fn() -> Result<()>) -> Result<()> {
+    for _ in 0..5 {
+        match work() {
+            Err(Error::Io { .. }) => std::thread::sleep(Duration::from_millis(500)),
+            done => return done,
+        }
+    }
+    work()
+}
+
+fn start(places: &Places, args: &[&str]) -> Option<Child> {
+    // Of a group of its own, so that nothing meant for this one ends it.
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+    Command::new(places.exe())
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .inspect_err(|error| tracing::error!(kind = ?error.kind(), "the app cannot be started"))
+        .ok()
+}
+
+fn wait(event: &Event, child: &Child, limit: Duration) -> Became {
+    // The event first: one that said it is up and ended since was up.
+    let handles = [event.0, child.as_raw_handle()];
+    let limit = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX - 1);
+    // SAFETY: both handles are open as long as what they are borrowed from.
+    match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, limit) } {
+        WAIT_OBJECT_0 => Became::Up,
+        ended if ended == WAIT_OBJECT_0 + 1 => Became::TakenBack,
+        _ => Became::Slow,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_start_says_how_it_came_about() {
+        let of = |args: &[&str]| Origin::of(args.iter().map(ToString::to_string));
+        assert_eq!(of(&[]), Origin::User);
+        assert_eq!(of(&["--updated", "42"]), Origin::Updated(42));
+        assert_eq!(of(&["--updated"]), Origin::User);
+        assert_eq!(of(&["--updated", r"Global\x"]), Origin::User);
+        assert_eq!(of(&["--update-failed"]), Origin::Failed);
+        assert_eq!(of(&["--demo"]), Origin::User);
+    }
+
+    fn places(dir: &Path) -> (PathBuf, Exchange) {
+        let exe = dir.join("app.exe");
+        std::fs::write(&exe, "old").unwrap();
+        let new = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        std::fs::write(dir.join("app.exe.update-new"), &new).unwrap();
+        let release = Release::made_up("9.0.0".parse().unwrap(), &new);
+        let of = Exchange {
+            places: Places::of(&exe),
+            release,
+        };
+        (exe, of)
+    }
+
+    const LIMITS: [Duration; 2] = [Duration::from_secs(20), Duration::from_secs(1)];
+
+    fn first(app: &str) -> Guard {
+        match single::acquire(app, || {}) {
+            Ok(Instance::First(guard)) => guard,
+            _ => panic!("another one runs"),
+        }
+    }
+
+    fn run(of: &Exchange, name: &str) -> Became {
+        let app = format!("mcsm-test-{}-{name}", std::process::id());
+        let became = exchange_within(of, first(&app), &app, LIMITS);
+        // It is let go of in the end, for whichever version runs.
+        first(&app);
+        became
+    }
+
+    #[test]
+    fn a_program_that_cannot_run_is_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exe, mut of) = places(dir.path());
+        std::fs::write(dir.path().join("app.exe.update-new"), "no program").unwrap();
+        of.release = Release::made_up("9.0.0".parse().unwrap(), b"no program");
+        assert_eq!(run(&of, "cannot-run"), Became::TakenBack);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+    }
+
+    #[test]
+    fn a_program_that_ends_without_a_word_is_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exe, of) = places(dir.path());
+        // The harness of the tests knows no `--updated`, says so and ends.
+        assert_eq!(run(&of, "no-word"), Became::TakenBack);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+        assert!(!dir.path().join("app.exe.update-old").exists());
+    }
+
+    #[test]
+    fn a_new_version_the_user_has_started_meanwhile_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exe, of) = places(dir.path());
+        let app = format!("mcsm-test-{}-meanwhile", std::process::id());
+        let ours = first(&format!("{app}-before"));
+        let _users = first(&app);
+        let became = exchange_within(&of, ours, &app, LIMITS);
+        assert_eq!(became, Became::Up);
+        assert_ne!(std::fs::read(&exe).unwrap(), b"old");
+    }
+
+    #[test]
+    fn one_the_user_has_started_that_ends_too_is_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exe, of) = places(dir.path());
+        let app = format!("mcsm-test-{}-ends-too", std::process::id());
+        let ours = first(&format!("{app}-before"));
+        let users = first(&app);
+        let ends = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3));
+            drop(users);
+        });
+        let limits = [Duration::from_secs(20), Duration::from_secs(15)];
+        let became = exchange_within(&of, ours, &app, limits);
+        ends.join().unwrap();
+        assert_eq!(became, Became::TakenBack);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+    }
+
+    #[test]
+    fn one_that_says_it_is_up_is_believed_even_if_it_ends() {
+        let event = Event::new().unwrap();
+        Origin::Updated(std::process::id()).say_up();
+        let mut child = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+        child.wait().unwrap();
+        assert_eq!(wait(&event, &child, Duration::ZERO), Became::Up);
+    }
+}

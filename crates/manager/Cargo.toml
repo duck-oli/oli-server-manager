@@ -7,11 +7,16 @@ publish = false
 [features]
 # Lets `GPUI_KIT_DRIVER` click and take screenshots. Off in what is shipped.
 driver = ["gpui-kit/driver"]
+# Takes new versions from where the environment says, to try updates out. Off in
+# what is shipped.
+update-rehearsal = []
 
 [dependencies]
 gpui-kit.workspace = true
 mcsm-core = { path = "../core" }
 mcsm-ui = { path = "../ui" }
+# Gives up a download.
+tokio-util.workspace = true
 # The runtime the core runs on, and the channels the screen listens to.
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true

@@ -1,0 +1,323 @@
+//! A new version of the app, from the dot on the rail to the end of this one.
+
+use std::{cell::Cell, path::PathBuf, rc::Rc, time::Duration, time::SystemTime};
+
+use gpui_kit::{
+    App, AppContext as _, Entity, TestAppContext, Window,
+    test::{TestQueryExt as _, TestWindowExt as _},
+};
+use mcsm_core::{
+    Error,
+    install::Step,
+    jobs::{JobState, JobView},
+    run::RunState,
+};
+use mcsm_manager::{
+    AppModel, Desktop, Notification, Page, Update,
+    demo::{Call, DemoBackend},
+    open_main_window,
+    update::Origin,
+};
+
+const OAK: &str = "oak";
+const DOT: &str = "구동기 설정, 새 버전 있음";
+const NEW: &str = "0.2.0";
+const MB: u64 = 1024 * 1024;
+
+#[derive(Default)]
+struct Ended(Cell<u32>);
+
+impl Desktop for Ended {
+    fn quit(&self, _: &mut App) {
+        self.0.set(self.0.get() + 1);
+    }
+    fn notify(&self, _: Notification) {}
+    fn set_live(&self, _: usize) {}
+    fn has_tray(&self) -> bool {
+        true
+    }
+    fn minimize(&self, _: &mut Window) {}
+}
+
+struct Run {
+    backend: Rc<DemoBackend>,
+    desktop: Rc<Ended>,
+    model: Entity<AppModel>,
+}
+
+fn with_update() -> DemoBackend {
+    let backend = DemoBackend::new().with_server(OAK, "참나무 마을");
+    backend.set_update(Some(NEW));
+    backend
+}
+
+fn launch(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
+    cx.update(mcsm_ui::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let backend = Rc::new(backend);
+    let desktop = Rc::new(Ended::default());
+    let model = cx.update(|cx| {
+        let model = AppModel::launch(backend.clone(), desktop.clone(), cx);
+        open_main_window(&model, cx);
+        model
+    });
+    cx.run_until_parked();
+    Run {
+        backend,
+        desktop,
+        model,
+    }
+}
+
+impl Run {
+    fn step<R>(&self, cx: &mut TestAppContext, f: impl FnOnce(&mut Window, &mut App) -> R) -> R {
+        let window = cx.read(|cx| self.model.read(cx).window()).unwrap();
+        let result = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                f(window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        result
+    }
+
+    fn has(&self, cx: &mut TestAppContext, name: &str) -> bool {
+        self.step(cx, |window, _| window.try_find_by_label(name).is_some())
+    }
+
+    fn click(&self, cx: &mut TestAppContext, name: &str) {
+        self.step(cx, |window, cx| {
+            let found = window
+                .try_find_by_label(name)
+                .unwrap_or_else(|| panic!("nothing is called {name}"));
+            let id = found.path().last().unwrap().clone();
+            window.click(id, cx);
+        });
+    }
+
+    fn state(&self, cx: &mut TestAppContext) -> Update {
+        cx.read(|cx| self.model.read(cx).update_state().clone())
+    }
+
+    fn open(&self, cx: &mut TestAppContext, page: Page) {
+        cx.update(|cx| self.model.update(cx, |model, cx| model.open(page, cx)));
+        cx.run_until_parked();
+    }
+
+    fn pass(&self, cx: &mut TestAppContext, time: Duration) {
+        // The clock of the tests runs one timer at a time.
+        for _ in 0..time.as_millis() / 500 {
+            cx.executor().advance_clock(Duration::from_millis(500));
+            cx.run_until_parked();
+        }
+    }
+
+    fn count(&self, call: &Call) -> usize {
+        let calls = self.backend.calls();
+        calls.iter().filter(|other| *other == call).count()
+    }
+
+    /// Whether the app has ended for the new version, exactly once.
+    fn left(&self) -> bool {
+        let armed = self.count(&Call::ArmUpdate(NEW.into()));
+        assert_eq!(self.desktop.0.get() as usize, armed);
+        assert!(armed <= 1);
+        armed == 1
+    }
+}
+
+fn running() -> RunState {
+    RunState::Running {
+        since: SystemTime::now(),
+    }
+}
+
+const LONG: Duration = Duration::from_secs(10);
+
+#[gpui_kit::test]
+fn a_new_version_is_shown_and_only_taken_when_the_user_says_so(cx: &mut TestAppContext) {
+    let run = launch(cx, with_update());
+    assert!(run.has(cx, DOT));
+    run.pass(cx, LONG);
+    assert_eq!(run.count(&Call::FetchUpdate(NEW.into())), 0);
+
+    run.click(cx, DOT);
+    assert!(run.has(cx, "새 버전 0.2.0이 나왔습니다"));
+    run.click(cx, "업데이트");
+    assert_eq!(run.count(&Call::FetchUpdate(NEW.into())), 1);
+    assert!(!run.left(), "it is looked at for a while first");
+    assert!(run.has(cx, "곧 구동기를 다시 켭니다"));
+    assert!(!run.has(cx, DOT));
+    run.pass(cx, LONG);
+    assert!(run.left());
+    assert!(run.has(cx, "새 버전으로 바꾸는 중"));
+    assert!(run.has(cx, "곧 구동기가 다시 켜집니다."));
+}
+
+#[gpui_kit::test]
+fn without_a_new_version_nothing_is_said(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::new());
+    assert!(run.has(cx, "구동기 설정"));
+    run.click(cx, "구동기 설정");
+    assert!(run.has(cx, "가장 새 버전입니다"));
+    // One comes out while the app runs.
+    run.backend.set_update(Some(NEW));
+    cx.executor().advance_clock(Duration::from_secs(24 * 3600));
+    cx.run_until_parked();
+    assert!(run.has(cx, DOT));
+}
+
+#[gpui_kit::test]
+fn only_the_user_is_told_that_looking_did_not_work(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new();
+    backend.fail_next_look(Error::Offline);
+    let run = launch(cx, backend);
+    assert_eq!(run.state(cx), Update::Unknown);
+    run.click(cx, "구동기 설정");
+    run.backend.fail_next_look(Error::Offline);
+    run.click(cx, "지금 확인");
+    assert!(matches!(run.state(cx), Update::NotFound(_)));
+    run.click(cx, "지금 확인");
+    assert_eq!(run.state(cx), Update::Newest);
+
+    // What is known is not forgotten because of the network.
+    run.backend.set_update(Some(NEW));
+    run.click(cx, "지금 확인");
+    run.backend.fail_next_look(Error::Offline);
+    cx.executor().advance_clock(Duration::from_secs(24 * 3600));
+    cx.run_until_parked();
+    assert!(run.has(cx, DOT));
+}
+
+#[gpui_kit::test]
+fn a_server_that_runs_is_waited_for_and_never_stopped(cx: &mut TestAppContext) {
+    let run = launch(cx, with_update());
+    run.backend.set_state(OAK, running());
+    cx.run_until_parked();
+    run.click(cx, DOT);
+    run.click(cx, "업데이트");
+    run.pass(cx, LONG);
+    assert!(!run.left());
+    assert!(run.has(cx, "서버가 모두 꺼지면 바꿉니다"));
+
+    // Off for a moment, as in a restart.
+    run.backend.set_state(OAK, RunState::Stopped);
+    run.pass(cx, Duration::from_secs(1));
+    run.backend.set_state(
+        OAK,
+        RunState::Starting {
+            since: SystemTime::now(),
+        },
+    );
+    run.pass(cx, LONG);
+    assert!(!run.left());
+
+    run.backend.set_state(OAK, RunState::Stopped);
+    run.pass(cx, LONG);
+    assert!(run.left());
+    assert_eq!(run.count(&Call::Stop(OAK.into())), 0);
+    assert_eq!(run.count(&Call::StopAll), 0);
+}
+
+#[gpui_kit::test]
+fn what_the_user_is_at_is_waited_for(cx: &mut TestAppContext) {
+    let run = launch(cx, with_update());
+    run.click(cx, DOT);
+    run.click(cx, "업데이트");
+    for page in [Page::Files, Page::Settings, Page::AddServer] {
+        run.open(cx, page);
+        run.pass(cx, LONG);
+        assert!(!run.left(), "{page:?}");
+    }
+    run.open(cx, Page::Overview);
+    run.backend.set_jobs(vec![JobView {
+        id: 1,
+        title: "새 서버".into(),
+        step: Step::Download,
+        done: 0,
+        total: None,
+        state: JobState::Active,
+        server_id: None,
+        warnings: Vec::new(),
+    }]);
+    run.pass(cx, LONG);
+    assert!(!run.left(), "a download");
+    run.backend.set_jobs(Vec::new());
+    // A server that was begun on a page that is left again.
+    let form = cx.read(|cx| run.model.read(cx).add_form().clone());
+    cx.update(|cx| form.update(cx, |form, cx| form.set_name("새 서버", cx)));
+    run.pass(cx, LONG);
+    assert!(!run.left(), "a server that is not made yet");
+    cx.update(|cx| form.update(cx, |form, cx| form.set_name("", cx)));
+    run.pass(cx, LONG);
+    assert!(run.left());
+}
+
+#[gpui_kit::test]
+fn waiting_and_fetching_can_be_called_off(cx: &mut TestAppContext) {
+    let backend = with_update();
+    backend.hold_fetch(0);
+    let run = launch(cx, backend);
+    run.click(cx, DOT);
+    run.click(cx, "업데이트");
+    run.backend.fetched(22 * MB);
+    cx.run_until_parked();
+    assert!(run.has(cx, "22 MB / 55 MB"));
+    run.click(cx, "업데이트 취소");
+    assert_eq!(run.count(&Call::CancelUpdate), 1);
+    assert!(matches!(run.state(cx), Update::There(_)));
+    // What arrives after that changes nothing.
+    run.backend.release_fetch();
+    run.pass(cx, LONG);
+    assert!(!run.left());
+    assert!(matches!(run.state(cx), Update::There(_)));
+
+    run.backend.set_state(OAK, running());
+    cx.run_until_parked();
+    run.click(cx, "업데이트");
+    assert!(matches!(run.state(cx), Update::Waiting(_)));
+    run.click(cx, "업데이트 취소");
+    run.backend.set_state(OAK, RunState::Stopped);
+    run.pass(cx, LONG);
+    assert!(!run.left());
+}
+
+#[gpui_kit::test]
+fn a_version_that_cannot_be_fetched_can_be_tried_again(cx: &mut TestAppContext) {
+    let backend = with_update();
+    backend.fail_next_fetch(Error::Io {
+        path: PathBuf::from("app.exe.update-new"),
+        source: std::io::ErrorKind::PermissionDenied.into(),
+    });
+    let run = launch(cx, backend);
+    run.click(cx, DOT);
+    run.click(cx, "업데이트");
+    assert!(run.has(cx, "새 버전 0.2.0을 받지 못했습니다"));
+    assert!(run.has(
+        cx,
+        "구동기가 있는 폴더에 쓸 수 없습니다. 구동기 파일을 문서나 바탕 화면 같은 폴더로 옮긴 뒤 다시 켜서 해보세요."
+    ));
+    run.pass(cx, LONG);
+    assert!(!run.left());
+    run.click(cx, "다시 해보기");
+    run.pass(cx, LONG);
+    assert!(run.left());
+}
+
+#[gpui_kit::test]
+fn a_start_after_an_update_says_how_it_went(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::new());
+    let tell = |cx: &mut TestAppContext, origin| {
+        cx.update(|cx| {
+            run.model
+                .update(cx, |model, cx| model.started_as(origin, cx))
+        });
+        cx.run_until_parked();
+    };
+    tell(cx, Origin::Updated(1));
+    run.click(cx, "구동기 설정");
+    assert!(run.has(cx, "새 버전으로 바꿨습니다. 가장 새 버전입니다"));
+    tell(cx, Origin::Failed);
+    assert!(run.has(cx, "업데이트하지 못했습니다"));
+}

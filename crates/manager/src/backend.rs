@@ -22,6 +22,7 @@ use crate::{
     lan::join_address,
     notices,
     open::{self, OpenError, Place},
+    update::Exchange,
     win,
 };
 use mcsm_core::{
@@ -40,11 +41,13 @@ use mcsm_core::{
     provider::{Build, GameVersion},
     run::{ConsoleLine, Orphan, RunSnapshot, StartError, Supervisor},
     store::{AppSettings, Listed, Store},
+    update::{Feed, Places, Release, Version},
 };
 use tokio::{
     runtime::Handle,
     sync::{broadcast, watch},
 };
+use tokio_util::sync::CancellationToken;
 
 /// Already runs on tokio, so it is safe to await from GPUI.
 pub type Fut<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
@@ -277,6 +280,15 @@ pub trait Backend: 'static {
     fn clean_leftovers(&self) -> Fut<()>;
     fn orphans(&self) -> Fut<Vec<Orphan>>;
     fn kill_orphan(&self, orphan: &Orphan) -> Fut<Result<()>>;
+
+    /// A version of the app newer than this one, if there is one.
+    fn look_for_update(&self) -> Fut<Result<Option<Release>>>;
+    /// Puts it beside the app. The channel tells how many bytes have arrived.
+    fn fetch_update(&self, release: &Release) -> (watch::Receiver<u64>, Fut<Result<()>>);
+    /// Gives up the fetching under way.
+    fn cancel_update(&self);
+    /// It is to be put in place when the app has ended, which it is about to.
+    fn arm_update(&self, release: &Release);
 }
 
 /// The error of a task that broke off.
@@ -438,6 +450,11 @@ pub struct CoreBackend {
     files: Arc<OpenFiles>,
     /// Tells the starts under way of each server that it is to stop.
     stops: Mutex<HashMap<String, watch::Sender<()>>>,
+    feed: Feed,
+    /// Gives up the fetching of a new version.
+    fetching: Mutex<CancellationToken>,
+    /// What is to be put in place when the app has ended.
+    armed: Arc<Mutex<Option<Exchange>>>,
     /// Keeps starts from going on until it says `false`, so that a test can
     /// let a stop run first.
     #[cfg(test)]
@@ -452,6 +469,9 @@ impl CoreBackend {
             runtime,
             files: Arc::default(),
             stops: Mutex::default(),
+            feed: feed(),
+            fetching: Mutex::default(),
+            armed: Arc::default(),
             #[cfg(test)]
             held: Mutex::default(),
         }
@@ -462,6 +482,15 @@ impl CoreBackend {
         let gate = watch::Sender::new(true);
         *self.held.lock().unwrap() = Some(gate.subscribe());
         gate
+    }
+
+    /// Where it is said what is to be put in place when the app has ended.
+    pub fn armed(&self) -> Arc<Mutex<Option<Exchange>>> {
+        self.armed.clone()
+    }
+
+    fn fetching(&self) -> MutexGuard<'_, CancellationToken> {
+        self.fetching.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn stops(&self) -> MutexGuard<'_, HashMap<String, watch::Sender<()>>> {
@@ -923,7 +952,17 @@ impl Backend for CoreBackend {
 
     fn clean_leftovers(&self) -> Fut<()> {
         let paths = self.ctx.paths.clone();
-        blocking(&self.runtime, || (), move || clean_leftovers(&paths))
+        self.runtime.spawn(clean_after_update());
+        blocking(
+            &self.runtime,
+            || (),
+            move || {
+                if let Ok(places) = own_places() {
+                    places.clean_new();
+                }
+                clean_leftovers(&paths);
+            },
+        )
     }
 
     fn orphans(&self) -> Fut<Vec<Orphan>> {
@@ -934,6 +973,79 @@ impl Backend for CoreBackend {
     fn kill_orphan(&self, orphan: &Orphan) -> Fut<Result<()>> {
         let (supervisor, orphan) = (self.supervisor.clone(), orphan.clone());
         result(&self.runtime, move || supervisor.kill_orphan(&orphan))
+    }
+
+    fn look_for_update(&self) -> Fut<Result<Option<Release>>> {
+        let (feed, http) = (self.feed.clone(), self.ctx.http.clone());
+        task(&self.runtime, async move {
+            feed.look(&http, Version::own()).await
+        })
+    }
+
+    fn fetch_update(&self, release: &Release) -> (watch::Receiver<u64>, Fut<Result<()>>) {
+        let cancel = CancellationToken::new();
+        let before = std::mem::replace(&mut *self.fetching(), cancel.clone());
+        before.cancel();
+        let (done, hears) = watch::channel(0);
+        let (feed, http) = (self.feed.clone(), self.ctx.http.clone());
+        let release = release.clone();
+        let fetched = task(&self.runtime, async move {
+            let places = own_places()?;
+            let on = move |bytes, _| {
+                done.send_replace(bytes);
+            };
+            feed.fetch(&http, &release, &places, &on, &cancel).await
+        });
+        (hears, fetched)
+    }
+
+    fn cancel_update(&self) {
+        self.fetching().cancel();
+    }
+
+    fn arm_update(&self, release: &Release) {
+        let armed = own_places().map(|places| Exchange {
+            places,
+            release: release.clone(),
+        });
+        *self.armed.lock().unwrap_or_else(PoisonError::into_inner) = armed.ok();
+    }
+}
+
+/// Where new versions of the app come from.
+fn feed() -> Feed {
+    // Never in what is shipped: it lets the environment say whom to believe.
+    #[cfg(feature = "update-rehearsal")]
+    if let (Ok(releases), Ok(key)) = (
+        std::env::var("MCSM_UPDATE_FEED"),
+        std::env::var("MCSM_UPDATE_KEY"),
+    ) && let Ok(key) = std::fs::read(key).unwrap_or_default().try_into()
+    {
+        return Feed::new(&releases, key);
+    }
+    Feed::official()
+}
+
+fn own_places() -> Result<Places> {
+    let exe = std::env::current_exe().map_err(|source| Error::Io {
+        path: PathBuf::new(),
+        source,
+    })?;
+    Ok(Places::of(&exe))
+}
+
+/// The version before may still wait to hear that this one is up.
+async fn clean_after_update() {
+    let Ok(places) = own_places() else {
+        return;
+    };
+    for _ in 0..10 {
+        let cleaning = places.clone();
+        let clean = tokio::task::spawn_blocking(move || cleaning.clean_old());
+        if clean.await.unwrap_or(true) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 

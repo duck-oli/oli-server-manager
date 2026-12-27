@@ -18,11 +18,12 @@ pub mod session;
 mod shell;
 pub mod single;
 pub mod tray;
+pub mod update;
 pub mod win;
 
 pub use app::{
     AppModel, CloseAction, Content, Desktop, Notification, Page, Question, ServerItem, ServerView,
-    Stuck, on_close, open_main_window,
+    Stuck, Update, on_close, open_main_window,
 };
 pub use backend::{
     Backend, BrokenWhy, CoreBackend, FilesApi, Fut, NoAddress, ParentFolder, Removed,

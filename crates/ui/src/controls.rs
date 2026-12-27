@@ -301,6 +301,7 @@ pub struct IconBtn {
     disabled: bool,
     selected: bool,
     tab_stop: bool,
+    dot: Option<Dot>,
     focus: Option<FocusHandle>,
     on_click: Option<ClickHandler>,
 }
@@ -320,6 +321,7 @@ pub fn icon_button(id: impl Into<ElementId>, icon: IconName, name: &str) -> Icon
         disabled: false,
         selected: false,
         tab_stop: true,
+        dot: None,
         focus: None,
         on_click: None,
     }
@@ -337,6 +339,12 @@ impl IconBtn {
         self.side = size::ICON_BUTTON_LARGE;
         self.icon_size = size::NAV_ICON;
         self.corner = radius::SERVER;
+        self
+    }
+
+    /// For a large one that has something new. The name should say it too.
+    pub fn dot(mut self, dot: Option<Dot>) -> Self {
+        self.dot = dot;
         self
     }
 
@@ -441,6 +449,13 @@ impl RenderOnce for IconBtn {
                     this.cursor_pointer()
                 }
             })
+            .children(self.dot.map(|dot| {
+                div()
+                    .absolute()
+                    .top(size::RING_DOT_INSET)
+                    .right(size::RING_DOT_INSET)
+                    .child(status_dot(dot))
+            }))
             .children(focus_mark(&focus, self.corner, window))
             .when_some(self.on_click, |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
