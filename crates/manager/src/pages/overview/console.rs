@@ -35,6 +35,7 @@ pub(super) struct Log {
 
 impl Log {
     pub(super) fn new(cx: &mut App) -> Log {
+        // Rows this far beyond the edges are measured too: a small, fixed number.
         let list = ListState::new(0, ListAlignment::Top, size::CONSOLE_OVERDRAW);
         list.set_follow_mode(FollowMode::Tail);
         Log {

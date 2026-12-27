@@ -173,7 +173,7 @@ impl World {
     pub async fn run(&self, id: &str) {
         self.supervisor.start(id, true).await.unwrap();
         let mut state = self.supervisor.state(id);
-        let runs = state.wait_for(|state| matches!(state, RunState::Running { .. }));
+        let runs = state.wait_for(|snapshot| matches!(snapshot.state, RunState::Running { .. }));
         let runs = tokio::time::timeout(PATIENCE, runs).await.is_ok();
         assert!(runs, "{:?}", self.lines(id));
     }

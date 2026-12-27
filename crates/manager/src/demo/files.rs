@@ -16,7 +16,7 @@ use mcsm_core::{
         EntryKind, FileEntry, Guard, Imported, LockReason, MAX_TEXT_BYTES, OnConflict, RelPath,
         TextEncoding, TextFile,
     },
-    run::RunState,
+    run::{RunSnapshot, RunState},
 };
 use tokio::sync::watch;
 
@@ -282,7 +282,7 @@ impl Tree {
 struct DemoFiles {
     id: String,
     trees: Shared,
-    state: watch::Receiver<RunState>,
+    state: watch::Receiver<RunSnapshot>,
 }
 
 impl DemoFiles {
@@ -292,7 +292,7 @@ impl DemoFiles {
         work: impl FnOnce(&mut Tree, bool) -> Result<T>,
     ) -> Fut<Result<T>> {
         let running = !matches!(
-            *self.state.borrow(),
+            self.state.borrow().state,
             RunState::Stopped | RunState::Crashed { .. }
         );
         let mut trees = lock(&self.trees);
@@ -567,7 +567,7 @@ impl DemoBackend {
         self.tree(id, |tree| tree.launch = launch);
         let state = self
             .with_server_mut(id, |server| server.state.subscribe())
-            .unwrap_or_else(|| watch::channel(RunState::Stopped).1);
+            .unwrap_or_else(|| watch::channel(RunSnapshot::STOPPED).1);
         Arc::new(DemoFiles {
             id: id.to_string(),
             trees: self.trees.clone(),

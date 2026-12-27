@@ -152,9 +152,12 @@ pub(super) fn inspect(server: &Server) -> Result<Inspected> {
     })
 }
 
-/// The port the server in `dir` is told to listen at when it is started next.
-pub(super) fn next_port(dir: &Path) -> Result<u16> {
-    Ok(port(&load(dir)?))
+/// Where the server in `dir` is told to listen when it is started next: the port,
+/// and the address as `AtStart` has it.
+pub(super) fn next_listening(dir: &Path) -> Result<(u16, Option<IpAddr>)> {
+    let settings = load(dir)?;
+    let ip = address(&settings).map(|address| address.ip());
+    Ok((port(&settings), ip))
 }
 
 fn port(settings: &Properties) -> u16 {
@@ -256,6 +259,9 @@ mod tests {
         assert_eq!(of("server-port=1\nserver-ip=127.0.0.2"), at("127.0.0.2:1"));
         assert_eq!(of("server-port=1\nserver-ip=\\:\\:1"), at("[::1]:1"));
         assert_eq!(of("server-port=1\nserver-ip=localhost"), at("127.0.0.1:1"));
+        // Also with the interface it counts on named.
+        let scoped = of("server-port=1\nserver-ip=fe80\\:\\:1%1").map(|at| at.ip());
+        assert_eq!(scoped, Some("fe80::1".parse().unwrap()));
         assert_eq!(of("server-port=0"), None);
     }
 

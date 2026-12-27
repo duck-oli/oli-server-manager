@@ -599,15 +599,7 @@ fn another_server_changes_the_whole_page_at_once(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_crashed_server_is_off(cx: &mut TestAppContext) {
     let run = mockup(cx);
-    run.set_state(
-        cx,
-        OAK,
-        RunState::Crashed {
-            code: Some(1),
-            report: None,
-        },
-    );
-    run.says(cx, "cpu-now", "꺼짐");
+    // One that stops still runs.
     run.set_state(
         cx,
         OAK,
@@ -617,6 +609,15 @@ fn a_crashed_server_is_off(cx: &mut TestAppContext) {
         },
     );
     run.says(cx, "cpu-now", "23%");
+    run.set_state(
+        cx,
+        OAK,
+        RunState::Crashed {
+            code: Some(1),
+            report: None,
+        },
+    );
+    run.says(cx, "cpu-now", "꺼짐");
 }
 
 #[gpui_kit::test]

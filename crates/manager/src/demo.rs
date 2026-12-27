@@ -24,10 +24,10 @@ use mcsm_core::{
     net_agent::{NetState, NoNet},
     ping::Players,
     provider::{Build, GameVersion},
-    run::{ConsoleLine, Level, Orphan, RunState, StartError},
+    run::{ConsoleLine, Level, Orphan, RunSnapshot, RunState, StartError},
     store::{AppSettings, CloseBehavior},
 };
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::{
     backend::{Backend, FilesApi, Fut, NoAddress, ServerEntry},
@@ -71,7 +71,10 @@ struct DemoServer {
     config: ServerConfig,
     /// `Some(missing)` for one that cannot be read.
     broken: Option<bool>,
-    state: watch::Sender<RunState>,
+    state: watch::Sender<RunSnapshot>,
+    /// The number of the run it has, and how many it has had.
+    run: Option<u64>,
+    runs: u64,
     overview: watch::Sender<Overview>,
     console: Vec<ConsoleLine>,
     lines: broadcast::Sender<ConsoleLine>,
@@ -103,6 +106,12 @@ struct Inner {
     address: Option<std::result::Result<String, NoAddress>>,
     /// Starts never end.
     hold_starts: bool,
+    /// The commands that wait for their answer, oldest first, once they are held.
+    held_sends: Option<Vec<(String, oneshot::Sender<Result<()>>)>>,
+    /// Holds what is asked of the address back until it says `false`.
+    held_address: Option<watch::Sender<bool>>,
+    /// Holds what is asked to watch back in the same way.
+    held_overview: Option<watch::Sender<bool>>,
 }
 
 pub struct DemoBackend {
@@ -116,6 +125,16 @@ pub struct DemoBackend {
 
 fn ready<T: Send + 'static>(value: T) -> Fut<T> {
     Box::pin(std::future::ready(value))
+}
+
+/// `value`, once `gate` says `false` if there is one.
+fn past<T: Send + 'static>(gate: Option<watch::Receiver<bool>>, value: T) -> Fut<T> {
+    Box::pin(async move {
+        if let Some(mut gate) = gate {
+            let _ = gate.wait_for(|held| !*held).await;
+        }
+        value
+    })
 }
 
 fn config(id: &str, name: &str, kind: ServerKind, color: u8) -> ServerConfig {
@@ -186,7 +205,9 @@ impl DemoBackend {
         self.lock().servers.push(DemoServer {
             config,
             broken: None,
-            state: watch::Sender::new(RunState::Stopped),
+            state: watch::Sender::new(RunSnapshot::STOPPED),
+            run: None,
+            runs: 0,
             overview: watch::Sender::new(Overview::default()),
             console: Vec::new(),
             lines: broadcast::Sender::new(256),
@@ -203,11 +224,34 @@ impl DemoBackend {
     }
 
     pub fn set_state(&self, id: &str, state: RunState) {
-        self.with_server_mut(id, |server| server.state.send_replace(state));
+        self.with_server_mut(id, |server| {
+            if matches!(state, RunState::Stopped | RunState::Crashed { .. }) {
+                server.run = None;
+            } else if server.run.is_none() {
+                server.runs += 1;
+                server.run = Some(server.runs);
+            }
+            server.state.send_replace(RunSnapshot {
+                state,
+                run: server.run,
+            });
+        });
     }
 
-    pub fn set_overview(&self, id: &str, overview: Overview) {
-        self.with_server_mut(id, |server| server.overview.send_replace(overview));
+    /// The server has another process, of which no state has told yet.
+    pub fn begin_run(&self, id: &str) {
+        self.with_server_mut(id, |server| {
+            server.runs += 1;
+            server.run = Some(server.runs);
+        });
+    }
+
+    /// Tells the watchers, as what is of the run the server has now.
+    pub fn set_overview(&self, id: &str, mut overview: Overview) {
+        self.with_server_mut(id, |server| {
+            overview.run = server.run;
+            server.overview.send_replace(overview)
+        });
     }
 
     pub fn push_line(&self, id: &str, level: Level, text: &str) {
@@ -311,6 +355,46 @@ impl DemoBackend {
         self.lock().address = Some(address);
     }
 
+    /// Commands sent from now on wait for [`DemoBackend::answer_send`].
+    pub fn hold_sends(&self) {
+        self.lock().held_sends.get_or_insert_default();
+    }
+
+    /// Answers the oldest command that waits of the server `id`.
+    pub fn answer_send(&self, id: &str, answer: Result<()>) {
+        let mut inner = self.lock();
+        let waiting = inner.held_sends.as_mut();
+        let waiting = waiting.and_then(|waiting| {
+            let at = waiting.iter().position(|(of, _)| of == id)?;
+            Some(waiting.remove(at).1)
+        });
+        if let Some(waiting) = waiting {
+            let _ = waiting.send(answer);
+        }
+    }
+
+    /// Makes `address`, asked from now on, wait for [`DemoBackend::release_address`].
+    pub fn hold_address(&self) {
+        self.lock().held_address = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_address(&self) {
+        if let Some(held) = self.lock().held_address.take() {
+            held.send_replace(false);
+        }
+    }
+
+    /// Makes `overview`, asked from now on, wait for [`DemoBackend::release_overview`].
+    pub fn hold_overview(&self) {
+        self.lock().held_overview = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_overview(&self) {
+        if let Some(held) = self.lock().held_overview.take() {
+            held.send_replace(false);
+        }
+    }
+
     /// Makes every start from now on go on forever, as one that downloads.
     pub fn hold_starts(&self) {
         self.lock().hold_starts = true;
@@ -350,7 +434,9 @@ impl DemoBackend {
                 return Err(Error::UnknownServer(id));
             };
             let _ = state
-                .wait_for(|s| matches!(s, RunState::Stopped | RunState::Crashed { .. }))
+                .wait_for(|snapshot| {
+                    matches!(snapshot.state, RunState::Stopped | RunState::Crashed { .. })
+                })
                 .await;
             Ok(())
         })
@@ -600,6 +686,7 @@ fn mockup_overview() -> Overview {
         kind: MarkKind::Joined(name.to_string()),
     };
     Overview {
+        run: None,
         usage: Some(Usage {
             cpu: 23.,
             memory_mb: 4198,
@@ -684,16 +771,21 @@ impl Backend for DemoBackend {
         })
     }
 
-    fn state(&self, id: &str) -> watch::Receiver<RunState> {
+    fn state(&self, id: &str) -> watch::Receiver<RunSnapshot> {
         self.with_server_mut(id, |server| server.state.subscribe())
-            .unwrap_or_else(|| watch::channel(RunState::Stopped).1)
+            .unwrap_or_else(|| watch::channel(RunSnapshot::STOPPED).1)
     }
 
     fn overview(&self, id: &str) -> Fut<watch::Receiver<Overview>> {
         let overview = self
             .with_server_mut(id, |server| server.overview.subscribe())
             .unwrap_or_else(|| watch::channel(Overview::default()).1);
-        ready(overview)
+        let gate = self
+            .lock()
+            .held_overview
+            .as_ref()
+            .map(watch::Sender::subscribe);
+        past(gate, overview)
     }
 
     fn console(&self, id: &str) -> (Vec<ConsoleLine>, broadcast::Receiver<ConsoleLine>) {
@@ -745,10 +837,18 @@ impl Backend for DemoBackend {
         ready(Ok(()))
     }
 
-    fn send(&self, id: &str, command: &str) -> Fut<Result<()>> {
+    fn send(&self, id: &str, run: Option<u64>, command: &str) -> Fut<Result<()>> {
         self.call(Call::Send(id.to_string(), command.to_string()));
         if let Some(error) = self.lock().send_error.take() {
             return ready(Err(error));
+        }
+        if run.is_none() || run != self.with_server_mut(id, |server| server.run).flatten() {
+            return ready(Err(Error::NotRunning(id.to_string())));
+        }
+        if let Some(waiting) = &mut self.lock().held_sends {
+            let (answer, answered) = oneshot::channel();
+            waiting.push((id.to_string(), answer));
+            return Box::pin(async move { answered.await.unwrap_or(Ok(())) });
         }
         // As the core writes what is typed into the console.
         self.push_line(id, Level::Input, command);
@@ -907,8 +1007,13 @@ impl Backend for DemoBackend {
     }
 
     fn address(&self, _: &str) -> Fut<std::result::Result<String, NoAddress>> {
-        let address = self.lock().address.clone();
-        ready(address.unwrap_or_else(|| Ok("192.168.0.12:25565".to_string())))
+        let inner = self.lock();
+        let address = inner.address.clone();
+        let gate = inner.held_address.as_ref().map(watch::Sender::subscribe);
+        past(
+            gate,
+            address.unwrap_or_else(|| Ok("192.168.0.12:25565".to_string())),
+        )
     }
 
     fn open(&self, id: &str, place: Place) -> Fut<std::result::Result<(), OpenError>> {

@@ -393,11 +393,11 @@ impl FilesPage {
         let Some(id) = self.server.clone() else {
             return;
         };
-        let opened = self.model.read(cx).backend().open(&id, place);
-        let done = |page: &mut Self, opened, window: &mut Window, cx: &mut Context<Self>| {
+        let opened = self.model.read(cx).backend().open(&id, place.clone());
+        let done = move |page: &mut Self, opened, window: &mut Window, cx: &mut Context<Self>| {
             if let Err(error) = opened {
                 tracing::warn!(?error, "cannot open a part of a server folder");
-                let notice = crate::messages::explain_open_entry(error);
+                let notice = crate::messages::explain_open_entry(error, &place);
                 page.fail("열지 못했습니다", vec![notice], window, cx);
             }
         };

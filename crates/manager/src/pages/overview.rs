@@ -142,7 +142,10 @@ impl OverviewPage {
             self.server = id;
             self.log.clear();
             self.roster.clear();
-            self.command.clear(window, cx);
+            self.command = Command::new(window, cx);
+            if let Some(id) = &self.server {
+                self.model.update(cx, |model, _| model.stop_recall(id));
+            }
         }
         // The curve is new when it is seen again, and nothing points at it.
         if other || !shown {
@@ -154,22 +157,28 @@ impl OverviewPage {
             return;
         };
         let typing = Typing::of(&view.state, model.busy_starting(&item.id));
+        let kept = model.command_line(&item.id);
+        let kept = kept.map(|kept| (kept.text().to_string(), kept.revision()));
         self.log.sync(&view.console);
         self.command.set_typing(typing, window, cx);
+        self.command.take_over(kept, window, cx);
     }
 
     fn on_input(
         &mut self,
-        _: &Entity<InputState>,
+        input: &Entity<InputState>,
         event: &InputEvent,
-        window: &mut Window,
+        _: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match event {
-            InputEvent::PressEnter { .. } => self.submit(window, cx),
+            InputEvent::PressEnter { .. } => self.submit(cx),
             InputEvent::Change => {
-                self.command.changed();
-                cx.notify();
+                let text = input.read(cx).value().to_string();
+                if let Some(id) = &self.server {
+                    self.model
+                        .update(cx, |model, cx| model.type_command(id, text, cx));
+                }
             }
             InputEvent::Focus | InputEvent::Blur => cx.notify(),
         }

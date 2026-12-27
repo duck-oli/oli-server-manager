@@ -19,7 +19,7 @@ use std::{
 };
 
 use crate::{
-    lan::lan_address,
+    lan::join_address,
     open::{self, OpenError, Place},
 };
 use mcsm_core::{
@@ -36,7 +36,7 @@ use mcsm_core::{
     model::{ArclightLoader, LaunchSpec, Server, ServerConfig, ServerKind},
     paths::Paths,
     provider::{Build, GameVersion},
-    run::{ConsoleLine, Orphan, RunState, StartError, Supervisor},
+    run::{ConsoleLine, Orphan, RunSnapshot, RunState, StartError, Supervisor},
     store::{AppSettings, Listed, Store},
 };
 use tokio::{
@@ -77,6 +77,12 @@ pub enum NoAddress {
     RandomPort,
     /// What says the port cannot be read.
     Unknown,
+    /// `server-ip` lets only this PC in.
+    OnlyThisPc,
+    /// `server-ip` is not an address of this PC.
+    NotThisPc,
+    /// `server-ip` is an address that counts on one link only.
+    OnlyThisLink,
 }
 
 /// What one call to [`FilesApi::trash`] moved, for [`FilesApi::undo`]. The
@@ -113,7 +119,7 @@ pub trait Backend: 'static {
     fn save_settings(&self, settings: AppSettings) -> Fut<Result<()>>;
 
     /// What `borrow` gives must be copied and let go at once.
-    fn state(&self, id: &str) -> watch::Receiver<RunState>;
+    fn state(&self, id: &str) -> watch::Receiver<RunSnapshot>;
     /// A server is looked at as long as someone keeps the receiver.
     fn overview(&self, id: &str) -> Fut<watch::Receiver<Overview>>;
     fn console(&self, id: &str) -> (Vec<ConsoleLine>, broadcast::Receiver<ConsoleLine>);
@@ -129,7 +135,8 @@ pub trait Backend: 'static {
     /// Ends a server only if it is still stopping since `since`. Only ever on
     /// the user's own word: the world can be damaged.
     fn kill_stopping(&self, id: &str, since: SystemTime) -> Fut<Result<()>>;
-    fn send(&self, id: &str, command: &str) -> Fut<Result<()>>;
+    /// Types a line into the console of the run `run`, and of no other.
+    fn send(&self, id: &str, run: Option<u64>, command: &str) -> Fut<Result<()>>;
     /// Tells all servers to stop and waits, at most for `limit`. None is ended.
     fn stop_all(&self, limit: Duration) -> Fut<()>;
 
@@ -370,7 +377,7 @@ impl CoreBackend {
     }
 
     fn live(supervisor: &Supervisor, id: &str) -> bool {
-        let state = supervisor.state(id).borrow().clone();
+        let state = supervisor.state(id).borrow().state.clone();
         !matches!(state, RunState::Stopped | RunState::Crashed { .. })
     }
 
@@ -424,7 +431,7 @@ impl Backend for CoreBackend {
         result(&self.runtime, move || store.save_settings(&settings))
     }
 
-    fn state(&self, id: &str) -> watch::Receiver<RunState> {
+    fn state(&self, id: &str) -> watch::Receiver<RunSnapshot> {
         self.supervisor.state(id)
     }
 
@@ -475,10 +482,13 @@ impl Backend for CoreBackend {
         result(&self.runtime, move || supervisor.kill_stopping(&id, since))
     }
 
-    fn send(&self, id: &str, command: &str) -> Fut<Result<()>> {
+    fn send(&self, id: &str, run: Option<u64>, command: &str) -> Fut<Result<()>> {
         let supervisor = self.supervisor.clone();
         let (id, command) = (id.to_string(), command.to_string());
-        result(&self.runtime, move || supervisor.send(&id, &command))
+        result(&self.runtime, move || match run {
+            Some(run) => supervisor.send_to(&id, run, &command),
+            None => Err(Error::NotRunning(id)),
+        })
     }
 
     fn stop_all(&self, limit: Duration) -> Fut<()> {
@@ -671,9 +681,9 @@ impl Backend for CoreBackend {
         blocking(
             &self.runtime,
             || Err(NoAddress::Unknown),
-            move || match supervisor.port(&id) {
-                Ok(Some(port)) => lan_address(port).ok_or(NoAddress::NoNetwork),
-                Ok(None) => Err(NoAddress::RandomPort),
+            move || match supervisor.listening(&id) {
+                Ok((0, _)) => Err(NoAddress::RandomPort),
+                Ok((port, ip)) => join_address(port, ip),
                 Err(_) => Err(NoAddress::Unknown),
             },
         )
@@ -942,7 +952,7 @@ mod tests {
                     matches!(result, Err(StartError::Other(Error::Cancelled))),
                     "{how}, {asked}: {result:?}"
                 );
-                assert_eq!(*backend.state("a").borrow(), RunState::Stopped);
+                assert_eq!(backend.state("a").borrow().state, RunState::Stopped);
             }
         }
         // A start that is asked for after a stop goes on, and finds that there
@@ -1139,7 +1149,7 @@ mod tests {
         // There is no such stop, which is no error.
         gpui_kit::block_on(backend.kill_stopping("x", SystemTime::now())).unwrap();
         assert!(matches!(
-            gpui_kit::block_on(backend.send("x", "say hi")),
+            gpui_kit::block_on(backend.send("x", Some(1), "say hi")),
             Err(Error::NotRunning(_))
         ));
         gpui_kit::block_on(backend.stop_all(Duration::from_secs(1)));

@@ -21,8 +21,8 @@ use mcsm_core::metrics::{FolderSize, MarkKind, Overview};
 use mcsm_core::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
 use mcsm_core::run::{
-    ConsoleLine, Level, Options, Orphan, Problem, RunState, StartError, Step, Supervisor,
-    command_line, split_args,
+    ConsoleLine, Level, Options, Orphan, Problem, RunSnapshot, RunState, StartError, Step,
+    Supervisor, command_line, split_args,
 };
 use mcsm_core::store::{Listed, Store};
 use mcsm_core::{CoreCtx, Error, Result};
@@ -212,7 +212,7 @@ impl World {
     }
 
     fn now(&self, id: &str) -> RunState {
-        self.supervisor.state(id).borrow().clone()
+        self.supervisor.state(id).borrow().state.clone()
     }
 
     async fn problems(&self, id: &str) -> Vec<Problem> {
@@ -350,12 +350,12 @@ fn config(id: &str, jvm_args: &str) -> ServerConfig {
 }
 
 async fn until(
-    state: &mut watch::Receiver<RunState>,
-    done: impl FnMut(&RunState) -> bool,
+    state: &mut watch::Receiver<RunSnapshot>,
+    mut done: impl FnMut(&RunState) -> bool,
 ) -> RunState {
     let last = state.clone();
-    match tokio::time::timeout(PATIENCE, state.wait_for(done)).await {
-        Ok(found) => found.unwrap().clone(),
+    match tokio::time::timeout(PATIENCE, state.wait_for(|snapshot| done(&snapshot.state))).await {
+        Ok(found) => found.unwrap().state.clone(),
         Err(_) => panic!("still {:?}", *last.borrow()),
     }
 }
@@ -2062,32 +2062,150 @@ async fn ready_event_that_cannot_be_written_does_not_stop_the_server() {
 }
 
 #[tokio::test]
-async fn the_port_is_that_of_the_run_or_of_the_next_start() {
+async fn where_a_server_listens_is_that_of_the_run_or_of_the_next_start() {
     let world = World::new().await;
     let port = free_port();
     let dir = world.add_with("a", "", port);
-    assert_eq!(world.supervisor.port("a").unwrap(), Some(port));
+    let settings = dir.join("server.properties");
+    let listening = |id: &str| world.supervisor.listening(id).unwrap();
+    let at = |ip: &str| Some(ip.parse::<std::net::IpAddr>().unwrap());
+    assert_eq!(listening("a").0, port);
 
     world.run("a").await;
-    let settings = dir.join("server.properties");
-    std::fs::write(&settings, "server-ip=127.0.0.1\nserver-port=1234\n").unwrap();
+    let started_with = listening("a");
+    std::fs::write(&settings, "server-ip=127.0.0.2\nserver-port=1234\n").unwrap();
     // What runs listens where it was told to when it started.
-    assert_eq!(world.supervisor.port("a").unwrap(), Some(port));
+    assert_eq!(listening("a"), started_with);
     world.supervisor.stop("a").await.unwrap();
 
-    for (text, expected) in [
-        ("server-port=1234", Some(1234)),
-        ("", Some(25565)),
-        ("server-port=x", Some(25565)),
-        // Windows picks one then, which no one can tell before.
-        ("server-port=0", None),
+    for (text, port, ip) in [
+        ("server-port=1234", 1234, at("0.0.0.0")),
+        ("", 25565, at("0.0.0.0")),
+        ("server-port=x\nserver-ip=", 25565, at("0.0.0.0")),
+        ("server-ip=127.0.0.2", 25565, at("127.0.0.2")),
+        ("server-ip=localhost", 25565, at("127.0.0.1")),
+        // No such address can be found.
+        ("server-ip=no.such.name.invalid", 25565, None),
+        // Windows picks a port then, which no one can tell before.
+        ("server-port=0", 0, None),
     ] {
         std::fs::write(&settings, text).unwrap();
-        assert_eq!(world.supervisor.port("a").unwrap(), expected, "{text}");
+        assert_eq!(listening("a"), (port, ip), "{text}");
     }
     assert!(matches!(
-        world.supervisor.port("none"),
+        world.supervisor.listening("none"),
         Err(Error::UnknownServer(_))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_state_watch_keeps_each_live_state_with_its_run_number() {
+    let world = World::new().await;
+    let dir = world.add("a", "--ready-when ready --stop-when stop");
+    let mut watch = world.supervisor.state("a");
+    assert_eq!(watch.borrow().run, None);
+    world.start("a").await.unwrap();
+
+    for run in 1..=4 {
+        let starting = watch.borrow_and_update().clone();
+        assert!(matches!(starting.state, RunState::Starting { .. }));
+        assert_eq!(starting.run, Some(run));
+
+        std::fs::write(dir.join("ready"), "").unwrap();
+        let running = tokio::time::timeout(
+            PATIENCE,
+            watch.wait_for(|snapshot| matches!(snapshot.state, RunState::Running { .. })),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .clone();
+        assert_eq!(running.run, Some(run));
+        std::fs::remove_file(dir.join("ready")).unwrap();
+
+        world.supervisor.send("a", "stop").unwrap();
+        let stopping = watch.borrow_and_update().clone();
+        assert!(matches!(stopping.state, RunState::Stopping { .. }));
+        assert_eq!(stopping.run, Some(run));
+        std::fs::write(dir.join("stop"), "").unwrap();
+        if run < 4 {
+            let supervisor = world.supervisor.clone();
+            let restart = tokio::spawn(async move { supervisor.restart("a").await });
+            tokio::time::timeout(
+                PATIENCE,
+                watch.wait_for(|snapshot| {
+                    match snapshot.state {
+                        RunState::Stopping { .. } => assert_eq!(snapshot.run, Some(run)),
+                        RunState::Stopped => assert_eq!(snapshot.run, None),
+                        RunState::Starting { .. } => {
+                            assert_eq!(snapshot.run, Some(run + 1));
+                            return true;
+                        }
+                        _ => panic!("unexpected state during restart: {snapshot:?}"),
+                    }
+                    false
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            restart.await.unwrap().unwrap();
+            std::fs::remove_file(dir.join("stop")).unwrap();
+        }
+    }
+
+    world.supervisor.stop("a").await.unwrap();
+    let stopped = watch.borrow_and_update().clone();
+    assert_eq!(stopped.state, RunState::Stopped);
+    assert_eq!(stopped.run, None);
+}
+
+#[tokio::test]
+async fn a_command_for_a_run_that_is_over_never_reaches_the_next() {
+    let world = World::new().await;
+    world.add("a", "");
+    let state = world.supervisor.state("a");
+    assert_eq!(state.borrow().run, None);
+
+    world.start("a").await.unwrap();
+    let first = state.borrow().run.unwrap();
+    world
+        .until("a", |state| matches!(state, RunState::Running { .. }))
+        .await;
+    // It is the same run from the start to the end.
+    assert_eq!(state.borrow().run, Some(first));
+    world
+        .seen("a", |overview| overview.run == Some(first))
+        .await;
+
+    // Typed for the first run, and taken only after a restart.
+    world.supervisor.restart("a").await.unwrap();
+    world
+        .until("a", |state| matches!(state, RunState::Running { .. }))
+        .await;
+    let second = state.borrow().run.unwrap();
+    assert!(second > first);
+    assert!(matches!(
+        world.supervisor.send_to("a", first, "echo late"),
+        Err(Error::NotRunning(_))
+    ));
+    world
+        .supervisor
+        .send_to("a", second, "echo in time")
+        .unwrap();
+    world.line("a", "in time").await;
+    let (lines, _) = world.supervisor.console("a");
+    assert!(!lines.iter().any(|line| line.text.contains("late")));
+    world
+        .seen("a", |overview| overview.run == Some(second))
+        .await;
+
+    world.supervisor.stop("a").await.unwrap();
+    assert_eq!(state.borrow().run, None);
+    world.seen("a", |overview| overview.run.is_none()).await;
+    assert!(matches!(
+        world.supervisor.send_to("a", second, "echo late"),
+        Err(Error::NotRunning(_))
     ));
 }
 

@@ -9,13 +9,15 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, InputEvent as _, Modifiers, MouseMoveEvent,
-    Pixels, Point, ScrollDelta, TestAppContext, VisualTestContext, Window, point, px,
+    AnyWindowHandle, App, AppContext as _, ClipboardItem, Entity, InputEvent as _, Modifiers,
+    MouseMoveEvent, Pixels, Point, ScrollDelta, TestAppContext, VisualTestContext, Window, point,
+    px,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
     Error,
     metrics::{Overview, Usage},
+    net_agent::NetState,
     ping::Players,
     run::{Level, RunState},
 };
@@ -29,6 +31,10 @@ use serde_json::Value;
 const OAK: &str = "oak";
 const LAB: &str = "lab";
 const INPUT: &str = "서버 명령어";
+/// Said while an answer takes long.
+const WAITING: &str = "서버의 답을 기다리는 중입니다";
+const NOT_RUNNING: &str = "서버가 꺼져 있습니다. 서버를 켠 뒤 다시 시도하세요.";
+const NOT_READ: &str = "서버가 명령을 제때 읽지 못하고 있습니다. 잠시 기다린 뒤 다시 보내세요.";
 
 #[derive(Default)]
 struct FakeDesktop {
@@ -264,6 +270,33 @@ impl Run {
             bounds.left() + bounds.size.width * (minute as f32 / 59.),
             bounds.top() + px(48.),
         )
+    }
+
+    /// What the copy button puts into the clipboard; `"-"` if nothing.
+    fn copied(&self, cx: &mut TestAppContext) -> String {
+        cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("-".to_string())));
+        self.click_id(cx, "copy-address");
+        self.clipboard(cx).unwrap_or_default()
+    }
+
+    fn send_is_disabled(&self, cx: &mut TestAppContext) -> bool {
+        let button = self.step(cx, |window, _| window.find_by_label("보내기").disabled());
+        button == Some(true)
+    }
+
+    /// Whether something on the screen is called exactly this.
+    fn has(&self, cx: &mut TestAppContext, name: &str) -> bool {
+        self.names(cx).iter().any(|shown| shown == name)
+    }
+
+    fn open_page(&self, cx: &mut TestAppContext, page: Page) {
+        cx.update(|cx| self.model.update(cx, |model, cx| model.open(page, cx)));
+        cx.run_until_parked();
+    }
+
+    fn advance(&self, cx: &mut TestAppContext, millis: u64) {
+        cx.executor().advance_clock(Duration::from_millis(millis));
+        cx.run_until_parked();
     }
 
     fn clipboard(&self, cx: &mut TestAppContext) -> Option<String> {
@@ -509,10 +542,6 @@ fn a_refused_command_stays_with_its_reason(cx: &mut TestAppContext) {
         (
             Error::ConsoleClosed("a".into()),
             "서버가 더 이상 명령을 받지 않습니다. 끄기를 다시 누르고, 그래도 안 되면 강제로 끄세요.",
-        ),
-        (
-            Error::NotRunning("a".into()),
-            "서버가 꺼져 있습니다. 서버를 켠 뒤 다시 시도하세요.",
         ),
     ];
     let run = mockup(cx);
@@ -862,4 +891,444 @@ fn the_keyboard_scrolls_the_console(cx: &mut TestAppContext) {
     assert!(run.shows(cx, "줄 301."));
     run.line(cx, OAK, Level::Info, "줄 302.");
     assert!(run.shows(cx, "줄 302."));
+}
+
+// What the review asked for
+
+#[gpui_kit::test]
+fn a_command_waits_in_the_field_for_its_answer(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    run.backend.hold_sends();
+    run.click(cx, INPUT);
+    run.type_text(cx, "say a");
+    run.press(cx, "enter");
+    run.type_text(cx, "b");
+    for key in ["backspace", "up", "ctrl-z", "enter"] {
+        run.press(cx, key);
+    }
+    assert_eq!(run.value(cx), "say a", "it stays and takes no change");
+    assert_eq!(run.sent(), ["say a"], "a second Enter does nothing");
+    assert!(run.send_is_disabled(cx));
+
+    // Said only when the answer takes longer than a moment.
+    assert!(!run.shows(cx, WAITING));
+    run.advance(cx, 700);
+    assert!(run.shows(cx, WAITING));
+
+    run.backend.answer_send(OAK, Ok(()));
+    cx.run_until_parked();
+    assert_eq!(run.value(cx), "");
+    assert!(!run.shows(cx, WAITING));
+    run.press(cx, "up");
+    assert_eq!(run.value(cx), "say a");
+}
+
+#[gpui_kit::test]
+fn a_command_and_its_refusal_belong_to_the_server(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    run.set_state(cx, LAB, running());
+    run.backend.hold_sends();
+    run.click(cx, INPUT);
+    run.type_text(cx, "one");
+    run.press(cx, "enter");
+
+    run.click(cx, "모드 실험실, 켜짐");
+    assert_eq!(run.value(cx), "", "nothing of another server");
+    run.click(cx, INPUT);
+    run.type_text(cx, "two");
+    run.press(cx, "enter");
+    assert_eq!(run.sent(), ["one", "two"]);
+
+    // The answers come the other way round.
+    let closed = Error::ConsoleClosed("a".into());
+    let console_closed =
+        "서버가 더 이상 명령을 받지 않습니다. 끄기를 다시 누르고, 그래도 안 되면 강제로 끄세요.";
+    run.backend.answer_send(LAB, Err(closed));
+    cx.run_until_parked();
+    assert_eq!(run.value(cx), "two");
+    assert!(run.shows(cx, console_closed));
+    let not_read = Error::CommandsWaiting("a".into());
+    run.backend.answer_send(OAK, Err(not_read));
+    cx.run_until_parked();
+    assert_eq!(run.value(cx), "two");
+    assert!(run.shows(cx, console_closed) && !run.shows(cx, NOT_READ));
+
+    run.click(cx, "참나무 마을, 켜짐");
+    assert_eq!(run.value(cx), "one");
+    assert!(run.shows(cx, NOT_READ) && !run.shows(cx, console_closed));
+
+    run.open_page(cx, Page::Performance);
+    run.open_page(cx, Page::Overview);
+    assert_eq!(run.value(cx), "one", "there again after another page");
+    assert!(run.shows(cx, NOT_READ));
+
+    let window = run.open(cx);
+    cx.update_window(window, |_, window, cx| {
+        run.model
+            .update(cx, |model, cx| model.close_requested(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| run.model.update(cx, |model, cx| model.show_window(cx)));
+    cx.run_until_parked();
+    assert_eq!(run.value(cx), "one", "there again in a new window");
+    assert!(run.shows(cx, NOT_READ));
+
+    // A refused command is not among those of before.
+    run.click(cx, INPUT);
+    run.press(cx, "end");
+    run.type_text(cx, "!");
+    assert!(!run.shows(cx, NOT_READ));
+    run.press(cx, "enter");
+    run.backend.answer_send(OAK, Ok(()));
+    cx.run_until_parked();
+    run.press(cx, "up");
+    run.press(cx, "up");
+    assert_eq!(run.value(cx), "one!");
+}
+
+#[gpui_kit::test]
+fn an_answer_that_comes_while_elsewhere_is_taken(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    run.backend.hold_sends();
+    run.click(cx, INPUT);
+    run.type_text(cx, "one");
+    run.press(cx, "enter");
+    run.open_page(cx, Page::Performance);
+    run.backend.answer_send(OAK, Ok(()));
+    cx.run_until_parked();
+    run.open_page(cx, Page::Overview);
+    assert_eq!(run.value(cx), "");
+    run.click(cx, INPUT);
+    run.press(cx, "up");
+    assert_eq!(run.value(cx), "one");
+}
+
+#[gpui_kit::test]
+fn a_reason_goes_with_the_run_it_was_about(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    run.backend
+        .fail_next_send(Error::CommandsWaiting("a".into()));
+    run.click(cx, INPUT);
+    run.type_text(cx, "a");
+    run.press(cx, "enter");
+    assert!(run.shows(cx, NOT_READ));
+    run.set_state(cx, OAK, RunState::Stopped);
+    assert!(!run.shows(cx, NOT_READ));
+    assert_eq!(run.value(cx), "a");
+}
+
+#[gpui_kit::test]
+fn no_old_address_can_be_copied(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    assert_eq!(run.copied(cx), "192.168.0.12:25565");
+
+    // The run ends: the next one may listen elsewhere.
+    run.backend.set_address(Ok("10.0.0.2:1".to_string()));
+    run.backend.hold_address();
+    run.set_state(cx, OAK, RunState::Stopped);
+    assert_eq!(run.copied(cx), "-");
+    run.backend.release_address();
+    cx.run_until_parked();
+    assert_eq!(run.copied(cx), "10.0.0.2:1");
+
+    // The list is read again, and with it the settings.
+    run.backend.set_address(Ok("10.0.0.3:1".to_string()));
+    run.backend.hold_address();
+    cx.update(|cx| run.model.update(cx, |model, cx| model.reload(cx)));
+    cx.run_until_parked();
+    assert_eq!(run.copied(cx), "-");
+    run.backend.release_address();
+    cx.run_until_parked();
+    assert_eq!(run.copied(cx), "10.0.0.3:1");
+
+    // Another page may have changed them.
+    run.backend.set_address(Ok("10.0.0.4:1".to_string()));
+    run.backend.hold_address();
+    run.open_page(cx, Page::Performance);
+    run.open_page(cx, Page::Overview);
+    assert_eq!(run.copied(cx), "-");
+    run.backend.release_address();
+    cx.run_until_parked();
+    assert_eq!(run.copied(cx), "10.0.0.4:1");
+}
+
+#[gpui_kit::test]
+fn why_there_is_no_address_is_said(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    for (why, said) in [
+        (
+            NoAddress::OnlyThisPc,
+            "이 PC에서만 접속하도록 설정되어 있습니다",
+        ),
+        (
+            NoAddress::NotThisPc,
+            "서버 설정의 server-ip가 이 PC에 없는 주소입니다. 값을 비우면 접속할 수 있습니다",
+        ),
+        (
+            NoAddress::OnlyThisLink,
+            "서버 설정의 server-ip가 친구가 쓸 수 없는 주소입니다. 값을 비우면 접속할 수 있습니다",
+        ),
+    ] {
+        run.backend.set_address(Err(why));
+        run.open_page(cx, Page::Overview);
+        assert_eq!(run.node(cx, "주소 복사")["description"], said);
+        assert_eq!(run.copied(cx), "-");
+    }
+}
+
+#[gpui_kit::test]
+fn readings_of_a_run_go_when_it_ends_or_another_begins(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let overview = run.overview(cx, OAK);
+    assert!(run.has(cx, "23%") && run.has(cx, "민들레"));
+
+    // Another run, with the end of the last one missed.
+    run.backend.begin_run(OAK);
+    run.set_state(
+        cx,
+        OAK,
+        RunState::Running {
+            since: SystemTime::now(),
+        },
+    );
+    assert!(!run.has(cx, "23%") && !run.has(cx, "민들레"));
+    assert!(run.has(cx, "—"));
+    // The hour is of the server.
+    assert!(run.has(cx, "CPU 최근 1시간, 지금 —, 최고 92%"));
+    let net = cx.read(|cx| run.model.read(cx).current().unwrap().overview.net);
+    assert_eq!(net, NetState::Waiting);
+
+    run.set_overview(cx, OAK, overview.clone());
+    run.set_state(cx, OAK, RunState::Stopped);
+    run.set_state(
+        cx,
+        OAK,
+        RunState::Starting {
+            since: SystemTime::now(),
+        },
+    );
+    assert!(!run.has(cx, "23%"));
+
+    // Ready is the same run.
+    run.set_overview(cx, OAK, overview);
+    run.set_state(cx, OAK, running());
+    assert!(run.has(cx, "23%") && run.has(cx, "민들레"));
+}
+
+#[gpui_kit::test]
+fn readings_from_before_another_server_was_chosen_are_not_shown(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    run.click(cx, "모드 실험실, 꺼짐");
+    run.backend.hold_overview();
+    run.click(cx, "참나무 마을, 켜짐");
+    assert!(!run.has(cx, "23%") && !run.has(cx, "민들레"));
+    assert!(run.has(cx, "CPU 최근 1시간, 지금 —, 최고 92%"));
+    run.backend.release_overview();
+    cx.run_until_parked();
+    assert!(run.has(cx, "23%") && run.has(cx, "민들레"));
+}
+
+#[gpui_kit::test]
+fn a_missing_report_folder_is_named(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let report = PathBuf::from(r"C:\s\crash-reports\a.txt");
+    run.set_state(cx, OAK, crashed(Some(report)));
+    run.backend.fail_next_open(OpenError::Gone);
+    run.click(cx, "보고서 폴더 열기");
+    assert!(run.shows(cx, "오류 보고서 폴더를 찾을 수 없습니다."));
+}
+
+fn starting() -> RunState {
+    RunState::Starting {
+        since: SystemTime::now(),
+    }
+}
+
+#[gpui_kit::test]
+fn readings_of_a_run_that_ended_while_starting_are_not_shown(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let overview = run.overview(cx, OAK);
+    run.set_state(cx, OAK, RunState::Stopped);
+    run.set_state(cx, OAK, starting());
+    run.set_overview(cx, OAK, overview);
+    assert!(run.has(cx, "23%"));
+
+    // It ends, and the next one is ready before the page looks.
+    run.backend.begin_run(OAK);
+    run.set_state(cx, OAK, running());
+    assert!(!run.has(cx, "23%") && !run.has(cx, "민들레"));
+}
+
+#[gpui_kit::test]
+fn readings_that_come_before_the_state_of_their_run_wait_for_it(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let overview = run.overview(cx, OAK);
+    // An update from the old run is waiting when readings from the new run arrive.
+    run.backend.set_state(OAK, running());
+    run.backend.begin_run(OAK);
+    run.set_overview(cx, OAK, overview);
+    assert!(
+        !run.has(cx, "23%") && !run.has(cx, "민들레"),
+        "of another run"
+    );
+    run.set_state(cx, OAK, running());
+    assert!(run.has(cx, "23%") && run.has(cx, "민들레"));
+}
+
+#[gpui_kit::test]
+fn a_new_state_waits_for_readings_from_its_own_run(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let overview = run.overview(cx, OAK);
+    run.backend.begin_run(OAK);
+    run.set_state(cx, OAK, running());
+    assert!(!run.has(cx, "23%") && !run.has(cx, "민들레"));
+    assert!(run.has(cx, "CPU 최근 1시간, 지금 —, 최고 92%"));
+
+    run.set_overview(cx, OAK, overview);
+    assert!(run.has(cx, "23%") && run.has(cx, "민들레"));
+}
+
+#[gpui_kit::test]
+fn a_command_goes_to_the_run_it_was_typed_for(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    run.click(cx, INPUT);
+    run.type_text(cx, "one");
+    // The server has restarted, and the page does not know yet.
+    run.backend.begin_run(OAK);
+    run.press(cx, "enter");
+    assert!(!run.shows(cx, "> one"), "it did not reach the new run");
+    assert_eq!(run.value(cx), "one");
+    assert!(!run.shows(cx, NOT_RUNNING), "no word of an earlier run");
+
+    run.set_state(cx, OAK, running());
+    run.press(cx, "enter");
+    assert_eq!(run.value(cx), "");
+    assert!(run.shows(cx, "> one"));
+}
+
+#[gpui_kit::test]
+fn a_not_running_refusal_gives_back_the_text_before_the_exit_state_arrives(
+    cx: &mut TestAppContext,
+) {
+    let run = mockup(cx);
+    run.backend.hold_sends();
+    run.click(cx, INPUT);
+    run.type_text(cx, "one");
+    run.press(cx, "enter");
+
+    // The backend knows the process has exited before the watch reports it.
+    run.backend
+        .answer_send(OAK, Err(Error::NotRunning("a".into())));
+    cx.run_until_parked();
+    assert_eq!(run.value(cx), "one");
+    assert!(!run.shows(cx, NOT_RUNNING));
+    assert!(!run.shows(cx, NOT_READ));
+}
+
+#[gpui_kit::test]
+fn a_refusal_about_an_earlier_run_only_gives_the_field_back(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    run.backend.hold_sends();
+    run.click(cx, INPUT);
+    run.type_text(cx, "one");
+    let not_read = || Error::CommandsWaiting("a".into());
+
+    // Refused after the run ended.
+    run.press(cx, "enter");
+    run.set_state(cx, OAK, RunState::Stopped);
+    run.backend.answer_send(OAK, Err(not_read()));
+    cx.run_until_parked();
+    assert!(!run.shows(cx, NOT_READ));
+    assert_eq!(run.value(cx), "one");
+    run.set_state(cx, OAK, running());
+    assert!(!run.shows(cx, NOT_READ));
+
+    // Refused after a restart whose state the page has not applied yet.
+    run.click(cx, INPUT);
+    run.press(cx, "enter");
+    run.backend.begin_run(OAK);
+    run.backend.set_state(OAK, running());
+    run.backend.answer_send(OAK, Err(not_read()));
+    cx.run_until_parked();
+    assert!(!run.shows(cx, NOT_READ));
+
+    // Accepted by the run before: it was sent, whatever became of the run.
+    run.press(cx, "enter");
+    run.backend.begin_run(OAK);
+    run.set_state(cx, OAK, running());
+    run.backend.answer_send(OAK, Ok(()));
+    cx.run_until_parked();
+    assert_eq!(run.value(cx), "");
+    run.press(cx, "up");
+    assert_eq!(run.value(cx), "one");
+}
+
+#[gpui_kit::test]
+fn a_stop_typed_by_hand_is_not_left_for_the_next_run(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    run.backend.hold_sends();
+    run.click(cx, INPUT);
+    run.type_text(cx, "stop");
+    run.press(cx, "enter");
+    // The server has ended before the answer is there.
+    run.set_state(cx, OAK, RunState::Stopped);
+    run.backend.answer_send(OAK, Ok(()));
+    cx.run_until_parked();
+    assert_eq!(run.value(cx), "");
+
+    run.set_state(cx, OAK, running());
+    run.click(cx, INPUT);
+    run.press(cx, "enter");
+    assert_eq!(run.sent(), ["stop"], "Enter sends nothing to the next run");
+    run.press(cx, "up");
+    assert_eq!(run.value(cx), "stop");
+}
+
+#[gpui_kit::test]
+fn an_answer_about_an_earlier_run_counts_for_its_server_from_elsewhere(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    run.set_state(cx, LAB, running());
+    run.backend.hold_sends();
+    for (answer, left) in [
+        (Ok(()), ""),
+        (Err(Error::CommandsWaiting("a".into())), "one"),
+    ] {
+        run.click(cx, INPUT);
+        run.type_text(cx, "one");
+        run.press(cx, "enter");
+        run.click(cx, "모드 실험실, 켜짐");
+        run.backend.begin_run(OAK);
+        run.set_state(cx, OAK, running());
+        run.backend.answer_send(OAK, answer);
+        cx.run_until_parked();
+        assert_eq!(run.value(cx), "", "nothing of another server");
+        run.click(cx, "참나무 마을, 켜짐");
+        assert_eq!(run.value(cx), left);
+        assert!(!run.shows(cx, NOT_READ));
+    }
+}
+
+#[gpui_kit::test]
+fn an_address_from_before_the_window_closed_cannot_be_copied(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    assert_eq!(run.copied(cx), "192.168.0.12:25565");
+    let window = run.open(cx);
+    cx.update_window(window, |_, window, cx| {
+        run.model
+            .update(cx, |model, cx| model.close_requested(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(run.window(cx).is_none());
+
+    // What changed meanwhile is told late, after the list.
+    run.backend.set_address(Ok("10.0.0.2:1".to_string()));
+    run.backend.hold_list();
+    cx.update(|cx| run.model.update(cx, |model, cx| model.show_window(cx)));
+    cx.run_until_parked();
+    assert_eq!(run.copied(cx), "-");
+    run.backend.release_list();
+    cx.run_until_parked();
+    assert_eq!(run.copied(cx), "10.0.0.2:1");
 }
