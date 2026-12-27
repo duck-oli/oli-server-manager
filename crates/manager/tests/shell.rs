@@ -457,6 +457,7 @@ fn every_error() -> Vec<Error> {
         Error::WorldIsLink(name()),
         Error::WorldChanging(name()),
         Error::BackupDamaged(name()),
+        Error::BackupUnsettled(std::io::Error::other(format!("os error in {SECRET}"))),
         Error::BackupKept,
         Error::UnknownBackup(name()),
         Error::NoRoom {

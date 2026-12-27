@@ -251,6 +251,10 @@ pub enum Error {
     /// What a backup holds of this file, or its list, is not what was stored.
     #[error("{0} is damaged in the backup")]
     BackupDamaged(String),
+    /// The backup is there, but Windows did not say that it is on the disk, so it may
+    /// not outlast a power cut.
+    #[error("the backup may not be on the disk yet: {0}")]
+    BackupUnsettled(std::io::Error),
     /// The user wants to keep it.
     #[error("the backup is to be kept")]
     BackupKept,

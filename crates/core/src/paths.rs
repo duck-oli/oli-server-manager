@@ -19,6 +19,9 @@ use crate::{APP_ID, Error, Result};
 /// hold deep library trees, so a long name can push files past Windows' limit.
 const MAX_DIR_NAME: usize = 64;
 
+/// The longest name a file can have, in units of UTF-16.
+const MAX_FILE_NAME: usize = 255;
+
 /// Where the default backup folders of the servers beside it are, so it is no
 /// server's: backups cannot be in a server's folder.
 pub(crate) const BACKUPS_DIR: &str = "_backups";
@@ -151,6 +154,7 @@ fn known_folder(id: &GUID) -> Option<PathBuf> {
 /// separator or drive, not `..`, and a name Windows keeps as it is.
 pub(crate) fn is_file_name(name: &str) -> bool {
     !name.is_empty()
+        && name.encode_utf16().count() <= MAX_FILE_NAME
         // Also refuses `..` itself.
         && !name.ends_with(['.', ' '])
         && !name
@@ -321,6 +325,14 @@ mod tests {
         }
         for name in [".", "..", "...", "a..", "a/..", r"..\a", "a/../b"] {
             assert!(!is_file_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_name_is_no_longer_than_windows_makes_one() {
+        for name in ["a".repeat(255), "가".repeat(255), "🌲".repeat(127)] {
+            assert!(is_file_name(&name));
+            assert!(!is_file_name(&format!("{name}🌲")));
         }
     }
 

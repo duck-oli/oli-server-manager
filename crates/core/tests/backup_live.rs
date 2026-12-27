@@ -1067,7 +1067,7 @@ async fn what_a_stopped_app_left_goes_at_the_first_use() {
     world.add_off("a");
     world.make("a", EVERY).await;
     let home = world.plan("a").dir.unwrap();
-    let left = home.join("auto/lists/.tmpabc");
+    let left = home.join("auto/lists/.tmpabc123");
     File::create(&left).unwrap();
     let ctx = core(&world.paths);
     let next = Backups::new(ctx.clone(), supervisor(&ctx));

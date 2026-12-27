@@ -993,7 +993,7 @@ fn changed_bytes(home: &Home, server: &Server, worlds: &Worlds) -> Result<u64> {
         match now {
             Ok(now) if known.get(path.as_str()) == Some(&now) => 0,
             Ok((size, _)) => size,
-            Err(_) => *size,
+            Err(_) => size.size,
         }
     });
     Ok(sizes.sum())
@@ -1002,7 +1002,7 @@ fn changed_bytes(home: &Home, server: &Server, worlds: &Worlds) -> Result<u64> {
 /// The size of all files of a server.
 fn whole_bytes(server: &Server) -> Result<u64> {
     let files = walk(&resolved(&server.dir)?, &[String::new()])?.files;
-    Ok(files.iter().map(|(_, size)| size).sum())
+    Ok(files.iter().map(|(_, seen)| seen.size).sum())
 }
 
 /// Whether two paths lead to the same folder, however they are written.

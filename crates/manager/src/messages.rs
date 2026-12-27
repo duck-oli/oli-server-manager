@@ -368,6 +368,10 @@ pub fn explain(e: &Error) -> Notice {
             format!("이 백업의 {}이(가) 손상되었습니다.", file_name(name)),
             "다른 백업을 고르세요.",
         ),
+        Error::BackupUnsettled(_) => n(
+            "백업이 디스크에 다 저장되었는지 확인하지 못했습니다.",
+            "백업 폴더가 있는 드라이브를 확인하고 다시 백업하세요.",
+        ),
         Error::BackupKept => n(
             "지키기로 한 백업이라 지우지 않았습니다.",
             "지키기를 끈 뒤 지우세요.",
@@ -744,6 +748,7 @@ pub fn kind_of(e: &Error) -> &'static str {
         Error::WorldIsLink(_) => "world is a link",
         Error::WorldChanging(_) => "world changing",
         Error::BackupDamaged(_) => "backup damaged",
+        Error::BackupUnsettled(_) => "backup unsettled",
         Error::BackupKept => "backup kept",
         Error::UnknownBackup(_) => "unknown backup",
         Error::NoRoom { .. } => "no room for a backup",

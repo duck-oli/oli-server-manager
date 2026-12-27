@@ -23,12 +23,12 @@ use zip::write::{ExtendedFileOptions, FileOptions, SimpleFileOptions};
 use zip::{CompressionMethod, DateTime, ExtraField, ZipArchive, ZipWriter};
 
 use super::auto::{
-    MAX_MILLIS, Meter, Untaken, fill, from_millis, from_ticks, gather, give_way, name_of, open,
-    order, settle, take, to_millis,
+    MAX_MILLIS, Meter, Untaken, fill, from_millis, from_ticks, gather, give_way, is_as_read,
+    name_of, open, order, settle, take, to_millis,
 };
 use super::pieces::{self, UNFINISHED, make_folder, unwritten};
 use super::place::{BadPlace, Home};
-use super::world::{self, Worlds, is_below};
+use super::world::{self, Seen, Worlds, is_below};
 use super::{BackupInfo, Cause, Contents, Entry, EntryKind, Listing, Progress};
 use crate::config::world_path;
 use crate::files::handles::{self, failed, hold, is_link, open_to_delete, stamp_of};
@@ -462,15 +462,21 @@ fn pack_server(
             lived_in.get_or_insert_with(|| all.iter().filter(|at| has_files(at)).collect());
         world_lost = !lived_in.iter().all(|world| has_files(world))
             || !all.iter().all(|world| walked.dirs.contains(world));
-        dirs.extend(walked.dirs);
-        links.extend(walked.links);
+        dirs = walked.dirs.into_iter().collect();
+        links = walked.links.into_iter().collect();
+        // It would look like a whole backup without being one.
+        let linked = |world: &&String| links.iter().any(|link| is_below(world, link));
+        if let Some(world) = all.iter().find(linked) {
+            return Err(Error::WorldIsLink(world.clone()));
+        }
+        packing.follow(root, all, &walked.files)?;
         walked
             .files
             .retain(|(path, _)| !packing.put.contains_key(path) && !left.names.contains(path));
         if walked.files.is_empty() {
             return Ok((false, Vec::new()));
         }
-        meter.expect(2 * walked.files.iter().map(|(_, size)| size).sum::<u64>());
+        meter.expect(2 * walked.files.iter().map(|(_, seen)| seen.size).sum::<u64>());
         let mut gone = Vec::new();
         for (path, _) in walked.files {
             let at = world::path_of(root, &path);
@@ -500,11 +506,6 @@ fn pack_server(
     }
     // What is in the zip as a folder needs no naming.
     left.names.retain(|name| !dirs.contains(name));
-    // It would look like a whole backup without being one.
-    let linked = |world: &&String| links.iter().any(|link| is_below(world, link));
-    if let Some(world) = worlds.folders.iter().find(linked) {
-        return Err(Error::WorldIsLink(world.clone()));
-    }
     // Putting it back would leave nothing in place of the world there is.
     if world_lost {
         return Err(Error::NoWorld);
@@ -676,6 +677,8 @@ struct Packing<'a> {
     cancel: &'a CancellationToken,
     /// What was put in: files with their sizes, folders with none.
     put: BTreeMap<String, Option<u64>>,
+    /// The files as they were read.
+    read: BTreeMap<String, Seen>,
 }
 
 impl<'a> Packing<'a> {
@@ -687,6 +690,7 @@ impl<'a> Packing<'a> {
             path: part.path(),
             cancel,
             put: BTreeMap::new(),
+            read: BTreeMap::new(),
         }
     }
 
@@ -731,6 +735,33 @@ impl<'a> Packing<'a> {
             .add_extra_field(NTFS_TIMES, times, false)
             .and_then(|()| self.zip.start_file(path, options))
             .map_err(|error| unzipped(self.path, error))
+    }
+
+    /// Forgets the files that are not among `files` any more, which are there now,
+    /// and those of `worlds` that are others by now, to be read again. What else a
+    /// server has changes all the time and is left as it was read. The bytes of
+    /// what is forgotten stay in the zip, where nothing leads to them.
+    fn follow(&mut self, root: &Path, worlds: &[String], files: &[(String, Seen)]) -> Result<()> {
+        let there: BTreeMap<&str, Seen> = files
+            .iter()
+            .map(|(path, now)| (path.as_str(), *now))
+            .collect();
+        let read = std::mem::take(&mut self.read);
+        for (path, read) in read {
+            let of_a_world = || worlds.iter().any(|world| is_below(&path, world));
+            let stays = there.get(path.as_str()).is_some_and(|now| {
+                !of_a_world() || is_as_read(&world::path_of(root, &path), *now, read)
+            });
+            if stays {
+                self.read.insert(path, read);
+                continue;
+            }
+            self.zip
+                .hide_file(&path)
+                .map_err(|error| unzipped(self.path, error))?;
+            self.put.remove(&path);
+        }
+        Ok(())
     }
 
     /// Takes back the file that was begun last, of which nothing is left.
@@ -795,6 +826,7 @@ impl<'a> Packing<'a> {
         match copy(self) {
             Ok(true) => {
                 self.put.insert(path.to_string(), Some(size));
+                self.read.insert(path.to_string(), Seen { size, modified });
                 Ok(Some(()))
             }
             Ok(false) => {
