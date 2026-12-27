@@ -134,7 +134,11 @@ impl AppModel {
             return;
         }
         for (id, recovered) in std::mem::take(&mut self.backups.recovered) {
-            let title = format!("'{}'의 백업을 되살리다 멈췄습니다", self.name_of(&id));
+            // If looking at the folders broke off as a whole, it is of no server.
+            let title = match id.is_empty() {
+                true => "백업을 되살리다 멈췄습니다".to_string(),
+                false => format!("'{}'의 백업을 되살리다 멈췄습니다", self.name_of(&id)),
+            };
             let notice = match recovered {
                 Ok(()) => Notice::new(
                     "서버 폴더를 되살리기 전으로 돌려놓았습니다.",

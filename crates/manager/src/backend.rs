@@ -13,7 +13,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -719,11 +719,14 @@ impl CoreBackend {
             recovered: Mutex::default(),
             restarted: Mutex::default(),
             seen_to: Mutex::default(),
-            session: AtomicBool::new(false),
+            session: Mutex::new(false),
+            turns: Mutex::default(),
             noting: Mutex::default(),
             in_hand: watch::Sender::new(0),
             #[cfg(test)]
             stand_ins: Mutex::default(),
+            #[cfg(test)]
+            stops_begun: AtomicU64::new(0),
         });
         let store = ctx.store.clone();
         let schedules = Schedules::new(
@@ -736,20 +739,21 @@ impl CoreBackend {
         let outlook: Arc<Mutex<Outlook>> = Arc::default();
         let (starting, working) = (joined.clone(), schedules.clone());
         let looking = outlook.clone();
+        // In hand from now on, before any of it has begun and until the last
+        // of it is over or breaks off: the app does not leave meanwhile.
+        let in_hand = InHand::of(&joined);
         let work = runtime.spawn(async move {
             let whole = starting.recover().await;
             look_ahead(&working, &looking).await;
-            // Counted before anyone can ask whether something is in hand.
-            let noted = whole.then(|| InHand::of(&starting));
             starting.ready.send_replace(true);
             // What Windows left out when it ended, beside the schedules. Not
             // from folders of which it is not known whether they are whole.
-            if let Some(in_hand) = noted {
-                tokio::spawn(async move {
+            tokio::spawn(async move {
+                if whole {
                     starting.back_up_noted().await;
-                    drop(in_hand);
-                });
-            }
+                }
+                drop(in_hand);
+            });
             working.work().await;
         });
         let (awaited, looked, looking) = (joined.clone(), schedules.clone(), outlook.clone());
@@ -1004,7 +1008,7 @@ impl Backend for CoreBackend {
         // First of all no start is taken any more, whoever asks for it: one
         // that is asked for from now on sees this, and one that is under way
         // hears of the stop.
-        self.joined.session.store(true, Ordering::SeqCst);
+        *locked(&self.joined.session) = true;
         for starts in self.joined.stops().values() {
             starts.send_replace(());
         }
@@ -1021,8 +1025,25 @@ impl Backend for CoreBackend {
                 tracing::warn!("the servers to back up were not noted");
             }
             let left = limit.saturating_sub(began.elapsed());
+            let mut stopping = std::pin::pin!(supervisor.stop_all());
+            // Windows may have gone on meanwhile, and a server may have been
+            // started since: then nothing is stopped. Every server is told to
+            // stop before the end can be called off, so none that is started
+            // after that is among them.
+            let told = {
+                let still_ends = locked(&joined.session);
+                if !*still_ends {
+                    return;
+                }
+                #[cfg(test)]
+                joined.stops_begun.fetch_add(1, Ordering::SeqCst);
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                stopping.as_mut().poll(&mut context)
+            };
             let stopped = async {
-                supervisor.stop_all().await;
+                if told.is_pending() {
+                    stopping.await;
+                }
                 // One that ended just before is noted by whoever sees to its end.
                 joined.until_all_seen_to().await;
             };
@@ -1036,7 +1057,8 @@ impl Backend for CoreBackend {
     }
 
     fn session_goes_on(&self) {
-        if self.joined.session.swap(false, Ordering::SeqCst) {
+        let ended = std::mem::take(&mut *locked(&self.joined.session));
+        if ended {
             let joined = self.joined.clone();
             let in_hand = InHand::of(&joined);
             self.runtime.spawn(async move {
@@ -1764,8 +1786,12 @@ struct Joined {
     /// them has the only sender, so that no one waits for one that has ended.
     seen_to: Mutex<HashMap<String, watch::Receiver<Option<u64>>>>,
     /// Windows is ending: no server is started any more, and there is no time
-    /// to back up one that stops.
-    session: AtomicBool,
+    /// to back up one that stops. Whoever acts on it holds it meanwhile, so
+    /// that it is not called off between the look and the deed.
+    session: Mutex<bool>,
+    /// Whose turn it is to start each server: one start at a time looks at how
+    /// the run before ended and takes the place of the next.
+    turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Held by whoever reads and writes the note of the servers to back up.
     noting: Mutex<()>,
     /// How much is done with the backups or was asked for and has not begun.
@@ -1773,6 +1799,9 @@ struct Joined {
     /// What a test says of the state of a server, in place of what runs it.
     #[cfg(test)]
     stand_ins: Mutex<HashMap<String, watch::Receiver<RunSnapshot>>>,
+    /// How often all servers were told to stop.
+    #[cfg(test)]
+    stops_begun: AtomicU64,
 }
 
 impl Joined {
@@ -1828,7 +1857,7 @@ impl Joined {
     /// `Err` once Windows ends: nothing is started then, by the user, a
     /// schedule or after a crash.
     fn takes_starts(&self) -> Result<()> {
-        match self.session.load(Ordering::SeqCst) {
+        match *locked(&self.session) {
             true => Err(Error::Cancelled),
             false => Ok(()),
         }
@@ -1841,6 +1870,26 @@ impl Joined {
         if let (true, Some(run)) = (now.state.is_off(), now.last_run) {
             self.until_seen_to(id, run).await;
         }
+    }
+
+    /// What is in the way of a start at this moment: `Err` while a run of ours
+    /// goes on, whose end could come unseen right before the start, and the
+    /// run whose end is not seen to yet. `None`: the next run can begin.
+    fn before_start(&self, id: &str) -> Result<Option<u64>> {
+        let now = self.state_of(id).borrow().clone();
+        if now.state.is_ours() {
+            return Err(Error::AlreadyRunning(id.to_string()));
+        }
+        let run = now.last_run.filter(|_| now.state.is_off());
+        let seen = locked(&self.seen_to).get(id).map(|seen| *seen.borrow());
+        Ok(run.filter(|run| seen.is_some_and(|seen| seen < Some(*run))))
+    }
+
+    fn turn_of(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        locked(&self.turns)
+            .entry(id.to_string())
+            .or_default()
+            .clone()
     }
 
     /// The same for all servers that were started here.
@@ -1857,11 +1906,20 @@ impl Joined {
     /// on any list, and is waited for too.
     async fn start_when_free(&self, id: &str, ignore_low_memory: bool) -> Result<(), StartError> {
         self.until_ready().await;
-        self.follow(id);
+        // One start of a server at a time: no other run begins between the
+        // look at the one before and the start.
+        let turn = self.turn_of(id);
+        let _turn = turn.lock().await;
         let mut again = Again::new();
         loop {
-            self.until_end_seen_to(id).await;
+            self.follow(id);
             self.backups.until_free(id).await;
+            // Whatever was waited for until now: nothing is waited for between
+            // this look and the start.
+            if let Some(run) = self.before_start(id)? {
+                self.until_seen_to(id, run).await;
+                continue;
+            }
             self.takes_starts()?;
             match self.supervisor.start(id, ignore_low_memory).await {
                 // A backup took the folder in between.
@@ -1940,26 +1998,31 @@ impl Joined {
     /// Looks from now on at how the runs of a server end. Every run begins after
     /// this was asked for its server.
     fn follow(&self, id: &str) {
-        // One that has ended, as by a panic, is replaced.
-        let followed = locked(&self.seen_to).get(id).cloned();
-        if followed.is_some_and(|seen| seen.has_changed().is_ok()) {
-            return;
-        }
         let states = self.state_of(id);
-        let seen = self.followed_by(id);
-        self.runtime
-            .spawn(see_to_ends(self.me.clone(), id.to_string(), states, seen));
+        if let Some(seen) = self.followed_by(id) {
+            self.runtime
+                .spawn(see_to_ends(self.me.clone(), id.to_string(), states, seen));
+        }
     }
 
     /// Notes that someone looks at how the runs of a server end from now on, who
     /// says with this which of them it has seen to, beginning where the one
-    /// before left off. Dropping it lets go of whoever waits.
-    fn followed_by(&self, id: &str) -> watch::Sender<Option<u64>> {
+    /// before left off. Dropping it lets go of whoever waits. `None` if someone
+    /// does already: looking for one and taking its place is one step, so that
+    /// a server has one.
+    fn followed_by(&self, id: &str) -> Option<watch::Sender<Option<u64>>> {
         let mut followed = locked(&self.seen_to);
+        // One that has ended, as by a panic, is replaced.
+        if followed
+            .get(id)
+            .is_some_and(|seen| seen.has_changed().is_ok())
+        {
+            return None;
+        }
         let before = followed.get(id).and_then(|seen| *seen.borrow());
         let seen = watch::Sender::new(before);
         followed.insert(id.to_string(), seen.subscribe());
-        seen
+        Some(seen)
     }
 
     /// A run of a server has ended as it was told to. It is backed up if that is
@@ -1981,7 +2044,7 @@ impl Joined {
         // Written down until it is done: if the app does not get that far, as
         // when Windows ends, its next start makes up for it.
         self.note(id, true).await;
-        if self.session.load(Ordering::SeqCst) {
+        if *locked(&self.session) {
             // Windows ends, which leaves no time for more than the note.
             return;
         }
@@ -3018,9 +3081,9 @@ mod tests {
         run(3, crashed);
         assert_eq!(automatic(&backend, "a").len(), 1, "a crash");
         // Windows ends: there is no time for it.
-        joined.session.store(true, Ordering::SeqCst);
+        *locked(&joined.session) = true;
         run(4, RunState::Stopped);
-        joined.session.store(false, Ordering::SeqCst);
+        *locked(&joined.session) = false;
         assert_eq!(automatic(&backend, "a").len(), 1, "the end of Windows");
         assert_eq!(read_note(&note), ["a"], "the next start makes up for it");
         let plans = &backend.ctx.plans;
@@ -3067,7 +3130,7 @@ mod tests {
                 .leave_note(vec!["a".to_string(), "b".to_string()]);
             assert_eq!(read_note(&note), ["a"], "only the one that is backed up");
             gpui_kit::block_on(backend.stop_all(Duration::from_secs(5)));
-            assert!(backend.joined.session.load(Ordering::SeqCst));
+            assert!(*locked(&backend.joined.session));
             assert_eq!(read_note(&note), ["a"]);
             assert!(
                 automatic(&backend, "a").is_empty(),
@@ -3089,11 +3152,11 @@ mod tests {
         assert_eq!(automatic(&backend, "a").len(), 1, "once");
 
         // Windows goes on after all: what was left out is done now.
-        backend.joined.session.store(true, Ordering::SeqCst);
+        *locked(&backend.joined.session) = true;
         backend.joined.leave_note(vec!["a".to_string()]);
         backend.session_goes_on();
         until("it is made up for", || automatic(&backend, "a").len() == 2);
-        assert!(!backend.joined.session.load(Ordering::SeqCst));
+        assert!(!*locked(&backend.joined.session));
         until("the note is taken off", || !note.exists());
     }
 
@@ -3219,6 +3282,120 @@ mod tests {
             "{started:?}"
         );
         assert_eq!(automatic(&backend, "a").len(), 1);
+    }
+
+    #[test]
+    fn a_server_has_one_watcher() {
+        let (_temp, _runtime, backend) = core();
+        let first = backend.joined.followed_by("a");
+        assert!(first.is_some());
+        // Whoever looks for one and finds none puts its own in, in one step.
+        assert!(backend.joined.followed_by("a").is_none(), "one is there");
+        drop(first);
+        assert!(backend.joined.followed_by("a").is_some(), "it has ended");
+    }
+
+    #[test]
+    fn nothing_is_stopped_once_windows_goes_on() {
+        let (temp, _runtime, backend) = core();
+        add(&backend, &temp.path().join("a"), "a");
+        started(&backend);
+        // The note is still being written when Windows calls the end off.
+        let noting = backend.joined.noting.lock().unwrap();
+        let stopping = backend.stop_all(Duration::from_secs(5));
+        backend.session_goes_on();
+        drop(noting);
+        gpui_kit::block_on(stopping);
+        let begun = backend.joined.stops_begun.load(Ordering::SeqCst);
+        assert_eq!(begun, 0, "a server started since would be stopped");
+
+        // An end that stays one stops them.
+        gpui_kit::block_on(backend.stop_all(Duration::from_secs(5)));
+        assert_eq!(backend.joined.stops_begun.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_work_of_the_start_is_in_hand_from_the_first_moment() {
+        let temp = tempfile::tempdir().unwrap();
+        // Nothing of it runs before this runtime is told to.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let backend = CoreBackend::open(&paths_in(&temp), runtime.handle().clone()).unwrap();
+        let mut work = backend.backup_work();
+        assert_eq!(*work.borrow(), 1, "before any of it has begun");
+        runtime.block_on(async {
+            let over = work.wait_for(|work| *work == 0);
+            tokio::time::timeout(PATIENCE, over).await.unwrap().unwrap();
+        });
+
+        // One that breaks off leaves nothing in hand.
+        let other = tempfile::tempdir().unwrap();
+        let backend = CoreBackend::open(&paths_in(&other), runtime.handle().clone()).unwrap();
+        let work = backend.backup_work();
+        drop(backend);
+        runtime.block_on(async {
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+        });
+        assert_eq!(*work.borrow(), 0);
+    }
+
+    fn snapshot(state: RunState, run: u64) -> RunSnapshot {
+        RunSnapshot {
+            run: state.is_ours().then_some(run),
+            state,
+            last_run: Some(run),
+            killed: false,
+        }
+    }
+
+    #[test]
+    fn no_start_passes_over_the_end_of_the_run_before() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let (backend, is_reached, go_on) = holding_copies(&temp, &runtime);
+        started(&backend);
+        let since = SystemTime::now();
+        let states = watch::Sender::new(snapshot(RunState::Running { since }, 1));
+        backend.joined.stand_in("a", states.subscribe());
+        // Whoever sees to the ends of its runs is held up: it sees nothing
+        // until it is said here.
+        let seen = backend.joined.followed_by("a").unwrap();
+        let problems = |started: Result<(), StartError>| {
+            assert!(
+                matches!(started, Err(StartError::Problems(_))),
+                "{started:?}"
+            );
+        };
+
+        // A start that comes while the server stops is not taken: its end
+        // could come, unseen, the moment before the start.
+        let overdue = false;
+        states.send_replace(snapshot(RunState::Stopping { since, overdue }, 1));
+        let started = gpui_kit::block_on(backend.start("a", false));
+        assert!(
+            matches!(started, Err(StartError::Other(Error::AlreadyRunning(_)))),
+            "{started:?}"
+        );
+
+        // One that waits for a backup while the server ends.
+        states.send_replace(snapshot(RunState::Running { since }, 1));
+        let backing_up = backend.back_up("a", String::new());
+        is_reached.recv_timeout(PATIENCE).unwrap();
+        let asked = runtime.spawn(backend.start("a", false));
+        states.send_replace(snapshot(RunState::Stopped, 1));
+        go_on.send(()).unwrap();
+        gpui_kit::block_on(backing_up).unwrap();
+        // It waits for the one that sees to the ends, and for nothing else.
+        until("the start waits or is over", || {
+            seen.receiver_count() > 1 || asked.is_finished()
+        });
+        assert!(!asked.is_finished(), "the end of run 1 is not seen to");
+        seen.send_replace(Some(1));
+        problems(runtime.block_on(asked).unwrap());
     }
 
     #[test]

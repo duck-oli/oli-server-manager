@@ -180,6 +180,9 @@ pub(super) struct ScheduleState {
     stale: HashSet<String>,
     /// The schedules to run once their changes are saved, each with its server.
     to_run: Vec<(String, String)>,
+    /// The schedule whose changes were dropped last because one could not be
+    /// saved, with a number so that the page closes what is open on it once.
+    dropped: Option<(u64, String, String)>,
     /// Optional demo mode for `--demo schedule-*`.
     demo: Option<ScheduleDemo>,
 }
@@ -450,6 +453,12 @@ impl AppModel {
             .map(|(seq, server, id)| (*seq, server.as_str(), id.as_str()))
     }
 
+    /// The schedule whose changes were dropped last, with its number.
+    pub(crate) fn dropped_schedule(&self) -> Option<(u64, &str, &str)> {
+        let dropped = self.schedules.dropped.as_ref();
+        dropped.map(|(number, server, id)| (*number, server.as_str(), id.as_str()))
+    }
+
     pub fn add_schedule(&mut self, id: &str, template: Template, cx: &mut Context<Self>) {
         self.enqueue_schedule_op(id, ScheduleOp::Add(template), cx);
     }
@@ -595,6 +604,10 @@ impl AppModel {
                     let waits =
                         |(server, schedule): &(String, String)| server == of && schedule == failed;
                     self.schedules.to_run.retain(|one| !waits(one));
+                    // What is open on it on the page was made on top of it too.
+                    let number = self.schedules.dropped.as_ref().map_or(0, |one| one.0) + 1;
+                    let dropped = (number, of.to_string(), failed.to_string());
+                    self.schedules.dropped = Some(dropped);
                 }
                 if let Some(stored) = stored {
                     self.schedules.confirmed.insert(of.to_string(), stored);

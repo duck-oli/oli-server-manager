@@ -106,6 +106,8 @@ pub struct SchedulePage {
     focus_step: Option<(String, usize)>,
     /// Sequence number of the last newly added schedule we auto-expanded.
     seen_added: u64,
+    /// The number of the last schedule whose changes were dropped that was seen.
+    seen_dropped: u64,
     /// Whether the initial `--demo schedule-*` state has been applied.
     demo_applied: bool,
     scroll: ScrollHandle,
@@ -143,6 +145,7 @@ impl SchedulePage {
             edit: None,
             focus_step: None,
             seen_added: 0,
+            seen_dropped: 0,
             demo_applied: false,
             scroll: ScrollHandle::new(),
             _tick: tick,
@@ -170,6 +173,26 @@ impl SchedulePage {
         {
             self.seen_added = seq;
             self.expanded.insert(sched_id.to_string());
+        }
+        if let Some((number, server, dropped)) = model.dropped_schedule()
+            && number != self.seen_dropped
+        {
+            self.seen_dropped = number;
+            // What is typed or chosen there was begun on steps that are not
+            // shown any more: it is closed without saving, so that it lands
+            // on no other step.
+            if self.server.as_deref() == Some(server) {
+                if self.edit.as_ref().is_some_and(|edit| edit.is_of(dropped)) {
+                    self.edit = None;
+                }
+                let is_of = |open: &OpenPopover| match open {
+                    OpenPopover::StepValue(id, _) | OpenPopover::AddStep(id) => id == dropped,
+                    OpenPopover::RowMenu(_) => false,
+                };
+                if self.open_popover.as_ref().is_some_and(is_of) {
+                    self.open_popover = None;
+                }
+            }
         }
         if !self.demo_applied
             && let Some(demo) = model.schedule_demo()
