@@ -1060,7 +1060,9 @@ fn look_into(world: &World, server: &Server) {
     // Vanilla before 1.14 says nowhere which version it is: the user has to.
     let told = (config.kind, config.game.as_str()) != (ServerKind::Vanilla, "1.12.2");
     assert_eq!(found.game.as_ref(), told.then_some(&config.game));
-    assert_eq!(found.java_major, told.then_some(config.java_major));
+    // Nor does the outer jar of Spigot name its Java, which adding asks Mojang for.
+    let named = told && config.kind != ServerKind::Spigot;
+    assert_eq!(found.java_major, named.then_some(config.java_major));
     assert_eq!(found.launch.first(), Some(&config.launch));
     assert!(found.eula_accepted);
 }

@@ -215,11 +215,23 @@ Windows 작업 관리자의 같은 화면에서 이름을 가져왔다. CPU, 메
 | Fabric, Quilt 26.4.1 | Vanilla와 같은 73개 |
 | Forge, NeoForge 26.4.1 | 나오지 않음 |
 | Vanilla 1.7.10, 1.12.2, 1.13.2 | 빈 파일만 나옴 |
+| Spigot 26.4.1 (2026-12-27) | 모든 항목(74개)과 `bukkit.yml`, `commands.yml`, 5초. `spigot.yml`은 처음 켤 때 나옴 |
+| Arclight 26.1.2 (2026-12-27) | Forge용과 NeoForge용은 나오지 않아 Vanilla로 만듦(67개, 20~28초). Fabric용은 스스로 만듦(67개, 18초) |
 
 - 설치 마지막에 이 옵션으로 목록을 만든다.
 - 서버가 목록을 만들지 않으면 같은 버전의 Vanilla 서버로 만들어 옮긴다. Forge와 NeoForge가 여기에 해당한다.
 - 그래도 안 되면(1.13.2 이하) 포트, 소개 문구, 최대 인원 등 기본 항목만 보여주고 "서버를 처음 켜면 나머지 설정이 나옵니다"라고 알린다. 목록을 못 만들어도 설치는 성공이다.
-- 서버가 켜질 때마다 파일을 다시 살펴 새 탭과 항목을 더한다. 26.4.1의 목록 만들기에서는 `bukkit.yml`과 `spigot.yml`이 나오지 않았다. 처음 켠 뒤에 생기는지는 1단계 마지막에 확인한다.
+- 서버가 켜질 때마다 파일을 다시 살펴 새 탭과 항목을 더한다. 처음 켠 뒤에 새로 생기는 설정 파일을 2026-12-27에 확인했다.
+
+| 서버 | 처음 켠 뒤 새로 생긴 설정 파일 |
+|---|---|
+| Vanilla, Fabric, Quilt | 없음(모두에 생기는 `ops.json`, `whitelist.json` 같은 명단 파일뿐) |
+| Paper 26.4.1 | 없음. 이 버전에는 `bukkit.yml`과 `spigot.yml`이 아예 없다 |
+| Purpur 26.4.1 | `purpur.yml`. `bukkit.yml`과 `spigot.yml`은 없다 |
+| Spigot 26.4.1 | `spigot.yml`, `help.yml`, `permissions.yml` |
+| Forge 26.4.1 | `config/fml.toml`, `config/forge-common.toml`, `<월드>/serverconfig/forge-server.toml` |
+| NeoForge 26.4.1 | `config/fml.toml`, `config/neoforge-local.toml`, `config/neoforge-synced.toml` |
+| Arclight 26.1.2 | `bukkit.yml`, `spigot.yml`, `commands.yml`, `help.yml`, `permissions.yml`, `config/paper-global.yml`, `config/paper-world-defaults.yml`, Forge용과 NeoForge용은 로더의 `config/*.toml`도 |
 
 - 모르는 항목, 설명 줄, 순서는 그대로 둔다. 한글은 옛 버전에서도 읽히도록 `\uXXXX`로 저장한다.
 - 잘못된 값은 저장하기 전에 칸 아래에 알린다.
