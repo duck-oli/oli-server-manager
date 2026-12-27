@@ -185,12 +185,17 @@ fn since_26_1(world: Option<&LevelVersion>, versions: &[GameVersion]) -> Option<
         return Some(false);
     };
     let place = |id: &str| versions.iter().position(|version| version.id == id);
-    // The newest first.
+    // The newest first, so the newer mark has to be above the older one.
+    let (new, old) = (place(FIRST_NEW)?, place(LAST_OLD)?);
+    if new >= old {
+        return None;
+    }
     let at = place(&world.name)?;
-    if at <= place(FIRST_NEW)? {
-        Some(true)
+    // The list goes by the day of release, and a 1.x can still get one.
+    if at >= old || world.name.starts_with("1.") {
+        Some(false)
     } else {
-        (at >= place(LAST_OLD)?).then_some(false)
+        (at <= new).then_some(true)
     }
 }
 
@@ -283,12 +288,15 @@ mod tests {
             "1.20.1",
             "1.8.9",
         ]
-        .into_iter()
-        .map(|id| GameVersion {
+        .map(release)
+        .into()
+    }
+
+    fn release(id: &str) -> GameVersion {
+        GameVersion {
             id: id.to_string(),
             stable: true,
-        })
-        .collect()
+        }
     }
 
     /// A server folder.
@@ -473,6 +481,28 @@ mod tests {
         let folder = split("world", &fixtures::as_1_20_1());
         let got = world_moves(folder.0.path(), "world", Spigot, Vanilla, &[]);
         assert_eq!(got.unwrap(), Verdict::Refused(Why::UnknownVersion));
+    }
+
+    #[test]
+    fn a_1_x_release_is_never_of_the_new_way_wherever_the_list_has_it() {
+        let folder = split("world", &fixtures::level_dat("1.21.12", 4700));
+        let mut list = versions();
+        list.insert(0, release("1.21.12"));
+        let got = world_moves(folder.0.path(), "world", Paper, Vanilla, &list);
+        assert_eq!(got.unwrap(), dimensions("world"));
+    }
+
+    #[test]
+    fn a_list_without_its_marks_in_order_tells_nothing() {
+        let folder = split("world", &fixtures::as_1_20_1());
+        let mut wrong_way_round = versions();
+        wrong_way_round.reverse();
+        let mut without_the_last_old = versions();
+        without_the_last_old.retain(|version| version.id != "1.21.11");
+        for list in [wrong_way_round, without_the_last_old] {
+            let got = world_moves(folder.0.path(), "world", Paper, Vanilla, &list);
+            assert_eq!(got.unwrap(), Verdict::Refused(Why::UnknownVersion));
+        }
     }
 
     #[test]

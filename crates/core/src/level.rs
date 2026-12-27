@@ -38,6 +38,8 @@ pub fn level_version(level_dat: &Path) -> Result<Option<LevelVersion>> {
     let bad = || Error::BadLevelFile(level_dat.to_path_buf());
     let packed = read_up_to(level_dat, MAX_SIZE).map_err(|error| match error.kind() {
         ErrorKind::FileTooLarge => bad(),
+        // Windows calls it access denied.
+        _ if level_dat.is_dir() => bad(),
         _ => failed(level_dat, error),
     })?;
     let mut bytes = Vec::new();
@@ -138,7 +140,7 @@ impl<'a> Nbt<'a> {
         let mut found = None;
         while let Some((tag, name)) = self.entry()? {
             match (name, tag) {
-                (b"Data", COMPOUND) => found = Some(self.data()?),
+                (b"Data", COMPOUND) if found.is_none() => found = Some(self.data()?),
                 (b"Data", _) => return None,
                 _ => self.skip(tag, 2)?,
             }
@@ -150,8 +152,8 @@ impl<'a> Nbt<'a> {
         let (mut name, mut data) = (None, None);
         while let Some((tag, key)) = self.entry()? {
             match (key, tag) {
-                (b"DataVersion", INT) => data = Some(self.int()?),
-                (b"Version", COMPOUND) => name = Some(self.version_name()?),
+                (b"DataVersion", INT) if data.is_none() => data = Some(self.int()?),
+                (b"Version", COMPOUND) if name.is_none() => name = Some(self.version_name()?),
                 (b"DataVersion" | b"Version", _) => return None,
                 _ => self.skip(tag, 3)?,
             }
@@ -168,7 +170,10 @@ impl<'a> Nbt<'a> {
         let mut name = None;
         while let Some((tag, key)) = self.entry()? {
             match (key, tag) {
-                (b"Name", STRING) => name = Some(String::from_utf8(self.string()?.to_vec()).ok()?),
+                (b"Name", STRING) if name.is_none() => {
+                    name = Some(String::from_utf8(self.string()?.to_vec()).ok()?);
+                }
+                (b"Name", _) => return None,
                 _ => self.skip(tag, 4)?,
             }
         }
@@ -494,6 +499,35 @@ mod tests {
             ("DataVersion", Tag::Int(1)),
             ("Version", nameless),
         ])));
+    }
+
+    #[test]
+    fn a_name_there_twice_or_no_text_makes_the_file_broken() {
+        let file = |root: Vec<(&'static str, Tag)>| gzip(&nbt(&Tag::Compound(root)));
+        let version = |entries| ("Version", Tag::Compound(entries));
+        let name = || ("Name", Tag::Text("26.4.1"));
+        let number = || ("DataVersion", Tag::Int(1));
+        let data = |entries| ("Data", Tag::Compound(entries));
+        let whole = || data(vec![number(), version(vec![name()])]);
+        assert!(is_bad(&file(vec![whole(), data(Vec::new())])), "Data");
+        let twice = [
+            vec![number(), number(), version(vec![name()])],
+            vec![number(), version(vec![name()]), version(vec![name()])],
+            vec![number(), version(vec![name(), name()])],
+            vec![number(), version(vec![("Name", Tag::Int(1)), name()])],
+        ];
+        for entries in twice {
+            assert!(is_bad(&file(vec![data(entries)])));
+        }
+    }
+
+    #[test]
+    fn a_folder_in_the_place_of_a_level_file_is_a_broken_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("level.dat");
+        fs::create_dir(&path).unwrap();
+        let got = level_version(&path);
+        assert!(matches!(got, Err(Error::BadLevelFile(_))), "{got:?}");
     }
 
     #[test]
