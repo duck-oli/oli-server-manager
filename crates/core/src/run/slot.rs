@@ -300,6 +300,29 @@ impl Slot {
         commands.settle(WRITE_WAIT).map_err(refused)
     }
 
+    /// The number and the start time of the process of the run `of`. `None` once that
+    /// is over.
+    pub(super) fn process_of(&self, of: u64) -> Result<Option<(u32, u64)>> {
+        match &*self.lock() {
+            Phase::Live(live) if live.run == of && !live.process.has_ended() => {
+                let started = live.process.started().map_err(process_error)?;
+                Ok(Some((live.process.pid(), started)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Waits, no longer than `limit`, until all that was typed to the run `of` is on
+    /// its way to the server, which then reads it even if this app ends. Also `true`
+    /// once that run is over.
+    pub(super) fn is_written(&self, of: u64, limit: Duration) -> bool {
+        let commands = match &*self.lock() {
+            Phase::Live(live) if live.run == of => live.commands.clone(),
+            _ => return true,
+        };
+        commands.is_written(limit)
+    }
+
     /// Tells the server to stop and notes it. After a `/stop`, which older servers
     /// do not know, a plain `stop` counts anew. If it cannot be told any more, that
     /// is overdue at once.

@@ -1,0 +1,220 @@
+//! Which folders of a server are worlds, and what is in them.
+
+use std::fs::FileType;
+use std::io::ErrorKind;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use crate::config::world_path;
+use crate::files::handles::{failed, long_name};
+use crate::paths::is_file_name;
+use crate::{Error, Result};
+
+/// The game holds a lock on this file in a world, so it can be neither read nor
+/// put back. It says nothing about the world.
+const LOCK_FILE: &str = "session.lock";
+/// Begins the names of what the app itself puts together in a server folder.
+const OWN_PREFIX: &str = ".mcsm-";
+
+/// The worlds of a server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worlds {
+    /// As the settings have it, with `/` between the names.
+    pub level_name: String,
+    /// Their places in the server folder, with `/` between the names. None is in
+    /// another. Empty for a server that has not made any.
+    pub folders: Vec<String>,
+}
+
+/// The world that `level_name` names, the ones a server puts beside it, and every
+/// other folder right in the server folder that has a `level.dat`.
+///
+/// [`Error::WorldIsLink`] if one of them is a link: leaving it out would look like
+/// a whole backup. [`Error::BadName`] if `level_name` leads out of the folder.
+pub fn find(server_dir: &Path, level_name: &str) -> Result<Worlds> {
+    let level_name =
+        world_path(level_name).ok_or_else(|| Error::BadName(level_name.to_string()))?;
+    let root = resolved(server_dir)?;
+    let mut folders = Vec::new();
+    for suffix in ["", "_nether", "_the_end"] {
+        folders.extend(folder_at(&root, &format!("{level_name}{suffix}"))?);
+    }
+    let unreadable = |error| failed(&root, error);
+    for entry in std::fs::read_dir(&root).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let kind = entry.file_type().map_err(unreadable)?;
+        if name.starts_with(OWN_PREFIX) || kind.is_file() {
+            continue;
+        }
+        let level = entry.path().join("level.dat");
+        match std::fs::metadata(&level) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => continue,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            // It may well be a world, which must not be missed without a word.
+            Err(error) => return Err(failed(&level, error)),
+        }
+        if is_link(kind) {
+            return Err(Error::WorldIsLink(name));
+        }
+        folders.push(name);
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for folder in &folders {
+        let in_another = folders
+            .iter()
+            .any(|other| is_below(folder, other) && folder != other);
+        if !in_another && !seen.contains(folder) {
+            seen.push(folder.clone());
+        }
+    }
+    Ok(Worlds {
+        level_name,
+        folders: seen,
+    })
+}
+
+/// The place `at`, with the names it has on the disk, if a folder is there.
+pub(super) fn folder_at(root: &Path, at: &str) -> Result<Option<String>> {
+    let mut path = root.to_path_buf();
+    let mut names: Vec<String> = Vec::new();
+    for part in at.split('/') {
+        path.push(part);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(failed(&path, error)),
+        };
+        // `MAPS~1` and `Maps` are both `maps`, which must not count as others.
+        let long = long_name(&path)?;
+        names.push(
+            long.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into(),
+        );
+        if is_link(meta.file_type()) {
+            return Err(Error::WorldIsLink(names.join("/")));
+        }
+        if !meta.is_dir() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(names.join("/")))
+}
+
+/// Whether `path` is `folder` or in it.
+pub(super) fn is_below(path: &str, folder: &str) -> bool {
+    path.strip_prefix(folder)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The server folder itself may be reached through a link, as everywhere.
+pub(super) fn resolved(server_dir: &Path) -> Result<PathBuf> {
+    std::fs::canonicalize(server_dir).map_err(|error| failed(server_dir, error))
+}
+
+/// The path of a place in the folder `root`.
+pub(super) fn path_of(root: &Path, at: &str) -> PathBuf {
+    let mut path = root.to_path_buf();
+    if !at.is_empty() {
+        path.extend(at.split('/'));
+    }
+    path
+}
+
+/// A junction or a symbolic link. Not what OneDrive makes of a file, which is a
+/// reparse point too: it is the user's file, and leaving it out would lose it.
+fn is_link(kind: FileType) -> bool {
+    kind.is_symlink()
+}
+
+/// The size of a file and when it was last written, as Windows counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Seen {
+    pub(super) size: u64,
+    pub(super) modified: u64,
+}
+
+/// What is in some folders of a server.
+#[derive(Default)]
+pub(super) struct Walked {
+    /// The folders and those in them, each before those in it.
+    pub(super) dirs: Vec<String>,
+    /// The junctions and symbolic links, which are not followed.
+    pub(super) links: Vec<String>,
+    /// The files as the folders have them, which can be how they were before.
+    pub(super) files: Vec<(String, Seen)>,
+    /// The folders that were there and could not be looked into any more.
+    pub(super) gone: Vec<String>,
+}
+
+/// Looks through `folders` of the resolved server folder `root`, of which the empty
+/// one is the folder itself. Links in them are left out and named, and so are not
+/// `session.lock` and what the app itself is putting together. A name that Windows
+/// would not make again is [`Error::BadName`]: the whole backup could not be put
+/// back for it.
+pub(super) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
+    let mut walked = Walked::default();
+    for folder in folders {
+        let path = path_of(root, folder);
+        let meta = std::fs::symlink_metadata(&path).map_err(|error| failed(&path, error))?;
+        if is_link(meta.file_type()) {
+            return Err(Error::WorldIsLink(folder.clone()));
+        }
+    }
+    let mut left: Vec<String> = folders.to_vec();
+    while let Some(at) = left.pop() {
+        let path = path_of(root, &at);
+        let unreadable = |error| failed(&path, error);
+        let entries = match std::fs::read_dir(&path) {
+            Ok(entries) => entries,
+            // Or a file has taken its place.
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+                    && !folders.contains(&at) =>
+            {
+                walked.gone.push(at);
+                continue;
+            }
+            Err(error) => return Err(unreadable(error)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(unreadable)?;
+            let kind = entry.file_type().map_err(unreadable)?;
+            let name = entry.file_name();
+            let shown = name.to_string_lossy();
+            let is_lock = name.eq_ignore_ascii_case(LOCK_FILE);
+            if shown.starts_with(OWN_PREFIX) || (is_lock && !kind.is_dir()) {
+                continue;
+            }
+            let place = if at.is_empty() {
+                shown.into_owned()
+            } else {
+                format!("{at}/{shown}")
+            };
+            if is_link(kind) {
+                walked.links.push(place);
+                continue;
+            }
+            if !name.to_str().is_some_and(is_file_name) {
+                return Err(Error::BadName(place));
+            }
+            if kind.is_dir() {
+                left.push(place);
+            } else {
+                let meta = entry.metadata().map_err(unreadable)?;
+                let seen = Seen {
+                    size: meta.len(),
+                    modified: meta.last_write_time(),
+                };
+                walked.files.push((place, seen));
+            }
+        }
+        if !at.is_empty() {
+            walked.dirs.push(at);
+        }
+    }
+    Ok(walked)
+}

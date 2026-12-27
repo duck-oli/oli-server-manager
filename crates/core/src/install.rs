@@ -2,6 +2,7 @@
 //! other servers, which gets its name only once the server is whole.
 
 mod journal;
+mod log4j;
 pub(crate) mod private;
 mod stage;
 pub(crate) mod tool;
@@ -20,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::config::{InitLimits, Lister, SettingsSource};
-use crate::http::{Artifact, Hash, Http};
+use crate::http::Http;
 use crate::java::{JavaNeed, JavaStore, Prepared, probe, resolve};
 use crate::jobs::Providers;
 use crate::model::{
@@ -38,6 +39,8 @@ use stage::Stage;
 use workshop::{Site, Workshop};
 
 pub(crate) use journal::{HOLDER, noted};
+pub use log4j::{Log4jFix, log4j_fix, may_have_log4j_hole};
+pub(crate) use log4j::{log4j_option, write_log4j_file};
 pub use stage::clean_leftovers;
 pub(crate) use stage::{remove, remove_patiently};
 pub use workshop::build_dir;
@@ -100,15 +103,8 @@ pub enum InstallWarning {
     NotVerified,
     /// The plans of the server could not be written, so it is not backed up.
     NoBackupPlan,
-}
-
-/// What an old server needs against the hole in its Log4j.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Log4jFix {
-    /// A file in the server folder, named to Java when it starts.
-    ConfigFile { artifact: Artifact },
-    /// An option for Java alone.
-    Flag,
+    /// An added server whose build may be from before the hole in Log4j was closed.
+    OldLog4j,
 }
 
 /// What installing takes: a `CoreCtx` without the jobs, which can therefore be
@@ -174,14 +170,13 @@ pub(crate) async fn install_from(
     tx: UnboundedSender<Progress>,
     cancel: CancellationToken,
 ) -> Result<Server> {
-    let fix = log4j_fix(req.kind, &req.game);
     let install = Install {
         tools,
         req: &req,
         tx: &tx,
         cancel: &cancel,
     };
-    install.run(p, fix).await
+    install.run(p).await
 }
 
 struct Install<'a> {
@@ -199,19 +194,12 @@ struct Javas {
     server: PathBuf,
 }
 
-/// A build that was looked up, and what has to be downloaded for it.
-struct Order {
-    build: String,
-    plan: InstallPlan,
-    /// Goes into the server folder too.
-    config_file: Option<Artifact>,
-}
-
 impl Install<'_> {
-    async fn run(&self, p: &dyn Provider, fix: Option<Log4jFix>) -> Result<Server> {
+    async fn run(&self, p: &dyn Provider) -> Result<Server> {
         if !self.req.eula_accepted {
             return Err(Error::EulaNotAccepted);
         }
+        self.tools.paths.present()?;
         self.step(Step::Java);
         let parent = match &self.req.parent_dir {
             Some(parent) => parent.clone(),
@@ -224,7 +212,7 @@ impl Install<'_> {
         // processes first of all.
         let result = self
             .cancel
-            .run_until_cancelled(self.work(p, fix, &stage))
+            .run_until_cancelled(self.work(p, &stage))
             .await
             .unwrap_or(Err(Error::Cancelled));
         if let Ok(server) = &result {
@@ -251,11 +239,11 @@ impl Install<'_> {
         }
     }
 
-    async fn work(&self, p: &dyn Provider, fix: Option<Log4jFix>, stage: &Stage) -> Result<Server> {
-        let order = self.order(p, fix).await?;
-        self.check_length(&order.plan, stage)?;
-        let java = self.download(&order, stage.dir()).await?;
-        let launch = self.set_up(&order.plan, &java.setup, stage).await?;
+    async fn work(&self, p: &dyn Provider, stage: &Stage) -> Result<Server> {
+        let (build, plan) = self.order(p).await?;
+        self.check_length(&plan, stage)?;
+        let java = self.download(&plan, stage.dir()).await?;
+        let launch = self.set_up(&plan, &java.setup, stage).await?;
         // An installer says only now what the server is started from.
         for file in launch_files(&launch) {
             stage.check_length(&self.tools.store, &self.req.name, None, file)?;
@@ -270,9 +258,9 @@ impl Install<'_> {
                 .loader
                 .filter(|_| self.req.kind == ServerKind::Arclight),
             game: self.req.game.clone(),
-            build: order.build,
+            build,
             java: self.req.java.clone(),
-            java_major: order.plan.java_major,
+            java_major: plan.java_major,
             memory_mb: self.req.memory_mb,
             jvm_args: String::new(),
             launch,
@@ -336,8 +324,9 @@ impl Install<'_> {
         stage.check_length(&self.tools.store, &self.req.name, tool, server)
     }
 
-    /// Looks the build up afresh: its address and checksum may have changed.
-    async fn order(&self, p: &dyn Provider, fix: Option<Log4jFix>) -> Result<Order> {
+    /// Looks the build up afresh: its address and checksum may have changed. Gives its
+    /// name and what has to be downloaded for it.
+    async fn order(&self, p: &dyn Provider) -> Result<(String, InstallPlan)> {
         let http = self.tools.http.as_ref();
         let game = &self.req.game;
         let build = match &self.req.build {
@@ -357,25 +346,13 @@ impl Install<'_> {
             let reason = format!("unusable file name {name:?}");
             return Err(bad_answer(&plan.artifact.url, reason));
         }
-        let config_file = match fix {
-            Some(Log4jFix::ConfigFile { artifact }) => Some(artifact),
-            _ => None,
-        };
-        Ok(Order {
-            build,
-            plan,
-            config_file,
-        })
+        Ok((build, plan))
     }
 
-    /// Downloads the Java and the files.
-    async fn download(&self, order: &Order, dir: &Path) -> Result<Javas> {
+    /// Downloads the Java and the file.
+    async fn download(&self, plan: &InstallPlan, dir: &Path) -> Result<Javas> {
         let Tools { http, java, .. } = self.tools;
-        let plan = &order.plan;
-        let files: Vec<&Artifact> = [&plan.artifact]
-            .into_iter()
-            .chain(&order.config_file)
-            .collect();
+        let file = &plan.artifact;
 
         // First of all: with one that does not work nothing else is of use.
         let own = match &self.req.java {
@@ -386,11 +363,10 @@ impl Install<'_> {
             _ => None,
         };
         // All sizes first, so that the progress is one from start to end.
-        let sizes = futures_util::future::join_all(files.iter().map(|file| http.size(file)));
-        let (javas, file_sizes) = join(self.javas(plan), sizes).await;
+        let (javas, file_size) = join(self.javas(plan), http.size(file)).await;
         let javas = javas?;
         let java_sizes = javas.iter().map(|(java, _)| Some(java.size()));
-        let meter = Meter::new(self.tx, java_sizes.chain(file_sizes).collect());
+        let meter = Meter::new(self.tx, java_sizes.chain([file_size]).collect());
 
         let mut homes = Vec::new();
         for (index, (prepared, wanted)) in javas.iter().enumerate() {
@@ -406,16 +382,14 @@ impl Install<'_> {
         self.step(Step::Download);
         // With BuildTools the jar it builds is what counts.
         let builds = matches!(plan.method, Method::BuildTools { .. });
-        if plan.artifact.hash.is_none() && !builds {
+        if file.hash.is_none() && !builds {
             self.warn(InstallWarning::NotVerified);
         }
-        for (index, file) in files.into_iter().enumerate() {
-            let index = javas.len() + index;
-            let on = |done, total| meter.report(index, done, total);
-            let dest = dir.join(&file.file_name);
-            http.download(file, &dest, &on, self.cancel).await?;
-            meter.finish(index);
-        }
+        let index = javas.len();
+        let on = |done, total| meter.report(index, done, total);
+        let dest = dir.join(&file.file_name);
+        http.download(file, &dest, &on, self.cancel).await?;
+        meter.finish(index);
         // Nothing after this can tell how much is left.
         meter.close();
         // The first one is the one to set up with and the last one the one the
@@ -570,11 +544,12 @@ impl Install<'_> {
     }
 
     fn site(&self, rev: &str) -> Result<Site> {
-        // `<local>/<APP_ID>/state`
-        let state = &self.tools.paths.state;
-        let local = state.ancestors().nth(2).unwrap_or(state);
         let shared = std::env::var_os("ProgramData").ok_or(Error::MissingEnv("ProgramData"))?;
-        Ok(Site::choose(local, Path::new(&shared), rev))
+        Ok(Site::choose(
+            &self.tools.paths.buildtools,
+            Path::new(&shared),
+            rev,
+        ))
     }
 
     fn step(&self, step: Step) {
@@ -721,36 +696,6 @@ fn file_error(path: &Path, source: io::Error) -> Error {
             path: path.to_path_buf(),
             source,
         },
-    }
-}
-
-/// What Mojang says to do about the hole in Log4j (CVE-2021-44228) for a version.
-/// Only for Mojang's own server: the other kinds have it fixed in their builds.
-pub fn log4j_fix(kind: ServerKind, game: &str) -> Option<Log4jFix> {
-    if kind != ServerKind::Vanilla {
-        return None;
-    }
-    let config = |sha1: &str, name: &str| {
-        Some(Log4jFix::ConfigFile {
-            artifact: Artifact {
-                url: format!("https://launcher.mojang.com/v1/objects/{sha1}/{name}"),
-                file_name: name.to_string(),
-                hash: Some(Hash::Sha1(sha1.to_string())),
-                size: None,
-            },
-        })
-    };
-    match log4j_era(game)? {
-        (1, 7..=11, _) => config(
-            "4bb89a97a66f350bc9f73b3ca8509632682aea2e",
-            "log4j2_17-111.xml",
-        ),
-        (1, 12..=16, _) => config(
-            "02937d122c86ce73319ef9975b58896fc1b491d1",
-            "log4j2_112-116.xml",
-        ),
-        (1, 17, _) | (1, 18, 0) => Some(Log4jFix::Flag),
-        _ => None,
     }
 }
 
@@ -904,100 +849,8 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
-    use crate::http::Fetch;
+    use crate::http::{Artifact, Fetch};
     use crate::provider::{Build, GameVersion};
-
-    /// Has one jar, at this address.
-    struct OneJar(String);
-
-    #[async_trait]
-    impl Provider for OneJar {
-        async fn versions(&self, _: &dyn Fetch) -> Result<Vec<GameVersion>> {
-            Ok(Vec::new())
-        }
-
-        async fn builds(&self, _: &dyn Fetch, _: &str) -> Result<Vec<Build>> {
-            Ok(Vec::new())
-        }
-
-        async fn plan(&self, _: &dyn Fetch, _: &str, _: &str) -> Result<InstallPlan> {
-            Ok(InstallPlan {
-                java_major: 8,
-                artifact: Artifact {
-                    url: self.0.clone(),
-                    file_name: "server.jar".to_string(),
-                    hash: None,
-                    size: None,
-                },
-                method: Method::RunJar,
-            })
-        }
-    }
-
-    /// Not through `install_with`, which would take the file from Mojang.
-    #[tokio::test]
-    async fn the_log4j_file_is_downloaded_too() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
-        let java = paths.java.join("adoptium-8-jre").join("bin");
-        std::fs::create_dir_all(&java).unwrap();
-        std::fs::write(java.join("java.exe"), "").unwrap();
-        let server = MockServer::start().await;
-        for file in ["/server.jar", "/log4j2.xml"] {
-            Mock::given(path(file))
-                .respond_with(ResponseTemplate::new(200).set_body_string(file))
-                .mount(&server)
-                .await;
-        }
-        let tools = Tools {
-            providers: Arc::new(crate::provider::provider),
-            init_limits: InitLimits::default(),
-            http: Arc::new(
-                Http::new(&paths)
-                    .unwrap()
-                    .with_retry_delays([Duration::ZERO; 3]),
-            ),
-            store: Arc::new(Store::open(&paths).unwrap()),
-            java: Arc::new(JavaStore::new(&paths)),
-            plans: Arc::new(PlanStore::open(&paths)),
-            paths,
-        };
-        let req = InstallRequest {
-            name: "a".to_string(),
-            kind: ServerKind::Vanilla,
-            loader: None,
-            game: "1.12.2".to_string(),
-            build: Some("1.12.2".to_string()),
-            memory_mb: 1024,
-            java: JavaChoice::Auto,
-            parent_dir: None,
-            eula_accepted: true,
-        };
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let cancel = CancellationToken::new();
-        let install = Install {
-            tools: &tools,
-            req: &req,
-            tx: &tx,
-            cancel: &cancel,
-        };
-        let fix = Log4jFix::ConfigFile {
-            artifact: Artifact {
-                url: format!("{}/log4j2.xml", server.uri()),
-                file_name: "log4j2.xml".to_string(),
-                hash: None,
-                size: None,
-            },
-        };
-
-        let made = install
-            .run(&OneJar(format!("{}/server.jar", server.uri())), Some(fix))
-            .await
-            .unwrap();
-
-        let file = std::fs::read_to_string(made.dir.join("log4j2.xml")).unwrap();
-        assert_eq!(file, "/log4j2.xml");
-    }
 
     /// Offers this one plan.
     struct Planned(InstallPlan);

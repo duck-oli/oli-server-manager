@@ -1,0 +1,464 @@
+//! One run of a schedule: its steps, one after the other, and the turns that the
+//! runs of a server take.
+
+use std::collections::BTreeSet;
+use std::fmt::Debug;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+use super::{LATE, Schedules, Told};
+use crate::Error;
+use crate::backup::{Auto, Cause};
+use crate::plans::{AUTO_BACKUP, LastRun, Power, RunResult, Schedule, Step, When};
+use crate::run::{RunSnapshot, RunState, StartError};
+
+/// How long a time is waited for at a stretch: the clock can be set and the PC can
+/// sleep meanwhile.
+const LONGEST_NAP: Duration = Duration::from_secs(10);
+const SHORTEST_NAP: Duration = Duration::from_millis(10);
+/// How often, and how long apart, plans that cannot be read are tried before a
+/// step is given up. Another program may hold the file for a moment.
+const READ_TRIES: u32 = 5;
+const READ_POLL: Duration = Duration::from_millis(200);
+
+pub(super) fn nap(left: Duration) -> Duration {
+    left.clamp(SHORTEST_NAP, LONGEST_NAP)
+}
+
+/// What a step does to the server. Of those that are due at the same time the
+/// first here goes first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Kind {
+    Backup,
+    /// Also a wait, which does nothing.
+    Message,
+    Command,
+    Stop,
+    Start,
+}
+
+impl Kind {
+    pub(super) fn of(step: &Step) -> Kind {
+        match step {
+            Step::Backup => Kind::Backup,
+            Step::Say { .. } | Step::Wait { .. } => Kind::Message,
+            Step::Command { .. } => Kind::Command,
+            Step::Power {
+                action: Power::Stop | Power::Restart,
+            } => Kind::Stop,
+            Step::Power {
+                action: Power::Start,
+            } => Kind::Start,
+        }
+    }
+}
+
+/// When it was asked for, what it is, and a number of its own.
+type Key = (u64, Kind, u64);
+
+#[derive(Default)]
+struct Line {
+    waiting: BTreeSet<Key>,
+    inside: Vec<Key>,
+}
+
+impl Line {
+    /// Backups, commands and power go one at a time. A message only waits until
+    /// the server is not being switched, or it would find it off.
+    fn may_enter(&self, key: &Key) -> bool {
+        match key.1 {
+            Kind::Message => self.inside.iter().all(|(_, kind, _)| *kind < Kind::Stop),
+            _ => self.inside.is_empty() && self.waiting.first() == Some(key),
+        }
+    }
+}
+
+/// Where the runs of one server wait for their turn.
+#[derive(Default)]
+pub(super) struct Lane {
+    line: watch::Sender<Line>,
+    asked: AtomicU64,
+}
+
+impl Lane {
+    /// A place in the line, among those that ask at the same time `at` by what it
+    /// is.
+    pub(super) fn place(self: &Arc<Self>, at: u64, kind: Kind) -> Place {
+        let key = (at, kind, self.asked.fetch_add(1, Ordering::Relaxed));
+        self.line.send_modify(|line| {
+            line.waiting.insert(key);
+        });
+        Place {
+            lane: self.clone(),
+            key,
+        }
+    }
+}
+
+/// A place in the line or, once `turn` is over, the turn itself. Dropping it lets
+/// the next one go.
+pub(super) struct Place {
+    lane: Arc<Lane>,
+    key: Key,
+}
+
+impl Place {
+    pub(super) async fn turn(self) -> Place {
+        let mut line = self.lane.line.subscribe();
+        loop {
+            let entered = self.lane.line.send_if_modified(|line| {
+                let may = line.may_enter(&self.key);
+                if may {
+                    line.waiting.remove(&self.key);
+                    line.inside.push(self.key);
+                }
+                may
+            });
+            // The sender is ours, so it does not end.
+            if entered || line.changed().await.is_err() {
+                return self;
+            }
+        }
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.lane.line.send_modify(|line| {
+            line.waiting.remove(&self.key);
+            line.inside.retain(|key| *key != self.key);
+        });
+    }
+}
+
+/// A run that has begun. What is edited meanwhile counts from the next one on.
+pub(super) struct Run {
+    pub(super) number: u64,
+    pub(super) server: String,
+    pub(super) schedule: Schedule,
+    pub(super) began: SystemTime,
+    /// Cancelled when the user stops it, or switches the schedule off or deletes
+    /// it.
+    pub(super) stopped: CancellationToken,
+    pub(super) lane: Arc<Lane>,
+    /// Its place for the first step.
+    pub(super) first: Option<Place>,
+    /// How often the PC had slept when it began.
+    pub(super) sleeps: u64,
+}
+
+/// `Err` ends the run before its last step.
+type Going<T = ()> = Result<T, RunResult>;
+
+impl Run {
+    /// Lets go of what is waited for once the run is stopped, and does not even
+    /// begin with it then.
+    async fn unless_stopped<T>(&self, work: impl Future<Output = T>) -> Going<T> {
+        tokio::select! {
+            biased;
+            () = self.stopped.cancelled() => Err(RunResult::Stopped),
+            done = work => Ok(done),
+        }
+    }
+
+    fn is_auto_backup(&self) -> bool {
+        self.schedule.id == AUTO_BACKUP
+    }
+
+    fn cause(&self) -> Cause {
+        match self.schedule.when {
+            When::Every { minutes } if self.is_auto_backup() => Cause::Every { minutes },
+            _ => Cause::Schedule {
+                name: self.schedule.name.clone(),
+            },
+        }
+    }
+}
+
+/// Takes a run off the list of those that go on, also if it panics: it would
+/// never be started again.
+struct Listed<'a>(&'a Schedules, u64);
+
+impl Drop for Listed<'_> {
+    fn drop(&mut self) {
+        self.0.unlist(self.1);
+    }
+}
+
+impl Schedules {
+    pub(super) async fn go(self: Arc<Self>, mut run: Run) {
+        let listed = Listed(&self, run.number);
+        let result = match self.steps(&mut run).await {
+            Ok(result) | Err(result) => result,
+        };
+        tracing::info!(server = %run.server, schedule = %run.schedule.id, ?result, "schedule ended");
+        let has_failed = matches!(result, RunResult::Failed { .. });
+        let last = LastRun {
+            at: run.began,
+            result,
+        };
+        self.note(&run.server, &run.schedule.id, last);
+        drop(listed);
+        if has_failed {
+            self.tell(Told::Failed {
+                server_id: run.server,
+                schedule_id: run.schedule.id,
+            });
+        }
+    }
+
+    async fn steps(&self, run: &mut Run) -> Going<RunResult> {
+        let mut first = run.first.take();
+        let run = &*run;
+        let mut sleeps = run.sleeps;
+        let mut state = self.hands.state(&run.server);
+        // The run of the server that a step of ours ended.
+        let mut ended = None;
+        let mut result = RunResult::Done;
+        for (index, step) in run.schedule.steps.iter().enumerate() {
+            self.show(run.number, index, None);
+            let place = first
+                .take()
+                .unwrap_or_else(|| run.lane.place(self.number(), Kind::of(step)));
+            let turn = run.unless_stopped(place.turn()).await?;
+            // This is so for a moment only, when the app starts.
+            run.unless_stopped(until(&mut state, |now| *now != RunState::Unknown))
+                .await?;
+            self.is_wanted(run, index).await?;
+            // The time for this step is long over if the PC slept before it.
+            if self.sleeps() != sleeps && !run.is_auto_backup() {
+                return Err(RunResult::Missed);
+            }
+            let now = state.borrow().clone();
+            let ended_by_us = ended.is_some() && now.last_run == ended;
+            if run.schedule.only_running && !is_on(&now.state) && !ended_by_us {
+                return Err(match index {
+                    0 => RunResult::SkippedOff,
+                    _ => RunResult::Stopped,
+                });
+            }
+            match step {
+                Step::Say { text } => self.send(run, index, &now, &format!("say {text}"))?,
+                Step::Command { text } => {
+                    self.send(run, index, &now, text)?;
+                    if matches!(text.trim(), "stop" | "/stop") {
+                        ended = now.run.or(ended);
+                    }
+                }
+                Step::Wait { seconds } => {
+                    drop(turn);
+                    let length = Duration::from_secs((*seconds).into());
+                    let show = |until| self.show(run.number, index, Some(until));
+                    let late = run.unless_stopped(self.pass(length, show)).await?;
+                    if late > LATE {
+                        return Err(RunResult::Missed);
+                    }
+                    sleeps = self.sleeps();
+                }
+                Step::Power { action } => {
+                    if *action == Power::Stop {
+                        ended = now.run.or(ended);
+                    }
+                    self.switch(run, index, *action, &mut state).await?;
+                }
+                Step::Backup => {
+                    let (hands, server) = (self.hands.clone(), run.server.clone());
+                    let cause = run.cause();
+                    // It keeps its turn until it is over, even if the run is
+                    // stopped: one that is let go of halfway could leave a server
+                    // that does not save.
+                    let backup = tokio::spawn(async move {
+                        let _turn = turn;
+                        hands.backup(&server, cause).await
+                    });
+                    match run.unless_stopped(backup).await? {
+                        Ok(Ok(Auto::Made(_))) => {}
+                        Ok(Ok(Auto::Nobody)) if run.schedule.steps.len() == 1 => {
+                            result = RunResult::SkippedNobody;
+                        }
+                        Ok(Ok(Auto::Nobody)) => {}
+                        Ok(Err(error)) => return Err(ended_by(index, &error)),
+                        Err(_) => return Err(failed(index, "Panicked".to_string())),
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Whether the user still wants it, by what is written at this moment.
+    async fn is_wanted(&self, run: &Run, index: usize) -> Going {
+        let mut tries = 0;
+        loop {
+            let unread = self.unread(&run.server);
+            if run.stopped.is_cancelled() {
+                return Err(RunResult::Stopped);
+            }
+            let Some(kind) = unread else {
+                return Ok(());
+            };
+            tries += 1;
+            if tries == READ_TRIES {
+                return Err(failed(index, kind));
+            }
+            run.unless_stopped(tokio::time::sleep(READ_POLL)).await?;
+        }
+    }
+
+    /// To the run of the server that `now` is about, and to no later one.
+    fn send(&self, run: &Run, index: usize, now: &RunSnapshot, line: &str) -> Going {
+        let to = match (&now.state, now.run) {
+            (RunState::Starting { .. } | RunState::Running { .. }, Some(to)) => to,
+            _ => return Err(RunResult::Stopped),
+        };
+        match self.hands.send(&run.server, to, line) {
+            Ok(()) => Ok(()),
+            Err(Error::NotRunning(_)) => Err(RunResult::Stopped),
+            Err(error) => Err(ended_by(index, &error)),
+        }
+    }
+
+    async fn switch(
+        &self,
+        run: &Run,
+        index: usize,
+        action: Power,
+        state: &mut watch::Receiver<RunSnapshot>,
+    ) -> Going {
+        let id = &run.server;
+        let now = state.borrow().state.clone();
+        match action {
+            // No one can tell it to stop.
+            Power::Stop | Power::Restart if matches!(now, RunState::Left { .. }) => {
+                Err(ended_by(index, &Error::RunsElsewhere(id.clone())))
+            }
+            Power::Stop if now.is_off() => Ok(()),
+            Power::Stop => self.turn_off(run, index, false).await,
+            Power::Restart => {
+                if !now.is_off() {
+                    self.turn_off(run, index, true).await?;
+                }
+                self.turn_on(run, index, state).await
+            }
+            Power::Start => {
+                if matches!(now, RunState::Starting { .. }) {
+                    let settled = |now: &RunState| !matches!(now, RunState::Starting { .. });
+                    run.unless_stopped(until(state, settled)).await?;
+                    // Whoever ended it did not want it to run.
+                    if !is_on(&state.borrow().state) {
+                        return Err(RunResult::Stopped);
+                    }
+                }
+                if matches!(now, RunState::Stopping { .. }) {
+                    run.unless_stopped(until(state, RunState::is_off)).await?;
+                }
+                self.turn_on(run, index, state).await
+            }
+        }
+    }
+
+    async fn turn_off(&self, run: &Run, index: usize, starts_again: bool) -> Going {
+        run.unless_stopped(self.hands.stop(&run.server, starts_again))
+            .await?
+            .map_err(|error| ended_by(index, &error))
+    }
+
+    /// Starts the server if the user still wants it: much can have been changed
+    /// while it stopped.
+    async fn turn_on(
+        &self,
+        run: &Run,
+        index: usize,
+        state: &watch::Receiver<RunSnapshot>,
+    ) -> Going {
+        self.is_wanted(run, index).await?;
+        if is_on(&state.borrow().state) {
+            return Ok(());
+        }
+        match run.unless_stopped(self.hands.start(&run.server)).await? {
+            // Someone else was faster.
+            Ok(()) | Err(StartError::Other(Error::AlreadyRunning(_))) => Ok(()),
+            Err(error) => Err(not_started(index, error)),
+        }
+    }
+
+    /// Lets this much time go by on the clock and tells how much more it was. A
+    /// clock that is set back makes it no longer. `show` is told when it is over.
+    pub(super) async fn pass(&self, length: Duration, show: impl Fn(SystemTime)) -> Duration {
+        let mut last = self.clock.now();
+        let mut until = last + length;
+        show(until);
+        loop {
+            let now = self.clock.now();
+            if let Ok(back) = last.duration_since(now)
+                && !back.is_zero()
+            {
+                until -= back;
+                show(until);
+            }
+            last = now;
+            match until.duration_since(now) {
+                Ok(left) if !left.is_zero() => tokio::time::sleep(nap(left)).await,
+                _ => return now.duration_since(until).unwrap_or_default(),
+            }
+        }
+    }
+}
+
+/// Whether the server is on and is to stay so.
+pub(super) fn is_on(state: &RunState) -> bool {
+    matches!(
+        state,
+        RunState::Starting { .. } | RunState::Running { .. } | RunState::Left { .. }
+    )
+}
+
+async fn until(state: &mut watch::Receiver<RunSnapshot>, is_so: impl Fn(&RunState) -> bool) {
+    // Without a sender it stays as it is.
+    let _ = state.wait_for(|now| is_so(&now.state)).await;
+}
+
+/// The name of a kind of error. All else that is said of it can hold a path.
+pub(super) fn kind_of(error: &impl Debug) -> String {
+    format!("{error:?}")
+        .chars()
+        .take_while(char::is_ascii_alphanumeric)
+        .collect()
+}
+
+pub(super) fn start_kind(error: &StartError) -> String {
+    match error {
+        StartError::Other(error) => kind_of(error),
+        // The others are there again once the first is out of the way.
+        StartError::Problems(problems) => match problems.first() {
+            Some(problem) => kind_of(problem),
+            None => "Problems".to_string(),
+        },
+    }
+}
+
+fn failed(index: usize, kind: String) -> RunResult {
+    RunResult::Failed {
+        step: index as u32,
+        kind,
+    }
+}
+
+fn ended_by(index: usize, error: &Error) -> RunResult {
+    match error {
+        // By the user, somewhere else in the app.
+        Error::Cancelled => RunResult::Stopped,
+        _ => failed(index, kind_of(error)),
+    }
+}
+
+fn not_started(index: usize, error: StartError) -> RunResult {
+    match error {
+        StartError::Other(error) => ended_by(index, &error),
+        StartError::Problems(_) => failed(index, start_kind(&error)),
+    }
+}

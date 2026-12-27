@@ -31,6 +31,10 @@ pub(crate) use arg_file::arg_file_words;
 pub use mojang::mojang_component;
 
 const ADOPTIUM_API: &str = "https://api.adoptium.net";
+/// Most bytes the files of one Java may have together: several times the largest JDK.
+const MAX_UNPACKED: u64 = 2 << 30;
+/// Most files and folders of one Java. The largest JDK has a few thousand.
+const MAX_ENTRIES: usize = 20_000;
 /// How long `java -version` may take.
 const PROBE_LIMIT: Duration = Duration::from_secs(10);
 /// How much of each stream of `java -version` is read for the version.
@@ -498,7 +502,7 @@ async fn ask_version(java_exe: &Path, command: std::process::Command) -> Result<
     let Ok((status, out, err)) = answered else {
         // Waited for, so that nothing is left running.
         if let Err(source) = child.kill().await {
-            tracing::warn!(%source, "cannot stop a Java that did not answer");
+            tracing::warn!(kind = %source.kind(), "cannot stop a Java that did not answer");
         }
         return Err(not_java());
     };
@@ -597,12 +601,14 @@ fn windows_name(path: &Path) -> PathBuf {
 
 /// Everything the paths of a list put somewhere: the entries themselves and the
 /// folders they are in.
-struct Places(HashSet<PathBuf>);
+pub(crate) struct Places(HashSet<PathBuf>);
 
 impl Places {
     /// Takes each path with whether it is a file. `Err` with one that would land
     /// on another: two entries of one name, or an entry inside a file.
-    fn of<'a>(entries: impl Iterator<Item = (&'a Path, bool)>) -> Result<Places, &'a Path> {
+    pub(crate) fn of<'a>(
+        entries: impl Iterator<Item = (&'a Path, bool)>,
+    ) -> Result<Places, &'a Path> {
         let entries: Vec<_> = entries
             .map(|(path, file)| (path, windows_name(path), file))
             .collect();

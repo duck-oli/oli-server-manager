@@ -23,7 +23,8 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, READ_CONTROL,
+    FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, GetVolumeInformationByHandleW,
+    READ_CONTROL,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -35,6 +36,8 @@ use crate::{Error, Result};
 /// The kinds of entries that can be told apart here; any other is refused.
 const ACE_ALLOWED: u8 = 0;
 const ACE_DENIED: u8 = 1;
+/// What a volume says that keeps access lists.
+const FILE_PERSISTENT_ACLS: u32 = 0x8;
 /// What others may be allowed. Everything else changes something.
 const READING: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | GENERIC_READ | GENERIC_EXECUTE;
 
@@ -102,6 +105,43 @@ pub(crate) fn make_new(dir: &Path) -> io::Result<()> {
 pub(super) fn keep(dir: &Path) -> Result<File> {
     let user = User::current().map_err(|source| file_error(dir, source))?;
     checked(dir, &user)
+}
+
+/// Fails if another account can change the folder at `dir`, or if it is a link. A drive
+/// that keeps no access lists, such as many USB sticks, cannot tell, and is the user's
+/// own choice.
+pub(crate) fn check_ours(dir: &Path) -> Result<()> {
+    let failed = |source| file_error(dir, source);
+    let folder = open_attributes(dir).map_err(failed)?;
+    let found = folder.metadata().map_err(failed)?;
+    if is_link(&found) || !found.is_dir() {
+        return Err(Error::UnsafeFolder(dir.to_path_buf()));
+    }
+    let mut flags = 0;
+    // SAFETY: the handle is open, `flags` outlives the call, and nothing else is asked
+    // for.
+    check(unsafe {
+        GetVolumeInformationByHandleW(
+            folder.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            &mut flags,
+            null_mut(),
+            0,
+        )
+    })
+    .map_err(failed)?;
+    if flags & FILE_PERSISTENT_ACLS == 0 {
+        return Ok(());
+    }
+    let user = User::current().map_err(failed)?;
+    if Descriptor::of(&folder).map_err(failed)?.is_private(&user) {
+        Ok(())
+    } else {
+        Err(Error::UnsafeFolder(dir.to_path_buf()))
+    }
 }
 
 /// Holds `folder` if it is a folder of ours: no link, and private.
@@ -350,14 +390,14 @@ pub(crate) mod tests {
     }
 
     /// Whether a folder has exactly the access list a new one gets.
-    pub(in crate::install) fn is_as_new(path: &Path) -> bool {
+    pub(crate) fn is_as_new(path: &Path) -> bool {
         let wanted = private_to(&User::current().unwrap()).unwrap();
         // Written the way Windows writes it.
         access_of(path) == text_of(&Descriptor::parse(&wanted).unwrap())
     }
 
     /// Makes a folder of the user's that also has these entries.
-    pub(in crate::install) fn folder_with(path: &Path, entries: &str) {
+    pub(crate) fn folder_with(path: &Path, entries: &str) {
         let access = private_to(&User::current().unwrap()).unwrap() + entries;
         create(path, &Descriptor::parse(&access).unwrap()).unwrap();
     }

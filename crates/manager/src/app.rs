@@ -6,6 +6,7 @@
 //! [`Backend`]; files and the network are not its business. It never ends a
 //! server: [`AppModel::answer`] does, when the user says so.
 
+mod places;
 mod update;
 
 pub use update::Update;
@@ -181,6 +182,7 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
         nav_folded,
         tray_notice_shown,
         look_pace,
+        restart_after_crash,
     } = after;
     if *servers_dir != before.servers_dir {
         onto.servers_dir.clone_from(servers_dir);
@@ -199,6 +201,9 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
     }
     if *look_pace != before.look_pace {
         onto.look_pace = *look_pace;
+    }
+    if *restart_after_crash != before.restart_after_crash {
+        onto.restart_after_crash = *restart_after_crash;
     }
 }
 
@@ -394,6 +399,7 @@ pub struct AppModel {
     /// question.
     leaving: Option<(u64, Leave)>,
     updates: update::Updates,
+    places: places::Places,
     /// Whoever changes the files of a server keeps a copy of this meanwhile.
     at_work: Rc<()>,
 }
@@ -459,6 +465,7 @@ impl AppModel {
                 edited: false,
                 leaving: None,
                 updates: update::Updates::default(),
+                places: places::Places::default(),
                 at_work: Rc::default(),
             };
             model.start_up(cx);
@@ -486,6 +493,7 @@ impl AppModel {
         .detach();
 
         self.reload(cx);
+        self.look_at_places(true, cx);
         self.follow_updates(cx);
 
         let mut jobs = self.backend.jobs();

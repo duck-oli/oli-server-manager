@@ -5,6 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
@@ -16,7 +17,7 @@ use crate::paths::{BACKUPS_DIR, Paths, dir_name};
 use crate::store::{Relation, check_not_ours, config_bytes, find_related, stage};
 use crate::{Error, Result};
 
-const RECORD: &str = "backup.json";
+pub(super) const RECORD: &str = "backup.json";
 const SCHEMA: u32 = 1;
 const MAX_RECORD: u64 = 64 * 1024;
 /// The folders the backups themselves are in.
@@ -91,10 +92,15 @@ struct Record {
 /// `Home` of the folder can be had meanwhile, in this program or another.
 pub struct Home {
     dir: PathBuf,
+    /// The id of the server whose folder it is.
+    pub(super) server: String,
     /// Keeps the folder from being renamed or removed.
     _folder: File,
     /// Keeps others from writing to the record.
     _record: File,
+    /// Held while the automatic backups are changed: pieces that a new one has
+    /// stored are nobody's until its list is there, and tidying up would remove them.
+    pub(super) changing: Mutex<()>,
 }
 
 impl Home {
@@ -174,8 +180,10 @@ impl Home {
         check_record(&file, &path, server_id)?;
         Ok(Home {
             dir: dir.to_path_buf(),
+            server: server_id.to_string(),
             _folder: folder,
             _record: file,
+            changing: Mutex::new(()),
         })
     }
 }

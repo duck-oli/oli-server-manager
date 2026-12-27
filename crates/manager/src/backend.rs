@@ -19,10 +19,12 @@ use std::{
 };
 
 use crate::{
+    installed,
     lan::join_address,
+    messages::{Notice, explain},
     notices,
     open::{self, OpenError, Place},
-    update::Exchange,
+    update::{After, Exchange},
     win,
 };
 use mcsm_core::{
@@ -38,6 +40,7 @@ use mcsm_core::{
     metrics::Overview,
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
     paths::Paths,
+    places::{self, Kind, Spots, can_write},
     plans::PlanStore,
     provider::{Build, GameVersion},
     run::{ConsoleLine, Orphan, RunSnapshot, StartError, Supervisor},
@@ -57,6 +60,8 @@ pub type Fut<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 const CATALOG_INTERVAL: Duration = Duration::from_secs(3600);
 /// The most a `server-icon.png` may weigh. The game makes them 64×64.
 const MAX_ICON: u64 = 1024 * 1024;
+/// The most it may be wide or high.
+const MAX_ICON_SIDE: u32 = 1024;
 
 /// The fields of a server's `server.json` that the settings page changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -133,6 +138,8 @@ pub enum NoAddress {
     OnlyThisPc,
     /// `server-ip` is not an address of this PC.
     NotThisPc,
+    /// `server-ip` is a name, of which no address is known.
+    Name,
     /// `server-ip` is an address that counts on one link only.
     OnlyThisLink,
 }
@@ -153,6 +160,15 @@ pub struct ParentFolder {
     pub one_drive: bool,
     /// It belongs to the app, which empties it without asking.
     pub own: bool,
+}
+
+/// Where the app keeps Java or the cache.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeptIn {
+    /// The folder the user chose, if they did.
+    pub chosen: Option<PathBuf>,
+    /// Why it cannot be used now, if so. No server is started then.
+    pub wrong: Option<Notice>,
 }
 
 /// The methods of [`ServerFiles`], each on the thread pool.
@@ -290,6 +306,14 @@ pub trait Backend: 'static {
     fn cancel_update(&self);
     /// It is to be put in place when the app has ended, which it is about to.
     fn arm_update(&self, release: &Release);
+
+    /// Where Java and the cache are, in this order.
+    fn kept_in(&self) -> Fut<[KeptIn; 2]>;
+    /// Moves what there is of it. The app then has to start again, which
+    /// [`Backend::arm_restart`] sees to. If it fails nothing has changed.
+    fn move_place(&self, kind: Kind, to: PathBuf) -> Fut<Result<()>>;
+    /// The app is to be started again when it has ended, which it is about to.
+    fn arm_restart(&self);
 }
 
 /// The error of a task that broke off.
@@ -388,23 +412,6 @@ fn lies_in_one_drive(dir: &Path, roots: &[PathBuf]) -> bool {
             .any(|part| part == "onedrive" || part.starts_with("onedrive - "))
 }
 
-/// Makes a file that Windows removes as soon as it is closed.
-fn can_write(folder: &Path) -> bool {
-    use std::os::windows::fs::OpenOptionsExt as _;
-    // GENERIC_WRITE and DELETE, and FILE_FLAG_DELETE_ON_CLOSE.
-    const ACCESS: u32 = 0x4000_0000 | 0x0001_0000;
-    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
-    static TRIED: AtomicU64 = AtomicU64::new(0);
-    let number = TRIED.fetch_add(1, Ordering::Relaxed);
-    let name = format!(".mcsm-write-test-{}-{number}", std::process::id());
-    std::fs::OpenOptions::new()
-        .create_new(true)
-        .access_mode(ACCESS)
-        .custom_flags(DELETE_ON_CLOSE)
-        .open(folder.join(name))
-        .is_ok()
-}
-
 /// The folder of a listed server, also one that cannot be read.
 fn listed_dir(store: &Store, id: &str) -> Option<PathBuf> {
     store.servers().into_iter().find_map(|listed| match listed {
@@ -427,8 +434,22 @@ fn icon_of(dir: &Path) -> Option<Arc<[u8]>> {
         .take(MAX_ICON + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    let png = bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() as u64 <= MAX_ICON;
-    png.then(|| bytes.into())
+    let fits = bytes.len() as u64 <= MAX_ICON && has_small_sides(&bytes);
+    fits.then(|| bytes.into())
+}
+
+/// Whether this is a PNG that says it is no larger than an icon. Room for the size
+/// it claims is made before the picture is read, and the app ends if there is none.
+fn has_small_sides(png: &[u8]) -> bool {
+    // The mark of a PNG, then the length and the name of its first part, which
+    // begins with the width and the height.
+    let is_png = png.starts_with(b"\x89PNG\r\n\x1a\n") && png.get(12..16) == Some(b"IHDR");
+    let side = |at: usize| {
+        let bytes = png.get(at..at + 4)?.try_into().ok()?;
+        Some(u32::from_be_bytes(bytes))
+    };
+    let small = |side: Option<u32>| side.is_some_and(|side| (1..=MAX_ICON_SIDE).contains(&side));
+    is_png && small(side(16)) && small(side(20))
 }
 
 type OpenFiles = Mutex<HashMap<String, Arc<CoreFiles>>>;
@@ -454,8 +475,8 @@ pub struct CoreBackend {
     feed: Feed,
     /// Gives up the fetching of a new version.
     fetching: Mutex<CancellationToken>,
-    /// What is to be put in place when the app has ended.
-    armed: Arc<Mutex<Option<Exchange>>>,
+    /// What is to be done when the app has ended.
+    armed: Arc<Mutex<Option<After>>>,
     /// Keeps starts from going on until it says `false`, so that a test can
     /// let a stop run first.
     #[cfg(test)]
@@ -485,9 +506,13 @@ impl CoreBackend {
         gate
     }
 
-    /// Where it is said what is to be put in place when the app has ended.
-    pub fn armed(&self) -> Arc<Mutex<Option<Exchange>>> {
+    /// Where it is said what is to be done when the app has ended.
+    pub fn armed(&self) -> Arc<Mutex<Option<After>>> {
         self.armed.clone()
+    }
+
+    fn arm(&self, after: Option<After>) {
+        *self.armed.lock().unwrap_or_else(PoisonError::into_inner) = after;
     }
 
     fn fetching(&self) -> MutexGuard<'_, CancellationToken> {
@@ -587,6 +612,7 @@ impl Backend for CoreBackend {
             nav_folded: false,
             tray_notice_shown: false,
             look_pace: Default::default(),
+            restart_after_crash: false,
         };
         blocking(&self.runtime, broke, move || store.settings())
     }
@@ -961,8 +987,10 @@ impl Backend for CoreBackend {
             move || {
                 if let Ok(places) = own_places() {
                     places.clean_new();
+                    installed::note_version(places.exe());
                 }
                 clean_leftovers(&paths);
+                places::clean(&paths);
             },
         )
     }
@@ -1006,11 +1034,42 @@ impl Backend for CoreBackend {
     }
 
     fn arm_update(&self, release: &Release) {
-        let armed = own_places().map(|places| Exchange {
-            places,
-            release: release.clone(),
+        let armed = own_places().map(|places| {
+            After::Exchange(Exchange {
+                places,
+                release: release.clone(),
+            })
         });
-        *self.armed.lock().unwrap_or_else(PoisonError::into_inner) = armed.ok();
+        self.arm(armed.ok());
+    }
+
+    fn kept_in(&self) -> Fut<[KeptIn; 2]> {
+        let paths = self.ctx.paths.clone();
+        blocking(&self.runtime, Default::default, move || {
+            [Kind::Java, Kind::Cache].map(|kind| KeptIn {
+                chosen: paths.chosen(kind).map(Path::to_path_buf),
+                wrong: paths.kind_present(kind).err().map(|error| explain(&error)),
+            })
+        })
+    }
+
+    fn move_place(&self, kind: Kind, to: PathBuf) -> Fut<Result<()>> {
+        let (paths, catalog) = (self.ctx.paths.clone(), self.ctx.catalog.clone());
+        result(&self.runtime, move || {
+            let present = Spots::present(&paths);
+            let mut wanted = present.clone();
+            match kind {
+                Kind::Java => wanted.java.clone_from(&to),
+                Kind::Cache => wanted.cache.clone_from(&to),
+            }
+            places::check(&paths, &present, &wanted)?;
+            catalog.keep_on_disk(false);
+            places::change(&paths, kind, &to).inspect_err(|_| catalog.keep_on_disk(true))
+        })
+    }
+
+    fn arm_restart(&self) {
+        self.arm(Some(After::Restart));
     }
 }
 
@@ -1271,6 +1330,36 @@ mod tests {
             ),
             "{listed:?}"
         );
+    }
+
+    #[test]
+    fn an_icon_that_claims_to_be_huge_is_not_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        // The start of a PNG, as far as the end of its size.
+        let png = |width: u32, height: u32| {
+            let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+            bytes.extend(width.to_be_bytes());
+            bytes.extend(height.to_be_bytes());
+            bytes
+        };
+        let shown = |bytes: &[u8]| {
+            std::fs::write(dir.path().join("server-icon.png"), bytes).unwrap();
+            icon_of(dir.path()).is_some()
+        };
+        for (width, height) in [(64, 64), (1, 1), (1024, 1024)] {
+            assert!(shown(&png(width, height)), "{width} x {height}");
+        }
+        for (width, height) in [(0, 64), (64, 0), (1025, 64), (64, 1025), (1 << 31, 1 << 31)] {
+            assert!(!shown(&png(width, height)), "{width} x {height}");
+        }
+        let whole = png(64, 64);
+        for length in 0..whole.len() {
+            assert!(!shown(&whole[..length]), "cut at {length}");
+        }
+        // The size is only there if this part comes first.
+        let mut other = whole;
+        other[12..16].copy_from_slice(b"tEXt");
+        assert!(!shown(&other));
     }
 
     #[test]

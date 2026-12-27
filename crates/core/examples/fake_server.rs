@@ -20,6 +20,15 @@
 //! - `--close-input` closes its console and goes on.
 //! - `--close-on-stop` closes its console when told to stop, and goes on.
 //! - `--stop-code <code>` ends with this code when told to stop.
+//! - `--world` keeps a world: it writes one number to two files of it in turn, over
+//!   and over, unless it was told not to save. With the last write before an answer
+//!   to `save-all`, and before it ends, both have the same.
+//! - `--saves-when <file>` waits for a file before it answers `save-all`. Before
+//!   that players write what it is about to say.
+//! - `--saves-silently` never answers `save-all`.
+//! - `--close-on-save` closes its console after it has answered `save-all`.
+//! - `--exit-on-save` ends when told `save-all`, as when told to stop.
+//! - `--says <text>` answers `save-all` with this, of which `_` stands for a space.
 //! - `-version` prints what Java prints for it, and nothing else is done. With an
 //!   agent it fails if there is a file `refuses-agents` beside the program.
 //!
@@ -36,6 +45,8 @@
 //! - `exit-when <file>` waits until more is being typed, tells so with a file
 //!   `typing`, reads no more and ends with code 0 once there is a file.
 //! - `report` leaves a crash report, `exit <code>` ends.
+//! - `save-off`, `save-all` and `save-on` do what they do in the game, and are noted
+//!   in `saves.txt`.
 //!
 //! In the current folder it writes to `runs.txt` when it starts and ends. It ends
 //! by itself when a file `end-of-test` appears there, and after two minutes at the
@@ -48,9 +59,64 @@ use std::net::TcpListener;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::process::{Command, exit};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const LIFETIME: Duration = Duration::from_secs(120);
+
+/// The world, if it has one. Locked while it is written to.
+static WORLD: Mutex<Option<World>> = Mutex::new(None);
+
+struct World {
+    number: u64,
+    saves: bool,
+}
+
+impl World {
+    fn write(&mut self, files: &[&str]) {
+        for file in files {
+            // Someone may be reading it, which a real server gets over too.
+            while std::fs::write(file, format!("{:020}", self.number)).is_err() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    fn save(&mut self) {
+        self.number += 1;
+        self.write(&HALVES);
+    }
+}
+
+const HALVES: [&str; 2] = ["world/level.dat", "world/region.mca"];
+
+fn keep_world() {
+    std::fs::create_dir_all("world").unwrap();
+    let mut world = World {
+        number: 0,
+        saves: true,
+    };
+    world.save();
+    *WORLD.lock().unwrap() = Some(world);
+    std::thread::spawn(|| {
+        for half in HALVES.iter().cycle() {
+            if let Some(world) = &mut *WORLD.lock().unwrap()
+                && world.saves
+            {
+                world.number += 1;
+                world.write(&[half]);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    });
+}
+
+/// Does something with the world, if there is one.
+fn with_world(work: impl FnOnce(&mut World)) {
+    if let Some(world) = &mut *WORLD.lock().unwrap() {
+        work(world);
+    }
+}
 
 fn main() {
     std::thread::spawn(|| {
@@ -107,6 +173,9 @@ fn main() {
         let listener = listener.try_clone().unwrap();
         std::thread::spawn(move || answer(&listener, &file));
     }
+    if has("--world") {
+        keep_world();
+    }
     if !has("--silent") {
         info("Done (0.123s)! For help, type \"help\"");
     }
@@ -136,6 +205,37 @@ fn main() {
                     wait_for(&file);
                 }
                 end(number("--stop-code").unwrap_or(0));
+            }
+            "save-off" | "save-on" => {
+                saved(&line);
+                with_world(|world| world.saves = verb == "save-on");
+                info("Automatic saving is now something else");
+            }
+            "save-all" => {
+                saved(&line);
+                info("Saving the game (this may take a moment!)");
+                if has("--exit-on-save") {
+                    info("Stopping the server");
+                    end(0);
+                }
+                if has("--saves-silently") {
+                    continue;
+                }
+                if let Some(file) = value("--saves-when") {
+                    info("<홍길동> Saved the game");
+                    info("[Not Secure] <a> Saved the game");
+                    info("[Server] Saved the game");
+                    info("Saved the game, or did I?");
+                    print("Saved the game");
+                    std::fs::write("asked", "").unwrap();
+                    wait_for(&file);
+                }
+                with_world(World::save);
+                let text = value("--says").unwrap_or("Saved the game".to_string());
+                info(&text.replace('_', " "));
+                if has("--close-on-save") {
+                    close_input();
+                }
             }
             "echo" => print(what),
             "lines" => {
@@ -255,17 +355,26 @@ fn report() {
 }
 
 fn note(what: &str) {
+    append("runs.txt", &format!("{what} {}\n", std::process::id()));
+}
+
+fn saved(command: &str) {
+    append("saves.txt", &format!("{command}\n"));
+}
+
+fn append(file: &str, line: &str) {
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
-        .open("runs.txt")
+        .open(file)
         .unwrap();
     // In one piece, since a test may read it at any time.
-    let line = format!("{what} {}\n", std::process::id());
     file.write_all(line.as_bytes()).unwrap();
 }
 
 fn end(code: i32) -> ! {
+    // Whatever it was told, as a real one does.
+    with_world(World::save);
     note("end");
     exit(code)
 }

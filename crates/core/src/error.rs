@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use crate::backup::place::BadPlace;
 use crate::config::ParseError;
 use crate::files::LockReason;
+use crate::places::{Kind, Refused};
 use crate::plans::BadSchedule;
 
 #[derive(Debug, thiserror::Error)]
@@ -230,6 +231,16 @@ pub enum Error {
     /// it stays.
     #[error("there is a server in {0}, which was to be removed")]
     HoldsServer(PathBuf),
+    /// The folder of the app's that is not there, such as while its drive is away.
+    #[error("the folder for {0:?} is not there")]
+    PlaceAway(Kind),
+    /// What says where the user has the app keep things cannot be understood, and it
+    /// is not guessed.
+    #[error("cannot tell where the app keeps things")]
+    PlacesDamaged,
+    /// A place the user chose cannot be taken.
+    #[error("the place cannot be used: {0:?}")]
+    BadPlace(Refused),
     /// What is offered as a new version of the app was not signed by who makes it.
     #[error("the new version is not signed by who makes the app")]
     NotSigned,
@@ -239,6 +250,130 @@ pub enum Error {
     /// A folder that cannot take the backups of a server.
     #[error("the backup folder cannot be used: {0:?}")]
     BackupPlace(BadPlace),
+    /// The server has no world, or an empty one, so there is nothing to back up.
+    #[error("there is no world to back up")]
+    NoWorld,
+    /// A world that is a link, or is reached through one, which is not followed.
+    #[error("the world {0} is a link")]
+    WorldIsLink(String),
+    /// A file of a world was written to each time it was read.
+    #[error("{0} kept changing while it was backed up")]
+    WorldChanging(String),
+    /// What a backup holds of this file, or its list, is not what was stored.
+    #[error("{0} is damaged in the backup")]
+    BackupDamaged(String),
+    /// The backup is there, but Windows did not say that it is on the disk, so it may
+    /// not outlast a power cut.
+    #[error("the backup may not be on the disk yet: {0}")]
+    BackupUnsettled(std::io::Error),
+    /// The user wants to keep it.
+    #[error("the backup is to be kept")]
+    BackupKept,
+    /// The folder has no such backup.
+    #[error("no backup {0}")]
+    UnknownBackup(String),
+    /// The drive of the backups has less room than one may take.
+    #[error("a backup may take {need} bytes, and {free} are free")]
+    NoRoom { need: u64, free: u64 },
+    /// The server runs where nothing can be typed to it, so it cannot be kept from
+    /// writing to its world.
+    #[error("server {0} cannot be kept from saving")]
+    CannotPauseSaving(String),
+    /// The server did not come to say in time that its world is on the disk.
+    #[error("server {0} did not say that it has saved")]
+    NotSaved(String),
+    /// The server was told not to save, and may not have heard that it is to again.
+    #[error("server {0} may not be saving its world")]
+    SavingMayBeOff(String),
+}
+
+impl Error {
+    /// What a log gets of it: never its text, which can hold a path or what a
+    /// publisher answered.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Error::MissingEnv(_) => "missing environment variable",
+            Error::Io { .. } => "io",
+            Error::Json { .. } => "json",
+            Error::ChangedOnDisk(_) => "changed on disk",
+            Error::Parse { .. } => "parse",
+            Error::BadValue { .. } => "bad value",
+            Error::OtherServer(_) => "other server",
+            Error::UnknownServer(_) => "unknown server",
+            Error::AlreadyListed(_) => "already listed",
+            Error::Nested { .. } => "nested folders",
+            Error::ConfigExists(_) => "config exists",
+            Error::Busy(_) => "busy",
+            Error::Changing(_) => "changing",
+            Error::RunSince(_) => "run since",
+            Error::AlreadyRunning(_) => "already running",
+            Error::RunsElsewhere(_) => "runs elsewhere",
+            Error::NotRunning(_) => "not running",
+            Error::CommandsWaiting(_) => "commands waiting",
+            Error::ConsoleClosed(_) => "console closed",
+            Error::Trash { .. } => "recycle bin",
+            Error::Offline => "offline",
+            Error::HttpStatus(_) => "http status",
+            Error::Request(_) => "request",
+            Error::HashMismatch { .. } => "hash mismatch",
+            Error::DiskFull { .. } => "disk full",
+            Error::Cancelled => "cancelled",
+            Error::UnknownVersion(_) => "unknown version",
+            Error::UnknownBuild { .. } => "unknown build",
+            Error::NoBuild(_) => "no build",
+            Error::BadAnswer { .. } => "bad answer",
+            Error::BadBundle { .. } => "bad bundle",
+            Error::MissingLoader => "missing loader",
+            Error::NoJava { .. } => "no java",
+            Error::NotJava(_) => "not java",
+            Error::BadName(_) => "bad name",
+            Error::RootFolder => "root folder",
+            Error::Link { .. } => "link",
+            Error::Exists { .. } => "exists",
+            Error::Locked { .. } => "locked",
+            Error::Unconfirmed { .. } => "unconfirmed",
+            Error::NoRecycleBin { .. } => "no recycle bin",
+            Error::RootChanged(_) => "root changed",
+            Error::Changed { .. } => "changed",
+            Error::OtherFolder => "other folder",
+            Error::NotTakenBack { .. } => "not taken back",
+            Error::BinWouldTake { .. } => "bin would take",
+            Error::NotDeleted { .. } => "not deleted",
+            Error::LeftInRecycleBin { .. } => "left in the recycle bin",
+            Error::InUse { .. } => "in use",
+            Error::NotText { .. } => "not text",
+            Error::NeedsUtf8 { .. } => "needs utf-8",
+            Error::IntoItself { .. } => "into itself",
+            Error::EulaNotAccepted => "eula not accepted",
+            Error::FolderNotWritable(_) => "folder not writable",
+            Error::PathTooLong(_) => "path too long",
+            Error::UnsafeFolder(_) => "unsafe folder",
+            Error::InstallerFailed { .. } => "installer failed",
+            Error::StillRunning => "still running",
+            Error::NothingToStart => "nothing to start",
+            Error::NotAServer(_) => "not a server",
+            Error::UnsuitableFolder(_) => "unsuitable folder",
+            Error::OwnFolder(_) => "own folder",
+            Error::HoldsServer(_) => "holds a server",
+            Error::PlaceAway(_) => "place away",
+            Error::PlacesDamaged => "places damaged",
+            Error::BadPlace(_) => "bad place",
+            Error::NotSigned => "not signed",
+            Error::BadSchedule(_) => "bad schedule",
+            Error::BackupPlace(_) => "backup folder",
+            Error::NoWorld => "no world",
+            Error::WorldIsLink(_) => "world is a link",
+            Error::WorldChanging(_) => "world changing",
+            Error::BackupDamaged(_) => "backup damaged",
+            Error::BackupUnsettled(_) => "backup unsettled",
+            Error::BackupKept => "backup kept",
+            Error::UnknownBackup(_) => "unknown backup",
+            Error::NoRoom { .. } => "no room for a backup",
+            Error::CannotPauseSaving(_) => "cannot pause saving",
+            Error::NotSaved(_) => "not saved",
+            Error::SavingMayBeOff(_) => "saving may be off",
+        }
+    }
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

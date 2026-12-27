@@ -17,8 +17,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileIdType,
-    GetFileInformationByHandle, GetFinalPathNameByHandleW, GetLongPathNameW, MoveFileExW,
-    OpenFileById, VOLUME_NAME_DOS,
+    GetFileInformationByHandle, GetFinalPathNameByHandleW, GetLongPathNameW,
+    GetVolumeInformationByHandleW, MoveFileExW, OpenFileById, VOLUME_NAME_DOS,
 };
 
 use super::text::MAX_TEXT_BYTES;
@@ -255,7 +255,7 @@ pub(crate) fn is_sharing_violation(error: &std::io::Error) -> bool {
     matches!(error.raw_os_error(), Some(32 | 33))
 }
 
-pub(super) fn failed(path: &Path, source: std::io::Error) -> Error {
+pub(crate) fn failed(path: &Path, source: std::io::Error) -> Error {
     // Replacing a file that is open is refused as "access denied".
     let busy = is_sharing_violation(&source)
         || (source.kind() == ErrorKind::PermissionDenied && held_by_another(path));
@@ -283,7 +283,7 @@ pub(super) fn wide(path: &Path) -> Vec<u16> {
 }
 
 /// `path` with the long name of each part that was given as a short one.
-pub(super) fn long_name(path: &Path) -> Result<PathBuf> {
+pub(crate) fn long_name(path: &Path) -> Result<PathBuf> {
     let short = wide(path);
     let mut long = vec![0u16; 32_768];
     // SAFETY: `short` ends in a zero, and `long` has the length that is given.
@@ -349,7 +349,7 @@ fn open_attributes(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-pub(super) fn stamp_of(file: &File) -> std::io::Result<Stamp> {
+pub(crate) fn stamp_of(file: &File) -> std::io::Result<Stamp> {
     // SAFETY: a structure of numbers, for which zeroes are values.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: the handle stays open for the call, which fills `info`.
@@ -387,6 +387,39 @@ pub(crate) fn is_at(file: &File, path: &Path) -> std::io::Result<bool> {
 pub(crate) fn locate(path: &Path) -> std::io::Result<(Identity, PathBuf)> {
     let file = open_attributes(path)?;
     Ok((id_of(&file)?, final_path(&file)?))
+}
+
+/// Identifies a directory without following a reparse point at its own name.
+pub(crate) fn locate_directory(path: &Path) -> std::io::Result<(Identity, PathBuf)> {
+    let file = open_attributes(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_dir() || is_link(&meta) {
+        return Err(ErrorKind::NotADirectory.into());
+    }
+    Ok((id_of(&file)?, final_path(&file)?))
+}
+
+/// NTFS keeps the file number stable when the directory moves. Filesystems
+/// such as FAT can report a different number after a rename.
+pub(crate) fn keeps_id_on_rename(path: &Path) -> bool {
+    let Ok(file) = open_attributes(path) else {
+        return false;
+    };
+    let mut name = [0u16; 32];
+    // SAFETY: the handle and the writable name buffer outlive the call.
+    let found = unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    found != 0 && name[..5] == [b'N' as u16, b'T' as u16, b'F' as u16, b'S' as u16, 0]
 }
 
 pub(crate) fn id_of(file: &File) -> std::io::Result<Identity> {
@@ -618,7 +651,7 @@ fn erase_from(path: &Path, expected: Stamp, really: bool, resolved: bool) -> Res
 
 /// Opens what is at `path`, a link itself, so that nobody else can write to a
 /// file, or rename or delete either, until it is closed.
-pub(super) fn open_to_delete(path: &Path) -> Result<File> {
+pub(crate) fn open_to_delete(path: &Path) -> Result<File> {
     let meta = std::fs::symlink_metadata(path).map_err(|error| failed(path, error))?;
     // Others may make things in a folder; that only keeps it from being removed.
     let share = if meta.is_dir() {
@@ -635,7 +668,7 @@ pub(super) fn open_to_delete(path: &Path) -> Result<File> {
 }
 
 /// Deletes what `open_to_delete` opened, also when it is read-only.
-pub(super) fn remove(file: File, path: &Path) -> Result<()> {
+pub(crate) fn remove(file: File, path: &Path) -> Result<()> {
     // Not `failed`: the handle held here would look like another's use.
     let io = |source| Error::Io {
         path: path.to_path_buf(),

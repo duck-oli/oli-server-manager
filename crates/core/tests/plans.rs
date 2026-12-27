@@ -336,6 +336,11 @@ fn a_schedule_is_checked() {
         with(&|one| one.steps = vec![Step::Backup; 33]),
         Some(BadSchedule::TooMany)
     );
+    for id in ["", "a b", "..", "한글", &"a".repeat(65)] {
+        let bad = with(&|one| one.id = id.to_string());
+        assert_eq!(bad, Some(BadSchedule::Id), "{id}");
+    }
+    assert_eq!(with(&|one| one.id = "aZ-9".repeat(16)), None);
     assert_eq!(with(&|one| one.steps.clear()), Some(BadSchedule::NoSteps));
     // One that is off may still be put together.
     assert_eq!(

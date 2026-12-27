@@ -1,0 +1,1323 @@
+//! Backing up servers that run, and what the screens and schedules ask of the
+//! backups. In place of Java runs `examples/fake_server.rs`: no real server is ever
+//! started.
+
+mod fake;
+
+use std::fs::{self, File, OpenOptions};
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant, SystemTime};
+
+use mcsm_core::backup::place::{BadPlace, Home};
+use mcsm_core::backup::service::{Options, Step};
+use mcsm_core::backup::{
+    Auto, BackupInfo, BackupJob, Backups, Cause, EntryKind, Listing, Stage, Tab, Work,
+};
+use mcsm_core::catalog::Catalog;
+use mcsm_core::http::Http;
+use mcsm_core::java::JavaStore;
+use mcsm_core::jobs::{JobState, Jobs};
+use mcsm_core::model::ServerConfig;
+use mcsm_core::paths::Paths;
+use mcsm_core::plans::{BackupPlan, PlanStore};
+use mcsm_core::run::{self, RunState, StartError, Supervisor};
+use mcsm_core::store::Store;
+use mcsm_core::{CoreCtx, Error, Result};
+use tempfile::TempDir;
+use tokio::task::JoinHandle;
+
+use fake::{config, fake_server, free_port, java_exe};
+
+/// How long a test waits for what has to happen.
+const PATIENCE: Duration = Duration::from_secs(30);
+/// How long it is watched that something does not happen.
+const WHILE: Duration = Duration::from_millis(400);
+const EVERY: Cause = Cause::Every { minutes: 180 };
+
+type Hook = Box<dyn FnMut(Step) + Send>;
+/// Tells that it is reached, and then waits.
+type Held = (tokio::sync::oneshot::Sender<()>, mpsc::Receiver<()>);
+
+struct World {
+    ctx: CoreCtx,
+    paths: Paths,
+    supervisor: Arc<Supervisor>,
+    backups: Arc<Backups>,
+    hook: Arc<Mutex<Option<Hook>>>,
+    free: Arc<Mutex<Option<u64>>>,
+    servers: Mutex<Vec<PathBuf>>,
+    dir: TempDir,
+}
+
+/// Something that is held until this is opened or dropped.
+struct Gate {
+    reached: mpsc::Receiver<()>,
+    open: mpsc::Sender<()>,
+}
+
+impl Gate {
+    async fn wait(&self) {
+        let start = Instant::now();
+        while self.reached.try_recv().is_err() {
+            assert!(start.elapsed() < PATIENCE, "it does not come there");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn open(self) {
+        self.open.send(()).unwrap();
+    }
+}
+
+fn core(paths: &Paths) -> CoreCtx {
+    let http = Arc::new(Http::new(paths).unwrap());
+    // The Java is there, so nobody is asked for one.
+    let nowhere = "http://127.0.0.1:1";
+    CoreCtx {
+        paths: paths.clone(),
+        store: Arc::new(Store::open(paths).unwrap()),
+        java: Arc::new(JavaStore::new(paths).with_sources(nowhere, nowhere)),
+        catalog: Catalog::open(paths, http.clone()),
+        jobs: Arc::new(Jobs::new()),
+        plans: Arc::new(PlanStore::open(paths)),
+        http,
+    }
+}
+
+fn supervisor(ctx: &CoreCtx) -> Arc<Supervisor> {
+    let options = run::Options {
+        stop_limit: PATIENCE,
+        free_memory_mb: Arc::new(|| Some(64_000)),
+        look_interval: Duration::from_millis(20),
+        count_interval: 20 * PATIENCE,
+        program_data: None,
+        ..run::Options::default()
+    };
+    Supervisor::with_options(ctx.clone(), options)
+}
+
+impl World {
+    fn new() -> World {
+        World::with(|_| {})
+    }
+
+    fn with(change: impl FnOnce(&mut Options)) -> World {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let ctx = core(&paths);
+        let exe = java_exe(&paths);
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(exe, fake_server()).unwrap();
+        let supervisor = supervisor(&ctx);
+        let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
+        let free = Arc::new(Mutex::new(Some(1 << 40)));
+        let (hooked, told) = (hook.clone(), free.clone());
+        let mut options = Options {
+            saved_limit: PATIENCE,
+            resume_limit: PATIENCE,
+            free_disk: Arc::new(move |_| *told.lock().unwrap()),
+            on_step: Arc::new(move |step| {
+                // Not kept locked: it can wait, or panic.
+                let hook = hooked.lock().unwrap().take();
+                if let Some(mut hook) = hook {
+                    hook(step);
+                    hooked.lock().unwrap().get_or_insert(hook);
+                }
+            }),
+            ..Options::default()
+        };
+        change(&mut options);
+        World {
+            backups: Backups::with_options(ctx.clone(), supervisor.clone(), options),
+            ctx,
+            paths,
+            supervisor,
+            hook,
+            free,
+            servers: Mutex::default(),
+            dir,
+        }
+    }
+
+    fn add(&self, id: &str, jvm_args: &str) -> PathBuf {
+        self.add_config(&config(id, jvm_args), free_port())
+    }
+
+    fn add_config(&self, config: &ServerConfig, port: u16) -> PathBuf {
+        let dir = self.paths.servers.join(&config.id);
+        self.ctx.store.add(&dir, config).unwrap();
+        self.servers.lock().unwrap().push(dir.clone());
+        fs::write(dir.join("server.jar"), "").unwrap();
+        // For the fake server, which holds nothing of the game: nobody agrees to
+        // anything here.
+        fs::write(dir.join("eula.txt"), "eula=true\n").unwrap();
+        let settings = format!("server-ip=127.0.0.1\nserver-port={port}\n");
+        fs::write(dir.join("server.properties"), settings).unwrap();
+        dir
+    }
+
+    /// A server that is off and has a world.
+    fn add_off(&self, id: &str) -> PathBuf {
+        let dir = self.add(id, "--world");
+        fs::create_dir(dir.join("world")).unwrap();
+        fs::write(dir.join("world/level.dat"), noise(1, 3000)).unwrap();
+        dir
+    }
+
+    /// Starts a server and waits until it runs.
+    async fn run(&self, id: &str) {
+        self.supervisor.start(id, false).await.unwrap();
+        self.until(id, |state| matches!(state, RunState::Running { .. }))
+            .await;
+    }
+
+    async fn until(&self, id: &str, mut done: impl FnMut(&RunState) -> bool) {
+        let mut state = self.supervisor.state(id);
+        let reached = state.wait_for(|now| done(&now.state));
+        tokio::time::timeout(PATIENCE, reached)
+            .await
+            .expect("it does not come to that state")
+            .unwrap();
+    }
+
+    fn begin(&self, id: &str, cause: Cause) -> JoinHandle<Result<Auto>> {
+        let (backups, id) = (self.backups.clone(), id.to_string());
+        tokio::spawn(async move { backups.auto(&id, cause).await })
+    }
+
+    async fn make(&self, id: &str, cause: Cause) -> BackupInfo {
+        match self.backups.auto(id, cause).await.unwrap() {
+            Auto::Made(info) => info,
+            Auto::Nobody => panic!("nobody was there"),
+        }
+    }
+
+    async fn listing(&self, id: &str) -> Listing {
+        self.backups.overview(id).await.unwrap().auto
+    }
+
+    fn ids<'a>(&self, listing: &'a Listing) -> Vec<&'a str> {
+        listing.backups.iter().map(|one| one.id.as_str()).collect()
+    }
+
+    fn plan(&self, id: &str) -> BackupPlan {
+        self.ctx.plans.get(id).unwrap().backup
+    }
+
+    fn change_plan(&self, id: &str, change: impl FnOnce(&mut BackupPlan)) {
+        let changed = self.ctx.plans.change(id, |plans| {
+            change(&mut plans.backup);
+            Ok(())
+        });
+        changed.unwrap();
+    }
+
+    fn jobs(&self) -> Vec<BackupJob> {
+        self.backups.jobs().borrow().clone()
+    }
+
+    async fn until_stage(&self, stage: Stage) -> u64 {
+        let mut jobs = self.backups.jobs();
+        let reached = jobs.wait_for(|jobs| jobs.iter().any(|job| job.stage == stage));
+        let jobs = tokio::time::timeout(PATIENCE, reached).await;
+        let jobs = jobs.expect("no job comes to that stage").unwrap();
+        jobs.iter().find(|job| job.stage == stage).unwrap().id
+    }
+
+    fn on_step(&self, hook: impl FnMut(Step) + Send + 'static) {
+        *self.hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// Holds the first backup that comes to `step`.
+    fn hold(&self, step: Step) -> Gate {
+        let (tell, reached) = mpsc::channel();
+        let (open, opened) = mpsc::channel::<()>();
+        let mut once = Some((tell, opened));
+        self.on_step(move |at| {
+            if at == step
+                && let Some((tell, opened)) = once.take()
+            {
+                tell.send(()).unwrap();
+                // Also opened when the test fails and lets go of the gate.
+                let _ = opened.recv();
+            }
+        });
+        Gate { reached, open }
+    }
+
+    /// The two halves of the world of a fake server, as they are in a backup.
+    fn halves(&self, id: &str, backup: &str) -> [String; 2] {
+        let home = Home::open(&self.plan(id).dir.unwrap(), id).unwrap();
+        let mut contents = home.auto_contents(backup).unwrap();
+        ["world/level.dat", "world/region.mca"].map(|path| {
+            let entries = contents.entries().iter();
+            let mut files = entries
+                .map(|entry| entry.path == path && matches!(entry.kind, EntryKind::File { .. }));
+            let at = files.position(|is_it| is_it).unwrap();
+            let mut bytes = Vec::new();
+            contents.copy(at, &mut bytes).unwrap();
+            String::from_utf8(bytes).unwrap()
+        })
+    }
+
+    fn assert_whole(&self, id: &str, backup: &str) {
+        let [level, region] = self.halves(id, backup);
+        assert_eq!(level, region, "it was written to meanwhile");
+    }
+
+    /// Nothing says that a server may not be saving.
+    fn assert_no_mark(&self) {
+        assert!(self.backups.maybe_not_saving().is_empty());
+        let file = fs::read_to_string(self.paths.state.join("saving-off.json"));
+        assert_eq!(file.unwrap_or("[]".to_string()), "[]");
+    }
+}
+
+impl Drop for World {
+    /// Ends the servers of this test, also when it failed.
+    fn drop(&mut self) {
+        for dir in self.servers.get_mut().unwrap() {
+            let _ = fs::write(dir.join("end-of-test"), "");
+        }
+        let start = Instant::now();
+        let exe = java_exe(&self.paths);
+        // The file of a running program cannot be removed.
+        while exe.exists() && fs::remove_file(&exe).is_err() {
+            if start.elapsed() > PATIENCE {
+                assert!(std::thread::panicking(), "a fake server is still running");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// What a fake server was told about saving.
+fn saves(dir: &Path) -> Vec<String> {
+    let text = fs::read_to_string(dir.join("saves.txt")).unwrap_or_default();
+    text.lines().map(String::from).collect()
+}
+
+/// Waits until it was told this many things, since it reads them in its own time.
+async fn told(dir: &Path, count: usize) -> Vec<String> {
+    let start = Instant::now();
+    while saves(dir).len() < count {
+        assert!(start.elapsed() < PATIENCE, "only {:?}", saves(dir));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    saves(dir)
+}
+
+async fn file(path: &Path) {
+    let start = Instant::now();
+    while !path.is_file() {
+        assert!(start.elapsed() < PATIENCE, "no {}", path.display());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn noise(seed: u64, length: usize) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 24) as u8
+    };
+    (0..length).map(|_| next()).collect()
+}
+
+/// Every file below `dir`, with what is in it.
+fn all_in(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut left = vec![dir.to_path_buf()];
+    while let Some(folder) = left.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                left.push(path);
+            } else {
+                let bytes = fs::read(&path).unwrap();
+                found.push((path.strip_prefix(dir).unwrap().to_path_buf(), bytes));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+const IN_ORDER: [&str; 3] = ["save-off", "save-all flush", "save-on"];
+
+#[tokio::test]
+async fn a_running_server_is_paused_flushed_copied_and_let_go() {
+    let world = World::new();
+    let dir = world.add("a", "--world");
+    world.run("a").await;
+    let gate = world.hold(Step::Copying);
+    let backup = world.begin("a", EVERY);
+    gate.wait().await;
+    // Written down as long as it does not save, but nothing to warn of.
+    let mark = fs::read_to_string(world.paths.state.join("saving-off.json")).unwrap();
+    assert!(mark.contains(r#""server_id": "a""#), "{mark}");
+    assert!(world.backups.maybe_not_saving().is_empty());
+    assert_eq!(saves(&dir), IN_ORDER[..2]);
+    let jobs = world.jobs();
+    assert_eq!((jobs[0].work, jobs[0].stage), (Work::Auto, Stage::Copying));
+    assert!(world.backups.busy("a"));
+    gate.open();
+
+    let Auto::Made(made) = backup.await.unwrap().unwrap() else {
+        panic!("nobody was there");
+    };
+    assert_eq!(made.cause, EVERY);
+    assert_eq!(told(&dir, 3).await, IN_ORDER);
+    world.assert_whole("a", &made.id);
+    world.assert_no_mark();
+    assert!(!world.backups.busy("a"));
+    assert!(matches!(world.jobs()[0].state, JobState::Done));
+    // It took the default place, which is noted.
+    let home = world.paths.servers.join("_backups").join("서버 a");
+    assert_eq!(world.plan("a").dir, Some(home));
+    // It writes to its world again.
+    let before = fs::read(dir.join("world/level.dat")).unwrap();
+    let start = Instant::now();
+    while fs::read(dir.join("world/level.dat")).is_ok_and(|now| now == before) {
+        assert!(start.elapsed() < PATIENCE, "it does not save");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let whole = world.backups.manual("a", "before the war").await.unwrap();
+    assert_eq!(told(&dir, 6).await[3..], IN_ORDER);
+    assert_eq!(whole.info.note, "before the war");
+    let overview = world.backups.overview("a").await.unwrap();
+    assert_eq!(overview.manual.backups, [whole.info]);
+}
+
+#[tokio::test]
+async fn older_versions_are_told_and_answer_in_their_way() {
+    let world = World::new();
+    let new = world.add("a", "--world --says Saved_the_world");
+    world.run("a").await;
+    world.make("a", EVERY).await;
+    assert_eq!(told(&new, 3).await, IN_ORDER);
+
+    let mut old = config("b", "--world --says Save_complete.");
+    old.game = "1.6.4".to_string();
+    let old = world.add_config(&old, free_port());
+    world.run("b").await;
+    world.make("b", EVERY).await;
+    assert_eq!(told(&old, 3).await, ["save-off", "save-all", "save-on"]);
+}
+
+#[tokio::test]
+async fn a_player_who_says_it_does_not_end_the_wait() {
+    let world = World::new();
+    let dir = world.add("a", "--world --saves-when saved");
+    world.run("a").await;
+    let backup = world.begin("a", EVERY);
+    file(&dir.join("asked")).await;
+    tokio::time::sleep(WHILE).await;
+    assert_eq!(world.jobs()[0].stage, Stage::Saving);
+    assert_eq!(saves(&dir), IN_ORDER[..2]);
+    fs::write(dir.join("saved"), "").unwrap();
+    assert!(matches!(backup.await.unwrap(), Ok(Auto::Made(_))));
+    assert_eq!(told(&dir, 3).await, IN_ORDER);
+}
+
+#[tokio::test]
+async fn an_answer_to_what_was_asked_before_does_not_end_the_wait() {
+    let world = World::new();
+    let dir = world.add("a", "--world --saves-silently");
+    world.run("a").await;
+    // As a step of a schedule does right before a backup.
+    world.supervisor.send("a", "save-all").unwrap();
+    let backup = world.begin("a", EVERY);
+    told(&dir, 3).await;
+    let answer = "echo [12:00:00] [Server thread/INFO]: Saved the game";
+    world.supervisor.send("a", answer).unwrap();
+    tokio::time::sleep(WHILE).await;
+    assert_eq!(world.jobs()[0].stage, Stage::Saving);
+    world.supervisor.send("a", answer).unwrap();
+    assert!(matches!(backup.await.unwrap(), Ok(Auto::Made(_))));
+}
+
+#[tokio::test]
+async fn no_answer_is_a_failure_and_saving_goes_on() {
+    let world = World::with(|options| options.saved_limit = WHILE);
+    let dir = world.add("a", "--world --saves-silently");
+    world.run("a").await;
+    let failed = world.backups.auto("a", EVERY).await;
+    assert!(
+        matches!(&failed, Err(Error::NotSaved(id)) if id == "a"),
+        "{failed:?}"
+    );
+    assert_eq!(told(&dir, 3).await, IN_ORDER);
+    assert!(world.listing("a").await.backups.is_empty());
+    world.assert_no_mark();
+    let state = world.jobs().remove(0).state;
+    assert!(matches!(state, JobState::Failed(why) if matches!(*why, Error::NotSaved(_))));
+}
+
+#[tokio::test]
+async fn saving_goes_on_after_every_kind_of_end() {
+    let world = World::new();
+    let dir = world.add("a", "--world");
+    world.run("a").await;
+    let mut times = 0;
+    let mut let_go = async || {
+        times += 1;
+        let told = told(&dir, 3 * times).await;
+        assert_eq!(told, IN_ORDER.repeat(times), "{times}");
+        world.assert_no_mark();
+        assert!(world.listing("a").await.backups.is_empty());
+    };
+
+    // Too little room is found out before the server is told anything.
+    *world.free.lock().unwrap() = Some(1000);
+    let failed = world.backups.auto("a", EVERY).await;
+    let has_need = |need: u64| need > 256 * 1024 * 1024;
+    assert!(
+        matches!(failed, Err(Error::NoRoom { need, free: 1000 }) if has_need(need)),
+        "{failed:?}"
+    );
+    let failed = world.backups.manual("a", "").await;
+    assert!(matches!(failed, Err(Error::NoRoom { .. })));
+    *world.free.lock().unwrap() = None;
+    assert!(saves(&dir).is_empty());
+
+    // Stopped by the user.
+    let gate = world.hold(Step::Copying);
+    let backup = world.begin("a", EVERY);
+    gate.wait().await;
+    world.backups.cancel(world.jobs()[0].id);
+    gate.open();
+    assert!(matches!(backup.await.unwrap(), Err(Error::Cancelled)));
+    assert!(matches!(world.jobs()[0].state, JobState::Cancelled));
+    let_go().await;
+
+    // A file that cannot be read.
+    let held = dir.join("world/held");
+    fs::write(&held, "x").unwrap();
+    let holding = OpenOptions::new().read(true).share_mode(0).open(&held);
+    let failed = world.backups.auto("a", EVERY).await;
+    assert!(matches!(failed, Err(Error::InUse { .. })), "{failed:?}");
+    drop(holding);
+    let_go().await;
+
+    // A panic.
+    world.on_step(|_| panic!("as the test wants"));
+    let failed = world.backups.auto("a", EVERY).await;
+    assert!(matches!(failed, Err(Error::Io { .. })), "{failed:?}");
+    assert!(matches!(world.jobs()[0].state, JobState::Failed(_)));
+    let_go().await;
+
+    // Whoever asked for it is gone. It is made all the same.
+    let gate = world.hold(Step::Copying);
+    let backup = world.begin("a", EVERY);
+    gate.wait().await;
+    backup.abort();
+    assert!(backup.await.unwrap_err().is_cancelled());
+    gate.open();
+    world.backups.until_free("a").await;
+    assert_eq!(told(&dir, 12).await, IN_ORDER.repeat(4));
+    world.assert_no_mark();
+    assert_eq!(world.listing("a").await.backups.len(), 1);
+}
+
+#[tokio::test]
+async fn a_backup_can_be_stopped_while_the_server_saves() {
+    let world = World::new();
+    let dir = world.add("a", "--world --saves-silently");
+    world.run("a").await;
+    let backup = world.begin("a", EVERY);
+    let job = world.until_stage(Stage::Saving).await;
+    world.backups.cancel(job);
+    assert!(matches!(backup.await.unwrap(), Err(Error::Cancelled)));
+    let told = told(&dir, 2).await;
+    assert_eq!(told.last().unwrap(), "save-on", "{told:?}");
+    world.assert_no_mark();
+}
+
+#[tokio::test]
+async fn a_server_that_ends_meanwhile_is_backed_up_as_a_stopped_one() {
+    let world = World::new();
+    let dir = world.add("a", "--world");
+    for (number, step) in [Step::Copying, Step::Copied].into_iter().enumerate() {
+        fs::remove_file(dir.join("saves.txt")).unwrap_or_default();
+        world.run("a").await;
+        let gate = world.hold(step);
+        let backup = world.begin("a", EVERY);
+        gate.wait().await;
+        world.supervisor.stop("a").await.unwrap();
+        gate.open();
+        let Ok(Auto::Made(made)) = backup.await.unwrap() else {
+            panic!("no backup");
+        };
+        // One, and with what the server wrote when it ended.
+        assert_eq!(world.listing("a").await.backups.len(), number + 1);
+        let last = fs::read_to_string(dir.join("world/level.dat")).unwrap();
+        assert_eq!(world.halves("a", &made.id), [last.clone(), last]);
+        world.assert_no_mark();
+        // The next run hears nothing of it.
+        world.run("a").await;
+        tokio::time::sleep(WHILE).await;
+        assert_eq!(saves(&dir), IN_ORDER[..2]);
+        world.supervisor.stop("a").await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_ends_instead_of_saving_is_backed_up_as_a_stopped_one() {
+    let world = World::new();
+    let dir = world.add("a", "--world --exit-on-save");
+    world.run("a").await;
+    let made = world.make("a", EVERY).await;
+    let last = fs::read_to_string(dir.join("world/level.dat")).unwrap();
+    assert_eq!(world.halves("a", &made.id), [last.clone(), last]);
+    assert_eq!(world.listing("a").await.backups.len(), 1);
+    world.assert_no_mark();
+}
+
+#[tokio::test]
+async fn an_ambiguous_save_off_error_leaves_a_recovery_mark() {
+    let world = World::new();
+    world.add("a", "--world --close-input");
+    world.run("a").await;
+    let start = Instant::now();
+    let closed = "[12:00:00] [Server thread/INFO]: closed";
+    while !world
+        .supervisor
+        .console("a")
+        .0
+        .iter()
+        .any(|line| line.text == closed)
+    {
+        assert!(start.elapsed() < PATIENCE, "the console did not close");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let failed = world.backups.auto("a", EVERY).await;
+    assert!(
+        matches!(&failed, Err(Error::ConsoleClosed(id)) if id == "a"),
+        "{failed:?}"
+    );
+    assert_eq!(world.backups.maybe_not_saving(), ["a"]);
+    assert!(world.listing("a").await.backups.is_empty());
+    world.supervisor.kill("a").unwrap();
+    world.until("a", RunState::is_off).await;
+    world.assert_no_mark();
+}
+
+#[tokio::test]
+async fn an_unsettled_backup_does_not_retry_or_tidy_when_the_server_stops() {
+    let (tell, reached) = tokio::sync::oneshot::channel();
+    let (open, opened) = mpsc::channel();
+    let failure: Arc<Mutex<Option<Held>>> = Arc::default();
+    let armed = failure.clone();
+    let world = World::with(|options| {
+        options.gigabyte = 1;
+        options.settle_auto = Arc::new(move |file| {
+            if let Some((tell, opened)) = armed.lock().unwrap().take() {
+                tell.send(()).unwrap();
+                opened.recv().unwrap();
+                return Err(std::io::Error::other("manifest sync failed"));
+            }
+            file.sync_all()
+        });
+    });
+    let dir = world.add_off("a");
+    // Until the last one is made, none goes for the room.
+    world.change_plan("a", |plan| plan.limit_gb = None);
+    let first = world.make("a", EVERY).await;
+    fs::write(dir.join("world/region"), noise(81, 400_000)).unwrap();
+    let second = world.make("a", EVERY).await;
+    let old = world.plan("a").dir.unwrap();
+    let kept = all_in(&old);
+    world.change_plan("a", |plan| plan.limit_gb = Some(1));
+    world.run("a").await;
+    *failure.lock().unwrap() = Some((tell, opened));
+    let backup = world.begin("a", Cause::OnStop);
+    tokio::time::timeout(PATIENCE, reached)
+        .await
+        .unwrap()
+        .unwrap();
+    world.supervisor.stop("a").await.unwrap();
+    open.send(()).unwrap();
+    let failed = backup.await.unwrap();
+    assert!(
+        matches!(failed, Err(Error::BackupUnsettled(_))),
+        "{failed:?}"
+    );
+    let listing = world.listing("a").await;
+    assert_eq!(listing.backups.len(), 3);
+    assert_eq!(world.ids(&listing)[1..], [&second.id, &first.id]);
+    assert!(kept.iter().all(|(path, bytes)| {
+        fs::read(old.join(path))
+            .as_ref()
+            .is_ok_and(|now| now == bytes)
+    }));
+    assert_eq!(saves(&dir), IN_ORDER[..2]);
+    world.assert_no_mark();
+}
+
+#[tokio::test]
+async fn a_console_save_on_spoils_the_copy_without_a_retry() {
+    let world = World::new();
+    let dir = world.add("a", "--world");
+    world.run("a").await;
+    for (attempt, step) in [Step::Copying, Step::Copied].into_iter().enumerate() {
+        let gate = world.hold(step);
+        let backup = world.begin("a", Cause::OnStop);
+        gate.wait().await;
+        world.supervisor.send("a", "save-on").unwrap();
+        gate.open();
+        let failed = backup.await.unwrap();
+        assert!(
+            matches!(&failed, Err(Error::NotSaved(id)) if id == "a"),
+            "{failed:?}"
+        );
+        assert_eq!(
+            told(&dir, (attempt + 1) * 4).await,
+            ["save-off", "save-all flush", "save-on", "save-on"].repeat(attempt + 1)
+        );
+        assert!(world.listing("a").await.backups.is_empty());
+        world.assert_no_mark();
+    }
+    // What was typed before spoils nothing.
+    world.make("a", Cause::OnStop).await;
+}
+
+#[tokio::test]
+async fn a_server_that_no_longer_listens_may_not_be_saving() {
+    let world = World::new();
+    let dir = world.add("a", "--world --close-on-save");
+    world.run("a").await;
+    let gate = world.hold(Step::Copied);
+    let backup = world.begin("a", EVERY);
+    gate.wait().await;
+    // It has closed its console once this is there.
+    let start = Instant::now();
+    let closed = "[12:00:00] [Server thread/INFO]: closed";
+    while !world
+        .supervisor
+        .console("a")
+        .0
+        .iter()
+        .any(|line| line.text == closed)
+    {
+        assert!(start.elapsed() < PATIENCE, "it does not close its console");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let changed = *world.backups.changed().borrow();
+    gate.open();
+    let failed = backup.await.unwrap();
+    assert!(
+        matches!(&failed, Err(Error::SavingMayBeOff(id)) if id == "a"),
+        "{failed:?}"
+    );
+    assert_eq!(saves(&dir), IN_ORDER[..2]);
+    assert_eq!(world.backups.maybe_not_saving(), ["a"]);
+    assert_ne!(*world.backups.changed().borrow(), changed);
+    world.supervisor.kill("a").unwrap();
+    world.until("a", RunState::is_off).await;
+    world.assert_no_mark();
+}
+
+#[tokio::test]
+async fn a_mark_left_behind_names_the_server_only_while_it_runs() {
+    let world = World::new();
+    world.add("a", "--world");
+    world.run("a").await;
+    let gate = world.hold(Step::Copying);
+    let backup = world.begin("a", EVERY);
+    gate.wait().await;
+    // As if the app had died just now.
+    let ctx = core(&world.paths);
+    let next = Backups::new(ctx.clone(), supervisor(&ctx));
+    assert_eq!(next.maybe_not_saving(), ["a"]);
+    gate.open();
+    backup.await.unwrap().unwrap();
+    // That one was not told of it.
+    assert_eq!(next.maybe_not_saving(), ["a"]);
+    world.supervisor.stop("a").await.unwrap();
+    assert!(next.maybe_not_saving().is_empty());
+
+    // One whose number went to another process.
+    let mark = format!(
+        r#"[{{"server_id":"a","pid":{},"started":1}}]"#,
+        std::process::id()
+    );
+    fs::write(world.paths.state.join("saving-off.json"), mark).unwrap();
+    let next = Backups::new(ctx.clone(), supervisor(&ctx));
+    assert!(next.maybe_not_saving().is_empty());
+    world.assert_no_mark();
+}
+
+#[tokio::test]
+async fn a_stopped_server_can_be_neither_started_nor_removed_meanwhile() {
+    let world = World::new();
+    let dir = world.add_off("a");
+    let gate = world.hold(Step::Copying);
+    let backup = world.begin("a", Cause::OnStop);
+    gate.wait().await;
+    let refused = world.supervisor.start("a", false).await;
+    assert!(
+        matches!(refused, Err(StartError::Other(Error::Changing(_)))),
+        "{refused:?}"
+    );
+    let refused = world.ctx.store.forget("a");
+    assert!(matches!(refused, Err(Error::Changing(_))), "{refused:?}");
+    let waiting = tokio::time::timeout(WHILE, world.backups.until_free("a"));
+    assert!(waiting.await.is_err());
+    gate.open();
+    world.backups.until_free("a").await;
+    world.run("a").await;
+    assert!(matches!(backup.await.unwrap(), Ok(Auto::Made(_))));
+    assert!(saves(&dir).is_empty());
+}
+
+#[tokio::test]
+async fn one_server_is_copied_at_a_time() {
+    let world = World::new();
+    world.add_off("a");
+    world.add_off("b");
+    let first = world.make("b", EVERY).await;
+    let gate = world.hold(Step::Copying);
+    let a = world.begin("a", EVERY);
+    gate.wait().await;
+    // An export copies no server, so it does not wait.
+    let zip = world.dir.path().join("out.zip");
+    world.backups.export("b", &first.id, &zip).await.unwrap();
+    assert!(zip.is_file());
+    let b = world.begin("b", Cause::Manual);
+    tokio::time::sleep(WHILE).await;
+    let jobs = world.jobs();
+    let of_b = jobs.iter().rfind(|job| job.server_id == "b").unwrap();
+    assert_eq!((of_b.work, of_b.stage), (Work::Auto, Stage::Waiting));
+    // One that waits can be given up.
+    world.backups.cancel(of_b.id);
+    assert!(matches!(b.await.unwrap(), Err(Error::Cancelled)));
+    assert!(world.backups.busy("a") && !world.backups.busy("b"));
+    gate.open();
+    a.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn nobody_online_since_the_last_one_means_no_backup() {
+    let world = World::new();
+    let port = free_port();
+    let args = format!("--world --port {port} --answer-when who");
+    let dir = world.add_config(&config("a", &args), port);
+    let online = |count: u32| {
+        let answer = format!(r#"{{"players":{{"max":77,"online":{count}}}}}"#);
+        // In one step, since the server may be reading it.
+        fs::write(dir.join("next"), answer).unwrap();
+        fs::rename(dir.join("next"), dir.join("who")).unwrap();
+    };
+    let seen = async |count: u32| {
+        let mut overview = world.supervisor.overview("a");
+        let seen = overview.wait_for(|now| (now.players.max, now.players.online) == (77, count));
+        let seen = tokio::time::timeout(PATIENCE, seen).await;
+        seen.expect("it does not say so").unwrap();
+    };
+    online(0);
+    world.run("a").await;
+    seen(0).await;
+    assert_eq!(world.supervisor.seen_online("a"), None);
+    world.make("a", EVERY).await;
+    let before = world.listing("a").await;
+    assert_eq!(world.backups.auto("a", EVERY).await.unwrap(), Auto::Nobody);
+    assert_eq!(world.listing("a").await, before);
+    assert!(world.jobs().is_empty());
+    // Asked for by someone, or the last chance.
+    world.make("a", Cause::OnStop).await;
+    world.make("a", Cause::Schedule { name: "x".into() }).await;
+
+    online(1);
+    seen(1).await;
+    let now = SystemTime::now();
+    assert!(world.supervisor.seen_online("a").unwrap() >= now);
+    world.make("a", EVERY).await;
+    // Still there after it.
+    world.make("a", EVERY).await;
+    online(0);
+    seen(0).await;
+    assert!(world.supervisor.seen_online("a").unwrap() < SystemTime::now());
+    world.make("a", EVERY).await;
+    assert_eq!(world.backups.auto("a", EVERY).await.unwrap(), Auto::Nobody);
+
+    // Who comes to a server that does not answer may go unseen.
+    world.add("b", "--world");
+    world.run("b").await;
+    world.make("b", EVERY).await;
+    world.make("b", EVERY).await;
+}
+
+#[tokio::test]
+async fn a_server_run_elsewhere_or_left_is_refused() {
+    let world = World::new();
+    let dir = world.add_off("a");
+    let refused = |result: Result<Auto>| {
+        assert!(
+            matches!(&result, Err(Error::CannotPauseSaving(id)) if id == "a"),
+            "{result:?}"
+        );
+    };
+    let lock = dir.join("world/session.lock");
+    fs::write(&lock, "x").unwrap();
+    let held = OpenOptions::new().read(true).share_mode(0).open(&lock);
+    refused(world.backups.auto("a", EVERY).await);
+    drop(held);
+    world.make("a", EVERY).await;
+
+    // Another program starts it while it is copied.
+    let (tell, held) = mpsc::channel();
+    world.on_step(move |step| {
+        if step == Step::Copying {
+            let lock = OpenOptions::new().read(true).share_mode(0).open(&lock);
+            tell.send(lock.unwrap()).unwrap();
+        }
+    });
+    refused(world.backups.auto("a", EVERY).await);
+    drop(held.recv().unwrap());
+    world.hook.lock().unwrap().take();
+    assert_eq!(world.listing("a").await.backups.len(), 1);
+
+    world.run("a").await;
+    let ctx = core(&world.paths);
+    let next = Backups::new(ctx.clone(), supervisor(&ctx));
+    refused(next.auto("a", EVERY).await);
+    let failed = next.manual("a", "").await.map(|made| made.info);
+    assert!(
+        matches!(failed, Err(Error::CannotPauseSaving(_))),
+        "{failed:?}"
+    );
+    assert!(saves(&dir).is_empty());
+}
+
+#[tokio::test]
+async fn a_server_without_a_world_has_nothing_to_back_up() {
+    let world = World::new();
+    world.add("a", "");
+    let failed = world.backups.auto("a", EVERY).await;
+    assert!(matches!(failed, Err(Error::NoWorld)), "{failed:?}");
+    // The whole of it can be kept all the same.
+    world.backups.manual("a", "").await.unwrap();
+}
+
+#[tokio::test]
+async fn the_limit_takes_old_automatic_ones_only() {
+    let world = World::with(|options| options.gigabyte = 1000);
+    let dir = world.add_off("a");
+    world.change_plan("a", |plan| plan.limit_gb = None);
+    let mut made = Vec::new();
+    for number in 0..5 {
+        fs::write(dir.join("world/region"), noise(10 + number, 20_000)).unwrap();
+        made.push(world.make("a", EVERY).await.id);
+    }
+    made.reverse();
+    assert_eq!(world.ids(&world.listing("a").await), made);
+    let overview = world.backups.overview("a").await.unwrap();
+    assert!(overview.limit.is_none() && !overview.is_over());
+    world.backups.keep("a", &made[4], true).await.unwrap();
+
+    // Room for three of them, one of which is kept.
+    world.change_plan("a", |plan| plan.limit_gb = Some(75));
+    let newest = world.make("a", EVERY).await.id;
+    let left = world.listing("a").await;
+    assert_eq!(world.ids(&left), [&newest, &made[0], &made[1], &made[4]]);
+    let overview = world.backups.overview("a").await.unwrap();
+    assert_eq!(overview.limit, Some(75_000));
+    assert!(!overview.is_over(), "{overview:?}");
+
+    // The whole ones alone are over it.
+    fs::write(dir.join("map"), noise(99, 80_000)).unwrap();
+    assert!(world.backups.manual_would_exceed("a").await.unwrap());
+    let whole = world.backups.manual("a", "").await.unwrap().info;
+    // Nothing goes for a whole one.
+    assert_eq!(world.listing("a").await.backups.len(), 4);
+    let last = world.make("a", EVERY).await.id;
+    let overview = world.backups.overview("a").await.unwrap();
+    assert_eq!(world.ids(&overview.auto), [&last, &made[4]]);
+    assert_eq!(overview.manual.backups, [whole]);
+    assert!(overview.is_over());
+    // What they used went too.
+    assert!(overview.auto.bytes < 60_000, "{}", overview.auto.bytes);
+
+    // What is made before something is put back takes none away.
+    world.backups.keep("a", &made[4], false).await.unwrap();
+    world.make("a", Cause::BeforeRestore).await;
+    assert_eq!(world.listing("a").await.backups.len(), 3);
+}
+
+#[tokio::test]
+async fn would_delete_tells_what_a_lower_limit_takes() {
+    let world = World::with(|options| options.gigabyte = 1000);
+    let dir = world.add_off("a");
+    world.change_plan("a", |plan| plan.limit_gb = None);
+    let plan = world.plan("a");
+    assert_eq!(world.backups.would_delete("a", &plan).await.unwrap(), 0);
+    for number in 0..6 {
+        fs::write(dir.join("world/region"), noise(10 + number, 20_000)).unwrap();
+        world.make("a", EVERY).await;
+    }
+    let mut sum = 0;
+    for limit in [500, 110, 70, 45, 0] {
+        let plan = BackupPlan {
+            limit_gb: Some(limit),
+            ..world.plan("a")
+        };
+        let before = world.listing("a").await.backups.len();
+        let said = world.backups.would_delete("a", &plan).await.unwrap();
+        // Asking changes nothing, and neither does the plan by itself.
+        world.backups.set_plan("a", plan, false).await.unwrap();
+        assert_eq!(world.listing("a").await.backups.len(), before);
+        world.make("a", EVERY).await;
+        let after = world.listing("a").await.backups.len();
+        assert_eq!(said, before + 1 - after, "{limit}");
+        sum += said;
+    }
+    assert!(sum > 5);
+    assert_eq!(world.listing("a").await.backups.len(), 1);
+}
+
+#[tokio::test]
+async fn moving_the_folder_takes_all_or_nothing() {
+    let world = World::new();
+    let dir = world.add_off("a");
+    let first = world.make("a", EVERY).await;
+    fs::write(dir.join("world/region"), noise(7, 700_000)).unwrap();
+    world.make("a", EVERY).await;
+    world.backups.keep("a", &first.id, true).await.unwrap();
+    world.backups.manual("a", "all").await.unwrap();
+    let old = world.plan("a").dir.unwrap();
+    // What the user put there.
+    for own in ["mine.txt", "manual/mine.zip", "auto/lists/mine.json.txt"] {
+        fs::write(old.join(own), "mine").unwrap();
+    }
+    let (plan, there) = (world.plan("a"), all_in(&old));
+    let overview = world.backups.overview("a").await.unwrap();
+    let new = world.dir.path().join("other").join("backups");
+    let to = |dir: &Path| BackupPlan {
+        dir: Some(dir.to_path_buf()),
+        on_stop: true,
+        ..plan.clone()
+    };
+    let unchanged = async || {
+        assert_eq!(world.plan("a"), plan);
+        assert_eq!(all_in(&old), there);
+        assert!(!new.parent().unwrap().exists());
+        let now = world.backups.overview("a").await.unwrap();
+        assert_eq!(now.auto, overview.auto);
+    };
+
+    // A piece that does not arrive as it was.
+    let pieces = new.join("auto/pieces");
+    world.on_step(move |step| {
+        if step == Step::Moved {
+            let folder = fs::read_dir(&pieces).unwrap().next().unwrap().unwrap();
+            let piece = fs::read_dir(folder.path()).unwrap().next().unwrap();
+            fs::write(piece.unwrap().path(), "\0broken").unwrap();
+        }
+    });
+    let failed = world.backups.set_plan("a", to(&new), true).await;
+    assert!(matches!(failed, Err(Error::BackupDamaged(_))), "{failed:?}");
+    unchanged().await;
+
+    // Stopped by the user.
+    let gate = world.hold(Step::Moved);
+    let (backups, wanted) = (world.backups.clone(), to(&new));
+    let moving = tokio::spawn(async move { backups.set_plan("a", wanted, true).await });
+    gate.wait().await;
+    let job = world.jobs().remove(0);
+    assert_eq!(job.work, Work::Move);
+    world.backups.cancel(job.id);
+    gate.open();
+    assert!(matches!(moving.await.unwrap(), Err(Error::Cancelled)));
+    unchanged().await;
+
+    // No room there.
+    *world.free.lock().unwrap() = Some(5);
+    let failed = world.backups.set_plan("a", to(&new), true).await;
+    assert!(matches!(failed, Err(Error::NoRoom { .. })), "{failed:?}");
+    *world.free.lock().unwrap() = None;
+    unchanged().await;
+
+    // A folder that cannot take them.
+    let failed = world.backups.set_plan("a", to(&dir.join("b")), true).await;
+    let is_inside = matches!(failed, Err(Error::BackupPlace(BadPlace::InServer)));
+    assert!(is_inside, "{failed:?}");
+    unchanged().await;
+
+    world.backups.set_plan("a", to(&new), true).await.unwrap();
+    assert_eq!(world.plan("a"), to(&new));
+    let now = world.backups.overview("a").await.unwrap();
+    assert_eq!(now.auto.backups, overview.auto.backups);
+    assert_eq!(now.manual.backups, overview.manual.backups);
+    assert!(
+        now.auto
+            .backups
+            .iter()
+            .any(|one| one.id == first.id && one.kept)
+    );
+    // The record stays with what the user has there: without it nobody could tell
+    // whose the folder is.
+    let left: Vec<PathBuf> = all_in(&old).into_iter().map(|(path, _)| path).collect();
+    let own = [
+        "auto/lists/mine.json.txt",
+        "backup.json",
+        "manual/mine.zip",
+        "mine.txt",
+    ];
+    assert_eq!(left, own.map(PathBuf::from));
+    world.make("a", EVERY).await;
+
+    // Without them: they stay, unlisted, and are found again.
+    let third = world.dir.path().join("third");
+    world
+        .backups
+        .set_plan("a", to(&third), false)
+        .await
+        .unwrap();
+    assert!(world.listing("a").await.backups.is_empty());
+    world.backups.set_plan("a", to(&new), false).await.unwrap();
+    assert_eq!(world.listing("a").await.backups.len(), 3);
+    // Into one that has some of its own, and then nothing is left behind.
+    world.backups.set_plan("a", to(&third), true).await.unwrap();
+    assert_eq!(world.listing("a").await.backups.len(), 3);
+    assert!(all_in(&new).is_empty());
+}
+
+#[tokio::test]
+async fn a_folder_with_an_unreadable_automatic_backup_cannot_move() {
+    let world = World::new();
+    world.add_off("a");
+    let made = world.make("a", EVERY).await;
+    let plan = world.plan("a");
+    let old = plan.dir.as_ref().unwrap();
+    fs::write(
+        old.join("auto/lists").join(format!("{}.json", made.id)),
+        "damaged",
+    )
+    .unwrap();
+    let files = all_in(old);
+    let new = world.dir.path().join("new");
+    let wanted = BackupPlan {
+        dir: Some(new.clone()),
+        ..plan.clone()
+    };
+    let failed = world.backups.set_plan("a", wanted, true).await;
+    assert!(matches!(failed, Err(Error::BackupDamaged(_))), "{failed:?}");
+    assert_eq!(world.plan("a"), plan);
+    assert_eq!(all_in(old), files);
+    assert!(!new.exists());
+}
+
+#[tokio::test]
+async fn a_folder_with_a_busy_whole_backup_cannot_move() {
+    let world = World::new();
+    world.add_off("a");
+    world.make("a", EVERY).await;
+    let made = world.backups.manual("a", "").await.unwrap();
+    let plan = world.plan("a");
+    let old = plan.dir.as_ref().unwrap();
+    let files = all_in(old);
+    let zip = old.join("manual").join(made.info.id);
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(zip)
+        .unwrap();
+    let new = world.dir.path().join("new");
+    let wanted = BackupPlan {
+        dir: Some(new.clone()),
+        ..plan.clone()
+    };
+    let failed = world.backups.set_plan("a", wanted, true).await;
+    drop(held);
+    assert!(matches!(failed, Err(Error::InUse { .. })), "{failed:?}");
+    assert_eq!(world.plan("a"), plan);
+    assert_eq!(all_in(old), files);
+    assert!(!new.exists());
+}
+
+#[tokio::test]
+async fn a_piece_already_missing_does_not_prevent_a_move() {
+    let world = World::new();
+    world.add_off("a");
+    let made = world.make("a", EVERY).await;
+    let plan = world.plan("a");
+    let old = plan.dir.as_ref().unwrap();
+    let piece = &all_in(old)
+        .into_iter()
+        .find(|(path, _)| path.starts_with("auto/pieces"))
+        .unwrap()
+        .0;
+    fs::remove_file(old.join(piece)).unwrap();
+    let new = world.dir.path().join("new");
+    let wanted = BackupPlan {
+        dir: Some(new.clone()),
+        ..plan
+    };
+    world
+        .backups
+        .set_plan("a", wanted.clone(), true)
+        .await
+        .unwrap();
+    assert_eq!(world.plan("a"), wanted);
+    assert_eq!(world.ids(&world.listing("a").await), [&made.id]);
+    assert!(!new.join(piece).exists());
+}
+
+#[tokio::test]
+async fn a_queued_move_to_the_same_folder_succeeds() {
+    let world = World::new();
+    world.add_off("a");
+    let made = world.make("a", EVERY).await;
+    let new = world.dir.path().join("new");
+    let wanted = BackupPlan {
+        dir: Some(new.clone()),
+        ..world.plan("a")
+    };
+    let gate = world.hold(Step::Moved);
+    let (backups, plan) = (world.backups.clone(), wanted.clone());
+    let first = tokio::spawn(async move { backups.set_plan("a", plan, true).await });
+    gate.wait().await;
+    let (backups, plan) = (world.backups.clone(), wanted.clone());
+    let second = tokio::spawn(async move { backups.set_plan("a", plan, true).await });
+    world.until_stage(Stage::Waiting).await;
+    let files = all_in(&new);
+    gate.open();
+    first.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
+    assert_eq!(world.plan("a"), wanted);
+    assert_eq!(world.ids(&world.listing("a").await), [&made.id]);
+    assert_eq!(all_in(&new), files);
+}
+
+#[tokio::test]
+async fn choosing_the_old_folder_waits_for_the_move_away() {
+    let world = World::new();
+    world.add_off("a");
+    let made = world.make("a", EVERY).await;
+    let old = world.plan("a");
+    let new = world.dir.path().join("new");
+    let wanted = BackupPlan {
+        dir: Some(new),
+        ..old.clone()
+    };
+    let gate = world.hold(Step::Moved);
+    let backups = world.backups.clone();
+    let first = tokio::spawn(async move { backups.set_plan("a", wanted, true).await });
+    gate.wait().await;
+    let (backups, plan) = (world.backups.clone(), old.clone());
+    let mut second = tokio::spawn(async move { backups.set_plan("a", plan, true).await });
+    assert!(
+        tokio::time::timeout(WHILE, &mut second).await.is_err(),
+        "the second move used the old plan"
+    );
+    gate.open();
+    first.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
+    assert_eq!(world.plan("a"), old);
+    assert_eq!(world.ids(&world.listing("a").await), [&made.id]);
+}
+
+#[tokio::test]
+async fn a_plan_can_be_changed_while_a_backup_is_made() {
+    let world = World::new();
+    world.add_off("a");
+    let gate = world.hold(Step::Copying);
+    let backup = world.begin("a", EVERY);
+    gate.wait().await;
+    let dir = world.plan("a").dir;
+    // The screen may not know of the folder yet.
+    let plan = BackupPlan {
+        dir: None,
+        keep_days: None,
+        ..world.plan("a")
+    };
+    world.backups.set_plan("a", plan, true).await.unwrap();
+    assert_eq!(
+        (world.plan("a").dir, world.plan("a").keep_days),
+        (dir, None)
+    );
+    gate.open();
+    backup.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn an_unplugged_drive_is_told_and_nothing_is_made() {
+    let world = World::new();
+    world.add_off("a");
+    world.make("a", EVERY).await;
+    let home = world.plan("a").dir.unwrap();
+    let away = world.dir.path().join("away");
+    fs::rename(&home, &away).unwrap();
+    let is_missing = |error: Error| {
+        assert!(
+            matches!(error, Error::BackupPlace(BadPlace::Missing)),
+            "{error:?}"
+        );
+        assert!(!home.exists());
+    };
+    is_missing(world.backups.auto("a", EVERY).await.unwrap_err());
+    is_missing(world.backups.manual("a", "").await.unwrap_err());
+    is_missing(world.backups.overview("a").await.unwrap_err());
+    let plan = BackupPlan {
+        dir: Some(world.dir.path().join("new")),
+        ..world.plan("a")
+    };
+    is_missing(world.backups.set_plan("a", plan, true).await.unwrap_err());
+    assert!(!world.dir.path().join("new").exists());
+    fs::rename(&away, &home).unwrap();
+    assert_eq!(world.listing("a").await.backups.len(), 1);
+}
+
+#[tokio::test]
+async fn backups_are_deleted_and_noted_one_by_one() {
+    let world = World::new();
+    let dir = world.add_off("a");
+    let before = world.backups.overview("a").await.unwrap();
+    assert_eq!((before.auto, before.manual), Default::default());
+    let first = world.make("a", EVERY).await.id;
+    fs::write(dir.join("world/region"), noise(7, 30_000)).unwrap();
+    let second = world.make("a", EVERY).await.id;
+    let whole = world.backups.manual("a", "").await.unwrap().info.id;
+    let changed = *world.backups.changed().borrow();
+
+    world.backups.set_note("a", &whole, "later").await.unwrap();
+    world.backups.keep("a", &first, true).await.unwrap();
+    let kept = world.backups.delete("a", Tab::Auto, &first).await;
+    assert!(matches!(kept, Err(Error::BackupKept)), "{kept:?}");
+    world.backups.delete("a", Tab::Auto, &second).await.unwrap();
+    let now = world.backups.overview("a").await.unwrap();
+    assert_eq!(now.manual.backups[0].note, "later");
+    assert_eq!(world.ids(&now.auto), [first]);
+    assert!(now.auto.bytes < 10_000, "{}", now.auto.bytes);
+    world
+        .backups
+        .delete("a", Tab::Manual, &whole)
+        .await
+        .unwrap();
+    let now = world.backups.overview("a").await.unwrap();
+    assert!(now.manual.backups.is_empty());
+    assert_ne!(*world.backups.changed().borrow(), changed);
+}
+
+#[tokio::test]
+async fn what_a_stopped_app_left_goes_at_the_first_use() {
+    let world = World::new();
+    world.add_off("a");
+    world.make("a", EVERY).await;
+    let home = world.plan("a").dir.unwrap();
+    let left = home.join("auto/lists/.tmpabc123");
+    File::create(&left).unwrap();
+    let ctx = core(&world.paths);
+    let next = Backups::new(ctx.clone(), supervisor(&ctx));
+    next.overview("a").await.unwrap();
+    assert!(left.exists());
+    next.manual("a", "").await.unwrap();
+    assert!(!left.exists());
+}

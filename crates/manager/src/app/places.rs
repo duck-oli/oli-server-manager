@@ -1,0 +1,136 @@
+//! Where Java and the cache are kept, as the model goes about it: told if they are
+//! not there, and moved when the user says so and nothing is under way.
+
+use std::{path::PathBuf, rc::Rc};
+
+use gpui_kit::{App, Context};
+use mcsm_core::places::Kind;
+
+use super::{AppModel, Intent, Update};
+use crate::{
+    backend::KeptIn,
+    messages::{Notice, explain, kind_of},
+};
+
+#[derive(Default)]
+pub(super) struct Places {
+    /// `None` until it was looked at.
+    kept: Option<[KeptIn; 2]>,
+    /// What is being moved.
+    moving: Option<Kind>,
+    /// Whether the end of the app is that for a new start.
+    leaving: bool,
+}
+
+/// What is wrong with the folders, with what helps against both said once.
+fn told_once(wrong: impl Iterator<Item = Notice>) -> Vec<Notice> {
+    let mut told: Vec<Notice> = Vec::new();
+    for notice in wrong {
+        match told.iter_mut().find(|before| before.fix == notice.fix) {
+            Some(before) if before.what == notice.what => {}
+            Some(before) => before.what = format!("{} {}", before.what, notice.what),
+            None => told.push(notice),
+        }
+    }
+    told
+}
+
+impl AppModel {
+    /// Where Java or the cache is. `None` until that is known.
+    pub fn kept_in(&self, kind: Kind) -> Option<&KeptIn> {
+        let [java, cache] = self.places.kept.as_ref()?;
+        Some(match kind {
+            Kind::Java => java,
+            Kind::Cache => cache,
+        })
+    }
+
+    pub fn moving(&self) -> Option<Kind> {
+        self.places.moving
+    }
+
+    /// Whether the app ends to come back with other folders.
+    pub fn restarting(&self) -> bool {
+        self.places.leaving
+    }
+
+    /// Looks at the folders again. `first`: at the start, when the user is told if one
+    /// is not there.
+    pub fn look_at_places(&mut self, first: bool, cx: &mut Context<Self>) {
+        let kept = self.backend.kept_in();
+        cx.spawn(async move |this, cx| {
+            let kept = kept.await;
+            let _ = this.update(cx, |model, cx| {
+                let wrong = told_once(kept.iter().filter_map(|of| of.wrong.clone()));
+                model.places.kept = Some(kept);
+                if first && !wrong.is_empty() {
+                    tracing::warn!("a folder the user chose is not there");
+                    model.fail("지금은 서버를 켤 수 없습니다", wrong, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Why Java and the cache cannot be moved now, as the user reads it.
+    pub fn holds_places(&self, cx: &App) -> Option<&'static str> {
+        if self.quitting() || self.places.moving.is_some() || !self.loaded {
+            return Some("잠시 뒤 바꿀 수 있습니다");
+        }
+        if self.servers.iter().any(|item| self.in_use(item)) || !self.starting.is_empty() {
+            return Some("서버를 모두 끄면 바꿀 수 있습니다");
+        }
+        if self.active_jobs() > 0 {
+            return Some("받고 있는 서버가 끝나면 바꿀 수 있습니다");
+        }
+        if matches!(
+            self.update_state(),
+            Update::Fetching(..) | Update::Waiting(_)
+        ) {
+            return Some("업데이트가 끝나면 바꿀 수 있습니다");
+        }
+        if !self.removing.is_empty() || Rc::strong_count(&self.at_work) > 1 {
+            return Some("하던 일이 끝나면 바꿀 수 있습니다");
+        }
+        // The app starts again, and what is typed there would go.
+        if !self.add.read(cx).new.name.trim().is_empty() {
+            return Some("서버 추가 화면에 적던 서버를 만들거나 이름을 지우면 바꿀 수 있습니다");
+        }
+        None
+    }
+
+    /// Moves Java or the cache to a folder in `to`, and has the app start again.
+    pub fn move_place(&mut self, kind: Kind, to: PathBuf, cx: &mut Context<Self>) {
+        if self.holds_places(cx).is_some() {
+            return;
+        }
+        tracing::info!(?kind, "a folder of the app is moved");
+        self.places.moving = Some(kind);
+        let moved = self.backend.move_place(kind, to);
+        cx.spawn(async move |this, cx| {
+            let moved = moved.await;
+            let _ = this.update(cx, |model, cx| {
+                model.places.moving = None;
+                match moved {
+                    // The user may have ended the app meanwhile.
+                    Ok(()) if model.quitting() => {}
+                    Ok(()) => {
+                        model.backend.arm_restart();
+                        model.places.leaving = true;
+                        model.intent = Intent::Quit;
+                        model.quit(cx);
+                    }
+                    Err(error) => {
+                        tracing::warn!(kind = kind_of(&error), "cannot move a folder of the app");
+                        model.fail("폴더를 바꾸지 못했습니다", vec![explain(&error)], cx);
+                        model.look_at_places(false, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}

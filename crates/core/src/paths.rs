@@ -13,11 +13,15 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::core::GUID;
 
+use crate::places::Chosen;
 use crate::{APP_ID, Error, Result};
 
 /// Longest folder name made from a server name, in characters. Server folders
 /// hold deep library trees, so a long name can push files past Windows' limit.
 const MAX_DIR_NAME: usize = 64;
+
+/// The longest name a file can have, in units of UTF-16.
+const MAX_FILE_NAME: usize = 255;
 
 /// Where the default backup folders of the servers beside it are, so it is no
 /// server's: backups cannot be in a server's folder.
@@ -30,6 +34,8 @@ pub struct Paths {
     pub java: PathBuf,
     pub cache: PathBuf,
     pub tmp: PathBuf,
+    /// Where Spigot is built.
+    pub buildtools: PathBuf,
     pub logs: PathBuf,
     /// What is given to the Java of a server beside the server.
     pub agent: PathBuf,
@@ -39,6 +45,12 @@ pub struct Paths {
     /// all accounts of the PC share. They are emptied without asking, so no server
     /// is ever in one.
     pub own: Vec<PathBuf>,
+    /// The app's folder below the local app data, where its records always are.
+    pub(crate) app: PathBuf,
+    /// The one all accounts of the PC share, as those find it who make it.
+    pub(crate) shared: Option<PathBuf>,
+    /// Where the user has the app keep the rest, if not in `app`.
+    pub(crate) chosen: Chosen,
     /// Folders of the user and of Windows that are never a server's.
     pub protected: Protected,
 }
@@ -50,10 +62,13 @@ pub struct Protected {
     pub folders: Vec<PathBuf>,
     /// Refused with all that is in them too.
     pub trees: Vec<PathBuf>,
+    /// Those of them that only an administrator puts things in.
+    pub locked: Vec<PathBuf>,
 }
 
 impl Paths {
-    /// The folders of the signed-in user.
+    /// The folders of the signed-in user, as they are until the user chooses others:
+    /// see [`crate::places::open`].
     pub fn detect() -> Result<Paths> {
         let var = |name: &'static str| {
             std::env::var_os(name)
@@ -74,14 +89,14 @@ impl Paths {
             &FOLDERID_RoamingAppData,
             &FOLDERID_LocalAppData,
         ];
-        let trees = [
+        let locked = [
             &FOLDERID_Windows,
             &FOLDERID_ProgramFiles,
             &FOLDERID_ProgramFilesX86,
             &FOLDERID_ProgramData,
-            &FOLDERID_UserProgramFiles,
         ];
         // Asked both ways, as those do who make it.
+        paths.shared = var("ProgramData").ok().map(|root| root.join(APP_ID));
         let shared = [known_folder(&FOLDERID_ProgramData), var("ProgramData").ok()];
         for shared in shared.into_iter().flatten() {
             let shared = shared.join(APP_ID);
@@ -94,8 +109,12 @@ impl Paths {
             .folders
             .extend(folders.into_iter().filter_map(known_folder));
         protected
+            .locked
+            .extend(locked.into_iter().filter_map(known_folder));
+        protected.trees.clone_from(&protected.locked);
+        protected
             .trees
-            .extend(trees.into_iter().filter_map(known_folder));
+            .extend(known_folder(&FOLDERID_UserProgramFiles));
         Ok(paths)
     }
 
@@ -107,15 +126,20 @@ impl Paths {
             java: app.join("java"),
             cache: app.join("cache"),
             tmp: app.join("tmp"),
+            buildtools: app.join("buildtools"),
             logs: app.join("logs"),
             agent: app.join("agent"),
             state: app.join("state"),
-            own: vec![app],
+            own: vec![app.clone()],
+            app,
+            shared: None,
+            chosen: Chosen::default(),
             protected: Protected {
                 folders: ["", "Desktop", "Documents", "Downloads"]
                     .map(|name| home.join(name))
                     .to_vec(),
                 trees: Vec::new(),
+                locked: Vec::new(),
             },
         }
     }
@@ -151,6 +175,7 @@ fn known_folder(id: &GUID) -> Option<PathBuf> {
 /// separator or drive, not `..`, and a name Windows keeps as it is.
 pub(crate) fn is_file_name(name: &str) -> bool {
     !name.is_empty()
+        && name.encode_utf16().count() <= MAX_FILE_NAME
         // Also refuses `..` itself.
         && !name.ends_with(['.', ' '])
         && !name
@@ -321,6 +346,14 @@ mod tests {
         }
         for name in [".", "..", "...", "a..", "a/..", r"..\a", "a/../b"] {
             assert!(!is_file_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_name_is_no_longer_than_windows_makes_one() {
+        for name in ["a".repeat(255), "가".repeat(255), "🌲".repeat(127)] {
+            assert!(is_file_name(&name));
+            assert!(!is_file_name(&format!("{name}🌲")));
         }
     }
 

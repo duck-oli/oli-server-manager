@@ -29,6 +29,7 @@ const INTERVALS: [u32; 6] = [15, 30, 60, 180, 360, 720];
 const MAX_SCHEDULES: usize = 32;
 const MAX_STEPS: usize = 32;
 const MAX_NAME: usize = 64;
+const MAX_ID: usize = 64;
 const MAX_TEXT: usize = 256;
 const MAX_WAIT_SECONDS: u32 = 2 * 60 * 60;
 /// The seven bits of `Days` that stand for a day.
@@ -131,6 +132,11 @@ pub struct Schedule {
 impl Schedule {
     pub fn check(&self) -> Result<()> {
         let refused = |why| Err(Error::BadSchedule(why));
+        // It is written to the log as it is.
+        let is_plain = |c: char| c.is_ascii_alphanumeric() || c == '-';
+        if !(1..=MAX_ID).contains(&self.id.len()) || !self.id.chars().all(is_plain) {
+            return refused(BadSchedule::Id);
+        }
         // Only its time can be changed: it must not come to do something else.
         if self.id == AUTO_BACKUP && (self.name != AUTO_BACKUP_NAME || self.steps != [Step::Backup])
         {
@@ -272,6 +278,8 @@ pub enum BadSchedule {
     TooMany,
     /// The automatic backup with another name or other steps than its own.
     Reserved,
+    /// An id that the app does not make.
+    Id,
 }
 
 /// A time as whole seconds since 1970.
