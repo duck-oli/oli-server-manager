@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use mcsm_core::Error;
 use mcsm_core::config::{
-    ConfigFile, Document, Entry, Format, Value, discover, load, read, save, save_changes, save_raw,
+    ConfigFile, Document, Entry, Format, Value, discover, has_links, load, read, save,
+    save_changes, save_raw,
 };
 use mcsm_core::model::ServerKind;
 use tempfile::TempDir;
@@ -1258,4 +1259,88 @@ fn a_world_outside_the_server_folder_is_ignored() {
     }
     put(&dir, "server.properties", "level-name=\n");
     assert_eq!(discover(&dir, ServerKind::Forge).len(), 2);
+}
+
+fn junction(link: &Path, to: &Path) {
+    // `mklink` takes a `/` for the start of an option.
+    let plain = |path: &Path| path.components().collect::<std::path::PathBuf>();
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([plain(link), plain(to)])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+}
+
+/// The settings folder of one server can be that of another one.
+#[test]
+fn settings_behind_a_link_are_neither_listed_nor_read_nor_written() {
+    const NAME: &str = "config/paper-global.yml";
+    let outer = server(&[
+        ("other/config/paper-global.yml", PAPER),
+        ("other/config/paper-global.yml.bak", "older"),
+        ("other/config/forge-a.toml", FML),
+        ("other/serverconfig/forge-b.toml", FML),
+        ("paper/server.properties", "level-name=world\n"),
+        ("paper/bukkit.yml", PAPER),
+        ("forge/server.properties", "level-name=world\n"),
+    ]);
+    let other = outer.path().join("other");
+    let (paper, forge) = (outer.path().join("paper"), outer.path().join("forge"));
+    junction(&paper.join("config"), &other.join("config"));
+    junction(&forge.join("world"), &other);
+    let paths = |dir: &Path, kind| -> Vec<String> {
+        discover(dir, kind)
+            .into_iter()
+            .map(|file| file.path)
+            .collect()
+    };
+    assert_eq!(
+        paths(&paper, ServerKind::Paper),
+        ["server.properties", "bukkit.yml"]
+    );
+    assert_eq!(paths(&forge, ServerKind::Forge), ["server.properties"]);
+    assert!(has_links(&paper, ServerKind::Paper));
+    assert!(has_links(&forge, ServerKind::Forge));
+    assert!(!has_links(&other, ServerKind::Paper));
+
+    let file = ConfigFile {
+        path: NAME.to_string(),
+        label: String::new(),
+        format: Format::Yaml,
+    };
+    let is_link = |result: mcsm_core::Result<Document>| {
+        assert!(matches!(result, Err(Error::Link { .. })), "{result:?}");
+    };
+    is_link(read(&paper, &file));
+    let change = (
+        p(["collisions", "enable-player-collisions"]),
+        Value::Bool(false),
+    );
+    is_link(save(&paper, &file, &[change]));
+    is_link(save_raw(&paper, &file, PAPER, "mine: 1\n"));
+    let there = |name: &str| fs::read_to_string(other.join("config").join(name)).unwrap();
+    assert_eq!(there("paper-global.yml"), PAPER);
+    assert_eq!(there("paper-global.yml.bak"), "older");
+    assert_eq!(fs::read_dir(other.join("config")).unwrap().count(), 3);
+}
+
+/// Neither the file nor the backup beside it is written where a link leads. Windows
+/// lets only some users make links to files; a junction in their place is one too.
+#[test]
+fn a_backup_that_is_a_link_holds_the_save_back() {
+    let dir = server(&[("server.properties", "pvp=true\n"), ("away/kept", "")]);
+    junction(
+        &dir.path().join("server.properties.bak"),
+        &dir.path().join("away"),
+    );
+    let file = discover(dir.path(), ServerKind::Vanilla).remove(0);
+    let saved = save(
+        dir.path(),
+        &file,
+        &[(p(["pvp"]), Value::Text("false".into()))],
+    );
+    assert!(matches!(saved, Err(Error::Link { .. })), "{saved:?}");
+    let now = fs::read_to_string(dir.path().join("server.properties")).unwrap();
+    assert_eq!(now, "pvp=true\n");
 }

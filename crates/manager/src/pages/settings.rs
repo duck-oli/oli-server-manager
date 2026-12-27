@@ -45,6 +45,7 @@ use file::{FileTab, Lost, tab_label};
 pub const TITLE: &str = "설정";
 
 const PROPERTIES: &str = "server.properties";
+const LINKED: &str = "링크로 연결된 설정 파일은 여기서 고치지 않습니다";
 
 /// The files that were read, with what became of each.
 type Read = Vec<(ConfigFile, mcsm_core::Result<Document>)>;
@@ -83,6 +84,8 @@ pub struct SettingsPage {
     open: Option<String>,
     /// Number of the latest refresh. Starting a save invalidates it.
     reading: u64,
+    /// Some settings files are behind links, which are not followed.
+    linked: bool,
     /// Counts the servers the page turned to: what was asked during an earlier
     /// stay does not touch what is typed in this one.
     visit: u64,
@@ -136,6 +139,7 @@ impl SettingsPage {
             tabs: Vec::new(),
             open: None,
             reading: 0,
+            linked: false,
             visit: 0,
             search,
             list: list::FileList::new(),
@@ -212,6 +216,7 @@ impl SettingsPage {
         self.tabs.clear();
         self.open = None;
         self.reading += 1;
+        self.linked = false;
         self.visit += 1;
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
@@ -236,8 +241,10 @@ impl SettingsPage {
         let backend = self.model.read(cx).backend().clone();
         cx.spawn_in(window, async move |page, cx| {
             let read = read_files(backend.as_ref(), &id).await;
+            let linked = backend.config_links(&id).await;
             let _ = page.update_in(cx, |page, window, cx| {
                 if page.reading == asked {
+                    page.linked = linked;
                     page.apply(read, window, cx);
                 }
             });
@@ -564,6 +571,14 @@ impl Render for SettingsPage {
             .on_key_down(cx.listener(Self::on_key))
             .child(self.tab_row(cx))
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+            .when(self.linked, |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .mt(size::SETTINGS_NOTE_ABOVE)
+                        .child(run::note("settings-linked", LINKED)),
+                )
+            })
             .when_some(self.footer(cx), |this, footer| this.child(footer))
             .child(self.save_bar(cx))
             .into_any_element()

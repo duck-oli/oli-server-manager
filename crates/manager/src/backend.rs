@@ -223,6 +223,8 @@ pub trait Backend: 'static {
     fn clear_finished_jobs(&self);
 
     fn config_files(&self, id: &str) -> Fut<Vec<ConfigFile>>;
+    /// Whether there are more of them behind links, which are not followed.
+    fn config_links(&self, id: &str) -> Fut<bool>;
     fn read_config(&self, id: &str, file: &ConfigFile) -> Fut<Result<Document>>;
     fn save_config(
         &self,
@@ -741,6 +743,21 @@ impl Backend for CoreBackend {
                 })
                 .unwrap_or_default()
         })
+    }
+
+    fn config_links(&self, id: &str) -> Fut<bool> {
+        let (store, id) = (self.ctx.store.clone(), id.to_string());
+        blocking(
+            &self.runtime,
+            || false,
+            move || {
+                store
+                    .with_server(&id, |server| {
+                        Ok(config::has_links(&server.dir, server.config.kind))
+                    })
+                    .unwrap_or_default()
+            },
+        )
     }
 
     fn read_config(&self, id: &str, file: &ConfigFile) -> Fut<Result<Document>> {

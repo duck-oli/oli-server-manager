@@ -1190,6 +1190,24 @@ fn a_pace_that_cannot_be_written_is_put_back(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn settings_behind_links_are_told_of_once(cx: &mut TestAppContext) {
+    const SAID: &str = "링크로 연결된 설정 파일은 여기서 고치지 않습니다";
+    let backend = stopped_demo();
+    backend.link_config(OAK);
+    let run = launch(cx, backend);
+    run.click(cx, "설정");
+    let told = |cx: &mut TestAppContext| {
+        let names = run.names(cx);
+        names.iter().filter(|name| name.contains(SAID)).count()
+    };
+    assert_eq!(told(cx), 1);
+
+    let run = launch(cx, stopped_demo());
+    run.click(cx, "설정");
+    assert!(!run.shows(cx, SAID));
+}
+
+#[gpui_kit::test]
 fn the_folder_for_new_servers_is_checked(cx: &mut TestAppContext) {
     let backend = stopped_demo();
     backend.set_folder_check(

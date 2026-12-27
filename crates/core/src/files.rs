@@ -43,6 +43,7 @@ use crate::store::{folder_key, persist_if};
 use crate::{Error, Result};
 
 pub use self::guard::{Guard, LockReason};
+pub(crate) use self::handles::open_plain;
 pub use self::handles::pin;
 pub use self::text::{MAX_TEXT_BYTES, TextEncoding, TextFile, check_syntax};
 
@@ -870,38 +871,7 @@ impl ServerFiles {
 
     /// Goes to a place, checking each folder on the way and holding it.
     fn place(&self, at: &RelPath) -> Result<Place> {
-        let entered = self.enter()?;
-        let mut path = entered.root.path.clone();
-        let mut held = vec![entered._held];
-        for part in at.parts() {
-            held.push(hold(&path)?);
-            path.push(part);
-        }
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(meta) => Some(meta),
-            Err(error) if error.kind() == ErrorKind::NotFound => None,
-            Err(error) => return Err(failed(&path, error)),
-        };
-        // A short name such as `LIBRAR~1` must not pass for another place.
-        let path = match (&meta, path.parent(), path.file_name()) {
-            (None, Some(parent), Some(name)) => long_name(parent)?.join(name),
-            _ => long_name(&path)?,
-        };
-        let parts = at.parts().count();
-        let mut names: Vec<String> = path
-            .components()
-            .rev()
-            .take(parts)
-            .map(|part| part.as_os_str().to_string_lossy().into_owned())
-            .collect();
-        names.reverse();
-        Ok(Place {
-            path,
-            key: names.iter().map(|name| name.to_lowercase()).collect(),
-            names,
-            meta,
-            _held: held,
-        })
+        go_to(self.enter()?, at)
     }
 
     /// Moves one entry to the Recycle Bin, if it is still what was `checked`.
@@ -1000,6 +970,75 @@ impl ServerFiles {
             reason,
         })
     }
+}
+
+/// Goes to a place below a server folder, checking each folder on the way and
+/// holding it.
+fn go_to(entered: Entered, at: &RelPath) -> Result<Place> {
+    let mut path = entered.root.path.clone();
+    let mut held = vec![entered._held];
+    for part in at.parts() {
+        held.push(hold(&path)?);
+        path.push(part);
+    }
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => Some(meta),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(failed(&path, error)),
+    };
+    // A short name such as `LIBRAR~1` must not pass for another place.
+    let path = match (&meta, path.parent(), path.file_name()) {
+        (None, Some(parent), Some(name)) => long_name(parent)?.join(name),
+        _ => long_name(&path)?,
+    };
+    let parts = at.parts().count();
+    let mut names: Vec<String> = path
+        .components()
+        .rev()
+        .take(parts)
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    names.reverse();
+    Ok(Place {
+        path,
+        key: names.iter().map(|name| name.to_lowercase()).collect(),
+        names,
+        meta,
+        _held: held,
+    })
+}
+
+/// A place in the folder of a server that was reached through no link, as all of
+/// this module are. While it is kept, no folder on the way can be exchanged.
+pub(crate) struct Reached(Place);
+
+impl Reached {
+    pub(crate) fn is_file(&self) -> bool {
+        self.0.meta.as_ref().is_some_and(Metadata::is_file)
+    }
+
+    pub(crate) fn is_dir(&self) -> bool {
+        self.0.meta.as_ref().is_some_and(Metadata::is_dir)
+    }
+}
+
+/// Goes to `at`, with `/` between the names, in the server folder `dir`, for other
+/// parts of the app. [`Error::Link`] if it or a folder on the way there is a link.
+/// It need not be there itself, but the folder it is in has to be.
+pub(crate) fn reach(dir: &Path, at: &str) -> Result<Reached> {
+    let at = RelPath::parse(at)?;
+    let root = Root::find(dir).map_err(|error| failed(dir, error))?;
+    let entered = Entered {
+        root: &root,
+        _held: root.enter()?,
+    };
+    let place = go_to(entered, &at)?;
+    if place.meta.as_ref().is_some_and(is_link) {
+        return Err(Error::Link {
+            name: at.name().to_string(),
+        });
+    }
+    Ok(Reached(place))
 }
 
 /// NTFS gives what is renamed to a name the creation time of what had that name

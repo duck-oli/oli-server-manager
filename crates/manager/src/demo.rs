@@ -6,7 +6,7 @@
 //! change states themselves.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, SystemTime},
@@ -127,6 +127,8 @@ struct Inner {
     held_overview: Option<watch::Sender<bool>>,
     /// What the settings files were asked for, by server.
     settings_calls: HashMap<String, Vec<ConfigCall>>,
+    /// The servers with settings files behind links.
+    linked_configs: HashSet<String>,
     /// What the next save of a settings file answers, by server and path.
     failing_saves: HashMap<(String, String), Error>,
     /// What the next move to the Recycle Bin answers.
@@ -393,6 +395,11 @@ impl DemoBackend {
         if let Some(held) = &self.lock().held_saves {
             held.send_replace(false);
         }
+    }
+
+    /// Some settings files of the server are behind links.
+    pub fn link_config(&self, id: &str) {
+        self.lock().linked_configs.insert(id.to_string());
     }
 
     /// Makes saves of settings files answer only after
@@ -1523,6 +1530,10 @@ impl Backend for DemoBackend {
 
     fn config_files(&self, id: &str) -> Fut<Vec<ConfigFile>> {
         ready(self.settings_files(id))
+    }
+
+    fn config_links(&self, id: &str) -> Fut<bool> {
+        ready(self.lock().linked_configs.contains(id))
     }
 
     fn read_config(&self, id: &str, file: &ConfigFile) -> Fut<Result<Document>> {

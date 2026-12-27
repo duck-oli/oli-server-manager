@@ -169,7 +169,7 @@ pub(super) fn stage_movable(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> 
 }
 
 /// Opens a file for reading, a link itself rather than what it points at.
-pub(super) fn open_plain(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_plain(path: &Path) -> std::io::Result<File> {
     OpenOptions::new()
         .read(true)
         // Backup semantics also open a junction, to tell that it is a link.

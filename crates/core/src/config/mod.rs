@@ -9,18 +9,22 @@ pub mod schema;
 mod toml;
 mod yaml;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{ErrorKind, Read};
+use std::io::{self, ErrorKind, Read};
 use std::mem::discriminant;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
+use crate::files::{handles::is_link, open_plain, reach};
 use crate::model::ServerKind;
 use crate::paths::is_file_name;
 use crate::store::{persist, persist_if, stage};
 use crate::{Error, Result};
+
+use properties::DEFAULTS;
 
 pub(crate) use init::{ENOUGH, Lister, remove_scratches};
 pub use init::{InitLimits, SettingsSource, init_settings};
@@ -706,16 +710,63 @@ fn too_large() -> ParseError {
     }
 }
 
-/// The settings files the server has, in the order they are shown.
+/// The settings files the server has, in the order they are shown. Those behind a
+/// link are not among them: `has_links`.
 pub fn discover(server_dir: &Path, kind: ServerKind) -> Vec<ConfigFile> {
+    let (found, _) = look_for(server_dir, kind);
+    let name_of = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+    let mut named: HashMap<String, usize> = HashMap::new();
+    for (path, _) in &found {
+        *named.entry(name_of(path).to_lowercase()).or_default() += 1;
+    }
+    found
+        .into_iter()
+        .map(|(path, format)| {
+            let name = name_of(&path);
+            let label = if named[&name.to_lowercase()] > 1 {
+                path.clone()
+            } else {
+                name
+            };
+            ConfigFile {
+                path,
+                label,
+                format,
+            }
+        })
+        .collect()
+}
+
+/// Whether some settings files of the server are behind a link, and so neither
+/// listed nor read or written: what a link leads to can belong to another server.
+pub fn has_links(server_dir: &Path, kind: ServerKind) -> bool {
+    look_for(server_dir, kind).1
+}
+
+/// The paths of the settings files, and whether there are more behind a link.
+fn look_for(server_dir: &Path, kind: ServerKind) -> (Vec<(String, Format)>, bool) {
     use ServerKind::{Arclight, Forge, NeoForge, Paper, Purpur, Spigot};
 
+    let linked = Cell::new(false);
     let mut found: Vec<(String, Format)> = Vec::new();
     let mut add = |path: String, format| {
-        let listed = found.iter().any(|(other, _)| *other == path);
-        if !listed && server_dir.join(&path).is_file() {
-            found.push((path, format));
+        if found.iter().any(|(other, _)| *other == path) {
+            return;
         }
+        match reach(server_dir, &path) {
+            Ok(reached) if reached.is_file() => found.push((path, format)),
+            // One that leads nowhere is nothing to tell of.
+            Err(Error::Link { .. }) if server_dir.join(&path).is_file() => linked.set(true),
+            _ => {}
+        }
+    };
+    let toml_files = |folder: &str| match reach(server_dir, folder) {
+        Ok(reached) if reached.is_dir() => toml_files(&server_dir.join(folder)),
+        Err(Error::Link { .. }) if !toml_files(&server_dir.join(folder)).is_empty() => {
+            linked.set(true);
+            Vec::new()
+        }
+        _ => Vec::new(),
     };
     add(SERVER_PROPERTIES.to_string(), Format::Properties);
     let mut yaml = |path: &str| add(path.to_string(), Format::Yaml);
@@ -741,40 +792,19 @@ pub fn discover(server_dir: &Path, kind: ServerKind) -> Vec<ConfigFile> {
     // Arclight has them where Forge or NeoForge is its loader.
     if matches!(kind, Forge | NeoForge | Arclight) {
         add("config/fml.toml".to_string(), Format::Toml);
-        for name in toml_files(&server_dir.join("config")) {
+        for name in toml_files("config") {
             if name.to_lowercase().contains("forge") {
                 add(format!("config/{name}"), Format::Toml);
             }
         }
         if let Some(world) = world(server_dir) {
             let folder = format!("{world}/serverconfig");
-            for name in toml_files(&server_dir.join(&folder)) {
+            for name in toml_files(&folder) {
                 add(format!("{folder}/{name}"), Format::Toml);
             }
         }
     }
-
-    let name_of = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
-    let mut named: HashMap<String, usize> = HashMap::new();
-    for (path, _) in &found {
-        *named.entry(name_of(path).to_lowercase()).or_default() += 1;
-    }
-    found
-        .into_iter()
-        .map(|(path, format)| {
-            let name = name_of(&path);
-            let label = if named[&name.to_lowercase()] > 1 {
-                path.clone()
-            } else {
-                name
-            };
-            ConfigFile {
-                path,
-                label,
-                format,
-            }
-        })
-        .collect()
+    (found, linked.get())
 }
 
 /// The `.toml` files in a folder, sorted without regard to case.
@@ -818,10 +848,12 @@ pub(crate) fn world_path(name: &str) -> Option<String> {
 /// Reads a settings file. A missing `server.properties` has the basic entries.
 pub fn read(server_dir: &Path, f: &ConfigFile) -> Result<Document> {
     let path = server_dir.join(&f.path);
+    let bytes = read_own(server_dir, &f.path)?;
     if is_server_properties(f) {
-        return property_document(f, &load(server_dir)?);
+        let properties = Properties::parse(bytes.as_deref().unwrap_or(DEFAULTS));
+        return property_document(f, &properties);
     }
-    let bytes = read_file(server_dir, &f.path)?.ok_or_else(|| missing(&path))?;
+    let bytes = bytes.ok_or_else(|| missing(&path))?;
     Document::parse(f.format, decode(f, &bytes)?).map_err(|error| parse_failed(f, error))
 }
 
@@ -938,19 +970,45 @@ fn missing(path: &Path) -> Error {
     }
 }
 
+/// `read_file` for a file that is shown or edited: one that is a link, or behind
+/// one, is refused.
+fn read_own(dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+    match reach(dir, name) {
+        Ok(_kept) => read_with(dir, name, open_plain),
+        // The folder it would be in is not there either.
+        Err(Error::Io { source, .. }) if source.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// `None` when the file does not exist. No more than the limit is read, so that
-/// a damaged file cannot fill the memory. `name` is the file's place in `dir`.
+/// a damaged file cannot fill the memory. `name` is the file's place in `dir`. As the
+/// server does, this follows links.
 fn read_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+    read_with(dir, name, |path| File::open(path))
+}
+
+fn read_with(
+    dir: &Path,
+    name: &str,
+    open: impl FnOnce(&Path) -> io::Result<File>,
+) -> Result<Option<Vec<u8>>> {
     let path = &dir.join(name);
     let failed = |source| Error::Io {
         path: path.to_path_buf(),
         source,
     };
-    let file = match File::open(path) {
+    let file = match open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(failed(error)),
     };
+    // Opened as it is, a link would read as an empty file.
+    if is_link(&file.metadata().map_err(failed)?) {
+        return Err(Error::Link {
+            name: name.rsplit('/').next().unwrap_or(name).to_string(),
+        });
+    }
     let mut bytes = Vec::new();
     file.take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
@@ -967,7 +1025,8 @@ fn read_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
 /// Replaces a file with what `make` gives for its bytes as they are now, and
 /// keeps what it was beside it as `<name>.bak`. Starts over when the file
 /// changes meanwhile, and fails with [`Error::ChangedOnDisk`] if it does not
-/// stop. `before_replace` runs between reading and replacing, so that a test can
+/// stop. Neither is written through a link: that is [`Error::Link`], and nothing is
+/// written then. `before_replace` runs between reading and replacing, so that a test can
 /// write to the file there.
 fn rewrite<T>(
     dir: &Path,
@@ -981,8 +1040,18 @@ fn rewrite<T>(
     let mut name = file.file_name().unwrap_or_default().to_os_string();
     name.push(".bak");
     let backup = file.with_file_name(&name);
+    // Kept, so that what was checked stays the way to both.
+    let _reached = match reach(dir, relative) {
+        Ok(reached) => Some(reached),
+        // The folder is not there, which is told as for a missing file.
+        Err(Error::Io { source, .. }) if source.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    if let Err(error @ Error::Link { .. }) = reach(dir, &format!("{relative}.bak")) {
+        return Err(error);
+    }
     for _ in 0..ATTEMPTS {
-        let before = read_file(dir, relative)?;
+        let before = read_own(dir, relative)?;
         let (made, after) = make(before.as_deref())?;
         if before.as_ref() == Some(&after) {
             return Ok(made);
@@ -994,7 +1063,7 @@ fn rewrite<T>(
         // that has the file open. One that writes in the instant between this
         // read and the replacement is still overwritten: microseconds.
         let unchanged = || {
-            if read_file(dir, relative)? == before {
+            if read_own(dir, relative)? == before {
                 Ok(())
             } else {
                 Err(Error::ChangedOnDisk(file.to_path_buf()))
