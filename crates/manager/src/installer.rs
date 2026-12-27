@@ -125,6 +125,10 @@ fn set_up(base: &Paths, how: &str, args: &[OsString]) -> Said {
             Ok(format!("{volume}:{file}:{created}"))
         }
         ("read", []) => {
+            // A move that was cut off is settled first: setup hands back what it
+            // reads here, and a place from before that would be a wish to move back.
+            // Where this fails, the write after it says why or leaves all as it is.
+            let _ = places::open(base);
             let now = Spots::present(base);
             let lines = [now.servers, now.java, now.cache].map(|dir| dir.display().to_string());
             Ok(lines.join("\r\n"))
@@ -306,6 +310,51 @@ mod tests {
             set_up(&base, "check", &all[1..]),
             Err(Stop::Refused(_))
         ));
+    }
+
+    #[test]
+    fn an_upgrade_leaves_a_move_0_1_0_had_done_where_it_went() {
+        let root = tempfile::tempdir().unwrap();
+        let base = base(root.path());
+        let real = std::fs::canonicalize(root.path()).unwrap();
+        let real = PathBuf::from(real.to_str().unwrap().trim_start_matches(r"\\?\"));
+        let (a, b) = (real.join("a"), real.join("b"));
+        let (from, to) = (
+            a.join("oli-server-manager-java"),
+            b.join("oli-server-manager-java"),
+        );
+        std::fs::create_dir_all(from.join("jre")).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::create_dir_all(&base.state).unwrap();
+        let id = places::program_identity(&from).unwrap();
+        // The end came after the rename and before the last write.
+        std::fs::rename(&from, &to).unwrap();
+        let owned = |path: &Path| serde_json::json!({ "path": path, "id": id });
+        let journal = serde_json::json!({
+            "java": { "parent": a, "id": id },
+            "moving": {
+                "what": "java", "to": b, "source": owned(&from), "target": owned(&to),
+                "wrapper": null, "leaves": [owned(&from)], "copy": false,
+            },
+        });
+        std::fs::write(base.state.join("places.json"), journal.to_string()).unwrap();
+
+        // As setup over it does: what it reads is what it writes.
+        let said = set_up(&base, "read", &[]).unwrap();
+        let [servers, java, cache] = said.lines().collect::<Vec<_>>()[..] else {
+            panic!("{said}");
+        };
+        let wanted = Spots {
+            program: Some(real.join("app")),
+            servers: servers.into(),
+            java: java.into(),
+            cache: cache.into(),
+        };
+        places::take(&base, &wanted).unwrap();
+
+        assert!(to.join("jre").is_dir(), "{said}");
+        assert!(!a.join("java").exists() && !from.exists());
+        assert_eq!(Spots::present(&base).java, b);
     }
 
     #[test]
