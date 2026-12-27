@@ -1214,3 +1214,18 @@ fn while_a_move_is_still_open_no_wish_is_taken() {
     // Without one setup goes on.
     take(&home.base, &as_it_is()).unwrap();
 }
+
+#[test]
+fn a_download_found_only_after_the_plan_was_made_keeps_the_records() {
+    let home = Home::new();
+    let (_, to, aside) = out_of_sight(&home);
+    let all = Removal {
+        downloads: true,
+        records: true,
+    };
+    let whole = remove_with(&home.base, all, || {
+        std::fs::rename(&aside, &to).unwrap();
+    });
+    assert!(!whole.unwrap());
+    assert!(file_of(&home.base.app).is_file() && is_full(&to));
+}

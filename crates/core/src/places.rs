@@ -1288,10 +1288,12 @@ impl RemovalTarget {
     }
 }
 
-fn to_remove(base: &Paths, what: Removal) -> Result<Vec<RemovalTarget>> {
+/// What is to go, and whether a download is left out for not being found.
+fn to_remove(base: &Paths, what: Removal) -> Result<(Vec<RemovalTarget>, bool)> {
     let app = &base.app;
     let mut folders = Vec::new();
     let mut owned = Vec::new();
+    let mut lost = false;
     if what.downloads {
         let chosen = Chosen::read(app)?;
         for kind in [Kind::Java, Kind::Cache] {
@@ -1299,9 +1301,13 @@ fn to_remove(base: &Paths, what: Removal) -> Result<Vec<RemovalTarget>> {
             owned.extend(chosen.owned(kind));
         }
         if let Some(moving) = &chosen.moving {
-            if moving.copy || moving.target.verify().is_ok() {
+            let there = moving.copy || moving.target.verify().is_ok();
+            if there {
                 owned.push(moving.root().clone());
             }
+            // Of a move that was cut off neither end is found: where that download
+            // is now is not known.
+            lost = !there && moving.source.verify().is_err();
             owned.extend(moving.leaves.iter().cloned());
         }
         owned.extend(chosen.old);
@@ -1327,12 +1333,12 @@ fn to_remove(base: &Paths, what: Removal) -> Result<Vec<RemovalTarget>> {
         plan.push(RemovalTarget::local(app.join("logs")));
         plan.push(RemovalTarget::local(app.join("state")));
     }
-    Ok(plan)
+    Ok((plan, lost))
 }
 
 /// Fails if something of `what` must not be removed now: a server runs, or is in it.
 pub fn check_removal(base: &Paths, what: Removal) -> Result<()> {
-    check_removal_plan(base, &to_remove(base, what)?)
+    check_removal_plan(base, &to_remove(base, what)?.0)
 }
 
 fn check_removal_plan(base: &Paths, folders: &[RemovalTarget]) -> Result<()> {
@@ -1358,17 +1364,18 @@ fn check_removal_plan(base: &Paths, folders: &[RemovalTarget]) -> Result<()> {
 /// Removes the app's own folders, no server and nothing it did not make. `false` if
 /// something of it is left, such as on a drive that is away. The app must not run.
 pub fn remove(base: &Paths, what: Removal) -> Result<bool> {
+    remove_with(base, what, || {})
+}
+
+/// `planned` runs once what is to go has been decided, so that a test can bring a
+/// drive back then.
+fn remove_with(base: &Paths, what: Removal, planned: impl FnOnce()) -> Result<bool> {
     let _turn = turn();
-    let plan = to_remove(base, what)?;
+    let (plan, lost) = to_remove(base, what)?;
+    planned();
     check_removal_plan(base, &plan)?;
     let app = &base.app;
     let (logs, state) = (app.join("logs"), app.join("state"));
-    // A move that was cut off, of which neither end is found: where that download
-    // is now is not known.
-    let lost = what.downloads
-        && Chosen::read(app)?.moving.is_some_and(|moving| {
-            !moving.copy && moving.source.verify().is_err() && moving.target.verify().is_err()
-        });
     let (mut whole, mut downloads_gone) = (!lost, !lost);
     // One by one: what holds one of them does not keep the others.
     for target in plan {
