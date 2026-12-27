@@ -2,6 +2,7 @@
 //! page draws what is below.
 
 use gpui_kit::{AnyElement, App, AppContext as _, Entity, IntoElement, Window};
+use mcsm_core::model::JavaVendor;
 
 use crate::app::{AppModel, Page};
 
@@ -16,6 +17,21 @@ pub mod memory;
 pub mod overview;
 pub mod performance;
 pub mod settings;
+
+fn vendor_name(vendor: JavaVendor) -> &'static str {
+    match vendor {
+        JavaVendor::Mojang => "Mojang",
+        JavaVendor::Adoptium => "Adoptium",
+    }
+}
+
+/// The particle after a number, as it is read: "25가", "17이".
+fn subject(number: u32) -> &'static str {
+    match number % 10 {
+        2 | 4 | 5 | 9 => "가",
+        _ => "이",
+    }
+}
 
 /// The pages of one window.
 pub struct Pages {

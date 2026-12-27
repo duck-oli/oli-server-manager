@@ -20,13 +20,16 @@ use mcsm_core::{
     provider::Channel,
 };
 use mcsm_ui::{
-    BtnStyle, Chip, InputState, SliderState, Surface, button, card, choice_chips,
-    controls::SliderEvent,
+    BtnStyle, Chip, InputState, Surface, button, card, choice_chips,
     fields::InputEvent,
-    keyboard_scroll, segmented, select, slider, switch, text_input,
+    keyboard_scroll, segmented, select, switch, text_input,
     tokens::{StyledText as _, color, radius, size, text},
 };
 
+use super::{
+    memory::{MemoryField, gigabytes, memory_control},
+    subject, vendor_name,
+};
 use crate::{
     app::AppModel,
     eula::eula_dialog,
@@ -36,7 +39,7 @@ use crate::{
 
 pub use form::{
     AddForm, Existing, Field, Java, KINDS, LOADERS, Listed, Look, MAX_NAME, Mode, NewServer,
-    Ticket, description, java_for, max_memory, suggested_memory,
+    Ticket, description, java_for, suggested_memory,
 };
 pub use progress::plain_line;
 
@@ -61,30 +64,6 @@ fn loader_name(loader: ArclightLoader) -> &'static str {
         ArclightLoader::Forge => "Forge",
         ArclightLoader::NeoForge => "NeoForge",
         ArclightLoader::Fabric => "Fabric",
-    }
-}
-
-fn vendor_name(vendor: JavaVendor) -> &'static str {
-    match vendor {
-        JavaVendor::Mojang => "Mojang",
-        JavaVendor::Adoptium => "Adoptium",
-    }
-}
-
-/// "4 GB", "1.5 GB".
-fn gigabytes(mb: u32) -> String {
-    if mb.is_multiple_of(1024) {
-        format!("{} GB", mb / 1024)
-    } else {
-        format!("{:.1} GB", f64::from(mb) / 1024.)
-    }
-}
-
-/// The particle after a number, as it is read: "25가", "17이".
-fn subject(number: u32) -> &'static str {
-    match number % 10 {
-        2 | 4 | 5 | 9 => "가",
-        _ => "이",
     }
 }
 
@@ -184,15 +163,6 @@ fn dialog_gone(model: &Entity<AppModel>, cx: &mut App) {
     model.update(cx, |_, cx| cx.notify());
 }
 
-/// The slider of the memory, for a PC with this much to give.
-struct MemoryControl {
-    max: u32,
-    state: Entity<SliderState>,
-    /// As `AddServerPage::shown_name`, for the value.
-    shown: u32,
-    _moved: Subscription,
-}
-
 pub struct AddServerPage {
     model: Entity<AppModel>,
     form: Entity<AddForm>,
@@ -201,7 +171,7 @@ pub struct AddServerPage {
     /// only set when the form says something else: what was typed reaches the
     /// form a moment after it is in the field.
     shown_name: String,
-    memory: Option<MemoryControl>,
+    memory: Option<MemoryField>,
     more: bool,
     builds_open: bool,
     /// Whether the lines of an installer are shown, the box they are in, and
@@ -269,42 +239,16 @@ impl AddServerPage {
         let Some((memory, total)) = memory else {
             return;
         };
-        let max = max_memory(total);
-        if self
-            .memory
-            .as_ref()
-            .is_none_or(|control| control.max != max)
-        {
-            let state = cx.new(|_| {
-                SliderState::new()
-                    .min(form::MIN_MEMORY as f32)
-                    .max(max as f32)
-                    .step(form::MEMORY_STEP as f32)
-                    .default_value(memory as f32)
-            });
-            let moved = cx.subscribe(&state, |page: &mut Self, _, event: &SliderEvent, cx| {
-                let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
-                let mb = value.end().round() as u32;
-                if let Some(control) = &mut page.memory {
-                    control.shown = mb;
-                }
+        MemoryField::fill(
+            &mut self.memory,
+            memory,
+            total,
+            window,
+            cx,
+            |page, mb, cx| {
                 page.form.update(cx, |form, cx| form.set_memory(mb, cx));
-            });
-            self.memory = Some(MemoryControl {
-                max,
-                state,
-                shown: memory,
-                _moved: moved,
-            });
-        }
-        if let Some(control) = &mut self.memory
-            && control.shown != memory
-        {
-            control.shown = memory;
-            control
-                .state
-                .update(cx, |state, cx| state.set_value(memory as f32, window, cx));
-        }
+            },
+        );
     }
 
     /// Scrolls the form to the row the keyboard moved to.
@@ -589,34 +533,7 @@ impl AddServerPage {
         let form = self.form.read(cx);
         let total = form.memory_total();
         let note = total.map(|total| ("pc-memory", format!("이 PC는 {}입니다", gigabytes(total))));
-        let memory = form.memory();
-        let half = memory
-            .zip(total)
-            .is_some_and(|(memory, total)| memory * 2 > total);
-        let control = narrow()
-            .child(match (&self.memory, memory) {
-                (Some(control), Some(memory)) => div()
-                    .flex()
-                    .items_center()
-                    .gap(size::FORM_GAP)
-                    .child(div().flex_1().child(slider(&control.state, "메모리")))
-                    .child(
-                        div()
-                            .w(size::SLIDER_VALUE)
-                            .flex_none()
-                            .flex()
-                            .justify_end()
-                            .tabular()
-                            .child(line("memory-now", gigabytes(memory))),
-                    ),
-                _ => caption("memory-unknown", "이 PC의 메모리를 확인하는 중입니다"),
-            })
-            .children(half.then(|| {
-                warning(
-                    "memory-half",
-                    "PC 메모리의 절반이 넘습니다. 다른 프로그램이 느려질 수 있습니다",
-                )
-            }));
+        let control = memory_control(self.memory.as_ref(), form.memory(), total, None);
         row_of(label("메모리", note), control)
     }
 

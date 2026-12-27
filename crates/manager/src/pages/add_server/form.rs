@@ -23,17 +23,11 @@ use mcsm_core::{
 use crate::{
     backend::{Backend, ParentFolder},
     messages::{Notice, explain, kind_of},
+    pages::memory::{ASSUMED_MEMORY, MEMORY_STEP, MIN_MEMORY, max_memory},
 };
 
 /// As many characters as a server's folder is named with.
 pub const MAX_NAME: usize = 64;
-/// The steps the memory goes in, and the least a server gets.
-pub const MEMORY_STEP: u32 = 512;
-pub const MIN_MEMORY: u32 = 1024;
-/// What is left for Windows and everything else.
-const KEPT_FOR_WINDOWS: u32 = 2048;
-/// Taken where Windows does not say how much memory there is.
-const ASSUMED_MEMORY: u32 = 8192;
 
 pub const KINDS: [ServerKind; 9] = [
     ServerKind::Vanilla,
@@ -81,12 +75,6 @@ pub fn suggested_memory(total_mb: u32, kind: ServerKind) -> u32 {
     };
     let half = total_mb / 2 / MEMORY_STEP * MEMORY_STEP;
     wanted.min(half).max(MIN_MEMORY)
-}
-
-/// The most a server can be given of a PC with `total_mb`.
-pub fn max_memory(total_mb: u32) -> u32 {
-    let left = total_mb.saturating_sub(KEPT_FOR_WINDOWS);
-    (left / MEMORY_STEP * MEMORY_STEP).max(MIN_MEMORY)
 }
 
 /// The minor and patch number of a release such as `1.20.4` or `1.21-pre1`.
