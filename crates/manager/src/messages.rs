@@ -419,6 +419,8 @@ pub fn explain(e: &Error) -> Notice {
             "되살리기가 중간에 멈춰 서버 폴더를 처음 상태로 돌려놓지 못했습니다.",
             "서버 폴더를 쓰는 프로그램을 닫고 구동기를 다시 켜세요.",
         ),
+        // The core is downloaded anew instead, so this is not seen.
+        Error::CoreDamaged => n("보관한 코어가 손상되었습니다.", "다시 시도하세요."),
     }
 }
 

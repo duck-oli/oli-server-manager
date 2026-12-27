@@ -689,7 +689,7 @@ fn sha256_of(path: &Path) -> io::Result<String> {
         .collect())
 }
 
-fn file_error(path: &Path, source: io::Error) -> Error {
+pub(crate) fn file_error(path: &Path, source: io::Error) -> Error {
     match source.kind() {
         io::ErrorKind::StorageFull => Error::DiskFull { need: None },
         _ => Error::Io {
@@ -849,6 +849,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+    use crate::cores::is_core;
     use crate::http::{Artifact, Fetch};
     use crate::provider::{Build, GameVersion};
 
@@ -983,5 +984,144 @@ mod tests {
             clean_leftovers(&paths);
             assert!(kept.iter().all(|dir| !dir.exists()), "{number}: {kept:?}");
         }
+    }
+
+    /// Which places of a new server's folder each kind fills, to decide
+    /// `is_core` by:
+    ///
+    ///     cargo test -p mcsm-core --lib where_the_cores_of_the_nine_kinds_are -- --ignored --nocapture
+    ///
+    /// Downloads the newest server of every kind and its Java into a temporary
+    /// folder, sets each up as an install does and has it list its settings, which
+    /// unpacks what it unpacks. It stops before `eula.txt` is written, so no
+    /// server makes a world. BuildTools also writes to `.m2` in the user's folder.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "downloads every kind of server"]
+    async fn where_the_cores_of_the_nine_kinds_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let tools = Tools {
+            providers: Arc::new(crate::provider::provider),
+            init_limits: InitLimits::default(),
+            http: Arc::new(Http::new(&paths).unwrap()),
+            store: Arc::new(Store::open(&paths).unwrap()),
+            java: Arc::new(JavaStore::new(&paths)),
+            plans: Arc::new(PlanStore::open(&paths)),
+            paths,
+        };
+        let kinds = [
+            (ServerKind::Vanilla, None),
+            (ServerKind::Fabric, None),
+            (ServerKind::Forge, None),
+            (ServerKind::NeoForge, None),
+            (ServerKind::Quilt, None),
+            (ServerKind::Paper, None),
+            (ServerKind::Spigot, None),
+            (ServerKind::Purpur, None),
+            (ServerKind::Arclight, Some(ArclightLoader::Forge)),
+            (ServerKind::Arclight, Some(ArclightLoader::NeoForge)),
+            (ServerKind::Arclight, Some(ArclightLoader::Fabric)),
+        ];
+        let mut failed = Vec::new();
+        for (kind, loader) in kinds {
+            if let Err(error) = show_places(&tools, kind, loader).await {
+                println!("{kind:?} {loader:?}: FAILED {error:?}");
+                failed.push((kind, loader));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    async fn show_places(
+        tools: &Tools,
+        kind: ServerKind,
+        loader: Option<ArclightLoader>,
+    ) -> Result<()> {
+        let p = provider(kind, loader);
+        let http = tools.http.as_ref();
+        let mut newest = None;
+        for version in p.versions(http).await? {
+            if version.stable && p.builds(http, &version.id).await.is_ok() {
+                newest = Some(version.id);
+                break;
+            }
+        }
+        let game = newest.ok_or_else(|| Error::NoBuild(format!("{kind:?}")))?;
+        let req = InstallRequest {
+            name: "a".to_string(),
+            kind,
+            loader,
+            game: game.clone(),
+            build: None,
+            memory_mb: 2048,
+            java: JavaChoice::Auto,
+            parent_dir: None,
+            eula_accepted: false,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let install = Install {
+            tools,
+            req: &req,
+            tx: &tx,
+            cancel: &cancel,
+        };
+        let parent = tools.store.settings().servers_dir;
+        let stage = Stage::new(&tools.paths, &tools.store, &parent)?;
+        let (build, plan) = install.order(p.as_ref()).await?;
+        let java = install.download(&plan, stage.dir()).await?;
+        let launch = install.set_up(&plan, &java.setup, &stage).await?;
+        let config = ServerConfig {
+            schema: 1,
+            id: Uuid::new_v4().to_string(),
+            name: req.name.clone(),
+            kind,
+            loader,
+            game: game.clone(),
+            build: build.clone(),
+            java: req.java.clone(),
+            java_major: plan.java_major,
+            memory_mb: req.memory_mb,
+            jvm_args: String::new(),
+            launch: launch.clone(),
+            color: 0,
+            settings_ready: false,
+        };
+        let source = install.list_settings(&config, &java.server, &stage).await?;
+        println!("{kind:?} {loader:?} {game} build {build}, settings {source:?}, {launch:?}");
+
+        // By the first name below the folder: files and bytes, kept and not.
+        let mut places = std::collections::BTreeMap::<String, [u64; 4]>::new();
+        let mut left = vec![(stage.dir().to_path_buf(), String::new())];
+        while let Some((folder, above)) = left.pop() {
+            let unreadable = |source| file_error(&folder, source);
+            for entry in std::fs::read_dir(&folder).map_err(unreadable)? {
+                let entry = entry.map_err(unreadable)?;
+                let path = format!("{above}{}", entry.file_name().to_string_lossy());
+                let meta = entry.metadata().map_err(unreadable)?;
+                if meta.is_dir() {
+                    left.push((entry.path(), format!("{path}/")));
+                    continue;
+                }
+                let place = match path.split_once('/') {
+                    Some((top, _)) => format!("{top}/"),
+                    None => path.clone(),
+                };
+                let counts = places.entry(place).or_default();
+                let at = if is_core(kind, &path) { 0 } else { 2 };
+                counts[at] += 1;
+                counts[at + 1] += meta.len();
+            }
+        }
+        let mb = |bytes: u64| bytes as f64 / f64::from(1 << 20);
+        for (place, [kept, kept_bytes, other, other_bytes]) in places {
+            println!(
+                "    {place:32} kept {kept:4} files {:7.1} MB, left {other:4} files {:7.1} MB",
+                mb(kept_bytes),
+                mb(other_bytes)
+            );
+        }
+        stage.discard().await;
+        Ok(())
     }
 }

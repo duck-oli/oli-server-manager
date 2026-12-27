@@ -292,6 +292,10 @@ pub enum Error {
     /// what was there could not be put back yet. The server is not started as it is.
     #[error("server {0} is between how it was and a backup")]
     RestoreUnfinished(String),
+    /// What is kept of a core is not what was stored, or is not there. Whoever
+    /// wanted it downloads it anew, so this is not shown.
+    #[error("the kept core is damaged")]
+    CoreDamaged,
 }
 
 impl Error {
@@ -381,6 +385,7 @@ impl Error {
             Error::SavingMayBeOff(_) => "saving may be off",
             Error::NoWorldInBackup => "no world in the backup",
             Error::RestoreUnfinished(_) => "restore unfinished",
+            Error::CoreDamaged => "core damaged",
         }
     }
 }
