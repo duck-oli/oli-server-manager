@@ -473,6 +473,7 @@ fn every_error() -> Vec<Error> {
             BadSchedule::Wait,
             BadSchedule::TooMany,
             BadSchedule::Reserved,
+            BadSchedule::Id,
         ]
         .map(Error::BadSchedule),
     )

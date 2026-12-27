@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -26,18 +27,19 @@ const HOUR: u64 = 60 * 60;
 #[derive(Clone, Copy)]
 enum Zone {
     Seoul,
+    Taipei,
     NewYork,
 }
 
 struct HandClock {
-    zone: Zone,
+    zone: Mutex<Zone>,
     now: Mutex<SystemTime>,
 }
 
 impl HandClock {
     fn new(zone: Zone) -> HandClock {
         HandClock {
-            zone,
+            zone: Mutex::new(zone),
             now: Mutex::new(UNIX_EPOCH),
         }
     }
@@ -71,8 +73,9 @@ impl Clock for HandClock {
 
     fn local(&self, at: SystemTime) -> Local {
         let utc = at.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
-        let hours = match self.zone {
+        let hours = match *self.zone.lock().unwrap() {
             Zone::Seoul => 9,
+            Zone::Taipei => 8,
             // 07:00 UTC on 8 March and 06:00 UTC on 1 November.
             Zone::NewYork if (1_772_953_200..1_793_512_800).contains(&utc) => -4,
             Zone::NewYork => -5,
@@ -199,7 +202,12 @@ struct FakeHands {
     /// What does not come to its end for now, by its name in `calls`.
     held: Mutex<HashSet<String>>,
     failing: Mutex<HashSet<String>>,
+    /// Done once, just before a stop is over or just after.
+    before_off: Mutex<Option<Hook>>,
+    after_off: Mutex<Option<Hook>>,
 }
+
+type Hook = Box<dyn FnOnce() + Send>;
 
 impl FakeHands {
     fn call(&self, call: String) {
@@ -249,6 +257,12 @@ impl FakeHands {
 #[async_trait]
 impl Hands for FakeHands {
     fn servers(&self) -> Vec<String> {
+        // Asked for before each look at the plans.
+        if self.states.lock().unwrap()["a"].borrow().state == RunState::Stopped
+            && let Some(hook) = self.after_off.lock().unwrap().take()
+        {
+            hook();
+        }
         self.servers.lock().unwrap().clone()
     }
 
@@ -272,9 +286,12 @@ impl Hands for FakeHands {
         Ok(())
     }
 
-    async fn stop(&self, id: &str) -> Result<()> {
+    async fn stop(&self, id: &str, starts_again: bool) -> Result<()> {
         let call = format!("stop {id}");
-        self.call(call.clone());
+        self.call(match starts_again {
+            true => format!("{call} to restart"),
+            false => call.clone(),
+        });
         let since = self.clock.now();
         self.set(
             id,
@@ -284,27 +301,10 @@ impl Hands for FakeHands {
             },
         );
         self.finish(&call).await;
-        self.set(id, RunState::Stopped);
-        Ok(())
-    }
-
-    async fn restart(&self, id: &str) -> Result<(), StartError> {
-        let call = format!("restart {id}");
-        self.call(call.clone());
-        if self.state(id).borrow().run.is_some() {
-            let since = self.clock.now();
-            self.set(
-                id,
-                RunState::Stopping {
-                    since,
-                    overdue: false,
-                },
-            );
+        if let Some(hook) = self.before_off.lock().unwrap().take() {
+            hook();
         }
-        self.finish(&call).await;
         self.set(id, RunState::Stopped);
-        self.call(format!("started {id}"));
-        self.turn_on(id);
         Ok(())
     }
 
@@ -357,6 +357,8 @@ impl World {
             calls: Mutex::default(),
             held: Mutex::default(),
             failing: Mutex::default(),
+            before_off: Mutex::default(),
+            after_off: Mutex::default(),
         });
         let plans = Arc::new(PlanStore::open(&paths));
         let settings = Arc::new(Mutex::new(Store::open(&paths).unwrap().settings()));
@@ -531,11 +533,11 @@ async fn steps_go_one_after_the_other() {
         }]
     );
     w.go_to(6, 4, 59).await;
-    w.hold("restart a");
+    w.hold("stop a");
     w.go_to(6, 5, 0).await;
     assert_eq!(w.running()[0].step, 2);
     assert_eq!(w.result("a", "r"), None);
-    w.let_go("restart a").await;
+    w.let_go("stop a").await;
 
     let calls = std::mem::take(&mut *w.hands.calls.lock().unwrap());
     let calls: Vec<_> = calls
@@ -546,8 +548,8 @@ async fn steps_go_one_after_the_other() {
         calls,
         [
             (six, "a: say 곧 다시 시작"),
-            (until, "restart a"),
-            (until, "started a")
+            (until, "stop a to restart"),
+            (until, "start a")
         ]
     );
     assert_eq!(w.running(), []);
@@ -607,7 +609,7 @@ async fn a_server_that_is_off_is_skipped_only_if_wanted() {
     says.when = daily(7, 0);
     w.put("a", says);
     w.go_to(6, 0, 0).await;
-    assert_eq!(w.calls(), ["restart b", "started b", "b: say 켜짐"]);
+    assert_eq!(w.calls(), ["start b", "b: say 켜짐"]);
     assert_eq!(w.result("a", "skips"), Some(RunResult::SkippedOff));
     assert_eq!(w.result("b", "starts"), Some(RunResult::Done));
     // Run by hand it is skipped as well.
@@ -719,12 +721,12 @@ async fn switching_off_deleting_or_stopping_ends_a_run() {
         let w = World::new().await;
         w.hands.turn_on("a");
         w.put("a", at_six("r", vec![power(Power::Restart)]));
-        w.hold("restart a");
+        w.hold("stop a");
         w.go_to(6, 0, 0).await;
         end(&w);
         settle().await;
-        w.let_go("restart a").await;
-        assert_eq!(w.calls(), ["restart a"], "{which}");
+        w.let_go("stop a").await;
+        assert_eq!(w.calls(), ["stop a to restart"], "{which}");
         assert_eq!(w.told(), []);
 
         // While it waits for its turn.
@@ -742,6 +744,103 @@ async fn switching_off_deleting_or_stopping_ends_a_run() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_restart_deleted_as_the_stop_ends_starts_nothing() {
+    for is_before in [true, false] {
+        let w = World::new().await;
+        w.hands.turn_on("a");
+        w.put("a", at_six("r", vec![power(Power::Restart)]));
+        settle().await;
+        let plans = w.plans.clone();
+        let delete: Hook = Box::new(move || {
+            let deleted = plans.change("a", |plans| {
+                plans.schedules.clear();
+                Ok(())
+            });
+            deleted.unwrap();
+        });
+        let hook = match is_before {
+            true => &w.hands.before_off,
+            false => &w.hands.after_off,
+        };
+        *hook.lock().unwrap() = Some(delete);
+        w.go_to(6, 0, 0).await;
+        assert!(hook.lock().unwrap().is_none());
+        assert_eq!(w.calls(), ["stop a to restart"], "{is_before}");
+        assert_eq!(w.running(), []);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_change_is_overlooked_while_others_look() {
+    let w = World::new().await;
+    w.put("a", at_six("x", vec![say("a")]));
+    for round in 0..300 {
+        let on = round % 2 == 0;
+        std::thread::scope(|scope| {
+            let writing = scope.spawn(|| w.edit("a", "x", |one| one.on = !on));
+            while !writing.is_finished() {
+                w.schedules.next_of("a", "x");
+            }
+        });
+        let is_due = w.schedules.next_of("a", "x").is_some();
+        assert_eq!(is_due, !on, "{round}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_by_hand_takes_what_could_be_read_at_last() {
+    for _ in 0..20 {
+        let w = World::new().await;
+        w.hands.turn_on("a");
+        let file = w.paths.state.join("plans").join("a.json");
+        w.put("a", at_six("x", vec![say("새 글")]));
+        let new = fs::read(&file).unwrap();
+        w.put("a", at_six("x", vec![say("옛 글")]));
+        settle().await;
+        fs::write(&file, "{").unwrap();
+        w.put("b", at_six("x", vec![say("b")]));
+        settle().await;
+        let is_over = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !is_over.load(Ordering::SeqCst) {
+                    fs::write(&file, "{").unwrap();
+                    fs::write(&file, &new).unwrap();
+                }
+            });
+            while w.schedules.run_now("a", "x").is_err() {}
+            is_over.store(true, Ordering::SeqCst);
+        });
+        settle().await;
+        assert_eq!(w.calls(), ["a: say 새 글"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_time_zone_counts_anew_but_repeats_nothing() {
+    let w = World::new().await;
+    w.hands.turn_on("a");
+    w.put("a", at_six("done", vec![say("여섯 시")]));
+    let mut later = at_six("later", vec![say("일곱 시")]);
+    later.when = daily(7, 0);
+    w.put("a", later);
+    w.go_to(6, 5, 0).await;
+    assert_eq!(w.calls(), ["a: say 여섯 시"]);
+    // Five past five.
+    *w.clock.zone.lock().unwrap() = Zone::Taipei;
+    let next = |id| w.clock.shown(w.schedules.next_of("a", id).unwrap());
+    assert_eq!(next("done"), "2026-12-28 06:00:00");
+    assert_eq!(next("later"), "2026-12-27 07:00:00");
+    w.go_to(6, 0, 0).await;
+    assert_eq!(w.calls(), [""; 0]);
+    w.go_to(7, 0, 0).await;
+    assert_eq!(w.calls(), ["a: say 일곱 시"]);
+    // Far away it is still the evening before, and this morning is done.
+    *w.clock.zone.lock().unwrap() = Zone::NewYork;
+    assert_eq!(next("done"), "2026-12-28 06:00:00");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_backup_that_goes_on_after_a_stop_still_holds_up_a_restart() {
     let w = World::new().await;
     w.hands.turn_on("a");
@@ -756,7 +855,7 @@ async fn a_backup_that_goes_on_after_a_stop_still_holds_up_a_restart() {
     settle().await;
     assert_eq!(w.calls(), ["backup a (이름 b)"]);
     w.let_go("backup a").await;
-    assert_eq!(w.calls(), ["backed up a", "restart a", "started a"]);
+    assert_eq!(w.calls(), ["backed up a", "stop a to restart", "start a"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -772,7 +871,10 @@ async fn editing_counts_from_the_next_time() {
     });
     w.go_to(6, 3, 0).await;
     w.go_to(6, 5, 0).await;
-    assert_eq!(w.calls(), ["a: say 곧 다시 시작", "restart a", "started a"]);
+    assert_eq!(
+        w.calls(),
+        ["a: say 곧 다시 시작", "stop a to restart", "start a"]
+    );
     let next = w.clock.at((2026, 12, 28), (6, 3, 0));
     assert_eq!(w.schedules.next_of("a", "r"), Some(next));
     // A time that is over when it is set is not made up for.
@@ -837,7 +939,7 @@ async fn six_minutes_late_is_missed_but_the_automatic_backup_runs_once() {
         })
         .unwrap();
     w.put("a", at_six("late", vec![say("늦음")]));
-    let mut in_time = at_six("in time", vec![say("맞음")]);
+    let mut in_time = at_six("in-time", vec![say("맞음")]);
     in_time.when = daily(14, 5);
     w.put("a", in_time);
     let mut waits = restart_in_five();
@@ -916,7 +1018,7 @@ async fn a_clock_set_back_makes_no_wait_longer() {
     w.pass(179).await;
     assert_eq!(w.calls(), [""; 0]);
     w.pass(1).await;
-    assert_eq!(w.calls(), ["restart a", "started a"]);
+    assert_eq!(w.calls(), ["stop a to restart", "start a"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -969,12 +1071,12 @@ async fn a_step_waits_until_the_restart_of_another_schedule_is_over() {
     let mut later = at_six("later", vec![say("다시 켜짐")]);
     later.when = daily(6, 1);
     w.put("a", later);
-    w.hold("restart a");
+    w.hold("stop a");
     w.go_to(6, 0, 0).await;
     w.go_to(6, 1, 0).await;
-    assert_eq!(w.calls(), ["restart a"]);
-    w.let_go("restart a").await;
-    assert_eq!(w.calls(), ["started a", "a: say 다시 켜짐"]);
+    assert_eq!(w.calls(), ["stop a to restart"]);
+    w.let_go("stop a").await;
+    assert_eq!(w.calls(), ["start a", "a: say 다시 켜짐"]);
 }
 
 #[tokio::test(start_paused = true)]

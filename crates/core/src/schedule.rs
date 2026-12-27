@@ -41,10 +41,9 @@ const TOLD: usize = 64;
 
 /// What the schedules do to the servers and know of them.
 ///
-/// A run that the user ends lets go of `start`, `stop` and `restart` at once.
-/// Nothing may be begun after that: a `restart` that only waits for the server to
-/// stop must not start it then. `backup` is never let go of. What ends because the
-/// user ended it elsewhere is `Error::Cancelled`, which is no failure.
+/// A run that the user ends lets go of `start` and `stop` at once, and nothing may
+/// be begun after that. `backup` is never let go of. What ends because the user
+/// ended it elsewhere is `Error::Cancelled`, which is no failure.
 #[async_trait]
 pub trait Hands: Send + Sync {
     /// The ids of all listed servers. Asked for often, and like `state` without
@@ -55,10 +54,10 @@ pub trait Hands: Send + Sync {
     fn send(&self, id: &str, run: u64, line: &str) -> Result<()>;
     /// Returns once players can join.
     async fn start(&self, id: &str) -> Result<(), StartError>;
-    /// Returns once it is off.
-    async fn stop(&self, id: &str) -> Result<()>;
-    /// Starts a server that is off as well. Returns once players can join.
-    async fn restart(&self, id: &str) -> Result<(), StartError>;
+    /// Returns once it is off. If it `starts_again`, `start` follows unless the
+    /// user ends the run meanwhile: no backup is made in between, and too little
+    /// memory that was accepted is accepted again.
+    async fn stop(&self, id: &str, starts_again: bool) -> Result<()>;
     async fn backup(&self, id: &str, cause: Cause) -> Result<Auto>;
 }
 
@@ -99,8 +98,8 @@ pub struct Schedules {
 
 struct Inner {
     servers: BTreeMap<String, Known>,
-    /// Tells that some plans were written.
-    changed: watch::Receiver<u64>,
+    /// Which state of the store the plans are from.
+    read: u64,
     active: Vec<Active>,
     /// Runs that `work` is to begin.
     ready: Vec<Run>,
@@ -129,6 +128,36 @@ struct Planned {
     schedule: Schedule,
     /// `None` for one that is off.
     due: Option<SystemTime>,
+    /// What the clock on the wall showed for `due` when that was counted. It shows
+    /// something else once the time zone is another one.
+    wall: Option<Local>,
+    /// The same for the last time that it was done.
+    done: Option<Local>,
+}
+
+impl Planned {
+    fn new(schedule: Schedule, now: SystemTime, clock: &dyn Clock) -> Planned {
+        let mut planned = Planned {
+            schedule,
+            due: None,
+            wall: None,
+            done: None,
+        };
+        if planned.schedule.on {
+            planned.count(now, clock);
+        }
+        planned
+    }
+
+    /// Finds out when it is due after `now`, but not for what was done already.
+    fn count(&mut self, now: SystemTime, clock: &dyn Clock) {
+        let mut due = next(&self.schedule.when, now, clock);
+        if self.done == Some(clock.local(due)) {
+            due = next(&self.schedule.when, due, clock);
+        }
+        self.due = Some(due);
+        self.wall = Some(clock.local(due));
+    }
 }
 
 struct Active {
@@ -154,7 +183,7 @@ impl Schedules {
         Arc::new(Schedules {
             inner: Mutex::new(Inner {
                 servers: BTreeMap::new(),
-                changed: plans.changed(),
+                read: *plans.changed().borrow(),
                 active: Vec::new(),
                 ready: Vec::new(),
                 seen: now,
@@ -203,13 +232,16 @@ impl Schedules {
     /// on already or was deleted meanwhile.
     pub fn run_now(&self, id: &str, schedule: &str) -> Result<()> {
         let mut inner = self.refreshed();
-        let known = inner
-            .servers
-            .get(id)
+        let now = inner.seen;
+        let Inner {
+            servers, active, ..
+        } = &mut *inner;
+        let known = servers
+            .get_mut(id)
             .ok_or_else(|| Error::UnknownServer(id.to_string()))?;
         if known.unread.is_some() {
-            // For the error itself. If they can be read by now, all is well.
-            self.plans.get(id)?;
+            // For the error itself, but they may be readable by now.
+            known.adopt(self.plans.get(id)?, active, id, now, &*self.clock);
         }
         let Some(planned) = known.find(schedule) else {
             return Ok(());
@@ -280,16 +312,19 @@ impl Schedules {
             if known.unread.is_some() {
                 continue;
             }
-            for Planned { schedule, due: at } in &mut known.schedules {
-                let Some(first) = at.filter(|at| *at <= now) else {
+            for planned in &mut known.schedules {
+                let Some(first) = planned.due.filter(|at| *at <= now) else {
                     continue;
                 };
-                *at = Some(next(&schedule.when, now, &*self.clock));
-                if schedule.id == AUTO_BACKUP || self.is_in_time(schedule, first, now) {
+                let schedule = &planned.schedule;
+                let in_time = self.in_time(schedule, first, now);
+                if in_time.is_some() || schedule.id == AUTO_BACKUP {
                     due.push((id.clone(), schedule.clone()));
+                    planned.done = Some(self.clock.local(in_time.unwrap_or(first)));
                 } else {
                     missed.push((id.clone(), schedule.id.clone(), first));
                 }
+                planned.count(now, &*self.clock);
             }
         }
         let mut runs = std::mem::take(&mut inner.ready);
@@ -308,8 +343,13 @@ impl Schedules {
         runs
     }
 
-    /// Whether it was due at most `LATE` ago, at `first` or once more since.
-    fn is_in_time(&self, schedule: &Schedule, first: SystemTime, now: SystemTime) -> bool {
+    /// When it was due at most `LATE` ago, at `first` or once more since.
+    fn in_time(
+        &self,
+        schedule: &Schedule,
+        first: SystemTime,
+        now: SystemTime,
+    ) -> Option<SystemTime> {
         // `next` is later than what it is given, and all that is due is so at a
         // full second.
         let since = (now - LATE - Duration::from_secs(1)).max(first - Duration::from_secs(1));
@@ -317,7 +357,7 @@ impl Schedules {
         if now.duration_since(at).is_ok_and(|late| late > LATE) {
             at = next(&schedule.when, at, &*self.clock);
         }
-        at <= now
+        (at <= now).then_some(at)
     }
 
     /// `None` if it goes on already.
@@ -382,8 +422,8 @@ impl Schedules {
         let now = inner.seen;
         let listed = self.hands.servers();
         // Before the plans are read: what is written after that is read next time.
-        let is_changed = inner.changed.has_changed().unwrap_or(false);
-        inner.changed.mark_unchanged();
+        let written = *self.plans.changed().borrow();
+        let is_changed = std::mem::replace(&mut inner.read, written) != written;
         let Inner {
             servers, active, ..
         } = &mut *inner;
@@ -405,11 +445,7 @@ impl Schedules {
             }
             match self.plans.get(&id) {
                 Ok(plans) => {
-                    known.unread = None;
-                    let ended = known.adopt(plans, now, &*self.clock);
-                    end(active, &id, |schedule| {
-                        ended.iter().any(|one| one == schedule)
-                    });
+                    known.adopt(plans, active, &id, now, &*self.clock);
                 }
                 Err(error) => {
                     let kind = kind_of(&error);
@@ -430,16 +466,28 @@ impl Schedules {
             inner.sleeps += 1;
         }
         inner.seen = now;
-        if now + SET_BACK < inner.latest {
-            inner.latest = now;
-            let known = inner.servers.values_mut();
-            for planned in known.flat_map(|known| &mut known.schedules) {
-                if planned.due.is_some() {
-                    planned.due = Some(next(&planned.schedule.when, now, &*self.clock));
-                }
+        let is_set_back = now + SET_BACK < inner.latest;
+        inner.latest = match is_set_back {
+            true => now,
+            false => inner.latest.max(now),
+        };
+        // What was due before the time zone changed stays so.
+        let is_ahead = |one: &Planned| one.due.is_some_and(|due| due > now);
+        let is_moved = inner
+            .planned()
+            .any(|one| is_ahead(one) && one.due.map(|due| self.clock.local(due)) != one.wall);
+        if !(is_set_back || is_moved) {
+            return;
+        }
+        let known = inner.servers.values_mut();
+        for planned in known.flat_map(|known| &mut known.schedules) {
+            if is_set_back {
+                planned.done = None;
+            }
+            if is_ahead(planned) {
+                planned.count(now, &*self.clock);
             }
         }
-        inner.latest = inner.latest.max(now);
     }
 
     fn sleeps(&self) -> u64 {
@@ -524,30 +572,46 @@ impl Known {
             .find(|one| one.schedule.id == schedule)
     }
 
-    /// Takes over what is written now. What was changed in when it is due counts
-    /// from now on. Gives the schedules that were deleted or switched off.
-    fn adopt(&mut self, plans: Plans, now: SystemTime, clock: &dyn Clock) -> Vec<String> {
+    /// Takes over what could be read. What was changed in when it is due counts
+    /// from now on. Runs of what was deleted or switched off end.
+    fn adopt(
+        &mut self,
+        plans: Plans,
+        active: &[Active],
+        server: &str,
+        now: SystemTime,
+        clock: &dyn Clock,
+    ) {
+        self.unread = None;
         let schedules: Vec<_> = plans
             .schedules
             .into_iter()
-            .map(|schedule| {
-                let due = match self.find(&schedule.id) {
-                    _ if !schedule.on => None,
-                    Some(old) if old.due.is_some() && old.schedule.when == schedule.when => old.due,
-                    _ => Some(next(&schedule.when, now, clock)),
-                };
-                Planned { schedule, due }
+            .map(|schedule| match self.find(&schedule.id) {
+                Some(&Planned {
+                    schedule: ref old,
+                    due,
+                    wall,
+                    done,
+                }) if old.on && schedule.on && old.when == schedule.when => Planned {
+                    schedule,
+                    due,
+                    wall,
+                    done,
+                },
+                _ => Planned::new(schedule, now, clock),
             })
             .collect();
         let before = std::mem::replace(&mut self.schedules, schedules);
-        before
-            .into_iter()
-            .filter(|old| match self.find(&old.schedule.id) {
-                Some(new) => old.schedule.on && !new.schedule.on,
-                None => true,
+        end(active, server, |id| {
+            let mut before = before.iter().map(|old| &old.schedule);
+            before.any(|old| {
+                old.id == id
+                    && match self.find(id) {
+                        Some(new) => old.on && !new.schedule.on,
+                        None => true,
+                    }
             })
-            .map(|old| old.schedule.id)
-            .collect()
+        });
     }
 }
 

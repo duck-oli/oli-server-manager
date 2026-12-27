@@ -337,14 +337,13 @@ impl Schedules {
                 Err(ended_by(index, &Error::RunsElsewhere(id.clone())))
             }
             Power::Stop if now.is_off() => Ok(()),
-            Power::Stop => run
-                .unless_stopped(self.hands.stop(id))
-                .await?
-                .map_err(|error| ended_by(index, &error)),
-            Power::Restart => run
-                .unless_stopped(self.hands.restart(id))
-                .await?
-                .map_err(|error| not_started(index, error)),
+            Power::Stop => self.turn_off(run, index, false).await,
+            Power::Restart => {
+                if !now.is_off() {
+                    self.turn_off(run, index, true).await?;
+                }
+                self.turn_on(run, index, state).await
+            }
             Power::Start => {
                 if matches!(now, RunState::Starting { .. }) {
                     let settled = |now: &RunState| !matches!(now, RunState::Starting { .. });
@@ -356,17 +355,34 @@ impl Schedules {
                 }
                 if matches!(now, RunState::Stopping { .. }) {
                     run.unless_stopped(until(state, RunState::is_off)).await?;
-                    self.is_wanted(run, index).await?;
                 }
-                if is_on(&state.borrow().state) {
-                    return Ok(());
-                }
-                match run.unless_stopped(self.hands.start(id)).await? {
-                    // Someone else was faster.
-                    Ok(()) | Err(StartError::Other(Error::AlreadyRunning(_))) => Ok(()),
-                    Err(error) => Err(not_started(index, error)),
-                }
+                self.turn_on(run, index, state).await
             }
+        }
+    }
+
+    async fn turn_off(&self, run: &Run, index: usize, starts_again: bool) -> Going {
+        run.unless_stopped(self.hands.stop(&run.server, starts_again))
+            .await?
+            .map_err(|error| ended_by(index, &error))
+    }
+
+    /// Starts the server if the user still wants it: much can have been changed
+    /// while it stopped.
+    async fn turn_on(
+        &self,
+        run: &Run,
+        index: usize,
+        state: &watch::Receiver<RunSnapshot>,
+    ) -> Going {
+        self.is_wanted(run, index).await?;
+        if is_on(&state.borrow().state) {
+            return Ok(());
+        }
+        match run.unless_stopped(self.hands.start(&run.server)).await? {
+            // Someone else was faster.
+            Ok(()) | Err(StartError::Other(Error::AlreadyRunning(_))) => Ok(()),
+            Err(error) => Err(not_started(index, error)),
         }
     }
 

@@ -409,6 +409,7 @@ fn explain_schedule(why: BadSchedule) -> Notice {
             "자동 백업 예약은 때만 바꿀 수 있습니다.",
             "이름과 단계는 그대로 두세요.",
         ),
+        BadSchedule::Id => n("예약의 id가 올바르지 않습니다.", "예약을 새로 만드세요."),
         BadSchedule::TooMany => n(
             "예약이나 단계가 너무 많습니다.",
             "32개까지만 되니 필요 없는 것을 지우세요.",
