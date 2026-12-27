@@ -25,6 +25,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use encoding_rs::EUC_KR;
+use tempfile::TempDir;
 use trash::TrashItem;
 
 use self::bin::{RecycleBin, Refused, WindowsBin, moved_item, now};
@@ -190,8 +191,30 @@ struct Incoming {
     source: PathBuf,
     /// The name it gets.
     name: String,
-    /// What it replaces, as it was when the guards were checked.
-    replaces: Option<Identity>,
+    /// What it replaces, as it was when the guards were checked, and its guard.
+    replaces: Option<(Stamp, Guard)>,
+}
+
+/// What became of the first step of an import.
+pub enum CopiedIn {
+    /// The names that are taken. Nothing was written.
+    Conflicts(Vec<String>),
+    Ready(Box<Import>),
+}
+
+/// Copies that stand beside the places they are to go to. Dropping this removes
+/// them.
+pub struct Import {
+    // First, so that it goes while the folder it is in is still held.
+    staging: TempDir,
+    into: RelPath,
+    /// The server folder that was copied into.
+    root: Identity,
+    place: Place,
+    _held: File,
+    incoming: Vec<Incoming>,
+    made: Vec<Copied>,
+    skipped: Vec<String>,
 }
 
 /// The server folder, checked to be the one that was opened, and held.
@@ -523,6 +546,20 @@ impl ServerFiles {
         }
     }
 
+    /// Copies files and folders in, both steps in one: `copy_in` and `publish`. For
+    /// one who asked no user anything before.
+    pub fn import(
+        &self,
+        sources: &[PathBuf],
+        into: &RelPath,
+        on_conflict: OnConflict,
+    ) -> Result<Imported> {
+        match self.copy_in(sources, into, on_conflict, None)? {
+            CopiedIn::Conflicts(names) => Ok(Imported::Conflicts(names)),
+            CopiedIn::Ready(import) => self.publish(*import),
+        }
+    }
+
     /// Copies files and folders from anywhere into a folder of the server. Links
     /// inside a copied folder are left out. Everything is checked before the
     /// first write, and copied under other names before anything is replaced, so
@@ -536,15 +573,21 @@ impl ServerFiles {
     ///
     /// `server.json` is never replaced. Replacing a world of a stopped server is
     /// asked about by the screen, going by [`FileEntry::guard`].
-    pub fn import(
+    ///
+    /// This is the first step: the copies stand beside where they are to go, and
+    /// nothing else has changed. It can take long, and the server may do anything
+    /// meanwhile. `shown` are the entries of `into` as the user saw them who said
+    /// yes to replacing some: one that is another by now is [`Error::Changed`].
+    pub fn copy_in(
         &self,
         sources: &[PathBuf],
         into: &RelPath,
         on_conflict: OnConflict,
-    ) -> Result<Imported> {
+        shown: Option<&[FileEntry]>,
+    ) -> Result<CopiedIn> {
         let entered = self.enter()?;
         let place = self.place(into)?;
-        let _held = hold(&place.path)?;
+        let held = hold(&place.path)?;
         let guards = self.guards(&entered);
         let real_into = folder_key(&place.path);
 
@@ -601,19 +644,32 @@ impl ServerFiles {
             }
             let mut key = place.key.clone();
             key.push(name.to_lowercase());
-            match &existing {
-                Some(found) => unlocked(guards.at(&key, found.folder.as_deref()), &name)?,
+            let replaces = match &existing {
+                Some(found) => {
+                    let guard = guards.at(&key, found.folder.as_deref());
+                    unlocked(guard, &name)?;
+                    let there = place.path.join(&found.name);
+                    // Before it is compared, so that no change goes unseen.
+                    let stamp = stamp(&there)?;
+                    if shown.is_some_and(|shown| !is_shown(shown, &guards, &there, &key)) {
+                        return Err(Error::Changed { name });
+                    }
+                    Some((stamp, guard))
+                }
                 // `server.json` is not written even where there is none.
-                None => guards.not_the_apps(&key, &name)?,
-            }
+                None => {
+                    guards.not_the_apps(&key, &name)?;
+                    None
+                }
+            };
             incoming.push(Incoming {
                 source,
                 name,
-                replaces: existing.map(|found| found.id),
+                replaces,
             });
         }
         if !conflicts.is_empty() {
-            return Ok(Imported::Conflicts(conflicts));
+            return Ok(CopiedIn::Conflicts(conflicts));
         }
 
         // Dropping the stage removes whatever is left in it.
@@ -635,6 +691,56 @@ impl ServerFiles {
             )?);
         }
 
+        Ok(CopiedIn::Ready(Box::new(Import {
+            staging,
+            into: into.clone(),
+            root: entered.root.id,
+            place,
+            _held: held,
+            incoming,
+            made,
+            skipped,
+        })))
+    }
+
+    /// The second step of an import: moves the copies to their places, and what they
+    /// replace to the Recycle Bin. Nothing is touched, and the copies go, if what is
+    /// there or what guards it is not as it was before the copying.
+    ///
+    /// Whoever calls this sees to it that the server is not started meanwhile.
+    pub fn publish(&self, import: Import) -> Result<Imported> {
+        let entered = self.enter()?;
+        if entered.root.id != import.root {
+            return Err(Error::RootChanged(self.dir.clone()));
+        }
+        let guards = self.guards(&entered);
+        let Import {
+            staging,
+            into,
+            place,
+            _held,
+            incoming,
+            made,
+            skipped,
+            ..
+        } = import;
+        for item in &incoming {
+            let name = || item.name.clone();
+            let mut key = place.key.clone();
+            key.push(item.name.to_lowercase());
+            match (item.replaces, look(&place.path, &item.name)?) {
+                (None, None) => guards.not_the_apps(&key, &item.name)?,
+                (Some((was, guard)), Some(found)) => {
+                    let now = guards.at(&key, found.folder.as_deref());
+                    unlocked(now, &item.name)?;
+                    if now != guard || stamp(&place.path.join(&item.name))? != was {
+                        return Err(Error::Changed { name: name() });
+                    }
+                }
+                _ => return Err(Error::Changed { name: name() }),
+            }
+        }
+
         let mut added = Vec::with_capacity(incoming.len());
         let mut placed = Vec::new();
         let mut replaced = Vec::new();
@@ -645,10 +751,15 @@ impl ServerFiles {
                 let at = into.join(&item.name)?;
                 // What has appeared since the check is not replaced: the rename
                 // below refuses it.
-                if let Some(checked) = item.replaces
+                if let Some((checked, _)) = item.replaces
                     && std::fs::symlink_metadata(&to).is_ok()
                 {
-                    replaced.push(self.recycle(&at, checked)?);
+                    if stamp(&to)? != checked {
+                        return Err(Error::Changed {
+                            name: item.name.clone(),
+                        });
+                    }
+                    replaced.push(self.recycle(&at, checked.id)?);
                 }
                 move_new(&staged, &to)?;
                 Ok(at)
@@ -1077,6 +1188,15 @@ fn describe(
         guard: guards.at(key, (kind == EntryKind::Dir).then_some(path)),
         name,
     }
+}
+
+/// Whether what is at `path` is among the entries that were `shown`, as it was then.
+fn is_shown(shown: &[FileEntry], guards: &Guards, path: &Path, key: &[String]) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    let now = describe(guards, path, key, name_of(path), &meta);
+    shown.contains(&now)
 }
 
 /// `name (2).ext`, or the next number that is not taken.

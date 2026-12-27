@@ -465,7 +465,6 @@ pub(crate) fn open_number(volume: &File, number: u64) -> std::io::Result<File> {
 pub(super) struct Found {
     /// The long name it has, also when asked for by a short one.
     pub(super) name: String,
-    pub(super) id: Identity,
     /// Its path, if it is a folder and no link.
     pub(super) folder: Option<PathBuf>,
 }
@@ -481,7 +480,6 @@ pub(super) fn look(folder: &Path, name: &str) -> Result<Option<Found>> {
     let long = long_name(&path)?;
     Ok(Some(Found {
         name: name_of(&long),
-        id: identity(&long)?,
         folder: (!is_link(&meta) && meta.is_dir()).then_some(long),
     }))
 }

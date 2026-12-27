@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use mcsm_core::catalog::Catalog;
 use mcsm_core::config::discover;
+use mcsm_core::files::{CopiedIn, Import, OnConflict, RelPath, ServerFiles};
 use mcsm_core::http::Http;
 use mcsm_core::import::{ImportRequest, import};
 use mcsm_core::java::JavaStore;
@@ -2179,6 +2180,90 @@ async fn a_watched_server_is_not_ended_as_an_orphan() {
         "{refused:?}"
     );
     assert!(is_running(&world));
+}
+
+// ---- Files that are replaced
+
+/// Copies a world beside the one of the server, as after a yes to replacing it.
+fn copied_world(world: &World, dir: &Path) -> Import {
+    std::fs::create_dir_all(dir.join("world")).unwrap();
+    std::fs::write(dir.join("world/level.dat"), "old").unwrap();
+    let source = world.dir.path().join("from/world");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("level.dat"), "new").unwrap();
+    let copied = world.ctx.store.with_server("a", |server| {
+        let files = ServerFiles::open(server, false);
+        let shown = files.list(&RelPath::root())?;
+        let replace = OnConflict::Replace;
+        files.copy_in(&[source], &RelPath::root(), replace, Some(&shown))
+    });
+    match copied.unwrap() {
+        CopiedIn::Ready(import) => *import,
+        CopiedIn::Conflicts(names) => panic!("{names:?}"),
+    }
+}
+
+/// The names in the folder of a server that an import made for itself.
+fn stages(dir: &Path) -> usize {
+    let names = std::fs::read_dir(dir).unwrap().flatten();
+    names
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".mcsm-"))
+        .count()
+}
+
+/// The server is started, or started and stopped, while the files are copied.
+#[tokio::test]
+async fn a_world_is_not_replaced_after_a_start_since_the_question() {
+    for stopped in [false, true] {
+        let world = World::new().await;
+        let dir = world.add("a", "");
+        let import = copied_world(&world, &dir);
+        assert_eq!(stages(&dir), 1);
+        world.run("a").await;
+        if stopped {
+            world.supervisor.stop("a").await.unwrap();
+        }
+        let seen = Some((true, None));
+        let done = world.supervisor.change_files("a", seen, |server, running| {
+            ServerFiles::open(server, running).publish(import)
+        });
+        assert!(matches!(done, Err(Error::RunSince(_))), "{done:?}");
+        let level = std::fs::read_to_string(dir.join("world/level.dat")).unwrap();
+        assert_eq!(level, "old", "{stopped}");
+        assert_eq!(stages(&dir), 0, "{stopped}");
+    }
+}
+
+/// The other way round: nothing begins while the files are being exchanged.
+#[tokio::test]
+async fn a_server_is_kept_while_its_files_are_exchanged() {
+    let world = World::new().await;
+    world.add("a", "");
+    let handle = tokio::runtime::Handle::current();
+    let kept = |result: Result<()>| {
+        assert!(matches!(result, Err(Error::Changing(_))), "{result:?}");
+    };
+    let started = world
+        .supervisor
+        .change_files("a", Some((true, None)), |_, running| {
+            assert!(!running);
+            kept(world.ctx.store.forget("a"));
+            kept(world.ctx.store.trash("a"));
+            let start = || handle.block_on(world.start("a"));
+            Ok(std::thread::scope(|scope| {
+                scope.spawn(start).join().unwrap()
+            }))
+        })
+        .unwrap();
+    assert!(
+        matches!(started, Err(StartError::Other(Error::Changing(_)))),
+        "{started:?}"
+    );
+    world.run("a").await;
+    let running = world
+        .supervisor
+        .change_files("a", None, |_, running| Ok(running));
+    assert!(running.unwrap());
 }
 
 // ---- The list of settings

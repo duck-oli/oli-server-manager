@@ -21,7 +21,7 @@ use mcsm_core::{
 use tokio::sync::watch;
 
 use super::DemoBackend;
-use crate::backend::{FilesApi, Fut, Removed};
+use crate::backend::{Confirmed, FilesApi, Fut, Removed};
 
 /// What the files of a demo server were asked to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +76,8 @@ struct Tree {
     stays_in_bin: HashSet<String>,
     /// What cannot be copied in.
     no_import: HashSet<String>,
+    /// What the next import answers instead of copying.
+    next_import: Option<Error>,
     search_fails: bool,
     /// How many saves do not work, from the next on.
     failing_writes: u32,
@@ -486,7 +488,9 @@ impl FilesApi for DemoFiles {
         sources: Vec<PathBuf>,
         into: RelPath,
         on_conflict: OnConflict,
+        confirmed: Confirmed,
     ) -> Fut<Result<Imported>> {
+        let last_run = self.state.borrow().last_run;
         let names: Vec<String> = sources
             .iter()
             .filter_map(|source| Some(source.file_name()?.to_string_lossy().into_owned()))
@@ -494,6 +498,14 @@ impl FilesApi for DemoFiles {
         let call = FileCall::Import(names.clone(), into.as_str().into(), on_conflict);
         self.with(call, |tree, running| {
             tree.imports.push((sources, on_conflict));
+            if confirmed.off == running || confirmed.last_run != last_run {
+                return Err(Error::RunSince(String::new()));
+            }
+            if on_conflict != OnConflict::Ask
+                && let Some(error) = tree.next_import.take()
+            {
+                return Err(error);
+            }
             let refused = names.iter().any(|name| tree.no_import.contains(name));
             if refused && on_conflict != OnConflict::Ask {
                 return Err(Error::Io {
@@ -754,6 +766,10 @@ impl DemoBackend {
     }
 
     /// Copying this in does not work, once it is past the question about names.
+    pub fn fail_next_import(&self, id: &str, error: Error) {
+        self.tree(id, |tree| tree.next_import = Some(error));
+    }
+
     pub fn refuse_import(&self, id: &str, name: &str) {
         self.tree(id, |tree| tree.no_import.insert(name.to_string()));
     }

@@ -129,6 +129,9 @@ struct State {
     settings: AppSettings,
     /// The servers that something is done with now, by id.
     busy: HashMap<String, Use>,
+    /// The servers whose files are being changed now, by id, and by how many. They
+    /// may run, but are neither started nor removed meanwhile.
+    changing: HashMap<String, usize>,
 }
 
 /// What a server is reserved for.
@@ -161,6 +164,9 @@ impl State {
         if self.busy.contains_key(id) {
             return Err(Error::AlreadyRunning(id.to_string()));
         }
+        if self.changing.contains_key(id) {
+            return Err(Error::Changing(id.to_string()));
+        }
         Ok(index)
     }
 }
@@ -174,6 +180,26 @@ pub(crate) struct Reservation<S: Deref<Target = Store>> {
 impl<S: Deref<Target = Store>> Drop for Reservation<S> {
     fn drop(&mut self) {
         self.store.lock().busy.remove(&self.id);
+    }
+}
+
+/// Keeps a listed server from being started or removed until dropped.
+pub(crate) struct Changing<'a> {
+    store: &'a Store,
+    id: String,
+    /// It ran, or was about to, when this was made.
+    pub(crate) running: bool,
+}
+
+impl Drop for Changing<'_> {
+    fn drop(&mut self) {
+        let mut state = self.store.lock();
+        if let Some(count) = state.changing.get_mut(&self.id) {
+            *count -= 1;
+            if *count == 0 {
+                state.changing.remove(&self.id);
+            }
+        }
     }
 }
 
@@ -260,6 +286,7 @@ impl Store {
                 entries,
                 settings,
                 busy: HashMap::new(),
+                changing: HashMap::new(),
             }),
             listing: Mutex::new(()),
             recycle: Box::new(|dir| trash::delete(dir).map_err(|error| error.to_string())),
@@ -578,6 +605,19 @@ impl Store {
     ) -> Result<(Server, Reservation<Arc<Store>>)> {
         let (entry, reservation) = Store::reserve(self.clone(), id, Use::Running)?;
         Ok((read_server(entry)?, reservation))
+    }
+
+    /// Keeps a server as it is while files in its folder are changed: one that is off
+    /// is not started, and none is removed.
+    pub(crate) fn reserve_change(&self, id: &str) -> Result<Changing<'_>> {
+        let mut state = self.lock();
+        state.changeable(id)?;
+        *state.changing.entry(id.to_string()).or_default() += 1;
+        Ok(Changing {
+            store: self,
+            id: id.to_string(),
+            running: state.busy.contains_key(id),
+        })
     }
 
     /// Holds the folder of a server that is about to be started, after checking once

@@ -126,6 +126,11 @@ pub fn explain(e: &Error) -> Notice {
             "서버를 휴지통으로 보내는 중입니다.",
             "끝날 때까지 기다리세요.",
         ),
+        Error::Changing(_) => n(
+            "서버의 파일을 바꾸는 중입니다.",
+            "잠시 기다린 뒤 다시 하세요.",
+        ),
+        Error::RunSince(_) => explain_run_since(),
         Error::AlreadyRunning(_) => n("서버가 켜져 있습니다.", "서버를 끈 뒤 다시 시도하세요."),
         Error::NotRunning(_) => n("서버가 꺼져 있습니다.", "서버를 켠 뒤 다시 시도하세요."),
         Error::CommandsWaiting(_) => n(
@@ -534,6 +539,8 @@ pub fn kind_of(e: &Error) -> &'static str {
         Error::Nested { .. } => "nested folders",
         Error::ConfigExists(_) => "config exists",
         Error::Busy(_) => "busy",
+        Error::Changing(_) => "changing",
+        Error::RunSince(_) => "run since",
         Error::AlreadyRunning(_) => "already running",
         Error::NotRunning(_) => "not running",
         Error::CommandsWaiting(_) => "commands waiting",

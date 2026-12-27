@@ -934,6 +934,86 @@ fn what_takes_the_place_of_a_checked_destination_is_not_replaced() {
     assert_eq!(sandbox.names("server"), ["a", "b"]);
 }
 
+/// What happens to the folder while the files are copied, which can take long.
+#[test]
+fn what_changed_during_the_copying_is_not_replaced() {
+    type During = fn(&Path);
+    let cases: [(&str, During); 5] = [
+        ("written, of the same length", |path| {
+            std::fs::write(path, "NEW").unwrap();
+            let file = File::options().write(true).open(path).unwrap();
+            file.set_modified(SystemTime::now() + Duration::from_secs(60))
+                .unwrap();
+        }),
+        ("written longer", |path| {
+            std::fs::write(path, "written since").unwrap()
+        }),
+        ("another file", |path| another_file(path, "old")),
+        ("gone", |path| std::fs::remove_file(path).unwrap()),
+        ("a new name is taken", |path| {
+            std::fs::write(path.with_file_name("b"), "theirs").unwrap()
+        }),
+    ];
+    for (case, during) in cases {
+        let sandbox = Sandbox::new();
+        let path = sandbox.put("server/a", "old");
+        let sources = ["a", "b"].map(|name| sandbox.put(&format!("from/{name}"), "new"));
+        let files = sandbox.files(false);
+        let shown = files.list(&RelPath::root()).unwrap();
+        let import = files.copy_in(
+            &sources,
+            &RelPath::root(),
+            OnConflict::Replace,
+            Some(&shown),
+        );
+        let CopiedIn::Ready(import) = import.unwrap() else {
+            panic!("{case}");
+        };
+        during(&path);
+        let before = sandbox.read("server/a");
+        let done = files.publish(*import);
+        assert!(
+            matches!(done, Err(Error::Changed { .. })),
+            "{case}: {done:?}"
+        );
+        assert_eq!(sandbox.read("server/a"), before, "{case}");
+        assert_eq!(sandbox.bin.held().asked, 0, "{case}");
+        let left = sandbox.names("server");
+        assert!(left.iter().all(|name| name.len() == 1), "{case}: {left:?}");
+
+        // Nor what was another already when the copying began.
+        if before.is_some() {
+            let begun = files.copy_in(
+                &sources[..1],
+                &RelPath::root(),
+                OnConflict::Replace,
+                Some(&shown),
+            );
+            let same = case == "a new name is taken";
+            assert_eq!(begun.is_ok(), same, "{case}");
+        }
+    }
+}
+
+/// The guards are asked again, too.
+#[test]
+fn what_is_in_use_by_the_end_of_the_copying_is_not_replaced() {
+    let sandbox = Sandbox::new();
+    sandbox.put("server/server.jar", "old");
+    let source = sandbox.put("from/server.jar", "new");
+    let copied =
+        sandbox
+            .files(false)
+            .copy_in(&[source], &RelPath::root(), OnConflict::Replace, None);
+    let CopiedIn::Ready(import) = copied.unwrap() else {
+        panic!("it was to be replaced");
+    };
+    let done = sandbox.files(true).publish(*import);
+    assert!(matches!(done, Err(Error::Locked { .. })), "{done:?}");
+    assert_eq!(sandbox.names("server"), ["server.jar"]);
+    assert_eq!(sandbox.read("server/server.jar").as_deref(), Some("old"));
+}
+
 #[test]
 fn a_failed_import_takes_back_only_what_it_published() {
     let sandbox = Sandbox::new();

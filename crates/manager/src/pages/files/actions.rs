@@ -32,7 +32,7 @@ use tokio::sync::watch;
 
 use super::{Batch, FilesPage, Life, Rename, Spot, Undoable, list::reason};
 use crate::{
-    backend::{FilesApi, Fut, Removed},
+    backend::{Confirmed, FilesApi, Fut, Removed},
     messages::{
         Notice, explain, explain_changed_since, explain_half_import, explain_run_since, kind_of,
     },
@@ -1074,16 +1074,14 @@ impl FilesPage {
             let mut failed = None;
             let mut conflicts = Vec::new();
             let mut anew = false;
+            // The server was started or stopped while the files were copied.
+            let mut since = false;
             let mut steps = steps.into_iter();
             for (sources, on_conflict) in steps.by_ref() {
                 let sources = sources.unwrap_or_else(|| taken.sources.clone());
                 if sources.is_empty() {
                     continue;
                 }
-                let call = || {
-                    let into = taken.into.clone();
-                    taken.files.import(sources.clone(), into, on_conflict)
-                };
                 // What is replaced has to be what the user was asked about, at
                 // every try.
                 let replacing = on_conflict == OnConflict::Replace;
@@ -1095,6 +1093,17 @@ impl FilesPage {
                         .retain(|entry| names.iter().any(|name| same_name(name, &entry.name)));
                     step.as_written = AsWritten::All;
                 }
+                let confirmed = Confirmed {
+                    off: taken.life.0,
+                    last_run: taken.life.1,
+                    entries: replacing.then(|| step.entries.clone()),
+                };
+                let call = || {
+                    let (into, confirmed) = (taken.into.clone(), confirmed.clone());
+                    taken
+                        .files
+                        .import(sources.clone(), into, on_conflict, confirmed)
+                };
                 let why = match patiently(cx, Some(&step), replacing, call).await {
                     Tried::Done(Ok(Imported::Done {
                         added: new,
@@ -1108,11 +1117,19 @@ impl FilesPage {
                         conflicts = names;
                         continue;
                     }
+                    // It is the first step: nothing was added yet, and nothing was
+                    // touched after the copying.
+                    Tried::Done(Err(error @ (Error::RunSince(_) | Error::Changed { .. })))
+                        if replacing =>
+                    {
+                        anew = true;
+                        since = matches!(error, Error::RunSince(_));
+                        break;
+                    }
                     Tried::Done(Err(error)) => {
                         tracing::warn!(kind = kind_of(&error), "cannot copy files in");
                         explain(&error)
                     }
-                    // It is the first step: nothing was added yet.
                     Tried::Stopped(Stop::Entry(_)) if replacing => {
                         anew = true;
                         break;
@@ -1137,6 +1154,11 @@ impl FilesPage {
                 page.importing = false;
                 cx.notify();
                 if anew {
+                    if since {
+                        toast("그사이 서버가 켜지거나 꺼져서 아무것도 바꾸지 않았습니다")
+                            .show(window, cx);
+                        taken.life = life(&taken.state);
+                    }
                     page.copy_in(taken, vec![(None, OnConflict::Ask)], window, cx);
                     return;
                 }

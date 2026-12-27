@@ -310,6 +310,30 @@ impl Supervisor {
             || self.ctx.store.check_left(id, &server.dir).is_err()
     }
 
+    /// Runs `work` on the folder of a server, which is neither started nor removed
+    /// until that is done. `work` is told whether the server is in use.
+    ///
+    /// `seen` is how the server was when the user was asked about this: whether it was
+    /// off, and its last run. If that is not so any more, this is
+    /// [`Error::RunSince`] and `work` is not run.
+    pub fn change_files<T>(
+        &self,
+        id: &str,
+        seen: Option<(bool, Option<u64>)>,
+        work: impl FnOnce(&Server, bool) -> Result<T>,
+    ) -> Result<T> {
+        let kept = self.ctx.store.reserve_change(id)?;
+        self.ctx.store.with_server(id, |server| {
+            // One that is being prepared is kept for its run before it is `Starting`.
+            let running = kept.running || self.in_use(server);
+            let last_run = self.state(id).borrow().last_run;
+            if seen.is_some_and(|seen| seen != (!running, last_run)) {
+                return Err(Error::RunSince(id.to_string()));
+            }
+            work(server, running)
+        })
+    }
+
     /// Starts a server unless something is in the way, and returns once it is
     /// `Starting`. That can take long: a Java that is missing is downloaded.
     /// Until then `stop` and `kill`, and dropping this, give the start up.

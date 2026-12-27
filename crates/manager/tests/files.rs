@@ -1445,6 +1445,30 @@ fn what_changed_since_the_question_is_asked_about_again(cx: &mut TestAppContext)
     assert!(replaced(&run));
 }
 
+/// The core looks again once the files are copied.
+#[gpui_kit::test]
+fn what_changed_during_the_copying_is_asked_about_again(cx: &mut TestAppContext) {
+    const SAID: &str = "켜지거나 꺼져서 아무것도 바꾸지 않았습니다";
+    for run_since in [false, true] {
+        let run = files(cx);
+        run.drop_files(cx, &["eula.txt"]);
+        let error = if run_since {
+            mcsm_core::Error::RunSince(OAK.into())
+        } else {
+            mcsm_core::Error::Changed {
+                name: "eula.txt".into(),
+            }
+        };
+        run.backend.fail_next_import(OAK, error);
+        run.answer(cx, "바꾸기");
+        assert_eq!(run.text_of("eula.txt"), "eula=true\n");
+        assert_eq!(run.shows(cx, SAID), run_since);
+        assert!(run.shows(cx, "eula.txt이(가) 이미 있습니다"));
+        run.answer(cx, "바꾸기");
+        assert_eq!(run.text_of("eula.txt"), "");
+    }
+}
+
 #[gpui_kit::test]
 fn half_an_import_says_what_went_in(cx: &mut TestAppContext) {
     let run = files(cx);

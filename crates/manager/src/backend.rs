@@ -28,7 +28,7 @@ use mcsm_core::{
     CoreCtx, Error, Result,
     catalog::{Cached, Catalog},
     config::{self, Change, ConfigFile, Document},
-    files::{FileEntry, Imported, OnConflict, RelPath, ServerFiles, TextFile, Undo},
+    files::{CopiedIn, FileEntry, Imported, OnConflict, RelPath, ServerFiles, TextFile, Undo},
     http::Http,
     import::{self, Folder, ImportRequest, Seen},
     install::{InstallRequest, clean_leftovers},
@@ -96,6 +96,16 @@ pub enum ServerEntry {
     },
 }
 
+/// What the user saw when they chose what to copy into a server's folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Confirmed {
+    /// The server was off.
+    pub off: bool,
+    pub last_run: Option<u64>,
+    /// What they said yes to replacing, if they were asked.
+    pub entries: Option<Vec<FileEntry>>,
+}
+
 /// Why a listed server cannot be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrokenWhy {
@@ -155,6 +165,7 @@ pub trait FilesApi: Send + Sync {
         sources: Vec<PathBuf>,
         into: RelPath,
         on_conflict: OnConflict,
+        confirmed: Confirmed,
     ) -> Fut<Result<Imported>>;
     fn read_text(&self, path: RelPath) -> Fut<Result<TextFile>>;
     fn write_text(&self, path: RelPath, original: TextFile, text: String) -> Fut<Result<TextFile>>;
@@ -798,6 +809,7 @@ impl Backend for CoreBackend {
                 runtime: self.runtime.clone(),
                 anew: Arc::default(),
                 open: Arc::default(),
+                turn: Arc::default(),
             })
         });
         files.clone()
@@ -937,50 +949,84 @@ struct OpenedFor {
     world: Option<String>,
 }
 
+type Opened = (OpenedFor, Arc<ServerFiles>);
+
+#[derive(Clone)]
 struct CoreFiles {
     id: String,
     store: Arc<Store>,
     supervisor: Arc<Supervisor>,
     runtime: Handle,
     anew: Arc<AtomicU64>,
-    open: Arc<Mutex<Option<(OpenedFor, ServerFiles)>>>,
+    open: Arc<Mutex<Option<Opened>>>,
+    /// Held by the change that is under way.
+    turn: Arc<Mutex<()>>,
 }
 
 impl CoreFiles {
     /// Runs `work` on the server's files, opened anew when what is locked in them
-    /// has changed.
+    /// has changed. For what only reads or adds.
     fn with<T: Send + 'static>(
         &self,
         work: impl FnOnce(&ServerFiles) -> Result<T> + Send + 'static,
     ) -> Fut<Result<T>> {
-        let (store, supervisor) = (self.store.clone(), self.supervisor.clone());
-        let (id, open) = (self.id.clone(), self.open.clone());
-        let anew = self.anew.clone();
-        result(&self.runtime, move || {
-            // Before the list is looked at, so that a change after this counts
-            // the next time.
-            let anew = anew.load(Ordering::SeqCst);
-            store.with_server(&id, |server| {
-                let now = OpenedFor {
-                    anew,
-                    dir: server.dir.clone(),
-                    launch: server.config.launch.clone(),
-                    running: supervisor.in_use(server),
-                    world: supervisor.world(&id),
-                };
-                let mut open = open.lock().unwrap_or_else(PoisonError::into_inner);
-                let stale = open.as_ref().is_none_or(|(before, _)| *before != now);
-                if stale {
-                    let mut files = ServerFiles::open(server, now.running);
-                    if let Some(world) = &now.world {
-                        files = files.with_world(world);
-                    }
-                    *open = Some((now, files));
-                }
-                let (_, files) = open.as_ref().expect("opened just now");
-                work(files)
-            })
+        let this = self.clone();
+        result(&self.runtime, move || this.look(work))
+    }
+
+    /// `with` for what changes or takes something that is there: the server is
+    /// neither started nor removed meanwhile, and one change comes after the other.
+    fn change<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&ServerFiles) -> Result<T> + Send + 'static,
+    ) -> Fut<Result<T>> {
+        let this = self.clone();
+        result(&self.runtime, move || this.change_now(None, work))
+    }
+
+    fn look<T>(&self, work: impl FnOnce(&ServerFiles) -> Result<T>) -> Result<T> {
+        // Before the list is looked at, so that a change after this counts
+        // the next time.
+        let anew = self.anew.load(Ordering::SeqCst);
+        self.store.with_server(&self.id, |server| {
+            work(&self.opened(anew, server, self.supervisor.in_use(server)))
         })
+    }
+
+    fn change_now<T>(
+        &self,
+        seen: Option<(bool, Option<u64>)>,
+        work: impl FnOnce(&ServerFiles) -> Result<T>,
+    ) -> Result<T> {
+        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let anew = self.anew.load(Ordering::SeqCst);
+        self.supervisor
+            .change_files(&self.id, seen, |server, running| {
+                work(&self.opened(anew, server, running))
+            })
+    }
+
+    fn opened(&self, anew: u64, server: &Server, running: bool) -> Arc<ServerFiles> {
+        let now = OpenedFor {
+            anew,
+            dir: server.dir.clone(),
+            launch: server.config.launch.clone(),
+            running,
+            world: self.supervisor.world(&self.id),
+        };
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((before, files)) = &*open
+            && *before == now
+        {
+            return files.clone();
+        }
+        let mut files = ServerFiles::open(server, now.running);
+        if let Some(world) = &now.world {
+            files = files.with_world(world);
+        }
+        let files = Arc::new(files);
+        *open = Some((now, files.clone()));
+        files
     }
 }
 
@@ -998,19 +1044,19 @@ impl FilesApi for CoreFiles {
     }
 
     fn rename(&self, from: RelPath, name: String) -> Fut<Result<()>> {
-        self.with(move |files| files.rename(&from, &name))
+        self.change(move |files| files.rename(&from, &name))
     }
 
     fn trash(&self, paths: Vec<RelPath>, confirmed: bool) -> Fut<Result<Removed>> {
-        self.with(move |files| files.trash(&paths, confirmed).map(Removed::Core))
+        self.change(move |files| files.trash(&paths, confirmed).map(Removed::Core))
     }
 
     fn delete_for_good(&self, paths: Vec<RelPath>, confirmed: bool) -> Fut<Result<()>> {
-        self.with(move |files| files.delete_for_good(&paths, confirmed))
+        self.change(move |files| files.delete_for_good(&paths, confirmed))
     }
 
     fn undo(&self, removed: Removed) -> Fut<Result<()>> {
-        self.with(move |files| match removed {
+        self.change(move |files| match removed {
             Removed::Core(undo) => files.undo(undo),
             // Only the demo makes these.
             Removed::Demo(_) => Err(Error::OtherFolder),
@@ -1022,8 +1068,20 @@ impl FilesApi for CoreFiles {
         sources: Vec<PathBuf>,
         into: RelPath,
         on_conflict: OnConflict,
+        confirmed: Confirmed,
     ) -> Fut<Result<Imported>> {
-        self.with(move |files| files.import(&sources, &into, on_conflict))
+        let this = self.clone();
+        result(&self.runtime, move || {
+            // The copying can take long, and the server may be used meanwhile.
+            let shown = confirmed.entries.as_deref();
+            let copied = this.look(|files| files.copy_in(&sources, &into, on_conflict, shown))?;
+            let import = match copied {
+                CopiedIn::Conflicts(names) => return Ok(Imported::Conflicts(names)),
+                CopiedIn::Ready(import) => import,
+            };
+            let seen = (confirmed.off, confirmed.last_run);
+            this.change_now(Some(seen), |files| files.publish(*import))
+        })
     }
 
     fn read_text(&self, path: RelPath) -> Fut<Result<TextFile>> {
@@ -1031,7 +1089,7 @@ impl FilesApi for CoreFiles {
     }
 
     fn write_text(&self, path: RelPath, original: TextFile, text: String) -> Fut<Result<TextFile>> {
-        self.with(move |files| files.write_text(&path, &original, &text))
+        self.change(move |files| files.write_text(&path, &original, &text))
     }
 }
 
