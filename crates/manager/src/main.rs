@@ -4,8 +4,9 @@
 //! server. `--demo empty` has no server, and with `--demo overdue` a server
 //! does not end when it is told to. These start on the page for adding a
 //! server: `--demo add`; `--demo installing` and `--demo failed`, where the new
-//! server is halfway or cannot be made; and `--demo folder`, which has looked
-//! into a folder.
+//! server is halfway or cannot be made; `--demo folder`, which has looked
+//! into a folder; and `--demo saved`, into one the app added before, where the
+//! first start is refused until the EULA is accepted.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -109,10 +110,14 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "installing" => DemoBackend::downloading_mockup(),
         "failed" => DemoBackend::failing_mockup(),
         "folder" => DemoBackend::folder_mockup(),
+        "saved" => DemoBackend::saved_mockup(),
         _ => DemoBackend::mockup(),
     };
-    let adding = matches!(variant, "add" | "installing" | "failed" | "folder");
-    let folder = variant == "folder";
+    let adding = matches!(
+        variant,
+        "add" | "installing" | "failed" | "folder" | "saved"
+    );
+    let folder = matches!(variant, "folder" | "saved");
     let first = move |model: &Entity<AppModel>, cx: &mut App| {
         if !adding {
             return;

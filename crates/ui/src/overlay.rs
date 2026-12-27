@@ -1,10 +1,10 @@
 //! What appears above the screen: popups, dialogs and notices.
 
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, time::Instant};
 
 use gpui_kit::{
     Anchor, AnyElement, App, ClickEvent, Context, ElementId, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Render, RenderOnce, Role, SharedString,
+    MouseButton, ParentElement as _, Pixels, Render, RenderOnce, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window,
     base::{Popover, Root, RootPlugin, Selectable, TOP_PRIORITY},
     component::{WindowExt as _, dialog::DialogId},
@@ -19,6 +19,40 @@ use crate::{
 
 pub(crate) fn init(cx: &mut App) {
     Root::register_plugin::<ToastHost>(cx, |_, _| ToastHost::default());
+}
+
+/// What a press that may answer with consent was made with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Press {
+    Key,
+    Mouse,
+}
+
+/// Notes in `press` how a press on `button` began, if it did so on the button
+/// and the dialog, which `came` then, had been there long enough to be seen.
+fn watch_press(button: Btn, press: Rc<Cell<Option<Press>>>, came: Instant) -> impl IntoElement {
+    let seen = move |cx: &App| cx.background_executor().now() - came >= motion::ARM;
+    let (key, up, mouse, away) = (press.clone(), press.clone(), press.clone(), press);
+    div()
+        .flex()
+        .on_key_down(move |event, _, cx| {
+            let stroke = &event.keystroke;
+            let activates =
+                matches!(stroke.key.as_str(), "enter" | "space") && !stroke.modifiers.modified();
+            if !activates {
+                key.set(None);
+            } else if !event.is_held {
+                // A repeat is of a press that began before, wherever that was.
+                key.set(seen(cx).then_some(Press::Key));
+            }
+        })
+        // After the button has answered to it.
+        .on_key_up(move |_, _, _| up.set(None))
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            mouse.set(seen(cx).then_some(Press::Mouse));
+        })
+        .on_mouse_down_out(move |_, _, _| away.set(None))
+        .child(button)
 }
 
 // Popup
@@ -190,10 +224,12 @@ impl Dialog {
     }
 
     /// Adds the answer that agrees to something for the user, which only they
-    /// can give: by its own button. Enter elsewhere does not, nor does a click
-    /// or key that was on its way when the dialog came: the button answers
-    /// after [`motion::ARM`], and not to the second of a double click. The
-    /// focus starts on the cancel button, and the dialog closes with the answer.
+    /// can give: by a press that begins on its own button once the dialog has
+    /// been there for [`motion::ARM`]. A click that began and ends on it, or
+    /// Enter or Space that went down anew with the focus on it and came up
+    /// there; not the second of a double click, and no key or button that was
+    /// down before. The focus starts on the cancel button, and the dialog
+    /// closes with the answer.
     pub fn consent(
         mut self,
         label: impl Into<SharedString>,
@@ -232,6 +268,8 @@ impl Dialog {
             }
         };
         let came = cx.background_executor().now();
+        // The press on the consent button that has not been let go yet.
+        let press = Rc::new(Cell::new(None));
         let cancel_focus = actions
             .iter()
             .any(|action| action.consent)
@@ -268,20 +306,31 @@ impl Dialog {
                 )
                 .children(actions.iter().cloned().enumerate().map(|(ix, action)| {
                     let close = close.clone();
-                    button(("dialog-action", ix), action.label, action.style).on_click(
-                        move |event, window, cx| {
-                            let early = || {
-                                let shown = cx.background_executor().now() - came;
-                                event.click_count() > 1 || shown < motion::ARM
+                    let began = press.clone();
+                    let consent = action.consent;
+                    let answer = button(("dialog-action", ix), action.label, action.style)
+                        .on_click(move |event, window, cx| {
+                            let pressed = began.take();
+                            let own = match event {
+                                ClickEvent::Keyboard(_) => pressed == Some(Press::Key),
+                                ClickEvent::Mouse(_) => {
+                                    pressed == Some(Press::Mouse) && event.click_count() == 1
+                                }
+                                // A tap begins where it ends.
+                                _ => cx.background_executor().now() - came >= motion::ARM,
                             };
-                            if action.consent && early() {
+                            if action.consent && !own {
                                 return;
                             }
                             if (action.handler)(window, cx) {
                                 close(window, cx);
                             }
-                        },
-                    )
+                        });
+                    if consent {
+                        watch_press(answer, press.clone(), came).into_any_element()
+                    } else {
+                        answer.into_any_element()
+                    }
                 }));
             let close = close.clone();
             let heading = div()

@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::files::handles::{Identity, identity};
 use crate::http::long_path;
+use crate::import::Seen;
 use crate::model::{JavaVendor, Server, ServerConfig};
 use crate::paths::{Paths, simplified};
 use crate::run::{Records, can_start_in};
@@ -308,9 +309,14 @@ impl Store {
     /// the only case in which the file is written. A folder too long to start in
     /// is refused, and so is a `server.json` that is a link or too large, or would
     /// be too large once the new id is in it.
-    pub fn relist(&self, dir: &Path) -> Result<Server> {
+    ///
+    /// `seen` is what `inspect` gave for the folder. Another folder at that path
+    /// by now, or another `server.json` in it, is refused: it is not what the
+    /// user was shown.
+    pub fn relist(&self, dir: &Path, seen: &Seen) -> Result<Server> {
         let _listing = self.listing();
         let dir = simplified(std::fs::canonicalize(dir).map_err(io_error(dir))?);
+        seen.same_folder(&dir)?;
         crate::import::check_suitable(&self.paths, &self.settings().servers_dir, &dir)?;
         if !can_start_in(&dir) {
             return Err(Error::PathTooLong(dir));
@@ -318,13 +324,16 @@ impl Store {
         let file = dir.join(SERVER_FILE);
         let before = crate::import::read_config(&dir)?
             .ok_or_else(|| io_error(&file)(ErrorKind::NotFound.into()))?;
+        if !seen.showed(&before) {
+            return Err(Error::ChangedOnDisk(file));
+        }
         let config: ServerConfig = parse_json(&file, &before)?;
         let listed = self.lock().entries.iter().any(|e| e.id == config.id);
         let id = Uuid::new_v4().to_string();
         // A server runs that has this id, and none in this folder.
         let elsewhere = self.records.hold(&config.id, &dir)? && !self.records.hold(&id, &dir)?;
         if !(listed || elsewhere) {
-            return self.adopt(&dir);
+            return self.adopt_unless(&dir, || seen.same_with(&dir, &before));
         }
         // Nothing is written for a folder that would be refused.
         self.check_folder(&dir)?;
@@ -333,15 +342,9 @@ impl Store {
         let mut written: Map<String, Value> = parse_json(&file, &before)?;
         written.insert("id".to_string(), id.into());
         let after = config_bytes(&file, &written)?;
-        let still = |bytes: &[u8]| {
-            if crate::import::read_config(&dir)?.as_deref() == Some(bytes) {
-                Ok(())
-            } else {
-                Err(Error::ChangedOnDisk(file.clone()))
-            }
-        };
+        let still = |bytes: &[u8]| seen.same_with(&dir, bytes);
         write_atomic_if(&file, &after, || still(&before))?;
-        self.adopt(&dir).inspect_err(|_| {
+        self.adopt_unless(&dir, || still(&after)).inspect_err(|_| {
             if write_atomic_if(&file, &before, || still(&after)).is_err() {
                 tracing::warn!(file = SERVER_FILE, "cannot take back the new id");
             }
@@ -399,6 +402,15 @@ impl Store {
         let Entry { id, dir } = &state.entries[index];
         self.check_left(id, dir)?;
         self.unlist(&mut state, index)
+    }
+
+    /// Writes the user's own yes to the EULA into the `eula.txt` of a listed
+    /// server, which is not running, and keeps what else is in the file.
+    pub fn accept_eula(&self, id: &str) -> Result<()> {
+        let _listing = self.listing();
+        // Kept meanwhile, so that it is neither started nor trashed.
+        let (Entry { dir, .. }, _reservation) = Store::reserve(self, id, Use::Running)?;
+        crate::import::write_yes(&dir)
     }
 
     /// Moves a server's folder to the Recycle Bin and removes it from the list.

@@ -17,9 +17,10 @@ use mcsm_core::{
     Error,
     import::{Folder, Found},
     install::{InstallRequest, InstallWarning, Step},
+    jobs::JobState,
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, ServerConfig, ServerKind},
     provider::{Build, Channel, GameVersion},
-    run::RunState,
+    run::{Problem, RunState, StartError},
     store::AppSettings,
 };
 use mcsm_manager::{
@@ -215,6 +216,16 @@ impl Run {
 
     fn installs(&self) -> Vec<InstallRequest> {
         self.backend.installs()
+    }
+
+    /// Looks into `dir` while a dialog of Windows is open over the page.
+    fn look_at_from_code(&self, cx: &mut TestAppContext, dir: &str) {
+        let dir = PathBuf::from(dir);
+        cx.update(|cx| {
+            let form = self.model.read(cx).add_form().clone();
+            form.update(cx, |form, cx| form.choose_folder(dir, cx));
+        });
+        cx.run_until_parked();
     }
 }
 
@@ -576,7 +587,10 @@ fn folder_can_be_chosen(cx: &mut TestAppContext) {
     run.add_page(cx);
     run.type_into(cx, "이름", "둘째");
     run.make(cx);
-    assert_eq!(run.installs()[1].parent_dir, None);
+    assert_eq!(
+        run.installs()[1].parent_dir,
+        Some(PathBuf::from(r"C:\Users\me\MinecraftServers"))
+    );
 }
 
 #[gpui_kit::test]
@@ -898,9 +912,13 @@ fn installer_output_is_shown_on_demand(cx: &mut TestAppContext) {
     assert!(run.shows(cx, "설치하는 중"));
     assert!(!run.shows(cx, "line 60"));
     run.click(cx, "설치 기록 보기");
-    assert!(run.shows(cx, "line 60"));
-    assert!(run.shows(cx, "line 11"), "the last fifty");
-    assert!(!run.shows(cx, "line 10\n"));
+    let lines: Vec<String> = run
+        .names(cx)
+        .into_iter()
+        .filter(|name| name.starts_with("line "))
+        .collect();
+    let last_fifty: Vec<String> = (11..=60).map(|n| format!("line {n}")).collect();
+    assert_eq!(lines, last_fifty);
     assert!(!run.shows(cx, "\x1b"));
     run.click(cx, "설치 기록 접기");
     assert!(!run.shows(cx, "line 60"));
@@ -1257,9 +1275,10 @@ fn the_keyboard_reaches_all_of_a_small_window(cx: &mut TestAppContext) {
     };
     // From the name on, Tab goes through what is below it.
     run.click(cx, "이름");
+    let mut focused = false;
     for _ in 0..12 {
         run.press(cx, "tab");
-        let focused = run.step(cx, |window, _| {
+        focused = run.step(cx, |window, _| {
             window
                 .try_find_by_label("Java")
                 .is_some_and(|java| java.focused() == Some(true))
@@ -1268,6 +1287,7 @@ fn the_keyboard_reaches_all_of_a_small_window(cx: &mut TestAppContext) {
             break;
         }
     }
+    assert!(focused, "Tab reaches Java");
     assert!(visible(cx, "Java"), "the focused row is in view");
 }
 
@@ -1305,4 +1325,574 @@ fn nothing_names_a_type_or_speaks_english(cx: &mut TestAppContext) {
         assert!(!name.contains("Error"), "{name}");
         assert!(!name.contains("NotAServer"), "{name}");
     }
+}
+
+/// Whether all of `name` is inside `frame`, or inside the window.
+fn inside(run: &Run, cx: &mut TestAppContext, name: &str, frame: Option<&'static str>) -> bool {
+    run.step(cx, |window, _| {
+        let at = window.find_by_label(name).bounds();
+        let frame = match frame {
+            Some(id) => window.find(id).bounds(),
+            None => gpui_kit::Bounds::new(Default::default(), window.viewport_size()),
+        };
+        at.top() >= frame.top() && at.bottom() <= frame.bottom()
+    })
+}
+
+/// Two clicks before anything is drawn again.
+fn press_twice(run: &Run, cx: &mut TestAppContext, name: &str) {
+    run.step(cx, |window, cx| {
+        let position = window.find_by_label(name).bounds().center();
+        for _ in 0..2 {
+            let down = MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            };
+            let up = MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            };
+            window.dispatch_event(PlatformInput::MouseDown(down), cx);
+            window.dispatch_event(PlatformInput::MouseUp(up), cx);
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn an_import_is_of_the_folder_that_was_looked_into(cx: &mut TestAppContext) {
+    let run = launch(cx, with_folder(Folder::Server(found())));
+    run.add_folder(cx, OLD);
+    let looked_into = run.backend.seen_of(OLD);
+    // What is at the path now is told apart by the core, not by the page.
+    run.backend.set_folder(OLD, Ok(Folder::Server(found())));
+    run.click(cx, "이 폴더의 서버 추가");
+    run.wait_for_dialog(cx);
+    run.click(cx, "동의하고 추가");
+    assert_eq!(run.backend.imports()[0].seen, looked_into);
+}
+
+#[gpui_kit::test]
+fn a_start_refused_for_the_eula_asks_and_only_then_agrees(cx: &mut TestAppContext) {
+    let demo = DemoBackend::empty_mockup();
+    demo.add_server("oak", "참나무 마을");
+    let refused = || StartError::Problems(vec![Problem::EulaNotAccepted]);
+    demo.fail_next_start(refused());
+    let run = launch(cx, demo);
+    let start = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            run.model
+                .update(cx, |model, cx| model.start("oak", false, cx))
+        });
+        cx.run_until_parked();
+    };
+    let agreed = |run: &Run| {
+        let calls = run.backend.calls();
+        calls
+            .iter()
+            .filter(|call| matches!(call, Call::StartAgreeing(..)))
+            .count()
+    };
+
+    start(cx);
+    assert!(run.shows(cx, EULA_TITLE));
+    run.click(cx, "취소");
+    assert_eq!(agreed(&run), 0);
+    assert!(!run.has(cx, "참나무 마을, 켜짐"), "nothing is started");
+
+    run.backend.fail_next_start(refused());
+    start(cx);
+    run.click(cx, "동의하고 켜기");
+    assert_eq!(agreed(&run), 0, "a press that came with the dialog");
+    run.wait_for_dialog(cx);
+    run.click(cx, "동의하고 켜기");
+    assert!(
+        run.backend
+            .calls()
+            .contains(&Call::StartAgreeing("oak".into(), false))
+    );
+    assert_eq!(agreed(&run), 1);
+}
+
+#[gpui_kit::test]
+fn the_eula_is_not_asked_while_something_else_is_in_the_way(cx: &mut TestAppContext) {
+    let demo = DemoBackend::empty_mockup();
+    demo.add_server("oak", "참나무 마을");
+    demo.fail_next_start(StartError::Problems(vec![
+        Problem::EulaNotAccepted,
+        Problem::PortBusy { port: 25565 },
+    ]));
+    let run = launch(cx, demo);
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.start("oak", false, cx))
+    });
+    cx.run_until_parked();
+    assert!(!run.has(cx, "동의하고 켜기"));
+    assert!(run.shows(cx, "25565"));
+    assert!(run.shows(cx, "켜기를 누르면 뜨는 창에서 동의하세요."));
+}
+
+#[gpui_kit::test]
+fn a_saved_folder_shows_all_that_will_be_run(cx: &mut TestAppContext) {
+    const TRUST: &str =
+        "이 폴더에 저장된 설정이며 서버를 켤 때 실행됩니다. 믿을 수 있는 폴더인지 확인하세요";
+    let config = ServerConfig {
+        jvm_args: (1..40)
+            .map(|n| format!("-Dnumber{n}=1"))
+            .collect::<Vec<_>>()
+            .join(" "),
+        launch: LaunchSpec::ArgFiles {
+            files: vec![
+                "libraries/win_args.txt".to_string(),
+                "user_jvm_args.txt".to_string(),
+            ],
+        },
+        ..saved_config()
+    };
+    let options = config.jvm_args.clone();
+    let demo = with_folder(Folder::Saved(config));
+    let run = launch_sized(cx, demo, px(940.), px(600.));
+    run.add_folder(cx, OLD);
+    assert!(run.shows(cx, "libraries/win_args.txt, user_jvm_args.txt"));
+    // What will be run is seen without scrolling, even in the smallest window.
+    for name in [
+        "libraries/win_args.txt, user_jvm_args.txt",
+        options.as_str(),
+    ] {
+        assert!(
+            inside(&run, cx, name, Some("add-form")),
+            "{name} is in view"
+        );
+    }
+    // The word about trust is where the button is, not somewhere in the form.
+    assert!(inside(&run, cx, TRUST, None));
+    assert!(inside(&run, cx, "다시 추가", None));
+    let below = run.step(cx, |window, _| {
+        window.find_by_label(TRUST).bounds().top() >= window.find("add-form").bounds().bottom()
+    });
+    assert!(below, "it cannot be scrolled away");
+}
+
+#[gpui_kit::test]
+fn a_saved_folder_that_changed_is_looked_at_anew(cx: &mut TestAppContext) {
+    let run = launch(cx, with_folder(Folder::Saved(saved_config())));
+    run.add_folder(cx, OLD);
+    let other = ServerConfig {
+        name: "바뀐 마을".to_string(),
+        jvm_args: "-javaagent:other.jar".to_string(),
+        ..saved_config()
+    };
+    run.backend.set_folder(OLD, Ok(Folder::Saved(other)));
+    run.click(cx, "다시 추가");
+    assert!(!run.has(cx, "바뀐 마을, 꺼짐"), "nothing is listed");
+    assert!(run.shows(cx, "그 사이에 폴더가 바뀌어 다시 살펴봤습니다"));
+    assert!(run.shows(cx, "-javaagent:other.jar"), "what is there now");
+    run.click(cx, "다시 추가");
+    assert!(run.has(cx, "바뀐 마을, 꺼짐"));
+}
+
+#[gpui_kit::test]
+fn an_old_relist_does_not_take_the_user_away(cx: &mut TestAppContext) {
+    let demo = with_folder(Folder::Saved(saved_config()));
+    demo.set_folder(r"C:\servers\new", Ok(Folder::Server(found())));
+    let gate = demo.hold_relist();
+    let run = launch(cx, demo);
+    run.add_folder(cx, OLD);
+    run.click(cx, "다시 추가");
+    run.pick_folder(cx, r"C:\servers\new");
+    gate.send_replace(false);
+    cx.run_until_parked();
+    assert!(run.has(cx, "옛 마을, 꺼짐"), "it is listed all the same");
+    cx.read(|cx| assert_eq!(run.model.read(cx).page(), Page::AddServer));
+    assert_eq!(run.value(cx, "이름"), "new");
+}
+
+#[gpui_kit::test]
+fn what_is_shown_is_what_is_asked_for(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    assert!(run.shows(cx, "빌드 90, 시험판"));
+    run.click(cx, "서버 만들기");
+    // What changes behind the dialog does not change what was asked about.
+    run.backend.set_builds(
+        ServerKind::Paper,
+        None,
+        "26.4.1",
+        Some(vec![build("91", Channel::Stable)]),
+    );
+    run.backend.catalog_changes();
+    cx.update(|cx| {
+        let form = run.model.read(cx).add_form().clone();
+        form.update(cx, |form, cx| form.set_name("그 뒤의 이름", cx));
+    });
+    run.wait_for_dialog(cx);
+    run.click(cx, "동의하고 만들기");
+    let asked = run.installs()[0].clone();
+    assert_eq!(asked.build.as_deref(), Some("90"));
+    assert_eq!(
+        asked.parent_dir,
+        Some(PathBuf::from(r"C:\Users\me\MinecraftServers"))
+    );
+    assert_eq!(asked.name, "겨울 서버");
+
+    // And what is tried again is what was asked for.
+    let job = run.backend.jobs_now()[0].id;
+    run.backend.fail_job(job, Error::Offline);
+    cx.run_until_parked();
+    run.click(cx, "고쳐서 다시 만들기");
+    assert_eq!(run.value(cx, "이름"), "겨울 서버");
+}
+
+#[gpui_kit::test]
+fn a_build_the_screen_does_not_name_is_not_asked_for(cx: &mut TestAppContext) {
+    let demo = DemoBackend::empty_mockup();
+    demo.hang_network();
+    let run = launch(cx, demo);
+    run.add_page(cx);
+    run.type_into(cx, "이름", "옛 서버");
+    run.choose(cx, "게임 버전", "1.12.2");
+    assert!(run.shows(cx, "빌드 목록을 불러오는 중입니다"));
+    run.make(cx);
+    assert_eq!(run.installs()[0].build, None);
+}
+
+#[gpui_kit::test]
+fn a_chosen_version_stays_through_a_new_list(cx: &mut TestAppContext) {
+    const GONE: &str = "새로 받은 목록에 없는 버전입니다";
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    let lists = |cx: &mut TestAppContext, versions: &[&str]| {
+        let versions = versions.iter().map(|v| version(v, true)).collect();
+        run.backend
+            .set_versions(ServerKind::Paper, None, versions, SystemTime::now());
+        run.backend.catalog_changes();
+        cx.run_until_parked();
+    };
+    // One that was not chosen follows the list.
+    lists(cx, &["26.5", "26.4.1"]);
+    assert_eq!(run.value(cx, "게임 버전"), "26.4.1", "it was shown");
+
+    run.choose(cx, "게임 버전", "26.5");
+    lists(cx, &["26.4.1"]);
+    assert_eq!(run.value(cx, "게임 버전"), "26.5");
+    assert!(run.shows(cx, GONE));
+    // Another kind has a list of its own.
+    run.click(cx, "Vanilla");
+    assert_eq!(run.value(cx, "게임 버전"), "26.4.1");
+    assert!(!run.shows(cx, GONE));
+}
+
+#[gpui_kit::test]
+fn java_of_a_folder_is_that_of_the_file_it_was_found_with(cx: &mut TestAppContext) {
+    let two = Found {
+        launch: vec![
+            LaunchSpec::Jar {
+                file: "a.jar".to_string(),
+            },
+            LaunchSpec::Jar {
+                file: "b.jar".to_string(),
+            },
+        ],
+        ..found()
+    };
+    let run = launch(cx, with_folder(Folder::Server(two)));
+    run.add_folder(cx, OLD);
+    run.click(cx, "더 보기");
+    assert_eq!(run.value(cx, "Java"), "자동 (Mojang, Java 17)");
+    run.choose(cx, "실행 파일", "b.jar");
+    assert_eq!(run.value(cx, "Java"), "자동");
+    run.choose(cx, "실행 파일", "a.jar");
+    assert_eq!(run.value(cx, "Java"), "자동 (Mojang, Java 17)");
+    run.choose(cx, "게임 버전", "1.12.2");
+    assert_eq!(run.value(cx, "Java"), "자동");
+}
+
+#[gpui_kit::test]
+fn a_late_java_answer_does_not_take_a_newer_choice(cx: &mut TestAppContext) {
+    let demo = DemoBackend::empty_mockup();
+    demo.set_java_major(Some(17));
+    let gate = demo.hold_probe();
+    let run = launch(cx, demo);
+    run.add_page(cx);
+    run.click(cx, "더 보기");
+    run.type_into(cx, "이름", "겨울 서버");
+    run.choose(cx, "Java", "이 PC의 Java 고르기");
+    cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(r"C:\jdk\java.exe")]));
+    cx.run_until_parked();
+    assert!(run.shows(cx, "Java를 확인하는 중입니다"));
+    assert!(run.disabled(cx, "서버 만들기"), "which Java is not settled");
+    run.choose(cx, "Java", "Adoptium");
+    assert!(!run.disabled(cx, "서버 만들기"));
+    gate.send_replace(false);
+    cx.run_until_parked();
+    assert_eq!(run.value(cx, "Java"), "Adoptium");
+    assert!(!run.shows(cx, r"C:\jdk\java.exe"));
+}
+
+#[gpui_kit::test]
+fn an_answer_for_one_folder_is_not_given_to_another(cx: &mut TestAppContext) {
+    let demo = with_folder(Folder::Server(found()));
+    demo.set_folder(r"C:\servers\new", Ok(Folder::Server(found())));
+    let gate = demo.hold_probe();
+    let run = launch(cx, demo);
+    run.add_folder(cx, OLD);
+    run.click(cx, "더 보기");
+    run.choose(cx, "Java", "이 PC의 Java 고르기");
+    cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(r"C:\jdk\java.exe")]));
+    cx.run_until_parked();
+    run.pick_folder(cx, r"C:\servers\new");
+    gate.send_replace(false);
+    cx.run_until_parked();
+    assert!(!run.shows(cx, r"C:\jdk\java.exe"));
+    assert!(!run.disabled(cx, "이 폴더의 서버 추가"));
+
+    // Nor a file that was picked for the folder before.
+    run.click(cx, "jar 파일 고르기");
+    run.look_at_from_code(cx, OLD);
+    cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(r"C:\servers\new\x.jar")]));
+    cx.run_until_parked();
+    assert_eq!(run.value(cx, "실행 파일"), "paper-1.20.1-196.jar");
+    assert!(!run.shows(cx, "서버 폴더 안의 jar 파일을 골라 주세요"));
+}
+
+#[gpui_kit::test]
+fn one_press_makes_one_job(cx: &mut TestAppContext) {
+    let accepted = Found {
+        eula_accepted: true,
+        ..found()
+    };
+    let run = launch(cx, with_folder(Folder::Server(accepted)));
+    run.add_folder(cx, OLD);
+    press_twice(&run, cx, "이 폴더의 서버 추가");
+    assert_eq!(run.backend.imports().len(), 1);
+
+    run.add_page(cx);
+    run.click(cx, "새로 만들기");
+    run.type_into(cx, "이름", "겨울 서버");
+    run.click(cx, "서버 만들기");
+    run.wait_for_dialog(cx);
+    press_twice(&run, cx, "동의하고 만들기");
+    assert_eq!(run.installs().len(), 1);
+
+    // Trying again, too.
+    let job = run.backend.jobs_now().last().unwrap().id;
+    run.backend.fail_job(job, Error::Offline);
+    cx.run_until_parked();
+    press_twice(&run, cx, "다시 시도");
+    let calls = run.backend.calls();
+    let retries = calls.iter().filter(|call| **call == Call::RetryJob(job));
+    assert_eq!(retries.count(), 1);
+}
+
+#[gpui_kit::test]
+fn a_server_and_the_job_that_made_it_are_not_both_in_the_rail(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.make(cx);
+    let job = run.backend.jobs_now()[0].id;
+    // The list is read for some other reason before the job says it is done.
+    run.backend.add_server("made", "겨울 서버");
+    cx.update(|cx| run.model.update(cx, |model, cx| model.reload(cx)));
+    cx.run_until_parked();
+    run.backend.hold_list();
+    run.backend.update_job(job, |job| {
+        job.state = JobState::Done;
+        job.server_id = Some("made".to_string());
+    });
+    cx.run_until_parked();
+    assert!(run.has(cx, "겨울 서버, 꺼짐"));
+    assert!(!run.has(cx, "겨울 서버, 만드는 중"));
+    run.backend.release_list();
+}
+
+#[gpui_kit::test]
+fn the_record_is_only_read_while_it_is_shown(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.make(cx);
+    let job = run.backend.jobs_now()[0].id;
+    run.backend.set_output(job, vec!["first line".to_string()]);
+    cx.run_until_parked();
+    assert_eq!(run.backend.output_reads(), 0);
+    run.click(cx, "설치 기록 보기");
+    assert!(run.shows(cx, "first line"));
+    run.click(cx, "설치 기록 접기");
+    let read = run.backend.output_reads();
+    run.backend.set_output(job, vec!["second line".to_string()]);
+    cx.run_until_parked();
+    assert_eq!(run.backend.output_reads(), read);
+}
+
+#[gpui_kit::test]
+fn warnings_are_shown_with_a_failure_and_a_cancel_too(cx: &mut TestAppContext) {
+    const NOT_VERIFIED: &str = "배포하는 곳이 확인값을 주지 않아 파일을 확인하지 못했습니다.";
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.make(cx);
+    let job = run.backend.jobs_now()[0].id;
+    let failed = JobState::Failed(std::sync::Arc::new(Error::Offline));
+    for state in [failed, JobState::Cancelled] {
+        run.backend.update_job(job, |job| {
+            job.warnings = vec![InstallWarning::NotVerified];
+            job.state = state;
+        });
+        cx.run_until_parked();
+        assert!(run.shows(cx, NOT_VERIFIED));
+        // And in the list of downloads.
+        run.click(cx, "다운로드");
+        let both = run.names(cx);
+        let both = both.iter().filter(|name| name.contains(NOT_VERIFIED));
+        assert_eq!(both.count(), 2);
+        run.press(cx, "escape");
+    }
+}
+
+#[gpui_kit::test]
+fn the_keyboard_scrolls_what_is_only_read(cx: &mut TestAppContext) {
+    let config = ServerConfig {
+        jvm_args: (1..200)
+            .map(|n| format!("-Dnumber{n}=1"))
+            .collect::<Vec<_>>()
+            .join(" "),
+        java: JavaChoice::Custom {
+            path: PathBuf::from(r"C:\somewhere\java.exe"),
+        },
+        ..saved_config()
+    };
+    let run = launch_sized(cx, with_folder(Folder::Saved(config)), px(940.), px(600.));
+    run.add_folder(cx, OLD);
+    let java = r"C:\somewhere\java.exe";
+    assert!(!inside(&run, cx, java, Some("add-form")));
+    // Tab to the region itself, then to its end.
+    let reach = |cx: &mut TestAppContext, name: &str| {
+        for _ in 0..30 {
+            let there = run.step(cx, |window, _| {
+                window
+                    .try_find_by_label(name)
+                    .is_some_and(|found| found.focused() == Some(true))
+            });
+            if there {
+                return;
+            }
+            run.press(cx, "tab");
+        }
+        panic!("the keyboard does not reach {name}");
+    };
+    // From above it, so that nothing in it has the focus yet.
+    run.click(cx, "있는 폴더 추가");
+    reach(cx, "저장된 설정");
+    run.press(cx, "end");
+    assert!(inside(&run, cx, java, Some("add-form")));
+    run.press(cx, "home");
+    assert!(inside(&run, cx, "폴더 고르기", Some("add-form")));
+
+    // The record of an installer, too.
+    run.click(cx, "새로 만들기");
+    run.type_into(cx, "이름", "겨울 서버");
+    run.make(cx);
+    let job = run.backend.jobs_now()[0].id;
+    let lines = (1..=50).map(|n| format!("line {n}")).collect();
+    run.backend.set_output(job, lines);
+    cx.run_until_parked();
+    run.click(cx, "설치 기록 보기");
+    assert!(!inside(&run, cx, "line 1", Some("job-lines")), "at its end");
+    reach(cx, "설치 기록");
+    run.press(cx, "home");
+    assert!(inside(&run, cx, "line 1", Some("job-lines")));
+    run.press(cx, "pagedown");
+    assert!(!inside(&run, cx, "line 1", Some("job-lines")));
+}
+
+#[gpui_kit::test]
+fn an_old_answer_about_a_folder_does_not_count(cx: &mut TestAppContext) {
+    let demo = DemoBackend::empty_mockup();
+    let is = |writable| ParentFolder {
+        writable,
+        one_drive: false,
+    };
+    demo.set_parent(r"D:\a", is(false));
+    let run = launch(cx, demo);
+    run.add_page(cx);
+    run.click(cx, "더 보기");
+    let pick = |cx: &mut TestAppContext, dir: &str| {
+        run.click(cx, "만들 폴더 바꾸기");
+        let dir = PathBuf::from(dir);
+        cx.simulate_path_prompt_response(move |_| Some(vec![dir]));
+        cx.run_until_parked();
+    };
+    let gate = run.backend.hold_parents();
+    pick(cx, r"D:\a");
+    // It can be written to by the time it is chosen again.
+    run.backend.set_parent(r"D:\a", is(true));
+    run.backend.stop_holding_parents();
+    pick(cx, r"D:\b");
+    pick(cx, r"D:\a");
+    gate.send_replace(false);
+    cx.run_until_parked();
+    assert!(!run.shows(cx, "이 폴더에는 쓸 수 없습니다"));
+}
+
+#[gpui_kit::test]
+fn what_could_not_be_had_can_be_asked_for_again(cx: &mut TestAppContext) {
+    let demo = DemoBackend::empty_mockup();
+    demo.fail_builds(true);
+    let run = launch(cx, demo);
+    run.add_page(cx);
+    run.choose(cx, "게임 버전", "1.12.2");
+    assert!(run.shows(cx, "빌드 목록을 받지 못했습니다"));
+    run.backend.fail_builds(false);
+    let asked = |run: &Run| {
+        let calls = run.backend.calls();
+        let asked = Call::RefreshBuilds(ServerKind::Paper, "1.12.2".into());
+        calls.iter().filter(|call| **call == asked).count()
+    };
+    assert_eq!(asked(&run), 1);
+    run.click(cx, "빌드 목록 다시 받기");
+    assert_eq!(asked(&run), 2);
+    assert!(!run.shows(cx, "빌드 목록을 받지 못했습니다"));
+    assert_eq!(run.value(cx, "게임 버전"), "1.12.2");
+
+    // A dialog of Windows that did not open says so.
+    cx.update(|cx| {
+        let form = run.model.read(cx).add_form().clone();
+        form.update(cx, |form, cx| form.picker_failed(cx));
+    });
+    cx.run_until_parked();
+    assert!(run.shows(cx, "고르는 창을 열지 못했습니다. 다시 눌러 보세요."));
+}
+
+#[gpui_kit::test]
+fn what_a_cleared_job_was_made_of_is_forgotten(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.make(cx);
+    let job = run.backend.jobs_now()[0].id;
+    run.backend.fail_job(job, Error::Offline);
+    cx.run_until_parked();
+    let can_restore = |cx: &mut TestAppContext, job: u64| {
+        cx.read(|cx| {
+            let model = run.model.read(cx);
+            model.add_form().read(cx).can_restore(job)
+        })
+    };
+    run.click(cx, "다시 시도");
+    let again = run.backend.jobs_now().last().unwrap().id;
+    assert!(!can_restore(cx, job), "the new try has it now");
+    assert!(can_restore(cx, again));
+    run.backend.fail_job(again, Error::Offline);
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.clear_finished_jobs(cx))
+    });
+    cx.run_until_parked();
+    assert!(!can_restore(cx, again));
 }

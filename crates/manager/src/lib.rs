@@ -5,6 +5,7 @@ pub mod app;
 pub mod backend;
 pub mod demo;
 mod downloads;
+mod eula;
 pub mod logfile;
 pub mod messages;
 pub mod pages;

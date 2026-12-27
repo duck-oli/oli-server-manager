@@ -17,7 +17,7 @@ use mcsm_core::{
     catalog::Cached,
     config::{Change, ConfigFile, Document, Format},
     files::{FileEntry, Imported, OnConflict, RelPath, TextFile, Undo},
-    import::{Folder, Found, ImportRequest},
+    import::{Folder, Found, ImportRequest, Seen},
     install::{InstallRequest, InstallWarning, Step},
     jobs::{JobState, JobView},
     metrics::{FolderSize, Mark, MarkKind, Net, Overview, Space, Usage},
@@ -25,7 +25,7 @@ use mcsm_core::{
     net_agent::NetState,
     ping::Players,
     provider::{Build, Channel, GameVersion},
-    run::{ConsoleLine, Level, Orphan, RunState, StartError},
+    run::{ConsoleLine, Level, Orphan, Problem, RunState, StartError},
     store::{AppSettings, CloseBehavior},
 };
 use tokio::sync::{broadcast, watch};
@@ -41,6 +41,7 @@ pub enum Call {
     SaveSettings(AppSettings),
     Start(String, bool),
     Restart(String),
+    StartAgreeing(String, bool),
     Stop(String),
     KillStopping(String, SystemTime),
     Send(String, String),
@@ -397,7 +398,54 @@ impl DemoBackend {
 
     /// What looking into `dir` finds.
     pub fn set_folder(&self, dir: &str, answer: std::result::Result<Folder, fn(PathBuf) -> Error>) {
-        self.lock().adding.folders.insert(dir.into(), answer);
+        let mut inner = self.lock();
+        inner.adding.folders_set += 1;
+        let seen = Seen::stand_in(inner.adding.folders_set);
+        inner.adding.folders.insert(dir.into(), (seen, answer));
+    }
+
+    /// What looking into `dir` gives to tell it by, as it was last set.
+    pub fn seen_of(&self, dir: &str) -> Seen {
+        let inner = self.lock();
+        let set = inner.adding.folders.get(&PathBuf::from(dir));
+        set.map(|(seen, _)| seen.clone()).unwrap_or_default()
+    }
+
+    /// Listing a folder again takes until the gate says `false`.
+    pub fn hold_relist(&self) -> watch::Sender<bool> {
+        let gate = watch::Sender::new(true);
+        self.lock().adding.held_relist = Some(gate.clone());
+        gate
+    }
+
+    /// Asking a Java its version takes until the gate says `false`.
+    pub fn hold_probe(&self) -> watch::Sender<bool> {
+        let gate = watch::Sender::new(true);
+        self.lock().adding.held_probe = Some(gate.clone());
+        gate
+    }
+
+    /// Folders for new servers that are looked at from now on are not told of
+    /// until the gate says `false`, and are what they were when asked.
+    pub fn hold_parents(&self) -> watch::Sender<bool> {
+        let gate = watch::Sender::new(true);
+        self.lock().adding.held_parents = Some(gate.clone());
+        gate
+    }
+
+    /// Those looked at from now on are told at once again.
+    pub fn stop_holding_parents(&self) {
+        self.lock().adding.held_parents = None;
+    }
+
+    /// Reading builds fails from now on, or works again with `false`.
+    pub fn fail_builds(&self, fail: bool) {
+        self.lock().adding.builds_fail = fail;
+    }
+
+    /// How many times the lines of an installer were read.
+    pub fn output_reads(&self) -> usize {
+        self.lock().adding.output_reads
     }
 
     /// Looking into `dir` takes until the gate says `false`.
@@ -674,7 +722,13 @@ struct Adding {
     versions: HashMap<Lists, Cached<GameVersion>>,
     builds: HashMap<(ServerKind, Option<ArclightLoader>, String), Option<Vec<Build>>>,
     hangs: bool,
-    folders: HashMap<PathBuf, FolderAnswer>,
+    folders: HashMap<PathBuf, (Seen, FolderAnswer)>,
+    folders_set: u64,
+    held_relist: Option<watch::Sender<bool>>,
+    held_probe: Option<watch::Sender<bool>>,
+    held_parents: Option<watch::Sender<bool>>,
+    builds_fail: bool,
+    output_reads: usize,
     held: HashMap<PathBuf, watch::Sender<bool>>,
     memory: Option<u32>,
     parents: HashMap<PathBuf, ParentFolder>,
@@ -730,6 +784,28 @@ impl DemoBackend {
         let demo = DemoBackend::mockup();
         demo.set_jobs(Vec::new());
         demo.lock().adding.script = Some(Script::Fails);
+        demo
+    }
+
+    /// The mockup with a folder that the app added before, and a server whose
+    /// start is refused for the EULA.
+    pub fn saved_mockup() -> DemoBackend {
+        let demo = DemoBackend::mockup();
+        demo.set_jobs(Vec::new());
+        let mut saved = config("saved", "친구네 서버", ServerKind::Paper, 3);
+        saved.game = "1.20.1".to_string();
+        saved.java_major = 17;
+        saved.memory_mb = 4096;
+        saved.jvm_args = "-XX:+UseG1GC -javaagent:plugins/metrics-agent.jar".to_string();
+        saved.java = JavaChoice::Custom {
+            path: PathBuf::from(r"D:\minecraft\friends-server\runtime\bin\java.exe"),
+        };
+        saved.launch = LaunchSpec::Jar {
+            file: "paper-1.20.1-196.jar".to_string(),
+        };
+        demo.set_folder(DEMO_FOLDER, Ok(Folder::Saved(saved)));
+        // The first server that is started there has no yes to the EULA.
+        demo.fail_next_start(StartError::Problems(vec![Problem::EulaNotAccepted]));
         demo
     }
 
@@ -959,6 +1035,9 @@ impl Backend for DemoBackend {
         if self.lock().adding.hangs {
             return Box::pin(std::future::pending());
         }
+        if self.lock().adding.builds_fail {
+            return ready(Err(Error::Offline));
+        }
         ready(Ok(()))
     }
 
@@ -966,7 +1045,12 @@ impl Backend for DemoBackend {
         self.call(Call::RefreshCatalog);
     }
 
-    fn inspect_folder(&self, dir: PathBuf) -> Fut<Result<Folder>> {
+    fn start_agreeing(&self, id: &str, ignore_low_memory: bool) -> Fut<Result<(), StartError>> {
+        self.call(Call::StartAgreeing(id.to_string(), ignore_low_memory));
+        ready(self.start_with(id))
+    }
+
+    fn inspect_folder(&self, dir: PathBuf) -> Fut<Result<(Seen, Folder)>> {
         self.call(Call::InspectFolder(dir.clone()));
         let (answer, held) = {
             let inner = self.lock();
@@ -974,7 +1058,10 @@ impl Backend for DemoBackend {
             let held = inner.adding.held.get(&dir).map(watch::Sender::subscribe);
             (answer, held)
         };
-        let answer = match answer {
+        let seen = answer
+            .as_ref()
+            .map_or_else(Seen::default, |(seen, _)| seen.clone());
+        let answer = match answer.map(|(_, answer)| answer) {
             Some(Ok(folder)) => Ok(folder),
             Some(Err(error)) => Err(error(dir)),
             None => Ok(Folder::Server(Found {
@@ -991,21 +1078,36 @@ impl Backend for DemoBackend {
             if let Some(mut held) = held {
                 let _ = held.wait_for(|held| !*held).await;
             }
-            answer
+            answer.map(|answer| (seen, answer))
         })
     }
 
-    fn relist(&self, dir: PathBuf) -> Fut<Result<Server>> {
+    fn relist(&self, dir: PathBuf, seen: Seen) -> Fut<Result<Server>> {
         self.call(Call::Relist(dir.clone()));
-        let saved = match self.lock().adding.folders.get(&dir) {
-            Some(Ok(Folder::Saved(config))) => Some(config.clone()),
-            _ => None,
+        let (saved, held) = {
+            let inner = self.lock();
+            let held = inner
+                .adding
+                .held_relist
+                .as_ref()
+                .map(watch::Sender::subscribe);
+            (inner.adding.folders.get(&dir).cloned(), held)
         };
-        let Some(config) = saved else {
-            return ready(Err(Error::NotAServer(dir)));
+        let listed = match saved {
+            Some((now, Ok(Folder::Saved(config)))) if now == seen => Ok(config),
+            Some((_, Ok(Folder::Saved(_)))) => Err(Error::ChangedOnDisk(dir.join("server.json"))),
+            _ => Err(Error::NotAServer(dir.clone())),
         };
-        self.add(config.clone());
-        ready(Ok(Server { dir, config }))
+        let listed = listed.map(|config| {
+            self.add(config.clone());
+            Server { dir, config }
+        });
+        Box::pin(async move {
+            if let Some(mut held) = held {
+                let _ = held.wait_for(|held| !*held).await;
+            }
+            listed
+        })
     }
 
     fn import(&self, request: ImportRequest) -> u64 {
@@ -1029,6 +1131,7 @@ impl Backend for DemoBackend {
     }
 
     fn job_output(&self, id: u64) -> Vec<String> {
+        self.lock().adding.output_reads += 1;
         let output = self.lock().adding.output.get(&id).cloned();
         output.unwrap_or_default()
     }
@@ -1046,14 +1149,16 @@ impl Backend for DemoBackend {
 
     fn retry_job(&self, id: u64) -> Option<u64> {
         self.call(Call::RetryJob(id));
+        // As the core: a job that ended badly gets a new try.
         let title = self
             .jobs
             .borrow()
             .iter()
-            .find(|job| job.id == id)
+            .find(|job| {
+                job.id == id && matches!(job.state, JobState::Failed(_) | JobState::Cancelled)
+            })
             .map(|job| job.title.clone());
-        let auto = self.lock().auto;
-        title.filter(|_| auto).map(|title| self.add_job(&title))
+        title.map(|title| self.add_job(&title))
     }
 
     fn clear_finished_jobs(&self) {
@@ -1107,8 +1212,22 @@ impl Backend for DemoBackend {
     }
 
     fn probe_java(&self, exe: PathBuf) -> Fut<Result<u32>> {
-        let major = self.lock().adding.java.unwrap_or(Some(25));
-        ready(major.ok_or(Error::NotJava(exe)))
+        let (major, held) = {
+            let inner = self.lock();
+            let held = inner
+                .adding
+                .held_probe
+                .as_ref()
+                .map(watch::Sender::subscribe);
+            (inner.adding.java.unwrap_or(Some(25)), held)
+        };
+        let answer = major.ok_or(Error::NotJava(exe));
+        Box::pin(async move {
+            if let Some(mut held) = held {
+                let _ = held.wait_for(|held| !*held).await;
+            }
+            answer
+        })
     }
 
     fn memory_total(&self) -> Fut<u32> {
@@ -1116,11 +1235,25 @@ impl Backend for DemoBackend {
     }
 
     fn check_parent(&self, dir: PathBuf) -> Fut<ParentFolder> {
-        let set = self.lock().adding.parents.get(&dir).copied();
-        ready(set.unwrap_or(ParentFolder {
+        let (set, held) = {
+            let inner = self.lock();
+            let held = inner
+                .adding
+                .held_parents
+                .as_ref()
+                .map(watch::Sender::subscribe);
+            (inner.adding.parents.get(&dir).copied(), held)
+        };
+        let is = set.unwrap_or(ParentFolder {
             writable: true,
             one_drive: false,
-        }))
+        });
+        Box::pin(async move {
+            if let Some(mut held) = held {
+                let _ = held.wait_for(|held| !*held).await;
+            }
+            is
+        })
     }
 
     fn clean_leftovers(&self) -> Fut<()> {

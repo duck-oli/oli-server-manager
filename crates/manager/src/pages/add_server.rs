@@ -21,31 +21,33 @@ use mcsm_core::{
 use mcsm_ui::{
     BtnStyle, Chip, InputState, SliderState, Surface, button, card, choice_chips,
     controls::SliderEvent,
-    dialog,
     fields::InputEvent,
-    link, segmented, select, slider, switch, text_input,
-    tokens::{StyledText as _, color, size, text},
+    keyboard_scroll, segmented, select, slider, switch, text_input,
+    tokens::{StyledText as _, color, radius, size, text},
 };
 
 use crate::{
     app::AppModel,
+    eula::eula_dialog,
     shell::{kind_name, line},
     win,
 };
 
 pub use form::{
-    AddForm, Existing, Java, KINDS, LOADERS, Listed, Look, MAX_NAME, Mode, NewServer, description,
-    java_for, max_memory, suggested_memory,
+    AddForm, Existing, Field, Java, KINDS, LOADERS, Listed, Look, MAX_NAME, Mode, NewServer,
+    Ticket, description, java_for, max_memory, suggested_memory,
 };
 pub use progress::plain_line;
 
 pub const TITLE: &str = "서버 추가";
 
-const EULA_URL: &str = "https://aka.ms/MinecraftEULA";
-const EULA_TITLE: &str = "Minecraft EULA에 동의하시겠어요?";
 const SPIGOT_TAKES_LONG: &str = "이 PC에서 직접 만들기 때문에 처음에는 오래 걸립니다";
 const UNSURE: &str = "확인해 주세요";
 const MISSING: &str = "찾지 못했습니다. 직접 고르세요";
+const TRUST: &str =
+    "이 폴더에 저장된 설정이며 서버를 켤 때 실행됩니다. 믿을 수 있는 폴더인지 확인하세요";
+const FOLDER_CHANGED: &str = "그 사이에 폴더가 바뀌어 다시 살펴봤습니다. 내용을 확인해 주세요.";
+const NO_PICKER: &str = "고르는 창을 열지 못했습니다. 다시 눌러 보세요.";
 const OLD_JAVA_8: &str =
     "Mojang의 Java 8은 2015년 버전이라 보안 수정이 없고 네트워크 사용량을 볼 수 없습니다";
 /// A list that is older says when it was read.
@@ -124,8 +126,14 @@ fn mono(id: impl Into<SharedString>, text_: impl Into<SharedString>) -> Div {
 }
 
 /// What opens the dialog of Windows, without holding up the screen. `chosen`
-/// gets the path that was taken, if one was.
-fn ask_path(directories: bool, cx: &mut App, chosen: impl FnOnce(PathBuf, &mut App) + 'static) {
+/// gets the path that was taken, if one was; `form` is told if the dialog did
+/// not open.
+fn ask_path(
+    directories: bool,
+    form: Entity<AddForm>,
+    cx: &mut App,
+    chosen: impl FnOnce(PathBuf, &mut App) + 'static,
+) {
     let paths = cx.prompt_for_paths(PathPromptOptions {
         files: !directories,
         directories,
@@ -139,38 +147,33 @@ fn ask_path(directories: bool, cx: &mut App, chosen: impl FnOnce(PathBuf, &mut A
             }
         }
         // Its text can name a folder of the user.
-        Ok(Err(_)) => tracing::warn!("cannot open the dialog for files"),
+        Ok(Err(_)) => {
+            tracing::warn!("cannot open the dialog for files");
+            cx.update(|cx| form.update(cx, |form, cx| form.picker_failed(cx)));
+        }
         _ => {}
     })
     .detach();
 }
 
-/// Asks for the EULA. Only the button of the dialog calls `agreed`.
-fn ask_eula(
-    label: &'static str,
-    window: &mut Window,
+/// Asks for a path for `field` of the form, and hands it over only if nothing
+/// else was asked or set for it meanwhile.
+fn pick(
+    directories: bool,
+    field: Field,
+    form: &Entity<AddForm>,
     cx: &mut App,
-    agreed: impl Fn(&mut Window, &mut App) + 'static,
+    chosen: impl FnOnce(&mut AddForm, PathBuf, Ticket, &mut Context<AddForm>) + 'static,
 ) {
-    dialog(EULA_TITLE)
-        .body(|_, _| {
-            div()
-                .flex()
-                .flex_col()
-                .items_start()
-                .gap(size::DIALOG_GAP)
-                .text_color(color::DIM)
-                .child(line(
-                    "eula-text",
-                    "서버를 켜려면 Mojang의 이용 약관에 동의해야 합니다. 동의하면 이 서버의 \
-                     eula.txt에 기록합니다.",
-                ))
-                .child(
-                    link("eula-link", "EULA 읽어 보기").on_click(|_, _, cx| cx.open_url(EULA_URL)),
-                )
-        })
-        .consent(label, agreed)
-        .open(window, cx);
+    let ticket = form.update(cx, |form, _| form.ticket(field));
+    let to = form.clone();
+    ask_path(directories, form.clone(), cx, move |path, cx| {
+        to.update(cx, |form, cx| {
+            if form.holds(ticket) {
+                chosen(form, path, ticket, cx);
+            }
+        });
+    });
 }
 
 /// The slider of the memory, for a PC with this much to give.
@@ -199,6 +202,10 @@ pub struct AddServerPage {
     output_scroll: ScrollHandle,
     output_last: Option<String>,
     scroll: ScrollHandle,
+    /// The form of a saved folder, to scroll it by keyboard.
+    card_focus: FocusHandle,
+    /// The record of an installer, likewise.
+    output_focus: FocusHandle,
     /// One for each row of the form, to bring the focused one into view.
     rows: [FocusHandle; ROWS],
     focused_row: Option<usize>,
@@ -233,6 +240,8 @@ impl AddServerPage {
             output_scroll: ScrollHandle::new(),
             output_last: None,
             scroll: ScrollHandle::new(),
+            card_focus: cx.focus_handle(),
+            output_focus: cx.focus_handle(),
             rows: std::array::from_fn(|_| cx.focus_handle()),
             focused_row: None,
             _subscriptions: subscriptions,
@@ -391,6 +400,9 @@ impl AddServerPage {
         let missing = form.mode == Mode::Existing && form.game().is_none();
         let empty = versions.is_empty().then_some("버전 목록이 없습니다");
         let test = form.test_versions();
+        let gone = form
+            .version_gone()
+            .then(|| warning("version-gone", "새로 받은 목록에 없는 버전입니다"));
 
         let options: Vec<SharedString> = versions.iter().cloned().map(Into::into).collect();
         let to = self.form.clone();
@@ -419,6 +431,7 @@ impl AddServerPage {
                         },
                     )),
             )
+            .children(gone)
             .children(missing.then(|| warning("game-mark", MISSING)))
             .children(empty.map(|empty| warning("no-versions", empty)));
         row_of(
@@ -442,6 +455,8 @@ impl AddServerPage {
                 None => caption("build", "빌드 목록을 불러오는 중입니다"),
             },
         };
+        let again = form.builds().is_none() && form.builds_failed().is_some();
+        let retry = self.form.clone();
         let dropped = form
             .dropped_build
             .as_ref()
@@ -490,6 +505,16 @@ impl AddServerPage {
                     ),
                 )
             })
+            .children(again.then(|| {
+                div().flex().justify_end().child(
+                    button("builds-again", "다시 받기", BtnStyle::Secondary)
+                        .small()
+                        .name("빌드 목록 다시 받기")
+                        .on_click(move |_, _, cx| {
+                            retry.update(cx, |form, cx| form.retry_builds(cx));
+                        }),
+                )
+            }))
             .children(dropped.map(|dropped| warning("dropped", dropped)));
         row_of(label("빌드", None), control)
     }
@@ -523,9 +548,8 @@ impl AddServerPage {
                     button("pick-jar", "jar 파일 고르기", BtnStyle::Secondary)
                         .small()
                         .on_click(move |_, _, cx| {
-                            let picked = picked.clone();
-                            ask_path(false, cx, move |file, cx| {
-                                picked.update(cx, |form, cx| form.pick_jar(&file, cx));
+                            pick(false, Field::Jar, &picked, cx, |form, file, _, cx| {
+                                form.pick_jar(&file, cx);
                             });
                         }),
                 ),
@@ -643,11 +667,9 @@ impl AddServerPage {
                         button("change-parent", "바꾸기", BtnStyle::Secondary)
                             .name("만들 폴더 바꾸기")
                             .on_click(move |_, _, cx| {
-                                let (to, default) = (to.clone(), default.clone());
-                                ask_path(true, cx, move |dir, cx| {
-                                    to.update(cx, |form, cx| {
-                                        form.set_parent(dir, default.as_deref(), cx);
-                                    });
+                                let default = default.clone();
+                                pick(true, Field::Parent, &to, cx, move |form, dir, _, cx| {
+                                    form.set_parent(dir, default.as_deref(), cx);
                                 });
                             }),
                     ),
@@ -712,6 +734,7 @@ impl AddServerPage {
                 )
             });
         let error = form.java_error.clone();
+        let checking = form.java_checking();
 
         let to = self.form.clone();
         let control =
@@ -724,9 +747,8 @@ impl AddServerPage {
                                 1 => JavaChoice::Vendor(JavaVendor::Mojang),
                                 2 => JavaChoice::Vendor(JavaVendor::Adoptium),
                                 ix if ix == last => {
-                                    let to = to.clone();
-                                    ask_path(false, cx, move |exe, cx| {
-                                        to.update(cx, |form, cx| form.choose_java(exe, cx));
+                                    pick(false, Field::Java, &to, cx, |form, exe, ticket, cx| {
+                                        form.choose_java(exe, ticket, cx);
                                     });
                                     return;
                                 }
@@ -745,6 +767,7 @@ impl AddServerPage {
                         },
                     ),
                 )
+                .children(checking.then(|| caption("java-checking", "Java를 확인하는 중입니다")))
                 .children(old.then(|| warning("java-old", OLD_JAVA_8)))
                 .children(custom.map(|path| mono("java-path", path)))
                 .children(too_old.map(|too_old| warning("java-too-old", too_old)))
@@ -789,9 +812,8 @@ impl AddServerPage {
                     .child(
                         button("pick-folder", "폴더 고르기", BtnStyle::Secondary).on_click(
                             move |_, _, cx| {
-                                let to = to.clone();
-                                ask_path(true, cx, move |dir, cx| {
-                                    to.update(cx, |form, cx| form.choose_folder(dir, cx));
+                                pick(true, Field::Folder, &to, cx, |form, dir, _, cx| {
+                                    form.choose_folder(dir, cx);
                                 });
                             },
                         ),
@@ -814,7 +836,23 @@ impl AddServerPage {
             JavaChoice::Vendor(vendor) => vendor_name(*vendor).to_string(),
             JavaChoice::Custom { .. } => "이 PC의 Java".to_string(),
         };
-        let mut rows = vec![
+        // The folder can come from someone else, and these are run. They come
+        // first, so that they are seen without scrolling.
+        let mut run = wide()
+            .child(caption("saved-launch-name", "실행 파일"))
+            .child(mono("saved-launch", launch_name(&config.launch)));
+        if !config.jvm_args.trim().is_empty() {
+            run = run
+                .child(caption("saved-options-name", "Java 옵션"))
+                .child(mono("saved-options", config.jvm_args.clone()));
+        }
+        if let JavaChoice::Custom { path } = &config.java {
+            run = run
+                .child(caption("saved-path-name", "Java 파일"))
+                .child(mono("saved-path", path.display().to_string()));
+        }
+        vec![
+            row_of(wide_label("실행 설정"), run),
             read_only("이름", "saved-name", config.name.clone()),
             read_only(
                 "종류",
@@ -823,33 +861,7 @@ impl AddServerPage {
             ),
             read_only("메모리", "saved-memory", gigabytes(config.memory_mb)),
             read_only("Java", "saved-java", java),
-        ];
-        // The folder can come from someone else, and these are run.
-        let options = !config.jvm_args.trim().is_empty();
-        let custom = match &config.java {
-            JavaChoice::Custom { path } => Some(path.display().to_string()),
-            _ => None,
-        };
-        if options || custom.is_some() {
-            let mut control = wide();
-            if options {
-                control = control
-                    .child(caption("saved-options-name", "Java 옵션"))
-                    .child(mono("saved-options", config.jvm_args.clone()));
-            }
-            if let Some(path) = custom {
-                control = control
-                    .child(caption("saved-path-name", "Java 파일"))
-                    .child(mono("saved-path", path));
-            }
-            control = control.child(warning(
-                "saved-trust",
-                "이 폴더에 저장된 설정이며 서버를 켤 때 실행됩니다. 믿을 수 있는 폴더인지 \
-                 확인하세요",
-            ));
-            rows.push(row_of(wide_label("실행 설정"), control));
-        }
-        rows
+        ]
     }
 
     fn existing_rows(&self, cx: &mut Context<Self>) -> Vec<Div> {
@@ -867,8 +879,8 @@ impl AddServerPage {
                         .child(value("folder-fix", why.fix.clone()).text_color(color::DIM)),
                 ),
             ),
-            Look::Saved(config) => {
-                let config = config.clone();
+            Look::Saved(saved) => {
+                let config = saved.1.clone();
                 rows.extend(self.saved_rows(&config));
             }
             Look::Server(existing) => {
@@ -888,7 +900,8 @@ impl AddServerPage {
         rows
     }
 
-    /// Below the form: what the page does.
+    /// Below the form: what the page does, and what has to be read before
+    /// doing it. It is never scrolled away.
     fn actions(&self, cx: &mut Context<Self>) -> Option<Div> {
         let form = self.form.read(cx);
         let with_more = match form.mode {
@@ -898,85 +911,38 @@ impl AddServerPage {
         let more = with_more.then(|| self.more_button(cx));
         let (more, parent_note) = more.unzip();
         let form = self.form.read(cx);
-        let (note, button_) = match form.mode {
-            Mode::New => {
-                let (to, model) = (self.form.clone(), self.model.clone());
-                let name = self.name.clone();
-                let make = button("create", "서버 만들기", BtnStyle::Primary)
-                    .disabled(!form.can_make())
-                    .on_click(move |_, window, cx| {
-                        to.update(cx, |form, cx| {
-                            form.tried = true;
-                            cx.notify();
-                        });
-                        let Some(request) = to.read(cx).install_request() else {
-                            if to.read(cx).name_error().is_some() {
-                                name.update(cx, |name, cx| name.focus(window, cx));
-                            }
-                            return;
-                        };
-                        let (to, model) = (to.clone(), model.clone());
-                        ask_eula("동의하고 만들기", window, cx, move |_, cx| {
-                            if model.read(cx).quitting() {
-                                return;
-                            }
-                            let request = InstallRequest {
-                                eula_accepted: true,
-                                ..request.clone()
-                            };
-                            let job = to.update(cx, |form, cx| form.install(request, cx));
-                            model.update(cx, |model, cx| model.watch_job(job, cx));
-                        });
-                    });
-                (None, make)
-            }
-            Mode::Existing => match &form.folder.as_ref()?.look {
-                Look::Saved(_) => {
+        let mut notes = Vec::new();
+        if form.picker_error {
+            notes.push(warning("no-picker", NO_PICKER));
+        }
+        if form.folder_changed && form.mode == Mode::Existing {
+            notes.push(warning("folder-changed", FOLDER_CHANGED));
+        }
+        notes.extend(parent_note.flatten().map(|n| warning("parent-mark", n)));
+        let button_ = match form.mode {
+            Mode::New => Some(self.make_button(cx)),
+            Mode::Existing => match form.folder.as_ref().map(|chosen| &chosen.look) {
+                Some(Look::Saved(_)) => {
+                    notes.push(warning("saved-trust", TRUST));
+                    notes.extend(form.relist_failed.as_ref().map(|why| {
+                        let said = format!("{} {}", why.what, why.fix);
+                        caption("action-failed", said).text_color(color::FAIL)
+                    }));
                     let to = self.form.clone();
                     let again = button("relist", "다시 추가", BtnStyle::Primary)
-                        .disabled(form.relisting)
+                        .disabled(form.relisting())
                         .on_click(move |_, _, cx| {
                             to.update(cx, |form, cx| form.relist(cx));
                         });
-                    (form.relist_failed.clone(), again)
+                    Some(again.into_any_element())
                 }
-                Look::Server(existing) => {
-                    let accepted = existing.found.eula_accepted;
-                    let (to, model) = (self.form.clone(), self.model.clone());
-                    let add = button("import", "서버 추가", BtnStyle::Primary)
-                        .name("이 폴더의 서버 추가")
-                        .disabled(!form.can_add())
-                        .on_click(move |_, window, cx| {
-                            let Some(request) = to.read(cx).import_request() else {
-                                return;
-                            };
-                            let (to, model) = (to.clone(), model.clone());
-                            let start = move |eula_accepted, cx: &mut App| {
-                                if model.read(cx).quitting() {
-                                    return;
-                                }
-                                let mut request = request.clone();
-                                request.eula_accepted = eula_accepted;
-                                let job = to.update(cx, |form, cx| form.add(request, cx));
-                                model.update(cx, |model, cx| model.watch_job(job, cx));
-                            };
-                            // The folder says yes already, or the user is asked.
-                            if accepted {
-                                start(false, cx);
-                            } else {
-                                ask_eula("동의하고 추가", window, cx, move |_, cx| {
-                                    start(true, cx);
-                                });
-                            }
-                        });
-                    (None, add)
-                }
-                Look::Looking | Look::Failed(_) => return None,
+                Some(Look::Server(_)) => Some(self.add_button(cx)),
+                Some(Look::Looking | Look::Failed(_)) | None => None,
             },
         };
-        let failed = note.map(|why| {
-            value("action-failed", format!("{} {}", why.what, why.fix)).text_color(color::FAIL)
-        });
+        if more.is_none() && button_.is_none() && notes.is_empty() {
+            return None;
+        }
         Some(
             div()
                 .flex()
@@ -985,15 +951,87 @@ impl AddServerPage {
                 .gap(size::FORM_BAR_ABOVE)
                 .mt(size::FORM_BAR_ABOVE)
                 .children(more)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .children(failed)
-                        .children(parent_note.flatten().map(|n| warning("parent-mark", n))),
-                )
-                .child(button_),
+                .child(div().flex_1().min_w_0().children(notes))
+                .children(button_.map(|button_| div().flex_none().child(button_))),
         )
+    }
+
+    fn make_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let can = self.form.read(cx).can_make();
+        let (to, model) = (self.form.clone(), self.model.clone());
+        let name = self.name.clone();
+        button("create", "서버 만들기", BtnStyle::Primary)
+            .disabled(!can)
+            .on_click(move |_, window, cx| {
+                to.update(cx, |form, cx| {
+                    form.tried = true;
+                    cx.notify();
+                });
+                let default = model
+                    .read(cx)
+                    .settings()
+                    .map(|settings| settings.servers_dir.clone());
+                // What the screen shows now is what the dialog asks about.
+                let Some((request, draft)) = to.read(cx).install_request(default.as_deref()) else {
+                    if to.read(cx).name_error().is_some() {
+                        name.update(cx, |name, cx| name.focus(window, cx));
+                    }
+                    return;
+                };
+                let (to, model) = (to.clone(), model.clone());
+                eula_dialog()
+                    .consent("동의하고 만들기", move |_, cx| {
+                        if model.read(cx).quitting() {
+                            return;
+                        }
+                        let request = InstallRequest {
+                            eula_accepted: true,
+                            ..request.clone()
+                        };
+                        let draft = draft.clone();
+                        let job = to.update(cx, |form, cx| form.install(request, draft, cx));
+                        model.update(cx, |model, cx| model.watch_job(job, cx));
+                    })
+                    .open(window, cx);
+            })
+            .into_any_element()
+    }
+
+    fn add_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let form = self.form.read(cx);
+        let accepted = form
+            .existing()
+            .is_some_and(|existing| existing.found.eula_accepted);
+        let can = form.can_add();
+        let (to, model) = (self.form.clone(), self.model.clone());
+        button("import", "서버 추가", BtnStyle::Primary)
+            .name("이 폴더의 서버 추가")
+            .disabled(!can)
+            .on_click(move |_, window, cx| {
+                let Some((request, draft)) = to.read(cx).import_request() else {
+                    return;
+                };
+                let (to, model) = (to.clone(), model.clone());
+                let start = move |eula_accepted, cx: &mut App| {
+                    if model.read(cx).quitting() {
+                        return;
+                    }
+                    let mut request = request.clone();
+                    request.eula_accepted = eula_accepted;
+                    let draft = draft.clone();
+                    let job = to.update(cx, |form, cx| form.add(request, draft, cx));
+                    model.update(cx, |model, cx| model.watch_job(job, cx));
+                };
+                // The folder says yes already, or the user is asked.
+                if accepted {
+                    start(false, cx);
+                } else {
+                    eula_dialog()
+                        .consent("동의하고 추가", move |_, cx| start(true, cx))
+                        .open(window, cx);
+                }
+            })
+            .into_any_element()
     }
 
     fn form_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1020,6 +1058,25 @@ impl AddServerPage {
             .px(size::FORM_PAD_X)
             .py(size::FORM_PAD_Y)
             .children(rows);
+        let saved = mode == Mode::Existing
+            && self
+                .form
+                .read(cx)
+                .folder
+                .as_ref()
+                .is_some_and(|chosen| matches!(chosen.look, Look::Saved(_)));
+        let card = if saved {
+            keyboard_scroll(
+                card,
+                "저장된 설정",
+                radius::CARD,
+                &self.scroll,
+                &self.card_focus,
+                window,
+            )
+        } else {
+            card.into_any_element()
+        };
         div()
             .size_full()
             .min_h_0()
@@ -1107,7 +1164,7 @@ impl Render for AddServerPage {
             .update(cx, |form, cx| form.sync(default.as_deref(), cx));
         self.fill(window, cx);
         match self.model.read(cx).watching().cloned() {
-            Some(job) => progress::view(self, &job, cx),
+            Some(job) => progress::view(self, &job, window, cx),
             None => self.form_view(window, cx),
         }
     }

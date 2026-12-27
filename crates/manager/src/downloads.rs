@@ -85,18 +85,14 @@ pub(crate) fn doing(job: &JobView) -> String {
 
 /// The second line of an entry: what it does, or how it ended.
 fn second_lines(job: &JobView) -> Vec<String> {
-    match &job.state {
+    let mut lines = match &job.state {
         JobState::Active => vec![doing(job)],
         JobState::Done => {
-            let mut lines = vec![if job.server_id.is_some() {
+            let lines = vec![if job.server_id.is_some() {
                 "다 만들었습니다".to_string()
             } else {
                 "받았습니다".to_string()
             }];
-            lines.extend(job.warnings.iter().map(|w| {
-                let notice = explain_warning(w);
-                format!("{} {}", notice.what, notice.fix)
-            }));
             lines
         }
         JobState::Failed(error) => {
@@ -104,7 +100,14 @@ fn second_lines(job: &JobView) -> Vec<String> {
             vec![notice.what, notice.fix]
         }
         JobState::Cancelled => vec![explain(&Error::Cancelled).what],
+    };
+    if !matches!(job.state, JobState::Active) {
+        lines.extend(job.warnings.iter().map(|w| {
+            let notice = explain_warning(w);
+            format!("{} {}", notice.what, notice.fix)
+        }));
     }
+    lines
 }
 
 fn second_line(ix: usize, job: u64, text_: String) -> impl IntoElement {

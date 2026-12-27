@@ -7,8 +7,9 @@ use std::{
 
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, ElementId, IntoElement,
-    Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels, Render, Rgba,
-    Role, Styled as _, TestAppContext, VisualTestContext, Window,
+    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
+    ParentElement as _, Pixels, Point, Render, Rgba, Role, Styled as _, TestAppContext,
+    VisualTestContext, Window,
     base::Root,
     div, px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
@@ -1557,4 +1558,119 @@ fn a_link_is_read_as_one_and_works_with_the_keyboard(cx: &mut TestAppContext) {
     step(cx, window, |window, cx| window.press("tab", cx));
     step(cx, window, |window, cx| window.press("enter", cx));
     assert_eq!(opens.get(), 1);
+}
+
+fn key_down(cx: &mut TestAppContext, window: AnyWindowHandle, key: &'static str, is_held: bool) {
+    VisualTestContext::from_window(window, cx).simulate_event(KeyDownEvent {
+        keystroke: Keystroke::parse(key).unwrap(),
+        is_held,
+        prefer_character_input: false,
+    });
+    step(cx, window, |_, _| ());
+}
+
+fn key_up(cx: &mut TestAppContext, window: AnyWindowHandle, key: &'static str) {
+    VisualTestContext::from_window(window, cx).simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse(key).unwrap(),
+    });
+    step(cx, window, |_, _| ());
+}
+
+fn mouse(cx: &mut TestAppContext, window: AnyWindowHandle, at: Point<Pixels>, down: bool) {
+    let mut visual = VisualTestContext::from_window(window, cx);
+    if down {
+        visual.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+    } else {
+        visual.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+    }
+    step(cx, window, |_, _| ());
+}
+
+/// A page whose button asks for consent, and how often it was given.
+fn consent_page(cx: &mut TestAppContext) -> (AnyWindowHandle, Rc<Cell<usize>>) {
+    let (agreed, agreements) = counter();
+    let window = open(cx, move |_, _| {
+        let agreed = agreed.clone();
+        button("ask", "묻기", BtnStyle::Primary).on_click(move |_, window, cx| {
+            let agreed = agreed.clone();
+            dialog("동의할까요?")
+                .text("약관입니다.")
+                .consent("동의", move |_, _| agreed.set(agreed.get() + 1))
+                .open(window, cx);
+        })
+    });
+    cx.update(|cx| cx.set_reduce_motion(true));
+    (window, agreements)
+}
+
+/// Opens the dialog with the mouse and moves the focus to the consent button.
+fn to_consent(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    step(cx, window, |window, cx| window.click("ask", cx));
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, _| {
+        assert_eq!(window.find_by_label("동의").focused(), Some(true));
+    });
+}
+
+#[gpui_kit::test]
+fn a_key_held_over_the_opening_does_not_consent(cx: &mut TestAppContext) {
+    for key in ["space", "enter"] {
+        let (window, agreements) = consent_page(cx);
+        // Pressed on the page, and still down when the dialog is there.
+        key_down(cx, window, key, false);
+        to_consent(cx, window);
+        cx.executor().advance_clock(motion::ARM * 2);
+        key_down(cx, window, key, true);
+        key_up(cx, window, key);
+        assert_eq!(agreements.get(), 0, "{key}");
+
+        // Pressed on it too early, and let go late.
+        step(cx, window, |window, cx| window.press("escape", cx));
+        to_consent(cx, window);
+        key_down(cx, window, key, false);
+        cx.executor().advance_clock(motion::ARM * 2);
+        key_down(cx, window, key, true);
+        key_up(cx, window, key);
+        assert_eq!(agreements.get(), 0, "{key}");
+
+        // A press of its own, which may repeat before it ends.
+        key_down(cx, window, key, false);
+        key_down(cx, window, key, true);
+        key_up(cx, window, key);
+        assert_eq!(agreements.get(), 1, "{key}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_click_consents_if_it_began_on_the_button_once_it_was_there(cx: &mut TestAppContext) {
+    let (window, agreements) = consent_page(cx);
+    step(cx, window, |window, cx| window.click("ask", cx));
+    let at = step(cx, window, |window, _| {
+        window.find(("dialog-action", 0usize)).bounds().center()
+    });
+
+    // Down too early, up late.
+    mouse(cx, window, at, true);
+    cx.executor().advance_clock(motion::ARM * 2);
+    mouse(cx, window, at, false);
+    assert_eq!(agreements.get(), 0);
+
+    // Down on the page before the dialog is there.
+    step(cx, window, |window, cx| window.press("escape", cx));
+    mouse(cx, window, at, true);
+    step(cx, window, |window, cx| {
+        dialog("동의할까요?")
+            .consent("동의", |_, _| panic!("a click from before is no consent"))
+            .open(window, cx);
+    });
+    cx.executor().advance_clock(motion::ARM * 2);
+    mouse(cx, window, at, false);
+    step(cx, window, |window, cx| window.press("escape", cx));
+
+    // Down and up on it.
+    step(cx, window, |window, cx| window.click("ask", cx));
+    cx.executor().advance_clock(motion::ARM * 2);
+    mouse(cx, window, at, true);
+    mouse(cx, window, at, false);
+    assert_eq!(agreements.get(), 1);
 }

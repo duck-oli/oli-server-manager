@@ -12,7 +12,8 @@ use std::{
 
 use gpui_kit::{Context, EventEmitter, Task};
 use mcsm_core::{
-    import::{Folder, Found, ImportRequest},
+    Error,
+    import::{Folder, Found, ImportRequest, Seen},
     install::InstallRequest,
     model::{ArclightLoader, JavaChoice, LaunchSpec, ServerConfig, ServerKind},
     provider::{Build, default_build},
@@ -162,6 +163,9 @@ pub struct NewServer {
     pub test_versions: bool,
     /// Kept once it was shown, so that a newer list does not move it.
     pub game: Option<String>,
+    /// The list the user chose the version from. One that was only shown goes
+    /// when the list no longer has it; a chosen one stays.
+    chosen_from: Option<ListKey>,
     /// `None` takes the default of the version.
     pub build: Option<String>,
     pub name: String,
@@ -179,6 +183,7 @@ impl Default for NewServer {
             loader: ArclightLoader::Forge,
             test_versions: false,
             game: None,
+            chosen_from: None,
             build: None,
             name: String::new(),
             memory: None,
@@ -192,6 +197,8 @@ impl Default for NewServer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Existing {
     pub dir: PathBuf,
+    /// What tells the folder that was looked into.
+    seen: Seen,
     /// What its files said.
     pub found: Found,
     pub kind: Option<ServerKind>,
@@ -209,7 +216,7 @@ pub struct Existing {
 }
 
 impl Existing {
-    fn new(dir: PathBuf, found: Found) -> Existing {
+    fn new(dir: PathBuf, seen: Seen, found: Found) -> Existing {
         let name = dir
             .file_name()
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
@@ -226,6 +233,7 @@ impl Existing {
             chose_kind: false,
             chose_launch: false,
             dir,
+            seen,
             found,
         }
     }
@@ -258,7 +266,7 @@ pub enum Look {
     Looking,
     Failed(Notice),
     /// The folder keeps what it was added with before.
-    Saved(Box<ServerConfig>),
+    Saved(Box<(Seen, ServerConfig)>),
     Server(Box<Existing>),
 }
 
@@ -268,29 +276,74 @@ pub struct Chosen {
     pub look: Look,
 }
 
-/// What a job was made of.
+/// What a job was made of: the choices as they were when it was asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Record {
+enum Draft {
     New(NewServer),
     Existing(Box<Existing>),
 }
 
+/// What a job was asked to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Request {
+    Install(InstallRequest),
+    Import(ImportRequest),
+}
+
+#[derive(Clone)]
+struct Record {
+    asked: Request,
+    draft: Draft,
+    /// The job has ended, so the same may be asked for again.
+    over: bool,
+}
+
+type ListKey = (ServerKind, Option<ArclightLoader>);
 type BuildKey = (ServerKind, Option<ArclightLoader>, String);
 
 /// A folder was added to the list without a job.
-pub struct Listed(pub String);
+pub struct Listed {
+    pub id: String,
+    /// The user is still where they asked for it.
+    pub show: bool,
+}
+
+/// What a dialog of Windows or a question to a Java answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    Java,
+    Jar,
+    Parent,
+    Folder,
+}
+
+/// Taken when something is asked, to tell whether the answer still belongs to
+/// what is on the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ticket {
+    field: Field,
+    turn: u64,
+    mode: Mode,
+    looked: u64,
+}
 
 pub struct AddForm {
     backend: Rc<dyn Backend>,
     pub mode: Mode,
     pub new: NewServer,
     pub folder: Option<Chosen>,
-    /// How many folders were chosen: only the latest one counts.
+    /// How many folders were looked into: only the latest one counts.
     looked: u64,
+    /// How many times each field was asked or set: see [`Ticket`].
+    turns: [u64; 4],
+    /// The Java whose version is being asked.
+    java_pending: Option<Ticket>,
     /// In MB, once Windows was asked.
     memory_total: Option<u32>,
-    /// The folder that was looked at for new servers, and what it is like.
-    parent_seen: Option<(PathBuf, Option<ParentFolder>)>,
+    /// The folder that was looked at for new servers, by which check, and what
+    /// it is like.
+    parent_seen: Option<(PathBuf, u64, Option<ParentFolder>)>,
+    parent_checks: u64,
     builds_asked: Option<BuildKey>,
     builds_failed: Option<(BuildKey, Notice)>,
     /// A chosen build that the list no longer has.
@@ -300,8 +353,13 @@ pub struct AddForm {
     pub jar_outside: bool,
     /// [서버 만들기] was pressed, so a missing name is said.
     pub tried: bool,
-    pub relisting: bool,
+    /// The folder, by `looked`, that is being listed again.
+    relisting: Option<u64>,
     pub relist_failed: Option<Notice>,
+    /// The folder was another one than was shown, and was looked into anew.
+    pub folder_changed: bool,
+    /// A dialog of Windows did not open.
+    pub picker_error: bool,
     records: HashMap<u64, Record>,
     _catalog: Task<()>,
 }
@@ -333,16 +391,21 @@ impl AddForm {
             new: NewServer::default(),
             folder: None,
             looked: 0,
+            turns: [0; 4],
+            java_pending: None,
             memory_total: None,
             parent_seen: None,
+            parent_checks: 0,
             builds_asked: None,
             builds_failed: None,
             dropped_build: None,
             java_error: None,
             jar_outside: false,
             tried: false,
-            relisting: false,
+            relisting: None,
             relist_failed: None,
+            folder_changed: false,
+            picker_error: false,
             records: HashMap::new(),
             _catalog: catalog,
         }
@@ -489,16 +552,40 @@ impl AddForm {
         )
     }
 
-    /// The Java the chosen version asks for.
+    /// The Java the server is to run with, as far as the screen can tell. For
+    /// a new one it goes by the version of the game, which the core decides for
+    /// itself when it installs. For a folder it is only known for the file and
+    /// version it was found with.
     pub fn java_needed(&self) -> Option<u32> {
-        let found = self.existing().filter(|_| self.mode == Mode::Existing);
-        if let Some(found) = found.map(|existing| &existing.found)
-            && found.game.as_deref() == self.game()
-            && found.java_major.is_some()
-        {
-            return found.java_major;
+        match self.mode {
+            Mode::New => java_for(self.game()?),
+            Mode::Existing => {
+                let existing = self.existing()?;
+                let chosen = existing.launch.and_then(|at| existing.launches.get(at));
+                let found = &existing.found;
+                let same = chosen == found.launch.first() && existing.game == found.game;
+                found.java_major.filter(|_| same)
+            }
         }
-        java_for(self.game()?)
+    }
+
+    /// Whether a chosen Java has not said its version yet.
+    pub fn java_checking(&self) -> bool {
+        self.java_pending
+            .is_some_and(|ticket| ticket.mode == self.mode && self.holds(ticket))
+    }
+
+    /// Whether the chosen version is one the newest list does not have.
+    pub fn version_gone(&self) -> bool {
+        let (Mode::New, Some(game)) = (self.mode, self.new.game.as_ref()) else {
+            return false;
+        };
+        let list = self.backend.versions(self.new.kind, self.loader()).items;
+        !list.is_empty() && !list.iter().any(|v| &v.id == game)
+    }
+
+    pub fn relisting(&self) -> bool {
+        self.relisting == Some(self.looked)
     }
 
     /// What is wrong with the name, if something is.
@@ -515,7 +602,7 @@ impl AddForm {
 
     /// What the folder for new servers is like, once it was looked at.
     pub fn parent_is(&self) -> Option<ParentFolder> {
-        self.parent_seen.as_ref()?.1
+        self.parent_seen.as_ref()?.2
     }
 
     /// Whether the chosen version has nothing that can be installed.
@@ -526,7 +613,10 @@ impl AddForm {
     /// Whether [서버 만들기] can be pressed. A name that will not do is said
     /// when it is.
     pub fn can_make(&self) -> bool {
-        self.game().is_some() && self.memory().is_some() && !self.nothing_to_build()
+        self.game().is_some()
+            && self.memory().is_some()
+            && !self.nothing_to_build()
+            && !self.java_checking()
     }
 
     /// Whether [서버 추가] can be pressed.
@@ -534,35 +624,42 @@ impl AddForm {
         self.existing().is_some_and(Existing::told)
             && self.name_error().is_none()
             && self.memory().is_some()
+            && !self.java_checking()
     }
 
-    /// The new server as chosen. The EULA is not agreed to.
-    pub fn install_request(&self) -> Option<InstallRequest> {
+    /// The new server as the screen shows it, and the choices it was made of.
+    /// The folder is that of the settings, `default`, unless another was
+    /// chosen. The EULA is not agreed to.
+    pub fn install_request(&self, default: Option<&Path>) -> Option<(InstallRequest, NewServer)> {
         if self.mode != Mode::New || !self.can_make() || self.name_error().is_some() {
             return None;
         }
-        Some(InstallRequest {
+        let shown = self.build().map(|build| build.id);
+        let request = InstallRequest {
             name: self.new.name.trim().to_string(),
             kind: self.new.kind,
             loader: self.loader(),
             game: self.new.game.clone()?,
-            build: self.new.build.clone(),
+            // With no build on the screen, the core takes the newest.
+            build: shown.or_else(|| self.new.build.clone()),
             memory_mb: self.memory()?,
             java: self.new.java.choice.clone(),
-            parent_dir: self.new.parent.clone(),
+            parent_dir: self.new.parent.clone().or(default.map(Path::to_path_buf)),
             eula_accepted: false,
-        })
+        };
+        Some((request, self.new.clone()))
     }
 
-    /// The folder as chosen. The EULA is not agreed to.
-    pub fn import_request(&self) -> Option<ImportRequest> {
+    /// The folder as chosen, and the choices it was made of. The EULA is not
+    /// agreed to.
+    pub fn import_request(&self) -> Option<(ImportRequest, Existing)> {
         if self.mode != Mode::Existing || !self.can_add() {
             return None;
         }
         let existing = self.existing()?;
         let found = &existing.found;
         let same = existing.kind == found.kind && existing.game == found.game;
-        Some(ImportRequest {
+        let request = ImportRequest {
             dir: existing.dir.clone(),
             name: existing.name.trim().to_string(),
             kind: existing.kind?,
@@ -573,7 +670,9 @@ impl AddForm {
             java: existing.java.choice.clone(),
             launch: existing.launches.get(existing.launch?)?.clone(),
             eula_accepted: false,
-        })
+            seen: existing.seen.clone(),
+        };
+        Some((request, existing.clone()))
     }
 
     // Keeping up with what is shown
@@ -584,11 +683,16 @@ impl AddForm {
         if self.mode != Mode::New {
             return;
         }
-        let list = self.backend.versions(self.new.kind, self.loader()).items;
+        let key = (self.new.kind, self.loader());
+        let list = self.backend.versions(key.0, key.1).items;
         let kept = self.new.game.as_ref();
-        if !kept.is_some_and(|game| list.iter().any(|v| &v.id == game)) {
+        if kept.is_some_and(|game| list.iter().any(|v| &v.id == game)) {
+            // Chosen, and this list has it too.
+            self.new.chosen_from = self.new.chosen_from.map(|_| key);
+        } else if kept.is_none() || self.new.chosen_from != Some(key) {
             let latest = list.iter().find(|v| v.stable).or_else(|| list.first());
             self.new.game = latest.map(|v| v.id.clone());
+            self.new.chosen_from = None;
             self.new.build = None;
         }
         if let Some(builds) = self.builds()
@@ -600,7 +704,10 @@ impl AddForm {
         self.ask_builds(cx);
         let parent = self.new.parent.as_deref().or(default_parent);
         if let Some(parent) = parent
-            && self.parent_seen.as_ref().is_none_or(|(of, _)| of != parent)
+            && self
+                .parent_seen
+                .as_ref()
+                .is_none_or(|(of, ..)| of != parent)
         {
             self.look_at_parent(parent.to_path_buf(), cx);
         }
@@ -633,12 +740,14 @@ impl AddForm {
 
     fn look_at_parent(&mut self, parent: PathBuf, cx: &mut Context<Self>) {
         let looked = self.backend.check_parent(parent.clone());
-        self.parent_seen = Some((parent.clone(), None));
+        self.parent_checks += 1;
+        let check = self.parent_checks;
+        self.parent_seen = Some((parent, check, None));
         cx.spawn(async move |this, cx| {
             let is = looked.await;
             let _ = this.update(cx, |form, cx| {
-                if let Some((of, seen)) = &mut form.parent_seen
-                    && *of == parent
+                if let Some((_, of, seen)) = &mut form.parent_seen
+                    && *of == check
                 {
                     *seen = Some(is);
                     cx.notify();
@@ -646,6 +755,14 @@ impl AddForm {
             });
         })
         .detach();
+    }
+
+    /// Reads the builds once more, after that did not work.
+    pub fn retry_builds(&mut self, cx: &mut Context<Self>) {
+        self.builds_asked = None;
+        self.builds_failed = None;
+        self.ask_builds(cx);
+        cx.notify();
     }
 
     // What the user does
@@ -693,6 +810,7 @@ impl AddForm {
     pub fn set_game(&mut self, game: String, cx: &mut Context<Self>) {
         match self.mode {
             Mode::New => {
+                self.new.chosen_from = Some((self.new.kind, self.loader()));
                 self.new.game = Some(game);
                 self.new.build = None;
                 self.dropped_build = None;
@@ -754,9 +872,40 @@ impl AddForm {
         cx.notify();
     }
 
+    /// To be taken when something is asked whose answer comes later.
+    pub fn ticket(&mut self, field: Field) -> Ticket {
+        self.turns[field as usize] += 1;
+        self.picker_error = false;
+        Ticket {
+            field,
+            turn: self.turns[field as usize],
+            mode: self.mode,
+            looked: self.looked,
+        }
+    }
+
+    /// Whether nothing else was asked or set since, and a folder's answer is
+    /// still for the same folder.
+    pub fn holds(&self, ticket: Ticket) -> bool {
+        self.turns[ticket.field as usize] == ticket.turn
+            && (ticket.mode == Mode::New || ticket.looked == self.looked)
+    }
+
+    /// What was asked before is not for this field any more.
+    fn settled(&mut self, field: Field) {
+        self.turns[field as usize] += 1;
+    }
+
     pub fn set_java(&mut self, java: Java, cx: &mut Context<Self>) {
+        self.settled(Field::Java);
+        self.java_pending = None;
         self.java_error = None;
-        match self.mode {
+        self.give_java(self.mode, java);
+        cx.notify();
+    }
+
+    fn give_java(&mut self, mode: Mode, java: Java) {
+        match mode {
             Mode::New => self.new.java = java,
             Mode::Existing => {
                 if let Some(existing) = self.existing_mut() {
@@ -764,17 +913,26 @@ impl AddForm {
                 }
             }
         }
-        cx.notify();
     }
 
     /// Takes a `java.exe` of this PC, once it has said its version.
-    pub fn choose_java(&mut self, exe: PathBuf, cx: &mut Context<Self>) {
-        let mode = self.mode;
+    pub fn choose_java(&mut self, exe: PathBuf, ticket: Ticket, cx: &mut Context<Self>) {
+        if !self.holds(ticket) {
+            return;
+        }
         let probed = self.backend.probe_java(exe.clone());
+        self.java_pending = Some(ticket);
+        self.java_error = None;
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let major = probed.await;
             let _ = this.update(cx, |form, cx| {
-                if form.mode != mode {
+                if form.java_pending != Some(ticket) {
+                    return;
+                }
+                form.java_pending = None;
+                cx.notify();
+                if !form.holds(ticket) {
                     return;
                 }
                 match major {
@@ -783,12 +941,11 @@ impl AddForm {
                             choice: JavaChoice::Custom { path: exe },
                             major: Some(major),
                         };
-                        form.set_java(java, cx);
+                        form.give_java(ticket.mode, java);
                     }
                     Err(error) => {
                         tracing::warn!(kind = kind_of(&error), "cannot use the chosen Java");
                         form.java_error = Some(explain(&error));
-                        cx.notify();
                     }
                 }
             });
@@ -799,6 +956,7 @@ impl AddForm {
     /// Where the new server's folder is made. That of the settings, `default`,
     /// is not kept, so that a change of the settings still counts.
     pub fn set_parent(&mut self, parent: PathBuf, default: Option<&Path>, cx: &mut Context<Self>) {
+        self.settled(Field::Parent);
         self.new.parent = Some(parent).filter(|parent| Some(parent.as_path()) != default);
         // Looked at again also if it is the same: it may have changed.
         self.parent_seen = None;
@@ -808,6 +966,10 @@ impl AddForm {
     /// Looks into a folder. One chosen later takes its place.
     pub fn choose_folder(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         self.mode = Mode::Existing;
+        self.look_into(dir, cx);
+    }
+
+    fn look_into(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         self.looked += 1;
         let looked = self.looked;
         let answer = self.backend.inspect_folder(dir.clone());
@@ -817,6 +979,8 @@ impl AddForm {
         });
         self.jar_outside = false;
         self.relist_failed = None;
+        self.folder_changed = false;
+        self.picker_error = false;
         self.java_error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -826,9 +990,9 @@ impl AddForm {
                     return;
                 }
                 let look = match answer {
-                    Ok(Folder::Saved(config)) => Look::Saved(Box::new(config)),
-                    Ok(Folder::Server(found)) => {
-                        Look::Server(Box::new(Existing::new(dir.clone(), found)))
+                    Ok((seen, Folder::Saved(config))) => Look::Saved(Box::new((seen, config))),
+                    Ok((seen, Folder::Server(found))) => {
+                        Look::Server(Box::new(Existing::new(dir.clone(), seen, found)))
                     }
                     Err(error) => {
                         // Never its text, which holds the path.
@@ -844,6 +1008,7 @@ impl AddForm {
     }
 
     pub fn set_launch(&mut self, at: usize, cx: &mut Context<Self>) {
+        self.settled(Field::Jar);
         if let Some(existing) = self.existing_mut() {
             existing.launch = Some(at);
             existing.chose_launch = true;
@@ -873,33 +1038,52 @@ impl AddForm {
         cx.notify();
     }
 
-    /// Lists a folder that keeps what it was added with before.
+    /// Lists a folder that keeps what it was added with before, as it was shown.
     pub fn relist(&mut self, cx: &mut Context<Self>) {
         let Some(chosen) = &self.folder else {
             return;
         };
-        if self.relisting || !matches!(chosen.look, Look::Saved(_)) {
+        let Look::Saved(saved) = &chosen.look else {
+            return;
+        };
+        if self.relisting() {
             return;
         }
-        let dir = chosen.dir.clone();
-        let listed = self.backend.relist(dir.clone());
-        self.relisting = true;
+        let (dir, seen) = (chosen.dir.clone(), saved.0.clone());
+        let looked = self.looked;
+        let listed = self.backend.relist(dir.clone(), seen);
+        self.relisting = Some(looked);
         self.relist_failed = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let listed = listed.await;
             let _ = this.update(cx, |form, cx| {
-                form.relisting = false;
+                if form.relisting == Some(looked) {
+                    form.relisting = None;
+                }
+                // The user may have gone on to another folder.
+                let still = form.looked == looked;
                 match listed {
                     Ok(server) => {
-                        if form.folder.as_ref().is_some_and(|c| c.dir == dir) {
+                        let show = still && form.mode == Mode::Existing;
+                        if still {
                             form.folder = None;
                         }
-                        cx.emit(Listed(server.config.id));
+                        cx.emit(Listed {
+                            id: server.config.id,
+                            show,
+                        });
                     }
                     Err(error) => {
                         tracing::warn!(kind = kind_of(&error), "cannot list a folder again");
-                        form.relist_failed = Some(explain(&error));
+                        let changed =
+                            matches!(error, Error::Changed { .. } | Error::ChangedOnDisk(_));
+                        if still && changed {
+                            form.look_into(dir, cx);
+                            form.folder_changed = true;
+                        } else if still {
+                            form.relist_failed = Some(explain(&error));
+                        }
                     }
                 }
                 cx.notify();
@@ -908,35 +1092,74 @@ impl AddForm {
         .detach();
     }
 
+    /// A dialog of Windows did not open.
+    pub fn picker_failed(&mut self, cx: &mut Context<Self>) {
+        self.picker_error = true;
+        cx.notify();
+    }
+
     // Jobs
 
+    /// The job that does this already, so that one press makes one.
+    fn under_way(&self, asked: &Request) -> Option<u64> {
+        let mut records = self.records.iter();
+        records
+            .find(|(_, record)| !record.over && record.asked == *asked)
+            .map(|(id, _)| *id)
+    }
+
+    fn keep(&mut self, id: u64, asked: Request, draft: Draft) {
+        let record = Record {
+            asked,
+            draft,
+            over: false,
+        };
+        self.records.insert(id, record);
+    }
+
     /// Makes the server, and remembers what it was made of.
-    pub fn install(&mut self, request: InstallRequest, cx: &mut Context<Self>) -> u64 {
+    pub fn install(
+        &mut self,
+        request: InstallRequest,
+        draft: NewServer,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let asked = Request::Install(request.clone());
+        if let Some(id) = self.under_way(&asked) {
+            return id;
+        }
         let id = self.backend.install(request);
-        self.records.insert(id, Record::New(self.new.clone()));
+        self.keep(id, asked, Draft::New(draft));
         self.tried = false;
         cx.notify();
         id
     }
 
     /// Adds the folder, and remembers what it was added with.
-    pub fn add(&mut self, request: ImportRequest, cx: &mut Context<Self>) -> u64 {
-        let existing = self.existing().cloned();
-        let id = self.backend.import(request);
-        if let Some(existing) = existing {
-            self.records
-                .insert(id, Record::Existing(Box::new(existing)));
+    pub fn add(&mut self, request: ImportRequest, draft: Existing, cx: &mut Context<Self>) -> u64 {
+        let asked = Request::Import(request.clone());
+        if let Some(id) = self.under_way(&asked) {
+            return id;
         }
+        let id = self.backend.import(request);
+        self.keep(id, asked, Draft::Existing(Box::new(draft)));
         cx.notify();
         id
+    }
+
+    /// A job has ended, however it did.
+    pub fn ended(&mut self, job: u64) {
+        if let Some(record) = self.records.get_mut(&job) {
+            record.over = true;
+        }
     }
 
     /// A job made its server: what made it is not offered again, unless it was
     /// changed since.
     pub fn made(&mut self, job: u64, cx: &mut Context<Self>) {
-        match self.records.remove(&job) {
-            Some(Record::New(made)) if made == self.new => self.new = NewServer::default(),
-            Some(Record::Existing(added)) if self.existing() == Some(&added) => {
+        match self.records.remove(&job).map(|record| record.draft) {
+            Some(Draft::New(made)) if made == self.new => self.new = NewServer::default(),
+            Some(Draft::Existing(added)) if self.existing() == Some(&added) => {
                 self.folder = None;
             }
             _ => return,
@@ -947,22 +1170,34 @@ impl AddForm {
 
     /// A job was started once more, with what it had.
     pub fn retried(&mut self, job: u64, again: u64) {
-        if let Some(record) = self.records.get(&job).cloned() {
-            self.records.insert(again, record);
+        if let Some(record) = self.records.remove(&job) {
+            self.records.insert(
+                again,
+                Record {
+                    over: false,
+                    ..record
+                },
+            );
         }
+    }
+
+    /// A job is off the list: what it was made of is not needed any more.
+    pub fn forget(&mut self, job: u64) {
+        self.records.remove(&job);
     }
 
     /// The kind of server a job makes or adds.
     pub fn job_kind(&self, job: u64) -> Option<ServerKind> {
-        match self.records.get(&job)? {
-            Record::New(new) => Some(new.kind),
-            Record::Existing(existing) => existing.kind,
+        match &self.records.get(&job)?.draft {
+            Draft::New(new) => Some(new.kind),
+            Draft::Existing(existing) => existing.kind,
         }
     }
 
     /// Whether the job adds a folder that is there.
     pub fn adds_folder(&self, job: u64) -> bool {
-        matches!(self.records.get(&job), Some(Record::Existing(_)))
+        let record = self.records.get(&job);
+        record.is_some_and(|record| matches!(record.draft, Draft::Existing(_)))
     }
 
     pub fn can_restore(&self, job: u64) -> bool {
@@ -971,12 +1206,12 @@ impl AddForm {
 
     /// Fills the page with what a job was made of.
     pub fn restore(&mut self, job: u64, cx: &mut Context<Self>) {
-        match self.records.get(&job).cloned() {
-            Some(Record::New(new)) => {
+        match self.records.get(&job).map(|record| record.draft.clone()) {
+            Some(Draft::New(new)) => {
                 self.mode = Mode::New;
                 self.new = new;
             }
-            Some(Record::Existing(existing)) => {
+            Some(Draft::Existing(existing)) => {
                 self.mode = Mode::Existing;
                 // What is being looked at does not take its place any more.
                 self.looked += 1;
@@ -987,6 +1222,11 @@ impl AddForm {
             }
             None => return,
         }
+        for field in [Field::Java, Field::Jar, Field::Parent, Field::Folder] {
+            self.settled(field);
+        }
+        self.java_pending = None;
+        self.folder_changed = false;
         self.tried = false;
         self.dropped_build = None;
         cx.notify();

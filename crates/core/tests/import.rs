@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use mcsm_core::catalog::Catalog;
 use mcsm_core::http::{Artifact, Fetch, Http};
-use mcsm_core::import::{Folder, Found, ImportRequest, import, inspect};
+use mcsm_core::import::{Folder, Found, ImportRequest, Seen, import, inspect};
 use mcsm_core::install::Progress;
 use mcsm_core::java::JavaStore;
 use mcsm_core::jobs::{JobState, Jobs};
@@ -137,7 +137,7 @@ impl World {
     }
 
     fn inspect(&self, dir: &Path) -> Result<Folder> {
-        inspect(&self.paths, &self.ctx.store, dir)
+        inspect(&self.paths, &self.ctx.store, dir).map(|(_, folder)| folder)
     }
 
     fn found(&self, dir: &Path) -> Found {
@@ -385,7 +385,13 @@ fn request(dir: &Path, launch: LaunchSpec) -> ImportRequest {
         java: JavaChoice::Auto,
         launch,
         eula_accepted: true,
+        seen: seen(dir),
     }
+}
+
+/// The folder at `dir` as it is now, or none at all.
+fn seen(dir: &Path) -> Seen {
+    Seen::of(dir).unwrap_or_else(|_| Seen::stand_in(0))
 }
 
 /// A folder with a Paper jar that can be added as it is.
@@ -517,7 +523,7 @@ async fn forgotten_server_comes_back() {
 
     let saved = world.inspect(&dir).unwrap();
     assert_eq!(saved, Folder::Saved(added.config.clone()));
-    let back = world.ctx.store.relist(&dir).unwrap();
+    let back = world.ctx.store.relist(&dir, &seen(&dir)).unwrap();
 
     assert_eq!(back, added);
     assert_eq!(std::fs::read(dir.join("server.json")).unwrap(), written);
@@ -541,7 +547,7 @@ async fn copied_folder_gets_its_own_id() {
     std::fs::write(copy.join("server.json"), written.to_string()).unwrap();
     let before = std::fs::read(dir.join("server.json")).unwrap();
 
-    let added = world.ctx.store.relist(&copy).unwrap();
+    let added = world.ctx.store.relist(&copy, &seen(&copy)).unwrap();
 
     assert_ne!(added.config.id, original.config.id);
     assert_eq!(added.config.name, original.config.name);
@@ -563,9 +569,9 @@ async fn relist_writes_nothing_when_it_is_refused() {
     std::fs::copy(dir.join("server.json"), inner.join("server.json")).unwrap();
     let before = std::fs::read(inner.join("server.json")).unwrap();
 
-    let nested = world.ctx.store.relist(&inner);
+    let nested = world.ctx.store.relist(&inner, &seen(&inner));
     assert!(matches!(nested, Err(Error::Nested { .. })), "{nested:?}");
-    let again = world.ctx.store.relist(&dir);
+    let again = world.ctx.store.relist(&dir, &seen(&dir));
     assert!(matches!(again, Err(Error::AlreadyListed(_))), "{again:?}");
     assert_eq!(std::fs::read(inner.join("server.json")).unwrap(), before);
 
@@ -573,14 +579,14 @@ async fn relist_writes_nothing_when_it_is_refused() {
     let copy = world.folder("copy", &[]);
     std::fs::copy(dir.join("server.json"), copy.join("server.json")).unwrap();
     let list = world.block_list();
-    assert!(world.ctx.store.relist(&copy).is_err());
+    assert!(world.ctx.store.relist(&copy, &seen(&copy)).is_err());
     std::fs::remove_dir(list).unwrap();
     assert_eq!(std::fs::read(copy.join("server.json")).unwrap(), before);
 
     // A desktop with a `server.json` on it is no server.
     let desktop = world.root().join("home").join("Desktop");
     put(&desktop, &[("server.json", &before)]);
-    let refused = world.ctx.store.relist(&desktop);
+    let refused = world.ctx.store.relist(&desktop, &seen(&desktop));
     assert!(
         matches!(refused, Err(Error::UnsuitableFolder(_))),
         "{refused:?}"
@@ -1622,7 +1628,7 @@ async fn a_share_of_a_listed_folder_is_that_folder() {
             matches!(refused, Err(Error::AlreadyListed(_))),
             "{refused:?}"
         );
-        let refused = world.ctx.store.relist(other);
+        let refused = world.ctx.store.relist(other, &seen(other));
         assert!(
             matches!(refused, Err(Error::AlreadyListed(_))),
             "{refused:?}"
@@ -1703,7 +1709,7 @@ async fn a_saved_config_that_cannot_be_read_is_left_alone() {
         assert!(found.is_err(), "{case}: {found:?}");
         let added = world.import(req).await.0;
         assert!(added.is_err(), "{case}: {added:?}");
-        let relisted = world.ctx.store.relist(&dir);
+        let relisted = world.ctx.store.relist(&dir, &seen(&dir));
         assert!(relisted.is_err(), "{case}: {relisted:?}");
 
         drop(held);
@@ -1761,7 +1767,7 @@ async fn relist_refuses_a_folder_too_long_to_start_in() {
     put(&long, &[("server.json", &saved)]);
 
     // A copy, whose id would be written anew.
-    let copied = world.ctx.store.relist(&long);
+    let copied = world.ctx.store.relist(&long, &seen(&long));
     assert!(matches!(copied, Err(Error::PathTooLong(_))), "{copied:?}");
     // And one that would only be listed.
     world
@@ -1769,7 +1775,7 @@ async fn relist_refuses_a_folder_too_long_to_start_in() {
         .store
         .forget(&world.listed()[0].config.id)
         .unwrap();
-    let listed = world.ctx.store.relist(&long);
+    let listed = world.ctx.store.relist(&long, &seen(&long));
     assert!(matches!(listed, Err(Error::PathTooLong(_))), "{listed:?}");
     assert_eq!(std::fs::read(long.join("server.json")).unwrap(), saved);
     assert_eq!(world.listed(), []);
@@ -1787,7 +1793,7 @@ async fn relist_writes_nothing_it_could_not_read_again() {
     let compact = saved.to_string().into_bytes();
     let copy = world.folder("copy", &[("server.json", &compact)]);
 
-    let refused = world.ctx.store.relist(&copy);
+    let refused = world.ctx.store.relist(&copy, &seen(&copy));
 
     assert!(
         matches!(&refused, Err(Error::Io { source, .. }) if source.kind() == ErrorKind::FileTooLarge),
@@ -1798,7 +1804,7 @@ async fn relist_writes_nothing_it_could_not_read_again() {
     assert_eq!(world.listed(), std::slice::from_ref(&original));
     // As it is, with nothing to write, it can be listed.
     world.ctx.store.forget(&original.config.id).unwrap();
-    world.ctx.store.relist(&copy).unwrap();
+    world.ctx.store.relist(&copy, &seen(&copy)).unwrap();
 }
 
 #[tokio::test]
@@ -1817,4 +1823,103 @@ async fn an_import_writes_nothing_when_its_config_would_be_too_large() {
         added.map(|server| server.config.id)
     );
     assert_eq!(snapshot(&dir), before);
+}
+
+#[tokio::test]
+async fn another_folder_at_the_path_is_not_written_to() {
+    let world = World::new().await;
+    let (dir, mut req) = paper_folder(&world, "a");
+    std::fs::write(dir.join("eula.txt"), "eula=false\n").unwrap();
+    req.seen = inspect(&world.paths, &world.ctx.store, &dir).unwrap().0;
+    // A first try fails, and another folder takes the place of the one the
+    // user was asked about.
+    req.eula_accepted = false;
+    let jobs = world.ctx.jobs.clone();
+    let first = jobs.start_import(world.ctx.clone(), req.clone());
+    until(|| jobs.active() == 0).await;
+    std::fs::rename(&dir, dir.with_file_name("moved")).unwrap();
+    let (again, _) = paper_folder(&world, "a");
+    assert_eq!(again, dir);
+    std::fs::write(dir.join("eula.txt"), "eula=false\n").unwrap();
+    let before = snapshot(&dir);
+
+    req.eula_accepted = true;
+    let (refused, progress) = world.import(req).await;
+    assert!(matches!(refused, Err(Error::Changed { .. })), "{refused:?}");
+    assert!(progress.is_empty(), "nothing is prepared: {progress:?}");
+
+    // Nor when the job is tried again.
+    let retried = jobs.retry(first).unwrap();
+    until(|| jobs.active() == 0).await;
+    let view = jobs.watch().borrow()[1].clone();
+    assert_eq!(view.id, retried);
+    assert!(
+        matches!(&view.state, JobState::Failed(error) if matches!(**error, Error::Changed { .. })),
+        "{view:?}"
+    );
+    assert_eq!(snapshot(&dir), before);
+    assert_eq!(world.listed(), []);
+}
+
+#[tokio::test]
+async fn relist_refuses_what_was_not_shown() {
+    let world = World::new().await;
+    let (dir, req) = paper_folder(&world, "a");
+    let added = world.import(req).await.0.unwrap();
+    world.ctx.store.forget(&added.config.id).unwrap();
+    let file = dir.join("server.json");
+    let written = std::fs::read(&file).unwrap();
+    let shown = inspect(&world.paths, &world.ctx.store, &dir).unwrap().0;
+
+    // The file is another one than was shown.
+    let mut changed: serde_json::Value = serde_json::from_slice(&written).unwrap();
+    changed["name"] = "other".into();
+    std::fs::write(&file, changed.to_string()).unwrap();
+    let refused = world.ctx.store.relist(&dir, &shown);
+    assert!(
+        matches!(refused, Err(Error::ChangedOnDisk(_))),
+        "{refused:?}"
+    );
+
+    // Another folder, with the same file.
+    std::fs::rename(&dir, dir.with_file_name("moved")).unwrap();
+    put(&dir, &[("server.json", &written), ("paper.jar", b"other")]);
+    let refused = world.ctx.store.relist(&dir, &shown);
+    assert!(matches!(refused, Err(Error::Changed { .. })), "{refused:?}");
+    assert_eq!(world.listed(), []);
+    assert_eq!(std::fs::read(&file).unwrap(), written);
+
+    let shown = inspect(&world.paths, &world.ctx.store, &dir).unwrap().0;
+    world.ctx.store.relist(&dir, &shown).unwrap();
+}
+
+#[tokio::test]
+async fn the_eula_of_a_listed_server_is_accepted_when_asked_for() {
+    let world = World::new().await;
+    let (dir, req) = paper_folder(&world, "a");
+    let id = world.import(req).await.0.unwrap().config.id;
+    let eula = dir.join("eula.txt");
+    let accepted = |before: Option<&str>| {
+        match before {
+            Some(text) => std::fs::write(&eula, text).unwrap(),
+            None => std::fs::remove_file(&eula).unwrap(),
+        }
+        world.ctx.store.accept_eula(&id).unwrap();
+        std::fs::read_to_string(&eula).unwrap()
+    };
+
+    // What else is in the file stays.
+    assert_eq!(
+        accepted(Some("#mine\neula=false\nother=1\n")),
+        "#mine\neula=true\nother=1\n"
+    );
+    assert_eq!(accepted(None), "eula=true\n");
+    // One that says so already is left as it is.
+    assert_eq!(accepted(Some("eula=TRUE\n")), "eula=TRUE\n");
+
+    let unknown = world.ctx.store.accept_eula("none");
+    assert!(
+        matches!(unknown, Err(Error::UnknownServer(_))),
+        "{unknown:?}"
+    );
 }

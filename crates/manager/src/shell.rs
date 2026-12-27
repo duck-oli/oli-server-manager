@@ -24,6 +24,7 @@ use mcsm_ui::{
 use crate::{
     app::{AppModel, Content, Page, Question, ServerItem},
     downloads,
+    eula::eula_dialog,
     pages::Pages,
     win,
 };
@@ -200,6 +201,19 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> DialogId {
+        let shell = cx.entity().downgrade();
+        let answer = {
+            let model = self.model.clone();
+            move |yes: bool, cx: &mut gpui_kit::App| {
+                // The dialog closes itself.
+                let _ = shell.update(cx, |shell, _| {
+                    if shell.asked.as_ref().is_some_and(|(of, _)| *of == number) {
+                        shell.asked = None;
+                    }
+                });
+                model.update(cx, |model, cx| model.answer(number, yes, cx));
+            }
+        };
         let model = self.model.read(cx);
         let names = |ids: &mut dyn Iterator<Item = &str>| {
             ids.map(|id| model.name_of(id))
@@ -283,21 +297,16 @@ impl Shell {
                 "닫기",
                 None,
             ),
-        };
-
-        let shell = cx.entity().downgrade();
-        let answer = {
-            let model = self.model.clone();
-            move |yes: bool, cx: &mut gpui_kit::App| {
-                // The dialog closes itself.
-                let _ = shell.update(cx, |shell, _| {
-                    if shell.asked.as_ref().is_some_and(|(of, _)| *of == number) {
-                        shell.asked = None;
-                    }
-                });
-                model.update(cx, |model, cx| model.answer(number, yes, cx));
+            // With the dialog of its own, whose yes only a press gives.
+            Question::Eula { .. } => {
+                let refused = answer.clone();
+                return eula_dialog()
+                    .on_cancel(move |_, cx| refused(false, cx))
+                    .consent("동의하고 켜기", move |_, cx| answer(true, cx))
+                    .open(window, cx);
             }
         };
+
         let mut asking = dialog(title)
             .body(move |_, _| {
                 div()

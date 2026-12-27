@@ -185,6 +185,13 @@ pub enum Question {
     Overdue(Vec<Stuck>),
     /// Yes starts the server in spite of too little memory.
     LowMemory { id: String, notices: Vec<Notice> },
+    /// Yes agrees to the Minecraft EULA for this server and starts it. Only
+    /// the user can say it.
+    Eula {
+        id: String,
+        /// Too little memory was accepted for this start.
+        ignore_low_memory: bool,
+    },
     /// Yes cancels the downloads and quits.
     CancelDownloads,
     /// Servers of an earlier run that still run. Yes ends them.
@@ -279,7 +286,7 @@ impl AppModel {
             cx.subscribe(
                 &add,
                 |model: &mut AppModel, _, listed: &FolderListed, cx| {
-                    model.folder_listed(&listed.0, cx);
+                    model.folder_listed(&listed.id, listed.show, cx);
                 },
             )
             .detach();
@@ -476,9 +483,14 @@ impl AppModel {
 
     /// The jobs whose server is not in the list yet.
     pub fn making(&self) -> impl Iterator<Item = &JobView> {
-        self.downloads().filter(|job| match job.state {
+        let listed = |server: &String| self.servers.iter().any(|item| item.id == *server);
+        self.downloads().filter(move |job| match job.state {
             JobState::Active => true,
-            JobState::Done => job.server_id.is_some() && !self.arrived.contains(&job.id),
+            // A list read for another reason may have the server already.
+            JobState::Done => {
+                job.server_id.as_ref().is_some_and(|server| !listed(server))
+                    && !self.arrived.contains(&job.id)
+            }
             JobState::Failed(_) | JobState::Cancelled => false,
         })
     }
@@ -535,9 +547,9 @@ impl AppModel {
     }
 
     /// A folder was listed again. It is shown if the user is still there.
-    fn folder_listed(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn folder_listed(&mut self, id: &str, show: bool, cx: &mut Context<Self>) {
         self.reload(cx);
-        if self.page == Page::AddServer && self.watching.is_none() {
+        if show && self.page == Page::AddServer && self.watching.is_none() {
             self.select(id, cx);
         }
     }
@@ -571,7 +583,7 @@ impl AppModel {
         }
         tracing::info!(server = %id, ignore_low_memory, "start asked");
         let started = self.backend.start(id, ignore_low_memory);
-        self.follow_start(id, started, cx);
+        self.follow_start(id, ignore_low_memory, started, cx);
     }
 
     pub fn restart(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -580,7 +592,7 @@ impl AppModel {
         }
         tracing::info!(server = %id, "restart asked");
         let started = self.backend.restart(id);
-        self.follow_start(id, started, cx);
+        self.follow_start(id, false, started, cx);
     }
 
     pub fn stop(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -594,15 +606,17 @@ impl AppModel {
     }
 
     pub fn retry_job(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.quitting() {
+        // Once: the failed job stays retryable in the core.
+        if self.quitting() || self.retried.contains(&id) {
             return;
         }
+        let Some(again) = self.backend.retry_job(id) else {
+            return;
+        };
         self.retried.insert(id);
-        if let Some(again) = self.backend.retry_job(id) {
-            self.add.update(cx, |form, _| form.retried(id, again));
-            if self.watching == Some(id) {
-                self.watching = Some(again);
-            }
+        self.add.update(cx, |form, _| form.retried(id, again));
+        if self.watching == Some(id) {
+            self.watching = Some(again);
         }
         cx.notify();
     }
@@ -650,6 +664,14 @@ impl AppModel {
             Question::LowMemory { id, .. } => {
                 if yes {
                     self.start(&id, true, cx);
+                }
+            }
+            Question::Eula {
+                id,
+                ignore_low_memory,
+            } => {
+                if yes {
+                    self.start_agreeing(&id, ignore_low_memory, cx);
                 }
             }
             Question::CancelDownloads => {
@@ -1237,7 +1259,21 @@ impl AppModel {
             })
             .map(|job| job.id)
             .collect();
+        // What was kept about a job goes with it from the list.
+        for gone in &self.jobs {
+            if !jobs.iter().any(|job| job.id == gone.id) {
+                self.add.update(cx, |form, _| form.forget(gone.id));
+                self.seen.remove(&gone.id);
+                self.retried.remove(&gone.id);
+                self.arrived.remove(&gone.id);
+            }
+        }
         self.jobs = jobs;
+        for job in &self.jobs {
+            if !matches!(job.state, JobState::Active) {
+                self.add.update(cx, |form, _| form.ended(job.id));
+            }
+        }
         for job in &made {
             self.add.update(cx, |form, cx| form.made(*job, cx));
         }
@@ -1276,9 +1312,20 @@ impl AppModel {
 
     // Starting
 
+    /// Writes the user's yes to the EULA for this server and starts it.
+    fn start_agreeing(&mut self, id: &str, ignore_low_memory: bool, cx: &mut Context<Self>) {
+        if self.quitting() {
+            return;
+        }
+        tracing::info!(server = %id, "the user accepts the EULA and starts");
+        let started = self.backend.start_agreeing(id, ignore_low_memory);
+        self.follow_start(id, ignore_low_memory, started, cx);
+    }
+
     fn follow_start(
         &mut self,
         id: &str,
+        ignore_low_memory: bool,
         started: crate::backend::Fut<Result<(), StartError>>,
         cx: &mut Context<Self>,
     ) {
@@ -1288,12 +1335,20 @@ impl AppModel {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = started.await;
-            let _ = this.update(cx, |model, cx| model.started(&id, result, cx));
+            let _ = this.update(cx, |model, cx| {
+                model.started(&id, ignore_low_memory, result, cx);
+            });
         })
         .detach();
     }
 
-    fn started(&mut self, id: &str, result: Result<(), StartError>, cx: &mut Context<Self>) {
+    fn started(
+        &mut self,
+        id: &str,
+        ignore_low_memory: bool,
+        result: Result<(), StartError>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(count) = self.starting.get_mut(id) {
             *count -= 1;
             if *count == 0 {
@@ -1309,7 +1364,26 @@ impl AppModel {
                 let low_memory = matches!(&error, StartError::Problems(problems)
                     if !problems.is_empty()
                         && problems.iter().all(|p| matches!(p, Problem::LowMemory { .. })));
-                if low_memory {
+                // Asked about only when nothing else has to be done first.
+                let eula = matches!(&error, StartError::Problems(problems)
+                if problems.contains(&Problem::EulaNotAccepted)
+                    && problems.iter().all(|p| {
+                        matches!(p, Problem::EulaNotAccepted | Problem::LowMemory { .. })
+                    }));
+                if eula {
+                    let asked = self.questions.iter().any(|(_, question)| {
+                        matches!(question, Question::Eula { id: of, .. } if of == id)
+                    });
+                    if !asked {
+                        self.ask(
+                            Question::Eula {
+                                id: id.to_string(),
+                                ignore_low_memory,
+                            },
+                            cx,
+                        );
+                    }
+                } else if low_memory {
                     let notices = explain_start(&error);
                     self.ask(
                         Question::LowMemory {

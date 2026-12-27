@@ -2,7 +2,7 @@
 
 use gpui_kit::{
     AnyElement, Context, Div, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
 };
 use mcsm_core::{
     Error,
@@ -11,7 +11,7 @@ use mcsm_core::{
     model::ServerKind,
 };
 use mcsm_ui::{
-    BtnStyle, button, card, progress_bar,
+    BtnStyle, button, card, keyboard_scroll, progress_bar,
     tokens::{StyledText as _, color, radius, size, text},
 };
 
@@ -109,9 +109,19 @@ pub(super) fn failed_note(page: &AddServerPage, cx: &mut Context<AddServerPage>)
     )
 }
 
+/// What has to be said of a job beside how it ended.
+fn warnings(job: &JobView) -> impl Iterator<Item = Div> {
+    job.warnings.iter().enumerate().map(|(ix, warning)| {
+        let notice = explain_warning(warning);
+        let said = format!("{} {}", notice.what, notice.fix);
+        value(format!("job-warning-{ix}"), said).text_color(color::WAIT)
+    })
+}
+
 pub(super) fn view(
     page: &mut AddServerPage,
     job: &JobView,
+    window: &mut Window,
     cx: &mut Context<AddServerPage>,
 ) -> AnyElement {
     let form = page.form.read(cx);
@@ -168,11 +178,7 @@ pub(super) fn view(
             );
         }
         JobState::Done => {
-            body = body.children(job.warnings.iter().enumerate().map(|(ix, warning)| {
-                let notice = explain_warning(warning);
-                let said = format!("{} {}", notice.what, notice.fix);
-                value(format!("job-warning-{ix}"), said).text_color(color::WAIT)
-            }));
+            body = body.children(warnings(job));
             if let Some(server) = job.server_id.clone() {
                 let model = page.model.clone();
                 actions = actions.child(
@@ -188,6 +194,7 @@ pub(super) fn view(
             }
         }
         JobState::Failed(_) | JobState::Cancelled => {
+            body = body.children(warnings(job));
             if let JobState::Failed(error) = &job.state {
                 let notice = explain(error);
                 body = body
@@ -223,9 +230,8 @@ pub(super) fn view(
         }
     }
 
-    // Only copied out of a list that is never held for long.
-    let output = page.model.read(cx).backend().job_output(job.id);
-    if !output.is_empty() {
+    // Adding a folder runs no installer.
+    if !adds {
         let open = page.output_open;
         let shown = cx.entity();
         let label = if open {
@@ -247,31 +253,44 @@ pub(super) fn view(
             ),
         );
         if open {
+            // Only while it is shown, and on this thread: the lock is short.
+            let output = page.model.read(cx).backend().job_output(job.id);
             // A new line brings the box to its end.
             if page.output_last.as_ref() != output.last() {
                 page.output_last = output.last().cloned();
                 page.output_scroll.scroll_to_bottom();
             }
             let first = output.len().saturating_sub(OUTPUT_LINES);
-            body = body.child(
-                div()
-                    .id("job-lines")
-                    .test_support()
-                    .max_h(size::OUTPUT_LINES)
-                    .overflow_y_scroll()
-                    .track_scroll(&page.output_scroll)
-                    .flex()
-                    .flex_col()
-                    .p(size::FIELD_PAD)
-                    .rounded(radius::CONTROL)
-                    .bg(color::MAIN)
-                    .text(text::CONSOLE)
-                    .text_color(color::DIM)
-                    .children(output[first..].iter().enumerate().map(|(ix, text_)| {
-                        let id = SharedString::from(format!("job-line-{ix}"));
-                        div().flex_none().child(line(id, plain_line(text_)))
-                    })),
-            );
+            let lines = div()
+                .id("job-lines")
+                .test_support()
+                .max_h(size::OUTPUT_LINES)
+                .overflow_y_scroll()
+                .track_scroll(&page.output_scroll)
+                .flex()
+                .flex_col()
+                .p(size::FIELD_PAD)
+                .rounded(radius::CONTROL)
+                .bg(color::MAIN)
+                .text(text::CONSOLE)
+                .text_color(color::DIM)
+                .children(
+                    output
+                        .is_empty()
+                        .then(|| div().child(line("job-no-lines", "아직 설치 기록이 없습니다"))),
+                )
+                .children(output[first..].iter().enumerate().map(|(ix, text_)| {
+                    let id = SharedString::from(format!("job-line-{ix}"));
+                    div().flex_none().child(line(id, plain_line(text_)))
+                }));
+            body = body.child(keyboard_scroll(
+                lines,
+                "설치 기록",
+                radius::CONTROL,
+                &page.output_scroll,
+                &page.output_focus,
+                window,
+            ));
         }
     }
 

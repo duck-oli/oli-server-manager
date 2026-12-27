@@ -1855,7 +1855,10 @@ async fn a_folder_whose_server_still_runs_is_not_adopted() {
     let before = std::fs::read(dir.join("server.json")).unwrap();
 
     // Listing it again goes through `adopt`.
-    let refused = world.ctx.store.relist(&dir);
+    let refused = world
+        .ctx
+        .store
+        .relist(&dir, &mcsm_core::import::Seen::of(&dir).unwrap());
     assert!(
         matches!(refused, Err(Error::AlreadyRunning(_))),
         "{refused:?}"
@@ -1880,6 +1883,7 @@ async fn a_folder_whose_server_still_runs_is_not_adopted() {
             file: "server.jar".to_string(),
         },
         eula_accepted: true,
+        seen: mcsm_core::import::Seen::of(&dir).unwrap(),
     };
     let (tx, mut progress) = tokio::sync::mpsc::unbounded_channel();
     let added = import(&world.ctx, req, tx, CancellationToken::new()).await;
@@ -1893,7 +1897,11 @@ async fn a_folder_whose_server_still_runs_is_not_adopted() {
     let copy = world.paths.servers.join("copy");
     std::fs::create_dir(&copy).unwrap();
     std::fs::write(copy.join("server.json"), &before).unwrap();
-    let copied = world.ctx.store.relist(&copy).unwrap();
+    let copied = world
+        .ctx
+        .store
+        .relist(&copy, &mcsm_core::import::Seen::of(&copy).unwrap())
+        .unwrap();
     assert_ne!(copied.config.id, "a");
 
     std::fs::write(dir.join("end-of-test"), "").unwrap();
@@ -1902,7 +1910,16 @@ async fn a_folder_whose_server_still_runs_is_not_adopted() {
         matches!(state, RunState::Stopped | RunState::Crashed { .. })
     })
     .await;
-    assert_eq!(world.ctx.store.relist(&dir).unwrap().config.id, "a");
+    assert_eq!(
+        world
+            .ctx
+            .store
+            .relist(&dir, &mcsm_core::import::Seen::of(&dir).unwrap())
+            .unwrap()
+            .config
+            .id,
+        "a"
+    );
 }
 
 #[tokio::test]

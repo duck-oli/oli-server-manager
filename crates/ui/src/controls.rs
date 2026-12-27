@@ -10,7 +10,7 @@ use gpui_kit::{
         TestTextExt as _, Transition, transition,
     },
     component::tooltip::Tooltip,
-    div,
+    div, point,
     prelude::FluentBuilder as _,
     relative,
 };
@@ -1272,6 +1272,59 @@ impl RenderOnce for Link {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
             })
     }
+}
+
+// What is only read
+
+/// Makes `region`, which scrolls by `handle`, a stop of the keyboard: with the
+/// focus on it the arrows, Page Up, Page Down, Home and End scroll it. For what
+/// has nothing in it that could take the focus to the rest of it.
+pub fn keyboard_scroll<E>(
+    region: E,
+    name: impl Into<SharedString>,
+    corner: Pixels,
+    handle: &ScrollHandle,
+    focus: &FocusHandle,
+    window: &mut Window,
+) -> AnyElement
+where
+    E: StatefulInteractiveElement + IntoElement + 'static,
+{
+    let focus = focus.clone().tab_stop(true);
+    let (handle, at_it) = (handle.clone(), focus.clone());
+    let region = region
+        .role(Role::Group)
+        .aria_label(name.into())
+        .track_focus(&focus)
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            if !at_it.is_focused(window) || event.keystroke.modifiers.modified() {
+                return;
+            }
+            let page = handle.bounds().size.height;
+            let at = handle.offset();
+            // Down is below zero.
+            let end = -handle.max_offset().y;
+            let to = match event.keystroke.key.as_str() {
+                "up" => at.y + size::SCROLL_STEP,
+                "down" => at.y - size::SCROLL_STEP,
+                "pageup" => at.y + page,
+                "pagedown" => at.y - page,
+                "home" => Pixels::ZERO,
+                "end" => end,
+                _ => return,
+            };
+            cx.stop_propagation();
+            handle.set_offset(point(at.x, to.max(end).min(Pixels::ZERO)));
+            window.refresh();
+        });
+    div()
+        .relative()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(region)
+        .children(focus_mark(&focus, corner, window))
+        .into_any_element()
 }
 
 // Small parts

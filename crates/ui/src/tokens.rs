@@ -292,6 +292,8 @@ pub mod size {
     pub const TOOLTIP_PAD_Y: Pixels = px(4.);
 
     /// A choice among many that wrap onto more lines.
+    /// How far one press of an arrow scrolls.
+    pub const SCROLL_STEP: Pixels = px(40.);
     pub const CHOICE_CHIP: Pixels = px(32.);
     pub const CHOICE_CHIP_PAD: Pixels = px(11.);
     pub const CHOICE_CHIP_GAP: Pixels = px(6.);

@@ -42,6 +42,68 @@ pub enum Folder {
     Server(Found),
 }
 
+/// A folder as it was looked at: which folder it was, and what its `server.json`
+/// said. What is written there on the strength of that is refused once either is
+/// another one. It means something to the core only.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Seen {
+    folder: Identity,
+    config: Option<Vec<u8>>,
+}
+
+impl Seen {
+    /// The folder at `dir` as it is now.
+    pub fn of(dir: &Path) -> Result<Seen> {
+        let dir = folder(dir)?;
+        Ok(Seen {
+            folder: identity(&dir)?,
+            config: read_config(&dir).ok().flatten(),
+        })
+    }
+
+    /// One that no folder is, for a stand-in that has none.
+    pub fn stand_in(number: u64) -> Seen {
+        Seen {
+            folder: (u32::MAX, number, u64::MAX),
+            config: None,
+        }
+    }
+
+    /// Fails if another folder is at `dir`, a resolved path, by now.
+    pub(crate) fn same_folder(&self, dir: &Path) -> Result<()> {
+        if identity(dir)? == self.folder {
+            return Ok(());
+        }
+        let name = dir.file_name().unwrap_or_default();
+        Err(Error::Changed {
+            name: name.to_string_lossy().into_owned(),
+        })
+    }
+
+    /// Fails unless the folder is the same and its `server.json` holds `bytes`,
+    /// which are what was seen or what was made of it since.
+    pub(crate) fn same_with(&self, dir: &Path, bytes: &[u8]) -> Result<()> {
+        self.same_folder(dir)?;
+        if read_config(dir)?.as_deref() == Some(bytes) {
+            Ok(())
+        } else {
+            Err(Error::ChangedOnDisk(dir.join(SERVER_FILE)))
+        }
+    }
+
+    /// Whether `bytes` are the `server.json` that was seen.
+    pub(crate) fn showed(&self, bytes: &[u8]) -> bool {
+        self.config.as_deref() == Some(bytes)
+    }
+}
+
+/// Neither is for a log: the file can name folders of the user.
+impl std::fmt::Debug for Seen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Seen(..)")
+    }
+}
+
 /// What could be told of a server from its files. What could not is for the user
 /// to say.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,18 +135,28 @@ pub struct ImportRequest {
     /// Whether the user ticked the EULA themselves. Only asked for when the
     /// folder's `eula.txt` does not say `true`.
     pub eula_accepted: bool,
+    /// What `inspect` gave for the folder: the one that is written to has to be
+    /// the one the user was asked about.
+    pub seen: Seen,
 }
 
 /// Looks into a folder that could be added. Reads only, runs nothing, writes
 /// nothing and asks no one.
-pub fn inspect(paths: &Paths, store: &Store, dir: &Path) -> Result<Folder> {
+pub fn inspect(paths: &Paths, store: &Store, dir: &Path) -> Result<(Seen, Folder)> {
     let dir = folder(dir)?;
+    // Before anything of it is read: one that takes its place meanwhile is then
+    // not taken for it.
+    let mut seen = Seen {
+        folder: identity(&dir)?,
+        config: None,
+    };
     check_suitable(paths, &store.settings().servers_dir, &dir)?;
     store.check_folder(&dir)?;
     // One that cannot be looked into is not one without a server.
     std::fs::read_dir(&dir).map_err(|source| failed(&dir, source))?;
-    if let Saved::Ours(config) = saved(&dir)? {
-        return Ok(Folder::Saved(*config));
+    if let Saved::Ours(config, bytes) = saved(&dir)? {
+        seen.config = Some(bytes);
+        return Ok((seen, Folder::Saved(*config)));
     }
     let budget = detect::Budget::default();
     let found = detect::scan(&dir, &budget);
@@ -93,7 +165,7 @@ pub fn inspect(paths: &Paths, store: &Store, dir: &Path) -> Result<Folder> {
     }
     let first = found.first();
     let game = first.and_then(|first| first.game.clone());
-    Ok(Folder::Server(Found {
+    let found = Folder::Server(Found {
         kind: first.and_then(|first| first.kind),
         loader: first.and_then(|first| first.loader),
         java_major: detect::java_of(&dir, &found, first, game.as_deref(), &budget),
@@ -105,7 +177,8 @@ pub fn inspect(paths: &Paths, store: &Store, dir: &Path) -> Result<Folder> {
             .into_iter()
             .map(|candidate| candidate.launch)
             .collect(),
-    }))
+    });
+    Ok((seen, found))
 }
 
 /// Adds the server in a folder to the list, where it is. Failing or being
@@ -148,8 +221,6 @@ struct Import<'a> {
 /// What there is once all that can be had before anything is written.
 struct Ready {
     dir: PathBuf,
-    /// Which folder was at `dir`.
-    folder: Identity,
     java_major: u32,
     /// The file against the hole in Log4j, if the folder lacks it.
     log4j: Option<(String, Vec<u8>)>,
@@ -173,7 +244,8 @@ impl Import<'_> {
     /// folder is written.
     async fn prepare(&self, fix: Option<Log4jFix>) -> Result<Ready> {
         let dir = folder(&self.req.dir)?;
-        let folder = identity(&dir)?;
+        // Nothing is prepared for another folder than the user was asked about.
+        self.req.seen.same_folder(&dir)?;
         let (launch, _) = self.check(&dir)?;
         if !Eula::of(&dir)?.accepted() && !self.req.eula_accepted {
             return Err(Error::EulaNotAccepted);
@@ -192,7 +264,6 @@ impl Import<'_> {
         };
         Ok(Ready {
             dir,
-            folder,
             java_major,
             log4j,
         })
@@ -211,7 +282,7 @@ impl Import<'_> {
         }
         let broken = match saved(dir)? {
             // That one is listed with `Store::relist`.
-            Saved::Ours(_) => return Err(Error::ConfigExists(dir.to_path_buf())),
+            Saved::Ours(..) => return Err(Error::ConfigExists(dir.to_path_buf())),
             Saved::Broken(bytes) => Some(bytes),
             Saved::None => None,
         };
@@ -307,7 +378,6 @@ impl Import<'_> {
     fn write(&self, ready: Ready) -> Result<Server> {
         let Ready {
             dir,
-            folder,
             java_major,
             log4j,
         } = ready;
@@ -316,6 +386,7 @@ impl Import<'_> {
         let _listing = store.listing();
         self.wanted()?;
         // Java and the network took a while: all is looked at again.
+        self.req.seen.same_folder(&dir)?;
         let (launch, broken) = self.check(&dir)?;
         let eula = Eula::of(&dir)?;
         // Only the user's own yes is ever written.
@@ -350,7 +421,7 @@ impl Import<'_> {
             broken,
             config: config_bytes(&dir.join(SERVER_FILE), &config)?,
         };
-        let changes = write_into(&dir, folder, writes)?;
+        let changes = write_into(&dir, &self.req.seen, writes)?;
         let server = store.adopt_unless(&dir, || self.wanted())?;
         changes.keep();
         Ok(server)
@@ -373,31 +444,33 @@ struct Writes {
     config: Vec<u8>,
 }
 
-/// Writes into `dir`, unless it is no longer `folder`. Nothing in the folder
-/// is read between the identity check and the first write.
-fn write_into(dir: &Path, folder: Identity, writes: Writes) -> Result<Changes> {
-    if identity(dir)? != folder {
-        let name = dir.file_name().unwrap_or_default();
-        return Err(Error::Changed {
-            name: name.to_string_lossy().into_owned(),
-        });
-    }
+/// Writes into `dir`, unless it is no longer the folder that was seen. Nothing
+/// in the folder is read between the identity check and the first write.
+fn write_into(dir: &Path, seen: &Seen, writes: Writes) -> Result<Changes> {
+    seen.same_folder(dir)?;
     let mut changes = Changes::default();
     if let Some((name, bytes)) = writes.log4j {
         changes.create(dir.join(name), bytes)?;
     }
-    match writes.eula {
-        Some(EulaWrite::Create(bytes)) => changes.create(dir.join(EULA_FILE), bytes)?,
-        Some(EulaWrite::Replace { before, after }) => {
-            changes.replace(dir.join(EULA_FILE), before, after)?;
-        }
-        None => {}
+    if let Some(eula) = writes.eula {
+        changes.eula(dir, eula)?;
     }
     if let Some(before) = writes.broken {
         changes.set_aside(dir, &before)?;
     }
     changes.create(dir.join(SERVER_FILE), writes.config)?;
     Ok(changes)
+}
+
+/// Makes the `eula.txt` in `dir` say yes, and keeps what else is in it. Only for
+/// the user's own yes.
+pub(crate) fn write_yes(dir: &Path) -> Result<()> {
+    let mut changes = Changes::default();
+    if let Some(eula) = Eula::of(dir)?.into_yes() {
+        changes.eula(dir, eula)?;
+    }
+    changes.keep();
+    Ok(())
 }
 
 /// The resolved path of a folder that was chosen.
@@ -473,7 +546,7 @@ thread_local! {
 /// What the `server.json` of a folder is.
 enum Saved {
     None,
-    Ours(Box<ServerConfig>),
+    Ours(Box<ServerConfig>, Vec<u8>),
     /// Read whole, and not one of ours.
     Broken(Vec<u8>),
 }
@@ -481,8 +554,10 @@ enum Saved {
 fn saved(dir: &Path) -> Result<Saved> {
     Ok(match read_config(dir)? {
         None => Saved::None,
-        Some(bytes) => serde_json::from_slice(&bytes)
-            .map_or(Saved::Broken(bytes), |config| Saved::Ours(Box::new(config))),
+        Some(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(config) => Saved::Ours(Box::new(config), bytes),
+            Err(_) => Saved::Broken(bytes),
+        },
     })
 }
 
@@ -638,6 +713,15 @@ enum Change {
 struct Changes(Vec<Change>);
 
 impl Changes {
+    fn eula(&mut self, dir: &Path, eula: EulaWrite) -> Result<()> {
+        match eula {
+            EulaWrite::Create(bytes) => self.create(dir.join(EULA_FILE), bytes),
+            EulaWrite::Replace { before, after } => {
+                self.replace(dir.join(EULA_FILE), before, after)
+            }
+        }
+    }
+
     /// Makes a file where nothing is.
     fn create(&mut self, file: PathBuf, bytes: Vec<u8>) -> Result<()> {
         let temp = stage(&file, &bytes)?;
@@ -803,6 +887,7 @@ mod tests {
                 file: launch.to_string(),
             },
             eula_accepted: true,
+            seen: Seen::of(dir).unwrap_or_else(|_| Seen::stand_in(0)),
         }
     }
 
@@ -1015,7 +1100,7 @@ mod tests {
                         settings_ready: false,
                     };
                     crate::store::write_config(&dir, &saved).unwrap();
-                    tools.store.relist(&dir).unwrap();
+                    tools.store.relist(&dir, &Seen::of(&dir).unwrap()).unwrap();
                 }
                 "gone" => std::fs::remove_file(dir.join("bin").join("server.jar")).unwrap(),
                 "linked" => {
@@ -1274,7 +1359,7 @@ mod tests {
 
         std::thread::scope(|scope| {
             let held = tools.store.listing();
-            let relisting = scope.spawn(|| tools.store.relist(&dir));
+            let relisting = scope.spawn(|| tools.store.relist(&dir, &Seen::of(&dir).unwrap()));
             std::thread::sleep(Duration::from_millis(200));
             blocked(relisting.is_finished());
             drop(held);
