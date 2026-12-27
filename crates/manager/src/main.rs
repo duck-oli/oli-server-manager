@@ -25,6 +25,8 @@
 //! dialog, time dialog, and step menu.
 //! `--demo backup`, `--demo backup-manual`, `--demo backup-running`,
 //! `--demo backup-empty`, and `--demo backup-restore` show the backup page states.
+//! `--demo total` shows the limit of all backups in the app's settings, and
+//! `--demo total-question` what is asked before a limit that deletes some.
 //! `--setup` and `--remove-data` are for the installer, see `installer.rs`.
 //!
 //! `--tray` is how Windows starts the app if the user wants that: without a window,
@@ -192,6 +194,8 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "backup" | "backup-manual" | "backup-restore" => DemoBackend::mockup(),
         "backup-running" => DemoBackend::running_backup_mockup(),
         "backup-empty" => DemoBackend::empty_backup_mockup(),
+        "total" => DemoBackend::total_mockup(),
+        "total-question" => DemoBackend::total_question_mockup(),
         _ => DemoBackend::mockup(),
     };
     let adding = matches!(
@@ -199,7 +203,8 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "add" | "installing" | "failed" | "folder" | "saved"
     );
     let folder = matches!(variant, "folder" | "saved");
-    let settings = matches!(variant, "update" | "places" | "moving");
+    let total = matches!(variant, "total" | "total-question");
+    let settings = total || matches!(variant, "update" | "places" | "moving");
     let schedule_demo = match variant {
         "schedule-open" => Some(ScheduleDemo::Open),
         "schedule-add" => Some(ScheduleDemo::Add),
@@ -219,6 +224,9 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     let first = move |model: &Entity<AppModel>, cx: &mut App| {
         if settings {
             model.update(cx, |model, cx| model.open(Page::AppSettings, cx));
+        }
+        if total {
+            model.update(cx, |model, cx| model.set_total_demo(cx));
         }
         if schedule {
             model.update(cx, |model, cx| {

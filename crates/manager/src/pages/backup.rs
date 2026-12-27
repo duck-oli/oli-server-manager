@@ -4,7 +4,7 @@
 //! restoring.
 
 mod dialogs;
-mod text;
+pub(crate) mod text;
 
 use std::{path::PathBuf, time::SystemTime};
 

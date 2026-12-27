@@ -3640,3 +3640,233 @@ fn tab_to(run: &Run, cx: &mut TestAppContext, name: &str) {
     }
     panic!("Tab does not reach {name}");
 }
+
+const LIMIT: &str = "모든 서버의 백업 용량 제한";
+const LIMIT_GB: &str = "모든 서버의 백업 용량 제한, GB";
+const SHRINK: &str = "지우고 줄이기";
+const GIB: u64 = 1024 * 1024 * 1024;
+
+fn goes(count: usize) -> String {
+    format!("자동 백업 {count}개가 지워집니다")
+}
+
+fn limit_of(run: &Run) -> Option<u32> {
+    run.backend.settings_now().backups_limit_gb
+}
+
+/// How often it was asked what goes with a limit of so many GB.
+fn asked(run: &Run, limit: u32) -> usize {
+    count_of(run, &Call::TotalBackupDeletes(limit))
+}
+
+fn type_limit(run: &Run, cx: &mut TestAppContext, text: &str) {
+    run.fill(cx, LIMIT_GB, text);
+    run.press(cx, "enter");
+}
+
+/// A backend whose settings have a limit of `limit` GB already.
+fn limited(limit: u32) -> Rc<DemoBackend> {
+    let backend = DemoBackend::settings_mockup();
+    let mut settings = backend.settings_now();
+    settings.backups_limit_gb = Some(limit);
+    backend.set_settings(settings);
+    Rc::new(backend)
+}
+
+#[gpui_kit::test]
+fn lowering_the_total_asks_how_many_go(cx: &mut TestAppContext) {
+    let backend = Rc::new(DemoBackend::settings_mockup());
+    backend.set_total_backup_bytes(86 * GIB);
+    backend.set_total_backup_deletes(12);
+    let run = app_settings(cx, backend);
+    let headings = run.step(cx, |window, _| {
+        window
+            .find_all_by_role(Role::Heading)
+            .iter()
+            .map(|heading| heading.label().unwrap_or_default().to_string())
+            .collect::<Vec<_>>()
+    });
+    let at = |title: &str| headings.iter().position(|heading| heading == title);
+    assert_eq!(at("백업"), at("서버").map(|ix| ix + 1), "{headings:?}");
+    assert!(run.shows(cx, "모두 86.0 GB"), "{:?}", run.names(cx));
+    assert!(!run.checked(cx, LIMIT));
+    // Switched off, the field takes nothing.
+    type_limit(&run, cx, "50");
+    assert_eq!(run.value(cx, LIMIT_GB), "");
+    assert_eq!(limit_of(&run), None);
+
+    // Switched on it begins with 100, and asks before anything is kept.
+    run.click(cx, LIMIT);
+    assert_eq!(asked(&run, 100), 1);
+    assert!(run.shows(cx, &goes(12)), "{:?}", run.names(cx));
+    assert_eq!(limit_of(&run), None, "nothing is kept before the answer");
+    run.answer(cx, "취소");
+    assert!(!run.shows(cx, &goes(12)));
+    assert!(!run.checked(cx, LIMIT));
+    assert_eq!(limit_of(&run), None);
+
+    run.click(cx, LIMIT);
+    run.answer(cx, SHRINK);
+    assert_eq!(limit_of(&run), Some(100));
+    assert!(run.checked(cx, LIMIT));
+    assert_eq!(run.value(cx, LIMIT_GB), "100");
+
+    // Under every limit that follows, so that no size asks anything more.
+    run.backend.set_total_backup_bytes(GIB);
+    cx.run_until_parked();
+
+    // Raised, nothing can go: not asked.
+    type_limit(&run, cx, "200");
+    assert_eq!(limit_of(&run), Some(200));
+    assert_eq!(asked(&run, 200), 0);
+
+    // Lowered with nothing to delete: kept without a question.
+    run.backend.set_total_backup_deletes(0);
+    type_limit(&run, cx, "50");
+    assert_eq!(asked(&run, 50), 1);
+    assert_eq!(limit_of(&run), Some(50));
+    assert!(!run.shows(cx, "지워집니다"));
+
+    run.backend.set_total_backup_deletes(3);
+    type_limit(&run, cx, "10");
+    assert!(run.shows(cx, &goes(3)), "{:?}", run.names(cx));
+    run.answer(cx, "취소");
+    assert_eq!(run.value(cx, LIMIT_GB), "50");
+    assert_eq!(limit_of(&run), Some(50));
+
+    // Switching off deletes nothing.
+    run.click(cx, LIMIT);
+    assert_eq!(limit_of(&run), None);
+    assert!(!run.checked(cx, LIMIT));
+    assert_eq!(run.value(cx, LIMIT_GB), "");
+}
+
+#[gpui_kit::test]
+fn only_a_whole_number_of_gigabytes_is_taken_as_the_limit(cx: &mut TestAppContext) {
+    let run = app_settings(cx, limited(100));
+    for wrong in ["0", "100001", ""] {
+        type_limit(&run, cx, wrong);
+        assert_eq!(run.value(cx, LIMIT_GB), "100", "after {wrong:?}");
+    }
+    // Nor by leaving the field, which must not make a 1 of a 0.
+    run.fill(cx, LIMIT_GB, "0");
+    run.press(cx, "tab");
+    assert_eq!(run.value(cx, LIMIT_GB), "100");
+    assert_eq!(limit_of(&run), Some(100));
+    assert!(
+        !run.calls()
+            .iter()
+            .any(|call| matches!(call, Call::TotalBackupDeletes(_)))
+    );
+
+    type_limit(&run, cx, "100000");
+    assert_eq!(limit_of(&run), Some(100_000));
+    // What is typed is taken when the field is left, too.
+    run.fill(cx, LIMIT_GB, "70");
+    run.press(cx, "tab");
+    assert_eq!(limit_of(&run), Some(70));
+}
+
+#[gpui_kit::test]
+fn a_late_answer_is_dropped(cx: &mut TestAppContext) {
+    let backend = limited(100);
+    backend.hold_total_backup_deletes();
+    let run = app_settings(cx, backend);
+
+    run.backend.set_total_backup_deletes(3);
+    type_limit(&run, cx, "10");
+    run.backend.set_total_backup_deletes(5);
+    type_limit(&run, cx, "50");
+    assert_eq!((asked(&run, 10), asked(&run, 50)), (1, 1));
+
+    run.backend.release_total_backup_deletes();
+    cx.run_until_parked();
+    assert!(!run.shows(cx, "지워집니다"), "{:?}", run.names(cx));
+    assert_eq!(run.value(cx, LIMIT_GB), "50", "the newest is shown");
+    run.backend.release_total_backup_deletes();
+    cx.run_until_parked();
+    assert!(run.shows(cx, &goes(5)), "{:?}", run.names(cx));
+    run.answer(cx, "취소");
+    assert_eq!(limit_of(&run), Some(100));
+
+    // Switched off before the answer came: nothing is asked any more.
+    type_limit(&run, cx, "10");
+    run.click(cx, LIMIT);
+    run.backend.release_total_backup_deletes();
+    cx.run_until_parked();
+    assert!(!run.shows(cx, "지워집니다"));
+    assert_eq!(limit_of(&run), None);
+}
+
+#[gpui_kit::test]
+fn a_question_is_not_asked_on_another_page(cx: &mut TestAppContext) {
+    let backend = limited(100);
+    backend.hold_total_backup_deletes();
+    backend.set_total_backup_deletes(3);
+    let run = app_settings(cx, backend);
+    type_limit(&run, cx, "10");
+
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.open(Page::Overview, cx));
+    });
+    cx.run_until_parked();
+    run.backend.release_total_backup_deletes();
+    cx.run_until_parked();
+    assert!(!run.shows(cx, "지워집니다"), "{:?}", run.names(cx));
+    assert_eq!(limit_of(&run), Some(100));
+    run.click(cx, "구동기 설정");
+    assert_eq!(run.value(cx, LIMIT_GB), "100");
+}
+
+#[gpui_kit::test]
+fn a_limit_that_cannot_be_saved_goes_back(cx: &mut TestAppContext) {
+    let run = app_settings(cx, limited(100));
+    run.backend.fail_next_settings_save(refused());
+    type_limit(&run, cx, "200");
+    assert!(run.shows(cx, NOT_SAVED), "{:?}", run.names(cx));
+    run.answer(cx, "닫기");
+    assert_eq!(run.value(cx, LIMIT_GB), "100");
+    assert_eq!(limit_of(&run), Some(100));
+}
+
+#[gpui_kit::test]
+fn what_all_backups_take_follows_them(cx: &mut TestAppContext) {
+    let backend = limited(100);
+    backend.set_total_backup_bytes(86 * GIB);
+    let run = app_settings(cx, backend);
+    assert!(run.shows(cx, "모두 86.0 GB"));
+
+    // Over the limit, it is asked whether something can still go.
+    run.backend.set_total_backup_bytes(130 * GIB);
+    cx.run_until_parked();
+    assert!(run.shows(cx, "모두 130 GB"), "{:?}", run.names(cx));
+    assert_eq!(asked(&run, 100), 1);
+}
+
+#[gpui_kit::test]
+fn the_card_of_the_backups_works_with_the_keyboard(cx: &mut TestAppContext) {
+    let backend = Rc::new(DemoBackend::settings_mockup());
+    backend.set_total_backup_deletes(12);
+    let run = app_settings(cx, backend);
+
+    tab_to(&run, cx, LIMIT);
+    run.press(cx, "space");
+    assert!(run.focused(cx, "취소"), "a stray Enter deletes nothing");
+    run.press(cx, "enter");
+    assert_eq!(limit_of(&run), None);
+
+    tab_to(&run, cx, LIMIT);
+    run.press(cx, "enter");
+    run.press(cx, "tab");
+    assert!(run.focused(cx, SHRINK));
+    run.press(cx, "enter");
+    assert_eq!(limit_of(&run), Some(100));
+
+    run.backend.set_total_backup_deletes(0);
+    tab_to(&run, cx, LIMIT_GB);
+    run.press(cx, "ctrl-a");
+    run.type_text(cx, "40");
+    run.press(cx, "enter");
+    assert_eq!(limit_of(&run), Some(40));
+}

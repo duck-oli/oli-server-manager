@@ -459,6 +459,12 @@ pub trait Backend: 'static {
 
     fn starts_with_windows(&self) -> Fut<Result<bool>>;
     fn set_starts_with_windows(&self, on: bool) -> Fut<Result<()>>;
+
+    /// What the backups of all servers take.
+    fn total_backup_bytes(&self) -> Fut<Result<u64>>;
+    /// How many automatic backups go after the next one that is made if those of
+    /// all servers may take `limit_gb` together.
+    fn total_backup_deletes(&self, limit_gb: u32) -> Fut<Result<usize>>;
 }
 
 /// The error of a task that broke off.
@@ -1488,6 +1494,14 @@ impl Backend for CoreBackend {
             let exe = own_exe()?;
             autostart::set(autostart::RUN, &exe, on).map_err(of_windows)
         })
+    }
+
+    fn total_backup_bytes(&self) -> Fut<Result<u64>> {
+        self.with_backups(|backups| async move { Ok(backups.total_bytes().await) })
+    }
+
+    fn total_backup_deletes(&self, limit_gb: u32) -> Fut<Result<usize>> {
+        self.with_backups(move |backups| async move { backups.total_deletes(limit_gb).await })
     }
 }
 
