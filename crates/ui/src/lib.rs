@@ -24,7 +24,7 @@ pub use controls::{
     Badge, BtnStyle, Dot, SliderState, TabItem, breadcrumb, button, card, face, icon_button,
     nav_item, nav_menu, radio_rows, segmented, slider, status_dot, switch, tabs,
 };
-pub use controls::{focus_mark, keyed_focus};
+pub use controls::{focus_mark, keyed_focus, tip};
 pub use curve::{BLEND_MINUTES, WARN_AT};
 pub use fields::{InputState, Surface, number_input, select, text_input};
 pub use icons::{IconName, assets, icon};

@@ -79,15 +79,23 @@ pub enum NoAddress {
     Unknown,
 }
 
+/// What one call to [`FilesApi::trash`] moved, for [`FilesApi::undo`]. The
+/// demo has no Recycle Bin, so it numbers what it took instead.
+#[derive(Debug, Clone)]
+pub enum Removed {
+    Core(Undo),
+    Demo(u64),
+}
+
 /// The methods of [`ServerFiles`], each on the thread pool.
 pub trait FilesApi: Send + Sync {
     fn list(&self, dir: RelPath) -> Fut<Result<Vec<FileEntry>>>;
     fn search(&self, query: String, limit: usize) -> Fut<Result<Vec<(RelPath, FileEntry)>>>;
     fn create_dir(&self, at: RelPath) -> Fut<Result<()>>;
     fn rename(&self, from: RelPath, name: String) -> Fut<Result<()>>;
-    fn trash(&self, paths: Vec<RelPath>, confirmed: bool) -> Fut<Result<Undo>>;
+    fn trash(&self, paths: Vec<RelPath>, confirmed: bool) -> Fut<Result<Removed>>;
     fn delete_for_good(&self, paths: Vec<RelPath>, confirmed: bool) -> Fut<Result<()>>;
-    fn undo(&self, undo: Undo) -> Fut<Result<()>>;
+    fn undo(&self, removed: Removed) -> Fut<Result<()>>;
     fn import(
         &self,
         sources: Vec<PathBuf>,
@@ -774,16 +782,20 @@ impl FilesApi for CoreFiles {
         self.with(move |files| files.rename(&from, &name))
     }
 
-    fn trash(&self, paths: Vec<RelPath>, confirmed: bool) -> Fut<Result<Undo>> {
-        self.with(move |files| files.trash(&paths, confirmed))
+    fn trash(&self, paths: Vec<RelPath>, confirmed: bool) -> Fut<Result<Removed>> {
+        self.with(move |files| files.trash(&paths, confirmed).map(Removed::Core))
     }
 
     fn delete_for_good(&self, paths: Vec<RelPath>, confirmed: bool) -> Fut<Result<()>> {
         self.with(move |files| files.delete_for_good(&paths, confirmed))
     }
 
-    fn undo(&self, undo: Undo) -> Fut<Result<()>> {
-        self.with(move |files| files.undo(undo))
+    fn undo(&self, removed: Removed) -> Fut<Result<()>> {
+        self.with(move |files| match removed {
+            Removed::Core(undo) => files.undo(undo),
+            // Only the demo makes these.
+            Removed::Demo(_) => Err(Error::OtherFolder),
+        })
     }
 
     fn import(

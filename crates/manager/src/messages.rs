@@ -417,10 +417,26 @@ pub fn explain_open(e: OpenError, logs: bool) -> Notice {
             "글 파일이 아니라서 열지 않았습니다.",
             "보고서 폴더를 열어 확인하세요.",
         ),
+        OpenError::Runs => Notice::new(
+            "실행되는 파일이라 열지 않았습니다.",
+            "탐색기에서 확인하세요.",
+        ),
         OpenError::Failed => Notice::new(
             "Windows가 열지 못했습니다.",
             "탐색기에서 서버 폴더를 열어 확인하세요.",
         ),
+    }
+}
+
+/// A file or folder of a server that the files page could not open or show.
+pub fn explain_open_entry(e: OpenError) -> Notice {
+    match e {
+        OpenError::Gone => Notice::new(
+            "파일을 찾을 수 없습니다.",
+            "옮기거나 지우지 않았는지 확인하세요.",
+        ),
+        OpenError::Link | OpenError::Runs => explain_open(e, false),
+        OpenError::NotText | OpenError::Failed => explain_open(OpenError::Failed, false),
     }
 }
 

@@ -62,6 +62,16 @@ impl Page {
     }
 }
 
+/// What would take the user away from the page in front, or end the window it
+/// is in. It waits while that page holds text that is not saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Leave {
+    Open(Page),
+    Select(String),
+    Close,
+    Quit,
+}
+
 /// What closing the window leads to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseAction {
@@ -266,6 +276,11 @@ pub struct AppModel {
     /// What was typed into the console of each server, oldest first. Nowhere
     /// but here, so it goes with the app.
     commands: HashMap<String, Vec<String>>,
+    /// The page in front holds text that is not saved.
+    edited: bool,
+    /// What waits for that page to have asked the user, by the number of the
+    /// question.
+    leaving: Option<(u64, Leave)>,
 }
 
 impl AppModel {
@@ -311,6 +326,8 @@ impl AppModel {
                 address: None,
                 addresses_asked: 0,
                 commands: HashMap::new(),
+                edited: false,
+                leaving: None,
             };
             model.start_up(cx);
             model
@@ -545,9 +562,63 @@ impl AppModel {
         .detach();
     }
 
+    // Text that is not saved
+
+    /// The page in front says whether it holds text that is not saved. While it
+    /// does, leaving the page, the window or the app waits for its question.
+    pub fn set_edited(&mut self, edited: bool) {
+        self.edited = edited;
+    }
+
+    /// The number of the question the page in front is to ask.
+    pub fn leaving(&self) -> Option<u64> {
+        self.leaving.as_ref().map(|(number, _)| *number)
+    }
+
+    /// The page has asked. `go`: nothing is lost by leaving it now.
+    pub fn answer_leave(
+        &mut self,
+        asked: u64,
+        go: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, leave)) = self.leaving.take_if(|(number, _)| *number == asked) else {
+            return;
+        };
+        cx.notify();
+        if !go {
+            return;
+        }
+        self.edited = false;
+        match leave {
+            Leave::Open(page) => self.open(page, cx),
+            Leave::Select(id) => self.select(&id, cx),
+            Leave::Close => self.close_requested(window, cx),
+            Leave::Quit => self.quit_from_tray(cx),
+        }
+    }
+
+    /// Whether `leave` has to wait. Of two that wait, the later one counts.
+    fn hold_back(&mut self, leave: Leave, cx: &mut Context<Self>) -> bool {
+        if !self.edited {
+            return false;
+        }
+        match &mut self.leaving {
+            Some((_, held)) => *held = leave,
+            None => self.leaving = Some((self.number(), leave)),
+        }
+        cx.notify();
+        true
+    }
+
     // What the user does
 
     pub fn select(&mut self, id: &str, cx: &mut Context<Self>) {
+        let moves = self.selected.as_deref() != Some(id) || !self.page.of_a_server();
+        if moves && self.hold_back(Leave::Select(id.to_string()), cx) {
+            return;
+        }
         self.selected = Some(id.to_string());
         if !self.page.of_a_server() {
             self.page = Page::Overview;
@@ -563,6 +634,9 @@ impl AppModel {
     }
 
     pub fn open(&mut self, page: Page, cx: &mut Context<Self>) {
+        if page != self.page && self.hold_back(Leave::Open(page), cx) {
+            return;
+        }
         self.page = page;
         self.read_address(cx);
         cx.notify();
@@ -696,7 +770,7 @@ impl AppModel {
 
     /// The close button of the window, or Alt+F4.
     pub fn close_requested(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.quitting() {
+        if self.quitting() || self.hold_back(Leave::Close, cx) {
             return;
         }
         let settings = self.settings.as_ref();
@@ -747,7 +821,7 @@ impl AppModel {
 
     /// "완전히 끝내기" of the notification area.
     pub fn quit_from_tray(&mut self, cx: &mut Context<Self>) {
-        if self.quitting() {
+        if self.quitting() || self.hold_back(Leave::Quit, cx) {
             self.show_window(cx);
         } else if self.active_jobs() > 0 {
             self.show_window(cx);
@@ -1500,6 +1574,9 @@ pub fn open_main_window(model: &Entity<AppModel>, cx: &mut App) {
         let handle = window.window_handle();
         model.update(cx, |model, cx| {
             model.window = Some(handle);
+            // The pages are new, so they hold no text.
+            model.edited = false;
+            model.leaving = None;
             model.watch_overview(cx);
         });
         let closing = model.clone();

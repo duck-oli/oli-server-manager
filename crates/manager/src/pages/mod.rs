@@ -12,6 +12,10 @@ use crate::{
     shell::line,
 };
 
+/// What is done once a page has asked about its text that is not saved:
+/// `true` if nothing is lost by leaving it now.
+pub type Left = Box<dyn FnOnce(bool, &mut Window, &mut App)>;
+
 pub mod add_server;
 pub mod app_settings;
 pub mod files;
@@ -58,6 +62,17 @@ impl Pages {
             Page::Settings => settings::TITLE,
             Page::AddServer => add_server::TITLE,
             Page::AppSettings => app_settings::TITLE,
+        }
+    }
+
+    /// Asks a page that holds text that is not saved what is to become of it.
+    pub fn ask_to_leave(&self, page: Page, left: Left, window: &mut Window, cx: &mut App) {
+        match page {
+            Page::Files => self.files.update(cx, |page, cx| {
+                page.ask_to_leave(left, window, cx);
+            }),
+            // No other page holds any.
+            _ => left(true, window, cx),
         }
     }
 

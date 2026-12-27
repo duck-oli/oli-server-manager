@@ -62,7 +62,8 @@ pub fn focus_mark(focus: &FocusHandle, radius: Pixels, window: &Window) -> Optio
     })
 }
 
-pub(crate) fn tip(name: SharedString, window: &mut Window, cx: &mut App) -> AnyView {
+/// What a tooltip looks like, for a text that may be cut off.
+pub fn tip(name: SharedString, window: &mut Window, cx: &mut App) -> AnyView {
     Tooltip::new(name)
         .border_0()
         .shadow(Vec::new())
@@ -253,6 +254,7 @@ pub struct IconBtn {
     filled: bool,
     disabled: bool,
     selected: bool,
+    tab_stop: bool,
     on_click: Option<ClickHandler>,
 }
 
@@ -270,6 +272,7 @@ pub fn icon_button(id: impl Into<ElementId>, icon: IconName, name: &str) -> Icon
         filled: false,
         disabled: false,
         selected: false,
+        tab_stop: true,
         on_click: None,
     }
 }
@@ -315,6 +318,13 @@ impl IconBtn {
         self
     }
 
+    /// For one of the many buttons of a list, of which the keyboard stops only
+    /// at those of the chosen line.
+    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
+        self.tab_stop = tab_stop;
+        self
+    }
+
     pub fn on_click(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -346,6 +356,7 @@ impl RenderOnce for IconBtn {
         };
         Button::new(self.id)
             .track_focus(&focus)
+            .tab_stop(self.tab_stop)
             .accessibility_label(self.name)
             .tooltip(move |window, cx| tip(name.clone(), window, cx))
             .disabled(self.disabled)
@@ -1039,6 +1050,7 @@ impl RenderOnce for TabRow {
 pub struct Breadcrumb {
     id: ElementId,
     parts: Vec<SharedString>,
+    name: Option<SharedString>,
     on_select: Option<SelectHandler>,
 }
 
@@ -1047,11 +1059,18 @@ pub fn breadcrumb(id: impl Into<ElementId>, parts: &[SharedString]) -> Breadcrum
     Breadcrumb {
         id: id.into(),
         parts: parts.to_vec(),
+        name: None,
         on_select: None,
     }
 }
 
 impl Breadcrumb {
+    /// What the whole row is read as, such as "폴더 위치: 참나무 마을 / config".
+    pub fn name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
     pub fn on_select(mut self, handler: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
         self.on_select = Some(Rc::new(handler));
         self
@@ -1063,6 +1082,9 @@ impl RenderOnce for Breadcrumb {
         let last = self.parts.len().saturating_sub(1);
         let mut row = div()
             .id(self.id.clone())
+            .when_some(self.name, |this, name| {
+                this.role(Role::Navigation).aria_label(name)
+            })
             .min_w_0()
             .flex()
             .items_center()

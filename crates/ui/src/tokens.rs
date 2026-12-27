@@ -244,8 +244,27 @@ pub mod size {
     pub const RING_LINE: Pixels = px(2.5);
     pub const RING_DOT_INSET: Pixels = px(4.);
 
-    /// A line in the list of files.
+    /// A line in the list of files, and the room in it: at its ends, between
+    /// its columns, and between a name and what is said next to it.
     pub const FILE_ROW: Pixels = px(40.);
+    pub const FILE_PAD_X: Pixels = px(12.);
+    pub const FILE_GAP: Pixels = px(12.);
+    pub const FILE_NAME_GAP: Pixels = px(10.);
+    /// Its columns for the icon, the size, the time and the buttons.
+    pub const FILE_ICON: Pixels = px(20.);
+    pub const FILE_SIZE: Pixels = px(90.);
+    pub const FILE_TIME: Pixels = px(130.);
+    pub const FILE_ACTIONS: Pixels = px(72.);
+    pub const FILE_ACTIONS_GAP: Pixels = px(2.);
+    /// Around the lines in their card, and between the card and what is above.
+    pub const FILE_LIST_PAD: Pixels = px(6.);
+    pub const FILE_BAR_BELOW: Pixels = px(12.);
+    /// Around what a card says when it has no list.
+    pub const FILE_EMPTY_PAD: Pixels = px(14.);
+    /// Around the editor in its card; with what the editor itself leaves, its
+    /// text stands 18 and 16 from the card's edges.
+    pub const EDITOR_PAD_X: Pixels = px(6.);
+    pub const EDITOR_PAD_Y: Pixels = px(8.);
 
     /// The curves of the last hour.
     pub const CURVE: Pixels = px(96.);
