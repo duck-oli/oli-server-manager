@@ -24,7 +24,7 @@ pub(crate) fn wide(text: &str) -> Vec<u16> {
 }
 
 /// The date and time of day where the PC is.
-pub(crate) fn local_time(at: SystemTime) -> SYSTEMTIME {
+pub fn local_time(at: SystemTime) -> SYSTEMTIME {
     // Windows counts tenths of microseconds from 1601 on.
     const FROM_1601: u64 = 11_644_473_600 * 10_000_000;
     let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();

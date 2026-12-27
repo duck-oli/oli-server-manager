@@ -10,7 +10,7 @@ use gpui_kit::{
         TestTextExt as _, Transition, transition,
     },
     component::tooltip::Tooltip,
-    div,
+    div, point,
     prelude::FluentBuilder as _,
     relative,
 };
@@ -98,6 +98,7 @@ pub struct Btn {
     on_raised: bool,
     disabled: bool,
     selected: bool,
+    expanded: Option<bool>,
     reason: Option<SharedString>,
     focus: Option<FocusHandle>,
     on_click: Option<ClickHandler>,
@@ -114,6 +115,7 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, style: B
         on_raised: false,
         disabled: false,
         selected: false,
+        expanded: None,
         reason: None,
         focus: None,
         on_click: None,
@@ -147,6 +149,12 @@ impl Btn {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// For a button that shows and hides more below it.
+    pub fn expanded(mut self, expanded: bool) -> Self {
+        self.expanded = Some(expanded);
         self
     }
 
@@ -210,6 +218,7 @@ impl RenderOnce for Btn {
             .track_focus(&focus)
             .accessibility_label(self.name.unwrap_or_else(|| self.label.clone()))
             .disabled(self.disabled)
+            .when_some(self.expanded, |this, expanded| this.aria_expanded(expanded))
             .relative()
             .flex_none()
             .h(height)
@@ -656,6 +665,18 @@ impl Place {
         }
     }
 
+    /// Nothing is chosen yet: the first can have the focus instead.
+    fn unset(mut self) -> Self {
+        self.selected = usize::MAX;
+        self.current = None;
+        self
+    }
+
+    /// The choice that has the focus of the row.
+    fn holds_focus(&self, ix: usize) -> bool {
+        self.current.map_or(ix == 0, |current| current == ix)
+    }
+
     fn select(&self, ix: usize, window: &mut Window, cx: &mut App) {
         if let Some(handler) = &self.on_select {
             handler(ix, window, cx);
@@ -683,8 +704,10 @@ impl Place {
 
     /// Where a key leads. The ends are joined.
     fn after(&self, key: &str, role: Role) -> Option<usize> {
-        let current = self.current?;
-        let last = self.count - 1;
+        let last = self.count.checked_sub(1)?;
+        let Some(current) = self.current else {
+            return matches!(key, "left" | "up" | "right" | "down").then_some(0);
+        };
         let tabs = role == Role::TabList;
         match key {
             "up" | "down" if tabs => None,
@@ -704,6 +727,7 @@ impl Place {
         name: SharedString,
     ) -> impl Part + use<> {
         let is_current = self.current == Some(ix);
+        let holds_focus = self.holds_focus(ix);
         let place = self.clone();
         div()
             .id(id)
@@ -713,7 +737,7 @@ impl Place {
             .aria_selected(is_current)
             .aria_position_in_set(ix + 1)
             .aria_size_of_set(self.count)
-            .when(is_current, |this| this.track_focus(&self.focus))
+            .when(holds_focus, |this| this.track_focus(&self.focus))
             // A dialog takes an Enter that nobody claims as its answer.
             .on_key_down(|event, window, _| {
                 let keystroke = &event.keystroke;
@@ -742,7 +766,7 @@ impl Place {
     }
 
     fn mark(&self, ix: usize, radius: Pixels, window: &Window) -> Option<Div> {
-        (self.current == Some(ix))
+        self.holds_focus(ix)
             .then(|| focus_mark(&self.focus, radius, window))
             .flatten()
     }
@@ -1133,6 +1157,230 @@ impl RenderOnce for Breadcrumb {
         }
         row
     }
+}
+
+// Many choices
+
+/// One of the [`choice_chips`].
+#[derive(Clone, Debug)]
+pub struct Chip {
+    label: SharedString,
+    name: Option<SharedString>,
+    description: Option<SharedString>,
+}
+
+impl Chip {
+    pub fn new(label: impl Into<SharedString>) -> Self {
+        Self {
+            label: label.into(),
+            name: None,
+            description: None,
+        }
+    }
+
+    /// What it is read as, if the label alone does not say what it is about.
+    pub fn name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Read after the name and shown under the mouse.
+    pub fn description(mut self, description: impl Into<SharedString>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+}
+
+#[derive(IntoElement)]
+pub struct Chips {
+    id: ElementId,
+    chips: Vec<Chip>,
+    selected: Option<usize>,
+    on_select: Option<SelectHandler>,
+}
+
+/// One of many, which wrap onto more lines. Nothing has to be chosen yet.
+/// Goes in a card.
+pub fn choice_chips(id: impl Into<ElementId>, chips: Vec<Chip>, selected: Option<usize>) -> Chips {
+    Chips {
+        id: id.into(),
+        chips,
+        selected,
+        on_select: None,
+    }
+}
+
+impl Chips {
+    pub fn on_select(mut self, handler: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
+        self.on_select = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for Chips {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let count = self.chips.len();
+        let selected = self.selected.filter(|ix| *ix < count);
+        let mut place = Place::new(
+            &self.id,
+            selected.unwrap_or_default(),
+            count,
+            self.on_select,
+            window,
+            cx,
+        );
+        if selected.is_none() {
+            place = place.unset();
+        }
+        let chips: Vec<_> = self
+            .chips
+            .into_iter()
+            .enumerate()
+            .map(|(ix, chip)| {
+                let id = ElementId::from((self.id.clone(), ix.to_string()));
+                let selected = place.current == Some(ix);
+                let name = chip.name.unwrap_or_else(|| chip.label.clone());
+                place
+                    .radio(id, ix, name)
+                    .when_some(chip.description, |this, description| {
+                        let tooltip = description.clone();
+                        this.aria_description(description)
+                            .tooltip(move |window, cx| tip(tooltip.clone(), window, cx))
+                    })
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .h(size::CHOICE_CHIP)
+                    .px(size::CHOICE_CHIP_PAD)
+                    .rounded(radius::CHIP)
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .text(text::LABEL)
+                    .map(|this| {
+                        if selected {
+                            this.bg(color::RAISED).text_color(color::TEXT)
+                        } else {
+                            this.bg(color::MAIN)
+                                .text_color(color::DIM)
+                                .hover(|style| style.text_color(color::TEXT))
+                        }
+                    })
+                    .child(chip.label.clone().test_text(chip.label))
+                    .children(place.mark(ix, radius::CHIP, window))
+            })
+            .collect();
+        place
+            .row(self.id, Role::RadioGroup)
+            .aria_orientation(Orientation::Horizontal)
+            .flex()
+            .flex_wrap()
+            .justify_end()
+            .gap(size::CHOICE_CHIP_GAP)
+            .children(chips)
+    }
+}
+
+// Link
+
+#[derive(IntoElement)]
+pub struct Link {
+    id: ElementId,
+    label: SharedString,
+    on_click: Option<ClickHandler>,
+}
+
+/// Words that open something in the user's browser.
+pub fn link(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Link {
+    Link {
+        id: id.into(),
+        label: label.into(),
+        on_click: None,
+    }
+}
+
+impl Link {
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for Link {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focus = keyed_focus(&self.id, window, cx);
+        Button::new(self.id)
+            .track_focus(&focus)
+            .role(Role::Link)
+            .accessibility_label(self.label.clone())
+            .relative()
+            .flex_none()
+            .rounded(radius::BADGE)
+            .cursor_pointer()
+            .text(text::BODY)
+            .text_color(color::BAR_2)
+            .hover(|style| style.underline())
+            .child(self.label.clone().test_text(self.label))
+            .children(focus_mark(&focus, radius::BADGE, window))
+            .when_some(self.on_click, |this, handler| {
+                this.on_click(move |event, window, cx| handler(event, window, cx))
+            })
+    }
+}
+
+// What is only read
+
+/// Makes `region`, which scrolls by `handle`, a stop of the keyboard: with the
+/// focus on it the arrows, Page Up, Page Down, Home and End scroll it. For what
+/// has nothing in it that could take the focus to the rest of it.
+pub fn keyboard_scroll<E>(
+    region: E,
+    name: impl Into<SharedString>,
+    corner: Pixels,
+    handle: &ScrollHandle,
+    focus: &FocusHandle,
+    window: &mut Window,
+) -> AnyElement
+where
+    E: StatefulInteractiveElement + IntoElement + 'static,
+{
+    let focus = focus.clone().tab_stop(true);
+    let (handle, at_it) = (handle.clone(), focus.clone());
+    let region = region
+        .role(Role::Group)
+        .aria_label(name.into())
+        .track_focus(&focus)
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            if !at_it.is_focused(window) || event.keystroke.modifiers.modified() {
+                return;
+            }
+            let page = handle.bounds().size.height;
+            let at = handle.offset();
+            // Down is below zero.
+            let end = -handle.max_offset().y;
+            let to = match event.keystroke.key.as_str() {
+                "up" => at.y + size::SCROLL_STEP,
+                "down" => at.y - size::SCROLL_STEP,
+                "pageup" => at.y + page,
+                "pagedown" => at.y - page,
+                "home" => Pixels::ZERO,
+                "end" => end,
+                _ => return,
+            };
+            cx.stop_propagation();
+            handle.set_offset(point(at.x, to.max(end).min(Pixels::ZERO)));
+            window.refresh();
+        });
+    div()
+        .relative()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(region)
+        .children(focus_mark(&focus, corner, window))
+        .into_any_element()
 }
 
 // Small parts

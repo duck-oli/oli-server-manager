@@ -41,6 +41,7 @@ use crate::{
         Notice, explain, explain_broken, explain_command, explain_open, explain_start, kind_of,
     },
     open::Place,
+    pages::add_server::{AddForm, Listed as FolderListed},
     shell::Shell,
 };
 
@@ -270,6 +271,13 @@ pub enum Question {
     Overdue(Vec<Stuck>),
     /// Yes starts the server in spite of too little memory.
     LowMemory { id: String, notices: Vec<Notice> },
+    /// Yes agrees to the Minecraft EULA for this server and starts it. Only
+    /// the user can say it.
+    Eula {
+        id: String,
+        /// Too little memory was accepted for this start.
+        ignore_low_memory: bool,
+    },
     /// Yes cancels the downloads and quits.
     CancelDownloads,
     /// Servers of an earlier run that still run. Yes ends them.
@@ -348,6 +356,12 @@ pub struct AppModel {
     /// Watches what the chosen server uses, while a window shows it.
     overview: Option<(String, Task<()>)>,
     saving: Option<Task<()>>,
+    /// What was chosen on the page for adding a server.
+    add: Entity<AddForm>,
+    /// The job that page shows instead of its form.
+    watching: Option<u64>,
+    /// The finished jobs whose server a list read since has, or never will.
+    arrived: HashSet<u64>,
     /// Where friends join a server, as it was last read.
     address: Option<(String, Result<String, NoAddress>)>,
     /// How many times it was asked for: only the latest answer counts.
@@ -372,6 +386,14 @@ impl AppModel {
         cx: &mut App,
     ) -> Entity<AppModel> {
         cx.new(|cx| {
+            let add = cx.new(|cx| AddForm::new(backend.clone(), cx));
+            cx.subscribe(
+                &add,
+                |model: &mut AppModel, _, listed: &FolderListed, cx| {
+                    model.folder_listed(&listed.id, listed.show, cx);
+                },
+            )
+            .detach();
             let mut model = AppModel {
                 backend,
                 desktop,
@@ -404,6 +426,9 @@ impl AppModel {
                 window: None,
                 overview: None,
                 saving: None,
+                add,
+                watching: None,
+                arrived: HashSet::new(),
                 address: None,
                 addresses_asked: 0,
                 command_lines: HashMap::new(),
@@ -555,6 +580,30 @@ impl AppModel {
         self.jobs
             .iter()
             .filter(|job| !self.retried.contains(&job.id))
+    }
+
+    pub fn add_form(&self) -> &Entity<AddForm> {
+        &self.add
+    }
+
+    /// The job whose progress is the page at hand.
+    pub fn watching(&self) -> Option<&JobView> {
+        let watched = self.watching.filter(|_| self.page == Page::AddServer)?;
+        self.downloads().find(|job| job.id == watched)
+    }
+
+    /// The jobs whose server is not in the list yet.
+    pub fn making(&self) -> impl Iterator<Item = &JobView> {
+        let listed = |server: &String| self.servers.iter().any(|item| item.id == *server);
+        self.downloads().filter(move |job| match job.state {
+            JobState::Active => true,
+            // A list read for another reason may have the server already.
+            JobState::Done => {
+                job.server_id.as_ref().is_some_and(|server| !listed(server))
+                    && !self.arrived.contains(&job.id)
+            }
+            JobState::Failed(_) | JobState::Cancelled => false,
+        })
     }
 
     fn active_jobs(&self) -> usize {
@@ -773,6 +822,7 @@ impl AppModel {
             return;
         }
         self.selected = Some(id.to_string());
+        self.watching = None;
         if !self.page.of_a_server() {
             self.page = Page::Overview;
         }
@@ -803,8 +853,24 @@ impl AppModel {
             return;
         }
         self.page = page;
+        self.watching = None;
         self.read_address(cx);
         cx.notify();
+    }
+
+    /// Shows how a server that is being made is getting on.
+    pub fn watch_job(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.page = Page::AddServer;
+        self.watching = Some(id);
+        cx.notify();
+    }
+
+    /// A folder was listed again. It is shown if the user is still there.
+    fn folder_listed(&mut self, id: &str, show: bool, cx: &mut Context<Self>) {
+        self.reload(cx);
+        if show && self.page == Page::AddServer && self.watching.is_none() {
+            self.select(id, cx);
+        }
     }
 
     pub fn toggle_fold(&mut self, cx: &mut Context<Self>) {
@@ -838,7 +904,7 @@ impl AppModel {
         }
         tracing::info!(server = %id, ignore_low_memory, "start asked");
         let started = self.backend.start(id, ignore_low_memory);
-        self.follow_start(id, started, cx);
+        self.follow_start(id, ignore_low_memory, started, cx);
     }
 
     pub fn restart(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -847,7 +913,7 @@ impl AppModel {
         }
         tracing::info!(server = %id, "restart asked");
         let started = self.backend.restart(id);
-        self.follow_start(id, started, cx);
+        self.follow_start(id, false, started, cx);
     }
 
     pub fn stop(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -861,11 +927,18 @@ impl AppModel {
     }
 
     pub fn retry_job(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.quitting() {
+        // Once: the failed job stays retryable in the core.
+        if self.quitting() || self.retried.contains(&id) {
             return;
         }
+        let Some(again) = self.backend.retry_job(id) else {
+            return;
+        };
         self.retried.insert(id);
-        self.backend.retry_job(id);
+        self.add.update(cx, |form, _| form.retried(id, again));
+        if self.watching == Some(id) {
+            self.watching = Some(again);
+        }
         cx.notify();
     }
 
@@ -912,6 +985,14 @@ impl AppModel {
             Question::LowMemory { id, .. } => {
                 if yes {
                     self.start(&id, true, cx);
+                }
+            }
+            Question::Eula {
+                id,
+                ignore_low_memory,
+            } => {
+                if yes {
+                    self.start_agreeing(&id, ignore_low_memory, cx);
                 }
             }
             Question::CancelDownloads => {
@@ -1337,6 +1418,7 @@ impl AppModel {
             }
         }
         self.loaded = true;
+        self.arrive(cx);
         // This list is the newest, so what it does not have is not there.
         if self.selected().is_none() {
             self.selected = self.servers.first().map(|item| item.id.clone());
@@ -1345,6 +1427,29 @@ impl AppModel {
         self.read_address(cx);
         self.update_live(cx);
         cx.notify();
+    }
+
+    /// What was made is listed now. If it was being watched and there is
+    /// nothing to say about it, it is shown.
+    fn arrive(&mut self, cx: &mut Context<Self>) {
+        let done = self
+            .jobs
+            .iter()
+            .filter(|job| matches!(job.state, JobState::Done))
+            .map(|job| job.id);
+        self.arrived.extend(done);
+        let Some(job) = self.watching() else {
+            return;
+        };
+        let listed = job
+            .server_id
+            .clone()
+            .filter(|server| self.servers.iter().any(|item| item.id == *server));
+        if let (JobState::Done, true, Some(server)) = (&job.state, job.warnings.is_empty(), listed)
+        {
+            self.select(&server, cx);
+            self.page = Page::Overview;
+        }
     }
 
     /// Takes a server into the list and listens to it.
@@ -1535,16 +1640,37 @@ impl AppModel {
     }
 
     fn apply_jobs(&mut self, jobs: Vec<JobView>, cx: &mut Context<Self>) {
-        let made = jobs.iter().any(|job| {
-            job.server_id.is_some()
-                && matches!(job.state, JobState::Done)
-                && !self
-                    .jobs
-                    .iter()
-                    .any(|old| old.id == job.id && matches!(old.state, JobState::Done))
-        });
+        let made: Vec<u64> = jobs
+            .iter()
+            .filter(|job| {
+                job.server_id.is_some()
+                    && matches!(job.state, JobState::Done)
+                    && !self
+                        .jobs
+                        .iter()
+                        .any(|old| old.id == job.id && matches!(old.state, JobState::Done))
+            })
+            .map(|job| job.id)
+            .collect();
+        // What was kept about a job goes with it from the list.
+        self.add.update(cx, |form, _| form.keep_only(&jobs));
+        for gone in &self.jobs {
+            if !jobs.iter().any(|job| job.id == gone.id) {
+                self.seen.remove(&gone.id);
+                self.retried.remove(&gone.id);
+                self.arrived.remove(&gone.id);
+            }
+        }
         self.jobs = jobs;
-        if made {
+        for job in &self.jobs {
+            if !matches!(job.state, JobState::Active) {
+                self.add.update(cx, |form, _| form.ended(job.id));
+            }
+        }
+        for job in &made {
+            self.add.update(cx, |form, cx| form.made(*job, cx));
+        }
+        if !made.is_empty() {
             self.reload(cx);
         }
         self.check_quit(cx);
@@ -1579,9 +1705,20 @@ impl AppModel {
 
     // Starting
 
+    /// Writes the user's yes to the EULA for this server and starts it.
+    fn start_agreeing(&mut self, id: &str, ignore_low_memory: bool, cx: &mut Context<Self>) {
+        if self.quitting() {
+            return;
+        }
+        tracing::info!(server = %id, "the user accepts the EULA and starts");
+        let started = self.backend.start_agreeing(id, ignore_low_memory);
+        self.follow_start(id, ignore_low_memory, started, cx);
+    }
+
     fn follow_start(
         &mut self,
         id: &str,
+        ignore_low_memory: bool,
         started: crate::backend::Fut<Result<(), StartError>>,
         cx: &mut Context<Self>,
     ) {
@@ -1591,12 +1728,20 @@ impl AppModel {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = started.await;
-            let _ = this.update(cx, |model, cx| model.started(&id, result, cx));
+            let _ = this.update(cx, |model, cx| {
+                model.started(&id, ignore_low_memory, result, cx);
+            });
         })
         .detach();
     }
 
-    fn started(&mut self, id: &str, result: Result<(), StartError>, cx: &mut Context<Self>) {
+    fn started(
+        &mut self,
+        id: &str,
+        ignore_low_memory: bool,
+        result: Result<(), StartError>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(count) = self.starting.get_mut(id) {
             *count -= 1;
             if *count == 0 {
@@ -1612,7 +1757,26 @@ impl AppModel {
                 let low_memory = matches!(&error, StartError::Problems(problems)
                     if !problems.is_empty()
                         && problems.iter().all(|p| matches!(p, Problem::LowMemory { .. })));
-                if low_memory {
+                // Asked about only when nothing else has to be done first.
+                let eula = matches!(&error, StartError::Problems(problems)
+                if problems.contains(&Problem::EulaNotAccepted)
+                    && problems.iter().all(|p| {
+                        matches!(p, Problem::EulaNotAccepted | Problem::LowMemory { .. })
+                    }));
+                if eula {
+                    let asked = self.questions.iter().any(|(_, question)| {
+                        matches!(question, Question::Eula { id: of, .. } if of == id)
+                    });
+                    if !asked {
+                        self.ask(
+                            Question::Eula {
+                                id: id.to_string(),
+                                ignore_low_memory,
+                            },
+                            cx,
+                        );
+                    }
+                } else if low_memory {
                     let notices = explain_start(&error);
                     self.ask(
                         Question::LowMemory {

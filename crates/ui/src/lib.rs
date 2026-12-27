@@ -21,14 +21,15 @@ pub mod usage_curve;
 
 pub use bar::{progress_bar, split_bar};
 pub use controls::{
-    Badge, BtnStyle, Dot, SliderState, TabItem, breadcrumb, button, card, face, icon_button,
-    nav_item, nav_menu, radio_rows, segmented, slider, status_dot, switch, tabs,
+    Badge, BtnStyle, Chip, Dot, SliderState, TabItem, breadcrumb, button, card, choice_chips, face,
+    icon_button, keyboard_scroll, link, nav_item, nav_menu, radio_rows, segmented, slider,
+    status_dot, switch, tabs,
 };
 pub use controls::{focus_mark, keyed_focus, tip};
 pub use curve::{BLEND_MINUTES, WARN_AT};
 pub use fields::{InputState, Surface, number_input, select, text_input};
 pub use icons::{IconName, assets, icon};
-pub use overlay::{dialog, popover, toast};
+pub use overlay::{Dialog, dialog, popover, toast};
 pub use rail::server_tile;
 pub use ring::{RingArc, RingState, progress_ring, ring_arc};
 pub use title_bar::{

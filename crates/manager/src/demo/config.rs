@@ -249,11 +249,11 @@ impl DemoBackend {
 
     /// The version every Java that is asked has; `None` for a file that is none.
     pub fn set_probed_java(&self, major: Option<u32>) {
-        self.lock().probed_java = Some(major);
+        self.lock().adding.java = Some(major);
     }
 
     pub(super) fn probe(&self) -> Result<u32> {
-        let major = self.lock().probed_java.unwrap_or(Some(25));
+        let major = self.lock().adding.java.unwrap_or(Some(25));
         major.ok_or_else(|| Error::NotJava(PathBuf::from("java.exe")))
     }
 
@@ -273,7 +273,7 @@ impl DemoBackend {
 
     /// What is said of a folder that new servers would be made in.
     pub fn set_folder_check(&self, dir: &str, is: ParentFolder) {
-        self.lock().folder_checks.insert(dir.into(), is);
+        self.lock().adding.parents.insert(dir.into(), is);
     }
 
     /// [`DemoBackend::settings_mockup`] with its first server turned off.

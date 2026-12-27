@@ -15,25 +15,13 @@ use super::{
     SettingsPage,
     run::{narrow, note},
 };
-use crate::messages::{explain, kind_of};
+use crate::{
+    messages::{explain, kind_of},
+    pages::{subject, vendor_name},
+};
 
 const OLD_JAVA_8: &str =
     "Mojang의 Java 8은 2015년 버전이라 보안 수정이 없고 네트워크 사용량을 볼 수 없습니다";
-
-fn vendor_name(vendor: JavaVendor) -> &'static str {
-    match vendor {
-        JavaVendor::Mojang => "Mojang",
-        JavaVendor::Adoptium => "Adoptium",
-    }
-}
-
-/// The particle after a number, as it is read: "25가", "17이".
-fn subject(number: u32) -> &'static str {
-    match number % 10 {
-        2 | 4 | 5 | 9 => "가",
-        _ => "이",
-    }
-}
 
 impl SettingsPage {
     fn set_java(&mut self, choice: JavaChoice, cx: &mut Context<Self>) {

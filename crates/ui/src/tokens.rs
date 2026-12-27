@@ -108,6 +108,8 @@ pub mod radius {
     /// A button inside a line of a popup.
     pub const TINY: Pixels = px(7.);
     pub const SPLIT: Pixels = px(5.);
+    /// A choice among many, such as the kinds of server.
+    pub const CHIP: Pixels = px(8.);
     /// The right side of the mark at the edge of the rail.
     pub const RAIL_MARK: Pixels = px(4.);
     /// More than half of anything: a circle or a pill.
@@ -437,6 +439,9 @@ pub mod motion {
     pub const RING_TURN: Duration = Duration::from_millis(1200);
     /// How long a notice stays.
     pub const TOAST: Duration = Duration::from_secs(6);
+    /// How long after a dialog came its button that agrees to something does
+    /// not answer yet.
+    pub const ARM: Duration = Duration::from_millis(500);
 }
 
 pub const FONT: &str = "Pretendard";

@@ -7,6 +7,7 @@ pub mod backend;
 mod command_line;
 pub mod demo;
 mod downloads;
+mod eula;
 mod lan;
 pub mod logfile;
 pub mod messages;

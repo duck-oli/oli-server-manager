@@ -29,7 +29,7 @@ use mcsm_core::{
     config::{self, Change, ConfigFile, Document},
     files::{FileEntry, Imported, OnConflict, RelPath, ServerFiles, TextFile, Undo},
     http::Http,
-    import::{self, Folder, ImportRequest},
+    import::{self, Folder, ImportRequest, Seen},
     install::{InstallRequest, clean_leftovers},
     java::{self, JavaHome, JavaNeed, JavaStore},
     jobs::{JobView, Jobs},
@@ -165,6 +165,9 @@ pub trait Backend: 'static {
 
     fn start(&self, id: &str, ignore_low_memory: bool) -> Fut<Result<(), StartError>>;
     fn restart(&self, id: &str) -> Fut<Result<(), StartError>>;
+    /// Writes the user's own yes to the EULA into the server's `eula.txt` and
+    /// starts it.
+    fn start_agreeing(&self, id: &str, ignore_low_memory: bool) -> Fut<Result<(), StartError>>;
     /// Returns when the process has ended, however long that takes.
     fn stop(&self, id: &str) -> Fut<Result<()>>;
     /// Ends a server only if it is still stopping since `since`. Only ever on
@@ -194,15 +197,16 @@ pub trait Backend: 'static {
     /// Reads all lists behind the screen, now and every hour from now on.
     fn refresh_catalog(&self);
 
-    fn inspect_folder(&self, dir: PathBuf) -> Fut<Result<Folder>>;
-    fn relist(&self, dir: PathBuf) -> Fut<Result<Server>>;
+    fn inspect_folder(&self, dir: PathBuf) -> Fut<Result<(Seen, Folder)>>;
+    fn relist(&self, dir: PathBuf, seen: Seen) -> Fut<Result<Server>>;
     fn import(&self, request: ImportRequest) -> u64;
     fn install(&self, request: InstallRequest) -> u64;
     fn jobs(&self) -> watch::Receiver<Vec<JobView>>;
     /// The last lines a job's installer printed, for the screen only.
     fn job_output(&self, id: u64) -> Vec<String>;
     fn cancel_job(&self, id: u64);
-    fn retry_job(&self, id: u64);
+    /// The id of the new try, if there is one.
+    fn retry_job(&self, id: u64) -> Option<u64>;
     fn clear_finished_jobs(&self);
 
     fn config_files(&self, id: &str) -> Fut<Vec<ConfigFile>>;
@@ -579,6 +583,18 @@ impl Backend for CoreBackend {
         self.start_of(&of, async move { supervisor.restart(&id).await })
     }
 
+    fn start_agreeing(&self, id: &str, ignore_low_memory: bool) -> Fut<Result<(), StartError>> {
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        let (store, of) = (self.ctx.store.clone(), id.clone());
+        self.start_of(&of, async move {
+            let accepting = id.clone();
+            tokio::task::spawn_blocking(move || store.accept_eula(&accepting))
+                .await
+                .map_err(|_| broke_off())??;
+            supervisor.start(&id, ignore_low_memory).await
+        })
+    }
+
     fn stop(&self, id: &str) -> Fut<Result<()>> {
         if let Some(starts) = self.stops().get(id) {
             starts.send_replace(());
@@ -658,15 +674,15 @@ impl Backend for CoreBackend {
         });
     }
 
-    fn inspect_folder(&self, dir: PathBuf) -> Fut<Result<Folder>> {
+    fn inspect_folder(&self, dir: PathBuf) -> Fut<Result<(Seen, Folder)>> {
         let (paths, store) = (self.ctx.paths.clone(), self.ctx.store.clone());
         result(&self.runtime, move || import::inspect(&paths, &store, &dir))
     }
 
-    fn relist(&self, dir: PathBuf) -> Fut<Result<Server>> {
+    fn relist(&self, dir: PathBuf, seen: Seen) -> Fut<Result<Server>> {
         let (store, files) = (self.ctx.store.clone(), self.files.clone());
         result(&self.runtime, move || {
-            let listed = store.relist(&dir);
+            let listed = store.relist(&dir, &seen);
             if let Ok(server) = &listed {
                 open_anew(&files, &server.config.id);
             }
@@ -696,9 +712,9 @@ impl Backend for CoreBackend {
         self.ctx.jobs.cancel(id);
     }
 
-    fn retry_job(&self, id: u64) {
+    fn retry_job(&self, id: u64) -> Option<u64> {
         let _runtime = self.runtime.enter();
-        self.ctx.jobs.retry(id);
+        self.ctx.jobs.retry(id)
     }
 
     fn clear_finished_jobs(&self) {
@@ -979,7 +995,7 @@ impl FilesApi for CoreFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mcsm_core::store::CloseBehavior;
+    use mcsm_core::{run::Problem, store::CloseBehavior};
 
     fn core() -> (tempfile::TempDir, tokio::runtime::Runtime, CoreBackend) {
         let temp = tempfile::tempdir().unwrap();
@@ -1074,6 +1090,34 @@ mod tests {
             std::fs::remove_dir(&alias).unwrap();
             assert!(at.one_drive, "{real:?}");
         }
+    }
+
+    #[test]
+    fn an_agreed_start_writes_the_eula_and_then_looks_at_the_rest() {
+        let (temp, _runtime, backend) = core();
+        let dir = temp.path().join("home").join("MinecraftServers").join("a");
+        let config: ServerConfig = serde_json::from_value(serde_json::json!({
+            "schema": 1, "id": "a", "name": "a", "kind": "paper", "loader": null,
+            "game": "26.4.1", "build": "1", "java": "auto", "java_major": 25,
+            "memory_mb": 1024, "jvm_args": "", "launch": { "jar": { "file": "s.jar" } },
+            "color": 0
+        }))
+        .unwrap();
+        backend.ctx.store.add(&dir, &config).unwrap();
+
+        // There is no jar, so nothing is run and no Java is asked for.
+        let started = gpui_kit::block_on(backend.start_agreeing("a", false));
+        let Err(StartError::Problems(problems)) = started else {
+            panic!("{started:?}");
+        };
+        assert!(
+            !problems.contains(&Problem::EulaNotAccepted),
+            "{problems:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("eula.txt")).unwrap(),
+            "eula=true\n"
+        );
     }
 
     #[test]
@@ -1250,7 +1294,8 @@ mod tests {
                     backend.ctx.store.forget("a").unwrap();
                     replace();
                     std::fs::write(dir.join("server.json"), &config).unwrap();
-                    gpui_kit::block_on(backend.relist(dir.clone())).unwrap();
+                    gpui_kit::block_on(backend.relist(dir.clone(), Seen::of(&dir).unwrap()))
+                        .unwrap();
                 }
             }
             let now = names();
@@ -1301,6 +1346,7 @@ mod tests {
             if how == "import" {
                 // One of a folder that is not there, which fails.
                 let id = backend.import(ImportRequest {
+                    seen: Seen::of(&dir).unwrap(),
                     dir: temp.path().join("none"),
                     name: "b".into(),
                     kind: ServerKind::Paper,
