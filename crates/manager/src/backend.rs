@@ -2826,17 +2826,21 @@ mod tests {
         }
     }
 
+    /// Waits until the start of the app has made up for what was noted: it would
+    /// read a note that is written meanwhile, and make that backup too.
+    fn started(backend: &CoreBackend) {
+        gpui_kit::block_on(backend.servers());
+        let work = backend.backup_work();
+        until("nothing is in hand", || *work.borrow() == 0);
+    }
+
     #[test]
     fn a_stop_for_a_restart_makes_no_backup() {
         let temp = tempfile::tempdir().unwrap();
         let runtime = runtime();
         let backend = CoreBackend::open(&paths_in(&temp), runtime.handle().clone()).unwrap();
         add_with_world(&backend, &temp.path().join("a"), "a", true);
-        // What the start of the app makes up for is over: it would read the
-        // note of a backup that is being made, and make it once more.
-        gpui_kit::block_on(backend.servers());
-        let work = backend.backup_work();
-        until("nothing is in hand", || *work.borrow() == 0);
+        started(&backend);
         // What the server does, as whoever runs it would tell.
         let states = watch::Sender::new(RunSnapshot::STOPPED);
         let seen = watch::Sender::new(None);
@@ -2925,6 +2929,7 @@ mod tests {
             let backend = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
             add_with_world(&backend, &temp.path().join("a"), "a", true);
             add_with_world(&backend, &temp.path().join("b"), "b", false);
+            started(&backend);
             // Windows ends while both run.
             backend
                 .joined
@@ -2949,8 +2954,7 @@ mod tests {
         }
         let runtime = runtime();
         let backend = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
-        gpui_kit::block_on(backend.servers());
-        std::thread::sleep(Duration::from_millis(300));
+        started(&backend);
         assert_eq!(automatic(&backend, "a").len(), 1, "once");
 
         // Windows goes on after all: what was left out is done now.
