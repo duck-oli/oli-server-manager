@@ -1106,6 +1106,43 @@ async fn what_is_put_aside_without_a_record_keeps_the_server_off() {
 }
 
 #[tokio::test]
+async fn the_folders_on_the_way_stay_what_they_are_while_a_world_is_moved() {
+    let world = World::new();
+    let (dir, backup, before) = broken_off(&world, "worlds/main").await;
+    // Whenever something is about to be moved, the folder that the worlds are in
+    // is to make room for a link.
+    let (worlds, away) = (dir.join("worlds"), dir.join("worlds-then"));
+    let tried = Arc::new(Mutex::new(Vec::new()));
+    let seen = tried.clone();
+    world.on_step(move |step| {
+        if step == Step::Moving {
+            let gave_way = fs::rename(&worlds, &away).is_ok();
+            if gave_way {
+                fs::rename(&away, &worlds).unwrap();
+            }
+            seen.lock().unwrap().push(gave_way);
+        }
+    });
+    let tried = move || std::mem::take(&mut *tried.lock().unwrap());
+
+    // Back: what came, and what was put aside.
+    let backups = world.backups();
+    let recovered = backups.recover();
+    assert!(
+        matches!(recovered.as_slice(), [(id, Ok(()))] if id == "a"),
+        "{recovered:?}"
+    );
+    assert_same(&all_in(&dir), &before);
+    assert_eq!(tried(), [false, false]);
+
+    // And there: the world and its nether.
+    let restored = backups.restore("a", Tab::Auto, &backup.id, What::World, true);
+    restored.await.unwrap();
+    assert_eq!(fs::read(dir.join("worlds/main/level.dat")).unwrap(), b"level");
+    assert_eq!(tried(), [false, false]);
+}
+
+#[tokio::test]
 async fn a_restore_is_not_taken_back_through_a_link() {
     let world = World::new();
     let (dir, _, before) = broken_off(&world, "worlds/main").await;

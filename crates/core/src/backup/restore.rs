@@ -433,7 +433,7 @@ pub(super) fn restore(
                 unfinished()
             });
         };
-        let back = take_back(&root, &record, limit, id).and_then(|()| {
+        let back = take_back(this, &root, &record, id).and_then(|()| {
             job.stage(Stage::Tidying);
             finish(&root, &file, record, limit)
         });
@@ -531,7 +531,7 @@ fn recover_one(this: &Backups, id: &str) -> Result<Recovered> {
                     return Err(Error::AlreadyRunning(id.to_string()));
                 }
                 refuse_running(this, server)?;
-                take_back(&root, &record, limit, id)?;
+                take_back(this, &root, &record, id)?;
                 finish(&root, &file, record, limit)?;
                 Ok(Recovered::PutBack)
             }
@@ -1281,6 +1281,19 @@ fn patiently<T>(limit: Duration, mut work: impl FnMut() -> Result<T>) -> Result<
     }
 }
 
+/// Holds the folders on the way from `base` to the place `at` in it, none of
+/// which is a link: while it is moved none of them becomes one, or gives way to
+/// one.
+fn way(base: &Path, at: &str) -> Result<Vec<File>> {
+    let mut path = base.to_path_buf();
+    let folders = at.rsplit_once('/').map(|(folders, _)| folders.split('/'));
+    let held = folders.into_iter().flatten().map(|folder| {
+        path.push(folder);
+        hold(&path)
+    });
+    held.collect()
+}
+
 /// Renames within the server folder, never over something.
 fn moved(from: &Path, to: &Path, limit: Duration) -> Result<()> {
     patiently(limit, || move_new(from, to)).map_err(|error| match error {
@@ -1307,6 +1320,7 @@ fn exchange(this: &Backups, root: &Path, record: &Record, held: &Held) -> Result
             let aside = path_of(&old, &unit.at);
             let folder = aside.parent().unwrap_or(&old);
             std::fs::create_dir_all(folder).map_err(|error| unwritten(folder, error))?;
+            let _way = (way(root, &unit.at)?, way(&old, &unit.at)?);
             // Once more, now that it goes: something may have been written since.
             unchanged(root, root, &unit.at, held)?;
             (this.options.on_step)(Step::Moving);
@@ -1318,6 +1332,7 @@ fn exchange(this: &Backups, root: &Path, record: &Record, held: &Held) -> Result
             unchanged(&old, root, &unit.at, held)?;
         }
         if let Some(comes) = &unit.comes {
+            let _way = (way(root, &unit.at)?, way(&new, comes)?);
             reached(Moment::Moving);
             moved(
                 &path_of(&new, comes),
@@ -1346,7 +1361,8 @@ fn exchange(this: &Backups, root: &Path, record: &Record, held: &Held) -> Result
 /// still where it was unpacked. If it is neither, which no step of this leaves,
 /// nobody knows what the folder holds: nothing is moved then, and it is
 /// [`Error::RestoreUnfinished`]. So is nothing through a link on the way.
-fn take_back(root: &Path, record: &Record, limit: Duration, id: &str) -> Result<()> {
+fn take_back(this: &Backups, root: &Path, record: &Record, id: &str) -> Result<()> {
+    let limit = this.options.held_limit;
     let scratch = root.join(RESTORE_DIR);
     let (old, new) = (scratch.join(OLD), scratch.join(NEW));
     let _held = hold_scratch(&scratch, record)?;
@@ -1384,11 +1400,15 @@ fn take_back(root: &Path, record: &Record, limit: Duration, id: &str) -> Result<
             let came = place.with_file_name(last(comes));
             let back = path_of(&new, comes);
             if is_there(&came)? && !is_there(&back)? {
+                let _way = (way(root, &unit.at)?, way(&new, comes)?);
+                (this.options.on_step)(Step::Moving);
                 moved(&came, &back, limit)?;
                 reached(Moment::MovedBack);
             }
         }
         if is_aside {
+            let _way = (way(root, &unit.at)?, way(&old, &unit.at)?);
+            (this.options.on_step)(Step::Moving);
             moved(&aside, &place, limit)?;
             reached(Moment::MovedBack);
         }
