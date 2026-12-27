@@ -672,6 +672,9 @@ fn icacls(file: &Path, change: &[&str]) {
 const DENY_READ: [&str; 2] = ["/deny", "*S-1-1-0:(RD)"];
 const ALLOW_READ: [&str; 2] = ["/remove:d", "*S-1-1-0"];
 
+/// A limit on waiting for a test whose file stays held to the end.
+const SHORT: Duration = Duration::from_millis(200);
+
 /// A store with the core of `CORE`, and its key.
 fn stored(tmp: &TempDir, paths: &Paths) -> (Arc<Cores>, CoreKey) {
     let cores = Cores::open(paths);
@@ -696,7 +699,8 @@ fn a_file_that_is_held_for_a_moment_is_waited_for() {
 #[test]
 fn a_locked_file_is_no_damage() {
     let (tmp, paths) = sandbox();
-    let (cores, key) = stored(&tmp, &paths);
+    let (_, key) = stored(&tmp, &paths);
+    let cores = Cores::open_with_limit(&paths, SHORT);
     let file = core_folder(&paths).join("files/server.jar");
     let lock = File::options().read(true).write(true).open(file).unwrap();
     lock.lock().unwrap();
@@ -711,7 +715,8 @@ fn a_locked_file_is_no_damage() {
 #[test]
 fn a_file_that_may_not_be_read_is_no_damage() {
     let (tmp, paths) = sandbox();
-    let (cores, key) = stored(&tmp, &paths);
+    let (_, key) = stored(&tmp, &paths);
+    let cores = Cores::open_with_limit(&paths, SHORT);
     // icacls takes no `/`.
     let file = core_folder(&paths).join("files").join("server.jar");
     icacls(&file, &DENY_READ);
@@ -727,7 +732,8 @@ fn a_file_that_may_not_be_read_is_no_damage() {
 #[test]
 fn a_list_that_may_not_be_read_is_no_damage() {
     let (tmp, paths) = sandbox();
-    let (cores, key) = stored(&tmp, &paths);
+    let (_, key) = stored(&tmp, &paths);
+    let cores = Cores::open_with_limit(&paths, SHORT);
     let file = core_folder(&paths).join("core.json");
     icacls(&file, &DENY_READ);
 
@@ -904,4 +910,110 @@ fn a_core_that_is_held_for_a_moment_still_makes_way() {
     release.join().unwrap();
     assert!(cores.has(&key, Some("bb")));
     core_folder(&paths);
+}
+
+/// Opens `file` with a lock on all of it, so that no one else can read it.
+fn locked(file: &Path) -> File {
+    let locked = File::options().read(true).write(true).open(file).unwrap();
+    locked.lock().unwrap();
+    locked
+}
+
+/// Lets go of `held` once `after` has passed.
+fn release_after(after: Duration, held: File) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        std::thread::sleep(after);
+        drop(held);
+    })
+}
+
+#[test]
+fn one_use_waits_one_limit_for_all_that_holds_it_up() {
+    let (tmp, paths) = sandbox();
+    let (_, key) = stored(&tmp, &paths);
+    let limit = Duration::from_secs(1);
+    let cores = Cores::open_with_limit(&paths, limit);
+    let files = core_folder(&paths).join("files");
+    // Each is let go within a limit of the time it is met, but not both
+    // within one: first a file that cannot be opened, then one that cannot be
+    // read.
+    let first = hold_open(&files.join("libraries/org/a/a.jar"), 0);
+    let second = locked(&files.join("server.jar"));
+    let release = [
+        release_after(limit * 7 / 10, first),
+        release_after(limit * 14 / 10, second),
+    ];
+
+    let copied = copy(&cores, &key, &empty_dir(&tmp, "to"));
+
+    for release in release {
+        release.join().unwrap();
+    }
+    assert!(matches!(copied, Err(Error::InUse { .. })), "{copied:?}");
+}
+
+#[test]
+fn a_wait_ends_when_it_is_cancelled() {
+    let (tmp, paths) = sandbox();
+    let (cores, key) = stored(&tmp, &paths);
+    let held = hold_open(&core_folder(&paths).join("files/server.jar"), 0);
+    let cancel = CancellationToken::new();
+    let cancelling = cancel.clone();
+    let cancelled = std::thread::spawn(move || {
+        std::thread::sleep(SHORT);
+        cancelling.cancel();
+    });
+    let start = std::time::Instant::now();
+
+    let copied = cores.copy_into(&key, &empty_dir(&tmp, "to"), &|_, _| {}, &cancel);
+
+    cancelled.join().unwrap();
+    drop(held);
+    assert!(matches!(copied, Err(Error::Cancelled)), "{copied:?}");
+    // Well before the five seconds it would else wait.
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn looking_at_the_store_waits_for_nothing() {
+    let (tmp, paths) = sandbox();
+    let (cores, key) = stored(&tmp, &paths);
+    let held = hold_open(&core_folder(&paths).join("core.json"), 0);
+    let start = std::time::Instant::now();
+
+    assert!(!cores.has(&key, None));
+    assert_eq!(cores.totals(), (0, 0));
+
+    // Well before the five seconds either would else wait.
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+    drop(held);
+    assert!(cores.has(&key, None));
+    assert_eq!(cores.totals().0, 1);
+}
+
+#[test]
+fn keeping_does_not_wait_for_a_file_of_the_install() {
+    let (tmp, paths) = sandbox();
+    let cores = Cores::open(&paths);
+    let from = installed(&tmp, "from");
+    let _lock = locked(&from.join("server.jar"));
+    let start = std::time::Instant::now();
+
+    let kept = keep(&cores, &from, &key("26.4.1"));
+
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(kept.is_err(), "{kept:?}");
+    assert_eq!(left_in_store(&paths), 0);
 }

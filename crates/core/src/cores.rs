@@ -8,6 +8,7 @@
 
 mod places;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
@@ -40,8 +41,8 @@ const TEMP_PREFIX: &str = "tmp-";
 const UNUSED_LIMIT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// The largest `core.json` that is read.
 const LIST_LIMIT: u64 = 16 << 20;
-/// How long something that holds a file or a folder of the store, such as a virus
-/// scanner, is waited for.
+/// How long one use of the store waits for what holds its files or folders, such
+/// as a virus scanner.
 const HELD_LIMIT: Duration = Duration::from_secs(5);
 const HELD_POLL: Duration = Duration::from_millis(100);
 
@@ -107,6 +108,8 @@ pub struct Cores {
     /// The folders of the store that are being copied from or filled, by name,
     /// and by how many. Those are not removed.
     busy: Mutex<HashMap<String, usize>>,
+    /// How long one use of the store waits for what holds its files.
+    limit: Duration,
 }
 
 /// Keeps a folder of the store from being removed until dropped.
@@ -144,9 +147,15 @@ fn uncount(busy: &mut HashMap<String, usize>, name: &str) {
 impl Cores {
     /// Removes what was broken off while it was kept or removed.
     pub fn open(paths: &Paths) -> Arc<Cores> {
+        Cores::open_with_limit(paths, HELD_LIMIT)
+    }
+
+    /// `open` with another limit on waiting than the usual one, for tests.
+    pub fn open_with_limit(paths: &Paths, limit: Duration) -> Arc<Cores> {
         let cores = Arc::new(Cores {
             paths: paths.clone(),
             busy: Mutex::default(),
+            limit,
         });
         if let Ok(Some((_held, root))) = cores.root() {
             for name in names(&root).unwrap_or_default() {
@@ -167,7 +176,7 @@ impl Cores {
         let Ok(Some((_held, root))) = self.root() else {
             return false;
         };
-        read(&root.join(folder_name(key)), HELD_LIMIT)
+        read(&root.join(folder_name(key)), &Patience::none())
             .is_ok_and(|entry| will_do(&entry.list, key, published))
     }
 
@@ -236,12 +245,13 @@ impl Cores {
         let name = folder_name(key);
         let folder = root.join(&name);
         let claim = self.claim(name.clone());
-        let copied = read(&folder, HELD_LIMIT).and_then(|entry| {
+        let patience = Patience::new(self.limit, Some(cancel));
+        let copied = read(&folder, &patience).and_then(|entry| {
             if entry.list.key != *key {
                 return Err(Fault::Store);
             }
             let files = folder.join(FILES_DIR);
-            copy_files(&files, to, &entry.list.files, on, cancel)?;
+            copy_files(&files, to, &entry.list.files, on, cancel, &patience)?;
             Ok(entry)
         });
         match copied {
@@ -272,6 +282,8 @@ impl Cores {
                 }
                 Err(Error::CoreDamaged)
             }
+            // A wait that a cancel ended leaves what it waited for held.
+            Err(Fault::Other(_)) if cancel.is_cancelled() => Err(Error::Cancelled),
             Err(Fault::Other(error)) => Err(error),
         }
     }
@@ -285,7 +297,7 @@ impl Cores {
             .unwrap_or_default()
             .iter()
             .filter(|name| !name.starts_with(TEMP_PREFIX))
-            .filter_map(|name| read(&root.join(name), HELD_LIMIT).ok())
+            .filter_map(|name| read(&root.join(name), &Patience::none()).ok())
             .fold((0, 0), |(count, bytes), entry| {
                 (
                     count + 1,
@@ -300,7 +312,7 @@ impl Cores {
         let Ok(Some((_held, root))) = self.root() else {
             return;
         };
-        let unused = |folder: &Path| match read(folder, Duration::ZERO) {
+        let unused = |folder: &Path| match read(folder, &Patience::none()) {
             Ok(entry) => now
                 .duration_since(entry.used)
                 .is_ok_and(|idle| idle > UNUSED_LIMIT),
@@ -360,7 +372,7 @@ impl Cores {
             let mut aside = None;
             let named = {
                 let mut busy = self.lock();
-                match read(&at, Duration::ZERO) {
+                match read(&at, &Patience::none()) {
                     Ok(there) if will_do(&there.list, &list.key, list.published.as_deref()) => {
                         Ok(there.list)
                     }
@@ -383,7 +395,7 @@ impl Cores {
             }
             // Something, such as a virus scanner, may hold a file for a moment.
             match named {
-                Err(_) if start.elapsed() < HELD_LIMIT => std::thread::sleep(HELD_POLL),
+                Err(_) if start.elapsed() < self.limit => std::thread::sleep(HELD_POLL),
                 named => return named,
             }
         }
@@ -488,18 +500,49 @@ fn names(root: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// Does `work` again for as long as `limit` while it fails for what says nothing
-/// of what is there: something holds it, or it may not be opened just now. What
-/// is not there is not waited for.
-fn patiently<T>(limit: Duration, mut work: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    let start = Instant::now();
-    loop {
-        match work() {
-            Err(error) if error.kind() != ErrorKind::NotFound && start.elapsed() < limit => {
-                std::thread::sleep(HELD_POLL);
-            }
-            done => return done,
+/// The waiting one use of the store has for what holds its files, all its waits
+/// together.
+struct Patience<'a> {
+    left: Cell<Duration>,
+    cancel: Option<&'a CancellationToken>,
+}
+
+impl<'a> Patience<'a> {
+    fn new(limit: Duration, cancel: Option<&'a CancellationToken>) -> Patience<'a> {
+        Patience {
+            left: Cell::new(limit),
+            cancel,
         }
+    }
+
+    /// For a use that waits for nothing.
+    fn none() -> Patience<'static> {
+        Patience::new(Duration::ZERO, None)
+    }
+
+    /// Does `work` again while it fails for what says nothing of what is there:
+    /// something holds it, or it may not be opened just now. Until the limit is
+    /// used up or the use is cancelled. What is not there is not waited for.
+    fn wait_for<T>(&self, mut work: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        let mut since = None;
+        let done = loop {
+            match work() {
+                Err(error) if error.kind() != ErrorKind::NotFound => {
+                    let waited = since.get_or_insert_with(Instant::now).elapsed();
+                    let cancelled = self.cancel.is_some_and(CancellationToken::is_cancelled);
+                    if cancelled || waited >= self.left.get() {
+                        break Err(error);
+                    }
+                    std::thread::sleep(HELD_POLL);
+                }
+                done => break done,
+            }
+        };
+        if let Some(since) = since {
+            self.left
+                .set(self.left.get().saturating_sub(since.elapsed()));
+        }
+        done
     }
 }
 
@@ -512,27 +555,29 @@ fn fault_of(path: &Path, error: io::Error) -> Fault {
     }
 }
 
-/// The list of the core in `folder`. What something holds is waited for as long
-/// as `limit`.
-fn read(folder: &Path, limit: Duration) -> Result<Entry, Fault> {
+/// The list of the core in `folder`.
+fn read(folder: &Path, patience: &Patience) -> Result<Entry, Fault> {
     let path = folder.join(LIST_FILE);
     let unread = |error| fault_of(&path, error);
-    let there = patiently(limit, || std::fs::symlink_metadata(folder)).map_err(unread)?;
+    let there = patience
+        .wait_for(|| std::fs::symlink_metadata(folder))
+        .map_err(unread)?;
     // What a link leads to is no core of ours.
     if is_link(&there) || !there.is_dir() {
         return Err(Fault::Store);
     }
-    let bytes = patiently(limit, || {
-        let file = open_plain(&path)?;
-        let meta = file.metadata()?;
-        if is_link(&meta) || !meta.is_file() {
-            return Ok(None);
-        }
-        let mut bytes = Vec::new();
-        file.take(LIST_LIMIT).read_to_end(&mut bytes)?;
-        Ok(Some(bytes))
-    })
-    .map_err(unread)?;
+    let bytes = patience
+        .wait_for(|| {
+            let file = open_plain(&path)?;
+            let meta = file.metadata()?;
+            if is_link(&meta) || !meta.is_file() {
+                return Ok(None);
+            }
+            let mut bytes = Vec::new();
+            file.take(LIST_LIMIT).read_to_end(&mut bytes)?;
+            Ok(Some(bytes))
+        })
+        .map_err(unread)?;
     bytes
         .and_then(|bytes| serde_json::from_slice::<Entry>(&bytes).ok())
         .filter(|entry| sound(&entry.list))
@@ -671,12 +716,13 @@ fn take_in(from: &Path, store: &Path, path: String) -> Result<CoreFile> {
         return Err(Error::Link { name: path });
     }
     let mut writing = File::create_new(&target).map_err(unwritten)?;
-    let (size, sha256) = in_pieces(&mut reading, unread, |piece| {
+    // Nothing is waited for here: a core that is not kept holds up no install.
+    let (size, sha256) = in_pieces(&mut reading, &Patience::none(), unread, |piece| {
         writing.write_all(piece).map_err(unwritten)
     })?;
     drop(writing);
     let mut copy = File::open(&target).map_err(unwritten)?;
-    if in_pieces(&mut copy, unwritten, |_| Ok(()))? != (size, sha256) {
+    if in_pieces(&mut copy, &Patience::none(), unwritten, |_| Ok(()))? != (size, sha256) {
         return Err(Error::HashMismatch { file: path });
     }
     Ok(CoreFile { path, size, sha256 })
@@ -690,6 +736,7 @@ fn copy_files(
     files: &[CoreFile],
     on: &dyn Fn(u64, u64),
     cancel: &CancellationToken,
+    patience: &Patience,
 ) -> Result<(), Fault> {
     // Held before it is resolved: a link here would lead elsewhere.
     let _given = hold(to)?;
@@ -703,7 +750,7 @@ fn copy_files(
             return Err(Error::Cancelled.into());
         }
         let source = below(store, &file.path);
-        let reading = stored(&source, file.size)?;
+        let reading = stored(&source, file.size, patience)?;
         let target = below(&to, &file.path);
         let mut folder = to.clone();
         let above = file.path.rsplit_once('/').map(|(above, _)| above);
@@ -730,6 +777,7 @@ fn copy_files(
         let mut reading = reading.take(file.size.saturating_add(1));
         let read = in_pieces(
             &mut reading,
+            patience,
             |error| fault_of(&source, error),
             |piece| {
                 if cancel.is_cancelled() {
@@ -751,14 +799,15 @@ fn copy_files(
 }
 
 /// A file of the store: one of this size that is reached through no link.
-fn stored(path: &Path, size: u64) -> Result<File, Fault> {
-    let (file, meta, there) = patiently(HELD_LIMIT, || {
-        let file = open_plain(path)?;
-        let meta = file.metadata()?;
-        let there = is_at(&file, path)?;
-        Ok((file, meta, there))
-    })
-    .map_err(|error| fault_of(path, error))?;
+fn stored(path: &Path, size: u64, patience: &Patience) -> Result<File, Fault> {
+    let (file, meta, there) = patience
+        .wait_for(|| {
+            let file = open_plain(path)?;
+            let meta = file.metadata()?;
+            let there = is_at(&file, path)?;
+            Ok((file, meta, there))
+        })
+        .map_err(|error| fault_of(path, error))?;
     if there && meta.is_file() && !is_link(&meta) && meta.len() == size {
         Ok(file)
     } else {
@@ -769,6 +818,7 @@ fn stored(path: &Path, size: u64) -> Result<File, Fault> {
 /// Reads all of `from` in pieces, and gives how long it was and its checksum.
 fn in_pieces<E>(
     from: &mut impl Read,
+    patience: &Patience,
     unread: impl Fn(io::Error) -> E,
     mut piece: impl FnMut(&[u8]) -> Result<(), E>,
 ) -> Result<(u64, [u8; 32]), E> {
@@ -776,7 +826,9 @@ fn in_pieces<E>(
     let mut buffer = vec![0u8; 64 * 1024];
     let mut length = 0;
     loop {
-        let read = patiently(HELD_LIMIT, || from.read(&mut buffer)).map_err(&unread)?;
+        let read = patience
+            .wait_for(|| from.read(&mut buffer))
+            .map_err(&unread)?;
         if read == 0 {
             return Ok((length, digest.finalize().into()));
         }
