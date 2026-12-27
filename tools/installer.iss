@@ -304,6 +304,38 @@ begin
     Folder.Values[0] := AddBackslash(Picked) + '{#AppName}';
 end;
 
+{ Whether every /DIR says from the drive or the server on where it is. What was typed is
+  looked at: Inno has made the rest a full path below the working folder by now. }
+function DirIsFull(): Boolean;
+var
+  I: Integer;
+  Arg, Start: String;
+begin
+  Result := True;
+  for I := 1 to ParamCount do
+  begin
+    Arg := ParamStr(I);
+    if CompareText(Copy(Arg, 1, 5), '/DIR=') <> 0 then
+      continue;
+    Delete(Arg, 1, 5);
+    if CompareText(Copy(Arg, 1, 7), 'expand:') = 0 then
+      Arg := ExpandConstant(Copy(Arg, 8, Length(Arg)));
+    Start := Copy(Arg, 2, 2);
+    Result := Result and ((Start = ':\') or (Start = ':/')
+      or (Copy(Arg, 1, 2) = '\\') or (Copy(Arg, 1, 2) = '//'));
+  end;
+end;
+
+{ Before anything is shown or written. }
+function InitializeSetup(): Boolean;
+begin
+  ReadRegistration();
+  { Over an installation /DIR is not looked at. }
+  Result := (ProgramBeforeId <> '') or DirIsFull();
+  if not Result then
+    SuppressibleMsgBox('/DIR에는 드라이브부터 시작하는 전체 경로를 적으세요.', mbError, MB_OK, IDOK);
+end;
+
 procedure InitializeWizard();
 begin
   Folder := CreateInputDirPage(wpWelcome, '설치 위치', '서버, Java, 캐시 파일도 여기에 둡니다.',
@@ -314,7 +346,6 @@ begin
   Folder.OnNextButtonClick := @CheckFolder;
   { The usual one, or what /DIR names. }
   Folder.Values[0] := WizardForm.DirEdit.Text;
-  ReadRegistration();
   if ProgramBeforeId <> '' then
     WizardForm.DirEdit.Text := ProgramBefore;
 end;
