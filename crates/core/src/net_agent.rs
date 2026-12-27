@@ -37,8 +37,8 @@ const JAR: &[u8] = include_bytes!("../assets/net-agent.jar");
 const MAX_PACKET: usize = 32 + 2 * 21 + PARTIAL.len() + 20;
 /// Follows the sums if they are not all there was, with how often some were lost.
 const PARTIAL: &str = " partial ";
-/// After how long without a report nothing is known any more. One comes every two
-/// seconds, or every ten where Java is older than 14.
+/// After how long without a report nothing is known any more. One comes every
+/// second, or every ten where Java is older than 14.
 const SILENCE: Duration = Duration::from_secs(25);
 /// After how long an agent that says nothing is taken to have failed. A server that
 /// starts can keep it waiting.
@@ -140,6 +140,11 @@ pub(crate) struct Counted {
 }
 
 impl Counted {
+    /// When it came.
+    pub(crate) fn at(&self) -> Instant {
+        self.at
+    }
+
     /// Takes the next sums. Nothing in a report ever gets less.
     fn next(last: Option<Counted>, at: Instant, total: Net, gaps: u64) -> Option<Counted> {
         let Some(last) = last.filter(|last| last.gaps <= gaps) else {

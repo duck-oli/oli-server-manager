@@ -270,6 +270,7 @@ impl World {
 fn supervisor(ctx: &CoreCtx, program_data: &Path) -> Arc<Supervisor> {
     let options = Options {
         stop_limit: PATIENCE,
+        pace_interval: Arc::new(|_| Duration::from_millis(20)),
         look_interval: Duration::from_millis(20),
         program_data: Some(program_data.to_path_buf()),
         ..Options::default()

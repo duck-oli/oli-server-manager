@@ -119,40 +119,42 @@ pub struct History {
     marks: VecDeque<(u64, MarkKind)>,
 }
 
-/// The sums of what was measured in one minute.
+/// The sums of what was measured in one minute, each value times the seconds it
+/// covers: looks can be closer together or further apart.
 #[derive(Debug, Clone, Copy, Default)]
 struct Minute {
     /// Which one it is.
     number: u64,
-    values: u32,
+    seconds: f64,
     cpu: f64,
     memory_mb: f64,
-    /// How many values the two below are of.
-    net_values: u32,
+    /// How many seconds the two below cover.
+    net_seconds: f64,
     up: f64,
     down: f64,
 }
 
 impl Minute {
-    fn add(&mut self, usage: Usage) {
-        self.values += 1;
-        self.cpu += f64::from(usage.cpu);
-        self.memory_mb += f64::from(usage.memory_mb);
+    fn add(&mut self, usage: Usage, over: Duration, net_over: Duration) {
+        let over = over.as_secs_f64();
+        self.seconds += over;
+        self.cpu += f64::from(usage.cpu) * over;
+        self.memory_mb += f64::from(usage.memory_mb) * over;
         if let Some(net) = usage.net {
-            self.net_values += 1;
-            self.up += net.up as f64;
-            self.down += net.down as f64;
+            let over = net_over.as_secs_f64();
+            self.net_seconds += over;
+            self.up += net.up as f64 * over;
+            self.down += net.down as f64 * over;
         }
     }
 
     fn average(&self) -> Option<Usage> {
-        let of = |sum: f64, values: u32| sum / f64::from(values);
-        (self.values > 0).then(|| Usage {
-            cpu: of(self.cpu, self.values) as f32,
-            memory_mb: of(self.memory_mb, self.values).round() as u32,
-            net: (self.net_values > 0).then(|| Net {
-                up: of(self.up, self.net_values).round() as u64,
-                down: of(self.down, self.net_values).round() as u64,
+        (self.seconds > 0.0).then(|| Usage {
+            cpu: (self.cpu / self.seconds) as f32,
+            memory_mb: (self.memory_mb / self.seconds).round() as u32,
+            net: (self.net_seconds > 0.0).then(|| Net {
+                up: (self.up / self.net_seconds).round() as u64,
+                down: (self.down / self.net_seconds).round() as u64,
             }),
         })
     }
@@ -169,8 +171,10 @@ impl Default for History {
 }
 
 impl History {
-    /// Takes what was measured, `None` if there was nothing to measure.
-    pub fn push(&mut self, at: Instant, u: Option<Usage>) {
+    /// Takes what was measured, `None` if there was nothing to measure. It counts
+    /// in the minute of `at` for the time it covers: `over`, and its network for
+    /// `net_over`.
+    pub fn push(&mut self, at: Instant, u: Option<Usage>, over: Duration, net_over: Duration) {
         let number = self.begin(at);
         let Some(usage) = u else { return };
         let minute = &mut self.minutes[place(number)];
@@ -182,11 +186,11 @@ impl History {
             };
         }
         if number == minute.number {
-            minute.add(usage);
+            minute.add(usage, over, net_over);
         }
     }
 
-    /// The average of each minute, the last one is that of `now`.
+    /// The average of each minute over time, the last one is that of `now`.
     pub fn minutes(&self, now: Instant) -> [Option<Usage>; MINUTES] {
         let last = self.number(now);
         std::array::from_fn(|index| {
@@ -376,6 +380,11 @@ mod tests {
         Duration::from_secs(seconds)
     }
 
+    /// What was measured over a second, as of the network.
+    fn push(history: &mut History, at: Instant, usage: Option<Usage>) {
+        history.push(at, usage, seconds(1), seconds(1));
+    }
+
     fn minute(minutes: u64) -> Duration {
         seconds(minutes * 60)
     }
@@ -385,11 +394,11 @@ mod tests {
         let start = Instant::now();
         let mut history = History::default();
         for (at, cpu, memory) in [(0, 10.0, 100), (10, 20.0, 200), (59, 30.0, 300)] {
-            history.push(start + seconds(at), usage(cpu, memory));
+            push(&mut history, start + seconds(at), usage(cpu, memory));
         }
-        history.push(start + seconds(60), usage(50.0, 7));
+        push(&mut history, start + seconds(60), usage(50.0, 7));
         // The first look of a new run has no value.
-        history.push(start + seconds(61), None);
+        push(&mut history, start + seconds(61), None);
         let minutes = history.minutes(start + seconds(119));
         assert_eq!(minutes[58..], [usage(20.0, 200), usage(50.0, 7)]);
         assert_eq!(minutes[..58], [None; 58]);
@@ -405,19 +414,69 @@ mod tests {
                 net,
                 ..Usage::default()
             };
-            history.push(start, Some(usage));
+            push(&mut history, start, Some(usage));
         }
         let net = history.minutes(start)[59].unwrap().net.unwrap();
         assert_eq!((net.up, net.down), (20, u64::MAX));
+    }
+
+    /// Such as ten looks of a second and then one of ten seconds: the pace was
+    /// changed in the middle of the minute.
+    #[test]
+    fn a_look_counts_for_the_time_it_covers() {
+        let start = Instant::now();
+        let mut history = History::default();
+        let with = |cpu, memory_mb, up, down| {
+            Some(Usage {
+                cpu,
+                memory_mb,
+                net: Some(Net { up, down }),
+            })
+        };
+        for at in 1..=10 {
+            history.push(
+                start + seconds(at),
+                with(0.0, 100, 0, 0),
+                seconds(1),
+                seconds(1),
+            );
+        }
+        history.push(
+            start + seconds(20),
+            with(100.0, 300, 1000, 3000),
+            seconds(10),
+            seconds(10),
+        );
+        let minute = history.minutes(start + seconds(20))[59];
+        assert_eq!(minute, with(50.0, 200, 500, 1500));
+    }
+
+    /// Where the network is heard of less often than it is looked at, a rate is
+    /// of the time between its two reports.
+    #[test]
+    fn a_rate_counts_for_the_time_between_its_reports() {
+        let start = Instant::now();
+        let mut history = History::default();
+        let with = |cpu, up| {
+            Some(Usage {
+                cpu,
+                memory_mb: 8,
+                net: Some(Net { up, down: 0 }),
+            })
+        };
+        history.push(start, with(80.0, 1000), seconds(1), seconds(10));
+        history.push(start, with(20.0, 4000), seconds(5), seconds(2));
+        let minute = history.minutes(start)[59];
+        assert_eq!(minute, with(30.0, 1500));
     }
 
     #[test]
     fn gap_from_sleep_is_empty() {
         let start = Instant::now();
         let mut history = History::default();
-        history.push(start, None);
-        history.push(start + minute(10), usage(1.0, 1));
-        history.push(start + minute(25), usage(2.0, 2));
+        push(&mut history, start, None);
+        push(&mut history, start + minute(10), usage(1.0, 1));
+        push(&mut history, start + minute(25), usage(2.0, 2));
         let minutes = history.minutes(start + minute(25));
         assert_eq!(minutes[59], usage(2.0, 2));
         assert_eq!(minutes[45..59], [None; 14]);
@@ -431,8 +490,8 @@ mod tests {
     fn stopped_minutes_are_none() {
         let start = Instant::now();
         let mut history = History::default();
-        history.push(start, None);
-        history.push(start + seconds(10), None);
+        push(&mut history, start, None);
+        push(&mut history, start + seconds(10), None);
         assert_eq!(history.minutes(start + seconds(10)), [None; 60]);
     }
 
@@ -441,13 +500,13 @@ mod tests {
         let start = Instant::now();
         let mut history = History::default();
         for at in 0..=200 {
-            history.push(start + minute(at), usage(1.0, at as u32));
+            push(&mut history, start + minute(at), usage(1.0, at as u32));
         }
         let minutes = history.minutes(start + minute(200));
         let memory: Vec<u32> = minutes.iter().map(|u| u.unwrap().memory_mb).collect();
         assert_eq!(memory, (141..=200).collect::<Vec<_>>());
         // Nothing of the past comes back.
-        history.push(start + minute(140), usage(9.0, 9));
+        push(&mut history, start + minute(140), usage(9.0, 9));
         assert_eq!(history.minutes(start + minute(200)), minutes);
         assert_eq!(history.minutes(start + minute(260)), [None; 60]);
     }
@@ -456,7 +515,7 @@ mod tests {
     fn marks_are_at_the_minute_of_their_value() {
         let start = Instant::now();
         let mut history = History::default();
-        history.push(start, usage(1.0, 1));
+        push(&mut history, start, usage(1.0, 1));
         history.mark(start + seconds(59), MarkKind::Joined("a".into()));
         history.mark(start + seconds(61), MarkKind::Crashed);
         let marks = |now| -> Vec<(u32, MarkKind)> {

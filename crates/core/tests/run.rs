@@ -24,7 +24,7 @@ use mcsm_core::run::{
     ConsoleLine, Level, Options, Orphan, Problem, RunSnapshot, RunState, StartError, Step,
     Supervisor, command_line, split_args,
 };
-use mcsm_core::store::{Listed, Store};
+use mcsm_core::store::{Listed, Pace, Store};
 use mcsm_core::{CoreCtx, Error, Result};
 use tempfile::TempDir;
 use tokio::sync::broadcast::error::RecvError;
@@ -303,6 +303,7 @@ fn options() -> Options {
 /// Looks often, and counts only when told to.
 fn quick() -> Options {
     Options {
+        pace_interval: Arc::new(|_| Duration::from_millis(20)),
         look_interval: Duration::from_millis(20),
         count_interval: 20 * PATIENCE,
         free_disk: Arc::new(|_| Some(7)),
@@ -2586,6 +2587,7 @@ async fn starting_again_and_again_leaves_no_threads() {
 #[tokio::test]
 async fn whoever_looks_while_the_thread_ends_is_told_all_the_same() {
     let world = World::with(Options {
+        pace_interval: Arc::new(|_| Duration::from_millis(1)),
         look_interval: Duration::from_millis(1),
         ..quick()
     })
@@ -2626,6 +2628,166 @@ async fn usage_is_measured_while_it_runs() {
     world.start("a").await.unwrap();
     let again = world.supervisor.overview("a").borrow().clone();
     assert!(again.history.iter().any(Option::is_some));
+}
+
+// How often processor, memory and network are read.
+
+/// A second is soon, the other paces are not within a test, and neither is what
+/// is not of the pace.
+fn paced() -> Options {
+    Options {
+        pace_interval: Arc::new(|pace| match pace {
+            Pace::Second => Duration::from_millis(20),
+            _ => 20 * PATIENCE,
+        }),
+        look_interval: 20 * PATIENCE,
+        count_interval: 20 * PATIENCE,
+        ..options()
+    }
+}
+
+/// `free_memory` that counts only what a thread that looks at a server asks.
+fn counting_looks(count: &Arc<AtomicU32>) -> Arc<dyn Fn() -> Option<u32> + Send + Sync> {
+    let count = count.clone();
+    Arc::new(move || {
+        let thread = std::thread::current();
+        if thread
+            .name()
+            .is_some_and(|name| name.starts_with("look at "))
+        {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+        None
+    })
+}
+
+async fn until_counted(count: &AtomicU32, at_least: u32) {
+    let start = Instant::now();
+    while count.load(Ordering::SeqCst) < at_least {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "only {}",
+            count.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_change_of_the_pace_holds_at_once_also_for_servers_that_run() {
+    let world = World::with(paced()).await;
+    for id in ["a", "b"] {
+        // Without a port no one is asked who is there, which could take long.
+        world.add_with(id, "", 0);
+        world.run(id).await;
+    }
+    let mut watched = ["a", "b"].map(|id| world.supervisor.overview(id));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for overview in &watched {
+        assert_eq!(overview.borrow().usage, None);
+    }
+
+    world.supervisor.set_pace(Pace::Second);
+    assert_eq!(world.supervisor.pace(), Pace::Second);
+    // The threads slept until long after this test: they are woken.
+    for overview in &mut watched {
+        let read = overview.wait_for(|now| now.usage.is_some());
+        tokio::time::timeout(PATIENCE, read).await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn the_pace_of_the_settings_holds_from_the_first() {
+    let world = World::with(paced()).await;
+    let mut settings = world.ctx.store.settings();
+    assert_eq!(world.supervisor.pace(), Pace::FiveSeconds);
+    settings.look_pace = Pace::Second;
+    world.ctx.store.save_settings(&settings).unwrap();
+    let anew = supervisor(&world.ctx, &world.free_mb, paced());
+    assert_eq!(anew.pace(), Pace::Second);
+}
+
+#[tokio::test]
+async fn a_faster_pace_leaves_the_drive_and_the_players_at_their_own() {
+    let (looks, drives) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+    let asked_drive = drives.clone();
+    let slow = Duration::from_millis(300);
+    let world = World::with(Options {
+        pace_interval: Arc::new(|_| Duration::from_millis(5)),
+        look_interval: slow,
+        free_memory_mb: counting_looks(&looks),
+        free_disk: Arc::new(move |_| {
+            asked_drive.fetch_add(1, Ordering::SeqCst);
+            Some(7)
+        }),
+        ..quick()
+    })
+    .await;
+    let port = free_port();
+    world.add_with("a", "", port);
+    world.run("a").await;
+    let answering = Answering::at(port);
+    let _seen = world.supervisor.overview("a");
+
+    until_counted(&looks, 1).await;
+    let start = Instant::now();
+    let (looked, drove) = (looks.load(Ordering::SeqCst), drives.load(Ordering::SeqCst));
+    while answering.asked.try_recv().is_ok() {}
+    until_counted(&looks, looked + 100).await;
+    // Twice more than the time holds, for what was under way at either end.
+    let most = start.elapsed().as_millis() / slow.as_millis() + 2;
+    let drove = drives.load(Ordering::SeqCst) - drove;
+    let pinged = answering.asked.try_iter().count();
+    assert!(u128::from(drove) <= most, "{drove} in {:?}", start.elapsed());
+    assert!(pinged as u128 <= most, "{pinged} in {:?}", start.elapsed());
+}
+
+#[tokio::test]
+async fn a_slow_pace_leaves_the_drive_at_its_own() {
+    let drives = Arc::new(AtomicU32::new(0));
+    let asked = drives.clone();
+    let world = World::with(Options {
+        free_disk: Arc::new(move |_| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Some(7)
+        }),
+        look_interval: Duration::from_millis(10),
+        ..paced()
+    })
+    .await;
+    world.add_with("a", "", 0);
+    world.run("a").await;
+    let seen = world.supervisor.overview("a");
+    until_counted(&drives, 20).await;
+    // What the server uses was read once, to begin from.
+    assert_eq!(seen.borrow().usage, None);
+}
+
+#[tokio::test]
+async fn what_no_one_sees_is_read_no_more_often() {
+    let looks = Arc::new(AtomicU32::new(0));
+    let world = World::with(Options {
+        pace_interval: Arc::new(|_| Duration::from_millis(5)),
+        free_memory_mb: counting_looks(&looks),
+        ..paced()
+    })
+    .await;
+    world.add_with("a", "", 0);
+    world.run("a").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let unseen = looks.load(Ordering::SeqCst);
+    assert!(unseen <= 4, "{unseen}");
+
+    let seen = world.supervisor.overview("a");
+    until_counted(&looks, unseen + 20).await;
+    assert!(seen.borrow().usage.is_some());
+    drop(seen);
+    // What was under way is done, and no more comes.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let gone = looks.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after = looks.load(Ordering::SeqCst);
+    assert!(after <= gone + 1, "{gone} then {after}");
 }
 
 #[tokio::test]

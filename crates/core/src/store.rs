@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
@@ -56,6 +56,44 @@ pub enum CloseBehavior {
     StopServers,
 }
 
+/// How often the processor, memory and network of the servers are read. Written as
+/// its seconds; anything else that is found is the default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Pace {
+    Second,
+    #[default]
+    FiveSeconds,
+    TenSeconds,
+}
+
+impl Pace {
+    pub const ALL: [Pace; 3] = [Pace::Second, Pace::FiveSeconds, Pace::TenSeconds];
+
+    pub fn seconds(self) -> u64 {
+        match self {
+            Pace::Second => 1,
+            Pace::FiveSeconds => 5,
+            Pace::TenSeconds => 10,
+        }
+    }
+}
+
+impl Serialize for Pace {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_u64(self.seconds())
+    }
+}
+
+impl<'de> Deserialize<'de> for Pace {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Pace, D::Error> {
+        let written = Value::deserialize(deserializer)?.as_u64();
+        let chosen = Pace::ALL
+            .into_iter()
+            .find(|pace| written == Some(pace.seconds()));
+        Ok(chosen.unwrap_or_default())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     /// Parent of new server folders. Existing servers stay where they are.
@@ -69,6 +107,9 @@ pub struct AppSettings {
     pub nav_folded: bool,
     #[serde(default)]
     pub tray_notice_shown: bool,
+    /// The pace of [`Supervisor`](crate::run::Supervisor) for all servers.
+    #[serde(default, rename = "look_seconds")]
+    pub look_pace: Pace,
 }
 
 /// What the list remembers, so a server can be removed even when its folder
@@ -202,6 +243,7 @@ impl Store {
             close: CloseBehavior::default(),
             nav_folded: false,
             tray_notice_shown: false,
+            look_pace: Pace::default(),
         });
         if settings.servers_dir.as_os_str().is_empty() {
             settings.servers_dir = paths.servers.clone();
@@ -1252,6 +1294,46 @@ mod tests {
         store.save_settings(&settings).unwrap();
         assert_eq!(store.settings(), settings);
         assert_eq!(Store::open(&paths).unwrap().settings(), settings);
+    }
+
+    #[test]
+    fn the_pace_is_five_seconds_unless_one_of_three_is_written() {
+        let (_tmp, paths) = sandbox();
+        std::fs::create_dir_all(&paths.state).unwrap();
+        let file = paths.state.join(SETTINGS_FILE);
+        for (written, pace) in [
+            ("{}", Pace::FiveSeconds),
+            (r#"{"look_seconds":1}"#, Pace::Second),
+            (r#"{"look_seconds":5}"#, Pace::FiveSeconds),
+            (r#"{"look_seconds":10}"#, Pace::TenSeconds),
+            (r#"{"look_seconds":3}"#, Pace::FiveSeconds),
+            (r#"{"look_seconds":0}"#, Pace::FiveSeconds),
+            (r#"{"look_seconds":-1}"#, Pace::FiveSeconds),
+            (r#"{"look_seconds":1.5}"#, Pace::FiveSeconds),
+            (r#"{"look_seconds":"1"}"#, Pace::FiveSeconds),
+            (r#"{"look_seconds":null}"#, Pace::FiveSeconds),
+            (r#"{"look_seconds":99999999999999999999}"#, Pace::FiveSeconds),
+        ] {
+            std::fs::write(&file, written).unwrap();
+            let store = Store::open(&paths).unwrap();
+            assert_eq!(store.settings().look_pace, pace, "{written}");
+        }
+    }
+
+    #[test]
+    fn a_chosen_pace_is_written_as_seconds_and_read_again() {
+        let (_tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        for pace in Pace::ALL {
+            let mut settings = store.settings();
+            settings.look_pace = pace;
+            store.save_settings(&settings).unwrap();
+            let file = std::fs::read_to_string(paths.state.join(SETTINGS_FILE)).unwrap();
+            let written: Value = serde_json::from_str(&file).unwrap();
+            assert_eq!(written["look_seconds"], pace.seconds(), "{file}");
+            let reopened = Store::open(&paths).unwrap().settings();
+            assert_eq!(reopened.look_pace, pace);
+        }
     }
 
     #[test]

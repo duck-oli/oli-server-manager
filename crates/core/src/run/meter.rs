@@ -4,6 +4,10 @@
 //! Each server that runs or is looked at has a thread of its own for that, so that
 //! one that does not answer, or whose drive hangs, holds up no other. It ends when
 //! there is no more need for it, or with the supervisor.
+//!
+//! The thread keeps two times. What a process uses is read at the pace the user
+//! chose, as long as someone sees it. All else, which bothers the server or the
+//! drives, is looked at every so often whatever the pace.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -227,14 +231,34 @@ impl Meter {
         }
     }
 
-    /// The process was looked at.
-    fn used(&self, process: &Arc<Process>, usage: Usage) {
+    /// The process was found to have used this over the time `over`, its network
+    /// over `net_over`, and the PC to have so much memory left.
+    fn used(
+        &self,
+        process: &Arc<Process>,
+        usage: Usage,
+        (over, net_over): (Duration, Duration),
+        memory_mb: Option<u32>,
+    ) {
         let mut state = self.lock();
         if state.run_of(process).is_some() {
-            state.history.push(Instant::now(), Some(usage));
+            let history = &mut state.history;
+            history.push(Instant::now(), Some(usage), over, net_over);
             state.usage = Some(usage);
+            let free = &mut state.space.pc_memory_free_mb;
+            *free = memory_mb.unwrap_or(*free);
             self.publish(&state);
         }
+    }
+
+    /// Whether someone is told how it is.
+    fn is_seen(&self) -> bool {
+        self.overview.receiver_count() > 0
+    }
+
+    /// Has the thread see at once whether there is something to do now.
+    pub(super) fn wake_up(&self) {
+        self.wake(self.lock());
     }
 
     /// Takes the room there is. What cannot be told stays as it was.
@@ -301,7 +325,7 @@ impl Meter {
     /// know better, and has not started another.
     fn lets_go(&self, is_listed: bool) -> bool {
         let mut state = self.lock();
-        let is_seen = is_listed && self.overview.receiver_count() > 0;
+        let is_seen = is_listed && self.is_seen();
         if state.run.is_some() || state.needed || is_seen {
             return false;
         }
@@ -388,6 +412,8 @@ pub(super) fn overview(slot: &Arc<Slot>) -> watch::Receiver<Overview> {
         // It may be long since anyone told how it is.
         meter.publish(&meter.lock());
         look_after(slot);
+        // One that no one saw is read more often from now on.
+        meter.wake_up();
     }
     receiver
 }
@@ -417,11 +443,15 @@ pub(super) fn spawn(name: String, work: impl FnOnce() + Send + 'static) -> bool 
 
 fn keep_looking(slot: &Arc<Slot>) {
     let (shared, meter) = (&slot.shared, &slot.meter);
-    // The process that was looked at last, and how it was then.
+    // The process that was read last, and how it was then.
     let mut last: Option<(Arc<Process>, Look)> = None;
     let mut runtime = None;
+    // When a process was read, and when all else was looked at: each has its own
+    // time. And the process there was then.
+    let (mut read, mut looked) = (None::<Instant>, None::<Instant>);
+    let mut known: Option<Arc<Process>> = None;
+    let is_due = |at: Option<Instant>, interval| at.is_none_or(|at| at.elapsed() >= interval);
     while !shared.over.load(Ordering::SeqCst) {
-        let next = Instant::now() + shared.look_interval;
         meter.asks_need();
         let target = meter.target();
         // The list is not asked for one that runs: it can be held up by a drive.
@@ -438,43 +468,72 @@ fn keep_looking(slot: &Arc<Slot>) {
             let same = |(process, ..): &(Arc<Process>, _, _)| Arc::ptr_eq(process, old);
             target.as_ref().is_some_and(same)
         });
+        // What no one sees is read no more often than all else.
+        let interval = if meter.is_seen() {
+            (shared.pace_interval)(shared.pace())
+        } else {
+            shared.look_interval
+        };
+        // A new process is read at once, to have something to compare with.
         if let Some((process, ..)) = &target
-            && let Some(mut look) = Look::at(process)
+            && (last.is_none() || is_due(read, interval))
         {
-            let counted = meter.counted_net(process);
-            match &last {
-                Some((_, before)) => {
-                    // Else Windows' clock has not gone on yet.
-                    if let Some(mut usage) = look.since(before) {
-                        look.net = before.net;
-                        usage.net = rate_since(&mut look.net, counted, Instant::now());
-                        meter.used(process, usage);
+            read = Some(Instant::now());
+            if let Some(mut look) = Look::at(process) {
+                let counted = meter.counted_net(process);
+                match &last {
+                    Some((_, before)) => {
+                        // Else Windows' clock has not gone on yet.
+                        if let Some((mut usage, over)) = look.since(before) {
+                            look.net = before.net;
+                            usage.net = rate_since(&mut look.net, counted, Instant::now());
+                            // The rate is of the time between two reports.
+                            let net_over = before.net.zip(look.net).map_or(over, |(from, to)| {
+                                to.at().saturating_duration_since(from.at())
+                            });
+                            let free = (shared.free_memory_mb)();
+                            meter.used(process, usage, (over, net_over), free);
+                            last = Some((process.clone(), look));
+                        }
+                    }
+                    None => {
+                        look.net = counted;
                         last = Some((process.clone(), look));
                     }
                 }
-                None => {
-                    look.net = counted;
-                    last = Some((process.clone(), look));
+            }
+        }
+
+        let process = target.as_ref().map(|(process, ..)| process);
+        let is_other = known.as_ref().map(Arc::as_ptr) != process.map(Arc::as_ptr);
+        if is_other || is_due(looked, shared.look_interval) {
+            looked = Some(Instant::now());
+            known = process.cloned();
+            if meter.is_count_due(shared.count_interval) {
+                count(slot);
+            }
+
+            // One that hangs holds up only what is shown of the servers on it.
+            let drive = dir.and_then(|dir| (shared.free_disk)(&dir));
+            meter.has_room((shared.free_memory_mb)(), drive);
+
+            if let Some((process, _, Some(address))) = &target {
+                let answer = ask(&mut runtime, *address);
+                // One that has ended since did not give it, or is not there any more.
+                if !process.has_ended() {
+                    let answers = answer.is_some();
+                    meter.answered(process, answer.flatten());
+                    // It may have gone unnoticed that it is ready.
+                    slot.look_if_ready(process, *address, || answers);
                 }
             }
         }
-        if meter.is_count_due(shared.count_interval) {
-            count(slot);
-        }
 
-        // One that hangs holds up only what is shown of the servers on it.
-        let drive = dir.and_then(|dir| (shared.free_disk)(&dir));
-        meter.has_room((shared.free_memory_mb)(), drive);
-
-        if let Some((process, _, Some(address))) = &target {
-            let answer = ask(&mut runtime, *address);
-            // One that has ended since did not give it, or is not there any more.
-            if !process.has_ended() {
-                let answers = answer.is_some();
-                meter.answered(process, answer.flatten());
-                // It may have gone unnoticed that it is ready.
-                slot.look_if_ready(process, *address, || answers);
-            }
+        let mut next = looked.unwrap_or_else(Instant::now) + shared.look_interval;
+        if target.is_some()
+            && let Some(read) = read
+        {
+            next = next.min(read + interval);
         }
         drop(target);
         meter.sleep(next);
@@ -500,15 +559,17 @@ impl Look {
         })
     }
 
-    /// Without the network. `None` if no time has passed.
-    fn since(&self, before: &Look) -> Option<Usage> {
+    /// Without the network, and over how long it is. `None` if no time has passed.
+    fn since(&self, before: &Look) -> Option<(Usage, Duration)> {
         let busy = self.computed.saturating_sub(before.computed);
         let elapsed = self.at.saturating_sub(before.at);
-        Some(Usage {
+        let usage = Usage {
             cpu: cpu_share(busy, elapsed, processors())?,
             memory_mb: u32::try_from(self.memory / (1024 * 1024)).unwrap_or(u32::MAX),
             net: None,
-        })
+        };
+        // Windows counts both in units of 100 ns.
+        Some((usage, Duration::from_nanos(elapsed.saturating_mul(100))))
     }
 }
 
@@ -631,13 +692,15 @@ mod tests {
         assert_eq!(before.since(&before), None);
         let start = Instant::now();
         // Windows counts in steps, so once around may not be enough.
-        let usage = loop {
+        let (usage, over) = loop {
             let usage = Look::at(&process).unwrap().since(&before);
-            if let Some(usage) = usage.filter(|usage| usage.cpu > 0.0) {
+            if let Some(usage) = usage.filter(|(usage, _)| usage.cpu > 0.0) {
                 break usage;
             }
             assert!(start.elapsed() < Duration::from_secs(30));
         };
         assert!(usage.cpu <= 100.0 && usage.memory_mb > 0, "{usage:?}");
+        // As long as it took, in steps of Windows' clock.
+        assert!(over <= start.elapsed() + Duration::from_millis(20), "{over:?}");
     }
 }
