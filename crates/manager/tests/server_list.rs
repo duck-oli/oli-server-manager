@@ -506,6 +506,15 @@ fn a_folder_made_and_renamed_while_held_keeps_its_new_name(cx: &mut TestAppConte
     assert_eq!(run.backend.layout_now().items, final_items);
 }
 
+/// Another window comes to the front, and this one is left again.
+fn go_to_another_window(run: &Run, cx: &mut TestAppContext) {
+    let window = run.open(cx);
+    VisualTestContext::from_window(window, cx).deactivate_window();
+    cx.run_until_parked();
+    // The loss of the front is seen when the window is drawn.
+    run.step(cx, |_, _| {});
+}
+
 /// A press and release of the right button at a point of the window.
 fn right_click_at(window: &mut Window, position: Point<Pixels>, cx: &mut App) {
     let modifiers = Modifiers::default();
@@ -1585,4 +1594,18 @@ fn what_no_longer_fits_the_page_or_the_server_does_nothing(cx: &mut TestAppConte
     run.answer(cx, 1);
     assert_eq!(run.title(cx), None);
     assert_eq!(run.orders(), []);
+}
+
+#[gpui_kit::test]
+fn another_window_in_front_leaves_the_name_being_typed(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new().with_server("a", "하나");
+    let run = launch(cx, backend);
+    run.click(cx, "홈");
+    run.click(cx, "하나 메뉴");
+    run.click(cx, "이름 바꾸기");
+    run.retype(cx, "아직 적는 중");
+
+    go_to_another_window(&run, cx);
+    assert!(run.renames().is_empty());
+    assert_eq!(run.value(cx, "서버 이름"), "아직 적는 중");
 }
