@@ -113,6 +113,7 @@ pub enum Call {
     StartWithWindows(bool),
     // Layout
     ChangeLayout(LayoutChange),
+    TotalBackupDeletes(u32),
 }
 
 struct DemoServer {
@@ -202,6 +203,7 @@ struct Inner {
     // Layout
     layout: DemoLayout,
     overview_calls: Vec<String>,
+    cards: DemoCards,
 }
 
 #[derive(Default)]
@@ -246,6 +248,85 @@ struct DemoLayout {
     hold_changes: bool,
     waiting_changes: VecDeque<oneshot::Sender<()>>,
     held_read: Option<oneshot::Receiver<()>>,
+}
+
+/// What the cards "서버" and "백업" of the app's settings are answered with.
+#[derive(Default)]
+struct DemoCards {
+    /// Holds back whether Windows starts the app.
+    held_autostart: Option<watch::Sender<bool>>,
+    autostart_unreadable: bool,
+    /// What the backups of all servers take, and how many of them go with a
+    /// limit of all.
+    total_bytes: u64,
+    total_deletes: usize,
+    /// Whether the answers to how many go are held back, and what holds each.
+    holds_deletes: bool,
+    held_deletes: VecDeque<watch::Sender<bool>>,
+}
+
+impl DemoBackend {
+    /// Whether Windows starts the app is not answered until it is let go.
+    pub fn hold_autostart(&self) {
+        self.lock().cards.held_autostart = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_autostart(&self) {
+        if let Some(gate) = self.lock().cards.held_autostart.take() {
+            gate.send_replace(false);
+        }
+    }
+
+    pub fn fail_autostart_reads(&self, fail: bool) {
+        self.lock().cards.autostart_unreadable = fail;
+    }
+
+    /// Tells that something about the backups is different, as they do.
+    pub fn set_total_backup_bytes(&self, bytes: u64) {
+        self.lock().cards.total_bytes = bytes;
+        self.backups_changed.send_modify(|changes| *changes += 1);
+    }
+
+    /// What is asked from now on is answered with `count`.
+    pub fn set_total_backup_deletes(&self, count: usize) {
+        self.lock().cards.total_deletes = count;
+    }
+
+    /// Asked from now on, how many go is not answered until it is let go.
+    pub fn hold_total_backup_deletes(&self) {
+        self.lock().cards.holds_deletes = true;
+    }
+
+    /// Lets the oldest of the held ones be answered.
+    pub fn release_total_backup_deletes(&self) {
+        if let Some(gate) = self.lock().cards.held_deletes.pop_front() {
+            gate.send_replace(false);
+        }
+    }
+
+    /// The mockup with a limit of all backups and no server on, for `--demo total`.
+    pub fn total_mockup() -> DemoBackend {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let demo = DemoBackend::stopped_mockup();
+        for id in demo.server_ids() {
+            demo.set_state(&id, RunState::Stopped);
+        }
+        demo.set_jobs(Vec::new());
+        demo.settings_lock().backups_limit_gb = Some(100);
+        demo.set_total_backup_bytes(86 * GIB);
+        demo
+    }
+
+    /// The same before there is a limit, with more than the first one takes, for
+    /// `--demo total-question`.
+    pub fn total_question_mockup() -> DemoBackend {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let demo = DemoBackend::total_mockup();
+        demo.settings_lock().backups_limit_gb = None;
+        demo.set_total_backup_bytes(130 * GIB);
+        demo.set_total_backup_deletes(12);
+        demo
+    }
 }
 
 pub struct DemoBackend {
@@ -459,6 +540,7 @@ impl DemoBackend {
                 tray_notice_shown: false,
                 look_pace: Default::default(),
                 restart_after_crash: false,
+                backups_limit_gb: None,
             })),
             jobs: watch::Sender::new(Vec::new()),
             catalog: watch::Sender::new(0),
@@ -2712,7 +2794,18 @@ impl Backend for DemoBackend {
     }
 
     fn starts_with_windows(&self) -> Fut<Result<bool>> {
-        ready(Ok(self.lock().backups.starts_with_windows))
+        let inner = self.lock();
+        let gate = inner.cards.held_autostart.as_ref();
+        let gate = gate.map(watch::Sender::subscribe);
+        let answer = if inner.cards.autostart_unreadable {
+            Err(Error::Io {
+                path: PathBuf::new(),
+                source: std::io::ErrorKind::PermissionDenied.into(),
+            })
+        } else {
+            Ok(inner.backups.starts_with_windows)
+        };
+        past(gate, answer)
     }
 
     fn set_starts_with_windows(&self, on: bool) -> Fut<Result<()>> {
@@ -2772,6 +2865,22 @@ impl Backend for DemoBackend {
                 apply()
             }),
         }
+    }
+
+    fn total_backup_bytes(&self) -> Fut<Result<u64>> {
+        ready(Ok(self.lock().cards.total_bytes))
+    }
+
+    fn total_backup_deletes(&self, limit_gb: u32) -> Fut<Result<usize>> {
+        self.call(Call::TotalBackupDeletes(limit_gb));
+        let mut inner = self.lock();
+        let gate = inner.cards.holds_deletes.then(|| {
+            let gate = watch::Sender::new(true);
+            let held = gate.subscribe();
+            inner.cards.held_deletes.push_back(gate);
+            held
+        });
+        past(gate, Ok(inner.cards.total_deletes))
     }
 }
 

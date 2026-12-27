@@ -5,7 +5,7 @@
 
 mod dialogs;
 mod settings;
-mod text;
+pub(crate) mod text;
 
 use std::{path::PathBuf, time::SystemTime};
 

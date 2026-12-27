@@ -55,6 +55,8 @@ pub(super) struct BackupState {
     recovered: Vec<(String, mcsm_core::Result<()>)>,
     /// Optional demo mode for `--demo backup-*`.
     demo: Option<BackupDemo>,
+    /// For `--demo total` and `--demo total-question`.
+    total_demo: bool,
 }
 
 fn is_active(job: &BackupJob) -> bool {
@@ -242,6 +244,17 @@ impl AppModel {
 
     pub(crate) fn backup_demo(&self) -> Option<BackupDemo> {
         self.backups.demo
+    }
+
+    /// Has the app's settings show the limit of all backups as `--demo total` and
+    /// `--demo total-question` do: with 100 GB chosen and in view.
+    pub fn set_total_demo(&mut self, cx: &mut Context<Self>) {
+        self.backups.total_demo = true;
+        cx.notify();
+    }
+
+    pub(crate) fn total_demo(&self) -> bool {
+        self.backups.total_demo
     }
 
     /// Loads the backups of the currently selected server, if it can be read.

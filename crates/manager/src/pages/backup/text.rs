@@ -72,7 +72,7 @@ pub(super) fn format_manual_caption(info: &BackupInfo) -> String {
 }
 
 /// Formats a backup or drive size in 1024-based units ("38 MB", "1.6 GB", "312 GB").
-pub(super) fn format_backup_size(bytes: u64) -> String {
+pub(crate) fn format_backup_size(bytes: u64) -> String {
     let mb = bytes as f64 / MIB;
     if bytes > 0 && mb < 1. {
         "1 MB 미만".to_string()

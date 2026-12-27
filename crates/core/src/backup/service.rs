@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::auto::{locked, name_of};
 use super::full::{self, FullMade, in_background, part_in};
-use super::keep::{Weighed, over_limit, too_old};
+use super::keep::{Weighed, over_limit, over_total, too_old};
 use super::live::{Follow, Marks, POLL};
 use super::pieces::{self, PieceFile, UNFINISHED, unwritten};
 use super::place::{self, BadPlace, Home, RECORD};
@@ -240,16 +240,26 @@ impl Backups {
     ///
     /// Letting go of this while it waits for its turn gives it up. Later it changes
     /// nothing, as with all that is asked for here.
+    ///
+    /// After one that was made, what the backups of all servers take over their
+    /// limit goes too, if there is one.
     pub async fn auto(self: &Arc<Self>, id: &str, cause: Cause) -> Result<Auto> {
         let server = id.to_string();
-        self.run(id, Work::Auto, move |this, job| {
-            let made = this.auto_now(job, &server, cause)?;
-            if made == Auto::Nobody {
-                job.forget();
-            }
-            Ok(made)
-        })
-        .await
+        // Otherwise the one that is put back could be among those that go.
+        let tidies_all = cause != Cause::BeforeRestore;
+        let made = self
+            .run(id, Work::Auto, move |this, job| {
+                let made = this.auto_now(job, &server, cause)?;
+                if made == Auto::Nobody {
+                    job.forget();
+                }
+                Ok(made)
+            })
+            .await?;
+        if tidies_all && matches!(made, Auto::Made(_)) {
+            self.tidy_all().await;
+        }
+        Ok(made)
     }
 
     /// Makes a whole backup.
@@ -992,6 +1002,134 @@ impl Backups {
             done
         })
         .await
+    }
+}
+
+/// One limit for the backups of all servers. No backup can be had again, so
+/// whatever is not certain here deletes nothing.
+impl Backups {
+    /// How many automatic backups go after the next one that is made if those of
+    /// all servers may take `limit_gb` together.
+    pub async fn total_deletes(self: &Arc<Self>, limit_gb: u32) -> Result<usize> {
+        let this = self.clone();
+        blocking(move || Ok(this.over_total_limit(limit_gb, false))).await
+    }
+
+    /// What the backups of all servers take. Those that cannot be read now are not
+    /// among them.
+    pub async fn total_bytes(self: &Arc<Self>) -> u64 {
+        let this = self.clone();
+        let taken = blocking(move || {
+            let taken = this.ctx.store.ids().into_iter().filter_map(|id| {
+                let dir = this.ctx.plans.get(&id).ok()?.backup.dir?;
+                let home = this.open(&id, &dir).ok()?;
+                Some(home.auto_listing().ok()?.bytes + home.full_listing().ok()?.bytes)
+            });
+            Ok(taken.sum())
+        });
+        taken.await.unwrap_or(0)
+    }
+
+    /// Deletes what is over the limit of all servers, if there is one. The caller
+    /// has the turn of no server, and its backup is made whatever comes of this.
+    async fn tidy_all(self: &Arc<Self>) {
+        let this = self.clone();
+        let tidied = blocking(move || {
+            if let Some(limit_gb) = this.ctx.store.settings().backups_limit_gb
+                && this.over_total_limit(limit_gb, true) > 0
+            {
+                this.has_changed();
+            }
+            Ok(())
+        });
+        if tidied.await.is_err() {
+            tracing::warn!("the tidying of the backups of all servers broke off");
+        }
+    }
+
+    /// Tells how many automatic backups are over the limit of all servers, and
+    /// deletes them if `deletes` is set: then it tells how many are gone.
+    ///
+    /// One server is looked at after the other, each under its turn, so that never
+    /// two turns are held.
+    fn over_total_limit(&self, limit_gb: u32, deletes: bool) -> usize {
+        let limit = u64::from(limit_gb).saturating_mul(self.options.gigabyte);
+        let mut all = Vec::new();
+        let mut others = HashMap::new();
+        for id in self.ctx.store.ids() {
+            if let Some((autos, other)) = self.counted(&id, |_, autos, other| (autos, other)) {
+                all.push((id.clone(), autos));
+                others.insert(id, other);
+            }
+        }
+        let too_much = over_total(&all, others.values().sum(), limit);
+        if !deletes {
+            return too_much.len();
+        }
+        let mut servers: Vec<&String> = Vec::new();
+        for (server, _) in &too_much {
+            if !servers.contains(&server) {
+                servers.push(server);
+            }
+        }
+        let mut gone = 0;
+        for server in servers {
+            // Looked at again, now that nothing else changes it: what was seen
+            // before may be gone, be kept or be its newest by now.
+            let deleted = self.counted(server, |home, autos, other| {
+                all.retain(|(id, _)| id != server);
+                all.push((server.clone(), autos));
+                others.insert(server.clone(), other);
+                let mut deleted = Vec::new();
+                for (of, backup) in over_total(&all, others.values().sum(), limit) {
+                    if &of != server {
+                        continue;
+                    }
+                    // One that cannot be deleted does not keep the others.
+                    match home.delete_auto(&backup) {
+                        Ok(()) => deleted.push(backup),
+                        Err(error) => {
+                            tracing::warn!(server = %server, kind = kind(&error), "cannot delete a backup");
+                        }
+                    }
+                }
+                if !deleted.is_empty() {
+                    sweep(home);
+                }
+                deleted
+            });
+            match deleted {
+                Some(deleted) => {
+                    gone += deleted.len();
+                    for (id, autos) in &mut all {
+                        if id == server {
+                            autos.retain(|backup| !deleted.contains(&backup.id));
+                        }
+                    }
+                }
+                // It is no longer counted, so less is over for those that follow.
+                None => {
+                    all.retain(|(id, _)| id != server);
+                    others.remove(server);
+                }
+            }
+        }
+        gone
+    }
+
+    /// Gives `then` the backup folder of a server, its automatic backups as the
+    /// limit of all servers weighs them and what it takes beside their pieces,
+    /// all under its turn. `None` of a server that is neither counted nor touched:
+    /// its turn cannot be had at once, it has no backups, its folder is away, or
+    /// not all of its lists can be read.
+    fn counted<T>(&self, id: &str, then: impl FnOnce(&Home, Vec<Weighed>, u64) -> T) -> Option<T> {
+        let desk = self.desk(id);
+        let _turn = desk.turn.try_lock().ok()?;
+        let dir = self.ctx.plans.get(id).ok()?.backup.dir?;
+        let home = self.open(id, &dir).ok()?;
+        let autos = home.weigh_for_total().ok()??;
+        let other = beside_pieces(&home).ok()?;
+        Some(then(&home, autos, other))
     }
 }
 

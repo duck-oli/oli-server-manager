@@ -206,6 +206,7 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
         tray_notice_shown,
         look_pace,
         restart_after_crash,
+        backups_limit_gb,
     } = after;
     if *servers_dir != before.servers_dir {
         onto.servers_dir.clone_from(servers_dir);
@@ -227,6 +228,9 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
     }
     if *restart_after_crash != before.restart_after_crash {
         onto.restart_after_crash = *restart_after_crash;
+    }
+    if *backups_limit_gb != before.backups_limit_gb {
+        onto.backups_limit_gb = *backups_limit_gb;
     }
 }
 

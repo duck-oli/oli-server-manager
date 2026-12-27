@@ -61,6 +61,54 @@ pub fn over_limit(all: &[Weighed], other_bytes: u64, limit: u64) -> Vec<String> 
     gone
 }
 
+/// The backups to delete of all servers, each with its server, the oldest of all
+/// first, until all take no more than `limit` with the `other_bytes` that are not
+/// theirs, or none that may go is left. Of each server the kept ones and the
+/// newest stay. A piece is of the server it is in: one that two servers have takes
+/// its room twice.
+pub fn over_total(
+    all: &[(String, Vec<Weighed>)],
+    other_bytes: u64,
+    limit: u64,
+) -> Vec<(String, String)> {
+    let mut uses: HashMap<(usize, PieceId), usize> = HashMap::new();
+    let mut total = other_bytes;
+    let mut may_go = Vec::new();
+    for (server, (_, backups)) in all.iter().enumerate() {
+        for backup in backups {
+            for (piece, bytes) in distinct(backup) {
+                let count = uses.entry((server, piece)).or_default();
+                if *count == 0 {
+                    total += bytes;
+                }
+                *count += 1;
+            }
+        }
+        let removable = removable(backups).into_iter();
+        may_go.extend(removable.map(|backup| (server, backup)));
+    }
+    // Those of one moment stay in the order of their servers.
+    may_go.sort_by(|(_, a), (_, b)| {
+        (a.at, super::auto::order(&a.id)).cmp(&(b.at, super::auto::order(&b.id)))
+    });
+    let mut gone = Vec::new();
+    for (server, backup) in may_go {
+        if total <= limit {
+            break;
+        }
+        for (piece, bytes) in distinct(backup) {
+            if let Some(count) = uses.get_mut(&(server, piece)) {
+                *count -= 1;
+                if *count == 0 {
+                    total -= bytes;
+                }
+            }
+        }
+        gone.push((all[server].0.clone(), backup.id.clone()));
+    }
+    gone
+}
+
 /// All but the kept ones and the newest, the oldest first.
 fn removable(all: &[Weighed]) -> Vec<&Weighed> {
     let mut oldest_first: Vec<&Weighed> = all.iter().collect();

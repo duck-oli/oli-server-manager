@@ -478,6 +478,12 @@ pub trait Backend: 'static {
     fn starts_with_windows(&self) -> Fut<Result<bool>>;
     fn set_starts_with_windows(&self, on: bool) -> Fut<Result<()>>;
 
+    /// What the backups of all servers take.
+    fn total_backup_bytes(&self) -> Fut<Result<u64>>;
+    /// How many automatic backups go after the next one that is made if those of
+    /// all servers may take `limit_gb` together.
+    fn total_backup_deletes(&self, limit_gb: u32) -> Fut<Result<usize>>;
+
     // Layout
     fn layout(&self) -> Fut<Layout>;
     fn change_layout(&self, change: LayoutChange) -> Fut<Result<Layout>>;
@@ -866,6 +872,7 @@ impl Backend for CoreBackend {
             tray_notice_shown: false,
             look_pace: Default::default(),
             restart_after_crash: false,
+            backups_limit_gb: None,
         };
         blocking(&self.runtime, broke, move || store.settings())
     }
@@ -1566,6 +1573,14 @@ impl Backend for CoreBackend {
             let listed = store.ids();
             layout.change(&listed, &change)
         })
+    }
+
+    fn total_backup_bytes(&self) -> Fut<Result<u64>> {
+        self.with_backups(|backups| async move { Ok(backups.total_bytes().await) })
+    }
+
+    fn total_backup_deletes(&self, limit_gb: u32) -> Fut<Result<usize>> {
+        self.with_backups(move |backups| async move { backups.total_deletes(limit_gb).await })
     }
 }
 
