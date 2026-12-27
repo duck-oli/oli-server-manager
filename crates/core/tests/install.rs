@@ -14,12 +14,13 @@ use mcsm_core::catalog::Catalog;
 use mcsm_core::http::{Artifact, Fetch, Hash, Http};
 use mcsm_core::install::{
     InstallRequest, InstallWarning, Log4jFix, Progress, Step, build_dir, clean_leftovers,
-    detect_launch, install_with, log4j_fix,
+    detect_launch, install_with, log4j_fix, may_have_log4j_hole,
 };
 use mcsm_core::java::JavaStore;
 use mcsm_core::jobs::{JobState, JobView, Jobs, Ring, overall};
 use mcsm_core::model::{JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
+use mcsm_core::places::{self, Kind};
 use mcsm_core::plans::{PlanStore, Plans};
 use mcsm_core::provider::{
     Build, Channel, GameVersion, InstallPlan, LaunchDetect, Method, Provider,
@@ -124,8 +125,14 @@ struct World {
 
 impl World {
     async fn new() -> World {
+        World::with(|paths, _| paths.clone()).await
+    }
+
+    /// With the paths that `chosen` makes of the usual ones and a folder for it.
+    async fn with(chosen: impl FnOnce(&Paths, &Path) -> Paths) -> World {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let paths = chosen(&paths, dir.path());
         let server = MockServer::start().await;
         let http = Arc::new(
             Http::new(&paths)
@@ -346,34 +353,16 @@ fn junction(link: &Path, to: &Path) {
 
 #[test]
 fn log4j_fix_by_version() {
-    // the object id in each URL is also the file's SHA-1
-    let sha = |g| match log4j_fix(ServerKind::Vanilla, g) {
-        Some(Log4jFix::ConfigFile { artifact }) => {
-            let Some(Hash::Sha1(sha)) = &artifact.hash else {
-                panic!("{artifact:?}")
-            };
-            assert_eq!(
-                artifact.url,
-                format!(
-                    "https://launcher.mojang.com/v1/objects/{sha}/{}",
-                    artifact.file_name
-                )
-            );
-            artifact.hash
-        }
-        _ => None,
+    // The app's own names, which no server and no user has.
+    let name = |g| match log4j_fix(ServerKind::Vanilla, g) {
+        Some(Log4jFix::ConfigFile { name, .. }) => name,
+        other => panic!("{g}: {other:?}"),
     };
-    let old = Some(Hash::Sha1(
-        "4bb89a97a66f350bc9f73b3ca8509632682aea2e".into(),
-    ));
-    let new = Some(Hash::Sha1(
-        "02937d122c86ce73319ef9975b58896fc1b491d1".into(),
-    ));
     for g in ["1.7", "1.7.10", "1.8.9", "1.11.2", "1.9-pre4", "13w36a"] {
-        assert_eq!(sha(g), old, "{g}");
+        assert_eq!(name(g), "oli-log4j2-1.7.xml", "{g}");
     }
     for g in ["1.12", "1.12.2", "1.16.5", "1.14.2 Pre-Release 4", "20w14a"] {
-        assert_eq!(sha(g), new, "{g}");
+        assert_eq!(name(g), "oli-log4j2-1.12.xml", "{g}");
     }
     for g in ["1.17", "1.17.1", "1.18", "1.18-rc1", "21w40a"] {
         let fix = log4j_fix(ServerKind::Vanilla, g);
@@ -384,7 +373,54 @@ fn log4j_fix_by_version() {
     ] {
         assert!(log4j_fix(ServerKind::Vanilla, g).is_none(), "{g}");
     }
-    assert!(log4j_fix(ServerKind::Paper, "1.12.2").is_none());
+    // Forge runs Mojang's server as it is, and brings a mended Log4j from 1.12 on.
+    for g in ["1.7.10", "1.8.9", "1.11.2"] {
+        let fix = log4j_fix(ServerKind::Forge, g);
+        assert_eq!(fix, log4j_fix(ServerKind::Vanilla, g), "{g}");
+    }
+    for g in [
+        "1.6.4", "1.12", "1.12.2", "1.16.5", "1.17.1", "1.18", "1.20.1",
+    ] {
+        assert!(log4j_fix(ServerKind::Forge, g).is_none(), "{g}");
+    }
+    for kind in [ServerKind::Paper, ServerKind::Fabric, ServerKind::Arclight] {
+        for g in ["1.8.9", "1.12.2"] {
+            assert!(log4j_fix(kind, g).is_none(), "{kind:?} {g}");
+        }
+    }
+}
+
+#[test]
+fn which_servers_may_have_the_hole_in_log4j() {
+    let old = ["1.7", "1.7.10", "1.8.9", "1.11.2"];
+    let later = ["1.12", "1.12.2", "1.16.5", "1.17.1", "1.18", "1.18-rc1"];
+    let safe = ["1.6.4", "1.18.1", "1.20.1", "26.4.1", "mine", ""];
+    let kinds = [
+        ServerKind::Paper,
+        ServerKind::Purpur,
+        ServerKind::Spigot,
+        ServerKind::Fabric,
+        ServerKind::Quilt,
+        ServerKind::Arclight,
+    ];
+    for kind in kinds {
+        for g in old.iter().chain(&later) {
+            assert!(may_have_log4j_hole(kind, g), "{kind:?} {g}");
+        }
+        for g in safe {
+            assert!(!may_have_log4j_hole(kind, g), "{kind:?} {g}");
+        }
+    }
+    // The app closes it itself.
+    for g in old.iter().chain(&safe) {
+        assert!(!may_have_log4j_hole(ServerKind::Forge, g), "{g}");
+    }
+    for g in later {
+        assert!(may_have_log4j_hole(ServerKind::Forge, g), "{g}");
+    }
+    for g in old.iter().chain(&later).chain(&safe) {
+        assert!(!may_have_log4j_hole(ServerKind::Vanilla, g), "{g}");
+    }
 }
 
 fn folder(files: &[(&str, &str)]) -> TempDir {
@@ -477,7 +513,10 @@ fn nothing_to_start_is_an_error() {
 #[test]
 fn build_dir_avoids_non_ascii_and_spaces() {
     let pd = Path::new("C:/ProgramData");
-    let dir = |local: &str| build_dir(Path::new(local), pd, "26.4.1");
+    let dir = |local: &str| {
+        let own = Path::new(local).join("mc-server-manager/buildtools");
+        build_dir(&own, pd, "26.4.1")
+    };
     assert_eq!(
         dir("C:/Users/u/AppData/Local"),
         Path::new("C:/Users/u/AppData/Local/mc-server-manager/buildtools/26.4.1")
@@ -491,6 +530,31 @@ fn build_dir_avoids_non_ascii_and_spaces() {
             Path::new("C:/ProgramData/mc-server-manager/buildtools/26.4.1")
         );
     }
+}
+
+#[tokio::test]
+async fn without_the_folder_the_user_chose_nothing_is_asked_or_made() {
+    let world = World::with(|paths, dir| {
+        let place = dir.join("usb");
+        places::change(paths, Kind::Java, &place).unwrap();
+        places::open(paths).unwrap()
+    })
+    .await;
+    let fake = world.jar().await;
+    let usb = world.dir.path().join("usb");
+    let away = world.dir.path().join("away");
+    std::fs::rename(&usb, &away).unwrap();
+
+    let (result, _) = world.install(&fake, request("a")).await;
+
+    let is_away = matches!(result, Err(Error::PlaceAway(Kind::Java)));
+    assert!(is_away, "{result:?}");
+    assert_eq!(world.requests().await, 0);
+    assert!(!usb.exists() && !world.paths.servers.exists());
+
+    // Once it is back, all goes on without a new start of the app.
+    std::fs::rename(&away, &usb).unwrap();
+    world.install(&fake, request("a")).await.0.unwrap();
 }
 
 #[tokio::test]
@@ -1055,8 +1119,7 @@ fn ran_in(file: &Path) -> PathBuf {
 
 /// Where this world's Spigot is built.
 fn builds_of(world: &World) -> PathBuf {
-    let local = world.dir.path().join("local");
-    build_dir(&local, Path::new("C:/ProgramData"), GAME)
+    build_dir(&world.paths.buildtools, Path::new("C:/ProgramData"), GAME)
 }
 
 #[tokio::test]

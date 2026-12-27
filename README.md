@@ -38,7 +38,6 @@
 - **백업이 없습니다.** 중요한 월드는 서버를 끄고 서버 폴더를 직접 복사해 두세요.
 - 공유기 포트를 열어 주지 않습니다. 앱이 보여주는 주소는 같은 공유기 안에서만 됩니다.
 - 서버가 비정상 종료돼도 저절로 다시 켜지 않습니다.
-- 아직 내려받을 수 있는 버전이 없습니다. 아래 방법으로 직접 빌드합니다.
 
 ## 필요한 것
 
@@ -48,12 +47,22 @@
 
 Java는 따로 설치하지 않아도 됩니다. 앱이 받아서 앱 폴더에 두고, PC에 설치된 Java는 바꾸지 않습니다.
 
-빌드할 때는 두 가지가 더 필요합니다.
+## 설치하기
+
+1. [릴리스](https://github.com/duck-oli/oli-server-manager/releases)에서 `oli-server-manager-setup.exe`를 받아 켭니다. 관리자 권한은 필요 없습니다.
+2. 구동기, 서버, Java, 캐시 파일을 둘 곳을 고릅니다. 바꾸지 않아도 됩니다.
+
+- 설치 파일에 인증서 서명이 없어 Windows가 막을 수 있습니다. 릴리스에 적힌 SHA-256과 같은지 보려면 PowerShell에서 `Get-FileHash oli-server-manager-setup.exe`를 입력합니다. 같으면 [추가 정보], [실행]을 누릅니다.
+- 다시 설치해도 서버와 설정은 그대로입니다. 구동기가 켜져 있으면 먼저 끝내야 합니다.
+- Java와 캐시 폴더는 나중에 구동기 설정에서도 바꿉니다. 서버를 모두 끄고 바꾸면 받아 둔 것을 옮기고 구동기가 다시 켜집니다.
+- 고른 폴더가 있는 드라이브가 없으면 서버를 켜거나 만들 수 없습니다. 다른 곳에 새로 받지 않습니다.
+
+## 직접 빌드하기
+
+두 가지가 필요합니다.
 
 - [Rust](https://rustup.rs): `rustup`으로 설치합니다. 맞는 버전은 `rust-toolchain.toml`에 적혀 있어 저절로 받습니다.
 - [Visual Studio Build Tools](https://visualstudio.microsoft.com/ko/downloads/): 설치할 때 "C++를 사용한 데스크톱 개발"을 고릅니다. Windows SDK가 함께 들어갑니다.
-
-## 빌드하고 켜기
 
 저장소 폴더에서 터미널을 열고 입력합니다. 처음에는 오래 걸립니다.
 
@@ -87,23 +96,34 @@ target\release\mcsm-manager.exe --demo
 
 | 무엇 | 어디 |
 |---|---|
+| 구동기 | `%LOCALAPPDATA%\Programs\oli server manager`. 설치할 때 바꿀 수 있습니다 |
 | 서버 | `%USERPROFILE%\MinecraftServers\<서버 이름>`. 구동기 설정에서 바꿀 수 있고, 서버마다 다른 폴더를 고를 수도 있습니다 |
 | 서버의 이름, 메모리, Java 선택 | 서버 폴더의 `server.json` |
 | 서버의 기록 | 서버 폴더의 `logs` |
 | 앱 설정과 서버 목록 | `%LOCALAPPDATA%\mc-server-manager\state` |
 | 앱의 기록 | `%LOCALAPPDATA%\mc-server-manager\logs`. 오늘 것은 `app.log`이고 지난 기록은 14개까지 남깁니다 |
-| 받은 Java | `%LOCALAPPDATA%\mc-server-manager\java` |
+| 받은 Java | `%LOCALAPPDATA%\mc-server-manager\java`. 다른 곳을 고르면 그 안의 `oli-server-manager-java` |
 | [라이선스 보기]로 연 글 | `%LOCALAPPDATA%\mc-server-manager\THIRD-PARTY-NOTICES.txt` |
-| 버전 목록과 임시 파일 | `%LOCALAPPDATA%\mc-server-manager`의 `cache`, `tmp`, `agent`, `buildtools` |
+| 버전 목록과 임시 파일 | `%LOCALAPPDATA%\mc-server-manager`의 `cache`, `tmp`, `buildtools`. 다른 곳을 고르면 그 안의 `oli-server-manager-cache` |
+| 네트워크를 재는 도구 | `%LOCALAPPDATA%\mc-server-manager\agent` |
 
 `%USERPROFILE%`과 `%LOCALAPPDATA%`는 탐색기 주소 칸에 그대로 넣으면 열립니다. Windows 사용자 이름에 한글이나 띄어쓰기가 있으면 Spigot을 만들거나 네트워크를 잴 때 `%ProgramData%\mc-server-manager`도 쓸 수 있습니다.
 
-### 지우면 남는 것
+### 제거하기
 
-- **서버를 "목록에서 빼기":** 폴더는 그대로 남습니다. "있는 폴더 추가"로 다시 넣을 수 있습니다.
-- **서버를 "휴지통으로 보내기":** 월드까지 폴더가 통째로 휴지통에 갑니다.
-- **앱 파일(`mcsm-manager.exe`) 지우기:** 앱만 없어집니다. 서버와 위 폴더는 모두 남습니다.
-- **앱을 깨끗이 지우기:** 서버를 모두 끄고 앱을 끝낸 뒤 앱 파일, `%LOCALAPPDATA%\mc-server-manager`, 있으면 `%ProgramData%\mc-server-manager`를 지웁니다. 서버 폴더는 필요 없을 때만 지우세요.
+Windows 설정의 "설치된 앱"에서 "oli server manager"를 제거합니다. 서버와 구동기를 먼저 끕니다. 함께 지울 것을 고를 수 있습니다.
+
+- **Java와 캐시 파일:** 처음에 골라져 있습니다.
+- **설정, 서버 목록, 기록:** 처음에는 골라져 있지 않습니다. 남겨 두면 다시 설치했을 때 이어서 씁니다.
+
+서버와 월드는 지우지 않습니다. 고른 폴더에 있던 다른 파일도 그대로 둡니다. `/VERYSILENT`로 묻지 않고 제거하면 구동기만 지웁니다.
+
+직접 빌드한 파일은 그 파일만 지우면 됩니다. 위 폴더는 남습니다.
+
+### 서버를 지우면 남는 것
+
+- **"목록에서 빼기":** 폴더는 그대로 남습니다. "있는 폴더 추가"로 다시 넣을 수 있습니다.
+- **"휴지통으로 보내기":** 월드까지 폴더가 통째로 휴지통에 갑니다.
 
 ## 인터넷으로 묻는 것
 
@@ -111,7 +131,7 @@ target\release\mcsm-manager.exe --demo
 
 | 누구에게 | 무엇을 |
 |---|---|
-| Mojang (`piston-meta.mojang.com`, `piston-data.mojang.com`, `launcher.mojang.com`) | 버전 목록, Vanilla 서버, Java, 옛 Vanilla 서버의 보안 설정 파일 |
+| Mojang (`piston-meta.mojang.com`, `piston-data.mojang.com`, `launcher.mojang.com`) | 버전 목록, Vanilla 서버, Java |
 | Adoptium (`api.adoptium.net`, `github.com`) | Java |
 | PaperMC (`fill.papermc.io`, `fill-data.papermc.io`) | Paper |
 | Purpur (`api.purpurmc.org`) | Purpur |
@@ -152,5 +172,6 @@ target\release\mcsm-manager.exe --demo
 
 - [설계](docs/superpowers/specs/2026-12-26-mc-server-manager-design.md): 전체 계획과 1단계의 자세한 내용
 - [자동 업데이트 설계](docs/superpowers/specs/2026-12-27-auto-update-design.md)
+- [설치 파일 설계](docs/superpowers/specs/2026-12-27-installer-design.md)
 - [디자인 기준](DESIGN.md)
 - [런처 로그인 승인 신청 기록](docs/mojang-api-application.md)

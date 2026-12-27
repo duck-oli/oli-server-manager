@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -29,9 +29,9 @@ use crate::{Error, Result};
 
 pub(crate) const SERVER_FILE: &str = "server.json";
 const LIST_FILE: &str = "servers.json";
-const SETTINGS_FILE: &str = "settings.json";
-const RUN_FILE: &str = "run.json";
-/// The largest `server.json` that is read when a folder is listed.
+pub(crate) const SETTINGS_FILE: &str = "settings.json";
+pub(crate) const RUN_FILE: &str = "run.json";
+/// The largest `server.json` that is read or written.
 pub(crate) const MAX_CONFIG: u64 = 1 << 20;
 /// The key of `ServerConfig::settings_ready` in `server.json`.
 const SETTINGS_READY: &str = "settings_ready";
@@ -50,6 +50,15 @@ pub enum Listed {
         /// There is another server.
         other: bool,
     },
+}
+
+impl Listed {
+    pub(crate) fn dir(&self) -> &Path {
+        match self {
+            Listed::Ok(server) => &server.dir,
+            Listed::Broken { dir, .. } => dir,
+        }
+    }
 }
 
 /// What closing the window does to running servers.
@@ -237,6 +246,13 @@ impl NewFolders {
     }
 }
 
+impl NewFolders {
+    /// They are wanted, and stay.
+    pub(crate) fn done(mut self) {
+        self.0.clear();
+    }
+}
+
 impl Drop for NewFolders {
     fn drop(&mut self) {
         // Deepest first.
@@ -400,8 +416,8 @@ impl Store {
 
     /// Lists a folder that already has a `server.json` of ours, under its
     /// resolved path. One whose id is listed already, or is that of a server
-    /// running from another folder, is a copy: it gets an id of its own, which is
-    /// the only case in which the file is written. A folder too long to start in
+    /// running from another folder, is a copy: it gets an id of its own. So does one
+    /// whose id is none the app would give. The file is written in no other case. A folder too long to start in
     /// is refused, and so is a `server.json` that is a link or too large, or would
     /// be too large once the new id is in it.
     ///
@@ -447,7 +463,9 @@ impl Store {
             // A server runs that has this id, and none in this folder.
             let elsewhere =
                 self.records.hold(&config.id, &dir)? && !self.records.hold(&id, &dir)?;
-            if !(listed || elsewhere) {
+            // It comes into the log and into the names of files.
+            let plain = is_plain_id(&config.id);
+            if plain && !(listed || elsewhere) {
                 return self.adopt_unless(&dir, || still(&before));
             }
             // Nothing is written for a folder that would be refused.
@@ -602,12 +620,10 @@ impl Store {
         // Not under the lock: moving a large world takes a while.
         if folder_exists(&dir)? {
             // Looked at now that nothing else takes the server.
-            let file = dir.join(SERVER_FILE);
-            let config: ServerConfig =
-                read_json(&file)?.ok_or_else(|| io_error(&file)(ErrorKind::NotFound.into()))?;
-            if config.id != id {
-                return Err(Error::OtherServer(dir));
-            }
+            read_server(Entry {
+                id: id.to_string(),
+                dir: dir.clone(),
+            })?;
             if runs_elsewhere(&dir) {
                 return Err(Error::RunsElsewhere(id.to_string()));
             }
@@ -733,6 +749,12 @@ impl Store {
         // consistent even if a holder of the lock panicked.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// The servers of the list in `state`, for whoever has no store.
+pub(crate) fn listed_in(state: &Path) -> Result<Vec<Listed>> {
+    let entries: Vec<Entry> = read_json(&state.join(LIST_FILE))?.unwrap_or_default();
+    Ok(entries.into_iter().map(load).collect())
 }
 
 /// Refuses a folder that is listed, lies in a listed one or holds one. `dir` is a
@@ -998,6 +1020,12 @@ impl Place {
     }
 }
 
+/// Whether this can be an id of the app's own, and not a text that someone wrote.
+fn is_plain_id(id: &str) -> bool {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-';
+    (1..=64).contains(&id.len()) && id.bytes().all(plain)
+}
+
 fn is_ready(server_file: &Map<String, Value>) -> bool {
     server_file.get(SETTINGS_READY) == Some(&Value::Bool(true))
 }
@@ -1012,7 +1040,7 @@ fn edit_server_json(
     mut edit: impl FnMut(&mut Map<String, Value>) -> Result<bool>,
 ) -> Result<()> {
     for _ in 0..5 {
-        let before = read_bytes(path)?;
+        let before = read_server_json(path)?;
         let mut written = match before.as_deref().map(|bytes| parse_json(path, bytes)) {
             Some(Ok(written)) => written,
             None | Some(Err(Error::Json { .. })) if repair => Map::new(),
@@ -1028,8 +1056,8 @@ fn edit_server_json(
         if !edit(&mut written)? {
             return Ok(());
         }
-        let saved = write_atomic_if(path, &to_json(path, &written)?, || {
-            if read_bytes(path)? == before {
+        let saved = write_atomic_if(path, &config_bytes(path, &written)?, || {
+            if read_server_json(path)? == before {
                 Ok(())
             } else {
                 Err(Error::ChangedOnDisk(path.to_path_buf()))
@@ -1127,8 +1155,23 @@ pub(crate) fn stage(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
     Ok(temp)
 }
 
-fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
-    match std::fs::read(path) {
+/// All of a file that is no longer than `limit`.
+pub(crate) fn read_up_to(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
+    Ok(bytes)
+}
+
+/// The bytes of a `server.json`, `None` when the file does not exist.
+fn read_server_json(path: &Path) -> Result<Option<Vec<u8>>> {
+    found(path, read_up_to(path, MAX_CONFIG))
+}
+
+fn found(path: &Path, read: std::io::Result<Vec<u8>>) -> Result<Option<Vec<u8>>> {
+    match read {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(io_error(path)(error)),
@@ -1144,7 +1187,7 @@ fn parse_json<T: DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T> {
 
 /// `None` when the file does not exist.
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    read_bytes(path)?
+    found(path, std::fs::read(path))?
         .map(|bytes| parse_json(path, &bytes))
         .transpose()
 }
@@ -1153,8 +1196,7 @@ pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     write_atomic(path, &to_json(path, value)?)
 }
 
-/// The bytes of a `server.json` for a folder that is being listed. Larger than it
-/// is read, it is not written.
+/// The bytes of a `server.json`. Larger than it is read, it is not written.
 pub(crate) fn config_bytes<T: Serialize>(file: &Path, config: &T) -> Result<Vec<u8>> {
     let bytes = to_json(file, config)?;
     if bytes.len() as u64 > MAX_CONFIG {
@@ -1224,8 +1266,9 @@ fn folder_of(file: &Path) -> PathBuf {
 
 fn read_server(entry: Entry) -> Result<Server> {
     let file = entry.dir.join(SERVER_FILE);
-    let config: ServerConfig =
-        read_json(&file)?.ok_or_else(|| io_error(&file)(ErrorKind::NotFound.into()))?;
+    let bytes =
+        read_server_json(&file)?.ok_or_else(|| io_error(&file)(ErrorKind::NotFound.into()))?;
+    let config: ServerConfig = parse_json(&file, &bytes)?;
     if config.id != entry.id {
         return Err(Error::OtherServer(entry.dir));
     }
@@ -1689,6 +1732,40 @@ mod tests {
         assert_eq!((server.dir, server.config), (dir.clone(), config("a")));
         assert_eq!(std::fs::read(dir.join("server.json")).unwrap(), before);
         assert_eq!(listed_ok(&Store::open(&paths).unwrap())[0].0, dir);
+    }
+
+    #[test]
+    fn a_server_json_that_is_too_large_is_not_read() {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        let dir = resolved(&tmp).join("a");
+        store.add(&dir, &config("a")).unwrap();
+        let file = dir.join(SERVER_FILE);
+        let text = std::fs::read_to_string(&file).unwrap();
+        let padded = |length: usize| format!("{text}{}", " ".repeat(length - text.len()));
+
+        std::fs::write(&file, padded(MAX_CONFIG as usize)).unwrap();
+        assert_eq!(listed_ok(&store).len(), 1);
+
+        let large = padded(MAX_CONFIG as usize + 1);
+        std::fs::write(&file, &large).unwrap();
+        assert!(matches!(store.servers()[..], [Listed::Broken { .. }]));
+        let refused = |result: Result<()>| match result {
+            Err(Error::Io { source, .. }) => source.kind() == ErrorKind::FileTooLarge,
+            _ => false,
+        };
+        assert!(refused(store.update(&config("a"))));
+        assert!(refused(store.change("a", |config| config.memory_mb = 1)));
+        assert!(refused(store.trash("a")));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), large);
+
+        // One that could not be read again is not written.
+        std::fs::write(&file, &text).unwrap();
+        let options = "x".repeat(MAX_CONFIG as usize);
+        assert!(refused(
+            store.change("a", |config| config.jvm_args = options.clone())
+        ));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
     }
 
     #[test]

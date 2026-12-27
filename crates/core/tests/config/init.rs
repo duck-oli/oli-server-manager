@@ -422,6 +422,28 @@ async fn init_command_is_protected_like_the_start() {
         ])
     );
 
+    // One that needs a file finds it, and is told of it last of all.
+    let dir = world.outside("old");
+    put(&dir, "first.txt", "args=seen.txt\n");
+    put(&dir, "second.txt", listing(10));
+    server.game = "1.12.2".to_string();
+    server.launch = LaunchSpec::ArgFiles {
+        files: vec!["first.txt".to_string(), "second.txt".to_string()],
+    };
+    world.list(&dir, &server).await.unwrap();
+    assert_eq!(
+        seen(&dir.join("seen.txt")).1,
+        command(&[
+            "@first.txt",
+            "-Dlog4j.configurationFile=oli-log4j2-1.12.xml",
+            "@second.txt",
+            "--initSettings",
+            "nogui"
+        ])
+    );
+    let text = fs::read_to_string(dir.join("oli-log4j2-1.12.xml")).unwrap();
+    assert!(text.contains("%msg{nolookups}"), "{text}");
+
     // Started from argument files, as Forge is.
     let dir = world.outside("forge");
     put(&dir, "user_jvm_args.txt", "args=seen.txt\n");

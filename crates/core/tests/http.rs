@@ -302,6 +302,117 @@ async fn truncated_body_is_not_accepted() {
     assert_eq!(requests.load(Ordering::SeqCst), 4);
 }
 
+/// A server that says no size and sends without end. Counts its requests.
+async fn endless_server() -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/server.jar", listener.local_addr().unwrap());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counted = requests.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            counted.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 4096];
+                let _ = socket.read(&mut buffer).await;
+                let head = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+                let mut sent = socket.write_all(head).await;
+                // Until the other side hangs up.
+                while sent.is_ok() {
+                    sent = socket.write_all(&[0; 4096]).await;
+                }
+            });
+        }
+    });
+    (url, requests)
+}
+
+#[tokio::test]
+async fn an_answer_without_end_is_given_up() {
+    let (http, _dir) = setup();
+    let http = http.with_limits(10_000, u64::MAX);
+    let (url, requests) = endless_server().await;
+
+    let got = http.get(&url).await;
+    assert!(matches!(got, Err(Error::BadAnswer { .. })), "{got:?}");
+    let posted = http.post_json(&url, &serde_json::json!({})).await;
+    assert!(matches!(posted, Err(Error::BadAnswer { .. })), "{posted:?}");
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn an_answer_may_be_as_long_as_the_limit() {
+    let (http, _dir) = setup();
+    let server = serve(ResponseTemplate::new(200).set_body_bytes(BODY)).await;
+
+    let whole = http.clone().with_limits(3, 0).get(&server.uri()).await;
+    assert_eq!(whole.unwrap(), BODY);
+    let longer = http.with_limits(2, 0).get(&server.uri()).await;
+    assert!(matches!(longer, Err(Error::BadAnswer { .. })), "{longer:?}");
+}
+
+#[tokio::test]
+async fn a_download_without_end_is_given_up_and_removed() {
+    let (http, dir) = setup();
+    let (url, requests) = endless_server().await;
+    let dest = dir.path().join("server.jar");
+
+    let http = http.with_limits(0, 10_000);
+    let failed = fetch_to(&http, &artifact(url, None), &dest).await;
+
+    assert!(matches!(failed, Err(Error::BadAnswer { .. })), "{failed:?}");
+    assert!(!dest.exists() && !part_of(&dest).exists());
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_download_of_a_known_size_ends_at_that_size() {
+    let (http, dir) = setup();
+    let (url, _) = endless_server().await;
+    let dest = dir.path().join("server.jar");
+    let mut wanted = artifact(url, None);
+    wanted.size = Some(10_000);
+    let most = AtomicUsize::new(0);
+    let on = |done: u64, _| {
+        most.fetch_max(done as usize, Ordering::SeqCst);
+    };
+
+    // The other limit is for a file whose size no one tells.
+    let http = http.with_limits(0, 1);
+    let failed = http
+        .download(&wanted, &dest, &on, &CancellationToken::new())
+        .await;
+
+    assert!(
+        matches!(failed, Err(Error::HashMismatch { .. })),
+        "{failed:?}"
+    );
+    assert!((1..=10_000).contains(&most.load(Ordering::SeqCst)));
+    assert!(!dest.exists() && !part_of(&dest).exists());
+}
+
+#[tokio::test]
+async fn ten_redirects_are_followed_and_no_more() {
+    let (http, _dir) = setup();
+    let server = MockServer::start().await;
+    for left in 1..=11 {
+        let to = format!("{}/{}", server.uri(), left - 1);
+        Mock::given(path(format!("/{left}")))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", to))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(path("/0"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(BODY))
+        .mount(&server)
+        .await;
+
+    let ten = http.get(&format!("{}/10", server.uri())).await;
+    assert_eq!(ten.unwrap(), BODY);
+    let eleven = http.get(&format!("{}/11", server.uri())).await;
+    assert!(matches!(eleven, Err(Error::Request(_))), "{eleven:?}");
+}
+
 #[tokio::test]
 async fn retry_starts_from_an_empty_file() {
     let (http, dir) = setup();

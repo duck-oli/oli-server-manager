@@ -12,10 +12,13 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 
 use super::args::{SOURCE, arg_files, split_args};
 use crate::config::{Properties, level_name, load};
-use crate::install::{Log4jFix, inside, launch_files, log4j_fix, pings};
+use crate::install::{inside, launch_files, pings};
 use crate::model::{JavaChoice, LaunchSpec, Server};
+use crate::store::read_up_to;
 use crate::{Error, Result};
 
+/// The largest `eula.txt` that is read, as when a folder is added.
+const MAX_EULA: u64 = 64 * 1024;
 const DEFAULT_PORT: u16 = 25565;
 const DEFAULT_MAX_PLAYERS: u32 = 20;
 /// Longest folder Windows starts a process in, in UTF-16 units, whatever else it
@@ -50,6 +53,11 @@ pub enum Problem {
     /// A file the server is started from, or that the user's own options name with
     /// `@`, is not in its folder.
     FilesMissing {
+        file: String,
+    },
+    /// The file of the app that closes the hole in the server's Log4j cannot be written
+    /// into its folder.
+    Log4jFile {
         file: String,
     },
     EulaNotAccepted,
@@ -115,10 +123,6 @@ pub(super) fn inspect(server: &Server) -> Result<Inspected> {
     let Server { dir, config } = server;
     let mut problems = Vec::new();
     let mut files = launch_files(&config.launch).to_vec();
-    // Without it the server would run with the hole it closes.
-    if let Some(Log4jFix::ConfigFile { artifact }) = log4j_fix(config.kind, &config.game) {
-        files.push(artifact.file_name);
-    }
     // Java ends at once if one of these is missing.
     for file in arg_files(&split_args(&config.jvm_args)?) {
         if !opens(dir, file) {
@@ -131,9 +135,8 @@ pub(super) fn inspect(server: &Server) -> Result<Inspected> {
             problems.push(Problem::FilesMissing { file });
         }
     }
-
     let eula = dir.join("eula.txt");
-    let accepted = match std::fs::read(&eula) {
+    let accepted = match read_up_to(&eula, MAX_EULA) {
         Ok(text) => Properties::parse(&text)
             .get("eula")
             .is_some_and(|value| value.eq_ignore_ascii_case("true")),
@@ -180,10 +183,11 @@ fn answers(game: &str, settings: &Properties) -> bool {
 }
 
 /// Where the server in `dir` is told to listen when it is started next: the port,
-/// and the address as `AtStart` has it.
+/// and the address as `AtStart` has it, but `None` for a name. That is not looked up
+/// before the user starts the server: who made the folder could learn of it.
 pub(super) fn next_listening(dir: &Path) -> Result<(u16, Option<IpAddr>)> {
     let settings = load(dir)?;
-    let ip = address(&settings).map(|address| address.ip());
+    let ip = numeric_address(&settings).map(|address| address.ip());
     Ok((port(&settings), ip))
 }
 
@@ -194,7 +198,8 @@ fn port(settings: &Properties) -> u16 {
         .unwrap_or(DEFAULT_PORT)
 }
 
-fn address(settings: &Properties) -> Option<SocketAddr> {
+/// The address a server is told to listen at if that is one of numbers, or every one.
+fn numeric_address(settings: &Properties) -> Option<SocketAddr> {
     let port = port(settings);
     // With 0 Windows picks a free one.
     if port == 0 {
@@ -207,6 +212,18 @@ fn address(settings: &Properties) -> Option<SocketAddr> {
     if let Ok(ip) = ip.parse::<IpAddr>() {
         return Some((ip, port).into());
     }
+    // With the interface it counts on.
+    format!("[{ip}]:{port}").parse().ok()
+}
+
+/// The address a server is told to listen at. Looks a name up.
+fn address(settings: &Properties) -> Option<SocketAddr> {
+    let port = port(settings);
+    let numeric = numeric_address(settings);
+    if numeric.is_some() || port == 0 {
+        return numeric;
+    }
+    let ip = settings.get("server-ip").unwrap_or_default();
     let found: Vec<SocketAddr> = match (ip, port).to_socket_addrs() {
         Ok(found) => found.collect(),
         // The server will say so itself.

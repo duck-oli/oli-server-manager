@@ -21,7 +21,7 @@ use uuid::Uuid;
 use super::properties::DEFAULTS;
 use super::{Properties, SERVER_PROPERTIES, read_file};
 use crate::http::{Artifact, Hash, Http};
-use crate::install::{Log4jFix, log4j_fix, remove, remove_patiently, tool};
+use crate::install::{log4j_option, remove, remove_patiently, tool, write_log4j_file};
 use crate::java::JavaHome;
 use crate::job::Stragglers;
 use crate::jobs::Providers;
@@ -224,11 +224,15 @@ impl Lister<'_> {
         config: &ServerConfig,
         stragglers: &Stragglers,
     ) -> Result<bool> {
+        let (before, program) = launch_args(&config.launch)?;
+        write_log4j_file(dir, config)?;
         let mut command = tool::command(self.java, dir);
         command
             .arg(HEAP)
-            .args(base_options(config))
-            .args(launch_args(&config.launch)?)
+            .args(base_options())
+            .args(before)
+            .args(log4j_option(config))
+            .args(program)
             .args(["--initSettings", "nogui"]);
         let temp = tool::Temp::new(dir, self.paths, stragglers, &mut command)?;
         // Only its last lines are kept, and only to know of a full disk.
@@ -275,10 +279,6 @@ impl Lister<'_> {
         if !reused {
             let jar = scratch.0.join(name);
             self.download(&plan.artifact, &jar).await?;
-        }
-        if let Some(Log4jFix::ConfigFile { artifact }) = log4j_fix(ServerKind::Vanilla, game) {
-            let file = scratch.0.join(&artifact.file_name);
-            self.download(&artifact, &file).await?;
         }
         let vanilla = ServerConfig {
             kind: ServerKind::Vanilla,

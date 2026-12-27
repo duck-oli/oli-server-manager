@@ -1066,6 +1066,10 @@ fn why_there_is_no_address_is_said(cx: &mut TestAppContext) {
             "서버 설정의 server-ip가 이 PC에 없는 주소입니다. 값을 비우면 접속할 수 있습니다",
         ),
         (
+            NoAddress::Name,
+            "서버 설정의 server-ip가 숫자로 된 주소가 아닙니다. 값을 비우면 접속할 수 있습니다",
+        ),
+        (
             NoAddress::OnlyThisLink,
             "서버 설정의 server-ip가 친구가 쓸 수 없는 주소입니다. 값을 비우면 접속할 수 있습니다",
         ),

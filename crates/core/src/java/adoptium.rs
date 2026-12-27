@@ -9,13 +9,10 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use zip::ZipArchive;
 
-use super::{Places, Stage, file_error, onward, relative};
+use super::{MAX_ENTRIES, MAX_UNPACKED, Places, Stage, file_error, onward, relative};
 use crate::http::{Artifact, Hash, Http};
 use crate::provider::{bad_answer, checksum, file_name};
 use crate::{Error, Result};
-
-/// Most that a zip may unpack to: several times the largest JDK.
-const MAX_UNPACKED: u64 = 2 << 30;
 
 pub(super) fn assets_url(api: &str, major: u32, image: &str) -> String {
     format!("{api}/v3/assets/latest/{major}/hotspot?os=windows&architecture=x64&image_type={image}")
@@ -93,6 +90,11 @@ fn unpack(zip: &Path, into: &Path, url: &str, limit: u64, stop: &CancellationTok
     let file = File::open(zip).map_err(|source| file_error(zip, source))?;
     let mut archive = ZipArchive::new(file).map_err(broken)?;
 
+    let too_large = || bad_answer(url, "unpacks to too much");
+    if archive.len() > MAX_ENTRIES {
+        return Err(too_large());
+    }
+
     // Every name is checked before anything is written.
     let mut top = None;
     let mut entries = Vec::new();
@@ -130,7 +132,6 @@ fn unpack(zip: &Path, into: &Path, url: &str, limit: u64, stop: &CancellationTok
     Places::of(names.iter().map(|(path, file)| (path.as_path(), *file)))
         .map_err(|path| bad_answer(url, format!("two entries for {}", path.display())))?;
 
-    let too_large = || bad_answer(url, "unpacks to too much");
     if declared > limit {
         return Err(too_large());
     }
@@ -185,6 +186,25 @@ mod tests {
         let path = temp.path().join("java.zip");
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
         for name in ["jdk/first", "jdk/lib/a", "jdk/LIB/A"] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        }
+        std::fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
+        let into = temp.path().join("out");
+        std::fs::create_dir(&into).unwrap();
+
+        let result = unpack(&path, &into, "url", 1000, &CancellationToken::new());
+
+        assert!(matches!(result, Err(Error::BadAnswer { .. })), "{result:?}");
+        assert_eq!(std::fs::read_dir(into).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_zip_with_too_many_entries_writes_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("java.zip");
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for number in 0..=MAX_ENTRIES {
+            let name = format!("jdk/{number}");
             zip.start_file(name, SimpleFileOptions::default()).unwrap();
         }
         std::fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();

@@ -440,6 +440,48 @@ async fn broken_build_lists_keep_the_old_builds() {
     assert_eq!(catalog.builds(ServerKind::Paper, None, "26.4.1"), builds);
 }
 
+/// What `tracing` wrote while this was the subscriber's writer.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn the_log_has_nothing_of_a_broken_answer() {
+    let (_dir, paths) = setup();
+    let source = Source::fixtures()
+        .with(MANIFEST, r#"{"versions":"their words"}"#)
+        .with(GRAPHQL, r#"{"data":"their words"}"#);
+    let catalog = Catalog::open(&paths, Arc::new(source));
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+
+    catalog.refresh_all().await;
+
+    drop(guard);
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    for said in ["the version list", "all build lists", "bad answer"] {
+        assert!(log.contains(said), "{said}: {log}");
+    }
+    for kept_out in ["their words", "http", "mojang.com"] {
+        assert!(!log.contains(kept_out), "{kept_out}: {log}");
+    }
+}
+
 #[tokio::test]
 async fn an_empty_answer_keeps_the_old_list() {
     let (_dir, paths) = setup();

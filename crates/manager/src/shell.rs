@@ -15,7 +15,7 @@ use gpui_kit::{
     div,
     prelude::FluentBuilder as _,
 };
-use mcsm_core::{APP_NAME, model::ServerKind, run::RunState};
+use mcsm_core::{APP_NAME, model::ServerKind, places::Kind, run::RunState};
 use mcsm_ui::{
     BtnStyle, Dot, IconName, WindowButtons, button, card, dialog, icon_button, nav_item, nav_menu,
     server_tile, status_dot,
@@ -796,23 +796,34 @@ impl Shell {
             )
     }
 
-    /// While the servers stop before the app ends, nothing else is offered.
+    /// While the servers stop before the app ends, or its folders are moved, nothing
+    /// else is offered.
     fn quitting(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let model = self.model.read(cx);
         let live = model.live().len();
-        // Only an update has more to say: the window that goes away comes back.
-        let (title, note): (String, Option<&str>) = if live > 0 {
+        // Only what brings the window back has more to say.
+        let (title, note): (String, Option<&str>) = if let Some(kind) = model.moving() {
+            let title = match kind {
+                Kind::Java => "Java 폴더를 옮기는 중",
+                Kind::Cache => "캐시 폴더를 옮기는 중",
+            };
+            (title.to_string(), Some("다 옮기면 구동기가 다시 켜집니다."))
+        } else if live > 0 {
             (format!("서버 {live}개를 저장하고 끄는 중"), None)
-        } else if model.updating() {
-            let title = "새 버전으로 바꾸는 중".to_string();
-            (title, Some("곧 구동기가 다시 켜집니다."))
         } else {
             let what = if model.held_by_downloads() {
                 "받던 파일을 정리하는 중"
             } else {
                 "설정을 저장하는 중"
             };
-            (what.to_string(), None)
+            if model.updating() {
+                let title = "새 버전으로 바꾸는 중".to_string();
+                (title, Some("곧 구동기가 다시 켜집니다."))
+            } else if model.restarting() {
+                ("구동기를 다시 켜는 중".to_string(), None)
+            } else {
+                (what.to_string(), None)
+            }
         };
         div()
             .size_full()
@@ -838,7 +849,8 @@ fn letter(item: &ServerItem) -> String {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let quitting = self.model.read(cx).quitting();
+        let model = self.model.read(cx);
+        let quitting = model.quitting() || model.moving().is_some();
         let model = self.model.clone();
         let actions = TitleActions {
             close: std::rc::Rc::new(move |window, cx| {

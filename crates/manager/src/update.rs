@@ -45,6 +45,31 @@ pub struct Exchange {
     pub release: Release,
 }
 
+/// What is still to be done once the app is over.
+#[derive(Debug, Clone)]
+pub enum After {
+    Exchange(Exchange),
+    /// It is started again, such as with other folders.
+    Restart,
+}
+
+impl After {
+    /// `guard` is that of the only instance.
+    pub fn go(&self, guard: Guard) {
+        match self {
+            After::Exchange(of) => {
+                exchange(of, guard);
+            }
+            After::Restart => {
+                drop(guard);
+                if let Ok(exe) = std::env::current_exe() {
+                    start(&Places::of(&exe), &[]);
+                }
+            }
+        }
+    }
+}
+
 /// How this start of the app came about.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Origin {

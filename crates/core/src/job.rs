@@ -154,7 +154,7 @@ impl JobChild {
 /// it: nothing is left of it when the error is reported.
 fn abandon(child: &mut Child, job: &Job) {
     if let Err(error) = child.start_kill() {
-        tracing::warn!(%error, "cannot stop a process that did not start");
+        tracing::warn!(kind = %error.kind(), "cannot stop a process that did not start");
     }
     // None if it has ended and was waited for already.
     let Some(process) = child.raw_handle() else {
@@ -243,7 +243,7 @@ impl Job {
         let mut processes = self.processes();
         // SAFETY: the handle is open.
         if let Err(error) = check(unsafe { TerminateJobObject(self.handle.as_raw_handle(), 1) }) {
-            tracing::warn!(%error, "cannot stop the processes of an installer");
+            tracing::warn!(kind = %error.kind(), "cannot stop the processes of an installer");
         }
         let mut waited = true;
         loop {

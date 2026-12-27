@@ -407,7 +407,8 @@ impl World {
         loop {
             let (lines, _) = self.supervisor.console(id);
             let found = lines.into_iter().find(|line| {
-                line.seq > last && line.level != Level::Input && line.text.ends_with(end)
+                let text = line.text.replace("§r", "");
+                line.seq > last && line.level != Level::Input && text.ends_with(end)
             });
             if let Some(line) = found {
                 return line.text;
@@ -767,6 +768,11 @@ fn hello(address: SocketAddr, protocol: u32, next: u8) -> Vec<u8> {
 ///
 /// A server says that it is done a moment before it answers, so this tries again.
 async fn status(address: SocketAddr) -> Status {
+    // It says that it is ready some ticks before its answer names the players.
+    let start = Instant::now();
+    while ping(address).await.is_err() && start.elapsed() < PATIENCE {
+        tokio::time::sleep(POLL).await;
+    }
     let start = Instant::now();
     loop {
         match ask_status(address).await {
@@ -1188,9 +1194,9 @@ async fn live_vanilla_1_12_2() {
         let (installed, _) = whole(&world, order).await;
         let Server { dir, config } = &installed.server;
         assert_eq!(installed.source, "NotYet");
-        // Mojang's file against the hole in Log4j is there and does its work: a
-        // text to be looked up is only a text.
-        assert!(dir.join("log4j2_112-116.xml").is_file());
+        // The app's file against the hole in Log4j is there and does its work: a text
+        // to be looked up is only a text.
+        assert!(dir.join("oli-log4j2-1.12.xml").is_file());
         world.start(&config.id).await;
         let harmless = "${date:yyyy}";
         let said = world
@@ -1522,6 +1528,37 @@ async fn forge_like(world: Arc<World>, kind: ServerKind) {
 #[ignore = "downloads and runs a real server"]
 async fn live_forge() {
     live("forge", false, |world| forge_like(world, ServerKind::Forge)).await;
+}
+
+/// Old Forge runs with the app's file against the hole in Log4j, gets ready with it
+/// and does not look a text up: that file drops a line with one.
+async fn old_forge(world: Arc<World>, game: &'static str) {
+    let (installed, _) = whole(&world, order(ServerKind::Forge, game, 2048)).await;
+    let Server { dir, config } = &installed.server;
+    assert!(dir.join("oli-log4j2-1.7.xml").is_file());
+    world.start(&config.id).await;
+    let supervisor = &world.supervisor;
+    supervisor
+        .send(&config.id, "say ${date:yyyy} 찾기")
+        .unwrap();
+    world.prints(&config.id, "say 다음", "] 다음").await;
+    let (lines, _) = supervisor.console(&config.id);
+    let mut printed = lines.iter().filter(|line| line.level != Level::Input);
+    assert!(!printed.any(|line| line.text.ends_with("찾기")));
+    world.note("a text to be looked up is dropped");
+    world.stop(&config.id).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads and runs a real server"]
+async fn live_forge_1_7_10() {
+    live("forge-1.7.10", false, |world| old_forge(world, "1.7.10")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads and runs a real server"]
+async fn live_forge_1_11_2() {
+    live("forge-1.11.2", false, |world| old_forge(world, "1.11.2")).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
