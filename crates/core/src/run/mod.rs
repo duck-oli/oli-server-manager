@@ -41,7 +41,7 @@ use slot::{Claim, Preparation, Shared, Slot};
 
 use args::fits_windows;
 pub(crate) use args::{base_options, launch_args};
-pub use args::{command_line, split_args};
+pub use args::{command_line, split_args, validate_jvm_operands};
 pub use console::ConsoleLine;
 pub(crate) use log::is_name;
 pub use log::{Level, LogEvent, decode_line, event_of, level_of, message_of};

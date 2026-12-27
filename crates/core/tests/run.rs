@@ -488,6 +488,19 @@ fn command_line_for_jar_and_arg_files() -> Result<()> {
 
     // Whatever comes before it can say otherwise: the last one counts.
     let mut old = server.clone();
+    old.jvm_args = "-cp".to_string();
+    assert!(matches!(
+        command_line(&old, None),
+        Err(Error::BadValue { key, .. }) if key == "jvm_args"
+    ));
+    old.jvm_args = r#"-cp "my classes""#.to_string();
+    let paired = command_line(&old, None)?;
+    assert!(paired.windows(3).any(|words| words
+        == [
+            "-cp",
+            "my classes",
+            "-Dlog4j.configurationFile=oli-log4j2-1.7.xml",
+        ]));
     old.jvm_args = "@mine.txt -Dlog4j.configurationFile=mine.xml".to_string();
     old.launch = LaunchSpec::ArgFiles {
         files: vec!["user_jvm_args.txt".to_string(), "args.txt".to_string()],

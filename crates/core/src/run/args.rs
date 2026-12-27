@@ -26,6 +26,11 @@ const FIXED: [&str; 8] = [
 /// Files are refused if they are written so that they lie outside the server's
 /// folder, the argument files among the user's own options included.
 pub fn command_line(cfg: &ServerConfig, agent: Option<&str>) -> Result<Vec<String>> {
+    let own = split_args(&cfg.jvm_args)?;
+    validate_jvm_operands(&own)?;
+    for file in arg_files(&own) {
+        relative(file, SOURCE)?;
+    }
     let memory = cfg.memory_mb;
     let memory = [format!("-Xms{memory}M"), format!("-Xmx{memory}M")];
     // Argument files before the one with the program, such as Forge's
@@ -43,10 +48,6 @@ pub fn command_line(cfg: &ServerConfig, agent: Option<&str>) -> Result<Vec<Strin
     if !before.is_empty() {
         line.extend(before);
         line.extend(memory);
-    }
-    let own = split_args(&cfg.jvm_args)?;
-    for file in arg_files(&own) {
-        relative(file, SOURCE)?;
     }
     line.extend(own);
     // After all that could say otherwise.
@@ -158,9 +159,93 @@ pub fn split_args(s: &str) -> Result<Vec<String>> {
     Ok(args)
 }
 
+/// Checks that a launcher option cannot consume arguments appended by the app.
+pub fn validate_jvm_operands(args: &[String]) -> Result<()> {
+    let mut words = args.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        if takes_operand(word) && words.next().is_none() {
+            return Err(Error::BadValue {
+                key: "jvm_args".to_string(),
+                reason: "a Java launcher option is missing its value",
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Options the OpenJDK launcher recognizes with a separate operand.
+fn takes_operand(word: &str) -> bool {
+    matches!(
+        word,
+        "-cp"
+            | "-classpath"
+            | "--class-path"
+            | "-jar"
+            | "-m"
+            | "--module"
+            | "-d"
+            | "--describe-module"
+            | "--source"
+            | "-p"
+            | "--module-path"
+            | "--upgrade-module-path"
+            | "--add-modules"
+            | "--enable-native-access"
+            | "--limit-modules"
+            | "--add-exports"
+            | "--add-opens"
+            | "--add-reads"
+            | "--patch-module"
+            | "--enable-final-field-mutation"
+            | "--illegal-native-access"
+            | "--illegal-final-field-mutation"
+            | "--sun-misc-unsafe-memory-access"
+            | "--finalization"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separate_value_launcher_options_cannot_consume_the_next_app_argument() {
+        let validate = |s: &str| validate_jvm_operands(&split_args(s).unwrap());
+        for option in [
+            "-cp",
+            "-classpath",
+            "--class-path",
+            "-jar",
+            "-m",
+            "--module",
+            "-d",
+            "--describe-module",
+            "--source",
+            "-p",
+            "--module-path",
+            "--upgrade-module-path",
+            "--add-modules",
+            "--enable-native-access",
+            "--limit-modules",
+            "--add-exports",
+            "--add-opens",
+            "--add-reads",
+            "--patch-module",
+            "--enable-final-field-mutation",
+            "--illegal-native-access",
+            "--illegal-final-field-mutation",
+            "--sun-misc-unsafe-memory-access",
+            "--finalization",
+        ] {
+            assert!(
+                matches!(validate(&format!("-Xmx1G {option}")), Err(Error::BadValue { key, .. }) if key == "jvm_args")
+            );
+            validate(&format!(r#"{option} "some value" -Dvalid=true"#)).unwrap();
+        }
+        validate("--add-opens=java.base/java.lang=ALL-UNNAMED").unwrap();
+        validate("-Dlabel=-cp").unwrap();
+        validate("-cp -legacy-classes").unwrap();
+    }
 
     #[test]
     fn quotes_count_for_the_length_of_the_line() {
