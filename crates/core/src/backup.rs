@@ -10,6 +10,7 @@ use crate::Result;
 use crate::model::ServerKind;
 
 pub mod auto;
+pub mod full;
 pub mod keep;
 #[doc(hidden)]
 pub mod moment;

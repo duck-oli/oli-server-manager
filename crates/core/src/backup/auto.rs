@@ -23,7 +23,7 @@ use super::keep::Weighed;
 use super::moment::{Moment, reached};
 use super::pieces::{self, PIECE, Packer, UNFINISHED, Writer, make_folder, unwritten};
 use super::place::Home;
-use super::world::{self, Worlds, is_below};
+use super::world::{self, Walked, Worlds, is_below};
 use super::{BackupInfo, Cause, Contents, Entry, EntryKind, Listing, PieceId, Progress};
 use crate::config::world_path;
 use crate::files::handles::{failed, is_link, open_plain, stamp_of};
@@ -51,7 +51,7 @@ const THREADS: usize = 4;
 /// From 1601, which Windows counts from, to 1970.
 const EPOCH_SECONDS: u64 = 11_644_473_600;
 /// The latest time that Windows has, in milliseconds since 1970.
-const MAX_MILLIS: u64 = i64::MAX as u64 / 10_000 - EPOCH_SECONDS * 1000;
+pub(super) const MAX_MILLIS: u64 = i64::MAX as u64 / 10_000 - EPOCH_SECONDS * 1000;
 
 /// What the file of a list is around the list itself: its hash comes first.
 const START: &[u8] = br#"{"sha256":""#;
@@ -220,10 +220,7 @@ impl Home {
                 .collect(),
             writer: &writer,
             cancel: p.cancel,
-            meter: Meter {
-                on: p.on,
-                bytes: Mutex::default(),
-            },
+            meter: Meter::new(p.on),
             failure: Mutex::default(),
             stop: AtomicBool::new(false),
             changed: Mutex::default(),
@@ -270,12 +267,7 @@ impl Home {
         // Nothing is taken back from here on: the list may be there even if this
         // fails, such as on a share that went away.
         persist(staged, &path).map_err(|error| unwritten(&path, error))?;
-        // Old backups may be deleted once this one is there, so its name has to
-        // be on the disk too. Where that fails it is there soon all the same.
-        let _ = OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .and_then(|file| file.sync_all());
+        settle(&path);
         Ok(Made {
             info: list.info(id, false),
             changed_while_read: changed.into_iter().collect(),
@@ -391,12 +383,14 @@ impl Home {
 
     /// Removes the pieces that no list uses and what unfinished backups left.
     /// Returns how many bytes that freed. While a list cannot be read, or all are
-    /// gone with their folder, nobody knows what is used, and nothing is removed.
+    /// gone with their folder, nobody knows what is used, and of the automatic
+    /// backups nothing is removed.
     pub fn sweep(&self) -> Result<u64> {
         let _changing = self.change();
+        let mut freed = self.remove_unfinished_whole()?;
         let lists = self.lists()?;
         if lists.unreadable > 0 || !self.lists_dir().is_dir() {
-            return Ok(0);
+            return Ok(freed);
         }
         let used: HashSet<PieceId> = lists
             .readable
@@ -411,7 +405,6 @@ impl Home {
         let lists_unfinished = pieces::entries(&self.lists_dir())?
             .into_iter()
             .filter(|(path, _)| name_of(path).starts_with(UNFINISHED));
-        let mut freed = 0;
         for (path, bytes) in unused
             .map(|piece| (piece.path, piece.bytes))
             .chain(found.unfinished)
@@ -430,7 +423,7 @@ impl Home {
         Ok(freed)
     }
 
-    fn change(&self) -> MutexGuard<'_, ()> {
+    pub(super) fn change(&self) -> MutexGuard<'_, ()> {
         locked(&self.changing)
     }
 
@@ -516,31 +509,46 @@ pub(super) fn order(id: &str) -> (usize, &str) {
     (id.len(), id)
 }
 
+/// Puts the name a file has just got on the disk too. Where that fails it is there
+/// soon all the same.
+pub(super) fn settle(path: &Path) {
+    let _ = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.sync_all());
+}
+
+/// Lets the game go first.
+pub(super) fn give_way() {
+    // SAFETY: the handle always stands for the thread that uses it.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+}
+
 fn is_free(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
 }
 
-fn name_of(path: &Path) -> String {
+pub(super) fn name_of(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default();
     name.to_string_lossy().into_owned()
 }
 
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn to_millis(time: SystemTime) -> u64 {
+pub(super) fn to_millis(time: SystemTime) -> u64 {
     let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
     u64::try_from(since.as_millis()).map_or(MAX_MILLIS, |millis| millis.min(MAX_MILLIS))
 }
 
 /// `millis` is no more than `MAX_MILLIS`.
-fn from_millis(millis: u64) -> SystemTime {
+pub(super) fn from_millis(millis: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(millis)
 }
 
 /// The time that Windows writes as `ticks`, no more than fit an `i64`.
-fn from_ticks(ticks: u64) -> SystemTime {
+pub(super) fn from_ticks(ticks: u64) -> SystemTime {
     const SECOND: u64 = 10_000_000;
     let since = Duration::new(ticks / SECOND, (ticks % SECOND) as u32 * 100);
     UNIX_EPOCH - Duration::from_secs(EPOCH_SECONDS) + since
@@ -563,7 +571,7 @@ struct Reader<'a> {
 }
 
 /// Why a file could not be taken this time.
-enum Untaken {
+pub(super) enum Untaken {
     /// It could not be read, which may pass.
     Unread(io::Error),
     Failed(Error),
@@ -576,36 +584,22 @@ impl From<Error> for Untaken {
 }
 
 impl Reader<'_> {
-    /// The folders and the files of the worlds. The folders are looked through
-    /// again until nothing in them is new: the game writes a file under another
-    /// name and then renames it, so one that is gone is there as another.
+    /// The folders and the files of the worlds.
     fn read_worlds(&self, folders: &[String]) -> Result<(Vec<String>, Vec<Listed>)> {
         let mut dirs = BTreeSet::new();
         let mut files: BTreeMap<String, Listed> = BTreeMap::new();
-        for tried in 1.. {
-            let mut walked = world::walk(self.root, folders)?;
+        gather(self.root, folders, |mut walked| {
             dirs.extend(walked.dirs);
             walked.files.retain(|(path, _)| !files.contains_key(path));
-            if walked.files.is_empty() && walked.gone.is_none() {
-                break;
+            if walked.files.is_empty() {
+                return Ok((false, None));
             }
             self.meter
                 .expect(walked.files.iter().map(|(_, size)| size).sum());
             let (read, gone) = self.read_files(&walked.files)?;
             files.extend(read.into_iter().map(|file| (file.path.clone(), file)));
-            let gone = gone.or(walked.gone);
-            if tried == TRIES {
-                match gone {
-                    Some(name) => return Err(Error::WorldChanging(name)),
-                    // New ones come faster than they are read. What was there
-                    // when this began is taken.
-                    None => break,
-                }
-            }
-            if gone.is_some() {
-                std::thread::sleep(PAUSE);
-            }
-        }
+            Ok((true, gone))
+        })?;
         self.check()?;
         if files.is_empty() {
             return Err(Error::NoWorld);
@@ -619,8 +613,7 @@ impl Reader<'_> {
     fn read_files(&self, files: &[(String, u64)]) -> Result<(Vec<Listed>, Option<String>)> {
         let next = AtomicUsize::new(0);
         let work = || {
-            // SAFETY: the handle always stands for the thread that uses it.
-            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            give_way();
             let mut packer = Packer::new();
             let mut buffer = vec![0; PIECE];
             let (mut read, mut gone) = (Vec::new(), None);
@@ -669,27 +662,12 @@ impl Reader<'_> {
         buffer: &mut [u8],
     ) -> Result<Option<Listed>> {
         let at = world::path_of(self.root, path);
-        let mut tried = 1;
-        loop {
-            let last = tried == TRIES;
-            match self.read_once(path, &at, packer, buffer) {
-                Ok(Some(file)) => return Ok(Some(file)),
-                Ok(None) => {
-                    locked(&self.changed).insert(path.to_string());
-                    if last {
-                        return Err(Error::WorldChanging(path.to_string()));
-                    }
-                }
-                Err(Untaken::Unread(error)) if error.kind() == ErrorKind::NotFound => {
-                    return Ok(None);
-                }
-                Err(Untaken::Unread(error)) if last => return Err(failed(&at, error)),
-                Err(Untaken::Unread(_)) => {}
-                Err(Untaken::Failed(error)) => return Err(error),
-            }
-            std::thread::sleep(PAUSE);
-            tried += 1;
-        }
+        let changed = || {
+            locked(&self.changed).insert(path.to_string());
+        };
+        take(path, &at, changed, || {
+            self.read_once(path, &at, packer, buffer)
+        })
     }
 
     /// Takes one file. `None` if it changed meanwhile.
@@ -756,9 +734,72 @@ impl Reader<'_> {
     }
 }
 
-/// Opens a file of a world. Whoever writes to it, renames or deletes it is not kept
-/// from that.
-fn open(path: &Path) -> io::Result<File> {
+/// Looks through `folders` of the resolved server folder `root` and has `found`
+/// take what is new, again until nothing in them is: the game writes a file under
+/// another name and then renames it, so one that is gone is there as another.
+/// `found` tells whether anything was new, and names a file that was gone.
+pub(super) fn gather(
+    root: &Path,
+    folders: &[String],
+    mut found: impl FnMut(Walked) -> Result<(bool, Option<String>)>,
+) -> Result<()> {
+    for tried in 1.. {
+        let mut walked = world::walk(root, folders)?;
+        let folder_gone = walked.gone.take();
+        let (new, gone) = found(walked)?;
+        if !new && folder_gone.is_none() {
+            break;
+        }
+        let gone = gone.or(folder_gone);
+        if tried == TRIES {
+            match gone {
+                Some(name) => return Err(Error::WorldChanging(name)),
+                // New ones come faster than they are read. What was there when
+                // this began is taken.
+                None => break,
+            }
+        }
+        if gone.is_some() {
+            std::thread::sleep(PAUSE);
+        }
+    }
+    Ok(())
+}
+
+/// Has `once` take the file `path`, which is at `at`, until it does not change
+/// meanwhile, and tells `changed` of each time it did. `None` if it is gone.
+pub(super) fn take<T>(
+    path: &str,
+    at: &Path,
+    mut changed: impl FnMut(),
+    mut once: impl FnMut() -> Result<Option<T>, Untaken>,
+) -> Result<Option<T>> {
+    let mut tried = 1;
+    loop {
+        let last = tried == TRIES;
+        match once() {
+            Ok(Some(taken)) => return Ok(Some(taken)),
+            Ok(None) => {
+                changed();
+                if last {
+                    return Err(Error::WorldChanging(path.to_string()));
+                }
+            }
+            Err(Untaken::Unread(error)) if error.kind() == ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(Untaken::Unread(error)) if last => return Err(failed(at, error)),
+            Err(Untaken::Unread(_)) => {}
+            Err(Untaken::Failed(error)) => return Err(error),
+        }
+        std::thread::sleep(PAUSE);
+        tried += 1;
+    }
+}
+
+/// Opens a file of a server. Whoever writes to it, renames or deletes it is not
+/// kept from that.
+pub(super) fn open(path: &Path) -> io::Result<File> {
     let file = open_plain(path)?;
     let meta = file.metadata()?;
     if meta.file_type().is_symlink() {
@@ -774,7 +815,7 @@ fn open(path: &Path) -> io::Result<File> {
 }
 
 /// Reads until `buffer` is full or the file ends.
-fn fill(file: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
+pub(super) fn fill(file: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
     let mut length = 0;
     while length < buffer.len() {
         match file.read(&mut buffer[length..]) {
@@ -788,25 +829,32 @@ fn fill(file: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
 }
 
 /// Tells how far it is, from all threads in turn, so that it never goes back.
-struct Meter<'a> {
+pub(super) struct Meter<'a> {
     on: &'a (dyn Fn(u64, u64) + Sync),
     /// What is done and what there is.
     bytes: Mutex<(u64, u64)>,
 }
 
-impl Meter<'_> {
-    fn expect(&self, more: u64) {
+impl<'a> Meter<'a> {
+    pub(super) fn new(on: &'a (dyn Fn(u64, u64) + Sync)) -> Meter<'a> {
+        Meter {
+            on,
+            bytes: Mutex::default(),
+        }
+    }
+
+    pub(super) fn expect(&self, more: u64) {
         locked(&self.bytes).1 += more;
     }
 
-    fn add(&self, more: u64) {
+    pub(super) fn add(&self, more: u64) {
         let mut bytes = locked(&self.bytes);
         // What is read twice, or has grown, is not told.
         bytes.0 = (bytes.0 + more).min(bytes.1);
         (self.on)(bytes.0, bytes.1);
     }
 
-    fn finish(&self) {
+    pub(super) fn finish(&self) {
         let mut bytes = locked(&self.bytes);
         bytes.0 = bytes.1;
         (self.on)(bytes.0, bytes.1);

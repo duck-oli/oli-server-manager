@@ -597,12 +597,14 @@ fn windows_name(path: &Path) -> PathBuf {
 
 /// Everything the paths of a list put somewhere: the entries themselves and the
 /// folders they are in.
-struct Places(HashSet<PathBuf>);
+pub(crate) struct Places(HashSet<PathBuf>);
 
 impl Places {
     /// Takes each path with whether it is a file. `Err` with one that would land
     /// on another: two entries of one name, or an entry inside a file.
-    fn of<'a>(entries: impl Iterator<Item = (&'a Path, bool)>) -> Result<Places, &'a Path> {
+    pub(crate) fn of<'a>(
+        entries: impl Iterator<Item = (&'a Path, bool)>,
+    ) -> Result<Places, &'a Path> {
         let entries: Vec<_> = entries
             .map(|(path, file)| (path, windows_name(path), file))
             .collect();

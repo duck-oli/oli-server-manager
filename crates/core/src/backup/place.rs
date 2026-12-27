@@ -92,6 +92,8 @@ struct Record {
 /// `Home` of the folder can be had meanwhile, in this program or another.
 pub struct Home {
     dir: PathBuf,
+    /// The id of the server whose folder it is.
+    pub(super) server: String,
     /// Keeps the folder from being renamed or removed.
     _folder: File,
     /// Keeps others from writing to the record.
@@ -178,6 +180,7 @@ impl Home {
         check_record(&file, &path, server_id)?;
         Ok(Home {
             dir: dir.to_path_buf(),
+            server: server_id.to_string(),
             _folder: folder,
             _record: file,
             changing: Mutex::new(()),

@@ -108,7 +108,9 @@ pub(super) fn resolved(server_dir: &Path) -> Result<PathBuf> {
 /// The path of a place in the folder `root`.
 pub(super) fn path_of(root: &Path, at: &str) -> PathBuf {
     let mut path = root.to_path_buf();
-    path.extend(at.split('/'));
+    if !at.is_empty() {
+        path.extend(at.split('/'));
+    }
     path
 }
 
@@ -118,20 +120,24 @@ fn is_link(kind: FileType) -> bool {
     kind.is_symlink()
 }
 
-/// What is in some worlds.
+/// What is in some folders of a server.
 #[derive(Default)]
 pub(super) struct Walked {
-    /// The worlds and the folders in them, each before those in it.
+    /// The folders and those in them, each before those in it.
     pub(super) dirs: Vec<String>,
+    /// The junctions and symbolic links, which are not followed.
+    pub(super) links: Vec<String>,
     /// The files with their sizes as the folders have them, which can be old ones.
     pub(super) files: Vec<(String, u64)>,
     /// A folder that was there and could not be looked into any more.
     pub(super) gone: Option<String>,
 }
 
-/// Looks through `folders` of the resolved server folder `root`. Links in them are
-/// left out. A name that Windows would not make again is [`Error::BadName`]: the
-/// whole backup could not be put back for it.
+/// Looks through `folders` of the resolved server folder `root`, of which the empty
+/// one is the folder itself. Links in them are left out and named, and so are not
+/// `session.lock` and what the app itself is putting together. A name that Windows
+/// would not make again is [`Error::BadName`]: the whole backup could not be put
+/// back for it.
 pub(super) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
     let mut walked = Walked::default();
     for folder in folders {
@@ -156,15 +162,21 @@ pub(super) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
         for entry in entries {
             let entry = entry.map_err(unreadable)?;
             let kind = entry.file_type().map_err(unreadable)?;
-            if is_link(kind) {
-                continue;
-            }
             let name = entry.file_name();
+            let shown = name.to_string_lossy();
             let is_lock = name.eq_ignore_ascii_case(LOCK_FILE);
-            if is_lock && !kind.is_dir() {
+            if shown.starts_with(OWN_PREFIX) || (is_lock && !kind.is_dir()) {
                 continue;
             }
-            let place = format!("{at}/{}", name.to_string_lossy());
+            let place = if at.is_empty() {
+                shown.into_owned()
+            } else {
+                format!("{at}/{shown}")
+            };
+            if is_link(kind) {
+                walked.links.push(place);
+                continue;
+            }
             if !name.to_str().is_some_and(is_file_name) {
                 return Err(Error::BadName(place));
             }
@@ -175,7 +187,9 @@ pub(super) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
                 walked.files.push((place, size));
             }
         }
-        walked.dirs.push(at);
+        if !at.is_empty() {
+            walked.dirs.push(at);
+        }
     }
     Ok(walked)
 }
