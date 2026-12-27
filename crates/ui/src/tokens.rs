@@ -236,6 +236,9 @@ pub mod size {
     pub const SPLIT_MIN: Pixels = px(3.);
     pub const SPLIT_LIST_TOP: Pixels = px(12.);
     pub const SPLIT_LIST_GAP: Pixels = px(5.);
+    /// The same list where there is little height.
+    pub const SPLIT_LIST_TOP_COMPACT: Pixels = px(8.);
+    pub const SPLIT_LIST_GAP_COMPACT: Pixels = px(2.);
 
     pub const RING: Pixels = px(34.);
     pub const RING_LINE: Pixels = px(2.5);
@@ -271,6 +274,22 @@ pub mod size {
     pub const CURVE_HEAD_BELOW: Pixels = px(14.);
     /// Between a large value and what it is of.
     pub const READOUT_GAP: Pixels = px(8.);
+
+    /// The four cards of the performance page. They are no higher than this,
+    /// and in a window lower than `PERF_SHORT_BELOW` they give up room.
+    pub const PERF_CARD_MAX: Pixels = px(270.);
+    pub const PERF_SHORT_BELOW: Pixels = px(680.);
+    pub const PERF_PAD_BOTTOM: Pixels = px(16.);
+    pub const PERF_SHORT_PAD_Y: Pixels = px(10.);
+    /// Around the large value of such a card, and above its sentence.
+    pub const PERF_VALUE_ABOVE: Pixels = px(2.);
+    pub const PERF_VALUE_BELOW: Pixels = px(8.);
+    pub const PERF_LINE_ABOVE: Pixels = px(10.);
+    pub const PERF_SHORT_LINE_ABOVE: Pixels = px(6.);
+    /// Between the two values of a card with two curves, and between the dot,
+    /// the name and the value of each.
+    pub const LEGEND_GAP: Pixels = px(18.);
+    pub const LEGEND_ITEM_GAP: Pixels = px(6.);
 
     /// Around the lines of the console, from the card's edges. Part of it is
     /// outside the lines' own box, where the focus mark goes.

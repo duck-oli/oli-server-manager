@@ -22,7 +22,7 @@ use mcsm_core::{
     jobs::{JobState, JobView},
     metrics::{FolderSize, Mark, MarkKind, Net, Overview, Space, Usage},
     model::{ArclightLoader, JavaChoice, LaunchSpec, Server, ServerConfig, ServerKind},
-    net_agent::NetState,
+    net_agent::{NetState, NoNet},
     ping::Players,
     provider::{Build, GameVersion},
     run::{ConsoleLine, Level, Orphan, RunState, StartError},
@@ -506,6 +506,22 @@ impl DemoBackend {
         demo
     }
 
+    /// The mockup with a first server whose Java cannot measure the network.
+    pub fn unsupported_mockup() -> DemoBackend {
+        let demo = DemoBackend::mockup();
+        let mut overview = mockup_overview();
+        overview.net = NetState::Unsupported(NoNet::Java);
+        for usage in overview
+            .usage
+            .iter_mut()
+            .chain(overview.history.iter_mut().flatten())
+        {
+            usage.net = None;
+        }
+        demo.set_overview("oak", overview);
+        demo
+    }
+
     /// The mockup with a server that does not end when it is told to.
     pub fn overdue_mockup() -> DemoBackend {
         let demo = DemoBackend::mockup();
@@ -554,7 +570,8 @@ fn mockup_cpu() -> [f32; 60] {
 }
 
 fn mockup_overview() -> Overview {
-    const MB: u64 = 1024 * 1024;
+    // Sizes of files and amounts of the network are counted in thousands.
+    const MB: u64 = 1_000_000;
     let cpu = mockup_cpu();
     let history = std::array::from_fn(|i| {
         Some(Usage {
@@ -581,13 +598,13 @@ fn mockup_overview() -> Overview {
         }),
         space: Space {
             folder: FolderSize {
-                world: 1946 * MB,
+                world: 1_900 * MB,
                 server: 310 * MB,
                 content: 120 * MB,
                 logs: 85 * MB,
                 other: 0,
             },
-            drive_free: 212 * 1024 * MB,
+            drive_free: 212_000 * MB,
             pc_memory_free_mb: 5325,
         },
         history,
@@ -605,8 +622,8 @@ fn mockup_overview() -> Overview {
                 down: 85_000,
             }),
             total: Net {
-                up: 1_932_735_283,
-                down: 251_658_240,
+                up: 1_800 * MB,
+                down: 240 * MB,
             },
             complete: true,
         },
