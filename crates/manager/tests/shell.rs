@@ -497,6 +497,7 @@ fn every_error() -> Vec<Error> {
         Error::SavingMayBeOff(name()),
         Error::NoWorldInBackup,
         Error::RestoreUnfinished(name()),
+        Error::BadLevelFile(path()),
     ]
     .into_iter()
     .chain(

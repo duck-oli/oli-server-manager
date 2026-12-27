@@ -292,6 +292,9 @@ pub enum Error {
     /// what was there could not be put back yet. The server is not started as it is.
     #[error("server {0} is between how it was and a backup")]
     RestoreUnfinished(String),
+    /// A `level.dat` that cannot be read as one.
+    #[error("{0} cannot be read as the file of a world")]
+    BadLevelFile(PathBuf),
 }
 
 impl Error {
@@ -381,6 +384,7 @@ impl Error {
             Error::SavingMayBeOff(_) => "saving may be off",
             Error::NoWorldInBackup => "no world in the backup",
             Error::RestoreUnfinished(_) => "restore unfinished",
+            Error::BadLevelFile(_) => "bad level file",
         }
     }
 }
