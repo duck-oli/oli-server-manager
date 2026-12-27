@@ -659,9 +659,11 @@ impl DemoBackend {
         self.tree(id, |tree| tree.put(path, Held::Link, 0, SystemTime::now()));
     }
 
-    /// Removes an entry outside the app.
+    /// Takes an entry out, as another program would.
     pub fn remove_file(&self, id: &str, path: &str) {
-        self.tree(id, |tree| tree.take(path));
+        self.tree(id, |tree| {
+            tree.take(path);
+        });
     }
 
     /// What a text file holds now.
@@ -682,7 +684,7 @@ impl DemoBackend {
     }
 
     /// The sources of every import, and what was to happen with taken names.
-    pub fn imports(&self, id: &str) -> Vec<(Vec<PathBuf>, OnConflict)> {
+    pub fn file_imports(&self, id: &str) -> Vec<(Vec<PathBuf>, OnConflict)> {
         self.tree(id, |tree| tree.imports.clone())
     }
 

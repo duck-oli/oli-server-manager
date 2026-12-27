@@ -1,16 +1,10 @@
 //! One file per page. The shell draws the title and the server's buttons; the
 //! page draws what is below.
 
-use gpui_kit::{
-    AnyElement, App, AppContext as _, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Styled as _, Window, div,
-};
-use mcsm_ui::tokens::color;
+use gpui_kit::{AnyElement, App, AppContext as _, Entity, IntoElement, Window};
+use mcsm_core::model::JavaVendor;
 
-use crate::{
-    app::{AppModel, Page},
-    shell::line,
-};
+use crate::app::{AppModel, Page};
 
 /// What is done once a page has asked about its text that is not saved:
 /// `true` if nothing is lost by leaving it now.
@@ -19,16 +13,24 @@ pub type Left = Box<dyn FnOnce(bool, &mut Window, &mut App)>;
 pub mod add_server;
 pub mod app_settings;
 pub mod files;
+pub mod memory;
 pub mod overview;
 pub mod performance;
 pub mod settings;
 
-/// The body of a page that is not made yet.
-fn stand_in(id: &'static str) -> impl IntoElement {
-    div()
-        .id(id)
-        .text_color(color::DIM)
-        .child(line("stand-in", "이 화면은 아직 만들고 있습니다."))
+fn vendor_name(vendor: JavaVendor) -> &'static str {
+    match vendor {
+        JavaVendor::Mojang => "Mojang",
+        JavaVendor::Adoptium => "Adoptium",
+    }
+}
+
+/// The particle after a number, as it is read: "25가", "17이".
+fn subject(number: u32) -> &'static str {
+    match number % 10 {
+        2 | 4 | 5 | 9 => "가",
+        _ => "이",
+    }
 }
 
 /// The pages of one window.
@@ -69,6 +71,9 @@ impl Pages {
     pub fn ask_to_leave(&self, page: Page, left: Left, window: &mut Window, cx: &mut App) {
         match page {
             Page::Files => self.files.update(cx, |page, cx| {
+                page.ask_to_leave(left, window, cx);
+            }),
+            Page::Settings => self.settings.update(cx, |page, cx| {
                 page.ask_to_leave(left, window, cx);
             }),
             // No other page holds any.

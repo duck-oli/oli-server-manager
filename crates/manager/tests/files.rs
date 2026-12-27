@@ -1887,7 +1887,7 @@ const TWO: &str = r"D:\받은 것\둘\eula.txt";
 
 fn replaced(run: &Run) -> Vec<PathBuf> {
     run.backend
-        .imports(OAK)
+        .file_imports(OAK)
         .into_iter()
         .filter(|(_, on_conflict)| *on_conflict == OnConflict::Replace)
         .flat_map(|(sources, _)| sources)
@@ -1932,7 +1932,7 @@ fn a_missing_import_destination_does_not_adopt_a_new_run(cx: &mut TestAppContext
     run.answer(cx, "바꾸기");
 
     assert!(!run.there("whitelist.json"), "{:?}", run.changes());
-    assert_eq!(run.backend.imports(OAK).len(), 1);
+    assert_eq!(run.backend.file_imports(OAK).len(), 1);
     assert!(run.shows(cx, "서버가 켜지거나 꺼져서 그만두었습니다"));
 }
 
@@ -1949,7 +1949,7 @@ fn a_run_during_import_conflict_discovery_voids_the_drop(cx: &mut TestAppContext
     assert!(run.shows(cx, "서버가 켜지거나 꺼져서 그만두었습니다"));
     assert!(!run.offers(cx, "둘 다 두기"));
     assert!(!run.there("new.txt"));
-    assert_eq!(run.backend.imports(OAK).len(), 1);
+    assert_eq!(run.backend.file_imports(OAK).len(), 1);
 }
 
 #[gpui_kit::test]
@@ -1963,7 +1963,7 @@ fn files_chosen_in_the_picker_keep_the_run_through_the_conflict_question(cx: &mu
     run.set_state(cx, RunState::Stopped);
     run.answer(cx, "둘 다 두기");
 
-    assert_eq!(run.backend.imports(OAK).len(), 1);
+    assert_eq!(run.backend.file_imports(OAK).len(), 1);
     assert!(!run.there("whitelist (2).json"));
     assert!(run.shows(cx, "서버가 켜지거나 꺼져서 그만두었습니다"));
 }

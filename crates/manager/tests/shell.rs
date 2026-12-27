@@ -807,7 +807,8 @@ fn download_list_actions(cx: &mut TestAppContext) {
         assert_eq!(model.current().unwrap().config.id, LAB);
     });
 
-    run.click(cx, "다운로드, 받는 중 62%");
+    // How large the new try is, is not known yet.
+    run.click(cx, "다운로드, 받는 중");
     run.step(cx, |window, cx| window.press("escape", cx));
     assert!(!run.has(cx, "겨울 서버 취소"));
 }

@@ -4,8 +4,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::{
     Foundation::{FALSE, FILETIME, HWND, LPARAM, SYSTEMTIME, TRUE},
-    System::Threading::GetCurrentThreadId,
     System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+    System::{
+        SystemInformation::{
+            GetPhysicallyInstalledSystemMemory, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+        },
+        Threading::GetCurrentThreadId,
+    },
     UI::WindowsAndMessaging::{
         EnumThreadWindows, IsWindowVisible, IsZoomed, MB_ICONWARNING, MB_OK, MessageBoxW,
         SPI_GETCLIENTAREAANIMATION, SW_RESTORE, ShowWindow, SystemParametersInfoW,
@@ -19,7 +24,7 @@ pub(crate) fn wide(text: &str) -> Vec<u16> {
 }
 
 /// The date and time of day where the PC is.
-pub(crate) fn local_time(at: SystemTime) -> SYSTEMTIME {
+pub fn local_time(at: SystemTime) -> SYSTEMTIME {
     // Windows counts tenths of microseconds from 1601 on.
     const FROM_1601: u64 = 11_644_473_600 * 10_000_000;
     let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
@@ -66,6 +71,25 @@ pub fn animations_enabled() -> bool {
     let answered =
         unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0) };
     answered == 0 || on != 0
+}
+
+/// The memory of this PC in MB: what is built in, which is what the user
+/// bought, else what Windows can use. 0 if Windows says neither.
+pub fn memory_mb() -> u32 {
+    let mut kilobytes = 0u64;
+    // SAFETY: `kilobytes` outlives the call, which writes one u64 to it.
+    if unsafe { GetPhysicallyInstalledSystemMemory(&mut kilobytes) } != 0 {
+        return u32::try_from(kilobytes / 1024).unwrap_or(u32::MAX);
+    }
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `status` says its own size and outlives the call.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return 0;
+    }
+    u32::try_from(status.ullTotalPhys / (1024 * 1024)).unwrap_or(u32::MAX)
 }
 
 /// Says something before there is a window to say it in.

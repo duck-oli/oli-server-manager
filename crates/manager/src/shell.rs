@@ -25,7 +25,8 @@ use crate::{
     address::CopyAddress,
     app::{AppModel, Content, Page, Question, ServerItem},
     downloads,
-    pages::Pages,
+    eula::eula_dialog,
+    pages::{Pages, settings},
     win,
 };
 
@@ -65,7 +66,7 @@ pub(crate) fn line(id: impl Into<ElementId>, text: impl Into<SharedString>) -> i
         .child(text)
 }
 
-fn kind_name(kind: ServerKind) -> &'static str {
+pub(crate) fn kind_name(kind: ServerKind) -> &'static str {
     match kind {
         ServerKind::Vanilla => "Vanilla",
         ServerKind::Fabric => "Fabric",
@@ -212,6 +213,11 @@ impl Shell {
         let Some((number, question)) = question else {
             return;
         };
+        // One dialog of consent at a time: this one waits until the page's is
+        // gone, which the model is told.
+        if matches!(question, Question::Eula { .. }) && window.has_active_dialog(cx) {
+            return;
+        }
         let id = self.open_dialog(number, question, window, cx);
         self.asked = Some((number, id));
     }
@@ -223,6 +229,19 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> DialogId {
+        let shell = cx.entity().downgrade();
+        let answer = {
+            let model = self.model.clone();
+            move |yes: bool, cx: &mut gpui_kit::App| {
+                // The dialog closes itself.
+                let _ = shell.update(cx, |shell, _| {
+                    if shell.asked.as_ref().is_some_and(|(of, _)| *of == number) {
+                        shell.asked = None;
+                    }
+                });
+                model.update(cx, |model, cx| model.answer(number, yes, cx));
+            }
+        };
         let model = self.model.read(cx);
         let names = |ids: &mut dyn Iterator<Item = &str>| {
             ids.map(|id| model.name_of(id))
@@ -306,21 +325,16 @@ impl Shell {
                 "닫기",
                 None,
             ),
-        };
-
-        let shell = cx.entity().downgrade();
-        let answer = {
-            let model = self.model.clone();
-            move |yes: bool, cx: &mut gpui_kit::App| {
-                // The dialog closes itself.
-                let _ = shell.update(cx, |shell, _| {
-                    if shell.asked.as_ref().is_some_and(|(of, _)| *of == number) {
-                        shell.asked = None;
-                    }
-                });
-                model.update(cx, |model, cx| model.answer(number, yes, cx));
+            // With the dialog of its own, whose yes only a press gives.
+            Question::Eula { .. } => {
+                let refused = answer.clone();
+                return eula_dialog()
+                    .on_cancel(move |_, cx| refused(false, cx))
+                    .consent("동의하고 켜기", move |_, cx| answer(true, cx))
+                    .open(window, cx);
             }
         };
+
         let mut asking = dialog(title)
             .body(move |_, _| {
                 div()
@@ -353,6 +367,7 @@ impl Shell {
         let model = self.model.read(cx);
         let page = model.page();
         let selected = model.selected().map(|item| item.id.clone());
+        let watching = model.watching().map(|job| job.id);
         let tiles: Vec<AnyElement> = model
             .servers()
             .iter()
@@ -376,6 +391,34 @@ impl Shell {
                 .image(item.icon.clone())
                 .on_click(move |_, _, cx| {
                     model.update(cx, |model, cx| model.select(&id, cx));
+                })
+                .into_any_element()
+            })
+            .collect();
+        // The servers that are being made come after those that are listed,
+        // which is where they will be.
+        let made: Vec<AnyElement> = model
+            .making()
+            .enumerate()
+            .map(|(ix, job)| {
+                let color = (model.servers().len() + ix) % color::SERVER_TILES.len();
+                let doing = if model.add_form().read(cx).adds_folder(job.id) {
+                    "추가하는 중"
+                } else {
+                    "만드는 중"
+                };
+                let chosen = model.watching().is_some_and(|other| other.id == job.id);
+                let (model, id) = (self.model.clone(), job.id);
+                server_tile(
+                    SharedString::from(format!("job-{id}")),
+                    job.title.chars().take(1).collect::<String>(),
+                    color::SERVER_TILES[color],
+                    Dot::Wait,
+                    chosen,
+                    format!("{}, {doing}", job.title),
+                )
+                .on_click(move |_, _, cx| {
+                    model.update(cx, |model, cx| model.watch_job(id, cx));
                 })
                 .into_any_element()
             })
@@ -407,12 +450,13 @@ impl Shell {
                     .py(spill)
                     .my(-spill)
                     .overflow_y_scroll()
-                    .children(tiles),
+                    .children(tiles)
+                    .children(made),
             )
             .child(
                 icon_button("add-server", IconName::Plus, "서버 추가")
                     .large()
-                    .selected(page == Page::AddServer)
+                    .selected(page == Page::AddServer && watching.is_none())
                     .on_click(move |_, _, cx| {
                         to_add.update(cx, |model, cx| model.open(Page::AddServer, cx));
                     }),
@@ -624,7 +668,7 @@ impl Shell {
                 Content::Broken(notice) => Some(notice),
                 Content::Server(_) => item.unread(),
             };
-            why.map(|why| (item.name.clone(), why.clone()))
+            why.map(|why| (item.id.clone(), item.name.clone(), why.clone()))
         });
         let none = loaded && model.servers().is_empty() && page.of_a_server();
         let nothing_yet = !loaded && page.of_a_server();
@@ -665,7 +709,8 @@ impl Shell {
                     ),
             );
         }
-        if let Some((name, notice)) = broken {
+        if let Some((id, name, notice)) = broken {
+            let buttons = settings::broken_buttons(&self.model, &id, &name, cx);
             return main.child(self.header(name.into(), cx)).child(
                 card()
                     .p(size::DIALOG_PAD)
@@ -677,18 +722,23 @@ impl Shell {
                         div()
                             .text_color(color::DIM)
                             .child(line("broken-fix", notice.fix)),
-                    ),
+                    )
+                    .child(buttons),
             );
         }
-        main.child(self.header(Pages::title(page).into(), cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .child(self.pages.view(page)),
-            )
+        // A server that is being made heads its own page.
+        let title = match model.watching() {
+            Some(job) => job.title.clone().into(),
+            None => SharedString::from(Pages::title(page)),
+        };
+        main.child(self.header(title, cx)).child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(self.pages.view(page)),
+        )
     }
 
     /// While the servers stop before the app ends, nothing else is offered.

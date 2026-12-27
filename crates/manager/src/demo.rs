@@ -6,7 +6,7 @@
 //! change states themselves.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, SystemTime},
@@ -15,27 +15,30 @@ use std::{
 use mcsm_core::{
     Error, Result,
     catalog::Cached,
-    config::{Change, ConfigFile, Document, Format},
-    import::{Folder, Found, ImportRequest},
-    install::{InstallRequest, Step},
+    config::{Change, ConfigFile, Document},
+    import::{Folder, Found, ImportRequest, Seen},
+    install::{InstallRequest, InstallWarning, Step},
+    java::JavaHome,
     jobs::{JobState, JobView},
     metrics::{FolderSize, Mark, MarkKind, Net, Overview, Space, Usage},
-    model::{ArclightLoader, JavaChoice, LaunchSpec, Server, ServerConfig, ServerKind},
+    model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
     net_agent::{NetState, NoNet},
     ping::Players,
-    provider::{Build, GameVersion},
-    run::{ConsoleLine, Level, Orphan, RunSnapshot, RunState, StartError},
+    provider::{Build, Channel, GameVersion},
+    run::{ConsoleLine, Level, Orphan, Problem, RunSnapshot, RunState, StartError},
     store::{AppSettings, CloseBehavior},
 };
 use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::{
-    backend::{Backend, FilesApi, Fut, NoAddress, ServerEntry},
+    backend::{Backend, FilesApi, Fut, NoAddress, ParentFolder, ServerChanges, ServerEntry},
     open::{OpenError, Place},
 };
 
+mod config;
 mod files;
 
+pub use config::ConfigCall;
 pub use files::FileCall;
 
 /// What the backend was asked to do.
@@ -47,6 +50,7 @@ pub enum Call {
     SaveSettings(AppSettings),
     Start(String, bool),
     Restart(String),
+    StartAgreeing(String, bool),
     Stop(String),
     KillStopping(String, SystemTime),
     Send(String, String),
@@ -65,10 +69,14 @@ pub enum Call {
     Trash(String),
     KillOrphan(String),
     Open(String, Place),
+    OpenLogs,
+    ProbeJava(PathBuf),
 }
 
 struct DemoServer {
     config: ServerConfig,
+    /// Where it is: a change of the folder for new servers moves none.
+    dir: PathBuf,
     /// `Some(missing)` for one that cannot be read.
     broken: Option<bool>,
     state: watch::Sender<RunSnapshot>,
@@ -98,6 +106,8 @@ struct Inner {
     /// With `auto`, a server told to stop takes too long.
     overdue: bool,
     next_job: u64,
+    /// What the page for adding a server is told.
+    adding: Adding,
     /// What the next command answers instead of being taken.
     send_error: Option<Error>,
     /// What the next opening answers.
@@ -112,6 +122,24 @@ struct Inner {
     held_address: Option<watch::Sender<bool>>,
     /// Holds what is asked to watch back in the same way.
     held_overview: Option<watch::Sender<bool>>,
+    /// What the settings files were asked for, by server.
+    settings_calls: HashMap<String, Vec<ConfigCall>>,
+    /// What the next save of a settings file answers, by server and path.
+    failing_saves: HashMap<(String, String), Error>,
+    /// What the next move to the Recycle Bin answers.
+    trash_error: Option<Error>,
+    /// What the next save of the app's settings answers.
+    settings_error: Option<Error>,
+    installed_java: Vec<(JavaVendor, u32)>,
+    /// Holds the answers to saves of settings files back.
+    held_config: Option<watch::Sender<bool>>,
+    /// The same for reads of them, which answer what the file held when asked.
+    held_reads: VecDeque<watch::Sender<bool>>,
+    held_trash: Option<watch::Sender<bool>>,
+    /// Holds the checks of one folder back.
+    held_checks: HashMap<PathBuf, watch::Sender<bool>>,
+    /// The folders that were checked, in the order they were asked.
+    checked_folders: Vec<PathBuf>,
 }
 
 pub struct DemoBackend {
@@ -202,8 +230,10 @@ impl DemoBackend {
     }
 
     fn add(&self, config: ServerConfig) {
+        let dir = self.settings_now().servers_dir.join(&config.name);
         self.lock().servers.push(DemoServer {
             config,
+            dir,
             broken: None,
             state: watch::Sender::new(RunSnapshot::STOPPED),
             run: None,
@@ -340,6 +370,67 @@ impl DemoBackend {
         }
     }
 
+    /// Makes saves of settings files answer only after
+    /// [`DemoBackend::release_config_saves`].
+    pub fn hold_config_saves(&self) {
+        self.lock().held_config = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_config_saves(&self) {
+        if let Some(held) = self.lock().held_config.take() {
+            held.send_replace(false);
+        }
+    }
+
+    /// Reads of settings files asked from now on answer only after their
+    /// [`DemoBackend::release_config_reads`].
+    pub fn hold_config_reads(&self) {
+        self.lock().held_reads.push_back(watch::Sender::new(true));
+    }
+
+    /// Lets the reads of the oldest [`DemoBackend::hold_config_reads`] answer.
+    pub fn release_config_reads(&self) {
+        if let Some(held) = self.lock().held_reads.pop_front() {
+            held.send_replace(false);
+        }
+    }
+
+    pub fn hold_probes(&self) {
+        self.lock().adding.held_probe = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_probes(&self) {
+        if let Some(held) = self.lock().adding.held_probe.take() {
+            held.send_replace(false);
+        }
+    }
+
+    pub fn hold_trash(&self) {
+        self.lock().held_trash = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_trash(&self) {
+        if let Some(held) = self.lock().held_trash.take() {
+            held.send_replace(false);
+        }
+    }
+
+    /// Makes checks of the folder `dir` wait for [`DemoBackend::release_check`].
+    pub fn hold_check(&self, dir: impl Into<PathBuf>) {
+        let held = watch::Sender::new(true);
+        self.lock().held_checks.insert(dir.into(), held);
+    }
+
+    pub fn release_check(&self, dir: impl Into<PathBuf>) {
+        if let Some(held) = self.lock().held_checks.remove(&dir.into()) {
+            held.send_replace(false);
+        }
+    }
+
+    pub fn checked_folders(&self) -> Vec<PathBuf> {
+        self.lock().checked_folders.clone()
+    }
+
     pub fn fail_next_kill(&self, error: Error) {
         self.lock().kill_error = Some(error);
     }
@@ -402,12 +493,11 @@ impl DemoBackend {
     }
 
     fn entries(&self) -> Vec<ServerEntry> {
-        let dir = self.settings_now().servers_dir;
         self.lock()
             .servers
             .iter()
             .map(|server| {
-                let dir = dir.join(&server.config.name);
+                let dir = server.dir.clone();
                 match server.broken {
                     Some(missing) => ServerEntry::Broken {
                         id: server.config.id.clone(),
@@ -481,6 +571,169 @@ impl DemoBackend {
             );
         }
         Ok(())
+    }
+
+    // Adding a server
+
+    /// The versions of a kind from now on, read at `fetched_at`.
+    pub fn set_versions(
+        &self,
+        kind: ServerKind,
+        loader: Option<ArclightLoader>,
+        items: Vec<GameVersion>,
+        fetched_at: SystemTime,
+    ) {
+        let list = Cached { items, fetched_at };
+        self.lock().adding.versions.insert((kind, loader), list);
+    }
+
+    /// The builds of a version from now on. `None`: never read.
+    pub fn set_builds(
+        &self,
+        kind: ServerKind,
+        loader: Option<ArclightLoader>,
+        game: &str,
+        builds: Option<Vec<Build>>,
+    ) {
+        let key = (kind, loader, game.to_string());
+        self.lock().adding.builds.insert(key, builds);
+    }
+
+    /// Says that the lists changed.
+    pub fn catalog_changes(&self) {
+        self.catalog.send_modify(|changes| *changes += 1);
+    }
+
+    /// No list of builds is ever answered.
+    pub fn hang_network(&self) {
+        self.lock().adding.hangs = true;
+    }
+
+    /// What looking into `dir` finds.
+    pub fn set_folder(&self, dir: &str, answer: std::result::Result<Folder, fn(PathBuf) -> Error>) {
+        let mut inner = self.lock();
+        inner.adding.folders_set += 1;
+        let seen = Seen::stand_in(inner.adding.folders_set);
+        inner.adding.folders.insert(dir.into(), (seen, answer));
+    }
+
+    /// What looking into `dir` gives to tell it by, as it was last set.
+    pub fn seen_of(&self, dir: &str) -> Seen {
+        let inner = self.lock();
+        let set = inner.adding.folders.get(&PathBuf::from(dir));
+        set.map(|(seen, _)| seen.clone()).unwrap_or_default()
+    }
+
+    /// Listing a folder again takes until the gate says `false`.
+    pub fn hold_relist(&self) -> watch::Sender<bool> {
+        let gate = watch::Sender::new(true);
+        self.lock().adding.held_relist = Some(gate.clone());
+        gate
+    }
+
+    /// Asking a Java its version takes until the gate says `false`.
+    pub fn hold_probe(&self) -> watch::Sender<bool> {
+        let gate = watch::Sender::new(true);
+        self.lock().adding.held_probe = Some(gate.clone());
+        gate
+    }
+
+    /// Folders for new servers that are looked at from now on are not told of
+    /// until the gate says `false`, and are what they were when asked.
+    pub fn hold_parents(&self) -> watch::Sender<bool> {
+        let gate = watch::Sender::new(true);
+        self.lock().adding.held_parents = Some(gate.clone());
+        gate
+    }
+
+    /// Those looked at from now on are told at once again.
+    pub fn stop_holding_parents(&self) {
+        self.lock().adding.held_parents = None;
+    }
+
+    /// Reading builds fails from now on, or works again with `false`.
+    pub fn fail_builds(&self, fail: bool) {
+        self.lock().adding.builds_fail = fail;
+    }
+
+    /// Reading builds from now on takes until the gate says `false`, and ends
+    /// as it would have when it was asked.
+    pub fn hold_builds(&self) -> watch::Sender<bool> {
+        let gate = watch::Sender::new(true);
+        self.lock().adding.held_builds = Some(gate.clone());
+        gate
+    }
+
+    /// Builds asked for from now on are answered at once again.
+    pub fn stop_holding_builds(&self) {
+        self.lock().adding.held_builds = None;
+    }
+
+    /// How many times the lines of an installer were read.
+    pub fn output_reads(&self) -> usize {
+        self.lock().adding.output_reads
+    }
+
+    /// Looking into `dir` takes until the gate says `false`.
+    pub fn hold_folder(&self, dir: &str) -> watch::Sender<bool> {
+        let gate = watch::Sender::new(true);
+        self.lock().adding.held.insert(dir.into(), gate.clone());
+        gate
+    }
+
+    pub fn set_memory_total(&self, mb: u32) {
+        self.lock().adding.memory = Some(mb);
+    }
+
+    pub fn set_parent(&self, dir: &str, is: ParentFolder) {
+        self.lock().adding.parents.insert(dir.into(), is);
+    }
+
+    /// The version of whatever Java is asked for; `None` for a file that is none.
+    pub fn set_java_major(&self, major: Option<u32>) {
+        self.lock().adding.java = Some(major);
+    }
+
+    /// The installs that were asked for.
+    pub fn installs(&self) -> Vec<InstallRequest> {
+        self.lock().adding.installs.clone()
+    }
+
+    pub fn imports(&self) -> Vec<ImportRequest> {
+        self.lock().adding.imports.clone()
+    }
+
+    pub fn update_job(&self, id: u64, change: impl FnOnce(&mut JobView)) {
+        self.jobs.send_modify(|jobs| {
+            if let Some(job) = jobs.iter_mut().find(|job| job.id == id) {
+                change(job);
+            }
+        });
+    }
+
+    /// Ends a job well: its server is listed from now on.
+    pub fn finish_job(&self, id: u64, warnings: Vec<InstallWarning>) {
+        let Some(title) = self.jobs_now().into_iter().find(|job| job.id == id) else {
+            return;
+        };
+        let server = format!("made-{id}");
+        let color = (self.lock().servers.len() % 5) as u8;
+        self.add(config(&server, &title.title, ServerKind::Paper, color));
+        self.update_job(id, |job| {
+            job.state = JobState::Done;
+            job.server_id = Some(server);
+            job.warnings = warnings;
+        });
+    }
+
+    pub fn fail_job(&self, id: u64, error: Error) {
+        self.update_job(id, |job| job.state = JobState::Failed(Arc::new(error)));
+    }
+
+    /// The lines the installer of a job printed.
+    pub fn set_output(&self, id: u64, lines: Vec<String>) {
+        self.lock().adding.output.insert(id, lines);
+        self.update_job(id, |_| {});
     }
 
     fn add_job(&self, title: &str) -> u64 {
@@ -730,11 +983,164 @@ fn mockup_overview() -> Overview {
     }
 }
 
-fn empty_document() -> Result<Document> {
-    Document::parse(Format::Properties, "").map_err(|source| Error::Parse {
-        file: "server.properties".to_string(),
-        source,
-    })
+// Adding a server
+
+/// The versions every kind has, unless others were set.
+const GAMES: [(&str, bool); 7] = [
+    ("26.4.1", true),
+    ("26.4", true),
+    ("26.4-rc-2", false),
+    ("1.21.11", true),
+    ("1.20.1", true),
+    ("1.16.5", true),
+    ("1.12.2", true),
+];
+
+/// The builds of a version unless others were set. Those of 1.12.2 were never
+/// read.
+fn demo_builds(kind: ServerKind, game: &str) -> Option<Vec<Build>> {
+    if game == "1.12.2" || !GAMES.iter().any(|(id, _)| *id == game) {
+        return None;
+    }
+    let (ids, channel): (&[&str], _) = match kind {
+        ServerKind::Vanilla => (&[game], Channel::Stable),
+        ServerKind::Paper if game == "26.4.1" => (&["90", "89"], Channel::Test),
+        ServerKind::Paper => (&["133", "132"], Channel::Stable),
+        _ => (&["2.1", "2.0"], Channel::Stable),
+    };
+    let build = |id: &&str| Build {
+        id: id.to_string(),
+        channel,
+        recommended: false,
+    };
+    Some(ids.iter().map(build).collect())
+}
+
+type Lists = (ServerKind, Option<ArclightLoader>);
+type FolderAnswer = std::result::Result<Folder, fn(PathBuf) -> Error>;
+
+/// What becomes of the next job by itself, for trying the app out.
+#[derive(Clone, Copy)]
+enum Script {
+    /// It is halfway through its download.
+    Downloads,
+    /// The disk is full.
+    Fails,
+}
+
+#[derive(Default)]
+struct Adding {
+    versions: HashMap<Lists, Cached<GameVersion>>,
+    builds: HashMap<(ServerKind, Option<ArclightLoader>, String), Option<Vec<Build>>>,
+    hangs: bool,
+    folders: HashMap<PathBuf, (Seen, FolderAnswer)>,
+    folders_set: u64,
+    held_relist: Option<watch::Sender<bool>>,
+    held_probe: Option<watch::Sender<bool>>,
+    held_parents: Option<watch::Sender<bool>>,
+    builds_fail: bool,
+    held_builds: Option<watch::Sender<bool>>,
+    output_reads: usize,
+    held: HashMap<PathBuf, watch::Sender<bool>>,
+    memory: Option<u32>,
+    parents: HashMap<PathBuf, ParentFolder>,
+    java: Option<Option<u32>>,
+    installs: Vec<InstallRequest>,
+    imports: Vec<ImportRequest>,
+    output: HashMap<u64, Vec<String>>,
+    script: Option<Script>,
+}
+
+/// The folder that `--demo folder` looks into.
+pub const DEMO_FOLDER: &str = r"D:\minecraft\friends-server";
+
+impl DemoBackend {
+    fn scripted(&self, id: u64) {
+        let script = self.lock().adding.script;
+        match script {
+            None => {}
+            Some(Script::Downloads) => {
+                const MB: u64 = 1024 * 1024;
+                self.set_output(
+                    id,
+                    vec![
+                        "Downloading server jar...".to_string(),
+                        "Verifying checksum".to_string(),
+                    ],
+                );
+                self.update_job(id, |job| {
+                    job.step = Step::Download;
+                    job.done = 33 * MB;
+                    job.total = Some(53 * MB);
+                });
+            }
+            Some(Script::Fails) => self.fail_job(
+                id,
+                Error::DiskFull {
+                    need: Some(2 * 1024 * 1024 * 1024),
+                },
+            ),
+        }
+    }
+
+    /// The mockup whose new server is halfway through its download.
+    pub fn downloading_mockup() -> DemoBackend {
+        let demo = DemoBackend::mockup();
+        demo.set_jobs(Vec::new());
+        demo.lock().adding.script = Some(Script::Downloads);
+        demo
+    }
+
+    /// The mockup whose new server cannot be made.
+    pub fn failing_mockup() -> DemoBackend {
+        let demo = DemoBackend::mockup();
+        demo.set_jobs(Vec::new());
+        demo.lock().adding.script = Some(Script::Fails);
+        demo
+    }
+
+    /// The mockup with a folder that the app added before, and a server whose
+    /// start is refused for the EULA.
+    pub fn saved_mockup() -> DemoBackend {
+        let demo = DemoBackend::mockup();
+        demo.set_jobs(Vec::new());
+        let mut saved = config("saved", "친구네 서버", ServerKind::Paper, 3);
+        saved.game = "1.20.1".to_string();
+        saved.java_major = 17;
+        saved.memory_mb = 4096;
+        saved.jvm_args = "-XX:+UseG1GC -javaagent:plugins/metrics-agent.jar".to_string();
+        saved.java = JavaChoice::Custom {
+            path: PathBuf::from(r"D:\minecraft\friends-server\runtime\bin\java.exe"),
+        };
+        saved.launch = LaunchSpec::Jar {
+            file: "paper-1.20.1-196.jar".to_string(),
+        };
+        demo.set_folder(DEMO_FOLDER, Ok(Folder::Saved(saved)));
+        // The first server that is started there has no yes to the EULA.
+        demo.fail_next_start(StartError::Problems(vec![Problem::EulaNotAccepted]));
+        demo
+    }
+
+    /// The mockup with a folder of a server made without the app.
+    pub fn folder_mockup() -> DemoBackend {
+        let demo = DemoBackend::mockup();
+        demo.set_jobs(Vec::new());
+        demo.set_folder(
+            DEMO_FOLDER,
+            Ok(Folder::Server(Found {
+                kind: Some(ServerKind::Paper),
+                loader: None,
+                game: Some("1.16.5".to_string()),
+                build: Some("794".to_string()),
+                java_major: Some(8),
+                launch: vec![LaunchSpec::Jar {
+                    file: "paper-1.16.5-794.jar".to_string(),
+                }],
+                eula_accepted: false,
+            })),
+        );
+        demo
+    }
 }
 
 impl Backend for DemoBackend {
@@ -755,18 +1161,25 @@ impl Backend for DemoBackend {
 
     fn save_settings(&self, settings: AppSettings) -> Fut<Result<()>> {
         self.call(Call::SaveSettings(settings.clone()));
+        let error = self.lock().settings_error.take();
         let held = self
             .lock()
             .held_saves
             .as_ref()
             .map(watch::Sender::subscribe);
         let Some(mut held) = held else {
+            if let Some(error) = error {
+                return ready(Err(error));
+            }
             self.set_settings(settings);
             return ready(Ok(()));
         };
         let kept = self.settings.clone();
         Box::pin(async move {
             let _ = held.wait_for(|held| !*held).await;
+            if let Some(error) = error {
+                return Err(error);
+            }
             *kept.lock().unwrap_or_else(PoisonError::into_inner) = settings;
             Ok(())
         })
@@ -861,18 +1274,33 @@ impl Backend for DemoBackend {
         ready(())
     }
 
-    fn versions(&self, _: ServerKind, _: Option<ArclightLoader>) -> Cached<GameVersion> {
-        Cached {
-            items: vec![GameVersion {
-                id: "26.4.1".to_string(),
-                stable: true,
-            }],
+    fn versions(&self, kind: ServerKind, loader: Option<ArclightLoader>) -> Cached<GameVersion> {
+        let set = self.lock().adding.versions.get(&(kind, loader)).cloned();
+        set.unwrap_or_else(|| Cached {
+            items: GAMES
+                .into_iter()
+                .map(|(id, stable)| GameVersion {
+                    id: id.to_string(),
+                    stable,
+                })
+                .collect(),
             fetched_at: SystemTime::now(),
-        }
+        })
     }
 
-    fn builds(&self, _: ServerKind, _: Option<ArclightLoader>, _: &str) -> Option<Cached<Build>> {
-        None
+    fn builds(
+        &self,
+        kind: ServerKind,
+        loader: Option<ArclightLoader>,
+        game: &str,
+    ) -> Option<Cached<Build>> {
+        let key = (kind, loader, game.to_string());
+        let set = self.lock().adding.builds.get(&key).cloned();
+        let items = set.unwrap_or_else(|| demo_builds(kind, game))?;
+        Some(Cached {
+            items,
+            fetched_at: SystemTime::now(),
+        })
     }
 
     fn catalog_changed(&self) -> watch::Receiver<u64> {
@@ -886,47 +1314,116 @@ impl Backend for DemoBackend {
         game: &str,
     ) -> Fut<Result<()>> {
         self.call(Call::RefreshBuilds(kind, game.to_string()));
-        ready(Ok(()))
+        if self.lock().adding.hangs {
+            return Box::pin(std::future::pending());
+        }
+        let (fails, held) = {
+            let inner = self.lock();
+            let held = inner.adding.held_builds.as_ref();
+            (inner.adding.builds_fail, held.map(watch::Sender::subscribe))
+        };
+        let answer = if fails { Err(Error::Offline) } else { Ok(()) };
+        Box::pin(async move {
+            if let Some(mut held) = held {
+                let _ = held.wait_for(|held| !*held).await;
+            }
+            answer
+        })
     }
 
     fn refresh_catalog(&self) {
         self.call(Call::RefreshCatalog);
     }
 
-    fn inspect_folder(&self, dir: PathBuf) -> Fut<Result<Folder>> {
-        self.call(Call::InspectFolder(dir));
-        ready(Ok(Folder::Server(Found {
-            kind: None,
-            loader: None,
-            game: None,
-            build: None,
-            java_major: None,
-            launch: Vec::new(),
-            eula_accepted: false,
-        })))
+    fn start_agreeing(&self, id: &str, ignore_low_memory: bool) -> Fut<Result<(), StartError>> {
+        self.call(Call::StartAgreeing(id.to_string(), ignore_low_memory));
+        ready(self.start_with(id))
     }
 
-    fn relist(&self, dir: PathBuf) -> Fut<Result<Server>> {
+    fn inspect_folder(&self, dir: PathBuf) -> Fut<Result<(Seen, Folder)>> {
+        self.call(Call::InspectFolder(dir.clone()));
+        let (answer, held) = {
+            let inner = self.lock();
+            let answer = inner.adding.folders.get(&dir).cloned();
+            let held = inner.adding.held.get(&dir).map(watch::Sender::subscribe);
+            (answer, held)
+        };
+        let seen = answer
+            .as_ref()
+            .map_or_else(Seen::default, |(seen, _)| seen.clone());
+        let answer = match answer.map(|(_, answer)| answer) {
+            Some(Ok(folder)) => Ok(folder),
+            Some(Err(error)) => Err(error(dir)),
+            None => Ok(Folder::Server(Found {
+                kind: None,
+                loader: None,
+                game: None,
+                build: None,
+                java_major: None,
+                launch: Vec::new(),
+                eula_accepted: false,
+            })),
+        };
+        Box::pin(async move {
+            if let Some(mut held) = held {
+                let _ = held.wait_for(|held| !*held).await;
+            }
+            answer.map(|answer| (seen, answer))
+        })
+    }
+
+    fn relist(&self, dir: PathBuf, seen: Seen) -> Fut<Result<Server>> {
         self.call(Call::Relist(dir.clone()));
-        ready(Err(Error::NotAServer(dir)))
+        let (saved, held) = {
+            let inner = self.lock();
+            let held = inner
+                .adding
+                .held_relist
+                .as_ref()
+                .map(watch::Sender::subscribe);
+            (inner.adding.folders.get(&dir).cloned(), held)
+        };
+        let listed = match saved {
+            Some((now, Ok(Folder::Saved(config)))) if now == seen => Ok(config),
+            Some((_, Ok(Folder::Saved(_)))) => Err(Error::ChangedOnDisk(dir.join("server.json"))),
+            _ => Err(Error::NotAServer(dir.clone())),
+        };
+        let listed = listed.map(|config| {
+            self.add(config.clone());
+            Server { dir, config }
+        });
+        Box::pin(async move {
+            if let Some(mut held) = held {
+                let _ = held.wait_for(|held| !*held).await;
+            }
+            listed
+        })
     }
 
     fn import(&self, request: ImportRequest) -> u64 {
         self.call(Call::Import(request.name.clone()));
-        self.add_job(&request.name)
+        let id = self.add_job(&request.name);
+        self.lock().adding.imports.push(request);
+        self.scripted(id);
+        id
     }
 
     fn install(&self, request: InstallRequest) -> u64 {
         self.call(Call::Install(request.name.clone()));
-        self.add_job(&request.name)
+        let id = self.add_job(&request.name);
+        self.lock().adding.installs.push(request);
+        self.scripted(id);
+        id
     }
 
     fn jobs(&self) -> watch::Receiver<Vec<JobView>> {
         self.jobs.subscribe()
     }
 
-    fn job_output(&self, _: u64) -> Vec<String> {
-        Vec::new()
+    fn job_output(&self, id: u64) -> Vec<String> {
+        self.lock().adding.output_reads += 1;
+        let output = self.lock().adding.output.get(&id).cloned();
+        output.unwrap_or_default()
     }
 
     fn cancel_job(&self, id: u64) {
@@ -940,17 +1437,18 @@ impl Backend for DemoBackend {
         }
     }
 
-    fn retry_job(&self, id: u64) {
+    fn retry_job(&self, id: u64) -> Option<u64> {
         self.call(Call::RetryJob(id));
+        // As the core: a job that ended badly gets a new try.
         let title = self
             .jobs
             .borrow()
             .iter()
-            .find(|job| job.id == id)
+            .find(|job| {
+                job.id == id && matches!(job.state, JobState::Failed(_) | JobState::Cancelled)
+            })
             .map(|job| job.title.clone());
-        if let (true, Some(title)) = (self.lock().auto, title) {
-            self.add_job(&title);
-        }
+        title.map(|title| self.add_job(&title))
     }
 
     fn clear_finished_jobs(&self) {
@@ -959,35 +1457,54 @@ impl Backend for DemoBackend {
             .send_modify(|jobs| jobs.retain(|job| matches!(job.state, JobState::Active)));
     }
 
-    fn config_files(&self, _: &str) -> Fut<Vec<ConfigFile>> {
-        ready(Vec::new())
+    fn config_files(&self, id: &str) -> Fut<Vec<ConfigFile>> {
+        ready(self.settings_files(id))
     }
 
-    fn read_config(&self, _: &str, _: &ConfigFile) -> Fut<Result<Document>> {
-        ready(empty_document())
+    fn read_config(&self, id: &str, file: &ConfigFile) -> Fut<Result<Document>> {
+        let read = self.read_settings(id, file);
+        let gate = self.lock().held_reads.back().map(watch::Sender::subscribe);
+        past(gate, read)
     }
 
-    fn save_config(&self, _: &str, _: &ConfigFile, _: Vec<Change>) -> Fut<Result<Document>> {
-        ready(empty_document())
+    fn save_config(
+        &self,
+        id: &str,
+        file: &ConfigFile,
+        changes: Vec<Change>,
+    ) -> Fut<Result<Document>> {
+        let saved = self.save_settings_file(id, file, changes);
+        let gate = self
+            .lock()
+            .held_config
+            .as_ref()
+            .map(watch::Sender::subscribe);
+        past(gate, saved)
     }
 
     fn save_config_raw(
         &self,
-        _: &str,
-        _: &ConfigFile,
-        _: String,
-        _: String,
+        id: &str,
+        file: &ConfigFile,
+        original: String,
+        edited: String,
     ) -> Fut<Result<Document>> {
-        ready(empty_document())
+        let saved = self.save_settings_text(id, file, &original, &edited);
+        let gate = self
+            .lock()
+            .held_config
+            .as_ref()
+            .map(watch::Sender::subscribe);
+        past(gate, saved)
     }
 
     fn files(&self, id: &str) -> Arc<dyn FilesApi> {
         self.files_of(id)
     }
 
-    fn update(&self, config: ServerConfig) -> Fut<Result<()>> {
-        self.call(Call::Update(config.id.clone()));
-        let found = self.with_server_mut(&config.id.clone(), |server| server.config = config);
+    fn update(&self, id: &str, changes: ServerChanges) -> Fut<Result<()>> {
+        self.call(Call::Update(id.to_string()));
+        let found = self.with_server_mut(id, |server| changes.apply(&mut server.config));
         ready(found.ok_or_else(|| Error::UnknownServer(String::new())))
     }
 
@@ -999,12 +1516,57 @@ impl Backend for DemoBackend {
 
     fn trash(&self, id: &str) -> Fut<Result<()>> {
         self.call(Call::Trash(id.to_string()));
+        if let Some(error) = self.lock().trash_error.take() {
+            return ready(Err(error));
+        }
         self.lock().servers.retain(|server| server.config.id != id);
-        ready(Ok(()))
+        let gate = self
+            .lock()
+            .held_trash
+            .as_ref()
+            .map(watch::Sender::subscribe);
+        past(gate, Ok(()))
     }
 
-    fn probe_java(&self, _: PathBuf) -> Fut<Result<u32>> {
-        ready(Ok(25))
+    fn probe_java(&self, exe: PathBuf) -> Fut<Result<u32>> {
+        self.call(Call::ProbeJava(exe));
+        let held = self
+            .lock()
+            .adding
+            .held_probe
+            .as_ref()
+            .map(watch::Sender::subscribe);
+        past(held, self.probe())
+    }
+
+    fn installed_java(&self, vendor: JavaVendor, major: u32) -> Fut<Option<JavaHome>> {
+        ready(self.installed(vendor, major))
+    }
+
+    fn memory_total(&self) -> Fut<u32> {
+        ready(self.lock().adding.memory.unwrap_or(16384))
+    }
+
+    fn check_parent(&self, dir: PathBuf) -> Fut<ParentFolder> {
+        let mut inner = self.lock();
+        inner.checked_folders.push(dir.clone());
+        let is = inner.adding.parents.get(&dir).copied();
+        let gate = inner.held_checks.get(&dir);
+        let gate = gate
+            .or(inner.adding.held_parents.as_ref())
+            .map(watch::Sender::subscribe);
+        past(
+            gate,
+            is.unwrap_or(ParentFolder {
+                writable: true,
+                one_drive: false,
+            }),
+        )
+    }
+
+    fn open_logs(&self) -> Fut<std::result::Result<(), OpenError>> {
+        self.call(Call::OpenLogs);
+        ready(self.lock().open_error.take().map_or(Ok(()), Err))
     }
 
     fn address(&self, _: &str) -> Fut<std::result::Result<String, NoAddress>> {

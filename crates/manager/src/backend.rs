@@ -21,6 +21,7 @@ use std::{
 use crate::{
     lan::join_address,
     open::{self, OpenError, Place},
+    win,
 };
 use mcsm_core::{
     CoreCtx, Error, Result,
@@ -28,12 +29,12 @@ use mcsm_core::{
     config::{self, Change, ConfigFile, Document},
     files::{FileEntry, Imported, OnConflict, RelPath, ServerFiles, TextFile, Undo},
     http::Http,
-    import::{self, Folder, ImportRequest},
+    import::{self, Folder, ImportRequest, Seen},
     install::{InstallRequest, clean_leftovers},
-    java::{self, JavaStore},
+    java::{self, JavaHome, JavaNeed, JavaStore},
     jobs::{JobView, Jobs},
     metrics::Overview,
-    model::{ArclightLoader, LaunchSpec, Server, ServerConfig, ServerKind},
+    model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
     paths::Paths,
     provider::{Build, GameVersion},
     run::{ConsoleLine, Orphan, RunSnapshot, RunState, StartError, Supervisor},
@@ -51,6 +52,32 @@ pub type Fut<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 const CATALOG_INTERVAL: Duration = Duration::from_secs(3600);
 /// The most a `server-icon.png` may weigh. The game makes them 64×64.
 const MAX_ICON: u64 = 1024 * 1024;
+
+/// The fields of a server's `server.json` that the settings page changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerChanges {
+    pub name: Option<String>,
+    pub java: Option<JavaChoice>,
+    pub memory_mb: Option<u32>,
+    pub jvm_args: Option<String>,
+}
+
+impl ServerChanges {
+    pub fn apply(&self, config: &mut ServerConfig) {
+        if let Some(name) = &self.name {
+            config.name.clone_from(name);
+        }
+        if let Some(java) = &self.java {
+            config.java.clone_from(java);
+        }
+        if let Some(memory) = self.memory_mb {
+            config.memory_mb = memory;
+        }
+        if let Some(options) = &self.jvm_args {
+            config.jvm_args.clone_from(options);
+        }
+    }
+}
 
 /// A listed server as the screens see it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +120,14 @@ pub enum Removed {
     Demo(u64),
 }
 
+/// What a folder that new servers would be made in is like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParentFolder {
+    pub writable: bool,
+    /// OneDrive copies what is in it, which can damage a world.
+    pub one_drive: bool,
+}
+
 /// The methods of [`ServerFiles`], each on the thread pool.
 pub trait FilesApi: Send + Sync {
     fn list(&self, dir: RelPath) -> Fut<Result<Vec<FileEntry>>>;
@@ -130,6 +165,9 @@ pub trait Backend: 'static {
 
     fn start(&self, id: &str, ignore_low_memory: bool) -> Fut<Result<(), StartError>>;
     fn restart(&self, id: &str) -> Fut<Result<(), StartError>>;
+    /// Writes the user's own yes to the EULA into the server's `eula.txt` and
+    /// starts it.
+    fn start_agreeing(&self, id: &str, ignore_low_memory: bool) -> Fut<Result<(), StartError>>;
     /// Returns when the process has ended, however long that takes.
     fn stop(&self, id: &str) -> Fut<Result<()>>;
     /// Ends a server only if it is still stopping since `since`. Only ever on
@@ -159,15 +197,16 @@ pub trait Backend: 'static {
     /// Reads all lists behind the screen, now and every hour from now on.
     fn refresh_catalog(&self);
 
-    fn inspect_folder(&self, dir: PathBuf) -> Fut<Result<Folder>>;
-    fn relist(&self, dir: PathBuf) -> Fut<Result<Server>>;
+    fn inspect_folder(&self, dir: PathBuf) -> Fut<Result<(Seen, Folder)>>;
+    fn relist(&self, dir: PathBuf, seen: Seen) -> Fut<Result<Server>>;
     fn import(&self, request: ImportRequest) -> u64;
     fn install(&self, request: InstallRequest) -> u64;
     fn jobs(&self) -> watch::Receiver<Vec<JobView>>;
     /// The last lines a job's installer printed, for the screen only.
     fn job_output(&self, id: u64) -> Vec<String>;
     fn cancel_job(&self, id: u64);
-    fn retry_job(&self, id: u64);
+    /// The id of the new try, if there is one.
+    fn retry_job(&self, id: u64) -> Option<u64>;
     fn clear_finished_jobs(&self);
 
     fn config_files(&self, id: &str) -> Fut<Vec<ConfigFile>>;
@@ -187,10 +226,20 @@ pub trait Backend: 'static {
     ) -> Fut<Result<Document>>;
 
     fn files(&self, id: &str) -> Arc<dyn FilesApi>;
-    fn update(&self, config: ServerConfig) -> Fut<Result<()>>;
+    /// Writes the changed fields into the `server.json` of `id`, as it is by
+    /// then.
+    fn update(&self, id: &str, changes: ServerChanges) -> Fut<Result<()>>;
     fn forget(&self, id: &str) -> Fut<Result<()>>;
     fn trash(&self, id: &str) -> Fut<Result<()>>;
     fn probe_java(&self, exe: PathBuf) -> Fut<Result<u32>>;
+    /// The Java of this vendor and version that is installed.
+    fn installed_java(&self, vendor: JavaVendor, major: u32) -> Fut<Option<JavaHome>>;
+    /// Opens the folder of the app's logs with Explorer.
+    fn open_logs(&self) -> Fut<std::result::Result<(), OpenError>>;
+    /// The memory of this PC in MB.
+    fn memory_total(&self) -> Fut<u32>;
+    /// Whether a server can be made in `dir`, which need not be there yet.
+    fn check_parent(&self, dir: PathBuf) -> Fut<ParentFolder>;
     /// Where friends on the same network join this server.
     fn address(&self, id: &str) -> Fut<std::result::Result<String, NoAddress>>;
     /// Opens something of the server's folder with Explorer or the user's program
@@ -267,6 +316,71 @@ fn server(store: &Store, id: &str) -> Result<Server> {
             _ => None,
         })
         .ok_or_else(|| Error::UnknownServer(id.to_string()))
+}
+
+/// Whether a file can be made in the folder that `dir` is or would be made in,
+/// and whether OneDrive has a hand in it. Leaves nothing behind. Both the path
+/// as written and where it leads are looked at.
+fn look_at_parent(dir: &Path, one_drives: &[PathBuf]) -> ParentFolder {
+    let there = dir.ancestors().find(|folder| folder.exists());
+    // A junction or a short name can hide where it really is.
+    let leads_to = there.and_then(|there| {
+        let real = std::fs::canonicalize(there).ok()?;
+        Some(real.join(dir.strip_prefix(there).ok()?))
+    });
+    let real_roots: Vec<PathBuf> = one_drives
+        .iter()
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .collect();
+    let one_drive = lies_in_one_drive(dir, one_drives)
+        || leads_to.is_some_and(|real| lies_in_one_drive(&real, &real_roots));
+    ParentFolder {
+        writable: dir.is_absolute() && there.is_some_and(can_write),
+        one_drive,
+    }
+}
+
+/// Whether `dir` is below one of `roots` or a folder called as OneDrive's are.
+fn lies_in_one_drive(dir: &Path, roots: &[PathBuf]) -> bool {
+    let lower = |path: &Path| -> Vec<String> {
+        path.components()
+            .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    };
+    let parts = lower(dir);
+    roots
+        .iter()
+        .map(|root| lower(root))
+        .any(|root| !root.is_empty() && parts.starts_with(&root))
+        || parts
+            .iter()
+            .any(|part| part == "onedrive" || part.starts_with("onedrive - "))
+}
+
+/// Makes a file that Windows removes as soon as it is closed.
+fn can_write(folder: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    // GENERIC_WRITE and DELETE, and FILE_FLAG_DELETE_ON_CLOSE.
+    const ACCESS: u32 = 0x4000_0000 | 0x0001_0000;
+    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    static TRIED: AtomicU64 = AtomicU64::new(0);
+    let number = TRIED.fetch_add(1, Ordering::Relaxed);
+    let name = format!(".mcsm-write-test-{}-{number}", std::process::id());
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .access_mode(ACCESS)
+        .custom_flags(DELETE_ON_CLOSE)
+        .open(folder.join(name))
+        .is_ok()
+}
+
+/// The folder of a listed server, also one that cannot be read.
+fn listed_dir(store: &Store, id: &str) -> Option<PathBuf> {
+    store.servers().into_iter().find_map(|listed| match listed {
+        Listed::Ok(server) if server.config.id == id => Some(server.dir),
+        Listed::Broken { id: of, dir, .. } if of == id => Some(dir),
+        _ => None,
+    })
 }
 
 /// The icon of a server folder, if it is a plain PNG file of a sensible size.
@@ -469,6 +583,18 @@ impl Backend for CoreBackend {
         self.start_of(&of, async move { supervisor.restart(&id).await })
     }
 
+    fn start_agreeing(&self, id: &str, ignore_low_memory: bool) -> Fut<Result<(), StartError>> {
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        let (store, of) = (self.ctx.store.clone(), id.clone());
+        self.start_of(&of, async move {
+            let accepting = id.clone();
+            tokio::task::spawn_blocking(move || store.accept_eula(&accepting))
+                .await
+                .map_err(|_| broke_off())??;
+            supervisor.start(&id, ignore_low_memory).await
+        })
+    }
+
     fn stop(&self, id: &str) -> Fut<Result<()>> {
         if let Some(starts) = self.stops().get(id) {
             starts.send_replace(());
@@ -548,15 +674,15 @@ impl Backend for CoreBackend {
         });
     }
 
-    fn inspect_folder(&self, dir: PathBuf) -> Fut<Result<Folder>> {
+    fn inspect_folder(&self, dir: PathBuf) -> Fut<Result<(Seen, Folder)>> {
         let (paths, store) = (self.ctx.paths.clone(), self.ctx.store.clone());
         result(&self.runtime, move || import::inspect(&paths, &store, &dir))
     }
 
-    fn relist(&self, dir: PathBuf) -> Fut<Result<Server>> {
+    fn relist(&self, dir: PathBuf, seen: Seen) -> Fut<Result<Server>> {
         let (store, files) = (self.ctx.store.clone(), self.files.clone());
         result(&self.runtime, move || {
-            let listed = store.relist(&dir);
+            let listed = store.relist(&dir, &seen);
             if let Ok(server) = &listed {
                 open_anew(&files, &server.config.id);
             }
@@ -586,9 +712,9 @@ impl Backend for CoreBackend {
         self.ctx.jobs.cancel(id);
     }
 
-    fn retry_job(&self, id: u64) {
+    fn retry_job(&self, id: u64) -> Option<u64> {
         let _runtime = self.runtime.enter();
-        self.ctx.jobs.retry(id);
+        self.ctx.jobs.retry(id)
     }
 
     fn clear_finished_jobs(&self) {
@@ -647,9 +773,11 @@ impl Backend for CoreBackend {
         files.clone()
     }
 
-    fn update(&self, config: ServerConfig) -> Fut<Result<()>> {
-        let store = self.ctx.store.clone();
-        result(&self.runtime, move || store.update(&config))
+    fn update(&self, id: &str, changes: ServerChanges) -> Fut<Result<()>> {
+        let (store, id) = (self.ctx.store.clone(), id.to_string());
+        result(&self.runtime, move || {
+            store.change(&id, |config| changes.apply(config))
+        })
     }
 
     fn forget(&self, id: &str) -> Fut<Result<()>> {
@@ -676,6 +804,43 @@ impl Backend for CoreBackend {
         task(&self.runtime, async move { java::probe(&exe).await })
     }
 
+    fn installed_java(&self, vendor: JavaVendor, major: u32) -> Fut<Option<JavaHome>> {
+        let java = self.ctx.java.clone();
+        blocking(
+            &self.runtime,
+            || None,
+            move || java.find(vendor, major, JavaNeed::Run),
+        )
+    }
+
+    fn open_logs(&self) -> Fut<std::result::Result<(), OpenError>> {
+        let logs = self.ctx.paths.logs.clone();
+        blocking(
+            &self.runtime,
+            || Err(OpenError::Failed),
+            move || open::open(&logs, &Place::Folder(RelPath::root())),
+        )
+    }
+
+    fn memory_total(&self) -> Fut<u32> {
+        blocking(&self.runtime, || 0, win::memory_mb)
+    }
+
+    fn check_parent(&self, dir: PathBuf) -> Fut<ParentFolder> {
+        let unknown = || ParentFolder {
+            writable: false,
+            one_drive: false,
+        };
+        let one_drives = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+        blocking(&self.runtime, unknown, move || {
+            look_at_parent(&dir, &one_drives)
+        })
+    }
+
     fn address(&self, id: &str) -> Fut<std::result::Result<String, NoAddress>> {
         let (supervisor, id) = (self.supervisor.clone(), id.to_string());
         blocking(
@@ -695,7 +860,8 @@ impl Backend for CoreBackend {
             &self.runtime,
             || Err(OpenError::Failed),
             move || {
-                let dir = server(&store, &id).map_err(|_| OpenError::Gone)?.dir;
+                // A server that cannot be read can still be shown.
+                let dir = listed_dir(&store, &id).ok_or(OpenError::Gone)?;
                 open::open(&dir, &place)
             },
         )
@@ -829,7 +995,7 @@ impl FilesApi for CoreFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mcsm_core::store::CloseBehavior;
+    use mcsm_core::{run::Problem, store::CloseBehavior};
 
     fn core() -> (tempfile::TempDir, tokio::runtime::Runtime, CoreBackend) {
         let temp = tempfile::tempdir().unwrap();
@@ -878,6 +1044,83 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_for_new_servers_is_looked_at_and_left_as_it_was() {
+        let temp = tempfile::tempdir().unwrap();
+        let count = |dir: &Path| std::fs::read_dir(dir).unwrap().count();
+        let at = look_at_parent(temp.path(), &[]);
+        assert_eq!((at.writable, at.one_drive), (true, false));
+        // One that is not there yet, and stays so.
+        let later = temp.path().join("later").join("servers");
+        assert!(look_at_parent(&later, &[]).writable);
+        assert_eq!(count(temp.path()), 0);
+
+        let file = temp.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(!look_at_parent(&file, &[]).writable);
+        assert!(!look_at_parent(&file.join("below"), &[]).writable);
+        assert!(!look_at_parent(Path::new("servers"), &[]).writable);
+
+        for named in ["OneDrive", "OneDrive - 회사"] {
+            assert!(look_at_parent(&temp.path().join(named).join("a"), &[]).one_drive);
+        }
+        let root = temp.path().join("Cloud");
+        let inside = temp.path().join("cloud").join("a");
+        assert!(look_at_parent(&inside, std::slice::from_ref(&root)).one_drive);
+        assert!(!look_at_parent(&temp.path().join("cloudy"), &[root]).one_drive);
+    }
+
+    #[test]
+    fn a_junction_does_not_hide_one_drive() {
+        let temp = tempfile::tempdir().unwrap();
+        for (real, roots) in [
+            ("OneDrive", vec![]),
+            ("Cloud", vec![temp.path().join("Cloud")]),
+        ] {
+            let real = temp.path().join(real);
+            std::fs::create_dir_all(&real).unwrap();
+            let alias = temp.path().join("alias");
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .args([&alias, &real])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(made.success());
+            let at = look_at_parent(&alias.join("servers"), &roots);
+            std::fs::remove_dir(&alias).unwrap();
+            assert!(at.one_drive, "{real:?}");
+        }
+    }
+
+    #[test]
+    fn an_agreed_start_writes_the_eula_and_then_looks_at_the_rest() {
+        let (temp, _runtime, backend) = core();
+        let dir = temp.path().join("home").join("MinecraftServers").join("a");
+        let config: ServerConfig = serde_json::from_value(serde_json::json!({
+            "schema": 1, "id": "a", "name": "a", "kind": "paper", "loader": null,
+            "game": "26.4.1", "build": "1", "java": "auto", "java_major": 25,
+            "memory_mb": 1024, "jvm_args": "", "launch": { "jar": { "file": "s.jar" } },
+            "color": 0
+        }))
+        .unwrap();
+        backend.ctx.store.add(&dir, &config).unwrap();
+
+        // There is no jar, so nothing is run and no Java is asked for.
+        let started = gpui_kit::block_on(backend.start_agreeing("a", false));
+        let Err(StartError::Problems(problems)) = started else {
+            panic!("{started:?}");
+        };
+        assert!(
+            !problems.contains(&Problem::EulaNotAccepted),
+            "{problems:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("eula.txt")).unwrap(),
+            "eula=true\n"
+        );
+    }
+
+    #[test]
     fn settings_are_kept() {
         let (_temp, _runtime, backend) = core();
         let mut settings = gpui_kit::block_on(backend.settings());
@@ -899,7 +1142,7 @@ mod tests {
             game: "26.4.1".into(),
             build: None,
             memory_mb: 1024,
-            java: mcsm_core::model::JavaChoice::Auto,
+            java: JavaChoice::Auto,
             parent_dir: None,
             // Refused before anything is asked of anyone.
             eula_accepted: false,
@@ -1051,7 +1294,8 @@ mod tests {
                     backend.ctx.store.forget("a").unwrap();
                     replace();
                     std::fs::write(dir.join("server.json"), &config).unwrap();
-                    gpui_kit::block_on(backend.relist(dir.clone())).unwrap();
+                    gpui_kit::block_on(backend.relist(dir.clone(), Seen::of(&dir).unwrap()))
+                        .unwrap();
                 }
             }
             let now = names();
@@ -1102,6 +1346,7 @@ mod tests {
             if how == "import" {
                 // One of a folder that is not there, which fails.
                 let id = backend.import(ImportRequest {
+                    seen: Seen::of(&dir).unwrap(),
                     dir: temp.path().join("none"),
                     name: "b".into(),
                     kind: ServerKind::Paper,
@@ -1109,7 +1354,7 @@ mod tests {
                     game: "26.4.1".into(),
                     build: None,
                     memory_mb: 1024,
-                    java: mcsm_core::model::JavaChoice::Auto,
+                    java: JavaChoice::Auto,
                     launch: LaunchSpec::Jar {
                         file: "s.jar".into(),
                     },

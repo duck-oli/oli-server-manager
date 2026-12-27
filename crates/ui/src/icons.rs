@@ -33,6 +33,8 @@ gpui_kit::assets::icon_assets!(
         ArrowLeft,
         Search,
         Trash,
+        Eye,
+        EyeOff,
         ChevronDown,
         X,
     ]

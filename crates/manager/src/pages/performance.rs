@@ -551,10 +551,9 @@ fn curve_id(metric: Metric, server: &str) -> SharedString {
     format!("perf-{}-{server}", metric.id()).into()
 }
 
-/// Opens where the server's Java and its options are chosen. The settings page
-/// is still to come; with its tabs this opens "서버 실행".
+/// Opens where the server's Java and its options are chosen.
 fn open_run_settings(model: &Entity<AppModel>, cx: &mut gpui_kit::App) {
-    model.update(cx, |model, cx| model.open(Page::Settings, cx));
+    model.update(cx, |model, cx| model.open_run_settings(cx));
 }
 
 /// Sent and received, as they are read aloud.

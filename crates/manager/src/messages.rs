@@ -352,7 +352,7 @@ pub fn explain_problem(p: &Problem) -> Notice {
         ),
         Problem::EulaNotAccepted => Notice::new(
             "Minecraft EULA에 동의하지 않아 서버를 켤 수 없습니다.",
-            "EULA를 읽고 동의하면 서버 폴더의 eula.txt에 직접 적어 주세요.",
+            "켜기를 누르면 뜨는 창에서 동의하세요.",
         ),
     }
 }

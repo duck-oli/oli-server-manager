@@ -108,6 +108,8 @@ pub mod radius {
     /// A button inside a line of a popup.
     pub const TINY: Pixels = px(7.);
     pub const SPLIT: Pixels = px(5.);
+    /// A choice among many, such as the kinds of server.
+    pub const CHIP: Pixels = px(8.);
     /// The right side of the mark at the edge of the rail.
     pub const RAIL_MARK: Pixels = px(4.);
     /// More than half of anything: a circle or a pill.
@@ -266,6 +268,22 @@ pub mod size {
     pub const EDITOR_PAD_X: Pixels = px(6.);
     pub const EDITOR_PAD_Y: Pixels = px(8.);
 
+    /// The settings pages: the search next to the tabs, the room between the
+    /// two, a group's name above its first line and under it, lines of a long
+    /// list that are laid out above and below the seen ones, and the line that
+    /// says where its file is.
+    pub const SETTINGS_SEARCH: Pixels = px(190.);
+    pub const SETTINGS_TABS_GAP: Pixels = px(12.);
+    pub const SETTINGS_TABS_BELOW: Pixels = px(12.);
+    pub const SETTINGS_GROUP_ABOVE: Pixels = px(14.);
+    pub const SETTINGS_GROUP_BELOW: Pixels = px(2.);
+    pub const SETTINGS_OVERDRAW: Pixels = px(300.);
+    pub const SETTINGS_NOTE_ABOVE: Pixels = px(12.);
+    /// A card of the app's settings: above and below what it holds, and under
+    /// its title.
+    pub const APP_CARD_PAD_Y: Pixels = px(16.);
+    pub const APP_TITLE_BELOW: Pixels = px(10.);
+
     /// The curves of the last hour.
     pub const CURVE: Pixels = px(96.);
     pub const CURVE_LINE: Pixels = px(2.);
@@ -367,6 +385,33 @@ pub mod size {
     pub const TOOLTIP_PAD_X: Pixels = px(8.);
     pub const TOOLTIP_PAD_Y: Pixels = px(4.);
 
+    /// A choice among many that wrap onto more lines.
+    /// How far one press of an arrow scrolls.
+    pub const SCROLL_STEP: Pixels = px(40.);
+    pub const CHOICE_CHIP: Pixels = px(32.);
+    pub const CHOICE_CHIP_PAD: Pixels = px(11.);
+    pub const CHOICE_CHIP_GAP: Pixels = px(6.);
+
+    /// A card of settings for something new: one line each, the name on the
+    /// left and the control on the right.
+    pub const FORM_PAD_X: Pixels = px(18.);
+    pub const FORM_PAD_Y: Pixels = px(8.);
+    pub const FORM_ROW: Pixels = px(60.);
+    /// Above and below what a line holds, when it is taller than the line.
+    pub const FORM_ROW_PAD: Pixels = px(8.);
+    pub const FORM_ROW_GAP: Pixels = px(24.);
+    pub const FORM_CONTROL: Pixels = px(270.);
+    /// The name of a line whose control takes the rest of it.
+    pub const FORM_LABEL: Pixels = px(120.);
+    /// Between the parts of one control.
+    pub const FORM_GAP: Pixels = px(8.);
+    /// Between a card and what goes with it outside of it.
+    pub const FORM_BAR_ABOVE: Pixels = px(16.);
+    /// The number next to a slider.
+    pub const SLIDER_VALUE: Pixels = px(54.);
+    /// The most an installer's lines take before they scroll.
+    pub const OUTPUT_LINES: Pixels = px(220.);
+
     /// The keyboard focus mark, and its distance from the control.
     pub const FOCUS_LINE: Pixels = px(2.);
     pub const FOCUS_GAP: Pixels = px(2.);
@@ -394,6 +439,9 @@ pub mod motion {
     pub const RING_TURN: Duration = Duration::from_millis(1200);
     /// How long a notice stays.
     pub const TOAST: Duration = Duration::from_secs(6);
+    /// How long after a dialog came its button that agrees to something does
+    /// not answer yet.
+    pub const ARM: Duration = Duration::from_millis(500);
 }
 
 pub const FONT: &str = "Pretendard";

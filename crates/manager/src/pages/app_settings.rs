@@ -1,24 +1,377 @@
-//! The settings of the app itself.
-//! A stand-in until its own task fills it.
+//! The settings of the app itself: what closing the window does, which Java,
+//! where new servers are made, the folder of the logs and the version.
+//!
+//! What is chosen is written at once; the model writes one after the other and
+//! puts back what a failed write did not keep.
 
-use gpui_kit::{Context, Entity, IntoElement, Render, Window};
+use std::path::PathBuf;
 
-use crate::app::AppModel;
+use gpui_kit::{
+    App, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    ParentElement as _, PathPromptOptions, Render, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
+    prelude::FluentBuilder as _,
+};
+use mcsm_core::{
+    model::JavaVendor,
+    store::{AppSettings, CloseBehavior},
+};
+use mcsm_ui::{
+    BtnStyle, IconName, button, card, radio_rows,
+    tokens::{StyledText as _, color, radius, size, text},
+};
+
+use crate::{
+    app::{AppModel, Page},
+    backend::ParentFolder,
+    messages::Notice,
+    shell::line,
+};
 
 pub const TITLE: &str = "구동기 설정";
 
+const VERSION: &str = concat!("버전 ", env!("CARGO_PKG_VERSION"));
+const LOCKED: &str = "이 폴더에는 쓸 수 없습니다. 다른 폴더를 고르세요";
+const ONE_DRIVE: &str = "OneDrive 안의 폴더는 월드가 손상될 수 있어 다른 폴더를 권합니다";
+
+const CLOSE: [(CloseBehavior, &str, &str); 2] = [
+    (
+        CloseBehavior::Background,
+        "백그라운드에서 계속 실행",
+        "창만 닫히고 서버는 계속 켜져 있습니다",
+    ),
+    (
+        CloseBehavior::StopServers,
+        "서버도 함께 끄기",
+        "월드를 저장하고 서버를 모두 끈 뒤 구동기를 끝냅니다",
+    ),
+];
+const JAVA: [(JavaVendor, &str, &str); 2] = [
+    (
+        JavaVendor::Mojang,
+        "Mojang",
+        "마인크래프트 공식 런처가 쓰는 Java입니다. 1.16.5 이하 서버는 Adoptium을 씁니다",
+    ),
+    (
+        JavaVendor::Adoptium,
+        "Adoptium",
+        "공개 Java입니다. Java 8 같은 옛 버전에도 최신 보안 수정이 들어 있습니다",
+    ),
+];
+
+/// The parts of the page, from the top.
+const PARTS: usize = 4;
+
 pub struct AppSettingsPage {
-    _model: Entity<AppModel>,
+    model: Entity<AppModel>,
+    front: bool,
+    /// What was found out about a folder for new servers.
+    checked: Option<(PathBuf, ParentFolder)>,
+    /// The folder that is being looked at, so that it is asked about once.
+    checking: Option<PathBuf>,
+    /// Number of the latest folder that was picked: an older one that is still
+    /// being looked at changes nothing any more.
+    picked: u64,
+    /// A folder that was picked and cannot be written to.
+    refused: bool,
+    parts: [FocusHandle; PARTS],
+    scroll: ScrollHandle,
+    focused: Option<usize>,
 }
 
 impl AppSettingsPage {
-    pub fn new(model: Entity<AppModel>, _: &mut Window, _: &mut Context<Self>) -> Self {
-        AppSettingsPage { _model: model }
+    pub fn new(model: Entity<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe_in(&model, window, |page, _, window, cx| page.sync(window, cx))
+            .detach();
+        let mut page = AppSettingsPage {
+            front: false,
+            checked: None,
+            checking: None,
+            picked: 0,
+            refused: false,
+            parts: std::array::from_fn(|_| cx.focus_handle()),
+            scroll: ScrollHandle::new(),
+            focused: None,
+            model,
+        };
+        page.sync(window, cx);
+        page
+    }
+
+    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        let front = model.page() == Page::AppSettings && !model.quitting();
+        let dir = model
+            .settings()
+            .map(|settings| settings.servers_dir.clone());
+        let appeared = front && !self.front;
+        self.front = front;
+        if appeared {
+            self.refused = false;
+            self.checked = None;
+        }
+        let unknown = dir.filter(|dir| {
+            front
+                && self.checked.as_ref().is_none_or(|(of, _)| of != dir)
+                && self.checking.as_ref() != Some(dir)
+        });
+        if let Some(dir) = unknown {
+            self.check(dir, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn check(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let is = self.model.read(cx).backend().check_parent(dir.clone());
+        self.checking = Some(dir.clone());
+        cx.spawn_in(window, async move |page, cx| {
+            let is = is.await;
+            let _ = page.update(cx, |page, cx| {
+                // Another folder can have been asked about meanwhile.
+                if page.checking.as_ref() == Some(&dir) {
+                    page.checking = None;
+                    page.checked = Some((dir, is));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn change(&self, change: impl FnOnce(&mut AppSettings) + 'static, cx: &mut App) {
+        self.model
+            .update(cx, |model, cx| model.change_settings(change, cx));
+    }
+
+    /// Lets the user pick where new servers are made, and takes it if it can
+    /// be written to.
+    fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("고르기".into()),
+        });
+        let backend = self.model.read(cx).backend().clone();
+        cx.spawn_in(window, async move |page, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            let Some(dir) = paths.into_iter().next() else {
+                return;
+            };
+            let Ok(asked) = page.update(cx, |page, _| {
+                page.picked += 1;
+                page.picked
+            }) else {
+                return;
+            };
+            let is = backend.check_parent(dir.clone()).await;
+            let _ = page.update(cx, |page, cx| {
+                // The last choice wins, whichever is looked at first.
+                if page.picked != asked {
+                    return;
+                }
+                page.refused = !is.writable;
+                if is.writable {
+                    page.checking = None;
+                    page.checked = Some((dir.clone(), is));
+                    page.change(move |settings| settings.servers_dir = dir, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_logs(&mut self, cx: &mut Context<Self>) {
+        let opened = self.model.read(cx).backend().open_logs();
+        let model = self.model.clone();
+        cx.spawn(async move |_, cx| {
+            if let Err(error) = opened.await {
+                tracing::warn!(?error, "cannot open the folder of the logs");
+                cx.update(|cx| {
+                    model.update(cx, |model, cx| {
+                        let notice = Notice {
+                            what: "기록 폴더를 열지 못했습니다.".into(),
+                            fix: "잠시 뒤 다시 해보세요.".into(),
+                        };
+                        model.fail("열지 못했습니다", vec![notice], cx);
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn folder(&self, settings: &AppSettings, cx: &mut Context<Self>) -> Div {
+        let dir = settings.servers_dir.display().to_string();
+        let warning = if self.refused {
+            Some((LOCKED, color::FAIL))
+        } else {
+            self.checked
+                .as_ref()
+                .filter(|(of, _)| *of == settings.servers_dir)
+                .and_then(|(_, is)| {
+                    if !is.writable {
+                        Some((LOCKED, color::FAIL))
+                    } else {
+                        is.one_drive.then_some((ONE_DRIVE, color::WAIT))
+                    }
+                })
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(size::FORM_GAP)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(size::CONTROL_GAP)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h(size::CONTROL)
+                            .flex()
+                            .items_center()
+                            .px(size::FIELD_PAD)
+                            .rounded(radius::CONTROL)
+                            .bg(color::MAIN)
+                            .text(text::CONSOLE)
+                            .child(line("servers-dir", dir)),
+                    )
+                    .child(
+                        button("change-dir", "바꾸기", BtnStyle::Secondary)
+                            .name("만들 폴더 바꾸기")
+                            .on_click(cx.listener(|page, _, window, cx| {
+                                page.pick_folder(window, cx);
+                            })),
+                    ),
+            )
+            .when_some(warning, |this, (said, shade)| {
+                this.child(
+                    div()
+                        .text(text::CAPTION)
+                        .text_color(shade)
+                        .child(line("folder-warning", said)),
+                )
+            })
     }
 }
 
+/// A card with a title.
+fn titled(id: &'static str, title: &'static str, body: impl IntoElement) -> Div {
+    card()
+        .px(size::FORM_PAD_X)
+        .py(size::APP_CARD_PAD_Y)
+        .child(
+            div()
+                .id(SharedString::from(format!("{id}-title")))
+                .test_support()
+                .role(Role::Heading)
+                .aria_label(title)
+                .text(text::HEADING)
+                .mb(size::APP_TITLE_BELOW)
+                .child(title),
+        )
+        .child(body)
+}
+
 impl Render for AppSettingsPage {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        super::stand_in("app_settings")
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(settings) = self.model.read(cx).settings().cloned() else {
+            return div().into_any_element();
+        };
+        let parts = self.parts.clone();
+
+        // The keyboard can reach a part that is scrolled out of the page.
+        let focused = parts
+            .iter()
+            .position(|part| part.contains_focused(window, cx));
+        if focused != self.focused {
+            self.focused = focused;
+            if let Some(part) = focused
+                && window.last_input_was_keyboard()
+            {
+                self.scroll.scroll_to_item(part);
+            }
+        }
+
+        let close_rows = CLOSE.map(|(_, label, help)| (label, help));
+        let close = CLOSE
+            .iter()
+            .position(|(choice, ..)| *choice == settings.close)
+            .unwrap_or_default();
+        let java_rows = JAVA.map(|(_, label, help)| (label, help));
+        let java = JAVA
+            .iter()
+            .position(|(vendor, ..)| *vendor == settings.java_vendor)
+            .unwrap_or_default();
+
+        let page = cx.entity().downgrade();
+        let close = radio_rows("close", &close_rows, close).on_select(move |ix, _, cx| {
+            let _ = page.update(cx, |page, cx| {
+                if let Some((choice, ..)) = CLOSE.get(ix) {
+                    let choice = *choice;
+                    page.change(move |settings| settings.close = choice, cx);
+                }
+            });
+        });
+        let page = cx.entity().downgrade();
+        let java = radio_rows("vendor", &java_rows, java).on_select(move |ix, _, cx| {
+            let _ = page.update(cx, |page, cx| {
+                if let Some((vendor, ..)) = JAVA.get(ix) {
+                    let vendor = *vendor;
+                    page.change(move |settings| settings.java_vendor = vendor, cx);
+                }
+            });
+        });
+
+        let about = div()
+            .flex()
+            .items_center()
+            .gap(size::CONTROL_GAP)
+            .child(
+                button("open-logs", "기록 폴더 열기", BtnStyle::Secondary)
+                    .icon(IconName::FolderOpen)
+                    .on_click(cx.listener(|page, _, _, cx| page.open_logs(cx))),
+            )
+            .child(
+                div()
+                    .text(text::CAPTION)
+                    .text_color(color::DIM)
+                    .child(line("version", VERSION)),
+            );
+
+        let cards = [
+            titled("close", "창을 닫을 때", close),
+            titled("vendor", "Java", java),
+            titled("folder", "새 서버를 만들 폴더", self.folder(&settings, cx)),
+            div().child(about),
+        ];
+        div()
+            .id("app-settings")
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .flex()
+            .flex_col()
+            .gap(size::CARD_GAP)
+            .children(
+                cards
+                    .into_iter()
+                    .zip(&parts)
+                    .enumerate()
+                    .map(|(ix, (card, part))| {
+                        div()
+                            .id(("part", ix))
+                            .flex_none()
+                            .track_focus(part)
+                            .child(card)
+                    }),
+            )
+            .into_any_element()
     }
 }

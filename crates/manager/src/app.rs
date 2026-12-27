@@ -8,6 +8,7 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    path::PathBuf,
     rc::Rc,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -34,12 +35,13 @@ use tokio::sync::broadcast::{
 };
 
 use crate::{
-    backend::{Backend, NoAddress, ServerEntry},
+    backend::{Backend, NoAddress, ServerChanges, ServerEntry},
     command_line::CommandLine,
     messages::{
         Notice, explain, explain_broken, explain_command, explain_open, explain_start, kind_of,
     },
     open::Place,
+    pages::add_server::{AddForm, Listed as FolderListed},
     shell::Shell,
 };
 
@@ -158,6 +160,33 @@ impl ServerView {
     }
 }
 
+/// Gives `onto` the fields that differ between `before` and `after`.
+fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
+    // Named one by one, so that a new field is not forgotten here.
+    let AppSettings {
+        servers_dir,
+        java_vendor,
+        close,
+        nav_folded,
+        tray_notice_shown,
+    } = after;
+    if *servers_dir != before.servers_dir {
+        onto.servers_dir.clone_from(servers_dir);
+    }
+    if *java_vendor != before.java_vendor {
+        onto.java_vendor = *java_vendor;
+    }
+    if *close != before.close {
+        onto.close = *close;
+    }
+    if *nav_folded != before.nav_folded {
+        onto.nav_folded = *nav_folded;
+    }
+    if *tray_notice_shown != before.tray_notice_shown {
+        onto.tray_notice_shown = *tray_notice_shown;
+    }
+}
+
 /// Forgets what was read of a process. The history of the hour is of the server
 /// and stays.
 fn forget_run_readings(overview: &mut Overview) {
@@ -187,6 +216,8 @@ pub enum Content {
 pub struct ServerItem {
     pub id: String,
     pub name: String,
+    /// Where the server is, as the user chose it.
+    pub dir: PathBuf,
     pub content: Content,
     /// The `server-icon.png` of its folder.
     pub icon: Option<Arc<Image>>,
@@ -240,6 +271,13 @@ pub enum Question {
     Overdue(Vec<Stuck>),
     /// Yes starts the server in spite of too little memory.
     LowMemory { id: String, notices: Vec<Notice> },
+    /// Yes agrees to the Minecraft EULA for this server and starts it. Only
+    /// the user can say it.
+    Eula {
+        id: String,
+        /// Too little memory was accepted for this start.
+        ignore_low_memory: bool,
+    },
     /// Yes cancels the downloads and quits.
     CancelDownloads,
     /// Servers of an earlier run that still run. Yes ends them.
@@ -275,6 +313,11 @@ pub struct AppModel {
     page: Page,
     /// `None` until they are read.
     settings: Option<AppSettings>,
+    /// The settings as they were last read or written: what a write is made
+    /// onto, and what one that fails leaves shown.
+    written_settings: Option<AppSettings>,
+    /// How often the settings of a server's Java were asked for.
+    run_settings: u64,
     /// What was chosen before the settings were read.
     changes: Vec<SettingsChange>,
     folded: Option<bool>,
@@ -299,8 +342,9 @@ pub struct AppModel {
     awaited: Vec<u64>,
     /// Whether it was said that the window was only made small.
     said_minimized: bool,
-    /// How many saves of the settings are not done.
-    unsaved: usize,
+    /// The changes of the settings that are not written yet, oldest first: how
+    /// they were before and after each.
+    unsaved: VecDeque<(AppSettings, AppSettings)>,
     /// Whether the end of the app is decided.
     quit_asked: bool,
     /// The wait for the last settings, and whether it was given up.
@@ -312,6 +356,12 @@ pub struct AppModel {
     /// Watches what the chosen server uses, while a window shows it.
     overview: Option<(String, Task<()>)>,
     saving: Option<Task<()>>,
+    /// What was chosen on the page for adding a server.
+    add: Entity<AddForm>,
+    /// The job that page shows instead of its form.
+    watching: Option<u64>,
+    /// The finished jobs whose server a list read since has, or never will.
+    arrived: HashSet<u64>,
     /// Where friends join a server, as it was last read.
     address: Option<(String, Result<String, NoAddress>)>,
     /// How many times it was asked for: only the latest answer counts.
@@ -336,6 +386,14 @@ impl AppModel {
         cx: &mut App,
     ) -> Entity<AppModel> {
         cx.new(|cx| {
+            let add = cx.new(|cx| AddForm::new(backend.clone(), cx));
+            cx.subscribe(
+                &add,
+                |model: &mut AppModel, _, listed: &FolderListed, cx| {
+                    model.folder_listed(&listed.id, listed.show, cx);
+                },
+            )
+            .detach();
             let mut model = AppModel {
                 backend,
                 desktop,
@@ -345,6 +403,8 @@ impl AppModel {
                 selected: None,
                 page: Page::default(),
                 settings: None,
+                written_settings: None,
+                run_settings: 0,
                 changes: Vec::new(),
                 folded: None,
                 jobs: Vec::new(),
@@ -358,7 +418,7 @@ impl AppModel {
                 session: false,
                 awaited: Vec::new(),
                 said_minimized: false,
-                unsaved: 0,
+                unsaved: VecDeque::new(),
                 quit_asked: false,
                 flush: None,
                 flush_over: false,
@@ -366,6 +426,9 @@ impl AppModel {
                 window: None,
                 overview: None,
                 saving: None,
+                add,
+                watching: None,
+                arrived: HashSet::new(),
                 address: None,
                 addresses_asked: 0,
                 command_lines: HashMap::new(),
@@ -517,6 +580,30 @@ impl AppModel {
         self.jobs
             .iter()
             .filter(|job| !self.retried.contains(&job.id))
+    }
+
+    pub fn add_form(&self) -> &Entity<AddForm> {
+        &self.add
+    }
+
+    /// The job whose progress is the page at hand.
+    pub fn watching(&self) -> Option<&JobView> {
+        let watched = self.watching.filter(|_| self.page == Page::AddServer)?;
+        self.downloads().find(|job| job.id == watched)
+    }
+
+    /// The jobs whose server is not in the list yet.
+    pub fn making(&self) -> impl Iterator<Item = &JobView> {
+        let listed = |server: &String| self.servers.iter().any(|item| item.id == *server);
+        self.downloads().filter(move |job| match job.state {
+            JobState::Active => true,
+            // A list read for another reason may have the server already.
+            JobState::Done => {
+                job.server_id.as_ref().is_some_and(|server| !listed(server))
+                    && !self.arrived.contains(&job.id)
+            }
+            JobState::Failed(_) | JobState::Cancelled => false,
+        })
     }
 
     fn active_jobs(&self) -> usize {
@@ -735,6 +822,7 @@ impl AppModel {
             return;
         }
         self.selected = Some(id.to_string());
+        self.watching = None;
         if !self.page.of_a_server() {
             self.page = Page::Overview;
         }
@@ -748,13 +836,41 @@ impl AppModel {
         cx.notify();
     }
 
+    /// Opens where the chosen server's Java is set, on the settings page.
+    pub fn open_run_settings(&mut self, cx: &mut Context<Self>) {
+        self.run_settings += 1;
+        self.open(Page::Settings, cx);
+    }
+
+    /// How often [`AppModel::open_run_settings`] was asked: the settings page
+    /// looks for a number it has not seen.
+    pub(crate) fn run_settings_asked(&self) -> u64 {
+        self.run_settings
+    }
+
     pub fn open(&mut self, page: Page, cx: &mut Context<Self>) {
         if page != self.page && self.hold_back(Leave::Open(page), cx) {
             return;
         }
         self.page = page;
+        self.watching = None;
         self.read_address(cx);
         cx.notify();
+    }
+
+    /// Shows how a server that is being made is getting on.
+    pub fn watch_job(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.page = Page::AddServer;
+        self.watching = Some(id);
+        cx.notify();
+    }
+
+    /// A folder was listed again. It is shown if the user is still there.
+    fn folder_listed(&mut self, id: &str, show: bool, cx: &mut Context<Self>) {
+        self.reload(cx);
+        if show && self.page == Page::AddServer && self.watching.is_none() {
+            self.select(id, cx);
+        }
     }
 
     pub fn toggle_fold(&mut self, cx: &mut Context<Self>) {
@@ -772,9 +888,11 @@ impl AppModel {
     ) {
         match &mut self.settings {
             Some(settings) => {
+                let before = settings.clone();
                 change(settings);
-                let settings = settings.clone();
-                self.save_settings(settings, cx);
+                let after = settings.clone();
+                self.save_settings(before, after, cx);
+                cx.notify();
             }
             None => self.changes.push(Box::new(change)),
         }
@@ -786,7 +904,7 @@ impl AppModel {
         }
         tracing::info!(server = %id, ignore_low_memory, "start asked");
         let started = self.backend.start(id, ignore_low_memory);
-        self.follow_start(id, started, cx);
+        self.follow_start(id, ignore_low_memory, started, cx);
     }
 
     pub fn restart(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -795,7 +913,7 @@ impl AppModel {
         }
         tracing::info!(server = %id, "restart asked");
         let started = self.backend.restart(id);
-        self.follow_start(id, started, cx);
+        self.follow_start(id, false, started, cx);
     }
 
     pub fn stop(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -809,11 +927,18 @@ impl AppModel {
     }
 
     pub fn retry_job(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.quitting() {
+        // Once: the failed job stays retryable in the core.
+        if self.quitting() || self.retried.contains(&id) {
             return;
         }
+        let Some(again) = self.backend.retry_job(id) else {
+            return;
+        };
         self.retried.insert(id);
-        self.backend.retry_job(id);
+        self.add.update(cx, |form, _| form.retried(id, again));
+        if self.watching == Some(id) {
+            self.watching = Some(again);
+        }
         cx.notify();
     }
 
@@ -860,6 +985,14 @@ impl AppModel {
             Question::LowMemory { id, .. } => {
                 if yes {
                     self.start(&id, true, cx);
+                }
+            }
+            Question::Eula {
+                id,
+                ignore_low_memory,
+            } => {
+                if yes {
+                    self.start_agreeing(&id, ignore_low_memory, cx);
                 }
             }
             Question::CancelDownloads => {
@@ -1051,7 +1184,7 @@ impl AppModel {
     }
 
     fn written(&self) -> bool {
-        self.unsaved == 0 && self.changes.is_empty()
+        self.unsaved.is_empty() && self.changes.is_empty()
     }
 
     /// Ends the app, once that is decided, unless something has come up since
@@ -1128,11 +1261,13 @@ impl AppModel {
     // What comes from the core
 
     fn apply_settings(&mut self, mut settings: AppSettings, cx: &mut Context<Self>) {
+        self.written_settings = Some(settings.clone());
         if !self.changes.is_empty() {
+            let before = settings.clone();
             for change in self.changes.drain(..) {
                 change(&mut settings);
             }
-            self.save_settings(settings.clone(), cx);
+            self.save_settings(before, settings.clone(), cx);
         }
         self.folded = None;
         self.settings = Some(settings);
@@ -1143,27 +1278,67 @@ impl AppModel {
         cx.notify();
     }
 
-    fn save_settings(&mut self, settings: AppSettings, cx: &mut Context<Self>) {
-        let before = self.saving.take();
+    /// Writes what differs between `before` and `after`, onto what was written
+    /// last: a change whose write failed is not carried into the next one.
+    fn save_settings(&mut self, before: AppSettings, after: AppSettings, cx: &mut Context<Self>) {
+        let ahead = self.saving.take();
         let backend = self.backend.clone();
-        self.unsaved += 1;
+        self.unsaved.push_back((before, after));
         self.saving = Some(cx.spawn(async move |this, cx| {
             // One after the other, so that the last one stays.
-            if let Some(before) = before {
-                before.await;
+            if let Some(ahead) = ahead {
+                ahead.await;
             }
-            let saved = backend.save_settings(settings).await;
+            let Ok(Some(settings)) = this.read_with(cx, |model, _| {
+                let (before, after) = model.unsaved.front()?;
+                let mut settings = model.written_settings.clone()?;
+                carry(&mut settings, before, after);
+                Some(settings)
+            }) else {
+                return;
+            };
+            let saved = backend.save_settings(settings.clone()).await;
             let _ = this.update(cx, |model, cx| {
-                model.unsaved -= 1;
-                if let Err(error) = saved {
-                    tracing::warn!(kind = kind_of(&error), "cannot save the settings");
-                    model.fail("설정을 저장하지 못했습니다", vec![explain(&error)], cx);
+                model.unsaved.pop_front();
+                match saved {
+                    Ok(()) => model.written_settings = Some(settings),
+                    Err(error) => {
+                        tracing::warn!(kind = kind_of(&error), "cannot save the settings");
+                        // What the screens show: what is kept, with the changes
+                        // that are still to be written.
+                        if let Some(written) = &model.written_settings {
+                            let mut shown = written.clone();
+                            for (before, after) in &model.unsaved {
+                                carry(&mut shown, before, after);
+                            }
+                            model.settings = Some(shown);
+                        }
+                        model.fail("설정을 저장하지 못했습니다", vec![explain(&error)], cx);
+                        cx.notify();
+                    }
                 }
                 if model.quit_asked && model.written() {
                     model.leave(cx);
                 }
             });
         }));
+    }
+
+    /// What was written to the `server.json` of `id`, ahead of the next list.
+    pub(crate) fn wrote_server(
+        &mut self,
+        id: &str,
+        changes: &ServerChanges,
+        cx: &mut Context<Self>,
+    ) {
+        let item = self.servers.iter_mut().find(|item| item.id == id);
+        if let Some(item) = item
+            && let Content::Server(view) = &mut item.content
+        {
+            changes.apply(&mut view.config);
+            item.name.clone_from(&view.config.name);
+            cx.notify();
+        }
     }
 
     /// Reads the list of servers again.
@@ -1198,6 +1373,7 @@ impl AppModel {
                     match before.remove(&id) {
                         Some(mut item) if item.view().is_some() => {
                             item.name = name;
+                            item.dir = server.dir;
                             item.icon = icon;
                             item.unread = None;
                             if let Some(view) = item.view_mut() {
@@ -1205,7 +1381,7 @@ impl AppModel {
                             }
                             item
                         }
-                        _ => self.follow(id, name, server.config, icon, cx),
+                        _ => self.follow(id, name, server.dir, server.config, icon, cx),
                     }
                 }
                 ServerEntry::Broken { id, dir, missing } => {
@@ -1217,11 +1393,13 @@ impl AppModel {
                         // A server that runs is not let go of: it has to be
                         // stopped before the app ends.
                         Some(mut item) if self.runs(&item) => {
+                            item.dir = dir;
                             item.unread = Some(Unread { name, why });
                             item
                         }
                         _ => ServerItem {
                             name,
+                            dir,
                             id,
                             content: Content::Broken(why),
                             icon: None,
@@ -1240,6 +1418,7 @@ impl AppModel {
             }
         }
         self.loaded = true;
+        self.arrive(cx);
         // This list is the newest, so what it does not have is not there.
         if self.selected().is_none() {
             self.selected = self.servers.first().map(|item| item.id.clone());
@@ -1250,11 +1429,35 @@ impl AppModel {
         cx.notify();
     }
 
+    /// What was made is listed now. If it was being watched and there is
+    /// nothing to say about it, it is shown.
+    fn arrive(&mut self, cx: &mut Context<Self>) {
+        let done = self
+            .jobs
+            .iter()
+            .filter(|job| matches!(job.state, JobState::Done))
+            .map(|job| job.id);
+        self.arrived.extend(done);
+        let Some(job) = self.watching() else {
+            return;
+        };
+        let listed = job
+            .server_id
+            .clone()
+            .filter(|server| self.servers.iter().any(|item| item.id == *server));
+        if let (JobState::Done, true, Some(server)) = (&job.state, job.warnings.is_empty(), listed)
+        {
+            self.select(&server, cx);
+            self.page = Page::Overview;
+        }
+    }
+
     /// Takes a server into the list and listens to it.
     fn follow(
         &mut self,
         id: String,
         name: String,
+        dir: PathBuf,
         config: ServerConfig,
         icon: Option<Arc<Image>>,
         cx: &mut Context<Self>,
@@ -1306,6 +1509,7 @@ impl AppModel {
         let item = ServerItem {
             id: id.clone(),
             name,
+            dir,
             content: Content::Server(Box::new(ServerView {
                 config,
                 state: snapshot.state.clone(),
@@ -1436,16 +1640,37 @@ impl AppModel {
     }
 
     fn apply_jobs(&mut self, jobs: Vec<JobView>, cx: &mut Context<Self>) {
-        let made = jobs.iter().any(|job| {
-            job.server_id.is_some()
-                && matches!(job.state, JobState::Done)
-                && !self
-                    .jobs
-                    .iter()
-                    .any(|old| old.id == job.id && matches!(old.state, JobState::Done))
-        });
+        let made: Vec<u64> = jobs
+            .iter()
+            .filter(|job| {
+                job.server_id.is_some()
+                    && matches!(job.state, JobState::Done)
+                    && !self
+                        .jobs
+                        .iter()
+                        .any(|old| old.id == job.id && matches!(old.state, JobState::Done))
+            })
+            .map(|job| job.id)
+            .collect();
+        // What was kept about a job goes with it from the list.
+        self.add.update(cx, |form, _| form.keep_only(&jobs));
+        for gone in &self.jobs {
+            if !jobs.iter().any(|job| job.id == gone.id) {
+                self.seen.remove(&gone.id);
+                self.retried.remove(&gone.id);
+                self.arrived.remove(&gone.id);
+            }
+        }
         self.jobs = jobs;
-        if made {
+        for job in &self.jobs {
+            if !matches!(job.state, JobState::Active) {
+                self.add.update(cx, |form, _| form.ended(job.id));
+            }
+        }
+        for job in &made {
+            self.add.update(cx, |form, cx| form.made(*job, cx));
+        }
+        if !made.is_empty() {
             self.reload(cx);
         }
         self.check_quit(cx);
@@ -1480,9 +1705,20 @@ impl AppModel {
 
     // Starting
 
+    /// Writes the user's yes to the EULA for this server and starts it.
+    fn start_agreeing(&mut self, id: &str, ignore_low_memory: bool, cx: &mut Context<Self>) {
+        if self.quitting() {
+            return;
+        }
+        tracing::info!(server = %id, "the user accepts the EULA and starts");
+        let started = self.backend.start_agreeing(id, ignore_low_memory);
+        self.follow_start(id, ignore_low_memory, started, cx);
+    }
+
     fn follow_start(
         &mut self,
         id: &str,
+        ignore_low_memory: bool,
         started: crate::backend::Fut<Result<(), StartError>>,
         cx: &mut Context<Self>,
     ) {
@@ -1492,12 +1728,20 @@ impl AppModel {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = started.await;
-            let _ = this.update(cx, |model, cx| model.started(&id, result, cx));
+            let _ = this.update(cx, |model, cx| {
+                model.started(&id, ignore_low_memory, result, cx);
+            });
         })
         .detach();
     }
 
-    fn started(&mut self, id: &str, result: Result<(), StartError>, cx: &mut Context<Self>) {
+    fn started(
+        &mut self,
+        id: &str,
+        ignore_low_memory: bool,
+        result: Result<(), StartError>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(count) = self.starting.get_mut(id) {
             *count -= 1;
             if *count == 0 {
@@ -1513,7 +1757,26 @@ impl AppModel {
                 let low_memory = matches!(&error, StartError::Problems(problems)
                     if !problems.is_empty()
                         && problems.iter().all(|p| matches!(p, Problem::LowMemory { .. })));
-                if low_memory {
+                // Asked about only when nothing else has to be done first.
+                let eula = matches!(&error, StartError::Problems(problems)
+                if problems.contains(&Problem::EulaNotAccepted)
+                    && problems.iter().all(|p| {
+                        matches!(p, Problem::EulaNotAccepted | Problem::LowMemory { .. })
+                    }));
+                if eula {
+                    let asked = self.questions.iter().any(|(_, question)| {
+                        matches!(question, Question::Eula { id: of, .. } if of == id)
+                    });
+                    if !asked {
+                        self.ask(
+                            Question::Eula {
+                                id: id.to_string(),
+                                ignore_low_memory,
+                            },
+                            cx,
+                        );
+                    }
+                } else if low_memory {
                     let notices = explain_start(&error);
                     self.ask(
                         Question::LowMemory {
@@ -1581,7 +1844,7 @@ impl AppModel {
         .detach();
     }
 
-    fn fail(&mut self, title: &str, notices: Vec<Notice>, cx: &mut Context<Self>) {
+    pub(crate) fn fail(&mut self, title: &str, notices: Vec<Notice>, cx: &mut Context<Self>) {
         self.ask(
             Question::Failed {
                 title: title.to_string(),

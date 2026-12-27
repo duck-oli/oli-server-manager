@@ -4,7 +4,14 @@
 //! server. `--demo empty` has no server, with `--demo overdue` a server does
 //! not end when it is told to, and in `--demo stopped` and `--demo crashed` the
 //! first server is off or gone by itself. In `--demo unsupported` its Java
-//! cannot measure the network.
+//! cannot measure the network. `--demo settings` has the settings files of the
+//! first server, and in `--demo settings-stopped` that server is off.
+//!
+//! These start on the page for adding a server: `--demo add`; `--demo
+//! installing` and `--demo failed`, where the new server is halfway or cannot
+//! be made; `--demo folder`, which has looked into a folder; and `--demo
+//! saved`, into one the app added before, where the first start is refused
+//! until the EULA is accepted.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -14,11 +21,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui_kit::{App, QuitMode, Window};
+use gpui_kit::{App, Entity, QuitMode, Window};
 use mcsm_core::{APP_ID, APP_NAME, paths::Paths};
 use mcsm_manager::{
-    AppModel, Backend, CoreBackend, Desktop, Notification,
-    demo::DemoBackend,
+    AppModel, Backend, CoreBackend, Desktop, Notification, Page,
+    demo::{DEMO_FOLDER, DemoBackend},
     explain,
     logfile::LogFile,
     open_main_window,
@@ -96,19 +103,44 @@ fn main() {
     };
 
     match demo.as_deref() {
-        Some("empty") => run(Rc::new(DemoBackend::empty_mockup()), events, heard, || {}),
-        Some("overdue") => run(Rc::new(DemoBackend::overdue_mockup()), events, heard, || {}),
-        Some("stopped") => run(Rc::new(DemoBackend::stopped_mockup()), events, heard, || {}),
-        Some("crashed") => run(Rc::new(DemoBackend::crashed_mockup()), events, heard, || {}),
-        Some("unsupported") => run(
-            Rc::new(DemoBackend::unsupported_mockup()),
-            events,
-            heard,
-            || {},
-        ),
-        Some(_) => run(Rc::new(DemoBackend::mockup()), events, heard, || {}),
+        Some(variant) => try_out(variant, events, heard),
         None => real(events, heard),
     }
+}
+
+fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedReceiver<TrayEvent>) {
+    let backend = match variant {
+        "empty" => DemoBackend::empty_mockup(),
+        "overdue" => DemoBackend::overdue_mockup(),
+        "stopped" => DemoBackend::stopped_mockup(),
+        "crashed" => DemoBackend::crashed_mockup(),
+        "unsupported" => DemoBackend::unsupported_mockup(),
+        "settings" => DemoBackend::settings_mockup(),
+        "settings-stopped" => DemoBackend::stopped_settings_mockup(),
+        "installing" => DemoBackend::downloading_mockup(),
+        "failed" => DemoBackend::failing_mockup(),
+        "folder" => DemoBackend::folder_mockup(),
+        "saved" => DemoBackend::saved_mockup(),
+        _ => DemoBackend::mockup(),
+    };
+    let adding = matches!(
+        variant,
+        "add" | "installing" | "failed" | "folder" | "saved"
+    );
+    let folder = matches!(variant, "folder" | "saved");
+    let first = move |model: &Entity<AppModel>, cx: &mut App| {
+        if !adding {
+            return;
+        }
+        model.update(cx, |model, cx| {
+            model.open(Page::AddServer, cx);
+            if folder {
+                let form = model.add_form().clone();
+                form.update(cx, |form, cx| form.choose_folder(DEMO_FOLDER.into(), cx));
+            }
+        });
+    };
+    run(Rc::new(backend), events, heard, || {}, first);
 }
 
 fn real(events: UnboundedSender<TrayEvent>, heard: UnboundedReceiver<TrayEvent>) {
@@ -144,7 +176,7 @@ fn real(events: UnboundedSender<TrayEvent>, heard: UnboundedReceiver<TrayEvent>)
         }
     };
     match backend {
-        Ok(backend) => run(Rc::new(backend), events, heard, written.clone()),
+        Ok(backend) => run(Rc::new(backend), events, heard, written.clone(), |_, _| {}),
         Err(error) => failed(&error),
     }
     written();
@@ -176,6 +208,8 @@ fn run(
     mut heard: UnboundedReceiver<TrayEvent>,
     // Writes the rest of the log, before the process may be gone.
     written: impl Fn() + Clone + 'static,
+    // What to do once the window is there.
+    first: impl FnOnce(&Entity<AppModel>, &mut App) + 'static,
 ) {
     let app = gpui_kit::application()
         .with_assets(mcsm_ui::assets())
@@ -198,6 +232,7 @@ fn run(
         let desktop = Rc::new(Windows { tray: tray.clone() });
         let model = AppModel::launch(backend.clone(), desktop, cx);
         open_main_window(&model, cx);
+        first(&model, cx);
 
         let of = model.clone();
         cx.spawn(async move |cx| {
