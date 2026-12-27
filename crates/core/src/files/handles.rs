@@ -618,7 +618,7 @@ fn erase_from(path: &Path, expected: Stamp, really: bool, resolved: bool) -> Res
 
 /// Opens what is at `path`, a link itself, so that nobody else can write to a
 /// file, or rename or delete either, until it is closed.
-pub(super) fn open_to_delete(path: &Path) -> Result<File> {
+pub(crate) fn open_to_delete(path: &Path) -> Result<File> {
     let meta = std::fs::symlink_metadata(path).map_err(|error| failed(path, error))?;
     // Others may make things in a folder; that only keeps it from being removed.
     let share = if meta.is_dir() {
@@ -635,7 +635,7 @@ pub(super) fn open_to_delete(path: &Path) -> Result<File> {
 }
 
 /// Deletes what `open_to_delete` opened, also when it is read-only.
-pub(super) fn remove(file: File, path: &Path) -> Result<()> {
+pub(crate) fn remove(file: File, path: &Path) -> Result<()> {
     // Not `failed`: the handle held here would look like another's use.
     let io = |source| Error::Io {
         path: path.to_path_buf(),

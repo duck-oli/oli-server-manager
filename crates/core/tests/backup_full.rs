@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use mcsm_core::backup::full::{FullMade, export};
-use mcsm_core::backup::place::Home;
+use mcsm_core::backup::place::{BadPlace, Home};
 use mcsm_core::backup::world::{self, Worlds};
 use mcsm_core::backup::{Cause, Contents, Entry, EntryKind, Progress};
 use mcsm_core::schedule::{Clock, WindowsClock};
@@ -389,6 +389,112 @@ fn a_log_that_grows_meanwhile_is_taken_as_far_as_it_was() {
 }
 
 #[test]
+fn only_a_log_in_the_logs_folder_may_grow_while_it_is_read() {
+    for at in ["plugins/data.log", "server.log"] {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::at(dir.path());
+        world.write(at, &noise(1, 3 * PIECE));
+        let home = world.home();
+        let failed = while_appended_to(&world.path(at), || whole_while(&world, &home, false));
+        assert!(
+            matches!(&failed, Err(Error::WorldChanging(name)) if name == at),
+            "{at}: {:?}",
+            failed.err()
+        );
+    }
+}
+
+#[test]
+fn a_log_that_became_shorter_or_was_replaced_is_read_again() {
+    let shorter = |log: &Path| fs::write(log, noise(2, PIECE + 5)).unwrap();
+    let rewritten = |log: &Path| fs::write(log, noise(3, 3 * PIECE)).unwrap();
+    // As a server starts a new log. The new one is longer than the old was.
+    let replaced = |log: &Path| {
+        fs::rename(log, log.with_file_name("2026-12-27-1.log")).unwrap();
+        fs::write(log, noise(4, 4 * PIECE)).unwrap();
+    };
+    let changes: [&(dyn Fn(&Path) + Sync); 3] = [&shorter, &rewritten, &replaced];
+    for (number, change) in changes.into_iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::at(dir.path());
+        world.write("logs/latest.log", &noise(1, 3 * PIECE));
+        let log = world.path("logs/latest.log");
+        let home = world.home();
+        let calls = AtomicU64::new(0);
+        let once = |_: u64, _: u64| {
+            if calls.fetch_add(1, Ordering::Relaxed) == 1 {
+                change(&log);
+            }
+        };
+        let cancel = CancellationToken::new();
+        let made = whole_with(&world, &home, "", day(0), &once, &cancel).unwrap();
+        let found = holds(&home, &made.info.id);
+        let (bytes, _) = found["logs/latest.log"].as_ref().unwrap();
+        assert!(*bytes == fs::read(&log).unwrap(), "{number}");
+    }
+}
+
+#[test]
+fn stopped_at_the_last_moment_nothing_gets_a_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    let home = world.home();
+    // With nothing to pack the only notice comes when all is done.
+    let cancel = CancellationToken::new();
+    let stop = |_: u64, _: u64| cancel.cancel();
+    let stopped = whole_with(&world, &home, "", day(0), &stop, &cancel);
+    assert!(
+        matches!(stopped, Err(Error::Cancelled)),
+        "{:?}",
+        stopped.err()
+    );
+    assert!(files_in(&manual(&home)).is_empty());
+
+    let to = dir.path().join("chosen.zip");
+    fs::write(&to, "old").unwrap();
+    let cancel = CancellationToken::new();
+    let stop = |_: u64, _: u64| cancel.cancel();
+    let progress = Progress {
+        on: &stop,
+        cancel: &cancel,
+    };
+    let stopped = export(&mut Made::files([]), &to, &progress);
+    assert!(matches!(stopped, Err(Error::Cancelled)), "{stopped:?}");
+    assert_eq!(fs::read(&to).unwrap(), b"old");
+}
+
+#[test]
+fn stopping_ends_the_tries_to_replace_a_file_another_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let to = dir.path().join("chosen.zip");
+    fs::write(&to, "old").unwrap();
+    // It may be read but not replaced.
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&to)
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let later = cancel.clone();
+    let stop = move |_: u64, _: u64| {
+        let later = later.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            later.cancel();
+        });
+    };
+    let progress = Progress {
+        on: &stop,
+        cancel: &cancel,
+    };
+    let stopped = export(&mut Made::files([]), &to, &progress);
+    assert!(matches!(stopped, Err(Error::Cancelled)), "{stopped:?}");
+    drop(held);
+    assert_eq!(fs::read(&to).unwrap(), b"old");
+    assert_eq!(files_in(dir.path()), ["chosen.zip"]);
+}
+
+#[test]
 fn the_progress_ends_at_the_whole() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::at(dir.path());
@@ -586,6 +692,11 @@ fn what_a_stopped_program_left_is_counted_and_then_removed() {
     let users = manual(&home).join("mine.part");
     fs::write(&left, "half").unwrap();
     fs::write(&users, "mine").unwrap();
+    // Names that only look like the ones the app works under.
+    let alike = [".tmp-notes.part", ".tmpabc.part", ".tmpabc1234.part"];
+    for name in alike {
+        fs::write(manual(&home).join(name), "mine").unwrap();
+    }
     let listing = home.full_listing().unwrap();
     assert_eq!((listing.bytes, listing.unreadable), (4, 0));
 
@@ -595,6 +706,85 @@ fn what_a_stopped_program_left_is_counted_and_then_removed() {
     fs::write(&left, "half").unwrap();
     whole(&world, &home, "", day(0));
     assert!(!left.exists() && users.exists());
+    for name in alike {
+        assert!(manual(&home).join(name).exists(), "{name}");
+    }
+}
+
+#[test]
+fn a_manual_folder_that_is_a_link_is_refused_and_nothing_behind_it_is_touched() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    world.write("world/level.dat", b"level");
+    let home = world.home();
+    let elsewhere = dir.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::write(elsewhere.join(".tmpabc123.part"), "not ours").unwrap();
+    junction(&manual(&home), &elsewhere);
+
+    let refused = |result: Result<()>| {
+        assert!(
+            matches!(result, Err(Error::BackupPlace(BadPlace::Link))),
+            "{result:?}"
+        );
+    };
+    refused(whole_while(&world, &home, false).map(|_| ()));
+    refused(home.full_listing().map(|_| ()));
+    refused(home.full_contents("a.zip").map(|_| ()));
+    refused(home.delete_full("a.zip"));
+    refused(home.set_note("a.zip", "x"));
+    // The pieces are tidied all the same.
+    assert_eq!(home.sweep().unwrap(), 0);
+    assert_eq!(files_in(&elsewhere), [".tmpabc123.part"]);
+}
+
+#[test]
+fn a_home_packs_only_the_server_it_is_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    world.write("world/level.dat", b"level");
+    let home = world.home();
+    let mut server = world.server.clone();
+    server.config.id = "b".to_string();
+    let other = World {
+        root: world.root.clone(),
+        server,
+    };
+    let refused = whole_while(&other, &home, false);
+    assert!(
+        matches!(refused, Err(Error::BackupPlace(BadPlace::OtherServer))),
+        "{:?}",
+        refused.map(|made| made.info)
+    );
+    assert!(files_in(&manual(&home)).is_empty());
+}
+
+#[test]
+fn a_world_that_is_gone_or_empty_at_the_end_fails_the_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    // Read before the world is.
+    world.write("first", &noise(1, 3 * PIECE));
+    world.write("world/level.dat", b"level");
+    world.write("world_nether/level.dat", b"nether");
+    let home = world.home();
+    let calls = AtomicU64::new(0);
+    let away = dir.path().join("away");
+    let move_away = |_: u64, _: u64| {
+        if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            fs::rename(world.path("world_nether"), &away).unwrap();
+        }
+    };
+    let cancel = CancellationToken::new();
+    let failed = whole_with(&world, &home, "", day(0), &move_away, &cancel);
+    assert!(matches!(failed, Err(Error::NoWorld)), "{:?}", failed.err());
+    assert!(files_in(&manual(&home)).is_empty());
+
+    // One that holds nothing would in time take the place of the lost one.
+    fs::create_dir(world.path("world_nether")).unwrap();
+    let failed = whole_while(&world, &home, false);
+    assert!(matches!(failed, Err(Error::NoWorld)), "{:?}", failed.err());
+    assert!(files_in(&manual(&home)).is_empty());
 }
 
 #[test]

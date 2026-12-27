@@ -10,12 +10,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use tokio_util::sync::CancellationToken;
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use zip::result::ZipError;
 use zip::write::{ExtendedFileOptions, FileOptions, SimpleFileOptions};
 use zip::{CompressionMethod, DateTime, ExtraField, ZipArchive, ZipWriter};
@@ -25,17 +27,17 @@ use super::auto::{
     order, settle, take, to_millis,
 };
 use super::pieces::{self, UNFINISHED, make_folder, unwritten};
-use super::place::Home;
+use super::place::{BadPlace, Home};
 use super::world::{self, Worlds, is_below};
 use super::{BackupInfo, Cause, Contents, Entry, EntryKind, Listing, Progress};
 use crate::config::world_path;
-use crate::files::handles::{failed, stamp_of};
+use crate::files::handles::{self, failed, hold, is_link, open_to_delete, stamp_of};
 use crate::http::{long_path, write_error_to_error};
 use crate::java::Places;
 use crate::model::{Server, ServerKind};
 use crate::paths::is_file_name;
 use crate::schedule::{Clock, WindowsClock};
-use crate::store::persist;
+use crate::store::persist_if;
 use crate::{Error, Result};
 
 const SCHEMA: u32 = 1;
@@ -60,8 +62,10 @@ const LARGE: u64 = 0xF000_0000;
 /// The extra field of a zip that holds times as Windows counts them.
 const NTFS_TIMES: u16 = 0x000A;
 const CHUNK: usize = 256 * 1024;
-/// How the names of zips end that are still written.
+/// How the names of zips end that are still written, and how many random letters
+/// and digits are before that.
 const PART: &str = ".part";
+const RANDOM: usize = 6;
 
 /// What came of a whole backup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,9 +166,15 @@ impl Home {
         at: SystemTime,
         p: &Progress,
     ) -> Result<FullMade> {
+        if server.config.id != self.server {
+            return Err(Error::BackupPlace(BadPlace::OtherServer));
+        }
         let _changing = self.change();
         let folder = self.manual();
         make_folder(&folder)?;
+        let _manual = self
+            .hold_manual()?
+            .ok_or(Error::BackupPlace(BadPlace::Missing))?;
         // It can take much of the room that this one needs.
         self.remove_unfinished_whole()?;
         let root = world::resolved(&server.dir)?;
@@ -189,6 +199,9 @@ impl Home {
     /// A zip that is not a backup of this server counts as unreadable.
     pub fn full_listing(&self) -> Result<Listing> {
         let mut listing = Listing::default();
+        let Some(_manual) = self.hold_manual()? else {
+            return Ok(listing);
+        };
         for (path, bytes) in pieces::entries(&self.manual())? {
             let name = name_of(&path);
             if is_zip(&name) {
@@ -211,8 +224,11 @@ impl Home {
     /// lead out of a folder, or that Windows cannot take, are
     /// [`Error::BadName`].
     pub fn full_contents(&self, id: &str) -> Result<Box<dyn Contents>> {
-        let (path, about) = self.existing_full(id)?;
-        let file = open(&path).map_err(|error| failed(&path, error))?;
+        let _manual = self.hold_manual()?;
+        let path = self.zip_path(id)?;
+        // What is said of it and what is in it are read from this one file.
+        let file = open(&path).map_err(|error| unopened(id, &path, error))?;
+        let about = ours(id, &path, self.about_in(&file))?;
         let made = from_millis(about.at);
         let mut contents = ZipContents::read(file, id, made, about.left_out)?;
         // Putting back a world that is not there would only take the one away.
@@ -226,25 +242,49 @@ impl Home {
 
     pub fn delete_full(&self, id: &str) -> Result<()> {
         let _changing = self.change();
-        let (path, _) = self.existing_full(id)?;
-        std::fs::remove_file(&path).map_err(|error| failed(&path, error))
+        let _manual = self.hold_manual()?;
+        let path = self.zip_path(id)?;
+        // Nobody else can write to it, rename or delete it while this is open.
+        let held = open_to_delete(&path).map_err(|error| match error {
+            Error::Io { source, .. } if source.kind() == ErrorKind::NotFound => {
+                Error::UnknownBackup(id.to_string())
+            }
+            error => error,
+        })?;
+        let meta = held.metadata().map_err(|error| failed(&path, error))?;
+        let about = if meta.file_type().is_symlink() {
+            Ok(None)
+        } else if is_link(&meta) {
+            // What OneDrive has to fetch first cannot be read through `held`.
+            self.about(&path)
+        } else {
+            self.about_in(&held)
+        };
+        ours(id, &path, about)?;
+        handles::remove(held, &path)
     }
 
     /// Changes the note of a whole backup, of which 200 characters are kept. The
     /// zip is not written again.
     pub fn set_note(&self, id: &str, note: &str) -> Result<()> {
         let _changing = self.change();
-        let (path, _) = self.existing_full(id)?;
-        let damaged = || Error::BackupDamaged(id.to_string());
-        let unwritable = |error| failed(&path, error);
+        let _manual = self.hold_manual()?;
+        let path = self.zip_path(id)?;
+        if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(Error::UnknownBackup(id.to_string()));
+        }
+        // Looked at and written through this one handle, while nobody else writes
+        // to the file or renames it.
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
+            .share_mode(FILE_SHARE_READ)
             .open(&path)
-            .map_err(unwritable)?;
-        let (at, comment) = comment_of(&mut file)
-            .map_err(unwritable)?
-            .ok_or_else(damaged)?;
+            .map_err(|error| unopened(id, &path, error))?;
+        ours(id, &path, self.about_in(&file))?;
+        let damaged = || Error::BackupDamaged(id.to_string());
+        let unwritable = |error| failed(&path, error);
+        let (at, comment) = comment_of(&file).map_err(unwritable)?.ok_or_else(damaged)?;
         // Nothing before the note is written, not even as it was.
         let start = find(&comment, NOTE).ok_or_else(damaged)? + NOTE.len();
         let quoted = serde_json::to_string(&shortened(note)).map_err(|_| damaged())?;
@@ -263,6 +303,9 @@ impl Home {
     /// bytes that freed. Only while nothing is written here.
     pub(super) fn remove_unfinished_whole(&self) -> Result<u64> {
         let mut freed = 0;
+        let Some(_manual) = self.hold_manual()? else {
+            return Ok(freed);
+        };
         for (path, bytes) in pieces::entries(&self.manual())? {
             let name = name_of(&path);
             if !is_unfinished(&name) {
@@ -282,26 +325,52 @@ impl Home {
         self.dir().join("manual")
     }
 
-    /// What the zip at `path` says of itself, if it is a backup of this server.
-    fn about(&self, path: &Path) -> io::Result<Option<About>> {
-        let comment = comment_of(&mut open(path)?)?;
-        Ok(comment
+    /// Holds the `manual` folder, so that it stays the plain folder it is: through
+    /// a link, what is written and removed here would be somewhere else. `None`
+    /// if it is not there.
+    fn hold_manual(&self) -> Result<Option<File>> {
+        match hold(&self.manual()) {
+            Ok(held) => Ok(Some(held)),
+            Err(Error::Link { .. }) => Err(Error::BackupPlace(BadPlace::Link)),
+            Err(Error::Io { source, .. }) if source.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// What the zip open as `file` says of itself, if it is a backup of this server.
+    fn about_in(&self, file: &File) -> io::Result<Option<About>> {
+        Ok(comment_of(file)?
             .and_then(|(_, comment)| About::from_comment(&comment))
             .filter(|about| about.server == self.server))
     }
 
-    /// The whole backup of this server with this id, which comes from outside.
-    fn existing_full(&self, id: &str) -> Result<(PathBuf, About)> {
-        let unknown = || Error::UnknownBackup(id.to_string());
+    fn about(&self, path: &Path) -> io::Result<Option<About>> {
+        self.about_in(&open(path)?)
+    }
+
+    /// Where the zip with this id, which comes from outside, would be.
+    fn zip_path(&self, id: &str) -> Result<PathBuf> {
         if !is_file_name(id) || !is_zip(id) {
-            return Err(unknown());
+            return Err(Error::UnknownBackup(id.to_string()));
         }
-        let path = self.manual().join(id);
-        match self.about(&path) {
-            Ok(Some(about)) => Ok((path, about)),
-            Err(error) if error.kind() != ErrorKind::NotFound => Err(failed(&path, error)),
-            _ => Err(unknown()),
-        }
+        Ok(self.manual().join(id))
+    }
+}
+
+/// Why the zip `id` at `path` could not be opened.
+fn unopened(id: &str, path: &Path, error: io::Error) -> Error {
+    match error.kind() {
+        ErrorKind::NotFound => Error::UnknownBackup(id.to_string()),
+        _ => failed(path, error),
+    }
+}
+
+/// What was read of the zip `id` at `path`, if that is a backup of the server.
+fn ours(id: &str, path: &Path, about: io::Result<Option<About>>) -> Result<About> {
+    match about {
+        Ok(Some(about)) => Ok(about),
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(failed(path, error)),
+        _ => Err(Error::UnknownBackup(id.to_string())),
     }
 }
 
@@ -349,7 +418,14 @@ pub fn export(contents: &mut dyn Contents, to: &Path, p: &Progress) -> Result<()
         let put = packing.finish(Vec::new())?;
         read_back(&part, &put, Vec::new(), &meter, p.cancel)?;
         meter.finish();
-        persist(part, to).map_err(|error| unwritten(to, error))?;
+        // Asked before every try, also while another program has the old one open.
+        let go_on = || {
+            if p.cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            Ok(())
+        };
+        persist_if(part, to, go_on).map_err(|error| unwritten(to, error))??;
         settle(to);
         Ok(())
     })
@@ -369,9 +445,15 @@ fn pack_server(
     let mut packing = Packing::new(&part, p.cancel);
     let mut buffer = vec![0; CHUNK];
     let (mut dirs, mut links) = (BTreeSet::new(), BTreeSet::new());
+    // Whether a world had no file the last time it was looked through.
+    let mut world_lost = false;
     let still_gone = gather(root, &[String::new()], |mut walked| {
         dirs.extend(walked.dirs);
         links.extend(walked.links);
+        world_lost = !worlds.folders.iter().all(|world| {
+            let mut files = walked.files.iter();
+            files.any(|(path, _)| is_below(path, world))
+        });
         walked
             .files
             .retain(|(path, _)| !packing.put.contains_key(path) && !left.names.contains(path));
@@ -382,8 +464,10 @@ fn pack_server(
         let mut gone = Vec::new();
         for (path, _) in walked.files {
             let at = world::path_of(root, &path);
-            // A log of the server, not a file of a world that only looks like one.
-            let appended = at
+            // A log of the server, which it appends to while it runs.
+            let is_log = path.split_once('/').is_some_and(|(folder, name)| {
+                folder.eq_ignore_ascii_case("logs") && !name.contains('/')
+            }) && at
                 .extension()
                 .is_some_and(|ending| ending.eq_ignore_ascii_case("log"))
                 && !worlds.folders.iter().any(|world| is_below(&path, world));
@@ -391,7 +475,7 @@ fn pack_server(
                 &path,
                 &at,
                 || {},
-                || packing.take_in(&path, &at, appended, &mut buffer, &meter),
+                || packing.take_in(&path, &at, is_log, &mut buffer, &meter),
             );
             match taken {
                 Ok(Some(())) => {}
@@ -411,12 +495,15 @@ fn pack_server(
     if let Some(world) = worlds.folders.iter().find(linked) {
         return Err(Error::WorldIsLink(world.clone()));
     }
+    // Putting it back would leave nothing in place of the world there is.
+    if world_lost {
+        return Err(Error::NoWorld);
+    }
     for path in &dirs {
         packing.check()?;
         packing.dir(path)?;
     }
     about.worlds = worlds.folders.clone();
-    about.worlds.retain(|world| dirs.contains(world));
     about.bytes = packing.put.values().flatten().sum();
     about.left_out = left.names.into_iter().collect();
     let comment = about.to_comment().ok_or_else(|| {
@@ -432,7 +519,7 @@ fn pack_server(
         .metadata()
         .map_err(|error| failed(part.path(), error))?
         .len();
-    let id = publish(part, folder, from_millis(about.at))?;
+    let id = publish(part, folder, from_millis(about.at), p.cancel)?;
     let left_out = about.left_out.clone();
     Ok(FullMade {
         info: about.info(id, on_disk),
@@ -485,6 +572,7 @@ fn part_in(folder: &Path, prefix: &str) -> Result<NamedTempFile> {
         .and_then(|folder| {
             tempfile::Builder::new()
                 .prefix(prefix)
+                .rand_bytes(RANDOM)
                 .suffix(PART)
                 .tempfile_in(folder)
         })
@@ -492,8 +580,13 @@ fn part_in(folder: &Path, prefix: &str) -> Result<NamedTempFile> {
 }
 
 /// Gives a whole backup its name, which is the time on the clock of the PC, with
-/// a number if that is taken. Returns the name.
-fn publish(mut part: NamedTempFile, folder: &Path, at: SystemTime) -> Result<String> {
+/// a number if that is taken. Returns the name. Not once the user has stopped it.
+fn publish(
+    mut part: NamedTempFile,
+    folder: &Path,
+    at: SystemTime,
+    cancel: &CancellationToken,
+) -> Result<String> {
     let t = WindowsClock.local(at);
     let stamp = format!(
         "{:04}-{:02}-{:02} {:02}.{:02}.{:02}",
@@ -501,6 +594,9 @@ fn publish(mut part: NamedTempFile, folder: &Path, at: SystemTime) -> Result<Str
     );
     let mut number = 1u32;
     loop {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         let id = match number {
             1 => format!("{stamp}.zip"),
             _ => format!("{stamp} ({number}).zip"),
@@ -641,12 +737,13 @@ impl<'a> Packing<'a> {
     }
 
     /// Takes the file at `at` in once. `None` if it changed meanwhile, and then
-    /// nothing of it is in the zip.
+    /// nothing of it is in the zip. A log that only grew counts as unchanged, and
+    /// is taken as far as it went.
     fn take_in(
         &mut self,
         path: &str,
         at: &Path,
-        appended: bool,
+        is_log: bool,
         buffer: &mut [u8],
         meter: &Meter,
     ) -> Result<Option<()>, Untaken> {
@@ -675,7 +772,15 @@ impl<'a> Packing<'a> {
                 meter.add(length as u64);
                 left -= length as u64;
             }
-            Ok(appended || stamp_of(&file).map_err(Untaken::Unread)? == before)
+            let after = stamp_of(&file).map_err(Untaken::Unread)?;
+            if !is_log {
+                return Ok(after == before);
+            }
+            let grew = after.file.is_some_and(|(now, _)| now > size);
+            // Another file can have its name by now, as when a log is rotated, and
+            // that leaves the one that is open as it was.
+            let named = open(at).and_then(|file| stamp_of(&file));
+            Ok((after == before || grew) && named.map_err(Untaken::Unread)?.id == before.id)
         };
         match copy(self) {
             Ok(true) => {
@@ -867,12 +972,12 @@ impl Contents for ZipContents {
 }
 
 /// The comment at the end of a zip and where it begins, without reading the rest.
-fn comment_of(file: &mut File) -> io::Result<Option<(u64, Vec<u8>)>> {
+fn comment_of(mut file: &File) -> io::Result<Option<(u64, Vec<u8>)>> {
     let length = file.seek(SeekFrom::End(0))?;
     let wanted = length.min((END + MAX_COMMENT) as u64);
     file.seek(SeekFrom::Start(length - wanted))?;
     let mut tail = Vec::new();
-    file.take(wanted).read_to_end(&mut tail)?;
+    Read::take(file, wanted).read_to_end(&mut tail)?;
     // The one whose comment ends where the file does.
     let ends_here = |at: &usize| {
         let said = u16::from_le_bytes([tail[at + END - 2], tail[at + END - 1]]);
@@ -903,9 +1008,13 @@ fn is_zip(name: &str) -> bool {
         .is_some_and(|ending| ending.eq_ignore_ascii_case("zip"))
 }
 
-/// A zip that the app is writing, or was when it ended.
+/// A zip that the app is writing, or was when it ended: just the names it gives.
 fn is_unfinished(name: &str) -> bool {
-    name.starts_with(UNFINISHED) && name.ends_with(PART)
+    name.strip_prefix(UNFINISHED)
+        .and_then(|rest| rest.strip_suffix(PART))
+        .is_some_and(|random| {
+            random.len() == RANDOM && random.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
 }
 
 /// The time as Windows counts it: 100 ns since 1601.

@@ -388,7 +388,11 @@ impl Home {
     /// backups nothing is removed.
     pub fn sweep(&self) -> Result<u64> {
         let _changing = self.change();
-        let mut freed = self.remove_unfinished_whole()?;
+        // The pieces are tidied whatever is wrong with the folder of the whole ones.
+        let mut freed = self.remove_unfinished_whole().unwrap_or_else(|_| {
+            tracing::warn!("cannot tidy the folder of the whole backups");
+            0
+        });
         let lists = self.lists()?;
         if lists.unreadable > 0 || !self.lists_dir().is_dir() {
             return Ok(freed);
