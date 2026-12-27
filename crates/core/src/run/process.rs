@@ -37,6 +37,8 @@ use crate::{Error, Result};
 /// From 1601, where Windows starts counting, to 1970, in its unit of 100 ns.
 const EPOCH: u64 = 116_444_736_000_000_000;
 const TICKS: u64 = 10_000_000;
+/// How long a process that may not be ended is given to turn out to be ending.
+const ENDING_WAIT: Duration = Duration::from_millis(500);
 
 /// An open process. Its number cannot go to another one meanwhile. Dropping this
 /// leaves the process alone.
@@ -185,8 +187,9 @@ impl Process {
             return Ok(true);
         }
         let error = io::Error::last_os_error();
-        // It may have ended just now.
-        if self.has_ended() {
+        // Windows refuses this for a process that is just ending, some time before
+        // it says that it has ended.
+        if self.wait(Some(ENDING_WAIT)) {
             Ok(false)
         } else {
             Err(error)
