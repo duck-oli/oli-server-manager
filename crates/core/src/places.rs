@@ -487,13 +487,19 @@ impl Paths {
 /// back what an end of the app cut off. Makes no folder.
 pub fn open(base: &Paths) -> Result<Paths> {
     let _turn = turn();
-    let before = Chosen::read(&base.app)?;
+    Ok(base.with(&settled(&base.app)?))
+}
+
+/// What the file says once what was cut off is settled, written down if that
+/// changed it.
+fn settled(app: &Path) -> Result<Chosen> {
+    let before = Chosen::read(app)?;
     let mut chosen = before.clone();
-    settle(&base.app, &mut chosen);
+    settle(app, &mut chosen);
     if chosen != before {
-        chosen.write(&base.app)?;
+        chosen.write(app)?;
     }
-    Ok(base.with(&chosen))
+    Ok(chosen)
 }
 
 /// Decides which folder is the whole one of a move that was cut off.
@@ -681,12 +687,7 @@ fn resolve(
 pub fn change(paths: &Paths, kind: Kind, parent: &Path) -> Result<()> {
     let _turn = turn();
     let app = &paths.app;
-    let mut chosen = Chosen::read(app)?;
-    let before = chosen.clone();
-    settle(app, &mut chosen);
-    if chosen != before {
-        chosen.write(app)?;
-    }
+    let mut chosen = settled(app)?;
     if let Some(moving) = &chosen.moving {
         return Err(Error::PlaceAway(moving.what));
     }
@@ -1382,6 +1383,11 @@ fn remove_with(base: &Paths, what: Removal, planned: impl FnOnce()) -> Result<bo
         // The state says which folders are the app's: it stays while a download does.
         if !downloads_gone && target.path == state {
             continue;
+        }
+        // Once both ends of a move are gone, nothing could tell where it was, and no
+        // installation would go through: one that is there is settled before it goes.
+        if what.downloads {
+            settled(app)?;
         }
         let record = target.path == logs || target.path == state;
         let gone = match target.owned {

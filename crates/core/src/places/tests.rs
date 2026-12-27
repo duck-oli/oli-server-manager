@@ -1228,4 +1228,120 @@ fn a_download_found_only_after_the_plan_was_made_keeps_the_records() {
     });
     assert!(!whole.unwrap());
     assert!(file_of(&home.base.app).is_file() && is_full(&to));
+    installed_again(&home, false).unwrap();
+}
+
+const DOWNLOADS: Removal = Removal {
+    downloads: true,
+    records: false,
+};
+
+/// Whether an installation goes through that names every place, as a first one
+/// does: the ones in use, or others.
+fn installed_again(home: &Home, others: bool) -> Result<()> {
+    let mut wanted = home.spots();
+    if others {
+        wanted.servers = home.place("new servers");
+        wanted.java = home.place("new java");
+        wanted.cache = home.place("new cache");
+    }
+    take(&home.base, &wanted)?;
+    home.paths().present()
+}
+
+fn open_move(home: &Home) -> bool {
+    Chosen::read(&home.base.app).unwrap().moving.is_some()
+}
+
+/// A rename that was not begun, and one that was done and not written down.
+#[test]
+fn a_removal_leaves_no_move_of_which_it_took_an_end() {
+    for done in [false, true] {
+        for others in [false, true] {
+            let home = Home::new();
+            let (a, to, aside) = out_of_sight(&home);
+            let at = if done { to } else { a.join(JAVA_FOLDER) };
+            std::fs::rename(&aside, at).unwrap();
+            assert!(remove(&home.base, DOWNLOADS).unwrap());
+            assert!(file_of(&home.base.app).is_file());
+            assert!(!open_move(&home), "{done}");
+            installed_again(&home, others).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_source_that_is_back_only_after_the_plan_leaves_no_open_move() {
+    for others in [false, true] {
+        let home = Home::new();
+        let (a, _, aside) = out_of_sight(&home);
+        let all = Removal {
+            downloads: true,
+            records: true,
+        };
+        let source = a.join(JAVA_FOLDER);
+        let whole = remove_with(&home.base, all, || {
+            std::fs::rename(&aside, &source).unwrap();
+        });
+        // It was not found when what goes was decided, so the records stay.
+        assert!(!whole.unwrap());
+        assert!(!source.exists() && !open_move(&home));
+        installed_again(&home, others).unwrap();
+    }
+}
+
+#[test]
+fn a_move_of_which_no_end_was_taken_stays_until_it_is_found() {
+    let home = Home::new();
+    let (_, to, aside) = out_of_sight(&home);
+    let before = std::fs::read(file_of(&home.base.app)).unwrap();
+    assert!(!remove(&home.base, DOWNLOADS).unwrap());
+    assert_eq!(std::fs::read(file_of(&home.base.app)).unwrap(), before);
+    let result = installed_again(&home, false);
+    assert!(matches!(result, Err(Error::PlaceAway(_))), "{result:?}");
+    // Connected again, it goes through.
+    std::fs::rename(&aside, &to).unwrap();
+    installed_again(&home, false).unwrap();
+}
+
+#[test]
+fn after_a_removal_over_a_copy_that_was_cut_off_an_installation_goes_through() {
+    for others in [false, true] {
+        let home = Home::new();
+        let (a, to, aside) = out_of_sight(&home);
+        let source = a.join(JAVA_FOLDER);
+        std::fs::rename(&aside, &source).unwrap();
+        let target = new_root(&to, true).unwrap();
+        std::fs::write(target.path.join("half"), "").unwrap();
+        let mut chosen = Chosen::read(&home.base.app).unwrap();
+        let moving = chosen.moving.as_mut().unwrap();
+        (moving.target, moving.copy) = (target, true);
+        home.note(&chosen);
+        assert!(remove(&home.base, DOWNLOADS).unwrap());
+        assert!(!source.exists() && !to.exists());
+        installed_again(&home, others).unwrap();
+    }
+}
+
+/// Java or the cache has a file that another program lets no one delete.
+#[test]
+fn after_a_removal_past_a_held_file_an_installation_goes_through() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    for (done, java_held) in [(false, true), (false, false), (true, true), (true, false)] {
+        let home = Home::new();
+        home.fill(&home.base.cache);
+        let (a, to, aside) = out_of_sight(&home);
+        let java = if done { to } else { a.join(JAVA_FOLDER) };
+        std::fs::rename(&aside, &java).unwrap();
+        let of = if java_held { &java } else { &home.base.cache };
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(of.join("mojang-25-jre/bin/java.exe"))
+            .unwrap();
+        assert!(!remove(&home.base, DOWNLOADS).unwrap());
+        installed_again(&home, false).unwrap();
+        drop(held);
+        installed_again(&home, true).unwrap();
+    }
 }
