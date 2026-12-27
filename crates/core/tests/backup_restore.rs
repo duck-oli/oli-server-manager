@@ -656,6 +656,66 @@ async fn a_file_held_by_another_program_puts_all_back() {
 }
 
 #[tokio::test]
+async fn a_region_written_late_survives() {
+    // After what is there was backed up, and when the first world is exchanged
+    // already.
+    for (late, nth) in [(Step::Copied, 1), (Step::Swapping, 2)] {
+        let world = World::new();
+        let dir = world.add("a");
+        write(&dir, "world/level.dat", b"level");
+        write(&dir, "world_nether/level.dat", b"nether");
+        let backup = world.auto("a").await;
+        write(&dir, "world/level.dat", b"played on");
+        write(&dir, "world_nether/level.dat", b"played on there");
+        let before = all_in(&dir);
+
+        let (folder, mut seen) = (dir.clone(), 0);
+        world.on_step(move |step| {
+            seen += usize::from(step == late);
+            if step == late && seen == nth {
+                write(&folder, "world_nether/region/r.0.0.mca", b"late");
+            }
+        });
+        let failed = world
+            .backups()
+            .restore("a", Tab::Auto, &backup.id, What::World)
+            .await;
+        assert!(
+            matches!(failed, Err(Error::ChangedOnDisk(_))),
+            "{late:?}: {failed:?}"
+        );
+        let region = fs::read(dir.join("world_nether/region/r.0.0.mca"));
+        assert_eq!(region.unwrap(), b"late", "{late:?}");
+        // All else is as before, also the world that was exchanged already.
+        let now = without(&all_in(&dir), &["world_nether/region"]);
+        assert_same(&now, &before);
+        assert!(!world.place.record("a").exists());
+    }
+}
+
+#[tokio::test]
+async fn a_folder_of_the_user_in_a_world_is_world() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    let backup = world.auto("a").await;
+    write(&dir, "world/.mcsm-data/own.db", b"theirs");
+    // The game's lock says nothing of the world, and may go with it.
+    write(&dir, "world/session.lock", b"");
+
+    world
+        .backups()
+        .restore("a", Tab::Auto, &backup.id, What::World)
+        .await
+        .unwrap();
+
+    assert!(!dir.join("world/.mcsm-data").exists());
+    let listed = world.listed("a", Tab::Auto).await;
+    let own = world.held("a", Tab::Auto, &listed[0].id, "world/.mcsm-data/own.db");
+    assert_eq!(own.as_deref(), Some(&b"theirs"[..]));
+}
+
+#[tokio::test]
 async fn a_running_server_is_stopped_first_and_stays_off() {
     let world = World::new();
     let dir = world.add_fake("a", "--world --stop-when may-end");

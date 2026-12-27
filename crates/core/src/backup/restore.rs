@@ -11,21 +11,23 @@
 //! Nothing but renaming happens between the two, so each thing is either where it
 //! was or where it is to be, and never half of it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::auto::from_ticks;
 use super::live::POLL;
 use super::moment::{Moment, reached};
 use super::place::Home;
 use super::service::{Backups, Job, Stage, Step, Tab};
-use super::world::{is_below, path_of, resolved, walk};
+use super::world::{LOCK_FILE, Seen, Walked, is_below, path_of, resolved, walk};
 use super::{Auto, Cause, Contents, Entry, EntryKind};
 use crate::catalog::Catalog;
 use crate::config::{level_name, load, world_path};
@@ -242,14 +244,14 @@ pub(super) fn restore(
         refuse_running(this, server)?;
         let root = resolved(&server.dir)?;
         let asked = Asked { tab, backup, what };
-        let record = prepared(this, job, &home, server, &root, &asked).and_then(|record| {
+        let record = prepared(this, job, &home, server, &root, &asked).and_then(|prepared| {
             reached(Moment::Unrecorded);
             job.check()?;
-            write_record(&file, &record)?;
-            Ok(record)
+            write_record(&file, &prepared.0)?;
+            Ok(prepared)
         });
-        let record = match record {
-            Ok(record) => record,
+        let (record, held) = match record {
+            Ok(prepared) => prepared,
             Err(error) => {
                 // Nothing of the server was touched.
                 discard(&root, limit);
@@ -260,7 +262,7 @@ pub(super) fn restore(
 
         // From here on it goes to its end or back, whoever asks for it to stop.
         job.stage(Stage::Swapping);
-        let Err(error) = exchange(this, &root, &record) else {
+        let Err(error) = exchange(this, &root, &record, &held) else {
             job.stage(Stage::Tidying);
             return finish(&root, &file, record, limit).map_err(|error| {
                 tracing::warn!(server = %id, kind = error.kind(), "cannot note that all is put back");
@@ -432,9 +434,69 @@ enum Kept {
     All,
 }
 
-/// Unpacks the backup, backs up what is there and tells what is to be exchanged.
-/// Nothing of the server is changed, but `.mcsm-restore`, which was not there, is
-/// there then, also when this fails.
+/// What the backup that was just made holds of the folder, by its place: of a file
+/// its size and when it was written, of a folder nothing.
+type Held = HashMap<String, Option<(u64, SystemTime)>>;
+
+fn held_in(contents: &dyn Contents) -> Held {
+    let held = contents.entries().iter().map(|entry| {
+        let file = match entry.kind {
+            EntryKind::File { size, modified } => Some((size, modified)),
+            EntryKind::Dir => None,
+        };
+        (entry.path.clone(), file)
+    });
+    held.collect()
+}
+
+/// Fails unless all that is at the place `at`, which is about to go, is what the
+/// backup holds of it: nothing new, nothing gone, and every file of the size and
+/// the time it has there. Only the lock of the game, which says nothing, may go
+/// without being in it.
+fn unchanged(root: &Path, at: &str, held: &Held) -> Result<()> {
+    let changed = |at: &str| Error::ChangedOnDisk(path_of(root, at));
+    let place = path_of(root, at);
+    let found = std::fs::symlink_metadata(&place).map_err(|error| failed(&place, error))?;
+    let walked = if found.is_dir() && !is_link(&found) {
+        walk(root, &[at.to_string()])?
+    } else if last(at).eq_ignore_ascii_case(LOCK_FILE) {
+        return Ok(());
+    } else {
+        let seen = Seen {
+            size: found.len(),
+            modified: found.last_write_time(),
+        };
+        Walked {
+            files: vec![(at.to_string(), seen)],
+            ..Walked::default()
+        }
+    };
+    // A link was not there when it was told what is exchanged.
+    if let Some(other) = walked.links.first().or(walked.gone.first()) {
+        return Err(changed(other));
+    }
+    for (path, seen) in &walked.files {
+        let kept = held.get(path).copied().flatten();
+        // A folder can have a file as it was before: then the file itself is asked.
+        let asked = || std::fs::metadata(path_of(root, path)).ok();
+        let asked = || asked().and_then(|now| Some((now.len(), now.modified().ok()?)));
+        if kept != Some((seen.size, from_ticks(seen.modified))) && kept != asked() {
+            return Err(changed(path));
+        }
+    }
+    if let Some(folder) = walked.dirs.iter().find(|dir| held.get(*dir) != Some(&None)) {
+        return Err(changed(folder));
+    }
+    let kept = held.keys().filter(|path| is_below(path, at)).count();
+    if kept != walked.files.len() + walked.dirs.len() {
+        return Err(changed(at));
+    }
+    Ok(())
+}
+
+/// Unpacks the backup, backs up what is there and tells what is to be exchanged,
+/// and what the backup of what is there holds. Nothing of the server is changed,
+/// but `.mcsm-restore`, which was not there, is there then, also when this fails.
 fn prepared(
     this: &Backups,
     job: &Job,
@@ -442,7 +504,7 @@ fn prepared(
     server: &Server,
     root: &Path,
     asked: &Asked,
-) -> Result<Record> {
+) -> Result<(Record, Held)> {
     let id = &server.config.id;
     let scratch = root.join(RESTORE_DIR);
     let new = scratch.join(NEW);
@@ -462,44 +524,51 @@ fn prepared(
         check_config(config, &server.dir, &new)?;
     }
 
-    let (kept, going) = match asked.what {
+    let whole = || {
+        let made = this.whole_now(job, id, Cause::BeforeRestore, "")?;
+        Ok((Kept::All, held_in(&*home.full_contents(&made.info.id)?)))
+    };
+    let (kept, held, going) = match asked.what {
         What::Whole => {
-            this.whole_now(job, id, Cause::BeforeRestore, "")?;
-            (Kept::All, Vec::new())
+            let (kept, held) = whole()?;
+            (kept, held, Vec::new())
         }
         What::World => {
             let now = this.worlds_of(server)?.folders;
-            let kept = if now.is_empty() {
-                Kept::Nothing
+            let (kept, held) = if now.is_empty() {
+                (Kept::Nothing, Held::new())
             } else {
                 match this.auto_now(job, id, Cause::BeforeRestore) {
                     Ok(Auto::Made(made)) => {
-                        Kept::Worlds(home.auto_contents(&made.id)?.worlds().to_vec())
+                        let contents = home.auto_contents(&made.id)?;
+                        (Kept::Worlds(contents.worlds().to_vec()), held_in(&*contents))
                     }
                     Ok(Auto::Nobody) => return Err(Error::NoWorld),
                     // The world that the settings name is gone or empty, and the
                     // others are still not to be lost.
-                    Err(Error::NoWorld) => {
-                        this.whole_now(job, id, Cause::BeforeRestore, "")?;
-                        Kept::All
-                    }
+                    Err(Error::NoWorld) => whole()?,
                     Err(error) => return Err(error),
                 }
             };
-            (kept, now)
+            (kept, held, now)
         }
     };
     let units = plan(root, &new, asked.what, &coming, &going, &kept)?;
+    // What goes is deleted in the end: all of it has to be in that backup as it is.
+    for unit in units.iter().filter(|unit| unit.was_there) {
+        unchanged(root, &unit.at, &held)?;
+    }
     let files = match asked.what {
         What::World => level_named(server, root, &coming.level_name)?,
         What::Whole => merged(server, root, coming.config.as_ref())?,
     };
-    Ok(Record {
+    let record = Record {
         schema: SCHEMA,
         done: false,
         units,
         files: files.into_iter().collect(),
-    })
+    };
+    Ok((record, held))
 }
 
 /// Makes a folder that is not there yet.
@@ -1040,9 +1109,9 @@ fn moved(from: &Path, to: &Path, limit: Duration) -> Result<()> {
 }
 
 /// Moves what is there aside and what was unpacked into its place, name by name,
-/// and writes the files that are written anew. What it leaves when it fails is for
-/// `take_back`.
-fn exchange(this: &Backups, root: &Path, record: &Record) -> Result<()> {
+/// and writes the files that are written anew. Nothing goes that is not as `held`
+/// has it. What it leaves when it fails is for `take_back`.
+fn exchange(this: &Backups, root: &Path, record: &Record, held: &Held) -> Result<()> {
     let limit = this.options.held_limit;
     let scratch = root.join(RESTORE_DIR);
     let (old, new) = (scratch.join(OLD), scratch.join(NEW));
@@ -1054,6 +1123,8 @@ fn exchange(this: &Backups, root: &Path, record: &Record) -> Result<()> {
             let aside = path_of(&old, &unit.at);
             let folder = aside.parent().unwrap_or(&old);
             std::fs::create_dir_all(folder).map_err(|error| unwritten(folder, error))?;
+            // Once more, now that it goes: something may have been written since.
+            unchanged(root, &unit.at, held)?;
             reached(Moment::Moving);
             moved(&place, &aside, limit)?;
             reached(Moment::Moved);

@@ -241,12 +241,14 @@ fn session_locks_and_our_own_leftovers_stay_out() {
     let world = World::at(dir.path());
     world.write("world/level.dat", b"level");
     world.write("plugins/a.yml", b"a");
+    // Deeper than right in the server folder such a name is the user's own.
+    world.write("plugins/.mcsm-import-1a/b.jar", b"theirs");
+    world.write("world/.mcsm-half", b"theirs");
     let expected = all_in(&world.server.dir);
     world.write("world/session.lock", b"x");
     world.write("SESSION.LOCK", b"x");
     world.write(".mcsm-restore/new/level.dat", b"half");
-    world.write("plugins/.mcsm-import-1a/b.jar", b"half");
-    world.write("world/.mcsm-half", b"half");
+    world.write(".mcsm-import-1a/b.jar", b"half");
 
     let home = world.home();
     let made = whole(&world, &home, "", day(0));
