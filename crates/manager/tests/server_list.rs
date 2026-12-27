@@ -152,12 +152,7 @@ fn a_layout_follows_changes_to_the_server_list(cx: &mut TestAppContext) {
         .with_server("b", "둘");
     let run = launch(cx, backend);
 
-    run.change(
-        cx,
-        LayoutChange::NewGroup {
-            server: "b".to_string(),
-        },
-    );
+    run.change(cx, LayoutChange::new_group("b"));
     cx.run_until_parked();
 
     // A newly added server appears at the end.
@@ -192,4 +187,67 @@ fn the_many_demo_has_thirty_servers_and_three_folders(cx: &mut TestAppContext) {
             .count()
     });
     assert_eq!(groups, 3);
+}
+
+#[gpui_kit::test]
+fn a_folder_made_and_renamed_while_held_keeps_its_new_name(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new()
+        .with_server("a", "하나")
+        .with_server("b", "둘")
+        .with_server("c", "셋");
+    let run = launch(cx, backend);
+
+    run.backend.hold_layout_saves();
+    run.change(cx, LayoutChange::new_group("a"));
+    // Let the first save start and block in the backend.
+    cx.run_until_parked();
+    let gid = match &cx.read(|cx| run.model.read(cx).layout().items.clone())[0] {
+        Item::Group(g) => g.id.clone(),
+        other => panic!("expected group, got {other:?}"),
+    };
+    run.change(
+        cx,
+        LayoutChange::Rename {
+            group: gid.clone(),
+            name: "생존".to_string(),
+        },
+    );
+    let shown = cx.read(|cx| run.model.read(cx).layout().items.clone());
+    let Item::Group(g) = &shown[0] else {
+        panic!("expected group, got {shown:?}");
+    };
+    assert_eq!(g.id, gid);
+    assert_eq!(g.name, "생존");
+
+    // Also when a folder is made by moving one server onto another, then renamed while held.
+    run.change(cx, LayoutChange::move_into("b", "c"));
+    let gid2 = match &cx.read(|cx| run.model.read(cx).layout().items.clone())[1] {
+        Item::Group(g) => g.id.clone(),
+        other => panic!("expected group, got {other:?}"),
+    };
+    run.change(
+        cx,
+        LayoutChange::Rename {
+            group: gid2.clone(),
+            name: "모드".to_string(),
+        },
+    );
+
+    for _ in 0..4 {
+        run.backend.release_next_layout_save();
+        cx.run_until_parked();
+    }
+
+    let final_items = cx.read(|cx| run.model.read(cx).layout().items.clone());
+    let Item::Group(g1) = &final_items[0] else {
+        panic!("expected group, got {final_items:?}");
+    };
+    assert_eq!(g1.id, gid);
+    assert_eq!(g1.name, "생존");
+    let Item::Group(g2) = &final_items[1] else {
+        panic!("expected group, got {final_items:?}");
+    };
+    assert_eq!(g2.id, gid2);
+    assert_eq!(g2.name, "모드");
+    assert_eq!(run.backend.layout_now().items, final_items);
 }

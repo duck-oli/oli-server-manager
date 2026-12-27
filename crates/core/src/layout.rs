@@ -42,18 +42,51 @@ pub struct Layout {
 pub enum Spot {
     Before(String),
     After(String),
-    Into(String),
+    /// Moves into `target` (a folder or a top-level server). `group_id` is used
+    /// only when dropping onto a top-level server creates a new folder.
+    Into {
+        target: String,
+        group_id: String,
+    },
     First,
     Last,
+}
+
+impl Spot {
+    /// Drops into `target`, with a fresh id for the folder if one is made.
+    pub fn into(target: impl Into<String>) -> Spot {
+        Spot::Into {
+            target: target.into(),
+            group_id: new_group_id(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LayoutChange {
     Move { id: String, to: Spot },
-    NewGroup { server: String },
+    NewGroup { server: String, id: String },
     Rename { group: String, name: String },
     Open { group: String, open: bool },
     Ungroup { group: String },
+}
+
+impl LayoutChange {
+    /// Puts `server` into a new folder with a fresh id.
+    pub fn new_group(server: impl Into<String>) -> LayoutChange {
+        LayoutChange::NewGroup {
+            server: server.into(),
+            id: new_group_id(),
+        }
+    }
+
+    /// Moves `id` into `target`, with a fresh id if a new folder is made.
+    pub fn move_into(id: impl Into<String>, target: impl Into<String>) -> LayoutChange {
+        LayoutChange::Move {
+            id: id.into(),
+            to: Spot::into(target),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,12 +180,18 @@ impl Layout {
                     Loc::TopGroup(src_idx) => self.move_group(id, src_idx, to),
                 }
             }
-            LayoutChange::NewGroup { server } => {
+            LayoutChange::NewGroup { server, id } => {
+                if id.trim().is_empty()
+                    || id.chars().any(char::is_control)
+                    || self.locate(id).is_some()
+                {
+                    return false;
+                }
                 let Some(loc) = self.locate(server) else {
                     return false;
                 };
                 let made = Item::Group(Group {
-                    id: new_group_id(),
+                    id: id.clone(),
                     name: NEW_GROUP_NAME.to_string(),
                     open: true,
                     servers: vec![server.clone()],
@@ -253,7 +292,7 @@ impl Layout {
     }
 
     fn move_server(&mut self, id: &str, src: Loc, to: &Spot) -> bool {
-        if let Spot::Before(target) | Spot::After(target) | Spot::Into(target) = to
+        if let Spot::Before(target) | Spot::After(target) | Spot::Into { target, .. } = to
             && (target == id || self.locate(target).is_none())
         {
             return false;
@@ -295,7 +334,7 @@ impl Layout {
                     }
                 }
             }
-            Spot::Into(target) => {
+            Spot::Into { target, group_id } => {
                 let Some(loc) = self.locate(target) else {
                     self.items = before;
                     return false;
@@ -307,8 +346,16 @@ impl Layout {
                         }
                     }
                     Loc::TopServer(ti) => {
+                        if group_id.trim().is_empty()
+                            || group_id.chars().any(char::is_control)
+                            || group_id == id
+                            || self.locate(group_id).is_some()
+                        {
+                            self.items = before;
+                            return false;
+                        }
                         self.items[ti] = Item::Group(Group {
-                            id: new_group_id(),
+                            id: group_id.clone(),
                             name: NEW_GROUP_NAME.to_string(),
                             open: true,
                             servers: vec![target.clone(), moved],
@@ -348,7 +395,7 @@ impl Layout {
                 };
                 Some((ti, matches!(to, Spot::After(_))))
             }
-            Spot::Into(target) => {
+            Spot::Into { target, .. } => {
                 if target == id {
                     return false;
                 }
@@ -541,25 +588,31 @@ mod tests {
         let mut layout = Layout {
             items: vec![server("a"), server("b"), server("c")],
         };
-        assert!(layout.apply(&LayoutChange::Move {
-            id: "a".to_string(),
-            to: Spot::Into("b".to_string()),
-        }));
+        let change = LayoutChange::move_into("a", "b");
+        let LayoutChange::Move {
+            to: Spot::Into {
+                group_id: expected_id,
+                ..
+            },
+            ..
+        } = &change
+        else {
+            unreachable!()
+        };
+        assert!(layout.apply(&change));
         assert_eq!(layout.items.len(), 2);
         let Item::Group(made) = &layout.items[0] else {
             panic!("expected a group at b's place: {:?}", layout.items);
         };
         assert!(made.id.starts_with("group-"), "{}", made.id);
+        assert_eq!(made.id, *expected_id);
         assert_eq!(made.name, "새 폴더");
         assert!(made.open);
         assert_eq!(made.servers, ids(&["b", "a"]));
         assert_eq!(layout.items[1], server("c"));
 
         // Moving into a server already in a group places it behind that server.
-        assert!(layout.apply(&LayoutChange::Move {
-            id: "c".to_string(),
-            to: Spot::Into("b".to_string()),
-        }));
+        assert!(layout.apply(&LayoutChange::move_into("c", "b")));
         let Item::Group(made) = &layout.items[0] else {
             panic!("{:?}", layout.items);
         };
@@ -567,10 +620,7 @@ mod tests {
 
         // Moving a server into a group appends it to the end of that group.
         let gid = made.id.clone();
-        assert!(layout.apply(&LayoutChange::Move {
-            id: "b".to_string(),
-            to: Spot::Into(gid),
-        }));
+        assert!(layout.apply(&LayoutChange::move_into("b", gid)));
         let Item::Group(made) = &layout.items[0] else {
             panic!("{:?}", layout.items);
         };
@@ -606,10 +656,7 @@ mod tests {
             ],
         };
         // Moving g1 Into g2 lands behind g2.
-        assert!(layout.apply(&LayoutChange::Move {
-            id: "g1".to_string(),
-            to: Spot::Into("g2".to_string()),
-        }));
+        assert!(layout.apply(&LayoutChange::move_into("g1", "g2")));
         assert_eq!(
             layout.items,
             vec![
@@ -634,10 +681,7 @@ mod tests {
         );
 
         // Moving g1 Into a server inside g2 lands behind g2.
-        assert!(layout.apply(&LayoutChange::Move {
-            id: "g1".to_string(),
-            to: Spot::Into("b".to_string()),
-        }));
+        assert!(layout.apply(&LayoutChange::move_into("g1", "b")));
         assert_eq!(
             layout.items,
             vec![
@@ -648,10 +692,7 @@ mod tests {
         );
 
         // Moving g2 Into a loose server lands behind that server.
-        assert!(layout.apply(&LayoutChange::Move {
-            id: "g2".to_string(),
-            to: Spot::Into("d".to_string()),
-        }));
+        assert!(layout.apply(&LayoutChange::move_into("g2", "d")));
         assert_eq!(
             layout.items,
             vec![
@@ -677,10 +718,7 @@ mod tests {
                 id: "a".to_string(),
                 to: Spot::After("gone".to_string()),
             },
-            LayoutChange::Move {
-                id: "a".to_string(),
-                to: Spot::Into("gone".to_string()),
-            },
+            LayoutChange::move_into("a", "gone"),
             LayoutChange::Move {
                 id: "gone".to_string(),
                 to: Spot::First,
@@ -693,22 +731,13 @@ mod tests {
                 id: "a".to_string(),
                 to: Spot::After("a".to_string()),
             },
-            LayoutChange::Move {
-                id: "a".to_string(),
-                to: Spot::Into("a".to_string()),
-            },
-            LayoutChange::Move {
-                id: "g1".to_string(),
-                to: Spot::Into("g1".to_string()),
-            },
+            LayoutChange::move_into("a", "a"),
+            LayoutChange::move_into("g1", "g1"),
             LayoutChange::Move {
                 id: "g1".to_string(),
                 to: Spot::Before("b".to_string()),
             },
-            LayoutChange::Move {
-                id: "g1".to_string(),
-                to: Spot::Into("c".to_string()),
-            },
+            LayoutChange::move_into("g1", "c"),
             // Already in that spot.
             LayoutChange::Move {
                 id: "a".to_string(),
@@ -718,14 +747,8 @@ mod tests {
                 id: "a".to_string(),
                 to: Spot::Before("g1".to_string()),
             },
-            LayoutChange::Move {
-                id: "c".to_string(),
-                to: Spot::Into("g1".to_string()),
-            },
-            LayoutChange::Move {
-                id: "c".to_string(),
-                to: Spot::Into("b".to_string()),
-            },
+            LayoutChange::move_into("c", "g1"),
+            LayoutChange::move_into("c", "b"),
         ] {
             assert!(!layout.apply(&change), "{change:?}");
             assert_eq!(layout, before, "{change:?}");
@@ -755,9 +778,7 @@ mod tests {
         let mut layout = Layout {
             items: vec![group("g1", "옛 폴더", true, &["a", "b"]), server("c")],
         };
-        assert!(layout.apply(&LayoutChange::NewGroup {
-            server: "a".to_string(),
-        }));
+        assert!(layout.apply(&LayoutChange::new_group("a")));
         assert_eq!(layout.items.len(), 3);
         assert_eq!(layout.items[0], group("g1", "옛 폴더", true, &["b"]));
         let Item::Group(made) = &layout.items[1] else {
@@ -773,9 +794,7 @@ mod tests {
         let mut solo = Layout {
             items: vec![group("g1", "혼자", false, &["a"]), server("b")],
         };
-        assert!(solo.apply(&LayoutChange::NewGroup {
-            server: "a".to_string(),
-        }));
+        assert!(solo.apply(&LayoutChange::new_group("a")));
         assert_eq!(solo.items.len(), 2);
         let Item::Group(made) = &solo.items[0] else {
             panic!("{:?}", solo.items);
@@ -787,17 +806,64 @@ mod tests {
     }
 
     #[test]
+    fn a_group_id_that_is_already_used_is_refused() {
+        let before = Layout {
+            items: vec![group("g1", "폴더", true, &["a"]), server("b"), server("c")],
+        };
+        let mut layout = before.clone();
+        for bad_id in ["", "   ", "g1", "a", "b", "c", "g\n1"] {
+            assert!(
+                !layout.apply(&LayoutChange::NewGroup {
+                    server: "b".to_string(),
+                    id: bad_id.to_string(),
+                }),
+                "NewGroup with {bad_id:?}"
+            );
+            assert_eq!(layout, before);
+
+            assert!(
+                !layout.apply(&LayoutChange::Move {
+                    id: "b".to_string(),
+                    to: Spot::Into {
+                        target: "c".to_string(),
+                        group_id: bad_id.to_string(),
+                    },
+                }),
+                "Move Into with {bad_id:?}"
+            );
+            assert_eq!(layout, before);
+        }
+        // Also when moving the sole member of g1 onto c with g1's own id.
+        assert!(!layout.apply(&LayoutChange::Move {
+            id: "a".to_string(),
+            to: Spot::Into {
+                target: "c".to_string(),
+                group_id: "g1".to_string(),
+            },
+        }));
+        assert_eq!(layout, before);
+
+        // Moving into an existing group ignores `group_id` even if it matches an existing id.
+        assert!(layout.apply(&LayoutChange::Move {
+            id: "b".to_string(),
+            to: Spot::Into {
+                target: "g1".to_string(),
+                group_id: "g1".to_string(),
+            },
+        }));
+        assert_eq!(
+            layout.items,
+            vec![group("g1", "폴더", true, &["a", "b"]), server("c")]
+        );
+    }
+
+    #[test]
     fn a_group_name_is_trimmed_and_checked() {
         let (_tmp, paths) = sandbox();
         let store = LayoutStore::open(&paths);
         let listed = ids(&["a"]);
         let made = store
-            .change(
-                &listed,
-                &LayoutChange::NewGroup {
-                    server: "a".to_string(),
-                },
-            )
+            .change(&listed, &LayoutChange::new_group("a"))
             .unwrap();
         let Item::Group(g) = &made.items[0] else {
             panic!("{made:?}");
