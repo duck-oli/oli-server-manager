@@ -399,6 +399,7 @@ fn an_end_after_the_switch_only_leaves_what_is_removed_later() {
         java: Some(Choice {
             parent: place.clone(),
             id: current.id,
+            name: Some(JAVA_FOLDER.to_string()),
         }),
         old: vec![Owned::read(&home.base.java).unwrap()],
         ..Chosen::default()
@@ -477,7 +478,11 @@ fn a_damaged_file_is_told_and_an_unknown_folder_in_it_never_removed() {
     let file = file_of(&home.base.app);
     let named = serde_json::json!({ "old": [mine] }).to_string();
     let relative = r#"{"java":"java"}"#.to_string();
-    for text in ["{".to_string(), String::new(), named, relative] {
+    // A name the app never gives one of its folders.
+    let id = Owned::read(&mine).unwrap().id;
+    let choice = serde_json::json!({ "parent": home.place("p"), "id": id, "name": "mine" });
+    let odd = serde_json::json!({ "java": choice }).to_string();
+    for text in ["{".to_string(), String::new(), named, relative, odd] {
         std::fs::write(&file, &text).unwrap();
         assert!(
             matches!(open(&home.base), Err(Error::PlacesDamaged)),
@@ -737,4 +742,305 @@ fn while_a_server_runs_nothing_is_moved_or_removed() {
     assert!(is_full(&home.base.java));
     // To leave all as it is, is always possible.
     check_removal(&home.base, Removal::default()).unwrap();
+}
+
+#[test]
+fn new_choices_are_named_java_and_cache() {
+    let home = Home::new();
+    let place = home.place("d");
+    home.fill(&home.base.java);
+    home.fill(&home.base.cache);
+    change(&home.base, Kind::Java, &place).unwrap();
+    change(&home.base, Kind::Cache, &place).unwrap();
+    let paths = home.paths();
+    assert_eq!(paths.java, place.join("java"));
+    assert_eq!(paths.cache, place.join("cache").join("cache"));
+    assert_eq!(paths.tmp, place.join("cache").join("tmp"));
+    assert_eq!(paths.buildtools, place.join("cache").join("buildtools"));
+    assert!(is_full(&paths.java) && is_full(&paths.cache));
+    paths.present().unwrap();
+}
+
+/// What 0.1.0 writes in `places.json`: the parent and the identity, no name.
+fn choice_of_old(parent: &Path, name: &str) -> serde_json::Value {
+    let owned = new_root(&parent.join(name), true).unwrap();
+    serde_json::json!({ "parent": parent, "id": owned.id })
+}
+
+fn write_old(home: &Home, places: &serde_json::Value) {
+    std::fs::create_dir_all(&home.base.state).unwrap();
+    std::fs::write(file_of(&home.base.app), places.to_string()).unwrap();
+}
+
+const OLD_JAVA: &str = "oli-server-manager-java";
+const OLD_CACHE: &str = "oli-server-manager-cache";
+
+#[test]
+fn what_0_1_0_chose_stays_where_it_is() {
+    let home = Home::new();
+    let (java, cache) = (home.place("j"), home.place("c"));
+    let places = serde_json::json!({
+        "java": choice_of_old(&java, OLD_JAVA),
+        "cache": choice_of_old(&cache, OLD_CACHE),
+    });
+    home.fill(&java.join(OLD_JAVA));
+    home.fill(&cache.join(OLD_CACHE).join("cache"));
+    write_old(&home, &places);
+    let written = std::fs::read(file_of(&home.base.app)).unwrap();
+
+    let paths = home.paths();
+    assert_eq!(paths.java, java.join(OLD_JAVA));
+    assert_eq!(paths.cache, cache.join(OLD_CACHE).join("cache"));
+    assert_eq!(paths.tmp, cache.join(OLD_CACHE).join("tmp"));
+    paths.present().unwrap();
+    for own in [java.join(OLD_JAVA), cache.join(OLD_CACHE)] {
+        assert!(paths.own.contains(&own), "{own:?}");
+    }
+    // Installed over, with the same places: nothing moves and nothing is written.
+    take(&home.base, &home.spots()).unwrap();
+    assert_eq!(std::fs::read(file_of(&home.base.app)).unwrap(), written);
+    assert!(is_full(&paths.java) && is_full(&paths.cache));
+    assert!(!java.join("java").exists() && !cache.join("cache").exists());
+
+    // A later move takes the long-named folder.
+    let other = home.place("other");
+    change(&paths, Kind::Java, &other).unwrap();
+    change(&paths, Kind::Cache, &other).unwrap();
+    let paths = home.paths();
+    assert_eq!(paths.java, other.join("java"));
+    assert_eq!(paths.cache, other.join("cache").join("cache"));
+    assert!(is_full(&paths.java) && is_full(&paths.cache));
+    assert!(!java.join(OLD_JAVA).exists() && !cache.join(OLD_CACHE).exists());
+}
+
+#[test]
+fn what_0_1_0_chose_is_removed_with_the_downloads() {
+    let home = Home::new();
+    let (java, cache) = (home.place("j"), home.place("c"));
+    let places = serde_json::json!({
+        "java": choice_of_old(&java, OLD_JAVA),
+        "cache": choice_of_old(&cache, OLD_CACHE),
+    });
+    home.fill(&java.join(OLD_JAVA));
+    write_old(&home, &places);
+    // Not ours, though named as ours would be now.
+    for folder in [java.join("java"), cache.join("cache")] {
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("mine"), "keep").unwrap();
+    }
+    let all = Removal {
+        downloads: true,
+        records: false,
+    };
+    assert!(remove(&home.base, all).unwrap());
+    assert!(!java.join(OLD_JAVA).exists() && !cache.join(OLD_CACHE).exists());
+    assert!(java.join("java/mine").is_file() && cache.join("cache/mine").is_file());
+}
+
+#[test]
+fn a_move_0_1_0_left_cut_off_is_finished_with_its_names() {
+    let home = Home::new();
+    let (from, to) = (home.place("from"), home.place("to"));
+    let cache = choice_of_old(&from, OLD_CACHE);
+    home.fill(&from.join(OLD_CACHE).join("cache"));
+    let source = Owned::read(&from.join(OLD_CACHE).join("cache")).unwrap();
+    let wrapper = new_root(&to.join(OLD_CACHE), true).unwrap();
+    let target = wrapper.path.join("cache");
+    std::fs::rename(&source.path, &target).unwrap();
+    let leaves = Owned::read(&from.join(OLD_CACHE)).unwrap();
+    write_old(
+        &home,
+        &serde_json::json!({
+            "cache": cache,
+            "moving": {
+                "what": "cache",
+                "to": to,
+                "source": source,
+                "target": { "path": target, "id": source.id },
+                "wrapper": wrapper,
+                "leaves": [leaves],
+                "copy": false,
+            },
+        }),
+    );
+    let paths = home.paths();
+    assert_eq!(paths.cache, target);
+    assert!(is_full(&paths.cache));
+    paths.present().unwrap();
+    assert!(paths.own.contains(&to.join(OLD_CACHE)));
+    clean(&paths);
+    assert!(!from.join(OLD_CACHE).exists());
+    assert_eq!(home.paths().cache, target);
+}
+
+#[test]
+fn folders_0_1_0_left_to_be_removed_are() {
+    let home = Home::new();
+    let (now, before) = (home.place("now"), home.place("before"));
+    let java = choice_of_old(&now, OLD_JAVA);
+    let old = new_root(&before.join(OLD_CACHE), true).unwrap();
+    home.fill(&old.path);
+    write_old(&home, &serde_json::json!({ "java": java, "old": [old] }));
+    let paths = home.paths();
+    assert_eq!(paths.java, now.join(OLD_JAVA));
+    assert!(paths.own.contains(&old.path));
+    clean(&paths);
+    assert!(!before.join(OLD_CACHE).exists());
+    assert!(now.join(OLD_JAVA).exists());
+}
+
+#[test]
+fn a_java_or_cache_of_someone_else_is_not_taken_over() {
+    for (kind, spot, name) in [
+        (Kind::Java, Spot::Java, "java"),
+        (Kind::Cache, Spot::Cache, "cache"),
+    ] {
+        let home = Home::new();
+        home.fill(&home.base.java);
+        home.fill(&home.base.cache);
+        let parent = home.place("theirs");
+        let theirs = parent.join(name);
+        std::fs::create_dir(&theirs).unwrap();
+        std::fs::write(theirs.join("mine"), "keep").unwrap();
+        let mut wanted = home.spots();
+        match kind {
+            Kind::Java => wanted.java.clone_from(&parent),
+            Kind::Cache => wanted.cache.clone_from(&parent),
+        }
+        let why = Refused::Taken(spot);
+        assert_eq!(refused(check(&home.base, &home.spots(), &wanted)), why);
+        assert_eq!(refused(change(&home.base, kind, &parent)), why);
+        assert_eq!(refused(take(&home.base, &wanted)), why);
+        // A file of that name is refused too.
+        std::fs::remove_dir_all(&theirs).unwrap();
+        std::fs::write(&theirs, "keep").unwrap();
+        assert_eq!(refused(change(&home.base, kind, &parent)), why);
+        assert_eq!(std::fs::read(&theirs).unwrap(), b"keep");
+        assert!(is_full(&home.base.java) && is_full(&home.base.cache));
+
+        // An empty one is used, as before.
+        std::fs::remove_file(&theirs).unwrap();
+        std::fs::create_dir(&theirs).unwrap();
+        change(&home.base, kind, &parent).unwrap();
+        home.paths().present().unwrap();
+    }
+}
+
+#[test]
+fn a_folder_the_user_happens_to_call_java_is_only_a_place_for_ours() {
+    let home = Home::new();
+    home.fill(&home.base.java);
+    let theirs = home.place("java");
+    std::fs::write(theirs.join("mine"), "keep").unwrap();
+    change(&home.base, Kind::Java, &theirs).unwrap();
+    let paths = home.paths();
+    assert_eq!(paths.java, theirs.join("java"));
+    assert!(is_full(&paths.java));
+    assert_eq!(std::fs::read(theirs.join("mine")).unwrap(), b"keep");
+    // Picking ours itself changes nothing, and the app's own one means the app's.
+    change(&paths, Kind::Java, &paths.java).unwrap();
+    assert_eq!(home.paths().java, theirs.join("java"));
+    change(&paths, Kind::Java, &home.base.java).unwrap();
+    assert_eq!(home.paths().java, home.base.java);
+    assert_eq!(std::fs::read(theirs.join("mine")).unwrap(), b"keep");
+}
+
+#[test]
+fn a_java_of_someone_else_where_ours_was_is_theirs() {
+    let home = Home::new();
+    let (first, second) = (home.place("first"), home.place("second"));
+    change(&home.base, Kind::Java, &first).unwrap();
+    let ours = first.join("java");
+    // Ours is taken away and another of the same name is there.
+    std::fs::rename(&ours, first.join("kept")).unwrap();
+    std::fs::create_dir(&ours).unwrap();
+    std::fs::write(ours.join("mine"), "keep").unwrap();
+    change(&home.base, Kind::Java, &second).unwrap();
+    let paths = home.paths();
+    clean(&paths);
+    assert_eq!(std::fs::read(ours.join("mine")).unwrap(), b"keep");
+    assert!(!paths.own.contains(&ours), "{:?}", paths.own);
+    let all = Removal {
+        downloads: true,
+        records: true,
+    };
+    let _ = remove(&home.base, all).unwrap();
+    assert_eq!(std::fs::read(ours.join("mine")).unwrap(), b"keep");
+}
+
+#[test]
+fn installed_again_after_a_removal_the_folders_are_made_anew() {
+    let home = Home::new();
+    let one = home.place("oli server manager");
+    let wanted = Spots {
+        program: Some(one.join("app")),
+        servers: one.join("servers"),
+        java: one.clone(),
+        cache: one.clone(),
+    };
+    take(&home.base, &wanted).unwrap();
+    let downloads = Removal {
+        downloads: true,
+        records: false,
+    };
+    assert!(remove(&home.base, downloads).unwrap());
+    // The folder was empty then, so the installer's removal took it too.
+    std::fs::remove_dir(&one).unwrap();
+    take(&home.base, &wanted).unwrap();
+    let paths = home.paths();
+    paths.present().unwrap();
+    assert_eq!(paths.java, one.join("java"));
+}
+
+#[test]
+fn one_folder_holds_all_four_side_by_side() {
+    let home = Home::new();
+    let one = home.place("oli server manager");
+    std::fs::write(one.join("mine"), "keep").unwrap();
+    let wanted = in_one_folder(&one, "oli server manager").unwrap();
+    let all = Spots {
+        program: Some(one.join("app")),
+        servers: one.join("servers"),
+        java: one.clone(),
+        cache: one.clone(),
+    };
+    assert_eq!(wanted, all);
+    take(&home.base, &wanted).unwrap();
+    let paths = home.paths();
+    assert_eq!(paths.java, one.join("java"));
+    assert_eq!(paths.cache, one.join("cache").join("cache"));
+    let settings = Store::open(&paths).unwrap().settings();
+    assert_eq!(settings.servers_dir, one.join("servers"));
+    assert_eq!(std::fs::read(one.join("mine")).unwrap(), b"keep");
+}
+
+#[test]
+fn a_drive_is_given_a_folder_and_only_a_full_path_will_do() {
+    for drive in [r"D:\", "D:/", r"\\nas\share", r"\\nas\share\"] {
+        let spots = in_one_folder(Path::new(drive), "oli server manager").unwrap();
+        let one = std::path::absolute(drive)
+            .unwrap()
+            .join("oli server manager");
+        assert_eq!(spots.java, one, "{drive}");
+        assert_eq!(spots.cache, one);
+        assert_eq!(spots.servers, one.join("servers"));
+        assert_eq!(spots.program, Some(one.join("app")));
+    }
+    // Written in other ways it is the same folder.
+    for written in [
+        r"C:\a b\one",
+        r"C:\a b\one\",
+        "C:/a b/one",
+        r"C:\a b\x\..\one",
+    ] {
+        let spots = in_one_folder(Path::new(written), "n").unwrap();
+        assert_eq!(spots.java, Path::new(r"C:\a b\one"), "{written}");
+    }
+    for wrong in ["", "games", "D:", r"D:games", r"\games"] {
+        assert_eq!(
+            refused(in_one_folder(Path::new(wrong), "n").map(drop)),
+            Refused::NotFull(Spot::Program),
+            "{wrong}"
+        );
+    }
 }

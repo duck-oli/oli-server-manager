@@ -3,6 +3,8 @@
 //! exit code says how it went, and a file what to tell the user.
 //!
 //! - `--setup read <answer>` writes the folders in use, a line each: servers, Java, cache.
+//! - `--setup folder <answer> <folder> <app's name>` writes where all is when setup is
+//!   given one folder, a line each: program, servers, Java, cache.
 //! - `--setup program-id <answer> <program>` identifies a resolved program directory.
 //! - `--setup check <answer> <program before> <program> <servers> <java> <cache>`
 //! - `--setup write <answer> <program> <servers> <java> <cache>`
@@ -56,6 +58,7 @@ fn answer_with(
     let work = match (command, how, rest) {
         (true, "read", [])
         | (true, "program-id", [_])
+        | (true, "folder", [_, _])
         | (true, "check", [_, _, _, _, _])
         | (true, "write", [_, _, _, _]) => set_up,
         (false, "check" | "now", _)
@@ -125,6 +128,13 @@ fn set_up(base: &Paths, how: &str, args: &[OsString]) -> Said {
             let now = Spots::present(base);
             let lines = [now.servers, now.java, now.cache].map(|dir| dir.display().to_string());
             Ok(lines.join("\r\n"))
+        }
+        ("folder", [folder, name]) => {
+            let name = name.to_string_lossy();
+            let spots = places::in_one_folder(folder, &name)?;
+            let program = spots.program.unwrap_or_default();
+            let lines = [program, spots.servers, spots.java, spots.cache];
+            Ok(lines.map(|dir| dir.display().to_string()).join("\r\n"))
         }
         ("check", [before, program, rest @ ..]) => {
             let mut present = Spots::present(base);
@@ -294,6 +304,39 @@ mod tests {
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
         assert!(matches!(
             set_up(&base, "check", &all[1..]),
+            Err(Stop::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn one_folder_is_told_as_the_four_places() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("answer");
+        let one = root.path().join("모음 a");
+        let command = [
+            "--setup".into(),
+            "folder".into(),
+            file.clone().into_os_string(),
+            one.clone().into_os_string(),
+            "oli".into(),
+        ];
+        let paths = base(root.path());
+        assert_eq!(
+            answer_with(command.into_iter(), || Ok(paths.clone())),
+            Some(DONE)
+        );
+        let said = std::fs::read_to_string(&file).unwrap();
+        let lines: Vec<&str> = said.trim_start_matches('\u{feff}').lines().collect();
+        let at = |dir: PathBuf| dir.display().to_string();
+        let four = [
+            at(one.join("app")),
+            at(one.join("servers")),
+            at(one.clone()),
+            at(one),
+        ];
+        assert_eq!(lines, four);
+        assert!(matches!(
+            set_up(&paths, "folder", &args(&["games", "oli"])),
             Err(Stop::Refused(_))
         ));
     }

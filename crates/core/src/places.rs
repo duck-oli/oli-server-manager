@@ -1,9 +1,10 @@
 //! Where the user has the app keep Java and what it downloads, if not in its own
 //! folder below the local app data.
 //!
-//! In the folder the user chose the app makes one of its own, with a name no one else
-//! uses, and all that it ever empties or removes there is that one. What was chosen is
-//! in `places.json` beside the other records, which never move.
+//! In the folder the user chose the app makes one of its own, and all that it ever
+//! empties or removes there is that one. Its names are common ones, so a name alone
+//! never makes a folder the app's: the identity it had when the app made it does. What
+//! was chosen is in `places.json` beside the other records, which never move.
 //!
 //! A change is written down before anything is moved, so that a start after an end at
 //! any instant finds the one folder that is whole.
@@ -33,9 +34,13 @@ use crate::store::{
 use crate::{Error, Result};
 
 /// The app's own folder where the user has it keep Java.
-pub const JAVA_FOLDER: &str = "oli-server-manager-java";
+pub const JAVA_FOLDER: &str = "java";
 /// The one for lists, temporary files and builds.
-pub const CACHE_FOLDER: &str = "oli-server-manager-cache";
+pub const CACHE_FOLDER: &str = "cache";
+/// What 0.1.0 named them. A choice that says no name is in one of these, and stays
+/// there until the user has it moved.
+const LONG_JAVA_FOLDER: &str = "oli-server-manager-java";
+const LONG_CACHE_FOLDER: &str = "oli-server-manager-cache";
 const FILE: &str = "places.json";
 /// What the app writes beside its folders, see the manager's `notices`.
 const NOTICES: &str = "THIRD-PARTY-NOTICES.txt";
@@ -110,6 +115,16 @@ pub(crate) struct Chosen {
 struct Choice {
     parent: PathBuf,
     id: Identity,
+    /// Of the app's folder in `parent`. `None` is the long one of 0.1.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+impl Choice {
+    fn folder(&self, kind: Kind) -> PathBuf {
+        let name = self.name.as_deref().unwrap_or(long_name(kind));
+        self.parent.join(name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,9 +185,20 @@ impl Moving {
         self.wrapper.as_ref().unwrap_or(&self.target)
     }
 
+    /// The folder of the app that is moved into, if it is in a chosen one.
+    fn comes(&self) -> Option<&Path> {
+        self.to.as_ref().map(|_| self.root().path.as_path())
+    }
+
     fn finish(self, app: &Path, chosen: &mut Chosen) {
         let id = self.root().id;
-        chosen.set(self.what, self.to.map(|parent| Choice { parent, id }));
+        let short = name_of(self.what);
+        let found = self.root().path.file_name();
+        let name = found
+            .is_some_and(|found| found.eq_ignore_ascii_case(short))
+            .then(|| short.to_string());
+        let choice = self.to.map(|parent| Choice { parent, id, name });
+        chosen.set(self.what, choice);
         chosen.leave(app, self.leaves);
     }
 }
@@ -189,9 +215,14 @@ impl Chosen {
         self.choice(kind).map(|choice| choice.parent.as_path())
     }
 
+    /// The app's folder in the chosen one.
+    fn folder(&self, kind: Kind) -> Option<PathBuf> {
+        self.choice(kind).map(|choice| choice.folder(kind))
+    }
+
     fn owned(&self, kind: Kind) -> Option<Owned> {
         self.choice(kind).map(|choice| Owned {
-            path: folder(kind, &choice.parent),
+            path: choice.folder(kind),
             id: choice.id,
         })
     }
@@ -221,16 +252,24 @@ impl Chosen {
                 leaves,
                 copy,
             } = moving;
-            let destination = to.as_deref();
-            let current = chosen.of(*what);
-            to.as_ref().is_none_or(|parent| parent.is_absolute())
+            let destination = moving.comes();
+            let current = chosen.folder(*what);
+            let current = current.as_deref();
+            // Under one of the two names the app has ever used.
+            let named = to.as_deref().is_none_or(|parent| {
+                parent.is_absolute()
+                    && destination.is_some_and(|comes| {
+                        [folder(*what, parent), parent.join(long_name(*what))]
+                            .iter()
+                            .any(|own| same_name(own, comes))
+                    })
+            });
+            named
                 && same_name(&source.path, &unit(app, *what, current))
                 && same_name(&target.path, &unit(app, *what, destination))
                 && (*copy || source.id == target.id)
                 && match (what, to, wrapper) {
-                    (Kind::Cache, Some(parent), Some(wrapper)) => {
-                        same_name(&wrapper.path, &folder(*what, parent))
-                    }
+                    (Kind::Cache, Some(_), Some(_)) => true,
                     (Kind::Cache, Some(_), None) | (_, _, Some(_)) => false,
                     _ => true,
                 }
@@ -240,11 +279,18 @@ impl Chosen {
                         .any(|root| same_name(root, &old.path))
                 })
         });
+        let well_named = |kind| {
+            chosen.choice(kind).is_none_or(|choice| {
+                let name = choice.name.as_deref();
+                name.is_none_or(|name| name == name_of(kind))
+            })
+        };
         if chosen
             .java
             .iter()
             .chain(&chosen.cache)
             .all(|choice| choice.parent.is_absolute())
+            && [Kind::Java, Kind::Cache].into_iter().all(well_named)
             && chosen.old.iter().all(|old| is_ours(app, &old.path))
             && valid_move
         {
@@ -273,7 +319,7 @@ impl Chosen {
         }
         let used: Vec<PathBuf> = [Kind::Java, Kind::Cache]
             .into_iter()
-            .flat_map(|kind| roots(app, kind, self.of(kind)))
+            .flat_map(|kind| roots(app, kind, self.folder(kind).as_deref()))
             .collect();
         self.old
             .retain(|old| !used.iter().any(|used| same_name(used, &old.path)));
@@ -306,28 +352,41 @@ fn same_name(a: &Path, b: &Path) -> bool {
     folder_key(a) == folder_key(b)
 }
 
-/// The app's own folder in one the user chose.
-fn folder(kind: Kind, parent: &Path) -> PathBuf {
-    parent.join(match kind {
+/// The name of the app's own folder in one the user chose.
+pub fn name_of(kind: Kind) -> &'static str {
+    match kind {
         Kind::Java => JAVA_FOLDER,
         Kind::Cache => CACHE_FOLDER,
-    })
+    }
 }
 
-/// What is moved: all of Java, and of the rest what was downloaded.
-fn unit(app: &Path, kind: Kind, parent: Option<&Path>) -> PathBuf {
-    match (kind, parent) {
+fn long_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Java => LONG_JAVA_FOLDER,
+        Kind::Cache => LONG_CACHE_FOLDER,
+    }
+}
+
+/// The app's own folder that is made in one the user chose.
+fn folder(kind: Kind, parent: &Path) -> PathBuf {
+    parent.join(name_of(kind))
+}
+
+/// What is moved: all of Java, and of the rest what was downloaded. `chosen` is the
+/// app's folder in a chosen one.
+fn unit(app: &Path, kind: Kind, chosen: Option<&Path>) -> PathBuf {
+    match (kind, chosen) {
         (Kind::Java, None) => app.join("java"),
-        (Kind::Java, Some(parent)) => folder(kind, parent),
+        (Kind::Java, Some(own)) => own.to_path_buf(),
         (Kind::Cache, None) => app.join("cache"),
-        (Kind::Cache, Some(parent)) => folder(kind, parent).join("cache"),
+        (Kind::Cache, Some(own)) => own.join("cache"),
     }
 }
 
 /// All folders that are the app's own for one kind.
-fn roots(app: &Path, kind: Kind, parent: Option<&Path>) -> Vec<PathBuf> {
-    match (kind, parent) {
-        (_, Some(parent)) => vec![folder(kind, parent)],
+fn roots(app: &Path, kind: Kind, chosen: Option<&Path>) -> Vec<PathBuf> {
+    match (kind, chosen) {
+        (_, Some(own)) => vec![own.to_path_buf()],
         (Kind::Java, None) => vec![app.join("java")],
         (Kind::Cache, None) => ["cache", "tmp", "buildtools"]
             .map(|name| app.join(name))
@@ -335,19 +394,24 @@ fn roots(app: &Path, kind: Kind, parent: Option<&Path>) -> Vec<PathBuf> {
     }
 }
 
-/// Whether a folder is one the app makes, by its name: nothing else is ever removed,
-/// whatever a file says.
+/// Whether a folder can be one the app made, by its name: nothing else is ever
+/// removed, whatever a file says. A name is not enough for that: only a folder with
+/// the identity that was noted is removed.
 fn is_ours(app: &Path, path: &Path) -> bool {
     let named = |name: &str| {
         path.file_name()
             .is_some_and(|found| found.eq_ignore_ascii_case(name))
     };
     path.is_absolute()
-        && (named(JAVA_FOLDER)
-            || named(CACHE_FOLDER)
-            || (["java", "cache", "tmp", "buildtools"]
-                .into_iter()
-                .any(named)
+        && ([
+            JAVA_FOLDER,
+            CACHE_FOLDER,
+            LONG_JAVA_FOLDER,
+            LONG_CACHE_FOLDER,
+        ]
+        .into_iter()
+        .any(named)
+            || (["tmp", "buildtools"].into_iter().any(named)
                 && path.parent().is_some_and(|parent| same_name(parent, app))))
 }
 
@@ -355,17 +419,27 @@ impl Paths {
     /// These paths with what the user chose.
     fn with(&self, chosen: &Chosen) -> Paths {
         let mut paths = self.clone();
-        paths.java = unit(&self.app, Kind::Java, chosen.of(Kind::Java));
-        paths.cache = unit(&self.app, Kind::Cache, chosen.of(Kind::Cache));
+        paths.java = unit(&self.app, Kind::Java, chosen.folder(Kind::Java).as_deref());
+        paths.cache = unit(
+            &self.app,
+            Kind::Cache,
+            chosen.folder(Kind::Cache).as_deref(),
+        );
         let beside = |name: &str| paths.cache.with_file_name(name);
         (paths.tmp, paths.buildtools) = (beside("tmp"), beside("buildtools"));
-        // Nor is a server to be put where something is still to come or to go.
-        let mut own: Vec<PathBuf> = chosen.old.iter().map(|old| old.path.clone()).collect();
+        // Nor is a server to be put where something is still to come or to go. What
+        // someone else has put where one of ours was is theirs.
+        let mut own: Vec<PathBuf> = chosen
+            .old
+            .iter()
+            .filter(|old| !matches!(old.verify(), Err(Error::UnsafeFolder(_))))
+            .map(|old| old.path.clone())
+            .collect();
         let moving = chosen.moving.as_ref();
-        let moving = moving.map(|moving| (moving.what, moving.to.as_deref()));
-        let used = [Kind::Java, Kind::Cache].map(|kind| (kind, chosen.of(kind)));
-        for (kind, parent) in used.into_iter().chain(moving) {
-            own.extend(roots(&self.app, kind, parent));
+        let moving = moving.map(|moving| (moving.what, moving.comes().map(Path::to_path_buf)));
+        let used = [Kind::Java, Kind::Cache].map(|kind| (kind, chosen.folder(kind)));
+        for (kind, folder) in used.into_iter().chain(moving) {
+            own.extend(roots(&self.app, kind, folder.as_deref()));
         }
         for own in own {
             if !own.starts_with(&self.app) && !paths.own.contains(&own) {
@@ -566,14 +640,15 @@ fn drop_old(app: &Path, chosen: &mut Chosen, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Where a folder really is, as far as it is there. The app's own is `None`.
-fn resolve(paths: &Paths, kind: Kind, parent: &Path) -> Result<Option<PathBuf>> {
+/// Where a folder really is, as far as it is there. The app's own is `None`. `current`
+/// is the app's folder in the chosen one.
+fn resolve(
+    paths: &Paths,
+    kind: Kind,
+    parent: &Path,
+    current: Option<&Path>,
+) -> Result<Option<PathBuf>> {
     let full = std::path::absolute(parent).map_err(io_error(parent))?;
-    // The user can mean the app's own folder by it, which is there already.
-    let full = match (full.parent(), full.file_name()) {
-        (Some(above), Some(_)) if same_name(&full, &folder(kind, above)) => above.to_path_buf(),
-        _ => full,
-    };
     let real = full.ancestors().find_map(|there| {
         let real = simplified(std::fs::canonicalize(there).ok()?);
         let rest = full.strip_prefix(there).ok()?;
@@ -585,7 +660,19 @@ fn resolve(paths: &Paths, kind: Kind, parent: &Path) -> Result<Option<PathBuf>> 
     });
     let real = real.unwrap_or(full);
     let own = std::fs::canonicalize(&paths.app).map_or_else(|_| paths.app.clone(), simplified);
-    Ok((!same_name(&real, &own) && !same_name(&real, &paths.app)).then_some(real))
+    let in_app = |path: &Path| same_name(path, &own) || same_name(path, &paths.app);
+    // The user can mean a folder of the app by itself: the one in use, or the usual
+    // one, which are there already. Any other folder of that name is the user's.
+    let meant = match real.parent() {
+        Some(above) if current.is_some_and(|current| same_name(&real, current)) => {
+            above.to_path_buf()
+        }
+        Some(above) if in_app(above) && same_name(&real, &folder(kind, above)) => {
+            above.to_path_buf()
+        }
+        _ => real,
+    };
+    Ok((!in_app(&meant)).then_some(meant))
 }
 
 /// Has the app keep `kind` in `parent` from its next start on, with what there is of
@@ -603,7 +690,8 @@ pub fn change(paths: &Paths, kind: Kind, parent: &Path) -> Result<()> {
     if let Some(moving) = &chosen.moving {
         return Err(Error::PlaceAway(moving.what));
     }
-    let to = resolve(paths, kind, parent)?;
+    let current = chosen.folder(kind);
+    let to = resolve(paths, kind, parent, current.as_deref())?;
     let now = chosen.of(kind).map(Path::to_path_buf);
     let same = match (&now, &to) {
         (None, None) => true,
@@ -624,13 +712,8 @@ pub fn change(paths: &Paths, kind: Kind, parent: &Path) -> Result<()> {
                 // It can have been removed by hand on the same volume.
                 let _above = Owned::read(parent)?.pin()?;
                 let made = new_root(&owned.path, true)?;
-                chosen.set(
-                    kind,
-                    now.map(|parent| Choice {
-                        parent,
-                        id: made.id,
-                    }),
-                );
+                let choice = chosen.choice(kind).cloned();
+                chosen.set(kind, choice.map(|of| Choice { id: made.id, ..of }));
                 chosen.write(app)
             }
             Err(error) => Err(error),
@@ -639,7 +722,7 @@ pub fn change(paths: &Paths, kind: Kind, parent: &Path) -> Result<()> {
     if let Some(server) = running(paths)? {
         return Err(Error::BadPlace(Refused::Runs(server)));
     }
-    let source_roots = roots(app, kind, now.as_deref());
+    let source_roots = roots(app, kind, current.as_deref());
     let leaves = chosen.owned(kind).map_or_else(
         || -> Result<Vec<Owned>> {
             let mut owned = Vec::new();
@@ -662,7 +745,8 @@ pub fn change(paths: &Paths, kind: Kind, parent: &Path) -> Result<()> {
             return Err(Error::HoldsServer(root.path.clone()));
         }
     }
-    let comes = roots(app, kind, to.as_deref());
+    let comes_to = to.as_deref().map(|parent| folder(kind, parent));
+    let comes = roots(app, kind, comes_to.as_deref());
     // It cannot be moved into itself.
     let into = |_, relation| relation == Relation::Around;
     let leaving: Vec<&Path> = source_roots.iter().map(PathBuf::as_path).collect();
@@ -676,7 +760,7 @@ pub fn change(paths: &Paths, kind: Kind, parent: &Path) -> Result<()> {
     for root in &comes {
         drop_old(app, &mut chosen, root)?;
     }
-    let from = unit(app, kind, now.as_deref());
+    let from = unit(app, kind, current.as_deref());
     let source_root = leaves
         .iter()
         .find(|root| same_name(&root.path, &source_roots[0]));
@@ -703,7 +787,7 @@ pub fn change(paths: &Paths, kind: Kind, parent: &Path) -> Result<()> {
     let _above = Owned::read(above)?.pin()?;
     clear_empty(destination, kind)?;
     if let Some(source) = source {
-        let target = unit(app, kind, to.as_deref());
+        let target = unit(app, kind, comes_to.as_deref());
         let wrapper = if kind == Kind::Cache && to.is_some() {
             Some(new_root(destination, true)?)
         } else {
@@ -726,9 +810,11 @@ pub fn change(paths: &Paths, kind: Kind, parent: &Path) -> Result<()> {
         let choice = match to {
             Some(parent) => {
                 let root = new_root(destination, true)?;
+                let name = destination.file_name().and_then(|name| name.to_str());
                 Some(Choice {
                     parent,
                     id: root.id,
+                    name: name.map(str::to_string),
                 })
             }
             None => None,
@@ -952,6 +1038,28 @@ impl Spots {
     }
 }
 
+/// The places when the installer is given one folder: the program in `app`, new servers
+/// in `servers`, and Java and the cache in folders beside those. A drive is given a
+/// folder called `name`, so that nothing lies about on it.
+pub fn in_one_folder(folder: &Path, name: &str) -> Result<Spots> {
+    let not_full = || Error::BadPlace(Refused::NotFull(Spot::Program));
+    if !folder.is_absolute() {
+        return Err(not_full());
+    }
+    let mut one = std::path::absolute(folder).map_err(|_| not_full())?;
+    if one.parent().is_none() {
+        one.push(name);
+    }
+    // Without a slash at the end.
+    let one: PathBuf = one.components().collect();
+    Ok(Spots {
+        program: Some(one.join("app")),
+        servers: one.join("servers"),
+        java: one.clone(),
+        cache: one,
+    })
+}
+
 /// Fails if the places in `wanted` cannot be taken: `BadPlace` says why. Only what
 /// differs from `present` is looked at, so that what the user has is never refused.
 pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
@@ -974,6 +1082,7 @@ pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
         wanted.servers.clone(),
         !same_name(&present.servers, &wanted.servers),
     ));
+    let chosen = Chosen::read(&base.app).unwrap_or_default();
     let mut moved = Vec::new();
     for kind in [Kind::Java, Kind::Cache] {
         let parent = wanted.of(kind);
@@ -981,8 +1090,13 @@ pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
         if !parent.is_absolute() {
             return refuse(Refused::NotFull(kind.into()));
         }
-        if let Some(parent) = resolve(base, kind, parent)? {
-            spots.push((kind.into(), folder(kind, &parent), other));
+        let current = chosen.folder(kind);
+        if let Some(to) = resolve(base, kind, parent, current.as_deref())? {
+            // The one in use keeps the name it has.
+            let kept = chosen.of(kind).is_some_and(|now| same_name(now, &to));
+            let root = current.filter(|_| kept);
+            let root = root.unwrap_or_else(|| folder(kind, &to));
+            spots.push((kind.into(), root, other));
         }
         if other {
             moved.push(kind);
@@ -1032,9 +1146,9 @@ pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
     if let Some(server) = running(base)? {
         return refuse(Refused::Runs(server));
     }
-    let chosen = Chosen::read(&base.app).unwrap_or_default();
     for kind in moved {
-        let to = resolve(base, kind, wanted.of(kind))?;
+        let current = chosen.folder(kind);
+        let to = resolve(base, kind, wanted.of(kind), current.as_deref())?;
         let same = |to: &PathBuf| chosen.of(kind).is_some_and(|now| same_name(now, to));
         let Some(root) = to.filter(|to| !same(to)).map(|to| folder(kind, &to)) else {
             continue;
@@ -1071,6 +1185,9 @@ pub fn take(base: &Paths, wanted: &Spots) -> Result<()> {
     for kind in [Kind::Java, Kind::Cache] {
         let parent = wanted.of(kind);
         let same = same_name(present.of(kind), parent);
+        if same {
+            make_parent_again(&base.app, kind);
+        }
         match change(base, kind, parent) {
             // A drive that is away now is no reason not to install.
             Err(_) if same => tracing::warn!("a folder the user chose is not there now"),
@@ -1084,6 +1201,27 @@ pub fn take(base: &Paths, wanted: &Spots) -> Result<()> {
         store.save_settings(&settings)?;
     }
     Ok(())
+}
+
+/// A chosen folder that was empty after a removal goes with it, such as the one folder
+/// of the installer. It is made again, but only on the drive the app's folder was on:
+/// the drive can be away, and another can have its letter.
+fn make_parent_again(app: &Path, kind: Kind) {
+    let Ok(chosen) = Chosen::read(app) else {
+        return;
+    };
+    let Some(choice) = chosen.choice(kind) else {
+        return;
+    };
+    if choice.parent.exists() {
+        return;
+    }
+    let there = choice.parent.ancestors().find(|there| there.exists());
+    if there.is_some_and(|there| Owned::read(there).is_ok_and(|there| there.id.0 == choice.id.0))
+        && std::fs::create_dir_all(&choice.parent).is_err()
+    {
+        tracing::warn!("cannot make a folder the user chose again");
+    }
 }
 
 /// What the user has removed with the app.

@@ -10,7 +10,7 @@ use mcsm_core::{
     files::LockReason,
     install::InstallWarning,
     model::JavaVendor,
-    places::{Kind, Refused, Spot},
+    places::{self, Kind, Refused, Spot},
     run::{Problem, StartError},
 };
 use mcsm_ui::bar::format_size;
@@ -398,11 +398,17 @@ fn explain_place(why: &Refused) -> Notice {
             format!("{} 위치가 {} 위치와 겹칩니다.", spot(*inner), spot(*outer)),
             "서로의 안에 들어가지 않는 폴더를 고르세요.",
         ),
-        Refused::Taken(what) => of(
-            *what,
-            "위치에 구동기가 만든 폴더가 이미 있습니다.",
-            "다른 폴더를 고르세요.",
-        ),
+        Refused::Taken(what) => {
+            let name = match what {
+                Spot::Java => places::JAVA_FOLDER,
+                _ => places::CACHE_FOLDER,
+            };
+            of(
+                *what,
+                &format!("위치에 {name} 폴더가 이미 있습니다."),
+                "다른 폴더를 고르세요.",
+            )
+        }
         Refused::Runs(server) => Notice::new(
             format!("'{server}' 서버가 켜져 있습니다."),
             "서버를 끈 뒤 다시 하세요.",

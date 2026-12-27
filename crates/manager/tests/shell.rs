@@ -491,6 +491,14 @@ fn every_problem() -> Vec<Problem> {
 }
 
 #[test]
+fn a_folder_that_is_in_the_way_is_named() {
+    for (spot, name) in [(Spot::Java, " java 폴더"), (Spot::Cache, " cache 폴더")] {
+        let notice = explain(&Error::BadPlace(Refused::Taken(spot)));
+        assert!(notice.what.contains(name), "{}", notice.what);
+    }
+}
+
+#[test]
 fn every_error_has_what_and_fix() {
     let mut notices: Vec<_> = every_error().iter().map(explain).collect();
     notices.extend(every_problem().iter().map(explain_problem));
