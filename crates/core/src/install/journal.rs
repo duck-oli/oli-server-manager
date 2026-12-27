@@ -19,12 +19,12 @@ use crate::files::handles::{
 };
 use crate::http::handle;
 use crate::paths::simplified;
-use crate::store::{read_json, write_json};
+use crate::store::{holds_server, log_kept, read_json, write_json};
 use crate::{Error, Result};
 
 pub(super) const RECORD: &str = "installing.json";
 /// The folder beside the servers that holds those being installed.
-pub(super) const HOLDER: &str = ".installing";
+pub(crate) const HOLDER: &str = ".installing";
 
 /// The folders this process works in now. Held while the record is changed.
 static LIVE: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
@@ -52,6 +52,13 @@ impl Entry {
     }
 }
 
+/// The folders written down in `state`: those that installs work in, and those that
+/// are still to be removed. None if the record cannot be read.
+pub(crate) fn noted(state: &Path) -> Vec<PathBuf> {
+    let entries: Vec<Entry> = read(&state.join(RECORD)).unwrap_or_default();
+    entries.into_iter().map(|entry| entry.dir).collect()
+}
+
 /// What became of a folder that was to be removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Outcome {
@@ -59,7 +66,8 @@ pub(super) enum Outcome {
     Gone,
     /// Something holds it or what is in it. Trying again may help.
     Held,
-    /// It is not where it was made, or cannot be told to be: it is left alone.
+    /// It is not where it was made, or cannot be told to be, or a server is in it
+    /// by now: it is left alone.
     Elsewhere,
 }
 
@@ -111,7 +119,7 @@ impl Noted {
     /// Removes the folder if it is still the one that was made, and then its
     /// entry.
     pub(super) fn remove(&self) -> Outcome {
-        let outcome = settle(&self.entry);
+        let outcome = settle(&self.entry, &self.record);
         if outcome == Outcome::Gone {
             self.leave();
         }
@@ -133,6 +141,9 @@ impl Noted {
     /// Removes the folder where it is now, at `at`, a resolved path, if it is
     /// the one that was made.
     pub(super) fn erase_at(&self, at: &Path) -> Result<()> {
+        if has_server(&self.record, at, true)? {
+            return Err(Error::HoldsServer(at.to_path_buf()));
+        }
         erase_resolved(at, whole(self.entry.id()))
     }
 
@@ -178,7 +189,7 @@ pub(super) fn sweep(record: &Path) {
             if is_live(&entry.dir) {
                 return true;
             }
-            let gone = settle(entry) == Outcome::Gone;
+            let gone = settle(entry, record) == Outcome::Gone;
             if gone {
                 remove_holder(&entry.dir);
             } else {
@@ -201,11 +212,28 @@ fn read(record: &Path) -> Result<Vec<Entry>> {
     }
 }
 
-/// Removes what an entry names, if it is still that. A folder is opened without
+/// `holds_server`, which is logged.
+fn has_server(record: &Path, dir: &Path, unfinished: bool) -> Result<bool> {
+    let state = record.parent().unwrap_or(record);
+    let holds = holds_server(state, dir, unfinished)?;
+    if holds {
+        log_kept();
+    }
+    Ok(holds)
+}
+
+/// Removes what an entry of `record` names, if it is still that. A folder is opened without
 /// following a link, compared, and emptied and removed through what is open.
-fn settle(entry: &Entry) -> Outcome {
+fn settle(entry: &Entry, record: &Path) -> Outcome {
     match identity(&entry.dir) {
         Ok(found) if found == entry.id() => {
+            // A server that is made has its `server.json` before its place.
+            let stage = entry.dir.parent().and_then(Path::file_name);
+            match has_server(record, &entry.dir, stage.is_some_and(|name| name == HOLDER)) {
+                Ok(false) => {}
+                Ok(true) => return Outcome::Elsewhere,
+                Err(_) => return Outcome::Held,
+            }
             return match erase_resolved(&entry.dir, whole(found)) {
                 Ok(()) => Outcome::Gone,
                 // Reached through a link by now, or replaced just now.

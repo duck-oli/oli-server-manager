@@ -935,6 +935,46 @@ async fn a_java_without_its_exe_is_made_again_and_a_leftover_tmp_is_replaced() {
     assert_eq!(world.java_folder(), ["mojang-25-jre"]);
 }
 
+/// Made there before that was refused: its world is the only one there is.
+#[tokio::test]
+async fn a_server_in_the_folder_of_a_java_is_never_removed() {
+    for (folder, saved, listed) in [
+        ("mojang-25-jre", true, true),
+        ("mojang-25-jre", false, true),
+        ("mojang-25-jre", true, false),
+        ("mojang-25-jre.tmp", true, false),
+        ("mojang-25-jre.tmp/home", false, true),
+    ] {
+        let world = World::new().await;
+        world.mojang_files("java-runtime-epsilon", None).await;
+        let dir = world.paths.java.join(folder);
+        let level = dir.join("world").join("level.dat");
+        write(&level, b"the only one");
+        if saved {
+            write(&dir.join("server.json"), b"{}");
+        }
+        if listed {
+            let list = json!([{ "id": "a", "dir": dir }]);
+            write(
+                &world.paths.state.join("servers.json"),
+                list.to_string().as_bytes(),
+            );
+        }
+
+        let result = world.ensure(Mojang, 25, Run).await;
+
+        assert!(
+            matches!(result, Err(Error::HoldsServer(_))),
+            "{folder}: {result:?}"
+        );
+        assert_eq!(std::fs::read(&level).unwrap(), b"the only one", "{folder}");
+        assert_eq!(world.java_folder().len(), 1, "nothing half made is left");
+        // Known before the files are downloaded.
+        let asked = world.requests().await;
+        assert!(!asked.iter().any(|at| at.contains("/files/")), "{asked:?}");
+    }
+}
+
 #[tokio::test]
 async fn publishing_waits_for_a_scanner_to_let_go() {
     let world = World::new().await;

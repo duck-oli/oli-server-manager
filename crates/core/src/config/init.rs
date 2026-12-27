@@ -26,10 +26,10 @@ use crate::java::JavaHome;
 use crate::job::Stragglers;
 use crate::jobs::Providers;
 use crate::model::{LaunchSpec, ServerConfig, ServerKind};
-use crate::paths::is_file_name;
+use crate::paths::{Paths, is_file_name};
 use crate::provider::bad_answer;
 use crate::run::{base_options, launch_args};
-use crate::store::write_atomic_if;
+use crate::store::{may_remove, write_atomic_if};
 use crate::{CoreCtx, Error, Result};
 
 /// A `server.properties` with fewer entries than this was not listed by a
@@ -106,7 +106,7 @@ pub async fn init_settings(
         http: &ctx.http,
         providers: &ctx.jobs.providers(),
         limits: ctx.jobs.init_limits(),
-        tmp: &ctx.paths.tmp,
+        paths: &ctx.paths,
         java: &java.exe,
         installing: false,
         cancel,
@@ -122,7 +122,7 @@ pub(crate) struct Lister<'a> {
     pub(crate) providers: &'a Providers,
     pub(crate) limits: InitLimits,
     /// Where the Vanilla server gets a folder of its own.
-    pub(crate) tmp: &'a Path,
+    pub(crate) paths: &'a Paths,
     pub(crate) java: &'a Path,
     /// The folder is being installed to: what a run that had to be ended left
     /// there, which may be half made, is taken back.
@@ -268,7 +268,7 @@ impl Lister<'_> {
 
         // Its own: a process left there is no matter of the server's folder.
         let left = Stragglers::default();
-        let scratch = Scratch::new(self.tmp, &left)?;
+        let scratch = Scratch::new(self.paths, &left)?;
         let (scratch, reused) = reuse(dir, &plan.artifact, scratch).await?;
         if !reused {
             let jar = scratch.0.join(name);
@@ -295,7 +295,9 @@ impl Lister<'_> {
             // One that was cut off may be damaged.
             .filter(|list| ended && entries_of(list) >= ENOUGH);
         // Waited for here; dropping it only tries once more.
-        let _ = remove_patiently(&scratch.0).await;
+        if may_remove(&self.paths.state, &scratch.0, false) {
+            let _ = remove_patiently(&scratch.0).await;
+        }
         let Some(list) = list else {
             return Ok(None);
         };
@@ -321,14 +323,14 @@ impl Lister<'_> {
 
 /// The folder the Vanilla server runs in, removed when this is let go, unless a
 /// process may still work there: then the next start removes it.
-struct Scratch(PathBuf, Stragglers);
+struct Scratch(PathBuf, Stragglers, Paths);
 
 impl Scratch {
-    fn new(tmp: &Path, stragglers: &Stragglers) -> Result<Scratch> {
-        let dir = tmp.join(format!("{SCRATCH}{}", Uuid::new_v4()));
+    fn new(paths: &Paths, stragglers: &Stragglers) -> Result<Scratch> {
+        let dir = paths.tmp.join(format!("{SCRATCH}{}", Uuid::new_v4()));
         // Noted before it is there, so that cleaning up never takes it.
         scratches().insert(dir.clone());
-        let scratch = Scratch(dir, stragglers.clone());
+        let scratch = Scratch(dir, stragglers.clone(), paths.clone());
         std::fs::create_dir_all(&scratch.0).map_err(|source| io_error(&scratch.0, source))?;
         Ok(scratch)
     }
@@ -336,7 +338,7 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        if self.1.may_be_left() {
+        if self.1.may_be_left() || !may_remove(&self.2.state, &self.0, false) {
             return;
         }
         if remove(&self.0).is_ok() {
@@ -367,7 +369,8 @@ fn scratches() -> MutexGuard<'static, BTreeSet<PathBuf>> {
 
 /// Removes the folders that runs for the settings left in `tmp` when the app
 /// went away. Links are not followed, and nothing else there is touched.
-pub(crate) fn remove_scratches(tmp: &Path) {
+pub(crate) fn remove_scratches(paths: &Paths) {
+    let tmp = &paths.tmp;
     if !std::fs::symlink_metadata(tmp).is_ok_and(|found| found.is_dir()) {
         return;
     }
@@ -382,6 +385,7 @@ pub(crate) fn remove_scratches(tmp: &Path) {
         if ours
             && entry.file_type().is_ok_and(|kind| kind.is_dir())
             && !scratches().contains(&entry.path())
+            && may_remove(&paths.state, &entry.path(), false)
             && remove(&entry.path()).is_err()
         {
             tracing::warn!("cannot remove the folder of an earlier run for the settings");
@@ -624,7 +628,6 @@ mod tests {
     use super::*;
     use crate::http::Fetch;
     use crate::model::JavaChoice;
-    use crate::paths::Paths;
     use crate::provider::{Build, GameVersion, InstallPlan, Provider};
 
     #[test]
@@ -733,7 +736,7 @@ mod tests {
             http: &http,
             providers: &providers,
             limits: InitLimits::default(),
-            tmp: &paths.tmp,
+            paths: &paths,
             java: &java,
             installing: true,
             cancel: &cancel,
@@ -776,10 +779,11 @@ mod tests {
     #[test]
     fn init_cleaning_leaves_a_run_that_is_going_on() {
         let tmp = tempfile::tempdir().unwrap();
-        let scratch = Scratch::new(tmp.path(), &Stragglers::default()).unwrap();
+        let paths = Paths::with_roots(&tmp.path().join("home"), &tmp.path().join("local"));
+        let scratch = Scratch::new(&paths, &Stragglers::default()).unwrap();
         let folder = scratch.0.clone();
 
-        remove_scratches(tmp.path());
+        remove_scratches(&paths);
 
         assert!(folder.is_dir());
         drop(scratch);
@@ -837,7 +841,7 @@ mod tests {
             http: &http,
             providers: &providers,
             limits: InitLimits::default(),
-            tmp: &paths.tmp,
+            paths: &paths,
             java: &java,
             installing: true,
             cancel: &cancel,
@@ -889,7 +893,7 @@ mod tests {
                 http: &http,
                 providers: &providers,
                 limits: InitLimits::default(),
-                tmp: &paths.tmp,
+                paths: &paths,
                 java: &java,
                 installing: true,
                 cancel: &cancel,

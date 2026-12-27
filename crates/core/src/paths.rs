@@ -31,6 +31,10 @@ pub struct Paths {
     pub agent: PathBuf,
     /// The app's own records, such as the server list and settings.
     pub state: PathBuf,
+    /// The folders of the app with all that is in them: the ones above, and the one
+    /// all accounts of the PC share. They are emptied without asking, so no server
+    /// is ever in one.
+    pub own: Vec<PathBuf>,
     /// Folders of the user and of Windows that are never a server's.
     pub protected: Protected,
 }
@@ -73,6 +77,14 @@ impl Paths {
             &FOLDERID_ProgramData,
             &FOLDERID_UserProgramFiles,
         ];
+        // Asked both ways, as those do who make it.
+        let shared = [known_folder(&FOLDERID_ProgramData), var("ProgramData").ok()];
+        for shared in shared.into_iter().flatten() {
+            let shared = shared.join(APP_ID);
+            if !paths.own.contains(&shared) {
+                paths.own.push(shared);
+            }
+        }
         let protected = &mut paths.protected;
         protected
             .folders
@@ -94,6 +106,7 @@ impl Paths {
             logs: app.join("logs"),
             agent: app.join("agent"),
             state: app.join("state"),
+            own: vec![app],
             protected: Protected {
                 folders: ["", "Desktop", "Documents", "Downloads"]
                     .map(|name| home.join(name))
@@ -304,6 +317,14 @@ mod tests {
             windows.as_os_str().eq_ignore_ascii_case(&root),
             "{windows:?}"
         );
+    }
+
+    #[test]
+    fn the_folder_all_accounts_share_is_the_apps_own_too() {
+        let paths = Paths::detect().unwrap();
+        let shared = PathBuf::from(std::env::var_os("ProgramData").unwrap()).join(APP_ID);
+        assert!(paths.own.contains(&shared), "{:?}", paths.own);
+        assert!(paths.own.iter().any(|own| paths.state.starts_with(own)));
     }
 
     #[test]

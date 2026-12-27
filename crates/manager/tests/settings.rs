@@ -1197,6 +1197,15 @@ fn the_folder_for_new_servers_is_checked(cx: &mut TestAppContext) {
         ParentFolder {
             writable: false,
             one_drive: false,
+            own: false,
+        },
+    );
+    backend.set_folder_check(
+        r"D:\mc\.installing\a",
+        ParentFolder {
+            writable: true,
+            one_drive: false,
+            own: true,
         },
     );
     backend.set_folder_check(
@@ -1204,23 +1213,27 @@ fn the_folder_for_new_servers_is_checked(cx: &mut TestAppContext) {
         ParentFolder {
             writable: true,
             one_drive: true,
+            own: false,
         },
     );
     let run = launch(cx, backend);
     run.click(cx, "구동기 설정");
     let before = run.backend.settings_now().servers_dir;
-    for dir in [r"D:\locked", r"D:\OneDrive\servers"] {
+    let refused = [
+        (r"D:\locked", "이 폴더에는 쓸 수 없습니다"),
+        (
+            r"D:\mc\.installing\a",
+            "구동기가 쓰는 폴더라 서버를 둘 수 없습니다",
+        ),
+    ];
+    for dir in [refused[0].0, refused[1].0, r"D:\OneDrive\servers"] {
         run.click(cx, "만들 폴더 바꾸기");
         cx.simulate_path_prompt_response(move |_: &PathPromptOptions| {
             Some(vec![PathBuf::from(dir)])
         });
         cx.run_until_parked();
-        if dir == r"D:\locked" {
-            assert!(
-                run.shows(cx, "이 폴더에는 쓸 수 없습니다"),
-                "{:?}",
-                run.names(cx)
-            );
+        if let Some((_, why)) = refused.iter().find(|(of, _)| *of == dir) {
+            assert!(run.shows(cx, why), "{:?}", run.names(cx));
             assert_eq!(run.backend.settings_now().servers_dir, before);
         }
     }
@@ -1942,6 +1955,7 @@ fn the_last_folder_chosen_wins(cx: &mut TestAppContext) {
         ParentFolder {
             writable: false,
             one_drive: false,
+            own: false,
         },
     );
     let run = launch(cx, backend);
@@ -2358,6 +2372,7 @@ fn an_answer_counts_only_for_the_newest_check_of_a_folder(cx: &mut TestAppContex
         ParentFolder {
             writable: false,
             one_drive: false,
+            own: false,
         },
     );
     run.backend.hold_check(first.clone());

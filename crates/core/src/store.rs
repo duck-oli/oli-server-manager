@@ -20,6 +20,7 @@ use crate::files::{
 };
 use crate::http::long_path;
 use crate::import::Seen;
+use crate::install::HOLDER;
 use crate::model::{JavaVendor, Server, ServerConfig};
 use crate::paths::{Paths, simplified};
 use crate::run::{Records, can_start_in};
@@ -287,10 +288,12 @@ impl Store {
 
         // `..` is resolved first, so only folders really needed are made.
         let dir = std::path::absolute(dir).map_err(io_error(dir))?;
+        check_not_ours(&self.paths, &dir)?;
         let mut made = NewFolders::default();
         made.make(&dir).map_err(io_error(&dir))?;
         let dir = simplified(std::fs::canonicalize(&dir).map_err(io_error(&dir))?);
 
+        check_not_ours(&self.paths, &dir)?;
         check_folder(&state.entries, &dir)?;
         self.check_left(&config.id, &dir)?;
 
@@ -337,6 +340,7 @@ impl Store {
         if state.entries.iter().any(|entry| entry.id == config.id) {
             return Err(Error::AlreadyListed(config.id));
         }
+        check_not_ours(&self.paths, &dir)?;
         check_folder(&state.entries, &dir)?;
         self.check_left(&config.id, &dir)?;
         wanted()?;
@@ -426,6 +430,13 @@ impl Store {
                     tracing::warn!(file = SERVER_FILE, "cannot take back the new id");
                 }
             })
+    }
+
+    /// Whether servers may be made in `parent`, which need not be there yet:
+    /// `OwnFolder` if it belongs to the app.
+    pub fn check_parent(&self, parent: &Path) -> Result<()> {
+        // The name stands for a server's.
+        check_not_ours(&self.paths, &parent.join("server"))
     }
 
     /// Whether a server could be listed at `dir`, a resolved path that need not
@@ -640,6 +651,96 @@ fn check_folder(entries: &[Entry], dir: &Path) -> Result<()> {
             listed: entries[at].dir.clone(),
         }),
     }
+}
+
+/// Refuses `dir`, where a server is or is to be, if it belongs to the app: if it is
+/// or lies in a folder the app keeps for itself, or in one that servers are being
+/// installed in, wherever that is. All of these are emptied without asking. Where
+/// `dir` leads counts as much as how it is written, and it need not be there yet.
+pub(crate) fn check_not_ours(paths: &Paths, dir: &Path) -> Result<()> {
+    let place = Place::look(dir, usize::MAX, &mut Disk::default());
+    let installing = place.keys.iter().flatten().any(|part| part == HOLDER);
+    let own: Vec<&Path> = paths.own.iter().map(PathBuf::as_path).collect();
+    let related = find_related(dir, &own, usize::MAX, |_, _| true);
+    if installing || matches!(related, Some((_, Relation::Same | Relation::Around))) {
+        return Err(Error::OwnFolder(dir.to_path_buf()));
+    }
+    if related.is_some() {
+        // Recycling the server would take the app's folder with it.
+        return Err(Error::UnsuitableFolder(dir.to_path_buf()));
+    }
+    // What the names above do not show, such as a share of only such a folder.
+    let stages = crate::install::noted(&paths.state);
+    let stages: Vec<&Path> = stages.iter().map(PathBuf::as_path).collect();
+    match find_related(dir, &stages, 1, |_, relation| relation != Relation::Within) {
+        Some(_) => Err(Error::OwnFolder(dir.to_path_buf())),
+        None => Ok(()),
+    }
+}
+
+/// Whether a server is in the folder at `tree`, or is that folder: a listed one, or
+/// anything with a `server.json`. Asked before the app removes a folder of its own
+/// with all that is in it. No link is followed. An error means that it cannot be
+/// told, and that nothing is to be removed for now.
+///
+/// `state` is where the list is. `unfinished`: the `server.json` of `tree` itself is
+/// that of a server the app is still making.
+pub(crate) fn holds_server(state: &Path, tree: &Path, unfinished: bool) -> Result<bool> {
+    let list = state.join(LIST_FILE);
+    let listed: Vec<Entry> = if list.is_dir() {
+        Vec::new()
+    } else {
+        read_json(&list)?.unwrap_or_default()
+    };
+    let listed: Vec<&Path> = listed.iter().map(|entry| entry.dir.as_path()).collect();
+    if find_related(tree, &listed, 1, |_, relation| relation != Relation::Around).is_some() {
+        return Ok(true);
+    }
+    let root = long_path(tree).map_err(io_error(tree))?;
+    if !std::fs::symlink_metadata(&root).is_ok_and(|found| found.is_dir()) {
+        return Ok(false);
+    }
+    let mut left = vec![root.clone()];
+    while let Some(folder) = left.pop() {
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(io_error(&folder)(error)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(io_error(&folder))?;
+            // The entry's own type: a link is no folder.
+            if entry.file_type().map_err(io_error(&folder))?.is_dir() {
+                left.push(entry.path());
+            } else if entry.file_name().eq_ignore_ascii_case(SERVER_FILE)
+                && !(unfinished && folder == root)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// `holds_server` for one who only wants to know whether to remove the folder, and
+/// leaves it for a later time if not. What it leaves for a server is logged.
+pub(crate) fn may_remove(state: &Path, tree: &Path, unfinished: bool) -> bool {
+    match holds_server(state, tree, unfinished) {
+        Ok(false) => true,
+        Ok(true) => {
+            log_kept();
+            false
+        }
+        Err(_) => {
+            tracing::warn!("cannot tell whether a server is in a folder of the app: it stays");
+            false
+        }
+    }
+}
+
+/// Without the path, which can name the user.
+pub(crate) fn log_kept() {
+    tracing::warn!("a folder of the app that was to be removed has a server in it and stays");
 }
 
 #[cfg(test)]

@@ -1066,12 +1066,11 @@ async fn unsuitable_folders_are_refused() {
     let world = World::new().await;
     let root = world.root();
     let home = root.join("home");
-    let state = root.join("local").join("mc-server-manager").join("state");
     let servers = home.join("MinecraftServers");
     let programs = root.join("programs");
     let mut paths = world.paths.clone();
     paths.protected.trees.push(programs.clone());
-    for dir in [&home, &state, &servers, &programs] {
+    for dir in [&home, &servers, &programs] {
         put(dir, &[]);
     }
     let chosen = root.join("chosen");
@@ -1093,8 +1092,6 @@ async fn unsuitable_folders_are_refused() {
         servers.clone(),
         settings.servers_dir.clone(),
         chosen.clone(),
-        state.clone(),
-        state.parent().unwrap().to_path_buf(),
         root.join("local"),
         root.clone(),
         programs.clone(),
@@ -1169,6 +1166,50 @@ async fn unsuitable_folders_are_refused() {
         "{added:?}"
     );
     assert!(!desktop.join("server.json").exists());
+}
+
+/// What is in them is emptied by the app without asking.
+#[tokio::test]
+async fn a_folder_of_the_app_is_neither_added_nor_listed_again() {
+    let world = World::new().await;
+    let (listed, req) = paper_folder(&world, "listed");
+    world.import(req).await.0.unwrap();
+    world
+        .ctx
+        .store
+        .forget(&world.listed()[0].config.id)
+        .unwrap();
+    let saved = std::fs::read(listed.join("server.json")).unwrap();
+    let app = world.root().join("local").join("mc-server-manager");
+    let link = world.root().join("link");
+    std::fs::create_dir_all(app.join("tmp")).unwrap();
+    junction(&link, &app.join("tmp"));
+    for dir in [
+        app.clone(),
+        app.join("java").join("mojang-21-jre"),
+        app.join("state"),
+        link.join("a"),
+        world.root().join("srv").join(".Installing").join("a"),
+    ] {
+        put(&dir, &[("a.jar", b""), ("server.properties", b"")]);
+        let refused = |what: &str, result: Result<()>| {
+            assert!(
+                matches!(result, Err(Error::OwnFolder(_))),
+                "{what} {dir:?}: {result:?}"
+            );
+        };
+        refused("inspect", world.inspect(&dir).map(drop));
+        let added = world.import(request(&dir, jar_launch("a.jar"))).await.0;
+        refused("import", added.map(drop));
+        assert!(!dir.join("server.json").exists());
+        put(&dir, &[("server.json", &saved)]);
+        refused(
+            "relist",
+            world.ctx.store.relist(&dir, &seen(&dir)).map(drop),
+        );
+        assert_eq!(std::fs::read(dir.join("server.json")).unwrap(), saved);
+    }
+    assert_eq!(world.listed(), []);
 }
 
 #[tokio::test]

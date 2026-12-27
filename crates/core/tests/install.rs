@@ -1200,6 +1200,82 @@ async fn custom_parent_dir() {
     assert!(!dir.join(".installing").exists());
 }
 
+/// All of these are emptied by the app without asking.
+#[tokio::test]
+async fn no_server_is_made_in_a_folder_of_the_app() {
+    let world = World::new().await;
+    let fake = world.jar().await;
+    let app = world.paths.state.parent().unwrap().to_path_buf();
+    let link = world.outside("link");
+    junction(&link, &world.paths.java);
+    let around = world.outside("around");
+    std::fs::create_dir(&around).unwrap();
+    junction(&around.join("app"), &app);
+    let upper = |path: &Path| PathBuf::from(path.to_str().unwrap().to_uppercase());
+    let parents = [
+        app.clone(),
+        world.paths.java.clone(),
+        world.paths.java.join("mojang-25-jre"),
+        world.paths.cache.clone(),
+        world.paths.tmp.clone(),
+        world.paths.agent.join("new"),
+        world.paths.state.clone(),
+        world.paths.logs.clone(),
+        app.join("buildtools").join(GAME),
+        upper(&world.paths.java),
+        world.paths.java.join("..").join("java"),
+        link.clone(),
+        link.join("new"),
+        around.join("app").join("tmp"),
+        world.paths.servers.join(".installing").join("a"),
+        world.outside("D").join(".INSTALLING"),
+        world.outside("D").join("x/../.installing/b"),
+    ];
+    let before: Vec<_> = parents.iter().map(|parent| names(parent)).collect();
+    for parent in &parents {
+        let mut req = request("a");
+        req.parent_dir = Some(parent.clone());
+        let (result, _) = world.install(&fake, req).await;
+        assert!(
+            matches!(result, Err(Error::OwnFolder(_))),
+            "{parent:?}: {result:?}"
+        );
+    }
+    let after: Vec<_> = parents.iter().map(|parent| names(parent)).collect();
+    assert_eq!(after, before);
+    assert!(!world.outside("D").exists());
+    assert!(!world.paths.servers.exists());
+    assert_eq!(*fake.asked.lock().unwrap(), [""; 0]);
+    assert_eq!(world.ctx.store.servers(), []);
+}
+
+#[tokio::test]
+async fn a_second_job_cannot_put_a_server_into_the_folder_of_the_first() {
+    let world = Arc::new(World::new().await);
+    let ready = world.outside("ready");
+    let orders = hanging(&ready);
+    let slow = world.installer(&[&orders[0], &orders[1]]).await;
+    let quick = world.jar().await;
+    let cancel = CancellationToken::new();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let first = tokio::spawn({
+        let (world, cancel) = (world.clone(), cancel.clone());
+        async move { install_with(&world.ctx, &slow, request("A"), tx, cancel).await }
+    });
+    until(|| ready.exists()).await;
+    let stage = PathBuf::from(world.installing()[0]["dir"].as_str().unwrap());
+
+    let mut req = request("B");
+    req.parent_dir = Some(stage.clone());
+    let (result, _) = world.install(&quick, req).await;
+
+    assert!(matches!(result, Err(Error::OwnFolder(_))), "{result:?}");
+    assert_eq!(world.ctx.store.servers(), []);
+    cancel.cancel();
+    assert!(matches!(first.await.unwrap(), Err(Error::Cancelled)));
+    assert!(!stage.exists());
+}
+
 #[tokio::test]
 async fn a_refused_parent_leaves_no_new_folders() {
     let world = World::new().await;

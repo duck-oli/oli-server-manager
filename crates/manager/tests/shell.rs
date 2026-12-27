@@ -447,6 +447,8 @@ fn every_error() -> Vec<Error> {
         Error::NothingToStart,
         Error::NotAServer(path()),
         Error::UnsuitableFolder(path()),
+        Error::OwnFolder(path()),
+        Error::HoldsServer(path()),
     ]
 }
 

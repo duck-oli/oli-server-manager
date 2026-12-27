@@ -24,6 +24,7 @@ use crate::http::{Artifact, Fetch, Http};
 use crate::model::{JavaChoice, JavaVendor};
 use crate::paths::{Paths, is_file_name};
 use crate::provider::https;
+use crate::store::{holds_server, log_kept, may_remove};
 use crate::{Error, Result};
 
 pub(crate) use arg_file::arg_file_words;
@@ -130,6 +131,8 @@ impl Prepared {
 #[derive(Debug)]
 pub struct JavaStore {
     root: PathBuf,
+    /// Where the list of servers is: a folder that has one in it is not touched.
+    state: PathBuf,
     mojang_list: String,
     adoptium_api: String,
     /// The downloads under way, by folder name.
@@ -140,6 +143,7 @@ impl JavaStore {
     pub fn new(paths: &Paths) -> JavaStore {
         JavaStore {
             root: paths.java.clone(),
+            state: paths.state.clone(),
             mojang_list: mojang::LIST.to_string(),
             adoptium_api: ADOPTIUM_API.to_string(),
             downloads: Downloads::default(),
@@ -400,7 +404,7 @@ impl JavaStore {
         on: &(dyn Fn(u64, Option<u64>) + Send + Sync),
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let stage = Stage::new(&self.root, &package.folder, lead.clone())?;
+        let stage = Stage::new(&self.root, &self.state, &package.folder, lead.clone())?;
         let (stage, url) = match &package.source {
             Source::Mojang(manifest, known) => {
                 let read;
@@ -654,25 +658,41 @@ fn remove(path: &Path) -> Result<()> {
     }
 }
 
+/// Fails if a server is in the folder at `dir`, which is to be removed.
+fn refuse_server(state: &Path, dir: &Path) -> Result<()> {
+    if holds_server(state, dir, false)? {
+        log_kept();
+        return Err(Error::HoldsServer(dir.to_path_buf()));
+    }
+    Ok(())
+}
+
 /// The folder a Java is made in. Dropping it removes what is left there.
 struct Stage {
     tmp: PathBuf,
     /// Where the Java's own files go, inside `tmp`.
     home: PathBuf,
     target: PathBuf,
+    state: PathBuf,
     /// Kept until the folder is gone, so that no one else starts on it.
     _lead: Arc<Lead>,
 }
 
 impl Stage {
-    fn new(root: &Path, folder: &str, lead: Arc<Lead>) -> Result<Stage> {
+    fn new(root: &Path, state: &Path, folder: &str, lead: Arc<Lead>) -> Result<Stage> {
         let tmp = root.join(format!("{folder}.tmp"));
+        let target = root.join(folder);
+        // Both are to be removed. Known now rather than after the download.
+        for dir in [&tmp, &target] {
+            refuse_server(state, dir)?;
+        }
         // Left by a crash.
         remove(&tmp)?;
         let stage = Stage {
             home: tmp.join("home"),
-            target: root.join(folder),
+            target,
             tmp,
+            state: state.to_path_buf(),
             _lead: lead,
         };
         std::fs::create_dir_all(&stage.home).map_err(|source| file_error(&stage.home, source))?;
@@ -692,6 +712,7 @@ impl Stage {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
+        refuse_server(&self.state, &self.target)?;
         remove(&self.target)?;
         let mut tries = 1;
         loop {
@@ -716,6 +737,9 @@ impl Stage {
 
 impl Drop for Stage {
     fn drop(&mut self) {
+        if !may_remove(&self.state, &self.tmp, false) {
+            return;
+        }
         // What stays is replaced the next time.
         if remove(&self.tmp).is_err() {
             // The name only: the folders can hold the user's name.
@@ -861,7 +885,7 @@ mod tests {
         let Turn::Lead(lead) = Downloads::default().join("java") else {
             panic!("nothing else is downloading");
         };
-        let stage = Stage::new(root, "java", Arc::new(lead)).unwrap();
+        let stage = Stage::new(root, root, "java", Arc::new(lead)).unwrap();
         std::fs::create_dir(stage.home.join("bin")).unwrap();
         std::fs::write(java_exe(&stage.home), b"new").unwrap();
         stage

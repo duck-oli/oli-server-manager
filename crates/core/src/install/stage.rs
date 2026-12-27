@@ -20,7 +20,7 @@ use crate::config::remove_scratches;
 use crate::job::Stragglers;
 use crate::model::Server;
 use crate::paths::{Paths, dir_name, simplified};
-use crate::store::{NewFolders, Store};
+use crate::store::{NewFolders, Store, check_not_ours};
 use crate::{Error, Result};
 
 /// How long files that something holds open are waited for. Virus scanners do
@@ -81,9 +81,12 @@ impl Stage {
             _ => Error::FolderNotWritable(parent.to_path_buf()),
         };
         let full = std::path::absolute(parent).map_err(unusable)?;
+        // Before anything is made. The name stands for the server's.
+        check_not_ours(paths, &full.join(name))?;
         let mut made = NewFolders::default();
         made.make(&full).map_err(unusable)?;
         let parent = simplified(std::fs::canonicalize(&full).map_err(unusable)?);
+        check_not_ours(paths, &parent.join(name))?;
         let holder = parent.join(HOLDER);
         let dir = holder.join(name);
         // Known now rather than after the download.
@@ -231,8 +234,8 @@ impl Stage {
             let start = Instant::now();
             loop {
                 match noted.erase_at(&target) {
-                    // Something else is there.
-                    Ok(()) | Err(Error::Changed { .. }) => break,
+                    // Something else is there, or in it.
+                    Ok(()) | Err(Error::Changed { .. } | Error::HoldsServer(_)) => break,
                     Err(_) if start.elapsed() < HELD_LIMIT => std::thread::sleep(HELD_POLL),
                     Err(_) => {
                         tracing::warn!("the folder of a server that could not be listed stays");
@@ -295,7 +298,7 @@ impl Drop for Stage {
 /// the record cannot be read. The folders that runs for the settings left among
 /// the temporary files go too.
 pub fn clean_leftovers(paths: &Paths) {
-    remove_scratches(&paths.tmp);
+    remove_scratches(paths);
     journal::sweep(&paths.state.join(journal::RECORD));
 }
 
@@ -586,6 +589,76 @@ pub(super) mod tests {
         clean_leftovers(&home.paths);
         assert!(left.iter().all(|dir| !dir.exists()));
         assert_eq!(home.entries(), [] as [Value; 0]);
+    }
+
+    /// How a server can have got into a folder of ours before that was refused.
+    fn settle_in(home: &Home, dir: &Path, listed: bool) {
+        fill(dir);
+        if listed {
+            let list = serde_json::json!([{ "id": "b", "dir": dir }]);
+            std::fs::write(home.paths.state.join("servers.json"), list.to_string()).unwrap();
+        } else {
+            std::fs::write(dir.join("server.json"), "{}").unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_inside_a_stage_outlives_its_cancel_and_the_next_start() {
+        for listed in [true, false] {
+            for dropped in [true, false] {
+                let home = Home::new();
+                let stage = home.stage();
+                // Its own is no server yet.
+                std::fs::write(stage.dir().join("server.json"), "{}").unwrap();
+                let inner = stage.dir().join("deep").join("b");
+                settle_in(&home, &inner, listed);
+
+                if dropped {
+                    drop(stage);
+                } else {
+                    stage.discard().await;
+                }
+                assert!(filled(&inner), "cancel, listed: {listed}");
+                assert_eq!(home.entries().len(), 1);
+
+                clean_leftovers(&home.paths);
+                assert!(filled(&inner), "next start, listed: {listed}");
+                assert_eq!(home.entries().len(), 1);
+
+                // Once it is elsewhere the rest goes.
+                std::fs::rename(&inner, home.root.path().join("b")).unwrap();
+                let _ = std::fs::remove_file(home.paths.state.join("servers.json"));
+                clean_leftovers(&home.paths);
+                assert_eq!(home.entries(), [] as [Value; 0]);
+                assert!(!home.paths.servers.join(HOLDER).exists());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_cannot_be_taken_back_stays_if_another_is_in_it() {
+        let home = Home::new();
+        let stage = home.stage();
+        let target = home.paths.servers.join("a");
+        std::fs::rename(stage.dir(), &target).unwrap();
+        // In the way of moving it back.
+        std::fs::create_dir(stage.dir()).unwrap();
+        settle_in(&home, &target.join("b"), true);
+
+        stage.take_back(&target).await;
+
+        assert!(filled(&target.join("b")));
+    }
+
+    #[test]
+    fn a_server_among_the_temporary_files_outlives_the_next_start() {
+        for listed in [true, false] {
+            let home = Home::new();
+            let run = home.paths.tmp.join(format!("settings-{}", Uuid::new_v4()));
+            settle_in(&home, &run, listed);
+            clean_leftovers(&home.paths);
+            assert!(filled(&run));
+        }
     }
 
     /// Moves `folder` away and puts a link to it in its place.

@@ -28,6 +28,7 @@ use crate::{
     backend::{Fut, ParentFolder},
     messages::Notice,
     open::OpenError,
+    pages::OWN_FOLDER,
     shell::line,
 };
 
@@ -83,8 +84,8 @@ pub struct AppSettingsPage {
     /// Number of the latest folder that was picked: an older one that is still
     /// being looked at changes nothing any more.
     picked: u64,
-    /// A folder that was picked and cannot be written to.
-    refused: bool,
+    /// Why a folder that was picked was not taken.
+    refused: Option<&'static str>,
     parts: [FocusHandle; PARTS],
     scroll: ScrollHandle,
     focused: Option<usize>,
@@ -100,7 +101,7 @@ impl AppSettingsPage {
             checking: None,
             checks: 0,
             picked: 0,
-            refused: false,
+            refused: None,
             parts: std::array::from_fn(|_| cx.focus_handle()),
             scroll: ScrollHandle::new(),
             focused: None,
@@ -119,7 +120,7 @@ impl AppSettingsPage {
         let appeared = front && !self.front;
         self.front = front;
         if appeared {
-            self.refused = false;
+            self.refused = None;
             self.checked = None;
         }
         let unknown = dir.filter(|dir| {
@@ -186,8 +187,8 @@ impl AppSettingsPage {
                 if page.picked != asked {
                     return;
                 }
-                page.refused = !is.writable;
-                if is.writable {
+                page.refused = unusable(is);
+                if page.refused.is_none() {
                     page.checking = None;
                     page.checked = Some((dir.clone(), is));
                     page.change(move |settings| settings.servers_dir = dir, cx);
@@ -225,18 +226,15 @@ impl AppSettingsPage {
 
     fn folder(&self, settings: &AppSettings, cx: &mut Context<Self>) -> Div {
         let dir = settings.servers_dir.display().to_string();
-        let warning = if self.refused {
-            Some((LOCKED, color::FAIL))
+        let warning = if let Some(why) = self.refused {
+            Some((why, color::FAIL))
         } else {
             self.checked
                 .as_ref()
                 .filter(|(of, _)| *of == settings.servers_dir)
-                .and_then(|(_, is)| {
-                    if !is.writable {
-                        Some((LOCKED, color::FAIL))
-                    } else {
-                        is.one_drive.then_some((ONE_DRIVE, color::WAIT))
-                    }
+                .and_then(|(_, is)| match unusable(*is) {
+                    Some(why) => Some((why, color::FAIL)),
+                    None => is.one_drive.then_some((ONE_DRIVE, color::WAIT)),
                 })
         };
         div()
@@ -277,6 +275,15 @@ impl AppSettingsPage {
                         .child(line("folder-warning", said)),
                 )
             })
+    }
+}
+
+/// Why no server can be made in a folder, if so.
+fn unusable(is: ParentFolder) -> Option<&'static str> {
+    if is.own {
+        Some(OWN_FOLDER)
+    } else {
+        (!is.writable).then_some(LOCKED)
     }
 }
 

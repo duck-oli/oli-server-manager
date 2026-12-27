@@ -36,6 +36,7 @@ use crate::{CoreCtx, Error, Result};
 use stage::Stage;
 use workshop::{Site, Workshop};
 
+pub(crate) use journal::{HOLDER, noted};
 pub use stage::clean_leftovers;
 pub(crate) use stage::{remove, remove_patiently};
 pub use workshop::build_dir;
@@ -285,7 +286,7 @@ impl Install<'_> {
             http: &tools.http,
             providers: &tools.providers,
             limits: tools.init_limits,
-            tmp: &tools.paths.tmp,
+            paths: &tools.paths,
             java,
             installing: true,
             cancel: self.cancel,

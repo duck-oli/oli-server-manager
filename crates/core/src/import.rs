@@ -22,7 +22,8 @@ use crate::model::{ArclightLoader, JavaChoice, LaunchSpec, Server, ServerConfig,
 use crate::paths::{Paths, simplified};
 use crate::run::can_start_in;
 use crate::store::{
-    MAX_CONFIG, Relation, SERVER_FILE, Store, config_bytes, find_related, stage, write_atomic_if,
+    MAX_CONFIG, Relation, SERVER_FILE, Store, check_not_ours, config_bytes, find_related, stage,
+    write_atomic_if,
 };
 use crate::{CoreCtx, Error, Result};
 
@@ -487,21 +488,14 @@ fn folder(dir: &Path) -> Result<PathBuf> {
 /// Refuses a folder that must not be a server's, because trashing a server takes
 /// all of its folder with it. `dir` is a resolved path.
 pub(crate) fn check_suitable(paths: &Paths, servers_dir: &Path, dir: &Path) -> Result<()> {
-    let app = paths.state.parent().unwrap_or(&paths.state);
-    let own = [&paths.state, &paths.servers].map(PathBuf::as_path);
+    check_not_ours(paths, dir)?;
     let folders = paths
         .protected
         .folders
         .iter()
         .map(PathBuf::as_path)
-        .chain(own)
-        .chain([servers_dir]);
-    let trees = paths
-        .protected
-        .trees
-        .iter()
-        .map(PathBuf::as_path)
-        .chain([app]);
+        .chain([paths.servers.as_path(), servers_dir]);
+    let trees = paths.protected.trees.iter().map(PathBuf::as_path);
     let mut others: Vec<&Path> = folders.collect();
     let first_tree = others.len();
     others.extend(trees);

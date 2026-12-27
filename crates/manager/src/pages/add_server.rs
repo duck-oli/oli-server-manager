@@ -28,6 +28,7 @@ use mcsm_ui::{
 };
 
 use super::{
+    OWN_FOLDER,
     memory::{MemoryField, gigabytes, memory_control},
     subject, vendor_name,
 };
@@ -547,7 +548,9 @@ impl AddServerPage {
     /// What is wrong with the folder new servers would be made in.
     fn parent_note(&self, cx: &App) -> Option<&'static str> {
         let is = self.form.read(cx).parent_is()?;
-        if !is.writable {
+        if is.own {
+            Some(OWN_FOLDER)
+        } else if !is.writable {
             Some("이 폴더에는 쓸 수 없습니다. 다른 폴더를 고르세요")
         } else {
             is.one_drive

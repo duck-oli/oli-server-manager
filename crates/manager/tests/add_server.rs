@@ -545,6 +545,15 @@ fn folder_can_be_chosen(cx: &mut TestAppContext) {
         ParentFolder {
             writable: false,
             one_drive: false,
+            own: false,
+        },
+    );
+    demo.set_parent(
+        r"D:\mc\.installing\a",
+        ParentFolder {
+            writable: true,
+            one_drive: false,
+            own: true,
         },
     );
     demo.set_parent(
@@ -552,6 +561,7 @@ fn folder_can_be_chosen(cx: &mut TestAppContext) {
         ParentFolder {
             writable: true,
             one_drive: true,
+            own: false,
         },
     );
     let run = launch(cx, demo);
@@ -569,6 +579,8 @@ fn folder_can_be_chosen(cx: &mut TestAppContext) {
     };
     pick(cx, r"D:\locked");
     assert!(run.shows(cx, "이 폴더에는 쓸 수 없습니다"));
+    pick(cx, r"D:\mc\.installing\a");
+    assert!(run.shows(cx, "구동기가 쓰는 폴더라 서버를 둘 수 없습니다"));
     pick(cx, r"D:\OneDrive\servers");
     assert!(run.shows(cx, "월드가 손상될 수 있어 다른 폴더를 권합니다"));
     assert!(!run.disabled(cx, "서버 만들기"));
@@ -1824,6 +1836,7 @@ fn an_old_answer_about_a_folder_does_not_count(cx: &mut TestAppContext) {
     let is = |writable| ParentFolder {
         writable,
         one_drive: false,
+        own: false,
     };
     demo.set_parent(r"D:\a", is(false));
     let run = launch(cx, demo);

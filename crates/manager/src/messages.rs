@@ -322,6 +322,14 @@ pub fn explain(e: &Error) -> Notice {
             "이 폴더는 서버로 추가할 수 없습니다.",
             "서버 파일만 들어 있는 폴더를 고르세요.",
         ),
+        Error::OwnFolder(_) => n(
+            "구동기가 쓰는 폴더라 서버를 둘 수 없습니다.",
+            "다른 폴더를 고르세요.",
+        ),
+        Error::HoldsServer(_) => n(
+            "구동기가 비우려던 폴더에 서버가 있어 그대로 두고 멈췄습니다.",
+            "그 서버의 폴더를 다른 곳으로 옮긴 뒤 다시 시도하세요.",
+        ),
     }
 }
 
@@ -567,5 +575,7 @@ pub fn kind_of(e: &Error) -> &'static str {
         Error::NothingToStart => "nothing to start",
         Error::NotAServer(_) => "not a server",
         Error::UnsuitableFolder(_) => "unsuitable folder",
+        Error::OwnFolder(_) => "own folder",
+        Error::HoldsServer(_) => "holds a server",
     }
 }

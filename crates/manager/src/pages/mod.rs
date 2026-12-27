@@ -114,6 +114,10 @@ impl Pages {
     }
 }
 
+/// Of a folder that servers cannot be made in.
+pub(crate) const OWN_FOLDER: &str =
+    "구동기가 쓰는 폴더라 서버를 둘 수 없습니다. 다른 폴더를 고르세요";
+
 #[cfg(test)]
 mod tests {
     use super::*;

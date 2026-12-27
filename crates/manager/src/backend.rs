@@ -127,6 +127,8 @@ pub struct ParentFolder {
     pub writable: bool,
     /// OneDrive copies what is in it, which can damage a world.
     pub one_drive: bool,
+    /// It belongs to the app, which empties it without asking.
+    pub own: bool,
 }
 
 /// The methods of [`ServerFiles`], each on the thread pool.
@@ -340,6 +342,7 @@ fn look_at_parent(dir: &Path, one_drives: &[PathBuf]) -> ParentFolder {
     ParentFolder {
         writable: dir.is_absolute() && there.is_some_and(can_write),
         one_drive,
+        own: false,
     }
 }
 
@@ -847,14 +850,17 @@ impl Backend for CoreBackend {
         let unknown = || ParentFolder {
             writable: false,
             one_drive: false,
+            own: false,
         };
         let one_drives = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]
             .into_iter()
             .filter_map(std::env::var_os)
             .map(PathBuf::from)
             .collect::<Vec<_>>();
-        blocking(&self.runtime, unknown, move || {
-            look_at_parent(&dir, &one_drives)
+        let store = self.ctx.store.clone();
+        blocking(&self.runtime, unknown, move || ParentFolder {
+            own: matches!(store.check_parent(&dir), Err(Error::OwnFolder(_))),
+            ..look_at_parent(&dir, &one_drives)
         })
     }
 

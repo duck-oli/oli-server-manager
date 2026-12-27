@@ -1604,6 +1604,7 @@ impl Backend for DemoBackend {
             is.unwrap_or(ParentFolder {
                 writable: true,
                 one_drive: false,
+                own: false,
             }),
         )
     }

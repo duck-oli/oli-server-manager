@@ -207,6 +207,14 @@ pub enum Error {
     /// holds such a one: trashing the server would take all of it.
     #[error("{0} cannot be a server folder")]
     UnsuitableFolder(PathBuf),
+    /// A folder the app keeps for itself and empties without asking, or one in
+    /// it: no server is made, added or listed there.
+    #[error("{0} belongs to the app")]
+    OwnFolder(PathBuf),
+    /// Something of the app's that was to be removed has a server in it by now, so
+    /// it stays.
+    #[error("there is a server in {0}, which was to be removed")]
+    HoldsServer(PathBuf),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
