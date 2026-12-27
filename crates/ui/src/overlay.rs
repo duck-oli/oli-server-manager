@@ -328,8 +328,8 @@ impl Dialog {
             }
         };
         let came = cx.background_executor().now();
-        // The press on the consent button that has not been let go yet.
-        let press = Rc::new(Cell::new(None));
+        // Of each answer, the press on it that has not been let go yet.
+        let presses: Vec<Rc<Cell<Option<Press>>>> = actions.iter().map(|_| Rc::default()).collect();
         let cancel_focus = actions
             .iter()
             .any(|action| action.consent)
@@ -366,6 +366,7 @@ impl Dialog {
                 )
                 .children(actions.iter().cloned().enumerate().map(|(ix, action)| {
                     let close = close.clone();
+                    let press = presses[ix].clone();
                     let began = press.clone();
                     let consent = action.consent;
                     let answer = button(("dialog-action", ix), action.label, action.style)
@@ -389,7 +390,7 @@ impl Dialog {
                             }
                         });
                     if consent {
-                        watch_press(answer, press.clone(), came).into_any_element()
+                        watch_press(answer, press, came).into_any_element()
                     } else {
                         answer.into_any_element()
                     }

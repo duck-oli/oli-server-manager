@@ -14,7 +14,9 @@ use gpui_kit::{
 };
 use mcsm_core::{
     Error,
+    backup::{BackupJob, Stage, Work},
     files::RelPath,
+    jobs::JobState,
     layout::{Group, Item, Layout, LayoutChange, Spot},
     metrics::{Overview, Usage},
     model::ServerKind,
@@ -1569,13 +1571,13 @@ fn the_field_of_a_name_keeps_the_menu_of_its_row_away(cx: &mut TestAppContext) {
 
     for key in ["menu", "shift-f10"] {
         run.press(cx, key);
-        assert!(!run.has_id(cx, "menu-power"), "{key}");
+        assert!(!run.has_id(cx, "menu-rename"), "{key}");
     }
     run.step(cx, |window, cx| {
         let field = window.find_by_label("서버 이름").bounds();
         right_click_at(window, field.center(), cx);
     });
-    assert!(!run.has_id(cx, "menu-power"));
+    assert!(!run.has_id(cx, "menu-rename"));
     assert!(run.renames().is_empty());
     assert_eq!(run.value(cx, "서버 이름"), "아직 적는 중");
 }
@@ -2388,4 +2390,139 @@ fn a_folder_tile_has_its_menu_and_the_field_of_its_name(cx: &mut TestAppContext)
     run.press(cx, "shift-f10");
     run.click(cx, "폴더 풀기");
     assert_eq!(run.shape(cx), "a b");
+}
+
+#[gpui_kit::test]
+fn a_server_with_a_backup_at_work_is_not_deleted(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new()
+        .with_server("a", "하나")
+        .with_server("b", "둘");
+    let run = launch(cx, backend);
+    run.click(cx, "홈");
+    let job = |state: JobState| {
+        vec![BackupJob {
+            id: 1,
+            server_id: "a".to_string(),
+            work: Work::Export,
+            stage: Stage::Copying,
+            done: 0,
+            total: None,
+            state,
+        }]
+    };
+    let why = Some("백업 작업이 끝난 뒤에 삭제할 수 있습니다".to_string());
+
+    // One that begins while the window of deleting is open.
+    run.right_click(cx, "home-row-a");
+    run.click_id(cx, "menu-delete");
+    run.backend.set_backup_jobs(job(JobState::Active));
+    cx.run_until_parked();
+    run.answer(cx, 0);
+    assert_eq!(run.orders(), []);
+
+    run.right_click(cx, "home-row-a");
+    assert_eq!(run.entry(cx, "menu-delete").1, why);
+    run.press(cx, "escape");
+    run.right_click(cx, "home-row-b");
+    assert_eq!(run.entry(cx, "menu-delete").1, None);
+    run.press(cx, "escape");
+
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.open(Page::Settings, cx));
+    });
+    cx.run_until_parked();
+    for button in ["목록에서 빼기", "휴지통으로 보내기"] {
+        assert!(run.disabled(cx, button), "{button}");
+    }
+    assert!(run.shows(cx, why.as_deref().unwrap()));
+
+    run.backend.set_backup_jobs(job(JobState::Done));
+    cx.run_until_parked();
+    assert!(!run.disabled(cx, "목록에서 빼기"));
+}
+
+#[gpui_kit::test]
+fn the_window_of_deleting_does_not_open_for_one_that_has_started(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new()
+        .with_server("a", "하나")
+        .with_server("b", "둘");
+    let run = launch(cx, backend);
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.open(Page::Settings, cx));
+    });
+    cx.run_until_parked();
+    run.tab_to(cx, "서버 이름");
+    run.retype(cx, "새 이름");
+
+    run.right_click(cx, "server-a");
+    run.click_id(cx, "menu-delete");
+    // It is started while what is not saved is asked about.
+    run.set_state(cx, "a", running_for(0));
+    run.answer(cx, 0);
+    assert_eq!(run.title(cx), None);
+}
+
+#[gpui_kit::test]
+fn the_keyboard_opens_the_menu_at_its_button(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new()
+        .with_server("a", "하나")
+        .with_server("b", "둘");
+    let run = launch(cx, backend);
+    run.click(cx, "홈");
+    for key in ["enter", "space"] {
+        run.tab_to(cx, "둘 메뉴");
+        let button = run.step(cx, |window, _| window.find_by_label("둘 메뉴").bounds());
+        run.press(cx, key);
+        let entry = run.step(cx, |window, _| window.find("menu-start").bounds());
+        assert!(
+            (entry.top() - button.bottom()).abs() < px(20.),
+            "{key}: {entry:?} is not at {button:?}"
+        );
+        run.press(cx, "escape");
+    }
+}
+
+#[gpui_kit::test]
+fn no_field_of_a_folder_name_opens_while_the_app_ends(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new().with_server("a", "하나");
+    let run = launch(cx, backend);
+    run.change(cx, LayoutChange::new_group("a"));
+    cx.run_until_parked();
+    let Item::Group(group) = run.backend.layout_now().items.remove(0) else {
+        panic!("no folder");
+    };
+    // Its tile in the row of servers: a field beside it is above every page.
+    run.right_click(cx, &format!("folder-{}", group.id));
+    cx.update(|cx| run.model.update(cx, |model, cx| model.quit_from_tray(cx)));
+    cx.run_until_parked();
+    run.click_id(cx, "menu-rename");
+    assert!(!run.has_label(cx, "폴더 이름"));
+}
+
+#[gpui_kit::test]
+fn the_window_of_deleting_does_not_open_while_the_app_ends(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new()
+        .with_server("a", "하나")
+        .with_server("b", "둘");
+    backend.set_state("b", running_for(5));
+    let run = launch(cx, backend);
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.open(Page::Settings, cx));
+    });
+    cx.run_until_parked();
+    run.tab_to(cx, "서버 이름");
+    run.retype(cx, "새 이름");
+
+    run.right_click(cx, "server-a");
+    run.click_id(cx, "menu-delete");
+    // Windows ends the session while what is not saved is asked about.
+    cx.update(|cx| {
+        run.model.update(cx, |model, cx| model.session_ending(cx));
+    });
+    cx.run_until_parked();
+    run.answer(cx, 0);
+    assert_eq!(run.title(cx), None);
 }

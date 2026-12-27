@@ -508,6 +508,9 @@ pub fn name_field(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<Entity<NameField>> {
+    if model.read(cx).quitting() {
+        return None;
+    }
     let was = name_of(model.read(cx), &of)?;
     let before = window.focused(cx);
     let page = model.read(cx).page();
@@ -743,7 +746,10 @@ pub(crate) fn ask_delete(
 /// Each answer is the last one, so it takes a press made after a look.
 fn delete_window(model: &Entity<AppModel>, id: String, window: &mut Window, cx: &mut App) {
     let read = model.read(cx);
-    let Some(item) = read.servers().iter().find(|item| item.id == id) else {
+    // It can have been started while what is not saved was asked about.
+    let item = read.servers().iter().find(|item| item.id == id);
+    let can = !read.quitting() && settings::removable(read, &id);
+    let Some(item) = item.filter(|_| can) else {
         return;
     };
     let (name, folder) = (item.name.clone(), item.dir.display().to_string());

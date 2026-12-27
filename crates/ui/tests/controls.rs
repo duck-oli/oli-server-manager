@@ -1706,6 +1706,56 @@ fn curve_marks_have_a_dot_each(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn each_careful_answer_has_its_own_note_of_a_press(cx: &mut TestAppContext) {
+    let (first, firsts) = counter();
+    let window = open(cx, move |_, _| {
+        let first = first.clone();
+        button("ask", "묻기", BtnStyle::Primary).on_click(move |_, window, cx| {
+            let first = first.clone();
+            dialog("지울까요?")
+                .careful_action("빼기", BtnStyle::Secondary, move |_, _| {
+                    first.set(first.get() + 1);
+                    false
+                })
+                .careful_action("지우기", BtnStyle::Danger, |_, _| false)
+                .open(window, cx);
+        })
+    });
+    cx.update(|cx| cx.set_reduce_motion(true));
+    step(cx, window, |window, cx| window.click("ask", cx));
+    cx.executor()
+        .advance_clock(motion::ARM + Duration::from_millis(1));
+    let at = step(cx, window, |window, _| {
+        window.find(("dialog-action", 0usize)).bounds().center()
+    });
+    let mut visual = VisualTestContext::from_window(window, cx);
+    visual.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: at,
+        click_count: 1,
+        ..Default::default()
+    });
+    // Meanwhile a key that was down before comes up on the other answer.
+    // The focus is moved there without a key, which the first one would hear.
+    step(cx, window, |window, cx| window.focus_next(cx));
+    step(cx, window, |window, _| {
+        assert_eq!(window.find(("dialog-action", 1usize)).focused(), Some(true));
+    });
+    visual = VisualTestContext::from_window(window, cx);
+    visual.simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse("enter").unwrap(),
+    });
+    visual.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: at,
+        click_count: 1,
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert_eq!(firsts.get(), 1, "a press on one is none on the other");
+}
+
+#[gpui_kit::test]
 fn consent_is_given_by_its_own_button_once_it_was_seen(cx: &mut TestAppContext) {
     let (agreed, agreements) = counter();
     let window = open(cx, move |_, _| {

@@ -11,7 +11,7 @@ use gpui_kit::{
     App, Context, Div, Entity, IntoElement, ParentElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _,
 };
-use mcsm_core::{Error, files::RelPath, run::RunState};
+use mcsm_core::{Error, files::RelPath, jobs::JobState, run::RunState};
 use mcsm_ui::{
     BtnStyle, IconName, button, dialog,
     tokens::{StyledText as _, color, size, text},
@@ -30,6 +30,7 @@ use crate::{
 const RUNNING: &str = "서버를 끈 뒤에 삭제할 수 있습니다";
 const LEFT: &str = "구동기 밖에서 켜져 있어, 서버가 꺼진 뒤에 삭제할 수 있습니다";
 const CHECKING: &str = "서버가 켜져 있는지 확인하고 있습니다";
+const BACKING_UP: &str = "백업 작업이 끝난 뒤에 삭제할 수 있습니다";
 const KEPT: &str = "파일은 그대로 남습니다";
 
 /// Whether the core left the folder alone because of its
@@ -45,10 +46,15 @@ fn unread(error: &Error) -> bool {
 /// Why the server cannot be removed now. No download works on a listed server:
 /// a new one is not listed before it is done.
 pub(crate) fn held(model: &AppModel, id: &str) -> Option<&'static str> {
-    match model.status_of(id)? {
-        RunState::Left { .. } => Some(LEFT),
-        RunState::Unknown => Some(CHECKING),
-        state => (!state.is_off()).then_some(RUNNING),
+    match model.status_of(id) {
+        Some(RunState::Left { .. }) => Some(LEFT),
+        Some(RunState::Unknown) => Some(CHECKING),
+        Some(state) if !state.is_off() => Some(RUNNING),
+        // A backup, a restore, an export or a move of the folder needs it.
+        _ => model
+            .backup_job_of(id)
+            .is_some_and(|job| matches!(job.state, JobState::Active))
+            .then_some(BACKING_UP),
     }
 }
 
@@ -97,7 +103,7 @@ pub(crate) fn no_inline() -> Inline {
 
 /// Whether the server can be removed now: it is listed, off, and not being
 /// removed already.
-fn removable(model: &AppModel, id: &str) -> bool {
+pub(crate) fn removable(model: &AppModel, id: &str) -> bool {
     let listed = model.servers().iter().any(|item| item.id == id);
     listed && !model.removing(id) && held(model, id).is_none()
 }

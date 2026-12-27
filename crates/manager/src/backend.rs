@@ -1224,8 +1224,9 @@ impl Backend for CoreBackend {
 
     fn forget(&self, id: &str) -> Fut<Result<()>> {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
-        let files = self.files.clone();
+        let (files, backups) = (self.files.clone(), self.joined.backups.clone());
         result(&self.runtime, move || {
+            left_by_backups(&backups, &id)?;
             store.forget(&id)?;
             open_anew(&files, &id);
             Ok(())
@@ -1234,8 +1235,9 @@ impl Backend for CoreBackend {
 
     fn trash(&self, id: &str) -> Fut<Result<()>> {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
-        let files = self.files.clone();
+        let (files, backups) = (self.files.clone(), self.joined.backups.clone());
         result(&self.runtime, move || {
+            left_by_backups(&backups, &id)?;
             store.trash(&id)?;
             open_anew(&files, &id);
             Ok(())
@@ -1773,6 +1775,15 @@ struct Joined {
     /// What a test says of the state of a server, in place of what runs it.
     #[cfg(test)]
     stand_ins: Mutex<HashMap<String, watch::Receiver<RunSnapshot>>>,
+}
+
+/// A server that is not to be removed while something is done with its backups,
+/// or waits to be: that work would find its folder gone.
+fn left_by_backups(backups: &Backups, id: &str) -> Result<()> {
+    if backups.busy(id) {
+        return Err(Error::Changing(id.to_string()));
+    }
+    Ok(())
 }
 
 impl Joined {
@@ -3286,6 +3297,33 @@ mod tests {
             matches!(started, Err(StartError::Problems(_))),
             "{started:?}"
         );
+    }
+
+    #[test]
+    fn a_server_whose_backups_are_in_hand_is_not_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let (backend, is_reached, go_on) = holding_copies(&temp, &runtime);
+        let dir = temp.path().join("b");
+        add_with_world(&backend, &dir, "b", false);
+        gpui_kit::block_on(backend.servers());
+        let first = backend.back_up("a", String::new());
+        is_reached.recv_timeout(PATIENCE).unwrap();
+        // One at a time is copied: that of "b" waits, and holds nothing yet.
+        let second = runtime.spawn(backend.back_up("b", String::new()));
+        until("it waits for its turn", || backend.joined.backups.busy("b"));
+        // So that the bin is not reached even if the job were not seen.
+        std::fs::write(dir.join("server.json"), "not json").unwrap();
+
+        for refused in [backend.trash("b"), backend.forget("b")] {
+            let refused = runtime.block_on(refused);
+            assert!(matches!(refused, Err(Error::Changing(_))), "{refused:?}");
+        }
+        assert_eq!(gpui_kit::block_on(backend.servers()).len(), 2);
+        go_on.send(()).unwrap();
+        go_on.send(()).unwrap();
+        let _ = gpui_kit::block_on(first);
+        let _ = runtime.block_on(second);
     }
 
     #[test]
