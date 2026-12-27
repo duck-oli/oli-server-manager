@@ -31,12 +31,14 @@
 - **파일:** 서버 폴더를 보고 고칩니다. 지운 파일은 휴지통으로 가고, 휴지통을 쓸 수 없는 드라이브에서는 완전히 지울지 먼저 묻습니다.
 - **설정:** `server.properties`와 서버 종류마다 있는 설정 파일. 모드와 플러그인이 만든 설정 파일은 파일 화면에서 엽니다.
 
+- **업데이트:** 새 버전이 나오면 구동기 설정에 점이 생깁니다. [업데이트]를 누르면 받아서, 서버가 모두 꺼진 뒤에 바꾸고 다시 켭니다. 새 버전이 켜지지 않으면 쓰던 버전으로 돌아옵니다.
+
 아직 안 되는 것 중 미리 알아 둘 것:
 
 - **백업이 없습니다.** 중요한 월드는 서버를 끄고 서버 폴더를 직접 복사해 두세요.
 - 공유기 포트를 열어 주지 않습니다. 앱이 보여주는 주소는 같은 공유기 안에서만 됩니다.
 - 서버가 비정상 종료돼도 저절로 다시 켜지 않습니다.
-- 설치 파일과 자동 업데이트가 없습니다. 아래 방법으로 직접 빌드합니다.
+- 아직 내려받을 수 있는 버전이 없습니다. 아래 방법으로 직접 빌드합니다.
 
 ## 필요한 것
 
@@ -105,7 +107,7 @@ target\release\mcsm-manager.exe --demo
 
 ## 인터넷으로 묻는 것
 
-앱을 켤 때와 켜 있는 동안 1시간마다 아홉 종류의 버전 목록을 새로 받습니다. 서버 파일과 Java는 서버를 만들거나 켤 때 필요하면 받습니다.
+앱을 켤 때와 켜 있는 동안 1시간마다 아홉 종류의 버전 목록을 새로 받습니다. 이 앱의 새 버전은 켤 때와 하루에 한 번 확인하고, [업데이트]를 눌러야 받습니다. 받은 버전은 만든 사람의 서명이 맞을 때만 씁니다. 서버 파일과 Java는 서버를 만들거나 켤 때 필요하면 받습니다.
 
 | 누구에게 | 무엇을 |
 |---|---|
@@ -118,7 +120,7 @@ target\release\mcsm-manager.exe --demo
 | Quilt (`meta.quiltmc.org`, `maven.quiltmc.org`) | Quilt |
 | Forge (`files.minecraftforge.net`, `maven.minecraftforge.net`) | Forge |
 | NeoForge (`maven.neoforged.net`) | NeoForge |
-| GitHub (`api.github.com`, `github.com`) | Arclight |
+| GitHub (`api.github.com`, `github.com`) | Arclight, 이 앱의 새 버전 |
 
 - 요청에는 앱 이름과 버전(`mc-server-manager/0.1.0`)만 적습니다. 다른 인터넷 요청처럼 받는 쪽은 내 IP 주소를 볼 수 있습니다.
 - 사용 기록을 모아 보내는 기능은 없습니다.
@@ -149,5 +151,6 @@ target\release\mcsm-manager.exe --demo
 ## 더 읽을 것
 
 - [설계](docs/superpowers/specs/2026-12-26-mc-server-manager-design.md): 전체 계획과 1단계의 자세한 내용
+- [자동 업데이트 설계](docs/superpowers/specs/2026-12-27-auto-update-design.md)
 - [디자인 기준](DESIGN.md)
 - [런처 로그인 승인 신청 기록](docs/mojang-api-application.md)

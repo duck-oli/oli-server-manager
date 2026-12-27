@@ -13,12 +13,16 @@
 //! be made; `--demo folder`, which has looked into a folder; and `--demo
 //! saved`, into one the app added before, where the first start is refused
 //! until the EULA is accepted.
+//!
+//! With `--demo update` there is a newer version of the app. `--updated` and
+//! `--update-failed` are for the app itself, see `update.rs`.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::{
+    cell::Cell,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -29,10 +33,12 @@ use mcsm_manager::{
     demo::{DEMO_FOLDER, DemoBackend},
     explain,
     logfile::LogFile,
+    messages::kind_of,
     open_main_window,
     session::SessionStop,
     single::{self, Instance},
     tray::{Tray, TrayEvent},
+    update::{self, Exchange, Origin},
     win,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -81,15 +87,20 @@ impl Desktop for Windows {
 fn main() {
     let mut args = std::env::args().skip(1);
     let demo = (args.next().as_deref() == Some("--demo")).then(|| args.next().unwrap_or_default());
+    let origin = Origin::of(std::env::args().skip(1));
     let (events, heard) = unbounded_channel();
 
     // The demo has no servers to guard.
-    let _instance = if demo.is_none() {
+    let instance = if demo.is_none() {
         let wake = events.clone();
         match single::acquire(APP_ID, move || {
             let _ = wake.send(TrayEvent::Open);
         }) {
-            Ok(Instance::Second) => return,
+            Ok(Instance::Second) => {
+                // One is up, which is all the version before wants to know.
+                origin.say_up();
+                return;
+            }
             Ok(Instance::First(guard)) => Some(guard),
             Err(_) => {
                 win::message_box(
@@ -105,7 +116,13 @@ fn main() {
 
     match demo.as_deref() {
         Some(variant) => try_out(variant, events, heard),
-        None => real(events, heard),
+        None => {
+            if let Some(exchange) = real(origin, events, heard) {
+                // The new version is to be the first and only one.
+                drop(instance);
+                update::exchange(&exchange);
+            }
+        }
     }
 }
 
@@ -123,6 +140,7 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "failed" => DemoBackend::failing_mockup(),
         "folder" => DemoBackend::folder_mockup(),
         "saved" => DemoBackend::saved_mockup(),
+        "update" => DemoBackend::update_mockup(),
         _ => DemoBackend::mockup(),
     };
     let adding = matches!(
@@ -130,7 +148,11 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "add" | "installing" | "failed" | "folder" | "saved"
     );
     let folder = matches!(variant, "folder" | "saved");
+    let update = variant == "update";
     let first = move |model: &Entity<AppModel>, cx: &mut App| {
+        if update {
+            model.update(cx, |model, cx| model.open(Page::AppSettings, cx));
+        }
         if !adding {
             return;
         }
@@ -145,8 +167,18 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     run(Rc::new(backend), events, heard, || {}, first);
 }
 
-fn real(events: UnboundedSender<TrayEvent>, heard: UnboundedReceiver<TrayEvent>) {
+/// Gives back what is to be put in place of this version, if so.
+fn real(
+    origin: Origin,
+    events: UnboundedSender<TrayEvent>,
+    heard: UnboundedReceiver<TrayEvent>,
+) -> Option<Exchange> {
     let failed = |error: &mcsm_core::Error| {
+        if matches!(origin, Origin::Updated(_)) {
+            // The version before takes over, and it could wait for no answer.
+            tracing::error!(kind = kind_of(error), "this new version cannot start");
+            return;
+        }
         let notice = explain(error);
         win::message_box(APP_NAME, &format!("{}\n\n{}", notice.what, notice.fix));
     };
@@ -158,7 +190,7 @@ fn real(events: UnboundedSender<TrayEvent>, heard: UnboundedReceiver<TrayEvent>)
             APP_NAME,
             "구동기를 시작하지 못했습니다. PC를 다시 시작해 주세요.",
         );
-        return;
+        return None;
     };
     // A few small files are read before the window opens, on this thread: what
     // goes wrong with them needs its message box, and there is nothing to draw
@@ -177,13 +209,35 @@ fn real(events: UnboundedSender<TrayEvent>, heard: UnboundedReceiver<TrayEvent>)
             log.flush_at_end(LOG_LIMIT);
         }
     };
+    let mut armed = None;
     match backend {
-        Ok(backend) => run(Rc::new(backend), events, heard, written.clone(), |_, _| {}),
+        Ok(backend) => {
+            let told = backend.armed();
+            let first = move |model: &Entity<AppModel>, cx: &mut App| came_up(origin, model, cx);
+            run(Rc::new(backend), events, heard, written.clone(), first);
+            armed = told.lock().unwrap_or_else(PoisonError::into_inner).take();
+        }
         Err(error) => failed(&error),
     }
     written();
     // What still runs on tokio, such as a download, is not waited for.
     runtime.shutdown_timeout(Duration::from_secs(2));
+    armed
+}
+
+/// Tells the version before that this one is up, once it has a window and has
+/// read the list of servers.
+fn came_up(origin: Origin, model: &Entity<AppModel>, cx: &mut App) {
+    model.update(cx, |model, cx| model.started_as(origin, cx));
+    let said = Cell::new(false);
+    let up = move |model: &AppModel| {
+        if model.loaded() && model.settings().is_some() && !said.replace(true) {
+            origin.say_up();
+        }
+    };
+    up(model.read(cx));
+    cx.observe(model, move |model, cx| up(model.read(cx)))
+        .detach();
 }
 
 fn log_to(paths: &Paths) -> Option<Arc<LogFile>> {

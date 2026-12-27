@@ -209,6 +209,22 @@ impl Http {
         Ok(response)
     }
 
+    /// A small answer. One of more than `max` bytes is refused, without reading on.
+    pub(crate) async fn small(&self, url: &str, max: usize) -> Result<Vec<u8>> {
+        let mut response = self.send(self.client.get(url)).await?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(request_error)? {
+            if body.len() + chunk.len() > max {
+                return Err(Error::BadAnswer {
+                    url: url.to_string(),
+                    reason: "it is too long".to_string(),
+                });
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    }
+
     async fn body(&self, request: reqwest::RequestBuilder) -> Result<Vec<u8>> {
         let response = self.send(request).await?;
         let body = response.bytes().await.map_err(request_error)?;

@@ -450,6 +450,7 @@ fn every_error() -> Vec<Error> {
         Error::UnsuitableFolder(path()),
         Error::OwnFolder(path()),
         Error::HoldsServer(path()),
+        Error::NotSigned,
     ]
 }
 

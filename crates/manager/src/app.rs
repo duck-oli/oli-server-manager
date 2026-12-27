@@ -6,6 +6,10 @@
 //! [`Backend`]; files and the network are not its business. It never ends a
 //! server: [`AppModel::answer`] does, when the user says so.
 
+mod update;
+
+pub use update::Update;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
@@ -389,6 +393,7 @@ pub struct AppModel {
     /// What waits for that page to have asked the user, by the number of the
     /// question.
     leaving: Option<(u64, Leave)>,
+    updates: update::Updates,
 }
 
 impl AppModel {
@@ -451,6 +456,7 @@ impl AppModel {
                 command_lines: HashMap::new(),
                 edited: false,
                 leaving: None,
+                updates: update::Updates::default(),
             };
             model.start_up(cx);
             model
@@ -477,6 +483,7 @@ impl AppModel {
         .detach();
 
         self.reload(cx);
+        self.follow_updates(cx);
 
         let mut jobs = self.backend.jobs();
         let now = jobs.borrow_and_update().clone();

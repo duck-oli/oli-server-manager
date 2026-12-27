@@ -1,6 +1,6 @@
-//! The settings of the app itself: what closing the window does, how often the
-//! servers are read, which Java, where new servers are made, the folder of the
-//! logs and the version.
+//! The settings of the app itself: its version and newer ones, what closing the
+//! window does, how often the servers are read, which Java, where new servers are
+//! made, and the folder of the logs.
 //!
 //! What is chosen is written at once; the model writes one after the other and
 //! puts back what a failed write did not keep.
@@ -28,13 +28,12 @@ use crate::{
     backend::{Fut, ParentFolder},
     messages::Notice,
     open::OpenError,
-    pages::OWN_FOLDER,
+    pages::{OWN_FOLDER, update},
     shell::line,
 };
 
 pub const TITLE: &str = "구동기 설정";
 
-const VERSION: &str = concat!("버전 ", env!("CARGO_PKG_VERSION"));
 const LOCKED: &str = "이 폴더에는 쓸 수 없습니다. 다른 폴더를 고르세요";
 const ONE_DRIVE: &str = "OneDrive 안의 폴더는 월드가 손상될 수 있어 다른 폴더를 권합니다";
 
@@ -69,7 +68,7 @@ const PACE_HELP: &str = "짧게 하면 숫자가 빨리 바뀌고 PC를 조금 �
 const PACES: [&str; 3] = ["1초", "5초", "10초"];
 
 /// The parts of the page, from the top.
-const PARTS: usize = 5;
+const PARTS: usize = 6;
 
 pub struct AppSettingsPage {
     model: Entity<AppModel>,
@@ -406,15 +405,9 @@ impl Render for AppSettingsPage {
                         let opened = page.model.read(cx).backend().open_notices();
                         page.opening(opened, "라이선스 파일을", cx);
                     })),
-            )
-            .child(
-                div()
-                    .text(text::CAPTION)
-                    .text_color(color::DIM)
-                    .child(line("version", VERSION)),
             );
-
         let cards = [
+            titled("update", "버전", update::body(&self.model, cx)),
             titled("close", "창을 닫을 때", close),
             titled("pace", PACE_TITLE, pace),
             titled("vendor", "Java", java),

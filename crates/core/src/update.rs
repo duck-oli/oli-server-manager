@@ -1,0 +1,476 @@
+//! New versions of the app itself.
+//!
+//! A release on GitHub holds the exe, `update.json`, which says what it is, and a
+//! signature of that file. Only the PC the app is made on can sign, so whoever
+//! takes over the GitHub account still cannot give the app another program.
+//!
+//! The exe is replaced in three steps: [`Feed::fetch`] puts the new one beside it
+//! while the app runs, [`Places::swap`] exchanges the two once the app is over,
+//! and [`Places::undo`] takes that back if the new one does not come up.
+
+use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+use windows_sys::Win32::Foundation::GENERIC_READ;
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_READ,
+};
+
+use crate::http::{Artifact, Hash, Http, handle, part_name};
+use crate::{APP_ID, Error, Result};
+
+const RELEASES: &str = "https://github.com/duck-oli/oli-server-manager/releases";
+/// Belongs to the key `tools/release.py` signs with.
+const KEY: [u8; 32] = *include_bytes!("../assets/update-key.pub");
+/// The files of a release.
+pub const EXE: &str = "oli-server-manager.exe";
+pub const MANIFEST: &str = "update.json";
+pub const SIGNATURE: &str = "update.json.sig";
+
+const MAX_MANIFEST: usize = 16 * 1024;
+const MAX_SIGNATURE: usize = 64;
+/// The exe is some 55 MB. More than this is no version of it.
+const MAX_EXE: u64 = 1024 * 1024 * 1024;
+
+/// `1.2.3`, and nothing else: it goes into addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version(u32, u32, u32);
+
+impl Version {
+    /// Of the app that runs.
+    pub fn own() -> Version {
+        env!("CARGO_PKG_VERSION")
+            .parse()
+            .unwrap_or(Version(0, 0, 0))
+    }
+}
+
+impl FromStr for Version {
+    type Err = ();
+
+    fn from_str(text: &str) -> std::result::Result<Version, ()> {
+        let mut parts = text.split('.').map(|part| {
+            let plain = !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && (part == "0" || !part.starts_with('0'));
+            plain.then(|| part.parse().ok()).flatten().ok_or(())
+        });
+        let mut next = || parts.next().unwrap_or(Err(()));
+        let version = Version(next()?, next()?, next()?);
+        match parts.next() {
+            None => Ok(version),
+            Some(_) => Err(()),
+        }
+    }
+}
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+    }
+}
+
+/// What `update.json` says.
+#[derive(Debug, Serialize, Deserialize)]
+struct Manifest {
+    /// So that what is signed for another app of the same maker is not taken.
+    app: String,
+    version: String,
+    size: u64,
+    sha256: String,
+}
+
+/// The `update.json` of an exe, for who makes a release.
+pub fn manifest(version: Version, exe: &[u8]) -> Vec<u8> {
+    use sha2::Digest as _;
+    let sha256 = sha2::Sha256::digest(exe);
+    let manifest = Manifest {
+        app: APP_ID.to_string(),
+        version: version.to_string(),
+        size: exe.len() as u64,
+        sha256: sha256.iter().map(|byte| format!("{byte:02x}")).collect(),
+    };
+    serde_json::to_vec_pretty(&manifest).unwrap_or_default()
+}
+
+/// A newer version, as its signed manifest tells of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    pub version: Version,
+    pub size: u64,
+    sha256: String,
+}
+
+impl Release {
+    /// One that is not signed by anyone, for the demo and for tests.
+    pub fn made_up(version: Version, exe: &[u8]) -> Release {
+        read(&manifest(version, exe), Version(0, 0, 0))
+            .ok()
+            .flatten()
+            .unwrap_or(Release {
+                version,
+                size: 0,
+                sha256: String::new(),
+            })
+    }
+
+    fn hash(&self) -> Hash {
+        Hash::Sha256(self.sha256.clone())
+    }
+}
+
+/// `None` if it is not newer than `own`.
+fn read(manifest: &[u8], own: Version) -> Result<Option<Release>> {
+    let bad = |reason: &str| Error::BadAnswer {
+        url: MANIFEST.to_string(),
+        reason: reason.to_string(),
+    };
+    let manifest: Manifest =
+        serde_json::from_slice(manifest).map_err(|_| bad("it is not a manifest"))?;
+    if manifest.app != APP_ID {
+        return Err(bad("it is of another app"));
+    }
+    let version = Version::from_str(&manifest.version).map_err(|()| bad("no version"))?;
+    let hash =
+        manifest.sha256.len() == 64 && manifest.sha256.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !hash || manifest.size == 0 || manifest.size > MAX_EXE {
+        return Err(bad("no exe"));
+    }
+    Ok((version > own).then_some(Release {
+        version,
+        size: manifest.size,
+        sha256: manifest.sha256,
+    }))
+}
+
+/// Where the releases are and who signs them.
+#[derive(Debug, Clone)]
+pub struct Feed {
+    releases: String,
+    key: [u8; 32],
+}
+
+impl Feed {
+    pub fn official() -> Feed {
+        Feed::new(RELEASES, KEY)
+    }
+
+    /// Another place and signer, for tests.
+    pub fn new(releases: &str, key: [u8; 32]) -> Feed {
+        Feed {
+            releases: releases.to_string(),
+            key,
+        }
+    }
+
+    /// Whether there is a version newer than `own`. None was ever released is
+    /// a no.
+    pub async fn look(&self, http: &Http, own: Version) -> Result<Option<Release>> {
+        let latest = format!("{}/latest/download", self.releases);
+        let manifest = match http
+            .small(&format!("{latest}/{MANIFEST}"), MAX_MANIFEST)
+            .await
+        {
+            Err(Error::HttpStatus(404)) => return Ok(None),
+            manifest => manifest?,
+        };
+        let signature = http
+            .small(&format!("{latest}/{SIGNATURE}"), MAX_SIGNATURE)
+            .await?;
+        // Before anything in it is read.
+        UnparsedPublicKey::new(&ED25519, self.key)
+            .verify(&manifest, &signature)
+            .map_err(|_| Error::NotSigned)?;
+        read(&manifest, own)
+    }
+
+    /// Where people read what is new.
+    pub fn page(&self, release: &Release) -> String {
+        format!("{}/tag/v{}", self.releases, release.version)
+    }
+
+    /// Puts the exe of `release` beside the one of the app. It is there only once
+    /// it is whole and is the one that was signed for.
+    pub async fn fetch(
+        &self,
+        http: &Http,
+        release: &Release,
+        places: &Places,
+        on: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let exe = Artifact {
+            url: format!("{}/download/v{}/{EXE}", self.releases, release.version),
+            file_name: EXE.to_string(),
+            hash: Some(release.hash()),
+            size: Some(release.size),
+        };
+        http.download(&exe, &places.new, on, cancel).await
+    }
+}
+
+/// The exe of the app, and the names beside it that an update uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Places {
+    exe: PathBuf,
+    new: PathBuf,
+    old: PathBuf,
+}
+
+impl Places {
+    pub fn of(exe: &Path) -> Places {
+        let beside = |ending: &str| {
+            let mut name = exe.as_os_str().to_owned();
+            name.push(ending);
+            PathBuf::from(name)
+        };
+        Places {
+            exe: exe.to_path_buf(),
+            new: beside(".update-new"),
+            old: beside(".update-old"),
+        }
+    }
+
+    pub fn exe(&self) -> &Path {
+        &self.exe
+    }
+
+    /// Exchanges the exe for the new one, which is looked at once more: it may
+    /// have lain there for hours. Windows lets a program that runs be renamed,
+    /// but not written to. If this fails, the exe is where it was.
+    pub fn swap(&self, release: &Release) -> Result<()> {
+        let new = open_whole(&self.new).map_err(|source| io_error(&self.new, source))?;
+        let same = new.metadata().is_ok_and(|is| is.len() == release.size)
+            && release
+                .hash()
+                .matches(&new)
+                .map_err(|source| io_error(&self.new, source))?;
+        if !same {
+            return Err(Error::HashMismatch {
+                file: EXE.to_string(),
+            });
+        }
+        std::fs::rename(&self.exe, &self.old).map_err(|source| io_error(&self.exe, source))?;
+        // Through the handle that was read, which lets no one else write.
+        handle::rename(&new, &self.exe).map_err(|source| {
+            if let Err(back) = std::fs::rename(&self.old, &self.exe) {
+                tracing::error!(kind = ?back.kind(), "the app could not be put back");
+            }
+            io_error(&self.exe, source)
+        })
+    }
+
+    /// Puts the old exe back after [`Places::swap`].
+    pub fn undo(&self) -> Result<()> {
+        // Without the old one the new one is better than none.
+        if !self.old.is_file() {
+            return Err(io_error(&self.old, io::ErrorKind::NotFound.into()));
+        }
+        std::fs::rename(&self.exe, &self.new).map_err(|source| io_error(&self.exe, source))?;
+        std::fs::rename(&self.old, &self.exe).map_err(|source| {
+            let _ = std::fs::rename(&self.new, &self.exe);
+            io_error(&self.old, source)
+        })
+    }
+
+    /// Removes a new version that was not put in place. Only for the start of the
+    /// app, before another can be fetched.
+    pub fn clean_new(&self) {
+        // Without the app itself all of it stays: one of them is all there is.
+        if self.exe.is_file() {
+            gone(&self.new);
+            gone(&part_name(&self.new));
+        }
+    }
+
+    /// Removes the version before. `false` if it is still there, such as while it
+    /// runs.
+    pub fn clean_old(&self) -> bool {
+        self.exe.is_file() && gone(&self.old)
+    }
+}
+
+/// Removes a file. Whether nothing is there now.
+fn gone(path: &Path) -> bool {
+    match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+fn io_error(path: &Path, source: io::Error) -> Error {
+    Error::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+/// Opens an ordinary file to read and rename it. Meanwhile no one else can write,
+/// rename or delete it.
+fn open_whole(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .access_mode(GENERIC_READ | DELETE)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let attributes = file.metadata()?.file_attributes();
+    if attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_are_three_plain_numbers() {
+        let version = |text: &str| text.parse::<Version>();
+        assert_eq!(version("0.10.2"), Ok(Version(0, 10, 2)));
+        assert!(version("0.10.0") > version("0.9.9"));
+        assert!(version("1.0.0") > version("0.99.99"));
+        assert_eq!(Version(1, 2, 3).to_string(), "1.2.3");
+        for bad in [
+            "",
+            "1",
+            "1.2",
+            "1.2.3.4",
+            "1.2.x",
+            "1.2.+3",
+            "1.2.3-beta",
+            "v1.2.3",
+            "01.2.3",
+            "1..3",
+            "1.2.3/../x",
+            "1.2.99999999999",
+            " 1.2.3",
+        ] {
+            assert_eq!(version(bad), Err(()), "{bad}");
+        }
+        assert_ne!(Version::own(), Version(0, 0, 0));
+    }
+
+    #[test]
+    fn a_manifest_says_what_was_put_into_it() {
+        let made = manifest(Version(1, 2, 3), b"abc");
+        let release = read(&made, Version(1, 2, 2)).unwrap().unwrap();
+        assert_eq!(release.version, Version(1, 2, 3));
+        assert_eq!(release.size, 3);
+        assert!(release.hash().matches(&b"abc"[..]).unwrap());
+        // The same and an older one are no news.
+        assert_eq!(read(&made, Version(1, 2, 3)).unwrap(), None);
+        assert_eq!(read(&made, Version(2, 0, 0)).unwrap(), None);
+    }
+
+    #[test]
+    fn a_manifest_that_makes_no_sense_is_refused() {
+        let made = String::from_utf8(manifest(Version(1, 0, 0), b"abc")).unwrap();
+        let hash = "ba7816bf";
+        for (from, to) in [
+            (APP_ID, "oli-launcher"),
+            ("1.0.0", "../1"),
+            ("\"size\": 3", "\"size\": 0"),
+            ("\"size\": 3", "\"size\": 99999999999"),
+            ("\"size\": 3", "\"size\": -3"),
+            (hash, "zz7816bf"),
+            (hash, ""),
+            ("{", ""),
+        ] {
+            let bad = made.replacen(from, to, 1);
+            assert_ne!(bad, made, "{from}");
+            let refused = read(bad.as_bytes(), Version(0, 0, 0));
+            assert!(
+                matches!(refused, Err(Error::BadAnswer { .. })),
+                "{from} {to}"
+            );
+        }
+    }
+
+    fn put(dir: &Path) -> (Places, Release) {
+        let places = Places::of(&dir.join("app.exe"));
+        std::fs::write(&places.exe, "old").unwrap();
+        std::fs::write(&places.new, "new").unwrap();
+        (places, Release::made_up(Version(9, 0, 0), b"new"))
+    }
+
+    fn text(path: &Path) -> Option<String> {
+        std::fs::read_to_string(path).ok()
+    }
+
+    #[test]
+    fn the_exe_is_exchanged_and_put_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (places, release) = put(dir.path());
+        // Left by an earlier update.
+        std::fs::write(&places.old, "older").unwrap();
+        places.swap(&release).unwrap();
+        assert_eq!(text(&places.exe).as_deref(), Some("new"));
+        assert_eq!(text(&places.old).as_deref(), Some("old"));
+        assert_eq!(text(&places.new), None);
+
+        places.undo().unwrap();
+        assert_eq!(text(&places.exe).as_deref(), Some("old"));
+        assert_eq!(text(&places.old), None);
+        // The one that did not work goes with the next start.
+        places.clean_new();
+        assert!(places.clean_old());
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(left.len(), 1);
+    }
+
+    #[test]
+    fn another_file_than_the_signed_one_is_not_put_in_place() {
+        for other in [Some("neu"), Some("newer"), Some(""), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let (places, release) = put(dir.path());
+            match other {
+                Some(other) => std::fs::write(&places.new, other).unwrap(),
+                None => std::fs::remove_file(&places.new).unwrap(),
+            }
+            assert!(places.swap(&release).is_err(), "{other:?}");
+            assert_eq!(text(&places.exe).as_deref(), Some("old"));
+            assert_eq!(text(&places.old), None);
+        }
+    }
+
+    #[test]
+    fn the_exe_stays_where_it_cannot_be_exchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (places, release) = put(dir.path());
+        // Nothing can be moved to where a folder with something in it is.
+        std::fs::create_dir(&places.old).unwrap();
+        std::fs::write(places.old.join("a"), "").unwrap();
+        assert!(places.swap(&release).is_err());
+        assert_eq!(text(&places.exe).as_deref(), Some("old"));
+        places.clean_new();
+        assert!(!places.clean_old());
+        assert_eq!(text(&places.exe).as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn nothing_is_taken_back_without_the_old_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        let (places, _) = put(dir.path());
+        assert!(places.undo().is_err());
+        assert_eq!(text(&places.exe).as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn the_last_exe_is_not_cleaned_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let (places, _) = put(dir.path());
+        std::fs::rename(&places.exe, &places.old).unwrap();
+        places.clean_new();
+        assert!(!places.clean_old());
+        assert_eq!(text(&places.old).as_deref(), Some("old"));
+    }
+}

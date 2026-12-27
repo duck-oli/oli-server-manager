@@ -431,6 +431,12 @@ impl Shell {
 
         let to_add = self.model.clone();
         let to_settings = self.model.clone();
+        let new_version = model.has_update();
+        let app_settings = if new_version {
+            "구동기 설정, 새 버전 있음"
+        } else {
+            "구동기 설정"
+        };
         // A list that scrolls cuts at its edges, and the dot of a tile and the
         // mark of the focus reach past the tile: the list gets that much room
         // and gives it back to the rail.
@@ -469,8 +475,9 @@ impl Shell {
             .child(div().flex_1())
             .child(downloads::button(self, cx))
             .child(
-                icon_button("app-settings", IconName::Settings, "구동기 설정")
+                icon_button("app-settings", IconName::Settings, app_settings)
                     .large()
+                    .dot(new_version.then_some(Dot::New))
                     .selected(page == Page::AppSettings)
                     .on_click(move |_, _, cx| {
                         to_settings.update(cx, |model, cx| model.open(Page::AppSettings, cx));
@@ -809,7 +816,12 @@ impl Shell {
             } else {
                 "설정을 저장하는 중"
             };
-            (what.to_string(), "곧 구동기가 끝납니다.")
+            if model.updating() {
+                let title = "새 버전으로 바꾸는 중".to_string();
+                (title, "곧 구동기가 다시 켜집니다.")
+            } else {
+                (what.to_string(), "곧 구동기가 끝납니다.")
+            }
         };
         div()
             .size_full()
