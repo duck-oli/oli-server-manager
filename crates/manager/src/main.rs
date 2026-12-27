@@ -24,7 +24,9 @@
 //! `--demo schedule-when`, `--demo schedule-menu` show the opened row, templates
 //! dialog, time dialog, and step menu.
 //! `--demo backup`, `--demo backup-manual`, `--demo backup-running`,
-//! `--demo backup-empty`, and `--demo backup-restore` show the backup page states.
+//! `--demo backup-empty`, and `--demo backup-restore` show the backup page states,
+//! `--demo backup-settings` its settings, and `--demo backup-folder` the question
+//! about a new folder for the backups.
 //! `--setup` and `--remove-data` are for the installer, see `installer.rs`.
 //!
 //! `--tray` is how Windows starts the app if the user wants that: without a window,
@@ -189,7 +191,9 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
             DemoBackend::mockup()
         }
         "schedule-running" => DemoBackend::running_schedule_mockup(),
-        "backup" | "backup-manual" | "backup-restore" => DemoBackend::mockup(),
+        "backup" | "backup-manual" | "backup-restore" | "backup-settings" | "backup-folder" => {
+            DemoBackend::mockup()
+        }
         "backup-running" => DemoBackend::running_backup_mockup(),
         "backup-empty" => DemoBackend::empty_backup_mockup(),
         _ => DemoBackend::mockup(),
@@ -211,6 +215,8 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     let backup_demo = match variant {
         "backup-manual" => Some(BackupDemo::Manual),
         "backup-restore" => Some(BackupDemo::Restore),
+        "backup-settings" => Some(BackupDemo::Settings),
+        "backup-folder" => Some(BackupDemo::Folder),
         _ => None,
     };
     let backup =

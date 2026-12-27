@@ -12,7 +12,7 @@ use std::{
 
 use gpui_kit::{Context, Task};
 use mcsm_core::{
-    plans::{Plans, Power, RunResult, Schedule, Step, When},
+    plans::{BackupPlan, Plans, Power, RunResult, Schedule, Step, When},
     schedule::{Running, Told},
 };
 use tokio::sync::broadcast::error::RecvError;
@@ -49,7 +49,12 @@ pub(crate) enum SchedulePatch {
 enum ScheduleOp {
     Add(Template),
     Delete(String),
-    Patch { id: String, patch: SchedulePatch },
+    Patch {
+        id: String,
+        patch: SchedulePatch,
+    },
+    /// When the automatic backups are made; `None` is never.
+    Interval(Option<When>),
 }
 
 impl SchedulePatch {
@@ -107,6 +112,7 @@ fn to_change(confirmed: &Plans, op: &ScheduleOp) -> Option<ScheduleChange> {
     match op {
         ScheduleOp::Add(template) => Some(ScheduleChange::Add(*template)),
         ScheduleOp::Delete(id) => Some(ScheduleChange::Delete(id.clone())),
+        ScheduleOp::Interval(when) => Some(ScheduleChange::SetInterval(*when)),
         ScheduleOp::Patch { id, patch } => {
             let mut schedule = confirmed.schedules.iter().find(|s| s.id == *id)?.clone();
             patch.apply(&mut schedule);
@@ -343,8 +349,30 @@ impl AppModel {
             .map(|plans| plans.schedules.as_slice())
     }
 
-    pub fn backup_plan_of(&self, id: &str) -> Option<&mcsm_core::plans::BackupPlan> {
+    pub fn backup_plan_of(&self, id: &str) -> Option<&BackupPlan> {
         self.schedules.plans.get(id).map(|plans| &plans.backup)
+    }
+
+    /// Sets when the automatic backups of a server are made, which is a schedule.
+    pub fn set_backup_interval(&mut self, id: &str, when: Option<When>, cx: &mut Context<Self>) {
+        self.enqueue_schedule_op(id, ScheduleOp::Interval(when), cx);
+    }
+
+    /// Shows `plan` for a server while it is being saved: what is saved is read
+    /// again after that. The folder stays the one there is until it has been
+    /// changed.
+    pub(super) fn preview_backup_plan(&mut self, id: &str, plan: &BackupPlan) {
+        // What is being read may be from before the change.
+        *self.schedules.asked.entry(id.to_string()).or_default() += 1;
+        let shown = self.schedules.plans.get_mut(id);
+        let confirmed = self.schedules.confirmed.get_mut(id);
+        for plans in [shown, confirmed].into_iter().flatten() {
+            let dir = plans.backup.dir.take();
+            plans.backup = BackupPlan {
+                dir,
+                ..plan.clone()
+            };
+        }
     }
 
     pub fn schedules_error(&self, id: &str) -> Option<&Notice> {

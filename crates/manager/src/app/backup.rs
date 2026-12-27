@@ -14,6 +14,7 @@ use gpui_kit::Context;
 use mcsm_core::{
     Error,
     backup::{BackupJob, Overview, Tab, What, Work},
+    files::RelPath,
     jobs::JobState,
     plans::BackupPlan,
 };
@@ -21,7 +22,8 @@ use mcsm_core::{
 use super::{AppModel, Notification};
 use crate::{
     backend::Fut,
-    messages::{Notice, explain, kind_of},
+    messages::{Notice, explain, explain_open, kind_of},
+    open::Place,
 };
 
 /// Initial UI state for the `--demo backup-*` screenshots.
@@ -29,6 +31,9 @@ use crate::{
 pub enum BackupDemo {
     Manual,
     Restore,
+    Settings,
+    /// The settings with the question about a new folder.
+    Folder,
 }
 
 #[derive(Default)]
@@ -365,6 +370,8 @@ impl AppModel {
         if self.quitting() {
             return;
         }
+        self.preview_backup_plan(id, &plan);
+        cx.notify();
         let (set, of) = (
             self.backend.set_backup_plan(id, plan, take_along),
             id.to_string(),
@@ -382,6 +389,50 @@ impl AppModel {
                 // The interval of the backups is a schedule, and the plan is read
                 // with them.
                 model.load_schedules(&of, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Shows a whole backup in Explorer.
+    pub fn show_backup(&mut self, id: &str, backup: &str, cx: &mut Context<Self>) {
+        let shown = self.backend.show_backup(id, backup);
+        cx.spawn(async move |this, cx| {
+            let Err(error) = shown.await else {
+                return;
+            };
+            tracing::warn!(?error, "cannot show a backup");
+            let _ = this.update(cx, |model, cx| {
+                let notice = explain_open(error, &Place::Show(RelPath::root()));
+                model.fail("열지 못했습니다", vec![notice], cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Says where the backups of a server that was just removed are, if it has
+    /// any: they are not removed with it.
+    pub(crate) fn tell_backups_left(&mut self, id: &str, name: String, cx: &mut Context<Self>) {
+        let (plans, listed) = (self.backend.plans(id), self.backend.backups(id));
+        cx.spawn(async move |this, cx| {
+            let Some(dir) = plans.await.ok().and_then(|plans| plans.backup.dir) else {
+                return;
+            };
+            // Those that cannot be read now, as on a drive that is away, are
+            // there all the same.
+            let none = listed.await.is_ok_and(|overview| {
+                overview.auto.backups.is_empty()
+                    && overview.manual.backups.is_empty()
+                    && overview.auto.unreadable + overview.manual.unreadable == 0
+            });
+            if none {
+                return;
+            }
+            let _ = this.update(cx, |model, cx| {
+                let title = format!("'{name}'의 백업은 남아 있습니다");
+                let notice =
+                    Notice::new(dir.display().to_string(), "필요 없으면 이 폴더를 지우세요.");
+                model.fail(&title, vec![notice], cx);
             });
         })
         .detach();

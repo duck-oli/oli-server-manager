@@ -1,11 +1,10 @@
 //! Formatting helpers for backup timestamps, causes, sizes, drive space,
-//! export filenames, and game-version comparison.
+//! and export filenames.
 
 use std::{path::Path, time::SystemTime};
 
 use mcsm_core::{
     backup::{BackupInfo, Cause, Work},
-    provider::GameVersion,
     schedule::{Clock as _, Local, WindowsClock},
 };
 
@@ -170,17 +169,6 @@ pub(super) fn work_label(work: Work) -> &'static str {
     }
 }
 
-/// Mirrors `mcsm_core::backup::is_newer` over the newest-first version list
-/// returned by `Backend::versions(ServerKind::Vanilla, None)`.
-pub(super) fn is_newer_version(
-    backup_game: &str,
-    now_game: &str,
-    versions: &[GameVersion],
-) -> bool {
-    let place = |game: &str| versions.iter().position(|version| version.id == game);
-    matches!((place(backup_game), place(now_game)), (Some(backup), Some(now)) if backup < now)
-}
-
 #[cfg(test)]
 mod tests {
     use mcsm_core::model::ServerKind;
@@ -243,19 +231,6 @@ mod tests {
         info.left_out = 0;
         info.cause = Cause::BeforeRestore;
         assert_eq!(format_manual_caption(&info), "되살리기 직전");
-    }
-
-    #[test]
-    fn newer_game_version_is_detected() {
-        let ver = |id: &str| GameVersion {
-            id: id.into(),
-            stable: true,
-        };
-        let versions = vec![ver("26.4.1"), ver("26.4"), ver("1.21.11")];
-        assert!(is_newer_version("26.4.1", "1.21.11", &versions));
-        assert!(!is_newer_version("1.21.11", "26.4.1", &versions));
-        assert!(!is_newer_version("26.4.1", "26.4.1", &versions));
-        assert!(!is_newer_version("unknown", "26.4.1", &versions));
     }
 
     #[test]

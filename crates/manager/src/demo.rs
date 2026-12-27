@@ -105,6 +105,9 @@ pub enum Call {
     ExportBackup(String, String, PathBuf),
     RestoreBackup(String, Tab, String, What),
     SetBackupPlan(String, BackupPlan, bool),
+    BackupPlanDeletes(String, BackupPlan),
+    ShowBackup(String, String),
+    NewerGame(String, String),
     StartWithWindows(bool),
 }
 
@@ -219,6 +222,12 @@ struct DemoBackups {
     starts_with_windows: bool,
     /// Holds back the word that the end of a run is seen to.
     held_settling: Option<watch::Sender<bool>>,
+    /// How many automatic backups any new plan is said to delete.
+    plan_deletes: usize,
+    /// The game versions that are said to be newer than the server's.
+    newer_games: Vec<String>,
+    /// How many links a whole backup is said to have gone without.
+    links_left_out: usize,
 }
 
 pub struct DemoBackend {
@@ -1198,6 +1207,21 @@ impl DemoBackend {
         self.backups_changed.send_modify(|count| *count += 1);
     }
 
+    /// How many automatic backups any new plan is said to delete.
+    pub fn set_plan_deletes(&self, count: usize) {
+        self.lock().backups.plan_deletes = count;
+    }
+
+    /// The game versions whose backups are said to be from a later one.
+    pub fn set_newer_games(&self, games: &[&str]) {
+        self.lock().backups.newer_games = games.iter().map(|game| game.to_string()).collect();
+    }
+
+    /// Whole backups made from now on go without this many links.
+    pub fn set_links_left_out(&self, count: usize) {
+        self.lock().backups.links_left_out = count;
+    }
+
     /// What a call to the backups answers: the error that was set, or what
     /// `change` makes of the backups of the server.
     fn backed<T: Send + 'static>(
@@ -1417,7 +1441,14 @@ fn mockup_overview() -> Overview {
             pc_memory_free_mb: 5325,
         },
         history,
-        marks: vec![joined(51, "민들레"), joined(39, "도토리")],
+        marks: vec![
+            joined(51, "민들레"),
+            joined(39, "도토리"),
+            Mark {
+                minutes_ago: 20,
+                kind: MarkKind::Backup { manual: false },
+            },
+        ],
         players: Players {
             online: 4,
             max: 20,
@@ -2334,12 +2365,13 @@ impl Backend for DemoBackend {
 
     fn back_up(&self, id: &str, note: String) -> Fut<Result<FullMade>> {
         self.call(Call::BackUp(id.to_string(), note.clone()));
+        let links = self.lock().backups.links_left_out;
         self.backed(id, |overview, number| {
             let info = made_up(number, Cause::Manual, note);
             overview.manual.backups.insert(0, info.clone());
             FullMade {
                 info,
-                links_left_out: Vec::new(),
+                links_left_out: vec!["link".to_string(); links],
                 left_out: Vec::new(),
             }
         })
@@ -2406,12 +2438,22 @@ impl Backend for DemoBackend {
         self.backed(id, |_, _| ())
     }
 
-    fn backup_plan_deletes(&self, id: &str, _: BackupPlan) -> Fut<Result<usize>> {
-        self.backed(id, |_, _| 0)
+    fn backup_plan_deletes(&self, id: &str, plan: BackupPlan) -> Fut<Result<usize>> {
+        self.call(Call::BackupPlanDeletes(id.to_string(), plan));
+        let mut inner = self.lock();
+        ready(match inner.backups.error.take() {
+            Some(error) => Err(error),
+            None => Ok(inner.backups.plan_deletes),
+        })
     }
 
     fn manual_would_exceed(&self, id: &str) -> Fut<Result<bool>> {
-        self.backed(id, |overview, _| overview.is_over())
+        let mut inner = self.lock();
+        if let Some(error) = inner.backups.error.take() {
+            return ready(Err(error));
+        }
+        let overview = inner.backups.overviews.get(id);
+        ready(Ok(overview.is_some_and(backup::Overview::is_over)))
     }
 
     fn set_backup_plan(&self, id: &str, plan: BackupPlan, take_along: bool) -> Fut<Result<()>> {
@@ -2424,13 +2466,33 @@ impl Backend for DemoBackend {
         if let Some(error) = inner.backups.error.take() {
             return ready(Err(error));
         }
-        inner
+        let limit = plan.limit_gb.map(|gb| u64::from(gb) << 30);
+        if let Some(overview) = inner.backups.overviews.get_mut(id) {
+            overview.limit = limit;
+        }
+        let saved = &mut inner
             .schedules
             .plans
             .entry(id.to_string())
             .or_default()
-            .backup = plan;
+            .backup;
+        // Without a folder the one there is stays, as in the core.
+        let dir = plan.dir.clone().or_else(|| saved.dir.take());
+        *saved = BackupPlan { dir, ..plan };
+        drop(inner);
+        self.backups_changed.send_modify(|count| *count += 1);
         ready(Ok(()))
+    }
+
+    fn show_backup(&self, id: &str, backup: &str) -> Fut<std::result::Result<(), OpenError>> {
+        self.call(Call::ShowBackup(id.to_string(), backup.to_string()));
+        ready(self.lock().open_error.take().map_or(Ok(()), Err))
+    }
+
+    fn newer_game(&self, backup: &str, now: &str) -> Fut<bool> {
+        self.call(Call::NewerGame(backup.to_string(), now.to_string()));
+        let newer = &self.lock().backups.newer_games;
+        ready(newer.iter().any(|game| game == backup))
     }
 
     fn starts_with_windows(&self) -> Fut<Result<bool>> {

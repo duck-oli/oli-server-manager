@@ -7,10 +7,7 @@ use gpui_kit::{
     AppContext as _, Context, Entity, ParentElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _,
 };
-use mcsm_core::{
-    backup::{BackupInfo, Tab, What},
-    model::ServerKind,
-};
+use mcsm_core::backup::{BackupInfo, Tab, What};
 use mcsm_ui::{
     BtnStyle, InputState, Surface, dialog, radio_rows, text_input,
     tokens::{color, size},
@@ -18,22 +15,42 @@ use mcsm_ui::{
 
 use crate::shell::line;
 
-use super::{
-    BackupPage,
-    text::{format_backup_time, is_newer_version},
-};
+use super::{BackupPage, text::format_backup_time};
 
 /// Matches `MAX_NOTE` in `mcsm_core::backup::full`.
 const MAX_NOTE: usize = 200;
+const WOULD_EXCEED: &str = "용량 제한을 넘을 수 있습니다.";
 
 fn check_note(note: &str) -> Option<&'static str> {
     (note.chars().count() > MAX_NOTE).then_some("메모는 200자까지 적을 수 있습니다")
 }
 
 impl BackupPage {
+    /// Asks the core whether a whole backup is likely to go over the limit,
+    /// and then opens the dialog for one, which says so.
+    pub(super) fn ask_manual_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        let over = self.model.read(cx).backend().manual_would_exceed(&server);
+        let asked = self.next_question();
+        cx.spawn_in(window, async move |page, cx| {
+            // What keeps this from being told keeps the backup from being made,
+            // which is told then.
+            let over = over.await.unwrap_or(false);
+            let _ = page.update_in(cx, |page, window, cx| {
+                if page.asked == asked && page.server.as_deref() == Some(server.as_str()) {
+                    page.open_manual_backup_dialog(over, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Opens the dialog for creating a manual backup with an optional note.
-    pub(super) fn open_manual_backup_dialog(
+    fn open_manual_backup_dialog(
         &mut self,
+        over: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -49,10 +66,21 @@ impl BackupPage {
         dialog("지금 백업")
             .body(move |_, cx| {
                 let err = *body_error.read(cx);
-                div().child(
-                    text_input(&body_input, "메모 입력", Surface::Card)
-                        .when_some(err, |field, reason| field.invalid(reason)),
-                )
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(size::DIALOG_GAP)
+                    .when(over, |this| {
+                        this.child(
+                            div()
+                                .text_color(color::WAIT)
+                                .child(line("backup-would-exceed", WOULD_EXCEED)),
+                        )
+                    })
+                    .child(
+                        text_input(&body_input, "메모 입력", Surface::Card)
+                            .when_some(err, |field, reason| field.invalid(reason)),
+                    )
             })
             .action("백업하기", BtnStyle::Primary, move |window, cx| {
                 let note = action_input.read(cx).value().trim().to_string();
@@ -147,15 +175,9 @@ impl BackupPage {
             .open(window, cx);
     }
 
-    /// Opens the restore confirmation dialog (`#res` for auto, `#resm` for manual).
-    ///
-    /// Restoring replaces the world, so:
-    /// - Initial focus starts on [취소] and Enter outside the button does nothing.
-    /// - Clicking outside the dialog does nothing.
-    /// - When the restore button is pressed, the server's live run state is
-    ///   checked again: if it started after the dialog opened, the dialog
-    ///   reopens with [끄고 되살리기] instead of stopping silently.
-    pub(super) fn open_restore_dialog(
+    /// Asks the core whether the world of the backup may not open, and then
+    /// opens the restore dialog.
+    pub(super) fn ask_restore(
         &mut self,
         tab: Tab,
         backup: BackupInfo,
@@ -166,21 +188,56 @@ impl BackupPage {
         let Some(server) = self.server.clone() else {
             return;
         };
-        let (was_running, newer) = {
+        let newer = {
             let model = self.model.read(cx);
-            let running = model
-                .status_of(&server)
-                .is_some_and(|state| !state.is_off());
             let now_game = model
                 .servers()
                 .iter()
                 .find(|item| item.id == server)
                 .and_then(|item| item.view())
-                .map(|view| view.config.game.as_str());
-            let versions = model.backend().versions(ServerKind::Vanilla, None).items;
-            let newer = now_game.is_some_and(|now| is_newer_version(&backup.game, now, &versions));
-            (running, newer)
+                .map(|view| view.config.game.clone());
+            now_game.map(|now| model.backend().newer_game(&backup.game, &now))
         };
+        let asked = self.next_question();
+        cx.spawn_in(window, async move |page, cx| {
+            let newer = match newer {
+                Some(newer) => newer.await,
+                None => false,
+            };
+            let _ = page.update_in(cx, |page, window, cx| {
+                if page.asked == asked && page.server.as_deref() == Some(server.as_str()) {
+                    page.open_restore_dialog(tab, backup, initial_what, newer, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the restore confirmation dialog (`#res` for auto, `#resm` for manual).
+    ///
+    /// Restoring replaces the world, so:
+    /// - Initial focus starts on [취소] and Enter outside the button does nothing.
+    /// - Clicking outside the dialog does nothing.
+    /// - When the restore button is pressed, the server's live run state is
+    ///   checked again: if it started after the dialog opened, the dialog
+    ///   reopens with [끄고 되살리기] instead of stopping silently.
+    fn open_restore_dialog(
+        &mut self,
+        tab: Tab,
+        backup: BackupInfo,
+        initial_what: What,
+        newer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        let was_running = self
+            .model
+            .read(cx)
+            .status_of(&server)
+            .is_some_and(|state| !state.is_off());
         let at = format_backup_time(backup.at, SystemTime::now());
         let title = format!("{at} 백업으로 되살릴까요?");
         let action_label = if was_running {
@@ -262,7 +319,7 @@ impl BackupPage {
                     let backup = backup_for_reopen.clone();
                     window.defer(cx, move |window, cx| {
                         let _ = page.update(cx, |page, cx| {
-                            page.open_restore_dialog(tab, backup, what, window, cx);
+                            page.ask_restore(tab, backup, what, window, cx);
                         });
                     });
                     return true;
