@@ -16,6 +16,7 @@ mod slot;
 
 use std::collections::HashMap;
 use std::io;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -29,10 +30,11 @@ use crate::java::{JavaNeed, own_environment, resolve};
 use crate::metrics::{self, Overview};
 use crate::model::{JavaChoice, Server};
 use crate::net_agent::{NetAgent, NoNet};
+use crate::store::Listed;
 use crate::{CoreCtx, Error, Result};
 
 pub(crate) use preflight::can_start_in;
-use preflight::{AtStart, Inspected, inspect, is_free};
+use preflight::{AtStart, Inspected, inspect, is_free, next_listening};
 use process::{time, warn};
 use slot::{Claim, Preparation, Shared, Slot};
 
@@ -41,7 +43,7 @@ pub(crate) use args::{base_options, launch_args};
 pub use args::{command_line, split_args};
 pub use console::ConsoleLine;
 pub(crate) use log::is_name;
-pub use log::{Level, LogEvent, decode_line, event_of, level_of};
+pub use log::{Level, LogEvent, decode_line, event_of, level_of, message_of};
 pub use preflight::Problem;
 pub(crate) use process::{Process, Records};
 
@@ -73,6 +75,21 @@ pub enum RunState {
         /// the user's name.
         report: Option<PathBuf>,
     },
+}
+
+/// A server's state and the run it describes, published together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunSnapshot {
+    pub state: RunState,
+    /// Increases with each process start. `None` when the state is stopped or crashed.
+    pub run: Option<u64>,
+}
+
+impl RunSnapshot {
+    pub const STOPPED: Self = Self {
+        state: RunState::Stopped,
+        run: None,
+    };
 }
 
 /// Why a server was not started. Its state stays as it was.
@@ -222,20 +239,30 @@ impl Supervisor {
     /// its input, as far as that is known by now, or does not read it and too much
     /// waits already. A `stop` goes before what waits.
     pub fn send(&self, id: &str, command: &str) -> Result<()> {
+        self.type_into(id, command, None)
+    }
+
+    /// `send` to one run of the server, as [`Self::state`] numbered it. Once that run is
+    /// over this is refused as not running, and never reaches a later one.
+    pub fn send_to(&self, id: &str, run: u64, command: &str) -> Result<()> {
+        self.type_into(id, command, Some(run))
+    }
+
+    fn type_into(&self, id: &str, command: &str, run: Option<u64>) -> Result<()> {
         if command.chars().any(char::is_control) {
             return Err(Error::BadValue {
                 key: "command".to_string(),
                 reason: "it has a line break or a control character",
             });
         }
-        self.slot(id).send(command)
+        self.slot(id).send(command, run)
     }
 
-    /// How a server stands, now and from now on.
+    /// How a server stands and which run it describes, now and from now on.
     ///
     /// What `borrow` gives must be let go before anything of the supervisor is
     /// called: a new state waits for it, and the calls about this server with it.
-    pub fn state(&self, id: &str) -> watch::Receiver<RunState> {
+    pub fn state(&self, id: &str) -> watch::Receiver<RunSnapshot> {
         self.slot(id).state()
     }
 
@@ -271,6 +298,27 @@ impl Supervisor {
     /// another world by now. `None` if it does not run.
     pub fn world(&self, id: &str) -> Option<String> {
         self.slot(id).meter.world()
+    }
+
+    /// The port and the address a running server was told to listen at, or else
+    /// those it would be started with now. With port 0 Windows picks one at each
+    /// start. The address is that of every interface if the settings name none,
+    /// and `None` if it cannot be told, as with a name that is not found.
+    ///
+    /// Reads files and may look up a name, unless the server runs.
+    pub fn listening(&self, id: &str) -> Result<(u16, Option<IpAddr>)> {
+        if let Some(listening) = self.slot(id).meter.listening() {
+            return Ok(listening);
+        }
+        let server = self.ctx.store.servers().into_iter();
+        let server = server
+            .filter_map(|listed| match listed {
+                Listed::Ok(server) if server.config.id == id => Some(server),
+                _ => None,
+            })
+            .next()
+            .ok_or_else(|| Error::UnknownServer(id.to_string()))?;
+        next_listening(&server.dir)
     }
 
     /// The ids of the servers that have a process, sorted.

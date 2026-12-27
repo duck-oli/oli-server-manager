@@ -1,9 +1,9 @@
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, Bounds, ElementId, Entity, Focusable as _, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Pixels, RenderOnce, Rgba, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled, TestSupportExt as _, Window,
+    App, Bounds, ElementId, Entity, FocusHandle, Focusable as _, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Pixels, RenderOnce, Rgba, Role, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled, TestSupportExt as _, Window,
     base::{Button, ElementExt as _, NumberInput, Popover},
     component::input::Input,
     div,
@@ -45,6 +45,8 @@ pub struct Field {
     style: TextStyle,
     invalid: Option<SharedString>,
     disabled: bool,
+    read_only: bool,
+    narrow: bool,
 }
 
 fn field(
@@ -62,6 +64,8 @@ fn field(
         style: text::BODY,
         invalid: None,
         disabled: false,
+        read_only: false,
+        narrow: false,
     }
 }
 
@@ -102,6 +106,20 @@ impl Field {
         self.disabled = disabled;
         self
     }
+
+    /// For a number such as a port: the field is short, what is wrong with it
+    /// still takes the room there is.
+    pub fn narrow(mut self) -> Self {
+        self.narrow = true;
+        self
+    }
+
+    /// Looks and takes the focus as ever, but takes no change from the user. Of
+    /// a text field.
+    pub fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
 }
 
 impl RenderOnce for Field {
@@ -118,6 +136,7 @@ impl RenderOnce for Field {
             .bordered(false)
             .focus_bordered(false)
             .disabled(self.disabled)
+            .readonly(self.read_only)
             .when_some(self.icon, |this, name| {
                 this.prefix(icon(name, size::ICON, color::DIM))
             })
@@ -146,7 +165,14 @@ impl RenderOnce for Field {
             .flex()
             .flex_col()
             .gap(size::FIELD_ERROR_GAP)
-            .child(control)
+            .child(if self.narrow {
+                div()
+                    .w(size::NUMBER_FIELD)
+                    .child(control)
+                    .into_any_element()
+            } else {
+                control
+            })
             .when_some(self.invalid, |this, reason| {
                 this.child(
                     div()
@@ -172,6 +198,7 @@ pub struct Choice {
     surface: Surface,
     placeholder: SharedString,
     disabled: bool,
+    focus: Option<FocusHandle>,
     on_select: Option<SelectHandler>,
 }
 
@@ -192,6 +219,7 @@ pub fn select<T: Clone + Into<SharedString>>(
         surface: on,
         placeholder: "고르기".into(),
         disabled: false,
+        focus: None,
         on_select: None,
     }
 }
@@ -205,6 +233,12 @@ impl Choice {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Lets the caller move the focus to the box.
+    pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
         self
     }
 
@@ -237,7 +271,9 @@ impl Menu {
 
 impl RenderOnce for Choice {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let focus = keyed_focus(&self.id, window, cx);
+        let focus = self
+            .focus
+            .unwrap_or_else(|| keyed_focus(&self.id, window, cx));
         let menu = window.use_keyed_state((self.id.clone(), "menu"), cx, |_, _| Menu {
             open: false,
             cursor: 0,

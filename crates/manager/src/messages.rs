@@ -14,6 +14,11 @@ use mcsm_core::{
 };
 use mcsm_ui::bar::format_size;
 
+use crate::{
+    backend::NoAddress,
+    open::{OpenError, Place},
+};
+
 /// What happened and what to do about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
@@ -392,6 +397,80 @@ pub fn explain_broken(missing: bool) -> Notice {
             "서버 정보 파일(server.json)을 읽을 수 없습니다.",
             "서버 폴더 안의 server.json 파일을 확인하세요.",
         )
+    }
+}
+
+/// Why a command was not taken, in words for the user.
+pub fn explain_command(e: &Error) -> String {
+    match e {
+        Error::BadValue { .. } => {
+            "명령어에 탭이나 제어 문자를 넣을 수 없습니다. 지우고 다시 보내세요.".to_string()
+        }
+        e => {
+            let notice = explain(e);
+            format!("{} {}", notice.what, notice.fix)
+        }
+    }
+}
+
+/// Something of a server's folder that could not be opened.
+pub fn explain_open(e: OpenError, place: &Place) -> Notice {
+    let moved = "옮기거나 지우지 않았는지 확인하세요.";
+    match e {
+        OpenError::Gone => match place {
+            Place::Logs => Notice::new(
+                "기록 폴더를 찾을 수 없습니다.",
+                "서버를 한 번 켜면 생깁니다.",
+            ),
+            Place::CrashReports => Notice::new("오류 보고서 폴더를 찾을 수 없습니다.", moved),
+            Place::CrashReport(_) => Notice::new("오류 보고서를 찾을 수 없습니다.", moved),
+            Place::Folder(_) | Place::Show(_) | Place::File(_) => {
+                Notice::new("파일을 찾을 수 없습니다.", moved)
+            }
+        },
+        OpenError::Link => Notice::new(
+            "바로가기라서 열지 않았습니다.",
+            "원본이 있는 폴더에서 여세요.",
+        ),
+        OpenError::NotText => Notice::new(
+            "글 파일이 아니라서 열지 않았습니다.",
+            "보고서 폴더를 열어 확인하세요.",
+        ),
+        OpenError::Runs => Notice::new(
+            "실행되는 파일이라 열지 않았습니다.",
+            "탐색기에서 확인하세요.",
+        ),
+        OpenError::Failed => Notice::new(
+            "Windows가 열지 못했습니다.",
+            "탐색기에서 서버 폴더를 열어 확인하세요.",
+        ),
+    }
+}
+
+/// A file or folder of a server that the files page could not open or show.
+pub fn explain_open_entry(e: OpenError, place: &Place) -> Notice {
+    // Only a report has to be text.
+    let e = if e == OpenError::NotText {
+        OpenError::Failed
+    } else {
+        e
+    };
+    explain_open(e, place)
+}
+
+/// Why there is no address to copy.
+pub fn explain_no_address(e: NoAddress) -> &'static str {
+    match e {
+        NoAddress::NoNetwork => "네트워크에 연결되어 있지 않아 주소를 알 수 없습니다",
+        NoAddress::RandomPort => "서버 포트가 0이라 켤 때마다 바뀌어 주소를 알 수 없습니다",
+        NoAddress::Unknown => "서버 설정 파일을 읽지 못해 주소를 알 수 없습니다",
+        NoAddress::OnlyThisPc => "이 PC에서만 접속하도록 설정되어 있습니다",
+        NoAddress::NotThisPc => {
+            "서버 설정의 server-ip가 이 PC에 없는 주소입니다. 값을 비우면 접속할 수 있습니다"
+        }
+        NoAddress::OnlyThisLink => {
+            "서버 설정의 server-ip가 친구가 쓸 수 없는 주소입니다. 값을 비우면 접속할 수 있습니다"
+        }
     }
 }
 

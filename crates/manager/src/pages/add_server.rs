@@ -399,11 +399,12 @@ impl AddServerPage {
                 .duration_since(*at)
                 .is_ok_and(|age| age > OLD_LIST)
         });
-        let read = read
-            .and_then(win::local_time)
-            .map(|(month, day, hour, minute)| {
-                format!("{month}월 {day}일 {hour:02}:{minute:02}에 받은 목록입니다")
-            });
+        let read = read.map(win::local_time).map(|at| {
+            format!(
+                "{}월 {}일 {:02}:{:02}에 받은 목록입니다",
+                at.wMonth, at.wDay, at.wHour, at.wMinute
+            )
+        });
         let missing = form.mode == Mode::Existing && form.game().is_none();
         let empty = versions.is_empty().then_some("버전 목록이 없습니다");
         let test = form.test_versions();

@@ -522,8 +522,11 @@ fn old_list_shows_time(cx: &mut TestAppContext) {
     demo.set_versions(ServerKind::Paper, None, versions, fetched);
     let run = launch(cx, demo);
     run.add_page(cx);
-    let (month, day, hour, minute) = local_time(fetched).unwrap();
-    let said = format!("{month}월 {day}일 {hour:02}:{minute:02}에 받은 목록입니다");
+    let at = local_time(fetched);
+    let said = format!(
+        "{}월 {}일 {:02}:{:02}에 받은 목록입니다",
+        at.wMonth, at.wDay, at.wHour, at.wMinute
+    );
     assert!(run.shows(cx, &said), "{said}");
     // One of an hour ago says nothing.
     run.click(cx, "Purpur");

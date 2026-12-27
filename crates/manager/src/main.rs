@@ -1,12 +1,17 @@
 //! Starts the server manager.
 //!
 //! `--demo` shows the data of the mockup and touches no disk, no network and no
-//! server. `--demo empty` has no server, and with `--demo overdue` a server
-//! does not end when it is told to. These start on the page for adding a
-//! server: `--demo add`; `--demo installing` and `--demo failed`, where the new
-//! server is halfway or cannot be made; `--demo folder`, which has looked
-//! into a folder; and `--demo saved`, into one the app added before, where the
-//! first start is refused until the EULA is accepted.
+//! server. `--demo empty` has no server, with `--demo overdue` a server does
+//! not end when it is told to, and in `--demo stopped` and `--demo crashed` the
+//! first server is off or gone by itself. In `--demo unsupported` its Java
+//! cannot measure the network. `--demo settings` has the settings files of the
+//! first server, and in `--demo settings-stopped` that server is off.
+//!
+//! These start on the page for adding a server: `--demo add`; `--demo
+//! installing` and `--demo failed`, where the new server is halfway or cannot
+//! be made; `--demo folder`, which has looked into a folder; and `--demo
+//! saved`, into one the app added before, where the first start is refused
+//! until the EULA is accepted.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -107,6 +112,11 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     let backend = match variant {
         "empty" => DemoBackend::empty_mockup(),
         "overdue" => DemoBackend::overdue_mockup(),
+        "stopped" => DemoBackend::stopped_mockup(),
+        "crashed" => DemoBackend::crashed_mockup(),
+        "unsupported" => DemoBackend::unsupported_mockup(),
+        "settings" => DemoBackend::settings_mockup(),
+        "settings-stopped" => DemoBackend::stopped_settings_mockup(),
         "installing" => DemoBackend::downloading_mockup(),
         "failed" => DemoBackend::failing_mockup(),
         "folder" => DemoBackend::folder_mockup(),

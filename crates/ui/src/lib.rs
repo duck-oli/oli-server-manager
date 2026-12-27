@@ -21,11 +21,11 @@ pub mod usage_curve;
 
 pub use bar::{progress_bar, split_bar};
 pub use controls::{
-    Badge, BtnStyle, Chip, Dot, SliderState, TabItem, breadcrumb, button, card, choice_chips,
+    Badge, BtnStyle, Chip, Dot, SliderState, TabItem, breadcrumb, button, card, choice_chips, face,
     icon_button, keyboard_scroll, link, nav_item, nav_menu, radio_rows, segmented, slider,
     status_dot, switch, tabs,
 };
-pub use controls::{focus_mark, keyed_focus};
+pub use controls::{focus_mark, keyed_focus, tip};
 pub use curve::{BLEND_MINUTES, WARN_AT};
 pub use fields::{InputState, Surface, number_input, select, text_input};
 pub use icons::{IconName, assets, icon};

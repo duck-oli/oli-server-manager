@@ -18,6 +18,11 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use crate::{
+    lan::join_address,
+    open::{self, OpenError, Place},
+    win,
+};
 use mcsm_core::{
     CoreCtx, Error, Result,
     catalog::{Cached, Catalog},
@@ -26,21 +31,19 @@ use mcsm_core::{
     http::Http,
     import::{self, Folder, ImportRequest, Seen},
     install::{InstallRequest, clean_leftovers},
-    java::{self, JavaStore},
+    java::{self, JavaHome, JavaNeed, JavaStore},
     jobs::{JobView, Jobs},
     metrics::Overview,
-    model::{ArclightLoader, LaunchSpec, Server, ServerConfig, ServerKind},
+    model::{ArclightLoader, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
     paths::Paths,
     provider::{Build, GameVersion},
-    run::{ConsoleLine, Orphan, RunState, StartError, Supervisor},
+    run::{ConsoleLine, Orphan, RunSnapshot, RunState, StartError, Supervisor},
     store::{AppSettings, Listed, Store},
 };
 use tokio::{
     runtime::Handle,
     sync::{broadcast, watch},
 };
-
-use crate::win;
 
 /// Already runs on tokio, so it is safe to await from GPUI.
 pub type Fut<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
@@ -67,6 +70,30 @@ pub enum ServerEntry {
     },
 }
 
+/// Why there is no address to give to friends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoAddress {
+    NoNetwork,
+    /// The port is 0, so Windows picks another one at every start.
+    RandomPort,
+    /// What says the port cannot be read.
+    Unknown,
+    /// `server-ip` lets only this PC in.
+    OnlyThisPc,
+    /// `server-ip` is not an address of this PC.
+    NotThisPc,
+    /// `server-ip` is an address that counts on one link only.
+    OnlyThisLink,
+}
+
+/// What one call to [`FilesApi::trash`] moved, for [`FilesApi::undo`]. The
+/// demo has no Recycle Bin, so it numbers what it took instead.
+#[derive(Debug, Clone)]
+pub enum Removed {
+    Core(Undo),
+    Demo(u64),
+}
+
 /// What a folder that new servers would be made in is like.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParentFolder {
@@ -81,9 +108,9 @@ pub trait FilesApi: Send + Sync {
     fn search(&self, query: String, limit: usize) -> Fut<Result<Vec<(RelPath, FileEntry)>>>;
     fn create_dir(&self, at: RelPath) -> Fut<Result<()>>;
     fn rename(&self, from: RelPath, name: String) -> Fut<Result<()>>;
-    fn trash(&self, paths: Vec<RelPath>, confirmed: bool) -> Fut<Result<Undo>>;
+    fn trash(&self, paths: Vec<RelPath>, confirmed: bool) -> Fut<Result<Removed>>;
     fn delete_for_good(&self, paths: Vec<RelPath>, confirmed: bool) -> Fut<Result<()>>;
-    fn undo(&self, undo: Undo) -> Fut<Result<()>>;
+    fn undo(&self, removed: Removed) -> Fut<Result<()>>;
     fn import(
         &self,
         sources: Vec<PathBuf>,
@@ -101,7 +128,7 @@ pub trait Backend: 'static {
     fn save_settings(&self, settings: AppSettings) -> Fut<Result<()>>;
 
     /// What `borrow` gives must be copied and let go at once.
-    fn state(&self, id: &str) -> watch::Receiver<RunState>;
+    fn state(&self, id: &str) -> watch::Receiver<RunSnapshot>;
     /// A server is looked at as long as someone keeps the receiver.
     fn overview(&self, id: &str) -> Fut<watch::Receiver<Overview>>;
     fn console(&self, id: &str) -> (Vec<ConsoleLine>, broadcast::Receiver<ConsoleLine>);
@@ -120,7 +147,8 @@ pub trait Backend: 'static {
     /// Ends a server only if it is still stopping since `since`. Only ever on
     /// the user's own word: the world can be damaged.
     fn kill_stopping(&self, id: &str, since: SystemTime) -> Fut<Result<()>>;
-    fn send(&self, id: &str, command: &str) -> Fut<Result<()>>;
+    /// Types a line into the console of the run `run`, and of no other.
+    fn send(&self, id: &str, run: Option<u64>, command: &str) -> Fut<Result<()>>;
     /// Tells all servers to stop and waits, at most for `limit`. None is ended.
     fn stop_all(&self, limit: Duration) -> Fut<()>;
 
@@ -176,10 +204,19 @@ pub trait Backend: 'static {
     fn forget(&self, id: &str) -> Fut<Result<()>>;
     fn trash(&self, id: &str) -> Fut<Result<()>>;
     fn probe_java(&self, exe: PathBuf) -> Fut<Result<u32>>;
+    /// The Java of this vendor and version that is installed.
+    fn installed_java(&self, vendor: JavaVendor, major: u32) -> Fut<Option<JavaHome>>;
+    /// Opens the folder of the app's logs with Explorer.
+    fn open_logs(&self) -> Fut<std::result::Result<(), OpenError>>;
     /// The memory of this PC in MB.
     fn memory_total(&self) -> Fut<u32>;
     /// Whether a server can be made in `dir`, which need not be there yet.
     fn check_parent(&self, dir: PathBuf) -> Fut<ParentFolder>;
+    /// Where friends on the same network join this server.
+    fn address(&self, id: &str) -> Fut<std::result::Result<String, NoAddress>>;
+    /// Opens something of the server's folder with Explorer or the user's program
+    /// for text.
+    fn open(&self, id: &str, place: Place) -> Fut<std::result::Result<(), OpenError>>;
     /// Removes what installs that were cut off left behind.
     fn clean_leftovers(&self) -> Fut<()>;
     fn orphans(&self) -> Fut<Vec<Orphan>>;
@@ -309,6 +346,15 @@ fn can_write(folder: &Path) -> bool {
         .is_ok()
 }
 
+/// The folder of a listed server, also one that cannot be read.
+fn listed_dir(store: &Store, id: &str) -> Option<PathBuf> {
+    store.servers().into_iter().find_map(|listed| match listed {
+        Listed::Ok(server) if server.config.id == id => Some(server.dir),
+        Listed::Broken { id: of, dir, .. } if of == id => Some(dir),
+        _ => None,
+    })
+}
+
 /// The icon of a server folder, if it is a plain PNG file of a sensible size.
 fn icon_of(dir: &Path) -> Option<Arc<[u8]>> {
     let path = dir.join("server-icon.png");
@@ -417,7 +463,7 @@ impl CoreBackend {
     }
 
     fn live(supervisor: &Supervisor, id: &str) -> bool {
-        let state = supervisor.state(id).borrow().clone();
+        let state = supervisor.state(id).borrow().state.clone();
         !matches!(state, RunState::Stopped | RunState::Crashed { .. })
     }
 
@@ -471,7 +517,7 @@ impl Backend for CoreBackend {
         result(&self.runtime, move || store.save_settings(&settings))
     }
 
-    fn state(&self, id: &str) -> watch::Receiver<RunState> {
+    fn state(&self, id: &str) -> watch::Receiver<RunSnapshot> {
         self.supervisor.state(id)
     }
 
@@ -534,10 +580,13 @@ impl Backend for CoreBackend {
         result(&self.runtime, move || supervisor.kill_stopping(&id, since))
     }
 
-    fn send(&self, id: &str, command: &str) -> Fut<Result<()>> {
+    fn send(&self, id: &str, run: Option<u64>, command: &str) -> Fut<Result<()>> {
         let supervisor = self.supervisor.clone();
         let (id, command) = (id.to_string(), command.to_string());
-        result(&self.runtime, move || supervisor.send(&id, &command))
+        result(&self.runtime, move || match run {
+            Some(run) => supervisor.send_to(&id, run, &command),
+            None => Err(Error::NotRunning(id)),
+        })
     }
 
     fn stop_all(&self, limit: Duration) -> Fut<()> {
@@ -725,6 +774,24 @@ impl Backend for CoreBackend {
         task(&self.runtime, async move { java::probe(&exe).await })
     }
 
+    fn installed_java(&self, vendor: JavaVendor, major: u32) -> Fut<Option<JavaHome>> {
+        let java = self.ctx.java.clone();
+        blocking(
+            &self.runtime,
+            || None,
+            move || java.find(vendor, major, JavaNeed::Run),
+        )
+    }
+
+    fn open_logs(&self) -> Fut<std::result::Result<(), OpenError>> {
+        let logs = self.ctx.paths.logs.clone();
+        blocking(
+            &self.runtime,
+            || Err(OpenError::Failed),
+            move || open::open(&logs, &Place::Folder(RelPath::root())),
+        )
+    }
+
     fn memory_total(&self) -> Fut<u32> {
         blocking(&self.runtime, || 0, win::memory_mb)
     }
@@ -742,6 +809,32 @@ impl Backend for CoreBackend {
         blocking(&self.runtime, unknown, move || {
             look_at_parent(&dir, &one_drives)
         })
+    }
+
+    fn address(&self, id: &str) -> Fut<std::result::Result<String, NoAddress>> {
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        blocking(
+            &self.runtime,
+            || Err(NoAddress::Unknown),
+            move || match supervisor.listening(&id) {
+                Ok((0, _)) => Err(NoAddress::RandomPort),
+                Ok((port, ip)) => join_address(port, ip),
+                Err(_) => Err(NoAddress::Unknown),
+            },
+        )
+    }
+
+    fn open(&self, id: &str, place: Place) -> Fut<std::result::Result<(), OpenError>> {
+        let (store, id) = (self.ctx.store.clone(), id.to_string());
+        blocking(
+            &self.runtime,
+            || Err(OpenError::Failed),
+            move || {
+                // A server that cannot be read can still be shown.
+                let dir = listed_dir(&store, &id).ok_or(OpenError::Gone)?;
+                open::open(&dir, &place)
+            },
+        )
     }
 
     fn clean_leftovers(&self) -> Fut<()> {
@@ -835,16 +928,20 @@ impl FilesApi for CoreFiles {
         self.with(move |files| files.rename(&from, &name))
     }
 
-    fn trash(&self, paths: Vec<RelPath>, confirmed: bool) -> Fut<Result<Undo>> {
-        self.with(move |files| files.trash(&paths, confirmed))
+    fn trash(&self, paths: Vec<RelPath>, confirmed: bool) -> Fut<Result<Removed>> {
+        self.with(move |files| files.trash(&paths, confirmed).map(Removed::Core))
     }
 
     fn delete_for_good(&self, paths: Vec<RelPath>, confirmed: bool) -> Fut<Result<()>> {
         self.with(move |files| files.delete_for_good(&paths, confirmed))
     }
 
-    fn undo(&self, undo: Undo) -> Fut<Result<()>> {
-        self.with(move |files| files.undo(undo))
+    fn undo(&self, removed: Removed) -> Fut<Result<()>> {
+        self.with(move |files| match removed {
+            Removed::Core(undo) => files.undo(undo),
+            // Only the demo makes these.
+            Removed::Demo(_) => Err(Error::OtherFolder),
+        })
     }
 
     fn import(
@@ -1068,7 +1165,7 @@ mod tests {
                     matches!(result, Err(StartError::Other(Error::Cancelled))),
                     "{how}, {asked}: {result:?}"
                 );
-                assert_eq!(*backend.state("a").borrow(), RunState::Stopped);
+                assert_eq!(backend.state("a").borrow().state, RunState::Stopped);
             }
         }
         // A start that is asked for after a stop goes on, and finds that there
@@ -1267,7 +1364,7 @@ mod tests {
         // There is no such stop, which is no error.
         gpui_kit::block_on(backend.kill_stopping("x", SystemTime::now())).unwrap();
         assert!(matches!(
-            gpui_kit::block_on(backend.send("x", "say hi")),
+            gpui_kit::block_on(backend.send("x", Some(1), "say hi")),
             Err(Error::NotRunning(_))
         ));
         gpui_kit::block_on(backend.stop_all(Duration::from_secs(1)));

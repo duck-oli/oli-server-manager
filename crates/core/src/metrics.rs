@@ -52,8 +52,9 @@ pub struct FolderSize {
 pub struct Space {
     /// As it was when it was counted last. All zero before that.
     pub folder: FolderSize,
-    /// What the user may still write on the drive of the server's folder.
-    pub drive_free: u64,
+    /// What the user may still write on the drive of the server's folder. `None`
+    /// until Windows told it once; after that the last it told.
+    pub drive_free: Option<u64>,
     pub pc_memory_free_mb: u32,
 }
 
@@ -75,6 +76,9 @@ pub struct Mark {
 /// All there is to see of a server.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Overview {
+    /// The number of the run that `usage`, `players` and `net` are of, as
+    /// `Supervisor::state` gives it. `None` if it does not run.
+    pub run: Option<u64>,
     /// `None` if it does not run, or has just been started.
     pub usage: Option<Usage>,
     pub space: Space,
@@ -91,6 +95,7 @@ pub struct Overview {
 impl Default for Overview {
     fn default() -> Overview {
         Overview {
+            run: None,
             usage: None,
             space: Space::default(),
             history: [None; MINUTES],

@@ -8,6 +8,7 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    path::PathBuf,
     rc::Rc,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -22,15 +23,24 @@ use mcsm_core::{
     jobs::{JobState, JobView},
     metrics::Overview,
     model::ServerConfig,
-    run::{ConsoleLine, Orphan, Problem, RunState, StartError},
+    net_agent::NetState,
+    ping::Players,
+    run::{ConsoleLine, Orphan, Problem, RunSnapshot, RunState, StartError},
     store::{AppSettings, CloseBehavior},
 };
 use mcsm_ui::{Dot, tokens::size as sizes, window_options};
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::{
+    self,
+    error::{RecvError, TryRecvError},
+};
 
 use crate::{
-    backend::{Backend, ServerEntry},
-    messages::{Notice, explain, explain_broken, explain_start, kind_of},
+    backend::{Backend, NoAddress, ServerEntry},
+    command_line::CommandLine,
+    messages::{
+        Notice, explain, explain_broken, explain_command, explain_open, explain_start, kind_of,
+    },
+    open::Place,
     pages::add_server::{AddForm, Listed as FolderListed},
     shell::Shell,
 };
@@ -41,6 +51,8 @@ const ASK_AGAIN: Duration = Duration::from_secs(60);
 const FLUSH_LIMIT: Duration = Duration::from_secs(2);
 /// As many lines of a console as the core keeps.
 const CONSOLE_LINES: usize = 5000;
+/// How long an answer to a command takes before the field says that it waits.
+const ANSWER_TAKES_LONG: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Page {
@@ -58,6 +70,16 @@ impl Page {
     pub fn of_a_server(self) -> bool {
         !matches!(self, Page::AddServer | Page::AppSettings)
     }
+}
+
+/// What would take the user away from the page in front, or end the window it
+/// is in. It waits while that page holds text that is not saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Leave {
+    Open(Page),
+    Select(String),
+    Close,
+    Quit,
 }
 
 /// What closing the window leads to.
@@ -118,8 +140,43 @@ pub trait Desktop: 'static {
 pub struct ServerView {
     pub config: ServerConfig,
     pub state: RunState,
+    /// What there is to see of it. The usage, players and network are those of
+    /// the run it has now, or else empty.
     pub overview: Overview,
     pub console: VecDeque<ConsoleLine>,
+    /// The number of that run, as the backend gave it with the state.
+    run: Option<u64>,
+    /// What was last told of it, which can be of another run.
+    told: Overview,
+}
+
+impl ServerView {
+    /// Takes over what was told last, but nothing of another run than its own.
+    fn show_told(&mut self) {
+        self.overview = self.told.clone();
+        if self.told.run != self.run {
+            forget_run_readings(&mut self.overview);
+        }
+    }
+}
+
+/// Forgets what was read of a process. The history of the hour is of the server
+/// and stays.
+fn forget_run_readings(overview: &mut Overview) {
+    overview.usage = None;
+    overview.players = Players::default();
+    overview.net = NetState::Waiting;
+}
+
+/// Adds the lines that wait behind `lines`. `false` if some were lost.
+fn take_waiting(lines: &mut Vec<ConsoleLine>, new: &mut broadcast::Receiver<ConsoleLine>) -> bool {
+    loop {
+        match new.try_recv() {
+            Ok(line) => lines.push(line),
+            Err(TryRecvError::Lagged(_)) => return false,
+            Err(TryRecvError::Empty | TryRecvError::Closed) => return true,
+        }
+    }
 }
 
 pub enum Content {
@@ -132,6 +189,8 @@ pub enum Content {
 pub struct ServerItem {
     pub id: String,
     pub name: String,
+    /// Where the server is, as the user chose it.
+    pub dir: PathBuf,
     pub content: Content,
     /// The `server-icon.png` of its folder.
     pub icon: Option<Arc<Image>>,
@@ -227,6 +286,11 @@ pub struct AppModel {
     page: Page,
     /// `None` until they are read.
     settings: Option<AppSettings>,
+    /// The settings as they were last read or written: what a write that fails
+    /// puts back.
+    written_settings: Option<AppSettings>,
+    /// How often the settings of a server's Java were asked for.
+    run_settings: u64,
     /// What was chosen before the settings were read.
     changes: Vec<SettingsChange>,
     folded: Option<bool>,
@@ -270,6 +334,18 @@ pub struct AppModel {
     watching: Option<u64>,
     /// The finished jobs whose server a list read since has, or never will.
     arrived: HashSet<u64>,
+    /// Where friends join a server, as it was last read.
+    address: Option<(String, Result<String, NoAddress>)>,
+    /// How many times it was asked for: only the latest answer counts.
+    addresses_asked: u64,
+    /// What is typed into the console of each server. Nowhere but here, so it
+    /// goes with the app.
+    command_lines: HashMap<String, CommandLine>,
+    /// The page in front holds text that is not saved.
+    edited: bool,
+    /// What waits for that page to have asked the user, by the number of the
+    /// question.
+    leaving: Option<(u64, Leave)>,
 }
 
 impl AppModel {
@@ -299,6 +375,8 @@ impl AppModel {
                 selected: None,
                 page: Page::default(),
                 settings: None,
+                written_settings: None,
+                run_settings: 0,
                 changes: Vec::new(),
                 folded: None,
                 jobs: Vec::new(),
@@ -323,6 +401,11 @@ impl AppModel {
                 add,
                 watching: None,
                 arrived: HashSet::new(),
+                address: None,
+                addresses_asked: 0,
+                command_lines: HashMap::new(),
+                edited: false,
+                leaving: None,
             };
             model.start_up(cx);
             model
@@ -516,9 +599,200 @@ impl AppModel {
         }
     }
 
+    // What the pages of a server ask for
+
+    /// The address to give to friends for the chosen server. `None` until it
+    /// has been read.
+    pub fn address(&self) -> Option<&Result<String, NoAddress>> {
+        let (of, address) = self.address.as_ref()?;
+        (Some(of) == self.selected.as_ref()).then_some(address)
+    }
+
+    /// The address, for what was drawn for the server `id`: none once another
+    /// server is chosen.
+    pub(crate) fn address_of(&self, id: &str) -> Option<&Result<String, NoAddress>> {
+        self.address()
+            .filter(|_| self.selected.as_deref() == Some(id))
+    }
+
+    /// Reads the address of the chosen server again: Windows and the server's
+    /// settings are asked, off this thread. Until they have answered it is
+    /// unknown, so that no old one is given out.
+    fn read_address(&mut self, cx: &mut Context<Self>) {
+        self.address = None;
+        self.addresses_asked += 1;
+        cx.notify();
+        let Some(id) = self
+            .selected()
+            .filter(|item| item.view().is_some())
+            .map(|item| item.id.clone())
+        else {
+            return;
+        };
+        let asked = self.addresses_asked;
+        let address = self.backend.address(&id);
+        cx.spawn(async move |this, cx| {
+            let address = address.await;
+            let _ = this.update(cx, |model, cx| {
+                if asked == model.addresses_asked {
+                    model.address = Some((id, address));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn command_line(&self, id: &str) -> Option<&CommandLine> {
+        self.command_lines.get(id)
+    }
+
+    fn command_line_mut(&mut self, id: &str) -> &mut CommandLine {
+        self.command_lines.entry(id.to_string()).or_default()
+    }
+
+    pub(crate) fn type_command(&mut self, id: &str, text: String, cx: &mut Context<Self>) {
+        self.command_line_mut(id).typed(text);
+        cx.notify();
+    }
+
+    pub(crate) fn recall_command(&mut self, id: &str, older: bool, cx: &mut Context<Self>) {
+        self.command_line_mut(id).recall(older);
+        cx.notify();
+    }
+
+    /// The field of a server is new.
+    pub(crate) fn stop_recall(&mut self, id: &str) {
+        self.command_line_mut(id).stop_recall();
+    }
+
+    /// Sends what is typed for a server. It stays until the answer is there, and
+    /// nothing else is sent to that server meanwhile. Whether it was sent.
+    pub(crate) fn send_command(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        let Some((command, number)) = self.command_line_mut(id).send() else {
+            return false;
+        };
+        // To the run the page shows, which the command was typed for.
+        let run = self
+            .servers
+            .iter()
+            .find(|item| item.id == id)
+            .and_then(|item| item.view())
+            .and_then(|view| view.run);
+        let answer = self.backend.send(id, run, &command);
+        let of = id.to_string();
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            // Never the command: a player's password can be in it.
+            if let Err(error) = &answer {
+                tracing::warn!(server = %of, kind = kind_of(error), "a command was not taken");
+            }
+            let _ = this.update(cx, |model, cx| {
+                let give_back = match &answer {
+                    // The process can have exited before its final state is published.
+                    Err(Error::NotRunning(_)) => true,
+                    // The page may still be showing the run that was just replaced.
+                    Err(_) => model.backend.state(&of).borrow().run != run,
+                    Ok(()) => false,
+                };
+                let line = model.command_line_mut(&of);
+                match answer {
+                    // Why a run that is over refused says nothing of the next one.
+                    Err(_) if give_back => line.given_back(),
+                    // What was accepted was sent, also if its run is over by now:
+                    // left in the field, a `stop` would go to the next one.
+                    answer => line.answered(answer.map_err(|error| explain_command(&error))),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        let of = id.to_string();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(ANSWER_TAKES_LONG).await;
+            let _ = this.update(cx, |model, cx| {
+                if model.command_line_mut(&of).still_waits(number) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+        true
+    }
+
+    /// Opens something of a server's folder, and says so if that does not work.
+    pub fn open_place(&mut self, id: &str, place: Place, cx: &mut Context<Self>) {
+        let opened = self.backend.open(id, place.clone());
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = opened.await {
+                tracing::warn!(?error, "cannot open a part of a server folder");
+                let _ = this.update(cx, |model, cx| {
+                    let notice = explain_open(error, &place);
+                    model.fail("열지 못했습니다", vec![notice], cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    // Text that is not saved
+
+    /// The page in front says whether it holds text that is not saved. While it
+    /// does, leaving the page, the window or the app waits for its question.
+    pub fn set_edited(&mut self, edited: bool) {
+        self.edited = edited;
+    }
+
+    /// The number of the question the page in front is to ask.
+    pub fn leaving(&self) -> Option<u64> {
+        self.leaving.as_ref().map(|(number, _)| *number)
+    }
+
+    /// The page has asked. `go`: nothing is lost by leaving it now.
+    pub fn answer_leave(
+        &mut self,
+        asked: u64,
+        go: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, leave)) = self.leaving.take_if(|(number, _)| *number == asked) else {
+            return;
+        };
+        cx.notify();
+        if !go {
+            return;
+        }
+        self.edited = false;
+        match leave {
+            Leave::Open(page) => self.open(page, cx),
+            Leave::Select(id) => self.select(&id, cx),
+            Leave::Close => self.close_requested(window, cx),
+            Leave::Quit => self.quit_from_tray(cx),
+        }
+    }
+
+    /// Whether `leave` has to wait. Of two that wait, the later one counts.
+    fn hold_back(&mut self, leave: Leave, cx: &mut Context<Self>) -> bool {
+        if !self.edited {
+            return false;
+        }
+        match &mut self.leaving {
+            Some((_, held)) => *held = leave,
+            None => self.leaving = Some((self.number(), leave)),
+        }
+        cx.notify();
+        true
+    }
+
     // What the user does
 
     pub fn select(&mut self, id: &str, cx: &mut Context<Self>) {
+        let moves = self.selected.as_deref() != Some(id) || !self.page.of_a_server();
+        if moves && self.hold_back(Leave::Select(id.to_string()), cx) {
+            return;
+        }
         self.selected = Some(id.to_string());
         self.watching = None;
         if !self.page.of_a_server() {
@@ -530,12 +804,29 @@ impl AppModel {
             self.reload(cx);
         }
         self.watch_overview(cx);
+        self.read_address(cx);
         cx.notify();
     }
 
+    /// Opens where the chosen server's Java is set, on the settings page.
+    pub fn open_run_settings(&mut self, cx: &mut Context<Self>) {
+        self.run_settings += 1;
+        self.open(Page::Settings, cx);
+    }
+
+    /// How often [`AppModel::open_run_settings`] was asked: the settings page
+    /// looks for a number it has not seen.
+    pub(crate) fn run_settings_asked(&self) -> u64 {
+        self.run_settings
+    }
+
     pub fn open(&mut self, page: Page, cx: &mut Context<Self>) {
+        if page != self.page && self.hold_back(Leave::Open(page), cx) {
+            return;
+        }
         self.page = page;
         self.watching = None;
+        self.read_address(cx);
         cx.notify();
     }
 
@@ -572,6 +863,7 @@ impl AppModel {
                 change(settings);
                 let settings = settings.clone();
                 self.save_settings(settings, cx);
+                cx.notify();
             }
             None => self.changes.push(Box::new(change)),
         }
@@ -697,7 +989,7 @@ impl AppModel {
 
     /// The close button of the window, or Alt+F4.
     pub fn close_requested(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.quitting() {
+        if self.quitting() || self.hold_back(Leave::Close, cx) {
             return;
         }
         let settings = self.settings.as_ref();
@@ -748,7 +1040,7 @@ impl AppModel {
 
     /// "완전히 끝내기" of the notification area.
     pub fn quit_from_tray(&mut self, cx: &mut Context<Self>) {
-        if self.quitting() {
+        if self.quitting() || self.hold_back(Leave::Quit, cx) {
             self.show_window(cx);
         } else if self.active_jobs() > 0 {
             self.show_window(cx);
@@ -801,6 +1093,9 @@ impl AppModel {
         }
         let reopen = self.window.is_none();
         if reopen {
+            // What was read before the window closed is not to be given out.
+            self.address = None;
+            self.addresses_asked += 1;
             // A folder can have been moved back, or one added elsewhere.
             self.reload(cx);
         }
@@ -937,6 +1232,7 @@ impl AppModel {
     // What comes from the core
 
     fn apply_settings(&mut self, mut settings: AppSettings, cx: &mut Context<Self>) {
+        self.written_settings = Some(settings.clone());
         if !self.changes.is_empty() {
             for change in self.changes.drain(..) {
                 change(&mut settings);
@@ -961,12 +1257,23 @@ impl AppModel {
             if let Some(before) = before {
                 before.await;
             }
-            let saved = backend.save_settings(settings).await;
+            let saved = backend.save_settings(settings.clone()).await;
             let _ = this.update(cx, |model, cx| {
                 model.unsaved -= 1;
-                if let Err(error) = saved {
-                    tracing::warn!(kind = kind_of(&error), "cannot save the settings");
-                    model.fail("설정을 저장하지 못했습니다", vec![explain(&error)], cx);
+                match saved {
+                    Ok(()) => model.written_settings = Some(settings),
+                    Err(error) => {
+                        tracing::warn!(kind = kind_of(&error), "cannot save the settings");
+                        // A write that follows holds this change as well; else
+                        // the screens show what is kept.
+                        if model.unsaved == 0
+                            && let Some(written) = &model.written_settings
+                        {
+                            model.settings = Some(written.clone());
+                        }
+                        model.fail("설정을 저장하지 못했습니다", vec![explain(&error)], cx);
+                        cx.notify();
+                    }
                 }
                 if model.quit_asked && model.written() {
                     model.leave(cx);
@@ -1007,6 +1314,7 @@ impl AppModel {
                     match before.remove(&id) {
                         Some(mut item) if item.view().is_some() => {
                             item.name = name;
+                            item.dir = server.dir;
                             item.icon = icon;
                             item.unread = None;
                             if let Some(view) = item.view_mut() {
@@ -1014,7 +1322,7 @@ impl AppModel {
                             }
                             item
                         }
-                        _ => self.follow(id, name, server.config, icon, cx),
+                        _ => self.follow(id, name, server.dir, server.config, icon, cx),
                     }
                 }
                 ServerEntry::Broken { id, dir, missing } => {
@@ -1026,11 +1334,13 @@ impl AppModel {
                         // A server that runs is not let go of: it has to be
                         // stopped before the app ends.
                         Some(mut item) if self.runs(&item) => {
+                            item.dir = dir;
                             item.unread = Some(Unread { name, why });
                             item
                         }
                         _ => ServerItem {
                             name,
+                            dir,
                             id,
                             content: Content::Broken(why),
                             icon: None,
@@ -1055,6 +1365,7 @@ impl AppModel {
             self.selected = self.servers.first().map(|item| item.id.clone());
         }
         self.watch_overview(cx);
+        self.read_address(cx);
         self.update_live(cx);
         cx.notify();
     }
@@ -1087,20 +1398,21 @@ impl AppModel {
         &mut self,
         id: String,
         name: String,
+        dir: PathBuf,
         config: ServerConfig,
         icon: Option<Arc<Image>>,
         cx: &mut Context<Self>,
     ) -> ServerItem {
         let mut states = self.backend.state(&id);
-        let state = states.borrow_and_update().clone();
+        let snapshot = states.borrow_and_update().clone();
         let (lines, mut new_lines) = self.backend.console(&id);
 
         let of = id.clone();
         let state_watch = cx.spawn(async move |this, cx| {
             while states.changed().await.is_ok() {
-                let state = states.borrow_and_update().clone();
+                let snapshot = states.borrow_and_update().clone();
                 if this
-                    .update(cx, |model, cx| model.apply_state(&of, state, cx))
+                    .update(cx, |model, cx| model.apply_state(&of, snapshot, cx))
                     .is_err()
                 {
                     break;
@@ -1111,21 +1423,21 @@ impl AppModel {
         let (of, backend) = (id.clone(), self.backend.clone());
         let console_watch = cx.spawn(async move |this, cx| {
             loop {
-                let (replace, lines) = match new_lines.recv().await {
+                // `None`: lines were lost, so all of them are read again.
+                let came = match new_lines.recv().await {
                     Ok(line) => {
                         let mut lines = vec![line];
-                        while let Ok(line) = new_lines.try_recv() {
-                            lines.push(line);
-                        }
-                        (false, lines)
+                        take_waiting(&mut lines, &mut new_lines).then_some(lines)
                     }
-                    Err(RecvError::Lagged(_)) => {
-                        let (lines, receiver) = backend.console(&of);
-                        new_lines = receiver;
-                        (true, lines)
-                    }
+                    Err(RecvError::Lagged(_)) => None,
                     Err(RecvError::Closed) => break,
                 };
+                let replace = came.is_none();
+                let lines = came.unwrap_or_else(|| {
+                    let (lines, receiver) = backend.console(&of);
+                    new_lines = receiver;
+                    lines
+                });
                 if this
                     .update(cx, |model, cx| model.add_lines(&of, lines, replace, cx))
                     .is_err()
@@ -1138,21 +1450,24 @@ impl AppModel {
         let item = ServerItem {
             id: id.clone(),
             name,
+            dir,
             content: Content::Server(Box::new(ServerView {
                 config,
-                state: state.clone(),
+                state: snapshot.state.clone(),
                 overview: Overview::default(),
                 console: lines.into(),
+                run: snapshot.run,
+                told: Overview::default(),
             })),
             icon,
             unread: None,
             _watches: vec![state_watch, console_watch],
         };
         // Once it is in the list, what its state asks for is done.
-        if matches!(state, RunState::Stopping { overdue: true, .. }) {
+        if matches!(snapshot.state, RunState::Stopping { overdue: true, .. }) {
             let model = cx.entity();
             cx.defer(move |cx| {
-                model.update(cx, |model, cx| model.apply_state(&id, state, cx));
+                model.update(cx, |model, cx| model.apply_state(&id, snapshot, cx));
             });
         }
         item
@@ -1170,6 +1485,11 @@ impl AppModel {
         if self.overview.as_ref().is_some_and(|(of, _)| *of == id) {
             return;
         }
+        // What it was told of before is of then, maybe of another run.
+        if let Some(view) = self.view_of(&id) {
+            forget_run_readings(&mut view.told);
+            view.show_told();
+        }
         let overview = self.backend.overview(&id);
         let of = id.clone();
         let watch = cx.spawn(async move |this: WeakEntity<AppModel>, cx: &mut AsyncApp| {
@@ -1178,7 +1498,8 @@ impl AppModel {
                 let now = overview.borrow_and_update().clone();
                 let applied = this.update(cx, |model, cx| {
                     if let Some(view) = model.view_of(&of) {
-                        view.overview = now;
+                        view.told = now;
+                        view.show_told();
                         cx.notify();
                     }
                 });
@@ -1217,11 +1538,24 @@ impl AppModel {
         cx.notify();
     }
 
-    fn apply_state(&mut self, id: &str, state: RunState, cx: &mut Context<Self>) {
+    fn apply_state(&mut self, id: &str, snapshot: RunSnapshot, cx: &mut Context<Self>) {
+        let RunSnapshot { state, run } = snapshot;
         let Some(view) = self.view_of(id) else {
             return;
         };
+        let other_run = view.run != run;
         view.state = state.clone();
+        if other_run {
+            view.run = run;
+            view.show_told();
+            self.command_line_mut(id).forget_refusal();
+        }
+        // A start reads the settings of its server, port included, and after the
+        // end they count for the next one. A whole run can have gone unseen.
+        let ended = matches!(state, RunState::Stopped | RunState::Crashed { .. });
+        if (other_run || ended) && self.selected.as_deref() == Some(id) {
+            self.read_address(cx);
+        }
         match state {
             RunState::Stopping {
                 since,
@@ -1451,7 +1785,7 @@ impl AppModel {
         .detach();
     }
 
-    fn fail(&mut self, title: &str, notices: Vec<Notice>, cx: &mut Context<Self>) {
+    pub(crate) fn fail(&mut self, title: &str, notices: Vec<Notice>, cx: &mut Context<Self>) {
         self.ask(
             Question::Failed {
                 title: title.to_string(),
@@ -1577,6 +1911,9 @@ pub fn open_main_window(model: &Entity<AppModel>, cx: &mut App) {
         let handle = window.window_handle();
         model.update(cx, |model, cx| {
             model.window = Some(handle);
+            // The pages are new, so they hold no text.
+            model.edited = false;
+            model.leaving = None;
             model.watch_overview(cx);
         });
         let closing = model.clone();
@@ -1589,4 +1926,35 @@ pub fn open_main_window(model: &Entity<AppModel>, cx: &mut App) {
     })
     .detach();
     cx.activate(true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_lost_while_the_waiting_ones_are_taken_are_noticed() {
+        let line = |seq| ConsoleLine {
+            seq,
+            time: SystemTime::now(),
+            level: mcsm_core::run::Level::Info,
+            text: String::new(),
+        };
+        let seqs = |lines: &[ConsoleLine]| lines.iter().map(|line| line.seq).collect::<Vec<_>>();
+        let (sender, mut new) = broadcast::channel(2);
+
+        sender.send(line(1)).unwrap();
+        let mut lines = vec![new.try_recv().unwrap()];
+        sender.send(line(2)).unwrap();
+        assert!(take_waiting(&mut lines, &mut new));
+        assert_eq!(seqs(&lines), [1, 2]);
+
+        // A good line, and then more come than are kept.
+        sender.send(line(3)).unwrap();
+        let mut lines = vec![new.try_recv().unwrap()];
+        for seq in 4..=6 {
+            sender.send(line(seq)).unwrap();
+        }
+        assert!(!take_waiting(&mut lines, &mut new));
+    }
 }

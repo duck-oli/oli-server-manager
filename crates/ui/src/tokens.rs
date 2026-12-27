@@ -238,13 +238,51 @@ pub mod size {
     pub const SPLIT_MIN: Pixels = px(3.);
     pub const SPLIT_LIST_TOP: Pixels = px(12.);
     pub const SPLIT_LIST_GAP: Pixels = px(5.);
+    /// The same list where there is little height.
+    pub const SPLIT_LIST_TOP_COMPACT: Pixels = px(8.);
+    pub const SPLIT_LIST_GAP_COMPACT: Pixels = px(2.);
 
     pub const RING: Pixels = px(34.);
     pub const RING_LINE: Pixels = px(2.5);
     pub const RING_DOT_INSET: Pixels = px(4.);
 
-    /// A line in the list of files.
+    /// A line in the list of files, and the room in it: at its ends, between
+    /// its columns, and between a name and what is said next to it.
     pub const FILE_ROW: Pixels = px(40.);
+    pub const FILE_PAD_X: Pixels = px(12.);
+    pub const FILE_GAP: Pixels = px(12.);
+    pub const FILE_NAME_GAP: Pixels = px(10.);
+    /// Its columns for the icon, the size, the time and the buttons.
+    pub const FILE_ICON: Pixels = px(20.);
+    pub const FILE_SIZE: Pixels = px(90.);
+    pub const FILE_TIME: Pixels = px(130.);
+    pub const FILE_ACTIONS: Pixels = px(72.);
+    pub const FILE_ACTIONS_GAP: Pixels = px(2.);
+    /// Around the lines in their card, and between the card and what is above.
+    pub const FILE_LIST_PAD: Pixels = px(6.);
+    pub const FILE_BAR_BELOW: Pixels = px(12.);
+    /// Around what a card says when it has no list.
+    pub const FILE_EMPTY_PAD: Pixels = px(14.);
+    /// Around the editor in its card; with what the editor itself leaves, its
+    /// text stands 18 and 16 from the card's edges.
+    pub const EDITOR_PAD_X: Pixels = px(6.);
+    pub const EDITOR_PAD_Y: Pixels = px(8.);
+
+    /// The settings pages: the search next to the tabs, the room between the
+    /// two, a group's name above its first line and under it, lines of a long
+    /// list that are laid out above and below the seen ones, and the line that
+    /// says where its file is.
+    pub const SETTINGS_SEARCH: Pixels = px(190.);
+    pub const SETTINGS_TABS_GAP: Pixels = px(12.);
+    pub const SETTINGS_TABS_BELOW: Pixels = px(12.);
+    pub const SETTINGS_GROUP_ABOVE: Pixels = px(14.);
+    pub const SETTINGS_GROUP_BELOW: Pixels = px(2.);
+    pub const SETTINGS_OVERDRAW: Pixels = px(300.);
+    pub const SETTINGS_NOTE_ABOVE: Pixels = px(12.);
+    /// A card of the app's settings: above and below what it holds, and under
+    /// its title.
+    pub const APP_CARD_PAD_Y: Pixels = px(16.);
+    pub const APP_TITLE_BELOW: Pixels = px(10.);
 
     /// The curves of the last hour.
     pub const CURVE: Pixels = px(96.);
@@ -265,6 +303,62 @@ pub mod size {
 
     /// Between cards.
     pub const CARD_GAP: Pixels = px(14.);
+
+    /// The card of a curve: around it, and between its head and the curve.
+    pub const CURVE_CARD_PAD_X: Pixels = px(18.);
+    pub const CURVE_CARD_PAD_TOP: Pixels = px(14.);
+    pub const CURVE_CARD_PAD_BOTTOM: Pixels = px(8.);
+    pub const CURVE_HEAD_BELOW: Pixels = px(14.);
+    /// Between a large value and what it is of.
+    pub const READOUT_GAP: Pixels = px(8.);
+
+    /// The four cards of the performance page. In a window lower than
+    /// `PERF_SHORT_BELOW` they give up room. In one narrower than
+    /// `PERF_NARROW_BELOW` two values side by side are smaller.
+    pub const PERF_SHORT_BELOW: Pixels = px(680.);
+    pub const PERF_NARROW_BELOW: Pixels = px(1080.);
+    pub const PERF_PAD_BOTTOM: Pixels = px(16.);
+    pub const PERF_SHORT_PAD_Y: Pixels = px(10.);
+    /// Around the large value of such a card, and above its sentence.
+    pub const PERF_VALUE_ABOVE: Pixels = px(2.);
+    pub const PERF_VALUE_BELOW: Pixels = px(8.);
+    pub const PERF_LINE_ABOVE: Pixels = px(10.);
+    pub const PERF_SHORT_LINE_ABOVE: Pixels = px(6.);
+    /// Between the two values of a card with two curves, and between the dot,
+    /// the name and the value of each.
+    pub const LEGEND_GAP: Pixels = px(18.);
+    pub const LEGEND_GAP_NARROW: Pixels = px(10.);
+    pub const LEGEND_ITEM_GAP: Pixels = px(6.);
+
+    /// Around the lines of the console, from the card's edges. Part of it is
+    /// outside the lines' own box, where the focus mark goes.
+    pub const CONSOLE_PAD_X: Pixels = px(18.);
+    pub const CONSOLE_PAD_Y: Pixels = px(14.);
+    pub const CONSOLE_FOCUS_ROOM: Pixels = px(4.);
+    /// Kept free at the right, where the button for the logs folder lies.
+    pub const CONSOLE_PAD_BUTTON: Pixels = px(42.);
+    pub const CONSOLE_BUTTON_INSET: Pixels = px(8.);
+    /// Around the command line: from the card's edges and inside its own box.
+    pub const COMMAND_MARGIN: Pixels = px(10.);
+    pub const COMMAND_PAD: Pixels = px(4.);
+    pub const COMMAND_PAD_Y: Pixels = px(2.);
+    /// The button that sends a command.
+    pub const FIELD_BUTTON: Pixels = px(32.);
+    /// Lines of the console that are laid out above and below the visible ones.
+    pub const CONSOLE_OVERDRAW: Pixels = px(600.);
+    /// How far a line and a page of the keyboard scroll the console.
+    pub const CONSOLE_STEP: Pixels = px(44.);
+
+    /// The list of players next to the console.
+    pub const PLAYERS: Pixels = px(196.);
+    pub const PLAYERS_PAD_X: Pixels = px(16.);
+    pub const PLAYERS_PAD_Y: Pixels = px(14.);
+    pub const PLAYERS_BAR_ABOVE: Pixels = px(10.);
+    pub const PLAYERS_BAR_BELOW: Pixels = px(14.);
+    pub const PLAYER_PAD_Y: Pixels = px(5.);
+    pub const PLAYER_GAP: Pixels = px(10.);
+    /// The square with the first letter of a player's name.
+    pub const FACE: Pixels = px(24.);
 
     pub const POPUP_PAD: Pixels = px(16.);
     pub const POPUP_GAP: Pixels = px(8.);

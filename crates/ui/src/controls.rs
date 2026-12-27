@@ -62,7 +62,8 @@ pub fn focus_mark(focus: &FocusHandle, radius: Pixels, window: &Window) -> Optio
     })
 }
 
-pub(crate) fn tip(name: SharedString, window: &mut Window, cx: &mut App) -> AnyView {
+/// What a tooltip looks like, for a text that may be cut off.
+pub fn tip(name: SharedString, window: &mut Window, cx: &mut App) -> AnyView {
     Tooltip::new(name)
         .border_0()
         .shadow(Vec::new())
@@ -98,6 +99,7 @@ pub struct Btn {
     disabled: bool,
     selected: bool,
     expanded: Option<bool>,
+    reason: Option<SharedString>,
     focus: Option<FocusHandle>,
     on_click: Option<ClickHandler>,
 }
@@ -114,6 +116,7 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, style: B
         disabled: false,
         selected: false,
         expanded: None,
+        reason: None,
         focus: None,
         on_click: None,
     }
@@ -152,6 +155,12 @@ impl Btn {
     /// For a button that shows and hides more below it.
     pub fn expanded(mut self, expanded: bool) -> Self {
         self.expanded = Some(expanded);
+        self
+    }
+
+    /// Why it is disabled: shown under the mouse and read aloud.
+    pub fn reason(mut self, reason: impl Into<SharedString>) -> Self {
+        self.reason = Some(reason.into());
         self
     }
 
@@ -228,6 +237,11 @@ impl RenderOnce for Btn {
                     this.cursor_pointer()
                 }
             })
+            .when_some(self.reason, |this, reason| {
+                let shown = reason.clone();
+                this.aria_description(reason)
+                    .tooltip(move |window, cx| tip(shown.clone(), window, cx))
+            })
             .children(self.icon.map(|name| icon(name, size::ICON, front)))
             .child(self.label.clone().test_text(self.label))
             .children(focus_mark(&focus, corner, window))
@@ -246,8 +260,11 @@ pub struct IconBtn {
     icon_size: Pixels,
     corner: Pixels,
     on_raised: bool,
+    filled: bool,
     disabled: bool,
     selected: bool,
+    tab_stop: bool,
+    focus: Option<FocusHandle>,
     on_click: Option<ClickHandler>,
 }
 
@@ -262,8 +279,11 @@ pub fn icon_button(id: impl Into<ElementId>, icon: IconName, name: &str) -> Icon
         icon_size: size::ICON,
         corner: radius::CONTROL,
         on_raised: false,
+        filled: false,
         disabled: false,
         selected: false,
+        tab_stop: true,
+        focus: None,
         on_click: None,
     }
 }
@@ -290,6 +310,14 @@ impl IconBtn {
         self
     }
 
+    /// For the end of a field: it has a color of its own there.
+    pub fn in_field(mut self) -> Self {
+        self.side = size::FIELD_BUTTON;
+        self.corner = radius::TINY;
+        self.filled = true;
+        self
+    }
+
     /// For a popup, which has the color the button takes under the mouse.
     pub fn on_raised(mut self) -> Self {
         self.on_raised = true;
@@ -298,6 +326,19 @@ impl IconBtn {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// For one of the many buttons of a list, of which the keyboard stops only
+    /// at those of the chosen line.
+    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
+        self.tab_stop = tab_stop;
+        self
+    }
+
+    /// Lets the caller move the focus to the button.
+    pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
         self
     }
 
@@ -323,15 +364,18 @@ impl Selectable for IconBtn {
 
 impl RenderOnce for IconBtn {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let focus = keyed_focus(&self.id, window, cx);
+        let focus = self
+            .focus
+            .unwrap_or_else(|| keyed_focus(&self.id, window, cx));
         let name = self.name.clone();
-        let front = if self.selected {
+        let front = if self.selected || self.filled {
             color::TEXT
         } else {
             color::DIM
         };
         Button::new(self.id)
             .track_focus(&focus)
+            .tab_stop(self.tab_stop)
             .accessibility_label(self.name)
             .tooltip(move |window, cx| tip(name.clone(), window, cx))
             .disabled(self.disabled)
@@ -340,9 +384,9 @@ impl RenderOnce for IconBtn {
             .flex_none()
             .size(self.side)
             .rounded(self.corner)
-            .when(self.selected, |this| this.bg(color::RAISED))
+            .when(self.selected || self.filled, |this| this.bg(color::RAISED))
             .hover(move |style| {
-                style.bg(if self.on_raised {
+                style.bg(if self.on_raised || self.filled {
                     color::OVER
                 } else {
                     color::RAISED
@@ -991,7 +1035,8 @@ impl RenderOnce for TabRow {
             place
                 .choice(ix.into(), ix, Role::Tab, item.label.clone())
                 .when_some(item.tooltip, |this, tooltip| {
-                    this.tooltip(move |window, cx| tip(tooltip.clone(), window, cx))
+                    this.aria_description(tooltip.clone())
+                        .tooltip(move |window, cx| tip(tooltip.clone(), window, cx))
                 })
                 .flex_none()
                 .flex()
@@ -1040,6 +1085,7 @@ impl RenderOnce for TabRow {
 pub struct Breadcrumb {
     id: ElementId,
     parts: Vec<SharedString>,
+    name: Option<SharedString>,
     on_select: Option<SelectHandler>,
 }
 
@@ -1048,11 +1094,18 @@ pub fn breadcrumb(id: impl Into<ElementId>, parts: &[SharedString]) -> Breadcrum
     Breadcrumb {
         id: id.into(),
         parts: parts.to_vec(),
+        name: None,
         on_select: None,
     }
 }
 
 impl Breadcrumb {
+    /// What the whole row is read as, such as "폴더 위치: 참나무 마을 / config".
+    pub fn name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
     pub fn on_select(mut self, handler: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
         self.on_select = Some(Rc::new(handler));
         self
@@ -1064,6 +1117,9 @@ impl RenderOnce for Breadcrumb {
         let last = self.parts.len().saturating_sub(1);
         let mut row = div()
             .id(self.id.clone())
+            .when_some(self.name, |this, name| {
+                this.role(Role::Navigation).aria_label(name)
+            })
             .min_w_0()
             .flex()
             .items_center()
@@ -1360,6 +1416,22 @@ pub(crate) fn status_dot_sized(kind: Dot, side: Pixels) -> impl IntoElement {
         })
 }
 
+/// The face of a player, without a picture from anywhere: the first letter of
+/// the name on a square.
+pub fn face(letter: impl Into<SharedString>, color: Rgba) -> Div {
+    div()
+        .size(size::FACE)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(radius::BADGE)
+        .bg(color)
+        .text(text::BADGE)
+        .text_color(color::NAV)
+        .child(letter.into())
+}
+
 /// Never put a card in a card.
 pub fn card() -> Div {
     div().min_w_0().rounded(radius::CARD).bg(color::CARD)
@@ -1373,6 +1445,7 @@ pub struct Toggle {
     name: SharedString,
     on: bool,
     disabled: bool,
+    focus: Option<FocusHandle>,
     on_change: Option<SwitchHandler>,
 }
 
@@ -1383,6 +1456,7 @@ pub fn switch(id: impl Into<ElementId>, name: impl Into<SharedString>, on: bool)
         name: name.into(),
         on,
         disabled: false,
+        focus: None,
         on_change: None,
     }
 }
@@ -1390,6 +1464,12 @@ pub fn switch(id: impl Into<ElementId>, name: impl Into<SharedString>, on: bool)
 impl Toggle {
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Lets the caller move the focus to the switch.
+    pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
         self
     }
 
@@ -1401,7 +1481,9 @@ impl Toggle {
 
 impl RenderOnce for Toggle {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let focus = keyed_focus(&self.id, window, cx);
+        let focus = self
+            .focus
+            .unwrap_or_else(|| keyed_focus(&self.id, window, cx));
         let (track, thumb, target) = if self.on {
             (
                 color::ACCENT,
@@ -1457,6 +1539,7 @@ pub struct SlideBar {
     state: Entity<SliderState>,
     name: SharedString,
     disabled: bool,
+    focus: Option<FocusHandle>,
 }
 
 /// `state` holds the limits and the value. Write the value next to it.
@@ -1465,6 +1548,7 @@ pub fn slider(state: &Entity<SliderState>, name: impl Into<SharedString>) -> Sli
         state: state.clone(),
         name: name.into(),
         disabled: false,
+        focus: None,
     }
 }
 
@@ -1473,14 +1557,23 @@ impl SlideBar {
         self.disabled = disabled;
         self
     }
+
+    /// Lets the caller move the focus to the slider.
+    pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
+        self
+    }
 }
 
 impl RenderOnce for SlideBar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let focus = keyed_focus(&("slider", self.state.entity_id()).into(), window, cx);
+        let focus = self
+            .focus
+            .unwrap_or_else(|| keyed_focus(&("slider", self.state.entity_id()).into(), window, cx));
         let filled = relative(self.state.read(cx).percentage().end);
         let half = size::SLIDER_THUMB / 2.;
-        Slider::new(&self.state)
+        let taken = focus.clone();
+        let bar = Slider::new(&self.state)
             .disabled(self.disabled)
             .accessibility_label(self.name)
             // Unlike the other controls, this one leaves the tab order to us.
@@ -1525,7 +1618,19 @@ impl RenderOnce for SlideBar {
                                     .children(focus_mark(&focus, half, window)),
                             ),
                     ),
-            )
+            );
+        // The bar does not take the focus by itself when it is clicked, and the
+        // arrows would then move whatever had it before. Its own handlers keep
+        // the click, so it is seen on the way in.
+        let usable = !self.disabled;
+        div()
+            .w_full()
+            .capture_any_mouse_down(move |_, window, cx| {
+                if usable {
+                    window.focus(&taken, cx);
+                }
+            })
+            .child(bar)
     }
 }
 

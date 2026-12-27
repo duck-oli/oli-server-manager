@@ -21,8 +21,8 @@ use mcsm_core::metrics::{FolderSize, MarkKind, Overview};
 use mcsm_core::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
 use mcsm_core::run::{
-    ConsoleLine, Level, Options, Orphan, Problem, RunState, StartError, Step, Supervisor,
-    command_line, split_args,
+    ConsoleLine, Level, Options, Orphan, Problem, RunSnapshot, RunState, StartError, Step,
+    Supervisor, command_line, split_args,
 };
 use mcsm_core::store::{Listed, Store};
 use mcsm_core::{CoreCtx, Error, Result};
@@ -212,7 +212,7 @@ impl World {
     }
 
     fn now(&self, id: &str) -> RunState {
-        self.supervisor.state(id).borrow().clone()
+        self.supervisor.state(id).borrow().state.clone()
     }
 
     async fn problems(&self, id: &str) -> Vec<Problem> {
@@ -350,12 +350,12 @@ fn config(id: &str, jvm_args: &str) -> ServerConfig {
 }
 
 async fn until(
-    state: &mut watch::Receiver<RunState>,
-    done: impl FnMut(&RunState) -> bool,
+    state: &mut watch::Receiver<RunSnapshot>,
+    mut done: impl FnMut(&RunState) -> bool,
 ) -> RunState {
     let last = state.clone();
-    match tokio::time::timeout(PATIENCE, state.wait_for(done)).await {
-        Ok(found) => found.unwrap().clone(),
+    match tokio::time::timeout(PATIENCE, state.wait_for(|snapshot| done(&snapshot.state))).await {
+        Ok(found) => found.unwrap().state.clone(),
         Err(_) => panic!("still {:?}", *last.borrow()),
     }
 }
@@ -2078,6 +2078,154 @@ async fn ready_event_that_cannot_be_written_does_not_stop_the_server() {
     assert_eq!(std::fs::read(dir.join("server.json")).unwrap(), b"{");
 }
 
+#[tokio::test]
+async fn where_a_server_listens_is_that_of_the_run_or_of_the_next_start() {
+    let world = World::new().await;
+    let port = free_port();
+    let dir = world.add_with("a", "", port);
+    let settings = dir.join("server.properties");
+    let listening = |id: &str| world.supervisor.listening(id).unwrap();
+    let at = |ip: &str| Some(ip.parse::<std::net::IpAddr>().unwrap());
+    assert_eq!(listening("a").0, port);
+
+    world.run("a").await;
+    let started_with = listening("a");
+    std::fs::write(&settings, "server-ip=127.0.0.2\nserver-port=1234\n").unwrap();
+    // What runs listens where it was told to when it started.
+    assert_eq!(listening("a"), started_with);
+    world.supervisor.stop("a").await.unwrap();
+
+    for (text, port, ip) in [
+        ("server-port=1234", 1234, at("0.0.0.0")),
+        ("", 25565, at("0.0.0.0")),
+        ("server-port=x\nserver-ip=", 25565, at("0.0.0.0")),
+        ("server-ip=127.0.0.2", 25565, at("127.0.0.2")),
+        ("server-ip=localhost", 25565, at("127.0.0.1")),
+        // No such address can be found.
+        ("server-ip=no.such.name.invalid", 25565, None),
+        // Windows picks a port then, which no one can tell before.
+        ("server-port=0", 0, None),
+    ] {
+        std::fs::write(&settings, text).unwrap();
+        assert_eq!(listening("a"), (port, ip), "{text}");
+    }
+    assert!(matches!(
+        world.supervisor.listening("none"),
+        Err(Error::UnknownServer(_))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_state_watch_keeps_each_live_state_with_its_run_number() {
+    let world = World::new().await;
+    let dir = world.add("a", "--ready-when ready --stop-when stop");
+    let mut watch = world.supervisor.state("a");
+    assert_eq!(watch.borrow().run, None);
+    world.start("a").await.unwrap();
+
+    for run in 1..=4 {
+        let starting = watch.borrow_and_update().clone();
+        assert!(matches!(starting.state, RunState::Starting { .. }));
+        assert_eq!(starting.run, Some(run));
+
+        std::fs::write(dir.join("ready"), "").unwrap();
+        let running = tokio::time::timeout(
+            PATIENCE,
+            watch.wait_for(|snapshot| matches!(snapshot.state, RunState::Running { .. })),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .clone();
+        assert_eq!(running.run, Some(run));
+        std::fs::remove_file(dir.join("ready")).unwrap();
+
+        world.supervisor.send("a", "stop").unwrap();
+        let stopping = watch.borrow_and_update().clone();
+        assert!(matches!(stopping.state, RunState::Stopping { .. }));
+        assert_eq!(stopping.run, Some(run));
+        std::fs::write(dir.join("stop"), "").unwrap();
+        if run < 4 {
+            let supervisor = world.supervisor.clone();
+            let restart = tokio::spawn(async move { supervisor.restart("a").await });
+            tokio::time::timeout(
+                PATIENCE,
+                watch.wait_for(|snapshot| {
+                    match snapshot.state {
+                        RunState::Stopping { .. } => assert_eq!(snapshot.run, Some(run)),
+                        RunState::Stopped => assert_eq!(snapshot.run, None),
+                        RunState::Starting { .. } => {
+                            assert_eq!(snapshot.run, Some(run + 1));
+                            return true;
+                        }
+                        _ => panic!("unexpected state during restart: {snapshot:?}"),
+                    }
+                    false
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            restart.await.unwrap().unwrap();
+            std::fs::remove_file(dir.join("stop")).unwrap();
+        }
+    }
+
+    world.supervisor.stop("a").await.unwrap();
+    let stopped = watch.borrow_and_update().clone();
+    assert_eq!(stopped.state, RunState::Stopped);
+    assert_eq!(stopped.run, None);
+}
+
+#[tokio::test]
+async fn a_command_for_a_run_that_is_over_never_reaches_the_next() {
+    let world = World::new().await;
+    world.add("a", "");
+    let state = world.supervisor.state("a");
+    assert_eq!(state.borrow().run, None);
+
+    world.start("a").await.unwrap();
+    let first = state.borrow().run.unwrap();
+    world
+        .until("a", |state| matches!(state, RunState::Running { .. }))
+        .await;
+    // It is the same run from the start to the end.
+    assert_eq!(state.borrow().run, Some(first));
+    world
+        .seen("a", |overview| overview.run == Some(first))
+        .await;
+
+    // Typed for the first run, and taken only after a restart.
+    world.supervisor.restart("a").await.unwrap();
+    world
+        .until("a", |state| matches!(state, RunState::Running { .. }))
+        .await;
+    let second = state.borrow().run.unwrap();
+    assert!(second > first);
+    assert!(matches!(
+        world.supervisor.send_to("a", first, "echo late"),
+        Err(Error::NotRunning(_))
+    ));
+    world
+        .supervisor
+        .send_to("a", second, "echo in time")
+        .unwrap();
+    world.line("a", "in time").await;
+    let (lines, _) = world.supervisor.console("a");
+    assert!(!lines.iter().any(|line| line.text.contains("late")));
+    world
+        .seen("a", |overview| overview.run == Some(second))
+        .await;
+
+    world.supervisor.stop("a").await.unwrap();
+    assert_eq!(state.borrow().run, None);
+    world.seen("a", |overview| overview.run.is_none()).await;
+    assert!(matches!(
+        world.supervisor.send_to("a", second, "echo late"),
+        Err(Error::NotRunning(_))
+    ));
+}
+
 // ---- What there is to see of a server
 
 #[tokio::test]
@@ -2503,7 +2651,7 @@ async fn a_stopped_server_has_its_space() {
 
     let seen = world
         .seen("a", |now| {
-            now.space.folder.other != 0 && now.space.drive_free != 0
+            now.space.folder.other != 0 && now.space.drive_free.is_some()
         })
         .await;
 
@@ -2513,7 +2661,7 @@ async fn a_stopped_server_has_its_space() {
         ..FolderSize::default()
     };
     assert_eq!(seen.space.folder, folder);
-    assert_eq!(seen.space.drive_free, 7);
+    assert_eq!(seen.space.drive_free, Some(7));
     assert_eq!(seen.space.pc_memory_free_mb, 5);
     // It is looked at again.
     world.free_mb.store(6, Ordering::SeqCst);
@@ -2630,7 +2778,7 @@ async fn watchers_are_told_of_changes_only() {
     })
     .await;
     world.add("a", "");
-    let settled = |now: &Overview| now.space.folder.other != 0 && now.space.drive_free != 0;
+    let settled = |now: &Overview| now.space.folder.other != 0 && now.space.drive_free.is_some();
     world.seen("a", settled).await;
     let mut overview = world.supervisor.overview("a");
     overview.mark_unchanged();
@@ -2644,6 +2792,42 @@ async fn watchers_are_told_of_changes_only() {
     world.free_mb.store(5, Ordering::SeqCst);
     let told = tokio::time::timeout(PATIENCE, overview.changed()).await;
     told.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_full_drive_is_known_and_stays_known() {
+    let answer = Arc::new(Mutex::new(None));
+    let looks = Arc::new(AtomicU32::new(0));
+    let (told, looked) = (answer.clone(), looks.clone());
+    let world = World::with(Options {
+        free_disk: Arc::new(move |_| {
+            looked.fetch_add(1, Ordering::SeqCst);
+            *told.lock().unwrap()
+        }),
+        ..quick()
+    })
+    .await;
+    world.add("a", "");
+    // It is looked at for as long as someone listens.
+    let overview = world.supervisor.overview("a");
+    // Looked at often, and Windows never said: not known, which is not zero.
+    world.seen("a", |now| now.space.folder.other != 0).await;
+    let look_again = async || {
+        let first = looks.load(Ordering::SeqCst);
+        let start = Instant::now();
+        while looks.load(Ordering::SeqCst) < first + 5 {
+            assert!(start.elapsed() < PATIENCE);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    look_again().await;
+    assert_eq!(overview.borrow().space.drive_free, None);
+    *answer.lock().unwrap() = Some(0);
+    world.seen("a", |now| now.space.drive_free == Some(0)).await;
+    // What could not be told later does not undo it.
+    *answer.lock().unwrap() = None;
+    look_again().await;
+    assert_eq!(overview.borrow().space.drive_free, Some(0));
 }
 
 #[tokio::test]

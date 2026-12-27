@@ -63,6 +63,8 @@ pub(super) struct Inspected {
 pub(super) struct AtStart {
     /// Where the server will listen. `None` if that cannot be told.
     pub(super) address: Option<SocketAddr>,
+    /// The port it was told to listen at. With 0 Windows picks one.
+    pub(super) port: u16,
     /// Its `level-name`, as it is written there.
     pub(super) world: String,
     pub(super) max_players: u32,
@@ -141,6 +143,7 @@ pub(super) fn inspect(server: &Server) -> Result<Inspected> {
         problems,
         settings: AtStart {
             address: address(&settings),
+            port: port(&settings),
             world: level_name(&settings).to_string(),
             max_players: max_players
                 .and_then(|max| max.parse().ok())
@@ -149,12 +152,23 @@ pub(super) fn inspect(server: &Server) -> Result<Inspected> {
     })
 }
 
-fn address(settings: &Properties) -> Option<SocketAddr> {
+/// Where the server in `dir` is told to listen when it is started next: the port,
+/// and the address as `AtStart` has it.
+pub(super) fn next_listening(dir: &Path) -> Result<(u16, Option<IpAddr>)> {
+    let settings = load(dir)?;
+    let ip = address(&settings).map(|address| address.ip());
+    Ok((port(&settings), ip))
+}
+
+fn port(settings: &Properties) -> u16 {
     // Minecraft takes the default for what is no number.
     let port = settings.get("server-port");
-    let port = port
-        .and_then(|port| port.parse().ok())
-        .unwrap_or(DEFAULT_PORT);
+    port.and_then(|port| port.parse().ok())
+        .unwrap_or(DEFAULT_PORT)
+}
+
+fn address(settings: &Properties) -> Option<SocketAddr> {
+    let port = port(settings);
     // With 0 Windows picks a free one.
     if port == 0 {
         return None;
@@ -245,6 +259,9 @@ mod tests {
         assert_eq!(of("server-port=1\nserver-ip=127.0.0.2"), at("127.0.0.2:1"));
         assert_eq!(of("server-port=1\nserver-ip=\\:\\:1"), at("[::1]:1"));
         assert_eq!(of("server-port=1\nserver-ip=localhost"), at("127.0.0.1:1"));
+        // Also with the interface it counts on named.
+        let scoped = of("server-port=1\nserver-ip=fe80\\:\\:1%1").map(|at| at.ip());
+        assert_eq!(scoped, Some("fe80::1".parse().unwrap()));
         assert_eq!(of("server-port=0"), None);
     }
 

@@ -22,10 +22,11 @@ use mcsm_ui::{
 };
 
 use crate::{
+    address::CopyAddress,
     app::{AppModel, Content, Page, Question, ServerItem},
     downloads,
     eula::eula_dialog,
-    pages::Pages,
+    pages::{Pages, settings},
     win,
 };
 
@@ -49,6 +50,8 @@ pub struct Shell {
     before_downloads: Option<FocusHandle>,
     /// The number of the question whose dialog is open.
     asked: Option<(u64, DialogId)>,
+    /// The number of the last question about leaving that a page was given.
+    asked_to_leave: Option<u64>,
     _tick: Task<()>,
 }
 
@@ -117,6 +120,7 @@ impl Shell {
         .detach();
         cx.observe_in(&model, window, |shell, _, window, cx| {
             shell.ask(window, cx);
+            shell.ask_to_leave(window, cx);
             cx.notify();
         })
         .detach();
@@ -137,6 +141,7 @@ impl Shell {
             downloads_focus: cx.focus_handle(),
             before_downloads: None,
             asked: None,
+            asked_to_leave: None,
             _tick: tick,
         }
     }
@@ -174,6 +179,24 @@ impl Shell {
             before.focus(window, cx);
         }
         cx.notify();
+    }
+
+    /// Has the page in front ask about its text that is not saved, when
+    /// something is about to take the user away from it.
+    fn ask_to_leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        let (asked, page) = (model.leaving(), model.page());
+        if std::mem::replace(&mut self.asked_to_leave, asked) == asked {
+            return;
+        }
+        let Some(asked) = asked else {
+            return;
+        };
+        let model = self.model.clone();
+        let left = move |go: bool, window: &mut Window, cx: &mut gpui_kit::App| {
+            model.update(cx, |model, cx| model.answer_leave(asked, go, window, cx));
+        };
+        self.pages.ask_to_leave(page, Box::new(left), window, cx);
     }
 
     /// Shows the dialog of the model's first question, and takes back one
@@ -570,6 +593,10 @@ impl Shell {
         });
 
         let actions = server.map(|(id, state)| {
+            let copy = CopyAddress {
+                model: self.model.clone(),
+                server: id.clone().into(),
+            };
             let (restart, power) = (self.model.clone(), self.model.clone());
             let (restart_id, power_id) = (id.clone(), id);
             let idle = matches!(state, RunState::Stopped | RunState::Crashed { .. });
@@ -594,7 +621,7 @@ impl Shell {
                 .flex_none()
                 .gap(size::ACTIONS_GAP)
                 .when(!unread, |this| {
-                    this.child(
+                    this.child(copy).child(
                         button("restart", "다시 시작", BtnStyle::Secondary)
                             .icon(IconName::RotateCw)
                             .disabled(!running || starting)
@@ -641,7 +668,7 @@ impl Shell {
                 Content::Broken(notice) => Some(notice),
                 Content::Server(_) => item.unread(),
             };
-            why.map(|why| (item.name.clone(), why.clone()))
+            why.map(|why| (item.id.clone(), item.name.clone(), why.clone()))
         });
         let none = loaded && model.servers().is_empty() && page.of_a_server();
         let nothing_yet = !loaded && page.of_a_server();
@@ -682,7 +709,8 @@ impl Shell {
                     ),
             );
         }
-        if let Some((name, notice)) = broken {
+        if let Some((id, name, notice)) = broken {
+            let buttons = settings::broken_buttons(&self.model, &id, &name, cx);
             return main.child(self.header(name.into(), cx)).child(
                 card()
                     .p(size::DIALOG_PAD)
@@ -694,7 +722,8 @@ impl Shell {
                         div()
                             .text_color(color::DIM)
                             .child(line("broken-fix", notice.fix)),
-                    ),
+                    )
+                    .child(buttons),
             );
         }
         // A server that is being made heads its own page.

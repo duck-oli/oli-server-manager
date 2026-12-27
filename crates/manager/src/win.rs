@@ -4,12 +4,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::{
     Foundation::{FALSE, FILETIME, HWND, LPARAM, SYSTEMTIME, TRUE},
+    System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
     System::{
         SystemInformation::{
             GetPhysicallyInstalledSystemMemory, GlobalMemoryStatusEx, MEMORYSTATUSEX,
         },
         Threading::GetCurrentThreadId,
-        Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
     },
     UI::WindowsAndMessaging::{
         EnumThreadWindows, IsWindowVisible, IsZoomed, MB_ICONWARNING, MB_OK, MessageBoxW,
@@ -21,6 +21,27 @@ use windows_sys::core::BOOL;
 /// `text` as Windows wants it, with its closing zero.
 pub(crate) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
+}
+
+/// The date and time of day where the PC is.
+pub fn local_time(at: SystemTime) -> SYSTEMTIME {
+    // Windows counts tenths of microseconds from 1601 on.
+    const FROM_1601: u64 = 11_644_473_600 * 10_000_000;
+    let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let ticks = FROM_1601 + (since.as_nanos() / 100) as u64;
+    let ticks = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut universal = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: each call reads and writes only what it is given. Without a time
+    // zone the one of the PC is meant.
+    let told = unsafe {
+        FileTimeToSystemTime(&ticks, &mut universal) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &universal, &mut local) != 0
+    };
+    if told { local } else { universal }
 }
 
 /// Brings the maximized window of this thread back to its size. GPUI 0.3.0
@@ -69,35 +90,6 @@ pub fn memory_mb() -> u32 {
         return 0;
     }
     u32::try_from(status.ullTotalPhys / (1024 * 1024)).unwrap_or(u32::MAX)
-}
-
-/// Month, day, hour and minute of `time` where this PC is.
-pub fn local_time(time: SystemTime) -> Option<(u16, u16, u16, u16)> {
-    // Windows counts 100 ns from 1601.
-    const UNIX_AT: u64 = 116_444_736_000_000_000;
-    let since = time.duration_since(UNIX_EPOCH).ok()?;
-    let ticks = UNIX_AT + u64::try_from(since.as_nanos() / 100).ok()?;
-    let file = FILETIME {
-        dwLowDateTime: ticks as u32,
-        dwHighDateTime: (ticks >> 32) as u32,
-    };
-    let empty = SYSTEMTIME {
-        wYear: 0,
-        wMonth: 0,
-        wDayOfWeek: 0,
-        wDay: 0,
-        wHour: 0,
-        wMinute: 0,
-        wSecond: 0,
-        wMilliseconds: 0,
-    };
-    let (mut utc, mut local) = (empty, empty);
-    // SAFETY: all of them outlive the calls; no time zone means this PC's.
-    let converted = unsafe {
-        FileTimeToSystemTime(&file, &mut utc) != 0
-            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
-    };
-    converted.then_some((local.wMonth, local.wDay, local.wHour, local.wMinute))
 }
 
 /// Says something before there is a window to say it in.

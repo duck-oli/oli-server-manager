@@ -284,7 +284,7 @@ async fn counts_with(vendor: JavaVendor, major: u32, name: &str, outside: bool) 
     let start = Instant::now();
     world.supervisor.send("a", "return").unwrap();
     let mut state = world.supervisor.state("a");
-    let ended = state.wait_for(|state| *state == RunState::Stopped);
+    let ended = state.wait_for(|snapshot| snapshot.state == RunState::Stopped);
     let ended = tokio::time::timeout(PATIENCE, ended).await.is_ok();
     assert!(ended, "it does not end");
     println!(
@@ -379,7 +379,10 @@ async fn mojang_8_is_unsupported() {
     assert_eq!(seen.net, NetState::Unsupported(NoNet::Java));
     assert_eq!(seen.usage.unwrap().net, None);
     world.supervisor.stop("a").await.unwrap();
-    assert_eq!(*world.supervisor.state("a").borrow(), RunState::Stopped);
+    assert_eq!(
+        world.supervisor.state("a").borrow().state,
+        RunState::Stopped
+    );
 }
 
 /// The one folder of a start there is.

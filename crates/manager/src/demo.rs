@@ -15,22 +15,31 @@ use std::{
 use mcsm_core::{
     Error, Result,
     catalog::Cached,
-    config::{Change, ConfigFile, Document, Format},
-    files::{FileEntry, Imported, OnConflict, RelPath, TextFile, Undo},
+    config::{Change, ConfigFile, Document},
     import::{Folder, Found, ImportRequest, Seen},
     install::{InstallRequest, InstallWarning, Step},
+    java::JavaHome,
     jobs::{JobState, JobView},
     metrics::{FolderSize, Mark, MarkKind, Net, Overview, Space, Usage},
-    model::{ArclightLoader, JavaChoice, LaunchSpec, Server, ServerConfig, ServerKind},
-    net_agent::NetState,
+    model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
+    net_agent::{NetState, NoNet},
     ping::Players,
     provider::{Build, Channel, GameVersion},
-    run::{ConsoleLine, Level, Orphan, Problem, RunState, StartError},
+    run::{ConsoleLine, Level, Orphan, Problem, RunSnapshot, RunState, StartError},
     store::{AppSettings, CloseBehavior},
 };
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 
-use crate::backend::{Backend, FilesApi, Fut, ParentFolder, ServerEntry};
+use crate::{
+    backend::{Backend, FilesApi, Fut, NoAddress, ParentFolder, ServerEntry},
+    open::{OpenError, Place},
+};
+
+mod config;
+mod files;
+
+pub use config::ConfigCall;
+pub use files::FileCall;
 
 /// What the backend was asked to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,13 +68,21 @@ pub enum Call {
     Forget(String),
     Trash(String),
     KillOrphan(String),
+    Open(String, Place),
+    OpenLogs,
+    ProbeJava(PathBuf),
 }
 
 struct DemoServer {
     config: ServerConfig,
+    /// Where it is: a change of the folder for new servers moves none.
+    dir: PathBuf,
     /// `Some(missing)` for one that cannot be read.
     broken: Option<bool>,
-    state: watch::Sender<RunState>,
+    state: watch::Sender<RunSnapshot>,
+    /// The number of the run it has, and how many it has had.
+    run: Option<u64>,
+    runs: u64,
     overview: watch::Sender<Overview>,
     console: Vec<ConsoleLine>,
     lines: broadcast::Sender<ConsoleLine>,
@@ -91,6 +108,29 @@ struct Inner {
     next_job: u64,
     /// What the page for adding a server is told.
     adding: Adding,
+    /// What the next command answers instead of being taken.
+    send_error: Option<Error>,
+    /// What the next opening answers.
+    open_error: Option<OpenError>,
+    /// What is said of the address, if not that of the mockup.
+    address: Option<std::result::Result<String, NoAddress>>,
+    /// Starts never end.
+    hold_starts: bool,
+    /// The commands that wait for their answer, oldest first, once they are held.
+    held_sends: Option<Vec<(String, oneshot::Sender<Result<()>>)>>,
+    /// Holds what is asked of the address back until it says `false`.
+    held_address: Option<watch::Sender<bool>>,
+    /// Holds what is asked to watch back in the same way.
+    held_overview: Option<watch::Sender<bool>>,
+    /// What the settings files were asked for, by server.
+    settings_calls: HashMap<String, Vec<ConfigCall>>,
+    /// What the next save of a settings file answers, by server and path.
+    failing_saves: HashMap<(String, String), Error>,
+    /// What the next move to the Recycle Bin answers.
+    trash_error: Option<Error>,
+    /// What the next save of the app's settings answers.
+    settings_error: Option<Error>,
+    installed_java: Vec<(JavaVendor, u32)>,
 }
 
 pub struct DemoBackend {
@@ -98,10 +138,22 @@ pub struct DemoBackend {
     settings: Arc<Mutex<AppSettings>>,
     jobs: watch::Sender<Vec<JobView>>,
     catalog: watch::Sender<u64>,
+    /// The folders of the servers.
+    trees: files::Shared,
 }
 
 fn ready<T: Send + 'static>(value: T) -> Fut<T> {
     Box::pin(std::future::ready(value))
+}
+
+/// `value`, once `gate` says `false` if there is one.
+fn past<T: Send + 'static>(gate: Option<watch::Receiver<bool>>, value: T) -> Fut<T> {
+    Box::pin(async move {
+        if let Some(mut gate) = gate {
+            let _ = gate.wait_for(|held| !*held).await;
+        }
+        value
+    })
 }
 
 fn config(id: &str, name: &str, kind: ServerKind, color: u8) -> ServerConfig {
@@ -145,6 +197,7 @@ impl DemoBackend {
             })),
             jobs: watch::Sender::new(Vec::new()),
             catalog: watch::Sender::new(0),
+            trees: files::Shared::default(),
         }
     }
 
@@ -168,10 +221,14 @@ impl DemoBackend {
     }
 
     fn add(&self, config: ServerConfig) {
+        let dir = self.settings_now().servers_dir.join(&config.name);
         self.lock().servers.push(DemoServer {
             config,
+            dir,
             broken: None,
-            state: watch::Sender::new(RunState::Stopped),
+            state: watch::Sender::new(RunSnapshot::STOPPED),
+            run: None,
+            runs: 0,
             overview: watch::Sender::new(Overview::default()),
             console: Vec::new(),
             lines: broadcast::Sender::new(256),
@@ -188,18 +245,45 @@ impl DemoBackend {
     }
 
     pub fn set_state(&self, id: &str, state: RunState) {
-        self.with_server_mut(id, |server| server.state.send_replace(state));
+        self.with_server_mut(id, |server| {
+            if matches!(state, RunState::Stopped | RunState::Crashed { .. }) {
+                server.run = None;
+            } else if server.run.is_none() {
+                server.runs += 1;
+                server.run = Some(server.runs);
+            }
+            server.state.send_replace(RunSnapshot {
+                state,
+                run: server.run,
+            });
+        });
     }
 
-    pub fn set_overview(&self, id: &str, overview: Overview) {
-        self.with_server_mut(id, |server| server.overview.send_replace(overview));
+    /// The server has another process, of which no state has told yet.
+    pub fn begin_run(&self, id: &str) {
+        self.with_server_mut(id, |server| {
+            server.runs += 1;
+            server.run = Some(server.runs);
+        });
+    }
+
+    /// Tells the watchers, as what is of the run the server has now.
+    pub fn set_overview(&self, id: &str, mut overview: Overview) {
+        self.with_server_mut(id, |server| {
+            overview.run = server.run;
+            server.overview.send_replace(overview)
+        });
     }
 
     pub fn push_line(&self, id: &str, level: Level, text: &str) {
+        self.push_line_at(id, level, text, SystemTime::now());
+    }
+
+    fn push_line_at(&self, id: &str, level: Level, text: &str, time: SystemTime) {
         self.with_server_mut(id, |server| {
             let line = ConsoleLine {
                 seq: server.console.last().map_or(1, |line| line.seq + 1),
-                time: SystemTime::now(),
+                time,
                 level,
                 text: text.to_string(),
             };
@@ -280,13 +364,69 @@ impl DemoBackend {
         self.lock().kill_error = Some(error);
     }
 
+    pub fn fail_next_send(&self, error: Error) {
+        self.lock().send_error = Some(error);
+    }
+
+    pub fn fail_next_open(&self, error: OpenError) {
+        self.lock().open_error = Some(error);
+    }
+
+    pub fn set_address(&self, address: std::result::Result<String, NoAddress>) {
+        self.lock().address = Some(address);
+    }
+
+    /// Commands sent from now on wait for [`DemoBackend::answer_send`].
+    pub fn hold_sends(&self) {
+        self.lock().held_sends.get_or_insert_default();
+    }
+
+    /// Answers the oldest command that waits of the server `id`.
+    pub fn answer_send(&self, id: &str, answer: Result<()>) {
+        let mut inner = self.lock();
+        let waiting = inner.held_sends.as_mut();
+        let waiting = waiting.and_then(|waiting| {
+            let at = waiting.iter().position(|(of, _)| of == id)?;
+            Some(waiting.remove(at).1)
+        });
+        if let Some(waiting) = waiting {
+            let _ = waiting.send(answer);
+        }
+    }
+
+    /// Makes `address`, asked from now on, wait for [`DemoBackend::release_address`].
+    pub fn hold_address(&self) {
+        self.lock().held_address = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_address(&self) {
+        if let Some(held) = self.lock().held_address.take() {
+            held.send_replace(false);
+        }
+    }
+
+    /// Makes `overview`, asked from now on, wait for [`DemoBackend::release_overview`].
+    pub fn hold_overview(&self) {
+        self.lock().held_overview = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_overview(&self) {
+        if let Some(held) = self.lock().held_overview.take() {
+            held.send_replace(false);
+        }
+    }
+
+    /// Makes every start from now on go on forever, as one that downloads.
+    pub fn hold_starts(&self) {
+        self.lock().hold_starts = true;
+    }
+
     fn entries(&self) -> Vec<ServerEntry> {
-        let dir = self.settings_now().servers_dir;
         self.lock()
             .servers
             .iter()
             .map(|server| {
-                let dir = dir.join(&server.config.name);
+                let dir = server.dir.clone();
                 match server.broken {
                     Some(missing) => ServerEntry::Broken {
                         id: server.config.id.clone(),
@@ -314,7 +454,9 @@ impl DemoBackend {
                 return Err(Error::UnknownServer(id));
             };
             let _ = state
-                .wait_for(|s| matches!(s, RunState::Stopped | RunState::Crashed { .. }))
+                .wait_for(|snapshot| {
+                    matches!(snapshot.state, RunState::Stopped | RunState::Crashed { .. })
+                })
                 .await;
             Ok(())
         })
@@ -547,15 +689,22 @@ impl DemoBackend {
     /// The data of the mockup, with servers that do as they are told.
     pub fn mockup() -> DemoBackend {
         let demo = DemoBackend::new();
-        demo.add(config("oak", "참나무 마을", ServerKind::Paper, 0));
+        let mut oak = config("oak", "참나무 마을", ServerKind::Paper, 0);
+        oak.launch = LaunchSpec::Jar {
+            file: "paper-26.4.1-90.jar".to_string(),
+        };
+        demo.add(oak);
+        demo.mockup_files("oak");
         demo.add(config("lab", "모드 실험실", ServerKind::NeoForge, 1));
         demo.add(config("build", "건축 서버", ServerKind::Vanilla, 2));
         demo.lock().auto = true;
         let started = SystemTime::now() - Duration::from_secs(3 * 3600 + 12 * 60);
         demo.set_state("oak", RunState::Running { since: started });
         demo.set_overview("oak", mockup_overview());
-        for (level, text) in MOCKUP_LINES {
-            demo.push_line("oak", level, text);
+        let now = SystemTime::now();
+        for (seconds_ago, level, text) in MOCKUP_LINES {
+            let at = now - Duration::from_secs(seconds_ago);
+            demo.push_line_at("oak", level, text, at);
         }
         const MB: u64 = 1024 * 1024;
         demo.set_jobs(vec![
@@ -590,6 +739,69 @@ impl DemoBackend {
         demo
     }
 
+    /// The mockup with its first server turned off a quarter of an hour ago.
+    pub fn stopped_mockup() -> DemoBackend {
+        let demo = DemoBackend::mockup();
+        demo.push_line("oak", Level::Info, "월드 저장 중");
+        demo.push_line("oak", Level::Info, "서버를 껐습니다");
+        demo.set_state("oak", RunState::Stopped);
+        demo.set_overview("oak", ended(mockup_overview(), 14));
+        demo
+    }
+
+    /// The mockup with its first server gone by itself some minutes ago, and
+    /// its report there.
+    pub fn crashed_mockup() -> DemoBackend {
+        let demo = DemoBackend::mockup();
+        demo.push_line("oak", Level::Warn, "메모리가 거의 가득 찼습니다");
+        demo.push_line(
+            "oak",
+            Level::Error,
+            "java.lang.OutOfMemoryError: Java heap space",
+        );
+        demo.push_line(
+            "oak",
+            Level::Error,
+            "\tat net.minecraft.server.MinecraftServer.run",
+        );
+        let report = demo
+            .settings_now()
+            .servers_dir
+            .join("참나무 마을")
+            .join("crash-reports")
+            .join("crash-2026-12-27_20.03.11-server.txt");
+        demo.set_state(
+            "oak",
+            RunState::Crashed {
+                code: Some(1),
+                report: Some(report),
+            },
+        );
+        let mut overview = ended(mockup_overview(), 6);
+        overview.marks.push(Mark {
+            minutes_ago: 6,
+            kind: MarkKind::Crashed,
+        });
+        demo.set_overview("oak", overview);
+        demo
+    }
+
+    /// The mockup with a first server whose Java cannot measure the network.
+    pub fn unsupported_mockup() -> DemoBackend {
+        let demo = DemoBackend::mockup();
+        let mut overview = mockup_overview();
+        overview.net = NetState::Unsupported(NoNet::Java);
+        for usage in overview
+            .usage
+            .iter_mut()
+            .chain(overview.history.iter_mut().flatten())
+        {
+            usage.net = None;
+        }
+        demo.set_overview("oak", overview);
+        demo
+    }
+
     /// The mockup with a server that does not end when it is told to.
     pub fn overdue_mockup() -> DemoBackend {
         let demo = DemoBackend::mockup();
@@ -598,15 +810,27 @@ impl DemoBackend {
     }
 }
 
-const MOCKUP_LINES: [(Level, &str); 7] = [
-    (Level::Info, "민들레님이 접속했습니다"),
-    (Level::Info, "도토리님이 접속했습니다"),
-    (Level::Info, "자동 백업 시작"),
-    (Level::Warn, "Can't keep up! 2104ms 밀림"),
-    (Level::Info, "자동 백업 완료, 38 MB"),
-    (Level::Info, "<솔방울> 광산 입구에 횃불 좀 놔줘"),
-    (Level::Info, "<이끼돌> 지금 가는 중"),
+/// How many seconds ago, and what.
+const MOCKUP_LINES: [(u64, Level, &str); 7] = [
+    (2591, Level::Info, "민들레님이 접속했습니다"),
+    (1864, Level::Info, "도토리님이 접속했습니다"),
+    (735, Level::Info, "자동 백업 시작"),
+    (729, Level::Warn, "Can't keep up! 2104ms 밀림"),
+    (714, Level::Info, "자동 백업 완료, 38 MB"),
+    (268, Level::Info, "<솔방울> 광산 입구에 횃불 좀 놔줘"),
+    (0, Level::Info, "<이끼돌> 지금 가는 중"),
 ];
+
+/// How a server looks that ended `minutes_ago`: nothing since then, and no one
+/// there.
+fn ended(mut overview: Overview, minutes_ago: usize) -> Overview {
+    overview.usage = None;
+    overview.players = Players::default();
+    overview.net = NetState::Waiting;
+    let gone = overview.history.len() - minutes_ago;
+    overview.history[gone..].fill(None);
+    overview
+}
 
 /// The CPU values of the mockup.
 fn mockup_cpu() -> [f32; 60] {
@@ -626,7 +850,9 @@ fn mockup_cpu() -> [f32; 60] {
 }
 
 fn mockup_overview() -> Overview {
-    const MB: u64 = 1024 * 1024;
+    // Sizes of files and drives count in 1024, amounts of the network in 1000.
+    const MIB: u64 = 1024 * 1024;
+    const MB: u64 = 1_000_000;
     let cpu = mockup_cpu();
     let history = std::array::from_fn(|i| {
         Some(Usage {
@@ -643,6 +869,7 @@ fn mockup_overview() -> Overview {
         kind: MarkKind::Joined(name.to_string()),
     };
     Overview {
+        run: None,
         usage: Some(Usage {
             cpu: 23.,
             memory_mb: 4198,
@@ -653,13 +880,13 @@ fn mockup_overview() -> Overview {
         }),
         space: Space {
             folder: FolderSize {
-                world: 1946 * MB,
-                server: 310 * MB,
-                content: 120 * MB,
-                logs: 85 * MB,
+                world: 1946 * MIB,
+                server: 310 * MIB,
+                content: 120 * MIB,
+                logs: 85 * MIB,
                 other: 0,
             },
-            drive_free: 212 * 1024 * MB,
+            drive_free: Some(212 * 1024 * MIB),
             pc_memory_free_mb: 5325,
         },
         history,
@@ -677,8 +904,8 @@ fn mockup_overview() -> Overview {
                 down: 85_000,
             }),
             total: Net {
-                up: 1_932_735_283,
-                down: 251_658_240,
+                up: 1_800 * MB,
+                down: 240 * MB,
             },
             complete: true,
         },
@@ -845,64 +1072,6 @@ impl DemoBackend {
     }
 }
 
-/// An empty server folder, which can be changed but holds nothing.
-struct DemoFiles;
-
-impl FilesApi for DemoFiles {
-    fn list(&self, _: RelPath) -> Fut<Result<Vec<FileEntry>>> {
-        ready(Ok(Vec::new()))
-    }
-
-    fn search(&self, _: String, _: usize) -> Fut<Result<Vec<(RelPath, FileEntry)>>> {
-        ready(Ok(Vec::new()))
-    }
-
-    fn create_dir(&self, _: RelPath) -> Fut<Result<()>> {
-        ready(Ok(()))
-    }
-
-    fn rename(&self, _: RelPath, _: String) -> Fut<Result<()>> {
-        ready(Ok(()))
-    }
-
-    fn trash(&self, paths: Vec<RelPath>, _: bool) -> Fut<Result<Undo>> {
-        let name = paths.first().map_or_else(String::new, |p| p.name().into());
-        ready(Err(Error::NoRecycleBin { name }))
-    }
-
-    fn delete_for_good(&self, _: Vec<RelPath>, _: bool) -> Fut<Result<()>> {
-        ready(Ok(()))
-    }
-
-    fn undo(&self, _: Undo) -> Fut<Result<()>> {
-        ready(Ok(()))
-    }
-
-    fn import(&self, _: Vec<PathBuf>, _: RelPath, _: OnConflict) -> Fut<Result<Imported>> {
-        ready(Ok(Imported::Done {
-            added: Vec::new(),
-            skipped: Vec::new(),
-        }))
-    }
-
-    fn read_text(&self, path: RelPath) -> Fut<Result<TextFile>> {
-        ready(Err(Error::NotText {
-            name: path.name().into(),
-        }))
-    }
-
-    fn write_text(&self, _: RelPath, original: TextFile, _: String) -> Fut<Result<TextFile>> {
-        ready(Ok(original))
-    }
-}
-
-fn empty_document() -> Result<Document> {
-    Document::parse(Format::Properties, "").map_err(|source| Error::Parse {
-        file: "server.properties".to_string(),
-        source,
-    })
-}
-
 impl Backend for DemoBackend {
     fn servers(&self) -> Fut<Vec<ServerEntry>> {
         let held = self.lock().held.as_ref().map(watch::Sender::subscribe);
@@ -921,6 +1090,9 @@ impl Backend for DemoBackend {
 
     fn save_settings(&self, settings: AppSettings) -> Fut<Result<()>> {
         self.call(Call::SaveSettings(settings.clone()));
+        if let Some(error) = self.lock().settings_error.take() {
+            return ready(Err(error));
+        }
         let held = self
             .lock()
             .held_saves
@@ -938,16 +1110,21 @@ impl Backend for DemoBackend {
         })
     }
 
-    fn state(&self, id: &str) -> watch::Receiver<RunState> {
+    fn state(&self, id: &str) -> watch::Receiver<RunSnapshot> {
         self.with_server_mut(id, |server| server.state.subscribe())
-            .unwrap_or_else(|| watch::channel(RunState::Stopped).1)
+            .unwrap_or_else(|| watch::channel(RunSnapshot::STOPPED).1)
     }
 
     fn overview(&self, id: &str) -> Fut<watch::Receiver<Overview>> {
         let overview = self
             .with_server_mut(id, |server| server.overview.subscribe())
             .unwrap_or_else(|| watch::channel(Overview::default()).1);
-        ready(overview)
+        let gate = self
+            .lock()
+            .held_overview
+            .as_ref()
+            .map(watch::Sender::subscribe);
+        past(gate, overview)
     }
 
     fn console(&self, id: &str) -> (Vec<ConsoleLine>, broadcast::Receiver<ConsoleLine>) {
@@ -967,6 +1144,9 @@ impl Backend for DemoBackend {
 
     fn start(&self, id: &str, ignore_low_memory: bool) -> Fut<Result<(), StartError>> {
         self.call(Call::Start(id.to_string(), ignore_low_memory));
+        if self.lock().hold_starts {
+            return Box::pin(std::future::pending());
+        }
         ready(self.start_with(id))
     }
 
@@ -996,8 +1176,21 @@ impl Backend for DemoBackend {
         ready(Ok(()))
     }
 
-    fn send(&self, id: &str, command: &str) -> Fut<Result<()>> {
+    fn send(&self, id: &str, run: Option<u64>, command: &str) -> Fut<Result<()>> {
         self.call(Call::Send(id.to_string(), command.to_string()));
+        if let Some(error) = self.lock().send_error.take() {
+            return ready(Err(error));
+        }
+        if run.is_none() || run != self.with_server_mut(id, |server| server.run).flatten() {
+            return ready(Err(Error::NotRunning(id.to_string())));
+        }
+        if let Some(waiting) = &mut self.lock().held_sends {
+            let (answer, answered) = oneshot::channel();
+            waiting.push((id.to_string(), answer));
+            return Box::pin(async move { answered.await.unwrap_or(Ok(())) });
+        }
+        // As the core writes what is typed into the console.
+        self.push_line(id, Level::Input, command);
         ready(Ok(()))
     }
 
@@ -1189,30 +1382,35 @@ impl Backend for DemoBackend {
             .send_modify(|jobs| jobs.retain(|job| matches!(job.state, JobState::Active)));
     }
 
-    fn config_files(&self, _: &str) -> Fut<Vec<ConfigFile>> {
-        ready(Vec::new())
+    fn config_files(&self, id: &str) -> Fut<Vec<ConfigFile>> {
+        ready(self.settings_files(id))
     }
 
-    fn read_config(&self, _: &str, _: &ConfigFile) -> Fut<Result<Document>> {
-        ready(empty_document())
+    fn read_config(&self, id: &str, file: &ConfigFile) -> Fut<Result<Document>> {
+        ready(self.read_settings(id, file))
     }
 
-    fn save_config(&self, _: &str, _: &ConfigFile, _: Vec<Change>) -> Fut<Result<Document>> {
-        ready(empty_document())
+    fn save_config(
+        &self,
+        id: &str,
+        file: &ConfigFile,
+        changes: Vec<Change>,
+    ) -> Fut<Result<Document>> {
+        ready(self.save_settings_file(id, file, changes))
     }
 
     fn save_config_raw(
         &self,
-        _: &str,
-        _: &ConfigFile,
-        _: String,
-        _: String,
+        id: &str,
+        file: &ConfigFile,
+        original: String,
+        edited: String,
     ) -> Fut<Result<Document>> {
-        ready(empty_document())
+        ready(self.save_settings_text(id, file, &original, &edited))
     }
 
-    fn files(&self, _: &str) -> Arc<dyn FilesApi> {
-        Arc::new(DemoFiles)
+    fn files(&self, id: &str) -> Arc<dyn FilesApi> {
+        self.files_of(id)
     }
 
     fn update(&self, config: ServerConfig) -> Fut<Result<()>> {
@@ -1229,27 +1427,26 @@ impl Backend for DemoBackend {
 
     fn trash(&self, id: &str) -> Fut<Result<()>> {
         self.call(Call::Trash(id.to_string()));
+        if let Some(error) = self.lock().trash_error.take() {
+            return ready(Err(error));
+        }
         self.lock().servers.retain(|server| server.config.id != id);
         ready(Ok(()))
     }
 
     fn probe_java(&self, exe: PathBuf) -> Fut<Result<u32>> {
-        let (major, held) = {
-            let inner = self.lock();
-            let held = inner
-                .adding
-                .held_probe
-                .as_ref()
-                .map(watch::Sender::subscribe);
-            (inner.adding.java.unwrap_or(Some(25)), held)
-        };
-        let answer = major.ok_or(Error::NotJava(exe));
-        Box::pin(async move {
-            if let Some(mut held) = held {
-                let _ = held.wait_for(|held| !*held).await;
-            }
-            answer
-        })
+        self.call(Call::ProbeJava(exe));
+        let held = self
+            .lock()
+            .adding
+            .held_probe
+            .as_ref()
+            .map(watch::Sender::subscribe);
+        past(held, self.probe())
+    }
+
+    fn installed_java(&self, vendor: JavaVendor, major: u32) -> Fut<Option<JavaHome>> {
+        ready(self.installed(vendor, major))
     }
 
     fn memory_total(&self) -> Fut<u32> {
@@ -1257,25 +1454,40 @@ impl Backend for DemoBackend {
     }
 
     fn check_parent(&self, dir: PathBuf) -> Fut<ParentFolder> {
-        let (set, held) = {
-            let inner = self.lock();
-            let held = inner
-                .adding
-                .held_parents
-                .as_ref()
-                .map(watch::Sender::subscribe);
-            (inner.adding.parents.get(&dir).copied(), held)
-        };
-        let is = set.unwrap_or(ParentFolder {
-            writable: true,
-            one_drive: false,
-        });
-        Box::pin(async move {
-            if let Some(mut held) = held {
-                let _ = held.wait_for(|held| !*held).await;
-            }
-            is
-        })
+        let inner = self.lock();
+        let held = inner
+            .adding
+            .held_parents
+            .as_ref()
+            .map(watch::Sender::subscribe);
+        let is = inner.adding.parents.get(&dir).copied();
+        past(
+            held,
+            is.unwrap_or(ParentFolder {
+                writable: true,
+                one_drive: false,
+            }),
+        )
+    }
+
+    fn open_logs(&self) -> Fut<std::result::Result<(), OpenError>> {
+        self.call(Call::OpenLogs);
+        ready(self.lock().open_error.take().map_or(Ok(()), Err))
+    }
+
+    fn address(&self, _: &str) -> Fut<std::result::Result<String, NoAddress>> {
+        let inner = self.lock();
+        let address = inner.address.clone();
+        let gate = inner.held_address.as_ref().map(watch::Sender::subscribe);
+        past(
+            gate,
+            address.unwrap_or_else(|| Ok("192.168.0.12:25565".to_string())),
+        )
+    }
+
+    fn open(&self, id: &str, place: Place) -> Fut<std::result::Result<(), OpenError>> {
+        self.call(Call::Open(id.to_string(), place));
+        ready(self.lock().open_error.take().map_or(Ok(()), Err))
     }
 
     fn clean_leftovers(&self) -> Fut<()> {

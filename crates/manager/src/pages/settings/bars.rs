@@ -1,0 +1,120 @@
+//! What is under a tab: the line about its file, and the save bar.
+
+use gpui_kit::{Context, IntoElement, ParentElement as _, Styled as _, div};
+use mcsm_core::config::Format;
+use mcsm_ui::{
+    BtnStyle, button,
+    tokens::{StyledText as _, color, size, text},
+};
+
+use super::SettingsPage;
+use crate::shell::line;
+
+const NOT_READY: &str = "서버를 처음 켜면 나머지 설정이 나옵니다";
+
+impl SettingsPage {
+    /// What is said below a tab, and the button that shows its file as text.
+    pub(super) fn footer(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if !self.query(cx).is_empty() {
+            return None;
+        }
+        let tab = self.tab(self.open.as_ref()?)?;
+        let path = tab.file.path.clone();
+        let not_ready = self.config(cx).is_some_and(|config| !config.settings_ready);
+        let said = if not_ready {
+            NOT_READY.to_string()
+        } else {
+            path.clone()
+        };
+        let text = self.raws.contains_key(&path);
+        let view = (tab.file.format != Format::Raw && tab.document.is_some()).then(|| {
+            let label = if text {
+                "목록으로 보기"
+            } else {
+                "원문 보기"
+            };
+            // One button for both ways, so that the focus stays on it.
+            button("view-toggle", label, BtnStyle::Secondary)
+                .small()
+                .disabled(!text && tab.changes().1)
+                .on_click(cx.listener(move |page, _, window, cx| {
+                    if text {
+                        page.leave_raw(path.clone(), window, cx);
+                    } else {
+                        page.open_raw(path.clone(), false, window, cx);
+                    }
+                }))
+        });
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(size::CONTROL_GAP)
+                .mt(size::SETTINGS_NOTE_ABOVE)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text(text::CAPTION)
+                        .text_color(color::DIM)
+                        .child(line("settings-file", said)),
+                )
+                .children(view),
+        )
+    }
+
+    /// The count of what is changed, or what became of the last save, and the
+    /// buttons for all of it.
+    pub(super) fn save_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let count = self.count(cx);
+        let said = if self.saving {
+            "저장하는 중".to_string()
+        } else if count > 0 {
+            format!("바꾼 항목 {count}개, 저장한 뒤 다시 시작하면 적용됩니다")
+        } else {
+            self.said.unwrap_or("바꾼 항목이 없습니다").to_string()
+        };
+        let lines = |id: &'static str, said: &[String]| {
+            let said = said.to_vec();
+            said.into_iter()
+                .enumerate()
+                .map(move |(ix, said)| div().text(text::CAPTION).child(line((id, ix), said)))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(size::FORM_GAP)
+            .mt(size::FORM_BAR_ABOVE)
+            .children(lines("settings-note", &self.notes).map(|said| said.text_color(color::WAIT)))
+            .children(
+                lines("settings-failure", &self.failures).map(|said| said.text_color(color::FAIL)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(size::CONTROL_GAP)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(color::DIM)
+                            .child(line("settings-count", said)),
+                    )
+                    .child(
+                        button("undo", "되돌리기", BtnStyle::Secondary)
+                            .disabled(count == 0 || self.saving)
+                            .on_click(cx.listener(|page, _, window, cx| page.undo(window, cx))),
+                    )
+                    .child(
+                        button("save", "저장", BtnStyle::Primary)
+                            .disabled(count == 0 || self.saving || self.invalid(cx))
+                            .on_click(
+                                cx.listener(|page, _, window, cx| page.save(None, window, cx)),
+                            ),
+                    ),
+            )
+    }
+}

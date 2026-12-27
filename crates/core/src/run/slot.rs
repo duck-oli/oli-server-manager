@@ -29,7 +29,7 @@ use super::log::{LogEvent, event_of};
 use super::meter::{Meter, look_after};
 use super::preflight::AtStart;
 use super::process::{Process, Record, Records, time, warn};
-use super::{FreeDisk, Options, RunState, Step};
+use super::{FreeDisk, Options, RunSnapshot, RunState, Step};
 use crate::model::Server;
 use crate::net_agent::{NetAgent, NoNet};
 use crate::output::Lines;
@@ -133,6 +133,8 @@ enum Phase {
 }
 
 struct Live {
+    /// Which run of the server this is.
+    run: u64,
     process: Arc<Process>,
     record: Option<Record>,
     /// Whether `run.json` names it by now.
@@ -155,7 +157,7 @@ pub(super) struct Slot {
     phase: Mutex<Phase>,
     /// Woken when the phase or the state changes.
     changed: Condvar,
-    state: watch::Sender<RunState>,
+    state: watch::Sender<RunSnapshot>,
     pub(super) console: Console,
     pub(super) meter: Meter,
 }
@@ -167,13 +169,13 @@ impl Slot {
             shared,
             phase: Mutex::new(Phase::Idle),
             changed: Condvar::new(),
-            state: watch::Sender::new(RunState::Stopped),
+            state: watch::Sender::new(RunSnapshot::STOPPED),
             console: Console::new(),
             meter: Meter::new(),
         }
     }
 
-    pub(super) fn state(&self) -> watch::Receiver<RunState> {
+    pub(super) fn state(&self) -> watch::Receiver<RunSnapshot> {
         self.state.subscribe()
     }
 
@@ -231,7 +233,7 @@ impl Slot {
     pub(super) fn kill_stopping(&self, since: SystemTime) -> Result<()> {
         let mut phase = self.lock();
         // The state changes with the phase under this lock.
-        let same = matches!(&*self.state.borrow(),
+        let same = matches!(&self.state.borrow().state,
             RunState::Stopping { since: asked, .. } if *asked == since);
         if same && let Phase::Live(live) = &mut *phase {
             let killed = live.process.kill().map_err(process_error)?;
@@ -240,15 +242,20 @@ impl Slot {
         Ok(())
     }
 
-    /// Passes on a line without line breaks.
-    pub(super) fn send(&self, command: &str) -> Result<()> {
+    /// Passes on a line without line breaks, to the run `of` if one is named.
+    pub(super) fn send(&self, command: &str, of: Option<u64>) -> Result<()> {
         let refused = |refused| match refused {
             Refused::Full => Error::CommandsWaiting(self.id.clone()),
             Refused::Closed => Error::ConsoleClosed(self.id.clone()),
         };
         let mut phase = self.lock();
         let live = match &mut *phase {
-            Phase::Live(live) if !live.process.has_ended() => live,
+            // What was meant for one run is nothing to the next.
+            Phase::Live(live)
+                if !live.process.has_ended() && of.is_none_or(|of| of == live.run) =>
+            {
+                live
+            }
             _ => return Err(Error::NotRunning(self.id.clone())),
         };
         let commands = live.commands.clone();
@@ -280,10 +287,13 @@ impl Slot {
         if !live.told && (live.asked.is_none() || plain) {
             live.told = plain;
             live.asked = Some(Instant::now());
-            self.set(RunState::Stopping {
-                since: SystemTime::now(),
-                overdue: told.is_err(),
-            });
+            self.set(
+                RunState::Stopping {
+                    since: SystemTime::now(),
+                    overdue: told.is_err(),
+                },
+                Some(live.run),
+            );
         } else if told.is_err() {
             self.set_overdue();
         }
@@ -293,16 +303,19 @@ impl Slot {
     /// Says that a stop is overdue, if one was asked. The lock on the phase has to
     /// be held.
     fn set_overdue(&self) {
-        let state = self.state.borrow().clone();
+        let RunSnapshot { state, run } = self.state.borrow().clone();
         if let RunState::Stopping {
             since,
             overdue: false,
         } = state
         {
-            self.set(RunState::Stopping {
-                since,
-                overdue: true,
-            });
+            self.set(
+                RunState::Stopping {
+                    since,
+                    overdue: true,
+                },
+                run,
+            );
         }
     }
 
@@ -325,8 +338,8 @@ impl Slot {
     }
 
     /// The lock on the phase has to be held.
-    fn set(&self, state: RunState) {
-        self.state.send_replace(state);
+    fn set(&self, state: RunState, run: Option<u64>) {
+        self.state.send_replace(RunSnapshot { state, run });
         self.changed.notify_all();
     }
 
@@ -350,14 +363,18 @@ impl Slot {
         }
         let phase = self.lock();
         if self.is_starting(&phase, process) {
-            self.set(RunState::Running {
-                since: SystemTime::now(),
-            });
+            let run = self.state.borrow().run;
+            self.set(
+                RunState::Running {
+                    since: SystemTime::now(),
+                },
+                run,
+            );
         }
     }
 
     fn is_starting(&self, phase: &Phase, process: &Arc<Process>) -> bool {
-        matches!(*self.state.borrow(), RunState::Starting { .. }) && is_of(phase, process)
+        matches!(self.state.borrow().state, RunState::Starting { .. }) && is_of(phase, process)
     }
 
     /// Reads one of the server's streams to its end.
@@ -417,7 +434,7 @@ impl Slot {
                 }
                 wake_at(next_write);
             }
-            let state = self.state.borrow().clone();
+            let state = self.state.borrow().state.clone();
             match (state, live.asked, address) {
                 (RunState::Starting { .. }, _, Some(address)) => {
                     if now >= next_look {
@@ -442,10 +459,13 @@ impl Slot {
                     let end = asked + self.shared.stop_limit;
                     if now >= end {
                         tracing::warn!(server = %self.id, "stopping takes long");
-                        self.set(RunState::Stopping {
-                            since,
-                            overdue: true,
-                        });
+                        self.set(
+                            RunState::Stopping {
+                                since,
+                                overdue: true,
+                            },
+                            Some(live.run),
+                        );
                     } else {
                         wake_at(end);
                     }
@@ -493,7 +513,7 @@ impl Slot {
         if let Some(record) = &live.record {
             self.shared.records.remove(record);
         }
-        let in_order = match &*self.state.borrow() {
+        let in_order = match &self.state.borrow().state {
             RunState::Stopping { .. } => code == Some(0),
             // Someone in the game may have stopped it. After a crash it can also
             // end with 0, but leaves a report.
@@ -508,11 +528,12 @@ impl Slot {
         let in_order = in_order || killed;
         // Before the state says so, so that whoever sees that sees no one there.
         self.meter.end(process, !in_order);
-        self.set(if in_order {
+        let state = if in_order {
             RunState::Stopped
         } else {
             RunState::Crashed { code, report }
-        });
+        };
+        self.set(state, None);
         drop(phase);
         ended.cancel();
     }
@@ -662,7 +683,7 @@ impl Preparation {
         }
         let owner = process.clone();
         // Before anything it prints is read.
-        slot.meter.begin(&process, dir, settings, net);
+        let run = slot.meter.begin(&process, dir, settings, net);
         // The threads are there and wait, so none of these can be refused.
         let _ = writer.send((keyboard, process.clone()));
         let _ = out.send((screen, process.clone()));
@@ -679,6 +700,7 @@ impl Preparation {
         let _ = watcher.send((process.clone(), last));
         tracing::info!(server = %id, "server started");
         *phase = Phase::Live(Live {
+            run,
             process,
             record,
             recorded,
@@ -691,9 +713,12 @@ impl Preparation {
             _reservation: self.reservation.take(),
         });
         self.launched = true;
-        slot.set(RunState::Starting {
-            since: SystemTime::now(),
-        });
+        slot.set(
+            RunState::Starting {
+                since: SystemTime::now(),
+            },
+            Some(run),
+        );
         drop(phase);
         if let Some(folder) = folder {
             folder.belongs_to(&owner);
@@ -712,7 +737,7 @@ impl Drop for Preparation {
             drop(self.reservation.take());
             *phase = Phase::Idle;
             if self.cancel.is_cancelled() {
-                self.slot.set(RunState::Stopped);
+                self.slot.set(RunState::Stopped, None);
             }
         }
         self.over.cancel();
