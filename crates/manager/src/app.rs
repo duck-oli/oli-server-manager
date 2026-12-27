@@ -12,6 +12,7 @@ mod places;
 pub(crate) mod schedule;
 mod update;
 
+pub use layout::HomeDemo;
 pub use schedule::ScheduleDemo;
 pub use update::Update;
 
@@ -76,12 +77,13 @@ pub enum Page {
     Schedule,
     AddServer,
     AppSettings,
+    Home,
 }
 
 impl Page {
     /// Whether the page is about the chosen server.
     pub fn of_a_server(self) -> bool {
-        !matches!(self, Page::AddServer | Page::AppSettings)
+        !matches!(self, Page::AddServer | Page::AppSettings | Page::Home)
     }
 }
 
@@ -394,6 +396,8 @@ pub struct AppModel {
     window: Option<AnyWindowHandle>,
     /// Watches what the chosen server uses, while a window shows it.
     overview: Option<(String, Task<()>)>,
+    /// Watches running servers shown on the home page.
+    home_overviews: HashMap<String, Task<()>>,
     /// Whether the window was closed to the notification area.
     hidden: bool,
     saving: Option<Task<()>>,
@@ -480,6 +484,7 @@ impl AppModel {
                 left: false,
                 window: None,
                 overview: None,
+                home_overviews: HashMap::new(),
                 hidden: false,
                 saving: None,
                 add,
@@ -989,6 +994,7 @@ impl AppModel {
         }
         self.page = page;
         self.watching = None;
+        self.watch_overview(cx);
         self.read_address(cx);
         if page == Page::Schedule {
             self.load_selected_schedules(cx);
@@ -1209,6 +1215,7 @@ impl AppModel {
                     window.remove_window();
                     self.window = None;
                     self.overview = None;
+                    self.home_overviews.clear();
                     self.hidden = true;
                     if notify {
                         self.desktop.notify(Notification::StillRunning);
@@ -1395,6 +1402,7 @@ impl AppModel {
     pub fn started_hidden(&mut self, _: &mut Context<Self>) {
         self.hidden = true;
         self.overview = None;
+        self.home_overviews.clear();
     }
 
     /// Whether a download the close of the window waits for goes on.
@@ -1623,6 +1631,9 @@ impl AppModel {
         self.watch_overview(cx);
         self.read_address(cx);
         self.load_selected_schedules(cx);
+        if self.page == Page::Home {
+            self.watch_overview(cx);
+        }
         self.update_live(cx);
         cx.notify();
     }
@@ -1735,9 +1746,40 @@ impl AppModel {
 
     fn watch_overview(&mut self, cx: &mut Context<Self>) {
         // No one sees it while there is no window, and it is read less often then.
+        if self.hidden {
+            self.overview = None;
+            self.home_overviews.clear();
+            return;
+        }
+        if self.page == Page::Home {
+            self.overview = None;
+            let running: HashSet<String> = self
+                .servers
+                .iter()
+                .filter(|item| {
+                    item.view().is_some()
+                        && matches!(self.status(item), Some(RunState::Running { .. }))
+                })
+                .map(|item| item.id.clone())
+                .collect();
+            self.home_overviews.retain(|id, _| running.contains(id));
+            for id in running {
+                if self.home_overviews.contains_key(&id) {
+                    continue;
+                }
+                let watch = self.spawn_overview_watch(id.clone(), cx);
+                self.home_overviews.insert(id, watch);
+            }
+            return;
+        }
+        self.home_overviews.clear();
+        if !self.page.of_a_server() {
+            self.overview = None;
+            return;
+        }
         let Some(id) = self
             .selected()
-            .filter(|item| item.view().is_some() && !self.hidden)
+            .filter(|item| item.view().is_some())
             .map(|item| item.id.clone())
         else {
             self.overview = None;
@@ -1746,21 +1788,27 @@ impl AppModel {
         if self.overview.as_ref().is_some_and(|(of, _)| *of == id) {
             return;
         }
+        let watch = self.spawn_overview_watch(id.clone(), cx);
+        self.overview = Some((id, watch));
+    }
+
+    fn spawn_overview_watch(&mut self, id: String, cx: &mut Context<Self>) -> Task<()> {
         // What it was told of before is of then, maybe of another run.
         if let Some(view) = self.view_of(&id) {
             forget_run_readings(&mut view.told);
             view.show_told();
         }
         let overview = self.backend.overview(&id);
-        let of = id.clone();
-        let watch = cx.spawn(async move |this: WeakEntity<AppModel>, cx: &mut AsyncApp| {
+        let of = id;
+        cx.spawn(async move |this: WeakEntity<AppModel>, cx: &mut AsyncApp| {
             let mut overview = overview.await;
             loop {
                 let now = overview.borrow_and_update().clone();
                 let applied = this.update(cx, |model, cx| {
                     // Readings come as often as every second. What a page does not
                     // show, or shows already, is no reason to draw anything anew.
-                    let shows = matches!(model.page, Page::Overview | Page::Performance);
+                    let shows =
+                        matches!(model.page, Page::Overview | Page::Performance | Page::Home);
                     if let Some(view) = model.view_of(&of) {
                         let before = view.overview.clone();
                         view.told = now;
@@ -1774,8 +1822,7 @@ impl AppModel {
                     break;
                 }
             }
-        });
-        self.overview = Some((id, watch));
+        })
     }
 
     fn view_of(&mut self, id: &str) -> Option<&mut ServerView> {
@@ -1848,6 +1895,9 @@ impl AppModel {
                     self.stop(id, cx);
                 }
             }
+        }
+        if self.page == Page::Home {
+            self.watch_overview(cx);
         }
         self.update_live(cx);
         cx.notify();
@@ -2004,6 +2054,9 @@ impl AppModel {
                     self.fail(&title, explain_start(&error), cx);
                 }
             }
+        }
+        if self.page == Page::Home {
+            self.watch_overview(cx);
         }
         self.update_live(cx);
         cx.notify();

@@ -44,7 +44,7 @@ use mcsm_core::{
     places::{self, Kind},
 };
 use mcsm_manager::{
-    AppModel, Backend, CoreBackend, Desktop, Notification, Page, ScheduleDemo, autostart,
+    AppModel, Backend, CoreBackend, Desktop, HomeDemo, Notification, Page, ScheduleDemo, autostart,
     demo::{DEMO_FOLDER, DemoBackend},
     explain, installer,
     logfile::LogFile,
@@ -186,9 +186,15 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
             DemoBackend::mockup()
         }
         "schedule-running" => DemoBackend::running_schedule_mockup(),
-        "many" => DemoBackend::many(),
+        "many" | "home" | "home-find" | "home-running" => DemoBackend::many(),
         _ => DemoBackend::mockup(),
     };
+    let home_demo = match variant {
+        "home-find" => Some(HomeDemo::Search("생존")),
+        "home-running" => Some(HomeDemo::Running),
+        _ => None,
+    };
+    let home = home_demo.is_some() || variant == "home";
     let adding = matches!(
         variant,
         "add" | "installing" | "failed" | "folder" | "saved"
@@ -205,6 +211,14 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     let schedule = schedule_demo.is_some() || matches!(variant, "schedule" | "schedule-running");
     let moving = variant == "moving";
     let first = move |model: &Entity<AppModel>, cx: &mut App| {
+        if home {
+            model.update(cx, |model, cx| {
+                if let Some(demo) = home_demo {
+                    model.set_home_demo(demo, cx);
+                }
+                model.open(Page::Home, cx);
+            });
+        }
         if settings {
             model.update(cx, |model, cx| model.open(Page::AppSettings, cx));
         }

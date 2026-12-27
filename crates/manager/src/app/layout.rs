@@ -13,6 +13,13 @@ use mcsm_core::layout::{Layout, LayoutChange};
 use super::AppModel;
 use crate::messages::{explain, kind_of};
 
+/// Initial state of the home page for `--demo home-*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeDemo {
+    Search(&'static str),
+    Running,
+}
+
 #[derive(Default)]
 pub(super) struct LayoutState {
     /// Layout shown to the screens (`confirmed` fitted with `pending` replayed).
@@ -27,6 +34,8 @@ pub(super) struct LayoutState {
     draining: Option<Task<()>>,
     /// Request counter so stale reads do not overwrite newer state.
     asked: u64,
+    /// Optional initial state for `--demo home-*`.
+    demo: Option<HomeDemo>,
 }
 
 impl AppModel {
@@ -68,6 +77,16 @@ impl AppModel {
     /// The order of the servers and their folders, always fitted to `servers()`.
     pub fn layout(&self) -> &Layout {
         &self.layout.shown
+    }
+
+    /// Sets the initial home page demo state for `--demo home-*`.
+    pub fn set_home_demo(&mut self, demo: HomeDemo, cx: &mut Context<Self>) {
+        self.layout.demo = Some(demo);
+        cx.notify();
+    }
+
+    pub(crate) fn home_demo(&self) -> Option<HomeDemo> {
+        self.layout.demo
     }
 
     /// Applies `change` at once on screen and saves it in order behind any

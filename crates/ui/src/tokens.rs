@@ -435,6 +435,25 @@ pub mod size {
     pub const STEP_VALUE_HEIGHT: Pixels = px(30.);
     pub const STEP_VALUE_PAD_X: Pixels = px(10.);
 
+    /// The home page: search bar, folder headings, and server rows.
+    pub const HOME_SEARCH_GAP: Pixels = px(10.);
+    pub const HOME_SEARCH_BELOW: Pixels = px(14.);
+    pub const HOME_GROUP_BELOW: Pixels = px(6.);
+    pub const HOME_GROUP_PAD_X: Pixels = px(4.);
+    pub const HOME_GROUP_ICON: Pixels = px(15.);
+    pub const HOME_LIST_PAD: Pixels = px(6.);
+    pub const HOME_ROW: Pixels = px(54.);
+    pub const HOME_ROW_PAD_X: Pixels = px(10.);
+    pub const HOME_ROW_GAP: Pixels = px(14.);
+    pub const HOME_TILE: Pixels = px(36.);
+    pub const HOME_STATE: Pixels = px(156.);
+    pub const HOME_PLAYERS: Pixels = px(74.);
+    pub const HOME_MEMORY: Pixels = px(84.);
+    pub const HOME_ACTION: Pixels = px(92.);
+    pub const HOME_META_GAP: Pixels = px(7.);
+    pub const HOME_META_ICON: Pixels = px(14.);
+    pub const HOME_EMPTY_PAD_Y: Pixels = px(26.);
+
     /// The keyboard focus mark, and its distance from the control.
     pub const FOCUS_LINE: Pixels = px(2.);
     pub const FOCUS_GAP: Pixels = px(2.);

@@ -87,7 +87,7 @@ pub(crate) fn kind_name(kind: ServerKind) -> &'static str {
 }
 
 /// How long ago `since` was, as "3시간 12분째".
-fn lasting(since: SystemTime) -> String {
+pub(crate) fn lasting(since: SystemTime) -> String {
     let minutes = SystemTime::now()
         .duration_since(since)
         .unwrap_or_default()
@@ -103,7 +103,7 @@ fn lasting(since: SystemTime) -> String {
 }
 
 /// A word for a state, which the color of its dot goes with.
-fn state_word(state: Option<&RunState>) -> (&'static str, Dot) {
+pub(crate) fn state_word(state: Option<&RunState>) -> (&'static str, Dot) {
     match state {
         None => ("열 수 없음", Dot::Fail),
         Some(RunState::Stopped) => ("꺼짐", Dot::Off),
@@ -428,6 +428,7 @@ impl Shell {
             })
             .collect();
 
+        let to_home = self.model.clone();
         let to_add = self.model.clone();
         let to_settings = self.model.clone();
         let new_version = model.has_update();
@@ -450,6 +451,14 @@ impl Shell {
             .gap(size::RAIL_GAP)
             .pt(size::RAIL_PAD_TOP)
             .pb(size::RAIL_PAD_BOTTOM)
+            .child(
+                icon_button("home", IconName::House, "홈")
+                    .large()
+                    .selected(page == Page::Home)
+                    .on_click(move |_, _, cx| {
+                        to_home.update(cx, |model, cx| model.open(Page::Home, cx));
+                    }),
+            )
             .child(
                 div()
                     .id("servers")
@@ -612,78 +621,120 @@ impl Shell {
         // One that cannot be read can only be stopped.
         let unread = model.selected().is_some_and(|item| item.unread().is_some());
 
-        let chip = server.as_ref().map(|(id, state)| {
-            let (word, dot) = state_word(Some(state));
-            let text: SharedString = match state {
-                RunState::Starting { .. } if model.waits_for_backup(id) => {
-                    "백업이 끝나면 켭니다".into()
-                }
-                RunState::Running { since } => format!("{word}, {}", lasting(*since)).into(),
-                RunState::Stopping { .. } => format!("{word}, 월드 저장하고 있습니다").into(),
-                _ => word.into(),
-            };
-            div()
-                .h(size::CHIP)
-                .min_w_0()
-                .px(size::CHIP_PAD)
-                .flex()
-                .items_center()
-                .gap(size::CHIP_GAP)
-                .rounded(radius::CONTROL)
-                .bg(color::CARD)
-                .whitespace_nowrap()
-                .child(status_dot(dot))
-                .child(div().min_w_0().truncate().child(line("state", text)))
-        });
-
-        let actions = server.map(|(id, state)| {
-            let copy = CopyAddress {
-                model: self.model.clone(),
-                server: id.clone().into(),
-            };
-            let (restart, power) = (self.model.clone(), self.model.clone());
-            let (restart_id, power_id) = (id.clone(), id);
-            let idle = state.is_off() || state == RunState::Unknown;
-            let stopping = matches!(state, RunState::Stopping { .. });
-            let running = matches!(state, RunState::Running { .. });
-            let power_button = if idle {
-                button("power", "켜기", BtnStyle::Primary)
-                    .icon(IconName::Power)
-                    .disabled(state == RunState::Unknown)
-                    .on_click(move |_, _, cx| {
-                        power.update(cx, |model, cx| model.start(&power_id, false, cx));
-                    })
-            } else if matches!(state, RunState::Left { .. }) {
-                // There is no way to tell it to stop: the question comes back.
-                button("power", "강제로 끄기", BtnStyle::Secondary)
-                    .icon(IconName::Power)
-                    .on_click(move |_, _, cx| {
-                        power.update(cx, |model, cx| model.ask_left(&power_id, cx));
-                    })
-            } else {
-                button("power", "끄기", BtnStyle::Secondary)
-                    .icon(IconName::Power)
-                    .disabled(stopping)
-                    .on_click(move |_, _, cx| {
-                        power.update(cx, |model, cx| model.stop(&power_id, cx));
-                    })
-            };
-            div()
-                .flex()
-                .flex_none()
-                .gap(size::ACTIONS_GAP)
-                .when(!unread, |this| {
-                    this.child(copy).child(
-                        button("restart", "다시 시작", BtnStyle::Secondary)
-                            .icon(IconName::RotateCw)
-                            .disabled(!running || starting)
-                            .on_click(move |_, _, cx| {
-                                restart.update(cx, |model, cx| model.restart(&restart_id, cx));
-                            }),
+        let is_home = model.page() == Page::Home;
+        let chip = if is_home {
+            let total = model.servers().len();
+            let running = model
+                .servers()
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        model.status(item),
+                        Some(RunState::Running { .. } | RunState::Left { .. })
                     )
                 })
-                .child(power_button)
-        });
+                .count();
+            Some(
+                div()
+                    .h(size::CHIP)
+                    .min_w_0()
+                    .px(size::CHIP_PAD)
+                    .flex()
+                    .items_center()
+                    .gap(size::CHIP_GAP)
+                    .rounded(radius::CONTROL)
+                    .bg(color::CARD)
+                    .whitespace_nowrap()
+                    .tabular()
+                    .child(line("home-count", format!("{total}개, 켜짐 {running}"))),
+            )
+        } else {
+            server.as_ref().map(|(id, state)| {
+                let (word, dot) = state_word(Some(state));
+                let text: SharedString = match state {
+                    RunState::Starting { .. } if model.waits_for_backup(id) => {
+                        "백업이 끝나면 켭니다".into()
+                    }
+                    RunState::Running { since } => format!("{word}, {}", lasting(*since)).into(),
+                    RunState::Stopping { .. } => format!("{word}, 월드 저장하고 있습니다").into(),
+                    _ => word.into(),
+                };
+                div()
+                    .h(size::CHIP)
+                    .min_w_0()
+                    .px(size::CHIP_PAD)
+                    .flex()
+                    .items_center()
+                    .gap(size::CHIP_GAP)
+                    .rounded(radius::CONTROL)
+                    .bg(color::CARD)
+                    .whitespace_nowrap()
+                    .child(status_dot(dot))
+                    .child(div().min_w_0().truncate().child(line("state", text)))
+            })
+        };
+
+        let actions = if is_home {
+            let to_add = self.model.clone();
+            Some(
+                div().flex().flex_none().gap(size::ACTIONS_GAP).child(
+                    button("home-add-server", "서버 추가", BtnStyle::Primary)
+                        .icon(IconName::Plus)
+                        .on_click(move |_, _, cx| {
+                            to_add.update(cx, |model, cx| model.open(Page::AddServer, cx));
+                        }),
+                ),
+            )
+        } else {
+            server.map(|(id, state)| {
+                let copy = CopyAddress {
+                    model: self.model.clone(),
+                    server: id.clone().into(),
+                };
+                let (restart, power) = (self.model.clone(), self.model.clone());
+                let (restart_id, power_id) = (id.clone(), id);
+                let idle = state.is_off() || state == RunState::Unknown;
+                let stopping = matches!(state, RunState::Stopping { .. });
+                let running = matches!(state, RunState::Running { .. });
+                let power_button = if idle {
+                    button("power", "켜기", BtnStyle::Primary)
+                        .icon(IconName::Power)
+                        .disabled(state == RunState::Unknown)
+                        .on_click(move |_, _, cx| {
+                            power.update(cx, |model, cx| model.start(&power_id, false, cx));
+                        })
+                } else if matches!(state, RunState::Left { .. }) {
+                    // There is no way to tell it to stop: the question comes back.
+                    button("power", "강제로 끄기", BtnStyle::Secondary)
+                        .icon(IconName::Power)
+                        .on_click(move |_, _, cx| {
+                            power.update(cx, |model, cx| model.ask_left(&power_id, cx));
+                        })
+                } else {
+                    button("power", "끄기", BtnStyle::Secondary)
+                        .icon(IconName::Power)
+                        .disabled(stopping)
+                        .on_click(move |_, _, cx| {
+                            power.update(cx, |model, cx| model.stop(&power_id, cx));
+                        })
+                };
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap(size::ACTIONS_GAP)
+                    .when(!unread, |this| {
+                        this.child(copy).child(
+                            button("restart", "다시 시작", BtnStyle::Secondary)
+                                .icon(IconName::RotateCw)
+                                .disabled(!running || starting)
+                                .on_click(move |_, _, cx| {
+                                    restart.update(cx, |model, cx| model.restart(&restart_id, cx));
+                                }),
+                        )
+                    })
+                    .child(power_button)
+            })
+        };
 
         div()
             .flex()
@@ -741,8 +792,9 @@ impl Shell {
         let going = item
             .filter(|item| page.of_a_server() && model.removing(&item.id))
             .map(|item| item.name.clone());
-        let none = loaded && model.servers().is_empty() && page.of_a_server();
-        let nothing_yet = !loaded && page.of_a_server();
+        let none =
+            loaded && model.servers().is_empty() && (page.of_a_server() || page == Page::Home);
+        let nothing_yet = !loaded && (page.of_a_server() || page == Page::Home);
 
         let main = div()
             .flex_1()
@@ -751,6 +803,7 @@ impl Shell {
             .flex()
             .flex_col()
             .bg(color::MAIN)
+            .when(page == Page::Home, |this| this.rounded_tl(radius::NAV))
             .pt(size::PAGE_PAD_TOP)
             .px(size::PAGE_PAD_X)
             .pb(size::PAGE_PAD_BOTTOM);
@@ -881,7 +934,7 @@ impl Shell {
 }
 
 /// The letter on the tile of a server: the first of its name.
-fn letter(item: &ServerItem) -> String {
+pub(crate) fn letter(item: &ServerItem) -> String {
     item.name.chars().take(1).collect()
 }
 

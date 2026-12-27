@@ -13,6 +13,7 @@ pub type Left = Box<dyn FnOnce(bool, &mut Window, &mut App)>;
 pub mod add_server;
 pub mod app_settings;
 pub mod files;
+pub mod home;
 pub mod memory;
 pub mod overview;
 pub mod performance;
@@ -65,6 +66,7 @@ pub struct Pages {
     schedule: Entity<schedule::SchedulePage>,
     add_server: Entity<add_server::AddServerPage>,
     app_settings: Entity<app_settings::AppSettingsPage>,
+    home: Entity<home::HomePage>,
 }
 
 impl Pages {
@@ -78,6 +80,7 @@ impl Pages {
             add_server: cx.new(|cx| add_server::AddServerPage::new(model.clone(), window, cx)),
             app_settings: cx
                 .new(|cx| app_settings::AppSettingsPage::new(model.clone(), window, cx)),
+            home: cx.new(|cx| home::HomePage::new(model.clone(), window, cx)),
         }
     }
 
@@ -90,6 +93,7 @@ impl Pages {
             Page::Schedule => schedule::TITLE,
             Page::AddServer => add_server::TITLE,
             Page::AppSettings => app_settings::TITLE,
+            Page::Home => home::TITLE,
         }
     }
 
@@ -116,6 +120,7 @@ impl Pages {
             Page::Schedule => self.schedule.clone().into_any_element(),
             Page::AddServer => self.add_server.clone().into_any_element(),
             Page::AppSettings => self.app_settings.clone().into_any_element(),
+            Page::Home => self.home.clone().into_any_element(),
         }
     }
 }

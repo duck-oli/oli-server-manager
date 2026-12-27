@@ -195,7 +195,9 @@ struct Inner {
     // Schedules
     schedules: DemoSchedules,
     backups: DemoBackups,
+    // Layout
     layout: DemoLayout,
+    overview_calls: Vec<String>,
 }
 
 #[derive(Default)]
@@ -472,6 +474,26 @@ impl DemoBackend {
         let color = (self.lock().servers.len() % 5) as u8;
         self.add(config(id, name, ServerKind::Paper, color));
         self
+    }
+
+    /// Adds a stopped server of a given kind and game version.
+    pub fn with_server_kind(
+        self,
+        id: &str,
+        name: &str,
+        kind: ServerKind,
+        game: &str,
+    ) -> DemoBackend {
+        let color = (self.lock().servers.len() % 5) as u8;
+        let mut cfg = config(id, name, kind, color);
+        cfg.game = game.to_string();
+        self.add(cfg);
+        self
+    }
+
+    /// Server ids passed to [`Backend::overview`], in call order.
+    pub fn overview_calls(&self) -> Vec<String> {
+        self.lock().overview_calls.clone()
     }
 
     fn add(&self, config: ServerConfig) {
@@ -1804,6 +1826,7 @@ impl Backend for DemoBackend {
     }
 
     fn overview(&self, id: &str) -> Fut<watch::Receiver<Overview>> {
+        self.lock().overview_calls.push(id.to_string());
         let overview = self
             .with_server_mut(id, |server| server.overview.subscribe())
             .unwrap_or_else(|| watch::channel(Overview::default()).1);
