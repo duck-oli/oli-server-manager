@@ -316,6 +316,32 @@ fn segmented_changes_with_arrow_keys(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn segmented_with_none_chosen_takes_the_first_from_the_keyboard(cx: &mut TestAppContext) {
+    let selected = Rc::new(Cell::new(None));
+    let window = open(cx, {
+        let selected = selected.clone();
+        move |_, _| {
+            let target = selected.clone();
+            // The index is that of no choice made, which is not to mark the last.
+            segmented("usage", &["CPU", "메모리"], 0)
+                .none_chosen(selected.get().is_none())
+                .on_select(move |ix, _, _| target.set(Some(ix)))
+        }
+    });
+    step(cx, window, |window, cx| {
+        for name in ["CPU", "메모리"] {
+            assert_eq!(window.find_by_label(name).selected(), Some(false), "{name}");
+        }
+        window.press("tab", cx);
+    });
+    step(cx, window, |window, _| {
+        assert_eq!(window.find_by_label("CPU").focused(), Some(true));
+    });
+    step(cx, window, |window, cx| window.press("right", cx));
+    assert_eq!(selected.get(), Some(0));
+}
+
+#[gpui_kit::test]
 fn tabs_and_radio_rows_work_with_arrow_keys(cx: &mut TestAppContext) {
     let tab = Rc::new(Cell::new(0));
     let row = Rc::new(Cell::new(0));
