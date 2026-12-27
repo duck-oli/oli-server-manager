@@ -2766,7 +2766,8 @@ mod tests {
             let backend = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
             until("it is made up for", || automatic(&backend, "a").len() == 1);
             assert_eq!(automatic(&backend, "a")[0].cause, Cause::OnStop);
-            assert!(!note.exists());
+            // It is taken off only after the backup is there to be seen.
+            until("the note is taken off", || !note.exists());
             assert!(automatic(&backend, "b").is_empty());
         }
         let runtime = runtime();
@@ -2781,7 +2782,7 @@ mod tests {
         backend.session_goes_on();
         until("it is made up for", || automatic(&backend, "a").len() == 2);
         assert!(!backend.joined.session.load(Ordering::SeqCst));
-        assert!(!note.exists());
+        until("the note is taken off", || !note.exists());
     }
 
     #[test]
