@@ -1071,6 +1071,7 @@ impl DemoBackend {
             },
         ]);
         demo.set_plans("oak", mockup_plans());
+        demo.set_backups("oak", mockup_backups());
         demo
     }
 
@@ -2546,6 +2547,119 @@ fn mockup_plans() -> Plans {
                 }),
             },
         ],
-        ..Plans::default()
+        backup: BackupPlan {
+            dir: Some(PathBuf::from(r"D:\minecraft-backup\참나무 마을")),
+            on_stop: true,
+            ..BackupPlan::default()
+        },
+    }
+}
+
+impl DemoBackend {
+    /// The mockup with an automatic backup currently copying, for `--demo backup-running`.
+    pub fn running_backup_mockup() -> DemoBackend {
+        const MIB: u64 = 1024 * 1024;
+        let demo = DemoBackend::mockup();
+        demo.set_backup_jobs(vec![BackupJob {
+            id: 1,
+            server_id: "oak".to_string(),
+            work: backup::Work::Auto,
+            stage: backup::Stage::Copying,
+            done: 18 * MIB,
+            total: Some(38 * MIB),
+            state: JobState::Active,
+        }]);
+        demo
+    }
+
+    /// The mockup with no backups yet, for `--demo backup-empty`.
+    pub fn empty_backup_mockup() -> DemoBackend {
+        let demo = DemoBackend::mockup();
+        demo.set_backups("oak", backup::Overview::default());
+        demo
+    }
+}
+
+/// The backups of the mockup (`docs/design/backup-schedule.html`).
+fn mockup_backups() -> backup::Overview {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    let local_at = |days_offset: i64, hour: u8, minute: u8| -> SystemTime {
+        let now = SystemTime::now();
+        let day = if days_offset >= 0 {
+            now + Duration::from_secs(days_offset as u64 * 24 * 3600)
+        } else {
+            now - Duration::from_secs(days_offset.unsigned_abs() * 24 * 3600)
+        };
+        let local = Local {
+            hour,
+            minute,
+            second: 0,
+            ..WindowsClock.local(day)
+        };
+        WindowsClock.system(&local).unwrap_or(day)
+    };
+    let auto_item =
+        |id: &str, days: i64, hour: u8, minute: u8, cause: Cause, bytes: u64, kept: bool| {
+            BackupInfo {
+                id: id.to_string(),
+                at: local_at(days, hour, minute),
+                cause,
+                note: String::new(),
+                kind: ServerKind::Paper,
+                game: "26.4.1".to_string(),
+                new_bytes: bytes,
+                whole_bytes: (1.5 * GIB as f64) as u64,
+                left_out: 0,
+                kept,
+            }
+        };
+    let manual_item =
+        |id: &str, days: i64, hour: u8, minute: u8, note: &str, bytes: u64| BackupInfo {
+            id: id.to_string(),
+            at: local_at(days, hour, minute),
+            cause: Cause::Manual,
+            note: note.to_string(),
+            kind: ServerKind::Paper,
+            game: "26.4.1".to_string(),
+            new_bytes: bytes,
+            whole_bytes: bytes,
+            left_out: 0,
+            kept: false,
+        };
+    let every_3h = || Cause::Every { minutes: 180 };
+    backup::Overview {
+        auto: backup::Listing {
+            backups: vec![
+                auto_item("a1", 0, 18, 0, every_3h(), 38 * MIB, false),
+                auto_item("a2", 0, 15, 0, every_3h(), 21 * MIB, false),
+                auto_item("a3", 0, 12, 0, every_3h(), 44 * MIB, false),
+                auto_item("a4", -1, 23, 48, Cause::OnStop, 64 * MIB, true),
+                auto_item("a5", -1, 21, 10, Cause::BeforeRestore, 12 * MIB, false),
+                auto_item("a6", -1, 18, 0, every_3h(), 47 * MIB, false),
+                auto_item(
+                    "a7",
+                    -2,
+                    22,
+                    2,
+                    Cause::OnStop,
+                    (1.4 * GIB as f64) as u64,
+                    false,
+                ),
+            ],
+            bytes: (1.6 * GIB as f64) as u64,
+            unreadable: 0,
+        },
+        manual: backup::Listing {
+            backups: vec![
+                manual_item("m1", 0, 13, 20, "네더 원정 전", (1.8 * GIB as f64) as u64),
+                manual_item("m2", -6, 20, 0, "모드 바꾸기 전", (1.7 * GIB as f64) as u64),
+                manual_item("m3", -13, 21, 33, "", (1.6 * GIB as f64) as u64),
+            ],
+            bytes: (5.1 * GIB as f64) as u64,
+            unreadable: 0,
+        },
+        free: Some(312 * GIB),
+        limit: Some(20 * GIB),
     }
 }

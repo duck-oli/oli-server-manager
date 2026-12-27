@@ -11,6 +11,7 @@ mod places;
 pub(crate) mod schedule;
 mod update;
 
+pub use backup::BackupDemo;
 pub use schedule::ScheduleDemo;
 pub use update::Update;
 
@@ -72,6 +73,7 @@ pub enum Page {
     Performance,
     Files,
     Settings,
+    Backup,
     Schedule,
     AddServer,
     AppSettings,
@@ -954,6 +956,9 @@ impl AppModel {
         self.watch_overview(cx);
         self.read_address(cx);
         self.load_selected_schedules(cx);
+        if self.page == Page::Backup {
+            self.load_selected_backups(cx);
+        }
         cx.notify();
     }
 
@@ -988,6 +993,10 @@ impl AppModel {
         self.read_address(cx);
         if page == Page::Schedule {
             self.load_selected_schedules(cx);
+        }
+        if page == Page::Backup {
+            self.load_selected_schedules(cx);
+            self.load_selected_backups(cx);
         }
         cx.notify();
     }
@@ -1618,6 +1627,9 @@ impl AppModel {
         self.watch_overview(cx);
         self.read_address(cx);
         self.load_selected_schedules(cx);
+        if self.page == Page::Backup {
+            self.load_selected_backups(cx);
+        }
         self.update_live(cx);
         cx.notify();
     }

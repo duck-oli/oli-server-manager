@@ -1,0 +1,647 @@
+//! The backups of a server: automatic and manual tabs, summary card with total
+//! usage bar, active backup job progress and cancellation, creating manual
+//! backups with notes, keeping/unkeeping, exporting as zip, deleting, and
+//! restoring.
+
+mod dialogs;
+mod text;
+
+use std::{path::PathBuf, time::SystemTime};
+
+use gpui_kit::{
+    AnyElement, Context, Div, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    base::Selectable as _, div, prelude::FluentBuilder as _,
+};
+use mcsm_core::{
+    backup::{BackupInfo, BackupJob, Overview as BackupOverview, Tab, What},
+    jobs::JobState,
+    plans::AUTO_BACKUP,
+};
+use mcsm_ui::{
+    BtnStyle, IconName, TabItem, button, card, icon_button, progress_bar, tabs,
+    tokens::{StyledText as _, color, radius, size, text as text_style},
+    with_scrollbar,
+};
+
+use crate::{
+    app::{AppModel, BackupDemo},
+    downloads,
+    shell::line,
+};
+
+use self::text::{
+    format_backup_size, format_backup_time, format_cause, format_export_name, format_free,
+    format_manual_caption, format_usage, work_label,
+};
+
+pub const TITLE: &str = "백업";
+
+const OVER_LIMIT: &str = "용량 제한을 넘었습니다. 필요 없는 백업을 지우거나 제한을 늘리세요";
+
+pub struct BackupPage {
+    model: Entity<AppModel>,
+    /// The server whose backups are shown.
+    server: Option<String>,
+    /// Selected tab: automatic or manual.
+    tab: Tab,
+    /// Whether the initial `--demo backup-*` state has been applied.
+    demo_applied: bool,
+    scroll: ScrollHandle,
+}
+
+impl BackupPage {
+    pub fn new(model: Entity<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe_in(&model, window, |page, _, window, cx| page.sync(window, cx))
+            .detach();
+        let mut page = BackupPage {
+            model,
+            server: None,
+            tab: Tab::Auto,
+            demo_applied: false,
+            scroll: ScrollHandle::new(),
+        };
+        page.sync(window, cx);
+        page
+    }
+
+    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        let id = model
+            .selected()
+            .filter(|item| item.view().is_some())
+            .map(|item| item.id.clone());
+        if id != self.server {
+            self.server = id;
+            self.tab = Tab::Auto;
+        }
+        if !self.demo_applied
+            && let Some(demo) = model.backup_demo()
+            && let Some(server) = self.server.as_deref()
+            && let Some(overview) = model.backups_of(server).cloned()
+        {
+            self.demo_applied = true;
+            match demo {
+                BackupDemo::Manual => {
+                    self.tab = Tab::Manual;
+                }
+                BackupDemo::Restore => {
+                    self.tab = Tab::Manual;
+                    if let Some(first) = overview.manual.backups.into_iter().next() {
+                        cx.defer_in(window, move |page, window, cx| {
+                            page.open_restore_dialog(Tab::Manual, first, What::World, window, cx);
+                        });
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn export_backup(&mut self, backup: &BackupInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        let (server_name, initial_dir) = {
+            let model = self.model.read(cx);
+            let name = model.name_of(&server);
+            let dir = model
+                .settings()
+                .map(|s| s.servers_dir.clone())
+                .unwrap_or_default();
+            (name, dir)
+        };
+        let suggested = format_export_name(&server_name, backup.at);
+        let chosen = cx.prompt_for_new_path(&initial_dir, Some(&suggested));
+        let backup_id = backup.id.clone();
+        let model = self.model.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            let Ok(Ok(Some(path))) = chosen.await else {
+                return;
+            };
+            let _ = cx.update(|_, cx| {
+                model.update(cx, |model, cx| {
+                    model.export_backup(&server, &backup_id, path, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn job_card(&self, job: &BackupJob) -> Div {
+        let id = job.id;
+        let title = work_label(job.work);
+        let doing = downloads::backup_doing(job);
+        let fraction = job
+            .total
+            .filter(|total| *total > 0)
+            .map(|total| job.done as f32 / total as f32);
+        let model = self.model.clone();
+        card()
+            .flex_none()
+            .px(size::BACKUP_SUM_PAD_X)
+            .py(size::BACKUP_SUM_PAD_Y)
+            .mb(size::CARD_GAP)
+            .flex()
+            .flex_col()
+            .gap(size::BACKUP_BAR_ABOVE)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(size::HEADER_GAP)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .text(text_style::HEADING)
+                                    .child(line("backup-job-title", title)),
+                            )
+                            .child(
+                                div()
+                                    .text(text_style::CAPTION)
+                                    .text_color(color::DIM)
+                                    .tabular()
+                                    .child(line("backup-job-step", doing)),
+                            ),
+                    )
+                    .child(
+                        button("backup-job-cancel", "취소", BtnStyle::Secondary).on_click(
+                            move |_, _, cx| {
+                                model.update(cx, |model, cx| model.cancel_backup(id, cx));
+                            },
+                        ),
+                    ),
+            )
+            .when_some(fraction, |this, fraction| {
+                this.child(
+                    progress_bar(fraction, format!("{title} 진행").into()).id("backup-job-bar"),
+                )
+            })
+    }
+
+    fn summary_card(
+        &self,
+        overview: &BackupOverview,
+        next_auto: Option<SystemTime>,
+        backup_dir: Option<&PathBuf>,
+        now: SystemTime,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let taken = overview.auto.bytes + overview.manual.bytes;
+        let (usage_head, usage_bar) = format_usage(taken, overview.limit);
+        let free_line = overview.free.map(|free| {
+            div()
+                .text(text_style::CAPTION)
+                .text_color(if free == 0 { color::WAIT } else { color::DIM })
+                .tabular()
+                .child(line(
+                    "backup-free",
+                    format_free(free, backup_dir.map(PathBuf::as_path)),
+                ))
+        });
+        let usage_col = div()
+            .flex_1()
+            .min_w_0()
+            .max_w(size::BACKUP_USE_MAX)
+            .child(
+                div()
+                    .text(text_style::HEADING)
+                    .tabular()
+                    .child(line("backup-usage", usage_head)),
+            )
+            .when_some(usage_bar, |this, (label, fraction)| {
+                this.child(
+                    div()
+                        .mt(size::BACKUP_BAR_ABOVE)
+                        .child(progress_bar(fraction, label.into()).id("backup-usage-bar")),
+                )
+            });
+
+        let row = match self.tab {
+            Tab::Auto => {
+                let last_text = match overview.auto.backups.first() {
+                    Some(first) => format!("마지막 백업 {}", format_backup_time(first.at, now)),
+                    None => "마지막 백업 없음".to_string(),
+                };
+                let next_text = match next_auto {
+                    Some(at) => format!("다음은 {}", format_backup_time(at, now)),
+                    None => "자동 백업 꺼짐".to_string(),
+                };
+                let count_text = format!(
+                    "{}개, 모두 {}",
+                    overview.auto.backups.len(),
+                    format_backup_size(overview.auto.bytes)
+                );
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(size::BACKUP_SUM_GAP)
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(
+                                div()
+                                    .text(text_style::HEADING)
+                                    .child(line("backup-last", last_text)),
+                            )
+                            .child(
+                                div()
+                                    .text(text_style::CAPTION)
+                                    .text_color(color::DIM)
+                                    .child(line("backup-next", next_text)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(
+                                div()
+                                    .text(text_style::HEADING)
+                                    .tabular()
+                                    .child(line("backup-auto-count", count_text)),
+                            )
+                            .children(free_line),
+                    )
+                    .child(usage_col)
+            }
+            Tab::Manual => {
+                let count_text = format!(
+                    "{}개, 모두 {}",
+                    overview.manual.backups.len(),
+                    format_backup_size(overview.manual.bytes)
+                );
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(size::BACKUP_SUM_GAP)
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(
+                                div()
+                                    .text(text_style::HEADING)
+                                    .tabular()
+                                    .child(line("backup-manual-count", count_text)),
+                            )
+                            .children(free_line),
+                    )
+                    .child(div().flex_1().min_w_0().child(usage_col))
+                    .child(
+                        button("backup-now", "지금 백업", BtnStyle::Primary)
+                            .icon(IconName::Archive)
+                            .on_click(cx.listener(|page, _, window, cx| {
+                                page.open_manual_backup_dialog(window, cx);
+                            })),
+                    )
+            }
+        };
+
+        card()
+            .flex_none()
+            .px(size::BACKUP_SUM_PAD_X)
+            .py(size::BACKUP_SUM_PAD_Y)
+            .mb(size::CARD_GAP)
+            .flex()
+            .flex_col()
+            .gap(size::CONTROL_GAP)
+            .child(row)
+            .when(overview.is_over(), |this| {
+                this.child(
+                    div()
+                        .text(text_style::CAPTION)
+                        .text_color(color::WAIT)
+                        .child(line("backup-over-limit", OVER_LIMIT)),
+                )
+            })
+    }
+
+    fn backup_row(
+        &self,
+        tab: Tab,
+        info: &BackupInfo,
+        ix: usize,
+        now: SystemTime,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let at = format_backup_time(info.at, now);
+        let sub = match tab {
+            Tab::Auto => format_cause(&info.cause),
+            Tab::Manual => format_manual_caption(info),
+        };
+        let size_str = format_backup_size(info.new_bytes);
+        let id_str = info.id.clone();
+
+        let actions: Div = match tab {
+            Tab::Auto => {
+                let server = self.server.clone();
+                let kept = info.kept;
+                let keep_label = if kept {
+                    format!("{at}, 지킴. 저절로 지우지 않습니다")
+                } else {
+                    format!("{at}, 지키기")
+                };
+                let model = self.model.clone();
+                let keep_id = id_str.clone();
+                let keep_btn = icon_button(
+                    SharedString::from(format!("backup-keep-{ix}")),
+                    IconName::Lock,
+                    &keep_label,
+                )
+                .small()
+                .selected(kept)
+                .on_click(move |_, _, cx| {
+                    if let Some(server) = &server {
+                        model.update(cx, |model, cx| {
+                            model.keep_backup(server, &keep_id, !kept, cx);
+                        });
+                    }
+                });
+
+                let export_info = info.clone();
+                let export_btn = icon_button(
+                    SharedString::from(format!("backup-export-{ix}")),
+                    IconName::Upload,
+                    &format!("{at}, zip으로 내보내기"),
+                )
+                .small()
+                .on_click(cx.listener(move |page, _, window, cx| {
+                    page.export_backup(&export_info, window, cx);
+                }));
+
+                let delete_info = info.clone();
+                let delete_btn = icon_button(
+                    SharedString::from(format!("backup-delete-{ix}")),
+                    IconName::Trash,
+                    &format!("{at}, 지우기"),
+                )
+                .small()
+                .disabled(kept)
+                .on_click(cx.listener(move |page, _, window, cx| {
+                    page.confirm_delete(Tab::Auto, &delete_info, window, cx);
+                }));
+
+                div()
+                    .w(size::BACKUP_ACTIONS_COL)
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(size::BACKUP_ACTIONS_GAP)
+                    .child(keep_btn)
+                    .child(export_btn)
+                    .child(delete_btn)
+            }
+            Tab::Manual => {
+                let note_info = info.clone();
+                let note_btn = icon_button(
+                    SharedString::from(format!("backup-note-{ix}")),
+                    IconName::Pencil,
+                    &format!("{at}, 메모"),
+                )
+                .small()
+                .on_click(cx.listener(move |page, _, window, cx| {
+                    page.open_note_dialog(&note_info, window, cx);
+                }));
+
+                let delete_info = info.clone();
+                let delete_btn = icon_button(
+                    SharedString::from(format!("backup-delete-{ix}")),
+                    IconName::Trash,
+                    &format!("{at}, 지우기"),
+                )
+                .small()
+                .on_click(cx.listener(move |page, _, window, cx| {
+                    page.confirm_delete(Tab::Manual, &delete_info, window, cx);
+                }));
+
+                div()
+                    .w(size::BACKUP_ACTIONS_COL)
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(size::BACKUP_ACTIONS_GAP)
+                    .child(note_btn)
+                    .child(delete_btn)
+            }
+        };
+
+        let restore_info = info.clone();
+        let restore_btn = button(
+            SharedString::from(format!("backup-restore-{ix}")),
+            "되살리기",
+            BtnStyle::Secondary,
+        )
+        .small()
+        .name(format!("{at}, 되살리기"))
+        .on_click(cx.listener(move |page, _, window, cx| {
+            page.open_restore_dialog(tab, restore_info.clone(), What::World, window, cx);
+        }));
+
+        div()
+            .id(SharedString::from(format!("backup-row-{ix}")))
+            .min_h(size::BACKUP_ROW)
+            .px(size::BACKUP_ROW_PAD_X)
+            .rounded(radius::CONTROL)
+            .flex()
+            .items_center()
+            .gap(size::BACKUP_ROW_GAP)
+            .hover(|style| style.bg(color::RAIL))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text(text_style::LABEL)
+                            .truncate()
+                            .child(line(SharedString::from(format!("backup-at-{ix}")), at)),
+                    )
+                    .when(!sub.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .text(text_style::CAPTION)
+                                .text_color(color::DIM)
+                                .truncate()
+                                .child(line(SharedString::from(format!("backup-sub-{ix}")), sub)),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .w(size::BACKUP_SIZE_COL)
+                    .flex_none()
+                    .flex()
+                    .justify_end()
+                    .text(text_style::BODY)
+                    .text_color(color::DIM)
+                    .tabular()
+                    .child(line(
+                        SharedString::from(format!("backup-size-{ix}")),
+                        size_str,
+                    )),
+            )
+            .child(actions)
+            .child(restore_btn)
+            .into_any_element()
+    }
+}
+
+impl Render for BackupPage {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(server) = self.server.clone() else {
+            return div().into_any_element();
+        };
+        let (error, overview, active_job, next_auto, backup_dir) = {
+            let model = self.model.read(cx);
+            let error = model.backups_error(&server).cloned();
+            let overview = model.backups_of(&server).cloned();
+            let active_job = model
+                .backup_job_of(&server)
+                .filter(|job| matches!(job.state, JobState::Active))
+                .cloned();
+            let next_auto = model.schedule_next_of(&server, AUTO_BACKUP);
+            let backup_dir = model
+                .backup_plan_of(&server)
+                .and_then(|plan| plan.dir.clone())
+                .or_else(|| model.settings().map(|s| s.servers_dir.clone()));
+            (error, overview, active_job, next_auto, backup_dir)
+        };
+
+        if let Some(notice) = error {
+            let model = self.model.clone();
+            return card()
+                .p(size::DIALOG_PAD)
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(size::DIALOG_GAP)
+                .child(line("backup-error-what", notice.what))
+                .child(
+                    div()
+                        .text_color(color::DIM)
+                        .child(line("backup-error-fix", notice.fix)),
+                )
+                .child(
+                    button("backup-retry", "다시 확인", BtnStyle::Secondary).on_click(
+                        move |_, _, cx| {
+                            model.update(cx, |model, cx| model.load_backups(&server, cx));
+                        },
+                    ),
+                )
+                .into_any_element();
+        }
+
+        let Some(overview) = overview else {
+            return div().into_any_element();
+        };
+
+        if active_job.is_none()
+            && overview.auto.backups.is_empty()
+            && overview.manual.backups.is_empty()
+        {
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(size::DIALOG_PAD)
+                .child(
+                    div()
+                        .text(text_style::SERVER_NAME)
+                        .child(line("backup-empty", "아직 백업이 없습니다")),
+                )
+                .child(
+                    button("backup-empty-now", "지금 백업", BtnStyle::Primary)
+                        .icon(IconName::Archive)
+                        .on_click(cx.listener(|page, _, window, cx| {
+                            page.open_manual_backup_dialog(window, cx);
+                        })),
+                )
+                .into_any_element();
+        }
+
+        let auto_count = overview.auto.backups.len() as u32;
+        let manual_count = overview.manual.backups.len() as u32;
+        let tab_items = [
+            TabItem::new("자동 백업").count((auto_count > 0).then_some(auto_count)),
+            TabItem::new("수동 백업").count((manual_count > 0).then_some(manual_count)),
+        ];
+        let selected_tab = match self.tab {
+            Tab::Auto => 0,
+            Tab::Manual => 1,
+        };
+        let page_for_tab = cx.entity().downgrade();
+        let tab_bar = div().flex_none().mb(size::CARD_GAP).child(
+            tabs("backup-tabs", &tab_items, selected_tab)
+                .name("백업 종류")
+                .on_select(move |ix, _, cx| {
+                    let _ = page_for_tab.update(cx, |page, cx| {
+                        page.tab = if ix == 0 { Tab::Auto } else { Tab::Manual };
+                        cx.notify();
+                    });
+                }),
+        );
+
+        let now = SystemTime::now();
+        let top_card = match &active_job {
+            Some(job) => self.job_card(job),
+            None => self.summary_card(&overview, next_auto, backup_dir.as_ref(), now, cx),
+        };
+
+        let items = match self.tab {
+            Tab::Auto => &overview.auto.backups,
+            Tab::Manual => &overview.manual.backups,
+        };
+        let list_card: AnyElement = if items.is_empty() {
+            card()
+                .p(size::DIALOG_PAD)
+                .text_color(color::DIM)
+                .child(line("backup-tab-empty", "아직 백업이 없습니다"))
+                .into_any_element()
+        } else {
+            let rows: Vec<AnyElement> = items
+                .iter()
+                .enumerate()
+                .map(|(ix, info)| self.backup_row(self.tab, info, ix, now, cx))
+                .collect();
+            let list = div()
+                .id("backup-list")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .p(size::BACKUP_LIST_PAD)
+                .flex()
+                .flex_col()
+                .children(rows);
+            card()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    with_scrollbar(list, "backup-bar", &self.scroll, size::BACKUP_LIST_PAD)
+                        .flex_1()
+                        .min_h_0(),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(tab_bar)
+            .child(top_card)
+            .child(list_card)
+            .into_any_element()
+    }
+}

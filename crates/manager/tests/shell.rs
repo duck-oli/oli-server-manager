@@ -653,10 +653,10 @@ fn nav_fold_is_remembered(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn later_pages_are_hidden(cx: &mut TestAppContext) {
     let run = launch(cx, three());
-    for name in ["현황", "성능", "파일", "설정", "예약"] {
+    for name in ["현황", "성능", "파일", "설정", "백업", "예약"] {
         assert!(run.has(cx, name), "{name}");
     }
-    for name in ["콘텐츠", "백업", "연결", "런처"] {
+    for name in ["콘텐츠", "연결", "런처"] {
         assert!(!run.has(cx, name), "{name}");
     }
 }

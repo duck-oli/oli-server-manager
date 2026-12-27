@@ -23,6 +23,8 @@
 //! schedules in progress, and `--demo schedule-open`, `--demo schedule-add`,
 //! `--demo schedule-when`, `--demo schedule-menu` show the opened row, templates
 //! dialog, time dialog, and step menu.
+//! `--demo backup`, `--demo backup-manual`, `--demo backup-running`,
+//! `--demo backup-empty`, and `--demo backup-restore` show the backup page states.
 //! `--setup` and `--remove-data` are for the installer, see `installer.rs`.
 //!
 //! `--tray` is how Windows starts the app if the user wants that: without a window,
@@ -44,7 +46,8 @@ use mcsm_core::{
     places::{self, Kind},
 };
 use mcsm_manager::{
-    AppModel, Backend, CoreBackend, Desktop, Notification, Page, ScheduleDemo, autostart,
+    AppModel, Backend, BackupDemo, CoreBackend, Desktop, Notification, Page, ScheduleDemo,
+    autostart,
     demo::{DEMO_FOLDER, DemoBackend},
     explain, installer,
     logfile::LogFile,
@@ -186,6 +189,9 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
             DemoBackend::mockup()
         }
         "schedule-running" => DemoBackend::running_schedule_mockup(),
+        "backup" | "backup-manual" | "backup-restore" => DemoBackend::mockup(),
+        "backup-running" => DemoBackend::running_backup_mockup(),
+        "backup-empty" => DemoBackend::empty_backup_mockup(),
         _ => DemoBackend::mockup(),
     };
     let adding = matches!(
@@ -202,6 +208,13 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         _ => None,
     };
     let schedule = schedule_demo.is_some() || matches!(variant, "schedule" | "schedule-running");
+    let backup_demo = match variant {
+        "backup-manual" => Some(BackupDemo::Manual),
+        "backup-restore" => Some(BackupDemo::Restore),
+        _ => None,
+    };
+    let backup =
+        backup_demo.is_some() || matches!(variant, "backup" | "backup-running" | "backup-empty");
     let moving = variant == "moving";
     let first = move |model: &Entity<AppModel>, cx: &mut App| {
         if settings {
@@ -213,6 +226,14 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
                     model.set_schedule_demo(demo, cx);
                 }
                 model.open(Page::Schedule, cx);
+            });
+        }
+        if backup {
+            model.update(cx, |model, cx| {
+                if let Some(demo) = backup_demo {
+                    model.set_backup_demo(demo, cx);
+                }
+                model.open(Page::Backup, cx);
             });
         }
         if moving {

@@ -172,6 +172,9 @@ struct Action {
     handler: ActionHandler,
     /// Only a press of its own button, once the dialog had time to be seen.
     consent: bool,
+    /// Not triggered by a stray Enter outside its own button; initial focus
+    /// starts on cancel.
+    careful: bool,
 }
 
 #[must_use = "call `open` to show the dialog"]
@@ -251,6 +254,25 @@ impl Dialog {
             style,
             handler: Rc::new(handler),
             consent: false,
+            careful: false,
+        });
+        self
+    }
+
+    /// Adds an answer that only fires when its own button is activated, never
+    /// from Enter pressed elsewhere in the dialog. Focus starts on cancel.
+    pub fn careful_action(
+        mut self,
+        label: impl Into<SharedString>,
+        style: BtnStyle,
+        handler: impl Fn(&mut Window, &mut App) -> bool + 'static,
+    ) -> Self {
+        self.actions.push(Action {
+            label: label.into(),
+            style,
+            handler: Rc::new(handler),
+            consent: false,
+            careful: true,
         });
         self
     }
@@ -275,6 +297,7 @@ impl Dialog {
                 true
             }),
             consent: true,
+            careful: false,
         });
         self
     }
@@ -305,13 +328,15 @@ impl Dialog {
         let press = Rc::new(Cell::new(None));
         let cancel_focus = actions
             .iter()
-            .any(|action| action.consent)
+            .any(|action| action.consent || action.careful)
             .then(|| cx.focus_handle());
         let first = cancel_focus.clone();
         let id = window.open_dialog(cx, move |dialog, window, cx| {
             let confirm = actions
                 .iter()
-                .find(|action| action.style == BtnStyle::Primary && !action.consent)
+                .find(|action| {
+                    action.style == BtnStyle::Primary && !action.consent && !action.careful
+                })
                 .map(|action| action.handler.clone());
             let cancelled = {
                 let (on_cancel, close) = (on_cancel.clone(), close.clone());

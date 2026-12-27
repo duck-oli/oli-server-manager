@@ -1,0 +1,277 @@
+//! Dialogs of the backups page: creating a manual backup with a note, editing
+//! a manual backup's note, confirming deletion, and restoring a backup.
+
+use std::time::SystemTime;
+
+use gpui_kit::{
+    AppContext as _, Context, Entity, ParentElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _,
+};
+use mcsm_core::{
+    backup::{BackupInfo, Tab, What},
+    model::ServerKind,
+};
+use mcsm_ui::{
+    BtnStyle, InputState, Surface, dialog, radio_rows, text_input,
+    tokens::{color, size},
+};
+
+use crate::shell::line;
+
+use super::{
+    BackupPage,
+    text::{format_backup_time, is_newer_version},
+};
+
+/// Matches `MAX_NOTE` in `mcsm_core::backup::full`.
+const MAX_NOTE: usize = 200;
+
+fn check_note(note: &str) -> Option<&'static str> {
+    (note.chars().count() > MAX_NOTE).then_some("메모는 200자까지 적을 수 있습니다")
+}
+
+impl BackupPage {
+    /// Opens the dialog for creating a manual backup with an optional note.
+    pub(super) fn open_manual_backup_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("예: 네더 원정 전"));
+        let error: Entity<Option<&'static str>> = cx.new(|_| None);
+        let body_input = input.clone();
+        let action_input = input.clone();
+        let body_error = error.clone();
+        let model = self.model.clone();
+        dialog("지금 백업")
+            .body(move |_, cx| {
+                let err = *body_error.read(cx);
+                div().child(
+                    text_input(&body_input, "메모 입력", Surface::Card)
+                        .when_some(err, |field, reason| field.invalid(reason)),
+                )
+            })
+            .action("백업하기", BtnStyle::Primary, move |window, cx| {
+                let note = action_input.read(cx).value().trim().to_string();
+                if let Some(reason) = check_note(&note) {
+                    error.update(cx, |slot, cx| {
+                        *slot = Some(reason);
+                        cx.notify();
+                    });
+                    window.refresh();
+                    return false;
+                }
+                model.update(cx, |model, cx| model.back_up(&server, note, cx));
+                true
+            })
+            .open(window, cx);
+        input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    /// Opens the dialog for editing a manual backup's note.
+    pub(super) fn open_note_dialog(
+        &mut self,
+        backup: &BackupInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        let backup_id = backup.id.clone();
+        let initial = backup.note.clone();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(initial)
+                .placeholder("예: 네더 원정 전")
+        });
+        let error: Entity<Option<&'static str>> = cx.new(|_| None);
+        let body_input = input.clone();
+        let action_input = input.clone();
+        let body_error = error.clone();
+        let model = self.model.clone();
+        dialog("메모")
+            .body(move |_, cx| {
+                let err = *body_error.read(cx);
+                div().child(
+                    text_input(&body_input, "메모 입력", Surface::Card)
+                        .when_some(err, |field, reason| field.invalid(reason)),
+                )
+            })
+            .action("저장", BtnStyle::Primary, move |window, cx| {
+                let note = action_input.read(cx).value().trim().to_string();
+                if let Some(reason) = check_note(&note) {
+                    error.update(cx, |slot, cx| {
+                        *slot = Some(reason);
+                        cx.notify();
+                    });
+                    window.refresh();
+                    return false;
+                }
+                model.update(cx, |model, cx| {
+                    model.note_backup(&server, &backup_id, note, cx);
+                });
+                true
+            })
+            .open(window, cx);
+        input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    /// Asks before deleting a backup. Kept automatic backups cannot be deleted.
+    pub(super) fn confirm_delete(
+        &mut self,
+        tab: Tab,
+        backup: &BackupInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if tab == Tab::Auto && backup.kept {
+            return;
+        }
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        let at = format_backup_time(backup.at, SystemTime::now());
+        let backup_id = backup.id.clone();
+        let model = self.model.clone();
+        dialog(format!("{at} 백업을 지울까요?"))
+            .action("지우기", BtnStyle::Danger, move |_, cx| {
+                model.update(cx, |model, cx| {
+                    model.delete_backup(&server, tab, &backup_id, cx);
+                });
+                true
+            })
+            .open(window, cx);
+    }
+
+    /// Opens the restore confirmation dialog (`#res` for auto, `#resm` for manual).
+    ///
+    /// Restoring replaces the world, so:
+    /// - Initial focus starts on [취소] and Enter outside the button does nothing.
+    /// - Clicking outside the dialog does nothing.
+    /// - When the restore button is pressed, the server's live run state is
+    ///   checked again: if it started after the dialog opened, the dialog
+    ///   reopens with [끄고 되살리기] instead of stopping silently.
+    pub(super) fn open_restore_dialog(
+        &mut self,
+        tab: Tab,
+        backup: BackupInfo,
+        initial_what: What,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        let (was_running, newer) = {
+            let model = self.model.read(cx);
+            let running = model
+                .status_of(&server)
+                .is_some_and(|state| !state.is_off());
+            let now_game = model
+                .servers()
+                .iter()
+                .find(|item| item.id == server)
+                .and_then(|item| item.view())
+                .map(|view| view.config.game.as_str());
+            let versions = model.backend().versions(ServerKind::Vanilla, None).items;
+            let newer = now_game.is_some_and(|now| is_newer_version(&backup.game, now, &versions));
+            (running, newer)
+        };
+        let at = format_backup_time(backup.at, SystemTime::now());
+        let title = format!("{at} 백업으로 되살릴까요?");
+        let action_label = if was_running {
+            "끄고 되살리기"
+        } else {
+            "되살리기"
+        };
+        let is_manual = tab == Tab::Manual;
+        let choice: Entity<usize> = cx.new(|_| match initial_what {
+            What::World => 0,
+            What::Whole => 1,
+        });
+        let body_choice = choice.clone();
+        let model = self.model.clone();
+        let page = cx.entity().downgrade();
+        let backup_for_reopen = backup.clone();
+        let backup_id = backup.id.clone();
+
+        dialog(title)
+            .body(move |_, cx| {
+                let selected = *body_choice.read(cx);
+                let choice = body_choice.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(size::DIALOG_GAP)
+                    .child(
+                        div()
+                            .text_color(color::DIM)
+                            .child(line("restore-note", "지금 상태는 먼저 백업합니다.")),
+                    )
+                    .when(newer, |this| {
+                        this.child(
+                            div()
+                                .text_color(color::WAIT)
+                                .child(line("restore-newer", "월드가 열리지 않을 수 있습니다.")),
+                        )
+                    })
+                    .when(is_manual, |this| {
+                        this.child(
+                            radio_rows(
+                                "restore-what",
+                                &[("월드만", ""), ("서버 전체", "")],
+                                selected,
+                            )
+                            .name("되살릴 범위")
+                            .on_select(move |ix, window, cx| {
+                                choice.update(cx, |slot, cx| {
+                                    *slot = ix;
+                                    cx.notify();
+                                });
+                                window.refresh();
+                            }),
+                        )
+                    })
+            })
+            .careful_action(action_label, BtnStyle::Primary, move |window, cx| {
+                let what = if is_manual && *choice.read(cx) == 1 {
+                    What::Whole
+                } else {
+                    What::World
+                };
+                let (gone, now_running) = {
+                    let model = model.read(cx);
+                    let gone = model.removing(&server)
+                        || !model.servers().iter().any(|item| item.id == server);
+                    let running = model
+                        .status_of(&server)
+                        .is_some_and(|state| !state.is_off());
+                    (gone, running)
+                };
+                if gone {
+                    return true;
+                }
+                // Server started after the dialog opened: re-ask so the user
+                // confirms stopping it.
+                if !was_running && now_running {
+                    let page = page.clone();
+                    let backup = backup_for_reopen.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = page.update(cx, |page, cx| {
+                            page.open_restore_dialog(tab, backup, what, window, cx);
+                        });
+                    });
+                    return true;
+                }
+                model.update(cx, |model, cx| {
+                    model.restore_backup(&server, tab, &backup_id, what, cx);
+                });
+                true
+            })
+            .open(window, cx);
+    }
+}

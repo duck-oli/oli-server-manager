@@ -343,6 +343,10 @@ impl AppModel {
             .map(|plans| plans.schedules.as_slice())
     }
 
+    pub fn backup_plan_of(&self, id: &str) -> Option<&mcsm_core::plans::BackupPlan> {
+        self.schedules.plans.get(id).map(|plans| &plans.backup)
+    }
+
     pub fn schedules_error(&self, id: &str) -> Option<&Notice> {
         self.schedules.errors.get(id)
     }

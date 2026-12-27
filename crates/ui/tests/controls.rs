@@ -1932,3 +1932,39 @@ fn a_click_consents_if_it_began_on_the_button_once_it_was_there(cx: &mut TestApp
     mouse(cx, window, at, false);
     assert_eq!(agreements.get(), 1);
 }
+
+#[gpui_kit::test]
+fn careful_dialog_focuses_cancel_and_ignores_enter_outside_its_button(cx: &mut TestAppContext) {
+    let (ran, runs) = counter();
+    let window = open(cx, move |_, _| {
+        let ran = ran.clone();
+        button("ask", "묻기", BtnStyle::Primary).on_click(move |_, window, cx| {
+            let ran = ran.clone();
+            dialog("되살릴까요?")
+                .text("지금 상태는 먼저 백업합니다.")
+                .careful_action("되살리기", BtnStyle::Primary, move |_, _| {
+                    ran.set(ran.get() + 1);
+                    true
+                })
+                .open(window, cx);
+        })
+    });
+    cx.update(|cx| cx.set_reduce_motion(true));
+
+    step(cx, window, |window, cx| window.click("ask", cx));
+    step(cx, window, |window, _| {
+        assert_eq!(window.find_by_label("취소").focused(), Some(true));
+    });
+    // Enter on cancel closes without running the action.
+    step(cx, window, |window, cx| window.press("enter", cx));
+    assert_eq!(runs.get(), 0);
+
+    // Tabbing to the careful button and pressing Enter runs it.
+    step(cx, window, |window, cx| window.click("ask", cx));
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, _| {
+        assert_eq!(window.find_by_label("되살리기").focused(), Some(true));
+    });
+    step(cx, window, |window, cx| window.press("enter", cx));
+    assert_eq!(runs.get(), 1);
+}

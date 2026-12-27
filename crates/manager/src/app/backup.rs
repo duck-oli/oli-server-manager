@@ -24,6 +24,13 @@ use crate::{
     messages::{Notice, explain, kind_of},
 };
 
+/// Initial UI state for the `--demo backup-*` screenshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupDemo {
+    Manual,
+    Restore,
+}
+
 #[derive(Default)]
 pub(super) struct BackupState {
     /// What is done with the backups, and what was done last for each server.
@@ -41,6 +48,8 @@ pub(super) struct BackupState {
     /// What the start of the app found, until the servers are listed with their
     /// names.
     recovered: Vec<(String, mcsm_core::Result<()>)>,
+    /// Optional demo mode for `--demo backup-*`.
+    demo: Option<BackupDemo>,
 }
 
 fn is_active(job: &BackupJob) -> bool {
@@ -214,6 +223,26 @@ impl AppModel {
     /// Why the backups of a server could not be read.
     pub fn backups_error(&self, id: &str) -> Option<&Notice> {
         self.backups.errors.get(id)
+    }
+
+    pub fn set_backup_demo(&mut self, demo: BackupDemo, cx: &mut Context<Self>) {
+        self.backups.demo = Some(demo);
+        cx.notify();
+    }
+
+    pub(crate) fn backup_demo(&self) -> Option<BackupDemo> {
+        self.backups.demo
+    }
+
+    /// Loads the backups of the currently selected server, if it can be read.
+    pub(super) fn load_selected_backups(&mut self, cx: &mut Context<Self>) {
+        let id = self
+            .selected()
+            .filter(|item| item.view().is_some())
+            .map(|item| item.id.clone());
+        if let Some(id) = id {
+            self.load_backups(&id, cx);
+        }
     }
 
     /// Reads the backups of a server, now and whenever they change from now on.
