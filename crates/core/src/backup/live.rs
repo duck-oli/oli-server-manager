@@ -137,10 +137,14 @@ impl Marks {
         let Err(error) = supervisor.send_to(id, run, "save-off") else {
             return Ok(Some(paused));
         };
-        // It has not heard it. What was known of it before still holds.
-        paused.is_over = true;
-        let before = before.into_iter().find(|mark| mark.server_id == id);
-        self.set(id, before);
+        // Only these say that it never got the line. With any other it may have, and
+        // `paused` tells it to save again as it goes.
+        if matches!(error, Error::NotRunning(_) | Error::CommandsWaiting(_)) {
+            // What was known of it before still holds.
+            paused.is_over = true;
+            let before = before.into_iter().find(|mark| mark.server_id == id);
+            self.set(id, before);
+        }
         match error {
             Error::NotRunning(_) => Ok(None),
             error => Err(error),
@@ -247,6 +251,9 @@ pub(super) struct Follow<'a> {
     /// answers in turn: one that was asked for before is not the one waited for.
     unanswered: usize,
     is_ending: bool,
+    /// Whether someone typed `save-on`. To be set back before the server is told not
+    /// to save: what was typed until then does not matter.
+    pub(super) is_resumed: bool,
 }
 
 impl<'a> Follow<'a> {
@@ -269,6 +276,7 @@ impl<'a> Follow<'a> {
             last: 0,
             unanswered: 0,
             is_ending: false,
+            is_resumed: false,
         };
         let now = SystemTime::now();
         let is_old = |at| now.duration_since(at).is_ok_and(|age| age > limit);
@@ -344,8 +352,11 @@ impl<'a> Follow<'a> {
         if line.level == Level::Input {
             let command = line.text.trim();
             let command = command.strip_prefix('/').unwrap_or(command);
-            if command.split(' ').next() == Some("save-all") {
-                self.unanswered += 1;
+            match command.split(' ').next() {
+                Some("save-all") => self.unanswered += 1,
+                // Never ours while something is copied.
+                Some("save-on") => self.is_resumed = true,
+                _ => {}
             }
         } else if message.len() == line.text.len() {
             // Without what the log puts before it, it is not from the game.

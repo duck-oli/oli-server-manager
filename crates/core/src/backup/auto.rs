@@ -259,7 +259,7 @@ impl Home {
 
     /// `settle` puts the list on the disk once it has its name, so that a test can
     /// have that fail.
-    fn back_up_with(
+    pub(super) fn back_up_with(
         &self,
         server: &Server,
         worlds: &Worlds,

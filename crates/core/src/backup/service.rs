@@ -111,6 +111,9 @@ impl Overview {
     }
 }
 
+/// Puts the list of an automatic backup on the disk.
+type SettleAuto = dyn Fn(&File) -> io::Result<()> + Send + Sync;
+
 /// What tests replace.
 #[derive(Clone)]
 pub struct Options {
@@ -119,6 +122,7 @@ pub struct Options {
     /// How many bytes the limit of a plan counts as one GB.
     pub gigabyte: u64,
     pub free_disk: Arc<FreeDisk>,
+    pub settle_auto: Arc<SettleAuto>,
     /// Called at each step, which goes on when this returns.
     pub on_step: Arc<dyn Fn(Step) + Send + Sync>,
 }
@@ -141,6 +145,7 @@ impl Default for Options {
             resume_limit: RESUME_LIMIT,
             gigabyte: GIGABYTE,
             free_disk: Arc::new(metrics::drive_free),
+            settle_auto: Arc::new(File::sync_all),
             on_step: Arc::new(|_| {}),
         }
     }
@@ -376,17 +381,22 @@ impl Backups {
     ) -> Result<()> {
         let (this, server) = (self.clone(), id.to_string());
         let stays = blocking(move || {
+            // While the folder is being changed, the plan does not tell which it is.
+            let is_moving = this.board.views.borrow().iter().any(|job| {
+                job.server_id == server
+                    && job.work == Work::Move
+                    && matches!(job.state, JobState::Active)
+            });
             let now = this.ctx.plans.get(&server)?.backup.dir;
-            let to = match (&plan.dir, &now) {
-                (Some(to), Some(now)) if !is_same_folder(to, now) => to.clone(),
-                (Some(to), None) => to.clone(),
+            let stays_in = |to: &Path| now.as_ref().is_some_and(|now| is_same_folder(to, now));
+            match plan.dir.clone() {
+                Some(to) if is_moving || !stays_in(&to) => Ok(Some((plan, to))),
                 _ => {
                     // This does not wait for a backup that is being made.
                     this.write_plan(&server, &plan, None)?;
-                    return Ok(None);
+                    Ok(None)
                 }
-            };
-            Ok(Some((plan, to)))
+            }
         })
         .await?;
         let Some((plan, to)) = stays else {
@@ -430,7 +440,14 @@ impl Backups {
             &Copying {
                 reads_back: false,
                 take: &|server, worlds, _, at, p| {
-                    home.back_up(server, worlds, cause.clone(), at, p)
+                    home.back_up_with(
+                        server,
+                        worlds,
+                        cause.clone(),
+                        at,
+                        p,
+                        &*self.options.settle_auto,
+                    )
                 },
                 discard: &|made| home.delete_auto(&made.info.id),
             },
@@ -548,7 +565,8 @@ impl Backups {
     }
 
     /// `None` if the run ended or began to end meanwhile, and wrote to its world by
-    /// that. Nothing is left of the backup then.
+    /// that. Nothing is left of the backup then, but after
+    /// [`Error::BackupUnsettled`], which is given as it is.
     fn copy_running<T>(
         &self,
         job: &Job,
@@ -562,6 +580,7 @@ impl Backups {
         if follow.is_over() {
             return Ok(None);
         }
+        follow.is_resumed = false;
         // From before it saves: who leaves after that has done something new.
         let at = SystemTime::now();
         let resume_limit = self.options.resume_limit;
@@ -572,15 +591,23 @@ impl Backups {
         let taken = self.copy_paused(job, id, &mut follow, at, copying);
         // Before the server is let go, which writes to its world again.
         let is_over = follow.is_over();
+        // Someone had it save while it was copied, and what was made may be mixed.
+        let is_spoiled = follow.is_resumed;
         let resumed = paused.resume();
         if resumed.is_err() {
             self.has_changed();
         }
-        if is_over {
+        // Its list may be left: it is not made anew, and nothing is tidied.
+        let is_unsettled = matches!(taken, Err(Error::BackupUnsettled(_)));
+        if (is_over || is_spoiled) && !is_unsettled {
             if let Ok(Some(taken)) = &taken {
                 (copying.discard)(taken)?;
             }
             job.check()?;
+            if is_spoiled {
+                resumed?;
+                return Err(Error::NotSaved(id.to_string()));
+            }
             return Ok(None);
         }
         resumed?;
@@ -803,7 +830,12 @@ impl Backups {
         to: &Path,
         take_along: bool,
     ) -> Result<()> {
-        let from = match self.ctx.plans.get(id)?.backup.dir {
+        // Read only now: a move that went first may have changed it.
+        let now = self.ctx.plans.get(id)?.backup.dir;
+        if now.as_ref().is_some_and(|now| is_same_folder(to, now)) {
+            return self.write_plan(id, plan, None);
+        }
+        let from = match now {
             Some(dir) if take_along => Some(self.open(id, &dir)?),
             _ => None,
         };
@@ -1058,16 +1090,25 @@ struct Parts {
 }
 
 impl Parts {
+    /// Fails if a backup of ours there cannot be read: it would be left behind.
     fn of(home: &Home) -> Result<Parts> {
-        let lists = pieces::entries(&lists_of(home.dir()))?.into_iter();
-        let zips = home.full_listing()?.backups.into_iter();
+        let readable = home.auto_listing()?.backups;
+        let lists: Vec<(String, u64)> = pieces::entries(&lists_of(home.dir()))?
+            .into_iter()
+            .map(|(path, bytes)| (name_of(&path), bytes))
+            .filter(|(name, _)| is_list_or_mark(name))
+            .collect();
+        let is_unread = |(name, _): &&(String, u64)| {
+            let id = name.strip_suffix(".json");
+            id.is_some_and(|id| !readable.iter().any(|one| one.id == id))
+        };
+        if let Some((name, _)) = lists.iter().find(is_unread) {
+            return Err(Error::BackupDamaged(name.clone()));
+        }
         Ok(Parts {
             pieces: pieces::look(&pieces_of(home.dir()))?.pieces,
-            zips: zips.map(|zip| (zip.id, zip.new_bytes)).collect(),
-            lists: lists
-                .map(|(path, bytes)| (name_of(&path), bytes))
-                .filter(|(name, _)| is_list_or_mark(name))
-                .collect(),
+            zips: home.full_to_move()?,
+            lists,
         })
     }
 

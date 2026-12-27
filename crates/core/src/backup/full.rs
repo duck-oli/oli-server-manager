@@ -222,6 +222,30 @@ impl Home {
         Ok(listing)
     }
 
+    /// The whole backups to take along to another folder, with their sizes. Fails
+    /// rather than leave one of ours behind: a zip that cannot be read may be one,
+    /// and one named as the app names them that does not say what it is was one.
+    pub(super) fn full_to_move(&self) -> Result<Vec<(String, u64)>> {
+        let mut zips = Vec::new();
+        let Some(_manual) = self.hold_manual()? else {
+            return Ok(zips);
+        };
+        for (path, bytes) in pieces::entries(&self.manual())? {
+            let name = name_of(&path);
+            if !is_zip(&name) {
+                continue;
+            }
+            let comment = open(&path).and_then(|file| comment_of(&file));
+            let comment = comment.map_err(|error| failed(&path, error))?;
+            match comment.and_then(|(_, comment)| About::from_comment(&comment)) {
+                Some(about) if about.server == self.server => zips.push((name, bytes)),
+                None if is_named_by_us(&name) => return Err(Error::BackupDamaged(name)),
+                _ => {}
+            }
+        }
+        Ok(zips)
+    }
+
     /// Every file of a whole backup, and the worlds as they were then. Paths that
     /// lead out of a folder, or that Windows cannot take, are
     /// [`Error::BadName`].
@@ -1048,6 +1072,16 @@ fn is_zip(name: &str) -> bool {
     Path::new(name)
         .extension()
         .is_some_and(|ending| ending.eq_ignore_ascii_case("zip"))
+}
+
+/// Whether it begins as the names that `publish` gives.
+fn is_named_by_us(name: &str) -> bool {
+    let stamp = "0000-00-00 00.00.00";
+    let fits = |(byte, like): (u8, u8)| match like {
+        b'0' => byte.is_ascii_digit(),
+        _ => byte == like,
+    };
+    name.len() >= stamp.len() && name.bytes().zip(stamp.bytes()).all(fits)
 }
 
 /// A zip that the app is writing, or was when it ended: just the names it gives.
