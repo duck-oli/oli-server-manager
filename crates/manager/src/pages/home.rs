@@ -2,25 +2,30 @@
 //! folder, with search, running filter, live players/memory for running
 //! servers, and per-row start/stop.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Div, Entity, Image, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Pixels, Render, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task,
-    TestSupportExt as _, Window, base::Button, component::input::InputEvent, div, img,
-    prelude::FluentBuilder as _,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Entity, FocusHandle, Image,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render, Role,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    Subscription, Task, TestSupportExt as _, Window, base::Button, component::input::InputEvent,
+    div, img, prelude::FluentBuilder as _,
 };
 use mcsm_core::{layout::Item, run::RunState};
 use mcsm_ui::{
-    BtnStyle, Dot, IconName, InputState, Surface, button, card, focus_mark, icon, keyed_focus,
-    segmented, status_dot, text_input,
+    BtnStyle, Dot, IconName, InputState, Surface, button, card, focus_mark, icon, icon_button,
+    keyed_focus, segmented, status_dot, text_input,
     tokens::{StyledText as _, color, radius, size, text},
     with_scrollbar,
 };
 
 use crate::{
     app::{AppModel, Content, HomeDemo, Page, ServerItem},
+    pages::settings::AskFirst,
+    server_menu::{
+        Ended, MenuAt, NameField, Named, Rename, Side, ask_delete, group_menu, menu_area,
+        name_field, server_menu,
+    },
     shell::{kind_name, lasting, letter, line, state_word},
 };
 
@@ -29,12 +34,17 @@ pub const TITLE: &str = "서버";
 /// How often running durations are refreshed while on the home page.
 const TICK: Duration = Duration::from_secs(60);
 
+/// The server that `--demo many-*` shows the menu and the like of.
+pub(crate) const DEMO_SERVER: &str = "s2";
+
 pub struct HomePage {
     model: Entity<AppModel>,
     search: Entity<InputState>,
     only_running: bool,
     scroll: ScrollHandle,
     demo_applied: bool,
+    /// The name that is being changed in its row or heading.
+    renaming: Option<(Entity<NameField>, Subscription)>,
     _search_sub: Subscription,
     _tick: Task<()>,
 }
@@ -325,6 +335,7 @@ impl HomePage {
             only_running: false,
             scroll: ScrollHandle::new(),
             demo_applied: false,
+            renaming: None,
             _search_sub: search_sub,
             _tick: tick,
         }
@@ -334,11 +345,32 @@ impl HomePage {
         if self.demo_applied {
             return;
         }
-        let Some(demo) = self.model.read(cx).home_demo() else {
+        let model = self.model.read(cx);
+        let Some(demo) = model.home_demo() else {
             return;
         };
+        // What is about a server waits for the list.
+        let about_a_server = matches!(demo, HomeDemo::Rename | HomeDemo::Delete);
+        if about_a_server && !model.servers().iter().any(|item| item.id == DEMO_SERVER) {
+            return;
+        }
         self.demo_applied = true;
         match demo {
+            // The row or the tile opens its menu itself.
+            HomeDemo::Menu | HomeDemo::RailMenu | HomeDemo::RailRename => {}
+            HomeDemo::Rename => {
+                let page = cx.entity().downgrade();
+                window.defer(cx, move |window, cx| {
+                    let of = Named::Server(DEMO_SERVER.to_string());
+                    let _ = page.update(cx, |page, cx| page.rename(of, window, cx));
+                });
+            }
+            HomeDemo::Delete => {
+                let model = self.model.clone();
+                window.defer(cx, move |window, cx| {
+                    ask_delete(&model, DEMO_SERVER, nothing_to_ask(), window, cx);
+                });
+            }
             HomeDemo::Search(query) => {
                 self.search.update(cx, |input, cx| {
                     input.set_value(query, window, cx);
@@ -348,6 +380,49 @@ impl HomePage {
                 self.only_running = true;
             }
         }
+    }
+
+    /// Changes a name where it is shown.
+    fn rename(&mut self, of: Named, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = name_field(&self.model, of, false, window, cx) else {
+            return;
+        };
+        let ended = cx.subscribe(&field, |page: &mut HomePage, field, _: &Ended, cx| {
+            if page.renaming.as_ref().is_some_and(|(of, _)| *of == field) {
+                page.renaming = None;
+                cx.notify();
+            }
+        });
+        self.renaming = Some((field, ended));
+        cx.notify();
+    }
+
+    /// How the menu has the name of `of` changed on this page.
+    fn in_row(&self, of: Named, cx: &mut Context<Self>) -> Rename {
+        let page = cx.entity().downgrade();
+        Rename::InRow(Rc::new(move |window: &mut Window, cx: &mut App| {
+            let _ = page.update(cx, |page, cx| page.rename(of.clone(), window, cx));
+        }))
+    }
+
+    /// Opens the menu of a server at what asked for it.
+    fn menu_of(
+        &self,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(MenuAt, &mut Window, &mut App) + use<> {
+        let rename = self.in_row(Named::Server(id.to_string()), cx);
+        let (model, id) = (self.model.clone(), id.to_string());
+        move |at, window, cx| {
+            let rename = rename.clone();
+            server_menu(&model, &id, at, rename, nothing_to_ask(), window, cx);
+        }
+    }
+
+    /// The field for the name of `of`, if it is the one being changed.
+    fn field_for(&self, of: &Named, cx: &App) -> Option<Entity<NameField>> {
+        let (field, _) = self.renaming.as_ref()?;
+        (field.read(cx).of() == of).then(|| field.clone())
     }
 
     fn sections(&self, cx: &Context<Self>) -> Vec<Section> {
@@ -362,12 +437,15 @@ impl HomePage {
             .map(|(ix, item)| (item.id.as_str(), (ix, item)))
             .collect();
 
+        let renamed = self.renaming.as_ref().map(|(field, _)| field.read(cx).of());
         let matches = |id: &str| -> Option<RowData> {
             let &(ix, item) = by_id.get(id)?;
-            if !matches_query(item, &query) {
+            // Its field must not leave the page while something is typed in it.
+            let kept = matches!(renamed, Some(Named::Server(of)) if of == id);
+            if !kept && !matches_query(item, &query) {
                 return None;
             }
-            if only_running && !matches_running(model.status(item).as_ref()) {
+            if !kept && only_running && !matches_running(model.status(item).as_ref()) {
                 return None;
             }
             Some(RowData::from_item(model, ix, item))
@@ -391,7 +469,8 @@ impl HomePage {
                 Item::Group(group) => {
                     let rows: Vec<RowData> =
                         group.servers.iter().filter_map(|id| matches(id)).collect();
-                    if !rows.is_empty() {
+                    let kept = matches!(renamed, Some(Named::Folder(of)) if *of == group.id);
+                    if kept || !rows.is_empty() {
                         flush(&mut sections, &mut loose);
                         sections.push(Section::Group {
                             id: group.id.clone(),
@@ -406,7 +485,7 @@ impl HomePage {
         sections
     }
 
-    fn render_row(&self, row: RowData, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn render_row(&self, row: RowData, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let id = row.id.clone();
         let open_id = SharedString::from(format!("home-row-{id}"));
         let open_focus = keyed_focus(&open_id.clone().into(), window, cx);
@@ -432,23 +511,28 @@ impl HomePage {
                 None => this.child(row.letter),
             });
 
+        let field = self.field_for(&Named::Server(id.clone()), cx);
+        let renaming = field.is_some();
         let name_col = div()
             .flex_1()
             .min_w_0()
             .flex()
             .flex_col()
             .text_left()
-            .child(
-                div()
-                    .text(text::LABEL)
-                    .text_color(color::TEXT)
-                    .truncate()
-                    .child(line(
-                        SharedString::from(format!("home-name-{id}")),
-                        row.name.clone(),
-                    )),
-            )
-            .when_some(row.kind_ver, |this, kind_ver| {
+            .when_some(field, |this, field| this.child(field))
+            .when(!renaming, |this| {
+                this.child(
+                    div()
+                        .text(text::LABEL)
+                        .text_color(color::TEXT)
+                        .truncate()
+                        .child(line(
+                            SharedString::from(format!("home-name-{id}")),
+                            row.name.clone(),
+                        )),
+                )
+            })
+            .when_some(row.kind_ver.filter(|_| !renaming), |this, kind_ver| {
                 this.child(
                     div()
                         .text(text::CAPTION)
@@ -546,20 +630,22 @@ impl HomePage {
             ]
         };
 
-        let open_model = self.model.clone();
-        let open_server_id = id.clone();
-        let open_row = Button::new(open_id)
-            .track_focus(&open_focus)
-            .accessibility_label(spoken)
-            .relative()
-            .flex_1()
-            .min_w_0()
-            .min_h(size::HOME_ROW)
-            .flex()
-            .items_center()
-            .justify_start()
-            .gap(size::HOME_ROW_GAP)
-            .rounded(radius::CONTROL)
+        // A field in a button would press it: while the name is typed, the row
+        // does not open.
+        let open_row = if renaming {
+            open_box(div())
+                .child(tile)
+                .child(name_col)
+                .children(meta_cols)
+                .into_any_element()
+        } else {
+            let open_model = self.model.clone();
+            let open_server_id = id.clone();
+            open_box(
+                Button::new(open_id)
+                    .track_focus(&open_focus)
+                    .accessibility_label(spoken),
+            )
             .cursor_pointer()
             .child(tile)
             .child(name_col)
@@ -567,7 +653,9 @@ impl HomePage {
             .children(focus_mark(&open_focus, radius::CONTROL, window))
             .on_click(move |_, _, cx| {
                 open_model.update(cx, |model, cx| model.show(&open_server_id, cx));
-            });
+            })
+            .into_any_element()
+        };
 
         let label = row.action.label();
         let disabled = row.action.disabled();
@@ -598,7 +686,21 @@ impl HomePage {
             });
         });
 
-        div()
+        let menu = self.menu_of(&id, cx);
+        let more = icon_button(
+            SharedString::from(format!("home-more-{id}")),
+            IconName::Ellipsis,
+            &format!("{} 메뉴", row.name),
+        )
+        .small()
+        .on_click(move |event: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            let at = event.position();
+            let of = Bounds::new(at, Default::default());
+            menu(MenuAt { at, of }, window, cx);
+        });
+
+        let shown = div()
             .w_full()
             .min_h(size::HOME_ROW)
             .px(size::HOME_ROW_PAD_X)
@@ -616,7 +718,86 @@ impl HomePage {
                     .justify_end()
                     .child(action_btn),
             )
+            .child(more);
+        let demo = self.model.read(cx).home_demo() == Some(HomeDemo::Menu) && id == DEMO_SERVER;
+        menu_area(
+            format!("home-area-{id}"),
+            Side::Below,
+            shown,
+            self.menu_of(&id, cx),
+        )
+        .full()
+        .demo(demo.then(|| self.menu_of(&id, cx)))
+        .into_any_element()
     }
+
+    /// The name of a folder, over its servers. Its menu is here until the row
+    /// of servers draws the folders.
+    fn render_heading(
+        &self,
+        id: &str,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let heading_id = SharedString::from(format!("home-group-{id}"));
+        let focus: FocusHandle = keyed_focus(&heading_id.clone().into(), window, cx);
+        let field = self.field_for(&Named::Folder(id.to_string()), cx);
+        let head = div()
+            .flex()
+            .items_center()
+            .gap(size::CONTROL_GAP)
+            .px(size::HOME_GROUP_PAD_X)
+            .mb(size::HOME_GROUP_BELOW)
+            .text(text::BADGE)
+            .text_color(color::DIM)
+            .child(icon(IconName::Folder, size::HOME_GROUP_ICON, color::DIM));
+        if let Some(field) = field {
+            return head
+                .child(div().w(size::CONTEXT_MENU).child(field))
+                .into_any_element();
+        }
+        let named = div()
+            .id(heading_id.clone())
+            .test_support()
+            .role(Role::Heading)
+            .aria_label(name.clone())
+            .track_focus(&focus.clone().tab_stop(true))
+            .relative()
+            .rounded(radius::BADGE)
+            .child(name)
+            .children(focus_mark(&focus, radius::BADGE, window));
+        let rename = self.in_row(Named::Folder(id.to_string()), cx);
+        let (model, group) = (self.model.clone(), id.to_string());
+        menu_area(
+            format!("home-group-area-{id}"),
+            Side::Below,
+            head.child(named),
+            move |at, window, cx| {
+                group_menu(&model, &group, at, rename.clone(), window, cx);
+            },
+        )
+        .into_any_element()
+    }
+}
+
+/// The look of the part of a row that opens its server.
+fn open_box<E: gpui_kit::Styled>(element: E) -> E {
+    element
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .min_h(size::HOME_ROW)
+        .flex()
+        .items_center()
+        .justify_start()
+        .gap(size::HOME_ROW_GAP)
+        .rounded(radius::CONTROL)
+}
+
+/// The home page holds nothing that is not saved.
+fn nothing_to_ask() -> AskFirst {
+    Rc::new(|left, window, cx| left(true, window, cx))
 }
 
 impl Render for HomePage {
@@ -679,44 +860,28 @@ impl Render for HomePage {
                 .child(line("home-empty", "찾는 서버가 없습니다"))
                 .into_any_element()
         } else {
-            let items: Vec<AnyElement> = sections
-                .into_iter()
-                .map(|section| match section {
-                    Section::Loose(rows) => card()
-                        .flex_none()
-                        .p(size::HOME_LIST_PAD)
-                        .flex()
-                        .flex_col()
-                        .children(rows.into_iter().map(|row| self.render_row(row, window, cx)))
-                        .into_any_element(),
-                    Section::Group { id, name, rows } => div()
-                        .flex_none()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("home-group-{id}")))
-                                .test_support()
-                                .role(Role::Heading)
-                                .aria_label(name.clone())
-                                .flex()
-                                .items_center()
-                                .gap(size::CONTROL_GAP)
-                                .px(size::HOME_GROUP_PAD_X)
-                                .mb(size::HOME_GROUP_BELOW)
-                                .text(text::BADGE)
-                                .text_color(color::DIM)
-                                .child(icon(IconName::Folder, size::HOME_GROUP_ICON, color::DIM))
-                                .child(name),
-                        )
-                        .child(
-                            card().p(size::HOME_LIST_PAD).flex().flex_col().children(
+            let items: Vec<AnyElement> =
+                sections
+                    .into_iter()
+                    .map(|section| match section {
+                        Section::Loose(rows) => card()
+                            .flex_none()
+                            .p(size::HOME_LIST_PAD)
+                            .flex()
+                            .flex_col()
+                            .children(rows.into_iter().map(|row| self.render_row(row, window, cx)))
+                            .into_any_element(),
+                        Section::Group { id, name, rows } => div()
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .child(self.render_heading(&id, name, window, cx))
+                            .child(card().p(size::HOME_LIST_PAD).flex().flex_col().children(
                                 rows.into_iter().map(|row| self.render_row(row, window, cx)),
-                            ),
-                        )
-                        .into_any_element(),
-                })
-                .collect();
+                            ))
+                            .into_any_element(),
+                    })
+                    .collect();
 
             let list = div()
                 .id("home-list")

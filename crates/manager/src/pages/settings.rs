@@ -39,6 +39,8 @@ mod save;
 mod search;
 
 pub use remove::{AskFirst, broken_buttons};
+pub(crate) use remove::{ask_removal, held, no_inline, once};
+pub(crate) use run::wrong_name;
 
 use file::{FileTab, Lost, tab_label};
 
@@ -187,6 +189,10 @@ impl SettingsPage {
         let up = view.is_some_and(|view| matches!(view.state, RunState::Running { .. }));
         let known = view.map(|view| view.config.clone());
         let going = selected.is_some_and(|item| model.removing(&item.id));
+        // Why it could not be removed is of the try before.
+        if going {
+            self.removal = None;
+        }
         let front = model.page() == Page::Settings
             && !model.quitting()
             && window.is_visible()

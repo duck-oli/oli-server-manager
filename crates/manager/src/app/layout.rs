@@ -18,6 +18,13 @@ use crate::messages::{explain, kind_of};
 pub enum HomeDemo {
     Search(&'static str),
     Running,
+    /// The menu of a server, on the home page and in the row of servers.
+    Menu,
+    RailMenu,
+    /// Its name being changed, in both places.
+    Rename,
+    RailRename,
+    Delete,
 }
 
 #[derive(Default)]

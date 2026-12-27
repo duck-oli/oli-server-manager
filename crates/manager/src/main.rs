@@ -8,6 +8,10 @@
 //! cannot measure the network. `--demo settings` has the settings files of the
 //! first server, and in `--demo settings-stopped` that server is off.
 //!
+//! `--demo many` has thirty servers in folders, and `--demo many-menu`,
+//! `many-rail-menu`, `many-rename`, `many-rail-rename` and `many-delete` show
+//! the menu of one of them, its name being changed and the window for deleting.
+//!
 //! These start on the page for adding a server: `--demo add`; `--demo
 //! installing` and `--demo failed`, where the new server is halfway or cannot
 //! be made; `--demo folder`, which has looked into a folder; and `--demo
@@ -186,12 +190,18 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
             DemoBackend::mockup()
         }
         "schedule-running" => DemoBackend::running_schedule_mockup(),
-        "many" | "home" | "home-find" | "home-running" => DemoBackend::many(),
+        "many" | "home" | "home-find" | "home-running" | "many-menu" | "many-rail-menu"
+        | "many-rename" | "many-rail-rename" | "many-delete" => DemoBackend::many(),
         _ => DemoBackend::mockup(),
     };
     let home_demo = match variant {
         "home-find" => Some(HomeDemo::Search("생존")),
         "home-running" => Some(HomeDemo::Running),
+        "many-menu" => Some(HomeDemo::Menu),
+        "many-rail-menu" => Some(HomeDemo::RailMenu),
+        "many-rename" => Some(HomeDemo::Rename),
+        "many-rail-rename" => Some(HomeDemo::RailRename),
+        "many-delete" => Some(HomeDemo::Delete),
         _ => None,
     };
     let home = home_demo.is_some() || variant == "home";

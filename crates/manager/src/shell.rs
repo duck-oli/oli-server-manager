@@ -26,10 +26,11 @@ use mcsm_ui::{
 
 use crate::{
     address::CopyAddress,
-    app::{AppModel, Content, Page, Question, ServerItem},
+    app::{AppModel, Content, HomeDemo, Page, Question, ServerItem},
     downloads,
     eula::eula_dialog,
-    pages::{Pages, settings, subject},
+    pages::{Pages, home, settings, subject},
+    server_menu::{MenuAt, Named, Rename, Side, menu_area, name_beside, server_menu},
     win,
 };
 
@@ -367,8 +368,22 @@ impl Shell {
         asking.open(window, cx)
     }
 
+    /// Has the page in front ask about what is not saved, for what is done
+    /// outside of it.
+    fn asks_first(cx: &mut Context<Self>) -> settings::AskFirst {
+        let shell = cx.entity().downgrade();
+        Rc::new(move |left, window, cx| {
+            let _ = shell.update(cx, |shell, cx| {
+                let page = shell.model.read(cx).page();
+                shell.pages.ask_to_leave(page, left, window, cx);
+            });
+        })
+    }
+
     fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let ask_first = Shell::asks_first(cx);
         let model = self.model.read(cx);
+        let model_read = model;
         let page = model.page();
         let selected = model.selected().map(|item| item.id.clone());
         let watching = model.watching().map(|job| job.id);
@@ -384,7 +399,7 @@ impl Shell {
                     .map_or(ix, |view| usize::from(view.config.color));
                 let chosen = page.of_a_server() && selected.as_deref() == Some(&item.id);
                 let (model, id) = (self.model.clone(), item.id.clone());
-                server_tile(
+                let tile = server_tile(
                     SharedString::from(format!("server-{}", item.id)),
                     letter(item),
                     color::SERVER_TILES[color % color::SERVER_TILES.len()],
@@ -395,8 +410,19 @@ impl Shell {
                 .image(item.icon.clone())
                 .on_click(move |_, _, cx| {
                     model.update(cx, |model, cx| model.select(&id, cx));
-                })
-                .into_any_element()
+                });
+                let menu = || {
+                    let (model, id) = (self.model.clone(), item.id.clone());
+                    let ask_first = ask_first.clone();
+                    move |at: MenuAt, window: &mut Window, cx: &mut App| {
+                        let ask_first = ask_first.clone();
+                        server_menu(&model, &id, at, Rename::Beside, ask_first, window, cx);
+                    }
+                };
+                let demo = demo_of_rail(model_read, &self.model, &item.id, menu());
+                menu_area(format!("rail-area-{}", item.id), Side::Beside, tile, menu())
+                    .demo(demo)
+                    .into_any_element()
             })
             .collect();
         // The servers that are being made come after those that are listed,
@@ -841,13 +867,7 @@ impl Shell {
             );
         }
         if let Some((id, name, notice)) = broken {
-            let shell = cx.entity().downgrade();
-            let ask_first: settings::AskFirst = Rc::new(move |left, window, cx| {
-                let _ = shell.update(cx, |shell, cx| {
-                    let page = shell.model.read(cx).page();
-                    shell.pages.ask_to_leave(page, left, window, cx);
-                });
-            });
+            let ask_first = Shell::asks_first(cx);
             let model = &self.model;
             let buttons = settings::broken_buttons(model, &id, &name, &notice, &ask_first, cx);
             return main
@@ -930,6 +950,26 @@ impl Shell {
                     .text_color(color::DIM)
                     .child(line("quitting-note", note))
             }))
+    }
+}
+
+/// What `--demo many-rail-*` does once the tile has its place.
+fn demo_of_rail(
+    read: &AppModel,
+    model: &Entity<AppModel>,
+    id: &str,
+    menu: impl Fn(MenuAt, &mut Window, &mut App) + 'static,
+) -> Option<Box<dyn Fn(MenuAt, &mut Window, &mut App)>> {
+    let demo = read.home_demo().filter(|_| id == home::DEMO_SERVER)?;
+    match demo {
+        HomeDemo::RailMenu => Some(Box::new(menu)),
+        HomeDemo::RailRename => {
+            let (model, of) = (model.clone(), Named::Server(id.to_string()));
+            Some(Box::new(move |at, window, cx| {
+                name_beside(&model, of.clone(), at, window, cx);
+            }))
+        }
+        _ => None,
     }
 }
 

@@ -12,6 +12,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     Error,
+    files::RelPath,
     layout::{Group, Item, Layout, LayoutChange, Spot},
     metrics::{Overview, Usage},
     model::ServerKind,
@@ -19,7 +20,7 @@ use mcsm_core::{
     run::{Problem, RunState, StartError},
 };
 use mcsm_manager::{
-    AppModel, BrokenWhy, Desktop, Notification, Page, Question,
+    AppModel, BrokenWhy, Desktop, Notification, Page, Place, Question,
     demo::{Call, DemoBackend},
     open_main_window,
 };
@@ -125,6 +126,98 @@ impl Run {
 
     fn has_group(&self, cx: &mut TestAppContext, group_id: &str) -> bool {
         self.has_id(cx, &format!("home-group-{group_id}"))
+    }
+
+    fn right_click(&self, cx: &mut TestAppContext, id: &str) {
+        let id = gpui_kit::SharedString::from(id.to_string());
+        self.step(cx, |window, cx| window.right_click(id, cx));
+    }
+
+    fn has_label(&self, cx: &mut TestAppContext, name: &str) -> bool {
+        self.step(cx, |window, _| window.try_find_by_label(name).is_some())
+    }
+
+    fn renames(&self) -> Vec<String> {
+        let calls = self.backend.calls().into_iter();
+        calls
+            .filter_map(|call| match call {
+                Call::Update(id) => Some(id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn name_of(&self, cx: &mut TestAppContext, id: &str) -> String {
+        cx.read(|cx| self.model.read(cx).name_of(id))
+    }
+
+    /// What is in the field that has the name.
+    fn value(&self, cx: &mut TestAppContext, name: &str) -> String {
+        self.node(cx, name)["value"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{name} has no value"))
+            .to_string()
+    }
+
+    /// Types over all that is in the focused field.
+    fn retype(&self, cx: &mut TestAppContext, text: &str) {
+        self.press(cx, "ctrl-a");
+        self.press(cx, "backspace");
+        if !text.is_empty() {
+            self.type_text(cx, text);
+        }
+    }
+
+    /// Presses the answer of this number of the window that asks.
+    fn answer(&self, cx: &mut TestAppContext, number: usize) {
+        self.step(cx, |window, cx| window.click(("dialog-action", number), cx));
+    }
+
+    /// What the window that asks is called.
+    fn title(&self, cx: &mut TestAppContext) -> Option<String> {
+        if !self.has_id(cx, "dialog-title") {
+            return None;
+        }
+        let mut names = self.names(cx);
+        names.retain(|name| name.ends_with('?'));
+        names.pop()
+    }
+
+    fn set_state(&self, cx: &mut TestAppContext, id: &str, state: RunState) {
+        self.backend.set_state(id, state);
+        cx.run_until_parked();
+    }
+
+    /// Whether an entry of the open menu is dimmed, and why.
+    fn entry(&self, cx: &mut TestAppContext, id: &'static str) -> (String, Option<String>) {
+        self.tree(cx);
+        let (name, dimmed) = self.step(cx, |window, _| {
+            let found = window.find(id);
+            let name = found.label().unwrap_or_default().to_string();
+            (name, found.disabled() == Some(true))
+        });
+        let why = self.node(cx, &name)["description"]
+            .as_str()
+            .map(str::to_string);
+        assert_eq!(dimmed, why.is_some(), "{name}: {why:?}");
+        (name, why)
+    }
+
+    /// What was asked of the servers.
+    fn orders(&self) -> Vec<Call> {
+        let calls = self.backend.calls().into_iter();
+        calls
+            .filter(|call| {
+                matches!(
+                    call,
+                    Call::Start(..)
+                        | Call::Stop(_)
+                        | Call::Restart(_)
+                        | Call::Forget(_)
+                        | Call::Trash(_)
+                )
+            })
+            .collect()
     }
 
     fn press(&self, cx: &mut TestAppContext, key: &str) {
@@ -826,6 +919,76 @@ fn home_works_with_the_keyboard(cx: &mut TestAppContext) {
             .contains(&Call::Start("b".into(), false))
     );
 
+    // The menu by ⋯, by the menu key and by Shift+F10: the arrows move in it,
+    // Escape closes it, and the focus is back where it was.
+    let menu_focus = |cx: &mut TestAppContext, id: &'static str| {
+        run.step(cx, |window, _| window.find(id).focused() == Some(true))
+    };
+    run.tab_to(cx, "모드 서버 메뉴");
+    run.press(cx, "enter");
+    assert!(menu_focus(cx, "menu-power"));
+    run.press(cx, "down");
+    assert!(menu_focus(cx, "menu-address"));
+    run.press(cx, "up");
+    run.press(cx, "up");
+    assert!(menu_focus(cx, "menu-delete"));
+    run.press(cx, "home");
+    assert!(menu_focus(cx, "menu-power"));
+    run.press(cx, "end");
+    assert!(menu_focus(cx, "menu-delete"));
+    run.press(cx, "escape");
+    assert!(!run.has_id(cx, "menu-power"));
+    assert!(run.focused(cx, "모드 서버 메뉴"));
+    for key in ["menu", "shift-f10"] {
+        run.press(cx, key);
+        assert!(run.has_id(cx, "menu-power"), "{key}");
+        run.press(cx, "tab");
+        assert!(!run.has_id(cx, "menu-power"), "{key}");
+        assert!(run.focused(cx, "모드 서버 메뉴"), "{key}");
+    }
+
+    // Enter uses the entry, and a name is changed with no mouse at all.
+    run.press(cx, "enter");
+    while !menu_focus(cx, "menu-rename") {
+        run.press(cx, "down");
+    }
+    run.press(cx, "enter");
+    assert!(run.focused(cx, "서버 이름"));
+    run.retype(cx, "모드 마을");
+    run.press(cx, "enter");
+    assert_eq!(run.name_of(cx, "b"), "모드 마을");
+    assert!(run.focused(cx, "모드 마을 메뉴"), "the focus is lost");
+    assert!(!run.has_id(cx, "menu-power"), "Enter pressed ⋯ again");
+
+    // A folder, by its heading.
+    run.change(cx, LayoutChange::new_group("b"));
+    cx.run_until_parked();
+    let group = match &run.backend.layout_now().items[1] {
+        Item::Group(group) => group.id.clone(),
+        other => panic!("expected a folder, got {other:?}"),
+    };
+    for _ in 0..40 {
+        run.press(cx, "tab");
+        if run.focused(cx, "새 폴더") {
+            break;
+        }
+    }
+    assert!(run.focused(cx, "새 폴더"), "Tab does not reach the heading");
+    run.press(cx, "shift-f10");
+    assert!(menu_focus(cx, "menu-rename"));
+    run.press(cx, "down");
+    assert!(menu_focus(cx, "menu-ungroup"));
+    run.press(cx, "escape");
+    assert!(run.focused(cx, "새 폴더"));
+    assert!(run.has_group(cx, &group));
+
+    // A tile of the row of servers.
+    run.tab_to(cx, "참나무 마을, 켜짐");
+    run.press(cx, "menu");
+    assert!(menu_focus(cx, "menu-power"));
+    run.press(cx, "escape");
+    assert!(run.focused(cx, "참나무 마을, 켜짐"));
+
     // Open a server's overview from its row with Enter.
     run.tab_to_id(cx, "home-row-b");
     run.press(cx, "enter");
@@ -834,4 +997,509 @@ fn home_works_with_the_keyboard(cx: &mut TestAppContext) {
         cx.read(|cx| run.model.read(cx).selected().map(|s| s.id.clone())),
         Some("b".to_string())
     );
+}
+
+#[gpui_kit::test]
+fn a_name_is_changed_in_its_row(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new()
+        .with_server("a", "하나")
+        .with_server("b", "둘");
+    let run = launch(cx, backend);
+    run.click(cx, "홈");
+
+    // Enter saves, trimmed, and only of the row it was asked in.
+    run.click(cx, "둘 메뉴");
+    run.click(cx, "이름 바꾸기");
+    assert_eq!(run.value(cx, "서버 이름"), "둘");
+    assert!(run.focused(cx, "서버 이름"));
+    run.retype(cx, "  새 이름  ");
+    run.press(cx, "enter");
+    assert_eq!(run.renames(), ["b"]);
+    assert_eq!(run.name_of(cx, "b"), "새 이름");
+    assert_eq!(run.name_of(cx, "a"), "하나");
+    assert!(!run.has_label(cx, "서버 이름"));
+
+    // Leaving the field saves.
+    run.click(cx, "하나 메뉴");
+    run.click(cx, "이름 바꾸기");
+    run.retype(cx, "첫째");
+    run.click_id(cx, "home-count");
+    assert_eq!(run.renames(), ["b", "a"]);
+    assert_eq!(run.name_of(cx, "a"), "첫째");
+    assert!(!run.has_label(cx, "서버 이름"));
+
+    // Esc does not.
+    run.click(cx, "첫째 메뉴");
+    run.click(cx, "이름 바꾸기");
+    run.retype(cx, "버릴 이름");
+    run.press(cx, "escape");
+    assert_eq!(run.renames(), ["b", "a"]);
+    assert_eq!(run.name_of(cx, "a"), "첫째");
+    assert!(!run.has_label(cx, "서버 이름"));
+
+    // Nothing but the same name is nothing to save.
+    run.click(cx, "첫째 메뉴");
+    run.click(cx, "이름 바꾸기");
+    run.press(cx, "enter");
+    assert_eq!(run.renames(), ["b", "a"]);
+
+    // A blank name and one of 65 characters are refused with the reason of the
+    // settings of a server, and the field stays for them.
+    run.click(cx, "첫째 메뉴");
+    run.click(cx, "이름 바꾸기");
+    run.retype(cx, "   ");
+    run.press(cx, "enter");
+    assert!(run.shows(cx, "이름을 적어 주세요"));
+    assert!(run.has_label(cx, "서버 이름"));
+    run.retype(cx, &"가".repeat(65));
+    run.press(cx, "enter");
+    assert!(run.shows(cx, "이름은 64자까지 적을 수 있습니다"));
+    // Leaving a field with such a name saves nothing.
+    run.press(cx, "tab");
+    assert!(!run.has_label(cx, "서버 이름"));
+    assert_eq!(run.renames(), ["b", "a"]);
+    assert_eq!(run.name_of(cx, "a"), "첫째");
+
+    // Leaving with the keyboard saves as well.
+    run.click(cx, "첫째 메뉴");
+    run.click(cx, "이름 바꾸기");
+    run.retype(cx, "첫째 서버");
+    run.press(cx, "tab");
+    assert_eq!(run.name_of(cx, "a"), "첫째 서버");
+    assert!(!run.has_label(cx, "서버 이름"));
+
+    // 64 characters are a name.
+    run.click(cx, "첫째 서버 메뉴");
+    run.click(cx, "이름 바꾸기");
+    run.retype(cx, &"가".repeat(64));
+    run.press(cx, "enter");
+    assert_eq!(run.name_of(cx, "a"), "가".repeat(64));
+}
+
+#[gpui_kit::test]
+fn a_folder_is_renamed_and_undone_from_its_heading(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new()
+        .with_server("a", "하나")
+        .with_server("b", "둘");
+    backend.set_layout(Layout {
+        items: vec![Item::Group(Group {
+            id: "group-old".to_string(),
+            name: "지난 시즌".to_string(),
+            open: false,
+            servers: vec!["a".to_string(), "b".to_string()],
+        })],
+    });
+    let run = launch(cx, backend);
+    run.click(cx, "홈");
+    let folder = || match run.backend.layout_now().items.first() {
+        Some(Item::Group(group)) => Some(group.name.clone()),
+        _ => None,
+    };
+
+    run.right_click(cx, "home-group-group-old");
+    assert!(run.has_label(cx, "폴더 풀기"));
+    assert!(!run.has_label(cx, "삭제"));
+    run.click(cx, "이름 바꾸기");
+    assert_eq!(run.value(cx, "폴더 이름"), "지난 시즌");
+    run.retype(cx, "올해");
+    run.press(cx, "enter");
+    assert_eq!(folder().as_deref(), Some("올해"));
+    assert!(run.renames().is_empty());
+
+    run.right_click(cx, "home-group-group-old");
+    run.click(cx, "이름 바꾸기");
+    run.retype(cx, &"가".repeat(65));
+    run.press(cx, "enter");
+    assert!(run.shows(cx, "이름은 64자까지 적을 수 있습니다"));
+    run.press(cx, "escape");
+    assert_eq!(folder().as_deref(), Some("올해"));
+
+    run.right_click(cx, "home-group-group-old");
+    run.click(cx, "폴더 풀기");
+    assert_eq!(folder(), None);
+    assert!(!run.has_group(cx, "group-old"));
+    assert_eq!(run.layout_servers(cx), ["a", "b"]);
+}
+
+#[gpui_kit::test]
+fn a_name_is_changed_beside_its_tile(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new()
+        .with_server("a", "하나")
+        .with_server("b", "둘");
+    let run = launch(cx, backend);
+
+    // Also of a server that is not the chosen one.
+    run.right_click(cx, "server-b");
+    run.click(cx, "이름 바꾸기");
+    assert_eq!(run.value(cx, "서버 이름"), "둘");
+    assert!(run.focused(cx, "서버 이름"));
+    run.retype(cx, "다른 이름");
+    run.press(cx, "enter");
+    assert_eq!(run.renames(), ["b"]);
+    assert_eq!(run.name_of(cx, "b"), "다른 이름");
+    assert_eq!(run.name_of(cx, "a"), "하나");
+    assert!(!run.has_label(cx, "서버 이름"));
+    assert_eq!(
+        cx.read(|cx| run.model.read(cx).selected().map(|s| s.id.clone())),
+        Some("a".to_string())
+    );
+
+    // A press elsewhere leaves the field, which saves.
+    run.right_click(cx, "server-b");
+    run.click(cx, "이름 바꾸기");
+    run.retype(cx, "또 다른 이름");
+    run.click_id(cx, "server-a");
+    assert_eq!(run.name_of(cx, "b"), "또 다른 이름");
+    assert_eq!(run.name_of(cx, "a"), "하나");
+    assert!(!run.has_label(cx, "서버 이름"));
+
+    run.right_click(cx, "server-b");
+    run.click(cx, "이름 바꾸기");
+    run.retype(cx, "버릴 이름");
+    run.press(cx, "escape");
+    assert_eq!(run.name_of(cx, "b"), "또 다른 이름");
+    assert!(!run.has_label(cx, "서버 이름"));
+}
+
+#[gpui_kit::test]
+fn a_server_that_goes_while_it_is_renamed_changes_no_other(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new()
+        .with_server("a", "하나")
+        .with_server("b", "둘")
+        .with_server("c", "셋");
+    let run = launch(cx, backend);
+    let reload = |cx: &mut TestAppContext| {
+        cx.update(|cx| run.model.update(cx, |model, cx| model.reload(cx)));
+        cx.run_until_parked();
+    };
+
+    // In its row.
+    run.click(cx, "홈");
+    run.click(cx, "둘 메뉴");
+    run.click(cx, "이름 바꾸기");
+    run.retype(cx, "남의 이름");
+    run.backend.forget_quietly("b");
+    reload(cx);
+    assert!(!run.has_label(cx, "서버 이름"));
+    run.press(cx, "enter");
+    assert!(run.renames().is_empty());
+    assert_eq!(run.name_of(cx, "a"), "하나");
+    assert_eq!(run.name_of(cx, "c"), "셋");
+
+    // Beside its tile.
+    run.right_click(cx, "server-c");
+    run.click(cx, "이름 바꾸기");
+    run.retype(cx, "남의 이름");
+    run.backend.forget_quietly("c");
+    reload(cx);
+    assert!(!run.has_label(cx, "서버 이름"));
+    run.press(cx, "enter");
+    assert!(run.renames().is_empty());
+    assert_eq!(run.name_of(cx, "a"), "하나");
+
+    // A page that changes by itself.
+    run.click(cx, "하나 메뉴");
+    run.click(cx, "이름 바꾸기");
+    run.retype(cx, "남의 이름");
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.open(Page::AppSettings, cx));
+    });
+    cx.run_until_parked();
+    assert!(!run.has_label(cx, "서버 이름"));
+    assert!(run.renames().is_empty());
+    run.click(cx, "홈");
+    assert!(!run.has_label(cx, "서버 이름"), "the field came back");
+
+    run.right_click(cx, "server-a");
+    run.click(cx, "이름 바꾸기");
+    run.retype(cx, "남의 이름");
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.open(Page::AppSettings, cx));
+    });
+    cx.run_until_parked();
+    assert!(!run.has_label(cx, "서버 이름"));
+    assert!(run.renames().is_empty());
+    assert_eq!(run.name_of(cx, "a"), "하나");
+}
+
+#[gpui_kit::test]
+fn the_menu_looks_at_the_state_again_when_it_is_used(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new()
+        .with_server("a", "하나")
+        .with_server("b", "둘");
+    backend.set_state("a", running_for(10));
+    let run = launch(cx, backend);
+    run.click(cx, "홈");
+    let open = |cx: &mut TestAppContext, name: &str| run.click(cx, name);
+    let used = |cx: &mut TestAppContext, entry: &'static str| {
+        run.click_id(cx, entry);
+        assert!(!run.has_id(cx, entry), "the menu stayed");
+    };
+
+    // Stopped after the menu opened: [끄기] neither stops nor starts it.
+    open(cx, "하나 메뉴");
+    assert_eq!(run.entry(cx, "menu-power"), ("끄기".to_string(), None));
+    run.set_state(cx, "a", RunState::Stopped);
+    used(cx, "menu-power");
+    assert_eq!(run.orders(), []);
+
+    // Started after it opened: [켜기] does nothing, and neither does deleting.
+    open(cx, "하나 메뉴");
+    run.set_state(cx, "a", running_for(0));
+    used(cx, "menu-power");
+    assert_eq!(run.orders(), []);
+    run.set_state(cx, "a", RunState::Stopped);
+    open(cx, "하나 메뉴");
+    run.set_state(cx, "a", running_for(0));
+    used(cx, "menu-delete");
+    assert_eq!(run.title(cx), None);
+
+    open(cx, "하나 메뉴");
+    run.set_state(cx, "a", RunState::Stopped);
+    used(cx, "menu-restart");
+    assert_eq!(run.orders(), []);
+
+    // What still fits is done, to the server of the menu.
+    open(cx, "둘 메뉴");
+    used(cx, "menu-power");
+    assert_eq!(run.orders(), [Call::Start("b".into(), false)]);
+    run.set_state(cx, "b", running_for(1));
+    open(cx, "둘 메뉴");
+    used(cx, "menu-restart");
+    assert_eq!(run.orders().last(), Some(&Call::Restart("b".into())));
+    open(cx, "둘 메뉴");
+    used(cx, "menu-power");
+    assert_eq!(run.orders().last(), Some(&Call::Stop("b".into())));
+}
+
+#[gpui_kit::test]
+fn what_cannot_be_done_now_is_dimmed_with_its_reason(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new()
+        .with_server("on", "켜진 서버")
+        .with_server("unknown", "모르는 서버")
+        .with_server("left", "남은 서버")
+        .with_server("broken", "깨진 서버")
+        .with_server("going", "가는 서버");
+    backend.set_state("on", running_for(5));
+    backend.set_state("unknown", RunState::Unknown);
+    backend.leave_running("left", SystemTime::now());
+    backend.break_server("broken", BrokenWhy::Unreadable);
+    let run = launch(cx, backend);
+    // What becomes of the server that was left running is asked first.
+    run.click_id(cx, "dialog-cancel");
+    run.click(cx, "홈");
+    let why = |cx: &mut TestAppContext, entry: &'static str| run.entry(cx, entry).1;
+    let said = |text: &str| Some(text.to_string());
+
+    run.right_click(cx, "home-row-on");
+    for entry in ["menu-power", "menu-restart", "menu-address", "menu-rename"] {
+        assert_eq!(why(cx, entry), None, "{entry}");
+    }
+    assert_eq!(
+        why(cx, "menu-delete"),
+        said("서버를 끈 뒤에 삭제할 수 있습니다")
+    );
+    run.press(cx, "escape");
+
+    run.right_click(cx, "home-row-unknown");
+    let checking = said("서버가 켜져 있는지 확인하고 있습니다");
+    assert_eq!(
+        run.entry(cx, "menu-power"),
+        ("켜기".to_string(), checking.clone())
+    );
+    assert!(!run.has_id(cx, "menu-restart"));
+    assert_eq!(why(cx, "menu-delete"), checking);
+    run.press(cx, "escape");
+
+    run.right_click(cx, "home-row-left");
+    let left = said("구동기 밖에서 켜져 있습니다");
+    assert_eq!(
+        run.entry(cx, "menu-power"),
+        ("끄기".to_string(), left.clone())
+    );
+    assert_eq!(why(cx, "menu-restart"), left);
+    assert!(why(cx, "menu-delete").is_some());
+    run.press(cx, "escape");
+
+    // One that cannot be read can only be opened and deleted.
+    run.right_click(cx, "home-row-broken");
+    for entry in ["menu-power", "menu-address", "menu-rename", "menu-folder"] {
+        let why = why(cx, entry).unwrap_or_default();
+        assert!(why.contains("server.json"), "{entry}: {why}");
+    }
+    assert_eq!(why(cx, "menu-explorer"), None);
+    assert_eq!(why(cx, "menu-delete"), None);
+    // A dimmed one does nothing.
+    run.click_id(cx, "menu-power");
+    assert_eq!(run.orders(), []);
+    run.press(cx, "escape");
+
+    run.backend.hold_trash();
+    run.right_click(cx, "home-row-going");
+    run.click_id(cx, "menu-delete");
+    run.answer(cx, 1);
+    run.answer(cx, 0);
+    run.right_click(cx, "home-row-going");
+    let going = said("서버를 삭제하고 있습니다");
+    for entry in [
+        "menu-power",
+        "menu-address",
+        "menu-rename",
+        "menu-explorer",
+        "menu-folder",
+        "menu-delete",
+    ] {
+        assert_eq!(why(cx, entry), going, "{entry}");
+    }
+}
+
+#[gpui_kit::test]
+fn the_menu_copies_the_address_opens_the_folder_and_moves_between_folders(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new()
+        .with_server("a", "하나")
+        .with_server("b", "둘");
+    let run = launch(cx, backend);
+    run.click(cx, "홈");
+
+    run.right_click(cx, "home-row-b");
+    run.click_id(cx, "menu-address");
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("192.168.0.12:25565"));
+    assert!(run.shows(cx, "복사했습니다"));
+
+    run.right_click(cx, "home-row-b");
+    run.click_id(cx, "menu-explorer");
+    let opened = Call::Open("b".into(), Place::Folder(RelPath::root()));
+    assert!(run.backend.calls().contains(&opened));
+
+    run.right_click(cx, "home-row-a");
+    assert_eq!(run.entry(cx, "menu-folder").0, "새 폴더에 넣기");
+    run.click_id(cx, "menu-folder");
+    let items = run.backend.layout_now().items;
+    let Item::Group(group) = &items[0] else {
+        panic!("expected a folder, got {items:?}");
+    };
+    assert_eq!(group.servers, ["a"]);
+
+    run.right_click(cx, "home-row-a");
+    assert_eq!(run.entry(cx, "menu-folder").0, "폴더에서 빼기");
+    run.click_id(cx, "menu-folder");
+    assert_eq!(run.layout_servers(cx), ["a", "b"]);
+    assert!(
+        run.backend
+            .layout_now()
+            .items
+            .iter()
+            .all(|item| matches!(item, Item::Server(_)))
+    );
+}
+
+#[gpui_kit::test]
+fn deleting_from_the_menu_asks_as_the_settings_do(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new()
+        .with_server("a", "하나")
+        .with_server("b", "둘")
+        .with_server("c", "셋");
+    let folder = backend.settings_now().servers_dir.join("둘");
+    let run = launch(cx, backend);
+    run.click(cx, "홈");
+
+    // One window with the folder of the server and both ways.
+    run.click(cx, "둘 메뉴");
+    run.click_id(cx, "menu-delete");
+    assert_eq!(run.title(cx).as_deref(), Some("'둘'을 삭제할까요?"));
+    assert!(run.shows(cx, &folder.display().to_string()));
+    for answer in ["취소", "목록에서 빼기", "휴지통으로 보내기"] {
+        assert!(run.has_label(cx, answer), "{answer}");
+    }
+    // Nothing is deleted by Enter, which the focus gives to [취소] at most, and
+    // nothing by a press elsewhere, which leaves the window where it is.
+    run.press(cx, "enter");
+    assert_eq!(run.orders(), []);
+    if run.title(cx).is_none() {
+        run.click(cx, "둘 메뉴");
+        run.click_id(cx, "menu-delete");
+    }
+    run.click_id(cx, "home-count");
+    assert_eq!(run.title(cx).as_deref(), Some("'둘'을 삭제할까요?"));
+    assert_eq!(run.orders(), []);
+    run.click_id(cx, "dialog-cancel");
+    assert_eq!(run.title(cx), None);
+    assert_eq!(run.orders(), []);
+
+    // From there on as the settings of the server ask.
+    run.click(cx, "둘 메뉴");
+    run.click_id(cx, "menu-delete");
+    run.answer(cx, 0);
+    assert_eq!(run.title(cx).as_deref(), Some("'둘'을 목록에서 뺄까요?"));
+    assert!(run.shows(cx, "파일은 그대로 남습니다"));
+    run.press(cx, "enter");
+    assert_eq!(run.orders(), []);
+    if run.title(cx).is_none() {
+        run.click(cx, "둘 메뉴");
+        run.click_id(cx, "menu-delete");
+        run.answer(cx, 0);
+    }
+    run.answer(cx, 0);
+    assert_eq!(run.orders(), [Call::Forget("b".into())]);
+    assert_eq!(run.server_ids(cx), ["a", "c"]);
+    assert_eq!(cx.read(|cx| run.model.read(cx).page()), Page::Home);
+
+    run.click(cx, "하나 메뉴");
+    run.click_id(cx, "menu-delete");
+    run.answer(cx, 1);
+    assert_eq!(
+        run.title(cx).as_deref(),
+        Some("'하나'를 휴지통으로 보낼까요?")
+    );
+    assert!(run.shows(cx, "폴더를 통째로 휴지통에 넣고, 서버 목록에서도 뺍니다."));
+    run.answer(cx, 0);
+    assert_eq!(run.orders().last(), Some(&Call::Trash("a".into())));
+    assert_eq!(run.server_ids(cx), ["c"]);
+}
+
+#[gpui_kit::test]
+fn settings_that_are_not_saved_are_asked_about_before_deleting(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new()
+        .with_server("a", "하나")
+        .with_server("b", "둘");
+    let run = launch(cx, backend);
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.open(Page::Settings, cx));
+    });
+    cx.run_until_parked();
+    run.tab_to(cx, "서버 이름");
+    run.retype(cx, "새 이름");
+    let unsaved = "저장하지 않은 항목이 1개 있습니다. 저장할까요?";
+
+    // Another server takes nothing of this one with it.
+    run.right_click(cx, "server-b");
+    run.click_id(cx, "menu-delete");
+    run.answer(cx, 0);
+    assert_eq!(run.title(cx).as_deref(), Some("'둘'을 목록에서 뺄까요?"));
+    run.click_id(cx, "dialog-cancel");
+
+    run.right_click(cx, "server-a");
+    run.click_id(cx, "menu-delete");
+    run.answer(cx, 1);
+    assert_eq!(run.title(cx).as_deref(), Some(unsaved));
+    run.click_id(cx, "dialog-cancel");
+    assert_eq!(run.title(cx), None);
+    assert_eq!(run.orders(), []);
+
+    run.right_click(cx, "server-a");
+    run.click_id(cx, "menu-delete");
+    run.answer(cx, 1);
+    run.answer(cx, 0);
+    assert_eq!(
+        run.title(cx).as_deref(),
+        Some("'하나'를 휴지통으로 보낼까요?")
+    );
+    run.answer(cx, 0);
+    assert_eq!(run.orders(), [Call::Trash("a".into())]);
+    assert_eq!(cx.read(|cx| run.model.read(cx).page()), Page::Overview);
+    assert_eq!(run.server_ids(cx), ["b"]);
 }
