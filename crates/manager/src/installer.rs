@@ -174,7 +174,7 @@ fn remove_data(base: &Paths, how: &str, args: &[OsString]) -> Said {
 
 /// Keeps the app from being started meanwhile.
 fn alone(app: &str) -> Result<Guard, Stop> {
-    match single::acquire(app, || {}) {
+    match single::acquire(app, true, || {}) {
         Ok(Instance::First(guard)) => Ok(guard),
         _ => Err(runs()),
     }

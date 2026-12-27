@@ -31,7 +31,7 @@ pub struct Notice {
 }
 
 impl Notice {
-    fn new(what: impl Into<String>, fix: impl Into<String>) -> Notice {
+    pub(crate) fn new(what: impl Into<String>, fix: impl Into<String>) -> Notice {
         Notice {
             what: what.into(),
             fix: fix.into(),

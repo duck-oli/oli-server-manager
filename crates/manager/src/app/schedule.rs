@@ -7,14 +7,15 @@ use std::{
 
 use gpui_kit::{Context, Task};
 use mcsm_core::{
-    plans::{Plans, Schedule},
-    schedule::Running,
+    plans::{Plans, RunResult, Schedule, Step},
+    schedule::{Running, Told},
 };
+use tokio::sync::broadcast::error::RecvError;
 
-use super::AppModel;
+use super::{AppModel, Notification};
 use crate::{
     backend::{ScheduleChange, Template, apply_schedule_change},
-    messages::{Notice, explain, kind_of},
+    messages::{Notice, explain, explain_run_failure, kind_of},
 };
 
 #[derive(Default)]
@@ -76,6 +77,79 @@ impl AppModel {
             }
         })
         .detach();
+    }
+
+    /// Tells the user of the runs that fail and of the servers that crash again
+    /// and again, from now on.
+    pub(super) fn follow_told(&mut self, cx: &mut Context<Self>) {
+        let mut told = self.backend.schedules_told();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let told = match told.recv().await {
+                    Ok(told) => told,
+                    // Those that were lost are in the last results of the schedules.
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => break,
+                };
+                if this.update(cx, |model, cx| model.told(told, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn told(&mut self, told: Told, cx: &mut Context<Self>) {
+        let (server_id, schedule_id) = match told {
+            Told::CrashLoop { server_id } => {
+                let title = format!(
+                    "'{}' 서버가 계속 비정상 종료됩니다",
+                    self.name_of(&server_id)
+                );
+                let notice = Notice::new(
+                    "10분 안에 세 번 꺼져 다시 켜지 않았습니다.",
+                    "서버 기록을 확인한 뒤 직접 켜세요.",
+                );
+                self.tell(Notification::CrashLoop, &title, vec![notice], cx);
+                return;
+            }
+            Told::Failed {
+                server_id,
+                schedule_id,
+            } => (server_id, schedule_id),
+        };
+        // How it failed is written with the schedule.
+        let plans = self.backend.plans(&server_id);
+        cx.spawn(async move |this, cx| {
+            let plans = plans.await.unwrap_or_default();
+            let _ = this.update(cx, |model, cx| {
+                let failed = plans.schedules.iter().find(|one| one.id == schedule_id);
+                let last = failed.and_then(|one| Some((one, one.last.as_ref()?)));
+                let what = match last {
+                    Some((one, last)) => match &last.result {
+                        RunResult::Failed { step, kind } => {
+                            // A backup that fails is told of by itself.
+                            if one.steps.get(*step as usize) == Some(&Step::Backup) {
+                                return;
+                            }
+                            let why = explain_run_failure(kind);
+                            format!("'{}' {}단계: {why}", one.name, step + 1)
+                        }
+                        _ => format!("'{}' 예약을 끝까지 하지 못했습니다.", one.name),
+                    },
+                    None => "예약을 끝까지 하지 못했습니다.".to_string(),
+                };
+                let title = format!("'{}'의 예약이 실패했습니다", model.name_of(&server_id));
+                let notice = Notice::new(what, "예약 화면에서 확인하세요.");
+                model.tell(Notification::ScheduleFailed, &title, vec![notice], cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Whether a run of any schedule goes on.
+    pub(super) fn schedules_run(&self) -> bool {
+        !self.schedules.running.is_empty()
     }
 
     /// Reads the schedules of `id` from the backend.

@@ -374,6 +374,12 @@ impl Supervisor {
         self.start(id, ignore_low_memory).await
     }
 
+    /// Whether the run a server has was started in spite of too little memory, for
+    /// whoever stops it to start it again.
+    pub fn ignores_low_memory(&self, id: &str) -> bool {
+        self.slot(id).ignores_low_memory()
+    }
+
     /// Ends a server at once, without letting it save. Its state changes as soon as
     /// the process is gone.
     pub fn kill(&self, id: &str) -> Result<()> {

@@ -294,27 +294,43 @@ fn downloading(id: u64, title: &str) -> JobView {
 fn closing_the_window() {
     use {CloseAction::*, CloseBehavior::*};
     assert_eq!(
-        on_close(Background, 1, 0, false),
+        on_close(Background, 1, 0, false, false),
         HideToTray { notify: true }
     );
     assert_eq!(
-        on_close(Background, 2, 0, true),
+        on_close(Background, 2, 0, true, false),
         HideToTray { notify: false }
     );
     assert_eq!(
-        on_close(Background, 0, 1, true),
+        on_close(Background, 0, 1, true, false),
         HideToTray { notify: false }
     ); // finish the download first
-    assert_eq!(on_close(StopServers, 1, 0, false), StopThenQuit);
-    assert_eq!(on_close(StopServers, 1, 1, false), AskCancelDownloads);
-    assert_eq!(on_close(StopServers, 0, 1, false), AskCancelDownloads);
+    assert_eq!(on_close(StopServers, 1, 0, false, false), StopThenQuit);
+    assert_eq!(
+        on_close(StopServers, 1, 1, false, false),
+        AskCancelDownloads
+    );
+    assert_eq!(
+        on_close(StopServers, 0, 1, false, false),
+        AskCancelDownloads
+    );
     for b in [Background, StopServers] {
-        assert_eq!(on_close(b, 0, 0, false), Quit);
+        assert_eq!(on_close(b, 0, 0, false, false), Quit);
     }
     // There is no server to say anything about.
     assert_eq!(
-        on_close(Background, 0, 1, false),
+        on_close(Background, 0, 1, false, false),
         HideToTray { notify: false }
+    );
+    // A schedule may start a server, so the app stays although none is on. What
+    // the user chose for servers that run still holds.
+    for b in [Background, StopServers] {
+        assert_eq!(on_close(b, 0, 0, false, true), HideToTray { notify: false });
+    }
+    assert_eq!(on_close(StopServers, 1, 0, false, true), StopThenQuit);
+    assert_eq!(
+        on_close(Background, 1, 0, false, true),
+        HideToTray { notify: true }
     );
 }
 

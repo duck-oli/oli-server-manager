@@ -332,6 +332,13 @@ impl Store {
             .collect()
     }
 
+    /// The ids of all listed servers, also of those that cannot be read. Reads
+    /// no file.
+    pub fn ids(&self) -> Vec<String> {
+        let state = self.lock();
+        state.entries.iter().map(|entry| entry.id.clone()).collect()
+    }
+
     /// All listed servers with their folders, also those that cannot be read.
     pub(crate) fn folders(&self) -> Vec<(String, PathBuf)> {
         let state = self.lock();
