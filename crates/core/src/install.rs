@@ -27,6 +27,7 @@ use crate::model::{
     ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind,
 };
 use crate::paths::{Paths, is_file_name};
+use crate::plans::{PlanStore, Plans};
 use crate::provider::{
     InstallPlan, LaunchDetect, Method, Provider, bad_answer, default_build, provider,
 };
@@ -97,6 +98,8 @@ pub enum InstallWarning {
     /// The publisher gives no checksum for the file or, with Spigot, for the jar
     /// that was built here.
     NotVerified,
+    /// The plans of the server could not be written, so it is not backed up.
+    NoBackupPlan,
 }
 
 /// What an old server needs against the hole in its Log4j.
@@ -116,6 +119,7 @@ pub(crate) struct Tools {
     pub(crate) http: Arc<Http>,
     pub(crate) store: Arc<Store>,
     pub(crate) java: Arc<JavaStore>,
+    pub(crate) plans: Arc<PlanStore>,
     /// Where the server comes from whose settings stand in for those of a
     /// server that lists none.
     pub(crate) providers: Providers,
@@ -129,6 +133,7 @@ impl From<&CoreCtx> for Tools {
             http: ctx.http.clone(),
             store: ctx.store.clone(),
             java: ctx.java.clone(),
+            plans: ctx.plans.clone(),
             providers: ctx.jobs.providers(),
             init_limits: ctx.jobs.init_limits(),
         }
@@ -222,14 +227,28 @@ impl Install<'_> {
             .run_until_cancelled(self.work(p, fix, &stage))
             .await
             .unwrap_or(Err(Error::Cancelled));
-        if result.is_ok() {
+        if let Ok(server) = &result {
             // Its folder has moved. Nothing is waited for from here on: a caller
             // that lets go now would not learn of the server that is listed.
             drop(stage);
+            self.plan_backups(&server.config.id);
         } else {
             stage.discard().await;
         }
         result
+    }
+
+    /// A server that was made here is backed up from the start; a folder that is
+    /// added is not. The server is listed by now, so a failure does not undo it.
+    fn plan_backups(&self, id: &str) {
+        let written = self.tools.plans.change(id, |plans| {
+            *plans = Plans::for_new_server();
+            Ok(())
+        });
+        if written.is_err() {
+            tracing::warn!("cannot write the plans of a new server: it is not backed up");
+            self.warn(InstallWarning::NoBackupPlan);
+        }
     }
 
     async fn work(&self, p: &dyn Provider, fix: Option<Log4jFix>, stage: &Stage) -> Result<Server> {
@@ -940,6 +959,7 @@ mod tests {
             ),
             store: Arc::new(Store::open(&paths).unwrap()),
             java: Arc::new(JavaStore::new(&paths)),
+            plans: Arc::new(PlanStore::open(&paths)),
             paths,
         };
         let req = InstallRequest {
@@ -1056,6 +1076,7 @@ mod tests {
                     JavaStore::new(&paths)
                         .with_sources(&format!("{}/all.json", server.uri()), &server.uri()),
                 ),
+                plans: Arc::new(PlanStore::open(&paths)),
                 paths: paths.clone(),
             };
             let req = InstallRequest {

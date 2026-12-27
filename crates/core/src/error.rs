@@ -2,8 +2,10 @@
 
 use std::path::PathBuf;
 
+use crate::backup::place::BadPlace;
 use crate::config::ParseError;
 use crate::files::LockReason;
+use crate::plans::BadSchedule;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -231,6 +233,12 @@ pub enum Error {
     /// What is offered as a new version of the app was not signed by who makes it.
     #[error("the new version is not signed by who makes the app")]
     NotSigned,
+    /// A schedule that cannot be saved as it is.
+    #[error("the schedule cannot be saved: {0:?}")]
+    BadSchedule(BadSchedule),
+    /// A folder that cannot take the backups of a server.
+    #[error("the backup folder cannot be used: {0:?}")]
+    BackupPlace(BadPlace),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

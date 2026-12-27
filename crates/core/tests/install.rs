@@ -20,6 +20,7 @@ use mcsm_core::java::JavaStore;
 use mcsm_core::jobs::{JobState, JobView, Jobs, Ring, overall};
 use mcsm_core::model::{JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
+use mcsm_core::plans::{PlanStore, Plans};
 use mcsm_core::provider::{
     Build, Channel, GameVersion, InstallPlan, LaunchDetect, Method, Provider,
 };
@@ -141,6 +142,7 @@ impl World {
             java: Arc::new(java),
             catalog: Catalog::open(&paths, http.clone()),
             jobs: Arc::new(Jobs::new().with_providers(|_, _| Box::new(Unreachable))),
+            plans: Arc::new(PlanStore::open(&paths)),
             http,
         };
         let world = World {
@@ -861,6 +863,31 @@ async fn a_server_that_cannot_be_listed_leaves_nothing() {
     let (result, _) = world.install(&world.jar().await, request("a")).await;
     assert!(matches!(result, Err(Error::Io { .. })), "{result:?}");
     world.assert_nothing_in(&world.paths.servers);
+    assert!(!world.paths.state.join("plans").exists());
+}
+
+#[tokio::test]
+async fn a_server_that_is_made_here_is_backed_up_from_the_start() {
+    let world = World::new().await;
+    let (result, _) = world.install(&world.jar().await, request("a")).await;
+    let server = result.unwrap();
+    assert_eq!(
+        world.ctx.plans.get(&server.config.id).unwrap(),
+        Plans::for_new_server()
+    );
+    assert!(!server.dir.join("plans").exists());
+}
+
+#[tokio::test]
+async fn a_server_whose_plans_cannot_be_written_is_installed_all_the_same() {
+    let world = World::new().await;
+    std::fs::create_dir_all(&world.paths.state).unwrap();
+    // A file where the folder of the records would be.
+    std::fs::write(world.paths.state.join("plans"), "").unwrap();
+    let (result, progress) = world.install(&world.jar().await, request("a")).await;
+    let server = result.unwrap();
+    assert_eq!(world.ctx.store.servers(), [Listed::Ok(server)]);
+    assert_eq!(warnings(&progress), [InstallWarning::NoBackupPlan]);
 }
 
 #[tokio::test]

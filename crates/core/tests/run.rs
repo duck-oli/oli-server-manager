@@ -21,6 +21,7 @@ use mcsm_core::jobs::Jobs;
 use mcsm_core::metrics::{FolderSize, MarkKind, Overview};
 use mcsm_core::model::{JAVA_OWN_MB, JavaChoice, LaunchSpec, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
+use mcsm_core::plans::PlanStore;
 use mcsm_core::run::{
     ConsoleLine, Level, Options, Orphan, Problem, RunSnapshot, RunState, StartError, Step,
     Supervisor, command_line, split_args,
@@ -155,6 +156,7 @@ impl World {
             java: Arc::new(java),
             catalog: Catalog::open(&paths, http.clone()),
             jobs: Arc::new(Jobs::new()),
+            plans: Arc::new(PlanStore::open(&paths)),
             http,
         };
         let exe = java_exe(&paths);

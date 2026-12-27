@@ -19,7 +19,7 @@ use crate::install::{
 };
 use crate::java::{JavaNeed, probe, resolve};
 use crate::model::{ArclightLoader, JavaChoice, LaunchSpec, Server, ServerConfig, ServerKind};
-use crate::paths::{Paths, simplified};
+use crate::paths::{BACKUPS_DIR, Paths, simplified};
 use crate::run::can_start_in;
 use crate::store::{
     MAX_CONFIG, Relation, SERVER_FILE, Store, check_not_ours, config_bytes, find_related, stage,
@@ -501,8 +501,14 @@ pub(crate) fn check_suitable(paths: &Paths, servers_dir: &Path, dir: &Path) -> R
     others.extend(trees);
     // Only a tree is also refused for what lies in it.
     let refused = |at, relation| at >= first_tree || relation != Relation::Around;
+    let backups = dir
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(BACKUPS_DIR));
     // A drive or a share has nothing above it.
-    if dir.parent().is_none() || find_related(dir, &others, usize::MAX, refused).is_some() {
+    if backups
+        || dir.parent().is_none()
+        || find_related(dir, &others, usize::MAX, refused).is_some()
+    {
         return Err(Error::UnsuitableFolder(dir.to_path_buf()));
     }
     Ok(())
@@ -863,6 +869,7 @@ mod tests {
             ),
             store: Arc::new(Store::open(&paths).unwrap()),
             java: Arc::new(JavaStore::new(&paths)),
+            plans: Arc::new(crate::plans::PlanStore::open(&paths)),
             paths,
         }
     }

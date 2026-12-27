@@ -7,9 +7,11 @@
 
 use mcsm_core::{
     Error,
+    backup::place::BadPlace,
     files::LockReason,
     install::InstallWarning,
     model::JavaVendor,
+    plans::BadSchedule,
     run::{Problem, StartError},
 };
 use mcsm_ui::bar::format_size;
@@ -342,6 +344,83 @@ pub fn explain(e: &Error) -> Notice {
             "구동기가 비우려던 폴더에 서버가 있어 그대로 두고 멈췄습니다.",
             "그 서버의 폴더를 다른 곳으로 옮긴 뒤 다시 시도하세요.",
         ),
+        Error::BadSchedule(why) => explain_schedule(*why),
+        Error::BackupPlace(why) => explain_place(*why),
+    }
+}
+
+fn explain_schedule(why: BadSchedule) -> Notice {
+    let n = |what: &str, fix: &str| Notice::new(what, fix);
+    match why {
+        BadSchedule::Name => n(
+            "예약 이름이 비었거나 너무 길거나 한 줄이 아닙니다.",
+            "이름을 64자까지 한 줄로 적으세요.",
+        ),
+        BadSchedule::Minutes => n("쓸 수 없는 간격입니다.", "목록에 있는 간격을 고르세요."),
+        BadSchedule::Time => n(
+            "시각이 올바르지 않습니다.",
+            "0:00부터 23:59 사이로 정하세요.",
+        ),
+        BadSchedule::Day => n("날짜가 올바르지 않습니다.", "1일부터 31일 사이로 고르세요."),
+        BadSchedule::NoDays => n("고른 요일이 없습니다.", "요일을 하나 이상 고르세요."),
+        BadSchedule::NoSteps => n(
+            "단계가 없는 예약은 켤 수 없습니다.",
+            "단계를 먼저 추가하세요.",
+        ),
+        BadSchedule::Text => n(
+            "메시지나 명령어가 비었거나 너무 길거나 한 줄이 아닙니다.",
+            "256자까지 한 줄로 적으세요.",
+        ),
+        BadSchedule::Wait => n(
+            "기다리는 시간이 올바르지 않습니다.",
+            "1초에서 2시간 사이로 정하세요.",
+        ),
+        BadSchedule::Reserved => n(
+            "자동 백업 예약은 때만 바꿀 수 있습니다.",
+            "이름과 단계는 그대로 두세요.",
+        ),
+        BadSchedule::TooMany => n(
+            "예약이나 단계가 너무 많습니다.",
+            "32개까지만 되니 필요 없는 것을 지우세요.",
+        ),
+    }
+}
+
+fn explain_place(why: BadPlace) -> Notice {
+    let n = |what: &str, fix: &str| Notice::new(what, fix);
+    match why {
+        BadPlace::InServer => n(
+            "서버 폴더 안에는 백업을 둘 수 없습니다.",
+            "서버 폴더 밖의 폴더를 고르세요.",
+        ),
+        BadPlace::HoldsServer => n(
+            "서버가 들어 있는 폴더에는 백업을 둘 수 없습니다.",
+            "백업만 담을 폴더를 고르세요.",
+        ),
+        BadPlace::AppFolder => n(
+            "구동기가 쓰는 폴더에는 백업을 둘 수 없습니다.",
+            "다른 폴더를 고르세요.",
+        ),
+        BadPlace::DriveRoot => n(
+            "드라이브 전체는 백업 폴더로 고를 수 없습니다.",
+            "드라이브 안에 폴더를 만들어 고르세요.",
+        ),
+        BadPlace::OtherServer => n(
+            "다른 서버의 백업이 있는 폴더입니다.",
+            "다른 폴더를 고르세요.",
+        ),
+        BadPlace::Missing => n(
+            "백업 폴더를 찾을 수 없습니다.",
+            "드라이브를 연결하거나 백업 설정에서 폴더를 다시 고르세요.",
+        ),
+        BadPlace::NotWritable => n(
+            "백업 폴더에 쓸 수 없습니다.",
+            "폴더의 권한을 확인하거나 다른 폴더를 고르세요.",
+        ),
+        BadPlace::Link => n(
+            "바로가기 폴더에는 백업을 둘 수 없습니다.",
+            "원본 폴더를 고르세요.",
+        ),
     }
 }
 
@@ -398,6 +477,10 @@ pub fn explain_warning(w: &InstallWarning) -> Notice {
                 vendor(*other)
             ),
             "따로 할 일은 없습니다.",
+        ),
+        InstallWarning::NoBackupPlan => Notice::new(
+            "백업 설정을 저장하지 못해 자동 백업이 꺼져 있습니다.",
+            "백업 화면에서 자동 백업을 켜세요.",
         ),
         InstallWarning::NotVerified => Notice::new(
             "배포하는 곳이 확인값을 주지 않아 파일을 확인하지 못했습니다.",
@@ -604,5 +687,7 @@ pub fn kind_of(e: &Error) -> &'static str {
         Error::OwnFolder(_) => "own folder",
         Error::HoldsServer(_) => "holds a server",
         Error::NotSigned => "not signed",
+        Error::BadSchedule(_) => "bad schedule",
+        Error::BackupPlace(_) => "backup folder",
     }
 }

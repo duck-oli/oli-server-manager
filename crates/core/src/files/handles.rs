@@ -251,7 +251,7 @@ pub(super) fn held_by_another(path: &Path) -> bool {
 }
 
 /// `ERROR_SHARING_VIOLATION` or `ERROR_LOCK_VIOLATION`.
-pub(super) fn is_sharing_violation(error: &std::io::Error) -> bool {
+pub(crate) fn is_sharing_violation(error: &std::io::Error) -> bool {
     matches!(error.raw_os_error(), Some(32 | 33))
 }
 
