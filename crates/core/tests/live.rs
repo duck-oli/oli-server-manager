@@ -18,7 +18,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -38,7 +38,7 @@ use mcsm_core::paths::Paths;
 use mcsm_core::ping::ping;
 use mcsm_core::provider::{default_build, provider};
 use mcsm_core::run::{Level, Options, Problem, RunState, StartError, Supervisor};
-use mcsm_core::store::Store;
+use mcsm_core::store::{Listed, Store};
 use mcsm_core::{CoreCtx, Error};
 use tempfile::TempDir;
 use tokio::sync::Semaphore;
@@ -64,6 +64,13 @@ const FREE_MEMORY: u64 = 3584;
 const MEMORY_LIMIT: Duration = Duration::from_secs(5 * 60);
 /// How long everything else that has to happen is waited for.
 const PATIENCE: Duration = Duration::from_secs(45);
+/// How many pings are counted. They are so many that the core's own, one every two
+/// seconds, do not come near them within `PATIENCE`.
+const BURST: u32 = 500;
+/// How long the client of the tests waits for a server that does not go on.
+const CLIENT_LIMIT: Duration = Duration::from_secs(10);
+/// The ports of the servers.
+const PORTS: std::ops::Range<u16> = 26_000..30_000;
 const POLL: Duration = Duration::from_millis(100);
 /// How many entries a server from 1.14 on has to list before its first start.
 const ENOUGH: usize = 40;
@@ -125,7 +132,8 @@ fn free_port() -> u16 {
     static NEXT: AtomicU16 = AtomicU16::new(0);
     let first = (std::process::id() % 300 * 10) as u16;
     loop {
-        let port = 26_000 + (first + NEXT.fetch_add(1, Ordering::SeqCst)) % 4_000;
+        let next = first + NEXT.fetch_add(1, Ordering::SeqCst);
+        let port = PORTS.start + next % PORTS.len() as u16;
         if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
             return port;
         }
@@ -141,6 +149,8 @@ struct World {
     /// Whether a Vanilla server was asked for to list the settings of another.
     vanilla_asked: Arc<AtomicBool>,
     common: Arc<Common>,
+    /// The processes and the ports there were, none of which may be left.
+    used: Mutex<(BTreeSet<u32>, BTreeSet<u16>)>,
 }
 
 impl World {
@@ -181,6 +191,7 @@ impl World {
             ctx,
             vanilla_asked,
             common,
+            used: Mutex::default(),
         }
     }
 
@@ -287,27 +298,56 @@ impl World {
         }
     }
 
-    /// Has the server listen on this PC only, at a port of its own.
-    fn keep_local(&self, dir: &Path, kind: ServerKind) -> SocketAddr {
-        let port = free_port();
+    /// Has the server listen on this PC only, at a port of its own, which it keeps.
+    /// Comes before everything that may start it.
+    fn keep_local(&self, id: &str) -> SocketAddr {
+        let servers = self.ctx.store.servers().into_iter();
+        let mut servers = servers.filter_map(|listed| match listed {
+            Listed::Ok(server) if server.config.id == id => Some(server),
+            _ => None,
+        });
+        let Server { dir, config } = servers.next().unwrap();
+        let port = match properties(&dir).get("server-port") {
+            Some(Value::Int(port)) if PORTS.contains(&(*port as u16)) => *port as u16,
+            _ => free_port(),
+        };
         let changes = [
             entry("server-ip", Value::Text("127.0.0.1".to_string())),
             entry("server-port", Value::Int(port.into())),
         ];
-        config::save(dir, &properties_file(dir, kind), &changes).unwrap();
+        config::save(&dir, &properties_file(&dir, config.kind), &changes).unwrap();
+        self.used.lock().unwrap().1.insert(port);
+        let told = self.supervisor.listening(id).unwrap();
+        assert_eq!(told, (port, Some(Ipv4Addr::LOCALHOST.into())));
         (Ipv4Addr::LOCALHOST, port).into()
     }
 
     /// Starts a server and waits until it is ready.
     async fn start(&self, id: &str) -> Duration {
         room().await;
+        self.keep_local(id);
         let start = Instant::now();
-        // Never one that others could reach.
-        let (port, ip) = self.supervisor.listening(id).unwrap();
-        assert!(ip.is_some_and(|ip| ip.is_loopback()) && port != 25565);
-        self.supervisor.start(id, false).await.unwrap();
+        let started = tokio::time::timeout(START_LIMIT, self.supervisor.start(id, false));
+        started.await.expect("it is not started in time").unwrap();
         self.until_running(id).await;
         start.elapsed()
+    }
+
+    /// The same for one that runs.
+    async fn restart(&self, id: &str) -> Duration {
+        self.keep_local(id);
+        // The core looks for itself whether there is memory once the old process is gone.
+        let start = Instant::now();
+        let started = tokio::time::timeout(START_LIMIT, self.supervisor.restart(id));
+        started.await.expect("it is not started in time").unwrap();
+        self.until_running(id).await;
+        start.elapsed()
+    }
+
+    /// Has a start refused, from which nothing could be reached either if it was not.
+    async fn refused(&self, id: &str) -> StartError {
+        self.keep_local(id);
+        self.supervisor.start(id, false).await.unwrap_err()
     }
 
     async fn until_running(&self, id: &str) {
@@ -323,6 +363,7 @@ impl World {
             "{reached:?}:\n{}",
             self.tail(id)
         );
+        self.used.lock().unwrap().0.insert(self.pid(id));
     }
 
     /// Stops a server, which has to end by itself and with code 0.
@@ -415,7 +456,7 @@ impl World {
             Err(_) => panic!("nothing counts: {:?}", last.borrow().net),
         };
         let (mut sent, mut received) = (0, 0);
-        for _ in 0..20 {
+        for _ in 0..BURST {
             let status = status(address).await;
             sent += status.sent;
             received += status.received;
@@ -428,10 +469,10 @@ impl World {
         let counted = tokio::time::timeout(PATIENCE, overview.wait_for(|now| enough(&now.net)));
         let (after, complete) = match counted.await {
             Ok(found) => measuring(&found.unwrap().net).unwrap(),
-            Err(_) => panic!("20 pings are not counted: {:?}", last.borrow().net),
+            Err(_) => panic!("{BURST} pings are not counted: {:?}", last.borrow().net),
         };
         self.note(format!(
-            "network: 20 pings, {received} bytes from and {sent} to the server; counted {} up, {} \
+            "network: {BURST} pings, {received} bytes from and {sent} to the server; counted {} up, {} \
              down (with the core's own pings), complete {complete}",
             after.up - before.up,
             after.down - before.down,
@@ -439,9 +480,9 @@ impl World {
         assert!(complete);
     }
 
-    /// Notes which processes a server has, and that none can be reached from
-    /// outside or has a window. Gives its own.
-    fn look_at_processes(&self, id: &str) -> u32 {
+    /// Notes which processes a server has. They have to listen at its address, none may
+    /// be reached from outside, and none has a window. Gives its own.
+    fn look_at_processes(&self, id: &str, address: SocketAddr) -> u32 {
         let pid = self.pid(id);
         let below = descendants(pid);
         self.note(format!(
@@ -450,16 +491,19 @@ impl World {
         ));
         let mut all: BTreeSet<u32> = below.iter().map(|(pid, _)| *pid).collect();
         all.insert(pid);
-        for listener in listeners(&all) {
-            self.note(format!("listens at {} ({})", listener.0, listener.1));
-            assert!(listener.0.starts_with("127.0.0.1:"), "{listener:?}");
+        let found = listeners(&all);
+        self.note(format!("listens at {found:?}"));
+        assert!(found.iter().any(|(at, _)| *at == address.to_string()));
+        for (at, _) in &found {
+            assert!(at.starts_with("127.0.0.1:"), "{at}");
         }
         assert_eq!(windows(&all), 0, "it has a window");
         pid
     }
 
-    /// Ends what is left of a test, however it went.
-    async fn clean_up(&self) {
+    /// Ends what is left of a test, however it went, and gives what could not be.
+    async fn clean_up(&self) -> Vec<String> {
+        let mut left = Vec::new();
         let limit = Duration::from_secs(90);
         if tokio::time::timeout(limit, self.supervisor.stop_all())
             .await
@@ -469,12 +513,30 @@ impl World {
                 self.note(format!("had to be ended: {id}"));
                 let _ = self.supervisor.kill(&id);
             }
-            let _ = tokio::time::timeout(limit, self.supervisor.stop_all()).await;
+            let ended = tokio::time::timeout(limit, self.supervisor.stop_all()).await;
+            if ended.is_err() {
+                left.push(format!("servers {:?}", self.supervisor.running()));
+            }
         }
         for orphan in self.supervisor.orphans() {
             self.note(format!("had to be ended: {orphan:?}"));
-            self.supervisor.kill_orphan(&orphan).unwrap();
+            if let Err(error) = self.supervisor.kill_orphan(&orphan) {
+                left.push(format!("{orphan:?}: {error}"));
+            }
         }
+        let (pids, ports) = self.used.lock().unwrap().clone();
+        for (pid, _, name) in processes() {
+            // Its number may be another program's by now.
+            if pids.contains(&pid) && name == "java.exe" {
+                left.push(format!("process {pid}"));
+            }
+        }
+        for port in ports {
+            if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err() {
+                left.push(format!("port {port}"));
+            }
+        }
+        left
     }
 }
 
@@ -504,8 +566,12 @@ where
     assert!(!root.exists(), "{} is left", root.display());
     let world = Arc::new(World::open(name, root.clone(), plain));
     let ended = tokio::spawn(body(world.clone())).await;
-    world.clean_up().await;
+    let left = world.clean_up().await;
     drop(world);
+    if !left.is_empty() {
+        note(&common, name, &format!("FAILED, and still there: {left:?}"));
+        panic!("still there: {left:?}, after {ended:?}");
+    }
     if let Err(error) = ended {
         note(&common, name, "FAILED");
         std::panic::resume_unwind(error.into_panic());
@@ -709,8 +775,8 @@ async fn status(address: SocketAddr) -> Status {
 
 async fn ask_status(address: SocketAddr) -> std::io::Result<Status> {
     let asked = tokio::task::spawn_blocking(move || {
-        let mut stream = TcpStream::connect(address)?;
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let mut stream = TcpStream::connect_timeout(&address, CLIENT_LIMIT)?;
+        stream.set_read_timeout(Some(CLIENT_LIMIT))?;
         let mut request = hello(address, 0, 1);
         request.extend(packet(&[0]));
         stream.write_all(&request)?;
@@ -749,8 +815,8 @@ async fn ask_status(address: SocketAddr) -> std::io::Result<Status> {
 /// version still does.
 async fn old_motd(address: SocketAddr) -> String {
     let asked = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
-        let mut stream = TcpStream::connect(address)?;
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let mut stream = TcpStream::connect_timeout(&address, CLIENT_LIMIT)?;
+        stream.set_read_timeout(Some(CLIENT_LIMIT))?;
         stream.write_all(&[0xfe, 1])?;
         let mut answer = Vec::new();
         stream.read_to_end(&mut answer)?;
@@ -777,13 +843,19 @@ fn plain(message: &serde_json::Value) -> String {
 }
 
 /// Begins to log in to a 1.20.1 server and leaves, which it writes to its log.
-fn knock(address: SocketAddr) {
+async fn knock(address: SocketAddr) {
+    let knocking = tokio::task::spawn_blocking(move || knock_and_wait(address));
+    knocking.await.unwrap();
+}
+
+fn knock_and_wait(address: SocketAddr) {
     const PROTOCOL: u32 = 763;
     let name = b"mcsm_test";
     let mut login = vec![0, name.len() as u8];
     login.extend(name);
     login.push(0);
-    let mut stream = TcpStream::connect(address).unwrap();
+    let mut stream = TcpStream::connect_timeout(&address, CLIENT_LIMIT).unwrap();
+    stream.set_read_timeout(Some(CLIENT_LIMIT)).unwrap();
     let mut request = hello(address, PROTOCOL, 2);
     request.extend(packet(&login));
     stream.write_all(&request).unwrap();
@@ -953,16 +1025,16 @@ async fn whole(world: &World, order: Order) -> (Installed, SocketAddr) {
 
     // The yes of the user is asked for, and written as the app does.
     std::fs::write(dir.join("eula.txt"), "eula=false\n").unwrap();
-    let refused = world.supervisor.start(id, false).await;
+    let refused = world.refused(id).await;
     assert!(
-        matches!(&refused, Err(StartError::Problems(problems))
+        matches!(&refused, StartError::Problems(problems)
             if problems.contains(&Problem::EulaNotAccepted)),
         "{refused:?}"
     );
     accepted();
     world.ctx.store.accept_eula(id).unwrap();
 
-    let address = world.keep_local(dir, kind);
+    let address = world.keep_local(id);
     let file = dir.join("server.properties");
     let mut text = std::fs::read(&file).unwrap();
     let (own, value) = OWN_ENTRY;
@@ -972,7 +1044,7 @@ async fn whole(world: &World, order: Order) -> (Installed, SocketAddr) {
 
     let first = world.start(id).await;
     let ready = world.memory(id).await;
-    let pid = world.look_at_processes(id);
+    let pid = world.look_at_processes(id, address);
     assert!(image(pid).starts_with(&world.common.java_dir));
     assert_eq!(probe(&image(pid)).await.unwrap(), config.java_major);
     let answer = status(address).await;
@@ -993,13 +1065,14 @@ async fn whole(world: &World, order: Order) -> (Installed, SocketAddr) {
     config::save(dir, &properties_file(dir, kind), &motd).unwrap();
     let after = std::fs::read(&file).unwrap();
     assert_eq!(differing_lines(&before, &after), 1);
+    let after = String::from_utf8(after).unwrap();
+    assert!(after.lines().any(|line| line == OWN_NOTE));
+    assert!(after.lines().any(|line| line == format!("{own}={value}")));
 
     let later = world.memory(id).await;
-    // The core looks for itself whether there is memory once the old process is gone.
-    let start = Instant::now();
-    world.supervisor.restart(id).await.unwrap();
-    world.until_running(id).await;
-    let again = start.elapsed();
+    let again = world.restart(id).await;
+    let restarted = world.look_at_processes(id, address);
+    assert_ne!(restarted, pid);
     let answer = status(address).await;
     let old = old_motd(address).await;
     world.note(format!(
@@ -1009,7 +1082,7 @@ async fn whole(world: &World, order: Order) -> (Installed, SocketAddr) {
     let mute = (answer.motd != MOTD).then_some(answer.raw);
     let stop = world.stop(id).await;
     world.keep_console(id);
-    assert!(!is_running(pid));
+    assert!(!is_running(pid) && !is_running(restarted));
     world.note(format!(
         "first start {}, restart {}, stop {}",
         seconds(first),
@@ -1021,6 +1094,9 @@ async fn whole(world: &World, order: Order) -> (Installed, SocketAddr) {
         config.memory_mb
     ));
 
+    // The unknown entry stays. The comment does not, which is an exception that was
+    // agreed to: Minecraft itself writes the file anew at each start and leaves out
+    // what is no entry. Our save kept it, as was seen above.
     let entries = properties(dir);
     assert_eq!(entries[own], Value::Text(value.to_string()));
     assert_eq!(entries["motd"], Value::Text(MOTD.to_string()));
@@ -1162,10 +1238,10 @@ const APP: &str = "MCSM_LIVE_APP";
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "is started by another test"]
 async fn the_app_of_another_test() {
+    accepted();
     let Ok(told) = std::env::var(APP) else {
         return;
     };
-    accepted();
     let (id, root) = told.split_once('|').unwrap();
     let world = World::open("app", PathBuf::from(root), false);
     world.start(id).await;
@@ -1176,13 +1252,23 @@ async fn the_app_of_another_test() {
         .await
         .unwrap()
         .unwrap();
-    world.clean_up().await;
+    assert_eq!(world.clean_up().await, [""; 0]);
+}
+
+/// The process of the app, which ends with this at the latest.
+struct App(Child);
+
+impl Drop for App {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 /// The app is ended from outside while its server runs.
 async fn outlives_the_app(world: &World, server: &Server, address: SocketAddr) {
     let id = server.config.id.as_str();
-    let mut app = Command::new(std::env::current_exe().unwrap())
+    let app = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "the_app_of_another_test", "--ignored"])
         .arg("--nocapture")
         .env(APP, format!("{id}|{}", world.root.display()))
@@ -1192,17 +1278,21 @@ async fn outlives_the_app(world: &World, server: &Server, address: SocketAddr) {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let _stdin = app.stdin.take();
-    let printed = app.stdout.take().unwrap();
+    let mut app = App(app);
+    let _stdin = app.0.stdin.take();
+    let printed = app.0.stdout.take().unwrap();
     let pid = tokio::task::spawn_blocking(move || {
         let mut lines = BufReader::new(printed).lines().map_while(Result::ok);
         let line = lines.find_map(|line| Some(line.split_once("runs as ")?.1.to_string()));
         line.map(|pid| pid.trim().parse::<u32>().unwrap())
     });
-    let pid = pid.await.unwrap().expect("the app started its server");
-    let jobs = (is_in_job(app.id()), is_in_job(pid));
-    app.kill().unwrap();
-    app.wait().unwrap();
+    // With no word from it the app is ended, and what it started is cleaned up.
+    let pid = tokio::time::timeout(2 * START_LIMIT, pid).await;
+    let pid = pid.expect("the app says nothing").unwrap();
+    let pid = pid.expect("the app started its server");
+    world.used.lock().unwrap().0.insert(pid);
+    let jobs = (is_in_job(app.0.id()), is_in_job(pid));
+    drop(app);
     let ended = Instant::now();
     world.note(format!(
         "the app was ended; in a job: app {}, server {}",
@@ -1221,7 +1311,7 @@ async fn outlives_the_app(world: &World, server: &Server, address: SocketAddr) {
     };
     let before = lost();
     for _ in 0..20 {
-        knock(address);
+        knock(address).await;
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(is_running(pid), "it ended {}", seconds(ended.elapsed()));
     }
@@ -1240,9 +1330,9 @@ async fn outlives_the_app(world: &World, server: &Server, address: SocketAddr) {
     let orphans = anew.supervisor.orphans();
     assert_eq!(orphans.len(), 1, "{orphans:?}");
     assert_eq!((orphans[0].server_id.as_str(), orphans[0].pid), (id, pid));
-    let refused = anew.supervisor.start(id, false).await;
+    let refused = anew.refused(id).await;
     assert!(
-        matches!(refused, Err(StartError::Other(Error::AlreadyRunning(_)))),
+        matches!(refused, StartError::Other(Error::AlreadyRunning(_))),
         "{refused:?}"
     );
     assert!(anew.ctx.store.forget(id).is_err());
@@ -1292,16 +1382,15 @@ async fn runs_in_long_folders(world: &World, server: &Server) {
             std::fs::copy(server.dir.join(name), dir.join(name)).unwrap();
         }
         world.ctx.store.accept_eula(&config.id).unwrap();
-        world.keep_local(&dir, config.kind);
         if length == 248 {
             let start = world.start(&config.id).await;
             world.stop(&config.id).await;
             let start = seconds(start);
             world.note(format!("starts in a folder of {length} in {start}"));
         } else {
-            let refused = world.supervisor.start(&config.id, false).await;
+            let refused = world.refused(&config.id).await;
             assert!(
-                matches!(refused, Err(StartError::Other(Error::PathTooLong(_)))),
+                matches!(refused, StartError::Other(Error::PathTooLong(_))),
                 "{length}: {refused:?}"
             );
         }
