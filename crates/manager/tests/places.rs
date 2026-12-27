@@ -142,7 +142,7 @@ fn a_folder_is_moved_and_the_app_starts_again(cx: &mut TestAppContext) {
     run.backend.hold_move();
     run.pick(cx, r"D:\내 게임");
     let moved = Call::MovePlace(Kind::Java, r"D:\내 게임".into());
-    assert_eq!(run.moves(), [moved.clone()]);
+    assert_eq!(run.moves(), std::slice::from_ref(&moved));
     // Meanwhile nothing else is offered, and the app goes on.
     assert!(run.has(cx, "Java 폴더를 옮기는 중"));
     assert!(!run.has(cx, "서버 추가") && !run.has(cx, CHANGE));
