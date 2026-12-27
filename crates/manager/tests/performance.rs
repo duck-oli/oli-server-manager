@@ -339,8 +339,13 @@ fn cpu_peak_line(cx: &mut TestAppContext) {
     run.says(cx, "cpu-now", "23%");
     run.says(cx, "cpu-note", "최근 1시간");
     run.says(cx, "cpu-line", "가장 높았을 때 92%, 19분 전");
-    run.says(cx, "memory-now", "4.1 / 8 GB");
+    run.says(cx, "memory-now", "4.1 GB");
     run.says(cx, "memory-line", "이 PC에는 5.2 GB가 남아 있습니다");
+    run.says(
+        cx,
+        "memory-java",
+        "서버에 준 메모리 8 GB에 Java가 따로 쓰는 양이 더해집니다",
+    );
 }
 
 #[gpui_kit::test]
@@ -420,7 +425,7 @@ fn hover_moves_all_curves(cx: &mut TestAppContext) {
     run.move_to(cx, at);
     run.says(cx, "cpu-now", "92%");
     run.says(cx, "cpu-note", "19분 전");
-    run.says(cx, "memory-now", "3.8 / 8 GB");
+    run.says(cx, "memory-now", "3.8 GB");
     run.says(cx, "memory-note", "19분 전");
     run.says(cx, "net-up", "600 KB/s");
     run.says(cx, "net-down", "60 KB/s");
@@ -441,7 +446,7 @@ fn hover_moves_all_curves(cx: &mut TestAppContext) {
     run.move_to(cx, point(px(0.), px(0.)));
     run.says(cx, "cpu-now", "23%");
     run.says(cx, "cpu-note", "최근 1시간");
-    run.says(cx, "memory-now", "4.1 / 8 GB");
+    run.says(cx, "memory-now", "4.1 GB");
     run.says(cx, "net-up", "640 KB/s");
     run.says(cx, "net-note", "이 서버");
 }
@@ -628,7 +633,7 @@ fn the_curves_work_with_the_keyboard(cx: &mut TestAppContext) {
         run.press(cx, "left");
     }
     run.says(cx, "cpu-now", "92%");
-    run.says(cx, "memory-now", "3.8 / 8 GB");
+    run.says(cx, "memory-now", "3.8 GB");
     run.says(cx, "net-note", "이 서버, 19분 전");
     let node = run.node(cx, "CPU 최근 1시간");
     assert_eq!(
@@ -651,7 +656,7 @@ fn each_curve_says_its_value_and_highest(cx: &mut TestAppContext) {
     let run = mockup(cx);
     let names = [
         "CPU 최근 1시간, 지금 23%, 최고 92%",
-        "메모리 최근 1시간, 지금 4.1 / 8 GB, 최고 ",
+        "메모리 최근 1시간, 지금 4.1 GB, 최고 ",
         "네트워크 최근 1시간, 지금 보내기 640 KB/s, 받기 85 KB/s, 최고 보내기 640 KB/s, 받기 92 KB/s",
     ];
     for name in names {
@@ -749,7 +754,7 @@ fn the_last_minute_tells_of_its_average(cx: &mut TestAppContext) {
 
     // With nothing pointed at, the reading of now.
     run.says(cx, "cpu-now", "23%");
-    run.says(cx, "memory-now", "4.1 / 8 GB");
+    run.says(cx, "memory-now", "4.1 GB");
     run.says(cx, "net-up", "640 KB/s");
     run.says(cx, "cpu-note", "최근 1시간");
     assert_eq!(spoken(cx), "지금, 23%");
@@ -759,7 +764,7 @@ fn the_last_minute_tells_of_its_average(cx: &mut TestAppContext) {
     run.move_to(cx, at);
     run.says(cx, "cpu-now", "50%");
     run.says(cx, "cpu-note", "최근 1분 평균");
-    run.says(cx, "memory-now", "2.0 / 8 GB");
+    run.says(cx, "memory-now", "2.0 GB");
     run.says(cx, "memory-note", "최근 1분 평균");
     run.says(cx, "net-up", "111 KB/s");
     run.says(cx, "net-down", "22 KB/s");
@@ -836,7 +841,7 @@ fn the_curve_takes_the_height_left_in_its_card(cx: &mut TestAppContext) {
     let run = mockup(cx);
     let cards = [
         ("perf-cpu-oak", "cpu-card", "cpu-line"),
-        ("perf-memory-oak", "memory-card", "memory-line"),
+        ("perf-memory-oak", "memory-card", "memory-java"),
         ("perf-net-oak", "net-card", "net-udp"),
     ];
     for (width, height, below) in [
@@ -879,7 +884,7 @@ fn a_minute_without_the_network_has_the_rest(cx: &mut TestAppContext) {
     run.says(cx, "memory-note", "19분 전");
     run.says(cx, "net-note", "이 서버, 19분 전");
     run.says(cx, "cpu-now", "92%");
-    run.says(cx, "memory-now", "3.8 / 8 GB");
+    run.says(cx, "memory-now", "3.8 GB");
     run.says(cx, "net-up", "—");
     run.says(cx, "net-down", "—");
     let node = run.node(cx, "네트워크 최근 1시간");

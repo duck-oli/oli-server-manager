@@ -14,8 +14,8 @@ use mcsm_core::{
     run::RunState,
 };
 use mcsm_ui::{
-    BtnStyle, CurveMark, Dot, IconName, InputState, WARN_AT, button, card, icon_button, segmented,
-    status_dot,
+    BtnStyle, CurveMark, Dot, FULL_AT, IconName, InputState, WARN_AT, button, card, icon_button,
+    segmented, status_dot,
     tokens::{StyledText as _, color, size, text},
     usage_curve,
 };
@@ -23,6 +23,7 @@ use mcsm_ui::{
 use crate::{
     app::{AppModel, Page, ServerView},
     open::Place,
+    pages::memory,
     shell::line,
 };
 
@@ -63,31 +64,34 @@ impl Metric {
         }
     }
 
-    /// A value in words. `limit` is the memory of the server in MB.
-    fn say(self, usage: Usage, limit: u32) -> String {
+    /// A value in words.
+    fn say(self, usage: Usage) -> String {
         match self {
             Metric::Cpu => format!("{:.0}%", usage.cpu),
-            Metric::Memory => format!("{:.1} / {} GB", gigabytes(usage.memory_mb), of(limit)),
+            Metric::Memory => format!("{:.1} GB", gigabytes(usage.memory_mb)),
         }
     }
 
-    /// The height on the curve, in percent.
-    fn height(self, usage: Usage, limit: u32) -> f32 {
+    /// Above which height the curve warns.
+    fn limit(self) -> f32 {
+        match self {
+            Metric::Cpu => WARN_AT,
+            Metric::Memory => FULL_AT,
+        }
+    }
+
+    /// The height on the curve, in percent. `given` is the memory of the server in
+    /// MB.
+    fn height(self, usage: Usage, given: u32) -> f32 {
         match self {
             Metric::Cpu => usage.cpu,
-            Metric::Memory => usage.memory_mb as f32 * 100. / limit.max(1) as f32,
+            Metric::Memory => memory::height(usage.memory_mb, given),
         }
     }
 }
 
 fn gigabytes(mb: u32) -> f32 {
     mb as f32 / 1024.
-}
-
-/// The server's memory as "8" or "1.5".
-fn of(limit: u32) -> String {
-    let text = format!("{:.1}", gigabytes(limit));
-    text.strip_suffix(".0").map(str::to_owned).unwrap_or(text)
 }
 
 fn ago(minute: usize) -> String {
@@ -245,15 +249,15 @@ impl OverviewPage {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let metric = self.metric;
-        let limit = view.memory_mb;
+        let given = view.memory_mb;
         let live = !matches!(view.state, RunState::Stopped | RunState::Crashed { .. });
         let now = match view.overview.usage {
             _ if !live => OFF.to_string(),
-            Some(usage) => metric.say(usage, limit),
+            Some(usage) => metric.say(usage),
             None => NOTHING.to_string(),
         };
         let history = view.overview.history;
-        let past = history.map(|usage| usage.map(|usage| metric.say(usage, limit)));
+        let past = history.map(|usage| usage.map(|usage| metric.say(usage)));
         let pointed = self.minute.filter(|minute| *minute < LAST);
         let (value, note) = match pointed {
             Some(minute) => (
@@ -263,17 +267,17 @@ impl OverviewPage {
             None => (now.clone(), "최근 1시간".to_string()),
         };
 
-        let values = history.map(|usage| usage.map(|usage| metric.height(usage, limit)));
+        let values = history.map(|usage| usage.map(|usage| metric.height(usage, given)));
         let highest = history
             .iter()
             .flatten()
             .max_by(|a, b| {
-                let height = |usage: &Usage| metric.height(*usage, limit);
+                let height = |usage: &Usage| metric.height(*usage, given);
                 height(a).total_cmp(&height(b))
             })
             .map_or_else(
                 || "기록 없음".to_string(),
-                |usage| format!("최고 {}", metric.say(*usage, limit)),
+                |usage| format!("최고 {}", metric.say(*usage)),
             );
         let name = format!("{} 최근 1시간, 지금 {now}, {highest}", metric.name());
         let say = move |minute: usize| -> SharedString {
@@ -307,7 +311,7 @@ impl OverviewPage {
         let curve = usage_curve(
             SharedString::from(format!("usage-{id}")),
             values,
-            (metric == Metric::Cpu).then_some(WARN_AT),
+            Some(metric.limit()),
             marks,
         )
         .hovered(self.minute)

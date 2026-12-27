@@ -365,14 +365,14 @@ fn hover_shows_past_value(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn memory_tab(cx: &mut TestAppContext) {
     let run = mockup(cx);
-    assert!(!run.shows(cx, "4.1 / 8 GB"));
+    assert!(!run.shows(cx, "4.1 GB"));
     run.click(cx, "메모리");
-    assert!(run.shows(cx, "4.1 / 8 GB"));
+    assert!(run.shows(cx, "4.1 GB"));
 
     // A minute of the past is told in the same way.
     let at = run.curve_at(cx, 40);
     run.move_to(cx, at);
-    assert!(run.shows(cx, "3.8 / 8 GB"));
+    assert!(run.shows(cx, "3.8 GB"));
     assert!(run.shows(cx, "19분 전"));
 }
 
@@ -695,7 +695,7 @@ fn no_zero_before_the_first_measurement(cx: &mut TestAppContext) {
     assert!(names.iter().any(|name| name == "—"), "{names:?}");
     assert!(!names.iter().any(|name| name == "0%"), "{names:?}");
     run.click(cx, "메모리");
-    assert!(!run.shows(cx, "0.0 / 8 GB"));
+    assert!(!run.shows(cx, "0.0 GB"));
     run.click(cx, "CPU");
 
     // A minute without a value.
@@ -713,7 +713,7 @@ fn no_zero_before_the_first_measurement(cx: &mut TestAppContext) {
     run.set_state(cx, OAK, RunState::Stopped);
     assert!(!run.has(cx, "0%"));
     run.click(cx, "메모리");
-    assert!(!run.has(cx, "0 / 8 GB"));
+    assert!(!run.has(cx, "0 GB"));
 }
 
 #[gpui_kit::test]

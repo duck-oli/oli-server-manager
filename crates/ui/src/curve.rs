@@ -5,6 +5,9 @@ use std::ops::Range;
 
 /// CPU use above this many percent is drawn in the warning color.
 pub const WARN_AT: f32 = 75.0;
+/// The limit for a curve that warns where it is at its top. Values above the top
+/// are drawn there, so none is ever above 100.
+pub const FULL_AT: f32 = 99.9;
 /// How long the warning color takes to fade, on each side.
 pub const BLEND_MINUTES: f32 = 2.0;
 

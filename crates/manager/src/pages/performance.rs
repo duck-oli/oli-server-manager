@@ -17,7 +17,7 @@ use mcsm_core::{
     run::RunState,
 };
 use mcsm_ui::{
-    BtnStyle, Scale, WARN_AT, button, card, split_bar,
+    BtnStyle, FULL_AT, Scale, WARN_AT, button, card, split_bar,
     tokens::{StyledText as _, color, radius, size as sizes, text},
     usage_curve,
     usage_curve::UsageCurve,
@@ -25,6 +25,7 @@ use mcsm_ui::{
 
 use crate::{
     app::{AppModel, Page, ServerView},
+    pages::memory,
     shell::line,
 };
 
@@ -153,12 +154,6 @@ pub fn net_top(history: &History) -> f32 {
 
 fn gigabytes(mb: u32) -> f32 {
     mb as f32 / 1024.
-}
-
-/// The server's memory as "8" or "1.5".
-fn of(limit: u32) -> String {
-    let text = format!("{:.1}", gigabytes(limit));
-    text.strip_suffix(".0").map(str::to_owned).unwrap_or(text)
 }
 
 /// When a minute of the history was. The last one is the one that goes on.
@@ -329,15 +324,15 @@ impl PerformancePage {
         short: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let limit = reading.memory_mb;
+        let given = reading.memory_mb;
         let say = move |usage: Usage| match metric {
             Metric::Cpu => format!("{:.0}%", usage.cpu),
-            _ => format!("{:.1} / {} GB", gigabytes(usage.memory_mb), of(limit)),
+            _ => format!("{:.1} GB", gigabytes(usage.memory_mb)),
         };
-        // In percent: of the PC for the CPU, of the server's memory else.
+        // In percent: of the PC for the CPU, of what the server may take else.
         let height = move |usage: Usage| match metric {
             Metric::Cpu => usage.cpu,
-            _ => usage.memory_mb as f32 * 100. / limit.max(1) as f32,
+            _ => memory::height(usage.memory_mb, given),
         };
         let history = reading.overview.history;
         let values = history.map(|usage| usage.map(height));
@@ -362,8 +357,11 @@ impl PerformancePage {
             let value = history[minute].map(say);
             say_minute(minute, chosen, &now, value)
         };
-        let warn = (metric == Metric::Cpu).then_some(WARN_AT);
-        let curve = usage_curve(curve_id(metric, server), values, warn, Vec::new());
+        let warn = match metric {
+            Metric::Cpu => WARN_AT,
+            _ => FULL_AT,
+        };
+        let curve = usage_curve(curve_id(metric, server), values, Some(warn), Vec::new());
         let curve = self.shared(metric, curve.walk(name, spoken), cx);
 
         let (line_id, sentence) = match metric {
@@ -379,6 +377,13 @@ impl PerformancePage {
             .child(large(value_id, value))
             .child(curve)
             .child(sentence_below(line_id, sentence, color::DIM, short))
+            // The process takes more than it was given, which is no fault.
+            .children((metric == Metric::Memory).then(|| {
+                let given = memory::gigabytes(given);
+                let sentence =
+                    format!("서버에 준 메모리 {given}에 Java가 따로 쓰는 양이 더해집니다");
+                sentence_below("memory-java", sentence, color::DIM, short)
+            }))
     }
 
     fn disk_card(&self, reading: &Reading, short: bool) -> impl IntoElement + use<> {

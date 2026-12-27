@@ -336,7 +336,7 @@ pub fn explain_problem(p: &Problem) -> Notice {
         ),
         Problem::LowMemory { need_mb, free_mb } => Notice::new(
             format!(
-                "서버에 줄 메모리 {}가 남은 메모리 {}보다 많습니다.",
+                "서버가 쓸 메모리 {}가 남은 메모리 {}보다 많습니다.",
                 megabytes(*need_mb),
                 megabytes(*free_mb)
             ),

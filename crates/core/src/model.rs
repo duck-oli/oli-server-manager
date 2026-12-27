@@ -34,6 +34,10 @@ pub enum JavaVendor {
     Adoptium,
 }
 
+/// What Java may take beside the memory a server is given, in MB. Servers that ran
+/// well were measured at 1024 MB of heap with up to 1452, and 2048 with up to 2456.
+pub const JAVA_OWN_MB: u32 = 512;
+
 /// Which Java runs a server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

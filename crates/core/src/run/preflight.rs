@@ -37,7 +37,8 @@ pub enum Problem {
         port: u16,
         server: String,
     },
-    /// The PC has less memory left than the server is given.
+    /// The PC has less memory left than the server may take: what it is given and
+    /// what Java needs beside that.
     LowMemory {
         need_mb: u32,
         free_mb: u32,

@@ -7,6 +7,7 @@ use gpui_kit::{
     AppContext as _, Context, Div, Entity, FocusHandle, ParentElement as _, SharedString,
     Styled as _, Subscription, Window, div,
 };
+use mcsm_core::model::JAVA_OWN_MB;
 use mcsm_ui::{
     SliderState,
     controls::SliderEvent,
@@ -37,6 +38,12 @@ pub fn gigabytes(mb: u32) -> String {
     } else {
         format!("{:.1} GB", f64::from(mb) / 1024.)
     }
+}
+
+/// How much of what a server may take it takes, in percent: of the memory it is
+/// given and what Java needs beside that.
+pub fn height(used_mb: u32, given_mb: u32) -> f32 {
+    used_mb as f32 * 100. / given_mb.saturating_add(JAVA_OWN_MB) as f32
 }
 
 /// The slider of the memory, for a PC with this much to give.
@@ -155,6 +162,8 @@ pub fn memory_control(
 
 #[cfg(test)]
 mod tests {
+    use mcsm_ui::FULL_AT;
+
     use super::*;
 
     #[test]
@@ -163,5 +172,15 @@ mod tests {
         assert_eq!(max_memory(2048), MIN_MEMORY);
         assert_eq!(gigabytes(8192), "8 GB");
         assert_eq!(gigabytes(8704), "8.5 GB");
+    }
+
+    #[test]
+    fn a_server_that_has_filled_its_heap_does_not_warn() {
+        // What was measured of servers that ran well.
+        for (heap, used) in [(1024, 1024), (1024, 1452), (2048, 2048), (2048, 2456)] {
+            assert!(height(used, heap) < FULL_AT, "{used} of {heap}");
+        }
+        assert_eq!(height(2048 + JAVA_OWN_MB, 2048), 100.);
+        assert!(height(2700, 2048) > FULL_AT);
     }
 }

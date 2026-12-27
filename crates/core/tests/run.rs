@@ -18,7 +18,7 @@ use mcsm_core::import::{ImportRequest, import};
 use mcsm_core::java::JavaStore;
 use mcsm_core::jobs::Jobs;
 use mcsm_core::metrics::{FolderSize, MarkKind, Overview};
-use mcsm_core::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
+use mcsm_core::model::{JAVA_OWN_MB, JavaChoice, LaunchSpec, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
 use mcsm_core::run::{
     ConsoleLine, Level, Options, Orphan, Problem, RunSnapshot, RunState, StartError, Step,
@@ -1392,12 +1392,13 @@ async fn a_port_of_our_own_server_is_told_by_name() {
 async fn low_memory_can_be_overridden() {
     let world = World::new().await;
     let dir = world.add("a", "");
-    world.free_mb.store(1000, Ordering::SeqCst);
-    let low = Problem::LowMemory {
-        need_mb: 2048,
-        free_mb: 1000,
-    };
-    assert_eq!(world.problems("a").await, [low]);
+    // Java takes some beside the 2048 the server is given.
+    let need_mb = 2048 + JAVA_OWN_MB;
+    for free_mb in [1000, need_mb - 1] {
+        world.free_mb.store(free_mb, Ordering::SeqCst);
+        let low = Problem::LowMemory { need_mb, free_mb };
+        assert_eq!(world.problems("a").await, [low]);
+    }
     assert!(runs(&dir).is_empty());
     world.supervisor.start("a", true).await.unwrap();
     // A restart does not ask again.

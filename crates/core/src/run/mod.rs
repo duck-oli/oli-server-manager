@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::java::{JavaNeed, own_environment, resolve};
 use crate::metrics::{self, Overview};
-use crate::model::{JavaChoice, Server};
+use crate::model::{JAVA_OWN_MB, JavaChoice, Server};
 use crate::net_agent::{NetAgent, NoNet};
 use crate::store::Listed;
 use crate::{CoreCtx, Error, Result};
@@ -507,7 +507,7 @@ impl Supervisor {
                 Ok(()) => {}
             }
         }
-        let need_mb = config.memory_mb;
+        let need_mb = config.memory_mb.saturating_add(JAVA_OWN_MB);
         if !ignore_low_memory
             && let Some(free_mb) = (self.shared.free_memory_mb)()
             && free_mb < need_mb
