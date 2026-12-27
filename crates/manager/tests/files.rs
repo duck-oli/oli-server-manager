@@ -2122,3 +2122,16 @@ fn a_list_longer_than_its_card_has_a_scroll_bar(cx: &mut TestAppContext) {
     let painted = run.step(cx, |window, _| common::has_thumb(window, "file-card"));
     assert!(painted, "without scrolling");
 }
+
+#[gpui_kit::test]
+fn a_new_version_of_the_app_waits_for_a_change_of_files_on_any_page(cx: &mut TestAppContext) {
+    let run = files(cx);
+    let holds = |cx: &mut TestAppContext| cx.read(|cx| run.model.read(cx).holds_update(cx));
+    run.backend.hold_file_changes();
+    run.click(cx, "휴지통으로 보내기, whitelist.json");
+    run.click(cx, "현황");
+    assert_eq!(holds(cx), Some("옮기던 파일을 다 옮기면 바꿉니다"));
+    run.backend.release_file_changes();
+    cx.run_until_parked();
+    assert_eq!(holds(cx), None);
+}

@@ -13,7 +13,7 @@ use std::{
 };
 
 use mcsm_core::{
-    APP_ID,
+    APP_ID, Error, Result,
     update::{Places, Release},
 };
 use windows_sys::Win32::{
@@ -23,7 +23,11 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::{messages::kind_of, win::wide};
+use crate::{
+    messages::kind_of,
+    single::{self, Guard, Instance},
+    win::wide,
+};
 
 /// How long the new version may take to say that it is up. It is not ended if
 /// it takes longer: it may be slow, and may have servers by then.
@@ -121,42 +125,69 @@ pub enum Became {
 }
 
 /// Puts the new version in place and starts it. Only for when this one has let
-/// go of everything: the two must not manage the same servers. Returns when it
-/// is known how that went.
-pub fn exchange(of: &Exchange) -> Became {
-    exchange_within(of, UP_LIMIT)
+/// go of the servers: the two must not manage the same ones. Returns when it is
+/// known how that went.
+///
+/// `guard` is that of the only instance. Until the new version is in place it
+/// keeps the user from starting this one again, which would then be taken for the
+/// new one.
+pub fn exchange(of: &Exchange, guard: Guard) -> Became {
+    exchange_within(of, guard, APP_ID, UP_LIMIT)
 }
 
-fn exchange_within(of: &Exchange, limit: Duration) -> Became {
+fn exchange_within(of: &Exchange, guard: Guard, app: &str, limit: Duration) -> Became {
     let places = &of.places;
     let version = of.release.version;
-    if let Err(error) = places.swap(&of.release) {
+    if let Err(error) = persist(|| places.swap(&of.release)) {
         tracing::error!(kind = kind_of(&error), %version, "the new version cannot be put in place");
+        drop(guard);
         start(places, &[FAILED]);
         return Became::TakenBack;
     }
+    let event = Event::new();
+    drop(guard);
     // Without the event the new version would be taken back for nothing.
-    let Ok(event) = Event::new() else {
+    let Ok(event) = event else {
         start(places, &[]);
         return Became::Slow;
     };
     let child = start(places, &[UPDATED, &std::process::id().to_string()]);
-    let became = child.map_or(Became::TakenBack, |child| wait(&event, &child, limit));
+    let mut became = child.map_or(Became::TakenBack, |child| wait(&event, &child, limit));
+    let mut again = None;
+    if became == Became::TakenBack {
+        // Nor may one start while it is taken back. If one runs, which the user
+        // started meanwhile, it is the new one and works.
+        match single::acquire(app, || {}) {
+            Ok(Instance::Second) => became = Became::Up,
+            Ok(Instance::First(guard)) => again = Some(guard),
+            Err(_) => {}
+        }
+    }
     match became {
         Became::Up => tracing::info!(%version, "the new version is up"),
         Became::Slow => tracing::warn!(%version, "the new version says nothing"),
         Became::TakenBack => {
             tracing::error!(%version, "the new version did not come up and is taken back");
-            if let Err(error) = places.undo() {
-                tracing::error!(
-                    kind = kind_of(&error),
-                    "the version before cannot be put back"
-                );
+            if let Err(error) = persist(|| places.undo()) {
+                let kind = kind_of(&error);
+                tracing::error!(kind, "the version before cannot be put back");
             }
+            drop(again);
             start(places, &[FAILED]);
         }
     }
     became
+}
+
+/// Tries a few times what a virus scanner that reads a new file can hinder.
+fn persist(work: impl Fn() -> Result<()>) -> Result<()> {
+    for _ in 0..5 {
+        match work() {
+            Err(Error::Io { .. }) => std::thread::sleep(Duration::from_millis(500)),
+            done => return done,
+        }
+    }
+    work()
 }
 
 fn start(places: &Places, args: &[&str]) -> Option<Child> {
@@ -214,16 +245,28 @@ mod tests {
         (exe, of)
     }
 
+    fn first(app: &str) -> Guard {
+        match single::acquire(app, || {}) {
+            Ok(Instance::First(guard)) => guard,
+            _ => panic!("another one runs"),
+        }
+    }
+
+    fn run(of: &Exchange, name: &str) -> Became {
+        let app = format!("mcsm-test-{}-{name}", std::process::id());
+        let became = exchange_within(of, first(&app), &app, Duration::from_secs(20));
+        // It is let go of in the end, for whichever version runs.
+        first(&app);
+        became
+    }
+
     #[test]
     fn a_program_that_cannot_run_is_taken_back() {
         let dir = tempfile::tempdir().unwrap();
         let (exe, mut of) = places(dir.path());
         std::fs::write(dir.path().join("app.exe.update-new"), "no program").unwrap();
         of.release = Release::made_up("9.0.0".parse().unwrap(), b"no program");
-        assert_eq!(
-            exchange_within(&of, Duration::from_secs(20)),
-            Became::TakenBack
-        );
+        assert_eq!(run(&of, "cannot-run"), Became::TakenBack);
         assert_eq!(std::fs::read(&exe).unwrap(), b"old");
     }
 
@@ -232,12 +275,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (exe, of) = places(dir.path());
         // The harness of the tests knows no `--updated`, says so and ends.
-        assert_eq!(
-            exchange_within(&of, Duration::from_secs(20)),
-            Became::TakenBack
-        );
+        assert_eq!(run(&of, "no-word"), Became::TakenBack);
         assert_eq!(std::fs::read(&exe).unwrap(), b"old");
         assert!(!dir.path().join("app.exe.update-old").exists());
+    }
+
+    #[test]
+    fn a_new_version_the_user_has_started_meanwhile_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exe, of) = places(dir.path());
+        let app = format!("mcsm-test-{}-meanwhile", std::process::id());
+        let ours = first(&format!("{app}-before"));
+        let _users = first(&app);
+        let became = exchange_within(&of, ours, &app, Duration::from_secs(20));
+        assert_eq!(became, Became::Up);
+        assert_ne!(std::fs::read(&exe).unwrap(), b"old");
     }
 
     #[test]

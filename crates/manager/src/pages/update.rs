@@ -113,7 +113,7 @@ pub(super) fn body(model: &Entity<AppModel>, cx: &App) -> Div {
         Update::Waiting(release) => {
             let version = release.version;
             head = format!("새 버전 {version}{} 받았습니다", object(version));
-            let holds = of.holds_update().unwrap_or("곧 구동기를 다시 켭니다");
+            let holds = of.holds_update(cx).unwrap_or("곧 구동기를 다시 켭니다");
             said = Some((holds.to_string(), false));
             buttons.push(cancel());
         }

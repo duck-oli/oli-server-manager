@@ -1,9 +1,9 @@
 //! New versions of the app, as the model goes about them: looked for by itself,
 //! fetched only when the user says so, and put in place once nothing is under way.
 
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
-use gpui_kit::{Context, Task};
+use gpui_kit::{App, Context, Task};
 use mcsm_core::{Error, update::Release};
 
 use super::{AppModel, Intent, Page};
@@ -17,7 +17,7 @@ const LOOK_AGAIN: Duration = Duration::from_secs(24 * 3600);
 /// How often it is seen whether the app can end for one, and how many times in a
 /// row that has to be so: a server that is restarted is off for a moment.
 const SEE: Duration = Duration::from_millis(500);
-const QUIET: u32 = 4;
+const QUIET: u32 = 5;
 
 /// Where the app is with a new version of itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -174,7 +174,8 @@ impl AppModel {
             let mut quiet = 0;
             while quiet < QUIET {
                 cx.background_executor().timer(SEE).await;
-                let Ok(held) = this.read_with(cx, |model, _| model.holds_update().is_some()) else {
+                let Ok(held) = this.read_with(cx, |model, cx| model.holds_update(cx).is_some())
+                else {
                     return;
                 };
                 quiet = if held { 0 } else { quiet + 1 };
@@ -198,12 +199,11 @@ impl AppModel {
     }
 
     /// What the new version waits for, as the user reads it.
-    pub fn holds_update(&self) -> Option<&'static str> {
+    pub fn holds_update(&self, cx: &App) -> Option<&'static str> {
         if self.quitting() {
             return Some("구동기를 끝내는 중입니다");
         }
-        // Not `live()`: one that was left is not known to the next start any
-        // better, and is not to be bothered by this.
+        // Not only `live()`: also one that an earlier run of the app left.
         if self.servers.iter().any(|item| self.in_use(item)) || !self.starting.is_empty() {
             return Some("서버가 모두 꺼지면 바꿉니다");
         }
@@ -212,6 +212,13 @@ impl AppModel {
         }
         if !self.questions.is_empty() || !self.removing.is_empty() || self.leaving.is_some() {
             return Some("하던 일이 끝나면 바꿉니다");
+        }
+        // Files are copied or moved, whichever page is in front by now.
+        if Rc::strong_count(&self.at_work) > 1 {
+            return Some("옮기던 파일을 다 옮기면 바꿉니다");
+        }
+        if !self.add.read(cx).new.name.trim().is_empty() {
+            return Some("서버 추가 화면에 적던 서버를 만들거나 이름을 지우면 바꿉니다");
         }
         // These hold what the user types or does with files.
         let at_work = self.window.is_some()
@@ -226,7 +233,7 @@ impl AppModel {
     }
 
     fn leave_for_update(&mut self, release: &Release, cx: &mut Context<Self>) {
-        if self.holds_update().is_some() {
+        if self.holds_update(cx).is_some() {
             return;
         }
         tracing::info!(version = %release.version, "the app ends for the new version");

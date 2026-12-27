@@ -258,27 +258,30 @@ impl Places {
                 file: EXE.to_string(),
             });
         }
-        std::fs::rename(&self.exe, &self.old).map_err(|source| io_error(&self.exe, source))?;
+        if !gone(&self.old) {
+            return Err(io_error(&self.old, io::ErrorKind::PermissionDenied.into()));
+        }
+        // With a second name the exe can be replaced in one step although it runs,
+        // so that there is an app under its name whenever the PC loses its power.
+        let linked = std::fs::hard_link(&self.exe, &self.old).is_ok();
+        if !linked {
+            // Not every file system has such names, such as that of a USB stick.
+            std::fs::rename(&self.exe, &self.old).map_err(|source| io_error(&self.exe, source))?;
+        }
         // Through the handle that was read, which lets no one else write.
         handle::rename(&new, &self.exe).map_err(|source| {
-            if let Err(back) = std::fs::rename(&self.old, &self.exe) {
+            if !linked && let Err(back) = std::fs::rename(&self.old, &self.exe) {
                 tracing::error!(kind = ?back.kind(), "the app could not be put back");
             }
             io_error(&self.exe, source)
         })
     }
 
-    /// Puts the old exe back after [`Places::swap`].
+    /// Puts the old exe back in place of the new one, in one step. The new one must
+    /// have ended.
     pub fn undo(&self) -> Result<()> {
-        // Without the old one the new one is better than none.
-        if !self.old.is_file() {
-            return Err(io_error(&self.old, io::ErrorKind::NotFound.into()));
-        }
-        std::fs::rename(&self.exe, &self.new).map_err(|source| io_error(&self.exe, source))?;
-        std::fs::rename(&self.old, &self.exe).map_err(|source| {
-            let _ = std::fs::rename(&self.new, &self.exe);
-            io_error(&self.old, source)
-        })
+        let old = open_whole(&self.old).map_err(|source| io_error(&self.old, source))?;
+        handle::rename(&old, &self.exe).map_err(|source| io_error(&self.exe, source))
     }
 
     /// Removes a new version that was not put in place. Only for the start of the
@@ -419,9 +422,6 @@ mod tests {
 
         places.undo().unwrap();
         assert_eq!(text(&places.exe).as_deref(), Some("old"));
-        assert_eq!(text(&places.old), None);
-        // The one that did not work goes with the next start.
-        places.clean_new();
         assert!(places.clean_old());
         let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
         assert_eq!(left.len(), 1);
@@ -454,6 +454,27 @@ mod tests {
         places.clean_new();
         assert!(!places.clean_old());
         assert_eq!(text(&places.exe).as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn a_program_that_runs_is_exchanged_and_put_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (places, release) = put(dir.path());
+        std::fs::copy(r"C:\Windows\System32\PING.EXE", &places.exe).unwrap();
+        let old = std::fs::read(&places.exe).unwrap();
+        let mut runs = std::process::Command::new(&places.exe)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        places.swap(&release).unwrap();
+        assert_eq!(text(&places.exe).as_deref(), Some("new"));
+        assert!(!places.clean_old(), "it runs");
+        places.undo().unwrap();
+        assert_eq!(std::fs::read(&places.exe).unwrap(), old);
+        assert!(runs.try_wait().unwrap().is_none());
+        runs.kill().unwrap();
+        runs.wait().unwrap();
     }
 
     #[test]

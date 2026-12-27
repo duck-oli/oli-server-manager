@@ -47,6 +47,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 const END_LIMIT: Duration = Duration::from_secs(120);
 /// How long what waits for the log's disk is given at the end.
 const LOG_LIMIT: Duration = Duration::from_millis(1500);
+/// How long a new version may take to open its window. Well below what the version
+/// before waits.
+const WINDOW_LIMIT: Duration = Duration::from_secs(30);
 
 struct Windows {
     tray: Option<Rc<Tray>>,
@@ -117,10 +120,8 @@ fn main() {
     match demo.as_deref() {
         Some(variant) => try_out(variant, events, heard),
         None => {
-            if let Some(exchange) = real(origin, events, heard) {
-                // The new version is to be the first and only one.
-                drop(instance);
-                update::exchange(&exchange);
+            if let (Some(exchange), Some(guard)) = (real(origin, events, heard), instance) {
+                update::exchange(&exchange, guard);
             }
         }
     }
@@ -229,15 +230,33 @@ fn real(
 /// read the list of servers.
 fn came_up(origin: Origin, model: &Entity<AppModel>, cx: &mut App) {
     model.update(cx, |model, cx| model.started_as(origin, cx));
-    let said = Cell::new(false);
+    if !matches!(origin, Origin::Updated(_)) {
+        return;
+    }
+    let said = Rc::new(Cell::new(false));
+    let heard = said.clone();
     let up = move |model: &AppModel| {
-        if model.loaded() && model.settings().is_some() && !said.replace(true) {
+        let ready = model.window().is_some() && model.loaded() && model.settings().is_some();
+        if ready && !said.replace(true) {
             origin.say_up();
         }
     };
     up(model.read(cx));
     cx.observe(model, move |model, cx| up(model.read(cx)))
         .detach();
+    // Without a window it is of no use, and ends so that the version before comes
+    // back. That one would take a silence for slowness.
+    let model = model.clone();
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(WINDOW_LIMIT).await;
+        cx.update(|cx| {
+            if !heard.get() && model.read(cx).window().is_none() {
+                tracing::error!("this new version has no window");
+                cx.quit();
+            }
+        });
+    })
+    .detach();
 }
 
 fn log_to(paths: &Paths) -> Option<Arc<LogFile>> {

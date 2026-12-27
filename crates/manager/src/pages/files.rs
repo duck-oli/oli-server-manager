@@ -68,7 +68,11 @@ struct Spot {
 type Life = (bool, Option<u64>);
 
 /// The right to change the folder of one server, held by one change at a time.
-type Turn = OwnedMutexGuard<()>;
+struct Turn {
+    _gate: OwnedMutexGuard<()>,
+    /// The app does not end by itself for a new version meanwhile.
+    _at_work: Rc<()>,
+}
 
 /// A field to type the new name of an entry in.
 struct Rename {
@@ -549,7 +553,10 @@ impl FilesPage {
     /// Takes the turn to change the folder of `server`, or says that another
     /// change is under way. Whoever drops it has the page drawn again.
     fn turn(&mut self, server: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<Turn> {
-        let turn = self.gate(server).try_lock_owned().ok();
+        let turn = self.gate(server).try_lock_owned().ok().map(|gate| Turn {
+            _gate: gate,
+            _at_work: self.model.read(cx).at_work(),
+        });
         match &turn {
             Some(_) => cx.notify(),
             None => toast(BUSY).show(window, cx),

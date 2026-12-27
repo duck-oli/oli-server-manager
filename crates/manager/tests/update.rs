@@ -244,6 +244,12 @@ fn what_the_user_is_at_is_waited_for(cx: &mut TestAppContext) {
     run.pass(cx, LONG);
     assert!(!run.left(), "a download");
     run.backend.set_jobs(Vec::new());
+    // A server that was begun on a page that is left again.
+    let form = cx.read(|cx| run.model.read(cx).add_form().clone());
+    cx.update(|cx| form.update(cx, |form, cx| form.set_name("새 서버", cx)));
+    run.pass(cx, LONG);
+    assert!(!run.left(), "a server that is not made yet");
+    cx.update(|cx| form.update(cx, |form, cx| form.set_name("", cx)));
     run.pass(cx, LONG);
     assert!(run.left());
 }

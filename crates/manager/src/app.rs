@@ -394,6 +394,8 @@ pub struct AppModel {
     /// question.
     leaving: Option<(u64, Leave)>,
     updates: update::Updates,
+    /// Whoever changes the files of a server keeps a copy of this meanwhile.
+    at_work: Rc<()>,
 }
 
 impl AppModel {
@@ -457,6 +459,7 @@ impl AppModel {
                 edited: false,
                 leaving: None,
                 updates: update::Updates::default(),
+                at_work: Rc::default(),
             };
             model.start_up(cx);
             model
@@ -831,6 +834,12 @@ impl AppModel {
 
     /// The page in front says whether it holds text that is not saved. While it
     /// does, leaving the page, the window or the app waits for its question.
+    /// To be kept as long as files of a server are being changed: the app does not
+    /// end by itself meanwhile.
+    pub(crate) fn at_work(&self) -> Rc<()> {
+        self.at_work.clone()
+    }
+
     pub fn set_edited(&mut self, edited: bool) {
         self.edited = edited;
     }

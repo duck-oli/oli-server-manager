@@ -198,3 +198,25 @@ async fn an_exe_that_is_not_the_signed_one_leaves_nothing() {
     );
     assert_eq!(names(site.dir.path()), ["app.exe"]);
 }
+
+#[tokio::test]
+async fn an_exe_longer_than_was_signed_is_not_written_to_the_disk() {
+    let site = Site::new().await;
+    let made = manifest(version("2.0.0"), NEW);
+    site.offer(&made, site.key.sign(&made).as_ref()).await;
+    let long = vec![b'x'; 4 * 1024 * 1024];
+    site.put(&format!("/download/v2.0.0/{EXE}"), &long).await;
+    let feed = site.feed();
+    let release = feed.look(&site.http, version("1.0.0")).await.unwrap();
+    let places = Places::of(&site.exe());
+    let on = |done, _| assert!(done <= NEW.len() as u64, "{done}");
+    let cancel = CancellationToken::new();
+    let fetched = feed
+        .fetch(&site.http, &release.unwrap(), &places, &on, &cancel)
+        .await;
+    assert!(
+        matches!(fetched, Err(Error::HashMismatch { .. })),
+        "{fetched:?}"
+    );
+    assert_eq!(names(site.dir.path()), ["app.exe"]);
+}

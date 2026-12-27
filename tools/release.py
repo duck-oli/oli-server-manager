@@ -69,17 +69,22 @@ def build():
         "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags),
         "CFLAGS_x86_64_pc_windows_msvc": f"/d1trimfile:{Path.home()}\\",
     }
-    # Other flags than those of everyday builds, so a folder of its own.
-    target = ROOT / "target" / "shipped"
+    # A folder nothing else is built into.
+    target = ROOT / "target" / "release-only"
     run("cargo", "build", "--release", "--locked", "--package", "mcsm-manager",
         "--target-dir", str(target), env=env)
-    exe = target / "release" / "mcsm-manager.exe"
+    return target / "release" / "mcsm-manager.exe"
+
+
+def check(exe):
+    """Looks at the very file that is signed."""
     data = exe.read_bytes().lower()
+    if b"mcsm_update_feed" in data:
+        sys.exit("this exe takes updates from anywhere: it is for trying out only")
     name = Path.home().name.lower()
     for spelled in (name.encode(), name.encode("utf-16-le")):
         if spelled in data:
             sys.exit("the exe holds the name of the user of this PC")
-    return exe
 
 
 def main():
@@ -98,6 +103,7 @@ def main():
     out = ROOT / "target" / "releases" / tag
     out.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(exe, out / EXE)
+    check(out / EXE)
     run("cargo", "run", "--quiet", "--locked", "--package", "mcsm-core", "--example",
         "sign_update", "--", "sign", str(KEY), str(out / EXE), number, str(out))
     print(f"{tag} is in {out.relative_to(ROOT)}")
