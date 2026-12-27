@@ -1100,6 +1100,29 @@ async fn nothing_else_is_done_with_a_server_whose_restore_is_unfinished() {
 }
 
 #[tokio::test]
+async fn a_world_with_a_name_of_the_apps_own_is_not_exchanged() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "server.properties", b"level-name=.mcsm-world\n");
+    write(&dir, ".mcsm-world/level.dat", b"level");
+    let backup = world.auto("a").await;
+    write(&dir, ".mcsm-world/level.dat", b"played on");
+    let before = all_in(&dir);
+
+    // Its record could not be read again, so nothing is written down or moved.
+    let refused = world
+        .backups()
+        .restore("a", Tab::Auto, &backup.id, What::World)
+        .await;
+    assert!(
+        matches!(&refused, Err(Error::BadName(name)) if name == ".mcsm-world"),
+        "{refused:?}"
+    );
+    assert_same(&all_in(&dir), &before);
+    assert!(!world.place.record("a").exists());
+}
+
+#[tokio::test]
 async fn a_world_that_is_a_link_is_refused() {
     let world = World::new();
     let dir = world.add("a");

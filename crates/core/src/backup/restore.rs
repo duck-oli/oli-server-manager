@@ -146,19 +146,51 @@ struct Rewritten {
 }
 
 impl Record {
-    /// `None` if it names anything that is not in the server folder, or is not of
+    /// What in it cannot be: a place that is not in the server folder or is the
+    /// app's own there, a file that is never written anew, or that it is not of
     /// this version of the app.
-    fn sound(self) -> Option<Record> {
-        let is_place = |path: &String| path.split('/').all(is_file_name);
-        let units = self.units.iter().all(|unit| {
-            is_place(&unit.at) && unit.comes.as_ref().is_none_or(is_place) && !is_own(&unit.at)
-        });
-        let files = self
-            .files
-            .iter()
-            .all(|file| [SERVER_FILE, PROPERTIES_FILE].contains(&file.name.as_str()));
-        let id = Uuid::parse_str(&self.id).is_ok();
-        (self.schema == SCHEMA && id && units && files).then_some(self)
+    fn unsound(&self) -> Option<&str> {
+        let is_place = |path: &str| path.split('/').all(is_file_name);
+        if self.schema != SCHEMA || Uuid::parse_str(&self.id).is_err() {
+            return Some(&self.id);
+        }
+        for unit in &self.units {
+            if !is_place(&unit.at) || is_own(&unit.at) {
+                return Some(&unit.at);
+            }
+            if let Some(comes) = unit.comes.as_ref().filter(|comes| !is_place(comes)) {
+                return Some(comes);
+            }
+        }
+        let mut names = self.files.iter().map(|file| file.name.as_str());
+        names.find(|name| ![SERVER_FILE, PROPERTIES_FILE].contains(name))
+    }
+
+    /// The record that these bytes are, as far as it is taken: by this a record
+    /// is read, and nothing else is ever written.
+    fn of(bytes: &[u8]) -> Option<Record> {
+        if bytes.len() as u64 > MAX_RECORD {
+            return None;
+        }
+        let record: Record = serde_json::from_slice(bytes).ok()?;
+        record.unsound().is_none().then_some(record)
+    }
+
+    /// As it is written, which is refused if it would not be read again: by such
+    /// a record nothing could be taken back.
+    fn to_bytes(&self, file: &Path) -> Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(self).map_err(|source| Error::Json {
+            path: file.to_path_buf(),
+            source,
+        })?;
+        match (Record::of(&bytes), self.unsound()) {
+            (Some(_), _) => Ok(bytes),
+            (None, Some(name)) => Err(Error::BadName(name.to_string())),
+            (None, None) => Err(Error::Io {
+                path: file.to_path_buf(),
+                source: ErrorKind::FileTooLarge.into(),
+            }),
+        }
     }
 }
 
@@ -177,11 +209,7 @@ fn read_record(file: &Path, id: &str) -> Result<Option<Record>> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(unfinished()),
     };
-    let record: Option<Record> = serde_json::from_slice(&bytes).ok();
-    record
-        .and_then(Record::sound)
-        .map(Some)
-        .ok_or_else(unfinished)
+    Record::of(&bytes).map(Some).ok_or_else(unfinished)
 }
 
 /// Puts the record where the next start of the app finds it, whatever happens.
@@ -190,12 +218,9 @@ fn write_record(file: &Path, record: &Record) -> Result<()> {
         path: file.to_path_buf(),
         source,
     };
+    let bytes = record.to_bytes(file)?;
     let folder = file.parent().unwrap_or(file);
     std::fs::create_dir_all(folder).map_err(io)?;
-    let bytes = serde_json::to_vec(record).map_err(|source| Error::Json {
-        path: file.to_path_buf(),
-        source,
-    })?;
     let staged = stage(file, &bytes)?;
     let written = staged.as_file().try_clone().map_err(io)?;
     persist(staged, file).map_err(io)?;
@@ -335,11 +360,16 @@ pub(super) fn restore(
         make_folder(&root.join(RESTORE_DIR))?;
         reached(Moment::Begun);
         let asked = Asked { tab, backup, what };
-        let record = prepared(this, job, &home, server, &root, &asked).and_then(|prepared| {
+        let prepared = prepared(this, job, &home, server, &root, &asked);
+        let record = prepared.and_then(|(mut record, held)| {
             reached(Moment::Unrecorded);
             job.check()?;
-            write_record(&file, &prepared.0)?;
-            Ok(prepared)
+            // Also as it is once all is moved: it is read again then as well.
+            record.done = true;
+            record.to_bytes(&file)?;
+            record.done = false;
+            write_record(&file, &record)?;
+            Ok((record, held))
         });
         let (record, held) = match record {
             Ok(prepared) => prepared,
@@ -1414,5 +1444,45 @@ fn discard(root: &Path, limit: Duration) {
             kind = error.kind(),
             "cannot remove what was unpacked of a backup"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_record_that_would_not_be_read_again_is_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.json");
+        let record = |at: &str, before: usize| Record {
+            schema: SCHEMA,
+            id: Uuid::new_v4().to_string(),
+            done: false,
+            units: vec![Unit {
+                at: at.to_string(),
+                was_there: true,
+                comes: None,
+            }],
+            files: vec![Rewritten {
+                name: PROPERTIES_FILE.to_string(),
+                before: Some(vec![255; before]),
+                after: Vec::new(),
+            }],
+        };
+        let first = |file: &Path| {
+            let read = read_record(file, "a").ok().flatten();
+            read.map(|record| record.units[0].at.clone())
+        };
+        write_record(&file, &record("world", 9)).unwrap();
+        assert_eq!(first(&file).as_deref(), Some("world"));
+
+        // What the app itself puts into a server folder is no world.
+        let refused = write_record(&file, &record(".MCSM-world", 9));
+        assert!(matches!(&refused, Err(Error::BadName(name)) if name == ".MCSM-world"));
+        // Each byte takes four as it is written: more than is read.
+        let refused = write_record(&file, &record("world", MAX_RECORD as usize / 4));
+        assert!(matches!(refused, Err(Error::Io { .. })));
+        assert_eq!(first(&file).as_deref(), Some("world"));
     }
 }
