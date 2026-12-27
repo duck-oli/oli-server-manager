@@ -2062,31 +2062,38 @@ async fn ready_event_that_cannot_be_written_does_not_stop_the_server() {
 }
 
 #[tokio::test]
-async fn the_port_is_that_of_the_run_or_of_the_next_start() {
+async fn where_a_server_listens_is_that_of_the_run_or_of_the_next_start() {
     let world = World::new().await;
     let port = free_port();
     let dir = world.add_with("a", "", port);
-    assert_eq!(world.supervisor.port("a").unwrap(), Some(port));
+    let settings = dir.join("server.properties");
+    let listening = |id: &str| world.supervisor.listening(id).unwrap();
+    let at = |ip: &str| Some(ip.parse::<std::net::IpAddr>().unwrap());
+    assert_eq!(listening("a").0, port);
 
     world.run("a").await;
-    let settings = dir.join("server.properties");
-    std::fs::write(&settings, "server-ip=127.0.0.1\nserver-port=1234\n").unwrap();
+    let started_with = listening("a");
+    std::fs::write(&settings, "server-ip=127.0.0.2\nserver-port=1234\n").unwrap();
     // What runs listens where it was told to when it started.
-    assert_eq!(world.supervisor.port("a").unwrap(), Some(port));
+    assert_eq!(listening("a"), started_with);
     world.supervisor.stop("a").await.unwrap();
 
-    for (text, expected) in [
-        ("server-port=1234", Some(1234)),
-        ("", Some(25565)),
-        ("server-port=x", Some(25565)),
-        // Windows picks one then, which no one can tell before.
-        ("server-port=0", None),
+    for (text, port, ip) in [
+        ("server-port=1234", 1234, at("0.0.0.0")),
+        ("", 25565, at("0.0.0.0")),
+        ("server-port=x\nserver-ip=", 25565, at("0.0.0.0")),
+        ("server-ip=127.0.0.2", 25565, at("127.0.0.2")),
+        ("server-ip=localhost", 25565, at("127.0.0.1")),
+        // No such address can be found.
+        ("server-ip=no.such.name.invalid", 25565, None),
+        // Windows picks a port then, which no one can tell before.
+        ("server-port=0", 0, None),
     ] {
         std::fs::write(&settings, text).unwrap();
-        assert_eq!(world.supervisor.port("a").unwrap(), expected, "{text}");
+        assert_eq!(listening("a"), (port, ip), "{text}");
     }
     assert!(matches!(
-        world.supervisor.port("none"),
+        world.supervisor.listening("none"),
         Err(Error::UnknownServer(_))
     ));
 }

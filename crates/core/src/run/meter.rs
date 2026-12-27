@@ -255,10 +255,11 @@ impl Meter {
         state.run.as_ref().map(|run| run.settings.world.clone())
     }
 
-    /// The port the process was told to listen at.
-    pub(super) fn port(&self) -> Option<u16> {
+    /// The port and the address the process was told to listen at.
+    pub(super) fn listening(&self) -> Option<(u16, Option<IpAddr>)> {
         let state = self.lock();
-        state.run.as_ref().map(|run| run.settings.port)
+        let settings = &state.run.as_ref()?.settings;
+        Some((settings.port, settings.address.map(|address| address.ip())))
     }
 
     /// The folder of the process and the `level-name` it was started with.

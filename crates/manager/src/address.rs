@@ -30,8 +30,8 @@ impl RenderOnce for CopyAddress {
         let key = (ElementId::from(self.server), "copied-address");
         let copied = window.use_keyed_state(key, cx, |_, _| Copied::default());
         let said = copied.read(cx).until.is_some();
-        let address = self.model.read(cx).address().cloned();
-        let reason = match &address {
+        let model = self.model.clone();
+        let reason = match self.model.read(cx).address() {
             Some(Err(why)) => Some(explain_no_address(*why)),
             None => Some("주소를 알아보는 중입니다"),
             Some(Ok(_)) => None,
@@ -45,8 +45,11 @@ impl RenderOnce for CopyAddress {
             .icon(IconName::Copy)
             .disabled(reason.is_some())
             .on_click(move |_, _, cx| {
-                let Some(Ok(address)) = &address else { return };
-                cx.write_to_clipboard(ClipboardItem::new_string(address.clone()));
+                // As it is known now, not as it was when the button was drawn.
+                let Some(Ok(address)) = model.read(cx).address().cloned() else {
+                    return;
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(address));
                 copied.update(cx, |copied, cx| {
                     copied.until = Some(cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(SAID).await;

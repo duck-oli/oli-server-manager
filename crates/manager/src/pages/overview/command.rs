@@ -1,24 +1,24 @@
-//! The command line below the console: sending, the commands of before, and why
-//! one cannot go.
+//! The command line below the console: the field, sending, and why a command
+//! cannot go. What is typed and sent is kept by the model, for each server.
 
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
     ParentElement as _, Styled as _, Subscription, Window,
     component::input::{MoveDown, MoveUp},
     div,
     prelude::FluentBuilder as _,
 };
-use mcsm_core::{Error, run::RunState};
+use mcsm_core::run::RunState;
 use mcsm_ui::{
     IconName, InputState, Surface, icon_button, text_input,
     tokens::{StyledText as _, color, radius, size, text},
 };
 
 use super::OverviewPage;
-use crate::{
-    messages::{explain, kind_of},
-    shell::line,
-};
+use crate::{command_line::CommandLine, shell::line};
+
+/// Said while the answer to a command takes long.
+const WAITING: &str = "서버의 답을 기다리는 중입니다";
 
 /// Whether the chosen server takes commands now.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -51,15 +51,13 @@ impl Typing {
     }
 }
 
+/// The field of one server. Another server gets a new one, so that nothing of one
+/// can be undone into the field of another.
 pub(super) struct Command {
     pub(super) input: Entity<InputState>,
     typing: Typing,
-    /// Which of the commands of before is in the field.
-    recalled: Option<usize>,
-    /// What was typed before the first of them was called back.
-    draft: String,
-    /// Why the last command was not taken.
-    refusal: Option<String>,
+    /// The revision of the server's text that the field has taken over.
+    taken: Option<u64>,
     _events: Subscription,
 }
 
@@ -70,147 +68,71 @@ impl Command {
         Command {
             input,
             typing: Typing::Off,
-            recalled: None,
-            draft: String::new(),
-            refusal: None,
+            taken: None,
             _events,
         }
     }
 
-    fn set(&self, value: &str, window: &mut Window, cx: &mut App) {
-        let value = value.to_string();
+    /// Takes over the text of the server, if it changed other than by typing.
+    pub(super) fn take_over(
+        &mut self,
+        command_line: Option<(String, u64)>,
+        window: &mut Window,
+        cx: &mut Context<OverviewPage>,
+    ) {
+        let Some((text, revision)) = command_line else {
+            return;
+        };
+        if self.taken == Some(revision) {
+            return;
+        }
+        self.taken = Some(revision);
         self.input
-            .update(cx, |input, cx| input.set_value(value, window, cx));
+            .update(cx, |input, cx| input.set_value(text, window, cx));
     }
 
-    fn value(&self, cx: &App) -> String {
-        self.input.read(cx).value().to_string()
-    }
-
-    /// For another server: nothing typed for one goes to another.
-    pub(super) fn clear(&mut self, window: &mut Window, cx: &mut App) {
-        self.set("", window, cx);
-        self.recalled = None;
-        self.draft.clear();
-        self.refusal = None;
-    }
-
-    pub(super) fn set_typing(&mut self, typing: Typing, window: &mut Window, cx: &mut App) {
+    pub(super) fn set_typing(
+        &mut self,
+        typing: Typing,
+        window: &mut Window,
+        cx: &mut Context<OverviewPage>,
+    ) {
         if typing == self.typing {
             return;
         }
         self.typing = typing;
-        // What was said of a command belongs to how the server stood then.
-        self.refusal = None;
         self.input.update(cx, |input, cx| {
             input.set_placeholder(typing.placeholder(), window, cx)
         });
     }
-
-    /// The user changed what is in the field.
-    pub(super) fn changed(&mut self) {
-        self.recalled = None;
-        self.refusal = None;
-    }
-
-    /// Puts the command before or after the one in the field there.
-    fn recall(&mut self, commands: &[String], older: bool, window: &mut Window, cx: &mut App) {
-        let Some(newest) = commands.len().checked_sub(1) else {
-            return;
-        };
-        let at = match self.recalled {
-            None if older => {
-                self.draft = self.value(cx);
-                newest
-            }
-            None => return,
-            Some(at) if older => at.saturating_sub(1),
-            Some(at) if at < newest => at + 1,
-            Some(_) => {
-                self.recalled = None;
-                let draft = std::mem::take(&mut self.draft);
-                self.set(&draft, window, cx);
-                return;
-            }
-        };
-        self.recalled = Some(at);
-        if let Some(command) = commands.get(at) {
-            self.set(command, window, cx);
-        }
-    }
-
-    /// The reason beside the field: of a refused command, or why what is there
-    /// cannot go.
-    fn said(&self, cx: &App) -> Option<String> {
-        self.refusal.clone().or_else(|| {
-            let waiting = self.typing != Typing::Yes && !self.value(cx).is_empty();
-            waiting.then(|| self.typing.placeholder().to_string())
-        })
-    }
-}
-
-/// Why a command was not taken, in words for the user.
-fn refusal(error: &Error) -> String {
-    match error {
-        Error::BadValue { .. } => {
-            "명령어에 탭이나 제어 문자를 넣을 수 없습니다. 지우고 다시 보내세요.".to_string()
-        }
-        error => {
-            let notice = explain(error);
-            format!("{} {}", notice.what, notice.fix)
-        }
-    }
 }
 
 impl OverviewPage {
-    /// Sends what is in the field, without a leading `/`.
-    pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn submit(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.server.clone() else {
             return;
         };
         if self.command.typing != Typing::Yes {
             return;
         }
-        let typed = self.command.value(cx);
-        let command = typed.strip_prefix('/').unwrap_or(&typed);
-        if command.trim().is_empty() {
-            return;
+        let sent = self
+            .model
+            .update(cx, |model, cx| model.send_command(&id, cx));
+        if sent {
+            // The answer to it comes at the end.
+            self.log.follow();
         }
-        let sent = self.model.read(cx).backend().send(&id, command);
-        self.model
-            .update(cx, |model, _| model.remember_command(&id, &typed));
-        self.command.clear(window, cx);
-        // The answer to it comes at the end.
-        self.log.follow();
-        cx.notify();
-        cx.spawn_in(window, async move |this, cx| {
-            let Err(error) = sent.await else { return };
-            // Never the command: a player's password can be in it.
-            tracing::warn!(server = %id, kind = kind_of(&error), "a command was not taken");
-            let _ = this.update_in(cx, |page, window, cx| {
-                if page.server.as_deref() != Some(&id) {
-                    return;
-                }
-                if page.command.value(cx).is_empty() {
-                    page.command.set(&typed, window, cx);
-                }
-                page.command.refusal = Some(refusal(&error));
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
-    fn recall(&mut self, older: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn recall(&mut self, older: bool, cx: &mut Context<Self>) {
         let Some(id) = self.server.clone() else {
             return;
         };
         if self.command.typing != Typing::Yes {
             return;
         }
-        let commands = self.model.read(cx).commands(&id).to_vec();
-        self.command.recall(&commands, older, window, cx);
-        cx.notify();
+        self.model
+            .update(cx, |model, cx| model.recall_command(&id, older, cx));
     }
 
     pub(super) fn command_line(
@@ -219,24 +141,37 @@ impl OverviewPage {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let command = &self.command;
+        let model = self.model.read(cx);
+        let kept = self.server.as_deref().and_then(|id| model.command_line(id));
+        let waiting = kept.is_some_and(CommandLine::is_waiting);
         let off = command.typing != Typing::Yes;
+        // Why what is there was not taken or cannot go, or that it is on its way.
+        let said = if kept.is_some_and(CommandLine::takes_long) {
+            Some(("command-waiting", WAITING.to_string(), color::DIM))
+        } else {
+            let refusal = kept.and_then(CommandLine::refusal).map(str::to_string);
+            let cannot = off && !waiting && kept.is_some_and(|kept| !kept.text().is_empty());
+            refusal
+                .or_else(|| cannot.then(|| command.typing.placeholder().to_string()))
+                .map(|why| ("command-refused", why, color::FAIL))
+        };
         let focused = command.input.focus_handle(cx).is_focused(window) && !off;
-        let said = command.said(cx);
         let field = text_input(&command.input, "서버 명령어", Surface::Card)
             .mono()
+            .read_only(waiting)
             .disabled(off);
         div()
             .flex_none()
             .flex()
             .flex_col()
-            .when_some(said, |this, said| {
+            .when_some(said, |this, (id, said, color)| {
                 this.child(
                     div()
                         .px(size::CONSOLE_PAD_X)
                         .pb(size::FIELD_ERROR_GAP)
                         .text(text::CAPTION)
-                        .text_color(color::FAIL)
-                        .child(line("command-refused", said)),
+                        .text_color(color)
+                        .child(line(id, said)),
                 )
             })
             .child(
@@ -254,20 +189,20 @@ impl OverviewPage {
                         color::MAIN
                     })
                     // Before the field takes the arrows for its cursor.
-                    .capture_action(cx.listener(|page, _: &MoveUp, window, cx| {
+                    .capture_action(cx.listener(|page, _: &MoveUp, _, cx| {
                         cx.stop_propagation();
-                        page.recall(true, window, cx);
+                        page.recall(true, cx);
                     }))
-                    .capture_action(cx.listener(|page, _: &MoveDown, window, cx| {
+                    .capture_action(cx.listener(|page, _: &MoveDown, _, cx| {
                         cx.stop_propagation();
-                        page.recall(false, window, cx);
+                        page.recall(false, cx);
                     }))
                     .child(div().flex_1().min_w_0().child(field))
                     .child(
                         icon_button("send", IconName::ArrowUp, "보내기")
                             .in_field()
-                            .disabled(off)
-                            .on_click(cx.listener(|page, _, window, cx| page.submit(window, cx))),
+                            .disabled(off || waiting)
+                            .on_click(cx.listener(|page, _, _, cx| page.submit(cx))),
                     ),
             )
     }

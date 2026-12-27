@@ -152,9 +152,12 @@ pub(super) fn inspect(server: &Server) -> Result<Inspected> {
     })
 }
 
-/// The port the server in `dir` is told to listen at when it is started next.
-pub(super) fn next_port(dir: &Path) -> Result<u16> {
-    Ok(port(&load(dir)?))
+/// Where the server in `dir` is told to listen when it is started next: the port,
+/// and the address as `AtStart` has it.
+pub(super) fn next_listening(dir: &Path) -> Result<(u16, Option<IpAddr>)> {
+    let settings = load(dir)?;
+    let ip = address(&settings).map(|address| address.ip());
+    Ok((port(&settings), ip))
 }
 
 fn port(settings: &Properties) -> u16 {

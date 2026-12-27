@@ -16,6 +16,7 @@ mod slot;
 
 use std::collections::HashMap;
 use std::io;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -33,7 +34,7 @@ use crate::store::Listed;
 use crate::{CoreCtx, Error, Result};
 
 pub(crate) use preflight::can_start_in;
-use preflight::{AtStart, Inspected, inspect, is_free, next_port};
+use preflight::{AtStart, Inspected, inspect, is_free, next_listening};
 use process::{time, warn};
 use slot::{Claim, Preparation, Shared, Slot};
 
@@ -274,26 +275,25 @@ impl Supervisor {
         self.slot(id).meter.world()
     }
 
-    /// The port a running server was told to listen at, or else the one it would be
-    /// started with now. `None` for 0, with which Windows picks one at each start.
+    /// The port and the address a running server was told to listen at, or else
+    /// those it would be started with now. With port 0 Windows picks one at each
+    /// start. The address is that of every interface if the settings name none,
+    /// and `None` if it cannot be told, as with a name that is not found.
     ///
-    /// Reads files, unless the server runs.
-    pub fn port(&self, id: &str) -> Result<Option<u16>> {
-        let port = match self.slot(id).meter.port() {
-            Some(port) => port,
-            None => {
-                let server = self.ctx.store.servers().into_iter();
-                let server = server
-                    .filter_map(|listed| match listed {
-                        Listed::Ok(server) if server.config.id == id => Some(server),
-                        _ => None,
-                    })
-                    .next()
-                    .ok_or_else(|| Error::UnknownServer(id.to_string()))?;
-                next_port(&server.dir)?
-            }
-        };
-        Ok((port != 0).then_some(port))
+    /// Reads files and may look up a name, unless the server runs.
+    pub fn listening(&self, id: &str) -> Result<(u16, Option<IpAddr>)> {
+        if let Some(listening) = self.slot(id).meter.listening() {
+            return Ok(listening);
+        }
+        let server = self.ctx.store.servers().into_iter();
+        let server = server
+            .filter_map(|listed| match listed {
+                Listed::Ok(server) if server.config.id == id => Some(server),
+                _ => None,
+            })
+            .next()
+            .ok_or_else(|| Error::UnknownServer(id.to_string()))?;
+        next_listening(&server.dir)
     }
 
     /// The ids of the servers that have a process, sorted.

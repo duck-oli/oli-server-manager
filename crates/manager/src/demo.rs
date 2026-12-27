@@ -28,7 +28,7 @@ use mcsm_core::{
     run::{ConsoleLine, Level, Orphan, RunState, StartError},
     store::{AppSettings, CloseBehavior},
 };
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::{
     backend::{Backend, FilesApi, Fut, NoAddress, ServerEntry},
@@ -100,6 +100,12 @@ struct Inner {
     address: Option<std::result::Result<String, NoAddress>>,
     /// Starts never end.
     hold_starts: bool,
+    /// The commands that wait for their answer, oldest first, once they are held.
+    held_sends: Option<Vec<(String, oneshot::Sender<Result<()>>)>>,
+    /// Holds what is asked of the address back until it says `false`.
+    held_address: Option<watch::Sender<bool>>,
+    /// Holds what is asked to watch back in the same way.
+    held_overview: Option<watch::Sender<bool>>,
 }
 
 pub struct DemoBackend {
@@ -111,6 +117,16 @@ pub struct DemoBackend {
 
 fn ready<T: Send + 'static>(value: T) -> Fut<T> {
     Box::pin(std::future::ready(value))
+}
+
+/// `value`, once `gate` says `false` if there is one.
+fn past<T: Send + 'static>(gate: Option<watch::Receiver<bool>>, value: T) -> Fut<T> {
+    Box::pin(async move {
+        if let Some(mut gate) = gate {
+            let _ = gate.wait_for(|held| !*held).await;
+        }
+        value
+    })
 }
 
 fn config(id: &str, name: &str, kind: ServerKind, color: u8) -> ServerConfig {
@@ -303,6 +319,46 @@ impl DemoBackend {
 
     pub fn set_address(&self, address: std::result::Result<String, NoAddress>) {
         self.lock().address = Some(address);
+    }
+
+    /// Commands sent from now on wait for [`DemoBackend::answer_send`].
+    pub fn hold_sends(&self) {
+        self.lock().held_sends.get_or_insert_default();
+    }
+
+    /// Answers the oldest command that waits of the server `id`.
+    pub fn answer_send(&self, id: &str, answer: Result<()>) {
+        let mut inner = self.lock();
+        let waiting = inner.held_sends.as_mut();
+        let waiting = waiting.and_then(|waiting| {
+            let at = waiting.iter().position(|(of, _)| of == id)?;
+            Some(waiting.remove(at).1)
+        });
+        if let Some(waiting) = waiting {
+            let _ = waiting.send(answer);
+        }
+    }
+
+    /// Makes `address`, asked from now on, wait for [`DemoBackend::release_address`].
+    pub fn hold_address(&self) {
+        self.lock().held_address = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_address(&self) {
+        if let Some(held) = self.lock().held_address.take() {
+            held.send_replace(false);
+        }
+    }
+
+    /// Makes `overview`, asked from now on, wait for [`DemoBackend::release_overview`].
+    pub fn hold_overview(&self) {
+        self.lock().held_overview = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_overview(&self) {
+        if let Some(held) = self.lock().held_overview.take() {
+            held.send_replace(false);
+        }
     }
 
     /// Makes every start from now on go on forever, as one that downloads.
@@ -715,7 +771,12 @@ impl Backend for DemoBackend {
         let overview = self
             .with_server_mut(id, |server| server.overview.subscribe())
             .unwrap_or_else(|| watch::channel(Overview::default()).1);
-        ready(overview)
+        let gate = self
+            .lock()
+            .held_overview
+            .as_ref()
+            .map(watch::Sender::subscribe);
+        past(gate, overview)
     }
 
     fn console(&self, id: &str) -> (Vec<ConsoleLine>, broadcast::Receiver<ConsoleLine>) {
@@ -771,6 +832,11 @@ impl Backend for DemoBackend {
         self.call(Call::Send(id.to_string(), command.to_string()));
         if let Some(error) = self.lock().send_error.take() {
             return ready(Err(error));
+        }
+        if let Some(waiting) = &mut self.lock().held_sends {
+            let (answer, answered) = oneshot::channel();
+            waiting.push((id.to_string(), answer));
+            return Box::pin(async move { answered.await.unwrap_or(Ok(())) });
         }
         // As the core writes what is typed into the console.
         self.push_line(id, Level::Input, command);
@@ -929,8 +995,13 @@ impl Backend for DemoBackend {
     }
 
     fn address(&self, _: &str) -> Fut<std::result::Result<String, NoAddress>> {
-        let address = self.lock().address.clone();
-        ready(address.unwrap_or_else(|| Ok("192.168.0.12:25565".to_string())))
+        let inner = self.lock();
+        let address = inner.address.clone();
+        let gate = inner.held_address.as_ref().map(watch::Sender::subscribe);
+        past(
+            gate,
+            address.unwrap_or_else(|| Ok("192.168.0.12:25565".to_string())),
+        )
     }
 
     fn open(&self, id: &str, place: Place) -> Fut<std::result::Result<(), OpenError>> {

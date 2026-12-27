@@ -14,7 +14,10 @@ use mcsm_core::{
 };
 use mcsm_ui::bar::format_size;
 
-use crate::{backend::NoAddress, open::OpenError};
+use crate::{
+    backend::NoAddress,
+    open::{OpenError, Place},
+};
 
 /// What happened and what to do about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -397,18 +400,31 @@ pub fn explain_broken(missing: bool) -> Notice {
     }
 }
 
-/// Something of a server's folder that could not be opened. `logs`: it was the
-/// folder of the logs.
-pub fn explain_open(e: OpenError, logs: bool) -> Notice {
+/// Why a command was not taken, in words for the user.
+pub fn explain_command(e: &Error) -> String {
     match e {
-        OpenError::Gone if logs => Notice::new(
-            "기록 폴더를 찾을 수 없습니다.",
-            "서버를 한 번 켜면 생깁니다.",
-        ),
-        OpenError::Gone => Notice::new(
-            "오류 보고서를 찾을 수 없습니다.",
-            "옮기거나 지우지 않았는지 확인하세요.",
-        ),
+        Error::BadValue { .. } => {
+            "명령어에 탭이나 제어 문자를 넣을 수 없습니다. 지우고 다시 보내세요.".to_string()
+        }
+        e => {
+            let notice = explain(e);
+            format!("{} {}", notice.what, notice.fix)
+        }
+    }
+}
+
+/// Something of a server's folder that could not be opened.
+pub fn explain_open(e: OpenError, place: &Place) -> Notice {
+    let moved = "옮기거나 지우지 않았는지 확인하세요.";
+    match e {
+        OpenError::Gone => match place {
+            Place::Logs => Notice::new(
+                "기록 폴더를 찾을 수 없습니다.",
+                "서버를 한 번 켜면 생깁니다.",
+            ),
+            Place::CrashReports => Notice::new("오류 보고서 폴더를 찾을 수 없습니다.", moved),
+            Place::CrashReport(_) => Notice::new("오류 보고서를 찾을 수 없습니다.", moved),
+        },
         OpenError::Link => Notice::new(
             "바로가기라서 열지 않았습니다.",
             "원본이 있는 폴더에서 여세요.",
@@ -430,6 +446,10 @@ pub fn explain_no_address(e: NoAddress) -> &'static str {
         NoAddress::NoNetwork => "네트워크에 연결되어 있지 않아 주소를 알 수 없습니다",
         NoAddress::RandomPort => "서버 포트가 0이라 켤 때마다 바뀌어 주소를 알 수 없습니다",
         NoAddress::Unknown => "서버 설정 파일을 읽지 못해 주소를 알 수 없습니다",
+        NoAddress::OnlyThisPc => "이 PC에서만 접속하도록 설정되어 있습니다",
+        NoAddress::NotThisPc => {
+            "서버 설정의 server-ip가 이 PC에 없는 주소입니다. 값을 비우면 접속할 수 있습니다"
+        }
     }
 }
 

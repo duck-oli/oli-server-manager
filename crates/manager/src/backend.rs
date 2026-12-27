@@ -19,7 +19,7 @@ use std::{
 };
 
 use crate::{
-    lan::lan_address,
+    lan::join_address,
     open::{self, OpenError, Place},
 };
 use mcsm_core::{
@@ -77,6 +77,10 @@ pub enum NoAddress {
     RandomPort,
     /// What says the port cannot be read.
     Unknown,
+    /// `server-ip` lets only this PC in.
+    OnlyThisPc,
+    /// `server-ip` is not an address of this PC.
+    NotThisPc,
 }
 
 /// The methods of [`ServerFiles`], each on the thread pool.
@@ -663,9 +667,9 @@ impl Backend for CoreBackend {
         blocking(
             &self.runtime,
             || Err(NoAddress::Unknown),
-            move || match supervisor.port(&id) {
-                Ok(Some(port)) => lan_address(port).ok_or(NoAddress::NoNetwork),
-                Ok(None) => Err(NoAddress::RandomPort),
+            move || match supervisor.listening(&id) {
+                Ok((0, _)) => Err(NoAddress::RandomPort),
+                Ok((port, ip)) => join_address(port, ip),
                 Err(_) => Err(NoAddress::Unknown),
             },
         )

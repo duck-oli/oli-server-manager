@@ -2,15 +2,15 @@
 //! text. Never a program from there, and nothing through a link.
 
 use std::{
-    fs::Metadata,
+    fs::{File, Metadata},
     io::ErrorKind,
-    os::windows::{ffi::OsStrExt as _, fs::MetadataExt as _},
+    os::windows::ffi::OsStrExt as _,
     path::{Path, PathBuf},
     ptr,
 };
 
+use mcsm_core::{Error, files::pin};
 use windows_sys::Win32::{
-    Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
     System::Com::{
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
     },
@@ -44,19 +44,28 @@ enum Target {
     Text(PathBuf),
 }
 
-/// Opens what `place` stands for in the server folder `dir`. Asks Windows, which
-/// can take a while.
+/// A target with the handles that keep it, and the server folder, in place.
+#[derive(Debug)]
+struct Held {
+    target: Target,
+    _pinned: Vec<File>,
+}
+
+/// Opens what `place` stands for in the server folder `dir`, a resolved path.
+/// Asks Windows, which can take a while.
 pub(crate) fn open(dir: &Path, place: &Place) -> Result<(), OpenError> {
-    match target(dir, place)? {
-        Target::Folder(path) => shell("explore", &path),
-        Target::Text(path) => shell("open", &path),
+    // Held until Windows has the request: after it only Explorer and a program for plain text come.
+    let held = target(dir, place)?;
+    match &held.target {
+        Target::Folder(path) => shell("explore", path),
+        Target::Text(path) => shell("open", path),
     }
 }
 
-fn target(dir: &Path, place: &Place) -> Result<Target, OpenError> {
-    match place {
-        Place::Logs => folder(dir.join("logs")).map(Target::Folder),
-        Place::CrashReports => folder(dir.join("crash-reports")).map(Target::Folder),
+fn target(dir: &Path, place: &Place) -> Result<Held, OpenError> {
+    let (name, report) = match place {
+        Place::Logs => ("logs", None),
+        Place::CrashReports => ("crash-reports", None),
         Place::CrashReport(report) => {
             // Only the name counts, and only one of a text file.
             let name = report.file_name().and_then(|name| name.to_str());
@@ -67,36 +76,55 @@ fn target(dir: &Path, place: &Place) -> Result<Target, OpenError> {
                     extension.is_some_and(|extension| extension.eq_ignore_ascii_case("txt"))
                 })
                 .ok_or(OpenError::NotText)?;
-            let path = folder(dir.join("crash-reports"))?.join(name);
-            if !entry(&path)?.is_file() {
+            ("crash-reports", Some(name))
+        }
+    };
+    let server = folder(dir)?;
+    let path = dir.join(name);
+    let inside = folder(&path)?;
+    let mut pinned = vec![server, inside];
+    let target = match report {
+        None => {
+            // Without a separator at its end Windows takes a program of the same
+            // name beside it, such as `logs.exe`, for what is meant.
+            let mut path = path.into_os_string();
+            path.push("\\");
+            Target::Folder(path.into())
+        }
+        Some(report) => {
+            let path = path.join(report);
+            let (file, meta) = pinned_at(&path)?;
+            if !meta.is_file() {
                 return Err(OpenError::Gone);
             }
-            Ok(Target::Text(path))
+            pinned.push(file);
+            Target::Text(path)
         }
-    }
+    };
+    Ok(Held {
+        target,
+        _pinned: pinned,
+    })
 }
 
-/// What stands at `path`, if it is not a link.
-fn entry(path: &Path) -> Result<Metadata, OpenError> {
-    let found = std::fs::symlink_metadata(path).map_err(|error| match error.kind() {
-        ErrorKind::NotFound => OpenError::Gone,
+/// Holds what stands at `path`, if no link is there or on the way.
+fn pinned_at(path: &Path) -> Result<(File, Metadata), OpenError> {
+    let file = pin(path).map_err(|error| match error {
+        Error::Link { .. } => OpenError::Link,
+        Error::Io { source, .. } if source.kind() == ErrorKind::NotFound => OpenError::Gone,
         _ => OpenError::Failed,
     })?;
-    if found.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(OpenError::Link);
-    }
-    Ok(found)
+    let meta = file.metadata().map_err(|_| OpenError::Failed)?;
+    Ok((file, meta))
 }
 
-/// The folder at `path`, with a separator at its end. Without one Windows takes
-/// a program of the same name beside it, such as `logs.exe`, for what is meant.
-fn folder(path: PathBuf) -> Result<PathBuf, OpenError> {
-    if !entry(&path)?.is_dir() {
+/// As [`pinned_at`], for a folder.
+fn folder(path: &Path) -> Result<File, OpenError> {
+    let (file, meta) = pinned_at(path)?;
+    if !meta.is_dir() {
         return Err(OpenError::Gone);
     }
-    let mut path = path.into_os_string();
-    path.push("\\");
-    Ok(path.into())
+    Ok(file)
 }
 
 fn shell(verb: &str, path: &Path) -> Result<(), OpenError> {
@@ -136,8 +164,12 @@ mod tests {
 
     use super::*;
 
-    fn folder(dir: &Path, place: &Place) -> PathBuf {
-        match target(dir, place) {
+    fn opened(dir: &Path, place: &Place) -> Result<Target, OpenError> {
+        target(dir, place).map(|held| held.target)
+    }
+
+    fn folder_of(dir: &Path, place: &Place) -> PathBuf {
+        match opened(dir, place) {
             Ok(Target::Folder(path)) => path,
             other => panic!("{other:?}"),
         }
@@ -158,20 +190,20 @@ mod tests {
     fn the_folders_of_the_server_are_opened_as_folders() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
-        assert_eq!(target(dir, &Place::Logs), Err(OpenError::Gone));
+        assert_eq!(opened(dir, &Place::Logs), Err(OpenError::Gone));
         std::fs::create_dir(dir.join("logs")).unwrap();
         // A program beside it that Windows would take for the folder's name.
         std::fs::write(dir.join("logs.exe"), "").unwrap();
-        let path = folder(dir, &Place::Logs);
+        let path = folder_of(dir, &Place::Logs);
         assert!(
             path.as_os_str().to_string_lossy().ends_with('\\'),
             "{path:?}"
         );
         assert_eq!(path, dir.join("logs"));
 
-        assert_eq!(target(dir, &Place::CrashReports), Err(OpenError::Gone));
+        assert_eq!(opened(dir, &Place::CrashReports), Err(OpenError::Gone));
         std::fs::write(dir.join("crash-reports"), "").unwrap();
-        assert_eq!(target(dir, &Place::CrashReports), Err(OpenError::Gone));
+        assert_eq!(opened(dir, &Place::CrashReports), Err(OpenError::Gone));
     }
 
     #[test]
@@ -180,7 +212,7 @@ mod tests {
         let dir = temp.path().join("server");
         let reports = dir.join("crash-reports");
         std::fs::create_dir_all(&reports).unwrap();
-        let report = |path: PathBuf| target(&dir, &Place::CrashReport(path));
+        let report = |path: PathBuf| opened(&dir, &Place::CrashReport(path));
 
         let text = reports.join("crash-1.TXT");
         std::fs::write(&text, "x").unwrap();
@@ -201,6 +233,62 @@ mod tests {
     }
 
     #[test]
+    fn a_server_folder_reached_through_a_link_is_not_opened() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let real = root.join("real").join("server");
+        std::fs::create_dir_all(real.join("logs")).unwrap();
+        std::fs::create_dir_all(real.join("crash-reports")).unwrap();
+        std::fs::write(real.join("crash-reports").join("a.txt"), "x").unwrap();
+        // `mklink` takes no `\\?\` path.
+        let plain = temp.path();
+        // The server folder is a link, or a folder above it is one.
+        junction(&plain.join("server"), &plain.join("real").join("server"));
+        junction(&plain.join("above"), &plain.join("real"));
+        for dir in [root.join("server"), root.join("above").join("server")] {
+            let report = Place::CrashReport(dir.join("crash-reports").join("a.txt"));
+            for place in [Place::Logs, Place::CrashReports, report] {
+                assert_eq!(
+                    target(&dir, &place).map(|_| ()),
+                    Err(OpenError::Link),
+                    "{dir:?} {place:?}"
+                );
+            }
+        }
+        for link in ["server", "above"] {
+            std::fs::remove_dir(plain.join(link)).unwrap();
+        }
+    }
+
+    #[test]
+    fn what_is_opened_stays_in_place_until_windows_has_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap().join("server");
+        let reports = dir.join("crash-reports");
+        std::fs::create_dir_all(&reports).unwrap();
+        let report = reports.join("a.txt");
+        std::fs::write(&report, "x").unwrap();
+        let moved = dir.with_file_name("moved");
+
+        let held = target(&dir, &Place::CrashReport(report.clone())).unwrap();
+        assert!(std::fs::remove_file(&report).is_err());
+        assert!(std::fs::rename(&report, reports.join("b.txt")).is_err());
+        assert!(std::fs::rename(&dir, &moved).is_err());
+        // It can be read, as the program for text does.
+        assert_eq!(std::fs::read_to_string(&report).unwrap(), "x");
+        drop(held);
+        std::fs::rename(&dir, &moved).unwrap();
+    }
+
+    #[test]
+    fn names_written_in_another_case_are_the_same() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(temp.path()).unwrap();
+        std::fs::create_dir(dir.join("Logs")).unwrap();
+        assert!(target(&dir, &Place::Logs).is_ok());
+    }
+
+    #[test]
     fn a_link_in_the_place_of_a_folder_is_not_followed() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("server");
@@ -210,10 +298,10 @@ mod tests {
         std::fs::write(outside.join("crash.txt"), "x").unwrap();
         junction(&dir.join("logs"), &outside);
         junction(&dir.join("crash-reports"), &outside);
-        assert_eq!(target(&dir, &Place::Logs), Err(OpenError::Link));
-        assert_eq!(target(&dir, &Place::CrashReports), Err(OpenError::Link));
+        assert_eq!(opened(&dir, &Place::Logs), Err(OpenError::Link));
+        assert_eq!(opened(&dir, &Place::CrashReports), Err(OpenError::Link));
         let report = Place::CrashReport(dir.join("crash-reports").join("crash.txt"));
-        assert_eq!(target(&dir, &report), Err(OpenError::Link));
+        assert_eq!(opened(&dir, &report), Err(OpenError::Link));
         // The links go, not what they lead to.
         for link in ["logs", "crash-reports"] {
             std::fs::remove_dir(dir.join(link)).unwrap();

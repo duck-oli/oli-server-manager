@@ -43,6 +43,7 @@ use crate::store::{folder_key, persist_if};
 use crate::{Error, Result};
 
 pub use self::guard::{Guard, LockReason};
+pub use self::handles::pin;
 pub use self::text::{MAX_TEXT_BYTES, TextEncoding, TextFile, check_syntax};
 
 /// The most entries one search looks at, so that a huge world does not hang it.

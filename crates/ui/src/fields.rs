@@ -45,6 +45,7 @@ pub struct Field {
     style: TextStyle,
     invalid: Option<SharedString>,
     disabled: bool,
+    read_only: bool,
 }
 
 fn field(
@@ -62,6 +63,7 @@ fn field(
         style: text::BODY,
         invalid: None,
         disabled: false,
+        read_only: false,
     }
 }
 
@@ -102,6 +104,13 @@ impl Field {
         self.disabled = disabled;
         self
     }
+
+    /// Looks and takes the focus as ever, but takes no change from the user. Of
+    /// a text field.
+    pub fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
 }
 
 impl RenderOnce for Field {
@@ -118,6 +127,7 @@ impl RenderOnce for Field {
             .bordered(false)
             .focus_bordered(false)
             .disabled(self.disabled)
+            .readonly(self.read_only)
             .when_some(self.icon, |this, name| {
                 this.prefix(icon(name, size::ICON, color::DIM))
             })

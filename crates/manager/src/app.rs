@@ -22,15 +22,23 @@ use mcsm_core::{
     jobs::{JobState, JobView},
     metrics::Overview,
     model::ServerConfig,
+    net_agent::NetState,
+    ping::Players,
     run::{ConsoleLine, Orphan, Problem, RunState, StartError},
     store::{AppSettings, CloseBehavior},
 };
 use mcsm_ui::{Dot, tokens::size as sizes, window_options};
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::{
+    self,
+    error::{RecvError, TryRecvError},
+};
 
 use crate::{
     backend::{Backend, NoAddress, ServerEntry},
-    messages::{Notice, explain, explain_broken, explain_open, explain_start, kind_of},
+    command_line::CommandLine,
+    messages::{
+        Notice, explain, explain_broken, explain_command, explain_open, explain_start, kind_of,
+    },
     open::Place,
     shell::Shell,
 };
@@ -41,8 +49,8 @@ const ASK_AGAIN: Duration = Duration::from_secs(60);
 const FLUSH_LIMIT: Duration = Duration::from_secs(2);
 /// As many lines of a console as the core keeps.
 const CONSOLE_LINES: usize = 5000;
-/// As many commands of each server as can be called back.
-const COMMANDS_KEPT: usize = 100;
+/// How long an answer to a command takes before the field says that it waits.
+const ANSWER_TAKES_LONG: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Page {
@@ -122,6 +130,40 @@ pub struct ServerView {
     pub state: RunState,
     pub overview: Overview,
     pub console: VecDeque<ConsoleLine>,
+}
+
+impl ServerView {
+    /// Forgets what was read of a process. The history of the hour is of the
+    /// server and stays.
+    fn forget_run_readings(&mut self) {
+        self.overview.usage = None;
+        self.overview.players = Players::default();
+        self.overview.net = NetState::Waiting;
+    }
+}
+
+/// Adds the lines that wait behind `lines`. `false` if some were lost.
+fn take_waiting(lines: &mut Vec<ConsoleLine>, new: &mut broadcast::Receiver<ConsoleLine>) -> bool {
+    loop {
+        match new.try_recv() {
+            Ok(line) => lines.push(line),
+            Err(TryRecvError::Lagged(_)) => return false,
+            Err(TryRecvError::Empty | TryRecvError::Closed) => return true,
+        }
+    }
+}
+
+/// Whether a run ended or began between `was` and `now`. States in between may
+/// have been missed.
+fn is_another_run(was: &RunState, now: &RunState) -> bool {
+    use RunState::{Crashed, Running, Starting, Stopped, Stopping};
+    let off = |state: &RunState| matches!(state, Stopped | Crashed { .. });
+    match (was, now) {
+        (Starting { since: a }, Starting { since: b })
+        | (Running { since: a }, Running { since: b }) => a != b,
+        (_, Starting { .. }) | (Stopping { .. }, Running { .. }) => true,
+        _ => off(was) != off(now),
+    }
 }
 
 pub enum Content {
@@ -263,9 +305,9 @@ pub struct AppModel {
     address: Option<(String, Result<String, NoAddress>)>,
     /// How many times it was asked for: only the latest answer counts.
     addresses_asked: u64,
-    /// What was typed into the console of each server, oldest first. Nowhere
-    /// but here, so it goes with the app.
-    commands: HashMap<String, Vec<String>>,
+    /// What is typed into the console of each server. Nowhere but here, so it
+    /// goes with the app.
+    command_lines: HashMap<String, CommandLine>,
 }
 
 impl AppModel {
@@ -310,7 +352,7 @@ impl AppModel {
                 saving: None,
                 address: None,
                 addresses_asked: 0,
-                commands: HashMap::new(),
+                command_lines: HashMap::new(),
             };
             model.start_up(cx);
             model
@@ -490,8 +532,12 @@ impl AppModel {
     }
 
     /// Reads the address of the chosen server again: Windows and the server's
-    /// settings are asked, off this thread.
+    /// settings are asked, off this thread. Until they have answered it is
+    /// unknown, so that no old one is given out.
     fn read_address(&mut self, cx: &mut Context<Self>) {
+        self.address = None;
+        self.addresses_asked += 1;
+        cx.notify();
         let Some(id) = self
             .selected()
             .filter(|item| item.view().is_some())
@@ -499,7 +545,6 @@ impl AppModel {
         else {
             return;
         };
-        self.addresses_asked += 1;
         let asked = self.addresses_asked;
         let address = self.backend.address(&id);
         cx.spawn(async move |this, cx| {
@@ -514,30 +559,72 @@ impl AppModel {
         .detach();
     }
 
-    /// The commands typed for a server since the app began, oldest first.
-    pub fn commands(&self, id: &str) -> &[String] {
-        self.commands.get(id).map_or(&[], Vec::as_slice)
+    pub(crate) fn command_line(&self, id: &str) -> Option<&CommandLine> {
+        self.command_lines.get(id)
     }
 
-    pub fn remember_command(&mut self, id: &str, typed: &str) {
-        let commands = self.commands.entry(id.to_string()).or_default();
-        if commands.last().is_none_or(|last| last != typed) {
-            commands.push(typed.to_string());
-        }
-        if commands.len() > COMMANDS_KEPT {
-            commands.remove(0);
-        }
+    fn command_line_mut(&mut self, id: &str) -> &mut CommandLine {
+        self.command_lines.entry(id.to_string()).or_default()
+    }
+
+    pub(crate) fn type_command(&mut self, id: &str, text: String, cx: &mut Context<Self>) {
+        self.command_line_mut(id).typed(text);
+        cx.notify();
+    }
+
+    pub(crate) fn recall_command(&mut self, id: &str, older: bool, cx: &mut Context<Self>) {
+        self.command_line_mut(id).recall(older);
+        cx.notify();
+    }
+
+    /// The field of a server is new.
+    pub(crate) fn stop_recall(&mut self, id: &str) {
+        self.command_line_mut(id).stop_recall();
+    }
+
+    /// Sends what is typed for a server. It stays until the answer is there, and
+    /// nothing else is sent to that server meanwhile. Whether it was sent.
+    pub(crate) fn send_command(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        let Some((command, number)) = self.command_line_mut(id).send() else {
+            return false;
+        };
+        let answer = self.backend.send(id, &command);
+        let of = id.to_string();
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            // Never the command: a player's password can be in it.
+            if let Err(error) = &answer {
+                tracing::warn!(server = %of, kind = kind_of(error), "a command was not taken");
+            }
+            let _ = this.update(cx, |model, cx| {
+                let answer = answer.map_err(|error| explain_command(&error));
+                model.command_line_mut(&of).answered(answer);
+                cx.notify();
+            });
+        })
+        .detach();
+        let of = id.to_string();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(ANSWER_TAKES_LONG).await;
+            let _ = this.update(cx, |model, cx| {
+                if model.command_line_mut(&of).still_waits(number) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+        true
     }
 
     /// Opens something of a server's folder, and says so if that does not work.
     pub fn open_place(&mut self, id: &str, place: Place, cx: &mut Context<Self>) {
-        let logs = place == Place::Logs;
-        let opened = self.backend.open(id, place);
+        let opened = self.backend.open(id, place.clone());
         cx.spawn(async move |this, cx| {
             if let Err(error) = opened.await {
                 tracing::warn!(?error, "cannot open a part of a server folder");
                 let _ = this.update(cx, |model, cx| {
-                    let notice = explain_open(error, logs);
+                    let notice = explain_open(error, &place);
                     model.fail("열지 못했습니다", vec![notice], cx);
                 });
             }
@@ -1087,21 +1174,21 @@ impl AppModel {
         let (of, backend) = (id.clone(), self.backend.clone());
         let console_watch = cx.spawn(async move |this, cx| {
             loop {
-                let (replace, lines) = match new_lines.recv().await {
+                // `None`: lines were lost, so all of them are read again.
+                let came = match new_lines.recv().await {
                     Ok(line) => {
                         let mut lines = vec![line];
-                        while let Ok(line) = new_lines.try_recv() {
-                            lines.push(line);
-                        }
-                        (false, lines)
+                        take_waiting(&mut lines, &mut new_lines).then_some(lines)
                     }
-                    Err(RecvError::Lagged(_)) => {
-                        let (lines, receiver) = backend.console(&of);
-                        new_lines = receiver;
-                        (true, lines)
-                    }
+                    Err(RecvError::Lagged(_)) => None,
                     Err(RecvError::Closed) => break,
                 };
+                let replace = came.is_none();
+                let lines = came.unwrap_or_else(|| {
+                    let (lines, receiver) = backend.console(&of);
+                    new_lines = receiver;
+                    lines
+                });
                 if this
                     .update(cx, |model, cx| model.add_lines(&of, lines, replace, cx))
                     .is_err()
@@ -1145,6 +1232,10 @@ impl AppModel {
         };
         if self.overview.as_ref().is_some_and(|(of, _)| *of == id) {
             return;
+        }
+        // What it was told of before is of then, maybe of another run.
+        if let Some(view) = self.view_of(&id) {
+            view.forget_run_readings();
         }
         let overview = self.backend.overview(&id);
         let of = id.clone();
@@ -1197,12 +1288,16 @@ impl AppModel {
         let Some(view) = self.view_of(id) else {
             return;
         };
+        let other_run = is_another_run(&view.state, &state);
         view.state = state.clone();
-        // A start reads the settings of its server, port included.
-        if matches!(state, RunState::Starting { .. } | RunState::Running { .. })
-            && self.selected.as_deref() == Some(id)
-        {
-            self.read_address(cx);
+        if other_run {
+            view.forget_run_readings();
+            self.command_line_mut(id).forget_refusal();
+            // A start reads the settings of its server, port included, and after
+            // the end they count for the next one.
+            if self.selected.as_deref() == Some(id) {
+                self.read_address(cx);
+            }
         }
         match state {
             RunState::Stopping {
@@ -1512,4 +1607,35 @@ pub fn open_main_window(model: &Entity<AppModel>, cx: &mut App) {
     })
     .detach();
     cx.activate(true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_lost_while_the_waiting_ones_are_taken_are_noticed() {
+        let line = |seq| ConsoleLine {
+            seq,
+            time: SystemTime::now(),
+            level: mcsm_core::run::Level::Info,
+            text: String::new(),
+        };
+        let seqs = |lines: &[ConsoleLine]| lines.iter().map(|line| line.seq).collect::<Vec<_>>();
+        let (sender, mut new) = broadcast::channel(2);
+
+        sender.send(line(1)).unwrap();
+        let mut lines = vec![new.try_recv().unwrap()];
+        sender.send(line(2)).unwrap();
+        assert!(take_waiting(&mut lines, &mut new));
+        assert_eq!(seqs(&lines), [1, 2]);
+
+        // A good line, and then more come than are kept.
+        sender.send(line(3)).unwrap();
+        let mut lines = vec![new.try_recv().unwrap()];
+        for seq in 4..=6 {
+            sender.send(line(seq)).unwrap();
+        }
+        assert!(!take_waiting(&mut lines, &mut new));
+    }
 }

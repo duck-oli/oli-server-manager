@@ -180,22 +180,46 @@ pub(super) fn open_plain(path: &Path) -> std::io::Result<File> {
 /// Checks that `folder` is a folder and no link. While the handle is open it
 /// cannot be renamed or removed, so it stays one.
 pub(crate) fn hold(folder: &Path) -> Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(folder)
-        .map_err(|error| failed(folder, error))?;
-    let meta = file.metadata().map_err(|error| failed(folder, error))?;
-    if is_link(&meta) {
-        return Err(Error::Link {
-            name: name_of(folder),
-        });
-    }
+    let (file, meta) = open_held(folder)?;
     if !meta.is_dir() {
         return Err(failed(folder, ErrorKind::NotADirectory.into()));
     }
     Ok(file)
+}
+
+/// Holds the file or folder at `path`, a resolved one, so that it stays there
+/// while the handle is open: no link, not reached through one, and neither
+/// renamed nor deleted meanwhile. For what is handed to another program.
+pub fn pin(path: &Path) -> Result<File> {
+    let (file, _) = open_held(path)?;
+    let read = |error| failed(path, error);
+    let there = final_path(&file).map_err(read)?;
+    let named = long_path(path).map_err(read)?;
+    // Windows takes a name in any case.
+    if !there.as_os_str().eq_ignore_ascii_case(&named) {
+        return Err(Error::Link {
+            name: name_of(path),
+        });
+    }
+    Ok(file)
+}
+
+/// Opens what is at `path`, which must be no link, so that nobody can rename or
+/// delete it until the handle is closed.
+fn open_held(path: &Path) -> Result<(File, Metadata)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|error| failed(path, error))?;
+    let meta = file.metadata().map_err(|error| failed(path, error))?;
+    if is_link(&meta) {
+        return Err(Error::Link {
+            name: name_of(path),
+        });
+    }
+    Ok((file, meta))
 }
 
 pub(crate) fn is_link(meta: &Metadata) -> bool {
