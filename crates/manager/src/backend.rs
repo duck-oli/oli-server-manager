@@ -56,6 +56,8 @@ pub type Fut<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 const CATALOG_INTERVAL: Duration = Duration::from_secs(3600);
 /// The most a `server-icon.png` may weigh. The game makes them 64×64.
 const MAX_ICON: u64 = 1024 * 1024;
+/// The most it may be wide or high.
+const MAX_ICON_SIDE: u32 = 1024;
 
 /// The fields of a server's `server.json` that the settings page changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -426,8 +428,22 @@ fn icon_of(dir: &Path) -> Option<Arc<[u8]>> {
         .take(MAX_ICON + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    let png = bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() as u64 <= MAX_ICON;
-    png.then(|| bytes.into())
+    let fits = bytes.len() as u64 <= MAX_ICON && has_small_sides(&bytes);
+    fits.then(|| bytes.into())
+}
+
+/// Whether this is a PNG that says it is no larger than an icon. Room for the size
+/// it claims is made before the picture is read, and the app ends if there is none.
+fn has_small_sides(png: &[u8]) -> bool {
+    // The mark of a PNG, then the length and the name of its first part, which
+    // begins with the width and the height.
+    let is_png = png.starts_with(b"\x89PNG\r\n\x1a\n") && png.get(12..16) == Some(b"IHDR");
+    let side = |at: usize| {
+        let bytes = png.get(at..at + 4)?.try_into().ok()?;
+        Some(u32::from_be_bytes(bytes))
+    };
+    let small = |side: Option<u32>| side.is_some_and(|side| (1..=MAX_ICON_SIDE).contains(&side));
+    is_png && small(side(16)) && small(side(20))
 }
 
 type OpenFiles = Mutex<HashMap<String, Arc<CoreFiles>>>;
@@ -1269,6 +1285,36 @@ mod tests {
             ),
             "{listed:?}"
         );
+    }
+
+    #[test]
+    fn an_icon_that_claims_to_be_huge_is_not_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        // The start of a PNG, as far as the end of its size.
+        let png = |width: u32, height: u32| {
+            let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+            bytes.extend(width.to_be_bytes());
+            bytes.extend(height.to_be_bytes());
+            bytes
+        };
+        let shown = |bytes: &[u8]| {
+            std::fs::write(dir.path().join("server-icon.png"), bytes).unwrap();
+            icon_of(dir.path()).is_some()
+        };
+        for (width, height) in [(64, 64), (1, 1), (1024, 1024)] {
+            assert!(shown(&png(width, height)), "{width} x {height}");
+        }
+        for (width, height) in [(0, 64), (64, 0), (1025, 64), (64, 1025), (1 << 31, 1 << 31)] {
+            assert!(!shown(&png(width, height)), "{width} x {height}");
+        }
+        let whole = png(64, 64);
+        for length in 0..whole.len() {
+            assert!(!shown(&whole[..length]), "cut at {length}");
+        }
+        // The size is only there if this part comes first.
+        let mut other = whole;
+        other[12..16].copy_from_slice(b"tEXt");
+        assert!(!shown(&other));
     }
 
     #[test]
