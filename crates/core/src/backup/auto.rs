@@ -292,7 +292,10 @@ impl Home {
             .filter(|list| {
                 let passed = at.checked_sub(list.all_read).map(Duration::from_millis);
                 passed.is_some_and(|passed| passed < LOOK_AGAIN)
-            });
+            })
+            // What is there goes for a backup that is put back, so this one is the
+            // only copy of it: all is read anew, and what is stored of it too.
+            .filter(|_| cause != Cause::BeforeRestore);
         let used = lists.iter().flat_map(|(_, list)| list.pieces()).collect();
         let writer = Writer::new(self.pieces_dir(), used, previous.is_none())?;
         let reader = Reader {

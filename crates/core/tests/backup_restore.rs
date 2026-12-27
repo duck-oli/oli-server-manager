@@ -484,6 +484,51 @@ async fn a_damaged_backup_changes_nothing() {
     assert_same(&all_in(&dir), &before);
 }
 
+/// The files of the pieces that the automatic backups of a server are made of.
+fn pieces_of(world: &World, id: &str) -> Vec<PathBuf> {
+    let pieces = world.home(id).dir().join("auto").join("pieces");
+    let folders = fs::read_dir(pieces).unwrap().map(|entry| entry.unwrap());
+    let files = folders.flat_map(|folder| fs::read_dir(folder.path()).unwrap());
+    files.map(|entry| entry.unwrap().path()).collect()
+}
+
+#[tokio::test]
+async fn the_backup_before_holds_the_world_whole_whatever_is_stored_of_it() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", &noise(1, 3000));
+    write(&dir, "world/region/r.0.0.mca", &noise(2, 600_000));
+    let older = world.auto("a").await;
+    let before = pieces_of(&world, "a");
+    write(&dir, "world/region/r.0.0.mca", &noise(3, 500_000));
+    world.auto("a").await;
+    let newer = all_in(&dir);
+
+    // A piece that only the newer world uses is not what its name says, as after
+    // a fault of the disk. Its length does not tell.
+    let spoiled = pieces_of(&world, "a");
+    let spoiled = spoiled.iter().find(|piece| !before.contains(piece)).unwrap();
+    let length = fs::read(spoiled).unwrap().len();
+    fs::write(spoiled, vec![0; length]).unwrap();
+
+    let backups = world.backups();
+    backups
+        .restore("a", Tab::Auto, &older.id, What::World)
+        .await
+        .unwrap();
+    let region = fs::read(dir.join("world/region/r.0.0.mca")).unwrap();
+    assert_eq!(region, noise(2, 600_000));
+
+    // The only whole copy of the newer world was the one that went.
+    let listed = world.listed("a", Tab::Auto).await;
+    assert_eq!(listed[0].cause, Cause::BeforeRestore);
+    backups
+        .restore("a", Tab::Auto, &listed[0].id, What::World)
+        .await
+        .unwrap();
+    assert_same(&all_in(&dir), &newer);
+}
+
 #[tokio::test]
 async fn a_backup_without_a_level_dat_is_not_put_back_as_a_world() {
     let world = World::new();
