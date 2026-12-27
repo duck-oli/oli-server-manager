@@ -616,6 +616,8 @@ impl Store {
         let index = state.idle(id)?;
         let Entry { id, dir } = &state.entries[index];
         self.check_left(id, dir)?;
+        // Whoever takes the restore back finds the folder by the list.
+        self.refuse_unfinished(id, dir)?;
         self.unlist(&mut state, index)
     }
 
@@ -639,6 +641,7 @@ impl Store {
     /// server, is left alone.
     pub fn trash(&self, id: &str) -> Result<()> {
         let (Entry { dir, .. }, _reservation) = Store::reserve(self, id, Use::Recycling)?;
+        self.refuse_unfinished(id, &dir)?;
         // Not under the lock: moving a large world takes a while.
         if folder_exists(&dir)? {
             // Looked at now that nothing else takes the server.
@@ -669,15 +672,31 @@ impl Store {
         id: &str,
     ) -> Result<(Server, Reservation<Arc<Store>>)> {
         let (entry, reservation) = Store::reserve(self.clone(), id, Use::Running)?;
-        if is_unfinished(&self.paths.state, id, &entry.dir) {
-            return Err(Error::RestoreUnfinished(id.to_string()));
-        }
+        self.refuse_unfinished(id, &entry.dir)?;
         Ok((read_server(entry)?, reservation))
     }
 
-    /// Keeps a server as it is while files in its folder are changed: one that is off
-    /// is not started, and none is removed.
+    /// Refuses a server whose folder is between how it was and a backup. Until that
+    /// is finished or taken back nothing else is done with it: it is not started,
+    /// backed up, changed or removed.
+    fn refuse_unfinished(&self, id: &str, dir: &Path) -> Result<()> {
+        match is_unfinished(&self.paths.state, id, dir) {
+            true => Err(Error::RestoreUnfinished(id.to_string())),
+            false => Ok(()),
+        }
+    }
+
+    /// Keeps a server as it is while files in its folder are changed or copied: one
+    /// that is off is not started, and none is removed.
     pub(crate) fn reserve_change(&self, id: &str) -> Result<Changing<'_>> {
+        let kept = self.reserve_mending(id)?;
+        self.refuse_unfinished(id, &self.dir(id).unwrap_or_default())?;
+        Ok(kept)
+    }
+
+    /// As `reserve_change`, for whoever makes whole again a folder that a backup was
+    /// being put back into.
+    pub(crate) fn reserve_mending(&self, id: &str) -> Result<Changing<'_>> {
         let mut state = self.lock();
         state.changeable(id)?;
         *state.changing.entry(id.to_string()).or_default() += 1;
@@ -1995,6 +2014,33 @@ mod tests {
         assert!(store.servers().is_empty());
         assert!(Store::open(&paths).unwrap().servers().is_empty());
         assert!(matches!(store.forget("a"), Err(Error::UnknownServer(_))));
+    }
+
+    #[test]
+    fn a_server_whose_restore_is_unfinished_is_neither_changed_nor_removed() {
+        let (tmp, paths) = sandbox();
+        let mut store = Store::open(&paths).unwrap();
+        let calls = fake_recycle_bin(&mut store, true);
+        store.add(&resolved(&tmp).join("a"), &config("a")).unwrap();
+        // A backup was being put back into its folder when the app ended.
+        let record = paths.state.join("restoring").join("a.json");
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let id = Uuid::new_v4();
+        let unfinished = format!(r#"{{"schema":1,"id":"{id}","done":false,"units":[],"files":[]}}"#);
+        std::fs::write(&record, unfinished).unwrap();
+
+        let refused = |result: Result<()>| matches!(result, Err(Error::RestoreUnfinished(id)) if id == "a");
+        assert!(refused(store.forget("a")));
+        assert!(refused(store.trash("a")));
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(refused(store.reserve_change("a").map(drop)));
+        // Only whoever makes it whole again takes it.
+        store.reserve_mending("a").unwrap();
+        assert_eq!(store.ids(), ["a"]);
+
+        std::fs::remove_file(&record).unwrap();
+        store.reserve_change("a").unwrap();
+        store.forget("a").unwrap();
     }
 
     #[test]

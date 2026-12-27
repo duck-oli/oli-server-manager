@@ -1064,6 +1064,42 @@ async fn a_restore_is_not_taken_back_through_a_link() {
 }
 
 #[tokio::test]
+async fn nothing_else_is_done_with_a_server_whose_restore_is_unfinished() {
+    let world = World::new();
+    let (dir, _, before) = broken_off(&world, "world").await;
+    let left = all_in(&dir);
+    let listed = world.listed("a", Tab::Auto).await;
+
+    let backups = world.backups();
+    let refused = |result: mcsm_core::Result<()>| {
+        assert!(
+            matches!(&result, Err(Error::RestoreUnfinished(id)) if id == "a"),
+            "{result:?}"
+        );
+    };
+    // Its worlds may not be of one time, and what is put aside may be only in
+    // the backups there are.
+    refused(backups.auto("a", Cause::Manual).await.map(drop));
+    refused(backups.manual("a", "").await.map(drop));
+    let supervisor = &world.place.supervisor;
+    refused(supervisor.change_files("a", None, |_, _| Ok(())));
+    assert_same(&all_in(&dir), &left);
+    assert_eq!(world.listed("a", Tab::Auto).await, listed);
+    assert!(world.listed("a", Tab::Manual).await.is_empty());
+
+    // It can be made whole without starting the app anew, and then all of it
+    // is possible again.
+    let recovered = backups.recover();
+    assert!(
+        matches!(recovered.as_slice(), [(id, Ok(()))] if id == "a"),
+        "{recovered:?}"
+    );
+    assert_same(&all_in(&dir), &before);
+    world.auto("a").await;
+    supervisor.change_files("a", None, |_, _| Ok(())).unwrap();
+}
+
+#[tokio::test]
 async fn a_world_that_is_a_link_is_refused() {
     let world = World::new();
     let dir = world.add("a");

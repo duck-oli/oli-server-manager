@@ -436,8 +436,8 @@ impl Backups {
     /// there is backed up before anything is changed: worlds with the automatic
     /// backups, the whole folder with the whole ones. Whatever goes wrong, the folder
     /// is then as it was, or else [`Error::RestoreUnfinished`] says that it is not:
-    /// the server is not started then until `recover`, or asking for this again, has
-    /// made it so.
+    /// the server is not started then, backed up, changed or removed until
+    /// `recover`, or asking for this again, has made it so.
     ///
     /// While the server is stopped for this, [`Self::jobs`] shows it as
     /// [`Stage::Stopping`]: that stop is none to back up after.
@@ -1095,11 +1095,16 @@ impl Backups {
     /// Gives `then` the backup folder of a server, its automatic backups as the
     /// limit of all servers weighs them and what it takes beside their pieces,
     /// all under its turn. `None` of a server that is neither counted nor touched:
-    /// its turn cannot be had at once, it has no backups, its folder is away, or
-    /// not all of its lists can be read.
+    /// its turn cannot be had at once, it has no backups, its folder is away, not
+    /// all of its lists can be read, or a backup is put back into its folder and
+    /// what was there may be only in these.
     fn counted<T>(&self, id: &str, then: impl FnOnce(&Home, Vec<Weighed>, u64) -> T) -> Option<T> {
         let desk = self.desk(id);
         let _turn = desk.turn.try_lock().ok()?;
+        let server = self.ctx.store.dir(id)?;
+        if restore::is_unfinished(&self.ctx.paths.state, id, &server) {
+            return None;
+        }
         let dir = self.ctx.plans.get(id).ok()?.backup.dir?;
         let home = self.open(id, &dir).ok()?;
         let autos = home.weigh_for_total().ok()??;

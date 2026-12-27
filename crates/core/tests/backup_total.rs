@@ -309,11 +309,11 @@ fn files_in(dir: &Path) -> usize {
 #[tokio::test]
 async fn a_server_that_is_busy_or_away_is_neither_counted_nor_touched() {
     let world = World::new();
-    for id in ["a", "busy", "away", "torn"] {
+    for id in ["a", "busy", "away", "torn", "open"] {
         world.fill(id, 3).await;
     }
     let all = world.backups.total_bytes().await;
-    let one = all / 4;
+    let one = all / 5;
     assert!(one > 3 * REGION as u64, "{all}");
 
     // Its backups are being taken to another folder.
@@ -339,7 +339,14 @@ async fn a_server_that_is_busy_or_away_is_neither_counted_nor_touched() {
     let torn = world.backups_of("torn").join("auto/lists/torn.json");
     fs::write(&torn, "{").unwrap();
 
-    // All four are over this, but what can be counted is not.
+    // A backup was being put back into its folder when the app ended: what was
+    // there may be only in its backups.
+    let record = world.paths.state.join("restoring/open.json");
+    fs::create_dir_all(record.parent().unwrap()).unwrap();
+    let unfinished = r#"{"schema":1,"id":"8e5a4b0e-3f0b-4c57-9d0c-6a1f5a1f0c11","done":false,"units":[],"files":[]}"#;
+    fs::write(&record, unfinished).unwrap();
+
+    // All five are over this, but what can be counted is not.
     let limit = u32::try_from(one + one / 2).unwrap();
     assert_eq!(world.backups.total_deletes(limit).await.unwrap(), 0);
     world.limit(Some(limit));
@@ -356,9 +363,10 @@ async fn a_server_that_is_busy_or_away_is_neither_counted_nor_touched() {
     moving.await.unwrap().unwrap();
     fs::rename(&aside, &away).unwrap();
     fs::remove_file(&torn).unwrap();
-    assert_eq!(world.count(&["busy", "away", "torn"]).await, 9);
+    fs::remove_file(&record).unwrap();
+    assert_eq!(world.count(&["busy", "away", "torn", "open"]).await, 12);
     // Now they are counted, and theirs go as well.
-    assert_eq!(world.backups.total_deletes(0).await.unwrap(), 6);
+    assert_eq!(world.backups.total_deletes(0).await.unwrap(), 8);
 }
 
 #[tokio::test]

@@ -453,7 +453,7 @@ fn recover_one(this: &Backups, id: &str) -> Result<Recovered> {
             }
             Standing::Open(record) => {
                 // Neither started nor removed while its folder is put together.
-                let kept = this.ctx.store.reserve_change(id)?;
+                let kept = this.ctx.store.reserve_mending(id)?;
                 if kept.running {
                     return Err(Error::AlreadyRunning(id.to_string()));
                 }
@@ -487,7 +487,7 @@ fn stopped<'a>(this: &'a Backups, job: &Job, id: &str) -> Result<Changing<'a>> {
             // Nothing can be typed to it.
             RunState::Left { .. } | RunState::Unknown => break,
             RunState::Stopped | RunState::Crashed { .. } => {
-                let kept = this.ctx.store.reserve_change(id)?;
+                let kept = this.ctx.store.reserve_mending(id)?;
                 // Otherwise it is about to be started.
                 if !kept.running {
                     return Ok(kept);
