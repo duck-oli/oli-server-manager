@@ -15,6 +15,9 @@ use crate::ping::Players;
 const STEPS: usize = 60;
 /// Length of one step of the history.
 pub const STEP: Duration = Duration::from_secs(10);
+/// How much longer a time can seem than the PC was awake in it without a sleep:
+/// the two are counted by different clocks, and a sleep is longer.
+const CLOCKS_APART: Duration = Duration::from_secs(1);
 /// How many marks are kept at most.
 const MAX_MARKS: usize = 200;
 
@@ -253,11 +256,14 @@ impl History {
     /// Whether the step before that of `now` is over without a reading only because
     /// the next one has not come yet: the last was before that step, and is no
     /// longer ago than one interval of reading and one step. The interval is the
-    /// time the last one covers, and none is longer than a step.
-    pub(crate) fn awaits_reading(&self, now: Instant) -> bool {
+    /// time the last one covers, and none is longer than a step. And the PC has not
+    /// slept since: it was `awake` for all of the time since the last reading.
+    pub(crate) fn awaits_reading(&self, now: Instant, awake: Duration) -> bool {
         self.read.is_some_and(|(at, over)| {
+            let since = now.saturating_duration_since(at);
             self.number(at) + 1 < self.number(now)
-                && now.saturating_duration_since(at) <= over.min(STEP) + STEP
+                && since <= over.min(STEP) + STEP
+                && since <= awake + CLOCKS_APART
         })
     }
 
