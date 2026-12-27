@@ -25,8 +25,8 @@ pub use app::{
     Stuck, on_close, open_main_window,
 };
 pub use backend::{
-    Backend, CoreBackend, FilesApi, Fut, NoAddress, ParentFolder, Removed, ServerChanges,
-    ServerEntry,
+    Backend, BrokenWhy, CoreBackend, FilesApi, Fut, NoAddress, ParentFolder, Removed,
+    ServerChanges, ServerEntry,
 };
 pub use lan::lan_address;
 pub use messages::{

@@ -34,6 +34,10 @@ pub enum Error {
     /// No listed server has this id.
     #[error("no server with id {0}")]
     UnknownServer(String),
+    /// The folder of a listed server holds another one by now: its `server.json` has
+    /// another id. Nothing is done there for the listed one.
+    #[error("another server is in {0}")]
+    OtherServer(PathBuf),
     /// A server with this id or folder is in the list already.
     #[error("already in the server list: {0}")]
     AlreadyListed(String),

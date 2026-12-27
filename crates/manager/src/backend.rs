@@ -88,13 +88,23 @@ pub enum ServerEntry {
         /// The `server-icon.png` of the folder, if it has one.
         icon: Option<Arc<[u8]>>,
     },
-    /// The folder is listed but its `server.json` cannot be read.
+    /// The folder is listed but the server cannot be read from it.
     Broken {
         id: String,
         dir: PathBuf,
-        /// The folder itself is not there.
-        missing: bool,
+        why: BrokenWhy,
     },
+}
+
+/// Why a listed server cannot be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokenWhy {
+    /// The folder itself is not there.
+    Missing,
+    /// Its `server.json` cannot be read.
+    Unreadable,
+    /// The folder holds another server than the listed one.
+    OtherServer,
 }
 
 /// Why there is no address to give to friends.
@@ -312,17 +322,6 @@ fn task<T: Send + 'static, E: From<Error> + Send + 'static>(
     Box::pin(async move { task.await.unwrap_or_else(|_| Err(broke_off().into())) })
 }
 
-fn server(store: &Store, id: &str) -> Result<Server> {
-    store
-        .servers()
-        .into_iter()
-        .find_map(|listed| match listed {
-            Listed::Ok(server) if server.config.id == id => Some(server),
-            _ => None,
-        })
-        .ok_or_else(|| Error::UnknownServer(id.to_string()))
-}
-
 /// Whether a file can be made in the folder that `dir` is or would be made in,
 /// and whether OneDrive has a hand in it. Leaves nothing behind. Both the path
 /// as written and where it leads are looked at.
@@ -502,7 +501,9 @@ impl CoreBackend {
         work: impl FnOnce(&Path) -> Result<T> + Send + 'static,
     ) -> Fut<Result<T>> {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
-        result(&self.runtime, move || work(&server(&store, &id)?.dir))
+        result(&self.runtime, move || {
+            store.with_server(&id, |server| work(&server.dir))
+        })
     }
 }
 
@@ -518,8 +519,12 @@ impl Backend for CoreBackend {
                         icon: icon_of(&server.dir),
                         server,
                     },
-                    Listed::Broken { id, dir, .. } => ServerEntry::Broken {
-                        missing: !dir.is_dir(),
+                    Listed::Broken { id, dir, other, .. } => ServerEntry::Broken {
+                        why: match other {
+                            true => BrokenWhy::OtherServer,
+                            false if dir.is_dir() => BrokenWhy::Unreadable,
+                            false => BrokenWhy::Missing,
+                        },
                         id,
                         dir,
                     },
@@ -730,8 +735,10 @@ impl Backend for CoreBackend {
     fn config_files(&self, id: &str) -> Fut<Vec<ConfigFile>> {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
         blocking(&self.runtime, Vec::new, move || {
-            server(&store, &id)
-                .map(|server| config::discover(&server.dir, server.config.kind))
+            store
+                .with_server(&id, |server| {
+                    Ok(config::discover(&server.dir, server.config.kind))
+                })
                 .unwrap_or_default()
         })
     }
@@ -936,25 +943,26 @@ impl CoreFiles {
             // Before the list is looked at, so that a change after this counts
             // the next time.
             let anew = anew.load(Ordering::SeqCst);
-            let server = server(&store, &id)?;
-            let now = OpenedFor {
-                anew,
-                dir: server.dir.clone(),
-                launch: server.config.launch.clone(),
-                running: supervisor.in_use(&server),
-                world: supervisor.world(&id),
-            };
-            let mut open = open.lock().unwrap_or_else(PoisonError::into_inner);
-            let stale = open.as_ref().is_none_or(|(before, _)| *before != now);
-            if stale {
-                let mut files = ServerFiles::open(&server, now.running);
-                if let Some(world) = &now.world {
-                    files = files.with_world(world);
+            store.with_server(&id, |server| {
+                let now = OpenedFor {
+                    anew,
+                    dir: server.dir.clone(),
+                    launch: server.config.launch.clone(),
+                    running: supervisor.in_use(server),
+                    world: supervisor.world(&id),
+                };
+                let mut open = open.lock().unwrap_or_else(PoisonError::into_inner);
+                let stale = open.as_ref().is_none_or(|(before, _)| *before != now);
+                if stale {
+                    let mut files = ServerFiles::open(server, now.running);
+                    if let Some(world) = &now.world {
+                        files = files.with_world(world);
+                    }
+                    *open = Some((now, files));
                 }
-                *open = Some((now, files));
-            }
-            let (_, files) = open.as_ref().expect("opened just now");
-            work(files)
+                let (_, files) = open.as_ref().expect("opened just now");
+                work(files)
+            })
         })
     }
 }
@@ -1052,14 +1060,26 @@ mod tests {
         std::fs::write(dir.join("server.json"), "no").unwrap();
         let listed = gpui_kit::block_on(backend.servers());
         assert!(
-            matches!(&listed[..], [ServerEntry::Broken { missing: false, .. }]),
+            matches!(
+                &listed[..],
+                [ServerEntry::Broken {
+                    why: BrokenWhy::Unreadable,
+                    ..
+                }]
+            ),
             "{listed:?}"
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
         let listed = gpui_kit::block_on(backend.servers());
         assert!(
-            matches!(&listed[..], [ServerEntry::Broken { missing: true, .. }]),
+            matches!(
+                &listed[..],
+                [ServerEntry::Broken {
+                    why: BrokenWhy::Missing,
+                    ..
+                }]
+            ),
             "{listed:?}"
         );
     }

@@ -17,7 +17,8 @@ use mcsm_ui::{
 use super::{SettingsPage, run::note};
 use crate::{
     app::{AppModel, Page},
-    messages::{Notice, explain, kind_of},
+    backend::BrokenWhy,
+    messages::{Notice, explain, explain_broken, kind_of},
     open::Place,
     pages::object,
     shell::line,
@@ -28,12 +29,12 @@ const LEFT: &str = "구동기 밖에서 켜져 있어, 서버가 꺼진 뒤에 �
 const CHECKING: &str = "서버가 켜져 있는지 확인하고 있습니다";
 const KEPT: &str = "파일은 그대로 남습니다. 서버 추가에서 이 폴더를 고르면 다시 넣을 수 있습니다";
 
-/// Whether the core left the folder of `id` alone because of its
+/// Whether the core left the folder alone because of its
 /// `server.json`: it cannot be read, or says it is of another server.
-fn unread(error: &Error, id: &str) -> bool {
+fn unread(error: &Error) -> bool {
     match error {
         Error::Io { path, .. } | Error::Json { path, .. } => path.ends_with("server.json"),
-        Error::UnknownServer(other) => other != id,
+        Error::OtherServer(_) => true,
         _ => false,
     }
 }
@@ -74,13 +75,15 @@ fn ask_forget(
     dialog(format!("'{name}'{} 목록에서 뺄까요?", object(name)))
         .text(format!("{}\n{KEPT}", dir.display()))
         .action("목록에서 빼기", BtnStyle::Secondary, move |_, cx| {
-            forget(&model, id.clone(), cx);
+            forget(&model, id.clone(), None, cx);
             true
         })
         .open(window, cx);
 }
 
-fn forget(model: &Entity<AppModel>, id: String, cx: &mut App) {
+/// Takes the server off the list, and then looks into the folder `anew`, if any, on
+/// the page for adding a server.
+fn forget(model: &Entity<AppModel>, id: String, anew: Option<PathBuf>, cx: &mut App) {
     let read = model.read(cx);
     // It can have been started since the question came up.
     if held(read, &id).is_some() {
@@ -91,7 +94,16 @@ fn forget(model: &Entity<AppModel>, id: String, cx: &mut App) {
     cx.spawn(async move |cx| {
         let done = done.await;
         cx.update(|cx| match done {
-            Ok(()) => gone(&model, &id, cx),
+            Ok(()) => {
+                gone(&model, &id, cx);
+                if let Some(dir) = anew {
+                    model.update(cx, |model, cx| {
+                        model.open(Page::AddServer, cx);
+                        let form = model.add_form().clone();
+                        form.update(cx, |form, cx| form.choose_folder(dir, cx));
+                    });
+                }
+            }
             Err(error) => {
                 tracing::warn!(kind = kind_of(&error), "cannot take a server off the list");
                 model.update(cx, |model, cx| {
@@ -108,8 +120,11 @@ pub fn broken_buttons(
     model: &Entity<AppModel>,
     id: &str,
     name: &str,
+    said: &Notice,
     cx: &App,
 ) -> impl IntoElement + use<> {
+    let other = *said == explain_broken(BrokenWhy::OtherServer);
+    let (anew, listed) = (model.clone(), id.to_string());
     let why = held(model.read(cx), id);
     let (open, of) = (model.clone(), id.to_string());
     let (forgot, id, name) = (model.clone(), id.to_string(), name.to_string());
@@ -138,6 +153,24 @@ pub fn broken_buttons(
                     ask_forget(forgot.clone(), id.clone(), &name, &dir, window, cx);
                 }),
         )
+        // Nothing is lost by it: the folder of the listed server is elsewhere.
+        .when(other, |this| {
+            this.child(
+                button(
+                    "broken-anew",
+                    "목록에서 빼고 새로 추가",
+                    BtnStyle::Secondary,
+                )
+                .disabled(why.is_some())
+                .when_some(why, |button, why| button.reason(why))
+                .on_click(move |_, _, cx| {
+                    let read = anew.read(cx);
+                    let item = read.servers().iter().find(|item| item.id == listed);
+                    let dir = item.map(|item| item.dir.clone());
+                    forget(&anew, listed.clone(), dir, cx);
+                }),
+            )
+        })
 }
 
 impl SettingsPage {
@@ -187,7 +220,7 @@ impl SettingsPage {
             let done = done.await;
             let _ = page.update(cx, |page, cx| match done {
                 Ok(()) => gone(&page.model, &id, cx),
-                Err(error) if unread(&error, &id) => page.not_trashed(&id, &error, cx),
+                Err(error) if unread(&error) => page.not_trashed(&id, &error, cx),
                 Err(error) => page.trash_failed(&id, error, cx),
             });
         })
@@ -201,9 +234,12 @@ impl SettingsPage {
         );
         self.model.update(cx, |model, cx| {
             let title = format!("{} 휴지통에 넣지 않았습니다", model.quoted(id));
-            let notice = Notice {
-                what: "server.json을 읽을 수 없습니다.".into(),
-                fix: "탐색기에서 폴더를 확인해 주세요.".into(),
+            let notice = match error {
+                Error::OtherServer(_) => explain(error),
+                _ => Notice {
+                    what: "server.json을 읽을 수 없습니다.".into(),
+                    fix: "탐색기에서 폴더를 확인해 주세요.".into(),
+                },
             };
             model.fail(&title, vec![notice], cx);
             // The list shows what became of it.

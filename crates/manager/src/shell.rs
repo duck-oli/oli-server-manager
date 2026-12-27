@@ -736,7 +736,7 @@ impl Shell {
             );
         }
         if let Some((id, name, notice)) = broken {
-            let buttons = settings::broken_buttons(&self.model, &id, &name, cx);
+            let buttons = settings::broken_buttons(&self.model, &id, &name, &notice, cx);
             return main
                 .child(self.header(name.into(), cx))
                 .children(self.left_note(cx))

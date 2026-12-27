@@ -19,7 +19,7 @@ use mcsm_core::{
     run::RunState,
 };
 use mcsm_manager::{
-    AppModel, Desktop, Notification, Page, Place,
+    AppModel, BrokenWhy, Desktop, Notification, Page, Place,
     demo::{Call, DemoBackend, FileCall},
     open_main_window,
 };
@@ -1863,7 +1863,7 @@ fn a_yes_to_deleting_for_good_is_not_used_on_another_file(cx: &mut TestAppContex
 #[gpui_kit::test]
 fn nothing_is_read_behind_the_card_of_a_server_that_cannot_be_read(cx: &mut TestAppContext) {
     let run = files(cx);
-    run.backend.break_server("lab", false);
+    run.backend.break_server("lab", BrokenWhy::Unreadable);
     run.model.update(cx, |model, cx| model.reload(cx));
     cx.run_until_parked();
     run.click(cx, "모드 실험실, 열 수 없음");
@@ -1874,7 +1874,7 @@ fn nothing_is_read_behind_the_card_of_a_server_that_cannot_be_read(cx: &mut Test
     assert_eq!(run.lists(), read + 1);
 
     // One that runs and can no longer be read has a card too.
-    run.backend.break_server(OAK, false);
+    run.backend.break_server(OAK, BrokenWhy::Unreadable);
     run.model.update(cx, |model, cx| model.reload(cx));
     cx.run_until_parked();
     let read = run.lists();
@@ -2048,7 +2048,7 @@ fn queued_search_does_not_call_the_backend_behind_the_unreadable_server_card(
     let run = files(cx);
     run.click(cx, "이름으로 찾기");
     run.type_text(cx, "paper");
-    run.backend.break_server(OAK, false);
+    run.backend.break_server(OAK, BrokenWhy::Unreadable);
     run.model.update(cx, |model, cx| model.reload(cx));
     cx.run_until_parked();
     assert!(!run.has(cx, "찾기 닫기"));

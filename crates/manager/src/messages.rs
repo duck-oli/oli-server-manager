@@ -15,7 +15,7 @@ use mcsm_core::{
 use mcsm_ui::bar::format_size;
 
 use crate::{
-    backend::NoAddress,
+    backend::{BrokenWhy, NoAddress},
     open::{OpenError, Place},
     pages::subject,
 };
@@ -105,6 +105,7 @@ pub fn explain(e: &Error) -> Notice {
             format!("{key} 값을 바꿀 수 없습니다."),
             "다른 값을 넣어 주세요.",
         ),
+        Error::OtherServer(_) => explain_broken(BrokenWhy::OtherServer),
         Error::UnknownServer(_) => n(
             "서버를 목록에서 찾을 수 없습니다.",
             "구동기를 다시 열어 목록을 확인하세요.",
@@ -395,17 +396,20 @@ pub fn explain_warning(w: &InstallWarning) -> Notice {
 }
 
 /// A listed server that cannot be read: `missing` if its folder is not there.
-pub fn explain_broken(missing: bool) -> Notice {
-    if missing {
-        Notice::new(
+pub fn explain_broken(why: BrokenWhy) -> Notice {
+    match why {
+        BrokenWhy::Missing => Notice::new(
             "서버 폴더를 찾을 수 없습니다.",
             "폴더를 원래 자리에 되돌려 놓거나 드라이브를 연결하세요.",
-        )
-    } else {
-        Notice::new(
+        ),
+        BrokenWhy::Unreadable => Notice::new(
             "서버 정보 파일(server.json)을 읽을 수 없습니다.",
             "서버 폴더 안의 server.json 파일을 확인하세요.",
-        )
+        ),
+        BrokenWhy::OtherServer => Notice::new(
+            "이 폴더에 다른 서버가 있습니다.",
+            "원래 폴더를 되돌려 놓거나, 목록에서 빼고 이 폴더를 새로 추가하세요.",
+        ),
     }
 }
 
@@ -524,6 +528,7 @@ pub fn kind_of(e: &Error) -> &'static str {
         Error::ChangedOnDisk(_) => "changed on disk",
         Error::Parse { .. } => "parse",
         Error::BadValue { .. } => "bad value",
+        Error::OtherServer(_) => "other server",
         Error::UnknownServer(_) => "unknown server",
         Error::AlreadyListed(_) => "already listed",
         Error::Nested { .. } => "nested folders",

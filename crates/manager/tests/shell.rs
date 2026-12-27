@@ -26,7 +26,7 @@ use mcsm_core::{
     store::{AppSettings, CloseBehavior},
 };
 use mcsm_manager::{
-    AppModel, Backend as _, CloseAction, Desktop, Notification, Page, Question,
+    AppModel, Backend as _, BrokenWhy, CloseAction, Desktop, Notification, Page, Question,
     demo::{Call, DemoBackend},
     explain, explain_broken, explain_problem, explain_start, explain_warning, on_close,
     open_main_window,
@@ -354,6 +354,7 @@ fn every_error() -> Vec<Error> {
             reason: "it is no number",
         },
         Error::UnknownServer(name()),
+        Error::OtherServer(path()),
         Error::AlreadyListed(name()),
         Error::Nested {
             dir: path(),
@@ -488,7 +489,14 @@ fn every_error_has_what_and_fix() {
     );
     notices.extend(explain_start(&StartError::Problems(every_problem())));
     notices.extend(explain_start(&StartError::Other(Error::Offline)));
-    notices.extend([true, false].map(explain_broken));
+    notices.extend(
+        [
+            BrokenWhy::Missing,
+            BrokenWhy::Unreadable,
+            BrokenWhy::OtherServer,
+        ]
+        .map(explain_broken),
+    );
     for notice in notices {
         let both = format!("{} {}", notice.what, notice.fix);
         assert!(notice.what.ends_with('.'), "{both}");
@@ -1104,7 +1112,7 @@ fn nothing_is_done_to_a_server_that_is_not_known_yet(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_broken_server_is_shown_with_its_reason(cx: &mut TestAppContext) {
     let backend = three();
-    backend.break_server(LAB, true);
+    backend.break_server(LAB, BrokenWhy::Missing);
     let run = launch(cx, backend);
     assert!(run.has(cx, "모드 실험실, 열 수 없음"));
     assert!(run.has(cx, "참나무 마을, 꺼짐"), "the others are there");
@@ -1119,7 +1127,7 @@ fn a_running_server_that_can_no_longer_be_read_is_still_stopped(cx: &mut TestApp
     let run = launch(cx, three());
     run.set_state(cx, OAK, running());
     run.close(cx);
-    run.backend.break_server(OAK, false);
+    run.backend.break_server(OAK, BrokenWhy::Unreadable);
     cx.update(|cx| run.model.update(cx, |model, cx| model.show_window(cx)));
     cx.run_until_parked();
     assert!(run.has(cx, "참나무 마을, 켜짐"), "it still runs");
@@ -1601,9 +1609,9 @@ fn a_server_chosen_before_it_is_listed_stays_chosen(cx: &mut TestAppContext) {
 fn a_running_server_that_cannot_be_read_says_why(cx: &mut TestAppContext) {
     let run = launch(cx, three());
     run.set_state(cx, OAK, running());
-    run.backend.break_server(OAK, false);
+    run.backend.break_server(OAK, BrokenWhy::Unreadable);
     update(&run, cx, |model, cx| model.reload(cx));
-    let why = explain_broken(false);
+    let why = explain_broken(BrokenWhy::Unreadable);
     assert!(run.has(cx, "참나무 마을, 켜짐"));
     assert!(run.shows(cx, &why.what), "{:?}", run.names(cx));
     assert!(run.has(cx, "끄기"));
@@ -1615,6 +1623,24 @@ fn a_running_server_that_cannot_be_read_says_why(cx: &mut TestAppContext) {
     assert!(run.shows(cx, &why.what));
     assert!(!run.has(cx, "켜기"));
     assert!(!run.has(cx, "끄기"));
+}
+
+#[gpui_kit::test]
+fn a_folder_with_another_server_can_be_added_anew(cx: &mut TestAppContext) {
+    let backend = three();
+    backend.break_server(OAK, BrokenWhy::OtherServer);
+    let run = launch(cx, backend);
+    assert!(run.shows(cx, "이 폴더에 다른 서버가 있습니다"));
+    assert!(!run.has(cx, "켜기"));
+    assert!(run.has(cx, "목록에서 빼기"));
+    let dir = cx.read(|cx| run.model.read(cx).servers()[0].dir.clone());
+
+    run.click(cx, "목록에서 빼고 새로 추가");
+
+    let calls = run.calls();
+    assert!(calls.contains(&Call::Forget(OAK.into())), "{calls:?}");
+    assert!(calls.contains(&Call::InspectFolder(dir)), "{calls:?}");
+    cx.read(|cx| assert_eq!(run.model.read(cx).page(), Page::AddServer));
 }
 
 #[gpui_kit::test]

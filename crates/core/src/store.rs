@@ -39,12 +39,15 @@ const SETTINGS_READY: &str = "settings_ready";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Listed {
     Ok(Server),
-    /// The folder is listed but its `server.json` cannot be read. The id
-    /// works with `forget`; `trash` takes only a folder that is gone by then.
+    /// The folder is listed but its `server.json` cannot be read, or is that of
+    /// another server. The id works with `forget`; `trash` takes only a folder that
+    /// is gone by then.
     Broken {
         id: String,
         dir: PathBuf,
         reason: String,
+        /// There is another server.
+        other: bool,
     },
 }
 
@@ -453,8 +456,9 @@ impl Store {
     pub fn update(&self, config: &ServerConfig) -> Result<()> {
         let state = self.lock();
         let index = state.changeable(&config.id)?;
-        let file = state.entries[index].dir.join(SERVER_FILE);
-        edit_server_json(&file, true, |written| {
+        let (_held, dir) = hold_dir(&state.entries[index].dir)?;
+        let file = dir.join(SERVER_FILE);
+        edit_server_json(&file, &config.id, true, |written| {
             let ready = config.settings_ready || is_ready(written);
             let new: Map<String, Value> = serde_json::to_value(config)
                 .and_then(serde_json::from_value)
@@ -474,8 +478,9 @@ impl Store {
     pub fn change(&self, id: &str, change: impl Fn(&mut ServerConfig)) -> Result<()> {
         let state = self.lock();
         let index = state.changeable(id)?;
-        let file = state.entries[index].dir.join(SERVER_FILE);
-        edit_server_json(&file, false, |written| {
+        let (_held, dir) = hold_dir(&state.entries[index].dir)?;
+        let file = dir.join(SERVER_FILE);
+        edit_server_json(&file, id, false, |written| {
             let bad = |source| Error::Json {
                 path: file.clone(),
                 source,
@@ -505,8 +510,9 @@ impl Store {
     pub(crate) fn mark_settings_ready(&self, id: &str) -> Result<()> {
         let state = self.lock();
         let index = state.changeable(id)?;
-        let file = state.entries[index].dir.join(SERVER_FILE);
-        edit_server_json(&file, false, |written| {
+        let (_held, dir) = hold_dir(&state.entries[index].dir)?;
+        let file = dir.join(SERVER_FILE);
+        edit_server_json(&file, id, false, |written| {
             if is_ready(written) {
                 return Ok(false);
             }
@@ -551,7 +557,7 @@ impl Store {
             let config: ServerConfig =
                 read_json(&file)?.ok_or_else(|| io_error(&file)(ErrorKind::NotFound.into()))?;
             if config.id != id {
-                return Err(Error::UnknownServer(config.id));
+                return Err(Error::OtherServer(dir));
             }
             (self.recycle)(&dir).map_err(|reason| Error::Trash { path: dir, reason })?;
         }
@@ -572,6 +578,27 @@ impl Store {
     ) -> Result<(Server, Reservation<Arc<Store>>)> {
         let (entry, reservation) = Store::reserve(self.clone(), id, Use::Running)?;
         Ok((read_server(entry)?, reservation))
+    }
+
+    /// Holds the folder of a server that is about to be started, after checking once
+    /// more that it is the one of this server.
+    pub(crate) fn hold(&self, server: &Server) -> Result<File> {
+        let (held, dir) = hold_dir(&server.dir)?;
+        let id = server.config.id.clone();
+        read_server(Entry { id, dir })?;
+        Ok(held)
+    }
+
+    /// Runs `work` on a listed server as its folder is now. The folder stays where it
+    /// is meanwhile, and if it holds another server nothing is run. All that is read
+    /// or written in a listed server's folder goes through here.
+    pub fn with_server<T>(&self, id: &str, work: impl FnOnce(&Server) -> Result<T>) -> Result<T> {
+        let dir = self
+            .dir(id)
+            .ok_or_else(|| Error::UnknownServer(id.to_string()))?;
+        let (_held, dir) = hold_dir(&dir)?;
+        let id = id.to_string();
+        work(&read_server(Entry { id, dir })?)
     }
 
     fn reserve<S: Deref<Target = Store>>(
@@ -899,10 +926,12 @@ fn is_ready(server_file: &Map<String, Value>) -> bool {
     server_file.get(SETTINGS_READY) == Some(&Value::Bool(true))
 }
 
-/// Reapplies an edit if another program changes `server.json` while saving.
-/// An edit returning `false` needs no write.
+/// Edits the `server.json` of the server `id`, and no other's. Reapplies the edit if
+/// another program changes the file while saving. An edit returning `false` needs no
+/// write.
 fn edit_server_json(
     path: &Path,
+    id: &str,
     repair: bool,
     mut edit: impl FnMut(&mut Map<String, Value>) -> Result<bool>,
 ) -> Result<()> {
@@ -914,6 +943,12 @@ fn edit_server_json(
             Some(Err(error)) => return Err(error),
             None => return Err(io_error(path)(ErrorKind::NotFound.into())),
         };
+        // Each time: another server's can have taken its place since the last look.
+        match written.get("id") {
+            Some(Value::String(found)) if found == id => {}
+            None if repair => {}
+            _ => return Err(Error::OtherServer(folder_of(path))),
+        }
         if !edit(&mut written)? {
             return Ok(());
         }
@@ -1066,6 +1101,7 @@ fn load(entry: Entry) -> Listed {
         Err(error) => Listed::Broken {
             id,
             dir,
+            other: matches!(error, Error::OtherServer(_)),
             reason: error.to_string(),
         },
     }
@@ -1094,17 +1130,29 @@ fn hold_server(dir: &Path, id: &str) -> Result<File> {
         .and_then(|bytes| parse_json(&file, &bytes).ok())
         .ok_or_else(changed)?;
     if config.id != id {
-        return Err(changed());
+        return Err(Error::OtherServer(dir.to_path_buf()));
     }
     Ok(held)
 }
 
+/// Holds the folder that a listed one leads to, which then cannot be exchanged, and
+/// says where it really is.
+fn hold_dir(dir: &Path) -> Result<(File, PathBuf)> {
+    let real = simplified(std::fs::canonicalize(dir).map_err(io_error(dir))?);
+    Ok((pin(&real)?, real))
+}
+
+fn folder_of(file: &Path) -> PathBuf {
+    file.parent().unwrap_or(file).to_path_buf()
+}
+
 fn read_server(entry: Entry) -> Result<Server> {
     let file = entry.dir.join(SERVER_FILE);
-    let mut config: ServerConfig =
+    let config: ServerConfig =
         read_json(&file)?.ok_or_else(|| io_error(&file)(ErrorKind::NotFound.into()))?;
-    // The list decides the id, so update, forget and trash find it.
-    config.id = entry.id;
+    if config.id != entry.id {
+        return Err(Error::OtherServer(entry.dir));
+    }
     Ok(Server {
         dir: entry.dir,
         config,
@@ -1350,6 +1398,86 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    /// Another server is put where a listed one was, without a change of the path.
+    #[test]
+    fn a_folder_with_another_server_is_not_the_listed_one() {
+        let (tmp, paths) = sandbox();
+        let mut store = Store::open(&paths).unwrap();
+        let calls = fake_recycle_bin(&mut store, true);
+        let store = Arc::new(store);
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        store.add(&a, &config("a")).unwrap();
+        store.add(&b, &config("b")).unwrap();
+        store.forget("b").unwrap();
+        std::fs::rename(&a, tmp.path().join("away")).unwrap();
+        std::fs::rename(&b, &a).unwrap();
+        let file = a.join(SERVER_FILE);
+        let before = std::fs::read(&file).unwrap();
+
+        let listed = store.servers();
+        assert!(
+            matches!(&listed[..], [Listed::Broken { id, other: true, .. }] if id == "a"),
+            "{listed:?}"
+        );
+        let other = |what: &str, result: Result<()>| {
+            assert!(
+                matches!(result, Err(Error::OtherServer(_))),
+                "{what}: {result:?}"
+            );
+        };
+        other("update", store.update(&config("a")));
+        other("change", store.change("a", |config| config.memory_mb = 1));
+        other("ready", store.mark_settings_ready("a"));
+        other("eula", store.accept_eula("a"));
+        other("start", store.reserve_run("a").map(drop));
+        other(
+            "work",
+            store.with_server("a", |_| panic!("it is another one")),
+        );
+        other("trash", store.trash("a"));
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert!(!a.join("eula.txt").exists());
+        assert!(calls.lock().unwrap().is_empty());
+
+        // The ways on: off the list, and the folder anew under its own id.
+        store.forget("a").unwrap();
+        let shown = Seen::of(&a).unwrap();
+        assert_eq!(store.relist(&a, &shown).unwrap().config.id, "b");
+    }
+
+    #[test]
+    fn a_server_that_takes_the_place_during_a_save_is_not_written_to() {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        let dir = tmp.path().join("a");
+        store.add(&dir, &config("a")).unwrap();
+        let file = dir.join(SERVER_FILE);
+        let mut other = config("b");
+        other.name = "a longer name than the one before".to_string();
+        let other = serde_json::to_vec_pretty(&other).unwrap();
+
+        let writing = write_while_save_waits(&file, other.clone());
+        let saved = store.change("a", |config| config.memory_mb = 4096);
+        writing.join().unwrap();
+
+        assert!(matches!(saved, Err(Error::OtherServer(_))), "{saved:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), other);
+    }
+
+    #[test]
+    fn the_folder_stays_in_place_while_something_is_done_in_it() {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        let dir = tmp.path().join("a");
+        store.add(&dir, &config("a")).unwrap();
+        store
+            .with_server("a", |server| {
+                assert!(std::fs::rename(&server.dir, tmp.path().join("b")).is_err());
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
@@ -1625,8 +1753,7 @@ mod tests {
         let store = Store::open(&paths).unwrap();
         let dir = resolved(&tmp).join("a");
         store.add(&dir, &config("a")).unwrap();
-        // The list decides the id, whatever the file says, and the file keeps it.
-        let mut written = config("copied");
+        let mut written = config("a");
         written.memory_mb = 8192;
         write_config(&dir, &written).unwrap();
 
@@ -1678,17 +1805,6 @@ mod tests {
     }
 
     #[test]
-    fn the_list_decides_the_server_id() {
-        let (tmp, paths) = sandbox();
-        let store = Store::open(&paths).unwrap();
-        let dir = tmp.path().join("a");
-        store.add(&dir, &config("a")).unwrap();
-        let edited = serde_json::to_vec(&config("copied")).unwrap();
-        std::fs::write(dir.join("server.json"), edited).unwrap();
-        assert_eq!(listed_ok(&store)[0].1.id, "a");
-    }
-
-    #[test]
     fn forget_keeps_files() {
         let (tmp, paths) = sandbox();
         let store = Store::open(&paths).unwrap();
@@ -1726,7 +1842,7 @@ mod tests {
         std::fs::write(&file, "{").unwrap();
         assert!(matches!(store.trash("a"), Err(Error::Json { .. })));
         write_config(&dir, &config("b")).unwrap();
-        assert!(matches!(store.trash("a"), Err(Error::UnknownServer(id)) if id == "b"));
+        assert!(matches!(store.trash("a"), Err(Error::OtherServer(_))));
         std::fs::remove_file(&file).unwrap();
         assert!(matches!(store.trash("a"), Err(Error::Io { .. })));
 

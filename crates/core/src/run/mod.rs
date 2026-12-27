@@ -323,6 +323,8 @@ impl Supervisor {
             .run_until_cancelled(self.prepare(&server, ignore_low_memory, &cancel))
             .await
             .ok_or(Error::Cancelled)??;
+        // Much can have happened since it was read, such as the download of a Java.
+        let _held = self.ctx.store.hold(&server)?;
         preparation.launch(command, &server.dir, settings, net, ignore_low_memory)?;
         Ok(())
     }

@@ -31,7 +31,9 @@ use mcsm_core::{
 use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::{
-    backend::{Backend, FilesApi, Fut, NoAddress, ParentFolder, ServerChanges, ServerEntry},
+    backend::{
+        Backend, BrokenWhy, FilesApi, Fut, NoAddress, ParentFolder, ServerChanges, ServerEntry,
+    },
     open::{OpenError, Place},
 };
 
@@ -78,8 +80,8 @@ struct DemoServer {
     config: ServerConfig,
     /// Where it is: a change of the folder for new servers moves none.
     dir: PathBuf,
-    /// `Some(missing)` for one that cannot be read.
-    broken: Option<bool>,
+    /// Why it cannot be read, if so.
+    broken: Option<BrokenWhy>,
     state: watch::Sender<RunSnapshot>,
     /// The number of the run it has, and how many it has had.
     run: Option<u64>,
@@ -345,8 +347,13 @@ impl DemoBackend {
     }
 
     /// Lists a server as one that cannot be read.
-    pub fn break_server(&self, id: &str, missing: bool) {
-        self.with_server_mut(id, |server| server.broken = Some(missing));
+    pub fn break_server(&self, id: &str, why: BrokenWhy) {
+        self.with_server_mut(id, |server| server.broken = Some(why));
+    }
+
+    /// One that could not be read can be again.
+    pub fn mend_server(&self, id: &str) {
+        self.with_server_mut(id, |server| server.broken = None);
     }
 
     /// Makes `servers` wait for [`DemoBackend::release_list`].
@@ -539,10 +546,10 @@ impl DemoBackend {
             .map(|server| {
                 let dir = server.dir.clone();
                 match server.broken {
-                    Some(missing) => ServerEntry::Broken {
+                    Some(why) => ServerEntry::Broken {
                         id: server.config.id.clone(),
                         dir,
-                        missing,
+                        why,
                     },
                     None => ServerEntry::Ok {
                         server: Server {
@@ -1577,13 +1584,18 @@ impl Backend for DemoBackend {
             return ready(Err(error));
         }
         // As the core: a folder it cannot read as this server is left alone.
-        let unreadable = self.lock().servers.iter().find_map(|server| {
-            (server.config.id == id && server.broken == Some(false))
-                .then(|| server.dir.join("server.json"))
+        let broken = self.lock().servers.iter().find_map(|server| {
+            let why = server.broken.filter(|_| server.config.id == id)?;
+            Some((why, server.dir.clone()))
         });
-        if let Some(path) = unreadable {
-            let source = std::io::ErrorKind::InvalidData.into();
-            return ready(Err(Error::Io { path, source }));
+        match broken {
+            Some((BrokenWhy::Unreadable, dir)) => {
+                let path = dir.join("server.json");
+                let source = std::io::ErrorKind::InvalidData.into();
+                return ready(Err(Error::Io { path, source }));
+            }
+            Some((BrokenWhy::OtherServer, dir)) => return ready(Err(Error::OtherServer(dir))),
+            Some((BrokenWhy::Missing, _)) | None => {}
         }
         self.lock().servers.retain(|server| server.config.id != id);
         let gate = self

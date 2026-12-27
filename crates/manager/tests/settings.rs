@@ -22,7 +22,7 @@ use mcsm_core::{
     store::{CloseBehavior, Pace},
 };
 use mcsm_manager::{
-    AppModel, Desktop, Notification, Page, ParentFolder, Place,
+    AppModel, BrokenWhy, Desktop, Notification, Page, ParentFolder, Place,
     demo::{Call, ConfigCall, DemoBackend},
     open_main_window,
 };
@@ -1073,7 +1073,7 @@ fn what_the_installed_java_is_and_java_8_are_said(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_broken_server_can_be_listed_off_and_shown_but_not_recycled(cx: &mut TestAppContext) {
     let backend = stopped_demo();
-    backend.break_server(BUILD, false);
+    backend.break_server(BUILD, BrokenWhy::Unreadable);
     let run = launch(cx, backend);
     cx.update(|cx| run.model.update(cx, |model, cx| model.select(BUILD, cx)));
     cx.run_until_parked();
@@ -1737,7 +1737,7 @@ fn a_server_that_cannot_be_read_by_then_is_not_recycled(cx: &mut TestAppContext)
     let run = settings(cx);
     run.click(cx, "서버 실행");
     run.click(cx, "휴지통으로 보내기");
-    run.backend.break_server(OAK, false);
+    run.backend.break_server(OAK, BrokenWhy::Unreadable);
     run.answer(cx, "휴지통으로 보내기");
 
     assert!(run.servers(cx).contains(&OAK.to_string()));

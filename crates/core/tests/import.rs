@@ -1976,7 +1976,7 @@ async fn the_eula_is_written_only_into_the_server_that_was_asked_about() {
     let refused = |name: &str| {
         let refused = world.ctx.store.accept_eula(&id);
         assert!(
-            matches!(refused, Err(Error::Changed { .. })),
+            matches!(refused, Err(Error::Changed { .. } | Error::OtherServer(_))),
             "{name}: {refused:?}"
         );
     };

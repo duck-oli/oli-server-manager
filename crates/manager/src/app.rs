@@ -1423,11 +1423,11 @@ impl AppModel {
                         _ => self.follow(id, name, server.dir, server.config, icon, cx),
                     }
                 }
-                ServerEntry::Broken { id, dir, missing } => {
+                ServerEntry::Broken { id, dir, why } => {
                     let name = dir
                         .file_name()
                         .map_or_else(|| "서버".to_string(), |n| n.to_string_lossy().into());
-                    let why = explain_broken(missing);
+                    let why = explain_broken(why);
                     match before.remove(&id) {
                         // A server that runs is not let go of: it has to be
                         // stopped before the app ends.

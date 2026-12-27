@@ -1730,6 +1730,28 @@ async fn send_takes_one_line() {
     assert!(matches!(world.now("a"), RunState::Running { .. }));
 }
 
+/// Another server is put into the folder while the Java is being downloaded, or
+/// whatever else holds up a start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_was_exchanged_is_not_started() {
+    let world = World::new().await;
+    let dir = world.add("a", "");
+    world.run("a").await;
+    world.supervisor.stop("a").await.unwrap();
+    let started = runs(&dir).len();
+    let written = std::fs::read_to_string(dir.join("server.json")).unwrap();
+    let mut other: serde_json::Value = serde_json::from_str(&written).unwrap();
+    other["id"] = "b".into();
+    std::fs::write(dir.join("server.json"), other.to_string()).unwrap();
+    let refused = world.start("a").await;
+    assert!(
+        matches!(refused, Err(StartError::Other(Error::OtherServer(_)))),
+        "{refused:?}"
+    );
+    assert_eq!(runs(&dir).len(), started);
+    assert_eq!(world.now("a"), RunState::Stopped);
+}
+
 // ---- What outlives the app
 
 #[tokio::test]
@@ -2120,7 +2142,12 @@ async fn an_orphan_keeps_its_folder() {
     held(world.ctx.store.forget("a"));
     held(world.ctx.store.trash("a"));
 
-    // The same folder in a list that was made anew.
+    // The same folder in a list that was made anew, with an id of its own.
+    let file = dir.join("server.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    config["id"] = "b".into();
+    std::fs::write(&file, config.to_string()).unwrap();
     let list = serde_json::json!([{ "id": "b", "dir": dir }]);
     std::fs::write(world.paths.state.join("servers.json"), list.to_string()).unwrap();
     world.start_app_anew();
