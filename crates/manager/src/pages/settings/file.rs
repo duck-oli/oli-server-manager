@@ -1,7 +1,10 @@
 //! One settings file as the page holds it: its entries with what they are
 //! called, what the user changed, and what that comes to in the file.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::HashMap,
+    mem::{Discriminant, discriminant},
+};
 
 use mcsm_core::config::{
     Change, ConfigFile, Document, Entry, Format, Value,
@@ -320,13 +323,18 @@ pub struct FileTab {
     /// Why it cannot be shown as entries.
     pub unreadable: Option<Notice>,
     pub rows: Vec<Row>,
-    /// What was typed, by key. Only what differs from the file.
+    /// What was typed, by key. Only what differs from the file, but for what
+    /// is typed while the file is being saved.
     pub edits: HashMap<Vec<String>, String>,
-    /// The edits that were a text when they were typed: they do not turn into a
+    /// The kind each edit had when it was typed: a text does not turn into a
     /// number or into yes or no, whatever the file holds by now.
-    words: HashSet<Vec<String>>,
-    /// The entries the user last set back to what the file holds.
-    back: HashSet<Vec<String>>,
+    typed_as: HashMap<Vec<String>, Discriminant<Value>>,
+    /// The entries that were typed for and are not in the file any more, as
+    /// they were last read.
+    pub missing: Vec<Row>,
+    /// The file is being saved: what it will hold is not known, so no edit is
+    /// dropped for being what was read.
+    pub saving: bool,
     /// The file is not there any more. The tab stays for what was typed.
     pub gone: bool,
 }
@@ -340,33 +348,36 @@ impl FileTab {
             unreadable: None,
             rows: Vec::new(),
             edits: HashMap::new(),
-            words: HashSet::new(),
-            back: HashSet::new(),
+            typed_as: HashMap::new(),
+            missing: Vec::new(),
+            saving: false,
             gone: false,
         }
     }
 
-    /// Takes over what the file holds now. What the user changed stays.
+    /// Takes over what the file holds now. What the user changed stays, also
+    /// for an entry that is not there any more.
     pub fn take(&mut self, document: Document) -> Lost {
         let fresh = rows(&document, self.file.format);
         let mut lost = Lost::default();
         let before = std::mem::replace(&mut self.rows, fresh);
-        for old in &before {
-            if !self.edits.contains_key(&old.key) {
+        let missing = std::mem::take(&mut self.missing);
+        let known = before.into_iter().map(|row| (row, true));
+        for (old, was_there) in known.chain(missing.into_iter().map(|row| (row, false))) {
+            let Some(typed) = self.edits.get(&old.key) else {
                 continue;
-            }
+            };
             match self.rows.iter().find(|row| row.key == old.key) {
                 None => {
-                    self.edits.remove(&old.key);
-                    lost.gone.push(old.name.clone());
-                }
-                Some(new) if new.value != old.value => {
-                    if same(new, &self.edits[&old.key]) {
-                        self.edits.remove(&old.key);
-                    } else {
-                        lost.changed.push(new.name.clone());
+                    if was_there {
+                        lost.gone.push(old.name.clone());
                     }
+                    self.missing.push(old);
                 }
+                Some(new) if !self.saving && in_file(&self.typed_as, new, typed) => {
+                    self.edits.remove(&old.key);
+                }
+                Some(new) if new.value != old.value => lost.changed.push(new.name.clone()),
                 Some(_) => {}
             }
         }
@@ -374,6 +385,29 @@ impl FileTab {
         self.unreadable = None;
         self.gone = false;
         lost
+    }
+
+    /// The save of the file is over: an edit that says what the file holds is
+    /// none.
+    pub fn saved(&mut self) {
+        self.saving = false;
+        let (rows, typed_as) = (&self.rows, &self.typed_as);
+        self.edits.retain(|key, typed| {
+            let row = rows.iter().find(|row| row.key == *key);
+            !row.is_some_and(|row| in_file(typed_as, row, typed))
+        });
+    }
+
+    /// Takes back all that was typed.
+    pub fn discard(&mut self) {
+        self.edits.clear();
+        self.missing.clear();
+    }
+
+    /// Drops what was typed for an entry that is not there any more.
+    pub fn drop_missing(&mut self, key: &[String]) {
+        self.edits.remove(key);
+        self.missing.retain(|row| row.key != key);
     }
 
     pub fn row(&self, key: &[String]) -> Option<&Row> {
@@ -393,20 +427,15 @@ impl FileTab {
         let Some(row) = self.rows.iter().find(|row| row.key == key) else {
             return;
         };
-        if same(row, &text) {
+        if !self.saving && same(row, &text) {
             self.edits.remove(key);
-            self.back.insert(key.to_vec());
             return;
         }
-        self.back.remove(key);
-        if matches!(
-            to_value(row, self.file.format, &text),
-            Ok((Value::Text(_), _))
-        ) {
-            self.words.insert(key.to_vec());
-        } else {
-            self.words.remove(key);
-        }
+        let kind = match to_value(row, self.file.format, &text) {
+            Ok((value, _)) => discriminant(&value),
+            Err(_) => discriminant(&row.value),
+        };
+        self.typed_as.insert(key.to_vec(), kind);
         self.edits.insert(key.to_vec(), text);
     }
 
@@ -414,8 +443,9 @@ impl FileTab {
     /// or why what was typed cannot be saved.
     pub fn converted(&self, row: &Row) -> Result<(Value, Option<String>), String> {
         let (value, note) = to_value(row, self.file.format, &self.text(row))?;
-        let word = self.words.contains(&row.key) && self.edits.contains_key(&row.key);
-        if word && matches!(value, Value::Bool(_) | Value::Int(_) | Value::Float(_)) {
+        let text = discriminant(&Value::Text(String::new()));
+        let word = self.edits.contains_key(&row.key) && self.typed_as.get(&row.key) == Some(&text);
+        if word && !matches!(value, Value::Text(_)) {
             return Err(NOW_ANOTHER_KIND.into());
         }
         Ok((value, note))
@@ -449,51 +479,54 @@ impl FileTab {
     }
 
     /// Takes over what the file holds after `sent`, what was typed for each
-    /// entry, was written to it. What was typed since stays, also where it is
-    /// what the file held before.
+    /// entry, was written to it. What was typed since stays.
     pub fn written(&mut self, document: Document, sent: &[(Vec<String>, String)]) -> Lost {
         let fresh = rows(&document, self.file.format);
         for (key, typed) in sent {
-            let Some(at) = self.rows.iter().position(|row| row.key == *key) else {
-                continue;
-            };
             if self.edits.get(key) == Some(typed) {
                 self.edits.remove(key);
             }
-            // Set back by hand while it was being written: what the field shows
-            // is to be written again.
-            let taken_back = (!self.edits.contains_key(key) && self.back.contains(key))
-                .then(|| &self.rows[at])
-                .filter(|row| !same(row, typed))
-                .map(|row| shown(&row.value));
             // What is new in this entry is our own doing.
-            if let Some(new) = fresh.iter().find(|new| new.key == *key) {
-                self.rows[at].value = new.value.clone();
-            }
-            if let Some(back) = taken_back {
-                self.typed(key, back);
+            let old = self.rows.iter_mut().find(|row| row.key == *key);
+            if let Some((old, new)) = old.zip(fresh.iter().find(|new| new.key == *key)) {
+                old.value = new.value.clone();
             }
         }
         self.take(document)
     }
 
-    /// What was typed, as lines of the file, to be taken elsewhere.
-    pub fn typed_text(&self) -> String {
+    /// The name of the first entry that was typed for and is not there.
+    pub fn missing_name(&self) -> Option<&str> {
+        self.missing.first().map(|row| row.name.as_str())
+    }
+
+    /// What was typed for one entry, as a line of the file.
+    pub fn typed_line(&self, key: &[String]) -> Option<String> {
         let between = match self.file.format {
             Format::Properties => "=",
             Format::Toml => " = ",
             _ => ": ",
         };
+        let typed = self.edits.get(key)?;
+        Some(format!("{}{between}{typed}", key.join(".")))
+    }
+
+    /// What was typed, as lines of the file, to be taken elsewhere.
+    pub fn typed_text(&self) -> String {
         let lines: Vec<String> = self
             .rows
             .iter()
-            .filter_map(|row| {
-                let typed = self.edits.get(&row.key)?;
-                Some(format!("{}{between}{typed}", row.key.join(".")))
-            })
+            .chain(&self.missing)
+            .filter_map(|row| self.typed_line(&row.key))
             .collect();
         lines.join("\n")
     }
+}
+
+/// Whether an edit says what the file holds: the same text, of the same kind.
+/// Text "5" is not the number 5.
+fn in_file(typed_as: &HashMap<Vec<String>, Discriminant<Value>>, row: &Row, typed: &str) -> bool {
+    same(row, typed) && typed_as.get(&row.key) == Some(&discriminant(&row.value))
 }
 
 /// Whether `typed` is what the file holds for this row.
@@ -605,7 +638,9 @@ mod tests {
         let lost = tab.take(Document::parse(Format::Yaml, "b: 3\nc: 2\n").unwrap());
         assert_eq!(lost.gone, ["a"]);
         assert_eq!(lost.changed, ["b"]);
-        assert_eq!(tab.edits.len(), 1, "what the file holds now is no change");
+        // What the file holds now is no change; what is gone stays.
+        assert_eq!(tab.edits.len(), 2);
+        assert_eq!(tab.missing_name(), Some("a"));
     }
 
     #[test]

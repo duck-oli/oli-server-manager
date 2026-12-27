@@ -71,24 +71,16 @@ impl Once {
     }
 }
 
-/// What became of one file.
-struct Saved {
-    /// All that was to be written went in.
-    ok: bool,
-    /// An entry that was typed for is not in the file any more.
-    dropped: bool,
-}
-
-/// Saves the changes of one file onto what it holds by then.
+/// Saves the changes of one file onto what it holds by then. Whether all of
+/// them went in.
 async fn save_file(
     page: &WeakEntity<SettingsPage>,
     backend: &Rc<dyn Backend>,
     of: &Of,
     mut tab: FileTab,
     cx: &mut AsyncWindowContext,
-) -> Saved {
+) -> bool {
     let (path, label) = (tab.file.path.clone(), tab.label.clone());
-    let mut dropped = false;
     for attempt in 1.. {
         let document = match backend.read_config(&of.server, &tab.file).await {
             Ok(document) => document,
@@ -100,10 +92,10 @@ async fn save_file(
                         page.failed(of, &label, &error, cx);
                     }
                 });
-                return Saved { ok: false, dropped };
+                return false;
             }
         };
-        dropped |= !tab.take(document.clone()).gone.is_empty();
+        tab.take(document.clone());
         let _ = page.update(cx, |page, cx| page.read_for_save(of, &path, document, cx));
         // Checked against the kinds the entries have now.
         let (changes, _) = tab.changes();
@@ -114,8 +106,8 @@ async fn save_file(
         if !changes.is_empty() {
             match backend.save_config(&of.server, &tab.file, changes).await {
                 Ok(document) => {
-                    let _ = page.update_in(cx, |page, window, cx| {
-                        page.file_written(of, &path, document, &sent, window, cx);
+                    let _ = page.update(cx, |page, cx| {
+                        page.file_written(of, &path, document, &sent, cx);
                     });
                 }
                 // Written by another one meanwhile: the changes go onto that.
@@ -124,18 +116,26 @@ async fn save_file(
                 }
                 Err(error) => {
                     let _ = page.update(cx, |page, cx| page.failed(of, &label, &error, cx));
-                    return Saved { ok: false, dropped };
+                    return false;
                 }
             }
         }
-        if let Some(name) = tab.unfit() {
-            let why = format!("파일이 바뀌어 '{name}' 항목에 적은 값이 더는 맞지 않습니다.");
+        let unsent = tab
+            .unfit()
+            .map(|name| format!("파일이 바뀌어 '{name}' 항목에 적은 값이 더는 맞지 않습니다."))
+            .or_else(|| {
+                let name = tab.missing_name()?;
+                Some(format!(
+                    "'{name}' 항목은 파일에 없어 저장하지 않았습니다. 복사하거나 버리세요."
+                ))
+            });
+        if let Some(why) = unsent {
             let _ = page.update(cx, |page, cx| page.failed_because(of, &label, &why, cx));
-            return Saved { ok: false, dropped };
+            return false;
         }
-        return Saved { ok: true, dropped };
+        return true;
     }
-    Saved { ok: false, dropped }
+    false
 }
 
 /// Saves the text of one file. Whether that worked.
@@ -232,20 +232,16 @@ impl SettingsPage {
         path: &str,
         document: Document,
         sent: &[(Vec<String>, String)],
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.shows(of) {
             return;
         }
-        if let Some(raw) = self.raws.get_mut(path) {
-            // One opened while this was being written can say the same already;
-            // else a text nobody typed in shows the file as it is now.
-            if raw.texts(cx).1 == document.text() {
-                raw.saved(document.text());
-            } else {
-                raw.refresh(document.text(), window, cx);
-            }
+        // A text opened while this was being written can say the same already.
+        if let Some(raw) = self.raws.get_mut(path)
+            && raw.texts(cx).1 == document.text()
+        {
+            raw.saved(document.text());
         }
         if let Some(tab) = self.tab_mut(path) {
             let lost = tab.written(document, sent);
@@ -265,13 +261,18 @@ impl SettingsPage {
         self.say_failed(of, said, cx);
     }
 
-    /// Under the page of its server, or else as a message that names it.
+    /// Under the page, for the stay the save was asked in; else as a message
+    /// that names its server.
     fn say_failed(&mut self, of: &Of, said: String, cx: &mut Context<Self>) {
-        if self.server.as_ref() == Some(&of.server) {
+        if self.shows(of) {
             self.failures.push(said);
             cx.notify();
-            return;
+        } else {
+            self.tell_of(of, said, cx);
         }
+    }
+
+    fn tell_of(&mut self, of: &Of, said: String, cx: &mut Context<Self>) {
         self.model.update(cx, |model, cx| {
             let title = format!("'{}' 서버의 설정", model.name_of(&of.server));
             let notice = Notice {
@@ -362,6 +363,9 @@ impl SettingsPage {
 
     fn carry_out(&mut self, save: Save, window: &mut Window, cx: &mut Context<Self>) {
         self.saves.insert(save.of.server.clone());
+        for tab in &mut self.tabs {
+            tab.saving = true;
+        }
         self.said = None;
         self.failures.clear();
         let backend = self.model.read(cx).backend().clone();
@@ -374,7 +378,6 @@ impl SettingsPage {
                 close,
             } = save;
             let mut ok = true;
-            let mut dropped = false;
             if let Some(changes) = run {
                 let updated = backend.update(&of.server, changes.clone()).await;
                 ok = updated.is_ok();
@@ -392,9 +395,7 @@ impl SettingsPage {
                 });
             }
             for tab in files {
-                let saved = save_file(&page, &backend, &of, tab, cx).await;
-                ok &= saved.ok;
-                dropped |= saved.dropped;
+                ok &= save_file(&page, &backend, &of, tab, cx).await;
             }
             for text in &texts {
                 ok &= save_text(&page, &backend, &of, text, cx).await;
@@ -403,8 +404,7 @@ impl SettingsPage {
                 if close && ok && page.shows(&of) {
                     page.close_saved(&texts, window, cx);
                 }
-                // What was dropped with its entry is for the user to see first.
-                page.finished(&of, ok, !dropped, window, cx);
+                page.finished(&of, ok, window, cx);
             });
         })
         .detach();
@@ -448,28 +448,32 @@ impl SettingsPage {
     }
 
     /// A save has ended: what waits to leave is answered.
-    fn finished(
-        &mut self,
-        of: &Of,
-        ok: bool,
-        nothing_dropped: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn finished(&mut self, of: &Of, ok: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.saves.remove(&of.server);
         let here = self.server.as_ref() == Some(&of.server);
         if here {
-            if ok {
-                self.said = Some(if self.live(cx) { SAVED_LIVE } else { SAVED });
+            // Each edit is compared with what its file holds now.
+            for tab in &mut self.tabs {
+                tab.saved();
             }
-            // What was read meanwhile can be from before the write.
-            if self.reading_now || self.visit != of.visit {
+            // What was read meanwhile can be from before the write, and a text
+            // was not read over.
+            if self.reading_now || !self.shows(of) || !self.raws.is_empty() {
                 self.read(window, cx);
+            }
+        }
+        if ok {
+            let live = self.model.read(cx).live().contains(&of.server);
+            let said = if live { SAVED_LIVE } else { SAVED };
+            if self.shows(of) {
+                self.said = Some(said);
+            } else {
+                self.tell_of(of, said.to_string(), cx);
             }
         }
         self.tell(cx);
         cx.notify();
-        let go = ok && nothing_dropped && here && self.count(cx) == 0;
+        let go = ok && here && self.count(cx) == 0;
         let (answered, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting)
             .into_iter()
             .partition(|(server, _)| *server == of.server);

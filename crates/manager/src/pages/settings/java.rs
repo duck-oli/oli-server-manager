@@ -24,13 +24,18 @@ const OLD_JAVA_8: &str =
     "Mojang의 Java 8은 2015년 버전이라 보안 수정이 없고 네트워크 사용량을 볼 수 없습니다";
 
 impl SettingsPage {
+    /// The user chose one.
     fn set_java(&mut self, choice: JavaChoice, cx: &mut Context<Self>) {
+        self.run.asked += 1;
+        self.take_java(choice, cx);
+    }
+
+    fn take_java(&mut self, choice: JavaChoice, cx: &mut Context<Self>) {
         let Some(config) = self.config(cx) else {
             return;
         };
         self.run.java = (choice != config.java).then_some(choice);
         self.run.java_wrong = None;
-        self.run.asked += 1;
         self.changed(cx);
     }
 
@@ -44,7 +49,7 @@ impl SettingsPage {
             prompt: Some("고르기".into()),
         });
         let backend = self.model.read(cx).backend().clone();
-        let before = self.run.asked;
+        let visit = self.visit;
         cx.spawn_in(window, async move |page, cx| {
             let Ok(Ok(Some(paths))) = chosen.await else {
                 return;
@@ -52,10 +57,13 @@ impl SettingsPage {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            // A file is picked: what was asked before is void.
-            let Ok(Some(asked)) = page.update(cx, |page, _| {
-                (page.run.asked == before).then(|| {
+            // A file is picked: what was asked before is void, also if its
+            // answer came while this was being chosen.
+            let Ok(Some(asked)) = page.update(cx, |page, cx| {
+                (page.visit == visit).then(|| {
                     page.run.asked += 1;
+                    page.run.java_wrong = None;
+                    cx.notify();
                     page.run.asked
                 })
             }) else {
@@ -81,7 +89,8 @@ impl SettingsPage {
                     }
                     Ok(major) => {
                         page.run.picked = Some((path.clone(), major));
-                        page.set_java(JavaChoice::Custom { path }, cx);
+                        // The answer is no action of the user.
+                        page.take_java(JavaChoice::Custom { path }, cx);
                     }
                     Err(error) => {
                         tracing::warn!(kind = kind_of(&error), "cannot ask a Java its version");
@@ -163,7 +172,7 @@ impl SettingsPage {
                     let said = if there(other) == Some(true) {
                         let (other, wanted) = (vendor_name(other), vendor_name(vendor));
                         format!(
-                            "지금 설치된 Java는 {other}입니다. {wanted}은 다음에 켤 때 받아서 씁니다. 받지 못하면 {other}을 씁니다"
+                            "지금 설치된 Java는 {other}입니다. {wanted}은 다음에 켤 때 받아서 씁니다. {wanted}에 연결하지 못하면 {other}을 씁니다"
                         )
                     } else {
                         "다음에 켤 때 받아서 씁니다".to_string()

@@ -67,8 +67,11 @@ pub struct AppSettingsPage {
     front: bool,
     /// What was found out about a folder for new servers.
     checked: Option<(PathBuf, ParentFolder)>,
-    /// The folder that is being looked at, so that it is asked about once.
-    checking: Option<PathBuf>,
+    /// The folder that is being looked at, so that it is asked about once,
+    /// with the number of that check.
+    checking: Option<(u64, PathBuf)>,
+    /// How many checks were made: an answer counts for the newest only.
+    checks: u64,
     /// Number of the latest folder that was picked: an older one that is still
     /// being looked at changes nothing any more.
     picked: u64,
@@ -87,6 +90,7 @@ impl AppSettingsPage {
             front: false,
             checked: None,
             checking: None,
+            checks: 0,
             picked: 0,
             refused: false,
             parts: std::array::from_fn(|_| cx.focus_handle()),
@@ -113,7 +117,7 @@ impl AppSettingsPage {
         let unknown = dir.filter(|dir| {
             front
                 && self.checked.as_ref().is_none_or(|(of, _)| of != dir)
-                && self.checking.as_ref() != Some(dir)
+                && self.checking.as_ref().is_none_or(|(_, of)| of != dir)
         });
         if let Some(dir) = unknown {
             self.check(dir, window, cx);
@@ -123,12 +127,14 @@ impl AppSettingsPage {
 
     fn check(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let is = self.model.read(cx).backend().check_parent(dir.clone());
-        self.checking = Some(dir.clone());
+        self.checks += 1;
+        let number = self.checks;
+        self.checking = Some((number, dir.clone()));
         cx.spawn_in(window, async move |page, cx| {
             let is = is.await;
             let _ = page.update(cx, |page, cx| {
-                // Another folder can have been asked about meanwhile.
-                if page.checking.as_ref() == Some(&dir) {
+                // Another check can have been asked for meanwhile.
+                if page.checking.as_ref().is_some_and(|(of, _)| *of == number) {
                     page.checking = None;
                     page.checked = Some((dir, is));
                     cx.notify();

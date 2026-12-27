@@ -17,7 +17,6 @@ use mcsm_ui::{
 use super::{SettingsPage, run::note};
 use crate::{
     app::{AppModel, Page},
-    backend::ServerEntry,
     messages::{Notice, explain, kind_of},
     open::Place,
     shell::line,
@@ -25,6 +24,16 @@ use crate::{
 
 const RUNNING: &str = "서버를 끈 뒤에 삭제할 수 있습니다";
 const KEPT: &str = "파일은 그대로 남습니다. 서버 추가에서 이 폴더를 고르면 다시 넣을 수 있습니다";
+
+/// Whether the core left the folder of `id` alone because of its
+/// `server.json`: it cannot be read, or says it is of another server.
+fn unread(error: &Error, id: &str) -> bool {
+    match error {
+        Error::Io { path, .. } | Error::Json { path, .. } => path.ends_with("server.json"),
+        Error::UnknownServer(other) => other != id,
+        _ => false,
+    }
+}
 
 /// Why the server cannot be removed now. No download works on a listed server:
 /// a new one is not listed before it is done.
@@ -158,40 +167,32 @@ impl SettingsPage {
             .open(window, cx);
     }
 
-    /// Moves the folder of `id` to the Recycle Bin, if the server can still be
-    /// read right before that.
+    /// Moves the folder of `id` to the Recycle Bin. The core reads the server
+    /// first, and leaves a folder it cannot read as this one.
     fn trash(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let read = self.model.read(cx).backend().servers();
+        let model = self.model.read(cx);
+        // It can have been started since the question came up.
+        if held(model, &id).is_some() {
+            return;
+        }
+        let done = model.backend().trash(&id);
         self.removal = None;
         cx.spawn_in(window, async move |page, cx| {
-            let listed = read.await;
-            let asked = page.update(cx, |page, cx| {
-                let readable = listed.iter().any(|entry| {
-                    matches!(entry, ServerEntry::Ok { server, .. } if server.config.id == id)
-                });
-                if !readable {
-                    page.not_trashed(&id, cx);
-                    return None;
-                }
-                let model = page.model.read(cx);
-                // It can have been started since the question came up.
-                held(model, &id)
-                    .is_none()
-                    .then(|| model.backend().trash(&id))
-            });
-            let Ok(Some(done)) = asked else {
-                return;
-            };
             let done = done.await;
             let _ = page.update(cx, |page, cx| match done {
                 Ok(()) => gone(&page.model, &id, cx),
+                Err(error) if unread(&error, &id) => page.not_trashed(&id, &error, cx),
                 Err(error) => page.trash_failed(&id, error, cx),
             });
         })
         .detach();
     }
 
-    fn not_trashed(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn not_trashed(&mut self, id: &str, error: &Error, cx: &mut Context<Self>) {
+        tracing::warn!(
+            kind = kind_of(error),
+            "a server to be removed cannot be read"
+        );
         self.model.update(cx, |model, cx| {
             let title = format!("'{}' 서버를 휴지통에 넣지 않았습니다", model.name_of(id));
             let notice = Notice {

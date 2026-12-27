@@ -240,6 +240,7 @@ impl SettingsPage {
                 .unwrap_or_else(|| FileTab::new(file.clone(), tab_label(&file.path)));
             // It is among the files.
             tab.gone = false;
+            tab.saving = self.saving();
             match document {
                 Ok(document) => {
                     let lost = tab.take(document);
@@ -261,8 +262,10 @@ impl SettingsPage {
                     }
                 }
             }
-            // A text nobody typed in shows the file as it is now.
-            if let Some(raw) = self.raws.get_mut(&tab.file.path)
+            // A text nobody typed in shows the file as it is now. During a
+            // save it can have been typed back to what it was, and waits.
+            if !self.saving()
+                && let Some(raw) = self.raws.get_mut(&tab.file.path)
                 && let Some(document) = &tab.document
             {
                 raw.refresh(document.text(), window, cx);
@@ -293,7 +296,10 @@ impl SettingsPage {
 
     fn note(&mut self, lost: Lost) {
         for (names, said) in [
-            (lost.gone, "없어진 항목이 있어 바꾼 값을 버렸습니다"),
+            (
+                lost.gone,
+                "파일에서 없어진 항목이 있습니다. 바꾼 값은 남아 있습니다",
+            ),
             (
                 lost.changed,
                 "서버도 바꾼 항목입니다. 저장하면 내 값이 남습니다",
@@ -310,14 +316,6 @@ impl SettingsPage {
         let item = model.selected()?;
         (Some(&item.id) == self.server.as_ref())
             .then(|| item.view().map(|view| view.config.clone()))?
-    }
-
-    /// Whether the server has a process or is about to get one.
-    fn live(&self, cx: &Context<Self>) -> bool {
-        let model = self.model.read(cx);
-        self.server
-            .as_ref()
-            .is_some_and(|id| model.live().contains(id))
     }
 
     /// The changes of all tabs: each entry, and each file changed as text.
@@ -404,7 +402,7 @@ impl SettingsPage {
             self.open = None;
         }
         for tab in &mut self.tabs {
-            tab.edits.clear();
+            tab.discard();
         }
         for raw in self.raws.values_mut() {
             raw.undo(window, cx);

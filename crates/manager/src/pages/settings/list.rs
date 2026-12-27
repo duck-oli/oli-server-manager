@@ -4,9 +4,10 @@
 use std::collections::HashMap;
 
 use gpui_kit::{
-    AnyElement, App, Context, FocusHandle, Focusable as _, Global, InteractiveElement as _,
-    IntoElement, KeyBinding, ListAlignment, ListState, ParentElement as _, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, actions, div, list,
+    AnyElement, App, ClipboardItem, Context, FocusHandle, Focusable as _, Global,
+    InteractiveElement as _, IntoElement, KeyBinding, ListAlignment, ListState, ParentElement as _,
+    Role, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
+    actions, div, list,
 };
 use mcsm_ui::{
     BtnStyle, button, card,
@@ -54,6 +55,11 @@ pub(super) enum Item {
         path: String,
         key: Vec<String>,
     },
+    /// An entry that was typed for and is not in the file any more.
+    Missing {
+        path: String,
+        key: Vec<String>,
+    },
     Said(String),
 }
 
@@ -61,7 +67,9 @@ impl Item {
     /// The entry of a line that has a control.
     fn entry(&self) -> Option<(&String, &Vec<String>)> {
         match self {
-            Item::Entry { path, key } | Item::Elsewhere { path, key } => Some((path, key)),
+            Item::Entry { path, key }
+            | Item::Elsewhere { path, key }
+            | Item::Missing { path, key } => Some((path, key)),
             Item::Group(_) | Item::Said(_) => None,
         }
     }
@@ -79,6 +87,14 @@ pub(super) fn items(tab: &FileTab) -> Vec<Item> {
         return Vec::new();
     }
     let mut items = Vec::new();
+    // Those that are gone come first, where they are seen.
+    if !tab.missing.is_empty() {
+        items.push(Item::Group("파일에서 없어진 항목".to_string()));
+        items.extend(tab.missing.iter().map(|row| Item::Missing {
+            path: tab.file.path.clone(),
+            key: row.key.clone(),
+        }));
+    }
     let mut group = None;
     for row in &tab.rows {
         if row.group != group {
@@ -224,6 +240,7 @@ impl SettingsPage {
                 .into_any_element(),
             Some(Item::Entry { path, key }) => self.entry(&path, &key, window, cx),
             Some(Item::Elsewhere { path, key }) => self.elsewhere(&path, &key, cx),
+            Some(Item::Missing { path, key }) => self.missing(&path, &key, cx),
             None => div().into_any_element(),
         }
     }
@@ -348,6 +365,85 @@ impl SettingsPage {
             .into_any_element()
     }
 
+    /// The line of an entry that is gone from its file: what was typed for it
+    /// is to be copied or dropped. Its value is not shown.
+    fn missing(&mut self, path: &str, key: &[String], cx: &mut Context<Self>) -> AnyElement {
+        let row = self
+            .tab(path)
+            .and_then(|tab| tab.missing.iter().find(|row| row.key == key));
+        let Some(name) = row.map(|row| row.name.clone()) else {
+            return div().into_any_element();
+        };
+        let id = row_id(path, key);
+        let control = self.list.control(path, key, cx);
+        let (focus, main, second) = (
+            control.row.clone(),
+            control.main.clone(),
+            control.eye.clone(),
+        );
+        let (copied, dropped) = (
+            (path.to_string(), key.to_vec()),
+            (path.to_string(), key.to_vec()),
+        );
+        div()
+            .id(id.clone())
+            .track_focus(&focus)
+            .w_full()
+            .min_h(size::FORM_ROW)
+            .py(size::FORM_ROW_PAD)
+            .flex()
+            .items_center()
+            .gap(size::FORM_ROW_GAP)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text(text::LABEL).child(name.clone()))
+                    .child(
+                        div()
+                            .text(text::CAPTION)
+                            .text_color(color::WAIT)
+                            .child(line(
+                                part(&id, "missing"),
+                                "파일에 없는 항목입니다. 바꾼 값은 여기에만 남아 있습니다",
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap(size::CONTROL_GAP)
+                    .child(
+                        button(part(&id, "copy"), "내 내용 복사", BtnStyle::Secondary)
+                            .small()
+                            .name(format!("{name} 내 내용 복사"))
+                            .track_focus(&main)
+                            .on_click(cx.listener(move |page, _, _, cx| {
+                                let line = page
+                                    .tab(&copied.0)
+                                    .and_then(|tab| tab.typed_line(&copied.1));
+                                if let Some(line) = line {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(line));
+                                }
+                            })),
+                    )
+                    .child(
+                        button(part(&id, "drop"), "버리기", BtnStyle::Secondary)
+                            .small()
+                            .name(format!("{name} 버리기"))
+                            .track_focus(&second)
+                            .on_click(cx.listener(move |page, _, _, cx| {
+                                if let Some(tab) = page.tab_mut(&dropped.0) {
+                                    tab.drop_missing(&dropped.1);
+                                }
+                                page.changed(cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// The places the Tab key stops at in a line, from the left.
     fn stops(
         &mut self,
@@ -359,6 +455,10 @@ impl SettingsPage {
             Some(Item::Entry { path, key }) => (path, key),
             Some(Item::Elsewhere { path, key }) => {
                 return vec![self.list.control(&path, &key, cx).main.clone()];
+            }
+            Some(Item::Missing { path, key }) => {
+                let control = self.list.control(&path, &key, cx);
+                return vec![control.main.clone(), control.eye.clone()];
             }
             _ => return Vec::new(),
         };

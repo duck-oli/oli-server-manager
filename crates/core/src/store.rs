@@ -39,7 +39,7 @@ const SETTINGS_READY: &str = "settings_ready";
 pub enum Listed {
     Ok(Server),
     /// The folder is listed but its `server.json` cannot be read. The id
-    /// works with `forget` and `trash`.
+    /// works with `forget`; `trash` takes only a folder that is gone by then.
     Broken {
         id: String,
         dir: PathBuf,
@@ -487,10 +487,19 @@ impl Store {
     /// Moves a server's folder to the Recycle Bin and removes it from the list.
     /// The server stays listed if the folder cannot be moved. A folder that is
     /// gone already is only unlisted, so a half-finished call can be retried.
+    /// A folder whose `server.json` cannot be read, or says it is of another
+    /// server, is left alone.
     pub fn trash(&self, id: &str) -> Result<()> {
         let (Entry { dir, .. }, _reservation) = Store::reserve(self, id, Use::Recycling)?;
         // Not under the lock: moving a large world takes a while.
         if folder_exists(&dir)? {
+            // Looked at now that nothing else takes the server.
+            let file = dir.join(SERVER_FILE);
+            let config: ServerConfig =
+                read_json(&file)?.ok_or_else(|| io_error(&file)(ErrorKind::NotFound.into()))?;
+            if config.id != id {
+                return Err(Error::UnknownServer(config.id));
+            }
             (self.recycle)(&dir).map_err(|reason| Error::Trash { path: dir, reason })?;
         }
         let mut state = self.lock();
@@ -1517,6 +1526,30 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), [dir]);
         assert!(store.servers().is_empty());
         assert!(Store::open(&paths).unwrap().servers().is_empty());
+    }
+
+    #[test]
+    fn trash_refuses_a_folder_that_cannot_be_read_as_this_server() {
+        let (tmp, paths) = sandbox();
+        let mut store = Store::open(&paths).unwrap();
+        let calls = fake_recycle_bin(&mut store, true);
+        let dir = resolved(&tmp).join("a");
+        store.add(&dir, &config("a")).unwrap();
+        let file = dir.join(SERVER_FILE);
+
+        std::fs::write(&file, "{").unwrap();
+        assert!(matches!(store.trash("a"), Err(Error::Json { .. })));
+        write_config(&dir, &config("b")).unwrap();
+        assert!(matches!(store.trash("a"), Err(Error::UnknownServer(id)) if id == "b"));
+        std::fs::remove_file(&file).unwrap();
+        assert!(matches!(store.trash("a"), Err(Error::Io { .. })));
+
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(store.servers().len(), 1);
+        // Put right, it goes.
+        write_config(&dir, &config("a")).unwrap();
+        store.trash("a").unwrap();
+        assert_eq!(*calls.lock().unwrap(), [dir]);
     }
 
     #[test]

@@ -137,7 +137,7 @@ struct Inner {
     held_reads: VecDeque<watch::Sender<bool>>,
     held_trash: Option<watch::Sender<bool>>,
     /// Holds the checks of one folder back.
-    held_checks: HashMap<PathBuf, watch::Sender<bool>>,
+    held_checks: HashMap<PathBuf, VecDeque<watch::Sender<bool>>>,
     /// The folders that were checked, in the order they were asked.
     checked_folders: Vec<PathBuf>,
 }
@@ -414,15 +414,31 @@ impl DemoBackend {
         }
     }
 
-    /// Makes checks of the folder `dir` wait for [`DemoBackend::release_check`].
+    /// Makes checks of the folder `dir` asked from now on wait for their
+    /// [`DemoBackend::release_check`].
     pub fn hold_check(&self, dir: impl Into<PathBuf>) {
         let held = watch::Sender::new(true);
-        self.lock().held_checks.insert(dir.into(), held);
+        let mut inner = self.lock();
+        inner
+            .held_checks
+            .entry(dir.into())
+            .or_default()
+            .push_back(held);
     }
 
+    /// Lets the checks of the oldest [`DemoBackend::hold_check`] of `dir`
+    /// answer.
     pub fn release_check(&self, dir: impl Into<PathBuf>) {
-        if let Some(held) = self.lock().held_checks.remove(&dir.into()) {
+        let dir = dir.into();
+        let mut inner = self.lock();
+        let Some(waiting) = inner.held_checks.get_mut(&dir) else {
+            return;
+        };
+        if let Some(held) = waiting.pop_front() {
             held.send_replace(false);
+        }
+        if waiting.is_empty() {
+            inner.held_checks.remove(&dir);
         }
     }
 
@@ -1518,6 +1534,15 @@ impl Backend for DemoBackend {
         if let Some(error) = self.lock().trash_error.take() {
             return ready(Err(error));
         }
+        // As the core: a folder it cannot read as this server is left alone.
+        let unreadable = self.lock().servers.iter().find_map(|server| {
+            (server.config.id == id && server.broken == Some(false))
+                .then(|| server.dir.join("server.json"))
+        });
+        if let Some(path) = unreadable {
+            let source = std::io::ErrorKind::InvalidData.into();
+            return ready(Err(Error::Io { path, source }));
+        }
         self.lock().servers.retain(|server| server.config.id != id);
         let gate = self
             .lock()
@@ -1550,7 +1575,7 @@ impl Backend for DemoBackend {
         let mut inner = self.lock();
         inner.checked_folders.push(dir.clone());
         let is = inner.adding.parents.get(&dir).copied();
-        let gate = inner.held_checks.get(&dir);
+        let gate = inner.held_checks.get(&dir).and_then(VecDeque::back);
         let gate = gate
             .or(inner.adding.held_parents.as_ref())
             .map(watch::Sender::subscribe);

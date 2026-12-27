@@ -7,7 +7,7 @@ use gpui_kit::{
     component::input::{Editor, EditorState, InputEvent, Position},
     div, relative,
 };
-use mcsm_core::config::Document;
+use mcsm_core::config::{Document, Format, Value};
 use mcsm_ui::{
     BtnStyle, button, card, dialog,
     tokens::{StyledText as _, color, size, text},
@@ -21,20 +21,43 @@ use crate::{
 
 const BOM: char = '\u{FEFF}';
 
-/// Whether a line of a file sets something that is to be hidden: its key says
-/// so and it has a value. It goes by the lines alone, as any kind of file can
-/// be shown here, also one that cannot be understood.
-fn holds_secret(text: &str) -> bool {
-    text.lines().any(|line| {
-        let line = line.trim_start();
-        let line = line.strip_prefix("- ").unwrap_or(line);
-        if line.starts_with(['#', '!']) || line.starts_with("//") {
-            return false;
-        }
-        let Some((key, value)) = line.split_once(['=', ':']) else {
-            return false;
+/// Whether a text sets something that is to be hidden. A format that can be
+/// read is asked for its entries. A text that cannot be read, or not just now,
+/// is warned of for a line with such a key, whatever follows it.
+fn holds_secret(format: Format, text: &str) -> bool {
+    let read = (format != Format::Raw)
+        .then(|| Document::parse(format, text).ok())
+        .flatten();
+    let Some(document) = read else {
+        return secret_lines(text).next().is_some();
+    };
+    let entries = document.entries();
+    let set = entries.iter().any(|entry| {
+        let empty = match &entry.value {
+            Value::Text(text) => text.is_empty(),
+            Value::List(items) => items.is_empty(),
+            // Told apart by its line below.
+            Value::Complex => true,
+            _ => false,
         };
-        secret_name(key) && has_value(value)
+        !empty && entry.path.iter().any(|key| secret_name(key))
+    });
+    // What a form cannot hold, such as a list of tables or nothing at all, is
+    // told by its lines.
+    set || entries.iter().any(|entry| entry.value == Value::Complex)
+        && secret_lines(text).any(has_value)
+}
+
+/// What follows the key of each line whose key is of something hidden.
+fn secret_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter_map(|line| {
+        let line = line.trim_start();
+        if line.starts_with(['#', '!']) || line.starts_with("//") {
+            return None;
+        }
+        // The last separator, for what is written inside braces on one line.
+        let (keys, _) = line.rsplit_once(['=', ':'])?;
+        secret_name(keys).then(|| line.split_once(['=', ':']).map_or("", |(_, after)| after))
     })
 }
 
@@ -75,6 +98,9 @@ pub(super) struct Raw {
     original: String,
     /// The same as the editor shows it.
     shown: String,
+    format: Format,
+    /// Whether the text in the editor holds something that is to be hidden.
+    secret: bool,
     /// Where the text is not in the right shape, after a try to save it.
     wrong: Option<String>,
     /// The file was written by another one meanwhile.
@@ -124,6 +150,12 @@ impl Raw {
         self.wrong = None;
         self.editor
             .update(cx, |editor, cx| editor.set_value(shown, window, cx));
+        self.look(cx);
+    }
+
+    /// Reads the text of the editor for what is said above it.
+    fn look(&mut self, cx: &gpui_kit::App) {
+        self.secret = holds_secret(self.format, &self.editor.read(cx).value());
     }
 }
 
@@ -141,7 +173,8 @@ impl SettingsPage {
         let Some((id, tab)) = self.server.clone().zip(self.tab(&path)) else {
             return;
         };
-        if self.raws.contains_key(&path) || tab.gone || tab.changes().1 {
+        // A text would have no place for the draft of an entry that is gone.
+        if self.raws.contains_key(&path) || tab.gone || !tab.missing.is_empty() || tab.changes().1 {
             return;
         }
         let file = tab.file.clone();
@@ -184,11 +217,13 @@ impl SettingsPage {
                 return;
             }
         };
+        let format = tab.file.format;
         let lost = tab.take(document.clone());
         let original = document.text().to_string();
         let mut edited = document;
         let (changes, invalid) = tab.changes();
         if invalid
+            || !tab.missing.is_empty()
             || changes
                 .into_iter()
                 .any(|(key, value)| edited.set(&key, value).is_err())
@@ -212,16 +247,20 @@ impl SettingsPage {
             if matches!(event, InputEvent::Change) {
                 if let Some(raw) = page.raws.values_mut().find(|raw| raw.editor == editor) {
                     raw.wrong = None;
+                    raw.look(cx);
                 }
                 page.changed(cx);
             }
         });
+        let secret = holds_secret(format, &editor.read(cx).value());
         self.raws.insert(
             path,
             Raw {
                 editor,
                 shown: plain(&original),
                 original,
+                format,
+                secret,
                 wrong: None,
                 conflict: false,
                 _heard: heard,
@@ -338,7 +377,7 @@ impl SettingsPage {
         let Some(raw) = self.raws.get(path) else {
             return div().into_any_element();
         };
-        let secret = holds_secret(&raw.editor.read(cx).value());
+        let secret = raw.secret;
         let gone = self.tab(path).is_some_and(|tab| tab.gone);
         let conflict = (raw.conflict && !gone).then(|| {
             let anew = path.to_string();
@@ -419,32 +458,50 @@ impl SettingsPage {
 
 #[cfg(test)]
 mod tests {
+    use mcsm_core::config::Format::{self, Properties, Raw, Toml, Yaml};
+
     use super::holds_secret;
 
+    fn check(cases: &[(Format, &str)], expected: bool) {
+        for &(format, text) in cases {
+            assert_eq!(holds_secret(format, text), expected, "{format:?} {text}");
+        }
+    }
+
     #[test]
-    fn a_line_with_a_password_is_seen_in_any_kind_of_file() {
-        for text in [
-            "rcon.password=a",
-            "  secret: a",
-            "  - api-token: 'a'",
-            "\"Token\" : \"a\",",
-            "password = 12 # why",
-            "secret: a#b",
-        ] {
-            assert!(holds_secret(text), "{text}");
-        }
-        for text in [
-            "rcon.password=",
-            "secret: ''",
-            "secret: \"\"  # none",
-            "secret: # none",
-            "token-settings: {",
-            "password: null",
-            "# secret: a",
-            "// token = a",
-            "motd: secret",
-        ] {
-            assert!(!holds_secret(text), "{text}");
-        }
+    fn a_password_that_is_set_is_seen() {
+        check(
+            &[
+                (Properties, "rcon.password=#value"),
+                (Properties, "rcon.password a"),
+                (Yaml, "a:\n  secret: a"),
+                (Yaml, "tokens: [a]"),
+                (Yaml, "users:\n  - name: a\n    password: x\n"),
+                (Yaml, "api-token: 0x1F"),
+                (Toml, "password = \"\"\"value\"\"\""),
+                // Cannot be read: the key is enough.
+                (Yaml, "secret: ''\n- a\n"),
+                (Toml, "password = \n"),
+                (Raw, "api-token = \"\""),
+                (Raw, "db { user = a, password = b }"),
+            ],
+            true,
+        );
+    }
+
+    #[test]
+    fn a_password_that_is_not_set_is_not() {
+        check(
+            &[
+                (Properties, "rcon.password=\n# token=a"),
+                (Properties, "motd=secret"),
+                (Yaml, "secret: ''\npassword:\ntoken: ~\n"),
+                (Yaml, "# secret: a\nmotd: a\n"),
+                (Toml, "password = \"\""),
+                (Toml, "password = \"\"\"\"\"\""),
+                (Raw, "# token = a\n// password = b\nmotd = secret"),
+            ],
+            false,
+        );
     }
 }

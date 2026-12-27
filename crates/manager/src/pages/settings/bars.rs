@@ -1,6 +1,8 @@
 //! What is under a tab: the line about its file, and the save bar.
 
-use gpui_kit::{Context, IntoElement, ParentElement as _, Styled as _, div};
+use gpui_kit::{
+    Context, IntoElement, ParentElement as _, Styled as _, div, prelude::FluentBuilder as _,
+};
 use mcsm_core::config::Format;
 use mcsm_ui::{
     BtnStyle, button,
@@ -28,6 +30,7 @@ impl SettingsPage {
         };
         let text = self.raws.contains_key(&path);
         let shown = tab.file.format != Format::Raw && tab.document.is_some() && !tab.gone;
+        let missing = !text && !tab.missing.is_empty();
         let view = shown.then(|| {
             let label = if text {
                 "목록으로 보기"
@@ -37,7 +40,10 @@ impl SettingsPage {
             // One button for both ways, so that the focus stays on it.
             button("view-toggle", label, BtnStyle::Secondary)
                 .small()
-                .disabled(!text && tab.changes().1)
+                .disabled(missing || !text && tab.changes().1)
+                .when(missing, |button| {
+                    button.reason("파일에 없는 항목을 먼저 복사하거나 버리세요")
+                })
                 .on_click(cx.listener(move |page, _, window, cx| {
                     if text {
                         page.leave_raw(path.clone(), window, cx);

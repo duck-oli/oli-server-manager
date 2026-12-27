@@ -967,10 +967,16 @@ fn changes_of_the_server_are_merged_and_named(cx: &mut TestAppContext) {
     assert!(after.contains("motd=mine"), "{after}");
     assert!(after.contains("max-players=30"), "{after}");
     assert!(!after.contains("white-list"), "{after}");
-    assert!(run.shows(cx, "허용한 사람만 접속"), "{:?}", run.names(cx));
     assert!(run.shows(cx, "서버도 바꾼 항목"), "{:?}", run.names(cx));
     assert!(run.shows(cx, "없어진 항목"), "{:?}", run.names(cx));
-    assert!(run.shows(cx, "저장했습니다"));
+    // What was typed for it is still there, and is not saved.
+    assert!(
+        run.has(cx, "허용한 사람만 접속 버리기"),
+        "{:?}",
+        run.names(cx)
+    );
+    assert!(run.shows(cx, &count(1)));
+    assert!(!run.shows(cx, "저장했습니다"));
 }
 
 #[gpui_kit::test]
@@ -1031,7 +1037,7 @@ fn what_the_installed_java_is_and_java_8_are_said(cx: &mut TestAppContext) {
     assert!(
         run.shows(
             cx,
-            "Mojang은 다음에 켤 때 받아서 씁니다. 받지 못하면 Adoptium을 씁니다"
+            "Mojang은 다음에 켤 때 받아서 씁니다. Mojang에 연결하지 못하면 Adoptium을 씁니다"
         ),
         "{:?}",
         run.names(cx)
@@ -1345,6 +1351,12 @@ fn a_save_under_way_keeps_to_its_server(cx: &mut TestAppContext) {
     );
     assert_eq!(run.saves(BUILD), []);
     assert_eq!(run.text_of(BUILD, PROPERTIES), other);
+    assert!(
+        run.shows(cx, "'참나무 마을' 서버의 설정"),
+        "{:?}",
+        run.names(cx)
+    );
+    run.answer(cx, "닫기");
     assert_eq!(run.value(cx, "최대 인원"), "77");
     assert!(run.shows(cx, &count(1)), "{:?}", run.names(cx));
     assert!(!run.shows(cx, "저장했습니다"));
@@ -1634,8 +1646,13 @@ fn a_server_that_cannot_be_read_by_then_is_not_recycled(cx: &mut TestAppContext)
     run.backend.break_server(OAK, false);
     run.answer(cx, "휴지통으로 보내기");
 
-    assert!(!run.calls().contains(&Call::Trash(OAK.to_string())));
     assert!(run.servers(cx).contains(&OAK.to_string()));
+    assert!(
+        run.shows(cx, "서버를 휴지통에 넣지 않았습니다"),
+        "{:?}",
+        run.names(cx)
+    );
+    assert!(run.shows(cx, "server.json을 읽을 수 없습니다"));
 }
 
 #[gpui_kit::test]
@@ -1944,4 +1961,290 @@ fn a_gone_file_that_is_back_is_a_file_again(cx: &mut TestAppContext) {
     assert!(!run.shows(cx, "파일이 없어졌습니다"), "{:?}", run.names(cx));
     assert!(run.has(cx, "새로 불러오기"));
     assert_eq!(run.text_of(OAK, GLOBAL), "a: 2\n");
+}
+
+// Drafts and saves, once more
+
+#[gpui_kit::test]
+fn a_draft_that_equals_what_was_just_read_outlives_the_save(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    run.click(cx, "게임");
+    let with = |players: &str| {
+        let text = run.text_of(OAK, PROPERTIES);
+        let now = text
+            .lines()
+            .find(|line| line.starts_with("max-players="))
+            .unwrap();
+        text.replace(now, &format!("max-players={players}"))
+    };
+    // 30 is being saved; 40 was written outside, and 40 is typed before the
+    // read that finds it returns.
+    run.fill(cx, "최대 인원", "30");
+    run.backend.put_file(OAK, PROPERTIES, &with("40"));
+    run.backend.hold_config_reads();
+    run.click(cx, "저장");
+    run.fill(cx, "최대 인원", "40");
+    run.click(cx, "현황");
+    run.backend.release_config_reads();
+    cx.run_until_parked();
+
+    assert!(run.text_of(OAK, PROPERTIES).contains("max-players=30"));
+    assert_eq!(run.page(cx), Page::Settings);
+    assert_eq!(run.value(cx, "최대 인원"), "40");
+    assert!(run.shows(cx, &count(1)), "{:?}", run.names(cx));
+
+    // The same when the read has arrived before it is typed.
+    run.fill(cx, "최대 인원", "31");
+    run.backend.put_file(OAK, PROPERTIES, &with("41"));
+    run.backend.hold_config_saves();
+    run.click(cx, "저장");
+    run.fill(cx, "최대 인원", "41");
+    run.backend.release_config_saves();
+    cx.run_until_parked();
+
+    assert!(run.text_of(OAK, PROPERTIES).contains("max-players=31"));
+    assert_eq!(run.value(cx, "최대 인원"), "41");
+    assert!(run.shows(cx, &count(1)), "{:?}", run.names(cx));
+}
+
+#[gpui_kit::test]
+fn a_text_typed_back_during_a_save_is_not_read_over(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    run.click(cx, "Paper 전체");
+    run.click(cx, "원문 보기");
+    run.click(cx, "원문");
+    run.press(cx, "ctrl-home");
+    run.type_text(cx, "# one\n");
+    run.backend.hold_config_saves();
+    run.press(cx, "ctrl-s");
+    for _ in 0..6 {
+        run.press(cx, "backspace");
+    }
+    // The files are read again while the save is under way.
+    run.set_state(cx, OAK, running());
+    run.backend.release_config_saves();
+    cx.run_until_parked();
+
+    assert!(run.text_of(OAK, GLOBAL).starts_with("# one\n"));
+    assert!(run.shows(cx, &count(1)), "{:?}", run.names(cx));
+    run.click(cx, "원문");
+    run.press(cx, "ctrl-s");
+    assert!(!run.text_of(OAK, GLOBAL).starts_with("# one\n"));
+}
+
+#[gpui_kit::test]
+fn a_draft_is_what_the_file_holds_only_if_the_kind_is_too(cx: &mut TestAppContext) {
+    const FML: &str = "config/fml.toml";
+    let backend = stopped_demo();
+    backend.change_config(OAK, |config| config.kind = ServerKind::Forge);
+    backend.put_file(OAK, FML, "name = \"a\"\n");
+    let run = launch(cx, backend);
+    run.click(cx, "설정");
+    run.click(cx, "FML");
+    run.fill(cx, "name", "5");
+    run.backend.put_file(OAK, FML, "name = 5\n");
+    run.click(cx, "저장");
+
+    assert_eq!(run.saves(OAK), []);
+    assert_eq!(run.text_of(OAK, FML), "name = 5\n");
+    assert!(run.shows(cx, &count(1)), "{:?}", run.names(cx));
+    assert!(
+        run.shows(cx, "값의 종류가 달라졌습니다"),
+        "{:?}",
+        run.names(cx)
+    );
+    assert!(run.shows(cx, "'FML' 탭을 저장하지 못했습니다"));
+}
+
+#[gpui_kit::test]
+fn an_entry_that_is_gone_keeps_its_draft(cx: &mut TestAppContext) {
+    const TEXT: &str = "motd=a\ncustom=abc\n";
+    let backend = stopped_demo();
+    backend.put_file(OAK, PROPERTIES, TEXT);
+    let run = launch(cx, backend);
+    run.click(cx, "설정");
+    run.click(cx, "게임");
+    run.fill(cx, "custom", "def");
+    // The whole file goes, and is read as its defaults.
+    run.backend.remove_file(OAK, PROPERTIES);
+    run.set_state(cx, OAK, running());
+
+    assert!(run.shows(cx, &count(1)), "{:?}", run.names(cx));
+    assert!(
+        run.shows(cx, "파일에 없는 항목입니다"),
+        "{:?}",
+        run.names(cx)
+    );
+    run.click(cx, "custom 내 내용 복사");
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("custom=def"));
+    // Saving does not add it, and says so.
+    run.click(cx, "저장");
+    assert_eq!(run.saves(OAK), []);
+    assert_eq!(run.backend.file_text(OAK, PROPERTIES), None);
+    assert!(
+        run.shows(cx, "'custom' 항목은 파일에 없어 저장하지 않았습니다"),
+        "{:?}",
+        run.names(cx)
+    );
+
+    // It comes back: the draft is its field's again.
+    run.backend.put_file(OAK, PROPERTIES, TEXT);
+    run.set_state(cx, OAK, RunState::Stopped);
+    run.set_state(cx, OAK, running());
+    assert_eq!(run.value(cx, "custom"), "def");
+    assert!(run.shows(cx, &count(1)));
+
+    run.backend.remove_file(OAK, PROPERTIES);
+    run.set_state(cx, OAK, RunState::Stopped);
+    run.set_state(cx, OAK, running());
+    run.click(cx, "custom 버리기");
+    assert!(run.shows(cx, COUNT_NONE), "{:?}", run.names(cx));
+    assert!(!run.has(cx, "custom 버리기"));
+}
+
+#[gpui_kit::test]
+fn the_warning_reads_the_text_as_its_format(cx: &mut TestAppContext) {
+    const WARNING: &str = "이 파일에는 비밀번호가 들어 있습니다";
+    const FML: &str = "config/fml.toml";
+    let raw = |cx: &mut TestAppContext, kind: ServerKind, path: &str, tab: &str, text: &str| {
+        let backend = stopped_demo();
+        backend.change_config(OAK, |config| config.kind = kind);
+        backend.put_file(OAK, path, text);
+        let run = launch(cx, backend);
+        run.click(cx, "설정");
+        run.click(cx, tab);
+        if path != "arclight.conf" {
+            run.click(cx, "원문 보기");
+        }
+        assert!(run.has(cx, "원문"), "{text}");
+        run
+    };
+    // In a properties file a `#` after the key is part of the value.
+    let run = raw(
+        cx,
+        ServerKind::Paper,
+        PROPERTIES,
+        "게임",
+        "rcon.password=#value\n",
+    );
+    assert!(run.shows(cx, WARNING), "{:?}", run.names(cx));
+
+    let toml = "password = \"\"\"value\"\"\"\n";
+    let run = raw(cx, ServerKind::Forge, FML, "FML", toml);
+    assert!(run.shows(cx, WARNING), "{:?}", run.names(cx));
+    let run = raw(cx, ServerKind::Forge, FML, "FML", "password = \"\"\n");
+    assert!(!run.shows(cx, WARNING), "{:?}", run.names(cx));
+
+    // A text that cannot be understood: a line with such a key is enough.
+    let run = raw(cx, ServerKind::Paper, GLOBAL, "Paper 전체", "secret: ''\n");
+    assert!(!run.shows(cx, WARNING));
+    run.click(cx, "원문");
+    run.press(cx, "ctrl-end");
+    run.type_text(cx, "- a\n");
+    assert!(run.shows(cx, WARNING), "{:?}", run.names(cx));
+
+    // And so for a kind of file that is never read.
+    let text = "api-token = \"\"\n";
+    let run = raw(cx, ServerKind::Arclight, "arclight.conf", "Arclight", text);
+    assert!(run.shows(cx, WARNING), "{:?}", run.names(cx));
+}
+
+#[gpui_kit::test]
+fn a_java_picked_later_beats_the_answer_about_an_earlier_one(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    run.click(cx, "서버 실행");
+    run.backend.hold_probes();
+    run.click(cx, "Java");
+    run.click(cx, "이 PC의 Java 고르기");
+    run.pick(cx, r"D:\first\bin\java.exe");
+    // The second dialog is open when the first answer comes.
+    run.click(cx, "Java");
+    run.click(cx, "이 PC의 Java 고르기");
+    run.backend.release_probes();
+    cx.run_until_parked();
+    run.pick(cx, r"D:\second\bin\java.exe");
+    run.click(cx, "저장");
+
+    assert_eq!(
+        run.backend.config_of(OAK).java,
+        JavaChoice::Custom {
+            path: PathBuf::from(r"D:\second\bin\java.exe")
+        }
+    );
+}
+
+#[gpui_kit::test]
+fn an_answer_counts_only_for_the_newest_check_of_a_folder(cx: &mut TestAppContext) {
+    let backend = stopped_demo();
+    let first = backend.settings_now().servers_dir;
+    let dir = first.display().to_string();
+    backend.hold_check(first.clone());
+    let run = launch(cx, backend);
+    // The first check of the folder waits.
+    run.click(cx, "구동기 설정");
+    // By now it cannot be written to, and the next check of it waits too.
+    run.backend.set_folder_check(
+        &dir,
+        ParentFolder {
+            writable: false,
+            one_drive: false,
+        },
+    );
+    run.backend.hold_check(first.clone());
+    // Another folder is taken and the write of it fails: back to the first.
+    run.backend.fail_next_settings_save(Error::Io {
+        path: PathBuf::new(),
+        source: std::io::ErrorKind::PermissionDenied.into(),
+    });
+    run.click(cx, "만들 폴더 바꾸기");
+    run.pick(cx, r"D:\other");
+    run.answer(cx, "닫기");
+    assert_eq!(run.backend.checked_folders().len(), 3);
+    run.backend.release_check(first.clone());
+    cx.run_until_parked();
+    run.backend.release_check(first);
+    cx.run_until_parked();
+
+    assert!(
+        run.shows(cx, "이 폴더에는 쓸 수 없습니다"),
+        "{:?}",
+        run.names(cx)
+    );
+}
+
+#[gpui_kit::test]
+fn a_visit_does_not_show_what_became_of_an_earlier_save(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    run.click(cx, "게임");
+    for (players, fails) in [("30", false), ("31", true)] {
+        run.fill(cx, "최대 인원", players);
+        if fails {
+            run.backend.fail_next_save(
+                OAK,
+                PROPERTIES,
+                Error::Io {
+                    path: PathBuf::from(PROPERTIES),
+                    source: std::io::ErrorKind::PermissionDenied.into(),
+                },
+            );
+        }
+        run.backend.hold_config_saves();
+        run.click(cx, "저장");
+        run.switch(cx, BUILD);
+        run.switch(cx, OAK);
+        run.click(cx, "설정");
+        run.click(cx, "게임");
+        run.backend.release_config_saves();
+        cx.run_until_parked();
+
+        assert!(
+            run.shows(cx, "'참나무 마을' 서버의 설정"),
+            "{:?}",
+            run.names(cx)
+        );
+        run.answer(cx, "닫기");
+        assert!(!run.shows(cx, "저장했습니다"), "{:?}", run.names(cx));
+        assert!(!run.shows(cx, "저장하지 못했습니다"), "{:?}", run.names(cx));
+    }
 }
