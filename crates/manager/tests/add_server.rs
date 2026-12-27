@@ -1923,6 +1923,41 @@ fn click_drawn(window: &mut Window, cx: &mut App, name: &str) {
 }
 
 #[gpui_kit::test]
+fn the_build_row_and_request_use_the_same_catalog_reading(cx: &mut TestAppContext) {
+    let demo = DemoBackend::empty_mockup();
+    demo.set_builds(
+        ServerKind::Paper,
+        None,
+        "26.4.1",
+        Some(vec![build("90", Channel::Stable)]),
+    );
+    let run = launch(cx, demo);
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.step(cx, |_, cx| {
+        let form = run.model.read(cx).add_form().read(cx);
+        let builds = form.builds().unwrap();
+        run.backend.set_builds(
+            ServerKind::Paper,
+            None,
+            "26.4.1",
+            Some(vec![build("91", Channel::Stable)]),
+        );
+
+        let parent = PathBuf::from(r"D:\shown");
+        let view = form.new_server_view(Some(builds), Some(parent.clone()));
+        assert_eq!(
+            view.build.as_ref().map(|build| build.id.as_str()),
+            Some("90")
+        );
+        assert_eq!(view.parent.as_ref(), Some(&parent));
+        let (request, _) = view.request.expect("a request for the drawn form");
+        assert_eq!(request.build.as_deref(), Some("90"));
+        assert_eq!(request.parent_dir, Some(parent));
+    });
+}
+
+#[gpui_kit::test]
 fn the_request_has_the_build_and_folder_that_were_drawn(cx: &mut TestAppContext) {
     let demo = DemoBackend::empty_mockup();
     let lists = |demo: &DemoBackend, ids: &[&str]| {

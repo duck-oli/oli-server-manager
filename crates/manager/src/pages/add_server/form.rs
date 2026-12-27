@@ -372,6 +372,15 @@ pub struct AddForm {
     _catalog: Task<()>,
 }
 
+pub struct NewServerView {
+    pub builds: Option<Vec<Build>>,
+    pub build: Option<Build>,
+    pub parent: Option<PathBuf>,
+    pub default_parent: Option<PathBuf>,
+    pub can_make: bool,
+    pub request: Option<(InstallRequest, NewServer)>,
+}
+
 impl EventEmitter<Listed> for AddForm {}
 
 impl AddForm {
@@ -517,16 +526,6 @@ impl AddForm {
         builds.map(|builds| builds.items)
     }
 
-    /// The build that would be made: the chosen one or the default.
-    pub fn build(&self) -> Option<Build> {
-        let builds = self.builds()?;
-        let chosen = self.new.build.as_ref();
-        chosen
-            .and_then(|chosen| builds.iter().find(|build| &build.id == chosen))
-            .or_else(|| (!builds.is_empty()).then(|| default_build(&builds)))
-            .cloned()
-    }
-
     /// Why the builds of the chosen version could not be read.
     pub fn builds_failed(&self) -> Option<&Notice> {
         self.builds_failed.get(&self.build_key()?)
@@ -623,20 +622,6 @@ impl AddForm {
         self.parent_seen.as_ref()?.2
     }
 
-    /// Whether the chosen version has nothing that can be installed.
-    pub fn nothing_to_build(&self) -> bool {
-        self.builds().is_some_and(|builds| builds.is_empty())
-    }
-
-    /// Whether [서버 만들기] can be pressed. A name that will not do is said
-    /// when it is.
-    pub fn can_make(&self) -> bool {
-        self.game().is_some()
-            && self.memory().is_some()
-            && !self.nothing_to_build()
-            && !self.java_checking()
-    }
-
     /// Whether [서버 추가] can be pressed.
     pub fn can_add(&self) -> bool {
         self.existing().is_some_and(Existing::told)
@@ -645,24 +630,65 @@ impl AddForm {
             && !self.java_checking()
     }
 
+    /// The build row, parent row and Create button use the same reading.
+    pub fn new_server_view(
+        &self,
+        builds: Option<Vec<Build>>,
+        default_parent: Option<PathBuf>,
+    ) -> NewServerView {
+        let build = builds
+            .as_deref()
+            .filter(|list| !list.is_empty())
+            .map(|list| {
+                self.new
+                    .build
+                    .as_ref()
+                    .and_then(|chosen| list.iter().find(|build| &build.id == chosen))
+                    .unwrap_or_else(|| default_build(list))
+                    .clone()
+            });
+        let parent = self.new.parent.clone().or_else(|| default_parent.clone());
+        let can_make = self.game().is_some()
+            && self.memory().is_some()
+            && !builds.as_ref().is_some_and(Vec::is_empty)
+            && !self.java_checking();
+        let request = if can_make {
+            self.install_request(build.as_ref(), parent.clone())
+        } else {
+            None
+        };
+        NewServerView {
+            builds,
+            build,
+            parent,
+            default_parent,
+            can_make,
+            request,
+        }
+    }
+
     /// The new server as the screen shows it, and the choices it was made of.
-    /// The folder is that of the settings, `default`, unless another was
-    /// chosen. The EULA is not agreed to.
-    pub fn install_request(&self, default: Option<&Path>) -> Option<(InstallRequest, NewServer)> {
-        if self.mode != Mode::New || !self.can_make() || self.name_error().is_some() {
+    /// The EULA is not agreed to.
+    fn install_request(
+        &self,
+        build: Option<&Build>,
+        parent_dir: Option<PathBuf>,
+    ) -> Option<(InstallRequest, NewServer)> {
+        if self.mode != Mode::New || self.name_error().is_some() {
             return None;
         }
-        let shown = self.build().map(|build| build.id);
         let request = InstallRequest {
             name: self.new.name.trim().to_string(),
             kind: self.new.kind,
             loader: self.loader(),
             game: self.new.game.clone()?,
             // With no build on the screen, the core takes the newest.
-            build: shown.or_else(|| self.new.build.clone()),
+            build: build
+                .map(|shown| shown.id.clone())
+                .or_else(|| self.new.build.clone()),
             memory_mb: self.memory()?,
             java: self.new.java.choice.clone(),
-            parent_dir: self.new.parent.clone().or(default.map(Path::to_path_buf)),
+            parent_dir,
             eula_accepted: false,
         };
         Some((request, self.new.clone()))
@@ -697,9 +723,13 @@ impl AddForm {
 
     /// Fills in what is shown before the user chooses anything, and asks for
     /// what that needs. `default_parent` is where the settings make servers.
-    pub fn sync(&mut self, default_parent: Option<&Path>, cx: &mut Context<Self>) {
+    pub fn sync(
+        &mut self,
+        default_parent: Option<&Path>,
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<Build>> {
         if self.mode != Mode::New {
-            return;
+            return None;
         }
         let key = (self.new.kind, self.loader());
         let list = self.backend.versions(key.0, key.1).items;
@@ -713,7 +743,8 @@ impl AddForm {
             self.new.chosen_from = None;
             self.new.build = None;
         }
-        if let Some(builds) = self.builds()
+        let builds = self.builds();
+        if let Some(builds) = &builds
             && let Some(chosen) = &self.new.build
             && !builds.iter().any(|build| &build.id == chosen)
         {
@@ -729,6 +760,7 @@ impl AddForm {
         {
             self.look_at_parent(parent.to_path_buf(), cx);
         }
+        builds
     }
 
     /// Reads the builds of the chosen version anew behind the screen.

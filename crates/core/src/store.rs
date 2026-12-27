@@ -14,7 +14,10 @@ use serde_json::{Map, Value};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
-use crate::files::handles::{Identity, hold, identity, is_at};
+use crate::files::{
+    handles::{Identity, identity},
+    pin,
+};
 use crate::http::long_path;
 use crate::import::Seen;
 use crate::model::{JavaVendor, Server, ServerConfig};
@@ -315,45 +318,69 @@ impl Store {
     /// by now, or another `server.json` in it, is refused: it is not what the
     /// user was shown.
     pub fn relist(&self, dir: &Path, seen: &Seen) -> Result<Server> {
+        self.relist_with(dir, seen, stage)
+    }
+
+    fn relist_with(
+        &self,
+        dir: &Path,
+        seen: &Seen,
+        stage_id: impl FnOnce(&Path, &[u8]) -> Result<NamedTempFile>,
+    ) -> Result<Server> {
         let _listing = self.listing();
         // A folder or a `server.json` that is gone, or that cannot be read, is
         // not what was shown either.
         let changed = |dir: &Path| Error::ChangedOnDisk(dir.join(SERVER_FILE));
         let dir = simplified(std::fs::canonicalize(dir).map_err(|_| changed(dir))?);
-        seen.same_folder(&dir)?;
-        crate::import::check_suitable(&self.paths, &self.settings().servers_dir, &dir)?;
-        if !can_start_in(&dir) {
-            return Err(Error::PathTooLong(dir));
-        }
+        let missing = |error| match error {
+            Error::Io { ref source, .. } if source.kind() == ErrorKind::NotFound => changed(&dir),
+            error => error,
+        };
+        seen.same_folder(&dir).map_err(missing)?;
         let file = dir.join(SERVER_FILE);
         let before = crate::import::read_config(&dir)
             .ok()
             .flatten()
             .filter(|before| seen.showed(before))
             .ok_or_else(|| changed(&dir))?;
-        let config: ServerConfig = parse_json(&file, &before)?;
-        let listed = self.lock().entries.iter().any(|e| e.id == config.id);
-        let id = Uuid::new_v4().to_string();
-        // A server runs that has this id, and none in this folder.
-        let elsewhere = self.records.hold(&config.id, &dir)? && !self.records.hold(&id, &dir)?;
-        if !(listed || elsewhere) {
-            return self
-                .adopt_unless(&dir, || seen.same_with(&dir, &before))
-                .map_err(|error| seen.same_with(&dir, &before).err().unwrap_or(error));
-        }
-        // Nothing is written for a folder that would be refused.
-        self.check_folder(&dir)?;
-        self.check_left(&id, &dir)?;
-        // As it was read, keys of a later version included.
-        let mut written: Map<String, Value> = parse_json(&file, &before)?;
-        written.insert("id".to_string(), id.into());
-        let after = config_bytes(&file, &written)?;
-        let still = |bytes: &[u8]| seen.same_with(&dir, bytes);
-        write_atomic_if(&file, &after, || still(&before))?;
-        self.adopt_unless(&dir, || still(&after))
-            .map_err(|error| still(&after).err().unwrap_or(error))
+        let still = |bytes: &[u8]| seen.same_with(&dir, bytes).map_err(missing);
+        let mut with_new_id = None;
+        let result = (|| {
+            crate::import::check_suitable(&self.paths, &self.settings().servers_dir, &dir)?;
+            if !can_start_in(&dir) {
+                return Err(Error::PathTooLong(dir.clone()));
+            }
+            let config: ServerConfig = parse_json(&file, &before)?;
+            let listed = self.lock().entries.iter().any(|e| e.id == config.id);
+            let id = Uuid::new_v4().to_string();
+            // A server runs that has this id, and none in this folder.
+            let elsewhere =
+                self.records.hold(&config.id, &dir)? && !self.records.hold(&id, &dir)?;
+            if !(listed || elsewhere) {
+                return self.adopt_unless(&dir, || still(&before));
+            }
+            // Nothing is written for a folder that would be refused.
+            self.check_folder(&dir)?;
+            self.check_left(&id, &dir)?;
+            // As it was read, keys of a later version included.
+            let mut written: Map<String, Value> = parse_json(&file, &before)?;
+            written.insert("id".to_string(), id.into());
+            let after = config_bytes(&file, &written)?;
+            let staged = stage_id(&file, &after)?;
+            persist_if(staged, &file, || still(&before)).map_err(io_error(&file))??;
+            let after = with_new_id.insert(after);
+            self.adopt_unless(&dir, || still(after))
+        })();
+        result
+            .map_err(|error| {
+                still(with_new_id.as_deref().unwrap_or(&before))
+                    .err()
+                    .unwrap_or(error)
+            })
             .inspect_err(|_| {
-                if write_atomic_if(&file, &before, || still(&after)).is_err() {
+                if let Some(after) = &with_new_id
+                    && write_atomic_if(&file, &before, || still(after)).is_err()
+                {
                     tracing::warn!(file = SERVER_FILE, "cannot take back the new id");
                 }
             })
@@ -871,17 +898,13 @@ fn hold_server(dir: &Path, id: &str) -> Result<File> {
             .to_string_lossy()
             .into_owned(),
     };
-    let real = simplified(std::fs::canonicalize(dir).map_err(|_| changed())?);
-    // With a link on the way it is elsewhere, not only spelled otherwise.
-    if real.to_string_lossy().to_lowercase() != dir.to_string_lossy().to_lowercase() {
-        return Err(changed());
-    }
-    let held = hold(&real)?;
-    if !is_at(&held, &real).map_err(io_error(dir))? {
-        return Err(changed());
-    }
-    let file = real.join(SERVER_FILE);
-    let config: ServerConfig = crate::import::read_config(&real)
+    let held = pin(dir).map_err(|error| match error {
+        Error::Link { .. } => changed(),
+        Error::Io { ref source, .. } if source.kind() == ErrorKind::NotFound => changed(),
+        error => error,
+    })?;
+    let file = dir.join(SERVER_FILE);
+    let config: ServerConfig = crate::import::read_config(dir)
         .ok()
         .flatten()
         .and_then(|bytes| parse_json(&file, &bytes).ok())
@@ -1050,6 +1073,75 @@ mod tests {
             color: 0,
             settings_ready: false,
         }
+    }
+
+    #[test]
+    fn relist_rechecks_the_folder_when_staging_a_new_id_fails() {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        let root = resolved(&tmp);
+        let original = root.join("original");
+        let copy = root.join("copy");
+        let moved = root.join("moved");
+        std::fs::create_dir(&original).unwrap();
+        std::fs::create_dir(&copy).unwrap();
+        store.add(&original, &config("a")).unwrap();
+        let file = copy.join(SERVER_FILE);
+        std::fs::copy(original.join(SERVER_FILE), &file).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let shown = Seen::of(&copy).unwrap();
+
+        let result = store.relist_with(&copy, &shown, |path, bytes| {
+            std::fs::rename(&copy, &moved).unwrap();
+            stage(path, bytes)
+        });
+
+        assert!(
+            matches!(&result, Err(Error::ChangedOnDisk(path)) if path == &file),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read(moved.join(SERVER_FILE)).unwrap(), before);
+    }
+
+    #[test]
+    fn start_consent_refuses_a_case_only_junction_above_the_listed_folder() {
+        use std::process::Command;
+
+        let (tmp, paths) = sandbox();
+        let base = resolved(&tmp).join("base");
+        std::fs::create_dir(&base).unwrap();
+        let enabled = Command::new("fsutil")
+            .args(["file", "setCaseSensitiveInfo"])
+            .arg(&base)
+            .arg("enable")
+            .output();
+        if !enabled.as_ref().is_ok_and(|output| output.status.success()) {
+            eprintln!(
+                "skipping case-only junction test: cannot enable case sensitivity: {enabled:?}"
+            );
+            return;
+        }
+
+        let lower = base.join("a");
+        let upper = base.join("A");
+        let dir = lower.join("server");
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&paths).unwrap();
+        store.add(&dir, &config("a")).unwrap();
+        std::fs::rename(&lower, &upper).unwrap();
+        let eula = upper.join("server").join("eula.txt");
+        std::fs::write(&eula, "eula=false\n").unwrap();
+        let made = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([&lower, &upper])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+
+        let result = store.accept_eula("a");
+        std::fs::remove_dir(&lower).unwrap();
+        assert!(matches!(result, Err(Error::Changed { .. })), "{result:?}");
+        assert_eq!(std::fs::read(&eula).unwrap(), b"eula=false\n");
     }
 
     /// Replaces the real Recycle Bin and records which folders were handed to it.

@@ -5,6 +5,7 @@
 mod form;
 mod progress;
 
+use self::form::NewServerView;
 use std::{cell::RefCell, path::PathBuf, time::Duration, time::SystemTime};
 
 use gpui_kit::component::WindowExt as _;
@@ -448,11 +449,11 @@ impl AddServerPage {
         )
     }
 
-    fn build_row(&self, cx: &mut Context<Self>) -> Div {
+    fn build_row(&self, drawn: &NewServerView, cx: &mut Context<Self>) -> Div {
         let form = self.form.read(cx);
-        let builds = form.builds();
-        let build = form.build();
-        let summary = match (&builds, &build) {
+        let builds = drawn.builds.as_deref();
+        let build = drawn.build.as_ref();
+        let summary = match (builds, build) {
             (Some(_), Some(build)) => value(
                 "build",
                 format!("빌드 {}", build_name(&build.id, build.channel)),
@@ -463,7 +464,7 @@ impl AddServerPage {
                 None => caption("build", "빌드 목록을 불러오는 중입니다"),
             },
         };
-        let again = form.builds().is_none() && form.builds_failed().is_some();
+        let again = builds.is_none() && form.builds_failed().is_some();
         let retry = self.form.clone();
         let dropped = form
             .dropped_build
@@ -504,10 +505,11 @@ impl AddServerPage {
                     }),
             )
             .when(open, |this| {
+                let ids: Vec<String> = builds.iter().map(|build| build.id.clone()).collect();
                 this.child(
                     select("builds", "빌드", &options, selected, Surface::Card).on_select(
                         move |ix, _, cx| {
-                            let build = builds[ix].id.clone();
+                            let build = ids[ix].clone();
                             to.update(cx, |form, cx| form.set_build(build, cx));
                         },
                     ),
@@ -654,14 +656,9 @@ impl AddServerPage {
         (more, note)
     }
 
-    fn parent_row(&self, cx: &mut Context<Self>) -> Div {
-        let default = self
-            .model
-            .read(cx)
-            .settings()
-            .map(|settings| settings.servers_dir.clone());
-        let chosen = self.form.read(cx).new.parent.clone().or(default.clone());
-        let shown = chosen.map(|path| path.display().to_string());
+    fn parent_row(&self, drawn: &NewServerView, cx: &mut Context<Self>) -> Div {
+        let default = drawn.default_parent.clone();
+        let shown = drawn.parent.as_ref().map(|path| path.display().to_string());
         let to = self.form.clone();
         let control = wide()
             .child(
@@ -787,15 +784,15 @@ impl AddServerPage {
 
     // The modes
 
-    fn new_rows(&self, cx: &mut Context<Self>) -> Vec<Div> {
+    fn new_rows(&self, drawn: &NewServerView, cx: &mut Context<Self>) -> Vec<Div> {
         let mut rows = vec![self.kind_row(cx)];
         rows.extend(self.loader_row(cx));
         rows.push(self.game_row(cx));
-        rows.push(self.build_row(cx));
+        rows.push(self.build_row(drawn, cx));
         rows.push(self.name_row(cx));
         rows.push(self.memory_row(cx));
         if self.more {
-            rows.push(self.parent_row(cx));
+            rows.push(self.parent_row(drawn, cx));
             rows.push(self.java_row(cx));
         }
         rows
@@ -910,7 +907,7 @@ impl AddServerPage {
 
     /// Below the form: what the page does, and what has to be read before
     /// doing it. It is never scrolled away.
-    fn actions(&self, cx: &mut Context<Self>) -> Option<Div> {
+    fn actions(&self, drawn: Option<NewServerView>, cx: &mut Context<Self>) -> Option<Div> {
         let form = self.form.read(cx);
         let with_more = match form.mode {
             Mode::New => true,
@@ -928,7 +925,7 @@ impl AddServerPage {
         }
         notes.extend(parent_note.flatten().map(|n| warning("parent-mark", n)));
         let button_ = match form.mode {
-            Mode::New => Some(self.make_button(cx)),
+            Mode::New => drawn.map(|drawn| self.make_button(drawn)),
             Mode::Existing => match form.folder.as_ref().map(|chosen| &chosen.look) {
                 Some(Look::Saved(_)) => {
                     notes.push(warning("saved-trust", TRUST));
@@ -964,25 +961,18 @@ impl AddServerPage {
         )
     }
 
-    fn make_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        let can = self.form.read(cx).can_make();
+    fn make_button(&self, drawn: NewServerView) -> AnyElement {
         let (to, model) = (self.form.clone(), self.model.clone());
         let name = self.name.clone();
-        let default = model
-            .read(cx)
-            .settings()
-            .map(|settings| settings.servers_dir.clone());
-        // Taken as the button is drawn: a click asks for what was on the
-        // screen with it, whatever the lists and settings say by then.
-        let drawn = self.form.read(cx).install_request(default.as_deref());
+        let request = drawn.request;
         button("create", "서버 만들기", BtnStyle::Primary)
-            .disabled(!can)
+            .disabled(!drawn.can_make)
             .on_click(move |_, window, cx| {
                 to.update(cx, |form, cx| {
                     form.tried = true;
                     cx.notify();
                 });
-                let Some((request, draft)) = drawn.clone() else {
+                let Some((request, draft)) = request.clone() else {
                     if to.read(cx).name_error().is_some() {
                         name.update(cx, |name, cx| name.focus(window, cx));
                     }
@@ -1057,14 +1047,19 @@ impl AddServerPage {
             .into_any_element()
     }
 
-    fn form_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn form_view(
+        &mut self,
+        drawn: Option<NewServerView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         self.follow_focus(window, cx);
         let form = self.form.read(cx);
         let mode = form.mode;
         let to = self.form.clone();
-        let rows = match mode {
-            Mode::New => self.new_rows(cx),
-            Mode::Existing => self.existing_rows(cx),
+        let rows = match &drawn {
+            Some(drawn) => self.new_rows(drawn, cx),
+            None => self.existing_rows(cx),
         };
         let rows = rows
             .into_iter()
@@ -1120,7 +1115,7 @@ impl AddServerPage {
             )
             .children(progress::failed_note(self, cx))
             .child(card)
-            .children(self.actions(cx))
+            .children(self.actions(drawn, cx))
             .into_any_element()
     }
 }
@@ -1183,12 +1178,17 @@ impl Render for AddServerPage {
             .read(cx)
             .settings()
             .map(|settings| settings.servers_dir.clone());
-        self.form
+        let builds = self
+            .form
             .update(cx, |form, cx| form.sync(default.as_deref(), cx));
         self.fill(window, cx);
         match self.model.read(cx).watching().cloned() {
             Some(job) => progress::view(self, &job, window, cx),
-            None => self.form_view(window, cx),
+            None => {
+                let form = self.form.read(cx);
+                let drawn = (form.mode == Mode::New).then(|| form.new_server_view(builds, default));
+                self.form_view(drawn, window, cx)
+            }
         }
     }
 }
