@@ -24,6 +24,7 @@ use mcsm_core::jobs::JobState;
 use mcsm_core::model::{LaunchSpec, Server, ServerConfig, ServerKind};
 use mcsm_core::run::{RunState, StartError};
 use mcsm_core::store::Listed;
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 use zip::write::SimpleFileOptions;
@@ -1329,6 +1330,68 @@ async fn the_names_the_app_keeps_are_its_own_in_any_case() {
         );
         assert_same(&all_in(&dir), &before);
     }
+}
+
+#[tokio::test]
+async fn a_backup_made_for_a_cause_this_version_does_not_know_is_put_back() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    let auto = world.auto("a").await;
+    let whole = world.backups().manual("a", "").await.unwrap().info;
+
+    // A later version of the app made them, for causes it has names for.
+    let home = world.place.ctx.plans.get("a").unwrap().backup.dir.unwrap();
+    let list = home.join("auto/lists").join(format!("{}.json", auto.id));
+    let text = fs::read_to_string(&list).unwrap();
+    let (_, body) = text.split_once(r#"","list":"#).unwrap();
+    let body = body.strip_suffix('}').unwrap();
+    let later = r#""cause":{"before_update":{"to":"27.1"}}"#;
+    assert!(body.contains(r#""cause":"manual""#));
+    let body = body.replace(r#""cause":"manual""#, later);
+    let hash: String = Sha256::digest(body.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    fs::write(&list, format!(r#"{{"sha256":"{hash}","list":{body}}}"#)).unwrap();
+    // Of the same length, so that the zip stays one.
+    let zip = home.join("manual").join(&whole.id);
+    let mut bytes = fs::read(&zip).unwrap();
+    let (old, new) = (br#""cause":"manual""#, br#""cause":"update""#);
+    let at = bytes.windows(old.len()).position(|part| part == old);
+    let at = at.unwrap();
+    bytes[at..at + new.len()].copy_from_slice(new);
+    fs::write(&zip, bytes).unwrap();
+
+    let overview = world.backups().overview("a").await.unwrap();
+    for (listing, id) in [(&overview.auto, &auto.id), (&overview.manual, &whole.id)] {
+        assert_eq!(listing.unreadable, 0);
+        assert_eq!(listing.backups.len(), 1);
+        assert_eq!(&listing.backups[0].id, id);
+        assert_ne!(listing.backups[0].cause, Cause::Manual);
+    }
+    assert_ne!(overview.auto.backups[0].cause, overview.manual.backups[0].cause);
+
+    write(&dir, "world/level.dat", b"played on");
+    let backups = world.backups();
+    backups
+        .restore("a", Tab::Auto, &auto.id, What::World)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"level");
+    write(&dir, "world/level.dat", b"played on");
+    backups
+        .restore("a", Tab::Manual, &whole.id, What::Whole)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"level");
+    // Neither is taken for one that is made before a backup is put back.
+    let causes = |listed: Vec<BackupInfo>| {
+        let before = listed.iter().filter(|one| one.cause == Cause::BeforeRestore);
+        (before.count(), listed.len())
+    };
+    assert_eq!(causes(world.listed("a", Tab::Auto).await), (1, 2));
+    assert_eq!(causes(world.listed("a", Tab::Manual).await), (1, 2));
 }
 
 #[tokio::test]
