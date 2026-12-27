@@ -40,6 +40,8 @@ struct State {
     usage: Option<Usage>,
     space: Space,
     run: Option<Run>,
+    /// How many processes it has had.
+    runs: u64,
     /// Whether it has its thread.
     watched: bool,
     /// Whether someone has asked for the thread since it last made sure that it is
@@ -55,6 +57,8 @@ struct State {
 
 /// The process it has.
 struct Run {
+    /// Which of the server's processes this is, counted from one.
+    number: u64,
     process: Arc<Process>,
     dir: PathBuf,
     settings: AtStart,
@@ -137,7 +141,8 @@ impl Meter {
         }
     }
 
-    /// A process of the server has been started in `dir`.
+    /// A process of the server has been started in `dir`. Gives the number of this
+    /// run.
     ///
     /// The history goes on: it is of the server, not of a process. The minute in which
     /// one ended and the next began has the average of both, of the network as of the
@@ -149,11 +154,14 @@ impl Meter {
         dir: &Path,
         settings: AtStart,
         net: Result<NetAgent, NoNet>,
-    ) {
+    ) -> u64 {
         let mut state = self.lock();
         state.usage = None;
         state.counted.get_or_insert_with(Instant::now);
+        state.runs += 1;
+        let number = state.runs;
         state.run = Some(Run {
+            number,
             process: process.clone(),
             dir: dir.to_path_buf(),
             attendance: Attendance::new(settings.max_players),
@@ -162,6 +170,13 @@ impl Meter {
         });
         self.publish(&state);
         self.wake(state);
+        number
+    }
+
+    /// The number of the run there is.
+    pub(super) fn run(&self) -> Option<u64> {
+        let state = self.lock();
+        state.run.as_ref().map(|run| run.number)
     }
 
     /// The process has ended.
@@ -327,6 +342,7 @@ impl Meter {
         let now = Instant::now();
         let run = state.run.as_ref();
         let overview = Overview {
+            run: run.map(|run| run.number),
             usage: state.usage,
             space: state.space,
             history: state.history.minutes(now),

@@ -75,6 +75,9 @@ pub struct Mark {
 /// All there is to see of a server.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Overview {
+    /// The number of the run that `usage`, `players` and `net` are of, as
+    /// `Supervisor::run_of` gives it. `None` if it does not run.
+    pub run: Option<u64>,
     /// `None` if it does not run, or has just been started.
     pub usage: Option<Usage>,
     pub space: Space,
@@ -91,6 +94,7 @@ pub struct Overview {
 impl Default for Overview {
     fn default() -> Overview {
         Overview {
+            run: None,
             usage: None,
             space: Space::default(),
             history: [None; MINUTES],

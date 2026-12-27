@@ -69,6 +69,9 @@ struct DemoServer {
     /// `Some(missing)` for one that cannot be read.
     broken: Option<bool>,
     state: watch::Sender<RunState>,
+    /// The number of the run it has, and how many it has had.
+    run: Option<u64>,
+    runs: u64,
     overview: watch::Sender<Overview>,
     console: Vec<ConsoleLine>,
     lines: broadcast::Sender<ConsoleLine>,
@@ -197,6 +200,8 @@ impl DemoBackend {
             config,
             broken: None,
             state: watch::Sender::new(RunState::Stopped),
+            run: None,
+            runs: 0,
             overview: watch::Sender::new(Overview::default()),
             console: Vec::new(),
             lines: broadcast::Sender::new(256),
@@ -213,11 +218,28 @@ impl DemoBackend {
     }
 
     pub fn set_state(&self, id: &str, state: RunState) {
+        if matches!(state, RunState::Stopped | RunState::Crashed { .. }) {
+            self.with_server_mut(id, |server| server.run = None);
+        } else if self.run_of(id).is_none() {
+            self.begin_run(id);
+        }
         self.with_server_mut(id, |server| server.state.send_replace(state));
     }
 
-    pub fn set_overview(&self, id: &str, overview: Overview) {
-        self.with_server_mut(id, |server| server.overview.send_replace(overview));
+    /// The server has another process, of which no state has told yet.
+    pub fn begin_run(&self, id: &str) {
+        self.with_server_mut(id, |server| {
+            server.runs += 1;
+            server.run = Some(server.runs);
+        });
+    }
+
+    /// Tells the watchers, as what is of the run the server has now.
+    pub fn set_overview(&self, id: &str, mut overview: Overview) {
+        self.with_server_mut(id, |server| {
+            overview.run = server.run;
+            server.overview.send_replace(overview)
+        });
     }
 
     pub fn push_line(&self, id: &str, level: Level, text: &str) {
@@ -627,6 +649,7 @@ fn mockup_overview() -> Overview {
         kind: MarkKind::Joined(name.to_string()),
     };
     Overview {
+        run: None,
         usage: Some(Usage {
             cpu: 23.,
             memory_mb: 4198,
@@ -828,10 +851,17 @@ impl Backend for DemoBackend {
         ready(Ok(()))
     }
 
-    fn send(&self, id: &str, command: &str) -> Fut<Result<()>> {
+    fn run_of(&self, id: &str) -> Option<u64> {
+        self.with_server_mut(id, |server| server.run).flatten()
+    }
+
+    fn send(&self, id: &str, run: Option<u64>, command: &str) -> Fut<Result<()>> {
         self.call(Call::Send(id.to_string(), command.to_string()));
         if let Some(error) = self.lock().send_error.take() {
             return ready(Err(error));
+        }
+        if run.is_none() || run != self.run_of(id) {
+            return ready(Err(Error::NotRunning(id.to_string())));
         }
         if let Some(waiting) = &mut self.lock().held_sends {
             let (answer, answered) = oneshot::channel();

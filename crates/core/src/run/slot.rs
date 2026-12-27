@@ -133,6 +133,8 @@ enum Phase {
 }
 
 struct Live {
+    /// Which run of the server this is.
+    run: u64,
     process: Arc<Process>,
     record: Option<Record>,
     /// Whether `run.json` names it by now.
@@ -240,15 +242,20 @@ impl Slot {
         Ok(())
     }
 
-    /// Passes on a line without line breaks.
-    pub(super) fn send(&self, command: &str) -> Result<()> {
+    /// Passes on a line without line breaks, to the run `of` if one is named.
+    pub(super) fn send(&self, command: &str, of: Option<u64>) -> Result<()> {
         let refused = |refused| match refused {
             Refused::Full => Error::CommandsWaiting(self.id.clone()),
             Refused::Closed => Error::ConsoleClosed(self.id.clone()),
         };
         let mut phase = self.lock();
         let live = match &mut *phase {
-            Phase::Live(live) if !live.process.has_ended() => live,
+            // What was meant for one run is nothing to the next.
+            Phase::Live(live)
+                if !live.process.has_ended() && of.is_none_or(|of| of == live.run) =>
+            {
+                live
+            }
             _ => return Err(Error::NotRunning(self.id.clone())),
         };
         let commands = live.commands.clone();
@@ -662,7 +669,7 @@ impl Preparation {
         }
         let owner = process.clone();
         // Before anything it prints is read.
-        slot.meter.begin(&process, dir, settings, net);
+        let run = slot.meter.begin(&process, dir, settings, net);
         // The threads are there and wait, so none of these can be refused.
         let _ = writer.send((keyboard, process.clone()));
         let _ = out.send((screen, process.clone()));
@@ -679,6 +686,7 @@ impl Preparation {
         let _ = watcher.send((process.clone(), last));
         tracing::info!(server = %id, "server started");
         *phase = Phase::Live(Live {
+            run,
             process,
             record,
             recorded,

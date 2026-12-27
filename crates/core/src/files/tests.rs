@@ -1459,3 +1459,21 @@ fn search_does_not_go_through_a_folder_that_became_a_link() {
     let names: Vec<&str> = found.iter().map(|(_, entry)| entry.name.as_str()).collect();
     assert!(names.is_empty(), "{names:?}");
 }
+
+#[test]
+fn a_junction_on_the_way_is_found_and_a_folder_is_none() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::create_dir_all(root.join("real").join("inside")).unwrap();
+    let made = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(root.join("through"))
+        .arg(root.join("real"))
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    assert!(!handles::has_link(&root.join("real").join("inside")).unwrap());
+    assert!(handles::has_link(&root.join("through")).unwrap());
+    assert!(handles::has_link(&root.join("through").join("inside")).unwrap());
+    std::fs::remove_dir(root.join("through")).unwrap();
+}

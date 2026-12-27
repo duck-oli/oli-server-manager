@@ -224,13 +224,30 @@ impl Supervisor {
     /// its input, as far as that is known by now, or does not read it and too much
     /// waits already. A `stop` goes before what waits.
     pub fn send(&self, id: &str, command: &str) -> Result<()> {
+        self.type_into(id, command, None)
+    }
+
+    /// `send` to one run of the server, as `run_of` numbered it. Once that run is
+    /// over this is refused as not running, and never reaches a later one.
+    pub fn send_to(&self, id: &str, run: u64, command: &str) -> Result<()> {
+        self.type_into(id, command, Some(run))
+    }
+
+    fn type_into(&self, id: &str, command: &str, run: Option<u64>) -> Result<()> {
         if command.chars().any(char::is_control) {
             return Err(Error::BadValue {
                 key: "command".to_string(),
                 reason: "it has a line break or a control character",
             });
         }
-        self.slot(id).send(command)
+        self.slot(id).send(command, run)
+    }
+
+    /// The number of the run a server has: it grows with every start of a process
+    /// and stays from `Starting` to its end. `None` if it has no process. It is
+    /// there before the state says `Starting`, and gone before it says the end.
+    pub fn run_of(&self, id: &str) -> Option<u64> {
+        self.slot(id).meter.run()
     }
 
     /// How a server stands, now and from now on.

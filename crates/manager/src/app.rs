@@ -128,18 +128,32 @@ pub trait Desktop: 'static {
 pub struct ServerView {
     pub config: ServerConfig,
     pub state: RunState,
+    /// What there is to see of it. The usage, players and network are those of
+    /// the run it has now, or else empty.
     pub overview: Overview,
     pub console: VecDeque<ConsoleLine>,
+    /// The number of that run, as the backend gave it with the state.
+    run: Option<u64>,
+    /// What was last told of it, which can be of another run.
+    told: Overview,
 }
 
 impl ServerView {
-    /// Forgets what was read of a process. The history of the hour is of the
-    /// server and stays.
-    fn forget_run_readings(&mut self) {
-        self.overview.usage = None;
-        self.overview.players = Players::default();
-        self.overview.net = NetState::Waiting;
+    /// Takes over what was told last, but nothing of another run than its own.
+    fn show_told(&mut self) {
+        self.overview = self.told.clone();
+        if self.told.run != self.run {
+            forget_run_readings(&mut self.overview);
+        }
     }
+}
+
+/// Forgets what was read of a process. The history of the hour is of the server
+/// and stays.
+fn forget_run_readings(overview: &mut Overview) {
+    overview.usage = None;
+    overview.players = Players::default();
+    overview.net = NetState::Waiting;
 }
 
 /// Adds the lines that wait behind `lines`. `false` if some were lost.
@@ -150,19 +164,6 @@ fn take_waiting(lines: &mut Vec<ConsoleLine>, new: &mut broadcast::Receiver<Cons
             Err(TryRecvError::Lagged(_)) => return false,
             Err(TryRecvError::Empty | TryRecvError::Closed) => return true,
         }
-    }
-}
-
-/// Whether a run ended or began between `was` and `now`. States in between may
-/// have been missed.
-fn is_another_run(was: &RunState, now: &RunState) -> bool {
-    use RunState::{Crashed, Running, Starting, Stopped, Stopping};
-    let off = |state: &RunState| matches!(state, Stopped | Crashed { .. });
-    match (was, now) {
-        (Starting { since: a }, Starting { since: b })
-        | (Running { since: a }, Running { since: b }) => a != b,
-        (_, Starting { .. }) | (Stopping { .. }, Running { .. }) => true,
-        _ => off(was) != off(now),
     }
 }
 
@@ -531,6 +532,13 @@ impl AppModel {
         (Some(of) == self.selected.as_ref()).then_some(address)
     }
 
+    /// The address, for what was drawn for the server `id`: none once another
+    /// server is chosen.
+    pub(crate) fn address_of(&self, id: &str) -> Option<&Result<String, NoAddress>> {
+        self.address()
+            .filter(|_| self.selected.as_deref() == Some(id))
+    }
+
     /// Reads the address of the chosen server again: Windows and the server's
     /// settings are asked, off this thread. Until they have answered it is
     /// unknown, so that no old one is given out.
@@ -588,7 +596,14 @@ impl AppModel {
         let Some((command, number)) = self.command_line_mut(id).send() else {
             return false;
         };
-        let answer = self.backend.send(id, &command);
+        // To the run the page shows, which the command was typed for.
+        let run = self
+            .servers
+            .iter()
+            .find(|item| item.id == id)
+            .and_then(|item| item.view())
+            .and_then(|view| view.run);
+        let answer = self.backend.send(id, run, &command);
         let of = id.to_string();
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
@@ -597,8 +612,14 @@ impl AppModel {
                 tracing::warn!(server = %of, kind = kind_of(error), "a command was not taken");
             }
             let _ = this.update(cx, |model, cx| {
-                let answer = answer.map_err(|error| explain_command(&error));
-                model.command_line_mut(&of).answered(answer);
+                // Asked now: the page may not have heard of the end yet.
+                let over = model.backend.run_of(&of) != run;
+                let line = model.command_line_mut(&of);
+                if over {
+                    line.given_back();
+                } else {
+                    line.answered(answer.map_err(|error| explain_command(&error)));
+                }
                 cx.notify();
             });
         })
@@ -887,6 +908,9 @@ impl AppModel {
         }
         let reopen = self.window.is_none();
         if reopen {
+            // What was read before the window closed is not to be given out.
+            self.address = None;
+            self.addresses_asked += 1;
             // A folder can have been moved back, or one added elsewhere.
             self.reload(cx);
         }
@@ -1156,6 +1180,7 @@ impl AppModel {
     ) -> ServerItem {
         let mut states = self.backend.state(&id);
         let state = states.borrow_and_update().clone();
+        let run = self.backend.run_of(&id);
         let (lines, mut new_lines) = self.backend.console(&id);
 
         let of = id.clone();
@@ -1206,6 +1231,8 @@ impl AppModel {
                 state: state.clone(),
                 overview: Overview::default(),
                 console: lines.into(),
+                run,
+                told: Overview::default(),
             })),
             icon,
             unread: None,
@@ -1235,7 +1262,8 @@ impl AppModel {
         }
         // What it was told of before is of then, maybe of another run.
         if let Some(view) = self.view_of(&id) {
-            view.forget_run_readings();
+            forget_run_readings(&mut view.told);
+            view.show_told();
         }
         let overview = self.backend.overview(&id);
         let of = id.clone();
@@ -1245,7 +1273,8 @@ impl AppModel {
                 let now = overview.borrow_and_update().clone();
                 let applied = this.update(cx, |model, cx| {
                     if let Some(view) = model.view_of(&of) {
-                        view.overview = now;
+                        view.told = now;
+                        view.show_told();
                         cx.notify();
                     }
                 });
@@ -1285,19 +1314,22 @@ impl AppModel {
     }
 
     fn apply_state(&mut self, id: &str, state: RunState, cx: &mut Context<Self>) {
+        let run = self.backend.run_of(id);
         let Some(view) = self.view_of(id) else {
             return;
         };
-        let other_run = is_another_run(&view.state, &state);
+        let other_run = view.run != run;
         view.state = state.clone();
         if other_run {
-            view.forget_run_readings();
+            view.run = run;
+            view.show_told();
             self.command_line_mut(id).forget_refusal();
-            // A start reads the settings of its server, port included, and after
-            // the end they count for the next one.
-            if self.selected.as_deref() == Some(id) {
-                self.read_address(cx);
-            }
+        }
+        // A start reads the settings of its server, port included, and after the
+        // end they count for the next one. A whole run can have gone unseen.
+        let ended = matches!(state, RunState::Stopped | RunState::Crashed { .. });
+        if (other_run || ended) && self.selected.as_deref() == Some(id) {
+            self.read_address(cx);
         }
         match state {
             RunState::Stopping {

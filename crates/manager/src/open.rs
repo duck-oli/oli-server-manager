@@ -281,6 +281,29 @@ mod tests {
     }
 
     #[test]
+    fn a_link_that_differs_only_in_case_is_not_followed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        // A folder in which `A` and `a` are two names. It is a property of this
+        // folder alone, and goes with it.
+        let base = temp.path().join("base");
+        std::fs::create_dir(&base).unwrap();
+        let told = Command::new("fsutil")
+            .args(["file", "setCaseSensitiveInfo"])
+            .arg(&base)
+            .arg("enable")
+            .output()
+            .unwrap();
+        assert!(told.status.success(), "no case-sensitive folder: {told:?}");
+        std::fs::create_dir_all(base.join("A").join("server").join("logs")).unwrap();
+        junction(&base.join("a"), &base.join("A"));
+
+        let dir = root.join("base").join("a").join("server");
+        assert_eq!(opened(&dir, &Place::Logs), Err(OpenError::Link), "{dir:?}");
+        std::fs::remove_dir(base.join("a")).unwrap();
+    }
+
+    #[test]
     fn names_written_in_another_case_are_the_same() {
         let temp = tempfile::tempdir().unwrap();
         let dir = std::fs::canonicalize(temp.path()).unwrap();

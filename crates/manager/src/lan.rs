@@ -68,12 +68,24 @@ fn joined(
         lan.ok_or(NoAddress::NoNetwork)?.into()
     } else if ip.is_loopback() {
         return Err(NoAddress::OnlyThisPc);
+    } else if is_of_one_link(ip) {
+        // Who is elsewhere cannot use it, and its scope means something on this
+        // PC only.
+        return Err(NoAddress::OnlyThisLink);
     } else if own.contains(&ip) {
         ip
     } else {
         return Err(NoAddress::NotThisPc);
     };
     Ok(SocketAddr::new(ip, port).to_string())
+}
+
+/// `fe80::/10` or `169.254.0.0/16`.
+fn is_of_one_link(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_unicast_link_local(),
+    }
 }
 
 /// Every address this PC has, of both kinds.
@@ -236,8 +248,15 @@ mod tests {
     #[test]
     fn friends_get_an_address_the_server_listens_on() {
         let lan = Some(Ipv4Addr::new(192, 168, 0, 12));
-        let own: [IpAddr; 4] =
-            ["127.0.0.1", "192.168.0.12", "10.8.0.2", "fd00::5"].map(|ip| ip.parse().unwrap());
+        let own: [IpAddr; 6] = [
+            "127.0.0.1",
+            "192.168.0.12",
+            "10.8.0.2",
+            "fd00::5",
+            "fe80::1",
+            "169.254.3.4",
+        ]
+        .map(|ip| ip.parse().unwrap());
         let of = |ip: Option<&str>| {
             let ip = ip.map(|ip| ip.parse().unwrap());
             joined(25570, ip, lan, &own)
@@ -254,6 +273,10 @@ mod tests {
         assert_eq!(of(Some("127.0.0.1")), Err(NoAddress::OnlyThisPc));
         assert_eq!(of(Some("127.0.0.2")), Err(NoAddress::OnlyThisPc));
         assert_eq!(of(Some("::1")), Err(NoAddress::OnlyThisPc));
+        // One that counts on one link only, on this PC or not.
+        for ip in ["fe80::1", "169.254.3.4", "::ffff:169.254.3.4"] {
+            assert_eq!(of(Some(ip)), Err(NoAddress::OnlyThisLink), "{ip}");
+        }
         // One this PC does not have, and a name that was not found.
         assert_eq!(of(Some("192.168.0.99")), Err(NoAddress::NotThisPc));
         assert_eq!(of(None), Err(NoAddress::NotThisPc));

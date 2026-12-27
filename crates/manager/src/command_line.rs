@@ -79,6 +79,12 @@ impl CommandLine {
         waits
     }
 
+    /// The run the command was for is over, so its answer says nothing: the
+    /// field is the user's again, with the text in it.
+    pub(crate) fn given_back(&mut self) {
+        self.waiting = None;
+    }
+
     /// The command was accepted, or refused for this reason.
     pub(crate) fn answered(&mut self, answer: Result<(), String>) {
         self.waiting = None;

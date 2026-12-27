@@ -1067,6 +1067,10 @@ fn why_there_is_no_address_is_said(cx: &mut TestAppContext) {
             NoAddress::NotThisPc,
             "서버 설정의 server-ip가 이 PC에 없는 주소입니다. 값을 비우면 접속할 수 있습니다",
         ),
+        (
+            NoAddress::OnlyThisLink,
+            "서버 설정의 server-ip가 친구가 쓸 수 없는 주소입니다. 값을 비우면 접속할 수 있습니다",
+        ),
     ] {
         run.backend.set_address(Err(why));
         run.open_page(cx, Page::Overview);
@@ -1082,6 +1086,7 @@ fn readings_of_a_run_go_when_it_ends_or_another_begins(cx: &mut TestAppContext) 
     assert!(run.has(cx, "23%") && run.has(cx, "민들레"));
 
     // Another run, with the end of the last one missed.
+    run.backend.begin_run(OAK);
     run.set_state(
         cx,
         OAK,
@@ -1134,4 +1139,122 @@ fn a_missing_report_folder_is_named(cx: &mut TestAppContext) {
     run.backend.fail_next_open(OpenError::Gone);
     run.click(cx, "보고서 폴더 열기");
     assert!(run.shows(cx, "오류 보고서 폴더를 찾을 수 없습니다."));
+}
+
+fn starting() -> RunState {
+    RunState::Starting {
+        since: SystemTime::now(),
+    }
+}
+
+#[gpui_kit::test]
+fn readings_of_a_run_that_ended_while_starting_are_not_shown(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let overview = run.overview(cx, OAK);
+    run.set_state(cx, OAK, RunState::Stopped);
+    run.set_state(cx, OAK, starting());
+    run.set_overview(cx, OAK, overview);
+    assert!(run.has(cx, "23%"));
+
+    // It ends, and the next one is ready before the page looks.
+    run.backend.begin_run(OAK);
+    run.set_state(cx, OAK, running());
+    assert!(!run.has(cx, "23%") && !run.has(cx, "민들레"));
+}
+
+#[gpui_kit::test]
+fn readings_that_come_before_the_state_of_their_run_wait_for_it(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let overview = run.overview(cx, OAK);
+    run.backend.begin_run(OAK);
+    run.set_overview(cx, OAK, overview);
+    assert!(
+        !run.has(cx, "23%") && !run.has(cx, "민들레"),
+        "of another run"
+    );
+    run.set_state(cx, OAK, running());
+    assert!(run.has(cx, "23%") && run.has(cx, "민들레"));
+}
+
+#[gpui_kit::test]
+fn a_command_goes_to_the_run_it_was_typed_for(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    run.click(cx, INPUT);
+    run.type_text(cx, "one");
+    // The server has restarted, and the page does not know yet.
+    run.backend.begin_run(OAK);
+    run.press(cx, "enter");
+    assert!(!run.shows(cx, "> one"), "it did not reach the new run");
+    assert_eq!(run.value(cx), "one");
+    assert!(!run.shows(cx, NOT_RUNNING), "no word of an earlier run");
+
+    run.set_state(cx, OAK, running());
+    run.press(cx, "enter");
+    assert_eq!(run.value(cx), "");
+    assert!(run.shows(cx, "> one"));
+}
+
+#[gpui_kit::test]
+fn an_answer_about_an_earlier_run_only_gives_the_field_back(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    run.backend.hold_sends();
+    run.click(cx, INPUT);
+    run.type_text(cx, "one");
+    let not_read = || Error::CommandsWaiting("a".into());
+
+    // Refused after the run ended.
+    run.press(cx, "enter");
+    run.set_state(cx, OAK, RunState::Stopped);
+    run.backend.answer_send(OAK, Err(not_read()));
+    cx.run_until_parked();
+    assert!(!run.shows(cx, NOT_READ));
+    assert_eq!(run.value(cx), "one");
+    run.set_state(cx, OAK, running());
+    assert!(!run.shows(cx, NOT_READ));
+
+    // Refused after a restart that the page has not heard of yet.
+    run.click(cx, INPUT);
+    run.press(cx, "enter");
+    run.backend.begin_run(OAK);
+    run.backend.answer_send(OAK, Err(not_read()));
+    cx.run_until_parked();
+    assert!(!run.shows(cx, NOT_READ));
+    run.set_state(cx, OAK, running());
+
+    // Accepted by the run before: the text stays, and is not one of before.
+    run.press(cx, "enter");
+    run.backend.begin_run(OAK);
+    run.set_state(cx, OAK, running());
+    run.backend.answer_send(OAK, Ok(()));
+    cx.run_until_parked();
+    assert_eq!(run.value(cx), "one");
+    run.press(cx, "up");
+    assert_eq!(run.value(cx), "one");
+    run.press(cx, "end");
+    run.type_text(cx, "!");
+    assert_eq!(run.value(cx), "one!", "the field is the user's again");
+}
+
+#[gpui_kit::test]
+fn an_address_from_before_the_window_closed_cannot_be_copied(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    assert_eq!(run.copied(cx), "192.168.0.12:25565");
+    let window = run.open(cx);
+    cx.update_window(window, |_, window, cx| {
+        run.model
+            .update(cx, |model, cx| model.close_requested(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(run.window(cx).is_none());
+
+    // What changed meanwhile is told late, after the list.
+    run.backend.set_address(Ok("10.0.0.2:1".to_string()));
+    run.backend.hold_list();
+    cx.update(|cx| run.model.update(cx, |model, cx| model.show_window(cx)));
+    cx.run_until_parked();
+    assert_eq!(run.copied(cx), "-");
+    run.backend.release_list();
+    cx.run_until_parked();
+    assert_eq!(run.copied(cx), "10.0.0.2:1");
 }

@@ -2098,6 +2098,54 @@ async fn where_a_server_listens_is_that_of_the_run_or_of_the_next_start() {
     ));
 }
 
+#[tokio::test]
+async fn a_command_for_a_run_that_is_over_never_reaches_the_next() {
+    let world = World::new().await;
+    world.add("a", "");
+    assert_eq!(world.supervisor.run_of("a"), None);
+
+    world.start("a").await.unwrap();
+    let first = world.supervisor.run_of("a").unwrap();
+    world
+        .until("a", |state| matches!(state, RunState::Running { .. }))
+        .await;
+    // It is the same run from the start to the end.
+    assert_eq!(world.supervisor.run_of("a"), Some(first));
+    world
+        .seen("a", |overview| overview.run == Some(first))
+        .await;
+
+    // Typed for the first run, and taken only after a restart.
+    world.supervisor.restart("a").await.unwrap();
+    world
+        .until("a", |state| matches!(state, RunState::Running { .. }))
+        .await;
+    let second = world.supervisor.run_of("a").unwrap();
+    assert!(second > first);
+    assert!(matches!(
+        world.supervisor.send_to("a", first, "echo late"),
+        Err(Error::NotRunning(_))
+    ));
+    world
+        .supervisor
+        .send_to("a", second, "echo in time")
+        .unwrap();
+    world.line("a", "in time").await;
+    let (lines, _) = world.supervisor.console("a");
+    assert!(!lines.iter().any(|line| line.text.contains("late")));
+    world
+        .seen("a", |overview| overview.run == Some(second))
+        .await;
+
+    world.supervisor.stop("a").await.unwrap();
+    assert_eq!(world.supervisor.run_of("a"), None);
+    world.seen("a", |overview| overview.run.is_none()).await;
+    assert!(matches!(
+        world.supervisor.send_to("a", second, "echo late"),
+        Err(Error::NotRunning(_))
+    ));
+}
+
 // ---- What there is to see of a server
 
 #[tokio::test]

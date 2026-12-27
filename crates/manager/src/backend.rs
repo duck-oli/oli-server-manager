@@ -81,6 +81,8 @@ pub enum NoAddress {
     OnlyThisPc,
     /// `server-ip` is not an address of this PC.
     NotThisPc,
+    /// `server-ip` is an address that counts on one link only.
+    OnlyThisLink,
 }
 
 /// The methods of [`ServerFiles`], each on the thread pool.
@@ -125,7 +127,11 @@ pub trait Backend: 'static {
     /// Ends a server only if it is still stopping since `since`. Only ever on
     /// the user's own word: the world can be damaged.
     fn kill_stopping(&self, id: &str, since: SystemTime) -> Fut<Result<()>>;
-    fn send(&self, id: &str, command: &str) -> Fut<Result<()>>;
+    /// The number of the run a server has, as `Overview::run` names it. `None`
+    /// if it has no process. Returns at once.
+    fn run_of(&self, id: &str) -> Option<u64>;
+    /// Types a line into the console of the run `run`, and of no other.
+    fn send(&self, id: &str, run: Option<u64>, command: &str) -> Fut<Result<()>>;
     /// Tells all servers to stop and waits, at most for `limit`. None is ended.
     fn stop_all(&self, limit: Duration) -> Fut<()>;
 
@@ -471,10 +477,17 @@ impl Backend for CoreBackend {
         result(&self.runtime, move || supervisor.kill_stopping(&id, since))
     }
 
-    fn send(&self, id: &str, command: &str) -> Fut<Result<()>> {
+    fn run_of(&self, id: &str) -> Option<u64> {
+        self.supervisor.run_of(id)
+    }
+
+    fn send(&self, id: &str, run: Option<u64>, command: &str) -> Fut<Result<()>> {
         let supervisor = self.supervisor.clone();
         let (id, command) = (id.to_string(), command.to_string());
-        result(&self.runtime, move || supervisor.send(&id, &command))
+        result(&self.runtime, move || match run {
+            Some(run) => supervisor.send_to(&id, run, &command),
+            None => Err(Error::NotRunning(id)),
+        })
     }
 
     fn stop_all(&self, limit: Duration) -> Fut<()> {
@@ -1131,7 +1144,7 @@ mod tests {
         // There is no such stop, which is no error.
         gpui_kit::block_on(backend.kill_stopping("x", SystemTime::now())).unwrap();
         assert!(matches!(
-            gpui_kit::block_on(backend.send("x", "say hi")),
+            gpui_kit::block_on(backend.send("x", Some(1), "say hi")),
             Err(Error::NotRunning(_))
         ));
         gpui_kit::block_on(backend.stop_all(Duration::from_secs(1)));

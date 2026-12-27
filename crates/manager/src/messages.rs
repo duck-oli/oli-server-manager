@@ -450,6 +450,9 @@ pub fn explain_no_address(e: NoAddress) -> &'static str {
         NoAddress::NotThisPc => {
             "서버 설정의 server-ip가 이 PC에 없는 주소입니다. 값을 비우면 접속할 수 있습니다"
         }
+        NoAddress::OnlyThisLink => {
+            "서버 설정의 server-ip가 친구가 쓸 수 없는 주소입니다. 값을 비우면 접속할 수 있습니다"
+        }
     }
 }
 

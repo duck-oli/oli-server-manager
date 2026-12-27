@@ -259,6 +259,9 @@ mod tests {
         assert_eq!(of("server-port=1\nserver-ip=127.0.0.2"), at("127.0.0.2:1"));
         assert_eq!(of("server-port=1\nserver-ip=\\:\\:1"), at("[::1]:1"));
         assert_eq!(of("server-port=1\nserver-ip=localhost"), at("127.0.0.1:1"));
+        // Also with the interface it counts on named.
+        let scoped = of("server-port=1\nserver-ip=fe80\\:\\:1%1").map(|at| at.ip());
+        assert_eq!(scoped, Some("fe80::1".parse().unwrap()));
         assert_eq!(of("server-port=0"), None);
     }
 
