@@ -303,7 +303,7 @@ impl Slot {
     /// Says that a stop is overdue, if one was asked. The lock on the phase has to
     /// be held.
     fn set_overdue(&self) {
-        let RunSnapshot { state, run } = self.state.borrow().clone();
+        let RunSnapshot { state, run, .. } = self.state.borrow().clone();
         if let RunState::Stopping {
             since,
             overdue: false,
@@ -339,7 +339,13 @@ impl Slot {
 
     /// The lock on the phase has to be held.
     fn set(&self, state: RunState, run: Option<u64>) {
-        self.state.send_replace(RunSnapshot { state, run });
+        self.state.send_modify(|snapshot| {
+            *snapshot = RunSnapshot {
+                state,
+                run,
+                last_run: run.or(snapshot.last_run),
+            };
+        });
         self.changed.notify_all();
     }
 

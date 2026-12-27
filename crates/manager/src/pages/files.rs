@@ -97,9 +97,8 @@ struct Batch {
     removed: Vec<Removed>,
 }
 
-/// A removal that may still be undone, by its notice or by the keyboard;
-/// whoever comes first takes it.
-type Undoable = Rc<RefCell<Option<Batch>>>;
+/// The entries still available to undo, shared by the notice and the keyboard.
+type Undoable = Rc<RefCell<Batch>>;
 
 pub struct FilesPage {
     model: Entity<AppModel>,
@@ -639,6 +638,12 @@ impl FilesPage {
         }
         search._wait = cx.spawn_in(window, async move |page, cx| {
             cx.background_executor().timer(SEARCH_AFTER).await;
+            let current = page.update(cx, |page, cx| {
+                page.in_place(cx) && page.search.as_ref().is_some_and(|s| s.asked == asked)
+            });
+            if !current.unwrap_or(false) {
+                return;
+            }
             let found = files.search(query.clone(), SEARCH_HITS).await;
             let _ = page.update(cx, |page, cx| {
                 let Some(search) = page.search.as_mut().filter(|s| s.asked == asked) else {

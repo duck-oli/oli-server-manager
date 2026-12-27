@@ -276,7 +276,7 @@ impl FilesPage {
     fn question(
         &mut self,
         then: Then,
-        why: Option<Notice>,
+        why: impl IntoIterator<Item = String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -287,7 +287,7 @@ impl FilesPage {
         let changed = open.changed;
         let name = open.path.name().to_string();
         let mut said = vec![format!("{name} 파일의 바꾼 내용입니다.")];
-        said.extend(why.map(|why| why.what));
+        said.extend(why);
         if changed {
             said.push("다른 곳에서 이 파일이 바뀌어 덮어쓸 수 없습니다.".into());
         }
@@ -560,7 +560,9 @@ impl FilesPage {
             End::Failed(why) => Some(why),
         };
         match leaving {
-            Some(Leaving { then, ask: true }) => self.question(then, why, window, cx),
+            Some(Leaving { then, ask: true }) => {
+                self.question(then, why.map(|why| why.what), window, cx)
+            }
             leaving => {
                 if let Some(Leaving { then, .. }) = leaving {
                     then.run(false, window, cx);
@@ -597,7 +599,7 @@ impl FilesPage {
             open.reading = false;
             let leaving = open.leaving.take();
             let edited = open.state.read(cx).value() != asked_over;
-            let why = match read {
+            let (why, failed) = match read {
                 Ok(file) if !edited => {
                     page.opening += 1;
                     page.show_text(page.opening, path, server, files, file, window, cx);
@@ -606,18 +608,26 @@ impl FilesPage {
                     }
                     return;
                 }
-                Ok(_) => explain_edited_since(),
+                Ok(_) => (explain_edited_since(), false),
                 Err(error) => {
                     tracing::warn!(kind = kind_of(&error), "cannot read a file anew");
-                    explain(&error)
+                    (explain(&error), true)
                 }
             };
             page.tell_edited(cx);
             cx.notify();
             match leaving {
-                Some(leaving) => page.question(leaving.then, Some(why), window, cx),
+                Some(leaving) => {
+                    let fix = failed.then_some(why.fix);
+                    page.question(
+                        leaving.then,
+                        std::iter::once(why.what).chain(fix),
+                        window,
+                        cx,
+                    );
+                }
                 // The text is the user's own doing: a word is enough.
-                None if edited => toast(why.what).show(window, cx),
+                None if !failed => toast(why.what).show(window, cx),
                 None => page.fail("새로 불러오지 못했습니다", vec![why], window, cx),
             }
         };

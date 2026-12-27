@@ -457,16 +457,19 @@ impl FilesApi for DemoFiles {
             let Removed::Demo(number) = removed else {
                 return Err(Error::OtherFolder);
             };
-            let taken = tree.bin.remove(&number).unwrap_or_default();
+            let Some(taken) = tree.bin.get(&number) else {
+                return Ok(());
+            };
             if let Some((path, _)) = taken.iter().find(|(path, _)| tree.found(path).is_some()) {
                 return Err(Error::Exists {
                     name: name_of(path).to_string(),
                 });
             }
+            let taken = tree.bin.remove(&number).expect("checked the token above");
             let mut left = Vec::new();
             for (path, items) in taken {
                 if tree.stays_in_bin.contains(&path) {
-                    left.push(path);
+                    left.push((path, items));
                 } else {
                     tree.items.extend(items);
                 }
@@ -474,7 +477,9 @@ impl FilesApi for DemoFiles {
             if left.is_empty() {
                 Ok(())
             } else {
-                Err(Error::LeftInRecycleBin { names: left })
+                let names = left.iter().map(|(path, _)| path.clone()).collect();
+                tree.bin.insert(number, left);
+                Err(Error::LeftInRecycleBin { names })
             }
         })
     }
@@ -654,6 +659,11 @@ impl DemoBackend {
         self.tree(id, |tree| tree.put(path, Held::Link, 0, SystemTime::now()));
     }
 
+    /// Removes an entry outside the app.
+    pub fn remove_file(&self, id: &str, path: &str) {
+        self.tree(id, |tree| tree.take(path));
+    }
+
     /// What a text file holds now.
     pub fn file_text(&self, id: &str, path: &str) -> Option<String> {
         self.tree(id, |tree| match &tree.items.get(path)?.kind {
@@ -690,6 +700,10 @@ impl DemoBackend {
     /// An undo cannot bring this back.
     pub fn keep_in_bin(&self, id: &str, path: &str) {
         self.tree(id, |tree| tree.stays_in_bin.insert(path.to_string()));
+    }
+
+    pub fn allow_restore(&self, id: &str, path: &str) {
+        self.tree(id, |tree| tree.stays_in_bin.remove(path));
     }
 
     /// Makes the lists of folders asked for from now on wait for

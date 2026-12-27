@@ -83,12 +83,15 @@ pub struct RunSnapshot {
     pub state: RunState,
     /// Increases with each process start. `None` when the state is stopped or crashed.
     pub run: Option<u64>,
+    /// The latest process start, even after the process has ended.
+    pub last_run: Option<u64>,
 }
 
 impl RunSnapshot {
     pub const STOPPED: Self = Self {
         state: RunState::Stopped,
         run: None,
+        last_run: None,
     };
 }
 

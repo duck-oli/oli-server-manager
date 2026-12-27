@@ -234,6 +234,7 @@ impl DemoBackend {
             server.state.send_replace(RunSnapshot {
                 state,
                 run: server.run,
+                last_run: (server.runs != 0).then_some(server.runs),
             });
         });
     }

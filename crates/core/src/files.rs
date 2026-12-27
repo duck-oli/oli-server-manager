@@ -154,6 +154,15 @@ pub struct Undo {
     items: Vec<Trashed>,
 }
 
+impl Undo {
+    /// Keeps only the relative paths reported in `Error::LeftInRecycleBin`
+    /// after an attempted undo.
+    pub fn retain_pending(&mut self, paths: &[String]) {
+        self.items
+            .retain(|item| paths.iter().any(|path| path == item.at.as_str()));
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Trashed {
     /// Where it was, by the names on disk.

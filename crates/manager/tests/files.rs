@@ -1922,3 +1922,139 @@ fn two_new_files_of_one_name_are_both_kept_without_a_question(cx: &mut TestAppCo
     run.drop_paths(cx, &[r"D:\하나\new.txt", r"D:\둘\new.txt"]);
     assert!(run.there("new.txt") && run.there("new (2).txt"));
 }
+
+#[gpui_kit::test]
+fn a_missing_import_destination_does_not_adopt_a_new_run(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    run.drop_files(cx, &["whitelist.json"]);
+    run.backend.remove_file(OAK, "whitelist.json");
+    run.set_state(cx, running());
+    run.answer(cx, "바꾸기");
+
+    assert!(!run.there("whitelist.json"), "{:?}", run.changes());
+    assert_eq!(run.backend.imports(OAK).len(), 1);
+    assert!(run.shows(cx, "서버가 켜지거나 꺼져서 그만두었습니다"));
+}
+
+#[gpui_kit::test]
+fn a_run_during_import_conflict_discovery_voids_the_drop(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    run.backend.hold_file_lists();
+    run.drop_files(cx, &["whitelist.json", "new.txt"]);
+    run.set_state(cx, running());
+    run.set_state(cx, RunState::Stopped);
+    run.backend.release_file_lists();
+    cx.run_until_parked();
+
+    assert!(run.shows(cx, "서버가 켜지거나 꺼져서 그만두었습니다"));
+    assert!(!run.offers(cx, "둘 다 두기"));
+    assert!(!run.there("new.txt"));
+    assert_eq!(run.backend.imports(OAK).len(), 1);
+}
+
+#[gpui_kit::test]
+fn files_chosen_in_the_picker_keep_the_run_through_the_conflict_question(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.click(cx, "파일 넣기");
+    cx.simulate_path_prompt_response(|_: &PathPromptOptions| {
+        Some(vec![PathBuf::from(r"D:\받은 것\whitelist.json")])
+    });
+    cx.run_until_parked();
+    run.set_state(cx, RunState::Stopped);
+    run.answer(cx, "둘 다 두기");
+
+    assert_eq!(run.backend.imports(OAK).len(), 1);
+    assert!(!run.there("whitelist (2).json"));
+    assert!(run.shows(cx, "서버가 켜지거나 꺼져서 그만두었습니다"));
+}
+
+#[gpui_kit::test]
+fn a_rewrite_of_the_same_size_is_not_deleted_for_good(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.backend.refuse_bin(OAK, "whitelist.json");
+    run.click(cx, "휴지통으로 보내기, whitelist.json");
+    // The demo entry is a text file of 1 KiB, written several days earlier.
+    let new_text = " ".repeat(1024);
+    run.backend.put_file(OAK, "whitelist.json", &new_text);
+    run.answer(cx, "완전히 지우기");
+
+    assert_eq!(run.changes().len(), 1, "{:?}", run.changes());
+    assert_eq!(run.text_of("whitelist.json"), new_text);
+    assert!(run.shows(cx, "whitelist.json이(가) 그사이 바뀌어 그만두었습니다"));
+}
+
+#[gpui_kit::test]
+fn undo_keeps_going_when_the_server_starts_between_restores(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    run.backend.refuse_bin(OAK, "bukkit.yml");
+    for name in ["bukkit.yml", "server.properties", "whitelist.json"] {
+        run.click_with(cx, name, ctrl());
+    }
+    run.press(cx, "delete");
+    run.answer(cx, "취소");
+    run.backend.hold_file_changes();
+    run.answer(cx, "되돌리기");
+    assert_eq!(
+        usize::from(run.there("server.properties")) + usize::from(run.there("whitelist.json")),
+        1
+    );
+    run.set_state(cx, running());
+    run.backend.release_file_changes();
+    cx.run_until_parked();
+
+    assert!(run.there("server.properties") && run.there("whitelist.json"));
+    assert!(!run.shows(cx, "되돌리지 못했습니다"));
+}
+
+#[gpui_kit::test]
+fn undo_can_retry_only_what_stayed_in_the_bin(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.backend.keep_in_bin(OAK, "whitelist.json");
+    for name in ["server.properties", "whitelist.json"] {
+        run.click_with(cx, name, ctrl());
+    }
+    run.press(cx, "delete");
+    run.answer(cx, "되돌리기");
+    assert!(run.there("server.properties") && !run.there("whitelist.json"));
+    assert!(run.shows(cx, "휴지통에 남았습니다: whitelist.json"));
+    run.backend.allow_restore(OAK, "whitelist.json");
+    run.answer(cx, "되돌리기");
+    assert!(run.there("whitelist.json"));
+    assert!(!run.shows(cx, "되돌리지 못했습니다"));
+}
+
+#[gpui_kit::test]
+fn failed_reload_shows_what_to_do_even_if_the_text_was_edited(cx: &mut TestAppContext) {
+    let run = conflicted(cx);
+    run.backend.put_data(OAK, "server.properties", 100);
+    run.backend.hold_file_reads();
+    run.click(cx, "새로 불러오기");
+    run.edit(cx, "#kept\n");
+    run.backend.release_file_reads();
+    cx.run_until_parked();
+
+    assert!(run.shows(cx, "글 파일이 아니라 여기서 고칠 수 없습니다"));
+    assert!(run.shows(cx, "Windows에서 정해진 프로그램으로 여세요"));
+    run.answer(cx, "닫기");
+    assert!(run.editor(cx).starts_with("#kept\n"));
+}
+
+#[gpui_kit::test]
+fn queued_search_does_not_call_the_backend_behind_the_unreadable_server_card(
+    cx: &mut TestAppContext,
+) {
+    let run = files(cx);
+    run.click(cx, "이름으로 찾기");
+    run.type_text(cx, "paper");
+    run.backend.break_server(OAK, false);
+    run.model.update(cx, |model, cx| model.reload(cx));
+    cx.run_until_parked();
+    assert!(!run.has(cx, "찾기 닫기"));
+    run.later(cx, 500);
+
+    assert!(
+        !run.file_calls()
+            .iter()
+            .any(|call| matches!(call, FileCall::Search(_)))
+    );
+}
