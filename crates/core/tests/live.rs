@@ -307,9 +307,11 @@ impl World {
             _ => None,
         });
         let Server { dir, config } = servers.next().unwrap();
-        let port = match properties(&dir).get("server-port") {
-            Some(Value::Int(port)) if PORTS.contains(&(*port as u16)) => *port as u16,
-            _ => free_port(),
+        let (port, _) = self.supervisor.listening(id).unwrap();
+        let port = if PORTS.contains(&port) {
+            port
+        } else {
+            free_port()
         };
         let changes = [
             entry("server-ip", Value::Text("127.0.0.1".to_string())),
