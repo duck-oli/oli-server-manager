@@ -15,6 +15,7 @@ import argparse
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -25,6 +26,8 @@ KEY = Path.home() / ".oli-release" / "update-key.pk8"
 # As in `crates/core/src/update.rs`.
 EXE = "oli-server-manager.exe"
 FILES = [EXE, "update.json", "update.json.sig"]
+# LOAD_LIBRARY_SEARCH_SYSTEM32, which `crates/manager/build.rs` sets.
+SYSTEM32_ONLY = 0x800
 
 
 def run(*command, env=None):
@@ -76,9 +79,31 @@ def build():
     return target / "release" / "mcsm-manager.exe"
 
 
+def dll_flags(data):
+    """Where Windows looks for the DLLs that an exe of 64 bits names, as its header
+    says. 0 is everywhere, beside the exe first."""
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    sections, optional_size = struct.unpack_from("<H12xH", data, pe + 6)
+    optional = pe + 24
+    if data[pe:pe + 4] != b"PE\0\0" or data[optional:optional + 2] != b"\x0b\x02":
+        sys.exit("this is no exe of 64 bits")
+    # Entry 10 of the directories: the load configuration.
+    config = struct.unpack_from("<I", data, optional + 112 + 10 * 8)[0]
+    for number in range(sections):
+        at = optional + optional_size + number * 40
+        size, start, _, raw = struct.unpack_from("<4I", data, at + 8)
+        if config and start <= config < start + size:
+            # Its field `DependentLoadFlags`.
+            return struct.unpack_from("<H", data, config - start + raw + 78)[0]
+    return 0
+
+
 def check(exe):
     """Looks at the very file that is signed."""
-    data = exe.read_bytes().lower()
+    data = exe.read_bytes()
+    if dll_flags(data) != SYSTEM32_ONLY:
+        sys.exit("the exe would load a DLL that lies beside it")
+    data = data.lower()
     if b"mcsm_update_feed" in data:
         sys.exit("this exe takes updates from anywhere: it is for trying out only")
     name = Path.home().name.lower()

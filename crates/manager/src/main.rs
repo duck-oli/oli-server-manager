@@ -42,6 +42,9 @@ use mcsm_manager::{
     win,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use windows_sys::Win32::System::LibraryLoader::{
+    LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+};
 
 /// How long the servers are waited for when the session ends.
 const END_LIMIT: Duration = Duration::from_secs(120);
@@ -88,6 +91,10 @@ impl Desktop for Windows {
 }
 
 fn main() {
+    // First of all: a DLL that is loaded by its name from here on comes from System32
+    // and not from beside the exe. `build.rs` sees to those loaded before.
+    // SAFETY: takes a flag only. It cannot fail on a Windows the app runs on.
+    unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
     let mut args = std::env::args().skip(1);
     let demo = (args.next().as_deref() == Some("--demo")).then(|| args.next().unwrap_or_default());
     let origin = Origin::of(std::env::args().skip(1));
