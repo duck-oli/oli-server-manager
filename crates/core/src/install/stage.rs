@@ -27,8 +27,8 @@ use crate::{Error, Result};
 /// that to new files for a while.
 pub(super) const HELD_LIMIT: Duration = Duration::from_secs(5);
 pub(super) const HELD_POLL: Duration = Duration::from_millis(100);
-/// Longest path of a file that Java is told to start, in UTF-16 units. A program
-/// cannot be started in a longer folder, whatever this Windows allows otherwise.
+/// Longest path of a file that Java is told to start, in UTF-16 units. Its launcher
+/// opens no longer one, whatever this Windows allows otherwise.
 const MAX_PATH: usize = 259;
 /// Room for a number behind a name that is taken by the time the server is made.
 const NUMBER: usize = " (99)".len();

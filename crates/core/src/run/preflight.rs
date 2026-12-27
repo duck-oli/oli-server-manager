@@ -12,7 +12,7 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 
 use super::args::{SOURCE, arg_files, split_args};
 use crate::config::{Properties, level_name, load};
-use crate::install::{Log4jFix, inside, log4j_fix};
+use crate::install::{Log4jFix, inside, launch_files, log4j_fix};
 use crate::model::{JavaChoice, LaunchSpec, Server};
 use crate::{Error, Result};
 
@@ -23,7 +23,7 @@ const DEFAULT_MAX_PLAYERS: u32 = 20;
 const MAX_FOLDER: usize = 258;
 /// Longest path of a file that Java's launcher opens, in UTF-16 units: the jar and
 /// the files of arguments. That is so too where Windows allows programs more.
-pub(crate) const MAX_LAUNCH_FILE: usize = 259;
+const MAX_LAUNCH_FILE: usize = 259;
 
 /// Why a server was not started.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,11 +76,7 @@ pub(super) struct AtStart {
 /// Whether Java can be started in `dir`, a full path, with what is there: Windows
 /// has to take the folder, and Java's launcher the path of each of its files.
 pub(crate) fn can_start_in(dir: &Path, launch: &LaunchSpec) -> bool {
-    let files = match launch {
-        LaunchSpec::Jar { file } => std::slice::from_ref(file),
-        LaunchSpec::ArgFiles { files } => files,
-    };
-    length(dir) <= MAX_FOLDER && files.iter().all(|file| opens(dir, file))
+    length(dir) <= MAX_FOLDER && launch_files(launch).iter().all(|file| opens(dir, file))
 }
 
 /// Whether Java's launcher can open `file`, a path from `dir`.
@@ -115,10 +111,7 @@ fn length(dir: &Path) -> usize {
 pub(super) fn inspect(server: &Server) -> Result<Inspected> {
     let Server { dir, config } = server;
     let mut problems = Vec::new();
-    let mut files = match &config.launch {
-        LaunchSpec::Jar { file } => vec![file.clone()],
-        LaunchSpec::ArgFiles { files } => files.clone(),
-    };
+    let mut files = launch_files(&config.launch).to_vec();
     // Without it the server would run with the hole it closes.
     if let Some(Log4jFix::ConfigFile { artifact }) = log4j_fix(config.kind, &config.game) {
         files.push(artifact.file_name);
