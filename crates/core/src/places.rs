@@ -1168,9 +1168,29 @@ pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
 }
 
 /// Takes the places the user chose in the installer, with what is in those of before.
-/// The app must not run.
+/// One that is empty stays as it is. The app must not run.
 pub fn take(base: &Paths, wanted: &Spots) -> Result<()> {
+    // A move that was cut off is settled before anything is compared with what is
+    // there: where that fails, no wish is taken. A damaged file has nothing to
+    // settle, and is put aside below.
+    match open(base) {
+        Err(Error::PlacesDamaged) => {}
+        settled => {
+            settled?;
+        }
+    }
     let mut present = Spots::present(base);
+    let mut wanted = wanted.clone();
+    for (place, now) in [
+        (&mut wanted.servers, &present.servers),
+        (&mut wanted.java, &present.java),
+        (&mut wanted.cache, &present.cache),
+    ] {
+        if place.as_os_str().is_empty() {
+            place.clone_from(now);
+        }
+    }
+    let wanted = &wanted;
     present.program.clone_from(&wanted.program);
     check(base, &present, wanted)?;
     if matches!(Chosen::read(&base.app), Err(Error::PlacesDamaged)) {

@@ -226,7 +226,8 @@ begin
 end;
 
 { Where all is to go: what comes of the one folder, or, over an installation that is
-  there, what is in use. What is given by name counts before either. }
+  there, nothing: an empty place stays as it is when the exe writes. What is given by
+  name counts before either. }
 function SetPlaces(): String;
 var
   Said: TArrayOfString;
@@ -251,15 +252,10 @@ begin
   end
   else
   begin
-    if not AskSetup('read', '', Said) or (GetArrayLength(Said) <> 3) then
-    begin
-      Result := Joined(Said);
-      exit;
-    end;
     ProgramDir := ProgramBefore;
-    ServersDir := Said[0];
-    JavaDir := Said[1];
-    CacheDir := Said[2];
+    ServersDir := '';
+    JavaDir := '';
+    CacheDir := '';
   end;
   ServersDir := Given('SERVERS', ServersDir);
   JavaDir := Given('JAVA', JavaDir);

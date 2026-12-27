@@ -2,12 +2,12 @@
 //! will do and what may be removed is decided in one place. No window is opened. The
 //! exit code says how it went, and a file what to tell the user.
 //!
-//! - `--setup read <answer>` writes the folders in use, a line each: servers, Java, cache.
 //! - `--setup folder <answer> <folder> <app's name>` writes where all is when setup is
 //!   given one folder, a line each: program, servers, Java, cache.
 //! - `--setup program-id <answer> <program>` identifies a resolved program directory.
 //! - `--setup check <answer> <program before> <program> <servers> <java> <cache>`
-//! - `--setup write <answer> <program> <servers> <java> <cache>`
+//! - `--setup write <answer> <program> <servers> <java> <cache>`, where an empty place
+//!   stays as it is.
 //! - `--remove-data check|now <answer> [downloads] [records]`
 
 use std::{
@@ -56,8 +56,7 @@ fn answer_with(
     };
     let how = how.to_str().unwrap_or_default();
     let work = match (command, how, rest) {
-        (true, "read", [])
-        | (true, "program-id", [_])
+        (true, "program-id", [_])
         | (true, "folder", [_, _])
         | (true, "check", [_, _, _, _, _])
         | (true, "write", [_, _, _, _]) => set_up,
@@ -109,6 +108,11 @@ impl From<Error> for Stop {
 type Said = Result<String, Stop>;
 
 fn set_up(base: &Paths, how: &str, args: &[OsString]) -> Said {
+    set_up_as(APP_ID, base, how, args)
+}
+
+/// `set_up`, where the app that must not run is `app`.
+fn set_up_as(app: &str, base: &Paths, how: &str, args: &[OsString]) -> Said {
     let args: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
     let spots = |program: &Path, rest: &[PathBuf]| match rest {
         [servers, java, cache] => Ok(Spots {
@@ -124,15 +128,6 @@ fn set_up(base: &Paths, how: &str, args: &[OsString]) -> Said {
             let (volume, file, created) = places::program_identity(program)?;
             Ok(format!("{volume}:{file}:{created}"))
         }
-        ("read", []) => {
-            // A move that was cut off is settled first: setup hands back what it
-            // reads here, and a place from before that would be a wish to move back.
-            // Where this fails, the write after it says why or leaves all as it is.
-            let _ = places::open(base);
-            let now = Spots::present(base);
-            let lines = [now.servers, now.java, now.cache].map(|dir| dir.display().to_string());
-            Ok(lines.join("\r\n"))
-        }
         ("folder", [folder, name]) => {
             let name = name.to_string_lossy();
             let spots = places::in_one_folder(folder, &name)?;
@@ -147,7 +142,7 @@ fn set_up(base: &Paths, how: &str, args: &[OsString]) -> Said {
             Ok(String::new())
         }
         ("write", [program, rest @ ..]) => {
-            let _guard = alone(APP_ID)?;
+            let _guard = alone(app)?;
             places::take(base, &spots(program, rest)?)?;
             Ok(String::new())
         }
@@ -245,13 +240,15 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let file = home.path().join("answer");
         let paths = base(home.path());
-        let read = [
+        let folder = [
             "--setup".into(),
-            "read".into(),
+            "folder".into(),
             file.clone().into_os_string(),
+            home.path().join("one").into_os_string(),
+            "oli".into(),
         ];
         assert_eq!(
-            answer_with(read.into_iter(), || {
+            answer_with(folder.into_iter(), || {
                 assert!(file.is_file());
                 Ok(paths)
             }),
@@ -283,15 +280,130 @@ mod tests {
         );
     }
 
+    /// A folder, spelled as the records spell it.
+    fn resolved(path: &Path) -> PathBuf {
+        let real = std::fs::canonicalize(path).unwrap();
+        PathBuf::from(real.to_str().unwrap().trim_start_matches(r"\\?\"))
+    }
+
+    /// What 0.1.0 left when it ended after the rename of a move of Java from `a` to
+    /// `b` in `root`, before its last write.
+    fn cut_off(base: &Paths, root: &Path) -> (PathBuf, PathBuf) {
+        let (a, b) = (root.join("a"), root.join("b"));
+        let from = a.join("oli-server-manager-java");
+        let to = b.join("oli-server-manager-java");
+        std::fs::create_dir_all(from.join("jre")).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::create_dir_all(&base.state).unwrap();
+        let id = places::program_identity(&from).unwrap();
+        std::fs::rename(&from, &to).unwrap();
+        let owned = |path: &Path| serde_json::json!({ "path": path, "id": id });
+        let journal = serde_json::json!({
+            "java": { "parent": a, "id": id },
+            "moving": {
+                "what": "java", "to": b, "source": owned(&from), "target": owned(&to),
+                "wrapper": null, "leaves": [owned(&from)], "copy": false,
+            },
+        });
+        std::fs::write(base.state.join("places.json"), journal.to_string()).unwrap();
+        (a, b)
+    }
+
+    /// What setup over an installation says to `write`: an empty word for each place
+    /// that was not named. `app` is the one that must not run.
+    fn write(app: &str, base: &Paths, root: &Path, places: [&str; 3]) -> Said {
+        let program = root.join("app").display().to_string();
+        let [servers, java, cache] = places;
+        set_up_as(app, base, "write", &args(&[&program, servers, java, cache]))
+    }
+
+    fn app_of(test: &str) -> String {
+        format!("mcsm-test-{}-{test}", std::process::id())
+    }
+
     #[test]
-    fn what_is_checked_and_shown_is_what_the_app_uses() {
+    fn an_upgrade_without_wishes_leaves_a_finished_move_where_it_went() {
+        let root = tempfile::tempdir().unwrap();
+        let (base, real) = (base(root.path()), resolved(root.path()));
+        let (a, b) = cut_off(&base, &real);
+        write(&app_of("finished"), &base, &real, ["", "", ""]).unwrap();
+        assert!(b.join("oli-server-manager-java").join("jre").is_dir());
+        assert!(!a.join("java").exists());
+        assert_eq!(Spots::present(&base).java, b);
+    }
+
+    #[test]
+    fn over_an_installation_a_place_that_is_named_still_moves() {
+        let root = tempfile::tempdir().unwrap();
+        let (base, real) = (base(root.path()), resolved(root.path()));
+        let (_, b) = cut_off(&base, &real);
+        let c = real.join("c");
+        let java = c.display().to_string();
+        write(&app_of("named"), &base, &real, ["", &java, ""]).unwrap();
+        assert!(c.join("java").join("jre").is_dir());
+        assert!(!b.join("oli-server-manager-java").exists());
+        assert_eq!(Spots::present(&base).java, c);
+    }
+
+    #[test]
+    fn a_move_made_after_setup_began_is_left_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let (base, real) = (base(root.path()), resolved(root.path()));
+        let (first, second) = (real.join("first"), real.join("second"));
+        places::change(&base, places::Kind::Java, &first).unwrap();
+        // Setup has begun by now, and the app moves Java before it gets to write.
+        let paths = places::open(&base).unwrap();
+        places::change(&paths, places::Kind::Java, &second).unwrap();
+        write(&app_of("meanwhile"), &base, &real, ["", "", ""]).unwrap();
+        assert_eq!(Spots::present(&base).java, second);
+    }
+
+    #[test]
+    fn while_the_app_runs_nothing_is_written() {
+        let root = tempfile::tempdir().unwrap();
+        let (base, real) = (base(root.path()), resolved(root.path()));
+        cut_off(&base, &real);
+        let file = base.state.join("places.json");
+        let before = std::fs::read(&file).unwrap();
+        let app = app_of("running");
+        let running = alone(&app).unwrap();
+        assert_eq!(write(&app, &base, &real, ["", "", ""]), Err(runs()));
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        drop(running);
+    }
+
+    #[test]
+    fn where_a_move_cannot_be_settled_no_wish_is_taken() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let (base, real) = (base(root.path()), resolved(root.path()));
+        let (a, _) = cut_off(&base, &real);
+        let file = base.state.join("places.json");
+        let before = std::fs::read(&file).unwrap();
+        // Read by another program, which lets no one replace it.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&file)
+            .unwrap();
+        let servers = real.join("servers").display().to_string();
+        let was = a.display().to_string();
+        let own = base.java.parent().unwrap().display().to_string();
+        let app = app_of("unsettled");
+        for places in [[&servers, &was, &own], [&servers, &String::new(), &own]] {
+            let said = write(&app, &base, &real, places.map(String::as_str));
+            assert!(matches!(said, Err(Stop::Refused(_))), "{said:?}");
+        }
+        drop(held);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert!(!base.state.join("settings.json").exists());
+    }
+
+    #[test]
+    fn what_is_checked_is_what_the_app_uses() {
         let root = tempfile::tempdir().unwrap();
         let base = base(root.path());
         let at = |name: &str| root.path().join(name).display().to_string();
-        let first = set_up(&base, "read", &[]).unwrap();
-        assert_eq!(first.lines().count(), 3);
-        assert!(first.starts_with(&base.servers.display().to_string()));
-
         let (program, servers) = (at("프로그램"), at("내 서버"));
         let places = [servers.as_str(), &at("자바 a"), &at("캐시 b")];
         let all = args(&[&program, &program, places[0], places[1], places[2]]);
@@ -310,51 +422,6 @@ mod tests {
             set_up(&base, "check", &all[1..]),
             Err(Stop::Refused(_))
         ));
-    }
-
-    #[test]
-    fn an_upgrade_leaves_a_move_0_1_0_had_done_where_it_went() {
-        let root = tempfile::tempdir().unwrap();
-        let base = base(root.path());
-        let real = std::fs::canonicalize(root.path()).unwrap();
-        let real = PathBuf::from(real.to_str().unwrap().trim_start_matches(r"\\?\"));
-        let (a, b) = (real.join("a"), real.join("b"));
-        let (from, to) = (
-            a.join("oli-server-manager-java"),
-            b.join("oli-server-manager-java"),
-        );
-        std::fs::create_dir_all(from.join("jre")).unwrap();
-        std::fs::create_dir_all(&b).unwrap();
-        std::fs::create_dir_all(&base.state).unwrap();
-        let id = places::program_identity(&from).unwrap();
-        // The end came after the rename and before the last write.
-        std::fs::rename(&from, &to).unwrap();
-        let owned = |path: &Path| serde_json::json!({ "path": path, "id": id });
-        let journal = serde_json::json!({
-            "java": { "parent": a, "id": id },
-            "moving": {
-                "what": "java", "to": b, "source": owned(&from), "target": owned(&to),
-                "wrapper": null, "leaves": [owned(&from)], "copy": false,
-            },
-        });
-        std::fs::write(base.state.join("places.json"), journal.to_string()).unwrap();
-
-        // As setup over it does: what it reads is what it writes.
-        let said = set_up(&base, "read", &[]).unwrap();
-        let [servers, java, cache] = said.lines().collect::<Vec<_>>()[..] else {
-            panic!("{said}");
-        };
-        let wanted = Spots {
-            program: Some(real.join("app")),
-            servers: servers.into(),
-            java: java.into(),
-            cache: cache.into(),
-        };
-        places::take(&base, &wanted).unwrap();
-
-        assert!(to.join("jre").is_dir(), "{said}");
-        assert!(!a.join("java").exists() && !from.exists());
-        assert_eq!(Spots::present(&base).java, b);
     }
 
     #[test]
