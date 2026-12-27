@@ -286,8 +286,25 @@ fn standing(file: &Path, id: &str, root: &Path) -> Standing {
 
 /// Whether `.mcsm-restore` says that it is of the restore that `record` is of.
 fn agrees(scratch: &Path, record: &Record) -> bool {
-    let mark = read_whole(&scratch.join(MARK), MAX_MARK);
-    mark.is_ok_and(|mark| mark.as_deref() == Some(record.id.as_bytes()))
+    mark_in(scratch).is_ok_and(|mark| mark.as_ref() == Some(&record.id))
+}
+
+/// The id of the restore that `.mcsm-restore` says it is of. `None` if nothing
+/// there says so as the app writes it: then nothing in it is the app's, whatever
+/// it is called.
+fn mark_in(scratch: &Path) -> Result<Option<String>> {
+    let path = scratch.join(MARK);
+    let found = match std::fs::symlink_metadata(&path) {
+        Ok(found) => found,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(failed(&path, error)),
+    };
+    if !found.is_file() || is_link(&found) || found.len() > MAX_MARK {
+        return Ok(None);
+    }
+    let mark = read_up_to(&path, MAX_MARK).map_err(|error| failed(&path, error))?;
+    let mark = String::from_utf8(mark).ok();
+    Ok(mark.filter(|mark| Uuid::parse_str(mark).is_ok()))
 }
 
 /// Holds `.mcsm-restore` and the folders in it of what was put aside and what was
@@ -315,8 +332,11 @@ fn hold_scratch(scratch: &Path, record: &Record) -> Result<Vec<File>> {
 fn note(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut options = OpenOptions::new();
     let made = options.write(true).create_new(true).open(path);
-    made.and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
-        .map_err(|error| unwritten(path, error))
+    let written = made.and_then(|mut file| {
+        reached(Moment::Noting);
+        file.write_all(bytes).and_then(|()| file.sync_all())
+    });
+    written.map_err(|error| unwritten(path, error))
 }
 
 /// Puts a backup back, see [`Backups::restore`]. The caller has the turn of the
@@ -1405,19 +1425,21 @@ fn remove(path: &Path) -> Result<()> {
 
 /// Removes from `.mcsm-restore` what the app puts there, each by its name, and
 /// then the folder itself if nothing else is in it. What else is there is not the
-/// app's and stays, as does a file or a link of that name. What was put aside
-/// goes only for the restore `of` which the folder says it is, and without a
+/// app's and stays, as does a file or a link of that name. Without the app's
+/// mark nothing in it is the app's, whatever it is called. What was put aside
+/// goes only for the restore `of` which the mark says it is, and without a
 /// record never. Tells whether anything was removed.
 fn clear(root: &Path, of: Option<&Record>, limit: Duration) -> Result<bool> {
     let scratch = root.join(RESTORE_DIR);
     let Ok(held) = hold(&scratch) else {
         return Ok(false);
     };
-    let parts: &[&str] = match of {
+    let mark = mark_in(&scratch).ok().flatten();
+    let parts: &[&str] = match (of, &mark) {
         // The mark last: until then it says whose the rest is.
-        Some(record) if agrees(&scratch, record) => &[OLD, NEW, SETTLED, MARK],
-        Some(_) => &[],
-        None => &[NEW, SETTLED, MARK],
+        (Some(record), Some(mark)) if *mark == record.id => &[OLD, NEW, SETTLED, MARK],
+        (None, Some(_)) => &[NEW, SETTLED, MARK],
+        _ => &[],
     };
     let mut cleared = false;
     for part in parts {
@@ -1439,6 +1461,15 @@ fn clear(root: &Path, of: Option<&Record>, limit: Duration) -> Result<bool> {
         patiently(limit, || remove(&path))?;
         reached(Moment::PartCleared);
         cleared = true;
+    }
+    // A mark that was made and never written, alone there, is nobody's.
+    let names: Vec<OsString> = std::fs::read_dir(&scratch)
+        .and_then(|entries| entries.map(|entry| Ok(entry?.file_name())).collect())
+        .map_err(|error| failed(&scratch, error))?;
+    let mark = scratch.join(MARK);
+    let is_empty = || std::fs::symlink_metadata(&mark).is_ok_and(|mark| mark.len() == 0);
+    if names == [MARK] && is_empty() {
+        std::fs::remove_file(&mark).map_err(|error| failed(&mark, error))?;
     }
     drop(held);
     match std::fs::remove_dir(&scratch) {

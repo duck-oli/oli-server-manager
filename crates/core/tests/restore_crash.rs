@@ -153,6 +153,9 @@ fn whenever_it_ends_the_server_is_as_before_or_as_the_backup() {
     use Task::{Recover, Restore};
     let mut ends: Vec<(Vec<End>, Left)> = vec![
         (vec![(Restore, Moment::Begun, 1)], AsBefore),
+        // Its mark is made and empty, and so is later the file that settles.
+        (vec![(Restore, Moment::Noting, 1)], AsBefore),
+        (vec![(Restore, Moment::Noting, 2)], AsBefore),
         (vec![(Restore, Moment::Owned, 1)], AsBefore),
         (vec![(Restore, Moment::Unpacked, 2)], AsBefore),
         (vec![(Restore, Moment::Unrecorded, 1)], AsBefore),
@@ -231,7 +234,8 @@ fn ends_at(ends: &[End], left: Left) {
         Moment::Unpacked,
         Moment::Unrecorded,
     ];
-    let is_recorded = !unrecorded.contains(&first);
+    let is_marking = (first, ends[0].2) == (Moment::Noting, 1);
+    let is_recorded = !unrecorded.contains(&first) && !is_marking;
     assert_eq!(place.record("a").exists(), is_recorded, "{name}");
     // From the first move on to the mark the folder is neither, and the server is
     // not started as it is. Whatever else keeps it from starting is another matter.

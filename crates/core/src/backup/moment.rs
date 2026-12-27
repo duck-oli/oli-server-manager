@@ -17,6 +17,9 @@ pub enum Moment {
     PieceDeleted,
     /// `.mcsm-restore` is made for a backup that is put back, and nothing is in it.
     Begun,
+    /// A small file of the app's is made in `.mcsm-restore`, and nothing is
+    /// written to it yet.
+    Noting,
     /// It says which restore it is of, and nothing is unpacked yet.
     Owned,
     /// A file of a backup that is put back is unpacked, and others are not yet.

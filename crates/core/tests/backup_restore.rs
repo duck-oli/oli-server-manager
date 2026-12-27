@@ -918,9 +918,18 @@ async fn a_folder_of_that_name_that_is_not_the_apps_is_left_alone() {
     assert_same(&all_in(&dir), &before.0);
     assert_same(&all_in(&other), &before.1);
 
-    // What the app left there goes, by its name, and all else stays.
-    write(&dir, ".MCSM-RESTORE/new/world/level.dat", b"unpacked");
+    // Nor does anything go that has a name the app uses there: without the
+    // app's mark it is the user's, here the only copy of a world.
+    write(&dir, ".MCSM-RESTORE/new/world/level.dat", b"theirs too");
     write(&dir, ".MCSM-RESTORE/settled", b"\n");
+    let theirs = all_in(&dir);
+    assert!(backups.recover().is_empty());
+    assert_same(&all_in(&dir), &theirs);
+
+    // With the mark, what the app unpacked there goes, by its name, and all
+    // else stays.
+    let mark = "8e5a4b0e-3f0b-4c57-9d0c-6a1f5a1f0c11";
+    fs::write(dir.join(".MCSM-RESTORE/id"), mark).unwrap();
     let recovered = backups.recover();
     assert!(
         matches!(recovered.as_slice(), [(id, Ok(()))] if id == "a"),
