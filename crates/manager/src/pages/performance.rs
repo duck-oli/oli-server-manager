@@ -379,13 +379,6 @@ impl PerformancePage {
             .child(large(value_id, value))
             .child(curve)
             .child(sentence_below(line_id, sentence, color::DIM, short))
-            // The process takes more than it was given, which is no fault.
-            .children((metric == Metric::Memory).then(|| {
-                let given = memory::gigabytes(given);
-                let sentence =
-                    format!("서버에 준 메모리 {given}에 Java가 따로 쓰는 양이 더해집니다");
-                sentence_below("memory-java", sentence, color::DIM, short)
-            }))
     }
 
     fn disk_card(&self, reading: &Reading, short: bool) -> impl IntoElement + use<> {
@@ -519,12 +512,6 @@ impl PerformancePage {
         card.child(value)
             .child(curve)
             .children(sums.map(|sums| sentence_below("net-line", sums, color::DIM, short)))
-            .child(sentence_below(
-                "net-udp",
-                "음성 채팅 모드처럼 UDP를 쓰는 것은 빠져 있습니다".into(),
-                color::DIM,
-                short,
-            ))
     }
 
     /// Why there are no numbers, and what can be done about it.

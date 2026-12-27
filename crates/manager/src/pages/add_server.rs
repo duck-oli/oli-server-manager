@@ -47,7 +47,7 @@ pub use progress::plain_line;
 
 pub const TITLE: &str = "서버 추가";
 
-const SPIGOT_TAKES_LONG: &str = "이 PC에서 직접 만들기 때문에 처음에는 오래 걸립니다";
+const SPIGOT_TAKES_LONG: &str = "처음에는 오래 걸립니다";
 // An orange word says which row it is about.
 const KIND_UNSURE: &str = "종류를 확인해 주세요";
 const KIND_MISSING: &str = "종류를 찾지 못했습니다. 직접 고르세요";
@@ -733,29 +733,23 @@ impl AddServerPage {
             .as_ref()
             .map(|chosen| chosen.dir.display().to_string());
         let to = self.form.clone();
-        let control = wide()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(size::FORM_GAP)
-                    .children(chosen.map(|dir| mono("folder", dir).truncate()))
-                    .child(
-                        button("pick-folder", "폴더 고르기", BtnStyle::Secondary).on_click(
-                            move |_, _, cx| {
-                                pick(true, Field::Folder, &to, cx, |form, dir, _, cx| {
-                                    form.choose_folder(dir, cx);
-                                });
-                            },
-                        ),
+        let control = wide().child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(size::FORM_GAP)
+                .children(chosen.map(|dir| mono("folder", dir).truncate()))
+                .child(
+                    button("pick-folder", "폴더 고르기", BtnStyle::Secondary).on_click(
+                        move |_, _, cx| {
+                            pick(true, Field::Folder, &to, cx, |form, dir, _, cx| {
+                                form.choose_folder(dir, cx);
+                            });
+                        },
                     ),
-            )
-            .child(
-                caption("folder-kept", "폴더를 옮기거나 복사하지 않고 그대로 씁니다")
-                    .flex()
-                    .justify_end(),
-            );
+                ),
+        );
         row_of(wide_label("서버 폴더"), control)
     }
 

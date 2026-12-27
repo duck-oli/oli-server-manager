@@ -1200,7 +1200,15 @@ fn closing_with_downloads_asks_before_it_stops(cx: &mut TestAppContext) {
 
     run.close(cx);
     // What is said about a folder that cannot be removed yet is true of it.
-    assert!(run.shows(cx, "다시 지워 봅니다"), "{:?}", run.names(cx));
+    assert!(
+        run.shows(cx, "새로 만들던 서버는 지웁니다."),
+        "{:?}",
+        run.names(cx)
+    );
+    assert!(
+        !run.shows(cx, "지금 받는 것은 취소합니다"),
+        "the title asks that"
+    );
     run.click(cx, "취소하고 끝내기");
     assert_eq!(run.count(&Call::CancelJob(1)), 1);
     assert_eq!(run.count(&Call::Stop(OAK.into())), 1);

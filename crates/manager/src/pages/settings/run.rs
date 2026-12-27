@@ -384,12 +384,7 @@ impl SettingsPage {
             }));
 
         let lines: [Div; ROWS] = [
-            row(
-                &rows[0],
-                "서버 이름",
-                vec![note("name-note", "폴더 이름은 바꾸지 않습니다")],
-                narrow().child(name),
-            ),
+            row(&rows[0], "서버 이름", Vec::new(), narrow().child(name)),
             row(
                 &rows[1],
                 "서버 메모리",
@@ -401,12 +396,7 @@ impl SettingsPage {
                     Some(&self.run.memory_focus),
                 ),
             ),
-            row(
-                &rows[2],
-                "Java",
-                vec![note("java-note", "고르지 않으면 구동기 설정을 따릅니다")],
-                self.java_control(&config, cx),
-            ),
+            row(&rows[2], "Java", Vec::new(), self.java_control(&config, cx)),
             row(&rows[3], "JVM 옵션", Vec::new(), narrow().child(options)),
             row(
                 &rows[4],

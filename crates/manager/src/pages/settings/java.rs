@@ -163,21 +163,8 @@ impl SettingsPage {
                 if vendor == JavaVendor::Mojang && major == 8 {
                     control = control.child(note("java-old", OLD_JAVA_8).text_color(color::WAIT));
                 }
-                let other = match vendor {
-                    JavaVendor::Mojang => JavaVendor::Adoptium,
-                    JavaVendor::Adoptium => JavaVendor::Mojang,
-                };
-                let there = |vendor| self.run.installed.get(&(vendor, major)).copied();
-                if there(vendor) == Some(false) {
-                    let said = if there(other) == Some(true) {
-                        let (other, wanted) = (vendor_name(other), vendor_name(vendor));
-                        format!(
-                            "지금 설치된 Java는 {other}입니다. {wanted}은 다음에 켤 때 받아서 씁니다. {wanted}에 연결하지 못하면 {other}을 씁니다"
-                        )
-                    } else {
-                        "다음에 켤 때 받아서 씁니다".to_string()
-                    };
-                    control = control.child(note("java-installed", said));
+                if self.run.installed.get(&(vendor, major)) == Some(&false) {
+                    control = control.child(note("java-installed", "다음에 켤 때 받아서 씁니다"));
                 }
             }
         }

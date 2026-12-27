@@ -946,7 +946,8 @@ pub struct RadioRows {
     on_select: Option<SelectHandler>,
 }
 
-/// Choices with what each one leads to: `(label, help)`. Goes in a card.
+/// Choices: `(label, help)`, where the help is empty if the label says it all.
+/// Goes in a card.
 pub fn radio_rows(id: impl Into<ElementId>, rows: &[(&str, &str)], selected: usize) -> RadioRows {
     RadioRows {
         id: id.into(),
@@ -1013,7 +1014,7 @@ impl RenderOnce for RadioRows {
                     });
                 place
                     .radio(id, ix, label.clone())
-                    .aria_description(help.clone())
+                    .when(!help.is_empty(), |this| this.aria_description(help.clone()))
                     .relative()
                     .w_full()
                     .flex()
@@ -1030,7 +1031,10 @@ impl RenderOnce for RadioRows {
                             .flex_1()
                             .min_w_0()
                             .child(div().text(text::LABEL).child(label))
-                            .child(div().text(text::CAPTION).text_color(color::DIM).child(help)),
+                            // An empty line would still take its height.
+                            .children((!help.is_empty()).then(|| {
+                                div().text(text::CAPTION).text_color(color::DIM).child(help)
+                            })),
                     )
                     .children(place.mark(ix, radius::CONTROL, window))
             })

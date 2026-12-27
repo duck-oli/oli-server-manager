@@ -293,11 +293,7 @@ impl Shell {
             ),
             Question::CancelDownloads => (
                 "받는 중인 파일을 취소하고 끝낼까요?".to_string(),
-                vec![
-                    "지금 받는 것은 취소합니다.".to_string(),
-                    "새로 만들던 서버는 지웁니다. 지우지 못한 파일은 다음에 켤 때 다시 지워 봅니다."
-                        .to_string(),
-                ],
+                vec!["새로 만들던 서버는 지웁니다.".to_string()],
                 "계속 받기",
                 Some(("취소하고 끝내기", BtnStyle::Secondary)),
             ),
@@ -317,7 +313,7 @@ impl Shell {
             }
             Question::Minimized => (
                 "서버는 계속 켜져 있습니다".to_string(),
-                vec!["창을 작게 내렸습니다. 작업 표시줄에서 다시 열 수 있습니다.".to_string()],
+                vec!["작업 표시줄에서 다시 열 수 있습니다.".to_string()],
                 "닫기",
                 None,
             ),
@@ -750,10 +746,9 @@ impl Shell {
         }
         if let Some(name) = going {
             return main.child(self.header(name.into(), cx)).child(
-                card().p(size::DIALOG_PAD).child(line(
-                    "removing",
-                    "서버를 삭제하고 있습니다. 끝날 때까지 기다리세요",
-                )),
+                card()
+                    .p(size::DIALOG_PAD)
+                    .child(line("removing", "서버를 삭제하고 있습니다")),
             );
         }
         if let Some((id, name, notice)) = broken {
@@ -805,23 +800,19 @@ impl Shell {
     fn quitting(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let model = self.model.read(cx);
         let live = model.live().len();
-        let (title, note): (String, &str) = if live > 0 {
-            (
-                format!("서버 {live}개를 저장하고 끄는 중"),
-                "다 꺼지면 구동기가 끝납니다.",
-            )
+        // Only an update has more to say: the window that goes away comes back.
+        let (title, note): (String, Option<&str>) = if live > 0 {
+            (format!("서버 {live}개를 저장하고 끄는 중"), None)
+        } else if model.updating() {
+            let title = "새 버전으로 바꾸는 중".to_string();
+            (title, Some("곧 구동기가 다시 켜집니다."))
         } else {
             let what = if model.held_by_downloads() {
                 "받던 파일을 정리하는 중"
             } else {
                 "설정을 저장하는 중"
             };
-            if model.updating() {
-                let title = "새 버전으로 바꾸는 중".to_string();
-                (title, "곧 구동기가 다시 켜집니다.")
-            } else {
-                (what.to_string(), "곧 구동기가 끝납니다.")
-            }
+            (what.to_string(), None)
         };
         div()
             .size_full()
@@ -832,11 +823,11 @@ impl Shell {
             .gap(size::DIALOG_GAP)
             .bg(color::MAIN)
             .child(div().text(text::TITLE).child(line("quitting", title)))
-            .child(
+            .children(note.map(|note| {
                 div()
                     .text_color(color::DIM)
-                    .child(line("quitting-note", note)),
-            )
+                    .child(line("quitting-note", note))
+            }))
     }
 }
 

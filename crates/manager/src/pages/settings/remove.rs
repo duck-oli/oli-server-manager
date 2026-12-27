@@ -30,7 +30,7 @@ use crate::{
 const RUNNING: &str = "서버를 끈 뒤에 삭제할 수 있습니다";
 const LEFT: &str = "구동기 밖에서 켜져 있어, 서버가 꺼진 뒤에 삭제할 수 있습니다";
 const CHECKING: &str = "서버가 켜져 있는지 확인하고 있습니다";
-const KEPT: &str = "파일은 그대로 남습니다. 서버 추가에서 이 폴더를 고르면 다시 넣을 수 있습니다";
+const KEPT: &str = "파일은 그대로 남습니다";
 
 /// Whether the core left the folder alone because of its
 /// `server.json`: it cannot be read, or says it is of another server.
@@ -377,10 +377,8 @@ impl SettingsPage {
                             .flex_1()
                             .min_w_0()
                             .child(div().text(text::LABEL).child("서버 삭제"))
-                            .child(note(
-                                "remove-note",
-                                why.unwrap_or("목록에서만 빼거나, 폴더를 휴지통으로 보냅니다"),
-                            )),
+                            // Why the buttons cannot be pressed, if they cannot.
+                            .children(why.map(|why| note("remove-note", why))),
                     )
                     .child(
                         div()

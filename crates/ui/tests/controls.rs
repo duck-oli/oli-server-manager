@@ -371,6 +371,30 @@ fn tabs_and_radio_rows_work_with_arrow_keys(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_radio_row_with_nothing_to_add_is_one_line_high(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        div().w(px(400.)).child(radio_rows(
+            "vendor",
+            &[
+                ("Mojang", "1.16.5 이하 서버는 Adoptium을 씁니다"),
+                ("Adoptium", ""),
+            ],
+            0,
+        ))
+    });
+    step(cx, window, |window, _| {
+        let told = window.find_by_label("Mojang");
+        let bare = window.find_by_label("Adoptium");
+        assert_eq!(bare.description(), None);
+        let lower = told.bounds().size.height - bare.bounds().size.height;
+        assert!(
+            lower >= px(17.),
+            "the empty line still takes room: {lower:?}"
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn tabs_scroll_sideways_when_full(cx: &mut TestAppContext) {
     let selected = Rc::new(Cell::new(0));
     let window = open(cx, {

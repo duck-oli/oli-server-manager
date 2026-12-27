@@ -790,10 +790,12 @@ fn delete_choices(cx: &mut TestAppContext) {
     let run = settings(cx);
     run.click(cx, "서버 실행");
     run.click(cx, "목록에서 빼기");
-    assert!(run.shows(
-        cx,
-        "파일은 그대로 남습니다. 서버 추가에서 이 폴더를 고르면 다시 넣을 수 있습니다"
-    ));
+    assert!(
+        run.shows(cx, "파일은 그대로 남습니다"),
+        "{:?}",
+        run.names(cx)
+    );
+    assert!(!run.shows(cx, "다시 넣을 수 있습니다"));
     let folder = concat!(r"C:\Users\me\MinecraftServers\참나무 마을", "\n");
     assert!(run.shows(cx, folder), "{:?}", run.names(cx));
     // The button that goes on does not have the focus.
@@ -1039,20 +1041,13 @@ fn what_the_installed_java_is_and_java_8_are_said(cx: &mut TestAppContext) {
     let run = launch(cx, backend);
     run.click(cx, "설정");
     run.click(cx, "서버 실행");
+    // What the next start does, and no word on what happens otherwise.
     assert!(
-        run.shows(cx, "지금 설치된 Java는 Adoptium입니다"),
+        run.shows(cx, "다음에 켤 때 받아서 씁니다"),
         "{:?}",
         run.names(cx)
     );
-    // What the next start does, also if the wanted one cannot be fetched.
-    assert!(
-        run.shows(
-            cx,
-            "Mojang은 다음에 켤 때 받아서 씁니다. Mojang에 연결하지 못하면 Adoptium을 씁니다"
-        ),
-        "{:?}",
-        run.names(cx)
-    );
+    assert!(!run.shows(cx, "지금 설치된 Java는"), "{:?}", run.names(cx));
 
     cx.update(|cx| run.model.update(cx, |model, cx| model.select(BUILD, cx)));
     cx.run_until_parked();
@@ -1142,7 +1137,16 @@ fn how_often_the_readings_come_is_chosen_in_the_app_settings(cx: &mut TestAppCon
     run.click(cx, "구동기 설정");
     assert_eq!(run.backend.settings_now().look_pace, Pace::FiveSeconds);
     assert!(run.checked(cx, "5초"));
-    assert!(run.shows(cx, "짧게 하면 숫자가 빨리 바뀌고 PC를 조금 더 씁니다"));
+    // The title and the choices say it all.
+    assert!(!run.shows(cx, "짧게 하면"));
+    // Of the choices only the one with a rule of its own says more.
+    for name in ["백그라운드에서 계속 실행", "서버도 함께 끄기", "Adoptium"] {
+        assert_eq!(run.description(cx, name), "", "{name}");
+    }
+    assert_eq!(
+        run.description(cx, "Mojang"),
+        "1.16.5 이하 서버는 Adoptium을 씁니다"
+    );
     // A card of its own, after the one about closing and before the one of Java.
     let (tops, groups) = run.step(cx, |window, _| {
         let headings = window.find_all_by_role(Role::Heading);

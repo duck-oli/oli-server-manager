@@ -37,33 +37,20 @@ pub const TITLE: &str = "구동기 설정";
 const LOCKED: &str = "이 폴더에는 쓸 수 없습니다. 다른 폴더를 고르세요";
 const ONE_DRIVE: &str = "OneDrive 안의 폴더는 월드가 손상될 수 있어 다른 폴더를 권합니다";
 
-const CLOSE: [(CloseBehavior, &str, &str); 2] = [
-    (
-        CloseBehavior::Background,
-        "백그라운드에서 계속 실행",
-        "창만 닫히고 서버는 계속 켜져 있습니다",
-    ),
-    (
-        CloseBehavior::StopServers,
-        "서버도 함께 끄기",
-        "월드를 저장하고 서버를 모두 끈 뒤 구동기를 끝냅니다",
-    ),
+const CLOSE: [(CloseBehavior, &str); 2] = [
+    (CloseBehavior::Background, "백그라운드에서 계속 실행"),
+    (CloseBehavior::StopServers, "서버도 함께 끄기"),
 ];
 const JAVA: [(JavaVendor, &str, &str); 2] = [
     (
         JavaVendor::Mojang,
         "Mojang",
-        "마인크래프트 공식 런처가 쓰는 Java입니다. 1.16.5 이하 서버는 Adoptium을 씁니다",
+        "1.16.5 이하 서버는 Adoptium을 씁니다",
     ),
-    (
-        JavaVendor::Adoptium,
-        "Adoptium",
-        "공개 Java입니다. Java 8 같은 옛 버전에도 최신 보안 수정이 들어 있습니다",
-    ),
+    (JavaVendor::Adoptium, "Adoptium", ""),
 ];
 
 const PACE_TITLE: &str = "성능 정보를 읽는 간격";
-const PACE_HELP: &str = "짧게 하면 숫자가 빨리 바뀌고 PC를 조금 더 씁니다";
 /// In the order of [`Pace::ALL`].
 const PACES: [&str; 3] = ["1초", "5초", "10초"];
 
@@ -324,10 +311,10 @@ impl Render for AppSettingsPage {
             }
         }
 
-        let close_rows = CLOSE.map(|(_, label, help)| (label, help));
+        let close_rows = CLOSE.map(|(_, label)| (label, ""));
         let close = CLOSE
             .iter()
-            .position(|(choice, ..)| *choice == settings.close)
+            .position(|(choice, _)| *choice == settings.close)
             .unwrap_or_default();
         let java_rows = JAVA.map(|(_, label, help)| (label, help));
         let java = JAVA
@@ -340,7 +327,7 @@ impl Render for AppSettingsPage {
             .name("창을 닫을 때")
             .on_select(move |ix, _, cx| {
                 let _ = page.update(cx, |page, cx| {
-                    if let Some((choice, ..)) = CLOSE.get(ix) {
+                    if let Some((choice, _)) = CLOSE.get(ix) {
                         let choice = *choice;
                         page.change(move |settings| settings.close = choice, cx);
                     }
@@ -373,18 +360,8 @@ impl Render for AppSettingsPage {
                     }
                 });
             });
-        let pace = div()
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap(size::FORM_GAP)
-            .child(pace)
-            .child(
-                div()
-                    .text(text::CAPTION)
-                    .text_color(color::DIM)
-                    .child(line("pace-help", PACE_HELP)),
-            );
+        // As wide as its choices, not as the card.
+        let pace = div().flex().child(pace);
 
         let about = div()
             .flex()

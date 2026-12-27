@@ -347,7 +347,7 @@ fn nine_kinds_with_plain_descriptions(cx: &mut TestAppContext) {
         assert!(!said.contains(&description), "{kind}: {description}");
         said.push(description);
     }
-    assert!(said.contains(&"플러그인을 쓸 수 있고 가볍습니다".to_string()));
+    assert!(said.contains(&"플러그인을 씁니다".to_string()));
 }
 
 #[gpui_kit::test]
@@ -823,7 +823,7 @@ fn memory_follows_the_kind_until_chosen(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn spigot_warns_about_time(cx: &mut TestAppContext) {
-    const WARNING: &str = "이 PC에서 직접 만들기 때문에 처음에는 오래 걸립니다";
+    const WARNING: &str = "처음에는 오래 걸립니다";
     let run = launch(cx, DemoBackend::empty_mockup());
     run.add_page(cx);
     assert!(!run.shows(cx, WARNING));
@@ -1048,7 +1048,8 @@ fn existing_folder_mode(cx: &mut TestAppContext) {
     assert!(!run.has(cx, "폴더 고르기"));
     run.click(cx, "있는 폴더 추가");
     assert!(run.has(cx, "폴더 고르기"));
-    assert!(run.shows(cx, "폴더를 옮기거나 복사하지 않고 그대로 씁니다"));
+    // The button says what it does: nothing more is said of the folder.
+    assert!(!run.shows(cx, "그대로 씁니다"));
     assert!(!run.has(cx, "서버 만들기"));
 }
 

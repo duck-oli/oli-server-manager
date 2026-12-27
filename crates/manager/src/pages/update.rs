@@ -22,8 +22,6 @@ use crate::{
     update::Origin,
 };
 
-const KEPT: &str = "서버를 끄지 않습니다. 켜져 있으면 모두 꺼진 뒤에 바꿉니다";
-
 /// What the card says, and what can be pressed there.
 pub(super) fn body(model: &Entity<AppModel>, cx: &App) -> Div {
     let of = model.read(cx);
@@ -84,13 +82,8 @@ pub(super) fn body(model: &Entity<AppModel>, cx: &App) -> Div {
         Update::There(release) => {
             let version = release.version;
             head = format!("새 버전 {version}{} 나왔습니다", subject(version));
-            said = Some((
-                format!(
-                    "지금 버전 {own}. 크기 {}. {KEPT}",
-                    format_size(release.size)
-                ),
-                false,
-            ));
+            let size = format_size(release.size);
+            said = Some((format!("지금 버전 {own}. 크기 {size}"), false));
             let page = Feed::official().page(release);
             buttons.push(
                 button("update-page", "바뀐 점 보기", BtnStyle::Secondary)

@@ -306,7 +306,6 @@ fn four_cards_at_once(cx: &mut TestAppContext) {
         "net-up",
         "net-down",
         "net-line",
-        "net-udp",
     ] {
         let at = run.bounds(cx, id);
         assert!(
@@ -341,11 +340,8 @@ fn cpu_peak_line(cx: &mut TestAppContext) {
     run.says(cx, "cpu-line", "가장 높았을 때 92%, 19분 전");
     run.says(cx, "memory-now", "4.1 GB");
     run.says(cx, "memory-line", "이 PC에는 5.2 GB가 남아 있습니다");
-    run.says(
-        cx,
-        "memory-java",
-        "서버에 준 메모리 8 GB에 Java가 따로 쓰는 양이 더해집니다",
-    );
+    // One sentence below the curve, and no word on how Java takes memory.
+    run.silent(cx, "memory-java");
 }
 
 #[gpui_kit::test]
@@ -384,11 +380,7 @@ fn network_is_this_server(cx: &mut TestAppContext) {
     run.says(cx, "net-down-name", "받기");
     run.says(cx, "net-down", "85 KB/s");
     run.says(cx, "net-line", "켠 뒤로 보낸 양 1.8 GB, 받은 양 240 MB");
-    run.says(
-        cx,
-        "net-udp",
-        "음성 채팅 모드처럼 UDP를 쓰는 것은 빠져 있습니다",
-    );
+    run.silent(cx, "net-udp");
 }
 
 #[gpui_kit::test]
@@ -399,7 +391,7 @@ fn network_unsupported(cx: &mut TestAppContext) {
         "net-why",
         "이 Java로는 잴 수 없습니다. Adoptium으로 바꾸면 보입니다",
     );
-    for id in ["net-up", "net-down", "net-line", "net-udp", "net-now"] {
+    for id in ["net-up", "net-down", "net-line", "net-now"] {
         run.silent(cx, id);
     }
     // The rest is as ever.
@@ -841,8 +833,8 @@ fn the_curve_takes_the_height_left_in_its_card(cx: &mut TestAppContext) {
     let run = mockup(cx);
     let cards = [
         ("perf-cpu-oak", "cpu-card", "cpu-line"),
-        ("perf-memory-oak", "memory-card", "memory-java"),
-        ("perf-net-oak", "net-card", "net-udp"),
+        ("perf-memory-oak", "memory-card", "memory-line"),
+        ("perf-net-oak", "net-card", "net-line"),
     ];
     for (width, height, below) in [
         (1100., 720., sizes::PERF_PAD_BOTTOM),

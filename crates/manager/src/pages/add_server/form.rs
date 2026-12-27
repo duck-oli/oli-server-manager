@@ -47,18 +47,18 @@ pub const LOADERS: [ArclightLoader; 3] = [
     ArclightLoader::Fabric,
 ];
 
-/// One line in plain words about a kind.
+/// What sets a kind apart when one is chosen, in one line.
 pub fn description(kind: ServerKind) -> &'static str {
     match kind {
-        ServerKind::Vanilla => "Mojang의 기본 서버입니다. 모드와 플러그인은 쓸 수 없습니다",
-        ServerKind::Fabric => "가벼운 모드 서버입니다",
-        ServerKind::Forge => "오래되었고 모드가 가장 많은 서버입니다",
-        ServerKind::NeoForge => "Forge에서 갈라져 나온 새 모드 서버입니다",
-        ServerKind::Quilt => "Fabric 모드를 대부분 쓸 수 있는 모드 서버입니다",
-        ServerKind::Paper => "플러그인을 쓸 수 있고 가볍습니다",
+        ServerKind::Vanilla => "모드와 플러그인을 쓸 수 없습니다",
+        ServerKind::Fabric => "Fabric 모드를 씁니다",
+        ServerKind::Forge => "Forge 모드를 씁니다",
+        ServerKind::NeoForge => "NeoForge 모드를 씁니다",
+        ServerKind::Quilt => "Quilt 모드와 대부분의 Fabric 모드를 씁니다",
+        ServerKind::Paper => "플러그인을 씁니다",
         ServerKind::Spigot => "예전부터 쓰던 플러그인 서버입니다",
-        ServerKind::Purpur => "Paper에 바꿀 수 있는 설정을 더한 서버입니다",
-        ServerKind::Arclight => "모드와 플러그인을 함께 쓸 수 있습니다",
+        ServerKind::Purpur => "Paper에 설정을 더한 서버입니다",
+        ServerKind::Arclight => "모드와 플러그인을 함께 씁니다",
     }
 }
 
