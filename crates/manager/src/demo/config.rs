@@ -62,7 +62,8 @@ impl DemoBackend {
         let paths = self.file_paths(id);
         let has = |path: &str| paths.iter().any(|there| there == path);
         let mut found = Vec::new();
-        if has("server.properties") {
+        let linked = self.lock().linked_properties.contains(id);
+        if has("server.properties") && !linked {
             found.push(ConfigFile {
                 path: "server.properties".to_string(),
                 label: "server.properties".to_string(),
@@ -140,6 +141,11 @@ impl DemoBackend {
 
     pub(super) fn read_settings(&self, id: &str, file: &ConfigFile) -> Result<Document> {
         self.config_call(id, ConfigCall::Read(file.path.clone()));
+        if file.path == "server.properties" && self.lock().linked_properties.contains(id) {
+            return Err(Error::Link {
+                name: file.path.clone(),
+            });
+        }
         let text = self
             .config_text(id, file)
             .ok_or_else(|| Self::missing(file))?;

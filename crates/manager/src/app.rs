@@ -650,9 +650,16 @@ impl AppModel {
     /// The server that a finished job made, if there still is one to go to. One that
     /// was made just now may not be listed yet.
     pub fn leads_to(&self, job: &JobView) -> Option<String> {
-        let server = job.server_id.clone()?;
-        let listed = self.servers.iter().any(|item| item.id == server);
-        (listed || !self.arrived.contains(&job.id)).then_some(server)
+        job.server_id.clone().filter(|id| self.may_be_there(id))
+    }
+
+    /// Whether a server is listed or was made just now.
+    fn may_be_there(&self, id: &str) -> bool {
+        self.servers.iter().any(|item| item.id == id)
+            || self
+                .jobs
+                .iter()
+                .any(|job| job.server_id.as_deref() == Some(id) && !self.arrived.contains(&job.id))
     }
 
     fn active_jobs(&self) -> usize {
@@ -845,6 +852,8 @@ impl AppModel {
         match leave {
             Leave::Open(page) => self.open(page, cx),
             Leave::Select(id) => self.select(&id, cx),
+            // The server can have gone while the user was asked.
+            Leave::Show(id) if !self.may_be_there(&id) => {}
             Leave::Show(id) => self.show(&id, cx),
             Leave::Watch(id) => {
                 self.watch_job(id, cx);

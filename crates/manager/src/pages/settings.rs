@@ -50,7 +50,9 @@ const LINKED: &str = "링크로 연결된 설정 파일은 여기서 고치지 �
 /// The files that were read, with what became of each.
 type Read = Vec<(ConfigFile, mcsm_core::Result<Document>)>;
 
-async fn read_files(backend: &dyn Backend, id: &str) -> Read {
+/// The files, and whether there are more behind links.
+async fn read_files(backend: &dyn Backend, id: &str) -> (Read, bool) {
+    let mut linked = backend.config_links(id).await;
     let mut files = backend.config_files(id).await;
     // What a server without the file starts with can be set as well.
     if !files.iter().any(|file| file.path == PROPERTIES) {
@@ -66,9 +68,14 @@ async fn read_files(backend: &dyn Backend, id: &str) -> Read {
     let mut read = Vec::new();
     for file in files {
         let document = backend.read_config(id, &file).await;
+        // It was not among them for being a link, not for being missing.
+        if file.path == PROPERTIES && matches!(document, Err(mcsm_core::Error::Link { .. })) {
+            linked = true;
+            continue;
+        }
         read.push((file, document));
     }
-    read
+    (read, linked)
 }
 
 pub struct SettingsPage {
@@ -255,8 +262,7 @@ impl SettingsPage {
         let asked = self.reading;
         let backend = self.model.read(cx).backend().clone();
         cx.spawn_in(window, async move |page, cx| {
-            let read = read_files(backend.as_ref(), &id).await;
-            let linked = backend.config_links(&id).await;
+            let (read, linked) = read_files(backend.as_ref(), &id).await;
             let _ = page.update_in(cx, |page, window, cx| {
                 if page.reading == asked {
                     page.linked = linked;

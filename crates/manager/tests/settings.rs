@@ -1204,8 +1204,17 @@ fn settings_behind_links_are_told_of_once(cx: &mut TestAppContext) {
     };
     assert_eq!(told(cx), 1);
 
+    // One that every server has gets no tab either.
+    let backend = stopped_demo();
+    backend.link_properties(OAK);
+    let run = launch(cx, backend);
+    run.click(cx, "설정");
+    assert!(!run.has(cx, "게임"), "{:?}", run.names(cx));
+    assert!(run.shows(cx, SAID));
+
     let run = launch(cx, stopped_demo());
     run.click(cx, "설정");
+    assert!(run.has(cx, "게임"));
     assert!(!run.shows(cx, SAID));
 }
 
@@ -1878,6 +1887,24 @@ fn a_finished_download_leads_to_its_server_after_the_question(cx: &mut TestAppCo
     run.click(cx, "다운로드");
     assert!(run.has(cx, "끝난 항목 지우기"));
     assert!(!run.has(cx, "겨울 서버, 다 만들었습니다"));
+}
+
+#[gpui_kit::test]
+fn a_finished_download_leads_nowhere_once_its_server_went_during_the_question(
+    cx: &mut TestAppContext,
+) {
+    let run = settings(cx);
+    set_jobs(&run, cx, vec![making(7, JobState::Done, BUILD)]);
+    run.click(cx, "게임");
+    run.fill(cx, "최대 인원", "77");
+    run.click(cx, "다운로드");
+    run.click(cx, "겨울 서버, 다 만들었습니다");
+    run.backend.forget_quietly(BUILD);
+    run.model.update(cx, |model, cx| model.reload(cx));
+    cx.run_until_parked();
+    run.answer(cx, "버리기");
+    assert_eq!(run.selected_server(cx), OAK);
+    assert_eq!(run.page(cx), Page::Settings);
 }
 
 // Removing, and what is not saved

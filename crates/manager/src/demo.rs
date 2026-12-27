@@ -129,6 +129,7 @@ struct Inner {
     settings_calls: HashMap<String, Vec<ConfigCall>>,
     /// The servers with settings files behind links.
     linked_configs: HashSet<String>,
+    linked_properties: HashSet<String>,
     /// What the next save of a settings file answers, by server and path.
     failing_saves: HashMap<(String, String), Error>,
     /// What the next move to the Recycle Bin answers.
@@ -405,6 +406,12 @@ impl DemoBackend {
     /// Some settings files of the server are behind links.
     pub fn link_config(&self, id: &str) {
         self.lock().linked_configs.insert(id.to_string());
+    }
+
+    /// The `server.properties` of the server is a link.
+    pub fn link_properties(&self, id: &str) {
+        self.link_config(id);
+        self.lock().linked_properties.insert(id.to_string());
     }
 
     /// Makes saves of settings files answer only after

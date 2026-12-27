@@ -405,7 +405,7 @@ impl SettingsPage {
             let here = page.update(cx, |page, _| page.server.as_ref() == Some(&of.server));
             let read = if matches!(here, Ok(true)) {
                 // Refreshes asked before or during the writes cannot settle drafts.
-                Some(read_files(backend.as_ref(), &of.server).await)
+                Some(read_files(backend.as_ref(), &of.server).await.0)
             } else {
                 None
             };
