@@ -432,6 +432,7 @@ impl DemoBackend {
                 tray_notice_shown: false,
                 look_pace: Default::default(),
                 restart_after_crash: false,
+                backups_limit_gb: None,
             })),
             jobs: watch::Sender::new(Vec::new()),
             catalog: watch::Sender::new(0),

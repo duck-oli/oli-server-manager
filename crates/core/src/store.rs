@@ -128,6 +128,10 @@ pub struct AppSettings {
     /// Whether a server that ran and crashed is started again.
     #[serde(default)]
     pub restart_after_crash: bool,
+    /// What the backups of all servers together may take, in GB. Without it only
+    /// each server has a limit.
+    #[serde(default)]
+    pub backups_limit_gb: Option<u32>,
 }
 
 /// What the list remembers, so a server can be removed even when its folder
@@ -296,6 +300,7 @@ impl Store {
             tray_notice_shown: false,
             look_pace: Pace::default(),
             restart_after_crash: false,
+            backups_limit_gb: None,
         });
         if settings.servers_dir.as_os_str().is_empty() {
             settings.servers_dir = paths.servers.clone();

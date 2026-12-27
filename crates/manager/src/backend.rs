@@ -843,6 +843,7 @@ impl Backend for CoreBackend {
             tray_notice_shown: false,
             look_pace: Default::default(),
             restart_after_crash: false,
+            backups_limit_gb: None,
         };
         blocking(&self.runtime, broke, move || store.settings())
     }
