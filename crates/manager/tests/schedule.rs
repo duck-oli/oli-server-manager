@@ -53,6 +53,7 @@ impl Desktop for FakeDesktop {
 struct Run {
     backend: Rc<DemoBackend>,
     model: Entity<AppModel>,
+    desktop: Rc<FakeDesktop>,
 }
 
 fn launch(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
@@ -61,12 +62,16 @@ fn launch(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
     let backend = Rc::new(backend);
     let desktop = Rc::new(FakeDesktop::default());
     let model = cx.update(|cx| {
-        let model = AppModel::launch(backend.clone(), desktop, cx);
+        let model = AppModel::launch(backend.clone(), desktop.clone(), cx);
         open_main_window(&model, cx);
         model
     });
     cx.run_until_parked();
-    let run = Run { backend, model };
+    let run = Run {
+        backend,
+        model,
+        desktop,
+    };
     let window = run.open(cx);
     cx.update_window(window, |_, window, _| window.activate_window())
         .unwrap();
@@ -546,6 +551,7 @@ fn running_now_and_stopping(cx: &mut TestAppContext) {
         server_id: OAK.into(),
         schedule_id: "daily-restart".into(),
         step: 1,
+        doing: Step::Wait { seconds: 300 },
         until: Some(SystemTime::now() + Duration::from_secs(3 * 60 + 12)),
     }]);
     cx.run_until_parked();
@@ -556,6 +562,9 @@ fn running_now_and_stopping(cx: &mut TestAppContext) {
         server_id: OAK.into(),
         schedule_id: "daily-restart".into(),
         step: 2,
+        doing: Step::Power {
+            action: Power::Restart,
+        },
         until: None,
     }]);
     cx.run_until_parked();
@@ -567,12 +576,16 @@ fn running_now_and_stopping(cx: &mut TestAppContext) {
             server_id: OAK.into(),
             schedule_id: "daily-restart".into(),
             step: 2,
+            doing: Step::Power {
+                action: Power::Restart,
+            },
             until: None,
         },
         Running {
             server_id: OAK.into(),
             schedule_id: AUTO_BACKUP.into(),
             step: 0,
+            doing: Step::Backup,
             until: None,
         },
     ]);
@@ -671,31 +684,197 @@ fn a_change_that_cannot_be_saved_goes_back(cx: &mut TestAppContext) {
     assert!(run.shows(cx, "예약을 저장하지 못했습니다"));
     run.press(cx, "escape");
 
-    // 5. Concurrent saves: a change made while a save is under way is not lost,
-    // and a failed first save does not undo a later one.
+    // 5. A change made while a save is under way is not lost.
     run.backend.hold_schedule_saves();
     run.click(cx, "매일 다시 시작"); // Save 1: on -> false (held)
     run.click(cx, "매일 다시 시작, 켜져 있을 때만"); // Save 2: only_running -> false (queued)
     assert!(!run.checked(cx, "매일 다시 시작"));
     assert!(!run.checked(cx, "매일 다시 시작, 켜져 있을 때만"));
+    run.backend.stop_holding_schedule_saves();
+    cx.run_until_parked();
+    let saved = &run.backend.plans_now(OAK).schedules[0];
+    assert!(!saved.on && !saved.only_running);
+}
 
-    // Fail Save 1 while Save 2 is queued -> Save 1 reverts, Save 2 still runs and sticks.
+fn steps_of(run: &Run, schedule: usize) -> Vec<Step> {
+    run.backend.plans_now(OAK).schedules[schedule].steps.clone()
+}
+
+fn count(run: &Run, call: &Call) -> usize {
+    run.backend.calls().iter().filter(|c| *c == call).count()
+}
+
+#[gpui_kit::test]
+fn what_waits_behind_a_change_that_fails_goes_with_it(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.open_schedules(cx);
+    run.click(cx, "매일 다시 시작, 단계 보기");
+    let before = steps_of(&run, 0);
+
+    // The message goes below the wait, and then the step that is second on the
+    // screen, the message, is removed: in what is saved the second is the wait.
+    run.backend.hold_schedule_saves();
+    run.tab_to(cx, "매일 다시 시작, 1단계 메시지");
+    run.press(cx, "alt-down");
+    run.click(cx, "매일 다시 시작, 2단계 지우기");
+    run.click(cx, "자동 백업"); // Of another schedule: it stays.
+    // Something else was saved meanwhile.
+    let mut stored = run.backend.plans_now(OAK);
+    stored.schedules[0].name = "밤 다시 시작".into();
+    run.backend.set_plans(OAK, stored);
+
     run.backend
         .fail_next_schedule_change(Error::DiskFull { need: None });
-    run.backend.release_next_schedule_save();
-    cx.run_until_parked();
-    run.step(cx, |_, _| ());
-    assert!(run.shows(cx, "예약을 저장하지 못했습니다"));
-    run.press(cx, "escape");
-
     run.backend.stop_holding_schedule_saves();
     cx.run_until_parked();
     run.step(cx, |_, _| ());
-    assert!(run.checked(cx, "매일 다시 시작"));
-    assert!(!run.checked(cx, "매일 다시 시작, 켜져 있을 때만"));
-    let saved = &run.backend.plans_now(OAK).schedules[0];
-    assert!(saved.on);
-    assert!(!saved.only_running);
+    assert_eq!(steps_of(&run, 0), before, "no step is lost");
+    assert!(!run.backend.plans_now(OAK).schedules[1].on);
+    let asked = run.backend.calls();
+    let saves = asked
+        .iter()
+        .filter(|call| matches!(call, Call::ChangeSchedules(_, ScheduleChange::Save(_))));
+    assert_eq!(saves.count(), 2, "the removal is not even asked for");
+    // Told once, and what is saved is shown.
+    assert!(run.shows(cx, "예약을 저장하지 못했습니다"));
+    run.press(cx, "escape");
+    assert!(!run.shows(cx, "예약을 저장하지 못했습니다"));
+    assert!(run.has(cx, "밤 다시 시작, 2단계 기다리기: 5분"));
+    assert!(!run.checked(cx, "자동 백업"));
+}
+
+#[gpui_kit::test]
+fn running_now_waits_for_what_is_being_saved(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.open_schedules(cx);
+    run.click(cx, "매일 다시 시작, 단계 보기");
+    let ran = Call::RunSchedule(OAK.into(), "daily-restart".into());
+
+    run.backend.hold_schedule_saves();
+    run.click(cx, "매일 다시 시작, 2단계 기다리기: 5분");
+    run.click(cx, "10초");
+    run.click(cx, "매일 다시 시작, 바로 실행");
+    assert_eq!(count(&run, &ran), 0, "not with the steps of before");
+    run.backend.stop_holding_schedule_saves();
+    cx.run_until_parked();
+    assert_eq!(steps_of(&run, 0)[1], Step::Wait { seconds: 10 });
+    assert_eq!(count(&run, &ran), 1);
+    assert_eq!(run.backend.calls().last(), Some(&ran), "after the save");
+    run.click(cx, "매일 다시 시작, 멈추기");
+
+    // One that cannot be saved is not run.
+    run.backend.hold_schedule_saves();
+    run.click(cx, "매일 다시 시작, 켜져 있을 때만");
+    run.click(cx, "매일 다시 시작, 바로 실행");
+    run.backend
+        .fail_next_schedule_change(Error::DiskFull { need: None });
+    run.backend.stop_holding_schedule_saves();
+    cx.run_until_parked();
+    assert_eq!(count(&run, &ran), 1);
+}
+
+#[gpui_kit::test]
+fn moving_a_step_with_the_keyboard_saves_its_text_first(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.open_schedules(cx);
+    run.click(cx, "매일 다시 시작, 단계 보기");
+    run.click(
+        cx,
+        "매일 다시 시작, 1단계 메시지: 5분 뒤 서버를 다시 시작합니다",
+    );
+    run.type_in(
+        cx,
+        "매일 다시 시작, 1단계 메시지 입력",
+        "곧 다시 시작합니다",
+    );
+    run.press(cx, "alt-down");
+    assert_eq!(
+        steps_of(&run, 0)[..2],
+        [
+            Step::Wait { seconds: 300 },
+            Step::Say {
+                text: "곧 다시 시작합니다".into()
+            }
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn the_app_leaves_only_once_the_schedules_are_saved(cx: &mut TestAppContext) {
+    for fails in [false, true] {
+        let backend = DemoBackend::new().with_server(OAK, "참나무 마을");
+        let mut plans = DemoBackend::mockup().plans_now(OAK);
+        plans.schedules.truncate(1);
+        backend.set_plans(OAK, plans);
+        let run = launch(cx, backend);
+        run.open_schedules(cx);
+
+        run.backend.hold_schedule_saves();
+        run.click(cx, "매일 다시 시작");
+        let holds = cx.read(|cx| run.model.read(cx).holds_update(cx));
+        assert_eq!(holds, Some("잠시 뒤 바꿉니다"));
+        run.model.update(cx, |model, cx| model.quit_from_tray(cx));
+        cx.run_until_parked();
+        assert_eq!(run.desktop.quits.get(), 0, "it is not on the disk yet");
+
+        if fails {
+            run.backend
+                .fail_next_schedule_change(Error::DiskFull { need: None });
+        }
+        run.backend.stop_holding_schedule_saves();
+        cx.run_until_parked();
+        assert_eq!(run.desktop.quits.get(), 1);
+        assert_eq!(run.backend.plans_now(OAK).schedules[0].on, fails);
+    }
+}
+
+#[gpui_kit::test]
+fn a_run_is_told_of_by_its_own_steps(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::mockup());
+    run.open_schedules(cx);
+    // The first step on the page is a message: the run is of before an edit.
+    run.backend.set_running_schedules(vec![Running {
+        server_id: OAK.into(),
+        schedule_id: "daily-restart".into(),
+        step: 0,
+        doing: Step::Power {
+            action: Power::Restart,
+        },
+        until: None,
+    }]);
+    cx.run_until_parked();
+    assert!(run.shows(cx, "다시 시작하는 중"));
+}
+
+#[gpui_kit::test]
+fn a_run_that_ends_during_a_save_is_read_after_it(cx: &mut TestAppContext) {
+    for fails in [false, true] {
+        let run = launch(cx, DemoBackend::mockup());
+        run.open_schedules(cx);
+        run.click(cx, "매일 다시 시작, 바로 실행");
+        run.backend.hold_schedule_saves();
+        run.click(cx, "자동 백업");
+
+        // The run ends, and how is written with the schedule.
+        let mut stored = run.backend.plans_now(OAK);
+        stored.schedules[0].last = Some(LastRun {
+            at: today_at(6, 0),
+            result: RunResult::Stopped,
+        });
+        run.backend.set_plans(OAK, stored);
+        run.backend.set_running_schedules(Vec::new());
+        cx.run_until_parked();
+
+        if fails {
+            run.backend
+                .fail_next_schedule_change(Error::DiskFull { need: None });
+        }
+        run.backend.stop_holding_schedule_saves();
+        cx.run_until_parked();
+        run.step(cx, |_, _| ());
+        run.press(cx, "escape");
+        assert!(run.shows(cx, "오늘 06:00 멈춤"), "fails: {fails}");
+    }
 }
 
 #[gpui_kit::test]

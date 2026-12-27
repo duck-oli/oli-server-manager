@@ -1776,7 +1776,7 @@ fn a_save_that_hangs_holds_the_end_up_for_two_seconds_at_most(cx: &mut TestAppCo
 /// of it is cut off.
 fn assert_focus_shows(run: &Run, cx: &mut TestAppContext, name: &str) {
     let mut found = false;
-    for _ in 0..24 {
+    for _ in 0..40 {
         run.step(cx, |window, cx| window.press("tab", cx));
         found = run.step(cx, |window, _| {
             window.find_by_label(name).focused() == Some(true)

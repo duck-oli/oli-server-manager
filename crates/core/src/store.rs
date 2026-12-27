@@ -1,6 +1,6 @@
 //! The server list, each server's `server.json`, and the app settings.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::ops::Deref;
@@ -25,7 +25,7 @@ use crate::import::Seen;
 use crate::install::HOLDER;
 use crate::model::{JavaVendor, Server, ServerConfig};
 use crate::paths::{Paths, simplified};
-use crate::run::{Records, can_start_in};
+use crate::run::{DEFAULT_PORT, Records, can_start_in, listed_port};
 use crate::{Error, Result};
 
 pub(crate) const SERVER_FILE: &str = "server.json";
@@ -150,6 +150,8 @@ struct State {
     /// The servers whose files are being changed now, by id, and by how many. They
     /// may run, but are neither started nor removed meanwhile.
     changing: HashMap<String, usize>,
+    /// The ports that installs hold for the servers they are making.
+    ports: HashSet<u16>,
 }
 
 /// What a server is reserved for.
@@ -218,6 +220,24 @@ impl Drop for Changing<'_> {
                 state.changing.remove(&self.id);
             }
         }
+    }
+}
+
+/// Keeps a port from other installs until dropped.
+pub(crate) struct PortGuard<'a> {
+    store: &'a Store,
+    port: u16,
+}
+
+impl PortGuard<'_> {
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+impl Drop for PortGuard<'_> {
+    fn drop(&mut self) {
+        self.store.lock().ports.remove(&self.port);
     }
 }
 
@@ -314,6 +334,7 @@ impl Store {
                 settings,
                 busy: HashMap::new(),
                 changing: HashMap::new(),
+                ports: HashSet::new(),
             }),
             listing: Mutex::new(()),
             recycle: Box::new(|dir| trash::delete(dir).map_err(|error| error.to_string())),
@@ -351,6 +372,36 @@ impl Store {
         entries
             .map(|entry| (entry.id.clone(), entry.dir.clone()))
             .collect()
+    }
+
+    /// The lowest port from the usual one up that no listed server has and no
+    /// install holds, for a server that is being made. The usual one if there is
+    /// none. Reads the settings of every listed server.
+    pub(crate) fn free_port(&self) -> PortGuard<'_> {
+        self.free_port_with(|| {})
+    }
+
+    /// `between` runs after the settings were read and before a port is taken, so
+    /// that a test can do there what an install that ends meanwhile does.
+    fn free_port_with(&self, mut between: impl FnMut()) -> PortGuard<'_> {
+        loop {
+            // Read without the lock: folders on a network take a while.
+            let read = self.folders();
+            let listed: HashSet<u16> = read.iter().map(|(_, dir)| listed_port(dir)).collect();
+            between();
+            let mut state = self.lock();
+            // A server that was listed meanwhile is not among those read, and the
+            // install that made it may hold its port no more.
+            let now = state.entries.iter().map(|entry| (&entry.id, &entry.dir));
+            if !now.eq(read.iter().map(|(id, dir)| (id, dir))) {
+                continue;
+            }
+            let port = (DEFAULT_PORT..=u16::MAX)
+                .find(|port| !listed.contains(port) && !state.ports.contains(port))
+                .unwrap_or(DEFAULT_PORT);
+            state.ports.insert(port);
+            return PortGuard { store: self, port };
+        }
     }
 
     /// The folder of a listed server.
@@ -1451,6 +1502,45 @@ mod tests {
             color: 0,
             settings_ready: false,
         }
+    }
+
+    #[test]
+    fn each_install_holds_a_port_of_its_own_until_it_ends() {
+        let (_tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+
+        let first = store.free_port();
+        let second = store.free_port();
+        assert_eq!((first.port(), second.port()), (25565, 25566));
+
+        drop(first);
+        assert_eq!(store.free_port().port(), 25565);
+    }
+
+    /// An install ends while another one reads the ports of the list.
+    #[test]
+    fn a_server_listed_while_the_ports_are_read_keeps_its_number() {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        let mut ending = Some(store.free_port());
+
+        let port = store.free_port_with(|| {
+            if ending.is_some() {
+                store.add(&tmp.path().join("a"), &config("a")).unwrap();
+                ending = None;
+            }
+        });
+
+        assert_eq!(port.port(), 25566);
+    }
+
+    #[test]
+    fn with_no_port_left_a_server_gets_the_usual_one() {
+        let (_tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        store.lock().ports.extend(25565..=u16::MAX);
+
+        assert_eq!(store.free_port().port(), 25565);
     }
 
     #[test]

@@ -340,6 +340,7 @@ pub struct DemoBackend {
     told: broadcast::Sender<Told>,
     backup_jobs: watch::Sender<Vec<BackupJob>>,
     backups_changed: watch::Sender<u64>,
+    backup_work: watch::Sender<usize>,
 }
 
 fn set_state_in(inner: &Mutex<Inner>, id: &str, state: RunState) {
@@ -357,6 +358,7 @@ fn set_state_in(inner: &Mutex<Inner>, id: &str, state: RunState) {
         state,
         run: server.run,
         last_run: (server.runs != 0).then_some(server.runs),
+        killed: false,
     });
 }
 
@@ -549,6 +551,7 @@ impl DemoBackend {
             told: broadcast::Sender::new(16),
             backup_jobs: watch::Sender::new(Vec::new()),
             backups_changed: watch::Sender::new(0),
+            backup_work: watch::Sender::new(0),
         }
     }
 
@@ -1288,6 +1291,12 @@ impl DemoBackend {
         self.backup_jobs.send_replace(jobs);
     }
 
+    /// How much the backend has in hand of the backups, also what it was asked
+    /// for and has not begun, which is on no list.
+    pub fn set_backup_work(&self, work: usize) {
+        self.backup_work.send_replace(work);
+    }
+
     pub fn backup_jobs_now(&self) -> Vec<BackupJob> {
         self.backup_jobs.borrow().clone()
     }
@@ -1381,12 +1390,14 @@ impl DemoBackend {
                 server_id: "oak".to_string(),
                 schedule_id: "daily-restart".to_string(),
                 step: 1,
+                doing: ScheduleStep::Wait { seconds: 300 },
                 until: Some(SystemTime::now() + Duration::from_secs(3 * 60 + 12)),
             },
             Running {
                 server_id: "oak".to_string(),
                 schedule_id: AUTO_BACKUP.to_string(),
                 step: 0,
+                doing: ScheduleStep::Backup,
                 until: None,
             },
         ]);
@@ -2569,12 +2580,12 @@ impl Backend for DemoBackend {
         if let Err(error) = found.check() {
             return ready(Err(error));
         }
-        if found.steps.is_empty() {
+        let Some(doing) = found.steps.first().cloned() else {
             return ready(Err(Error::BadSchedule(BadSchedule::NoSteps)));
-        }
-        let until = match found.steps.first() {
-            Some(ScheduleStep::Wait { seconds }) => {
-                Some(SystemTime::now() + Duration::from_secs(u64::from(*seconds)))
+        };
+        let until = match doing {
+            ScheduleStep::Wait { seconds } => {
+                Some(SystemTime::now() + Duration::from_secs(u64::from(seconds)))
             }
             _ => None,
         };
@@ -2587,6 +2598,7 @@ impl Backend for DemoBackend {
                     server_id: id.to_string(),
                     schedule_id: schedule.to_string(),
                     step: 0,
+                    doing,
                     until,
                 });
             }
@@ -2644,6 +2656,10 @@ impl Backend for DemoBackend {
 
     fn backups_changed(&self) -> watch::Receiver<u64> {
         self.backups_changed.subscribe()
+    }
+
+    fn backup_work(&self) -> watch::Receiver<usize> {
+        self.backup_work.subscribe()
     }
 
     fn back_up(&self, id: &str, note: String) -> Fut<Result<FullMade>> {

@@ -61,12 +61,15 @@ impl SchedulePage {
         from: usize,
         to: usize,
         keep_focus: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if from == to {
             return;
         }
         self.open_popover = None;
+        // What is being typed is saved first, on the step it was typed on.
+        self.commit_edit(false, window, cx);
         self.edit = None;
         if keep_focus {
             self.focus_step = Some((schedule_id.to_string(), to));
@@ -416,15 +419,15 @@ impl SchedulePage {
                     .drag_over::<DragStep>(|style, _, _, _| style.bg(color::RAISED))
                     .on_drop::<DragStep>(cx.listener({
                         let sched_id = sched_id.clone();
-                        move |page, dragged: &DragStep, _, cx| {
+                        move |page, dragged: &DragStep, window, cx| {
                             if dragged.schedule_id == sched_id && dragged.index != ix {
-                                page.move_step(&sched_id, dragged.index, ix, false, cx);
+                                page.move_step(&sched_id, dragged.index, ix, false, window, cx);
                             }
                         }
                     }))
                     .on_key_down(cx.listener({
                         let sched_id = sched_id.clone();
-                        move |page, event: &KeyDownEvent, _, cx| {
+                        move |page, event: &KeyDownEvent, window, cx| {
                             let m = event.keystroke.modifiers;
                             if !m.alt || m.control || m.shift || m.platform {
                                 return;
@@ -432,11 +435,11 @@ impl SchedulePage {
                             match event.keystroke.key.as_str() {
                                 "up" if ix > 0 => {
                                     cx.stop_propagation();
-                                    page.move_step(&sched_id, ix, ix - 1, true, cx);
+                                    page.move_step(&sched_id, ix, ix - 1, true, window, cx);
                                 }
                                 "down" if ix + 1 < count => {
                                     cx.stop_propagation();
-                                    page.move_step(&sched_id, ix, ix + 1, true, cx);
+                                    page.move_step(&sched_id, ix, ix + 1, true, window, cx);
                                 }
                                 _ => {}
                             }

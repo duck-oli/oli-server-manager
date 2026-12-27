@@ -260,7 +260,7 @@ impl Schedules {
         let mut state = self.hands.state(&run.server);
         let mut result = RunResult::Done;
         for (index, step) in run.schedule.steps.iter().enumerate() {
-            self.show(run.number, index, None);
+            self.show(run.number, index, step, None);
             let place = first
                 .take()
                 .unwrap_or_else(|| run.lane.place(self.number(), Kind::of(step)));
@@ -280,7 +280,7 @@ impl Schedules {
                 Step::Wait { seconds } => {
                     drop(turn);
                     let length = Duration::from_secs((*seconds).into());
-                    let show = |until| self.show(run.number, index, Some(until));
+                    let show = |until| self.show(run.number, index, step, Some(until));
                     let late = run.unless_stopped(self.pass(length, show)).await?;
                     if late > LATE {
                         return Err(RunResult::Missed);

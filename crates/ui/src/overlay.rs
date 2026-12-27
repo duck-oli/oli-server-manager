@@ -300,27 +300,10 @@ impl Dialog {
         label: impl Into<SharedString>,
         handler: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
-        self.guarded(label, BtnStyle::Primary, move |window, cx| {
+        self.careful_action(label, BtnStyle::Primary, move |window, cx| {
             handler(window, cx);
             true
         })
-    }
-
-    /// [`Dialog::action`], with the guard of [`Dialog::consent`]: for what
-    /// cannot be taken back.
-    pub fn guarded(
-        mut self,
-        label: impl Into<SharedString>,
-        style: BtnStyle,
-        handler: impl Fn(&mut Window, &mut App) -> bool + 'static,
-    ) -> Self {
-        self.actions.push(Action {
-            label: label.into(),
-            style,
-            handler: Rc::new(handler),
-            consent: true,
-        });
-        self
     }
 
     /// Gives the id to close it by, for when what it asks about is over.

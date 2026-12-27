@@ -18,6 +18,7 @@ use mcsm_core::{
     jobs::JobState,
     plans::BackupPlan,
 };
+use tokio::sync::watch;
 
 use super::{AppModel, Notification};
 use crate::{
@@ -57,6 +58,9 @@ pub(super) struct BackupState {
     demo: Option<BackupDemo>,
     /// For `--demo total` and `--demo total-question`.
     total_demo: bool,
+    /// How much the backend has in hand of the backups: its own count, read
+    /// when the app is about to leave, and no copy of it.
+    work: Option<watch::Receiver<usize>>,
 }
 
 fn is_active(job: &BackupJob) -> bool {
@@ -84,6 +88,18 @@ impl AppModel {
                     .update(cx, |model, cx| model.apply_backup_jobs(now, cx))
                     .is_err()
                 {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let mut work = self.backend.backup_work();
+        self.backups.work = Some(work.clone());
+        cx.spawn(async move |this, cx| {
+            // The end of the app may wait for it to come to nothing.
+            while work.changed().await.is_ok() {
+                if this.update(cx, |model, cx| model.check_quit(cx)).is_err() {
                     break;
                 }
             }
@@ -215,10 +231,16 @@ impl AppModel {
         active.or_else(|| jobs.next_back())
     }
 
-    /// Whether something is done with the backups of any server. The app does
-    /// not end or take a new version meanwhile.
+    /// Whether something is done with the backups of any server.
     pub fn backing_up(&self) -> bool {
         self.backups.jobs.iter().any(is_active)
+    }
+
+    /// Whether the backend has something of the backups in hand, also what was
+    /// asked for and has not begun, as it says itself at this moment.
+    pub(super) fn backups_in_hand(&self) -> bool {
+        let in_hand = self.backups.work.as_ref();
+        in_hand.is_some_and(|work| *work.borrow() > 0)
     }
 
     /// Whether the start of a server waits for what is done with its backups.

@@ -751,11 +751,11 @@ fn delete_window(model: &Entity<AppModel>, id: String, window: &mut Window, cx: 
     let model = model.clone();
     dialog(format!("'{name}'{} 삭제할까요?", object(&name)))
         .text(folder)
-        .guarded("목록에서 빼기", BtnStyle::Secondary, move |_, cx| {
+        .careful_action("목록에서 빼기", BtnStyle::Secondary, move |_, cx| {
             settings::forget(&forgot, forgotten.clone(), None, cx);
             true
         })
-        .guarded(
+        .careful_action(
             "휴지통으로 보내기",
             BtnStyle::Danger,
             move |_, cx| {

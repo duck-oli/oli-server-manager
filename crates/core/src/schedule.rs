@@ -71,6 +71,8 @@ pub struct Running {
     pub schedule_id: String,
     /// Counted from 0, like that of `RunResult::Failed`.
     pub step: usize,
+    /// That step, as the run has it: what is edited meanwhile is not in it.
+    pub doing: Step,
     /// When the wait that this step is will be over.
     pub until: Option<SystemTime>,
 }
@@ -400,7 +402,8 @@ impl Schedules {
             return None;
         }
         let lane = inner.servers.get(id)?.lane.clone();
-        let first = schedule.steps.first().map(Kind::of)?;
+        let doing = schedule.steps.first()?.clone();
+        let first = Kind::of(&doing);
         let run = Run {
             number: self.number(),
             server: id.to_string(),
@@ -417,6 +420,7 @@ impl Schedules {
                 server_id: id.to_string(),
                 schedule_id: run.schedule.id.clone(),
                 step: 0,
+                doing,
                 until: None,
             },
             stopped: run.stopped.clone(),
@@ -577,11 +581,12 @@ impl Schedules {
         self.numbers.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn show(&self, number: u64, step: usize, until: Option<SystemTime>) {
+    fn show(&self, number: u64, step: usize, doing: &Step, until: Option<SystemTime>) {
         let mut inner = self.lock();
         let mut active = inner.active.iter_mut();
         if let Some(one) = active.find(|one| one.number == number) {
             one.shown.step = step;
+            one.shown.doing.clone_from(doing);
             one.shown.until = until;
         }
         self.publish(&inner);

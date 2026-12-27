@@ -34,8 +34,8 @@ use crate::net_agent::{NetAgent, NoNet};
 use crate::store::{Listed, Pace};
 use crate::{CoreCtx, Error, Result};
 
-pub(crate) use preflight::can_start_in;
 use preflight::{AtStart, Inspected, inspect, is_free, next_listening};
+pub(crate) use preflight::{DEFAULT_PORT, can_start_in, listed_port};
 use process::{Record, time, warn};
 use slot::{Claim, Preparation, Shared, Slot};
 
@@ -116,6 +116,9 @@ pub struct RunSnapshot {
     pub run: Option<u64>,
     /// The latest process start, even after the process has ended.
     pub last_run: Option<u64>,
+    /// Whether that run was ended by force, with `kill` or `kill_stopping`: it
+    /// is `Stopped` like one that ended by itself, but did not save its world.
+    pub killed: bool,
 }
 
 impl RunSnapshot {
@@ -123,6 +126,7 @@ impl RunSnapshot {
         state: RunState::Stopped,
         run: None,
         last_run: None,
+        killed: false,
     };
 }
 

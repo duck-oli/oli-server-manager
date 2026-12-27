@@ -3676,6 +3676,12 @@ fn limited(limit: u32) -> Rc<DemoBackend> {
     Rc::new(backend)
 }
 
+/// An answer that deletes counts only once the question had time to be read.
+fn read_question(cx: &mut TestAppContext) {
+    cx.executor()
+        .advance_clock(mcsm_ui::tokens::motion::ARM + Duration::from_millis(1));
+}
+
 #[gpui_kit::test]
 fn lowering_the_total_asks_how_many_go(cx: &mut TestAppContext) {
     let backend = Rc::new(DemoBackend::settings_mockup());
@@ -3709,6 +3715,7 @@ fn lowering_the_total_asks_how_many_go(cx: &mut TestAppContext) {
     assert_eq!(limit_of(&run), None);
 
     run.click(cx, LIMIT);
+    read_question(cx);
     run.answer(cx, SHRINK);
     assert_eq!(limit_of(&run), Some(100));
     assert!(run.checked(cx, LIMIT));
@@ -3863,6 +3870,7 @@ fn the_card_of_the_backups_works_with_the_keyboard(cx: &mut TestAppContext) {
     run.press(cx, "enter");
     run.press(cx, "tab");
     assert!(run.focused(cx, SHRINK));
+    read_question(cx);
     run.press(cx, "enter");
     assert_eq!(limit_of(&run), Some(100));
 
