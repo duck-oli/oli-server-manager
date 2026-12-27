@@ -43,6 +43,7 @@ use crate::paths::is_file_name;
 use crate::store::{folder_key, persist_if};
 use crate::{Error, Result};
 
+pub(crate) use self::guard::runs_elsewhere;
 pub use self::guard::{Guard, LockReason};
 pub(crate) use self::handles::open_plain;
 pub use self::handles::pin;

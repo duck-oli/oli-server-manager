@@ -59,6 +59,9 @@ pub enum Error {
     /// The server runs, or is about to, so it can be neither started nor removed.
     #[error("server {0} is running")]
     AlreadyRunning(String),
+    /// Another program than this app runs the server.
+    #[error("server {0} is run by another program")]
+    RunsElsewhere(String),
     /// There is no process of the server to talk to or to end.
     #[error("server {0} is not running")]
     NotRunning(String),

@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::files::{
     handles::{Identity, identity},
-    pin,
+    pin, runs_elsewhere,
 };
 use crate::http::long_path;
 use crate::import::Seen;
@@ -585,6 +585,9 @@ impl Store {
                 read_json(&file)?.ok_or_else(|| io_error(&file)(ErrorKind::NotFound.into()))?;
             if config.id != id {
                 return Err(Error::OtherServer(dir));
+            }
+            if runs_elsewhere(&dir) {
+                return Err(Error::RunsElsewhere(id.to_string()));
             }
             (self.recycle)(&dir).map_err(|reason| Error::Trash { path: dir, reason })?;
         }
@@ -1868,6 +1871,27 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), [dir]);
         assert!(store.servers().is_empty());
         assert!(Store::open(&paths).unwrap().servers().is_empty());
+    }
+
+    #[test]
+    fn trash_refuses_a_server_that_another_program_runs() {
+        let (tmp, paths) = sandbox();
+        let mut store = Store::open(&paths).unwrap();
+        let calls = fake_recycle_bin(&mut store, true);
+        let dir = resolved(&tmp).join("a");
+        store.add(&dir, &config("a")).unwrap();
+        std::fs::create_dir(dir.join("world")).unwrap();
+        let lock = File::create(dir.join("world/session.lock")).unwrap();
+        (&lock).write_all(b"x").unwrap();
+        lock.lock().unwrap();
+        let refused = store.trash("a");
+        assert!(
+            matches!(refused, Err(Error::RunsElsewhere(_))),
+            "{refused:?}"
+        );
+        assert!(calls.lock().unwrap().is_empty());
+        drop(lock);
+        store.trash("a").unwrap();
     }
 
     #[test]

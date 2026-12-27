@@ -132,6 +132,7 @@ pub fn explain(e: &Error) -> Notice {
         ),
         Error::RunSince(_) => explain_run_since(),
         Error::AlreadyRunning(_) => n("서버가 켜져 있습니다.", "서버를 끈 뒤 다시 시도하세요."),
+        Error::RunsElsewhere(_) => explain_elsewhere(),
         Error::NotRunning(_) => n("서버가 꺼져 있습니다.", "서버를 켠 뒤 다시 시도하세요."),
         Error::CommandsWaiting(_) => n(
             "서버가 명령을 제때 읽지 못하고 있습니다.",
@@ -228,6 +229,7 @@ pub fn explain(e: &Error) -> Notice {
                     format!("{name}은(는) 서버를 켜는 데 쓰는 파일입니다."),
                     "서버를 끈 뒤 다시 시도하세요.",
                 ),
+                LockReason::RunsElsewhere => explain_elsewhere(),
                 LockReason::ManagerFile => Notice::new(
                     format!("{name}은(는) 구동기가 쓰는 파일입니다."),
                     "그대로 두세요.",
@@ -484,6 +486,13 @@ pub(crate) fn explain_changed_since(name: &str) -> Notice {
     )
 }
 
+fn explain_elsewhere() -> Notice {
+    Notice::new(
+        "서버가 다른 곳에서 켜져 있습니다.",
+        "그쪽에서 서버를 끈 뒤 다시 시도하세요.",
+    )
+}
+
 /// The same, for the server was started or stopped meanwhile.
 pub(crate) fn explain_run_since() -> Notice {
     Notice::new(
@@ -542,6 +551,7 @@ pub fn kind_of(e: &Error) -> &'static str {
         Error::Changing(_) => "changing",
         Error::RunSince(_) => "run since",
         Error::AlreadyRunning(_) => "already running",
+        Error::RunsElsewhere(_) => "runs elsewhere",
         Error::NotRunning(_) => "not running",
         Error::CommandsWaiting(_) => "commands waiting",
         Error::ConsoleClosed(_) => "console closed",

@@ -1,8 +1,10 @@
 //! What of a server folder may be changed now.
 
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use super::handles::long_name;
+use super::handles::{is_sharing_violation, long_name};
 use crate::config;
 use crate::{Error, Result};
 
@@ -24,12 +26,17 @@ pub enum Guard {
 pub enum LockReason {
     WorldInUse,
     NeededToStart,
+    /// Another program than this app runs the server, such as the app of another
+    /// Windows account.
+    RunsElsewhere,
     ManagerFile,
 }
 
 /// What is guarded, as the settings and the folder are when asked.
 pub(super) struct Guards {
     pub(super) running: bool,
+    /// It is not this app that runs the server, but something else does.
+    pub(super) elsewhere: bool,
     /// Places below the server folder, as lowercase names.
     pub(super) worlds: Vec<Vec<String>>,
     pub(super) launch: Vec<Vec<String>>,
@@ -44,46 +51,10 @@ impl Guards {
         launch: &[Vec<String>],
         started: Option<&str>,
     ) -> Guards {
-        let name = config::world(dir).unwrap_or_else(|| "world".to_string());
-        // Each name as written and with the long names of what it leads to. The
-        // folders a server puts beside a world have the last part as written, in
-        // the folder that the parts before it lead to.
-        let mut named: Vec<Vec<String>> = [Some(name.as_str()), started]
-            .into_iter()
-            .flatten()
-            .flat_map(|name| {
-                let written: Vec<String> = name.split('/').map(str::to_lowercase).collect();
-                let long = long_parts(dir, name);
-                let mut beside = long.clone();
-                if let (Some(last), Some(leaf)) = (beside.last_mut(), written.last()) {
-                    last.clone_from(leaf);
-                }
-                [written, long, beside]
-            })
-            .collect();
-        // A folder that is a world counts whatever the settings say by now: a
-        // running server may have been started with another name.
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                if entry.path().join("level.dat").is_file() {
-                    named.push(vec![entry.file_name().to_string_lossy().to_lowercase()]);
-                }
-            }
-        }
-        let worlds = named
-            .iter()
-            .flat_map(|world| {
-                ["", "_nether", "_the_end"].map(|suffix| {
-                    let mut other = world.clone();
-                    if let Some(last) = other.last_mut() {
-                        last.push_str(suffix);
-                    }
-                    other
-                })
-            })
-            .collect();
+        let worlds = worlds_in(dir, started);
         Guards {
             running,
+            elsewhere: !running && is_locked(dir, &worlds),
             worlds,
             launch: launch.to_vec(),
         }
@@ -115,7 +86,9 @@ impl Guards {
             })
         });
         if in_world || holds_world {
-            return if self.running {
+            return if self.elsewhere {
+                Guard::Locked(LockReason::RunsElsewhere)
+            } else if self.running {
                 Guard::Locked(LockReason::WorldInUse)
             } else {
                 Guard::Confirm
@@ -125,12 +98,75 @@ impl Guards {
             .first()
             .is_some_and(|first| NEEDED_FOLDERS.contains(&first.as_str()))
             || self.launch.iter().any(|file| file.starts_with(key));
-        if self.running && needed {
+        if self.elsewhere && needed {
+            Guard::Locked(LockReason::RunsElsewhere)
+        } else if self.running && needed {
             Guard::Locked(LockReason::NeededToStart)
         } else {
             Guard::Free
         }
     }
+}
+
+/// The places of the worlds in the server folder `dir`, as lowercase names.
+fn worlds_in(dir: &Path, started: Option<&str>) -> Vec<Vec<String>> {
+    let name = config::world(dir).unwrap_or_else(|| "world".to_string());
+    // Each name as written and with the long names of what it leads to. The
+    // folders a server puts beside a world have the last part as written, in
+    // the folder that the parts before it lead to.
+    let mut named: Vec<Vec<String>> = [Some(name.as_str()), started]
+        .into_iter()
+        .flatten()
+        .flat_map(|name| {
+            let written: Vec<String> = name.split('/').map(str::to_lowercase).collect();
+            let long = long_parts(dir, name);
+            let mut beside = long.clone();
+            if let (Some(last), Some(leaf)) = (beside.last_mut(), written.last()) {
+                last.clone_from(leaf);
+            }
+            [written, long, beside]
+        })
+        .collect();
+    // A folder that is a world counts whatever the settings say by now: a
+    // running server may have been started with another name.
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.path().join("level.dat").is_file() {
+                named.push(vec![entry.file_name().to_string_lossy().to_lowercase()]);
+            }
+        }
+    }
+    named
+        .iter()
+        .flat_map(|world| {
+            ["", "_nether", "_the_end"].map(|suffix| {
+                let mut other = world.clone();
+                if let Some(last) = other.last_mut() {
+                    last.push_str(suffix);
+                }
+                other
+            })
+        })
+        .collect()
+}
+
+/// Whether another program than this app runs the server in `dir`: another Windows
+/// account, or a `start.bat`. See [`is_locked`].
+pub(crate) fn runs_elsewhere(dir: &Path) -> bool {
+    is_locked(dir, &worlds_in(dir, None))
+}
+
+/// Whether the game has one of `worlds` open, which it says by a lock on a file in
+/// it. Old versions set none. The lock is only run into by reading, never
+/// taken: a server that is just starting would fail by that.
+fn is_locked(dir: &Path, worlds: &[Vec<String>]) -> bool {
+    worlds.iter().any(|world| {
+        let mut path = dir.to_path_buf();
+        path.extend(world);
+        path.push("session.lock");
+        let read = File::open(path).and_then(|mut file| file.read(&mut [0]));
+        read.is_err_and(|error| is_sharing_violation(&error))
+    })
 }
 
 /// The parts of `name`, a place below `dir`, in lowercase, each that is a short

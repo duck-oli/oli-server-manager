@@ -934,6 +934,66 @@ fn what_takes_the_place_of_a_checked_destination_is_not_replaced() {
     assert_eq!(sandbox.names("server"), ["a", "b"]);
 }
 
+/// Another Windows account or a `start.bat` runs the server: the game holds a lock
+/// on this file of its world, through a handle that others may read beside.
+#[test]
+fn a_world_that_another_program_runs_is_locked() {
+    let sandbox = Sandbox::new();
+    sandbox.put("server/world/region/r.0.0.mca", "chunks");
+    sandbox.put("server/world_nether/level.dat", "nether");
+    sandbox.put("server/server.jar", "jar");
+    sandbox.put("server/mods/a.jar", "mod");
+    let new = sandbox.put("from/r.0.0.mca", "new");
+    let lock = sandbox.put("server/world/session.lock", "\u{2603}");
+    let files = sandbox.files(false);
+    let guard = |name: &str| {
+        let listed = files.list(&RelPath::root()).unwrap();
+        listed
+            .into_iter()
+            .find(|entry| entry.name == name)
+            .unwrap()
+            .guard
+    };
+    // Worlds of old versions have the file and no lock on it.
+    assert_eq!(guard("world"), Guard::Confirm);
+    assert_eq!(guard("server.jar"), Guard::Free);
+
+    let held = File::options().write(true).open(&lock).unwrap();
+    held.lock().unwrap();
+    let elsewhere = Guard::Locked(LockReason::RunsElsewhere);
+    for name in ["world", "world_nether", "server.jar"] {
+        assert_eq!(guard(name), elsewhere, "{name}");
+    }
+    assert_eq!(guard("mods"), Guard::Free);
+    let refused = |result: Result<()>| {
+        assert!(
+            matches!(
+                result,
+                Err(Error::Locked {
+                    reason: LockReason::RunsElsewhere,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    };
+    let region = rel("world/region/r.0.0.mca");
+    refused(files.trash(std::slice::from_ref(&region), true).map(drop));
+    refused(files.delete_for_good(std::slice::from_ref(&region), true));
+    refused(files.rename(&region, "b.mca"));
+    refused(
+        files
+            .import(&[new], &rel("world/region"), OnConflict::Replace)
+            .map(drop),
+    );
+    assert_eq!(sandbox.bin.held().asked, 0);
+    files.trash(&[rel("mods/a.jar")], false).unwrap();
+
+    drop(held);
+    assert_eq!(guard("world"), Guard::Confirm);
+    files.trash(&[region], true).unwrap();
+}
+
 /// What happens to the folder while the files are copied, which can take long.
 #[test]
 fn what_changed_during_the_copying_is_not_replaced() {

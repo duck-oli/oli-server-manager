@@ -107,6 +107,7 @@ pub(super) fn reason(lock: LockReason) -> &'static str {
     match lock {
         LockReason::WorldInUse => "켜져 있을 때는 지울 수 없습니다",
         LockReason::NeededToStart => "서버를 켜는 데 쓰는 파일입니다",
+        LockReason::RunsElsewhere => "다른 곳에서 켜져 있습니다",
         LockReason::ManagerFile => "구동기가 쓰는 파일입니다",
     }
 }
