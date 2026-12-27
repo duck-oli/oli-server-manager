@@ -3261,7 +3261,7 @@ mod tests {
         let runtime = runtime();
         let backend = CoreBackend::open(&paths_in(&temp), runtime.handle().clone()).unwrap();
         add_with_world(&backend, &temp.path().join("a"), "a", true);
-        gpui_kit::block_on(backend.servers());
+        started(&backend);
         let states = watch::Sender::new(RunSnapshot::STOPPED);
         backend.joined.stand_in("a", states.subscribe());
         backend.joined.follow("a");
