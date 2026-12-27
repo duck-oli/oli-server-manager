@@ -1,0 +1,316 @@
+//! A server that is being made or added, and what became of it.
+
+use gpui_kit::{
+    AnyElement, Context, Div, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    Window, div,
+};
+use mcsm_core::{
+    Error,
+    install::Step,
+    jobs::{JobState, JobView},
+    model::ServerKind,
+};
+use mcsm_ui::{
+    BtnStyle, button, card, keyboard_scroll, progress_bar,
+    tokens::{StyledText as _, color, radius, size, text},
+    with_scrollbar,
+};
+
+use super::{AddServerPage, SPIGOT_TAKES_LONG, caption, value};
+use crate::{
+    app::Page,
+    downloads::doing,
+    messages::{explain, explain_warning},
+    pages::object,
+    shell::line,
+};
+
+/// As many of an installer's last lines as are shown.
+const OUTPUT_LINES: usize = 50;
+
+/// A line an installer printed, as plain text: without the colors and other
+/// commands for a terminal.
+pub fn plain_line(line: &str) -> String {
+    let mut plain = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\t' => plain.push(' '),
+            '\x1b' | '\u{9b}' | '\u{9d}' => {
+                let kind = match c {
+                    '\u{9b}' => Some('['),
+                    '\u{9d}' => Some(']'),
+                    _ => chars.next(),
+                };
+                match kind {
+                    // Up to the letter that ends the command.
+                    Some('[') => {
+                        chars.by_ref().find(|c| matches!(c, '@'..='~'));
+                    }
+                    // Up to the bell, or an escape and a backslash.
+                    Some(']') => {
+                        while let Some(c) = chars.next() {
+                            if c == '\x07' || c == '\u{9c}' {
+                                break;
+                            }
+                            if c == '\x1b' {
+                                chars.next();
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            c if c.is_control() => {}
+            c => plain.push(c),
+        }
+    }
+    plain
+}
+
+/// Above the form: the latest server that could not be made, to get back to.
+pub(super) fn failed_note(page: &AddServerPage, cx: &mut Context<AddServerPage>) -> Option<Div> {
+    let form = page.form.read(cx);
+    let job = page
+        .model
+        .read(cx)
+        .downloads()
+        .filter(|job| matches!(job.state, JobState::Failed(_)) && form.can_restore(job.id))
+        .last()?;
+    let did = if form.adds_folder(job.id) {
+        "추가하지"
+    } else {
+        "만들지"
+    };
+    let said = format!("'{}'{} {did} 못했습니다", job.title, object(&job.title));
+    let (model, id) = (page.model.clone(), job.id);
+    Some(
+        card()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(size::FORM_GAP)
+            .mb(size::CARD_GAP)
+            .px(size::FORM_PAD_X)
+            .py(size::FORM_PAD_Y)
+            .child(
+                value("failed-note", said)
+                    .flex_1()
+                    .truncate()
+                    .text_color(color::FAIL),
+            )
+            .child(
+                button("failed-see", "자세히 보기", BtnStyle::Secondary)
+                    .small()
+                    .on_click(move |_, _, cx| {
+                        model.update(cx, |model, cx| model.watch_job(id, cx));
+                    }),
+            ),
+    )
+}
+
+/// What has to be said of a job beside how it ended.
+fn warnings(job: &JobView) -> impl Iterator<Item = Div> {
+    job.warnings.iter().enumerate().map(|(ix, warning)| {
+        let notice = explain_warning(warning);
+        let said = format!("{} {}", notice.what, notice.fix);
+        value(format!("job-warning-{ix}"), said).text_color(color::WAIT)
+    })
+}
+
+pub(super) fn view(
+    page: &mut AddServerPage,
+    job: &JobView,
+    window: &mut Window,
+    cx: &mut Context<AddServerPage>,
+) -> AnyElement {
+    let form = page.form.read(cx);
+    let adds = form.adds_folder(job.id);
+    let can_restore = form.can_restore(job.id);
+    let spigot = form.job_kind(job.id) == Some(ServerKind::Spigot);
+    let (id, title) = (job.id, job.title.clone());
+
+    let heading = match &job.state {
+        JobState::Active if adds => "서버 폴더를 추가하고 있습니다".to_string(),
+        JobState::Active => "서버를 만들고 있습니다".to_string(),
+        JobState::Done if adds => "서버를 추가했습니다".to_string(),
+        JobState::Done => "서버를 다 만들었습니다".to_string(),
+        JobState::Failed(_) if adds => "서버를 추가하지 못했습니다".to_string(),
+        JobState::Failed(_) => "서버를 만들지 못했습니다".to_string(),
+        JobState::Cancelled => explain(&Error::Cancelled).what,
+    };
+    let mut body = card()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(size::DIALOG_GAP)
+        .p(size::DIALOG_PAD)
+        .child(
+            div()
+                .text(text::HEADING)
+                .child(line("job-heading", heading)),
+        );
+    let mut actions = div().flex().justify_end().gap(size::CONTROL_GAP);
+
+    match &job.state {
+        JobState::Active => {
+            body = body.child(value("job-doing", doing(job)).text_color(color::DIM));
+            if let Some(total) = job.total.filter(|total| *total > 0) {
+                let done = job.done as f32 / total as f32;
+                let name = format!("{title} 받는 중");
+                body = body.child(progress_bar(done, name.into()).id("job-bar"));
+            }
+            if spigot && matches!(job.step, Step::Java | Step::Download | Step::Setup) {
+                body = body.child(caption("job-slow", SPIGOT_TAKES_LONG));
+            }
+            let model = page.model.clone();
+            let cancel = if adds {
+                "추가 취소"
+            } else {
+                "만들기 취소"
+            };
+            actions = actions.child(
+                button("job-cancel", "취소", BtnStyle::Secondary)
+                    .name(cancel)
+                    .on_click(move |_, _, cx| {
+                        model.update(cx, |model, cx| model.cancel_job(id, cx));
+                    }),
+            );
+        }
+        JobState::Done => {
+            body = body.children(warnings(job));
+            if let Some(server) = page.model.read(cx).leads_to(job) {
+                let model = page.model.clone();
+                actions = actions.child(
+                    button("job-server", "서버 보기", BtnStyle::Primary).on_click(
+                        move |_, _, cx| {
+                            model.update(cx, |model, cx| model.show(&server, cx));
+                        },
+                    ),
+                );
+            }
+        }
+        JobState::Failed(_) | JobState::Cancelled => {
+            body = body.children(warnings(job));
+            if let JobState::Failed(error) = &job.state {
+                let notice = explain(error);
+                body = body
+                    .child(value("job-what", notice.what).text_color(color::FAIL))
+                    .child(value("job-fix", notice.fix).text_color(color::DIM));
+            }
+            let model = page.model.clone();
+            actions = actions.child(
+                button("job-retry", "다시 시도", BtnStyle::Secondary).on_click(move |_, _, cx| {
+                    model.update(cx, |model, cx| model.retry_job(id, cx));
+                }),
+            );
+            if can_restore {
+                let (form, model) = (page.form.clone(), page.model.clone());
+                let shown = cx.entity();
+                let label = if adds {
+                    "고쳐서 다시 추가하기"
+                } else {
+                    "고쳐서 다시 만들기"
+                };
+                actions = actions.child(button("job-change", label, BtnStyle::Primary).on_click(
+                    move |_, _, cx| {
+                        form.update(cx, |form, cx| form.restore(id, cx));
+                        let chose_build = form.read(cx).new.build.is_some();
+                        shown.update(cx, |page, cx| {
+                            page.builds_open |= chose_build;
+                            cx.notify();
+                        });
+                        model.update(cx, |model, cx| model.open(Page::AddServer, cx));
+                    },
+                ));
+            }
+        }
+    }
+
+    // Adding a folder runs no installer.
+    if !adds {
+        let open = page.output_open;
+        let shown = cx.entity();
+        let label = if open {
+            "설치 기록 접기"
+        } else {
+            "설치 기록 보기"
+        };
+        body = body.child(
+            div().flex().child(
+                button("job-output", label, BtnStyle::Secondary)
+                    .small()
+                    .expanded(open)
+                    .on_click(move |_, _, cx| {
+                        shown.update(cx, |page, cx| {
+                            page.output_open = !page.output_open;
+                            cx.notify();
+                        });
+                    }),
+            ),
+        );
+        if open {
+            // Only while it is shown, and on this thread: the lock is short.
+            let output = page.model.read(cx).backend().job_output(job.id);
+            // A new line brings the box to its end.
+            if page.output_last.as_ref() != output.last() {
+                page.output_last = output.last().cloned();
+                page.output_scroll.scroll_to_bottom();
+            }
+            let first = output.len().saturating_sub(OUTPUT_LINES);
+            let lines = div()
+                .id("job-lines")
+                .test_support()
+                .max_h(size::OUTPUT_LINES)
+                .overflow_y_scroll()
+                .track_scroll(&page.output_scroll)
+                .flex()
+                .flex_col()
+                .p(size::FIELD_PAD)
+                .rounded(radius::CONTROL)
+                .bg(color::MAIN)
+                .text(text::CONSOLE)
+                .text_color(color::DIM)
+                .children(
+                    output
+                        .is_empty()
+                        .then(|| div().child(line("job-no-lines", "아직 설치 기록이 없습니다"))),
+                )
+                .children(output[first..].iter().enumerate().map(|(ix, text_)| {
+                    let id = SharedString::from(format!("job-line-{ix}"));
+                    div().flex_none().child(line(id, plain_line(text_)))
+                }));
+            let lines = keyboard_scroll(
+                lines,
+                "설치 기록",
+                radius::CONTROL,
+                &page.output_scroll,
+                &page.output_focus,
+                window,
+            );
+            body = body.child(with_scrollbar(
+                lines,
+                "job-lines-bar",
+                &page.output_scroll,
+                Pixels::ZERO,
+            ));
+        }
+    }
+
+    let view = div()
+        .id("job-view")
+        .test_support()
+        .size_full()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .overflow_y_scroll()
+        .track_scroll(&page.job_scroll)
+        .child(body.child(actions));
+    with_scrollbar(view, "job-view-bar", &page.job_scroll, Pixels::ZERO)
+        .size_full()
+        .into_any_element()
+}

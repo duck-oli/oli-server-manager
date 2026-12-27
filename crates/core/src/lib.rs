@@ -1,0 +1,41 @@
+//! Everything the server manager does that has no screen.
+
+/// Name of the app's folder under `%LOCALAPPDATA%`.
+pub const APP_ID: &str = "mc-server-manager";
+/// Name shown to the user, as the owner of the app chose it.
+pub const APP_NAME: &str = "oli server manager";
+
+use std::sync::Arc;
+
+pub mod catalog;
+pub mod config;
+pub mod error;
+pub mod files;
+pub mod http;
+pub mod import;
+pub mod install;
+pub mod java;
+pub mod job;
+pub mod jobs;
+pub mod metrics;
+pub mod model;
+pub mod net_agent;
+mod output;
+pub mod paths;
+pub mod ping;
+pub mod provider;
+pub mod run;
+pub mod store;
+
+pub use error::{Error, Result};
+
+/// What the parts of the core that do something for the user work with.
+#[derive(Clone)]
+pub struct CoreCtx {
+    pub paths: paths::Paths,
+    pub http: Arc<http::Http>,
+    pub store: Arc<store::Store>,
+    pub java: Arc<java::JavaStore>,
+    pub catalog: Arc<catalog::Catalog>,
+    pub jobs: Arc<jobs::Jobs>,
+}

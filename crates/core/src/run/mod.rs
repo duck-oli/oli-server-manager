@@ -1,0 +1,705 @@
+//! Running servers: starting, stopping and watching them.
+//!
+//! No server is ever ended by the app on its own. Only `kill`, `kill_stopping` and
+//! `kill_orphan` do that, and what they end is the process that was meant.
+
+mod args;
+mod commands;
+mod console;
+mod counter;
+mod log;
+mod meter;
+mod net;
+mod preflight;
+mod process;
+mod slot;
+
+use std::collections::HashMap;
+use std::io;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
+
+use futures_util::future::join_all;
+use tokio::sync::{broadcast, watch};
+use tokio_util::sync::CancellationToken;
+
+use crate::java::{JavaNeed, own_environment, resolve};
+use crate::metrics::{self, Overview};
+use crate::model::{JAVA_OWN_MB, JavaChoice, Server};
+use crate::net_agent::{NetAgent, NoNet};
+use crate::store::{Listed, Pace};
+use crate::{CoreCtx, Error, Result};
+
+pub(crate) use preflight::can_start_in;
+use preflight::{AtStart, Inspected, inspect, is_free, next_listening};
+use process::{Record, time, warn};
+use slot::{Claim, Preparation, Shared, Slot};
+
+use args::fits_windows;
+pub(crate) use args::{base_options, launch_args};
+pub use args::{command_line, split_args};
+pub use console::ConsoleLine;
+pub(crate) use log::is_name;
+pub use log::{Level, LogEvent, decode_line, event_of, level_of, message_of};
+pub use preflight::Problem;
+pub(crate) use process::{Process, Records};
+
+const STOP_LIMIT: Duration = Duration::from_secs(60);
+const LOOK_INTERVAL: Duration = Duration::from_secs(10);
+/// How long after one look at what a server uses the next one comes.
+pub type PaceInterval = dyn Fn(Pace) -> Duration + Send + Sync;
+const COUNT_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// How long a process that was ended from outside is waited for.
+const KILL_LIMIT: Duration = Duration::from_secs(5);
+/// How soon it is tried again to find out what an earlier run of the app left.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
+/// How often who waits for a server that was left looks whether that is still
+/// wanted.
+const LEFT_POLL: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunState {
+    Stopped,
+    /// The process runs, but no one can join yet.
+    Starting {
+        since: SystemTime,
+    },
+    Running {
+        since: SystemTime,
+    },
+    Stopping {
+        since: SystemTime,
+        /// It takes longer than it should, or nothing can be typed to the server
+        /// any more. It is left to go on, and the user may `kill` it.
+        overdue: bool,
+    },
+    Crashed {
+        code: Option<i32>,
+        /// What the server wrote about it, for the screen only: the path can hold
+        /// the user's name.
+        report: Option<PathBuf>,
+    },
+    /// An earlier run of the app started it and it still runs, with no way to talk to
+    /// it. It ends by itself, from outside or with `kill_orphan`, and then this
+    /// turns into `Stopped`. Until then nothing is done with it that a running
+    /// server forbids.
+    Left {
+        since: SystemTime,
+    },
+    /// Whether it is `Left` could not be found out yet. This is so only at the
+    /// start of the app.
+    Unknown,
+}
+
+impl RunState {
+    /// Whether it is known that nothing of the server runs.
+    pub fn is_off(&self) -> bool {
+        matches!(self, RunState::Stopped | RunState::Crashed { .. })
+    }
+
+    /// Whether this app runs the server: it is told to stop and waited for when the
+    /// app ends. One that was left is not.
+    pub fn is_ours(&self) -> bool {
+        !self.is_off() && !matches!(self, RunState::Left { .. } | RunState::Unknown)
+    }
+}
+
+/// A server's state and the run it describes, published together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunSnapshot {
+    pub state: RunState,
+    /// Increases with each process start. `None` when the state is stopped or crashed.
+    pub run: Option<u64>,
+    /// The latest process start, even after the process has ended.
+    pub last_run: Option<u64>,
+}
+
+impl RunSnapshot {
+    pub const STOPPED: Self = Self {
+        state: RunState::Stopped,
+        run: None,
+        last_run: None,
+    };
+}
+
+/// Why a server was not started. Its state stays as it was.
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    /// What the user can do something about, all of it at once.
+    #[error("the server cannot be started as it is")]
+    Problems(Vec<Problem>),
+    #[error(transparent)]
+    Other(#[from] Error),
+}
+
+/// A server that an earlier run of the app started and that still runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Orphan {
+    pub server_id: String,
+    pub pid: u32,
+    pub started: SystemTime,
+}
+
+/// Tells what may still be written on the drive of a folder, `None` if that cannot
+/// be told.
+pub type FreeDisk = dyn Fn(&Path) -> Option<u64> + Send + Sync;
+
+/// What tests replace.
+#[derive(Clone)]
+pub struct Options {
+    /// After how long a server that is to stop counts as overdue.
+    pub stop_limit: Duration,
+    /// The free memory of the PC in MB, `None` if it cannot be told.
+    pub free_memory_mb: Arc<dyn Fn() -> Option<u32> + Send + Sync>,
+    /// How often it is looked at what a server uses, at each pace the user can
+    /// choose, as long as someone sees it.
+    pub pace_interval: Arc<PaceInterval>,
+    /// How often it is looked who is there, what room there is and whether a
+    /// server that did not say so is ready. What no one sees is looked at only
+    /// this often.
+    pub look_interval: Duration,
+    /// How often the folder of a server that runs is counted.
+    pub count_interval: Duration,
+    pub free_disk: Arc<FreeDisk>,
+    /// The folder all users of the PC share, if there is one.
+    pub program_data: Option<PathBuf>,
+    /// Called at each step, which goes on when this returns.
+    pub on_step: Arc<dyn Fn(Step) + Send + Sync>,
+}
+
+/// Moments at which something else can come between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// A start has begun and is about to ask for the server.
+    Preparing,
+    /// All is checked, and the process is about to be made.
+    Launching,
+    /// A process was found to be the orphan that is to be ended.
+    OrphanFound,
+    /// Writing to the server failed, and it may turn out to be ending.
+    InputClosed,
+    /// The process has ended, and the state does not say so yet.
+    Ended,
+    /// The folder of a server is about to be counted.
+    Counting,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            stop_limit: STOP_LIMIT,
+            free_memory_mb: Arc::new(preflight::free_memory_mb),
+            pace_interval: Arc::new(|pace| Duration::from_secs(pace.seconds())),
+            look_interval: LOOK_INTERVAL,
+            count_interval: COUNT_INTERVAL,
+            free_disk: Arc::new(metrics::drive_free),
+            program_data: std::env::var_os("ProgramData").map(PathBuf::from),
+            on_step: Arc::new(|_| {}),
+        }
+    }
+}
+
+/// Starts the servers and watches them. Dropping it leaves them running.
+///
+/// One supervisor has all servers of the app, whose record it alone writes.
+pub struct Supervisor {
+    ctx: CoreCtx,
+    shared: Arc<Shared>,
+    slots: Mutex<HashMap<String, Arc<Slot>>>,
+    /// The servers an earlier run of the app left that still run. `None` until that
+    /// could be found out. Locked after `slots`, if both are.
+    left: Mutex<Option<Vec<Record>>>,
+}
+
+impl Supervisor {
+    pub fn new(ctx: CoreCtx) -> Arc<Supervisor> {
+        Supervisor::with_options(ctx, Options::default())
+    }
+
+    pub fn with_options(ctx: CoreCtx, options: Options) -> Arc<Supervisor> {
+        let store = ctx.store.clone();
+        let supervisor = Arc::new(Supervisor {
+            ctx,
+            shared: Arc::new(Shared::new(store, options)),
+            slots: Mutex::default(),
+            left: Mutex::default(),
+        });
+        // Before anyone can ask for a server: a small file and a few processes.
+        if !supervisor.look_for_left() {
+            let later = Arc::downgrade(&supervisor);
+            in_background(move || {
+                loop {
+                    std::thread::sleep(LOOK_AGAIN);
+                    if later.upgrade().is_none_or(|later| later.look_for_left()) {
+                        break;
+                    }
+                }
+            });
+        }
+        supervisor
+    }
+
+    /// Finds the servers that were left running and follows them. `false` if that
+    /// cannot be told now.
+    fn look_for_left(self: &Arc<Self>) -> bool {
+        let alive = match self.shared.records.alive() {
+            Ok(alive) => alive,
+            Err(error) => {
+                warn(
+                    &error,
+                    "cannot read run.json, so what runs is not known yet",
+                );
+                return false;
+            }
+        };
+        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        *self.left() = Some(alive.clone());
+        drop(slots);
+        for record in alive {
+            let supervisor = Arc::downgrade(self);
+            in_background(move || {
+                if record.outlasts(LEFT_POLL, || supervisor.strong_count() > 0) {
+                    return;
+                }
+                if let Some(supervisor) = supervisor.upgrade() {
+                    tracing::info!(server = %record.server_id, "a server that was left has ended");
+                    supervisor.left_ended(&record);
+                }
+            });
+        }
+        for (id, slot) in self.slots() {
+            slot.set_left(self.first_state(&id));
+        }
+        true
+    }
+
+    /// Takes a server that was left and has ended out of the books.
+    fn left_ended(&self, record: &Record) {
+        self.shared.records.remove(record);
+        if let Some(left) = &mut *self.left() {
+            left.retain(|other| other != record);
+        }
+        let id = &record.server_id;
+        self.slot(id).set_left(self.first_state(id));
+    }
+
+    /// The state of a server this app has not started yet.
+    fn first_state(&self, id: &str) -> RunState {
+        let Some(left) = &*self.left() else {
+            return RunState::Unknown;
+        };
+        let found = left.iter().find(|record| record.server_id == id);
+        found.map_or(RunState::Stopped, |record| RunState::Left {
+            since: time(record.started),
+        })
+    }
+
+    fn left(&self) -> MutexGuard<'_, Option<Vec<Record>>> {
+        self.left.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether a server runs, is about to, or may do so for all that is known: also
+    /// one that was left, by its id or by its folder. What a running server forbids
+    /// is forbidden then.
+    pub fn in_use(&self, server: &Server) -> bool {
+        let id = &server.config.id;
+        !self.state(id).borrow().state.is_off()
+            || self.ctx.store.check_left(id, &server.dir).is_err()
+    }
+
+    /// Runs `work` on the folder of a server, which is neither started nor removed
+    /// until that is done. `work` is told whether the server is in use.
+    ///
+    /// `seen` is how the server was when the user was asked about this: whether it was
+    /// off, and its last run. If that is not so any more, this is
+    /// [`Error::RunSince`] and `work` is not run.
+    pub fn change_files<T>(
+        &self,
+        id: &str,
+        seen: Option<(bool, Option<u64>)>,
+        work: impl FnOnce(&Server, bool) -> Result<T>,
+    ) -> Result<T> {
+        let kept = self.ctx.store.reserve_change(id)?;
+        self.ctx.store.with_server(id, |server| {
+            // One that is being prepared is kept for its run before it is `Starting`.
+            let running = kept.running || self.in_use(server);
+            let last_run = self.state(id).borrow().last_run;
+            if seen.is_some_and(|seen| seen != (!running, last_run)) {
+                return Err(Error::RunSince(id.to_string()));
+            }
+            work(server, running)
+        })
+    }
+
+    /// Starts a server unless something is in the way, and returns once it is
+    /// `Starting`. That can take long: a Java that is missing is downloaded.
+    /// Until then `stop` and `kill`, and dropping this, give the start up.
+    pub async fn start(&self, id: &str, ignore_low_memory: bool) -> Result<(), StartError> {
+        // First of all, so that a stop from now on finds something to stop.
+        let mut preparation = Preparation::new(self.slot(id))?;
+        (self.shared.on_step)(Step::Preparing);
+        let server = preparation.reserve(&self.ctx.store)?;
+        let cancel = preparation.cancel.clone();
+        let (command, settings, net) = cancel
+            .run_until_cancelled(self.prepare(&server, ignore_low_memory, &cancel))
+            .await
+            .ok_or(Error::Cancelled)??;
+        // Much can have happened since it was read, such as the download of a Java.
+        let _held = self.ctx.store.hold(&server)?;
+        preparation.launch(command, &server.dir, settings, net, ignore_low_memory)?;
+        Ok(())
+    }
+
+    /// Tells a server to stop and returns when its process has ended, however long
+    /// that takes. Letting go of this changes nothing for the server.
+    ///
+    /// A server that has closed its input cannot be told. This waits all the same,
+    /// and the state is `overdue` at once: only `kill` helps then.
+    pub async fn stop(&self, id: &str) -> Result<()> {
+        self.slot(id).stop().await;
+        Ok(())
+    }
+
+    /// Stops a server, if it runs, and starts it. Too little memory that was
+    /// accepted for the run before is accepted again.
+    pub async fn restart(&self, id: &str) -> Result<(), StartError> {
+        let slot = self.slot(id);
+        let ignore_low_memory = slot.ignores_low_memory();
+        slot.stop().await;
+        self.start(id, ignore_low_memory).await
+    }
+
+    /// Ends a server at once, without letting it save. Its state changes as soon as
+    /// the process is gone.
+    pub fn kill(&self, id: &str) -> Result<()> {
+        self.slot(id).kill()
+    }
+
+    /// Ends a server at once, but only if it is still stopping since `since`, as
+    /// its state said when the user was asked. Anything else is left alone, and
+    /// that is no error.
+    pub fn kill_stopping(&self, id: &str, since: SystemTime) -> Result<()> {
+        self.slot(id).kill_stopping(since)
+    }
+
+    /// Types one line into the console of a server. Fails if the server has closed
+    /// its input, as far as that is known by now, or does not read it and too much
+    /// waits already. A `stop` goes before what waits.
+    pub fn send(&self, id: &str, command: &str) -> Result<()> {
+        self.type_into(id, command, None)
+    }
+
+    /// `send` to one run of the server, as [`Self::state`] numbered it. Once that run is
+    /// over this is refused as not running, and never reaches a later one.
+    pub fn send_to(&self, id: &str, run: u64, command: &str) -> Result<()> {
+        self.type_into(id, command, Some(run))
+    }
+
+    fn type_into(&self, id: &str, command: &str, run: Option<u64>) -> Result<()> {
+        if command.chars().any(char::is_control) {
+            return Err(Error::BadValue {
+                key: "command".to_string(),
+                reason: "it has a line break or a control character",
+            });
+        }
+        self.slot(id).send(command, run)
+    }
+
+    /// How a server stands and which run it describes, now and from now on.
+    ///
+    /// What `borrow` gives must be let go before anything of the supervisor is
+    /// called: a new state waits for it, and the calls about this server with it.
+    pub fn state(&self, id: &str) -> watch::Receiver<RunSnapshot> {
+        self.slot(id).state()
+    }
+
+    /// The last lines of a server's console, and those to come. Someone who does
+    /// not keep up with them gets `Lagged` and can call this again.
+    pub fn console(&self, id: &str) -> (Vec<ConsoleLine>, broadcast::Receiver<ConsoleLine>) {
+        self.slot(id).console.read()
+    }
+
+    /// What a server uses, its last hour, its room and who is there, now and from
+    /// now on. Watchers are told only when something is different.
+    ///
+    /// The folder is counted when this is first called for a server, and while it
+    /// runs every few minutes. Until that is done its size is zero.
+    ///
+    /// As with `state`, what `borrow` gives must be let go before anything of the
+    /// supervisor is called. What it changes waits for that too, such as reading
+    /// what the server prints.
+    ///
+    /// A server that does not run is looked at as long as someone keeps what this
+    /// gives, and one that is not listed not at all.
+    pub fn overview(&self, id: &str) -> watch::Receiver<Overview> {
+        meter::overview(&self.slot(id))
+    }
+
+    /// How often processor, memory and network of the servers are read.
+    pub fn pace(&self) -> Pace {
+        self.shared.pace()
+    }
+
+    /// Reads them this often from now on, also those of the servers that run. The
+    /// settings of the app are what holds at the start.
+    pub fn set_pace(&self, pace: Pace) {
+        self.shared.set_pace(pace);
+        // Those that wait for their next look see that it may be due now.
+        for (_, slot) in self.slots() {
+            slot.meter.wake_up();
+        }
+    }
+
+    /// Lets the folder of a server be counted again, after something in it was
+    /// changed. Returns at once.
+    pub fn recount(&self, id: &str) {
+        counter::count(&self.slot(id));
+    }
+
+    /// The `level-name` a running server was started with, also one that was left.
+    /// The settings can name another world by now. `None` if it does not run.
+    pub fn world(&self, id: &str) -> Option<String> {
+        self.slot(id).meter.world().or_else(|| {
+            let left = self.left();
+            let record = left.iter().flatten().find(|record| record.server_id == id);
+            record?.world.clone()
+        })
+    }
+
+    /// The port and the address a running server was told to listen at, or else
+    /// those it would be started with now. With port 0 Windows picks one at each
+    /// start. The address is that of every interface if the settings name none,
+    /// and `None` if it cannot be told, as with a name that is not found.
+    ///
+    /// Reads files and may look up a name, unless the server runs.
+    pub fn listening(&self, id: &str) -> Result<(u16, Option<IpAddr>)> {
+        if let Some(listening) = self.slot(id).meter.listening() {
+            return Ok(listening);
+        }
+        let server = self.ctx.store.servers().into_iter();
+        let server = server
+            .filter_map(|listed| match listed {
+                Listed::Ok(server) if server.config.id == id => Some(server),
+                _ => None,
+            })
+            .next()
+            .ok_or_else(|| Error::UnknownServer(id.to_string()))?;
+        next_listening(&server.dir)
+    }
+
+    /// The ids of the servers that have a process, sorted.
+    pub fn running(&self) -> Vec<String> {
+        let live = self.slots().into_iter().filter(|(_, slot)| slot.is_live());
+        let mut ids: Vec<String> = live.map(|(id, _)| id).collect();
+        ids.sort();
+        ids
+    }
+
+    /// Stops all servers side by side, also those that are about to be started,
+    /// and returns when all have ended. None is killed.
+    pub async fn stop_all(&self) {
+        let slots = self.slots();
+        join_all(slots.iter().map(|(_, slot)| slot.stop())).await;
+    }
+
+    /// The servers that were left running when the app went away without stopping
+    /// them.
+    pub fn orphans(&self) -> Vec<Orphan> {
+        let left = self.shared.records.alive().unwrap_or_else(|error| {
+            warn(
+                &error,
+                "cannot read run.json, so no server is known to be left",
+            );
+            Vec::new()
+        });
+        left.into_iter()
+            .filter(|record| !self.watches(record.pid, record.started))
+            .map(|record| Orphan {
+                started: time(record.started),
+                server_id: record.server_id,
+                pid: record.pid,
+            })
+            .collect()
+    }
+
+    /// Ends the process of an orphan at once, without letting it save. If it has
+    /// ended already nothing happens, whoever has its number now. One that is
+    /// watched, or that `run.json` does not name like this, is refused.
+    pub fn kill_orphan(&self, o: &Orphan) -> Result<()> {
+        let failed = |source| Error::Io {
+            path: PathBuf::from("java.exe"),
+            source,
+        };
+        let Some(process) = Process::open(o.pid, true).map_err(failed)? else {
+            return Ok(());
+        };
+        let started = process.started().map_err(failed)?;
+        if time(started) != o.started || process.has_ended() {
+            return Ok(());
+        }
+        (self.shared.on_step)(Step::OrphanFound);
+        // The handle is open, so number and start time stay this process's.
+        if self.watches(o.pid, started) {
+            return Err(Error::AlreadyRunning(o.server_id.clone()));
+        }
+        let records = self.shared.records.alive();
+        // One that ended since is not among them, and that is all that was wanted.
+        if process.has_ended() {
+            return Ok(());
+        }
+        let records = records?;
+        let Some(record) = records
+            .iter()
+            .find(|record| record.is_process(o.pid, started) && record.server_id == o.server_id)
+        else {
+            return Err(Error::NotRunning(o.server_id.clone()));
+        };
+        process.kill().map_err(failed)?;
+        if !process.wait(Some(KILL_LIMIT)) {
+            return Err(failed(io::ErrorKind::TimedOut.into()));
+        }
+        tracing::info!(server = %o.server_id, "ended a server that was left running");
+        self.left_ended(record);
+        Ok(())
+    }
+
+    /// Whether some server here, whatever its id, has this process.
+    fn watches(&self, pid: u32, started: u64) -> bool {
+        let slots = self.slots();
+        slots.iter().any(|(_, slot)| slot.has(pid, started))
+    }
+
+    /// All there are, so that none is waited for with the map locked.
+    fn slots(&self) -> Vec<(String, Arc<Slot>)> {
+        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        let slots = slots.iter();
+        slots.map(|(id, slot)| (id.clone(), slot.clone())).collect()
+    }
+
+    fn slot(&self, id: &str) -> Arc<Slot> {
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        slots
+            .entry(id.to_string())
+            .or_insert_with(|| Arc::new(Slot::new(id, self.shared.clone(), self.first_state(id))))
+            .clone()
+    }
+
+    /// Checks a server and gets its Java. Gives what starts it, the settings it
+    /// starts with and what will hear of its network, if that can be measured.
+    async fn prepare(
+        &self,
+        server: &Server,
+        ignore_low_memory: bool,
+        cancel: &CancellationToken,
+    ) -> Result<(Command, AtStart, Result<NetAgent, NoNet>), StartError> {
+        let config = &server.config;
+        if !can_start_in(&server.dir, &config.launch) {
+            return Err(Error::PathTooLong(server.dir.clone()).into());
+        }
+        // What is wrong with it is told before anything is downloaded.
+        command_line(config, None)?;
+        let mut settings = self.check(server, ignore_low_memory).await?;
+
+        let default = self.ctx.store.settings().java_vendor;
+        let exe = match (
+            &config.java,
+            resolve(&config.java, default, config.java_major),
+        ) {
+            (JavaChoice::Custom { path }, _) => path.clone(),
+            (_, vendor) => {
+                let vendor = vendor.unwrap_or(default);
+                let (java, major) = (&self.ctx.java, config.java_major);
+                match java.find(vendor, major, JavaNeed::Run) {
+                    Some(java) => java.exe,
+                    None => {
+                        let http = &self.ctx.http;
+                        let java = java
+                            .ensure(http, vendor, major, JavaNeed::Run, &|_, _| {}, cancel)
+                            .await?;
+                        // Much can have changed since.
+                        settings = self.check(server, ignore_low_memory).await?;
+                        java.exe
+                    }
+                }
+            }
+        };
+        let shared = self.shared.program_data.as_deref();
+        let equipped = net::equip(&self.ctx.paths, shared, server, &exe).await;
+        let (net, args) = match equipped {
+            Ok((net, option)) => {
+                let args = command_line(config, Some(&option))?;
+                if fits_windows(&exe, &args) {
+                    (Ok(net), args)
+                } else {
+                    (Err(NoNet::Options), command_line(config, None)?)
+                }
+            }
+            Err(why) => (Err(why), command_line(config, None)?),
+        };
+        let mut command = Command::new(&exe);
+        own_environment(&mut command, &exe);
+        command.args(args);
+        Ok((command, settings, net))
+    }
+
+    /// Finds everything that is in the way of a start, and keeps the port from the
+    /// other servers. Gives the settings the server will start with.
+    async fn check(&self, server: &Server, ignore_low_memory: bool) -> Result<AtStart, StartError> {
+        let config = &server.config;
+        let looked_at = server.clone();
+        let inspected = tokio::task::spawn_blocking(move || inspect(&looked_at)).await;
+        let Inspected {
+            mut problems,
+            settings,
+        } = inspected.map_err(|error| Error::Io {
+            path: PathBuf::new(),
+            source: io::Error::other(error),
+        })??;
+
+        // A place that was noted before may not be the one it will use.
+        self.shared.release(&config.id);
+        if let Some(address) = settings.address {
+            let port = address.port();
+            let claim = Claim {
+                name: config.name.clone(),
+                address,
+            };
+            match self.shared.claim(&config.id, claim) {
+                Err(server) => problems.push(Problem::PortUsedBy { port, server }),
+                Ok(()) if !is_free(address) => problems.push(Problem::PortBusy { port }),
+                Ok(()) => {}
+            }
+        }
+        let need_mb = config.memory_mb.saturating_add(JAVA_OWN_MB);
+        if !ignore_low_memory
+            && let Some(free_mb) = (self.shared.free_memory_mb)()
+            && free_mb < need_mb
+        {
+            problems.push(Problem::LowMemory { need_mb, free_mb });
+        }
+        if problems.is_empty() {
+            Ok(settings)
+        } else {
+            Err(StartError::Problems(problems))
+        }
+    }
+}
+
+/// Runs `work` on a thread of its own.
+fn in_background(work: impl FnOnce() + Send + 'static) {
+    let name = "servers left".to_string();
+    if let Err(error) = std::thread::Builder::new().name(name).spawn(work) {
+        tracing::warn!(kind = %error.kind(), "cannot follow the servers that were left");
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        let slots = self.slots.get_mut();
+        let slots = slots.unwrap_or_else(PoisonError::into_inner);
+        meter::close(&self.shared, slots.values());
+    }
+}

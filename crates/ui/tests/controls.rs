@@ -1,0 +1,1910 @@
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+    rc::Rc,
+    time::Duration,
+};
+
+use gpui_kit::{
+    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, ElementId, IntoElement,
+    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
+    ParentElement as _, Pixels, Point, Render, Rgba, Role, Styled as _, TestAppContext,
+    VisualTestContext, Window,
+    base::Root,
+    div, px, size,
+    test::{TestQueryExt as _, TestWindowExt as _},
+};
+use mcsm_ui::{
+    Badge, BtnStyle, Chip, CurveMark, Dot, IconName, InputState, RingArc, RingState, Scale,
+    Surface, TabItem, WARN_AT, WindowButtons, WindowState, bar, breadcrumb, button, card,
+    choice_chips, controls, dialog, icon_button, link, nav_item, nav_menu, number_input, popover,
+    progress_bar, progress_ring, radio_rows, ring_arc, segmented, select, server_tile, slider,
+    split_bar, status_dot, switch, tabs, text_input, title_bar, title_bar_in, toast,
+    tokens::{self, color, motion, radius, size as sizes},
+    usage_curve,
+};
+
+type Build = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+
+/// Draws whatever the test gives it.
+struct Host(Build);
+
+impl Render for Host {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .bg(color::MAIN)
+            .child((self.0)(window, cx))
+    }
+}
+
+fn open<E: IntoElement>(
+    cx: &mut TestAppContext,
+    build: impl Fn(&mut Window, &mut App) -> E + 'static,
+) -> AnyWindowHandle {
+    cx.update(mcsm_ui::init);
+    let build: Build = Rc::new(move |window, cx| build(window, cx).into_any_element());
+    let window = cx.open_window(size(px(1100.), px(720.)), |window, cx| {
+        let view = cx.new(|_| Host(build));
+        Root::new(view, window, cx)
+    });
+    let window = window.into();
+    step(cx, window, |window, _| window.activate_window());
+    window
+}
+
+/// Runs `f` on a freshly drawn frame, then lets deferred work finish.
+fn step<R>(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    f: impl FnOnce(&mut Window, &mut App) -> R,
+) -> R {
+    let result = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            f(window, cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    result
+}
+
+/// Every node that assistive technology sees, by the last part of its id.
+/// Call [`listen`] first.
+fn a11y_tree(window: &Window) -> serde_json::Value {
+    serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap()
+}
+
+/// Turns accessibility on, as a screen reader does.
+fn listen(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    VisualTestContext::from_window(window, cx).simulate_accessibility_activation();
+    cx.run_until_parked();
+    step(cx, window, |_, _| ());
+}
+
+/// The node called `label`.
+fn a11y_node(value: &serde_json::Value, label: &str) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            let own = map.get("aria").and_then(|aria| aria.get("label"));
+            if own.and_then(Value::as_str) == Some(label) {
+                return Some(value.clone());
+            }
+            map.values().find_map(|value| a11y_node(value, label))
+        }
+        Value::Array(list) => list.iter().find_map(|value| a11y_node(value, label)),
+        _ => None,
+    }
+}
+
+fn counter() -> (Rc<Cell<usize>>, Rc<Cell<usize>>) {
+    let count = Rc::new(Cell::new(0));
+    (count.clone(), count)
+}
+
+fn hex(value: Rgba) -> String {
+    let byte = |part: f32| (part * 255.).round() as u8;
+    format!(
+        "#{:02X}{:02X}{:02X}",
+        byte(value.r),
+        byte(value.g),
+        byte(value.b)
+    )
+}
+
+/// Every `#RRGGBB` in backticks.
+fn hex_values(text: &str) -> Vec<String> {
+    text.split('`')
+        .filter(|part| part.len() == 7 && part.starts_with('#'))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn tokens_match_design_md() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../DESIGN.md");
+    let design = std::fs::read_to_string(path).unwrap();
+    let section = design
+        .split("\n## ")
+        .find(|section| section.starts_with("색\n"))
+        .expect("DESIGN.md has a color section");
+
+    let mut documented = BTreeSet::new();
+    for line in section.lines().filter(|line| line.starts_with("| `")) {
+        let cells: Vec<_> = line.split('|').map(str::trim).collect();
+        documented.insert((
+            cells[1].trim_matches('`').to_owned(),
+            cells[2].trim_matches('`').to_owned(),
+        ));
+    }
+    let in_code: BTreeSet<_> = color::ALL
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), hex(*value)))
+        .collect();
+    assert!(documented.len() >= 17, "read {documented:?}");
+    assert_eq!(documented, in_code);
+
+    let accent = section
+        .lines()
+        .find(|line| line.starts_with("| `accent`"))
+        .unwrap();
+    assert_eq!(hex_values(accent)[1], hex(color::ACCENT_HOVER));
+
+    let tiles = section
+        .lines()
+        .find(|line| line.starts_with("서버 아이콘 바탕"))
+        .unwrap();
+    assert_eq!(hex_values(tiles), color::SERVER_TILES.map(hex).to_vec());
+}
+
+fn window_state(maximized: bool) -> WindowState {
+    WindowState {
+        maximized,
+        active: true,
+        minimizable: true,
+        resizable: true,
+    }
+}
+
+#[gpui_kit::test]
+fn title_bar_height_and_buttons(cx: &mut TestAppContext) {
+    let maximized = Rc::new(Cell::new(false));
+    let kind = Rc::new(Cell::new(WindowButtons::All));
+    let window = open(cx, {
+        let (maximized, kind) = (maximized.clone(), kind.clone());
+        move |_, _| {
+            title_bar_in(
+                "서버 구동기".into(),
+                kind.get(),
+                window_state(maximized.get()),
+            )
+        }
+    });
+    step(cx, window, |window, _| {
+        assert_eq!(window.find("title-bar").bounds().size.height, px(36.));
+        let mut right = window.find("title-bar").bounds().right();
+        for name in ["닫기", "최대화", "최소화"] {
+            let bounds = window.find_by_label(name).bounds();
+            assert_eq!(bounds.size, size(px(46.), px(36.)), "{name}");
+            assert_eq!(bounds.right(), right, "{name} touches its neighbor");
+            right = bounds.left();
+        }
+    });
+    maximized.set(true);
+    step(cx, window, |window, _| {
+        assert!(window.try_find_by_label("최대화").is_none());
+        assert!(window.try_find_by_label("이전 크기로 복원").is_some());
+    });
+    maximized.set(false);
+    kind.set(WindowButtons::NoMaximize);
+    step(cx, window, |window, _| {
+        assert!(window.try_find_by_label("최대화").is_none());
+        assert!(window.try_find_by_label("최소화").is_some());
+        assert!(window.try_find_by_label("닫기").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn title_bar_reads_the_window(cx: &mut TestAppContext) {
+    let window = open(cx, |window, _| {
+        title_bar("서버 구동기".into(), WindowButtons::All, window)
+    });
+    step(cx, window, |window, _| {
+        assert!(window.try_find_by_label("최대화").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn icon_buttons_have_names(cx: &mut TestAppContext) {
+    let (clicks, seen) = counter();
+    let window = open(cx, move |_, _| {
+        let clicks = clicks.clone();
+        icon_button("fold", IconName::PanelLeft, "메뉴 접기")
+            .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+    });
+    step(cx, window, |window, cx| {
+        let found = window.find_by_label("메뉴 접기");
+        assert_eq!(found.role(), Some(Role::Button));
+        let id = found.path().last().unwrap().clone();
+        window.click(id, cx);
+    });
+    assert_eq!(seen.get(), 1);
+}
+
+#[gpui_kit::test]
+fn folded_nav_keeps_accessible_label(cx: &mut TestAppContext) {
+    let folded = Rc::new(Cell::new(false));
+    let (clicks, seen) = counter();
+    let window = open(cx, {
+        let folded = folded.clone();
+        move |_, _| {
+            let clicks = clicks.clone();
+            nav_menu("menu", folded.get()).child(
+                nav_item(
+                    "content",
+                    IconName::Package,
+                    "콘텐츠",
+                    false,
+                    Some(Badge::New(3)),
+                    folded.get(),
+                )
+                .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
+            )
+        }
+    });
+    for fold in [false, true] {
+        folded.set(fold);
+        step(cx, window, |window, cx| {
+            let found = window.find_by_label("콘텐츠");
+            assert_eq!(found.description(), Some("새 항목 3개"));
+            assert_eq!(found.bounds().size.height, px(38.));
+            window.click("content", cx);
+        });
+    }
+    assert_eq!(seen.get(), 2);
+}
+
+#[gpui_kit::test]
+fn disabled_button_ignores_click(cx: &mut TestAppContext) {
+    let disabled = Rc::new(Cell::new(true));
+    let (clicks, seen) = counter();
+    let window = open(cx, {
+        let disabled = disabled.clone();
+        move |_, _| {
+            let clicks = clicks.clone();
+            button("save", "저장", BtnStyle::Primary)
+                .icon(IconName::Check)
+                .disabled(disabled.get())
+                .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+        }
+    });
+    step(cx, window, |window, cx| {
+        assert_eq!(window.find_by_label("저장").disabled(), Some(true));
+        window.click("save", cx);
+        window.press("tab", cx);
+        window.press("enter", cx);
+    });
+    assert_eq!(seen.get(), 0);
+    disabled.set(false);
+    step(cx, window, |window, cx| window.click("save", cx));
+    assert_eq!(seen.get(), 1);
+}
+
+#[gpui_kit::test]
+fn segmented_changes_with_arrow_keys(cx: &mut TestAppContext) {
+    let selected = Rc::new(Cell::new(0));
+    let window = open(cx, {
+        let selected = selected.clone();
+        move |_, _| {
+            let target = selected.clone();
+            segmented("usage", &["CPU", "메모리"], selected.get())
+                .on_select(move |ix, _, _| target.set(ix))
+        }
+    });
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, cx| window.press("right", cx));
+    assert_eq!(selected.get(), 1);
+    step(cx, window, |window, _| {
+        assert_eq!(window.find_by_label("메모리").selected(), Some(true));
+        assert_eq!(window.find_by_label("CPU").selected(), Some(false));
+    });
+    step(cx, window, |window, cx| window.press("left", cx));
+    assert_eq!(selected.get(), 0);
+}
+
+#[gpui_kit::test]
+fn tabs_and_radio_rows_work_with_arrow_keys(cx: &mut TestAppContext) {
+    let tab = Rc::new(Cell::new(0));
+    let row = Rc::new(Cell::new(0));
+    let window = open(cx, {
+        let (tab, row) = (tab.clone(), row.clone());
+        move |_, _| {
+            let (to_tab, to_row) = (tab.clone(), row.clone());
+            let items = [
+                TabItem::new("서버 실행"),
+                TabItem::new("게임").tooltip("server.properties"),
+                TabItem::new("Paper 전체").tooltip("config/paper-global.yml"),
+            ];
+            div()
+                .child(tabs("files", &items, tab.get()).on_select(move |ix, _, _| to_tab.set(ix)))
+                .child(
+                    radio_rows(
+                        "close",
+                        &[
+                            ("백그라운드에서 계속 실행", "창만 닫힙니다"),
+                            ("서버도 함께 끄기", "서버를 모두 끕니다"),
+                        ],
+                        row.get(),
+                    )
+                    .on_select(move |ix, _, _| to_row.set(ix)),
+                )
+        }
+    });
+    step(cx, window, |window, cx| window.press("tab", cx));
+    for (key, expected) in [
+        ("right", 1),
+        ("right", 2),
+        ("right", 0),
+        ("left", 2),
+        ("home", 0),
+    ] {
+        step(cx, window, |window, cx| window.press(key, cx));
+        assert_eq!(tab.get(), expected, "after {key}");
+        step(cx, window, |window, _| {
+            let label = ["서버 실행", "게임", "Paper 전체"][expected];
+            let found = window.find_by_label(label);
+            assert_eq!(found.selected(), Some(true));
+            assert_eq!(found.focused(), Some(true));
+        });
+    }
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, cx| window.press("down", cx));
+    assert_eq!(row.get(), 1);
+    step(cx, window, |window, _| {
+        let found = window.find_by_label("서버도 함께 끄기");
+        assert_eq!(found.selected(), Some(true));
+        assert_eq!(found.description(), Some("서버를 모두 끕니다"));
+    });
+}
+
+#[gpui_kit::test]
+fn tabs_scroll_sideways_when_full(cx: &mut TestAppContext) {
+    let selected = Rc::new(Cell::new(0));
+    let window = open(cx, {
+        let selected = selected.clone();
+        move |_, _| {
+            let items: Vec<_> = (0..12)
+                .map(|ix| TabItem::new(format!("설정 파일 {ix}")))
+                .collect();
+            div()
+                .w(px(400.))
+                .child(tabs("files", &items, selected.get()))
+        }
+    });
+    step(cx, window, |window, _| {
+        assert!(!window.find_by_label("설정 파일 11").visible());
+    });
+    selected.set(11);
+    step(cx, window, |_, _| ());
+    step(cx, window, |window, _| {
+        let last = window.find_by_label("설정 파일 11");
+        assert!(last.visible() && last.bounds().right() <= px(401.));
+        assert_eq!(last.bounds().size.height, sizes::TAB);
+    });
+}
+
+#[gpui_kit::test]
+fn ring_reports_progress(cx: &mut TestAppContext) {
+    let state = Rc::new(Cell::new(RingState::Fraction(0.62)));
+    let drawn: Rc<RefCell<Option<RingArc>>> = Rc::default();
+    let window = open(cx, {
+        let (state, drawn) = (state.clone(), drawn.clone());
+        move |window, cx| {
+            *drawn.borrow_mut() = ring_arc(state.get(), window, cx);
+            progress_ring(state.get(), IconName::Download, "받는 중".into())
+        }
+    });
+    step(cx, window, |window, _| {
+        assert_eq!(window.find("progress-ring").label(), Some("받는 중, 62%"));
+        assert_eq!(window.find("progress-ring").bounds().size.width, px(42.));
+    });
+    assert_eq!(
+        *drawn.borrow(),
+        Some(RingArc {
+            start: 0.,
+            sweep: 0.62
+        })
+    );
+
+    state.set(RingState::Idle);
+    step(cx, window, |window, _| {
+        assert_eq!(window.find("progress-ring").label(), Some("받는 중"));
+    });
+    assert_eq!(*drawn.borrow(), None);
+
+    state.set(RingState::Unknown);
+    for (reduced, moves) in [(true, false), (false, true)] {
+        cx.update(|cx| cx.set_reduce_motion(reduced));
+        step(cx, window, |_, _| ());
+        let before = drawn.borrow().unwrap();
+        assert_eq!(before.sweep, 0.25);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        step(cx, window, |_, _| ());
+        let after = drawn.borrow().unwrap();
+        assert_eq!(before.start != after.start, moves, "reduced: {reduced}");
+        assert_eq!(after.sweep, 0.25);
+    }
+}
+
+#[test]
+fn ring_never_says_100_percent_early() {
+    assert_eq!(RingState::Fraction(0.999).percent(), Some(99));
+    assert_eq!(RingState::Fraction(1.).percent(), Some(100));
+    assert_eq!(RingState::Fraction(f32::NAN).percent(), Some(0));
+    assert_eq!(RingState::Fraction(7.).percent(), Some(100));
+    assert_eq!(RingState::Unknown.percent(), None);
+}
+
+#[gpui_kit::test]
+fn popover_closes_with_escape_and_returns_focus(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        popover(
+            "downloads",
+            button("open", "다운로드", BtnStyle::Secondary),
+            |_, _| div().child(button("cancel", "취소", BtnStyle::Secondary)),
+        )
+    });
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, _| {
+        assert_eq!(window.find("open").focused(), Some(true));
+    });
+    step(cx, window, |window, cx| window.press("enter", cx));
+    step(cx, window, |window, _| {
+        assert!(window.try_find_by_label("취소").is_some());
+        assert_eq!(window.find("open").focused(), Some(false));
+    });
+    step(cx, window, |window, cx| window.press("escape", cx));
+    step(cx, window, |window, _| {
+        assert!(window.try_find_by_label("취소").is_none());
+        assert_eq!(window.find("open").focused(), Some(true));
+    });
+    step(cx, window, |window, cx| window.click("open", cx));
+    step(cx, window, |window, _| {
+        assert!(window.try_find_by_label("취소").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn folding_is_instant_with_reduced_motion(cx: &mut TestAppContext) {
+    let folded = Rc::new(Cell::new(false));
+    let window = open(cx, {
+        let folded = folded.clone();
+        move |_, _| nav_menu("menu", folded.get())
+    });
+    let width = |cx: &mut TestAppContext| {
+        step(cx, window, |window, _| {
+            window.find("menu").bounds().size.width
+        })
+    };
+    assert_eq!(width(cx), px(212.));
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    folded.set(true);
+    assert_eq!(width(cx), px(64.));
+
+    cx.update(|cx| cx.set_reduce_motion(false));
+    folded.set(false);
+    assert_eq!(width(cx), px(64.));
+    cx.executor().advance_clock(Duration::from_millis(80));
+    let middle = width(cx);
+    assert!(middle > px(64.) && middle < px(212.), "{middle:?}");
+    cx.executor().advance_clock(Duration::from_millis(40));
+    assert!(width(cx) < px(212.), "still folding after 120 ms");
+    cx.executor().advance_clock(Duration::from_millis(40));
+    assert_eq!(width(cx), px(212.));
+}
+
+#[gpui_kit::test]
+fn select_opens_moves_and_chooses_with_the_keyboard(cx: &mut TestAppContext) {
+    let selected = Rc::new(Cell::new(0));
+    let window = open(cx, {
+        let selected = selected.clone();
+        move |_, _| {
+            let target = selected.clone();
+            select(
+                "difficulty",
+                "난이도",
+                &["평화로움", "쉬움", "보통"],
+                Some(selected.get()),
+                Surface::Main,
+            )
+            .on_select(move |ix, _, _| target.set(ix))
+        }
+    });
+    step(cx, window, |window, _| {
+        let found = window.find_by_label("난이도");
+        assert_eq!(found.value(), Some("평화로움"));
+        assert_eq!(found.expanded(), Some(false));
+    });
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, cx| window.press("enter", cx));
+    step(cx, window, |window, cx| {
+        assert_eq!(window.find("difficulty").expanded(), Some(true));
+        window.press("down", cx);
+    });
+    step(cx, window, |window, cx| window.press("down", cx));
+    assert_eq!(selected.get(), 0, "moving does not choose");
+    step(cx, window, |window, cx| window.press("enter", cx));
+    assert_eq!(selected.get(), 2);
+    step(cx, window, |window, cx| {
+        assert_eq!(window.find("difficulty").value(), Some("보통"));
+        assert_eq!(window.find("difficulty").focused(), Some(true));
+        assert_eq!(window.find("difficulty").expanded(), Some(false));
+        window.click("difficulty", cx);
+    });
+    step(cx, window, |window, cx| {
+        let id = window.find_by_label("쉬움").path().last().unwrap().clone();
+        window.click(id, cx);
+    });
+    assert_eq!(selected.get(), 1);
+}
+
+#[gpui_kit::test]
+fn switch_and_slider_answer_the_keyboard(cx: &mut TestAppContext) {
+    let on = Rc::new(Cell::new(false));
+    let state = cx.update(|cx| {
+        cx.new(|_| {
+            controls::SliderState::new()
+                .min(2.)
+                .max(16.)
+                .step(1.)
+                .default_value(2.)
+        })
+    });
+    let window = open(cx, {
+        let (on, state) = (on.clone(), state.clone());
+        move |_, _| {
+            let target = on.clone();
+            div()
+                .child(
+                    switch("whitelist", "허용한 사람만 접속", on.get())
+                        .on_change(move |next, _, _| target.set(next)),
+                )
+                .child(slider(&state, "메모리"))
+        }
+    });
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, cx| window.press("space", cx));
+    assert!(on.get());
+    step(cx, window, |window, cx| {
+        let found = window.find_by_label("허용한 사람만 접속");
+        assert_eq!(found.checked(), Some(true));
+        assert_eq!(found.bounds().size, size(px(40.), px(24.)));
+        window.press("tab", cx);
+    });
+    step(cx, window, |window, cx| window.press("right", cx));
+    cx.update(|cx| assert_eq!(state.read(cx).value().end(), 3.));
+}
+
+#[gpui_kit::test]
+fn invalid_input_says_why(cx: &mut TestAppContext) {
+    cx.update(mcsm_ui::init);
+    let slot: Rc<RefCell<Option<gpui_kit::Entity<InputState>>>> = Rc::default();
+    let window = open(cx, {
+        let slot = slot.clone();
+        move |window, cx| {
+            let state = slot
+                .borrow_mut()
+                .get_or_insert_with(|| {
+                    cx.new(|cx| InputState::new(window, cx).default_value("99999"))
+                })
+                .clone();
+            number_input(&state, "포트", Surface::Card).invalid("1부터 65535까지 쓸 수 있습니다")
+        }
+    });
+    step(cx, window, |window, _| {
+        assert_eq!(
+            window.find("input-error").label(),
+            Some("1부터 65535까지 쓸 수 있습니다")
+        );
+        let background = gpui_kit::Background::from(color::FAIL_BG);
+        assert!(
+            window
+                .painted_quads()
+                .iter()
+                .any(|quad| quad.background == background)
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn dialog_runs_its_action_and_escape_cancels(cx: &mut TestAppContext) {
+    let (deleted, deletes) = counter();
+    let window = open(cx, move |_, _| {
+        let deleted = deleted.clone();
+        button("delete", "지우기", BtnStyle::Danger).on_click(move |_, window, cx| {
+            let deleted = deleted.clone();
+            dialog("겨울 서버를 지울까요?")
+                .text("월드와 설정이 모두 지워집니다.")
+                .action("서버 지우기", BtnStyle::Danger, move |_, _| {
+                    deleted.set(deleted.get() + 1);
+                    true
+                })
+                .open(window, cx);
+        })
+    });
+    cx.update(|cx| cx.set_reduce_motion(true));
+    step(cx, window, |window, cx| window.click("delete", cx));
+    step(cx, window, |window, cx| {
+        assert_eq!(
+            window.find_by_label("취소").focused(),
+            Some(true),
+            "the harmless answer has the focus"
+        );
+        window.press("escape", cx);
+    });
+    step(cx, window, |window, _| {
+        assert!(window.try_find_by_label("서버 지우기").is_none());
+    });
+    assert_eq!(deletes.get(), 0);
+
+    step(cx, window, |window, cx| window.click("delete", cx));
+    step(cx, window, |window, cx| {
+        window.click(("dialog-action", 0usize), cx);
+    });
+    step(cx, window, |window, _| {
+        assert!(window.try_find_by_label("서버 지우기").is_none());
+    });
+    assert_eq!(deletes.get(), 1);
+}
+
+#[gpui_kit::test]
+fn an_answer_can_ask_the_next_question(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| div());
+    cx.update(|cx| cx.set_reduce_motion(true));
+    step(cx, window, |window, cx| {
+        dialog("첫 질문")
+            .action("다음", BtnStyle::Primary, |window, cx| {
+                dialog("둘째 질문")
+                    .action("끝", BtnStyle::Primary, |_, _| true)
+                    .open(window, cx);
+                true
+            })
+            .open(window, cx);
+    });
+    step(cx, window, |window, cx| {
+        window.click(("dialog-action", 0usize), cx)
+    });
+    step(cx, window, |window, _| {
+        assert!(window.try_find_by_label("다음").is_none());
+        assert!(window.try_find_by_label("끝").is_some());
+    });
+    step(cx, window, |window, cx| window.press("escape", cx));
+    step(cx, window, |window, _| {
+        assert!(window.try_find_by_label("끝").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn toast_leaves_after_six_seconds(cx: &mut TestAppContext) {
+    let (undone, undos) = counter();
+    let window = open(cx, |_, _| div());
+    let show = |cx: &mut TestAppContext, text: &'static str| {
+        let undone = undone.clone();
+        step(cx, window, move |window, cx| {
+            toast(text)
+                .action("되돌리기", move |_, _| undone.set(undone.get() + 1))
+                .show(window, cx);
+        });
+    };
+    show(cx, "world를 휴지통으로 옮겼습니다");
+    cx.executor().advance_clock(Duration::from_millis(5000));
+    step(cx, window, |window, _| {
+        let found = window.find("toast");
+        assert_eq!(found.role(), Some(Role::Status));
+        assert_eq!(found.label(), Some("world를 휴지통으로 옮겼습니다"));
+    });
+
+    show(cx, "저장했습니다");
+    cx.executor().advance_clock(Duration::from_millis(5000));
+    step(cx, window, |window, _| {
+        assert_eq!(
+            window.find("toast").label(),
+            Some("저장했습니다"),
+            "a new toast gets its own six seconds"
+        );
+    });
+    cx.executor().advance_clock(Duration::from_millis(1001));
+    step(cx, window, |window, _| {
+        assert!(window.try_find("toast").is_none());
+    });
+
+    show(cx, "저장했습니다");
+    step(cx, window, |window, cx| window.click("toast-action", cx));
+    step(cx, window, |window, _| {
+        assert!(window.try_find("toast").is_none());
+    });
+    assert_eq!(undos.get(), 1);
+}
+
+#[gpui_kit::test]
+fn breadcrumb_reports_the_part(cx: &mut TestAppContext) {
+    let chosen = Rc::new(Cell::new(9));
+    let window = open(cx, {
+        let chosen = chosen.clone();
+        move |_, _| {
+            let target = chosen.clone();
+            breadcrumb("path", &["참나무 마을".into(), "plugins".into()])
+                .on_select(move |ix, _, _| target.set(ix))
+        }
+    });
+    step(cx, window, |window, cx| {
+        window.within("path").click(0usize, cx);
+    });
+    assert_eq!(chosen.get(), 0);
+}
+
+#[test]
+fn split_bar_orders_and_merges_the_rest() {
+    let parts = [
+        (10, "기록".into()),
+        (4_000, "월드".into()),
+        (0, "빈 폴더".into()),
+        (300, "서버 파일".into()),
+        (200, "플러그인".into()),
+        (100, "백업".into()),
+        (50, "라이브러리".into()),
+    ];
+    let pieces = bar::split_pieces(&parts);
+    let names: Vec<_> = pieces.iter().map(|(_, name)| name.as_ref()).collect();
+    assert_eq!(names, ["월드", "서버 파일", "플러그인", "백업", "나머지"]);
+    assert_eq!(pieces[4].0, 60);
+    assert_eq!(bar::format_size(0), "0 MB");
+    assert_eq!(bar::format_size(1), "1 MB 미만");
+    assert_eq!(bar::format_size(310 * 1024 * 1024), "310 MB");
+    assert_eq!(bar::format_size(1945 * 1024 * 1024), "1.9 GB");
+}
+
+#[gpui_kit::test]
+fn split_bar_keeps_small_pieces_visible(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        div().w(px(400.)).child(split_bar(&[
+            (1_000_000_000_000, "월드".into()),
+            (1_000_000, "기록".into()),
+        ]))
+    });
+    step(cx, window, |window, _| {
+        assert_eq!(window.find("split-bar").bounds().size.height, px(10.));
+        assert_eq!(
+            window.find(("split-piece", 1usize)).bounds().size.width,
+            px(3.)
+        );
+    });
+}
+
+/// The keyboard focus mark is the only line, and it shows only for the
+/// keyboard.
+#[gpui_kit::test]
+fn nothing_has_a_border_but_keyboard_focus(cx: &mut TestAppContext) {
+    let inputs: Rc<RefCell<Option<gpui_kit::Entity<InputState>>>> = Rc::default();
+    let window = open(cx, move |window, cx| {
+        let input = inputs
+            .borrow_mut()
+            .get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx)))
+            .clone();
+        card()
+            .child(button("a", "저장", BtnStyle::Primary))
+            .child(icon_button("b", IconName::Plus, "서버 추가"))
+            .child(segmented("c", &["CPU", "메모리"], 0))
+            .child(status_dot(Dot::Run))
+            .child(progress_bar(0.4, "받는 중".into()))
+            .child(text_input(&input, "이름", Surface::Card))
+            .child(select("d", "난이도", &["쉬움"], None, Surface::Card))
+            .child(switch("e", "켜기", true))
+    });
+    // One mark can be painted in several pieces.
+    let lines = |window: &mut Window| {
+        let scale = window.scale_factor();
+        window
+            .painted_quads()
+            .into_iter()
+            .filter(|quad| {
+                let widths = &quad.border_widths;
+                [widths.top, widths.right, widths.bottom, widths.left]
+                    .iter()
+                    .any(|width| width.0 > 0.)
+            })
+            .map(|quad| {
+                assert_eq!(quad.border_color, color::BAR.into());
+                quad.bounds.map(|part| px(part.0 / scale))
+            })
+            .reduce(|all, part| all.union(&part))
+    };
+    step(cx, window, |window, cx| {
+        assert_eq!(lines(window), None);
+        window.click("a", cx);
+    });
+    step(cx, window, |window, cx| {
+        assert_eq!(lines(window), None, "a click shows no focus mark");
+        window.press("tab", cx);
+    });
+    step(cx, window, |window, _| {
+        let control = window.find("b").bounds();
+        assert_eq!(lines(window), Some(control.dilate(px(4.))));
+    });
+}
+
+#[test]
+fn tokens_hold_the_dimensions_of_design_md() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../DESIGN.md");
+    let design = std::fs::read_to_string(path).unwrap();
+    let pair = |(width, height): (gpui_kit::Pixels, gpui_kit::Pixels)| {
+        format!("{}×{}", f32::from(width), f32::from(height))
+    };
+    let one = |value: gpui_kit::Pixels| f32::from(value).to_string();
+    for text in [
+        format!("고정 {}", pair(sizes::LAUNCHER)),
+        format!(
+            "기본 {}, 최소 {}",
+            pair(sizes::WINDOW),
+            pair(sizes::WINDOW_MIN)
+        ),
+        format!("흰 막대({})", pair(sizes::RAIL_MARK)),
+        format!("한 줄은 높이 {}", one(sizes::FILE_ROW)),
+        format!(
+            "높이 {}, 선 굵기 {}, 색은",
+            one(sizes::CURVE),
+            one(sizes::CURVE_LINE)
+        ),
+        format!(
+            "채움은 {}%",
+            (tokens::CURVE_FILL_HIGH_OPACITY * 100.).round()
+        ),
+        format!(
+            "같은 색을 {}%로",
+            (tokens::CURVE_FILL_OPACITY * 100.).round()
+        ),
+        format!("CPU가 {WARN_AT}%를 넘은"),
+        format!("바깥 양쪽 {}분", mcsm_ui::BLEND_MINUTES),
+        format!("서버 줄({})", one(sizes::RAIL)),
+        format!("높이: 메뉴 {}", one(sizes::NAV_ITEM)),
+        format!("런처의 접속 버튼 {}", one(sizes::LAUNCHER_BUTTON)),
+    ] {
+        assert!(design.contains(&text), "DESIGN.md does not say {text:?}");
+    }
+    assert_eq!(radius::RAIL_MARK, sizes::RAIL_MARK.0);
+}
+
+/// Windows answers the mouse through the control areas. Assistive technology
+/// has no mouse, so it needs actions.
+#[gpui_kit::test]
+fn window_buttons_offer_what_gpui_can_do(cx: &mut TestAppContext) {
+    let maximized = Rc::new(Cell::new(false));
+    let window = open(cx, {
+        let maximized = maximized.clone();
+        move |_, _| {
+            title_bar_in(
+                "창".into(),
+                WindowButtons::All,
+                window_state(maximized.get()),
+            )
+        }
+    });
+    listen(cx, window);
+    let actions = |cx: &mut TestAppContext, name: &str| {
+        step(cx, window, |window, _| {
+            let node = a11y_node(&a11y_tree(window), name).expect(name);
+            assert_eq!(node["aria"]["role"], "Button");
+            node["aria"]["on_action"].clone()
+        })
+    };
+    let click = serde_json::json!(["Click"]);
+    assert_eq!(actions(cx, "최소화"), click);
+    assert_eq!(actions(cx, "최대화"), click);
+    // GPUI 0.3.0 cannot do these; see the comments in `title_bar.rs`. An
+    // action that does nothing would be worse than none.
+    assert_eq!(actions(cx, "닫기"), serde_json::Value::Null);
+    maximized.set(true);
+    assert_eq!(actions(cx, "이전 크기로 복원"), serde_json::Value::Null);
+
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, _| {
+        for name in ["최소화", "이전 크기로 복원", "닫기"] {
+            assert_eq!(window.find_by_label(name).focused(), None, "{name}");
+        }
+    });
+}
+
+/// Windows gives a program one way to press a control: Expand and Collapse for
+/// what says whether it is open, none for a button that says it is chosen, and
+/// Invoke for any other button.
+#[gpui_kit::test]
+fn what_windows_offers_for_a_button_does_something(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        let more = |id: &'static str, open| {
+            button(id, id, BtnStyle::Secondary)
+                .expanded(open)
+                .on_click(|_, _, _| {})
+        };
+        let item = |id: &'static str, chosen, badge| {
+            nav_item(id, IconName::Folder, id, chosen, badge, false).on_click(|_, _, _| {})
+        };
+        div()
+            .child(more("더 보기", false))
+            .child(more("덜 보기", true))
+            .child(more("흐림", false).disabled(true))
+            .child(select(
+                "종류",
+                "종류",
+                &["가", "나"],
+                Some(0),
+                Surface::Main,
+            ))
+            .child(item("현황", true, None))
+            .child(item("성능", false, None))
+            .child(item("콘텐츠", true, Some(Badge::New(3))))
+            .child(
+                server_tile(
+                    "a",
+                    "참",
+                    color::SERVER_TILES[0],
+                    Dot::Run,
+                    true,
+                    "참나무 마을, 켜짐",
+                )
+                .on_click(|_, _, _| {}),
+            )
+    });
+    listen(cx, window);
+    step(cx, window, |window, _| {
+        let tree = a11y_tree(window);
+        let aria = |name: &str| a11y_node(&tree, name).expect(name)["aria"].clone();
+        let does = |name: &str, action: &str| {
+            let actions = aria(name)["on_action"].clone();
+            let actions = actions.as_array().cloned().unwrap_or_default();
+            actions.contains(&action.into())
+        };
+        for name in ["더 보기", "덜 보기", "종류"] {
+            assert!(!aria(name)["expanded"].is_null(), "{name}");
+            assert!(does(name, "Expand") && does(name, "Collapse"), "{name}");
+        }
+        assert!(!does("흐림", "Expand"));
+        for (name, said) in [
+            ("현황", Some("지금 보는 화면")),
+            ("성능", None),
+            ("콘텐츠", Some("지금 보는 화면, 새 항목 3개")),
+            ("참나무 마을, 켜짐", Some("고른 서버")),
+        ] {
+            assert!(does(name, "Click"), "{name}");
+            assert!(aria(name)["selected"].is_null(), "{name}");
+            assert_eq!(aria(name)["description"].as_str(), said, "{name}");
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn window_buttons_respect_what_the_window_allows(cx: &mut TestAppContext) {
+    cx.update(mcsm_ui::init);
+    for (minimizable, resizable) in [(false, true), (true, false)] {
+        let before = cx.windows();
+        cx.update(|cx| {
+            let options = gpui_kit::WindowOptions {
+                is_minimizable: minimizable,
+                is_resizable: resizable,
+                ..Default::default()
+            };
+            cx.open_window(options, |window, cx| {
+                let view = cx.new(|_| {
+                    Host(Rc::new(|window, _| {
+                        title_bar("창".into(), WindowButtons::All, window).into_any_element()
+                    }))
+                });
+                cx.new(|cx| Root::new(view, window, cx))
+            })
+            .detach();
+        });
+        cx.run_until_parked();
+        let window = cx
+            .windows()
+            .into_iter()
+            .find(|window| !before.contains(window))
+            .unwrap();
+        listen(cx, window);
+        step(cx, window, |window, _| {
+            let tree = a11y_tree(window);
+            for (name, allowed) in [("최소화", minimizable), ("최대화", resizable)] {
+                let node = a11y_node(&tree, name).expect(name);
+                assert_eq!(!node["aria"]["on_action"].is_null(), allowed, "{name}");
+            }
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn select_tells_the_cursor_from_the_choice(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        select(
+            "difficulty",
+            "난이도",
+            &["평화로움", "쉬움", "보통"],
+            Some(0),
+            Surface::Main,
+        )
+    });
+    listen(cx, window);
+    for key in ["tab", "enter", "down"] {
+        step(cx, window, |window, cx| window.press(key, cx));
+    }
+    step(cx, window, |window, _| {
+        assert_eq!(window.find("select-list").role(), Some(Role::ListBox));
+        assert_eq!(window.find("select-list").label(), Some("난이도"));
+        for (name, chosen) in [("평화로움", true), ("쉬움", false)] {
+            let option = window.find_by_label(name);
+            assert_eq!(option.role(), Some(Role::ListBoxOption));
+            assert_eq!(option.selected(), Some(chosen), "{name}");
+        }
+        let tree = a11y_tree(window);
+        let active = tree.to_string();
+        let cursor = a11y_node(&tree, "쉬움").unwrap();
+        let place = find_value(&tree, "active_descendant_focus")
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_else(|| panic!("nothing is active in {active}"));
+        assert_eq!(
+            a11y_by_id(&tree, &place).unwrap()["accesskit_id"],
+            cursor["accesskit_id"]
+        );
+    });
+}
+
+fn find_value(value: &serde_json::Value, key: &str) -> Option<serde_json::Value> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .get(key)
+            .cloned()
+            .or_else(|| map.values().find_map(|value| find_value(value, key))),
+        serde_json::Value::Array(list) => list.iter().find_map(|value| find_value(value, key)),
+        _ => None,
+    }
+}
+
+/// The node under the short id that the dump gives it.
+fn a11y_by_id(tree: &serde_json::Value, id: &str) -> Option<serde_json::Value> {
+    find_value(tree, id)
+}
+
+#[gpui_kit::test]
+fn focused_select_looks_like_a_focused_field(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        select("difficulty", "난이도", &["쉬움"], None, Surface::Main)
+    });
+    let has = |window: &Window, color: Rgba| {
+        let wanted = gpui_kit::Background::from(color);
+        window
+            .painted_quads()
+            .iter()
+            .any(|quad| quad.background == wanted)
+    };
+    step(cx, window, |window, cx| {
+        assert!(!has(window, color::FIELD_FOCUS));
+        window.press("tab", cx);
+    });
+    step(cx, window, |window, _| {
+        assert_eq!(window.find("difficulty").expanded(), Some(false));
+        assert!(has(window, color::FIELD_FOCUS));
+    });
+}
+
+/// Draws one of the rows of choices with `count` choices called "0", "1", ...
+type Row = fn(usize, usize, Rc<dyn Fn(usize)>) -> AnyElement;
+
+const ROWS: [(&str, Row); 3] = [
+    ("tabs", |count, selected, to| {
+        let items: Vec<_> = (0..count).map(|ix| TabItem::new(ix.to_string())).collect();
+        tabs("row", &items, selected)
+            .on_select(move |ix, _, _| to(ix))
+            .into_any_element()
+    }),
+    ("segmented", |count, selected, to| {
+        segmented("row", &["0", "1", "2", "3"][..count], selected)
+            .on_select(move |ix, _, _| to(ix))
+            .into_any_element()
+    }),
+    ("radio_rows", |count, selected, to| {
+        let rows = [("0", "a"), ("1", "b"), ("2", "c"), ("3", "d")];
+        radio_rows("row", &rows[..count], selected)
+            .on_select(move |ix, _, _| to(ix))
+            .into_any_element()
+    }),
+];
+
+fn setter(cell: &Rc<Cell<usize>>) -> Rc<dyn Fn(usize)> {
+    let cell = cell.clone();
+    Rc::new(move |ix| cell.set(ix))
+}
+
+fn assert_current(cx: &mut TestAppContext, window: AnyWindowHandle, name: &str, at: usize) {
+    step(cx, window, |window, _| {
+        let found = window.find_by_label(&at.to_string());
+        assert_eq!(found.selected(), Some(true), "{name}: {at} is selected");
+        assert_eq!(found.focused(), Some(true), "{name}: {at} has the focus");
+    });
+}
+
+#[gpui_kit::test]
+fn focus_follows_a_selection_that_the_caller_changes(cx: &mut TestAppContext) {
+    for (name, row) in ROWS {
+        let selected = Rc::new(Cell::new(0));
+        let window = open(cx, {
+            let selected = selected.clone();
+            move |_, _| row(4, selected.get(), setter(&selected))
+        });
+        step(cx, window, |window, cx| window.press("tab", cx));
+        assert_current(cx, window, name, 0);
+        selected.set(2);
+        assert_current(cx, window, name, 2);
+        step(cx, window, |window, cx| window.press("right", cx));
+        assert_eq!(selected.get(), 3, "{name}");
+        assert_current(cx, window, name, 3);
+    }
+}
+
+#[gpui_kit::test]
+fn a_row_can_get_shorter_than_its_selection(cx: &mut TestAppContext) {
+    for (name, row) in ROWS {
+        let selected = Rc::new(Cell::new(3));
+        let count = Rc::new(Cell::new(4));
+        let window = open(cx, {
+            let (selected, count) = (selected.clone(), count.clone());
+            move |_, _| row(count.get(), selected.get(), setter(&selected))
+        });
+        step(cx, window, |window, cx| window.press("tab", cx));
+        assert_current(cx, window, name, 3);
+        count.set(2);
+        assert_current(cx, window, name, 1);
+        step(cx, window, |window, cx| window.press("left", cx));
+        assert_eq!(selected.get(), 0, "{name}");
+        assert_current(cx, window, name, 0);
+        count.set(0);
+        step(cx, window, |window, cx| window.press("right", cx));
+        assert_eq!(selected.get(), 0, "{name}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_clicked_choice_takes_the_focus_and_answers_once(cx: &mut TestAppContext) {
+    for (name, row) in ROWS {
+        let selected = Rc::new(Cell::new(0));
+        let calls: Rc<RefCell<Vec<usize>>> = Rc::default();
+        let window = open(cx, {
+            let (selected, calls) = (selected.clone(), calls.clone());
+            move |_, _| {
+                let (to, calls) = (selected.clone(), calls.clone());
+                row(
+                    4,
+                    selected.get(),
+                    Rc::new(move |ix| {
+                        calls.borrow_mut().push(ix);
+                        to.set(ix);
+                    }),
+                )
+            }
+        });
+        let click = |cx: &mut TestAppContext, label: &str| {
+            step(cx, window, |window, cx| {
+                let id = window.find_by_label(label).path().last().unwrap().clone();
+                window.click(id, cx);
+            });
+        };
+        click(cx, "2");
+        assert_eq!(*calls.borrow(), [2], "{name}");
+        assert_current(cx, window, name, 2);
+        step(cx, window, |window, cx| window.press("left", cx));
+        assert_eq!(*calls.borrow(), [2, 1], "{name}");
+
+        // A tab can be asked for again, as in the kit; a radio is on already.
+        click(cx, "1");
+        step(cx, window, |window, cx| window.press("enter", cx));
+        let expected: &[usize] = if name == "tabs" {
+            &[2, 1, 1, 1]
+        } else {
+            &[2, 1]
+        };
+        assert_eq!(*calls.borrow(), expected, "{name}");
+    }
+}
+
+#[gpui_kit::test]
+fn enter_on_a_choice_does_not_answer_the_dialog(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    for (name, row) in ROWS {
+        let (confirmed, confirms) = counter();
+        let window = open(cx, |_, _| div());
+        step(cx, window, |window, cx| {
+            dialog("고르기")
+                .body(move |_, _| row(3, 1, Rc::new(|_| ())))
+                .action("확인", BtnStyle::Primary, move |_, _| {
+                    confirmed.set(confirmed.get() + 1);
+                    true
+                })
+                .open(window, cx);
+        });
+        for _ in 0..5 {
+            if step(cx, window, |window, _| {
+                window.find_by_label("1").focused() == Some(true)
+            }) {
+                break;
+            }
+            step(cx, window, |window, cx| window.press("tab", cx));
+        }
+        assert_current(cx, window, name, 1);
+        step(cx, window, |window, cx| window.press("enter", cx));
+        assert_eq!(confirms.get(), 0, "{name}");
+        step(cx, window, |window, _| {
+            assert!(window.try_find_by_label("확인").is_some(), "{name}");
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn labels_are_in_the_middle_of_their_box(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        div()
+            .child(tabs("tabs", &[TabItem::new("게임")], 0))
+            .child(segmented("segmented", &["메모리"], 0))
+            .child(button("button", "저장", BtnStyle::Primary))
+            .child(button("small", "취소", BtnStyle::Secondary).small())
+    });
+    step(cx, window, |window, _| {
+        let texts = gpui_kit::base::test_support::texts(window);
+        for label in ["게임", "메모리", "저장", "취소"] {
+            let text = texts.iter().find(|text| text.text() == label).expect(label);
+            assert_eq!(
+                text.bounds().center().y,
+                window.find_by_label(label).bounds().center().y,
+                "{label}"
+            );
+        }
+    });
+}
+
+#[test]
+fn split_bar_puts_a_large_rest_first() {
+    let parts: Vec<_> = (0..6).map(|ix| (100, ix.to_string().into())).collect();
+    let pieces = bar::split_pieces(&parts);
+    assert_eq!(pieces.len(), 5);
+    assert_eq!(pieces[0], (200, "나머지".into()));
+    assert!(pieces.is_sorted_by(|a, b| a.0 >= b.0));
+}
+
+/// Sixty values, `at` those minutes and gaps elsewhere.
+fn values_at(at: &[(usize, f32)]) -> [Option<f32>; 60] {
+    let mut values = [None; 60];
+    for (minute, value) in at {
+        values[*minute] = Some(*value);
+    }
+    values
+}
+
+/// What is painted in `color`, in window coordinates. A round shape can be
+/// painted in several pieces; those count as one.
+fn painted(window: &Window, color: Rgba) -> Vec<Bounds<Pixels>> {
+    let scale = window.scale_factor();
+    window
+        .painted_quads()
+        .into_iter()
+        .filter(|quad| quad.background.as_solid() == Some(color.into()))
+        .inspect(|quad| {
+            // A larger radius is not cut down here, and nothing is drawn.
+            let most = quad.bounds.size.width.min(quad.bounds.size.height) / 2.;
+            assert!(quad.corner_radii.top_left <= most, "drawn as nothing");
+        })
+        .map(|quad| quad.bounds.map(|part| px(part.0 / scale)))
+        .fold(Vec::new(), |mut shapes: Vec<Bounds<Pixels>>, piece| {
+            let near = |shape: &&mut Bounds<Pixels>| shape.dilate(px(0.5)).intersects(&piece);
+            match shapes.iter_mut().find(near) {
+                Some(shape) => *shape = shape.union(&piece),
+                None => shapes.push(piece),
+            }
+            shapes
+        })
+}
+
+#[gpui_kit::test]
+fn curve_says_the_value_now_and_the_highest(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        let auto = Scale::Auto { min_top: 1. };
+        div()
+            .child(usage_curve(
+                "cpu",
+                values_at(&[(39, 92.), (58, 30.), (59, 23.)]),
+                Some(WARN_AT),
+                vec![],
+            ))
+            .child(usage_curve("off", values_at(&[(3, 40.2)]), None, vec![]))
+            .child(usage_curve("empty", [None; 60], None, vec![]))
+            .child(
+                usage_curve("net", values_at(&[(1, 2.), (59, 0.64)]), None, vec![])
+                    .second(values_at(&[(1, 0.5), (59, 0.08)]))
+                    .scale(auto),
+            )
+    });
+    step(cx, window, |window, _| {
+        for (id, name) in [
+            ("cpu", "최근 1시간, 지금 23, 최고 92"),
+            ("off", "최근 1시간, 지금 값 없음, 최고 40"),
+            ("empty", "최근 1시간, 기록 없음"),
+            (
+                "net",
+                "최근 1시간, 지금 0.6, 최고 2, 둘째 선은 지금 0.1, 최고 0.5",
+            ),
+        ] {
+            assert!(window.try_find_by_label(name).is_some(), "{id}: {name}");
+            assert_eq!(window.find(id).bounds().size.height, sizes::CURVE, "{id}");
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn curve_keeps_odd_values_on_the_scale(cx: &mut TestAppContext) {
+    let mut values = [Some(f32::NAN); 60];
+    values[2] = Some(-20.);
+    values[3] = Some(400.);
+    values[4] = Some(f32::INFINITY);
+    values[59] = Some(250.);
+    let window = open(cx, move |_, _| {
+        div()
+            .child(usage_curve("percent", values, Some(WARN_AT), vec![]))
+            .child(
+                usage_curve("auto", values, Some(f32::NAN), vec![])
+                    .second([Some(f32::MAX); 60])
+                    .scale(Scale::Auto { min_top: f32::NAN }),
+            )
+            .child(
+                usage_curve("zero", [Some(0.); 60], None, vec![])
+                    .scale(Scale::Auto { min_top: 0. }),
+            )
+    });
+    step(cx, window, |window, _| {
+        assert!(
+            window
+                .try_find_by_label("최근 1시간, 지금 100, 최고 100")
+                .is_some()
+        );
+        // The dot stays at the top of the curve.
+        let curve = window.find("percent").bounds();
+        assert_eq!(painted(window, color::TEXT)[0].center(), curve.top_right());
+    });
+}
+
+#[gpui_kit::test]
+fn curve_ends_in_a_dot_unless_the_server_is_off(cx: &mut TestAppContext) {
+    let last = Rc::new(Cell::new(Some(25.)));
+    let window = open(cx, {
+        let last = last.clone();
+        move |_, _| {
+            let mut values = [Some(50.); 60];
+            values[59] = last.get();
+            usage_curve("cpu", values, None, vec![])
+        }
+    });
+    step(cx, window, |window, _| {
+        let dots = painted(window, color::TEXT);
+        assert_eq!(dots.len(), 1);
+        assert_eq!(dots[0].size, size(sizes::CURVE_DOT, sizes::CURVE_DOT));
+        assert_eq!(dots[0].center().x, window.find("cpu").bounds().right());
+        assert_eq!(dots[0].center().y, sizes::CURVE * 0.75);
+    });
+    last.set(None);
+    step(cx, window, |window, _| window.refresh());
+    step(cx, window, |window, _| {
+        assert_eq!(painted(window, color::TEXT), vec![]);
+    });
+}
+
+#[gpui_kit::test]
+fn curve_reports_the_minute_under_the_mouse(cx: &mut TestAppContext) {
+    let seen: Rc<RefCell<Vec<Option<usize>>>> = Rc::default();
+    let window = open(cx, {
+        let seen = seen.clone();
+        move |_, _| {
+            let seen = seen.clone();
+            div().w(px(590.)).child(
+                usage_curve("cpu", [Some(50.); 60], None, vec![])
+                    .on_hover(move |minute, _, _| seen.borrow_mut().push(minute)),
+            )
+        }
+    });
+    for x in [200., 201., 212., 589.] {
+        VisualTestContext::from_window(window, cx).simulate_mouse_move(
+            gpui_kit::point(px(x), px(20.)),
+            None,
+            Modifiers::default(),
+        );
+        step(cx, window, |window, _| {
+            let minute = (x / 10_f32).round();
+            let dots = painted(window, color::TEXT);
+            assert_eq!(dots.len(), 1);
+            assert_eq!(dots[0].center().x, px(minute * 10.));
+            // Now has a dot but no line.
+            let lines = painted(window, color::OVER).len();
+            assert_eq!(lines, usize::from(minute < 59.));
+        });
+    }
+    VisualTestContext::from_window(window, cx).simulate_mouse_move(
+        gpui_kit::point(px(200.), px(400.)),
+        None,
+        Modifiers::default(),
+    );
+    assert_eq!(
+        *seen.borrow(),
+        vec![Some(20), Some(21), Some(59), None],
+        "once for every change"
+    );
+}
+
+#[gpui_kit::test]
+fn curve_can_be_walked_with_the_keyboard(cx: &mut TestAppContext) {
+    let seen: Rc<RefCell<Vec<Option<usize>>>> = Rc::default();
+    let window = open(cx, {
+        let seen = seen.clone();
+        move |_, _| {
+            let seen = seen.clone();
+            div()
+                .w(px(590.))
+                .child(
+                    usage_curve("cpu", [Some(50.); 60], None, vec![])
+                        .walk("CPU", |minute| format!("{minute}번째").into())
+                        .on_hover(move |minute, _, _| seen.borrow_mut().push(minute)),
+                )
+                .child(button("next", "다음", BtnStyle::Secondary))
+        }
+    });
+    listen(cx, window);
+    let value = |cx: &mut TestAppContext| {
+        step(cx, window, |window, _| {
+            let node = a11y_node(&a11y_tree(window), "CPU").expect("the curve");
+            node["aria"]["value"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+    };
+    // Now, until something else is pointed at.
+    assert_eq!(value(cx), "59번째");
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, _| {
+        assert_eq!(window.find("cpu").focused(), Some(true));
+    });
+    for key in [
+        "left", "left", "home", "left", "right", "end", "right", "escape", "escape", "right",
+    ] {
+        step(cx, window, |window, cx| window.press(key, cx));
+    }
+    assert_eq!(
+        *seen.borrow(),
+        // Once for every change.
+        [
+            Some(58),
+            Some(57),
+            Some(0),
+            Some(1),
+            Some(59),
+            None,
+            Some(59)
+        ],
+    );
+    step(cx, window, |window, cx| window.press("left", cx));
+    assert_eq!(value(cx), "58번째");
+    step(cx, window, |window, _| {
+        assert_eq!(
+            painted(window, color::OVER).len(),
+            1,
+            "a line at that minute"
+        );
+    });
+    // It goes with the focus.
+    step(cx, window, |window, cx| window.press("tab", cx));
+    assert_eq!(seen.borrow().last(), Some(&None));
+    assert_eq!(value(cx), "59번째");
+}
+
+/// Keys do nothing for a curve that only the mouse points at.
+#[gpui_kit::test]
+fn curve_without_keyboard_is_not_a_tab_stop(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        div()
+            .child(usage_curve("cpu", [Some(50.); 60], None, vec![]))
+            .child(button("next", "다음", BtnStyle::Secondary))
+    });
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, _| {
+        assert_eq!(window.find("next").focused(), Some(true));
+    });
+}
+
+/// The screen shows the same minute on several curves.
+#[gpui_kit::test]
+fn curve_can_show_the_minute_of_another_curve(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        div()
+            .w(px(590.))
+            .child(usage_curve("memory", [Some(50.); 60], None, vec![]).hovered(Some(30)))
+    });
+    step(cx, window, |window, _| {
+        assert_eq!(painted(window, color::TEXT)[0].center().x, px(300.));
+        assert_eq!(painted(window, color::OVER).len(), 1);
+    });
+}
+
+/// The keys go on from the minute the curve shows, wherever it was chosen.
+#[gpui_kit::test]
+fn curve_keys_go_on_from_a_minute_of_another_curve(cx: &mut TestAppContext) {
+    let shown: Rc<RefCell<Option<usize>>> = Rc::new(RefCell::new(Some(30)));
+    let seen: Rc<RefCell<Vec<Option<usize>>>> = Rc::default();
+    let window = open(cx, {
+        let (shown, seen) = (shown.clone(), seen.clone());
+        move |_, _| {
+            let (shown_now, seen) = (*shown.borrow(), seen.clone());
+            let shown = shown.clone();
+            div().w(px(590.)).child(
+                usage_curve("cpu", [Some(50.); 60], None, vec![])
+                    .hovered(shown_now)
+                    .walk("CPU", |minute| format!("{minute}번째").into())
+                    .on_hover(move |minute, window, _| {
+                        seen.borrow_mut().push(minute);
+                        *shown.borrow_mut() = minute;
+                        window.refresh();
+                    }),
+            )
+        }
+    });
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, cx| window.press("left", cx));
+    assert_eq!(seen.borrow().last(), Some(&Some(29)));
+    // Chosen elsewhere again; escape leaves it.
+    *shown.borrow_mut() = Some(10);
+    step(cx, window, |window, _| window.refresh());
+    step(cx, window, |window, cx| window.press("escape", cx));
+    assert_eq!(seen.borrow().last(), Some(&None));
+    assert_eq!(*shown.borrow(), None);
+}
+
+/// A curve can take the height that is left where it is, and is never lower than
+/// the others.
+#[gpui_kit::test]
+fn curve_can_fill_the_height_that_is_left(cx: &mut TestAppContext) {
+    for (room, high) in [(300., 300.), (40., 96.)] {
+        let window = open(cx, move |_, _| {
+            div()
+                .w(px(590.))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(room))
+                        .flex()
+                        .flex_col()
+                        .child(usage_curve("tall", [Some(50.); 60], None, vec![]).fill()),
+                )
+                .child(usage_curve("low", [Some(50.); 60], None, vec![]))
+        });
+        step(cx, window, |window, _| {
+            assert_eq!(window.find("tall").bounds().size.height, px(high));
+            assert_eq!(window.find("low").bounds().size.height, px(96.));
+            // Half of the way up, wherever the top is.
+            let top = window.find("tall").bounds().top();
+            assert_eq!(
+                painted(window, color::TEXT)[0].center().y,
+                top + px(high / 2.)
+            );
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn curve_marks_have_a_dot_each(cx: &mut TestAppContext) {
+    let mark = |minute, label: &str| CurveMark {
+        minute,
+        label: label.to_owned().into(),
+    };
+    let window = open(cx, move |_, _| {
+        div().w(px(590.)).child(usage_curve(
+            "cpu",
+            [Some(50.); 60],
+            None,
+            vec![
+                mark(59, "비정상 종료"),
+                mark(20, "민들레\n접속"),
+                mark(21, "도토리 접속"),
+                mark(21, "솔방울 접속"),
+                mark(60, "없는 시각"),
+            ],
+        ))
+    });
+    step(cx, window, |window, cx| {
+        assert_eq!(
+            window.find("cpu").bounds().size.height,
+            sizes::CURVE + sizes::CURVE_MARKS
+        );
+        let dots = painted(window, color::DIM);
+        let at: Vec<_> = dots.iter().map(|dot| dot.center().x).collect();
+        assert_eq!(at, vec![px(200.), px(210.), px(590.)]);
+        window.hover("cpu", cx);
+    });
+}
+
+#[gpui_kit::test]
+fn consent_is_given_by_its_own_button_once_it_was_seen(cx: &mut TestAppContext) {
+    let (agreed, agreements) = counter();
+    let window = open(cx, move |_, _| {
+        let agreed = agreed.clone();
+        button("ask", "묻기", BtnStyle::Primary).on_click(move |_, window, cx| {
+            let agreed = agreed.clone();
+            dialog("동의할까요?")
+                .body(|_, _| link("terms", "약관 읽어 보기"))
+                .consent("동의", move |_, _| agreed.set(agreed.get() + 1))
+                .open(window, cx);
+        })
+    });
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ask = |cx: &mut TestAppContext| {
+        step(cx, window, |window, cx| window.click("ask", cx));
+        step(cx, window, |window, _| {
+            assert_eq!(
+                window.find_by_label("취소").focused(),
+                Some(true),
+                "the focus starts on the harmless answer, not on the link"
+            );
+        });
+    };
+    let seen = motion::ARM + Duration::from_millis(1);
+
+    // Enter does not agree, wherever the focus is.
+    ask(cx);
+    cx.executor().advance_clock(seen);
+    step(cx, window, |window, cx| window.press("enter", cx));
+    assert_eq!(agreements.get(), 0);
+    step(cx, window, |window, cx| window.press("escape", cx));
+
+    // A click that was on its way when the dialog came.
+    ask(cx);
+    step(cx, window, |window, cx| {
+        window.click(("dialog-action", 0usize), cx)
+    });
+    assert_eq!(agreements.get(), 0);
+
+    // The second of a double click, however late.
+    cx.executor().advance_clock(seen);
+    let at = step(cx, window, |window, _| {
+        window.find(("dialog-action", 0usize)).bounds().center()
+    });
+    let mut visual = VisualTestContext::from_window(window, cx);
+    visual.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: at,
+        click_count: 2,
+        ..Default::default()
+    });
+    visual.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: at,
+        click_count: 2,
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert_eq!(agreements.get(), 0);
+
+    step(cx, window, |window, cx| {
+        window.click(("dialog-action", 0usize), cx)
+    });
+    step(cx, window, |window, _| {
+        assert!(window.try_find_by_label("동의").is_none(), "it closed");
+    });
+    assert_eq!(agreements.get(), 1);
+}
+
+#[gpui_kit::test]
+fn choice_chips_start_with_nothing_chosen_and_take_arrows_and_clicks(cx: &mut TestAppContext) {
+    let chosen = Rc::new(Cell::new(None::<usize>));
+    let window = open(cx, {
+        let chosen = chosen.clone();
+        move |_, _| {
+            let to = chosen.clone();
+            choice_chips(
+                "kinds",
+                vec![
+                    Chip::new("하나").description("첫째입니다"),
+                    Chip::new("둘").name("둘째 것"),
+                    Chip::new("셋"),
+                ],
+                chosen.get(),
+            )
+            .on_select(move |ix, _, _| to.set(Some(ix)))
+        }
+    });
+    listen(cx, window);
+    step(cx, window, |window, _| {
+        for name in ["하나", "둘째 것", "셋"] {
+            assert_eq!(window.find_by_label(name).selected(), Some(false), "{name}");
+        }
+        let tree = a11y_tree(window);
+        let first = a11y_node(&tree, "하나").unwrap().to_string();
+        assert!(first.contains("첫째입니다"), "{first}");
+    });
+
+    // Tab reaches the row although nothing is chosen, and an arrow chooses.
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, cx| {
+        assert_eq!(window.find_by_label("하나").focused(), Some(true));
+        window.press("right", cx);
+    });
+    assert_eq!(chosen.get(), Some(0));
+    step(cx, window, |window, cx| window.press("right", cx));
+    assert_eq!(chosen.get(), Some(1));
+    step(cx, window, |window, cx| {
+        window.click((ElementId::from("kinds"), "2".to_string()), cx)
+    });
+    assert_eq!(chosen.get(), Some(2));
+    step(cx, window, |window, _| {
+        assert_eq!(window.find_by_label("셋").selected(), Some(true));
+    });
+}
+
+#[gpui_kit::test]
+fn a_link_is_read_as_one_and_works_with_the_keyboard(cx: &mut TestAppContext) {
+    let (opened, opens) = counter();
+    let window = open(cx, move |_, _| {
+        let opened = opened.clone();
+        link("terms", "약관 읽어 보기").on_click(move |_, _, _| opened.set(opened.get() + 1))
+    });
+    listen(cx, window);
+    step(cx, window, |window, _| {
+        let tree = a11y_tree(window);
+        let node = a11y_node(&tree, "약관 읽어 보기").unwrap().to_string();
+        assert!(node.to_lowercase().contains("link"), "{node}");
+    });
+    assert_eq!(opens.get(), 0);
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, cx| window.press("enter", cx));
+    assert_eq!(opens.get(), 1);
+}
+
+fn key_down(cx: &mut TestAppContext, window: AnyWindowHandle, key: &'static str, is_held: bool) {
+    VisualTestContext::from_window(window, cx).simulate_event(KeyDownEvent {
+        keystroke: Keystroke::parse(key).unwrap(),
+        is_held,
+        prefer_character_input: false,
+    });
+    step(cx, window, |_, _| ());
+}
+
+fn key_up(cx: &mut TestAppContext, window: AnyWindowHandle, key: &'static str) {
+    VisualTestContext::from_window(window, cx).simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse(key).unwrap(),
+    });
+    step(cx, window, |_, _| ());
+}
+
+fn mouse(cx: &mut TestAppContext, window: AnyWindowHandle, at: Point<Pixels>, down: bool) {
+    let mut visual = VisualTestContext::from_window(window, cx);
+    if down {
+        visual.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+    } else {
+        visual.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+    }
+    step(cx, window, |_, _| ());
+}
+
+/// A page whose button asks for consent, and how often it was given.
+fn consent_page(cx: &mut TestAppContext) -> (AnyWindowHandle, Rc<Cell<usize>>) {
+    let (agreed, agreements) = counter();
+    let window = open(cx, move |_, _| {
+        let agreed = agreed.clone();
+        button("ask", "묻기", BtnStyle::Primary).on_click(move |_, window, cx| {
+            let agreed = agreed.clone();
+            dialog("동의할까요?")
+                .text("약관입니다.")
+                .consent("동의", move |_, _| agreed.set(agreed.get() + 1))
+                .open(window, cx);
+        })
+    });
+    cx.update(|cx| cx.set_reduce_motion(true));
+    (window, agreements)
+}
+
+/// Opens the dialog with the mouse and moves the focus to the consent button.
+fn to_consent(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    step(cx, window, |window, cx| window.click("ask", cx));
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, _| {
+        assert_eq!(window.find_by_label("동의").focused(), Some(true));
+    });
+}
+
+#[gpui_kit::test]
+fn a_key_held_over_the_opening_does_not_consent(cx: &mut TestAppContext) {
+    for key in ["space", "enter"] {
+        let (window, agreements) = consent_page(cx);
+        // Pressed on the page, and still down when the dialog is there.
+        key_down(cx, window, key, false);
+        to_consent(cx, window);
+        cx.executor().advance_clock(motion::ARM * 2);
+        key_down(cx, window, key, true);
+        key_up(cx, window, key);
+        assert_eq!(agreements.get(), 0, "{key}");
+
+        // Pressed on it too early, and let go late.
+        step(cx, window, |window, cx| window.press("escape", cx));
+        to_consent(cx, window);
+        key_down(cx, window, key, false);
+        cx.executor().advance_clock(motion::ARM * 2);
+        key_down(cx, window, key, true);
+        key_up(cx, window, key);
+        assert_eq!(agreements.get(), 0, "{key}");
+
+        // A press of its own, which may repeat before it ends.
+        key_down(cx, window, key, false);
+        key_down(cx, window, key, true);
+        key_up(cx, window, key);
+        assert_eq!(agreements.get(), 1, "{key}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_press_consents_only_with_the_key_that_began_it(cx: &mut TestAppContext) {
+    for (before, on) in [("space", "enter"), ("enter", "space")] {
+        let (window, agreements) = consent_page(cx);
+        key_down(cx, window, before, false);
+        to_consent(cx, window);
+        cx.executor().advance_clock(motion::ARM * 2);
+        // One key goes down on the button, the other one, down from before,
+        // comes up.
+        key_down(cx, window, on, false);
+        key_up(cx, window, before);
+        assert_eq!(agreements.get(), 0, "{before} up after {on} down");
+        // That ended the press.
+        key_up(cx, window, on);
+        assert_eq!(agreements.get(), 0, "{on} up after {before} up");
+
+        key_down(cx, window, on, false);
+        key_up(cx, window, on);
+        assert_eq!(agreements.get(), 1, "{on}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_click_consents_if_it_began_on_the_button_once_it_was_there(cx: &mut TestAppContext) {
+    let (window, agreements) = consent_page(cx);
+    step(cx, window, |window, cx| window.click("ask", cx));
+    let at = step(cx, window, |window, _| {
+        window.find(("dialog-action", 0usize)).bounds().center()
+    });
+
+    // Down too early, up late.
+    mouse(cx, window, at, true);
+    cx.executor().advance_clock(motion::ARM * 2);
+    mouse(cx, window, at, false);
+    assert_eq!(agreements.get(), 0);
+
+    // Down on the page before the dialog is there.
+    step(cx, window, |window, cx| window.press("escape", cx));
+    mouse(cx, window, at, true);
+    step(cx, window, |window, cx| {
+        dialog("동의할까요?")
+            .consent("동의", |_, _| panic!("a click from before is no consent"))
+            .open(window, cx);
+    });
+    cx.executor().advance_clock(motion::ARM * 2);
+    mouse(cx, window, at, false);
+    step(cx, window, |window, cx| window.press("escape", cx));
+
+    // Down and up on it.
+    step(cx, window, |window, cx| window.click("ask", cx));
+    cx.executor().advance_clock(motion::ARM * 2);
+    mouse(cx, window, at, true);
+    mouse(cx, window, at, false);
+    assert_eq!(agreements.get(), 1);
+}

@@ -1,0 +1,272 @@
+//! Starts the server manager.
+//!
+//! `--demo` shows the data of the mockup and touches no disk, no network and no
+//! server. `--demo empty` has no server, with `--demo overdue` a server does
+//! not end when it is told to, and in `--demo stopped` and `--demo crashed` the
+//! first server is off or gone by itself. With `--demo left` an earlier run left
+//! it running. In `--demo unsupported` its Java
+//! cannot measure the network. `--demo settings` has the settings files of the
+//! first server, and in `--demo settings-stopped` that server is off.
+//!
+//! These start on the page for adding a server: `--demo add`; `--demo
+//! installing` and `--demo failed`, where the new server is halfway or cannot
+//! be made; `--demo folder`, which has looked into a folder; and `--demo
+//! saved`, into one the app added before, where the first start is refused
+//! until the EULA is accepted.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::{
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use gpui_kit::{App, Entity, QuitMode, Window};
+use mcsm_core::{APP_ID, APP_NAME, paths::Paths};
+use mcsm_manager::{
+    AppModel, Backend, CoreBackend, Desktop, Notification, Page,
+    demo::{DEMO_FOLDER, DemoBackend},
+    explain,
+    logfile::LogFile,
+    open_main_window,
+    session::SessionStop,
+    single::{self, Instance},
+    tray::{Tray, TrayEvent},
+    win,
+};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+/// How long the servers are waited for when the session ends.
+const END_LIMIT: Duration = Duration::from_secs(120);
+/// How long what waits for the log's disk is given at the end.
+const LOG_LIMIT: Duration = Duration::from_millis(1500);
+
+struct Windows {
+    tray: Option<Rc<Tray>>,
+}
+
+impl Desktop for Windows {
+    fn quit(&self, cx: &mut App) {
+        cx.quit();
+    }
+
+    fn notify(&self, notice: Notification) {
+        let text = match notice {
+            Notification::StillRunning => {
+                "서버는 계속 켜져 있습니다. 알림 영역의 아이콘으로 다시 엽니다."
+            }
+            Notification::DownloadFailed => "받지 못한 것이 있습니다. 구동기를 열어 확인해 주세요.",
+        };
+        if let Some(tray) = &self.tray {
+            tray.notify(text);
+        }
+    }
+
+    fn set_live(&self, servers: usize) {
+        if let Some(tray) = &self.tray {
+            tray.set_live(servers);
+        }
+    }
+
+    fn has_tray(&self) -> bool {
+        self.tray.as_ref().is_some_and(|tray| tray.has_icon())
+    }
+
+    fn minimize(&self, window: &mut Window) {
+        window.minimize_window();
+    }
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let demo = (args.next().as_deref() == Some("--demo")).then(|| args.next().unwrap_or_default());
+    let (events, heard) = unbounded_channel();
+
+    // The demo has no servers to guard.
+    let _instance = if demo.is_none() {
+        let wake = events.clone();
+        match single::acquire(APP_ID, move || {
+            let _ = wake.send(TrayEvent::Open);
+        }) {
+            Ok(Instance::Second) => return,
+            Ok(Instance::First(guard)) => Some(guard),
+            Err(_) => {
+                win::message_box(
+                    APP_NAME,
+                    "구동기를 시작하지 못했습니다. PC를 다시 시작해 주세요.",
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    match demo.as_deref() {
+        Some(variant) => try_out(variant, events, heard),
+        None => real(events, heard),
+    }
+}
+
+fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedReceiver<TrayEvent>) {
+    let backend = match variant {
+        "empty" => DemoBackend::empty_mockup(),
+        "overdue" => DemoBackend::overdue_mockup(),
+        "stopped" => DemoBackend::stopped_mockup(),
+        "crashed" => DemoBackend::crashed_mockup(),
+        "left" => DemoBackend::left_mockup(),
+        "unsupported" => DemoBackend::unsupported_mockup(),
+        "settings" => DemoBackend::settings_mockup(),
+        "settings-stopped" => DemoBackend::stopped_settings_mockup(),
+        "installing" => DemoBackend::downloading_mockup(),
+        "failed" => DemoBackend::failing_mockup(),
+        "folder" => DemoBackend::folder_mockup(),
+        "saved" => DemoBackend::saved_mockup(),
+        _ => DemoBackend::mockup(),
+    };
+    let adding = matches!(
+        variant,
+        "add" | "installing" | "failed" | "folder" | "saved"
+    );
+    let folder = matches!(variant, "folder" | "saved");
+    let first = move |model: &Entity<AppModel>, cx: &mut App| {
+        if !adding {
+            return;
+        }
+        model.update(cx, |model, cx| {
+            model.open(Page::AddServer, cx);
+            if folder {
+                let form = model.add_form().clone();
+                form.update(cx, |form, cx| form.choose_folder(DEMO_FOLDER.into(), cx));
+            }
+        });
+    };
+    run(Rc::new(backend), events, heard, || {}, first);
+}
+
+fn real(events: UnboundedSender<TrayEvent>, heard: UnboundedReceiver<TrayEvent>) {
+    let failed = |error: &mcsm_core::Error| {
+        let notice = explain(error);
+        win::message_box(APP_NAME, &format!("{}\n\n{}", notice.what, notice.fix));
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    else {
+        win::message_box(
+            APP_NAME,
+            "구동기를 시작하지 못했습니다. PC를 다시 시작해 주세요.",
+        );
+        return;
+    };
+    // A few small files are read before the window opens, on this thread: what
+    // goes wrong with them needs its message box, and there is nothing to draw
+    // yet. The log says how long it took.
+    let started = Instant::now();
+    let mut log = None;
+    let backend = Paths::detect().and_then(|paths| {
+        log = log_to(&paths);
+        CoreBackend::open(&paths, runtime.handle().clone())
+    });
+    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    tracing::info!(ms, "what is kept was read");
+    // Every handler of the end calls this; together they wait once.
+    let written = move || {
+        if let Some(log) = &log {
+            log.flush_at_end(LOG_LIMIT);
+        }
+    };
+    match backend {
+        Ok(backend) => run(Rc::new(backend), events, heard, written.clone(), |_, _| {}),
+        Err(error) => failed(&error),
+    }
+    written();
+    // What still runs on tokio, such as a download, is not waited for.
+    runtime.shutdown_timeout(Duration::from_secs(2));
+}
+
+fn log_to(paths: &Paths) -> Option<Arc<LogFile>> {
+    let log = Arc::new(LogFile::new(paths.logs.clone()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log.clone())
+        .with_max_level(tracing::Level::INFO)
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).ok()?;
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "the app starts");
+    let last = log.clone();
+    // Only where it happened: the message can hold a path.
+    std::panic::set_hook(Box::new(move |panic| {
+        let at = panic.location().map(ToString::to_string);
+        tracing::error!(at, "the app broke");
+        last.flush_within(LOG_LIMIT);
+    }));
+    Some(log)
+}
+
+fn run(
+    backend: Rc<dyn Backend>,
+    events: UnboundedSender<TrayEvent>,
+    mut heard: UnboundedReceiver<TrayEvent>,
+    // Writes the rest of the log, before the process may be gone.
+    written: impl Fn() + Clone + 'static,
+    // What to do once the window is there.
+    first: impl FnOnce(&Entity<AppModel>, &mut App) + 'static,
+) {
+    let app = gpui_kit::application()
+        .with_assets(mcsm_ui::assets())
+        .with_quit_mode(QuitMode::Explicit);
+    app.run(move |cx| {
+        mcsm_ui::init(cx);
+        cx.set_reduce_motion(!win::animations_enabled());
+
+        let session = SessionStop::new(backend.clone(), END_LIMIT).then(written.clone());
+        let session = Rc::new(session);
+        // Without its hidden window the end of a Windows session is only heard by
+        // GPUI's observer below, which then waits on this thread.
+        let tray = Tray::new(events, session.clone());
+        let tray = tray.ok().map(Rc::new);
+        if let Some(tray) = &tray
+            && tray.show().is_err()
+        {
+            tracing::warn!("cannot show the icon in the notification area");
+        }
+        let desktop = Rc::new(Windows { tray: tray.clone() });
+        let model = AppModel::launch(backend.clone(), desktop, cx);
+        open_main_window(&model, cx);
+        first(&model, cx);
+
+        let of = model.clone();
+        cx.spawn(async move |cx| {
+            while let Some(event) = heard.recv().await {
+                cx.update(|cx| {
+                    if event == TrayEvent::SettingsChanged {
+                        cx.set_reduce_motion(!win::animations_enabled());
+                        return;
+                    }
+                    of.update(cx, |model, cx| match event {
+                        TrayEvent::Open => model.show_window(cx),
+                        TrayEvent::Quit => model.quit_from_tray(cx),
+                        TrayEvent::SessionEnding => model.session_ending(cx),
+                        TrayEvent::SessionCancelled => model.session_cancelled(cx),
+                        TrayEvent::SettingsChanged => {}
+                    });
+                });
+            }
+        })
+        .detach();
+
+        cx.on_app_quit(move |cx| {
+            // Also run by GPUI when the session ends, which then ends the
+            // process: it waits for the stop that began, and starts no other.
+            // The app ends otherwise only when no server runs.
+            session.before_exit(!model.read(cx).live().is_empty());
+            if let Some(tray) = &tray {
+                tray.remove();
+            }
+            written();
+            async {}
+        })
+        .detach();
+    });
+}

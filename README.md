@@ -1,0 +1,153 @@
+# oli server manager
+
+친구들과 하는 마인크래프트 서버를 내 PC에서 쉽게 열고 관리하는 Windows 앱입니다. 서버 파일과 Java를 받아 주고, 켜고 끄고, 콘솔과 성능을 보고, 설정을 고칩니다.
+
+화면과 이 글에서는 이 앱을 "구동기"라고도 부릅니다.
+
+> **NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.**
+>
+> 공식 마인크래프트 제품이 아닙니다. Mojang이나 Microsoft의 승인을 받지 않았고 두 회사와 관련이 없습니다.
+
+## 지금 되는 것
+
+다섯 단계로 만들고 있고, 지금은 1단계입니다. 버전은 0.1.0입니다.
+
+| 단계 | 내용 | 상태 |
+|---|---|---|
+| 1 | 서버 설치, 실행, 콘솔, 성능, 파일, 설정 | 만들었고 실제 서버로 확인함 |
+| 2 | 백업과 예약 | 아직 없음 |
+| 3 | 모드, 플러그인, 리소스팩 찾아서 넣기 | 아직 없음 |
+| 4 | 집 밖에서 접속 | 아직 없음 |
+| 5 | 친구가 쓰는 런처(oli launcher) | 아직 없음 |
+
+실제 서버로 확인한 결과와 확인하지 못한 것은 [docs/verification/stage-1.md](docs/verification/stage-1.md)에 적습니다.
+
+1단계에 들어 있는 것:
+
+- **서버 만들기:** Vanilla, Paper, Purpur, Spigot, Fabric, Quilt, Forge, NeoForge, Arclight. 맞는 Java도 함께 받습니다. Spigot은 PC에서 직접 만들기 때문에 처음에는 오래 걸립니다.
+- **있는 서버 폴더 추가:** 폴더를 옮기지 않고 그 자리에서 씁니다.
+- **현황:** 켜기, 끄기, 다시 시작, 콘솔과 명령어, 접속자, 같은 공유기 안에서 쓰는 접속 주소.
+- **성능:** 서버가 쓰는 CPU, 메모리, 네트워크의 최근 1시간과 서버 폴더 크기.
+- **파일:** 서버 폴더를 보고 고칩니다. 지운 파일은 휴지통으로 가고, 휴지통을 쓸 수 없는 드라이브에서는 완전히 지울지 먼저 묻습니다.
+- **설정:** `server.properties`와 서버 종류마다 있는 설정 파일. 모드와 플러그인이 만든 설정 파일은 파일 화면에서 엽니다.
+
+아직 안 되는 것 중 미리 알아 둘 것:
+
+- **백업이 없습니다.** 중요한 월드는 서버를 끄고 서버 폴더를 직접 복사해 두세요.
+- 공유기 포트를 열어 주지 않습니다. 앱이 보여주는 주소는 같은 공유기 안에서만 됩니다.
+- 서버가 비정상 종료돼도 저절로 다시 켜지 않습니다.
+- 설치 파일과 자동 업데이트가 없습니다. 아래 방법으로 직접 빌드합니다.
+
+## 필요한 것
+
+- Windows 10이나 11, 64비트
+- 인터넷: 서버와 Java를 받을 때
+- 서버에 줄 메모리와 디스크 공간. 서버 종류와 모드에 따라 다릅니다.
+
+Java는 따로 설치하지 않아도 됩니다. 앱이 받아서 앱 폴더에 두고, PC에 설치된 Java는 바꾸지 않습니다.
+
+빌드할 때는 두 가지가 더 필요합니다.
+
+- [Rust](https://rustup.rs): `rustup`으로 설치합니다. 맞는 버전은 `rust-toolchain.toml`에 적혀 있어 저절로 받습니다.
+- [Visual Studio Build Tools](https://visualstudio.microsoft.com/ko/downloads/): 설치할 때 "C++를 사용한 데스크톱 개발"을 고릅니다. Windows SDK가 함께 들어갑니다.
+
+## 빌드하고 켜기
+
+저장소 폴더에서 터미널을 열고 입력합니다. 처음에는 오래 걸립니다.
+
+```
+cargo build --release
+```
+
+다 되면 이 파일을 켭니다.
+
+```
+target\release\mcsm-manager.exe
+```
+
+이 파일 하나에 글꼴과 아이콘이 모두 들어 있어 다른 폴더로 옮겨도 됩니다. 다른 PC에서 `VCRUNTIME140.dll`이 없다고 나오면 그 PC에 [Visual C++ 재배포 가능 패키지(x64)](https://learn.microsoft.com/ko-kr/cpp/windows/latest-supported-vc-redist)를 설치하세요.
+
+구동기는 하나만 켜집니다. 켜져 있을 때 다시 켜면 먼저 켠 창이 앞으로 나옵니다.
+
+### 구경만 하기
+
+```
+target\release\mcsm-manager.exe --demo
+```
+
+꾸며 낸 서버로 화면만 보여줍니다. 디스크와 인터넷을 쓰지 않고 진짜 서버도 켜지 않습니다. `--demo empty`는 서버가 없는 처음 화면, `--demo add`는 서버 추가 화면입니다.
+
+## Minecraft EULA
+
+서버를 켜려면 [Minecraft EULA](https://aka.ms/MinecraftEULA)에 동의해야 합니다. 동의는 서버를 여는 사람이 직접 합니다. 앱은 서버를 만들 때마다 묻고, 동의 버튼을 직접 눌렀을 때만 그 서버의 `eula.txt`에 `eula=true`를 적습니다. 추가한 폴더에 이미 동의가 적혀 있으면 다시 묻지 않습니다.
+
+## 저장하는 곳
+
+| 무엇 | 어디 |
+|---|---|
+| 서버 | `%USERPROFILE%\MinecraftServers\<서버 이름>`. 구동기 설정에서 바꿀 수 있고, 서버마다 다른 폴더를 고를 수도 있습니다 |
+| 서버의 이름, 메모리, Java 선택 | 서버 폴더의 `server.json` |
+| 서버의 기록 | 서버 폴더의 `logs` |
+| 앱 설정과 서버 목록 | `%LOCALAPPDATA%\mc-server-manager\state` |
+| 앱의 기록 | `%LOCALAPPDATA%\mc-server-manager\logs`. 오늘 것은 `app.log`이고 지난 기록은 14개까지 남깁니다 |
+| 받은 Java | `%LOCALAPPDATA%\mc-server-manager\java` |
+| [라이선스 보기]로 연 글 | `%LOCALAPPDATA%\mc-server-manager\THIRD-PARTY-NOTICES.txt` |
+| 버전 목록과 임시 파일 | `%LOCALAPPDATA%\mc-server-manager`의 `cache`, `tmp`, `agent`, `buildtools` |
+
+`%USERPROFILE%`과 `%LOCALAPPDATA%`는 탐색기 주소 칸에 그대로 넣으면 열립니다. Windows 사용자 이름에 한글이나 띄어쓰기가 있으면 Spigot을 만들거나 네트워크를 잴 때 `%ProgramData%\mc-server-manager`도 쓸 수 있습니다.
+
+### 지우면 남는 것
+
+- **서버를 "목록에서 빼기":** 폴더는 그대로 남습니다. "있는 폴더 추가"로 다시 넣을 수 있습니다.
+- **서버를 "휴지통으로 보내기":** 월드까지 폴더가 통째로 휴지통에 갑니다.
+- **앱 파일(`mcsm-manager.exe`) 지우기:** 앱만 없어집니다. 서버와 위 폴더는 모두 남습니다.
+- **앱을 깨끗이 지우기:** 서버를 모두 끄고 앱을 끝낸 뒤 앱 파일, `%LOCALAPPDATA%\mc-server-manager`, 있으면 `%ProgramData%\mc-server-manager`를 지웁니다. 서버 폴더는 필요 없을 때만 지우세요.
+
+## 인터넷으로 묻는 것
+
+앱을 켤 때와 켜 있는 동안 1시간마다 아홉 종류의 버전 목록을 새로 받습니다. 서버 파일과 Java는 서버를 만들거나 켤 때 필요하면 받습니다.
+
+| 누구에게 | 무엇을 |
+|---|---|
+| Mojang (`piston-meta.mojang.com`, `piston-data.mojang.com`, `launcher.mojang.com`) | 버전 목록, Vanilla 서버, Java, 옛 Vanilla 서버의 보안 설정 파일 |
+| Adoptium (`api.adoptium.net`, `github.com`) | Java |
+| PaperMC (`fill.papermc.io`, `fill-data.papermc.io`) | Paper |
+| Purpur (`api.purpurmc.org`) | Purpur |
+| SpigotMC (`hub.spigotmc.org`) | Spigot을 만드는 BuildTools |
+| Fabric (`meta.fabricmc.net`, `maven.fabricmc.net`) | Fabric |
+| Quilt (`meta.quiltmc.org`, `maven.quiltmc.org`) | Quilt |
+| Forge (`files.minecraftforge.net`, `maven.minecraftforge.net`) | Forge |
+| NeoForge (`maven.neoforged.net`) | NeoForge |
+| GitHub (`api.github.com`, `github.com`) | Arclight |
+
+- 요청에는 앱 이름과 버전(`mc-server-manager/0.1.0`)만 적습니다. 다른 인터넷 요청처럼 받는 쪽은 내 IP 주소를 볼 수 있습니다.
+- 사용 기록을 모아 보내는 기능은 없습니다.
+- Fabric, Quilt, Forge, NeoForge의 설치 프로그램과 BuildTools, 그리고 켜진 서버는 각자 만든 곳의 프로그램입니다. 필요한 파일을 스스로 더 받거나 다른 곳에 연결할 수 있습니다.
+- Spigot을 만들 때 BuildTools는 `%USERPROFILE%\.m2`에 라이브러리를 약 170MB 받아 두고, `%USERPROFILE%\.config\jgit\config`에 설정 몇 줄을 적습니다. 앱은 이 둘을 지우지 않습니다. Maven이나 JGit을 쓰는 다른 프로그램이 없으면 지워도 됩니다. Spigot을 다시 만들면 또 생깁니다.
+- 받은 파일은 제공하는 곳이 알려준 해시와 비교하고, 다르면 버립니다. BuildTools는 해시가 공개되지 않아 비교하지 못합니다. 만들어진 Spigot의 해시가 다르거나 비교할 값이 없으면 알려줍니다.
+
+## 앱에 넣은 것과 라이선스
+
+| 넣은 것 | 라이선스 | 라이선스 파일 |
+|---|---|---|
+| Pretendard 글꼴 | SIL Open Font License 1.1 | [Pretendard-LICENSE.txt](crates/ui/assets/fonts/Pretendard-LICENSE.txt) |
+| D2Coding 글꼴 | SIL Open Font License 1.1 | [D2Coding-LICENSE.txt](crates/ui/assets/fonts/D2Coding-LICENSE.txt) |
+| Lucide 아이콘. `gpui-kit-assets` 1.1.0에 든 것 | ISC, 일부는 MIT(Feather에서 온 아이콘) | [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) |
+| 창 버튼 아이콘 4개 (`crates/ui/assets/icons`) | 이 앱의 것 | |
+| 네트워크를 재는 Java 도구 `net-agent.jar` | 이 앱의 것. 소스는 [crates/core/agent](crates/core/agent). 다른 라이브러리는 들어 있지 않습니다 | |
+| 화면을 그리는 `gpui-kit` 1.1.0 | Apache License 2.0 | [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) |
+| 그 밖의 Rust 라이브러리와 Rust 표준 라이브러리 | 저마다 다름 | [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) |
+
+`THIRD-PARTY-NOTICES.txt`에는 앱에 들어간 글꼴, 아이콘, 라이브러리의 이름과 라이선스 글이 모두 있습니다. 앱 파일 안에도 들어 있어 앱 파일만 옮겨도 함께 갑니다. 구동기 설정의 [라이선스 보기]를 누르면 열립니다.
+
+라이브러리, 글꼴, 아이콘, Rust 버전을 바꾸면 Python 3으로 `python tools/third_party_notices.py`를 실행해 다시 만듭니다. 인터넷은 쓰지 않습니다. 라이브러리가 바뀌었는데 다시 만들지 않으면 테스트가 실패합니다. 라이선스 파일이 들어 있지 않은 라이브러리에는 그 라이브러리가 적어 둔 라이선스의 표준 글을 넣었습니다.
+
+앱 자체의 라이선스는 아직 정하지 않았습니다.
+
+마인크래프트 서버와 Java, 위의 서버 프로그램은 앱에 들어 있지 않습니다. 각 제공처에서 받고, 각자의 조건을 따릅니다.
+
+## 더 읽을 것
+
+- [설계](docs/superpowers/specs/2026-12-26-mc-server-manager-design.md): 전체 계획과 1단계의 자세한 내용
+- [디자인 기준](DESIGN.md)
+- [런처 로그인 승인 신청 기록](docs/mojang-api-application.md)

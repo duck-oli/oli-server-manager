@@ -1,0 +1,47 @@
+//! Colors, fonts and controls of `DESIGN.md`, on top of `gpui-kit`.
+//!
+//! Screens use the names in [`tokens`] and the controls below; they never
+//! write a color, a text size or a corner radius themselves.
+
+use gpui_kit::App;
+
+pub mod bar;
+pub mod controls;
+pub mod curve;
+pub mod fields;
+pub mod fonts;
+pub mod icons;
+pub mod overlay;
+pub mod rail;
+pub mod ring;
+pub mod theme;
+pub mod title_bar;
+pub mod tokens;
+pub mod usage_curve;
+
+pub use bar::{progress_bar, split_bar};
+pub use controls::{
+    Badge, BtnStyle, Chip, Dot, SliderState, TabItem, breadcrumb, button, card, choice_chips, face,
+    icon_button, keyboard_scroll, link, nav_item, nav_menu, radio_rows, segmented, slider,
+    status_dot, switch, tabs, with_scrollbar,
+};
+pub use controls::{focus_mark, keyed_focus, tip};
+pub use curve::{BLEND_MINUTES, FULL_AT, WARN_AT};
+pub use fields::{InputState, Surface, number_input, select, text_input};
+pub use icons::{IconName, assets, icon};
+pub use overlay::{Dialog, ToastId, close_toast, dialog, popover, toast};
+pub use rail::server_tile;
+pub use ring::{RingArc, RingState, progress_ring, ring_arc};
+pub use title_bar::{
+    WindowButtons, WindowState, title_bar, title_bar_in, title_bar_with_actions, window_options,
+};
+pub use usage_curve::{CurveMark, Scale, usage_curve};
+
+/// Starts `gpui-kit` with the app's colors and fonts. Call it once, before
+/// the first window.
+pub fn init(cx: &mut App) {
+    gpui_kit::init(cx);
+    fonts::load(cx);
+    theme::apply(cx);
+    overlay::init(cx);
+}

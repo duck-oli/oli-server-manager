@@ -1,0 +1,464 @@
+//! The overview of a server: the curve of the last hour, the console with its
+//! command line, who is on the server, and what to open after a crash.
+//!
+//! The page only reads [`AppModel`] and asks its backend.
+
+use std::path::PathBuf;
+
+use gpui_kit::{
+    AnyElement, Context, Entity, IntoElement, ParentElement as _, Render, SharedString,
+    Styled as _, Window, component::input::InputEvent, div, prelude::FluentBuilder as _,
+};
+use mcsm_core::{
+    metrics::{MarkKind, Overview, Usage},
+    run::RunState,
+};
+use mcsm_ui::{
+    BtnStyle, CurveMark, Dot, FULL_AT, IconName, InputState, WARN_AT, button, card, icon_button,
+    segmented, status_dot,
+    tokens::{StyledText as _, color, size, text},
+    usage_curve,
+};
+
+use crate::{
+    app::{AppModel, Page, ServerView},
+    open::Place,
+    pages::memory,
+    shell::line,
+};
+
+mod command;
+mod console;
+mod plain;
+mod players;
+
+pub use crate::lan::lan_address;
+
+use command::{Command, Typing};
+use console::Log;
+use plain::plain;
+use players::Roster;
+
+pub const TITLE: &str = "현황";
+
+/// Minutes of the curve, the last one is now.
+const MINUTES: usize = 60;
+const LAST: usize = MINUTES - 1;
+/// Stands where nothing was measured: no zero.
+const NOTHING: &str = "—";
+/// Stands where the value of a server that does not run would be.
+const OFF: &str = "꺼짐";
+
+/// What the curve is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Metric {
+    Cpu,
+    Memory,
+}
+
+impl Metric {
+    fn name(self) -> &'static str {
+        match self {
+            Metric::Cpu => "CPU",
+            Metric::Memory => "메모리",
+        }
+    }
+
+    /// A value in words.
+    fn say(self, usage: Usage) -> String {
+        match self {
+            Metric::Cpu => format!("{:.0}%", usage.cpu),
+            Metric::Memory => format!("{:.1} GB", gigabytes(usage.memory_mb)),
+        }
+    }
+
+    /// Above which height the curve warns.
+    fn limit(self) -> f32 {
+        match self {
+            Metric::Cpu => WARN_AT,
+            Metric::Memory => FULL_AT,
+        }
+    }
+
+    /// The height on the curve, in percent. `given` is the memory of the server in
+    /// MB.
+    fn height(self, usage: Usage, given: u32) -> f32 {
+        match self {
+            Metric::Cpu => usage.cpu,
+            Metric::Memory => memory::height(usage.memory_mb, given),
+        }
+    }
+}
+
+fn gigabytes(mb: u32) -> f32 {
+    mb as f32 / 1024.
+}
+
+fn ago(minute: usize) -> String {
+    format!("{}분 전", LAST - minute)
+}
+
+pub struct OverviewPage {
+    model: Entity<AppModel>,
+    /// The server the page shows.
+    server: Option<String>,
+    metric: Metric,
+    /// The minute pointed at on the curve.
+    minute: Option<usize>,
+    log: Log,
+    command: Command,
+    roster: Roster,
+}
+
+impl OverviewPage {
+    pub fn new(model: Entity<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe_in(&model, window, |page, _, window, cx| {
+            page.sync(window, cx);
+            cx.notify();
+        })
+        .detach();
+        let mut page = OverviewPage {
+            server: None,
+            metric: Metric::Cpu,
+            minute: None,
+            log: Log::new(cx),
+            command: Command::new(window, cx),
+            roster: Roster::new(cx),
+            model,
+        };
+        page.sync(window, cx);
+        page
+    }
+
+    /// Takes over what became of the chosen server.
+    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        let id = model.selected().map(|item| item.id.clone());
+        let shown = model.page() == Page::Overview;
+        let other = id != self.server;
+        if other {
+            self.server = id;
+            self.log.clear();
+            self.roster.clear();
+            self.command = Command::new(window, cx);
+            if let Some(id) = &self.server {
+                self.model.update(cx, |model, _| model.stop_recall(id));
+            }
+        }
+        // The curve is new when it is seen again, and nothing points at it.
+        if other || !shown {
+            self.minute = None;
+        }
+        let model = self.model.read(cx);
+        let Some((item, view)) = model.selected().and_then(|item| Some((item, item.view()?)))
+        else {
+            return;
+        };
+        let typing = Typing::of(&view.state, model.busy_starting(&item.id));
+        let kept = model.command_line(&item.id);
+        let kept = kept.map(|kept| (kept.text().to_string(), kept.revision()));
+        self.log.sync(&view.console);
+        self.command.set_typing(typing, window, cx);
+        self.command.take_over(kept, window, cx);
+    }
+
+    fn on_input(
+        &mut self,
+        input: &Entity<InputState>,
+        event: &InputEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::PressEnter { .. } => self.submit(cx),
+            InputEvent::Change => {
+                let text = input.read(cx).value().to_string();
+                if let Some(id) = &self.server {
+                    self.model
+                        .update(cx, |model, cx| model.type_command(id, text, cx));
+                }
+            }
+            InputEvent::Focus | InputEvent::Blur => cx.notify(),
+        }
+    }
+
+    /// What can be opened after a server ended by itself.
+    fn crash_banner(&self, id: &str, code: Option<i32>, report: Option<PathBuf>) -> AnyElement {
+        let open = |place: Place| {
+            let (model, id) = (self.model.clone(), id.to_string());
+            move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| {
+                let place = place.clone();
+                model.update(cx, |model, cx| model.open_place(&id, place, cx));
+            }
+        };
+        let code = code.map_or_else(String::new, |code| format!(" (종료 코드 {code})"));
+        card()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(size::CONTROL_GAP)
+            .px(size::CURVE_CARD_PAD_X)
+            .py(size::CURVE_CARD_PAD_TOP)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(size::CHIP_GAP)
+                    .child(status_dot(Dot::Fail))
+                    .child(
+                        div()
+                            .text(text::HEADING)
+                            .child(line("crash-title", "서버가 갑자기 꺼졌습니다")),
+                    ),
+            )
+            .child(div().text_color(color::DIM).child(line(
+                "crash-fix",
+                format!("마지막 기록을 확인하고 문제를 고친 뒤 [켜기]를 누르세요.{code}"),
+            )))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(size::ACTIONS_GAP)
+                    .child(
+                        button("crash-logs", "기록 폴더 열기", BtnStyle::Secondary)
+                            .icon(IconName::FolderOpen)
+                            .on_click(open(Place::Logs)),
+                    )
+                    .when_some(report, |this, report| {
+                        this.child(
+                            button("crash-report", "오류 보고서 열기", BtnStyle::Secondary)
+                                .icon(IconName::FileText)
+                                .on_click(open(Place::CrashReport(report))),
+                        )
+                        .child(
+                            button("crash-folder", "보고서 폴더 열기", BtnStyle::Secondary)
+                                .icon(IconName::Folder)
+                                .on_click(open(Place::CrashReports)),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// The value now, or that of the minute pointed at, and the curve.
+    fn curve_card(
+        &self,
+        id: &str,
+        view: &Reading,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let metric = self.metric;
+        let given = view.memory_mb;
+        let live = !view.state.is_off();
+        let now = match view.overview.usage {
+            _ if !live => OFF.to_string(),
+            Some(usage) => metric.say(usage),
+            None => NOTHING.to_string(),
+        };
+        let history = view.overview.history;
+        let past = history.map(|usage| usage.map(|usage| metric.say(usage)));
+        let pointed = self.minute.filter(|minute| *minute < LAST);
+        let (value, note) = match pointed {
+            Some(minute) => (
+                past[minute].clone().unwrap_or_else(|| NOTHING.to_string()),
+                ago(minute),
+            ),
+            None => (now.clone(), "최근 1시간".to_string()),
+        };
+
+        let values = history.map(|usage| usage.map(|usage| metric.height(usage, given)));
+        let highest = history
+            .iter()
+            .flatten()
+            .max_by(|a, b| {
+                let height = |usage: &Usage| metric.height(*usage, given);
+                height(a).total_cmp(&height(b))
+            })
+            .map_or_else(
+                || "기록 없음".to_string(),
+                |usage| format!("최고 {}", metric.say(*usage)),
+            );
+        let name = format!("{} 최근 1시간, 지금 {now}, {highest}", metric.name());
+        let say = move |minute: usize| -> SharedString {
+            if minute >= LAST {
+                return format!("지금, {now}").into();
+            }
+            let value = past[minute].as_deref().unwrap_or("값 없음");
+            format!("{}, {value}", ago(minute)).into()
+        };
+        let marks: Vec<CurveMark> = view
+            .overview
+            .marks
+            .iter()
+            .filter_map(|mark| {
+                let minute = LAST.checked_sub(mark.minutes_ago as usize)?;
+                let label = match &mark.kind {
+                    MarkKind::Joined(name) => format!("{} 접속", plain(name)),
+                    MarkKind::Crashed => "비정상 종료".to_string(),
+                };
+                Some(CurveMark {
+                    minute,
+                    label: label.into(),
+                })
+            })
+            .collect();
+        // The row for them is there also while there are none, so that nothing
+        // moves when the first one comes.
+        let bare = marks.is_empty();
+
+        let page = cx.entity().downgrade();
+        let curve = usage_curve(
+            SharedString::from(format!("usage-{id}")),
+            values,
+            Some(metric.limit()),
+            marks,
+        )
+        .hovered(self.minute)
+        .walk(name, say)
+        .on_hover(move |minute, _, cx| {
+            let _ = page.update(cx, |page, cx| {
+                page.minute = minute;
+                cx.notify();
+            });
+        });
+        let choice = segmented(
+            "metric",
+            &[Metric::Cpu.name(), Metric::Memory.name()],
+            usize::from(metric == Metric::Memory),
+        )
+        .name("그래프")
+        .on_select({
+            let page = cx.entity().downgrade();
+            move |ix, _, cx| {
+                let _ = page.update(cx, |page, cx| {
+                    page.metric = if ix == 0 { Metric::Cpu } else { Metric::Memory };
+                    cx.notify();
+                });
+            }
+        });
+        card()
+            .flex_none()
+            .px(size::CURVE_CARD_PAD_X)
+            .pt(size::CURVE_CARD_PAD_TOP)
+            .pb(size::CURVE_CARD_PAD_BOTTOM)
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .mb(size::CURVE_HEAD_BELOW)
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(size::READOUT_GAP)
+                            .child(
+                                div()
+                                    .text(text::NUMBER)
+                                    .tabular()
+                                    .child(line("readout", value)),
+                            )
+                            .child(
+                                div()
+                                    .text(text::CAPTION)
+                                    .text_color(color::DIM)
+                                    .child(line("readout-note", note)),
+                            ),
+                    )
+                    .child(choice),
+            )
+            .child(curve)
+            .when(bare, |this| this.child(div().h(size::CURVE_MARKS)))
+    }
+}
+
+/// What the page needs of the chosen server, copied out of the model.
+struct Reading {
+    state: RunState,
+    overview: Overview,
+    memory_mb: u32,
+}
+
+impl Reading {
+    fn of(view: &ServerView) -> Reading {
+        Reading {
+            state: view.state.clone(),
+            overview: view.overview.clone(),
+            memory_mb: view.config.memory_mb,
+        }
+    }
+}
+
+impl Render for OverviewPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = self.model.read(cx).current().map(Reading::of);
+        let (Some(id), Some(view)) = (self.server.clone(), view) else {
+            return div().into_any_element();
+        };
+        let banner = match &view.state {
+            RunState::Crashed { code, report } => {
+                Some(self.crash_banner(&id, *code, report.clone()))
+            }
+            _ => None,
+        };
+        // Where there is little height, the lines that say why it ended have
+        // it; the curve is on the performance page.
+        let crowded = banner.is_some() && window.viewport_size().height < size::SHORT_BELOW;
+        let curve = if crowded {
+            // One that is not there cannot say that it was left.
+            self.minute = None;
+            None
+        } else {
+            Some(self.curve_card(&id, &view, cx))
+        };
+        let log = self.log.view(self.model.clone(), id.clone(), window, cx);
+        let command = self.command_line(window, cx);
+        let players = self
+            .roster
+            .view(&view.state, &view.overview.players, window);
+        let logs = {
+            let model = self.model.clone();
+            let id = id.clone();
+            icon_button("open-logs", IconName::FolderOpen, "기록 폴더 열기")
+                .small()
+                .on_click(move |_, _, cx| {
+                    model.update(cx, |model, cx| model.open_place(&id, Place::Logs, cx));
+                })
+        };
+        div()
+            .size_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(size::CARD_GAP)
+            .children(banner)
+            .children(curve)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .gap(size::CARD_GAP)
+                    .child(
+                        card()
+                            .flex_1()
+                            .relative()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(log)
+                            .child(command)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(size::CONSOLE_BUTTON_INSET)
+                                    .right(size::CONSOLE_BUTTON_INSET)
+                                    .child(logs),
+                            ),
+                    )
+                    .child(players),
+            )
+            .into_any_element()
+    }
+}

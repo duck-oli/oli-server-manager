@@ -1,0 +1,881 @@
+//! The window: title bar, server rail, menu, the head of a page, the list of
+//! downloads and the questions. The pages themselves are in [`crate::pages`].
+
+use std::{
+    rc::Rc,
+    time::{Duration, SystemTime},
+};
+
+use gpui_kit::{
+    AnyElement, App, Context, Div, ElementId, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Render, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window,
+    base::Selectable as _,
+    component::{WindowExt as _, dialog::DialogId},
+    div,
+    prelude::FluentBuilder as _,
+};
+use mcsm_core::{APP_NAME, model::ServerKind, run::RunState};
+use mcsm_ui::{
+    BtnStyle, Dot, IconName, WindowButtons, button, card, dialog, icon_button, nav_item, nav_menu,
+    server_tile, status_dot,
+    title_bar::TitleActions,
+    title_bar_with_actions,
+    tokens::{StyledText as _, color, radius, size, text},
+};
+
+use crate::{
+    address::CopyAddress,
+    app::{AppModel, Content, Page, Question, ServerItem},
+    downloads,
+    eula::eula_dialog,
+    pages::{Pages, settings, subject},
+    win,
+};
+
+/// The pages of the menu, in order.
+const MENU: [(Page, IconName); 4] = [
+    (Page::Overview, IconName::LayoutDashboard),
+    (Page::Performance, IconName::Activity),
+    (Page::Files, IconName::Folder),
+    (Page::Settings, IconName::SlidersHorizontal),
+];
+
+/// How often the time a server has been running is written anew.
+const TICK: Duration = Duration::from_secs(30);
+
+pub struct Shell {
+    model: Entity<AppModel>,
+    pages: Pages,
+    downloads_open: bool,
+    downloads_focus: FocusHandle,
+    /// What had the focus before the list of downloads opened.
+    before_downloads: Option<FocusHandle>,
+    /// The number of the question whose dialog is open.
+    asked: Option<(u64, DialogId)>,
+    /// The number of the last question about leaving that a page was given.
+    asked_to_leave: Option<u64>,
+    _tick: Task<()>,
+}
+
+/// A line of text that assistive technology and tests can read.
+pub(crate) fn line(id: impl Into<ElementId>, text: impl Into<SharedString>) -> impl IntoElement {
+    let text: SharedString = text.into();
+    div()
+        .id(id)
+        .test_support()
+        .role(Role::Label)
+        .aria_label(text.clone())
+        .child(text)
+}
+
+pub(crate) fn kind_name(kind: ServerKind) -> &'static str {
+    match kind {
+        ServerKind::Vanilla => "Vanilla",
+        ServerKind::Fabric => "Fabric",
+        ServerKind::Forge => "Forge",
+        ServerKind::NeoForge => "NeoForge",
+        ServerKind::Quilt => "Quilt",
+        ServerKind::Paper => "Paper",
+        ServerKind::Spigot => "Spigot",
+        ServerKind::Purpur => "Purpur",
+        ServerKind::Arclight => "Arclight",
+    }
+}
+
+/// How long ago `since` was, as "3시간 12분째".
+fn lasting(since: SystemTime) -> String {
+    let minutes = SystemTime::now()
+        .duration_since(since)
+        .unwrap_or_default()
+        .as_secs()
+        / 60;
+    let (days, hours, minutes) = (minutes / (24 * 60), (minutes / 60) % 24, minutes % 60);
+    match (days, hours, minutes) {
+        (0, 0, 0) => "방금".to_string(),
+        (0, 0, minutes) => format!("{minutes}분째"),
+        (0, hours, minutes) => format!("{hours}시간 {minutes}분째"),
+        (days, hours, _) => format!("{days}일 {hours}시간째"),
+    }
+}
+
+/// A word for a state, which the color of its dot goes with.
+fn state_word(state: Option<&RunState>) -> (&'static str, Dot) {
+    match state {
+        None => ("열 수 없음", Dot::Fail),
+        Some(RunState::Stopped) => ("꺼짐", Dot::Off),
+        Some(RunState::Starting { .. }) => ("켜는 중", Dot::Wait),
+        Some(RunState::Running { .. }) => ("켜짐", Dot::Run),
+        Some(RunState::Stopping { .. }) => ("끄는 중", Dot::Wait),
+        Some(RunState::Crashed { .. }) => ("비정상 종료", Dot::Fail),
+        Some(RunState::Left { .. }) => ("구동기 밖에서 켜져 있음", Dot::Wait),
+        Some(RunState::Unknown) => ("확인하는 중", Dot::Wait),
+    }
+}
+
+const LEFT_NOTE: &str = "지난번에 켠 서버라 구동기가 명령을 보낼 수 없어 여기서는 저장하고 끌 수 없습니다. \
+     게임에서 stop 명령어로 끄거나, 강제로 끄세요.";
+
+impl Shell {
+    pub fn new(model: Entity<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe_window_activation(window, |shell, window, cx| {
+            if window.is_window_active() {
+                shell
+                    .model
+                    .update(cx, |model, cx| model.window_returned(cx));
+            }
+        })
+        .detach();
+        cx.observe_in(&model, window, |shell, _, window, cx| {
+            shell.ask(window, cx);
+            shell.ask_to_leave(window, cx);
+            cx.notify();
+        })
+        .detach();
+        // A question can wait from before the window.
+        cx.defer_in(window, |shell, window, cx| shell.ask(window, cx));
+        let tick = cx.spawn(async move |shell, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                if shell.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        });
+        Shell {
+            pages: Pages::new(&model, window, cx),
+            model,
+            downloads_open: false,
+            downloads_focus: cx.focus_handle(),
+            before_downloads: None,
+            asked: None,
+            asked_to_leave: None,
+            _tick: tick,
+        }
+    }
+
+    pub(crate) fn downloads_focus(&self) -> FocusHandle {
+        self.downloads_focus.clone()
+    }
+
+    pub(crate) fn downloads_open(&self) -> bool {
+        self.downloads_open
+    }
+
+    pub(crate) fn model(&self) -> &Entity<AppModel> {
+        &self.model
+    }
+
+    pub(crate) fn toggle_downloads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.downloads_open {
+            self.close_downloads(window, cx);
+            return;
+        }
+        self.downloads_open = true;
+        self.before_downloads = window.focused(cx);
+        self.downloads_focus.focus(window, cx);
+        self.model
+            .update(cx, |model, cx| model.downloads_opened(cx));
+        cx.notify();
+    }
+
+    pub(crate) fn close_downloads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.downloads_open) {
+            return;
+        }
+        if let Some(before) = self.before_downloads.take() {
+            before.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Has the page in front ask about its text that is not saved, when
+    /// something is about to take the user away from it.
+    fn ask_to_leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        let (asked, page) = (model.leaving(), model.page());
+        if std::mem::replace(&mut self.asked_to_leave, asked) == asked {
+            return;
+        }
+        let Some(asked) = asked else {
+            return;
+        };
+        let model = self.model.clone();
+        let left = move |go: bool, window: &mut Window, cx: &mut gpui_kit::App| {
+            model.update(cx, |model, cx| model.answer_leave(asked, go, window, cx));
+        };
+        self.pages.ask_to_leave(page, Box::new(left), window, cx);
+    }
+
+    /// Shows the dialog of the model's first question, and takes back one
+    /// whose question is over.
+    fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let question = self.model.read(cx).question();
+        let question = question.map(|(number, question)| (number, question.clone()));
+        if self.asked.as_ref().map(|(number, _)| *number) == question.as_ref().map(|q| q.0) {
+            return;
+        }
+        if let Some((_, id)) = self.asked.take() {
+            window.close_dialog_by_id(id, cx);
+        }
+        let Some((number, question)) = question else {
+            return;
+        };
+        // One dialog of consent at a time: this one waits until the page's is
+        // gone, which the model is told.
+        if matches!(question, Question::Eula { .. }) && window.has_active_dialog(cx) {
+            return;
+        }
+        let id = self.open_dialog(number, question, window, cx);
+        self.asked = Some((number, id));
+    }
+
+    fn open_dialog(
+        &self,
+        number: u64,
+        question: Question,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DialogId {
+        let shell = cx.entity().downgrade();
+        let answer = {
+            let model = self.model.clone();
+            move |yes: bool, cx: &mut gpui_kit::App| {
+                // The dialog closes itself.
+                let _ = shell.update(cx, |shell, _| {
+                    if shell.asked.as_ref().is_some_and(|(of, _)| *of == number) {
+                        shell.asked = None;
+                    }
+                });
+                model.update(cx, |model, cx| model.answer(number, yes, cx));
+            }
+        };
+        let model = self.model.read(cx);
+        let names = |ids: &mut dyn Iterator<Item = &str>| {
+            let names: Vec<_> = ids.map(|id| format!("'{}'", model.name_of(id))).collect();
+            let particle = names.last().map_or("", subject);
+            names.join(", ") + particle
+        };
+        let (title, lines, cancel, yes) = match &question {
+            Question::Overdue(servers) => {
+                let title = match &servers[..] {
+                    [one] => format!("{} 계속 기다릴까요?", model.quoted(&one.id)),
+                    many => format!("서버 {}개를 계속 기다릴까요?", many.len()),
+                };
+                let names = names(&mut servers.iter().map(|stuck| stuck.id.as_str()));
+                let mut lines = vec![
+                    format!("{names} 꺼지지 않고 있습니다."),
+                    "강제로 끄면 저장 안 된 내용이 사라지고 월드가 손상될 수 있습니다.".to_string(),
+                ];
+                for stuck in servers {
+                    let Some(notice) = &stuck.failed else {
+                        continue;
+                    };
+                    let name = model.quoted(&stuck.id);
+                    lines.push(format!("{name} 강제로 끄지 못했습니다. {}", notice.what));
+                    lines.push(notice.fix.clone());
+                }
+                (
+                    title,
+                    lines,
+                    "계속 기다리기",
+                    Some(("강제로 끄기", BtnStyle::Secondary)),
+                )
+            }
+            Question::LowMemory { notices, .. } => (
+                "메모리가 부족한데 그래도 켤까요?".to_string(),
+                notices
+                    .iter()
+                    .flat_map(|n| [n.what.clone(), n.fix.clone()])
+                    .collect(),
+                "취소",
+                Some(("그래도 켜기", BtnStyle::Primary)),
+            ),
+            Question::CancelDownloads => (
+                "받는 중인 파일을 취소하고 끝낼까요?".to_string(),
+                vec![
+                    "지금 받는 것은 취소합니다.".to_string(),
+                    "새로 만들던 서버는 지웁니다. 지우지 못한 파일은 다음에 켤 때 다시 지워 봅니다."
+                        .to_string(),
+                ],
+                "계속 받기",
+                Some(("취소하고 끝내기", BtnStyle::Secondary)),
+            ),
+            Question::Orphans(orphans) => {
+                let names = names(&mut orphans.iter().map(|o| o.server_id.as_str()));
+                (
+                    "남아 있는 서버를 강제로 끌까요?".to_string(),
+                    vec![
+                        format!("지난번에 켠 {names} 아직 켜져 있습니다."),
+                        "그대로 두면 구동기에서 다룰 수 없습니다. 강제로 끄면 저장하지 못한 \
+                         내용이 사라지고 월드가 손상될 수 있습니다."
+                            .to_string(),
+                    ],
+                    "그대로 두기",
+                    Some(("강제로 끄기", BtnStyle::Secondary)),
+                )
+            }
+            Question::Minimized => (
+                "서버는 계속 켜져 있습니다".to_string(),
+                vec!["창을 작게 내렸습니다. 작업 표시줄에서 다시 열 수 있습니다.".to_string()],
+                "닫기",
+                None,
+            ),
+            Question::Failed { title, notices } => (
+                title.clone(),
+                notices
+                    .iter()
+                    .flat_map(|n| [n.what.clone(), n.fix.clone()])
+                    .collect(),
+                "닫기",
+                None,
+            ),
+            // With the dialog of its own, whose yes only a press gives.
+            Question::Eula { .. } => {
+                let refused = answer.clone();
+                return eula_dialog()
+                    .on_cancel(move |_, cx| refused(false, cx))
+                    .consent("동의하고 켜기", move |_, cx| answer(true, cx))
+                    .open(window, cx);
+            }
+        };
+
+        let mut asking = dialog(title)
+            .body(move |_, _| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(size::DIALOG_GAP)
+                    .text_color(color::DIM)
+                    .children(
+                        lines
+                            .iter()
+                            .enumerate()
+                            .map(|(ix, text)| line(("question", ix), text.clone())),
+                    )
+            })
+            .cancel_label(cancel)
+            .on_cancel({
+                let answer = answer.clone();
+                move |_, cx| answer(false, cx)
+            });
+        if let Some((label, style)) = yes {
+            asking = asking.action(label, style, move |_, cx| {
+                answer(true, cx);
+                true
+            });
+        }
+        asking.open(window, cx)
+    }
+
+    fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let model = self.model.read(cx);
+        let page = model.page();
+        let selected = model.selected().map(|item| item.id.clone());
+        let watching = model.watching().map(|job| job.id);
+        let tiles: Vec<AnyElement> = model
+            .servers()
+            .iter()
+            .enumerate()
+            .map(|(ix, item)| {
+                let state = model.status(item);
+                let (word, dot) = state_word(state.as_ref());
+                let color = item
+                    .view()
+                    .map_or(ix, |view| usize::from(view.config.color));
+                let chosen = page.of_a_server() && selected.as_deref() == Some(&item.id);
+                let (model, id) = (self.model.clone(), item.id.clone());
+                server_tile(
+                    SharedString::from(format!("server-{}", item.id)),
+                    letter(item),
+                    color::SERVER_TILES[color % color::SERVER_TILES.len()],
+                    dot,
+                    chosen,
+                    format!("{}, {word}", item.name),
+                )
+                .image(item.icon.clone())
+                .on_click(move |_, _, cx| {
+                    model.update(cx, |model, cx| model.select(&id, cx));
+                })
+                .into_any_element()
+            })
+            .collect();
+        // The servers that are being made come after those that are listed,
+        // which is where they will be.
+        let made: Vec<AnyElement> = model
+            .making()
+            .enumerate()
+            .map(|(ix, job)| {
+                let color = (model.servers().len() + ix) % color::SERVER_TILES.len();
+                let doing = if model.add_form().read(cx).adds_folder(job.id) {
+                    "추가하는 중"
+                } else {
+                    "만드는 중"
+                };
+                let chosen = model.watching().is_some_and(|other| other.id == job.id);
+                let (model, id) = (self.model.clone(), job.id);
+                server_tile(
+                    SharedString::from(format!("job-{id}")),
+                    job.title.chars().take(1).collect::<String>(),
+                    color::SERVER_TILES[color],
+                    Dot::Wait,
+                    chosen,
+                    format!("{}, {doing}", job.title),
+                )
+                .on_click(move |_, _, cx| {
+                    model.update(cx, |model, cx| model.watch_job(id, cx));
+                })
+                .into_any_element()
+            })
+            .collect();
+
+        let to_add = self.model.clone();
+        let to_settings = self.model.clone();
+        // A list that scrolls cuts at its edges, and the dot of a tile and the
+        // mark of the focus reach past the tile: the list gets that much room
+        // and gives it back to the rail.
+        let spill = size::SERVER_DOT_PAST + size::SERVER_DOT_RING;
+        div()
+            .w(size::RAIL)
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(size::RAIL_GAP)
+            .pt(size::RAIL_PAD_TOP)
+            .pb(size::RAIL_PAD_BOTTOM)
+            .child(
+                div()
+                    .id("servers")
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap(size::RAIL_GAP)
+                    .py(spill)
+                    .my(-spill)
+                    .overflow_y_scroll()
+                    .children(tiles)
+                    .children(made),
+            )
+            .child(
+                icon_button("add-server", IconName::Plus, "서버 추가")
+                    .large()
+                    .selected(page == Page::AddServer && watching.is_none())
+                    .on_click(move |_, _, cx| {
+                        to_add.update(cx, |model, cx| model.open(Page::AddServer, cx));
+                    }),
+            )
+            .child(div().flex_1())
+            .child(downloads::button(self, cx))
+            .child(
+                icon_button("app-settings", IconName::Settings, "구동기 설정")
+                    .large()
+                    .selected(page == Page::AppSettings)
+                    .on_click(move |_, _, cx| {
+                        to_settings.update(cx, |model, cx| model.open(Page::AppSettings, cx));
+                    }),
+            )
+    }
+
+    /// The menu of the chosen server, if there is one to have a menu.
+    fn menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let model = self.model.read(cx);
+        let page = model.page();
+        let folded = model.folded();
+        if !page.of_a_server() {
+            return None;
+        }
+        let item = model.selected().filter(|item| item.unread().is_none())?;
+        let config = &item.view()?.config;
+        let kind = format!("{} {}", kind_name(config.kind), config.game);
+        let name = item.name.clone();
+
+        let fold = self.model.clone();
+        let head = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .min_h(size::NAV_HEAD)
+            .mb(size::NAV_HEAD_BELOW)
+            .map(|this| {
+                if folded {
+                    this.justify_center()
+                } else {
+                    this.justify_between()
+                        .pl(size::NAV_HEAD_PAD_LEFT)
+                        .pr(size::NAV_HEAD_PAD_RIGHT)
+                }
+            })
+            .when(!folded, |this| {
+                this.child(
+                    div()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .child(div().text(text::SERVER_NAME).truncate().child(name.clone()))
+                        .child(
+                            div()
+                                .text(text::CAPTION)
+                                .text_color(color::DIM)
+                                .truncate()
+                                .child(kind),
+                        ),
+                )
+            })
+            .child(
+                icon_button(
+                    "fold",
+                    IconName::PanelLeft,
+                    if folded {
+                        "메뉴 펼치기"
+                    } else {
+                        "메뉴 접기"
+                    },
+                )
+                .small()
+                .on_click(move |_, _, cx| {
+                    fold.update(cx, |model, cx| model.toggle_fold(cx));
+                }),
+            );
+
+        let items = MENU.into_iter().enumerate().map(|(ix, (to, icon))| {
+            let model = self.model.clone();
+            nav_item(
+                ("nav", ix),
+                icon,
+                Pages::title(to),
+                page == to,
+                None,
+                folded,
+            )
+            .on_click(move |_, _, cx| {
+                model.update(cx, |model, cx| model.open(to, cx));
+            })
+        });
+        Some(
+            nav_menu("menu", folded)
+                .name(format!("{name} 메뉴"))
+                .child(head)
+                .children(items)
+                .into_any_element(),
+        )
+    }
+
+    /// The title of a page with, for a server, its state and buttons.
+    fn header(&self, title: SharedString, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let model = self.model.read(cx);
+        let server = model
+            .page()
+            .of_a_server()
+            .then(|| model.selected())
+            .flatten()
+            .and_then(|item| Some((item.id.clone(), model.status(item)?)));
+        let starting = server
+            .as_ref()
+            .is_some_and(|(id, _)| model.busy_starting(id));
+        // One that cannot be read can only be stopped.
+        let unread = model.selected().is_some_and(|item| item.unread().is_some());
+
+        let chip = server.as_ref().map(|(_, state)| {
+            let (word, dot) = state_word(Some(state));
+            let text: SharedString = match state {
+                RunState::Running { since } => format!("{word}, {}", lasting(*since)).into(),
+                RunState::Stopping { .. } => format!("{word}, 월드 저장하고 있습니다").into(),
+                _ => word.into(),
+            };
+            div()
+                .h(size::CHIP)
+                .min_w_0()
+                .px(size::CHIP_PAD)
+                .flex()
+                .items_center()
+                .gap(size::CHIP_GAP)
+                .rounded(radius::CONTROL)
+                .bg(color::CARD)
+                .whitespace_nowrap()
+                .child(status_dot(dot))
+                .child(div().min_w_0().truncate().child(line("state", text)))
+        });
+
+        let actions = server.map(|(id, state)| {
+            let copy = CopyAddress {
+                model: self.model.clone(),
+                server: id.clone().into(),
+            };
+            let (restart, power) = (self.model.clone(), self.model.clone());
+            let (restart_id, power_id) = (id.clone(), id);
+            let idle = state.is_off() || state == RunState::Unknown;
+            let stopping = matches!(state, RunState::Stopping { .. });
+            let running = matches!(state, RunState::Running { .. });
+            let power_button = if idle {
+                button("power", "켜기", BtnStyle::Primary)
+                    .icon(IconName::Power)
+                    .disabled(state == RunState::Unknown)
+                    .on_click(move |_, _, cx| {
+                        power.update(cx, |model, cx| model.start(&power_id, false, cx));
+                    })
+            } else if matches!(state, RunState::Left { .. }) {
+                // There is no way to tell it to stop: the question comes back.
+                button("power", "강제로 끄기", BtnStyle::Secondary)
+                    .icon(IconName::Power)
+                    .on_click(move |_, _, cx| {
+                        power.update(cx, |model, cx| model.ask_left(&power_id, cx));
+                    })
+            } else {
+                button("power", "끄기", BtnStyle::Secondary)
+                    .icon(IconName::Power)
+                    .disabled(stopping)
+                    .on_click(move |_, _, cx| {
+                        power.update(cx, |model, cx| model.stop(&power_id, cx));
+                    })
+            };
+            div()
+                .flex()
+                .flex_none()
+                .gap(size::ACTIONS_GAP)
+                .when(!unread, |this| {
+                    this.child(copy).child(
+                        button("restart", "다시 시작", BtnStyle::Secondary)
+                            .icon(IconName::RotateCw)
+                            .disabled(!running || starting)
+                            .on_click(move |_, _, cx| {
+                                restart.update(cx, |model, cx| model.restart(&restart_id, cx));
+                            }),
+                    )
+                })
+                .child(power_button)
+        });
+
+        div()
+            .flex()
+            .flex_none()
+            .justify_between()
+            .items_center()
+            .gap(size::HEADER_GAP)
+            .mb(size::HEADER_BELOW)
+            .child(
+                div()
+                    .flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap(size::TITLE_GAP)
+                    .child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text(text::TITLE)
+                            .child(title),
+                    )
+                    .children(chip),
+            )
+            .children(actions)
+    }
+
+    /// Below the header of each page of a server that was left running: why it cannot
+    /// be stopped as others are.
+    fn left_note(&self, cx: &App) -> Option<Div> {
+        let model = self.model.read(cx);
+        let state = model.selected().and_then(|item| model.status(item));
+        let left = matches!(state, Some(RunState::Left { .. })) && model.page().of_a_server();
+        left.then(|| {
+            div()
+                .flex_none()
+                .mb(size::HEADER_BELOW)
+                .text(text::CAPTION)
+                .text_color(color::DIM)
+                .child(line("left-note", LEFT_NOTE))
+        })
+    }
+
+    fn main(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let model = self.model.read(cx);
+        let page = model.page();
+        let loaded = model.loaded();
+        let item = model.selected();
+        let broken = item.filter(|_| page.of_a_server()).and_then(|item| {
+            let why = match &item.content {
+                Content::Broken(notice) => Some(notice),
+                Content::Server(_) => item.unread(),
+            };
+            why.map(|why| (item.id.clone(), item.name.clone(), why.clone()))
+        });
+        let going = item
+            .filter(|item| page.of_a_server() && model.removing(&item.id))
+            .map(|item| item.name.clone());
+        let none = loaded && model.servers().is_empty() && page.of_a_server();
+        let nothing_yet = !loaded && page.of_a_server();
+
+        let main = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(color::MAIN)
+            .pt(size::PAGE_PAD_TOP)
+            .px(size::PAGE_PAD_X)
+            .pb(size::PAGE_PAD_BOTTOM);
+
+        if nothing_yet {
+            return main;
+        }
+        if none {
+            let to_add = self.model.clone();
+            return main.items_center().justify_center().child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(size::DIALOG_PAD)
+                    .child(
+                        div()
+                            .text(text::SERVER_NAME)
+                            .child(line("empty", "아직 서버가 없습니다")),
+                    )
+                    .child(
+                        button("empty-add", "서버 추가", BtnStyle::Primary)
+                            .icon(IconName::Plus)
+                            .on_click(move |_, _, cx| {
+                                to_add.update(cx, |model, cx| model.open(Page::AddServer, cx));
+                            }),
+                    ),
+            );
+        }
+        if let Some(name) = going {
+            return main.child(self.header(name.into(), cx)).child(
+                card().p(size::DIALOG_PAD).child(line(
+                    "removing",
+                    "서버를 삭제하고 있습니다. 끝날 때까지 기다리세요",
+                )),
+            );
+        }
+        if let Some((id, name, notice)) = broken {
+            let shell = cx.entity().downgrade();
+            let ask_first: settings::AskFirst = Rc::new(move |left, window, cx| {
+                let _ = shell.update(cx, |shell, cx| {
+                    let page = shell.model.read(cx).page();
+                    shell.pages.ask_to_leave(page, left, window, cx);
+                });
+            });
+            let model = &self.model;
+            let buttons = settings::broken_buttons(model, &id, &name, &notice, &ask_first, cx);
+            return main
+                .child(self.header(name.into(), cx))
+                .children(self.left_note(cx))
+                .child(
+                    card()
+                        .p(size::DIALOG_PAD)
+                        .flex()
+                        .flex_col()
+                        .gap(size::DIALOG_GAP)
+                        .child(line("broken-what", notice.what))
+                        .child(
+                            div()
+                                .text_color(color::DIM)
+                                .child(line("broken-fix", notice.fix)),
+                        )
+                        .child(buttons),
+                );
+        }
+        // A server that is being made heads its own page.
+        let title = match model.watching() {
+            Some(job) => job.title.clone().into(),
+            None => SharedString::from(Pages::title(page)),
+        };
+        main.child(self.header(title, cx))
+            .children(self.left_note(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(self.pages.view(page)),
+            )
+    }
+
+    /// While the servers stop before the app ends, nothing else is offered.
+    fn quitting(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let model = self.model.read(cx);
+        let live = model.live().len();
+        let (title, note): (String, &str) = if live > 0 {
+            (
+                format!("서버 {live}개를 저장하고 끄는 중"),
+                "다 꺼지면 구동기가 끝납니다.",
+            )
+        } else {
+            let what = if model.held_by_downloads() {
+                "받던 파일을 정리하는 중"
+            } else {
+                "설정을 저장하는 중"
+            };
+            (what.to_string(), "곧 구동기가 끝납니다.")
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(size::DIALOG_GAP)
+            .bg(color::MAIN)
+            .child(div().text(text::TITLE).child(line("quitting", title)))
+            .child(
+                div()
+                    .text_color(color::DIM)
+                    .child(line("quitting-note", note)),
+            )
+    }
+}
+
+/// The letter on the tile of a server: the first of its name.
+fn letter(item: &ServerItem) -> String {
+    item.name.chars().take(1).collect()
+}
+
+impl Render for Shell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let quitting = self.model.read(cx).quitting();
+        let model = self.model.clone();
+        let actions = TitleActions {
+            close: std::rc::Rc::new(move |window, cx| {
+                model.update(cx, |model, cx| model.close_requested(window, cx));
+            }),
+            restore: Some(std::rc::Rc::new(|_, _| win::restore_window())),
+        };
+        let bar = title_bar_with_actions(APP_NAME.into(), WindowButtons::All, window, actions);
+        let body = if quitting {
+            self.quitting(cx).into_any_element()
+        } else {
+            let rail = self.rail(cx);
+            let menu = self.menu(cx);
+            let main = self.main(cx);
+            div()
+                .size_full()
+                .flex()
+                .child(rail)
+                .children(menu)
+                .child(main)
+                .into_any_element()
+        };
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(color::RAIL)
+            .text(text::BODY)
+            .text_color(color::TEXT)
+            .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                if shell.downloads_open && event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    shell.close_downloads(window, cx);
+                }
+            }))
+            .child(bar)
+            .child(div().flex_1().min_h_0().child(body))
+            .when(self.downloads_open && !quitting, |this| {
+                this.children(downloads::list(self, window, cx))
+            })
+    }
+}

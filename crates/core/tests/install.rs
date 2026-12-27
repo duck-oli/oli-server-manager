@@ -1,0 +1,1887 @@
+//! Installing servers, with a provider and a publisher made up here. In place of
+//! Java runs `examples/fake_tool.rs`: no installer and no server is ever started.
+
+use std::io::{Cursor, Write};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use mcsm_core::catalog::Catalog;
+use mcsm_core::http::{Artifact, Fetch, Hash, Http};
+use mcsm_core::install::{
+    InstallRequest, InstallWarning, Log4jFix, Progress, Step, build_dir, clean_leftovers,
+    detect_launch, install_with, log4j_fix,
+};
+use mcsm_core::java::JavaStore;
+use mcsm_core::jobs::{JobState, JobView, Jobs, Ring, overall};
+use mcsm_core::model::{JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind};
+use mcsm_core::paths::Paths;
+use mcsm_core::provider::{
+    Build, Channel, GameVersion, InstallPlan, LaunchDetect, Method, Provider,
+};
+use mcsm_core::store::{Listed, Store};
+use mcsm_core::{CoreCtx, Error, Result};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+const GAME: &str = "26.4.1";
+
+/// The built `fake_tool`. It is built here, because `cargo test --test install`
+/// builds no examples.
+fn fake_tool() -> &'static Path {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        let exe = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake_tool.exe");
+        let made = Command::new(Path::new(env!("CARGO")).with_file_name("rustc.exe"))
+            .args(["--edition", "2024", "-o"])
+            .arg(&exe)
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fake_tool.rs"))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        exe
+    })
+}
+
+fn sha256(body: &[u8]) -> Hash {
+    Hash::Sha256(
+        Sha256::digest(body)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
+/// A publisher that cannot be reached, so that no test asks Mojang for the
+/// server it would list the settings with.
+struct Unreachable;
+
+#[async_trait]
+impl Provider for Unreachable {
+    async fn versions(&self, _: &dyn Fetch) -> Result<Vec<GameVersion>> {
+        Err(Error::Offline)
+    }
+
+    async fn builds(&self, _: &dyn Fetch, _: &str) -> Result<Vec<Build>> {
+        Err(Error::Offline)
+    }
+
+    async fn plan(&self, _: &dyn Fetch, _: &str, _: &str) -> Result<InstallPlan> {
+        Err(Error::Offline)
+    }
+}
+
+/// Offers one build, with the plan it was given.
+#[derive(Clone)]
+struct Fake {
+    plan: InstallPlan,
+    builds: Vec<Build>,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl Provider for Fake {
+    async fn versions(&self, _: &dyn Fetch) -> Result<Vec<GameVersion>> {
+        unreachable!("installing asks for no versions")
+    }
+
+    async fn builds(&self, _: &dyn Fetch, _: &str) -> Result<Vec<Build>> {
+        Ok(self.builds.clone())
+    }
+
+    async fn plan(&self, _: &dyn Fetch, _: &str, build: &str) -> Result<InstallPlan> {
+        self.asked.lock().unwrap().push(build.to_string());
+        Ok(self.plan.clone())
+    }
+}
+
+fn build(id: &str, channel: Channel) -> Build {
+    Build {
+        id: id.to_string(),
+        channel,
+        recommended: false,
+    }
+}
+
+struct World {
+    server: MockServer,
+    ctx: CoreCtx,
+    paths: Paths,
+    dir: TempDir,
+}
+
+impl World {
+    async fn new() -> World {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let server = MockServer::start().await;
+        let http = Arc::new(
+            Http::new(&paths)
+                .unwrap()
+                .with_retry_delays([Duration::ZERO; 3]),
+        );
+        let java = JavaStore::new(&paths).with_sources(
+            &format!("{}/all.json", server.uri()),
+            &format!("{}/adoptium", server.uri()),
+        );
+        let ctx = CoreCtx {
+            paths: paths.clone(),
+            store: Arc::new(Store::open(&paths).unwrap()),
+            java: Arc::new(java),
+            catalog: Catalog::open(&paths, http.clone()),
+            jobs: Arc::new(Jobs::new().with_providers(|_, _| Box::new(Unreachable))),
+            http,
+        };
+        let world = World {
+            server,
+            ctx,
+            paths,
+            dir,
+        };
+        world.java("mojang-25-jre");
+        world
+    }
+
+    /// Puts the fake tool where an installed Java would be.
+    fn java(&self, folder: &str) {
+        let exe = self.paths.java.join(folder).join("bin").join("java.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::copy(fake_tool(), exe).unwrap();
+    }
+
+    async fn serve(&self, at: &str, response: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(response)
+            .mount(&self.server)
+            .await;
+    }
+
+    /// A provider whose file has this name and content.
+    async fn provider(&self, name: &str, body: &[u8], how: Method) -> Fake {
+        let at = format!("/{}/{name}", self.requests().await);
+        // Served under a path of its own, so that one world can have several.
+        let at = format!("{at}-{}", hex_of(body));
+        self.serve(
+            &at,
+            ResponseTemplate::new(200).set_body_bytes(body.to_vec()),
+        )
+        .await;
+        Fake {
+            plan: InstallPlan {
+                java_major: 25,
+                artifact: Artifact {
+                    url: format!("{}{at}", self.server.uri()),
+                    file_name: name.to_string(),
+                    hash: Some(sha256(body)),
+                    size: Some(body.len() as u64),
+                },
+                method: how,
+            },
+            builds: vec![build("7", Channel::Stable)],
+            asked: Arc::default(),
+        }
+    }
+
+    async fn jar(&self) -> Fake {
+        self.provider("server.jar", b"a server", Method::RunJar)
+            .await
+    }
+
+    /// An installer that is told these orders and leaves `run.jar`.
+    async fn installer(&self, orders: &[&str]) -> Fake {
+        let args = ["write=run.jar:made"]
+            .iter()
+            .chain(orders)
+            .map(|order| order.to_string())
+            .collect();
+        let how = Method::Installer {
+            args,
+            launch: LaunchDetect::Jar("run.jar".to_string()),
+        };
+        self.provider("setup.jar", b"", how).await
+    }
+
+    /// BuildTools that does what the lines of `orders` say.
+    async fn build_tools(&self, orders: &str, sha256: Option<String>) -> Fake {
+        let how = Method::BuildTools {
+            rev: GAME.to_string(),
+            sha256,
+        };
+        let mut fake = self
+            .provider("BuildTools.jar", orders.as_bytes(), how)
+            .await;
+        fake.plan.artifact.hash = None;
+        self.java("adoptium-25-jdk");
+        fake
+    }
+
+    async fn requests(&self) -> usize {
+        self.server.received_requests().await.unwrap().len()
+    }
+
+    async fn install(&self, p: &Fake, req: InstallRequest) -> (Result<Server>, Vec<Progress>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let result = install_with(&self.ctx, p, req, tx, CancellationToken::new()).await;
+        (result, all(rx))
+    }
+
+    /// Fails unless an install that did not succeed left nothing in `parent`.
+    fn assert_nothing_in(&self, parent: &Path) {
+        assert_eq!(names(parent), [""; 0]);
+        assert!(self.installing().is_empty());
+        assert_eq!(self.ctx.store.servers(), []);
+    }
+
+    /// The folders the state file says are being installed to.
+    fn installing(&self) -> Vec<serde_json::Value> {
+        match std::fs::read(self.paths.state.join("installing.json")) {
+            Ok(body) => serde_json::from_slice(&body).unwrap(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn outside(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+}
+
+fn hex_of(body: &[u8]) -> String {
+    match sha256(body) {
+        Hash::Sha256(hex) => hex[..8].to_string(),
+        _ => unreachable!(),
+    }
+}
+
+fn request(name: &str) -> InstallRequest {
+    InstallRequest {
+        name: name.to_string(),
+        kind: ServerKind::Paper,
+        loader: None,
+        game: GAME.to_string(),
+        build: None,
+        memory_mb: 2048,
+        java: JavaChoice::Auto,
+        parent_dir: None,
+        eula_accepted: true,
+    }
+}
+
+fn all(mut rx: mpsc::UnboundedReceiver<Progress>) -> Vec<Progress> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+fn warnings(progress: &[Progress]) -> Vec<InstallWarning> {
+    progress
+        .iter()
+        .filter_map(|p| match p {
+            Progress::Warning(warning) => Some(*warning),
+            _ => None,
+        })
+        .collect()
+}
+
+fn logs(progress: &[Progress]) -> Vec<&str> {
+    progress
+        .iter()
+        .filter_map(|p| match p {
+            Progress::Log(line) => Some(line.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What lies in a folder, sorted. Nothing if there is no such folder.
+fn names(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+async fn until(mut done: impl FnMut() -> bool) {
+    for _ in 0..4000 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("waited in vain");
+}
+
+/// Whether some process keeps the file open for itself.
+fn is_held(path: &Path) -> bool {
+    let open = std::fs::OpenOptions::new()
+        .write(true)
+        .share_mode(0)
+        .open(path);
+    open.is_err()
+}
+
+fn junction(link: &Path, to: &Path) {
+    let made = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([link, to])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+}
+
+#[test]
+fn log4j_fix_by_version() {
+    // the object id in each URL is also the file's SHA-1
+    let sha = |g| match log4j_fix(ServerKind::Vanilla, g) {
+        Some(Log4jFix::ConfigFile { artifact }) => {
+            let Some(Hash::Sha1(sha)) = &artifact.hash else {
+                panic!("{artifact:?}")
+            };
+            assert_eq!(
+                artifact.url,
+                format!(
+                    "https://launcher.mojang.com/v1/objects/{sha}/{}",
+                    artifact.file_name
+                )
+            );
+            artifact.hash
+        }
+        _ => None,
+    };
+    let old = Some(Hash::Sha1(
+        "4bb89a97a66f350bc9f73b3ca8509632682aea2e".into(),
+    ));
+    let new = Some(Hash::Sha1(
+        "02937d122c86ce73319ef9975b58896fc1b491d1".into(),
+    ));
+    for g in ["1.7", "1.7.10", "1.8.9", "1.11.2", "1.9-pre4", "13w36a"] {
+        assert_eq!(sha(g), old, "{g}");
+    }
+    for g in ["1.12", "1.12.2", "1.16.5", "1.14.2 Pre-Release 4", "20w14a"] {
+        assert_eq!(sha(g), new, "{g}");
+    }
+    for g in ["1.17", "1.17.1", "1.18", "1.18-rc1", "21w40a"] {
+        let fix = log4j_fix(ServerKind::Vanilla, g);
+        assert!(matches!(fix, Some(Log4jFix::Flag)), "{g}");
+    }
+    for g in [
+        "1.6.4", "1.18.1", "1.20.1", "26.4.1", "22w11a", "13w24a", "11w47a", "12w50a",
+    ] {
+        assert!(log4j_fix(ServerKind::Vanilla, g).is_none(), "{g}");
+    }
+    assert!(log4j_fix(ServerKind::Paper, "1.12.2").is_none());
+}
+
+fn folder(files: &[(&str, &str)]) -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in files {
+        std::fs::write(dir.path().join(name), text).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn forge_like_launch_reads_run_bat() {
+    let expected = LaunchSpec::ArgFiles {
+        files: vec![
+            "user_jvm_args.txt".into(),
+            "libraries/net/neoforged/neoforge/26.4.1.5-beta/win_args.txt".into(),
+        ],
+    };
+    // real last command of NeoForge 26.4.1.5-beta's run.bat
+    let last = "java @user_jvm_args.txt @libraries/net/neoforged/neoforge/26.4.1.5-beta/win_args.txt %*\r\npause\r\n";
+    for start in [
+        "@echo off\r\n",
+        // Newer Forge checks the Java first.
+        "REM java @old.txt\r\njava -jar forge-shim.jar --onlyCheckJava || exit /b 1\r\n",
+    ] {
+        let dir = folder(&[("run.bat", &format!("{start}{last}"))]);
+        let launch = detect_launch(dir.path(), &LaunchDetect::ForgeLike).unwrap();
+        assert_eq!(launch, expected);
+    }
+}
+
+#[test]
+fn old_forge_uses_its_jar() {
+    let dir = folder(&[
+        ("forge-1.12.2-14.23.5.2864-installer.jar", ""),
+        ("forge-1.12.2-14.23.5.2864.jar", ""),
+        ("minecraft_server.1.12.2.jar", ""),
+    ]);
+    let launch = detect_launch(dir.path(), &LaunchDetect::ForgeLike).unwrap();
+    assert_eq!(
+        launch,
+        LaunchSpec::Jar {
+            file: "forge-1.12.2-14.23.5.2864.jar".into()
+        }
+    );
+}
+
+#[test]
+fn a_launch_stays_in_the_folder() {
+    for path in [
+        "../win_args.txt",
+        "libraries/../../win_args.txt",
+        "C:/win_args.txt",
+        "/win_args.txt",
+        r"\\pc\share\win_args.txt",
+        "con",
+    ] {
+        let dir = folder(&[
+            ("run.bat", &format!("java @user_jvm_args.txt @{path} %*")),
+            ("forge-1.jar", ""),
+        ]);
+        let result = detect_launch(dir.path(), &LaunchDetect::ForgeLike);
+        assert!(result.is_err(), "{path}: {result:?}");
+    }
+    // Nor can a link lead out.
+    let outside = folder(&[("win_args.txt", "")]);
+    let dir = folder(&[("run.bat", "java @linked/win_args.txt %*")]);
+    junction(&dir.path().join("linked"), outside.path());
+    assert!(detect_launch(dir.path(), &LaunchDetect::ForgeLike).is_err());
+
+    let out = format!(
+        "../{}/win_args.txt",
+        outside.path().file_name().unwrap().to_string_lossy()
+    );
+    assert!(detect_launch(dir.path(), &LaunchDetect::Jar(out)).is_err());
+}
+
+#[test]
+fn nothing_to_start_is_an_error() {
+    let dir = folder(&[("forge-1-installer.jar", "")]);
+    for how in [
+        LaunchDetect::ForgeLike,
+        LaunchDetect::Jar("missing.jar".to_string()),
+    ] {
+        let result = detect_launch(dir.path(), &how);
+        assert!(matches!(result, Err(Error::NothingToStart)), "{result:?}");
+    }
+}
+
+#[test]
+fn build_dir_avoids_non_ascii_and_spaces() {
+    let pd = Path::new("C:/ProgramData");
+    let dir = |local: &str| build_dir(Path::new(local), pd, "26.4.1");
+    assert_eq!(
+        dir("C:/Users/u/AppData/Local"),
+        Path::new("C:/Users/u/AppData/Local/mc-server-manager/buildtools/26.4.1")
+    );
+    for local in [
+        "C:/Users/홍길동/AppData/Local",
+        "C:/Users/a b/AppData/Local",
+    ] {
+        assert_eq!(
+            dir(local),
+            Path::new("C:/ProgramData/mc-server-manager/buildtools/26.4.1")
+        );
+    }
+}
+
+#[tokio::test]
+async fn eula_must_be_accepted() {
+    let world = World::new().await;
+    let fake = world.jar().await;
+    let mut req = request("a");
+    req.eula_accepted = false;
+
+    let (result, _) = world.install(&fake, req).await;
+
+    assert!(matches!(result, Err(Error::EulaNotAccepted)), "{result:?}");
+    assert_eq!(world.requests().await, 0);
+    assert!(fake.asked.lock().unwrap().is_empty());
+    assert!(!world.paths.servers.exists());
+    world.assert_nothing_in(&world.paths.servers);
+}
+
+#[tokio::test]
+async fn eula_file_written_when_accepted() {
+    let world = World::new().await;
+    let (result, _) = world.install(&world.jar().await, request("a")).await;
+    let text = std::fs::read_to_string(result.unwrap().dir.join("eula.txt")).unwrap();
+    assert!(text.lines().any(|line| line == "eula=true"), "{text}");
+}
+
+#[tokio::test]
+async fn run_jar_server_is_complete() {
+    let world = World::new().await;
+    let (result, progress) = world
+        .install(&world.jar().await, request("우리 서버?"))
+        .await;
+
+    let server = result.unwrap();
+    assert_eq!(server.dir.file_name().unwrap(), "우리 서버_");
+    assert_eq!(
+        names(&server.dir),
+        ["eula.txt", "server.jar", "server.json", "server.properties"]
+    );
+    assert_eq!(
+        std::fs::read(server.dir.join("server.jar")).unwrap(),
+        b"a server"
+    );
+    assert_eq!(names(&world.paths.servers), ["우리 서버_"]);
+    assert!(world.installing().is_empty());
+    let config = &server.config;
+    assert_eq!((config.schema, config.name.as_str()), (1, "우리 서버?"));
+    assert_eq!((config.game.as_str(), config.build.as_str()), (GAME, "7"));
+    assert_eq!((config.java_major, config.memory_mb), (25, 2048));
+    assert_eq!(
+        config.launch,
+        LaunchSpec::Jar {
+            file: "server.jar".into()
+        }
+    );
+    assert_eq!(world.ctx.store.servers(), [Listed::Ok(server.clone())]);
+    let saved = std::fs::read(server.dir.join("server.json")).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<ServerConfig>(&saved).unwrap(),
+        server.config
+    );
+
+    let steps: Vec<Step> = progress
+        .iter()
+        .filter_map(|p| match p {
+            Progress::Step(step) => Some(*step),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        [Step::Java, Step::Download, Step::Settings, Step::Finish]
+    );
+    assert_eq!(warnings(&progress), []);
+}
+
+#[tokio::test]
+async fn an_installer_runs_in_the_folder_and_leaves_no_trace() {
+    let world = World::new().await;
+    let fake = world
+        .installer(&[
+            "a b & \"c\" %PATH%",
+            "args=args.txt",
+            "write=setup.jar.log",
+            "write=installer.log",
+            "ansi",
+        ])
+        .await;
+
+    let (result, progress) = world.install(&fake, request("a")).await;
+
+    let dir = result.unwrap().dir;
+    assert_eq!(
+        names(&dir),
+        [
+            "args.txt",
+            "eula.txt",
+            "run.jar",
+            "server.json",
+            "server.properties"
+        ]
+    );
+    let args = std::fs::read_to_string(dir.join("args.txt")).unwrap();
+    let mut args = args.lines();
+    assert!(args.next().unwrap().contains(".installing"));
+    // Every argument arrives as it is: no shell came between.
+    let args: Vec<&str> = args.take(4).collect();
+    assert_eq!(
+        args,
+        [
+            "-jar",
+            "setup.jar",
+            "write=run.jar:made",
+            "a b & \"c\" %PATH%"
+        ]
+    );
+    assert_eq!(logs(&progress).len(), 1);
+    // No full size while the installer runs.
+    let setup = progress
+        .iter()
+        .position(|p| matches!(p, Progress::Step(Step::Setup)))
+        .unwrap();
+    let last_count = progress[..setup]
+        .iter()
+        .rfind(|p| matches!(p, Progress::Bytes { .. }));
+    assert!(
+        matches!(last_count, Some(Progress::Bytes { total: None, .. })),
+        "{progress:?}"
+    );
+}
+
+/// Forge's installer leaves a folder of some MB where temporary files go, and a
+/// server that lists its settings may as well.
+#[tokio::test]
+async fn what_is_run_for_an_install_leaves_no_temporary_files() {
+    let world = World::new().await;
+    let left = format!("forge_installer-{}", uuid::Uuid::new_v4());
+    let order = format!("temp={left}/a.jar:x");
+    let own = format!("write=run.jar:{order}|say=run|write=seen");
+    let mut fake = world.installer(&[&order]).await;
+    let Method::Installer { args, .. } = &mut fake.plan.method else {
+        unreachable!()
+    };
+    args[0] = own;
+
+    let (result, progress) = world.install(&fake, request("a")).await;
+
+    let dir = result.unwrap().dir;
+    let said = logs(&progress);
+    let folder = said[0].strip_prefix("temporary files go to ").unwrap();
+    assert!(folder.contains(".installing"), "{folder}");
+    // Its own run came too, and neither shows.
+    assert_eq!(
+        names(&dir),
+        [
+            "eula.txt",
+            "run.jar",
+            "seen",
+            "server.json",
+            "server.properties"
+        ]
+    );
+    assert!(!std::env::temp_dir().join(left).exists());
+}
+
+/// Where the folder of the install is too deep for them, they have one of the app's.
+#[tokio::test]
+async fn an_installer_in_a_deep_folder_leaves_no_temporary_files_either() {
+    let world = World::new().await;
+    let left = format!("forge_installer-{}", uuid::Uuid::new_v4());
+    let fake = world.installer(&[&format!("temp={left}/a.jar:x")]).await;
+    let above = world.outside("");
+    let deep = 150 - above.as_os_str().len();
+    let parent = above.join("d".repeat(deep));
+    let request = InstallRequest {
+        parent_dir: Some(parent),
+        ..request("a")
+    };
+
+    let (result, progress) = world.install(&fake, request).await;
+
+    result.unwrap();
+    let said = logs(&progress);
+    let folder = Path::new(said[0].strip_prefix("temporary files go to ").unwrap());
+    let user = std::env::temp_dir().join(left);
+    let there = user.exists();
+    let _ = std::fs::remove_dir_all(user);
+    assert!(!there, "in the user's folder");
+    assert!(folder.starts_with(&world.paths.tmp), "{folder:?}");
+    assert!(!folder.exists());
+
+    // What a crash leaves goes at the next start.
+    let old = format!("installer-{}", uuid::Uuid::new_v4());
+    std::fs::create_dir_all(world.paths.tmp.join(old).join("a")).unwrap();
+    clean_leftovers(&world.paths);
+    assert_eq!(names(&world.paths.tmp), [""; 0]);
+}
+
+/// The orders of a tool that starts another process and then hangs.
+fn hanging(file: &Path) -> [String; 2] {
+    [format!("child={}", file.display()), "wait".to_string()]
+}
+
+#[tokio::test]
+async fn cancel_leaves_nothing() {
+    let world = World::new().await;
+    let held = world.outside("held");
+    let orders = hanging(&held);
+    let fake = world.installer(&[&orders[0], &orders[1]]).await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let installing = install_with(&world.ctx, &fake, request("a"), tx, cancel.clone());
+    let stop = async {
+        until(|| held.exists()).await;
+        assert!(is_held(&held));
+        assert_eq!(world.installing().len(), 1);
+        cancel.cancel();
+    };
+
+    let (result, ()) = tokio::join!(installing, stop);
+
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    assert!(!is_held(&held), "the process it started is gone too");
+    world.assert_nothing_in(&world.paths.servers);
+}
+
+#[tokio::test]
+async fn a_dropped_install_leaves_nothing() {
+    let world = World::new().await;
+    let held = world.outside("held");
+    let orders = hanging(&held);
+    let fake = world.installer(&[&orders[0], &orders[1]]).await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    {
+        let installing = install_with(
+            &world.ctx,
+            &fake,
+            request("a"),
+            tx,
+            CancellationToken::new(),
+        );
+        tokio::select! {
+            result = installing => panic!("{result:?}"),
+            () = until(|| held.exists()) => {}
+        }
+    }
+    assert!(!is_held(&held));
+    // A file that is still held is waited for elsewhere.
+    until(|| world.installing().is_empty()).await;
+    world.assert_nothing_in(&world.paths.servers);
+}
+
+#[tokio::test]
+async fn cancel_during_the_download_leaves_nothing() {
+    let world = World::new().await;
+    let mut fake = world.jar().await;
+    world
+        .serve(
+            "/slow",
+            ResponseTemplate::new(200).set_delay(Duration::from_secs(60)),
+        )
+        .await;
+    fake.plan.artifact.url = format!("{}/slow", world.server.uri());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let installing = install_with(&world.ctx, &fake, request("a"), tx, cancel.clone());
+    let stop = async {
+        until(|| !world.installing().is_empty()).await;
+        cancel.cancel();
+    };
+    let (result, ()) = tokio::join!(installing, stop);
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    world.assert_nothing_in(&world.paths.servers);
+}
+
+#[tokio::test]
+async fn cleaning_up_waits_for_a_scanner() {
+    let world = World::new().await;
+    let fake = world
+        .installer(&["write=scanned", "sleep=300", "exit=1"])
+        .await;
+    let parent = world.paths.servers.join(".installing");
+    let scanner = async {
+        let mut file = None;
+        until(|| {
+            let Some(dir) = names(&parent).pop() else {
+                return false;
+            };
+            // Others may read it, but not delete it.
+            file = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(parent.join(dir).join("scanned"))
+                .ok();
+            file.is_some()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        drop(file);
+    };
+    let ((result, _), ()) = tokio::join!(world.install(&fake, request("a")), scanner);
+    assert!(
+        matches!(result, Err(Error::InstallerFailed { code: 1, .. })),
+        "{result:?}"
+    );
+    world.assert_nothing_in(&world.paths.servers);
+}
+
+#[tokio::test]
+async fn installer_failure_keeps_log() {
+    let world = World::new().await;
+    let fake = world.installer(&["print=100", "exit=1"]).await;
+
+    let (result, progress) = world.install(&fake, request("a")).await;
+
+    let Err(Error::InstallerFailed { code: 1, tail }) = &result else {
+        panic!("{result:?}");
+    };
+    let expected: Vec<String> = (61..=100).map(|n| format!("line {n}")).collect();
+    assert_eq!(*tail, expected);
+    assert_eq!(logs(&progress).len(), 100);
+    // The error is written to the app's log, which must not hold the output.
+    assert!(!result.unwrap_err().to_string().contains("line"));
+    world.assert_nothing_in(&world.paths.servers);
+}
+
+#[tokio::test]
+async fn output_without_line_breaks_is_cut() {
+    let world = World::new().await;
+    let fake = world.installer(&["flood=20", "exit=1"]).await;
+    let (result, _) = world.install(&fake, request("a")).await;
+    let Err(Error::InstallerFailed { tail, .. }) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(tail.len(), 1);
+    assert!(tail[0].len() <= 4096, "{}", tail[0].len());
+}
+
+#[tokio::test]
+async fn disk_full_during_setup_cleans_up() {
+    let world = World::new().await;
+    let fake = world
+        .installer(&["write=libraries/a/b.jar:part", "disk-full", "exit=1"])
+        .await;
+    let (result, _) = world.install(&fake, request("a")).await;
+    assert!(matches!(result, Err(Error::DiskFull { .. })), "{result:?}");
+    world.assert_nothing_in(&world.paths.servers);
+}
+
+#[tokio::test]
+async fn an_installer_that_leaves_no_server_fails() {
+    let world = World::new().await;
+    let mut fake = world
+        .installer(&["write=run.bat:java @user_jvm_args.txt @missing.txt %*"])
+        .await;
+    let Method::Installer { launch, .. } = &mut fake.plan.method else {
+        unreachable!()
+    };
+    *launch = LaunchDetect::ForgeLike;
+    let (result, _) = world.install(&fake, request("a")).await;
+    assert!(matches!(result, Err(Error::NothingToStart)), "{result:?}");
+    world.assert_nothing_in(&world.paths.servers);
+}
+
+#[tokio::test]
+async fn a_server_that_cannot_be_listed_leaves_nothing() {
+    let world = World::new().await;
+    // A folder in its place keeps the list from being written.
+    std::fs::create_dir(world.paths.state.join("servers.json")).unwrap();
+    let (result, _) = world.install(&world.jar().await, request("a")).await;
+    assert!(matches!(result, Err(Error::Io { .. })), "{result:?}");
+    world.assert_nothing_in(&world.paths.servers);
+}
+
+#[tokio::test]
+async fn same_name_twice() {
+    let world = World::new().await;
+    let fake = world.jar().await;
+    let mut dirs = Vec::new();
+    for name in ["참나무 마을", "참나무 마을"] {
+        let (result, _) = world.install(&fake, request(name)).await;
+        let server = result.unwrap();
+        assert_eq!(server.config.name, name);
+        dirs.push(server.dir);
+    }
+    assert_eq!(
+        names(&world.paths.servers),
+        ["참나무 마을", "참나무 마을 (2)"]
+    );
+    assert_eq!(dirs[1].file_name().unwrap(), "참나무 마을 (2)");
+}
+
+#[tokio::test]
+async fn an_existing_folder_is_never_taken_over() {
+    let world = World::new().await;
+    std::fs::create_dir_all(world.paths.servers.join("a")).unwrap();
+    let (result, _) = world.install(&world.jar().await, request("A")).await;
+    assert_eq!(result.unwrap().dir.file_name().unwrap(), "A (2)");
+    assert_eq!(names(&world.paths.servers.join("a")), [""; 0]);
+}
+
+#[tokio::test]
+async fn the_default_build_is_taken_and_a_missing_one_is_an_error() {
+    let world = World::new().await;
+    let mut fake = world.jar().await;
+    fake.builds = vec![build("9", Channel::Test), build("8", Channel::Stable)];
+    let (result, _) = world.install(&fake, request("a")).await;
+    assert_eq!(result.unwrap().config.build, "8");
+
+    let mut req = request("b");
+    req.build = Some("9".to_string());
+    let (result, _) = world.install(&fake, req).await;
+    assert_eq!(result.unwrap().config.build, "9");
+
+    fake.builds.clear();
+    let (result, _) = world.install(&fake, request("c")).await;
+    assert!(matches!(result, Err(Error::NoBuild(_))), "{result:?}");
+    assert_eq!(names(&world.paths.servers), ["a", "b"]);
+}
+
+#[tokio::test]
+async fn a_file_without_a_checksum_is_a_warning() {
+    let world = World::new().await;
+    let mut fake = world.jar().await;
+    fake.plan.artifact.hash = None;
+    let (result, progress) = world.install(&fake, request("a")).await;
+    result.unwrap();
+    assert_eq!(warnings(&progress), [InstallWarning::NotVerified]);
+}
+
+#[tokio::test]
+async fn a_file_name_that_leaves_the_folder_is_refused() {
+    let world = World::new().await;
+    let mut fake = world.jar().await;
+    for name in [
+        "../server.jar",
+        "C:/server.jar",
+        "@server.jar",
+        "-server.jar",
+    ] {
+        fake.plan.artifact.file_name = name.to_string();
+        let (result, _) = world.install(&fake, request("a")).await;
+        assert!(matches!(result, Err(Error::BadAnswer { .. })), "{name}");
+        world.assert_nothing_in(&world.paths.servers);
+    }
+}
+
+#[tokio::test]
+async fn java_of_another_vendor_is_a_warning() {
+    let world = World::new().await;
+    world.java("adoptium-21-jre");
+    let mut fake = world.jar().await;
+    fake.plan.java_major = 21;
+    // Mojang cannot be asked, so the installed one stands in.
+    let (result, progress) = world.install(&fake, request("a")).await;
+    result.unwrap();
+    assert_eq!(
+        warnings(&progress),
+        [InstallWarning::JavaFromOtherVendor(JavaVendor::Adoptium)]
+    );
+}
+
+#[tokio::test]
+async fn a_java_of_the_users_own_is_used_as_it_is() {
+    let world = World::new().await;
+    let own = world.outside("own.exe");
+    std::fs::copy(fake_tool(), &own).unwrap();
+    let mut fake = world.installer(&[]).await;
+    fake.plan.java_major = 21; // not installed, and not to be downloaded
+    let mut req = request("a");
+    req.java = JavaChoice::Custom { path: own };
+    let (result, _) = world.install(&fake, req.clone()).await;
+    assert_eq!(result.unwrap().config.java, req.java);
+
+    req.java = JavaChoice::Custom {
+        path: world.outside("missing.exe"),
+    };
+    let (result, _) = world.install(&fake, req).await;
+    assert!(result.is_err());
+    assert_eq!(names(&world.paths.servers), ["a"]);
+}
+
+#[tokio::test]
+async fn a_java_of_the_users_own_is_tried_before_any_download() {
+    let world = World::new().await;
+    java_to_download(&world).await;
+    let mut fake = world.build_tools("", None).await;
+    fake.plan.java_major = 21; // the JDK to build with is not installed
+    let own = world.outside("own.exe");
+    std::fs::write(&own, "no program").unwrap();
+    let mut req = request("a");
+    req.java = JavaChoice::Custom { path: own };
+    let before = world.requests().await;
+
+    let (result, _) = world.install(&fake, req).await;
+
+    assert!(matches!(result, Err(Error::Io { .. })), "{result:?}");
+    assert_eq!(world.requests().await, before);
+    world.assert_nothing_in(&world.paths.servers);
+}
+
+#[tokio::test]
+async fn spigot_hash_difference_is_a_warning() {
+    let world = World::new().await;
+    let built = format!("result=spigot-{GAME}.jar:built");
+    let Hash::Sha256(right) = sha256(b"built") else {
+        unreachable!()
+    };
+    // BuildTools itself has no checksum: what counts is the jar it built.
+    for (name, sha, expected) in [
+        (
+            "a",
+            Some("0".repeat(64)),
+            vec![InstallWarning::SpigotHashDiffers],
+        ),
+        ("b", Some(right.to_uppercase()), vec![]),
+        ("c", None, vec![InstallWarning::NotVerified]),
+    ] {
+        let fake = world.build_tools(&built, sha).await;
+        let (result, progress) = world.install(&fake, request(name)).await;
+        let server = result.unwrap();
+        assert_eq!(warnings(&progress), expected);
+        let jar = format!("spigot-{GAME}.jar");
+        assert_eq!(
+            names(&server.dir),
+            ["eula.txt", "server.json", "server.properties", &jar]
+        );
+        assert_eq!(server.config.launch, LaunchSpec::Jar { file: jar });
+    }
+}
+
+/// Where the BuildTools that wrote `args=<file>` ran.
+fn ran_in(file: &Path) -> PathBuf {
+    let text = std::fs::read_to_string(file).unwrap();
+    PathBuf::from(text.lines().next().unwrap())
+}
+
+/// Where this world's Spigot is built.
+fn builds_of(world: &World) -> PathBuf {
+    let local = world.dir.path().join("local");
+    build_dir(&local, Path::new("C:/ProgramData"), GAME)
+}
+
+#[tokio::test]
+async fn two_builds_of_one_version_have_folders_of_their_own() {
+    let world = World::new().await;
+    let mut fakes = Vec::new();
+    for name in ["one", "two"] {
+        let seen = world.outside(name);
+        let orders = format!(
+            "args={}\nsleep=300\nresult=spigot-{GAME}.jar:built",
+            seen.display()
+        );
+        fakes.push((world.build_tools(&orders, None).await, seen));
+    }
+
+    let ((first, _), (second, _)) = tokio::join!(
+        world.install(&fakes[0].0, request("a")),
+        world.install(&fakes[1].0, request("b"))
+    );
+
+    first.unwrap();
+    second.unwrap();
+    let ran: Vec<PathBuf> = fakes.iter().map(|(_, seen)| ran_in(seen)).collect();
+    assert_ne!(ran[0], ran[1]);
+    for folder in ran {
+        assert_eq!(folder.parent().unwrap(), builds_of(&world));
+        assert!(!folder.exists());
+    }
+}
+
+#[tokio::test]
+async fn the_build_folder_is_gone_after_success_failure_and_cancel() {
+    let world = World::new().await;
+    let seen = world.outside("seen");
+    let noted = format!("args={}", seen.display());
+    let gone = || {
+        let folder = ran_in(&seen);
+        assert_eq!(folder.parent().unwrap(), builds_of(&world));
+        assert!(!folder.exists(), "{folder:?}");
+        assert!(world.installing().is_empty());
+    };
+
+    let jar = format!("result=spigot-{GAME}.jar:built");
+    let good = world.build_tools(&format!("{noted}\n{jar}"), None).await;
+    world.install(&good, request("a")).await.0.unwrap();
+    gone();
+
+    // Git makes files that cannot be changed.
+    let orders = format!("{noted}\nwrite=half\nreadonly=pack\nexit=1");
+    let failing = world.build_tools(&orders, None).await;
+    let (result, _) = world.install(&failing, request("b")).await;
+    assert!(result.is_err());
+    gone();
+
+    let held = world.outside("held");
+    let [child, wait] = hanging(&held);
+    let orders = format!("{noted}\n{child}\n{wait}");
+    let hangs = world.build_tools(&orders, None).await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let installing = install_with(&world.ctx, &hangs, request("c"), tx, cancel.clone());
+    let stop = async {
+        until(|| held.exists()).await;
+        cancel.cancel();
+    };
+    let (result, ()) = tokio::join!(installing, stop);
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    // A large one is removed while the install is over already.
+    until(|| world.installing().is_empty()).await;
+    gone();
+}
+
+#[tokio::test]
+async fn a_strangers_folder_in_installing_is_left_alone() {
+    let world = World::new().await;
+    let holder = world.paths.servers.join(".installing");
+    // One looks like a folder of an install.
+    let strangers = ["mine", "5f4dcc3b-5aa7-465d-9861-1d8327deb882"];
+    for name in strangers {
+        std::fs::create_dir_all(holder.join(name).join("world")).unwrap();
+    }
+    let still_there = || {
+        for name in strangers {
+            assert!(holder.join(name).join("world").is_dir(), "{name}");
+        }
+    };
+
+    // Without a record.
+    clean_leftovers(&world.paths);
+    still_there();
+
+    // With one that is damaged, and one of an earlier form that names them.
+    let record = world.paths.state.join("installing.json");
+    let paths: Vec<PathBuf> = strangers.iter().map(|name| holder.join(name)).collect();
+    for body in [b"[\"C:".to_vec(), serde_json::to_vec(&paths).unwrap()] {
+        std::fs::write(&record, body).unwrap();
+        clean_leftovers(&world.paths);
+        still_there();
+    }
+
+    // And with one that names them, but not as they were made.
+    let entries: Vec<_> = paths
+        .iter()
+        .map(|dir| json!({"dir": dir, "volume": 1, "number": 2, "made": 3}))
+        .collect();
+    std::fs::write(&record, serde_json::to_vec(&entries).unwrap()).unwrap();
+    clean_leftovers(&world.paths);
+    still_there();
+
+    // An install beside them leaves them too.
+    let (result, _) = world.install(&world.jar().await, request("a")).await;
+    result.unwrap();
+    still_there();
+}
+
+#[tokio::test]
+async fn a_linked_installing_folder_is_left_alone() {
+    let world = World::new().await;
+    let precious = world.outside("precious");
+    std::fs::create_dir_all(precious.join("world")).unwrap();
+    std::fs::create_dir_all(&world.paths.servers).unwrap();
+    let link = world.paths.servers.join(".installing");
+    junction(&link, &precious);
+    let is_link = || std::fs::symlink_metadata(&link).is_ok_and(|found| found.is_symlink());
+    clean_leftovers(&world.paths);
+    assert_eq!(names(&precious), ["world"]);
+    assert!(is_link());
+    let (result, _) = world.install(&world.jar().await, request("a")).await;
+    assert!(
+        matches!(result, Err(Error::FolderNotWritable(_))),
+        "{result:?}"
+    );
+    assert_eq!(names(&precious), ["world"]);
+    assert!(is_link(), "refused, and so not ours to remove");
+
+    // Nor does an entry of the record that leads through it.
+    let entry = json!({"dir": link.join("world"), "volume": 1, "number": 2, "made": 3});
+    let list = serde_json::to_vec(&[entry]).unwrap();
+    std::fs::write(world.paths.state.join("installing.json"), list).unwrap();
+    clean_leftovers(&world.paths);
+    assert!(is_link());
+    assert_eq!(names(&precious), ["world"]);
+}
+
+#[tokio::test]
+async fn cleaning_leaves_an_install_that_is_going_on() {
+    let world = World::new().await;
+    let fake = world.installer(&["write=started", "sleep=500"]).await;
+    let parent = world.paths.servers.join(".installing");
+    let clean = async {
+        until(|| {
+            names(&parent)
+                .pop()
+                .is_some_and(|dir| parent.join(dir).join("started").exists())
+        })
+        .await;
+        clean_leftovers(&world.paths);
+    };
+    let ((result, _), ()) = tokio::join!(world.install(&fake, request("a")), clean);
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn custom_parent_dir() {
+    let world = World::new().await;
+    let parent = world.outside("D").join("mc");
+    let fake = world.installer(&["args=args.txt"]).await;
+    let mut req = request("a");
+    req.parent_dir = Some(parent.clone());
+    let (result, _) = world.install(&fake, req.clone()).await;
+
+    let dir = result.unwrap().dir;
+    assert_eq!(names(&parent), ["a"]);
+    let args = std::fs::read_to_string(dir.join("args.txt")).unwrap();
+    let ran_in = Path::new(args.lines().next().unwrap());
+    let installing = std::fs::canonicalize(&parent).unwrap().join(".installing");
+    assert_eq!(
+        ran_in.parent().unwrap(),
+        Path::new(installing.to_str().unwrap().trim_start_matches(r"\\?\"))
+    );
+    assert!(!world.paths.servers.exists());
+
+    // A file is where the folder should be.
+    std::fs::write(world.outside("file"), "").unwrap();
+    for bad in [world.outside("file"), world.outside("file").join("sub")] {
+        req.parent_dir = Some(bad);
+        let (result, _) = world.install(&fake, req.clone()).await;
+        assert!(
+            matches!(result, Err(Error::FolderNotWritable(_))),
+            "{result:?}"
+        );
+    }
+    assert!(world.installing().is_empty());
+
+    // Inside another server it would go to the Recycle Bin with that one.
+    let before = world.requests().await;
+    req.parent_dir = Some(dir.clone());
+    let (result, _) = world.install(&fake, req).await;
+    assert!(matches!(result, Err(Error::Nested { .. })), "{result:?}");
+    assert_eq!(world.requests().await, before);
+    assert!(!dir.join(".installing").exists());
+}
+
+/// All of these are emptied by the app without asking.
+#[tokio::test]
+async fn no_server_is_made_in_a_folder_of_the_app() {
+    let world = World::new().await;
+    let fake = world.jar().await;
+    let app = world.paths.state.parent().unwrap().to_path_buf();
+    let link = world.outside("link");
+    junction(&link, &world.paths.java);
+    let around = world.outside("around");
+    std::fs::create_dir(&around).unwrap();
+    junction(&around.join("app"), &app);
+    let upper = |path: &Path| PathBuf::from(path.to_str().unwrap().to_uppercase());
+    let parents = [
+        app.clone(),
+        world.paths.java.clone(),
+        world.paths.java.join("mojang-25-jre"),
+        world.paths.cache.clone(),
+        world.paths.tmp.clone(),
+        world.paths.agent.join("new"),
+        world.paths.state.clone(),
+        world.paths.logs.clone(),
+        app.join("buildtools").join(GAME),
+        upper(&world.paths.java),
+        world.paths.java.join("..").join("java"),
+        link.clone(),
+        link.join("new"),
+        around.join("app").join("tmp"),
+        world.paths.servers.join(".installing").join("a"),
+        world.outside("D").join(".INSTALLING"),
+        world.outside("D").join("x/../.installing/b"),
+    ];
+    let before: Vec<_> = parents.iter().map(|parent| names(parent)).collect();
+    for parent in &parents {
+        let mut req = request("a");
+        req.parent_dir = Some(parent.clone());
+        let (result, _) = world.install(&fake, req).await;
+        assert!(
+            matches!(result, Err(Error::OwnFolder(_))),
+            "{parent:?}: {result:?}"
+        );
+    }
+    let after: Vec<_> = parents.iter().map(|parent| names(parent)).collect();
+    assert_eq!(after, before);
+    assert!(!world.outside("D").exists());
+    assert!(!world.paths.servers.exists());
+    assert_eq!(*fake.asked.lock().unwrap(), [""; 0]);
+    assert_eq!(world.ctx.store.servers(), []);
+}
+
+#[tokio::test]
+async fn a_second_job_cannot_put_a_server_into_the_folder_of_the_first() {
+    let world = Arc::new(World::new().await);
+    let ready = world.outside("ready");
+    let orders = hanging(&ready);
+    let slow = world.installer(&[&orders[0], &orders[1]]).await;
+    let quick = world.jar().await;
+    let cancel = CancellationToken::new();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let first = tokio::spawn({
+        let (world, cancel) = (world.clone(), cancel.clone());
+        async move { install_with(&world.ctx, &slow, request("A"), tx, cancel).await }
+    });
+    until(|| ready.exists()).await;
+    let stage = PathBuf::from(world.installing()[0]["dir"].as_str().unwrap());
+
+    let mut req = request("B");
+    req.parent_dir = Some(stage.clone());
+    let (result, _) = world.install(&quick, req).await;
+
+    assert!(matches!(result, Err(Error::OwnFolder(_))), "{result:?}");
+    assert_eq!(world.ctx.store.servers(), []);
+    cancel.cancel();
+    assert!(matches!(first.await.unwrap(), Err(Error::Cancelled)));
+    assert!(!stage.exists());
+}
+
+#[tokio::test]
+async fn a_refused_parent_leaves_no_new_folders() {
+    let world = World::new().await;
+    let fake = world.jar().await;
+    let (result, _) = world.install(&fake, request("a")).await;
+    let listed = result.unwrap().dir;
+    let before = names(&listed);
+    let mut req = request("b");
+
+    req.parent_dir = Some(listed.join("new").join("deeper"));
+    let (result, _) = world.install(&fake, req.clone()).await;
+    assert!(matches!(result, Err(Error::Nested { .. })), "{result:?}");
+    assert_eq!(names(&listed), before);
+
+    // Nor does an install that fails later.
+    let mut failing = fake.clone();
+    failing.plan.artifact.hash = Some(sha256(b"something else"));
+    req.parent_dir = Some(world.outside("new").join("deeper"));
+    let (result, _) = world.install(&failing, req).await;
+    assert!(
+        matches!(result, Err(Error::HashMismatch { .. })),
+        "{result:?}"
+    );
+    assert!(!world.outside("new").exists());
+}
+
+/// A folder below `root` whose path has exactly `length` characters. It is only
+/// named, not made.
+fn deep(root: &Path, length: usize) -> PathBuf {
+    let units = |path: &Path| path.as_os_str().encode_wide().count();
+    let root = std::fs::canonicalize(root).unwrap();
+    let mut dir = PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
+    while units(&dir) < length {
+        let left = length - units(&dir) - 1;
+        // Never one character left over, which a separator alone would take.
+        let part = if left > 100 { 90 } else { left };
+        dir.push("d".repeat(part));
+    }
+    assert_eq!(units(&dir), length);
+    dir
+}
+
+#[test]
+fn a_launch_is_found_where_paths_get_long() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = folder(&[("win_args.txt", "")]);
+    for length in [230, 255, 259, 265] {
+        let dir = deep(root.path(), length);
+        let libraries = dir.join("libraries").join("l".repeat(40));
+        std::fs::create_dir_all(&libraries).unwrap();
+        std::fs::write(libraries.join("win_args.txt"), "").unwrap();
+        let path = format!("libraries/{}/win_args.txt", "l".repeat(40));
+        std::fs::write(dir.join("run.bat"), format!("java @{path} %*")).unwrap();
+
+        let launch = detect_launch(&dir, &LaunchDetect::ForgeLike).unwrap();
+        assert_eq!(launch, LaunchSpec::ArgFiles { files: vec![path] });
+
+        // The check for links still holds.
+        if length < 240 {
+            junction(&dir.join("linked"), outside.path());
+            std::fs::write(dir.join("run.bat"), "java @linked/win_args.txt %*").unwrap();
+            assert!(detect_launch(&dir, &LaunchDetect::ForgeLike).is_err());
+        }
+    }
+}
+
+#[test]
+fn a_refused_launch_names_where_it_came_from() {
+    let dir = folder(&[("run.bat", "java @../a.txt %*")]);
+    for (how, from_script) in [
+        (LaunchDetect::ForgeLike, true),
+        (LaunchDetect::Jar("../a.jar".to_string()), false),
+    ] {
+        let Err(Error::BadAnswer { url, .. }) = detect_launch(dir.path(), &how) else {
+            panic!()
+        };
+        assert_eq!(url == "run.bat", from_script, "{url}");
+    }
+}
+
+#[tokio::test]
+async fn an_install_works_as_deep_as_programs_can_be_started() {
+    let world = World::new().await;
+    // `/.installing/<uuid>/setup.jar` adds 59 characters: 259 in all.
+    let lib = format!("libraries/{}/deep.jar", "l".repeat(60));
+    let mut fake = world
+        .installer(&[
+            "write=user_jvm_args.txt",
+            &format!("write={lib}"),
+            "write=libraries/win_args.txt",
+            "write=run.bat:java @user_jvm_args.txt @libraries/win_args.txt %*",
+        ])
+        .await;
+    let Method::Installer { launch, .. } = &mut fake.plan.method else {
+        unreachable!()
+    };
+    *launch = LaunchDetect::ForgeLike;
+    let mut req = request("a");
+    let parent = deep(world.dir.path(), 200);
+    req.parent_dir = Some(parent.clone());
+    let (result, _) = world.install(&fake, req.clone()).await;
+    let server = result.unwrap();
+    assert!(server.dir.join(&lib).is_file());
+    assert_eq!(names(&parent), ["a"]);
+
+    // A server that is only downloaded needs no program started in the longer
+    // folder it is made in.
+    let jar = world.jar().await;
+    let parent = deep(world.dir.path(), 240);
+    req.parent_dir = Some(parent.clone());
+    let (result, _) = world.install(&jar, req).await;
+    let server = result.unwrap();
+    assert_eq!(server.dir, parent.join("a"));
+    let mut config = server.config;
+    config.memory_mb = 4096;
+    world.ctx.store.update(&config).unwrap();
+}
+
+#[tokio::test]
+async fn a_folder_too_deep_fails_before_the_download() {
+    let world = World::new().await;
+    let installer = world.installer(&[]).await;
+    let jar = world.jar().await;
+    let before = world.requests().await;
+    for (fake, length) in [(&installer, 201), (&jar, 247), (&jar, 262)] {
+        let parent = deep(world.dir.path(), length);
+        let mut req = request("a");
+        req.parent_dir = Some(parent.clone());
+        let (result, _) = world.install(fake, req).await;
+        assert!(
+            matches!(result, Err(Error::PathTooLong(_))),
+            "{length}: {result:?}"
+        );
+        assert!(!parent.exists());
+    }
+    assert_eq!(world.requests().await, before);
+    assert!(world.installing().is_empty());
+}
+
+/// Forge is started from a file far below the server's folder, which Java has to open.
+#[tokio::test]
+async fn a_server_that_java_could_not_open_is_not_installed() {
+    let world = World::new().await;
+    let version = "26.4.1-68.0.2";
+    let lib = format!("libraries/net/minecraftforge/forge/{version}/win_args.txt");
+    let mut fake = world
+        .installer(&[
+            "write=user_jvm_args.txt",
+            &format!("write={lib}"),
+            &format!("write=run.bat:java @user_jvm_args.txt @{lib} %*"),
+        ])
+        .await;
+    let Method::Installer { launch, .. } = &mut fake.plan.method else {
+        unreachable!()
+    };
+    *launch = LaunchDetect::ForgeLike;
+    // With a name so long that the installer itself is not what does not fit.
+    let name = "a".repeat(30);
+    let longest = 259 - format!("/{name} (99)/{lib}").len();
+    let mut req = request(&name);
+    for (length, known) in [(longest + 1, false), (longest + 1, true), (longest, true)] {
+        if known {
+            // As Forge calls it: by that it can be told before anything is downloaded.
+            fake.plan.artifact.file_name = format!("forge-{version}-installer.jar");
+        }
+        let parent = deep(world.dir.path(), length);
+        req.parent_dir = Some(parent.clone());
+        let before = world.requests().await;
+        let (result, _) = world.install(&fake, req.clone()).await;
+        if length == longest {
+            assert!(result.unwrap().dir.join(&lib).is_file());
+            continue;
+        }
+        assert!(matches!(result, Err(Error::PathTooLong(_))), "{result:?}");
+        assert!(!parent.exists());
+        assert_eq!(world.requests().await == before, known);
+    }
+}
+
+#[tokio::test]
+async fn two_installs_at_once() {
+    let world = World::new().await;
+    let one = world.installer(&["say=one", "sleep=200", "say=one"]).await;
+    let two = world.installer(&["say=two", "sleep=200", "say=two"]).await;
+    let held = world.outside("held");
+    let orders = hanging(&held);
+    let three = world.installer(&[&orders[0], &orders[1]]).await;
+    let cancel = CancellationToken::new();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let cancelled = install_with(&world.ctx, &three, request("a"), tx, cancel.clone());
+    let stop = async {
+        until(|| held.exists()).await;
+        cancel.cancel();
+    };
+
+    let ((first, first_progress), (second, second_progress), third, ()) = tokio::join!(
+        world.install(&one, request("a")),
+        world.install(&two, request("a")),
+        cancelled,
+        stop
+    );
+
+    assert_ne!(first.unwrap().dir, second.unwrap().dir);
+    assert!(matches!(third, Err(Error::Cancelled)), "{third:?}");
+    assert_eq!(logs(&first_progress), ["one", "one"]);
+    assert_eq!(logs(&second_progress), ["two", "two"]);
+    assert_eq!(names(&world.paths.servers), ["a", "a (2)"]);
+    assert!(world.installing().is_empty());
+}
+
+/// A Java of Adoptium's to download, several network reads large.
+async fn java_to_download(world: &World) -> u64 {
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("jdk/bin/java.exe", stored).unwrap();
+    zip.write_all(&vec![7; 1 << 20]).unwrap();
+    let zip = zip.finish().unwrap().into_inner();
+    let Hash::Sha256(checksum) = sha256(&zip) else {
+        unreachable!()
+    };
+    let answer = json!([{"binary": {"package": {
+        "name": "jre.zip",
+        "link": format!("{}/jre.zip", world.server.uri()),
+        "checksum": checksum,
+        "size": zip.len(),
+    }}}]);
+    world
+        .serve(
+            "/adoptium/v3/assets/latest/21/hotspot",
+            ResponseTemplate::new(200).set_body_json(answer),
+        )
+        .await;
+    let size = zip.len() as u64;
+    world
+        .serve("/jre.zip", ResponseTemplate::new(200).set_body_bytes(zip))
+        .await;
+    size
+}
+
+/// A download of Java 21 and then of a server of `size` bytes.
+async fn java_then_server(world: &World, size: usize) -> (Fake, InstallRequest, u64) {
+    let java = java_to_download(world).await;
+    let mut fake = world
+        .provider("server.jar", &vec![1; size], Method::RunJar)
+        .await;
+    fake.plan.java_major = 21;
+    let mut req = request("a");
+    req.java = JavaChoice::Vendor(JavaVendor::Adoptium);
+    (fake, req, java + size as u64)
+}
+
+#[tokio::test]
+async fn progress_counts_java_and_the_server_together() {
+    let world = World::new().await;
+    let (fake, req, total) = java_then_server(&world, 500_000).await;
+    let (result, progress) = world.install(&fake, req).await;
+    result.unwrap();
+    let bytes: Vec<(u64, Option<u64>)> = progress
+        .iter()
+        .filter_map(|p| match p {
+            Progress::Bytes { done, total } => Some((*done, *total)),
+            _ => None,
+        })
+        .collect();
+    assert!(bytes.is_sorted_by_key(|b| b.0), "{bytes:?}");
+    let (last, downloads) = bytes.split_last().unwrap();
+    assert_eq!(*last, (total, None), "settings have no full size");
+    assert!(downloads.len() > 3, "{downloads:?}");
+    assert!(
+        downloads.iter().all(|b| b.1 == Some(total)),
+        "{downloads:?}"
+    );
+    assert_eq!(downloads.last().unwrap().0, total);
+}
+
+fn job(done: u64, total: Option<u64>, state: JobState) -> JobView {
+    JobView {
+        id: 1,
+        title: "a".to_string(),
+        step: Step::Download,
+        done,
+        total,
+        state,
+        server_id: None,
+        warnings: Vec::new(),
+    }
+}
+
+#[test]
+fn overall_ring() {
+    use JobState::{Active, Cancelled, Done, Failed};
+    let ended = [
+        job(1, None, Done),
+        job(1, None, Cancelled),
+        job(1, None, Failed(Arc::new(Error::Offline))),
+    ];
+    assert_eq!(overall(&[]), Ring::Idle);
+    assert_eq!(overall(&ended), Ring::Idle);
+    let mut jobs = vec![job(50, Some(100), Active), job(0, Some(100), Active)];
+    jobs.extend(ended);
+    assert_eq!(overall(&jobs), Ring::Fraction(0.25));
+    jobs.push(job(5, None, Active));
+    assert_eq!(overall(&jobs), Ring::Unknown);
+    assert_eq!(overall(&[job(0, Some(0), Active)]), Ring::Unknown);
+}
+
+/// Jobs that all install what `fake` offers.
+fn jobs_of(fake: &Fake) -> Arc<Jobs> {
+    let fake = fake.clone();
+    Arc::new(Jobs::new().with_providers(move |_, _| Box::new(fake.clone())))
+}
+
+fn state_of(jobs: &Jobs, id: u64) -> JobState {
+    let views = jobs.watch().borrow().clone();
+    views.into_iter().find(|job| job.id == id).unwrap().state
+}
+
+async fn ended(jobs: &Jobs, id: u64) -> JobState {
+    until(|| !matches!(state_of(jobs, id), JobState::Active)).await;
+    state_of(jobs, id)
+}
+
+#[tokio::test]
+async fn job_progress_never_goes_back() {
+    let world = World::new().await;
+    let (mut fake, req, total) = java_then_server(&world, 500_000).await;
+    // Long enough for the state after the Java to be seen.
+    world
+        .serve(
+            "/late",
+            ResponseTemplate::new(200)
+                .set_body_bytes(vec![1; 500_000])
+                .set_delay(Duration::from_millis(300)),
+        )
+        .await;
+    fake.plan.artifact.url = format!("{}/late", world.server.uri());
+    let jobs = jobs_of(&fake);
+    let mut views = jobs.watch();
+    let id = jobs.start_install(world.ctx.clone(), req);
+    let mut seen = Vec::new();
+    loop {
+        let job = views.borrow_and_update()[0].clone();
+        if let Some(total) = job.total {
+            seen.push(job.done as f64 / total as f64);
+        }
+        if !matches!(job.state, JobState::Active) {
+            assert!(matches!(job.state, JobState::Done), "{job:?}");
+            let listed = world.ctx.store.servers();
+            let Listed::Ok(server) = &listed[0] else {
+                panic!("{listed:?}")
+            };
+            assert_eq!(job.server_id.as_ref(), Some(&server.config.id));
+            break;
+        }
+        views.changed().await.unwrap();
+    }
+    let after_java = (total - 500_000) as f64 / total as f64;
+    assert!(seen.contains(&after_java), "{seen:?}");
+    assert!(seen.is_sorted(), "{seen:?}");
+    assert!(matches!(ended(&jobs, id).await, JobState::Done));
+}
+
+#[tokio::test]
+async fn retry_uses_the_same_request() {
+    let world = World::new().await;
+    // Fails as long as the file is held.
+    let file = world.outside("held");
+    let holder = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(&file)
+        .unwrap();
+    let fake = world
+        .installer(&[&format!("hold={}", file.display())])
+        .await;
+    let jobs = jobs_of(&fake);
+    let mut req = request("참나무");
+    req.memory_mb = 3000;
+    req.parent_dir = Some(world.outside("D"));
+    let first = jobs.start_install(world.ctx.clone(), req);
+    assert_eq!(jobs.retry(first), None, "it is not over yet");
+    let state = ended(&jobs, first).await;
+    let JobState::Failed(error) = &state else {
+        panic!("{state:?}")
+    };
+    assert!(matches!(**error, Error::InstallerFailed { code: 7, .. }));
+    drop(holder);
+
+    let second = jobs.retry(first).unwrap();
+
+    assert_ne!(first, second);
+    assert!(matches!(ended(&jobs, second).await, JobState::Done));
+    let views = jobs.watch().borrow().clone();
+    assert_eq!(views.len(), 2, "the failed one stays");
+    assert_eq!(views[1].title, "참나무");
+    let Listed::Ok(server) = world.ctx.store.servers().remove(0) else {
+        panic!()
+    };
+    assert_eq!(server.config.memory_mb, 3000);
+    assert_eq!(names(&world.outside("D")), ["참나무"]);
+    assert_eq!(jobs.retry(second), None, "it is done");
+    assert_eq!(jobs.retry(99), None);
+
+    jobs.clear_finished();
+    assert!(jobs.watch().borrow().is_empty());
+    assert_eq!(jobs.retry(first), None);
+}
+
+#[tokio::test]
+async fn a_cancelled_job_stops_alone() {
+    let world = World::new().await;
+    let held = world.outside("held");
+    let orders = hanging(&held);
+    let hangs = world.installer(&[&orders[0], &orders[1]]).await;
+    let works = world.installer(&["sleep=100"]).await;
+    let jobs = Arc::new(Jobs::new().with_providers(move |kind, _| {
+        Box::new(if kind == ServerKind::Forge {
+            hangs.clone()
+        } else {
+            works.clone()
+        })
+    }));
+    let mut req = request("a");
+    req.kind = ServerKind::Forge;
+    let hanging = jobs.start_install(world.ctx.clone(), req);
+    until(|| held.exists()).await;
+    let working = jobs.start_install(world.ctx.clone(), request("b"));
+    assert_eq!(jobs.active(), 2);
+
+    jobs.cancel(hanging);
+
+    assert!(matches!(ended(&jobs, hanging).await, JobState::Cancelled));
+    assert!(matches!(ended(&jobs, working).await, JobState::Done));
+    assert_eq!(jobs.active(), 0);
+    assert_eq!(names(&world.paths.servers), ["b"]);
+}
+
+#[tokio::test]
+async fn jobs_that_are_dropped_stop() {
+    let world = World::new().await;
+    let held = world.outside("held");
+    let orders = hanging(&held);
+    let jobs = jobs_of(&world.installer(&[&orders[0], &orders[1]]).await);
+    let mut ctx = world.ctx.clone();
+    // As in the app: the context a job gets holds the jobs themselves.
+    ctx.jobs = jobs.clone();
+    jobs.start_install(ctx, request("a"));
+    until(|| held.exists()).await;
+
+    drop(jobs);
+
+    until(|| !is_held(&held)).await;
+    until(|| world.installing().is_empty()).await;
+    world.assert_nothing_in(&world.paths.servers);
+}
+
+#[tokio::test]
+async fn a_job_keeps_its_warnings() {
+    let world = World::new().await;
+    world.java("adoptium-21-jre");
+    let mut fake = world.jar().await;
+    // Mojang cannot be asked, and the file has no checksum.
+    fake.plan.java_major = 21;
+    fake.plan.artifact.hash = None;
+    let jobs = jobs_of(&fake);
+    let id = jobs.start_install(world.ctx.clone(), request("a"));
+    assert!(matches!(ended(&jobs, id).await, JobState::Done));
+    assert_eq!(
+        jobs.watch().borrow()[0].warnings,
+        [
+            InstallWarning::JavaFromOtherVendor(JavaVendor::Adoptium),
+            InstallWarning::NotVerified
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_job_keeps_the_last_lines_of_its_tool() {
+    let world = World::new().await;
+    let long = format!("say={}", "x".repeat(5000));
+    let fake = world.installer(&["print=300", &long, "exit=1"]).await;
+    let jobs = jobs_of(&fake);
+    let log = Log::default();
+    let id = {
+        let _guard = log.capture();
+        let id = jobs.start_install(world.ctx.clone(), request("a"));
+        assert!(matches!(ended(&jobs, id).await, JobState::Failed(_)));
+        id
+    };
+
+    let output = jobs.output(id);
+    assert_eq!(output.len(), 200);
+    assert_eq!(output[0], "line 102");
+    assert_eq!(output[198], "line 300");
+    assert_eq!(output[199], "x".repeat(4096));
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(!log.contains("line 3") && !log.contains("xxx"), "{log}");
+
+    // Every job has its own.
+    let other = jobs.start_install(world.ctx.clone(), request("b"));
+    assert_eq!(jobs.output(other), [""; 0]);
+    ended(&jobs, other).await;
+    assert_eq!(jobs.output(99), [""; 0]);
+    jobs.clear_finished();
+    assert_eq!(jobs.output(id), [""; 0]);
+}
+
+/// What the app would write to its log on this thread.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        let writer = self.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::set_default(subscriber)
+    }
+}
+
+/// Waits, only by watching, until a job printed `line`. Returns how often the
+/// watcher was woken meanwhile, and for how long it waited.
+async fn watch_for(jobs: &Jobs, id: u64, line: &str) -> (u32, Duration) {
+    let mut views = jobs.watch();
+    let start = std::time::Instant::now();
+    let mut woken = 0;
+    let waiting = async {
+        while jobs.output(id).last().map(String::as_str) != Some(line) {
+            views.changed().await.unwrap();
+            woken += 1;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("never told of the line");
+    (woken, start.elapsed())
+}
+
+#[tokio::test]
+async fn new_lines_wake_watchers_now_and_then() {
+    let world = World::new().await;
+    let mut orders = vec!["say=begin", "sleep=600"];
+    for _ in 0..60 {
+        orders.extend(["say=more", "sleep=15"]);
+    }
+    // Right behind one another, and then nothing: the last one is told of too.
+    orders.extend(["say=almost", "say=last", "wait"]);
+    let fake = world.installer(&orders).await;
+    let jobs = jobs_of(&fake);
+    let id = jobs.start_install(world.ctx.clone(), request("a"));
+    watch_for(&jobs, id, "begin").await;
+
+    let (woken, took) = watch_for(&jobs, id, "last").await;
+
+    let most = took.as_millis() / 250 + 1;
+    assert!(u128::from(woken) <= most, "{woken} times in {took:?}");
+    assert!(woken >= 3, "{woken} times in {took:?}");
+    jobs.cancel(id);
+    ended(&jobs, id).await;
+}

@@ -1,0 +1,233 @@
+//! What can go wrong. The wording shown to the user lives in the manager.
+
+use std::path::PathBuf;
+
+use crate::config::ParseError;
+use crate::files::LockReason;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// Windows did not say where a user folder is.
+    #[error("environment variable {0} is not set")]
+    MissingEnv(&'static str),
+    /// Reading or writing a file or folder failed.
+    #[error("cannot access {path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    /// A JSON file of ours cannot be read or produced.
+    #[error("cannot process JSON in {path}: {source}")]
+    Json {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
+    /// Something else kept writing to the file, so it was not overwritten.
+    #[error("{0} changed while it was being saved")]
+    ChangedOnDisk(PathBuf),
+    /// A settings file, or the text meant to go into one, cannot be understood.
+    #[error("cannot read the settings in {file}: {source}")]
+    Parse { file: String, source: ParseError },
+    /// A value that cannot be put into a settings file.
+    #[error("cannot change {key}: {reason}")]
+    BadValue { key: String, reason: &'static str },
+    /// No listed server has this id.
+    #[error("no server with id {0}")]
+    UnknownServer(String),
+    /// The folder of a listed server holds another one by now: its `server.json` has
+    /// another id. Nothing is done there for the listed one.
+    #[error("another server is in {0}")]
+    OtherServer(PathBuf),
+    /// A server with this id or folder is in the list already.
+    #[error("already in the server list: {0}")]
+    AlreadyListed(String),
+    /// The folder lies inside a listed server's folder, or holds one.
+    #[error("{dir} and the listed server folder {listed} are inside one another")]
+    Nested { dir: PathBuf, listed: PathBuf },
+    /// The folder already has a `server.json` this call did not write.
+    #[error("{0} already has a server.json")]
+    ConfigExists(PathBuf),
+    /// The server is being moved to the Recycle Bin.
+    #[error("server {0} is being moved to the Recycle Bin")]
+    Busy(String),
+    /// Files in its folder are being replaced, which is short.
+    #[error("files of server {0} are being changed")]
+    Changing(String),
+    /// The server was started or stopped since the user was asked.
+    #[error("server {0} was started or stopped meanwhile")]
+    RunSince(String),
+    /// The server runs, or is about to, so it can be neither started nor removed.
+    #[error("server {0} is running")]
+    AlreadyRunning(String),
+    /// Another program than this app runs the server.
+    #[error("server {0} is run by another program")]
+    RunsElsewhere(String),
+    /// There is no process of the server to talk to or to end.
+    #[error("server {0} is not running")]
+    NotRunning(String),
+    /// So many commands wait for the server already that it takes no more.
+    #[error("server {0} does not keep up with its commands")]
+    CommandsWaiting(String),
+    /// The server runs but has closed its input.
+    #[error("server {0} reads no commands any more")]
+    ConsoleClosed(String),
+    /// The folder could not be moved to the Recycle Bin.
+    #[error("cannot move {path} to the Recycle Bin: {reason}")]
+    Trash { path: PathBuf, reason: String },
+    /// The server on the other side could not be reached, or the answer broke off.
+    #[error("cannot reach the server")]
+    Offline,
+    /// The server answered with a status that is not a success.
+    #[error("the server answered with status {0}")]
+    HttpStatus(u16),
+    /// The request could not be made at all, such as for a malformed URL.
+    #[error("cannot make the request: {0}")]
+    Request(String),
+    /// A downloaded file is not the one that was promised.
+    #[error("{file} does not match its checksum or size")]
+    HashMismatch { file: String },
+    /// The disk has no room left.
+    #[error("the disk is full")]
+    DiskFull {
+        /// Size of the file that did not fit, when known.
+        need: Option<u64>,
+    },
+    /// The user stopped the operation.
+    #[error("cancelled")]
+    Cancelled,
+    /// The publisher has no such game version.
+    #[error("no such game version: {0}")]
+    UnknownVersion(String),
+    /// The game version has no such build that can be installed.
+    #[error("no build {build} for game version {game}")]
+    UnknownBuild { game: String, build: String },
+    /// The game version is known but has nothing that can be installed.
+    #[error("nothing can be installed for game version {0}")]
+    NoBuild(String),
+    /// An answer from outside lacks what it should hold, or holds something else.
+    #[error("cannot understand the answer from {url}: {reason}")]
+    BadAnswer { url: String, reason: String },
+    /// A list made to come with the app is not fit to.
+    #[error("the list of {kind} cannot come with the app: {reason}")]
+    BadBundle { kind: &'static str, reason: String },
+    /// Arclight was asked for without saying which mod loader.
+    #[error("Arclight needs a mod loader")]
+    MissingLoader,
+    /// Neither Mojang nor Adoptium has this Java.
+    #[error("no Java {major} can be downloaded")]
+    NoJava { major: u32 },
+    /// The program did not answer `-version` the way Java does.
+    #[error("{0} is not a Java that can be used")]
+    NotJava(PathBuf),
+    /// Not a path inside a server's folder, or a name Windows would not keep.
+    #[error("not a usable name: {0:?}")]
+    BadName(String),
+    /// The server folder itself can be neither renamed nor trashed.
+    #[error("the server folder itself cannot be changed")]
+    RootFolder,
+    /// A link is never followed.
+    #[error("{name} is a link")]
+    Link { name: String },
+    /// Something is in the way.
+    #[error("there is already something named {name}")]
+    Exists { name: String },
+    /// A part of the server folder that must not be changed now.
+    #[error("{name} cannot be changed now")]
+    Locked { name: String, reason: LockReason },
+    /// A world, which is only trashed once the user has said so.
+    #[error("trashing {name} needs a confirmation")]
+    Unconfirmed { name: String },
+    /// The Recycle Bin cannot take it, and nothing is deleted for good.
+    #[error("the Recycle Bin cannot take {name}")]
+    NoRecycleBin { name: String },
+    /// The server folder is no longer the one that was opened.
+    #[error("{0} is not the folder that was opened")]
+    RootChanged(PathBuf),
+    /// Something else is at a place than what was checked or made there.
+    #[error("{name} was replaced by something else meanwhile")]
+    Changed { name: String },
+    /// An `Undo` for what was trashed from another folder.
+    #[error("these were trashed from another folder")]
+    OtherFolder,
+    /// A failed import could not take back all it had put there. `names` now
+    /// hold something else, which was left; `in_bin` are old contents that stay
+    /// in the Recycle Bin.
+    #[error("could not take back {}", names.join(", "))]
+    NotTakenBack {
+        names: Vec<String>,
+        in_bin: Vec<String>,
+        source: Box<Error>,
+    },
+    /// Deleting for good is only for what the Recycle Bin refused.
+    #[error("{name} was not refused by the Recycle Bin")]
+    BinWouldTake { name: String },
+    /// Deleting for good stopped; these paths in the server folder are still
+    /// there, at least in part.
+    #[error("could not delete {}", names.join(", "))]
+    NotDeleted {
+        names: Vec<String>,
+        source: Box<Error>,
+    },
+    /// A failed call could not bring back what it had moved.
+    #[error("still in the Recycle Bin: {}", names.join(", "))]
+    LeftInRecycleBin { names: Vec<String> },
+    /// Another program has it open.
+    #[error("{name} is in use by another program")]
+    InUse { name: String },
+    /// Not a text file that can be edited, or a text that would not make one.
+    #[error("{name} is not a text file that can be edited")]
+    NotText { name: String },
+    /// The text holds characters CP949 has not; UTF-8 would hold them.
+    #[error("{name} cannot be saved as CP949")]
+    NeedsUtf8 { name: String },
+    /// A folder cannot be copied into itself.
+    #[error("{name} cannot be copied into itself")]
+    IntoItself { name: String },
+    /// A server cannot be made without the user's own yes to the EULA.
+    #[error("the Minecraft EULA was not accepted")]
+    EulaNotAccepted,
+    /// Nothing can be made in the folder chosen for new servers.
+    #[error("cannot write to the folder {0}")]
+    FolderNotWritable(PathBuf),
+    /// A server in this folder would have a path Windows cannot start programs in.
+    #[error("the path of the folder {0} is too long")]
+    PathTooLong(PathBuf),
+    /// A folder shared by all accounts of the PC cannot be trusted: another
+    /// account owns it or may change it, or it is a link.
+    #[error("other accounts of this PC may be able to change {0}")]
+    UnsafeFolder(PathBuf),
+    /// The program that sets up a server ended with an error.
+    #[error("the installer failed with code {code}")]
+    InstallerFailed {
+        code: i32,
+        /// The last lines it printed, for the screen only: they can hold the
+        /// user's name.
+        tail: Vec<String>,
+    },
+    /// What ran to set a server up could not be shown to be over, so nothing is
+    /// made of its folder, which is removed at the next start.
+    #[error("a program that sets the server up may still be running")]
+    StillRunning,
+    /// An installer ended well but left no server that can be started, or what
+    /// a folder that is added is to be started with is not there.
+    #[error("there is nothing to start")]
+    NothingToStart,
+    /// A folder that is to be added holds neither a jar nor a
+    /// `server.properties`.
+    #[error("{0} holds no server")]
+    NotAServer(PathBuf),
+    /// A drive, a folder of the user, of Windows or of the app, or one that
+    /// holds such a one: trashing the server would take all of it.
+    #[error("{0} cannot be a server folder")]
+    UnsuitableFolder(PathBuf),
+    /// A folder the app keeps for itself and empties without asking, or one in
+    /// it: no server is made, added or listed there.
+    #[error("{0} belongs to the app")]
+    OwnFolder(PathBuf),
+    /// Something of the app's that was to be removed has a server in it by now, so
+    /// it stays.
+    #[error("there is a server in {0}, which was to be removed")]
+    HoldsServer(PathBuf),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;

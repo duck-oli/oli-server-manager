@@ -1,0 +1,508 @@
+//! Every color, size, corner and text style of `DESIGN.md`. A test compares
+//! the colors with the document.
+
+use gpui_kit::{FontFeatures, FontWeight, Pixels, Styled, px};
+
+pub mod color {
+    use gpui_kit::Rgba;
+
+    const fn hex(value: u32) -> Rgba {
+        const fn part(value: u32, shift: u32) -> f32 {
+            ((value >> shift) & 0xFF) as f32 / 255.
+        }
+        Rgba {
+            r: part(value, 16),
+            g: part(value, 8),
+            b: part(value, 0),
+            a: 1.,
+        }
+    }
+
+    const fn fade(color: Rgba, alpha: f32) -> Rgba {
+        Rgba { a: alpha, ..color }
+    }
+
+    macro_rules! colors {
+        ($($(#[$doc:meta])* $name:ident $text:literal $value:literal;)*) => {
+            $($(#[$doc])* pub const $name: Rgba = hex($value);)*
+            /// The color table of `DESIGN.md`: name and value.
+            pub const ALL: &[(&str, Rgba)] = &[$(($text, $name)),*];
+        };
+    }
+
+    colors! {
+        /// Page, and fields inside a card.
+        MAIN "main" 0x101113;
+        /// The menu.
+        NAV "nav" 0x1B1C1F;
+        /// Cards, and fields directly on the page.
+        CARD "card" 0x1E1F23;
+        /// Title bar and server rail.
+        RAIL "rail" 0x27282C;
+        /// Selected menu item, secondary button, empty part of a bar, popups.
+        RAISED "raised" 0x313238;
+        /// One step above `RAISED`.
+        OVER "over" 0x3D3E45;
+        TEXT "text" 0xF3F3F4;
+        /// Secondary text. Not on `OVER`.
+        DIM "dim" 0xA0A1A8;
+        /// Only for text that may be missed.
+        FAINT "faint" 0x7C7D85;
+        ACCENT "accent" 0x3D5FF0;
+        /// Curves, bars, sliders and the keyboard focus mark.
+        BAR "bar" 0x5B7BFF;
+        /// Second piece of a split bar.
+        BAR_2 "bar-2" 0x8FA3F5;
+        /// Fourth piece of a split bar. Never text.
+        MUTE "mute" 0x62646D;
+        RUN "run" 0x7FDB92;
+        WAIT "wait" 0xF0B45A;
+        FAIL "fail" 0xFF8A80;
+        /// Under a delete button and under a wrong value.
+        FAIL_BG "fail-bg" 0x43272A;
+        /// The window's close button under the mouse.
+        CLOSE "close" 0xC42B1C;
+    }
+
+    /// `ACCENT` under the mouse.
+    pub const ACCENT_HOVER: Rgba = hex(0x3352DB);
+    /// Text and marks on `ACCENT` and `CLOSE`.
+    pub const ON_ACCENT: Rgba = hex(0xFFFFFF);
+    /// A text field that has the cursor.
+    pub const FIELD_FOCUS: Rgba = RAIL;
+    /// Laid over the window behind a dialog.
+    pub const BACKDROP: Rgba = fade(MAIN, 0.7);
+    /// Selected text.
+    pub const SELECTION: Rgba = fade(BAR, 0.4);
+    pub const CLEAR: Rgba = fade(MAIN, 0.);
+
+    /// Server icons, in the order the servers were made. Letters on them are
+    /// `NAV`.
+    pub const SERVER_TILES: [Rgba; 5] = [
+        hex(0xF5E08E),
+        hex(0xB9C9FF),
+        hex(0xF3B8A5),
+        hex(0xBFE3C6),
+        hex(0xDCC6F2),
+    ];
+
+    /// Pieces of a split bar, largest first.
+    pub const SPLIT: [Rgba; 5] = [BAR, BAR_2, DIM, MUTE, OVER];
+}
+
+pub mod radius {
+    use super::{Pixels, px};
+
+    /// The window, unless it is maximized.
+    pub const WINDOW: Pixels = px(8.);
+    /// Cards, popups and dialogs.
+    pub const CARD: Pixels = px(14.);
+    /// The menu's top left corner.
+    pub const NAV: Pixels = px(12.);
+    pub const SERVER: Pixels = px(12.);
+    /// Buttons, menu items and fields.
+    pub const CONTROL: Pixels = px(9.);
+    /// Badges, faces, and small parts inside a control.
+    pub const BADGE: Pixels = px(6.);
+    pub const BAR: Pixels = px(3.);
+    /// A button inside a line of a popup.
+    pub const TINY: Pixels = px(7.);
+    pub const SPLIT: Pixels = px(5.);
+    /// A choice among many, such as the kinds of server.
+    pub const CHIP: Pixels = px(8.);
+    /// The right side of the mark at the edge of the rail.
+    pub const RAIL_MARK: Pixels = px(4.);
+    /// More than half of anything: a circle or a pill.
+    pub const ROUND: Pixels = px(999.);
+}
+
+pub mod size {
+    use super::{Pixels, px};
+
+    /// What `gpui-kit` calls 1rem.
+    pub const REM: Pixels = px(16.);
+
+    pub const WINDOW: (Pixels, Pixels) = (px(1100.), px(720.));
+    pub const WINDOW_MIN: (Pixels, Pixels) = (px(940.), px(600.));
+    /// The launcher window, title bar included. It has no other size.
+    pub const LAUNCHER: (Pixels, Pixels) = (px(340.), px(490.));
+
+    pub const TITLE_BAR: Pixels = px(36.);
+    pub const TITLE_BAR_PAD: Pixels = px(16.);
+    pub const WINDOW_BUTTON: Pixels = px(46.);
+    pub const WINDOW_ICON: Pixels = px(10.);
+
+    pub const RAIL: Pixels = px(64.);
+    /// The mark of the chosen server, at the left edge of the rail.
+    pub const RAIL_MARK: (Pixels, Pixels) = (px(4.), px(24.));
+    pub const NAV: Pixels = px(212.);
+    pub const NAV_FOLDED: Pixels = px(64.);
+    pub const NAV_PAD_X: Pixels = px(12.);
+    pub const NAV_PAD_Y: Pixels = px(16.);
+    pub const NAV_ITEM_GAP: Pixels = px(3.);
+    /// Between the two groups of the menu.
+    pub const NAV_GROUP_GAP: Pixels = px(14.);
+    pub const NAV_ITEM: Pixels = px(38.);
+    /// Centers the icon when the menu is folded, so that it does not move.
+    pub const NAV_ITEM_PAD: Pixels = px(11.);
+    pub const NAV_ICON_GAP: Pixels = px(11.);
+    pub const NAV_DOT_TOP: Pixels = px(6.);
+    pub const NAV_DOT_RIGHT: Pixels = px(7.);
+
+    pub const NAV_ICON: Pixels = px(18.);
+    pub const ICON: Pixels = px(16.);
+    pub const DOT: Pixels = px(8.);
+
+    /// Buttons and fields.
+    pub const CONTROL: Pixels = px(36.);
+    pub const CONTROL_PAD: Pixels = px(14.);
+    pub const CONTROL_GAP: Pixels = px(8.);
+    /// Buttons inside a notice, and choices side by side.
+    pub const CONTROL_SMALL: Pixels = px(28.);
+    pub const CONTROL_SMALL_PAD: Pixels = px(12.);
+    pub const FIELD_PAD: Pixels = px(12.);
+    pub const FIELD_ERROR_GAP: Pixels = px(4.);
+    /// A field for a number such as a port.
+    pub const NUMBER_FIELD: Pixels = px(96.);
+    pub const LAUNCHER_BUTTON: Pixels = px(50.);
+    /// Icon buttons: in a row, next to the menu title, on the rail.
+    pub const ICON_BUTTON: Pixels = px(36.);
+    pub const ICON_BUTTON_SMALL: Pixels = px(30.);
+    pub const ICON_BUTTON_LARGE: Pixels = px(42.);
+    /// Cancel in the list of downloads.
+    pub const ICON_BUTTON_TINY: Pixels = px(26.);
+
+    /// The server rail: around its contents and between them.
+    pub const RAIL_PAD_TOP: Pixels = px(8.);
+    pub const RAIL_PAD_BOTTOM: Pixels = px(16.);
+    pub const RAIL_GAP: Pixels = px(12.);
+    /// A server in the rail.
+    pub const SERVER_TILE: Pixels = px(42.);
+    /// Its state, on a ring of the rail's color, this far past the corner.
+    pub const SERVER_DOT: Pixels = px(10.);
+    pub const SERVER_DOT_RING: Pixels = px(3.);
+    pub const SERVER_DOT_PAST: Pixels = px(3.);
+
+    /// The server name and fold button above the menu, and the room below.
+    pub const NAV_HEAD: Pixels = px(42.);
+    pub const NAV_HEAD_BELOW: Pixels = px(16.);
+    pub const NAV_HEAD_PAD_LEFT: Pixels = px(10.);
+    pub const NAV_HEAD_PAD_RIGHT: Pixels = px(4.);
+
+    pub const PAGE_PAD_TOP: Pixels = px(20.);
+    pub const PAGE_PAD_X: Pixels = px(24.);
+    pub const PAGE_PAD_BOTTOM: Pixels = px(24.);
+    /// Between the title and the buttons of a page, and below both.
+    pub const HEADER_GAP: Pixels = px(16.);
+    pub const HEADER_BELOW: Pixels = px(18.);
+    pub const TITLE_GAP: Pixels = px(14.);
+    pub const CHIP: Pixels = px(28.);
+    pub const CHIP_PAD: Pixels = px(10.);
+    pub const CHIP_GAP: Pixels = px(8.);
+    pub const ACTIONS_GAP: Pixels = px(8.);
+
+    pub const BADGE_MIN: Pixels = px(22.);
+    pub const BADGE_PAD_X: Pixels = px(6.);
+    pub const BADGE_PAD_Y: Pixels = px(1.);
+
+    pub const SEGMENTED_PAD: Pixels = px(3.);
+    pub const SEGMENTED_GAP: Pixels = px(2.);
+
+    pub const TAB: Pixels = px(34.);
+    pub const TAB_PAD: Pixels = px(13.);
+    pub const TAB_GAP: Pixels = px(4.);
+
+    pub const RADIO: Pixels = px(16.);
+    pub const RADIO_DOT: Pixels = px(6.);
+    pub const RADIO_TOP: Pixels = px(3.);
+    pub const RADIO_ROW_GAP: Pixels = px(8.);
+    pub const RADIO_ROW_PAD_X: Pixels = px(14.);
+    pub const RADIO_ROW_PAD_Y: Pixels = px(11.);
+    pub const RADIO_TEXT_GAP: Pixels = px(12.);
+
+    pub const CRUMB_PAD_X: Pixels = px(8.);
+    pub const CRUMB_PAD_Y: Pixels = px(4.);
+    pub const CRUMB_GAP: Pixels = px(2.);
+
+    pub const SWITCH_WIDTH: Pixels = px(40.);
+    pub const SWITCH_HEIGHT: Pixels = px(24.);
+    pub const SWITCH_THUMB: Pixels = px(16.);
+    pub const SWITCH_INSET: Pixels = px(4.);
+    pub const SLIDER_HEIGHT: Pixels = px(24.);
+    pub const SLIDER_THUMB: Pixels = px(16.);
+
+    /// Progress, players and slider tracks.
+    pub const BAR: Pixels = px(6.);
+    pub const SPLIT: Pixels = px(10.);
+    pub const SPLIT_GAP: Pixels = px(2.);
+    pub const SPLIT_MIN: Pixels = px(3.);
+    pub const SPLIT_LIST_TOP: Pixels = px(12.);
+    pub const SPLIT_LIST_GAP: Pixels = px(5.);
+    /// The same list where there is little height.
+    pub const SPLIT_LIST_TOP_COMPACT: Pixels = px(8.);
+    pub const SPLIT_LIST_GAP_COMPACT: Pixels = px(2.);
+
+    pub const RING: Pixels = px(34.);
+    pub const RING_LINE: Pixels = px(2.5);
+    pub const RING_DOT_INSET: Pixels = px(4.);
+
+    /// A line in the list of files, and the room in it: at its ends, between
+    /// its columns, and between a name and what is said next to it.
+    pub const FILE_ROW: Pixels = px(40.);
+    pub const FILE_PAD_X: Pixels = px(12.);
+    pub const FILE_GAP: Pixels = px(12.);
+    pub const FILE_NAME_GAP: Pixels = px(10.);
+    /// Its columns for the icon, the size, the time and the buttons.
+    pub const FILE_ICON: Pixels = px(20.);
+    pub const FILE_SIZE: Pixels = px(90.);
+    pub const FILE_TIME: Pixels = px(130.);
+    pub const FILE_ACTIONS: Pixels = px(72.);
+    pub const FILE_ACTIONS_GAP: Pixels = px(2.);
+    /// Around the lines in their card, and between the card and what is above.
+    pub const FILE_LIST_PAD: Pixels = px(6.);
+    pub const FILE_BAR_BELOW: Pixels = px(12.);
+    /// Around what a card says when it has no list.
+    pub const FILE_EMPTY_PAD: Pixels = px(14.);
+    /// Around the editor in its card; with what the editor itself leaves, its
+    /// text stands 18 and 16 from the card's edges.
+    pub const EDITOR_PAD_X: Pixels = px(6.);
+    pub const EDITOR_PAD_Y: Pixels = px(8.);
+
+    /// The settings pages: the search next to the tabs, the room between the
+    /// two, a group's name above its first line and under it, lines of a long
+    /// list that are laid out above and below the seen ones, and the line that
+    /// says where its file is.
+    pub const SETTINGS_SEARCH: Pixels = px(190.);
+    pub const SETTINGS_TABS_GAP: Pixels = px(12.);
+    pub const SETTINGS_TABS_BELOW: Pixels = px(12.);
+    pub const SETTINGS_GROUP_ABOVE: Pixels = px(14.);
+    pub const SETTINGS_GROUP_BELOW: Pixels = px(2.);
+    pub const SETTINGS_OVERDRAW: Pixels = px(300.);
+    pub const SETTINGS_NOTE_ABOVE: Pixels = px(12.);
+    /// A card of the app's settings: above and below what it holds, and under
+    /// its title.
+    pub const APP_CARD_PAD_Y: Pixels = px(16.);
+    pub const APP_TITLE_BELOW: Pixels = px(10.);
+
+    /// The curves of the last hour.
+    pub const CURVE: Pixels = px(96.);
+    pub const CURVE_LINE: Pixels = px(2.);
+    /// The value now, or the one under the mouse.
+    pub const CURVE_DOT: Pixels = px(9.);
+    /// A value with a gap on both sides, which no line can show.
+    pub const CURVE_LONE_DOT: Pixels = px(4.);
+    /// The vertical line under the mouse.
+    pub const CURVE_POINTER: Pixels = px(1.);
+    /// The row below the curve that says what happened when.
+    pub const CURVE_MARKS: Pixels = px(32.);
+    pub const CURVE_MARK_DOT: Pixels = px(7.);
+    pub const CURVE_MARK_DOT_TOP: Pixels = px(3.);
+    pub const CURVE_MARK_TEXT_TOP: Pixels = px(12.);
+    /// Least space between two names in that row.
+    pub const CURVE_MARK_GAP: Pixels = px(12.);
+
+    /// Between cards.
+    pub const CARD_GAP: Pixels = px(14.);
+
+    /// The card of a curve: around it, and between its head and the curve.
+    pub const CURVE_CARD_PAD_X: Pixels = px(18.);
+    pub const CURVE_CARD_PAD_TOP: Pixels = px(14.);
+    pub const CURVE_CARD_PAD_BOTTOM: Pixels = px(8.);
+    pub const CURVE_HEAD_BELOW: Pixels = px(14.);
+    /// Between a large value and what it is of.
+    pub const READOUT_GAP: Pixels = px(8.);
+
+    /// In a window lower than this the four cards of the performance page give
+    /// up room, and the overview leaves its curve out while it has the notice
+    /// of a crash.
+    pub const SHORT_BELOW: Pixels = px(680.);
+    /// The four cards of the performance page. In a window narrower than
+    /// `PERF_NARROW_BELOW` two values side by side are smaller.
+    pub const PERF_NARROW_BELOW: Pixels = px(1080.);
+    pub const PERF_PAD_BOTTOM: Pixels = px(16.);
+    pub const PERF_SHORT_PAD_Y: Pixels = px(10.);
+    /// Around the large value of such a card, and above its sentence.
+    pub const PERF_VALUE_ABOVE: Pixels = px(2.);
+    pub const PERF_VALUE_BELOW: Pixels = px(8.);
+    pub const PERF_LINE_ABOVE: Pixels = px(10.);
+    pub const PERF_SHORT_LINE_ABOVE: Pixels = px(6.);
+    /// Between the two values of a card with two curves, and between the dot,
+    /// the name and the value of each.
+    pub const LEGEND_GAP: Pixels = px(18.);
+    pub const LEGEND_GAP_NARROW: Pixels = px(10.);
+    pub const LEGEND_ITEM_GAP: Pixels = px(6.);
+
+    /// Around the lines of the console, from the card's edges. Part of it is
+    /// outside the lines' own box, where the focus mark goes.
+    pub const CONSOLE_PAD_X: Pixels = px(18.);
+    pub const CONSOLE_PAD_Y: Pixels = px(14.);
+    pub const CONSOLE_FOCUS_ROOM: Pixels = px(4.);
+    /// Kept free at the right, where the button for the logs folder lies.
+    pub const CONSOLE_PAD_BUTTON: Pixels = px(42.);
+    pub const CONSOLE_BUTTON_INSET: Pixels = px(8.);
+    /// Around the command line: from the card's edges and inside its own box.
+    pub const COMMAND_MARGIN: Pixels = px(10.);
+    pub const COMMAND_PAD: Pixels = px(4.);
+    pub const COMMAND_PAD_Y: Pixels = px(2.);
+    /// The button that sends a command.
+    pub const FIELD_BUTTON: Pixels = px(32.);
+    /// Lines of the console that are laid out above and below the visible ones.
+    pub const CONSOLE_OVERDRAW: Pixels = px(600.);
+    /// How far a line and a page of the keyboard scroll the console.
+    pub const CONSOLE_STEP: Pixels = px(44.);
+
+    /// The list of players next to the console.
+    pub const PLAYERS: Pixels = px(196.);
+    pub const PLAYERS_PAD_X: Pixels = px(16.);
+    pub const PLAYERS_PAD_Y: Pixels = px(14.);
+    pub const PLAYERS_BAR_ABOVE: Pixels = px(10.);
+    pub const PLAYERS_BAR_BELOW: Pixels = px(14.);
+    pub const PLAYER_PAD_Y: Pixels = px(5.);
+    pub const PLAYER_GAP: Pixels = px(10.);
+    /// The square with the first letter of a player's name.
+    pub const FACE: Pixels = px(24.);
+
+    pub const POPUP_PAD: Pixels = px(16.);
+    pub const POPUP_GAP: Pixels = px(8.);
+    pub const DOWNLOADS: Pixels = px(330.);
+    pub const MENU_PAD: Pixels = px(4.);
+    pub const MENU_ITEM: Pixels = px(32.);
+    pub const MENU_ITEM_PAD: Pixels = px(8.);
+    pub const MENU_MAX: Pixels = px(296.);
+    pub const DIALOG: Pixels = px(430.);
+    pub const DIALOG_PAD: Pixels = px(24.);
+    pub const DIALOG_GAP: Pixels = px(12.);
+    /// Where the list of downloads stands, from the window's edges.
+    pub const DOWNLOADS_LEFT: Pixels = px(74.);
+    pub const DOWNLOADS_BOTTOM: Pixels = px(18.);
+    pub const DOWNLOADS_MAX: Pixels = px(380.);
+    pub const DOWNLOADS_TITLE_BELOW: Pixels = px(6.);
+    pub const DOWNLOAD_PAD: Pixels = px(10.);
+    pub const DOWNLOAD_GAP: Pixels = px(10.);
+    pub const DOWNLOAD_BAR_ABOVE: Pixels = px(7.);
+    pub const TOAST_BOTTOM: Pixels = px(26.);
+    pub const TOAST_PAD_Y: Pixels = px(8.);
+    pub const TOAST_PAD_X: Pixels = px(16.);
+    pub const TOAST_GAP: Pixels = px(14.);
+    pub const TOOLTIP_PAD_X: Pixels = px(8.);
+    pub const TOOLTIP_PAD_Y: Pixels = px(4.);
+
+    /// A choice among many that wrap onto more lines.
+    /// How far one press of an arrow scrolls.
+    pub const SCROLL_STEP: Pixels = px(40.);
+    pub const CHOICE_CHIP: Pixels = px(32.);
+    pub const CHOICE_CHIP_PAD: Pixels = px(11.);
+    pub const CHOICE_CHIP_GAP: Pixels = px(6.);
+
+    /// A card of settings for something new: one line each, the name on the
+    /// left and the control on the right.
+    pub const FORM_PAD_X: Pixels = px(18.);
+    pub const FORM_PAD_Y: Pixels = px(8.);
+    pub const FORM_ROW: Pixels = px(60.);
+    /// Above and below what a line holds, when it is taller than the line.
+    pub const FORM_ROW_PAD: Pixels = px(8.);
+    pub const FORM_ROW_GAP: Pixels = px(24.);
+    pub const FORM_CONTROL: Pixels = px(270.);
+    /// The name of a line whose control takes the rest of it.
+    pub const FORM_LABEL: Pixels = px(120.);
+    /// Between the parts of one control.
+    pub const FORM_GAP: Pixels = px(8.);
+    /// Between a card and what goes with it outside of it.
+    pub const FORM_BAR_ABOVE: Pixels = px(16.);
+    /// The number next to a slider.
+    pub const SLIDER_VALUE: Pixels = px(54.);
+    /// The most an installer's lines take before they scroll.
+    pub const OUTPUT_LINES: Pixels = px(220.);
+
+    /// The keyboard focus mark, and its distance from the control.
+    pub const FOCUS_LINE: Pixels = px(2.);
+    pub const FOCUS_GAP: Pixels = px(2.);
+}
+
+/// Below a curve, in `color::BAR`.
+pub const CURVE_FILL_OPACITY: f32 = 0.18;
+/// Below a curve where it is too high, in `color::WAIT`.
+pub const CURVE_FILL_HIGH_OPACITY: f32 = 0.42;
+
+/// A second line in a popup, in `color::TEXT`.
+pub const POPUP_CAPTION_OPACITY: f32 = 0.75;
+
+/// A disabled control.
+pub const DISABLED_OPACITY: f32 = 0.45;
+
+pub mod motion {
+    use std::time::Duration;
+
+    /// Answers to what the user does.
+    pub const QUICK: Duration = Duration::from_millis(120);
+    /// Folding the menu.
+    pub const FOLD: Duration = Duration::from_millis(160);
+    /// One turn of the download ring while the size is unknown.
+    pub const RING_TURN: Duration = Duration::from_millis(1200);
+    /// How long a notice stays.
+    pub const TOAST: Duration = Duration::from_secs(6);
+    /// How long after a dialog came its button that agrees to something does
+    /// not answer yet.
+    pub const ARM: Duration = Duration::from_millis(500);
+}
+
+pub const FONT: &str = "Pretendard";
+pub const FONT_MONO: &str = "D2Coding";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextStyle {
+    pub family: &'static str,
+    pub size: Pixels,
+    pub line: Pixels,
+    pub weight: FontWeight,
+}
+
+pub mod text {
+    use super::{FONT, FONT_MONO, FontWeight, TextStyle, px};
+
+    const fn style(size: f32, line: f32, weight: f32) -> TextStyle {
+        TextStyle {
+            family: FONT,
+            size: px(size),
+            line: px(line),
+            weight: FontWeight(weight),
+        }
+    }
+
+    /// The server name in the launcher.
+    pub const LAUNCHER_NAME: TextStyle = style(32., 40., 700.);
+    pub const TITLE: TextStyle = style(24., 31., 700.);
+    pub const NUMBER: TextStyle = style(20., 30., 600.);
+    /// The server name above the menu.
+    pub const SERVER_NAME: TextStyle = style(16., 21., 600.);
+    /// The letter on a server of the rail.
+    pub const SERVER_LETTER: TextStyle = style(17., 21., 700.);
+    /// Card titles and the primary button.
+    pub const HEADING: TextStyle = style(14., 21., 600.);
+    /// Menu items, other buttons, names of settings.
+    pub const LABEL: TextStyle = style(14., 21., 500.);
+    pub const BODY: TextStyle = style(14., 21., 400.);
+    pub const CAPTION: TextStyle = style(12., 18., 400.);
+    pub const BADGE: TextStyle = style(12., 18., 600.);
+    /// Console, addresses and JVM options.
+    pub const CONSOLE: TextStyle = TextStyle {
+        family: FONT_MONO,
+        ..style(13., 22., 400.)
+    };
+}
+
+pub trait StyledText: Styled {
+    fn text(self, style: TextStyle) -> Self {
+        self.font_family(style.family)
+            .text_size(style.size)
+            .line_height(style.line)
+            .font_weight(style.weight)
+    }
+
+    /// Digits of equal width, so that a changing number does not shake.
+    fn tabular(self) -> Self {
+        self.font_features(FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])))
+    }
+}
+
+impl<T: Styled> StyledText for T {}

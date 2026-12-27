@@ -1,0 +1,37 @@
+[package]
+name = "mcsm-core"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+async-trait.workspace = true
+encoding_rs.workspace = true
+futures-util.workspace = true
+md-5.workspace = true
+reqwest.workspace = true
+saphyr-parser.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio-util.workspace = true
+toml_edit.workspace = true
+tracing.workspace = true
+trash.workspace = true
+uuid.workspace = true
+windows-sys.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tracing-subscriber.workspace = true
+wiremock.workspace = true
+
+# It stands in for `java.exe` itself, which a test harness would not let it.
+[[test]]
+name = "probe"
+harness = false

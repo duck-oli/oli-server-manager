@@ -1,0 +1,35 @@
+//! The window of the server manager: what connects the core, which knows no
+//! screen, to the screens of `mcsm-ui`.
+
+mod address;
+pub mod app;
+pub mod backend;
+mod command_line;
+pub mod demo;
+mod downloads;
+mod eula;
+mod lan;
+pub mod logfile;
+pub mod messages;
+pub mod notices;
+mod open;
+pub mod pages;
+pub mod session;
+mod shell;
+pub mod single;
+pub mod tray;
+pub mod win;
+
+pub use app::{
+    AppModel, CloseAction, Content, Desktop, Notification, Page, Question, ServerItem, ServerView,
+    Stuck, on_close, open_main_window,
+};
+pub use backend::{
+    Backend, BrokenWhy, CoreBackend, FilesApi, Fut, NoAddress, ParentFolder, Removed,
+    ServerChanges, ServerEntry,
+};
+pub use lan::lan_address;
+pub use messages::{
+    Notice, explain, explain_broken, explain_problem, explain_start, explain_warning,
+};
+pub use open::{OpenError, Place};
