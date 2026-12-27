@@ -30,6 +30,12 @@ pub fn level_of(line: &str) -> Level {
     parse(line).map_or(Level::Info, |(level, _)| level)
 }
 
+/// What a line of the log says after its time, thread and level, or the whole of
+/// a line without them.
+pub fn message_of(line: &str) -> &str {
+    parse(line).map_or(line, |(_, message)| message)
+}
+
 /// What a line of the log says happened, as in
 /// `[12:00:00] [Server thread/INFO]: Done (3.123s)! For help, type "help"`.
 ///
@@ -265,6 +271,23 @@ mod tests {
         // SAFETY: takes nothing.
         if unsafe { windows_sys::Win32::Globalization::GetACP() } == 949 {
             assert_eq!(decode_line(&[0xBE, 0xC8, 0xB3, 0xE7]), "안녕");
+        }
+    }
+
+    #[test]
+    fn the_message_is_what_follows_the_tags() {
+        for (line, message) in [
+            ("[12:00:00 INFO]: [Essentials] x", "[Essentials] x"),
+            (
+                "[12:00:00] [Server thread/INFO]: <a> [12:00:00 WARN]: b",
+                "<a> [12:00:00 WARN]: b",
+            ),
+            ("[12:00:00] [Server thread/WARN] [minecraft/Server]: x", "x"),
+            // A line without a level is shown as it is.
+            ("\tat a.b(C.java:1)", "\tat a.b(C.java:1)"),
+            ("[Essentials] x", "[Essentials] x"),
+        ] {
+            assert_eq!(message_of(line), message, "{line}");
         }
     }
 

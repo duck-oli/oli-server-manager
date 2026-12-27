@@ -22,6 +22,7 @@ use mcsm_ui::{
 };
 
 use crate::{
+    address::CopyAddress,
     app::{AppModel, Content, Page, Question, ServerItem},
     downloads,
     pages::Pages,
@@ -526,6 +527,10 @@ impl Shell {
         });
 
         let actions = server.map(|(id, state)| {
+            let copy = CopyAddress {
+                model: self.model.clone(),
+                server: id.clone().into(),
+            };
             let (restart, power) = (self.model.clone(), self.model.clone());
             let (restart_id, power_id) = (id.clone(), id);
             let idle = matches!(state, RunState::Stopped | RunState::Crashed { .. });
@@ -550,7 +555,7 @@ impl Shell {
                 .flex_none()
                 .gap(size::ACTIONS_GAP)
                 .when(!unread, |this| {
-                    this.child(
+                    this.child(copy).child(
                         button("restart", "다시 시작", BtnStyle::Secondary)
                             .icon(IconName::RotateCw)
                             .disabled(!running || starting)

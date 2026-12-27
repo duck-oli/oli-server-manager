@@ -14,6 +14,8 @@ use mcsm_core::{
 };
 use mcsm_ui::bar::format_size;
 
+use crate::{backend::NoAddress, open::OpenError};
+
 /// What happened and what to do about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
@@ -392,6 +394,42 @@ pub fn explain_broken(missing: bool) -> Notice {
             "서버 정보 파일(server.json)을 읽을 수 없습니다.",
             "서버 폴더 안의 server.json 파일을 확인하세요.",
         )
+    }
+}
+
+/// Something of a server's folder that could not be opened. `logs`: it was the
+/// folder of the logs.
+pub fn explain_open(e: OpenError, logs: bool) -> Notice {
+    match e {
+        OpenError::Gone if logs => Notice::new(
+            "기록 폴더를 찾을 수 없습니다.",
+            "서버를 한 번 켜면 생깁니다.",
+        ),
+        OpenError::Gone => Notice::new(
+            "오류 보고서를 찾을 수 없습니다.",
+            "옮기거나 지우지 않았는지 확인하세요.",
+        ),
+        OpenError::Link => Notice::new(
+            "바로가기라서 열지 않았습니다.",
+            "원본이 있는 폴더에서 여세요.",
+        ),
+        OpenError::NotText => Notice::new(
+            "글 파일이 아니라서 열지 않았습니다.",
+            "보고서 폴더를 열어 확인하세요.",
+        ),
+        OpenError::Failed => Notice::new(
+            "Windows가 열지 못했습니다.",
+            "탐색기에서 서버 폴더를 열어 확인하세요.",
+        ),
+    }
+}
+
+/// Why there is no address to copy.
+pub fn explain_no_address(e: NoAddress) -> &'static str {
+    match e {
+        NoAddress::NoNetwork => "네트워크에 연결되어 있지 않아 주소를 알 수 없습니다",
+        NoAddress::RandomPort => "서버 포트가 0이라 켤 때마다 바뀌어 주소를 알 수 없습니다",
+        NoAddress::Unknown => "서버 설정 파일을 읽지 못해 주소를 알 수 없습니다",
     }
 }
 

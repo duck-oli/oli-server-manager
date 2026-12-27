@@ -29,8 +29,9 @@ use mcsm_ui::{Dot, tokens::size as sizes, window_options};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::{
-    backend::{Backend, ServerEntry},
-    messages::{Notice, explain, explain_broken, explain_start, kind_of},
+    backend::{Backend, NoAddress, ServerEntry},
+    messages::{Notice, explain, explain_broken, explain_open, explain_start, kind_of},
+    open::Place,
     shell::Shell,
 };
 
@@ -40,6 +41,8 @@ const ASK_AGAIN: Duration = Duration::from_secs(60);
 const FLUSH_LIMIT: Duration = Duration::from_secs(2);
 /// As many lines of a console as the core keeps.
 const CONSOLE_LINES: usize = 5000;
+/// As many commands of each server as can be called back.
+const COMMANDS_KEPT: usize = 100;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Page {
@@ -256,6 +259,13 @@ pub struct AppModel {
     /// Watches what the chosen server uses, while a window shows it.
     overview: Option<(String, Task<()>)>,
     saving: Option<Task<()>>,
+    /// Where friends join a server, as it was last read.
+    address: Option<(String, Result<String, NoAddress>)>,
+    /// How many times it was asked for: only the latest answer counts.
+    addresses_asked: u64,
+    /// What was typed into the console of each server, oldest first. Nowhere
+    /// but here, so it goes with the app.
+    commands: HashMap<String, Vec<String>>,
 }
 
 impl AppModel {
@@ -298,6 +308,9 @@ impl AppModel {
                 window: None,
                 overview: None,
                 saving: None,
+                address: None,
+                addresses_asked: 0,
+                commands: HashMap::new(),
             };
             model.start_up(cx);
             model
@@ -467,6 +480,71 @@ impl AppModel {
         }
     }
 
+    // What the pages of a server ask for
+
+    /// The address to give to friends for the chosen server. `None` until it
+    /// has been read.
+    pub fn address(&self) -> Option<&Result<String, NoAddress>> {
+        let (of, address) = self.address.as_ref()?;
+        (Some(of) == self.selected.as_ref()).then_some(address)
+    }
+
+    /// Reads the address of the chosen server again: Windows and the server's
+    /// settings are asked, off this thread.
+    fn read_address(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self
+            .selected()
+            .filter(|item| item.view().is_some())
+            .map(|item| item.id.clone())
+        else {
+            return;
+        };
+        self.addresses_asked += 1;
+        let asked = self.addresses_asked;
+        let address = self.backend.address(&id);
+        cx.spawn(async move |this, cx| {
+            let address = address.await;
+            let _ = this.update(cx, |model, cx| {
+                if asked == model.addresses_asked {
+                    model.address = Some((id, address));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The commands typed for a server since the app began, oldest first.
+    pub fn commands(&self, id: &str) -> &[String] {
+        self.commands.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn remember_command(&mut self, id: &str, typed: &str) {
+        let commands = self.commands.entry(id.to_string()).or_default();
+        if commands.last().is_none_or(|last| last != typed) {
+            commands.push(typed.to_string());
+        }
+        if commands.len() > COMMANDS_KEPT {
+            commands.remove(0);
+        }
+    }
+
+    /// Opens something of a server's folder, and says so if that does not work.
+    pub fn open_place(&mut self, id: &str, place: Place, cx: &mut Context<Self>) {
+        let logs = place == Place::Logs;
+        let opened = self.backend.open(id, place);
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = opened.await {
+                tracing::warn!(?error, "cannot open a part of a server folder");
+                let _ = this.update(cx, |model, cx| {
+                    let notice = explain_open(error, logs);
+                    model.fail("열지 못했습니다", vec![notice], cx);
+                });
+            }
+        })
+        .detach();
+    }
+
     // What the user does
 
     pub fn select(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -480,11 +558,13 @@ impl AppModel {
             self.reload(cx);
         }
         self.watch_overview(cx);
+        self.read_address(cx);
         cx.notify();
     }
 
     pub fn open(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
+        self.read_address(cx);
         cx.notify();
     }
 
@@ -973,6 +1053,7 @@ impl AppModel {
             self.selected = self.servers.first().map(|item| item.id.clone());
         }
         self.watch_overview(cx);
+        self.read_address(cx);
         self.update_live(cx);
         cx.notify();
     }
@@ -1117,6 +1198,12 @@ impl AppModel {
             return;
         };
         view.state = state.clone();
+        // A start reads the settings of its server, port included.
+        if matches!(state, RunState::Starting { .. } | RunState::Running { .. })
+            && self.selected.as_deref() == Some(id)
+        {
+            self.read_address(cx);
+        }
         match state {
             RunState::Stopping {
                 since,

@@ -18,6 +18,10 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use crate::{
+    lan::lan_address,
+    open::{self, OpenError, Place},
+};
 use mcsm_core::{
     CoreCtx, Error, Result,
     catalog::{Cached, Catalog},
@@ -63,6 +67,16 @@ pub enum ServerEntry {
         /// The folder itself is not there.
         missing: bool,
     },
+}
+
+/// Why there is no address to give to friends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoAddress {
+    NoNetwork,
+    /// The port is 0, so Windows picks another one at every start.
+    RandomPort,
+    /// What says the port cannot be read.
+    Unknown,
 }
 
 /// The methods of [`ServerFiles`], each on the thread pool.
@@ -162,6 +176,11 @@ pub trait Backend: 'static {
     fn forget(&self, id: &str) -> Fut<Result<()>>;
     fn trash(&self, id: &str) -> Fut<Result<()>>;
     fn probe_java(&self, exe: PathBuf) -> Fut<Result<u32>>;
+    /// Where friends on the same network join this server.
+    fn address(&self, id: &str) -> Fut<std::result::Result<String, NoAddress>>;
+    /// Opens something of the server's folder with Explorer or the user's program
+    /// for text.
+    fn open(&self, id: &str, place: Place) -> Fut<std::result::Result<(), OpenError>>;
     /// Removes what installs that were cut off left behind.
     fn clean_leftovers(&self) -> Fut<()>;
     fn orphans(&self) -> Fut<Vec<Orphan>>;
@@ -637,6 +656,31 @@ impl Backend for CoreBackend {
 
     fn probe_java(&self, exe: PathBuf) -> Fut<Result<u32>> {
         task(&self.runtime, async move { java::probe(&exe).await })
+    }
+
+    fn address(&self, id: &str) -> Fut<std::result::Result<String, NoAddress>> {
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        blocking(
+            &self.runtime,
+            || Err(NoAddress::Unknown),
+            move || match supervisor.port(&id) {
+                Ok(Some(port)) => lan_address(port).ok_or(NoAddress::NoNetwork),
+                Ok(None) => Err(NoAddress::RandomPort),
+                Err(_) => Err(NoAddress::Unknown),
+            },
+        )
+    }
+
+    fn open(&self, id: &str, place: Place) -> Fut<std::result::Result<(), OpenError>> {
+        let (store, id) = (self.ctx.store.clone(), id.to_string());
+        blocking(
+            &self.runtime,
+            || Err(OpenError::Failed),
+            move || {
+                let dir = server(&store, &id).map_err(|_| OpenError::Gone)?.dir;
+                open::open(&dir, &place)
+            },
+        )
     }
 
     fn clean_leftovers(&self) -> Fut<()> {

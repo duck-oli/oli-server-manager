@@ -1377,6 +1377,86 @@ fn curve_reports_the_minute_under_the_mouse(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui_kit::test]
+fn curve_can_be_walked_with_the_keyboard(cx: &mut TestAppContext) {
+    let seen: Rc<RefCell<Vec<Option<usize>>>> = Rc::default();
+    let window = open(cx, {
+        let seen = seen.clone();
+        move |_, _| {
+            let seen = seen.clone();
+            div()
+                .w(px(590.))
+                .child(
+                    usage_curve("cpu", [Some(50.); 60], None, vec![])
+                        .walk("CPU", |minute| format!("{minute}번째").into())
+                        .on_hover(move |minute, _, _| seen.borrow_mut().push(minute)),
+                )
+                .child(button("next", "다음", BtnStyle::Secondary))
+        }
+    });
+    listen(cx, window);
+    let value = |cx: &mut TestAppContext| {
+        step(cx, window, |window, _| {
+            let node = a11y_node(&a11y_tree(window), "CPU").expect("the curve");
+            node["aria"]["value"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+    };
+    // Now, until something else is pointed at.
+    assert_eq!(value(cx), "59번째");
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, _| {
+        assert_eq!(window.find("cpu").focused(), Some(true));
+    });
+    for key in [
+        "left", "left", "home", "left", "right", "end", "right", "escape", "escape", "right",
+    ] {
+        step(cx, window, |window, cx| window.press(key, cx));
+    }
+    assert_eq!(
+        *seen.borrow(),
+        // Once for every change.
+        [
+            Some(58),
+            Some(57),
+            Some(0),
+            Some(1),
+            Some(59),
+            None,
+            Some(59)
+        ],
+    );
+    step(cx, window, |window, cx| window.press("left", cx));
+    assert_eq!(value(cx), "58번째");
+    step(cx, window, |window, _| {
+        assert_eq!(
+            painted(window, color::OVER).len(),
+            1,
+            "a line at that minute"
+        );
+    });
+    // It goes with the focus.
+    step(cx, window, |window, cx| window.press("tab", cx));
+    assert_eq!(seen.borrow().last(), Some(&None));
+    assert_eq!(value(cx), "59번째");
+}
+
+/// Keys do nothing for a curve that only the mouse points at.
+#[gpui_kit::test]
+fn curve_without_keyboard_is_not_a_tab_stop(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        div()
+            .child(usage_curve("cpu", [Some(50.); 60], None, vec![]))
+            .child(button("next", "다음", BtnStyle::Secondary))
+    });
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, _| {
+        assert_eq!(window.find("next").focused(), Some(true));
+    });
+}
+
 /// The screen shows the same minute on several curves.
 #[gpui_kit::test]
 fn curve_can_show_the_minute_of_another_curve(cx: &mut TestAppContext) {

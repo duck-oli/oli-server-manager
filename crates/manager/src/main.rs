@@ -1,8 +1,9 @@
 //! Starts the server manager.
 //!
 //! `--demo` shows the data of the mockup and touches no disk, no network and no
-//! server. `--demo empty` has no server, and with `--demo overdue` a server
-//! does not end when it is told to.
+//! server. `--demo empty` has no server, with `--demo overdue` a server does
+//! not end when it is told to, and in `--demo stopped` and `--demo crashed` the
+//! first server is off or gone by itself.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -96,6 +97,8 @@ fn main() {
     match demo.as_deref() {
         Some("empty") => run(Rc::new(DemoBackend::empty_mockup()), events, heard, || {}),
         Some("overdue") => run(Rc::new(DemoBackend::overdue_mockup()), events, heard, || {}),
+        Some("stopped") => run(Rc::new(DemoBackend::stopped_mockup()), events, heard, || {}),
+        Some("crashed") => run(Rc::new(DemoBackend::crashed_mockup()), events, heard, || {}),
         Some(_) => run(Rc::new(DemoBackend::mockup()), events, heard, || {}),
         None => real(events, heard),
     }

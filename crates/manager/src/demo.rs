@@ -30,7 +30,10 @@ use mcsm_core::{
 };
 use tokio::sync::{broadcast, watch};
 
-use crate::backend::{Backend, FilesApi, Fut, ServerEntry};
+use crate::{
+    backend::{Backend, FilesApi, Fut, NoAddress, ServerEntry},
+    open::{OpenError, Place},
+};
 
 /// What the backend was asked to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +61,7 @@ pub enum Call {
     Forget(String),
     Trash(String),
     KillOrphan(String),
+    Open(String, Place),
 }
 
 struct DemoServer {
@@ -88,6 +92,14 @@ struct Inner {
     /// With `auto`, a server told to stop takes too long.
     overdue: bool,
     next_job: u64,
+    /// What the next command answers instead of being taken.
+    send_error: Option<Error>,
+    /// What the next opening answers.
+    open_error: Option<OpenError>,
+    /// What is said of the address, if not that of the mockup.
+    address: Option<std::result::Result<String, NoAddress>>,
+    /// Starts never end.
+    hold_starts: bool,
 }
 
 pub struct DemoBackend {
@@ -193,10 +205,14 @@ impl DemoBackend {
     }
 
     pub fn push_line(&self, id: &str, level: Level, text: &str) {
+        self.push_line_at(id, level, text, SystemTime::now());
+    }
+
+    fn push_line_at(&self, id: &str, level: Level, text: &str, time: SystemTime) {
         self.with_server_mut(id, |server| {
             let line = ConsoleLine {
                 seq: server.console.last().map_or(1, |line| line.seq + 1),
-                time: SystemTime::now(),
+                time,
                 level,
                 text: text.to_string(),
             };
@@ -275,6 +291,23 @@ impl DemoBackend {
 
     pub fn fail_next_kill(&self, error: Error) {
         self.lock().kill_error = Some(error);
+    }
+
+    pub fn fail_next_send(&self, error: Error) {
+        self.lock().send_error = Some(error);
+    }
+
+    pub fn fail_next_open(&self, error: OpenError) {
+        self.lock().open_error = Some(error);
+    }
+
+    pub fn set_address(&self, address: std::result::Result<String, NoAddress>) {
+        self.lock().address = Some(address);
+    }
+
+    /// Makes every start from now on go on forever, as one that downloads.
+    pub fn hold_starts(&self) {
+        self.lock().hold_starts = true;
     }
 
     fn entries(&self) -> Vec<ServerEntry> {
@@ -388,8 +421,10 @@ impl DemoBackend {
         let started = SystemTime::now() - Duration::from_secs(3 * 3600 + 12 * 60);
         demo.set_state("oak", RunState::Running { since: started });
         demo.set_overview("oak", mockup_overview());
-        for (level, text) in MOCKUP_LINES {
-            demo.push_line("oak", level, text);
+        let now = SystemTime::now();
+        for (seconds_ago, level, text) in MOCKUP_LINES {
+            let at = now - Duration::from_secs(seconds_ago);
+            demo.push_line_at("oak", level, text, at);
         }
         const MB: u64 = 1024 * 1024;
         demo.set_jobs(vec![
@@ -424,6 +459,53 @@ impl DemoBackend {
         demo
     }
 
+    /// The mockup with its first server turned off a quarter of an hour ago.
+    pub fn stopped_mockup() -> DemoBackend {
+        let demo = DemoBackend::mockup();
+        demo.push_line("oak", Level::Info, "월드 저장 중");
+        demo.push_line("oak", Level::Info, "서버를 껐습니다");
+        demo.set_state("oak", RunState::Stopped);
+        demo.set_overview("oak", ended(mockup_overview(), 14));
+        demo
+    }
+
+    /// The mockup with its first server gone by itself some minutes ago, and
+    /// its report there.
+    pub fn crashed_mockup() -> DemoBackend {
+        let demo = DemoBackend::mockup();
+        demo.push_line("oak", Level::Warn, "메모리가 거의 가득 찼습니다");
+        demo.push_line(
+            "oak",
+            Level::Error,
+            "java.lang.OutOfMemoryError: Java heap space",
+        );
+        demo.push_line(
+            "oak",
+            Level::Error,
+            "\tat net.minecraft.server.MinecraftServer.run",
+        );
+        let report = demo
+            .settings_now()
+            .servers_dir
+            .join("참나무 마을")
+            .join("crash-reports")
+            .join("crash-2026-12-27_20.03.11-server.txt");
+        demo.set_state(
+            "oak",
+            RunState::Crashed {
+                code: Some(1),
+                report: Some(report),
+            },
+        );
+        let mut overview = ended(mockup_overview(), 6);
+        overview.marks.push(Mark {
+            minutes_ago: 6,
+            kind: MarkKind::Crashed,
+        });
+        demo.set_overview("oak", overview);
+        demo
+    }
+
     /// The mockup with a server that does not end when it is told to.
     pub fn overdue_mockup() -> DemoBackend {
         let demo = DemoBackend::mockup();
@@ -432,15 +514,27 @@ impl DemoBackend {
     }
 }
 
-const MOCKUP_LINES: [(Level, &str); 7] = [
-    (Level::Info, "민들레님이 접속했습니다"),
-    (Level::Info, "도토리님이 접속했습니다"),
-    (Level::Info, "자동 백업 시작"),
-    (Level::Warn, "Can't keep up! 2104ms 밀림"),
-    (Level::Info, "자동 백업 완료, 38 MB"),
-    (Level::Info, "<솔방울> 광산 입구에 횃불 좀 놔줘"),
-    (Level::Info, "<이끼돌> 지금 가는 중"),
+/// How many seconds ago, and what.
+const MOCKUP_LINES: [(u64, Level, &str); 7] = [
+    (2591, Level::Info, "민들레님이 접속했습니다"),
+    (1864, Level::Info, "도토리님이 접속했습니다"),
+    (735, Level::Info, "자동 백업 시작"),
+    (729, Level::Warn, "Can't keep up! 2104ms 밀림"),
+    (714, Level::Info, "자동 백업 완료, 38 MB"),
+    (268, Level::Info, "<솔방울> 광산 입구에 횃불 좀 놔줘"),
+    (0, Level::Info, "<이끼돌> 지금 가는 중"),
 ];
+
+/// How a server looks that ended `minutes_ago`: nothing since then, and no one
+/// there.
+fn ended(mut overview: Overview, minutes_ago: usize) -> Overview {
+    overview.usage = None;
+    overview.players = Players::default();
+    overview.net = NetState::Waiting;
+    let gone = overview.history.len() - minutes_ago;
+    overview.history[gone..].fill(None);
+    overview
+}
 
 /// The CPU values of the mockup.
 fn mockup_cpu() -> [f32; 60] {
@@ -641,6 +735,9 @@ impl Backend for DemoBackend {
 
     fn start(&self, id: &str, ignore_low_memory: bool) -> Fut<Result<(), StartError>> {
         self.call(Call::Start(id.to_string(), ignore_low_memory));
+        if self.lock().hold_starts {
+            return Box::pin(std::future::pending());
+        }
         ready(self.start_with(id))
     }
 
@@ -672,6 +769,11 @@ impl Backend for DemoBackend {
 
     fn send(&self, id: &str, command: &str) -> Fut<Result<()>> {
         self.call(Call::Send(id.to_string(), command.to_string()));
+        if let Some(error) = self.lock().send_error.take() {
+            return ready(Err(error));
+        }
+        // As the core writes what is typed into the console.
+        self.push_line(id, Level::Input, command);
         ready(Ok(()))
     }
 
@@ -824,6 +926,16 @@ impl Backend for DemoBackend {
 
     fn probe_java(&self, _: PathBuf) -> Fut<Result<u32>> {
         ready(Ok(25))
+    }
+
+    fn address(&self, _: &str) -> Fut<std::result::Result<String, NoAddress>> {
+        let address = self.lock().address.clone();
+        ready(address.unwrap_or_else(|| Ok("192.168.0.12:25565".to_string())))
+    }
+
+    fn open(&self, id: &str, place: Place) -> Fut<std::result::Result<(), OpenError>> {
+        self.call(Call::Open(id.to_string(), place));
+        ready(self.lock().open_error.take().map_or(Ok(()), Err))
     }
 
     fn clean_leftovers(&self) -> Fut<()> {

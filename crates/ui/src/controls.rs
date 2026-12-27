@@ -97,6 +97,7 @@ pub struct Btn {
     on_raised: bool,
     disabled: bool,
     selected: bool,
+    reason: Option<SharedString>,
     focus: Option<FocusHandle>,
     on_click: Option<ClickHandler>,
 }
@@ -112,6 +113,7 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, style: B
         on_raised: false,
         disabled: false,
         selected: false,
+        reason: None,
         focus: None,
         on_click: None,
     }
@@ -144,6 +146,12 @@ impl Btn {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Why it is disabled: shown under the mouse and read aloud.
+    pub fn reason(mut self, reason: impl Into<SharedString>) -> Self {
+        self.reason = Some(reason.into());
         self
     }
 
@@ -219,6 +227,11 @@ impl RenderOnce for Btn {
                     this.cursor_pointer()
                 }
             })
+            .when_some(self.reason, |this, reason| {
+                let shown = reason.clone();
+                this.aria_description(reason)
+                    .tooltip(move |window, cx| tip(shown.clone(), window, cx))
+            })
             .children(self.icon.map(|name| icon(name, size::ICON, front)))
             .child(self.label.clone().test_text(self.label))
             .children(focus_mark(&focus, corner, window))
@@ -237,6 +250,7 @@ pub struct IconBtn {
     icon_size: Pixels,
     corner: Pixels,
     on_raised: bool,
+    filled: bool,
     disabled: bool,
     selected: bool,
     on_click: Option<ClickHandler>,
@@ -253,6 +267,7 @@ pub fn icon_button(id: impl Into<ElementId>, icon: IconName, name: &str) -> Icon
         icon_size: size::ICON,
         corner: radius::CONTROL,
         on_raised: false,
+        filled: false,
         disabled: false,
         selected: false,
         on_click: None,
@@ -278,6 +293,14 @@ impl IconBtn {
     pub fn tiny(mut self) -> Self {
         self.side = size::ICON_BUTTON_TINY;
         self.corner = radius::TINY;
+        self
+    }
+
+    /// For the end of a field: it has a color of its own there.
+    pub fn in_field(mut self) -> Self {
+        self.side = size::FIELD_BUTTON;
+        self.corner = radius::TINY;
+        self.filled = true;
         self
     }
 
@@ -316,7 +339,7 @@ impl RenderOnce for IconBtn {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let focus = keyed_focus(&self.id, window, cx);
         let name = self.name.clone();
-        let front = if self.selected {
+        let front = if self.selected || self.filled {
             color::TEXT
         } else {
             color::DIM
@@ -331,9 +354,9 @@ impl RenderOnce for IconBtn {
             .flex_none()
             .size(self.side)
             .rounded(self.corner)
-            .when(self.selected, |this| this.bg(color::RAISED))
+            .when(self.selected || self.filled, |this| this.bg(color::RAISED))
             .hover(move |style| {
-                style.bg(if self.on_raised {
+                style.bg(if self.on_raised || self.filled {
                     color::OVER
                 } else {
                     color::RAISED
@@ -1110,6 +1133,22 @@ pub(crate) fn status_dot_sized(kind: Dot, side: Pixels) -> impl IntoElement {
             Dot::Off => color::FAINT,
             Dot::New => color::BAR,
         })
+}
+
+/// The face of a player, without a picture from anywhere: the first letter of
+/// the name on a square.
+pub fn face(letter: impl Into<SharedString>, color: Rgba) -> Div {
+    div()
+        .size(size::FACE)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(radius::BADGE)
+        .bg(color)
+        .text(text::BADGE)
+        .text_color(color::NAV)
+        .child(letter.into())
 }
 
 /// Never put a card in a card.

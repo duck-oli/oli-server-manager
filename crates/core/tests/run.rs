@@ -2061,6 +2061,36 @@ async fn ready_event_that_cannot_be_written_does_not_stop_the_server() {
     assert_eq!(std::fs::read(dir.join("server.json")).unwrap(), b"{");
 }
 
+#[tokio::test]
+async fn the_port_is_that_of_the_run_or_of_the_next_start() {
+    let world = World::new().await;
+    let port = free_port();
+    let dir = world.add_with("a", "", port);
+    assert_eq!(world.supervisor.port("a").unwrap(), Some(port));
+
+    world.run("a").await;
+    let settings = dir.join("server.properties");
+    std::fs::write(&settings, "server-ip=127.0.0.1\nserver-port=1234\n").unwrap();
+    // What runs listens where it was told to when it started.
+    assert_eq!(world.supervisor.port("a").unwrap(), Some(port));
+    world.supervisor.stop("a").await.unwrap();
+
+    for (text, expected) in [
+        ("server-port=1234", Some(1234)),
+        ("", Some(25565)),
+        ("server-port=x", Some(25565)),
+        // Windows picks one then, which no one can tell before.
+        ("server-port=0", None),
+    ] {
+        std::fs::write(&settings, text).unwrap();
+        assert_eq!(world.supervisor.port("a").unwrap(), expected, "{text}");
+    }
+    assert!(matches!(
+        world.supervisor.port("none"),
+        Err(Error::UnknownServer(_))
+    ));
+}
+
 // ---- What there is to see of a server
 
 #[tokio::test]

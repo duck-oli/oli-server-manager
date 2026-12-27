@@ -3,21 +3,24 @@
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, Background, BorderStyle, Bounds, ContentMask, DispatchPhase, ElementId, Hitbox,
-    HitboxBehavior, InteractiveElement as _, IntoElement, LineJoin, MouseExitEvent, MouseMoveEvent,
-    ParentElement as _, Path, PathBuilder, PathStyle, Pixels, Point, RenderOnce, Rgba, Role,
-    ShapedLine, SharedString, StatefulInteractiveElement as _, StrokeOptions, Styled as _,
-    TestSupportExt as _, TextAlign, TruncateFrom, Window, canvas, div, linear_color_stop,
-    linear_gradient, point, px, quad, size, transparent_black,
+    App, Background, BorderStyle, Bounds, ContentMask, DispatchPhase, ElementId, Entity, Hitbox,
+    HitboxBehavior, InteractiveElement as _, IntoElement, KeyDownEvent, LineJoin, MouseExitEvent,
+    MouseMoveEvent, ParentElement as _, Path, PathBuilder, PathStyle, Pixels, Point, RenderOnce,
+    Rgba, Role, ShapedLine, SharedString, StatefulInteractiveElement as _, StrokeOptions,
+    Styled as _, Subscription, TestSupportExt as _, TextAlign, TruncateFrom, Window, canvas, div,
+    linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px, quad, size,
+    transparent_black,
 };
 
 use crate::{
+    controls::{focus_mark, keyed_focus},
     curve::{
         BLEND_MINUTES, auto_top, blend, nearest, on_scale, over, place_labels, runs, slope_at,
         strips, tangents, value_at,
     },
     tokens::{
-        CURVE_FILL_HIGH_OPACITY, CURVE_FILL_OPACITY, StyledText as _, color, size as sizes, text,
+        CURVE_FILL_HIGH_OPACITY, CURVE_FILL_OPACITY, StyledText as _, color, radius, size as sizes,
+        text,
     },
 };
 
@@ -30,6 +33,44 @@ const ELLIPSIS: &str = "…";
 
 type Values = [Option<f32>; MINUTES];
 type HoverHandler = Rc<dyn Fn(Option<usize>, &mut Window, &mut App)>;
+type Say = Rc<dyn Fn(usize) -> SharedString>;
+
+/// The minute that is pointed at, by the mouse or by the keyboard.
+#[derive(Default)]
+struct Pointed {
+    minute: Option<usize>,
+    by_keys: bool,
+    /// What hears of it, as of the last frame.
+    handler: Option<HoverHandler>,
+    /// Lets the keyboard's minute go with the focus.
+    _blur: Option<Subscription>,
+}
+
+/// Points at `minute` and tells whoever wants to know, if that is new.
+fn point_at(
+    pointed: &Entity<Pointed>,
+    minute: Option<usize>,
+    by_keys: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let handler = pointed.update(cx, |pointed, cx| {
+        // A mouse that is elsewhere says nothing of where the keyboard is.
+        if !by_keys && minute.is_none() && pointed.by_keys {
+            return None;
+        }
+        pointed.by_keys = by_keys && minute.is_some();
+        if pointed.minute == minute {
+            return None;
+        }
+        pointed.minute = minute;
+        cx.notify();
+        pointed.handler.clone()
+    });
+    if let Some(handler) = handler {
+        handler(minute, window, cx);
+    }
+}
 
 /// Something that happened, written below the curve.
 #[derive(Clone, Debug, PartialEq)]
@@ -57,6 +98,7 @@ pub struct UsageCurve {
     marks: Vec<CurveMark>,
     hovered: Option<Option<usize>>,
     on_hover: Option<HoverHandler>,
+    walk: Option<(SharedString, Say)>,
 }
 
 /// One value a minute, the last one is now. `None` is a gap: the server was
@@ -77,6 +119,7 @@ pub fn usage_curve(
         marks,
         hovered: None,
         on_hover: None,
+        walk: None,
     }
 }
 
@@ -99,8 +142,20 @@ impl UsageCurve {
         self
     }
 
-    /// Called with the index of the value under the mouse whenever it changes,
-    /// and with `None` when the mouse leaves.
+    /// Lets the keyboard walk the curve: left and right from minute to minute,
+    /// home and end to the ends, escape back to now. It is then read as `name`,
+    /// with what `say` tells of the minute that is pointed at.
+    pub fn walk(
+        mut self,
+        name: impl Into<SharedString>,
+        say: impl Fn(usize) -> SharedString + 'static,
+    ) -> Self {
+        self.walk = Some((name.into(), Rc::new(say)));
+        self
+    }
+
+    /// Called with the index of the value under the mouse or the keyboard
+    /// whenever it changes, and with `None` when they leave.
     pub fn on_hover(
         mut self,
         handler: impl Fn(Option<usize>, &mut Window, &mut App) + 'static,
@@ -147,11 +202,39 @@ impl UsageCurve {
 
 impl RenderOnce for UsageCurve {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let mouse = window.use_keyed_state((self.id.clone(), "minute"), cx, |_, _| None::<usize>);
-        let shown = self.hovered.unwrap_or(*mouse.read(cx));
+        let focus = self.walk.is_some().then(|| {
+            keyed_focus(&self.id, window, cx)
+                .tab_index(0)
+                .tab_stop(true)
+        });
+        let pointed = window.use_keyed_state((self.id.clone(), "minute"), cx, |window, cx| {
+            let _blur = focus.as_ref().map(|focus| {
+                cx.on_blur(focus, window, |pointed: &mut Pointed, window, cx| {
+                    if !std::mem::take(&mut pointed.by_keys) {
+                        return;
+                    }
+                    pointed.minute = None;
+                    cx.notify();
+                    if let Some(handler) = pointed.handler.clone() {
+                        handler(None, window, cx);
+                    }
+                })
+            });
+            Pointed {
+                _blur,
+                ..Pointed::default()
+            }
+        });
+        let on_hover = self.on_hover.clone();
+        pointed.update(cx, |pointed, _| pointed.handler = on_hover);
+        let shown = self.hovered.unwrap_or(pointed.read(cx).minute);
         let shown = shown.filter(|minute| *minute < MINUTES);
-        let name = self.spoken();
+        let name = match &self.walk {
+            Some((name, _)) => name.clone(),
+            None => self.spoken().into(),
+        };
         let top = self.top();
+        let said = self.walk.map(|(_, say)| say(shown.unwrap_or(LAST)));
         let on_scale = |values: Values| values.map(|value| on_scale(value, top));
         let curve = on_scale(self.values);
         let second = self.second.map(on_scale);
@@ -159,13 +242,13 @@ impl RenderOnce for UsageCurve {
         let mut marks = self.marks;
         marks.retain(|mark| mark.minute < MINUTES);
         marks.sort_by_key(|mark| mark.minute);
-        let on_hover = self.on_hover;
         let height = if marks.is_empty() {
             sizes::CURVE
         } else {
             sizes::CURVE + sizes::CURVE_MARKS
         };
 
+        let mouse = pointed.clone();
         let drawing = canvas(
             {
                 let marks = marks.clone();
@@ -196,16 +279,7 @@ impl RenderOnce for UsageCurve {
                 paint_marks(plot, &marks, labels, window, cx);
 
                 let report = Rc::new(move |minute, window: &mut Window, cx: &mut App| {
-                    if *mouse.read(cx) == minute {
-                        return;
-                    }
-                    mouse.update(cx, |state, cx| {
-                        *state = minute;
-                        cx.notify();
-                    });
-                    if let Some(handler) = &on_hover {
-                        handler(minute, window, cx);
-                    }
+                    point_at(&mouse, minute, false, window, cx);
                 });
                 window.on_mouse_event({
                     let report = report.clone();
@@ -227,17 +301,48 @@ impl RenderOnce for UsageCurve {
             },
         );
 
+        let walked = focus.is_some();
         div()
             .id(self.id)
             .test_support()
-            .role(Role::Image)
+            .role(if walked { Role::Slider } else { Role::Image })
             .aria_label(name)
+            .relative()
             .w_full()
             .h(height)
             .flex_none()
             .text(text::CAPTION)
             .text_color(color::DIM)
             .child(drawing.size_full())
+            .when_some(said, |this, said| {
+                this.aria_value(said)
+                    .aria_min_numeric_value(0.)
+                    .aria_max_numeric_value(LAST as f64)
+                    .aria_numeric_value(shown.unwrap_or(LAST) as f64)
+            })
+            .when_some(focus, |this, focus| {
+                this.track_focus(&focus)
+                    .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.modifiers.modified() {
+                            return;
+                        }
+                        let now = pointed.read(cx).minute;
+                        let from = now.unwrap_or(LAST);
+                        let to = match event.keystroke.key.as_str() {
+                            "left" => Some(from.saturating_sub(1)),
+                            "right" => Some((from + 1).min(LAST)),
+                            "home" => Some(0),
+                            "end" => Some(LAST),
+                            // Only when there is something to leave: else it is
+                            // for whatever is around.
+                            "escape" if now.is_some() => None,
+                            _ => return,
+                        };
+                        cx.stop_propagation();
+                        point_at(&pointed, to, true, window, cx);
+                    })
+                    .children(focus_mark(&focus, radius::CONTROL, window))
+            })
     }
 }
 

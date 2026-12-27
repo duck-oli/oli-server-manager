@@ -264,6 +264,44 @@ pub mod size {
     /// Between cards.
     pub const CARD_GAP: Pixels = px(14.);
 
+    /// The card of a curve: around it, and between its head and the curve.
+    pub const CURVE_CARD_PAD_X: Pixels = px(18.);
+    pub const CURVE_CARD_PAD_TOP: Pixels = px(14.);
+    pub const CURVE_CARD_PAD_BOTTOM: Pixels = px(8.);
+    pub const CURVE_HEAD_BELOW: Pixels = px(14.);
+    /// Between a large value and what it is of.
+    pub const READOUT_GAP: Pixels = px(8.);
+
+    /// Around the lines of the console, from the card's edges. Part of it is
+    /// outside the lines' own box, where the focus mark goes.
+    pub const CONSOLE_PAD_X: Pixels = px(18.);
+    pub const CONSOLE_PAD_Y: Pixels = px(14.);
+    pub const CONSOLE_FOCUS_ROOM: Pixels = px(4.);
+    /// Kept free at the right, where the button for the logs folder lies.
+    pub const CONSOLE_PAD_BUTTON: Pixels = px(42.);
+    pub const CONSOLE_BUTTON_INSET: Pixels = px(8.);
+    /// Around the command line: from the card's edges and inside its own box.
+    pub const COMMAND_MARGIN: Pixels = px(10.);
+    pub const COMMAND_PAD: Pixels = px(4.);
+    pub const COMMAND_PAD_Y: Pixels = px(2.);
+    /// The button that sends a command.
+    pub const FIELD_BUTTON: Pixels = px(32.);
+    /// Lines of the console that are laid out above and below the visible ones.
+    pub const CONSOLE_OVERDRAW: Pixels = px(600.);
+    /// How far a line and a page of the keyboard scroll the console.
+    pub const CONSOLE_STEP: Pixels = px(44.);
+
+    /// The list of players next to the console.
+    pub const PLAYERS: Pixels = px(196.);
+    pub const PLAYERS_PAD_X: Pixels = px(16.);
+    pub const PLAYERS_PAD_Y: Pixels = px(14.);
+    pub const PLAYERS_BAR_ABOVE: Pixels = px(10.);
+    pub const PLAYERS_BAR_BELOW: Pixels = px(14.);
+    pub const PLAYER_PAD_Y: Pixels = px(5.);
+    pub const PLAYER_GAP: Pixels = px(10.);
+    /// The square with the first letter of a player's name.
+    pub const FACE: Pixels = px(24.);
+
     pub const POPUP_PAD: Pixels = px(16.);
     pub const POPUP_GAP: Pixels = px(8.);
     pub const DOWNLOADS: Pixels = px(330.);

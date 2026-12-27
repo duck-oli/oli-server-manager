@@ -29,10 +29,11 @@ use crate::java::{JavaNeed, own_environment, resolve};
 use crate::metrics::{self, Overview};
 use crate::model::{JavaChoice, Server};
 use crate::net_agent::{NetAgent, NoNet};
+use crate::store::Listed;
 use crate::{CoreCtx, Error, Result};
 
 pub(crate) use preflight::can_start_in;
-use preflight::{AtStart, Inspected, inspect, is_free};
+use preflight::{AtStart, Inspected, inspect, is_free, next_port};
 use process::{time, warn};
 use slot::{Claim, Preparation, Shared, Slot};
 
@@ -41,7 +42,7 @@ pub(crate) use args::{base_options, launch_args};
 pub use args::{command_line, split_args};
 pub use console::ConsoleLine;
 pub(crate) use log::is_name;
-pub use log::{Level, LogEvent, decode_line, event_of, level_of};
+pub use log::{Level, LogEvent, decode_line, event_of, level_of, message_of};
 pub use preflight::Problem;
 pub(crate) use process::{Process, Records};
 
@@ -271,6 +272,28 @@ impl Supervisor {
     /// another world by now. `None` if it does not run.
     pub fn world(&self, id: &str) -> Option<String> {
         self.slot(id).meter.world()
+    }
+
+    /// The port a running server was told to listen at, or else the one it would be
+    /// started with now. `None` for 0, with which Windows picks one at each start.
+    ///
+    /// Reads files, unless the server runs.
+    pub fn port(&self, id: &str) -> Result<Option<u16>> {
+        let port = match self.slot(id).meter.port() {
+            Some(port) => port,
+            None => {
+                let server = self.ctx.store.servers().into_iter();
+                let server = server
+                    .filter_map(|listed| match listed {
+                        Listed::Ok(server) if server.config.id == id => Some(server),
+                        _ => None,
+                    })
+                    .next()
+                    .ok_or_else(|| Error::UnknownServer(id.to_string()))?;
+                next_port(&server.dir)?
+            }
+        };
+        Ok((port != 0).then_some(port))
     }
 
     /// The ids of the servers that have a process, sorted.
