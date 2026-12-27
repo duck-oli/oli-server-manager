@@ -1431,7 +1431,11 @@ fn leaving_waits_for_a_save_that_is_under_way(cx: &mut TestAppContext) {
     run.click(cx, "현황");
     assert_eq!(run.page(cx), Page::Settings);
     assert!(!run.shows(cx, "저장하지 않은 항목"), "{:?}", run.names(cx));
+    run.backend.hold_config_reads();
     run.backend.release_config_saves();
+    cx.run_until_parked();
+    assert_eq!(run.page(cx), Page::Settings);
+    run.backend.release_config_reads();
     cx.run_until_parked();
     assert_eq!(run.page(cx), Page::Overview);
 }
@@ -1695,7 +1699,7 @@ fn the_warning_of_the_raw_view_goes_by_its_text(cx: &mut TestAppContext) {
     run.type_text(cx, "proxies:\n  velocity:\n    secret: tulip\n");
     assert!(run.shows(cx, WARNING), "{:?}", run.names(cx));
     run.press(cx, "ctrl-a");
-    run.type_text(cx, "# token: x\nsecret: \"\"  # none\npassword:\n");
+    run.type_text(cx, "# token: x\nsecret: \"\"  # none\npassword: \"\"\n");
     assert!(!run.shows(cx, WARNING), "{:?}", run.names(cx));
 }
 
@@ -1714,7 +1718,7 @@ fn a_file_that_has_only_the_raw_view(cx: &mut TestAppContext) {
 
     assert!(run.has(cx, "원문"), "{:?}", run.names(cx));
     assert!(!run.has(cx, "목록으로 보기"));
-    assert!(run.shows(cx, "이 파일에는 비밀번호가 들어 있습니다"));
+    assert!(run.shows(cx, "이 파일에는 비밀번호가 들어 있을 수 있습니다"));
     assert!(run.shows(cx, COUNT_NONE));
     run.click(cx, "원문");
     run.press(cx, "ctrl-home");
@@ -2033,6 +2037,50 @@ fn a_text_typed_back_during_a_save_is_not_read_over(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_refresh_before_the_first_write_cannot_settle_a_two_file_save(cx: &mut TestAppContext) {
+    let backend = stopped_demo();
+    backend.put_file(OAK, PROPERTIES, "max-players=20\n");
+    backend.put_file(OAK, GLOBAL, "rate: 1\n");
+    let run = launch(cx, backend);
+    run.click(cx, "설정");
+    run.click(cx, "Paper 전체");
+    run.fill(cx, "rate", "2");
+    run.click(cx, "게임");
+    run.fill(cx, "최대 인원", "30");
+
+    // The save's first read and the refresh capture their values before the write.
+    run.backend.hold_config_reads();
+    run.click(cx, "저장");
+    run.backend.put_file(OAK, PROPERTIES, "max-players=40\n");
+    run.fill(cx, "최대 인원", "40");
+    run.click(cx, "현황");
+    run.backend.hold_config_reads();
+    run.set_state(cx, OAK, running());
+
+    // The first write is done, but the second file is still being read for save.
+    run.backend.release_config_reads();
+    cx.run_until_parked();
+    assert_eq!(run.text_of(OAK, PROPERTIES), "max-players=30\n");
+    assert_eq!(run.text_of(OAK, GLOBAL), "rate: 1\n");
+    run.backend.hold_config_saves();
+    run.backend.release_config_reads();
+    cx.run_until_parked();
+    assert_eq!(run.page(cx), Page::Settings);
+    assert_eq!(run.text_of(OAK, GLOBAL), "rate: 2\n");
+
+    // Even a leave that is already waiting must see the post-save comparison.
+    run.backend.hold_config_reads();
+    run.backend.release_config_saves();
+    cx.run_until_parked();
+    assert_eq!(run.page(cx), Page::Settings);
+    run.backend.release_config_reads();
+    cx.run_until_parked();
+    assert_eq!(run.page(cx), Page::Settings);
+    assert_eq!(run.value(cx, "최대 인원"), "40");
+    assert!(run.shows(cx, &count(1)), "{:?}", run.names(cx));
+}
+
+#[gpui_kit::test]
 fn a_draft_is_what_the_file_holds_only_if_the_kind_is_too(cx: &mut TestAppContext) {
     const FML: &str = "config/fml.toml";
     let backend = stopped_demo();
@@ -2054,6 +2102,25 @@ fn a_draft_is_what_the_file_holds_only_if_the_kind_is_too(cx: &mut TestAppContex
         run.names(cx)
     );
     assert!(run.shows(cx, "'FML' 탭을 저장하지 못했습니다"));
+}
+
+#[gpui_kit::test]
+fn a_numeric_draft_is_not_sent_as_a_list(cx: &mut TestAppContext) {
+    let backend = stopped_demo();
+    backend.put_file(OAK, GLOBAL, "feature: 1\n");
+    let run = launch(cx, backend);
+    run.click(cx, "설정");
+    run.click(cx, "Paper 전체");
+    run.fill(cx, "feature", "5");
+    run.backend.put_file(OAK, GLOBAL, "feature: [old]\n");
+    run.click(cx, "저장");
+
+    assert_eq!(run.saves(OAK), []);
+    assert_eq!(run.text_of(OAK, GLOBAL), "feature: [old]\n");
+    assert_eq!(run.value(cx, "feature"), "5");
+    assert!(run.shows(cx, &count(1)), "{:?}", run.names(cx));
+    assert!(run.shows(cx, "값의 종류가 달라졌습니다"));
+    assert!(run.shows(cx, "'Paper 전체' 탭을 저장하지 못했습니다"));
 }
 
 #[gpui_kit::test]
@@ -2136,18 +2203,36 @@ fn the_warning_reads_the_text_as_its_format(cx: &mut TestAppContext) {
     let run = raw(cx, ServerKind::Forge, FML, "FML", "password = \"\"\n");
     assert!(!run.shows(cx, WARNING), "{:?}", run.names(cx));
 
-    // A text that cannot be understood: a line with such a key is enough.
+    let toml = "[[password]]\nvalue = \"x\"\n";
+    let run = raw(cx, ServerKind::Forge, FML, "FML", toml);
+    assert!(run.shows(cx, WARNING), "{:?}", run.names(cx));
+
+    // A text that cannot be understood: a line mentioning a secret is enough.
+    const POSSIBLE: &str = "이 파일에는 비밀번호가 들어 있을 수 있습니다";
     let run = raw(cx, ServerKind::Paper, GLOBAL, "Paper 전체", "secret: ''\n");
     assert!(!run.shows(cx, WARNING));
     run.click(cx, "원문");
     run.press(cx, "ctrl-end");
     run.type_text(cx, "- a\n");
-    assert!(run.shows(cx, WARNING), "{:?}", run.names(cx));
+    assert!(run.shows(cx, POSSIBLE), "{:?}", run.names(cx));
+    assert!(!run.shows(cx, WARNING));
 
     // And so for a kind of file that is never read.
     let text = "api-token = \"\"\n";
     let run = raw(cx, ServerKind::Arclight, "arclight.conf", "Arclight", text);
-    assert!(run.shows(cx, WARNING), "{:?}", run.names(cx));
+    assert!(run.shows(cx, POSSIBLE), "{:?}", run.names(cx));
+}
+
+#[gpui_kit::test]
+fn a_raw_warning_is_tentative_even_for_a_secret_name_in_a_value(cx: &mut TestAppContext) {
+    let backend = stopped_demo();
+    backend.change_config(OAK, |config| config.kind = ServerKind::Arclight);
+    backend.put_file(OAK, "arclight.conf", "motd = \"token=a\"\n");
+    let run = launch(cx, backend);
+    run.click(cx, "설정");
+    run.click(cx, "Arclight");
+    assert!(run.shows(cx, "이 파일에는 비밀번호가 들어 있을 수 있습니다"));
+    assert!(!run.shows(cx, "이 파일에는 비밀번호가 들어 있습니다"));
 }
 
 #[gpui_kit::test]
@@ -2234,7 +2319,6 @@ fn a_visit_does_not_show_what_became_of_an_earlier_save(cx: &mut TestAppContext)
         run.switch(cx, BUILD);
         run.switch(cx, OAK);
         run.click(cx, "설정");
-        run.click(cx, "게임");
         run.backend.release_config_saves();
         cx.run_until_parked();
 
@@ -2246,5 +2330,6 @@ fn a_visit_does_not_show_what_became_of_an_earlier_save(cx: &mut TestAppContext)
         run.answer(cx, "닫기");
         assert!(!run.shows(cx, "저장했습니다"), "{:?}", run.names(cx));
         assert!(!run.shows(cx, "저장하지 못했습니다"), "{:?}", run.names(cx));
+        run.click(cx, "게임");
     }
 }

@@ -16,7 +16,7 @@ use mcsm_core::{
 };
 use mcsm_ui::{BtnStyle, dialog};
 
-use super::{SettingsPage, file::FileTab};
+use super::{Read, SettingsPage, file::FileTab, read_files};
 use crate::{
     backend::{Backend, ServerChanges},
     messages::{Notice, explain, kind_of},
@@ -363,6 +363,7 @@ impl SettingsPage {
 
     fn carry_out(&mut self, save: Save, window: &mut Window, cx: &mut Context<Self>) {
         self.saves.insert(save.of.server.clone());
+        self.reading += 1;
         for tab in &mut self.tabs {
             tab.saving = true;
         }
@@ -400,11 +401,18 @@ impl SettingsPage {
             for text in &texts {
                 ok &= save_text(&page, &backend, &of, text, cx).await;
             }
+            let here = page.update(cx, |page, _| page.server.as_ref() == Some(&of.server));
+            let read = if matches!(here, Ok(true)) {
+                // Refreshes asked before or during the writes cannot settle drafts.
+                Some(read_files(backend.as_ref(), &of.server).await)
+            } else {
+                None
+            };
             let _ = page.update_in(cx, |page, window, cx| {
                 if close && ok && page.shows(&of) {
-                    page.close_saved(&texts, window, cx);
+                    page.close_saved(&texts, cx);
                 }
-                page.finished(&of, ok, window, cx);
+                page.finished(&of, ok, read, window, cx);
             });
         })
         .detach();
@@ -433,7 +441,7 @@ impl SettingsPage {
     }
 
     /// Takes the raw view of a saved text away, unless something newer is in it.
-    fn close_saved(&mut self, texts: &[Text], window: &mut Window, cx: &mut Context<Self>) {
+    fn close_saved(&mut self, texts: &[Text], cx: &Context<Self>) {
         for text in texts {
             let path = &text.file.path;
             let saved = self
@@ -442,24 +450,27 @@ impl SettingsPage {
                 .is_some_and(|raw| raw.editor == text.editor && !raw.dirty(cx));
             if saved {
                 self.raws.remove(path);
-                self.read(window, cx);
             }
         }
     }
 
     /// A save has ended: what waits to leave is answered.
-    fn finished(&mut self, of: &Of, ok: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn finished(
+        &mut self,
+        of: &Of,
+        ok: bool,
+        read: Option<Read>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.saves.remove(&of.server);
         let here = self.server.as_ref() == Some(&of.server);
         if here {
-            // Each edit is compared with what its file holds now.
             for tab in &mut self.tabs {
-                tab.saved();
+                tab.saving = false;
             }
-            // What was read meanwhile can be from before the write, and a text
-            // was not read over.
-            if self.reading_now || !self.shows(of) || !self.raws.is_empty() {
-                self.read(window, cx);
+            if let Some(read) = read {
+                self.apply(read, window, cx);
             }
         }
         if ok {

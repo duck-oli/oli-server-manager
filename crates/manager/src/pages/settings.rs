@@ -21,6 +21,7 @@ use mcsm_ui::{IconName, InputState, Surface, TabItem, tabs, text_input, tokens::
 
 use crate::{
     app::{AppModel, Page},
+    backend::Backend,
     messages::{Notice, explain, kind_of},
     pages::Left,
 };
@@ -48,6 +49,27 @@ const PROPERTIES: &str = "server.properties";
 /// The files that were read, with what became of each.
 type Read = Vec<(ConfigFile, mcsm_core::Result<Document>)>;
 
+async fn read_files(backend: &dyn Backend, id: &str) -> Read {
+    let mut files = backend.config_files(id).await;
+    // What a server without the file starts with can be set as well.
+    if !files.iter().any(|file| file.path == PROPERTIES) {
+        files.insert(
+            0,
+            ConfigFile {
+                path: PROPERTIES.to_string(),
+                label: PROPERTIES.to_string(),
+                format: Format::Properties,
+            },
+        );
+    }
+    let mut read = Vec::new();
+    for file in files {
+        let document = backend.read_config(id, &file).await;
+        read.push((file, document));
+    }
+    read
+}
+
 pub struct SettingsPage {
     model: Entity<AppModel>,
     /// The server whose settings these are.
@@ -59,9 +81,8 @@ pub struct SettingsPage {
     tabs: Vec<FileTab>,
     /// The file of the open tab; `None` for the tab of the start.
     open: Option<String>,
-    /// Number of the latest read of the files, and whether it is under way.
+    /// Number of the latest refresh. Starting a save invalidates it.
     reading: u64,
-    reading_now: bool,
     /// Counts the servers the page turned to: what was asked during an earlier
     /// stay does not touch what is typed in this one.
     visit: u64,
@@ -75,7 +96,7 @@ pub struct SettingsPage {
     /// What a new read of a file meant for the user's changes.
     notes: Vec<String>,
     failures: Vec<String>,
-    /// The servers that are being saved.
+    /// The servers with writes or a post-save read still under way.
     saves: HashSet<String>,
     /// What waits for a save to end before it leaves, by the server saved.
     waiting: Vec<(String, Left)>,
@@ -107,7 +128,6 @@ impl SettingsPage {
             tabs: Vec::new(),
             open: None,
             reading: 0,
-            reading_now: false,
             visit: 0,
             search,
             list: list::FileList::new(),
@@ -177,7 +197,6 @@ impl SettingsPage {
         self.tabs.clear();
         self.open = None;
         self.reading += 1;
-        self.reading_now = false;
         self.visit += 1;
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
@@ -192,34 +211,16 @@ impl SettingsPage {
 
     /// Looks for the settings files again and reads them.
     fn read(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.server.clone() else {
+        let Some(id) = self.server.clone().filter(|_| !self.saving()) else {
             return;
         };
         self.reading += 1;
-        self.reading_now = true;
         let asked = self.reading;
         let backend = self.model.read(cx).backend().clone();
         cx.spawn_in(window, async move |page, cx| {
-            let mut files = backend.config_files(&id).await;
-            // What a server without the file starts with can be set as well.
-            if !files.iter().any(|file| file.path == PROPERTIES) {
-                files.insert(
-                    0,
-                    ConfigFile {
-                        path: PROPERTIES.to_string(),
-                        label: PROPERTIES.to_string(),
-                        format: Format::Properties,
-                    },
-                );
-            }
-            let mut read = Vec::new();
-            for file in files {
-                let document = backend.read_config(&id, &file).await;
-                read.push((file, document));
-            }
+            let read = read_files(backend.as_ref(), &id).await;
             let _ = page.update_in(cx, |page, window, cx| {
                 if page.reading == asked {
-                    page.reading_now = false;
                     page.apply(read, window, cx);
                 }
             });
@@ -240,7 +241,6 @@ impl SettingsPage {
                 .unwrap_or_else(|| FileTab::new(file.clone(), tab_label(&file.path)));
             // It is among the files.
             tab.gone = false;
-            tab.saving = self.saving();
             match document {
                 Ok(document) => {
                     let lost = tab.take(document);
@@ -262,10 +262,8 @@ impl SettingsPage {
                     }
                 }
             }
-            // A text nobody typed in shows the file as it is now. During a
-            // save it can have been typed back to what it was, and waits.
-            if !self.saving()
-                && let Some(raw) = self.raws.get_mut(&tab.file.path)
+            // A text nobody typed in shows the file as it is now.
+            if let Some(raw) = self.raws.get_mut(&tab.file.path)
                 && let Some(document) = &tab.document
             {
                 raw.refresh(document.text(), window, cx);

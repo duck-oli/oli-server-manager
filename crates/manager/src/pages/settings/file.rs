@@ -326,8 +326,7 @@ pub struct FileTab {
     /// What was typed, by key. Only what differs from the file, but for what
     /// is typed while the file is being saved.
     pub edits: HashMap<Vec<String>, String>,
-    /// The kind each edit had when it was typed: a text does not turn into a
-    /// number or into yes or no, whatever the file holds by now.
+    /// The kind the file held when each edit was typed.
     typed_as: HashMap<Vec<String>, Discriminant<Value>>,
     /// The entries that were typed for and are not in the file any more, as
     /// they were last read.
@@ -387,17 +386,6 @@ impl FileTab {
         lost
     }
 
-    /// The save of the file is over: an edit that says what the file holds is
-    /// none.
-    pub fn saved(&mut self) {
-        self.saving = false;
-        let (rows, typed_as) = (&self.rows, &self.typed_as);
-        self.edits.retain(|key, typed| {
-            let row = rows.iter().find(|row| row.key == *key);
-            !row.is_some_and(|row| in_file(typed_as, row, typed))
-        });
-    }
-
     /// Takes back all that was typed.
     pub fn discard(&mut self) {
         self.edits.clear();
@@ -431,11 +419,7 @@ impl FileTab {
             self.edits.remove(key);
             return;
         }
-        let kind = match to_value(row, self.file.format, &text) {
-            Ok((value, _)) => discriminant(&value),
-            Err(_) => discriminant(&row.value),
-        };
-        self.typed_as.insert(key.to_vec(), kind);
+        self.typed_as.insert(key.to_vec(), discriminant(&row.value));
         self.edits.insert(key.to_vec(), text);
     }
 
@@ -443,9 +427,7 @@ impl FileTab {
     /// or why what was typed cannot be saved.
     pub fn converted(&self, row: &Row) -> Result<(Value, Option<String>), String> {
         let (value, note) = to_value(row, self.file.format, &self.text(row))?;
-        let text = discriminant(&Value::Text(String::new()));
-        let word = self.edits.contains_key(&row.key) && self.typed_as.get(&row.key) == Some(&text);
-        if word && !matches!(value, Value::Text(_)) {
+        if self.edits.contains_key(&row.key) && !same_kind(&self.typed_as, row) {
             return Err(NOW_ANOTHER_KIND.into());
         }
         Ok((value, note))
@@ -526,7 +508,11 @@ impl FileTab {
 /// Whether an edit says what the file holds: the same text, of the same kind.
 /// Text "5" is not the number 5.
 fn in_file(typed_as: &HashMap<Vec<String>, Discriminant<Value>>, row: &Row, typed: &str) -> bool {
-    same(row, typed) && typed_as.get(&row.key) == Some(&discriminant(&row.value))
+    same(row, typed) && same_kind(typed_as, row)
+}
+
+fn same_kind(typed_as: &HashMap<Vec<String>, Discriminant<Value>>, row: &Row) -> bool {
+    typed_as.get(&row.key) == Some(&discriminant(&row.value))
 }
 
 /// Whether `typed` is what the file holds for this row.

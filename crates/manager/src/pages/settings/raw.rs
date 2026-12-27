@@ -21,69 +21,29 @@ use crate::{
 
 const BOM: char = '\u{FEFF}';
 
-/// Whether a text sets something that is to be hidden. A format that can be
-/// read is asked for its entries. A text that cannot be read, or not just now,
-/// is warned of for a line with such a key, whatever follows it.
-fn holds_secret(format: Format, text: &str) -> bool {
+/// A parsed file warns for a complex value or a secret path with a value.
+/// For other text, an uncommented line mentioning a secret is enough.
+fn secret_warning(format: Format, text: &str) -> Option<&'static str> {
     let read = (format != Format::Raw)
         .then(|| Document::parse(format, text).ok())
         .flatten();
-    let Some(document) = read else {
-        return secret_lines(text).next().is_some();
-    };
-    let entries = document.entries();
-    let set = entries.iter().any(|entry| {
-        let empty = match &entry.value {
-            Value::Text(text) => text.is_empty(),
-            Value::List(items) => items.is_empty(),
-            // Told apart by its line below.
-            Value::Complex => true,
-            _ => false,
-        };
-        !empty && entry.path.iter().any(|key| secret_name(key))
-    });
-    // What a form cannot hold, such as a list of tables or nothing at all, is
-    // told by its lines.
-    set || entries.iter().any(|entry| entry.value == Value::Complex)
-        && secret_lines(text).any(has_value)
-}
-
-/// What follows the key of each line whose key is of something hidden.
-fn secret_lines(text: &str) -> impl Iterator<Item = &str> {
-    text.lines().filter_map(|line| {
-        let line = line.trim_start();
-        if line.starts_with(['#', '!']) || line.starts_with("//") {
-            return None;
-        }
-        // The last separator, for what is written inside braces on one line.
-        let (keys, _) = line.rsplit_once(['=', ':'])?;
-        secret_name(keys).then(|| line.split_once(['=', ':']).map_or("", |(_, after)| after))
-    })
-}
-
-/// Whether what follows a key is a value: not nothing, not an empty text, not
-/// the start of what is under it.
-fn has_value(written: &str) -> bool {
-    let written = written.trim();
-    if let Some(quote) = written
-        .chars()
-        .next()
-        .filter(|first| matches!(first, '"' | '\''))
-    {
-        let inside = &written[1..];
-        return !inside.starts_with(quote);
+    if let Some(document) = read {
+        return document
+            .entries()
+            .iter()
+            .any(|entry| match &entry.value {
+                Value::Complex => true,
+                Value::Text(text) if text.is_empty() => false,
+                _ => entry.path.iter().any(|key| secret_name(key)),
+            })
+            .then_some("이 파일에는 비밀번호가 들어 있습니다");
     }
-    // A comment can follow.
-    let value = if written.starts_with('#') {
-        ""
-    } else {
-        written.split(" #").next().unwrap_or(written)
-    };
-    let value = value.trim_end().trim_end_matches(',');
-    !matches!(
-        value,
-        "" | "{" | "[" | "{}" | "[]" | "null" | "~" | "|" | ">"
-    )
+    text.lines()
+        .any(|line| {
+            let line = line.trim_start();
+            !line.starts_with(['#', '!']) && !line.starts_with("//") && secret_name(line)
+        })
+        .then_some("이 파일에는 비밀번호가 들어 있을 수 있습니다")
 }
 
 /// A file's text as an editor takes it: no mark at its start, plain line
@@ -99,8 +59,8 @@ pub(super) struct Raw {
     /// The same as the editor shows it.
     shown: String,
     format: Format,
-    /// Whether the text in the editor holds something that is to be hidden.
-    secret: bool,
+    /// Whether the text is known or suspected to hold something secret.
+    warning: Option<&'static str>,
     /// Where the text is not in the right shape, after a try to save it.
     wrong: Option<String>,
     /// The file was written by another one meanwhile.
@@ -155,7 +115,7 @@ impl Raw {
 
     /// Reads the text of the editor for what is said above it.
     fn look(&mut self, cx: &gpui_kit::App) {
-        self.secret = holds_secret(self.format, &self.editor.read(cx).value());
+        self.warning = secret_warning(self.format, &self.editor.read(cx).value());
     }
 }
 
@@ -252,7 +212,7 @@ impl SettingsPage {
                 page.changed(cx);
             }
         });
-        let secret = holds_secret(format, &editor.read(cx).value());
+        let warning = secret_warning(format, &editor.read(cx).value());
         self.raws.insert(
             path,
             Raw {
@@ -260,7 +220,7 @@ impl SettingsPage {
                 shown: plain(&original),
                 original,
                 format,
-                secret,
+                warning,
                 wrong: None,
                 conflict: false,
                 _heard: heard,
@@ -377,7 +337,6 @@ impl SettingsPage {
         let Some(raw) = self.raws.get(path) else {
             return div().into_any_element();
         };
-        let secret = raw.secret;
         let gone = self.tab(path).is_some_and(|tab| tab.gone);
         let conflict = (raw.conflict && !gone).then(|| {
             let anew = path.to_string();
@@ -418,11 +377,11 @@ impl SettingsPage {
             .flex()
             .flex_col()
             .gap(size::FORM_GAP)
-            .children(secret.then(|| {
+            .children(raw.warning.map(|warning| {
                 div()
                     .text(text::CAPTION)
                     .text_color(color::WAIT)
-                    .child(line("raw-secret", "이 파일에는 비밀번호가 들어 있습니다"))
+                    .child(line("raw-secret", warning))
             }))
             .children(gone.then(|| self.gone_card(path, cx)))
             .children(conflict)
@@ -460,11 +419,15 @@ impl SettingsPage {
 mod tests {
     use mcsm_core::config::Format::{self, Properties, Raw, Toml, Yaml};
 
-    use super::holds_secret;
+    use super::secret_warning;
 
     fn check(cases: &[(Format, &str)], expected: bool) {
         for &(format, text) in cases {
-            assert_eq!(holds_secret(format, text), expected, "{format:?} {text}");
+            assert_eq!(
+                secret_warning(format, text).is_some(),
+                expected,
+                "{format:?} {text}"
+            );
         }
     }
 
@@ -477,13 +440,19 @@ mod tests {
                 (Yaml, "a:\n  secret: a"),
                 (Yaml, "tokens: [a]"),
                 (Yaml, "users:\n  - name: a\n    password: x\n"),
+                (Yaml, "options: ~\n"),
                 (Yaml, "api-token: 0x1F"),
+                (Yaml, "password:\ntoken: ~\n"),
+                (Yaml, "tokens: []"),
+                (Toml, "[[password]]\nvalue = \"x\""),
                 (Toml, "password = \"\"\"value\"\"\""),
-                // Cannot be read: the key is enough.
+                // Cannot be read: a mention is enough.
                 (Yaml, "secret: ''\n- a\n"),
                 (Toml, "password = \n"),
                 (Raw, "api-token = \"\""),
                 (Raw, "db { user = a, password = b }"),
+                (Raw, "[[password]]"),
+                (Raw, "motd = secret"),
             ],
             true,
         );
@@ -495,11 +464,12 @@ mod tests {
             &[
                 (Properties, "rcon.password=\n# token=a"),
                 (Properties, "motd=secret"),
-                (Yaml, "secret: ''\npassword:\ntoken: ~\n"),
+                (Yaml, "secret: ''\n"),
                 (Yaml, "# secret: a\nmotd: a\n"),
+                (Yaml, "motd: 'token=a'\n"),
                 (Toml, "password = \"\""),
                 (Toml, "password = \"\"\"\"\"\""),
-                (Raw, "# token = a\n// password = b\nmotd = secret"),
+                (Raw, "# token = a\n// password = b\n! secret"),
             ],
             false,
         );
