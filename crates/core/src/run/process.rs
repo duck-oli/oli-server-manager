@@ -318,16 +318,26 @@ pub(crate) struct Record {
     /// The resolved folder the server is in.
     #[serde(default)]
     dir: PathBuf,
+    /// The `level-name` it was started with. The settings can say another one while
+    /// it runs.
+    #[serde(default)]
+    pub(super) world: Option<String>,
 }
 
 impl Record {
-    pub(super) fn of(server_id: &str, dir: &Path, process: &Process) -> io::Result<Record> {
+    pub(super) fn of(
+        server_id: &str,
+        dir: &Path,
+        world: &str,
+        process: &Process,
+    ) -> io::Result<Record> {
         let resolved = std::fs::canonicalize(dir).map(simplified);
         Ok(Record {
             server_id: server_id.to_string(),
             pid: process.pid,
             started: process.started()?,
             dir: resolved.unwrap_or_else(|_| dir.to_path_buf()),
+            world: Some(world.to_string()),
         })
     }
 
@@ -336,11 +346,30 @@ impl Record {
     }
 
     fn is_alive(&self) -> bool {
+        self.open().is_some_and(|process| !process.has_ended())
+    }
+
+    /// Its process, which may have ended.
+    fn open(&self) -> Option<Process> {
         // One that may not be opened is not a server of ours: its number went to
         // another program.
-        matches!(Process::open(self.pid, false), Ok(Some(process))
-            if process.started().is_ok_and(|started| started == self.started)
-                && !process.has_ended())
+        let process = Process::open(self.pid, false).ok()??;
+        let started = process.started().ok()?;
+        (started == self.started).then_some(process)
+    }
+
+    /// Waits until the process has ended, or until no one is `waiting` any more, which
+    /// is asked each time `poll` is over. `true` if the process goes on.
+    pub(super) fn outlasts(&self, poll: Duration, waiting: impl Fn() -> bool) -> bool {
+        let Some(process) = self.open() else {
+            return false;
+        };
+        while !process.wait(Some(poll)) {
+            if !waiting() {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -502,7 +531,7 @@ mod tests {
     #[test]
     fn a_process_is_known_by_its_start_time() {
         let process = Process::open(std::process::id(), false).unwrap().unwrap();
-        let mine = Record::of("a", Path::new("a"), &process).unwrap();
+        let mine = Record::of("a", Path::new("a"), "world", &process).unwrap();
         assert!(mine.is_alive());
         let started = time(mine.started);
         assert!(started <= SystemTime::now());
@@ -640,7 +669,7 @@ mod tests {
         let file = dir.path().join("run.json");
         let records = Records::new(file.clone());
         let process = Process::open(std::process::id(), false).unwrap().unwrap();
-        let mine = Record::of("a", dir.path(), &process).unwrap();
+        let mine = Record::of("a", dir.path(), "world", &process).unwrap();
         let gone = Record {
             started: mine.started - 1,
             ..mine.clone()

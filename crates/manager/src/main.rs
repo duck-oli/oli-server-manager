@@ -3,7 +3,8 @@
 //! `--demo` shows the data of the mockup and touches no disk, no network and no
 //! server. `--demo empty` has no server, with `--demo overdue` a server does
 //! not end when it is told to, and in `--demo stopped` and `--demo crashed` the
-//! first server is off or gone by itself. In `--demo unsupported` its Java
+//! first server is off or gone by itself. With `--demo left` an earlier run left
+//! it running. In `--demo unsupported` its Java
 //! cannot measure the network. `--demo settings` has the settings files of the
 //! first server, and in `--demo settings-stopped` that server is off.
 //!
@@ -114,6 +115,7 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "overdue" => DemoBackend::overdue_mockup(),
         "stopped" => DemoBackend::stopped_mockup(),
         "crashed" => DemoBackend::crashed_mockup(),
+        "left" => DemoBackend::left_mockup(),
         "unsupported" => DemoBackend::unsupported_mockup(),
         "settings" => DemoBackend::settings_mockup(),
         "settings-stopped" => DemoBackend::stopped_settings_mockup(),

@@ -20,7 +20,7 @@ use gpui_kit::{
 use mcsm_core::{
     Error, Result,
     files::{EntryKind, FileEntry, Guard, Imported, MAX_TEXT_BYTES, OnConflict, RelPath},
-    run::{RunSnapshot, RunState},
+    run::RunSnapshot,
 };
 use mcsm_ui::{
     BtnStyle, InputState, dialog,
@@ -72,8 +72,7 @@ enum AsWritten {
 /// What stands for a server being off, and which of its runs it is, now.
 fn life(state: &watch::Receiver<RunSnapshot>) -> Life {
     let now = state.borrow();
-    let off = matches!(now.state, RunState::Stopped | RunState::Crashed { .. });
-    (off, now.last_run)
+    (now.state.is_off(), now.last_run)
 }
 
 /// Why something is not tried again, or not at all.

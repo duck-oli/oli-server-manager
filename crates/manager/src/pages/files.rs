@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     files::{FileEntry, RelPath},
-    run::{RunSnapshot, RunState},
+    run::RunSnapshot,
 };
 use mcsm_ui::{
     BtnStyle, IconName, InputState, Surface, ToastId, breadcrumb, button, card, close_toast,
@@ -207,9 +207,9 @@ impl FilesPage {
         let model = self.model.read(cx);
         let selected = model.selected().filter(|item| item.view().is_some());
         let id = selected.map(|item| item.id.clone());
-        let running = selected.and_then(|item| item.view()).is_some_and(|view| {
-            !matches!(view.state, RunState::Stopped | RunState::Crashed { .. })
-        });
+        let running = selected
+            .and_then(|item| item.view())
+            .is_some_and(|view| !view.state.is_off());
         let front = self.front(window, cx);
         let chosen = self.selected_server(cx);
         // A file that was asked for does not open over another page, or what

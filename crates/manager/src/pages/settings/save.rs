@@ -475,7 +475,8 @@ impl SettingsPage {
             }
         }
         if ok {
-            let live = self.model.read(cx).live().contains(&of.server);
+            let state = self.model.read(cx).status_of(&of.server);
+            let live = state.is_some_and(|state| !state.is_off());
             let said = if live { SAVED_LIVE } else { SAVED };
             if self.shows(of) {
                 self.said = Some(said);

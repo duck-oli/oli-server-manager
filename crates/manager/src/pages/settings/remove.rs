@@ -8,7 +8,7 @@ use gpui_kit::{
     App, Context, Div, Entity, IntoElement, ParentElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _,
 };
-use mcsm_core::{Error, files::RelPath};
+use mcsm_core::{Error, files::RelPath, run::RunState};
 use mcsm_ui::{
     BtnStyle, IconName, button, dialog,
     tokens::{StyledText as _, color, size, text},
@@ -24,6 +24,8 @@ use crate::{
 };
 
 const RUNNING: &str = "서버를 끈 뒤에 삭제할 수 있습니다";
+const LEFT: &str = "구동기 밖에서 켜져 있어, 서버가 꺼진 뒤에 삭제할 수 있습니다";
+const CHECKING: &str = "서버가 켜져 있는지 확인하고 있습니다";
 const KEPT: &str = "파일은 그대로 남습니다. 서버 추가에서 이 폴더를 고르면 다시 넣을 수 있습니다";
 
 /// Whether the core left the folder of `id` alone because of its
@@ -39,8 +41,11 @@ fn unread(error: &Error, id: &str) -> bool {
 /// Why the server cannot be removed now. No download works on a listed server:
 /// a new one is not listed before it is done.
 fn held(model: &AppModel, id: &str) -> Option<&'static str> {
-    let live = model.live().iter().any(|live| live == id);
-    live.then_some(RUNNING)
+    match model.status_of(id)? {
+        RunState::Left { .. } => Some(LEFT),
+        RunState::Unknown => Some(CHECKING),
+        state => (!state.is_off()).then_some(RUNNING),
+    }
 }
 
 /// The server `id` is gone from the list: what was typed for it goes with it,

@@ -4,9 +4,9 @@
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::{
-    AnyElement, Context, ElementId, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Task, TestSupportExt as _, Window,
+    AnyElement, App, Context, Div, ElementId, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Render, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window,
     base::Selectable as _,
     component::{WindowExt as _, dialog::DialogId},
     div,
@@ -105,8 +105,13 @@ fn state_word(state: Option<&RunState>) -> (&'static str, Dot) {
         Some(RunState::Running { .. }) => ("켜짐", Dot::Run),
         Some(RunState::Stopping { .. }) => ("끄는 중", Dot::Wait),
         Some(RunState::Crashed { .. }) => ("비정상 종료", Dot::Fail),
+        Some(RunState::Left { .. }) => ("구동기 밖에서 켜져 있음", Dot::Wait),
+        Some(RunState::Unknown) => ("확인하는 중", Dot::Wait),
     }
 }
+
+const LEFT_NOTE: &str = "지난번에 켠 서버라 구동기가 명령을 보낼 수 없어 여기서는 저장하고 끌 수 없습니다. \
+     게임에서 stop 명령어로 끄거나, 강제로 끄세요.";
 
 impl Shell {
     pub fn new(model: Entity<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -596,14 +601,22 @@ impl Shell {
             };
             let (restart, power) = (self.model.clone(), self.model.clone());
             let (restart_id, power_id) = (id.clone(), id);
-            let idle = matches!(state, RunState::Stopped | RunState::Crashed { .. });
+            let idle = state.is_off() || state == RunState::Unknown;
             let stopping = matches!(state, RunState::Stopping { .. });
             let running = matches!(state, RunState::Running { .. });
             let power_button = if idle {
                 button("power", "켜기", BtnStyle::Primary)
                     .icon(IconName::Power)
+                    .disabled(state == RunState::Unknown)
                     .on_click(move |_, _, cx| {
                         power.update(cx, |model, cx| model.start(&power_id, false, cx));
+                    })
+            } else if matches!(state, RunState::Left { .. }) {
+                // There is no way to tell it to stop: the question comes back.
+                button("power", "강제로 끄기", BtnStyle::Secondary)
+                    .icon(IconName::Power)
+                    .on_click(move |_, _, cx| {
+                        power.update(cx, |model, cx| model.ask_left(&power_id, cx));
                     })
             } else {
                 button("power", "끄기", BtnStyle::Secondary)
@@ -653,6 +666,22 @@ impl Shell {
                     .children(chip),
             )
             .children(actions)
+    }
+
+    /// Below the header of each page of a server that was left running: why it cannot
+    /// be stopped as others are.
+    fn left_note(&self, cx: &App) -> Option<Div> {
+        let model = self.model.read(cx);
+        let state = model.selected().and_then(|item| model.status(item));
+        let left = matches!(state, Some(RunState::Left { .. })) && model.page().of_a_server();
+        left.then(|| {
+            div()
+                .flex_none()
+                .mb(size::HEADER_BELOW)
+                .text(text::CAPTION)
+                .text_color(color::DIM)
+                .child(line("left-note", LEFT_NOTE))
+        })
     }
 
     fn main(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -708,34 +737,39 @@ impl Shell {
         }
         if let Some((id, name, notice)) = broken {
             let buttons = settings::broken_buttons(&self.model, &id, &name, cx);
-            return main.child(self.header(name.into(), cx)).child(
-                card()
-                    .p(size::DIALOG_PAD)
-                    .flex()
-                    .flex_col()
-                    .gap(size::DIALOG_GAP)
-                    .child(line("broken-what", notice.what))
-                    .child(
-                        div()
-                            .text_color(color::DIM)
-                            .child(line("broken-fix", notice.fix)),
-                    )
-                    .child(buttons),
-            );
+            return main
+                .child(self.header(name.into(), cx))
+                .children(self.left_note(cx))
+                .child(
+                    card()
+                        .p(size::DIALOG_PAD)
+                        .flex()
+                        .flex_col()
+                        .gap(size::DIALOG_GAP)
+                        .child(line("broken-what", notice.what))
+                        .child(
+                            div()
+                                .text_color(color::DIM)
+                                .child(line("broken-fix", notice.fix)),
+                        )
+                        .child(buttons),
+                );
         }
         // A server that is being made heads its own page.
         let title = match model.watching() {
             Some(job) => job.title.clone().into(),
             None => SharedString::from(Pages::title(page)),
         };
-        main.child(self.header(title, cx)).child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .child(self.pages.view(page)),
-        )
+        main.child(self.header(title, cx))
+            .children(self.left_note(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(self.pages.view(page)),
+            )
     }
 
     /// While the servers stop before the app ends, nothing else is offered.

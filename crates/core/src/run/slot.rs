@@ -177,13 +177,16 @@ pub(super) struct Slot {
 }
 
 impl Slot {
-    pub(super) fn new(id: &str, shared: Arc<Shared>) -> Slot {
+    pub(super) fn new(id: &str, shared: Arc<Shared>, state: RunState) -> Slot {
         Slot {
             id: id.to_string(),
             shared,
             phase: Mutex::new(Phase::Idle),
             changed: Condvar::new(),
-            state: watch::Sender::new(RunSnapshot::STOPPED),
+            state: watch::Sender::new(RunSnapshot {
+                state,
+                ..RunSnapshot::STOPPED
+            }),
             console: Console::new(),
             meter: Meter::new(),
         }
@@ -191,6 +194,17 @@ impl Slot {
 
     pub(super) fn state(&self) -> watch::Receiver<RunSnapshot> {
         self.state.subscribe()
+    }
+
+    /// What became known of a server that may have been left running. Nothing to
+    /// one that was started here since.
+    pub(super) fn set_left(&self, state: RunState) {
+        let phase = self.lock();
+        let before = self.state.borrow().state.clone();
+        if is_left(&before) && before != state {
+            self.set(state, None);
+        }
+        drop(phase);
     }
 
     /// Whether it has a process.
@@ -713,7 +727,7 @@ impl Preparation {
         drop(command);
 
         let process = Arc::new(Process::from(child));
-        let record = Record::of(id, dir, &process);
+        let record = Record::of(id, dir, &settings.world, &process);
         let record = record.inspect_err(|error| {
             // Does not happen with the handle of a process of our own.
             tracing::warn!(server = %id, kind = %error.kind(), "cannot record a server");
@@ -787,7 +801,9 @@ impl Drop for Preparation {
             self.slot.shared.release(&self.slot.id);
             drop(self.reservation.take());
             *phase = Phase::Idle;
-            if self.cancel.is_cancelled() {
+            // One that was left is still there, whoever gave up starting it.
+            let left = is_left(&self.slot.state.borrow().state);
+            if self.cancel.is_cancelled() && !left {
                 self.slot.set(RunState::Stopped, None);
             }
         }
@@ -811,6 +827,11 @@ fn waiting<T: Send + 'static>(
         })
         .map_err(process_error)?;
     Ok((give, thread))
+}
+
+/// Whether the state says that a server was or may have been left running.
+fn is_left(state: &RunState) -> bool {
+    matches!(state, RunState::Left { .. } | RunState::Unknown)
 }
 
 fn is_of(phase: &Phase, process: &Arc<Process>) -> bool {

@@ -250,7 +250,7 @@ impl OverviewPage {
     ) -> impl IntoElement + use<> {
         let metric = self.metric;
         let given = view.memory_mb;
-        let live = !matches!(view.state, RunState::Stopped | RunState::Crashed { .. });
+        let live = !view.state.is_off();
         let now = match view.overview.usage {
             _ if !live => OFF.to_string(),
             Some(usage) => metric.say(usage),

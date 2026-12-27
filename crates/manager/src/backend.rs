@@ -38,7 +38,7 @@ use mcsm_core::{
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
     paths::Paths,
     provider::{Build, GameVersion},
-    run::{ConsoleLine, Orphan, RunSnapshot, RunState, StartError, Supervisor},
+    run::{ConsoleLine, Orphan, RunSnapshot, StartError, Supervisor},
     store::{AppSettings, Listed, Store},
 };
 use tokio::{
@@ -496,11 +496,6 @@ impl CoreBackend {
         Ok(CoreBackend::new(ctx, runtime))
     }
 
-    fn live(supervisor: &Supervisor, id: &str) -> bool {
-        let state = supervisor.state(id).borrow().state.clone();
-        !matches!(state, RunState::Stopped | RunState::Crashed { .. })
-    }
-
     fn config<T: Send + 'static>(
         &self,
         id: &str,
@@ -946,7 +941,7 @@ impl CoreFiles {
                 anew,
                 dir: server.dir.clone(),
                 launch: server.config.launch.clone(),
-                running: CoreBackend::live(&supervisor, &id),
+                running: supervisor.in_use(&server),
                 world: supervisor.world(&id),
             };
             let mut open = open.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1019,7 +1014,7 @@ impl FilesApi for CoreFiles {
 mod tests {
     use super::*;
     use mcsm_core::{
-        run::Problem,
+        run::{Problem, RunState},
         store::{CloseBehavior, Pace},
     };
 

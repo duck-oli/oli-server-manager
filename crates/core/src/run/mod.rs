@@ -19,7 +19,7 @@ use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use futures_util::future::join_all;
@@ -35,7 +35,7 @@ use crate::{CoreCtx, Error, Result};
 
 pub(crate) use preflight::can_start_in;
 use preflight::{AtStart, Inspected, inspect, is_free, next_listening};
-use process::{time, warn};
+use process::{Record, time, warn};
 use slot::{Claim, Preparation, Shared, Slot};
 
 use args::fits_windows;
@@ -54,6 +54,11 @@ pub type PaceInterval = dyn Fn(Pace) -> Duration + Send + Sync;
 const COUNT_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// How long a process that was ended from outside is waited for.
 const KILL_LIMIT: Duration = Duration::from_secs(5);
+/// How soon it is tried again to find out what an earlier run of the app left.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
+/// How often who waits for a server that was left looks whether that is still
+/// wanted.
+const LEFT_POLL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunState {
@@ -77,6 +82,29 @@ pub enum RunState {
         /// the user's name.
         report: Option<PathBuf>,
     },
+    /// An earlier run of the app started it and it still runs, with no way to talk to
+    /// it. It ends by itself, from outside or with `kill_orphan`, and then this
+    /// turns into `Stopped`. Until then nothing is done with it that a running
+    /// server forbids.
+    Left {
+        since: SystemTime,
+    },
+    /// Whether it is `Left` could not be found out yet. This is so only at the
+    /// start of the app.
+    Unknown,
+}
+
+impl RunState {
+    /// Whether it is known that nothing of the server runs.
+    pub fn is_off(&self) -> bool {
+        matches!(self, RunState::Stopped | RunState::Crashed { .. })
+    }
+
+    /// Whether this app runs the server: it is told to stop and waited for when the
+    /// app ends. One that was left is not.
+    pub fn is_ours(&self) -> bool {
+        !self.is_off() && !matches!(self, RunState::Left { .. } | RunState::Unknown)
+    }
 }
 
 /// A server's state and the run it describes, published together.
@@ -181,6 +209,9 @@ pub struct Supervisor {
     ctx: CoreCtx,
     shared: Arc<Shared>,
     slots: Mutex<HashMap<String, Arc<Slot>>>,
+    /// The servers an earlier run of the app left that still run. `None` until that
+    /// could be found out. Locked after `slots`, if both are.
+    left: Mutex<Option<Vec<Record>>>,
 }
 
 impl Supervisor {
@@ -190,11 +221,93 @@ impl Supervisor {
 
     pub fn with_options(ctx: CoreCtx, options: Options) -> Arc<Supervisor> {
         let store = ctx.store.clone();
-        Arc::new(Supervisor {
+        let supervisor = Arc::new(Supervisor {
             ctx,
             shared: Arc::new(Shared::new(store, options)),
             slots: Mutex::default(),
+            left: Mutex::default(),
+        });
+        // Before anyone can ask for a server: a small file and a few processes.
+        if !supervisor.look_for_left() {
+            let later = Arc::downgrade(&supervisor);
+            in_background(move || {
+                loop {
+                    std::thread::sleep(LOOK_AGAIN);
+                    if later.upgrade().is_none_or(|later| later.look_for_left()) {
+                        break;
+                    }
+                }
+            });
+        }
+        supervisor
+    }
+
+    /// Finds the servers that were left running and follows them. `false` if that
+    /// cannot be told now.
+    fn look_for_left(self: &Arc<Self>) -> bool {
+        let alive = match self.shared.records.alive() {
+            Ok(alive) => alive,
+            Err(error) => {
+                warn(
+                    &error,
+                    "cannot read run.json, so what runs is not known yet",
+                );
+                return false;
+            }
+        };
+        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        *self.left() = Some(alive.clone());
+        drop(slots);
+        for record in alive {
+            let supervisor = Arc::downgrade(self);
+            in_background(move || {
+                if record.outlasts(LEFT_POLL, || supervisor.strong_count() > 0) {
+                    return;
+                }
+                if let Some(supervisor) = supervisor.upgrade() {
+                    tracing::info!(server = %record.server_id, "a server that was left has ended");
+                    supervisor.left_ended(&record);
+                }
+            });
+        }
+        for (id, slot) in self.slots() {
+            slot.set_left(self.first_state(&id));
+        }
+        true
+    }
+
+    /// Takes a server that was left and has ended out of the books.
+    fn left_ended(&self, record: &Record) {
+        self.shared.records.remove(record);
+        if let Some(left) = &mut *self.left() {
+            left.retain(|other| other != record);
+        }
+        let id = &record.server_id;
+        self.slot(id).set_left(self.first_state(id));
+    }
+
+    /// The state of a server this app has not started yet.
+    fn first_state(&self, id: &str) -> RunState {
+        let Some(left) = &*self.left() else {
+            return RunState::Unknown;
+        };
+        let found = left.iter().find(|record| record.server_id == id);
+        found.map_or(RunState::Stopped, |record| RunState::Left {
+            since: time(record.started),
         })
+    }
+
+    fn left(&self) -> MutexGuard<'_, Option<Vec<Record>>> {
+        self.left.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether a server runs, is about to, or may do so for all that is known: also
+    /// one that was left, by its id or by its folder. What a running server forbids
+    /// is forbidden then.
+    pub fn in_use(&self, server: &Server) -> bool {
+        let id = &server.config.id;
+        !self.state(id).borrow().state.is_off()
+            || self.ctx.store.check_left(id, &server.dir).is_err()
     }
 
     /// Starts a server unless something is in the way, and returns once it is
@@ -320,10 +433,14 @@ impl Supervisor {
         counter::count(&self.slot(id));
     }
 
-    /// The `level-name` a running server was started with. The settings can name
-    /// another world by now. `None` if it does not run.
+    /// The `level-name` a running server was started with, also one that was left.
+    /// The settings can name another world by now. `None` if it does not run.
     pub fn world(&self, id: &str) -> Option<String> {
-        self.slot(id).meter.world()
+        self.slot(id).meter.world().or_else(|| {
+            let left = self.left();
+            let record = left.iter().flatten().find(|record| record.server_id == id);
+            record?.world.clone()
+        })
     }
 
     /// The port and the address a running server was told to listen at, or else
@@ -419,7 +536,7 @@ impl Supervisor {
             return Err(failed(io::ErrorKind::TimedOut.into()));
         }
         tracing::info!(server = %o.server_id, "ended a server that was left running");
-        self.shared.records.remove(record);
+        self.left_ended(record);
         Ok(())
     }
 
@@ -440,7 +557,7 @@ impl Supervisor {
         let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         slots
             .entry(id.to_string())
-            .or_insert_with(|| Arc::new(Slot::new(id, self.shared.clone())))
+            .or_insert_with(|| Arc::new(Slot::new(id, self.shared.clone(), self.first_state(id))))
             .clone()
     }
 
@@ -542,6 +659,14 @@ impl Supervisor {
         } else {
             Err(StartError::Problems(problems))
         }
+    }
+}
+
+/// Runs `work` on a thread of its own.
+fn in_background(work: impl FnOnce() + Send + 'static) {
+    let name = "servers left".to_string();
+    if let Err(error) = std::thread::Builder::new().name(name).spawn(work) {
+        tracing::warn!(kind = %error.kind(), "cannot follow the servers that were left");
     }
 }
 

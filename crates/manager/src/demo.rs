@@ -257,7 +257,7 @@ impl DemoBackend {
 
     pub fn set_state(&self, id: &str, state: RunState) {
         self.with_server_mut(id, |server| {
-            if matches!(state, RunState::Stopped | RunState::Crashed { .. }) {
+            if !state.is_ours() {
                 server.run = None;
             } else if server.run.is_none() {
                 server.runs += 1;
@@ -328,6 +328,16 @@ impl DemoBackend {
 
     pub fn set_orphans(&self, orphans: Vec<Orphan>) {
         self.lock().orphans = orphans;
+    }
+
+    /// An earlier run of the app left this server running.
+    pub fn leave_running(&self, id: &str, since: SystemTime) {
+        self.lock().orphans.push(Orphan {
+            server_id: id.to_string(),
+            pid: 4,
+            started: since,
+        });
+        self.set_state(id, RunState::Left { since });
     }
 
     pub fn fail_next_start(&self, error: StartError) {
@@ -554,11 +564,7 @@ impl DemoBackend {
             let Some(mut state) = state else {
                 return Err(Error::UnknownServer(id));
             };
-            let _ = state
-                .wait_for(|snapshot| {
-                    matches!(snapshot.state, RunState::Stopped | RunState::Crashed { .. })
-                })
-                .await;
+            let _ = state.wait_for(|snapshot| !snapshot.state.is_ours()).await;
             Ok(())
         })
     }
@@ -853,6 +859,22 @@ impl DemoBackend {
         self.push_line("oak", Level::Info, "서버를 껐습니다");
         self.set_state("oak", RunState::Stopped);
         self.set_overview("oak", ended(mockup_overview(), 14));
+    }
+
+    /// The mockup with a first server that an earlier run of the app left running.
+    pub fn left_mockup() -> DemoBackend {
+        let demo = DemoBackend::mockup();
+        let since = SystemTime::now() - Duration::from_secs(5 * 3600);
+        demo.with_server_mut("oak", |server| server.console.clear());
+        demo.leave_running("oak", since);
+        demo.set_overview(
+            "oak",
+            Overview {
+                space: mockup_overview().space,
+                ..Overview::default()
+            },
+        );
+        demo
     }
 
     /// The mockup with its first server gone by itself some minutes ago, and
@@ -1646,6 +1668,17 @@ impl Backend for DemoBackend {
 
     fn kill_orphan(&self, orphan: &Orphan) -> Fut<Result<()>> {
         self.call(Call::KillOrphan(orphan.server_id.clone()));
+        let error = self.lock().kill_error.take();
+        if let Some(error) = error {
+            return ready(Err(error));
+        }
+        let left = |snapshot: &RunSnapshot| matches!(snapshot.state, RunState::Left { .. });
+        if self.with_server_mut(&orphan.server_id, |server| left(&server.state.borrow()))
+            == Some(true)
+        {
+            self.lock().orphans.retain(|other| other != orphan);
+            self.set_state(&orphan.server_id, RunState::Stopped);
+        }
         ready(Ok(()))
     }
 }

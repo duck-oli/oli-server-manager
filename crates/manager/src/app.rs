@@ -557,8 +557,7 @@ impl AppModel {
     /// as starting.
     pub fn status(&self, item: &ServerItem) -> Option<RunState> {
         let state = &item.view()?.state;
-        let idle = matches!(state, RunState::Stopped | RunState::Crashed { .. });
-        Some(if idle && self.starting.contains_key(&item.id) {
+        Some(if state.is_off() && self.starting.contains_key(&item.id) {
             RunState::Starting {
                 since: SystemTime::now(),
             }
@@ -571,7 +570,8 @@ impl AppModel {
         self.starting.contains_key(id)
     }
 
-    /// The servers that have a process or are about to get one.
+    /// The servers that this app runs or is about to. The end of the app stops them
+    /// and waits for them, unlike one that an earlier run left.
     pub fn live(&self) -> Vec<String> {
         self.servers
             .iter()
@@ -581,8 +581,17 @@ impl AppModel {
     }
 
     fn runs(&self, item: &ServerItem) -> bool {
-        self.status(item)
-            .is_some_and(|state| !matches!(state, RunState::Stopped | RunState::Crashed { .. }))
+        self.status(item).is_some_and(|state| state.is_ours())
+    }
+
+    /// Whether it runs, is about to or may do so, whoever started it.
+    fn in_use(&self, item: &ServerItem) -> bool {
+        self.status(item).is_some_and(|state| !state.is_off())
+    }
+
+    /// A state as the screens show it, by the server's id.
+    pub(crate) fn status_of(&self, id: &str) -> Option<RunState> {
+        self.status(self.servers.iter().find(|item| item.id == id)?)
     }
 
     /// The downloads of the list, oldest first.
@@ -930,6 +939,22 @@ impl AppModel {
         tracing::info!(server = %id, "stop asked");
         let stopped = self.backend.stop(id);
         self.report(stopped, "서버를 끄지 못했습니다", cx);
+    }
+
+    /// Asks again what is to become of a server that an earlier run of the app left
+    /// running. Nothing if it has ended by now.
+    pub fn ask_left(&mut self, id: &str, cx: &mut Context<Self>) {
+        let (left, id) = (self.backend.orphans(), id.to_string());
+        cx.spawn(async move |this, cx| {
+            let mut left = left.await;
+            left.retain(|orphan| orphan.server_id == id);
+            let _ = this.update(cx, |model, cx| {
+                if !left.is_empty() && !model.quitting() {
+                    model.ask(Question::Orphans(left), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn cancel_job(&mut self, id: u64, _: &mut Context<Self>) {
@@ -1406,7 +1431,7 @@ impl AppModel {
                     match before.remove(&id) {
                         // A server that runs is not let go of: it has to be
                         // stopped before the app ends.
-                        Some(mut item) if self.runs(&item) => {
+                        Some(mut item) if self.in_use(&item) => {
                             item.dir = dir;
                             item.unread = Some(Unread { name, why });
                             item
@@ -1427,7 +1452,7 @@ impl AppModel {
         }
         // Nor is one that runs and is no longer listed.
         for item in before.into_values() {
-            if self.runs(&item) {
+            if self.in_use(&item) {
                 self.servers.push(item);
             }
         }
@@ -1632,7 +1657,10 @@ impl AppModel {
         }
         // A start reads the settings of its server, port included, and after the
         // end they count for the next one. A whole run can have gone unseen.
-        let ended = matches!(state, RunState::Stopped | RunState::Crashed { .. });
+        let ended = state.is_off();
+        if !matches!(state, RunState::Left { .. }) {
+            self.forget_left(id);
+        }
         if (other_run || ended) && self.selected.as_deref() == Some(id) {
             self.read_address(cx);
         }
@@ -1701,7 +1729,7 @@ impl AppModel {
     /// Turns those that could not be read and have stopped into broken ones.
     fn settle_unread(&mut self, cx: &mut Context<Self>) {
         let stopped: Vec<usize> = (0..self.servers.len())
-            .filter(|&at| self.servers[at].unread.is_some() && !self.runs(&self.servers[at]))
+            .filter(|&at| self.servers[at].unread.is_some() && !self.in_use(&self.servers[at]))
             .collect();
         if stopped.is_empty() {
             return;
@@ -1953,6 +1981,24 @@ impl AppModel {
         }
         self.questions
             .retain(|(_, q)| !matches!(q, Question::Overdue(servers) if servers.is_empty()));
+    }
+
+    /// Nothing is asked any more about a server that was left and has ended.
+    fn forget_left(&mut self, id: &str) {
+        let number = self.numbered + 1;
+        for (asked, question) in &mut self.questions {
+            if let Question::Orphans(left) = question {
+                let before = left.len();
+                left.retain(|orphan| orphan.server_id != id);
+                // Without one of them it is another question.
+                if left.len() != before {
+                    *asked = number;
+                    self.numbered = number;
+                }
+            }
+        }
+        self.questions
+            .retain(|(_, q)| !matches!(q, Question::Orphans(left) if left.is_empty()));
     }
 
     /// Asks again a minute from now, if the server is still at it.

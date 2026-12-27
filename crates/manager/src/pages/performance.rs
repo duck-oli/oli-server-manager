@@ -14,7 +14,6 @@ use mcsm_core::{
     metrics::{FolderSize, Net, Overview, Usage},
     model::ServerKind,
     net_agent::{NetState, NoNet},
-    run::RunState,
 };
 use mcsm_ui::{
     BtnStyle, FULL_AT, Scale, WARN_AT, button, card, split_bar,
@@ -206,6 +205,8 @@ impl Metric {
 struct Reading {
     /// Whether it has a process.
     live: bool,
+    /// Whether this app runs it, and so can measure it.
+    ours: bool,
     overview: Overview,
     memory_mb: u32,
     kind: ServerKind,
@@ -214,7 +215,8 @@ struct Reading {
 impl Reading {
     fn of(view: &ServerView) -> Reading {
         Reading {
-            live: !matches!(view.state, RunState::Stopped | RunState::Crashed { .. }),
+            live: !view.state.is_off(),
+            ours: view.state.is_ours(),
             overview: view.overview.clone(),
             memory_mb: view.config.memory_mb,
             kind: view.config.kind,
@@ -452,7 +454,11 @@ impl PerformancePage {
                 two_values(say(|net| net.up), say(|net| net.down), narrow)
             }
             (None, None) => {
-                let word = if reading.live { "재는 중" } else { OFF };
+                let word = match (reading.live, reading.ours) {
+                    (true, true) => "재는 중",
+                    (true, false) => NOTHING,
+                    (false, _) => OFF,
+                };
                 large("net-now", word.into()).into_any_element()
             }
         };
@@ -468,6 +474,7 @@ impl PerformancePage {
             _ if !reading.live => OFF.into(),
             Some(Some(net)) => both(net),
             Some(None) => NOTHING.into(),
+            None if !reading.ours => NOTHING.into(),
             None => "재는 중".into(),
         };
         let highest = history

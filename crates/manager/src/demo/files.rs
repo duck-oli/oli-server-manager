@@ -16,7 +16,7 @@ use mcsm_core::{
         EntryKind, FileEntry, Guard, Imported, LockReason, MAX_TEXT_BYTES, OnConflict, RelPath,
         TextEncoding, TextFile,
     },
-    run::{RunSnapshot, RunState},
+    run::RunSnapshot,
 };
 use tokio::sync::watch;
 
@@ -308,10 +308,7 @@ impl DemoFiles {
         call: FileCall,
         work: impl FnOnce(&mut Tree, bool) -> Result<T>,
     ) -> Fut<Result<T>> {
-        let running = !matches!(
-            self.state.borrow().state,
-            RunState::Stopped | RunState::Crashed { .. }
-        );
+        let running = !self.state.borrow().state.is_off();
         let answers = match call {
             FileCall::List(_) => Some(Answers::Lists),
             FileCall::Search(_) => None,

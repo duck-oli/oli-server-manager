@@ -1794,6 +1794,91 @@ async fn a_server_outlives_its_supervisor() {
 }
 
 #[tokio::test]
+async fn a_left_server_has_a_state_of_its_own_until_it_ends() {
+    let mut world = World::new().await;
+    let dir = world.add("a", "");
+    world.run("a").await;
+    world.start_app_anew();
+    // From the first look on, before anyone asked for what was left.
+    let since = match world.now("a") {
+        RunState::Left { since } => since,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(since, world.supervisor.orphans()[0].started);
+    assert_eq!(world.supervisor.world("a").as_deref(), Some("world"));
+    let server = world.ctx.store.servers().remove(0);
+    let Listed::Ok(server) = server else {
+        panic!("{server:?}");
+    };
+    assert!(world.supervisor.in_use(&server));
+    // Whatever it is called in the list by now.
+    let mut other = server.clone();
+    other.config.id = "b".to_string();
+    assert!(world.supervisor.in_use(&other));
+
+    // Nothing is told to it, and nothing waits for it.
+    assert!(world.start("a").await.is_err());
+    assert_eq!(world.supervisor.running(), [""; 0]);
+    let quitting = async {
+        world.supervisor.stop("a").await.unwrap();
+        world.supervisor.stop_all().await;
+    };
+    tokio::time::timeout(Duration::from_secs(5), quitting)
+        .await
+        .unwrap();
+    assert!(is_running(&world));
+    assert_eq!(world.now("a"), RunState::Left { since });
+
+    std::fs::write(dir.join("end-of-test"), "").unwrap();
+    world.until("a", |state| *state == RunState::Stopped).await;
+    assert!(!world.supervisor.in_use(&server));
+    std::fs::remove_file(dir.join("end-of-test")).unwrap();
+    world.run("a").await;
+}
+
+#[tokio::test]
+async fn a_left_server_that_is_ended_is_off_at_once() {
+    let mut world = World::new().await;
+    world.add("a", "");
+    world.run("a").await;
+    world.start_app_anew();
+    let orphan = world.supervisor.orphans().remove(0);
+    assert!(matches!(world.now("a"), RunState::Left { .. }));
+    world.supervisor.kill_orphan(&orphan).unwrap();
+    assert_eq!(world.now("a"), RunState::Stopped);
+}
+
+#[tokio::test]
+async fn nothing_is_known_of_a_server_until_the_record_was_read() {
+    let mut world = World::new().await;
+    world.add("a", "");
+    world.add("b", "");
+    world.run("a").await;
+    let record = std::fs::read(world.run_json()).unwrap();
+    std::fs::remove_file(world.run_json()).unwrap();
+    std::fs::create_dir(world.run_json()).unwrap();
+    world.start_app_anew();
+    for id in ["a", "b"] {
+        assert_eq!(world.now(id), RunState::Unknown);
+        assert!(world.start(id).await.is_err());
+        assert_eq!(world.now(id), RunState::Unknown);
+    }
+    for listed in world.ctx.store.servers() {
+        let Listed::Ok(server) = listed else {
+            panic!("{listed:?}");
+        };
+        assert!(world.supervisor.in_use(&server));
+    }
+
+    std::fs::remove_dir(world.run_json()).unwrap();
+    std::fs::write(world.run_json(), record).unwrap();
+    world
+        .until("a", |state| matches!(state, RunState::Left { .. }))
+        .await;
+    world.until("b", |state| *state == RunState::Stopped).await;
+}
+
+#[tokio::test]
 async fn only_a_recorded_process_is_ended_as_an_orphan() {
     let mut world = World::new().await;
     world.add("a", "");

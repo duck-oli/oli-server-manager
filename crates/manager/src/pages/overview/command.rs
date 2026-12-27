@@ -26,6 +26,10 @@ pub(super) enum Typing {
     Yes,
     /// It is being started and has no process yet.
     Preparing,
+    /// An earlier run of the app left it running, with no way to talk to it.
+    Left,
+    /// It is not known yet whether that is so.
+    Checking,
     #[default]
     Off,
 }
@@ -37,6 +41,8 @@ impl Typing {
             RunState::Starting { .. } | RunState::Running { .. } | RunState::Stopping { .. } => {
                 Typing::Yes
             }
+            RunState::Left { .. } => Typing::Left,
+            RunState::Unknown => Typing::Checking,
             RunState::Stopped | RunState::Crashed { .. } if starting => Typing::Preparing,
             RunState::Stopped | RunState::Crashed { .. } => Typing::Off,
         }
@@ -46,6 +52,8 @@ impl Typing {
         match self {
             Typing::Yes => "명령어 입력 (예: say 안녕하세요)",
             Typing::Preparing => "서버를 켤 준비를 하고 있습니다. 곧 명령어를 보낼 수 있습니다",
+            Typing::Left => "구동기 밖에서 켜져 있어 명령어를 보낼 수 없습니다",
+            Typing::Checking => "서버가 켜져 있는지 확인하고 있습니다",
             Typing::Off => "서버를 켜면 명령어를 보낼 수 있습니다",
         }
     }

@@ -1009,6 +1009,99 @@ fn left_over_servers_are_only_ended_on_request(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_server_that_is_left_running_stays_so_on_every_page(cx: &mut TestAppContext) {
+    let backend = three();
+    backend.leave_running(OAK, SystemTime::now());
+    let run = launch(cx, backend);
+    run.click(cx, "그대로 두기");
+    assert!(run.has(cx, "참나무 마을, 구동기 밖에서 켜져 있음"));
+    for page in ["현황", "성능", "파일", "설정"] {
+        run.click(cx, page);
+        assert!(run.has(cx, "구동기 밖에서 켜져 있음"), "{page}");
+        assert!(run.shows(cx, "여기서는 저장하고 끌 수 없습니다"), "{page}");
+        assert!(!run.has(cx, "켜기") && !run.has(cx, "끄기"), "{page}");
+        assert!(run.disabled(cx, "다시 시작"), "{page}");
+        assert!(run.has(cx, "강제로 끄기"), "{page}");
+    }
+    assert!(run.disabled(cx, "목록에서 빼기"));
+    assert!(run.disabled(cx, "휴지통으로 보내기"));
+    run.click(cx, "현황");
+    let tree = run.step(cx, |window, _| a11y_tree(window).to_string());
+    assert!(tree.contains("명령어를 보낼 수 없습니다"), "{tree}");
+
+    // The way back to the question, which does nothing by itself.
+    run.click_id(cx, "power");
+    assert!(run.has(cx, "그대로 두기"));
+    assert_eq!(run.count(&Call::KillOrphan(OAK.into())), 0);
+    run.click(cx, "그대로 두기");
+
+    // One that cannot be ended stays what it is.
+    run.click_id(cx, "power");
+    run.backend.fail_next_kill(Error::NotRunning(OAK.into()));
+    answer_yes(&run, cx);
+    assert!(run.shows(cx, "남은 서버를 끄지 못했습니다"));
+    run.click_id(cx, "dialog-cancel");
+    assert!(run.has(cx, "구동기 밖에서 켜져 있음"));
+
+    run.click_id(cx, "power");
+    answer_yes(&run, cx);
+    assert_eq!(run.count(&Call::KillOrphan(OAK.into())), 2);
+    assert!(run.has(cx, "켜기"));
+    assert!(!run.shows(cx, "여기서는 저장하고 끌 수 없습니다"));
+}
+
+/// Answers the model's question, whose button is called like the one behind it.
+fn answer_yes(run: &Run, cx: &mut TestAppContext) {
+    let number = number_of_question(run, cx);
+    run.model
+        .update(cx, |model, cx| model.answer(number, true, cx));
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn quitting_neither_waits_for_a_left_server_nor_tells_it_anything(cx: &mut TestAppContext) {
+    let backend = three();
+    close_stops_servers(&backend);
+    backend.leave_running(OAK, SystemTime::now());
+    let run = launch(cx, backend);
+    run.click(cx, "그대로 두기");
+    assert_eq!(run.desktop.live.get(), 0);
+    run.set_state(cx, LAB, running());
+    run.close(cx);
+    assert!(run.shows(cx, "서버 1개를 저장하고 끄는 중"));
+    assert_eq!(run.count(&Call::Stop(OAK.into())), 0);
+    assert_eq!(run.count(&Call::Stop(LAB.into())), 1);
+    run.set_state(cx, LAB, RunState::Stopped);
+    assert_eq!(run.desktop.quits.get(), 1);
+}
+
+#[gpui_kit::test]
+fn the_question_about_a_left_server_goes_when_it_ends(cx: &mut TestAppContext) {
+    let backend = three();
+    backend.leave_running(OAK, SystemTime::now());
+    let run = launch(cx, backend);
+    assert!(run.has(cx, "그대로 두기"));
+    run.set_state(cx, OAK, RunState::Stopped);
+    assert!(!run.has(cx, "그대로 두기"));
+    assert!(run.has(cx, "켜기"));
+}
+
+#[gpui_kit::test]
+fn nothing_is_done_to_a_server_that_is_not_known_yet(cx: &mut TestAppContext) {
+    let backend = three();
+    backend.set_state(OAK, RunState::Unknown);
+    let run = launch(cx, backend);
+    assert!(run.has(cx, "참나무 마을, 확인하는 중"));
+    assert!(run.disabled(cx, "켜기"));
+    assert!(run.disabled(cx, "다시 시작"));
+    run.click(cx, "설정");
+    assert!(run.disabled(cx, "목록에서 빼기"));
+    assert!(run.disabled(cx, "휴지통으로 보내기"));
+    run.set_state(cx, OAK, RunState::Stopped);
+    assert!(!run.disabled(cx, "켜기"));
+}
+
+#[gpui_kit::test]
 fn a_broken_server_is_shown_with_its_reason(cx: &mut TestAppContext) {
     let backend = three();
     backend.break_server(LAB, true);
