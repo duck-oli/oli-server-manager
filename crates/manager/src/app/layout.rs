@@ -25,6 +25,12 @@ pub enum HomeDemo {
     Rename,
     RailRename,
     Delete,
+    /// An open folder of the row of servers scrolled into view, the name of a
+    /// folder being changed there, and the two marks of a drag.
+    FolderOpen,
+    FolderRename,
+    DragBar,
+    DragFolder,
 }
 
 #[derive(Default)]

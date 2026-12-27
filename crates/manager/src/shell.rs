@@ -29,6 +29,7 @@ use crate::{
     downloads,
     eula::eula_dialog,
     pages::{Pages, settings, subject},
+    rail::RailState,
     win,
 };
 
@@ -49,6 +50,8 @@ const TICK: Duration = Duration::from_secs(30);
 pub struct Shell {
     pub(crate) model: Entity<AppModel>,
     pages: Pages,
+    /// What the row of servers keeps between two frames.
+    pub(crate) rail: RailState,
     downloads_open: bool,
     downloads_focus: FocusHandle,
     /// What had the focus before the list of downloads opened.
@@ -125,6 +128,8 @@ impl Shell {
                 shell
                     .model
                     .update(cx, |model, cx| model.window_returned(cx));
+            } else {
+                shell.give_up_drag(cx);
             }
         })
         .detach();
@@ -147,6 +152,7 @@ impl Shell {
         Shell {
             pages: Pages::new(&model, window, cx),
             model,
+            rail: RailState::default(),
             downloads_open: false,
             downloads_focus: cx.focus_handle(),
             before_downloads: None,

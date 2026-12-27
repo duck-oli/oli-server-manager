@@ -357,7 +357,14 @@ impl HomePage {
         self.demo_applied = true;
         match demo {
             // The row or the tile opens its menu itself.
-            HomeDemo::Menu | HomeDemo::RailMenu | HomeDemo::RailRename => {}
+            // The row of servers shows these itself.
+            HomeDemo::Menu
+            | HomeDemo::RailMenu
+            | HomeDemo::RailRename
+            | HomeDemo::FolderOpen
+            | HomeDemo::FolderRename
+            | HomeDemo::DragBar
+            | HomeDemo::DragFolder => {}
             HomeDemo::Rename => {
                 let page = cx.entity().downgrade();
                 window.defer(cx, move |window, cx| {
