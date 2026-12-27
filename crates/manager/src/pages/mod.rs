@@ -48,35 +48,9 @@ fn particle(word: &str, forms: [&'static str; 3]) -> &'static str {
         Some('2' | '4' | '5' | '9') => open,
         Some('0'..='9') => closed,
         // Foreign words mostly get a vowel at the end, but not after these.
-        Some('l' | 'm' | 'n') => closed,
+        Some('l'..='n') => closed,
         Some('a'..='z') => open,
         _ => either,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn particles_fit_the_last_letter() {
-        for (word, expected) in [
-            ("확인 서버", "를"),
-            ("참나무 마을", "을"),
-            ("'참나무 마을'", "을"),
-            ("서버 2", "를"),
-            ("서버 (3)", "을"),
-            ("Server", "를"),
-            ("SURVIVAL", "을"),
-            ("世界", "을(를)"),
-            ("!", "을(를)"),
-        ] {
-            assert_eq!(object(word), expected, "{word}");
-        }
-        for (number, expected) in [(8, "이"), (17, "이"), (21, "이"), (25, "가"), (10, "이")] {
-            assert_eq!(subject(number), expected, "{number}");
-        }
-        assert_eq!(subject("건축 서버"), "가");
     }
 }
 
@@ -137,5 +111,31 @@ impl Pages {
             Page::AddServer => self.add_server.clone().into_any_element(),
             Page::AppSettings => self.app_settings.clone().into_any_element(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn particles_fit_the_last_letter() {
+        for (word, expected) in [
+            ("확인 서버", "를"),
+            ("참나무 마을", "을"),
+            ("'참나무 마을'", "을"),
+            ("서버 2", "를"),
+            ("서버 (3)", "을"),
+            ("Server", "를"),
+            ("SURVIVAL", "을"),
+            ("世界", "을(를)"),
+            ("!", "을(를)"),
+        ] {
+            assert_eq!(object(word), expected, "{word}");
+        }
+        for (number, expected) in [(8, "이"), (17, "이"), (21, "이"), (25, "가"), (10, "이")] {
+            assert_eq!(subject(number), expected, "{number}");
+        }
+        assert_eq!(subject("건축 서버"), "가");
     }
 }
