@@ -39,6 +39,8 @@ type Say = Rc<dyn Fn(usize) -> SharedString>;
 #[derive(Default)]
 struct Pointed {
     minute: Option<usize>,
+    /// The minute the curve shows, which can have been chosen elsewhere.
+    shown: Option<usize>,
     by_keys: bool,
     /// What hears of it, as of the last frame.
     handler: Option<HoverHandler>,
@@ -64,6 +66,7 @@ fn point_at(
             return None;
         }
         pointed.minute = minute;
+        pointed.shown = minute;
         cx.notify();
         pointed.handler.clone()
     });
@@ -99,6 +102,7 @@ pub struct UsageCurve {
     hovered: Option<Option<usize>>,
     on_hover: Option<HoverHandler>,
     walk: Option<(SharedString, Say)>,
+    fill: bool,
 }
 
 /// One value a minute, the last one is now. `None` is a gap: the server was
@@ -120,6 +124,7 @@ pub fn usage_curve(
         hovered: None,
         on_hover: None,
         walk: None,
+        fill: false,
     }
 }
 
@@ -127,6 +132,13 @@ impl UsageCurve {
     /// Another curve on the same scale: a gray line without fill.
     pub fn second(mut self, values: [Option<f32>; 60]) -> Self {
         self.second = Some(values);
+        self
+    }
+
+    /// Takes the height that is left where the curve is, and is never lower
+    /// than it is without this.
+    pub fn fill(mut self) -> Self {
+        self.fill = true;
         self
     }
 
@@ -143,8 +155,9 @@ impl UsageCurve {
     }
 
     /// Lets the keyboard walk the curve: left and right from minute to minute,
-    /// home and end to the ends, escape back to now. It is then read as `name`,
-    /// with what `say` tells of the minute that is pointed at.
+    /// home and end to the ends, escape back to now, each from the minute the
+    /// curve shows. It is then read as `name`, with what `say` tells of the
+    /// minute that is pointed at.
     pub fn walk(
         mut self,
         name: impl Into<SharedString>,
@@ -225,10 +238,15 @@ impl RenderOnce for UsageCurve {
                 ..Pointed::default()
             }
         });
-        let on_hover = self.on_hover.clone();
-        pointed.update(cx, |pointed, _| pointed.handler = on_hover);
         let shown = self.hovered.unwrap_or(pointed.read(cx).minute);
         let shown = shown.filter(|minute| *minute < MINUTES);
+        // Whether others can have chosen what the curve shows.
+        let shared = self.hovered.is_some();
+        let on_hover = self.on_hover.clone();
+        pointed.update(cx, |pointed, _| {
+            pointed.handler = on_hover;
+            pointed.shown = shown;
+        });
         let name = match &self.walk {
             Some((name, _)) => name.clone(),
             None => self.spoken().into(),
@@ -242,11 +260,13 @@ impl RenderOnce for UsageCurve {
         let mut marks = self.marks;
         marks.retain(|mark| mark.minute < MINUTES);
         marks.sort_by_key(|mark| mark.minute);
-        let height = if marks.is_empty() {
-            sizes::CURVE
+        let below = if marks.is_empty() {
+            Pixels::ZERO
         } else {
-            sizes::CURVE + sizes::CURVE_MARKS
+            sizes::CURVE_MARKS
         };
+        let height = sizes::CURVE + below;
+        let fill = self.fill;
 
         let mouse = pointed.clone();
         let drawing = canvas(
@@ -260,7 +280,7 @@ impl RenderOnce for UsageCurve {
             move |bounds, (hitbox, labels): (Hitbox, Vec<Label>), window, cx| {
                 let plot = Plot(Bounds::new(
                     bounds.origin,
-                    size(bounds.size.width, sizes::CURVE),
+                    size(bounds.size.width, bounds.size.height - below),
                 ));
                 if plot.0.size.width <= Pixels::ZERO {
                     return;
@@ -309,11 +329,17 @@ impl RenderOnce for UsageCurve {
             .aria_label(name)
             .relative()
             .w_full()
-            .h(height)
-            .flex_none()
+            .map(|this| {
+                if fill {
+                    this.flex_1().min_h(height)
+                } else {
+                    this.h(height).flex_none()
+                }
+            })
             .text(text::CAPTION)
             .text_color(color::DIM)
-            .child(drawing.size_full())
+            // Over the whole box, also where its height is what was left.
+            .child(drawing.absolute().top_0().left_0().size_full())
             .when_some(said, |this, said| {
                 this.aria_value(said)
                     .aria_min_numeric_value(0.)
@@ -326,7 +352,10 @@ impl RenderOnce for UsageCurve {
                         if event.keystroke.modifiers.modified() {
                             return;
                         }
-                        let now = pointed.read(cx).minute;
+                        let (now, handler) = {
+                            let pointed = pointed.read(cx);
+                            (pointed.shown, pointed.handler.clone())
+                        };
                         let from = now.unwrap_or(LAST);
                         let to = match event.keystroke.key.as_str() {
                             "left" => Some(from.saturating_sub(1)),
@@ -339,6 +368,17 @@ impl RenderOnce for UsageCurve {
                             _ => return,
                         };
                         cx.stop_propagation();
+                        // The keys go on from what is shown.
+                        pointed.update(cx, |pointed, _| pointed.minute = now);
+                        // A minute chosen elsewhere is taken over before it is
+                        // left, so that whoever shares it hears of the leaving
+                        // from the curve that has it.
+                        if to.is_none()
+                            && shared
+                            && let (Some(minute), Some(handler)) = (now, handler)
+                        {
+                            handler(Some(minute), window, cx);
+                        }
                         point_at(&pointed, to, true, window, cx);
                     })
                     .children(focus_mark(&focus, radius::CONTROL, window))

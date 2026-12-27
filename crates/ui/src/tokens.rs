@@ -276,9 +276,11 @@ pub mod size {
     pub const READOUT_GAP: Pixels = px(8.);
 
     /// The four cards of the performance page. They are no higher than this,
-    /// and in a window lower than `PERF_SHORT_BELOW` they give up room.
+    /// and in a window lower than `PERF_SHORT_BELOW` they give up room. In one
+    /// narrower than `PERF_NARROW_BELOW` two values side by side are smaller.
     pub const PERF_CARD_MAX: Pixels = px(270.);
     pub const PERF_SHORT_BELOW: Pixels = px(680.);
+    pub const PERF_NARROW_BELOW: Pixels = px(1080.);
     pub const PERF_PAD_BOTTOM: Pixels = px(16.);
     pub const PERF_SHORT_PAD_Y: Pixels = px(10.);
     /// Around the large value of such a card, and above its sentence.
@@ -289,6 +291,7 @@ pub mod size {
     /// Between the two values of a card with two curves, and between the dot,
     /// the name and the value of each.
     pub const LEGEND_GAP: Pixels = px(18.);
+    pub const LEGEND_GAP_NARROW: Pixels = px(10.);
     pub const LEGEND_ITEM_GAP: Pixels = px(6.);
 
     /// Around the lines of the console, from the card's edges. Part of it is

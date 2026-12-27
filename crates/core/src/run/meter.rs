@@ -233,7 +233,7 @@ impl Meter {
         let mut state = self.lock();
         let space = &mut state.space;
         space.pc_memory_free_mb = memory_mb.unwrap_or(space.pc_memory_free_mb);
-        space.drive_free = drive.unwrap_or(space.drive_free);
+        space.drive_free = drive.or(space.drive_free);
         // Also when neither has changed: the minutes go on.
         self.publish(&state);
     }

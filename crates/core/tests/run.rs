@@ -2516,7 +2516,7 @@ async fn a_stopped_server_has_its_space() {
 
     let seen = world
         .seen("a", |now| {
-            now.space.folder.other != 0 && now.space.drive_free != 0
+            now.space.folder.other != 0 && now.space.drive_free.is_some()
         })
         .await;
 
@@ -2526,7 +2526,7 @@ async fn a_stopped_server_has_its_space() {
         ..FolderSize::default()
     };
     assert_eq!(seen.space.folder, folder);
-    assert_eq!(seen.space.drive_free, 7);
+    assert_eq!(seen.space.drive_free, Some(7));
     assert_eq!(seen.space.pc_memory_free_mb, 5);
     // It is looked at again.
     world.free_mb.store(6, Ordering::SeqCst);
@@ -2643,7 +2643,7 @@ async fn watchers_are_told_of_changes_only() {
     })
     .await;
     world.add("a", "");
-    let settled = |now: &Overview| now.space.folder.other != 0 && now.space.drive_free != 0;
+    let settled = |now: &Overview| now.space.folder.other != 0 && now.space.drive_free.is_some();
     world.seen("a", settled).await;
     let mut overview = world.supervisor.overview("a");
     overview.mark_unchanged();
@@ -2657,6 +2657,42 @@ async fn watchers_are_told_of_changes_only() {
     world.free_mb.store(5, Ordering::SeqCst);
     let told = tokio::time::timeout(PATIENCE, overview.changed()).await;
     told.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_full_drive_is_known_and_stays_known() {
+    let answer = Arc::new(Mutex::new(None));
+    let looks = Arc::new(AtomicU32::new(0));
+    let (told, looked) = (answer.clone(), looks.clone());
+    let world = World::with(Options {
+        free_disk: Arc::new(move |_| {
+            looked.fetch_add(1, Ordering::SeqCst);
+            *told.lock().unwrap()
+        }),
+        ..quick()
+    })
+    .await;
+    world.add("a", "");
+    // It is looked at for as long as someone listens.
+    let overview = world.supervisor.overview("a");
+    // Looked at often, and Windows never said: not known, which is not zero.
+    world.seen("a", |now| now.space.folder.other != 0).await;
+    let look_again = async || {
+        let first = looks.load(Ordering::SeqCst);
+        let start = Instant::now();
+        while looks.load(Ordering::SeqCst) < first + 5 {
+            assert!(start.elapsed() < PATIENCE);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    look_again().await;
+    assert_eq!(overview.borrow().space.drive_free, None);
+    *answer.lock().unwrap() = Some(0);
+    world.seen("a", |now| now.space.drive_free == Some(0)).await;
+    // What could not be told later does not undo it.
+    *answer.lock().unwrap() = None;
+    look_again().await;
+    assert_eq!(overview.borrow().space.drive_free, Some(0));
 }
 
 #[tokio::test]

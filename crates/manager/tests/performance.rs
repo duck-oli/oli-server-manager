@@ -20,13 +20,17 @@ use mcsm_manager::{
     AppModel, Desktop, Notification, Page,
     demo::DemoBackend,
     open_main_window,
-    pages::performance::{net_top, peak, rate, size as bytes},
+    pages::performance::{file_size, net_top, peak, rate, traffic_size},
 };
+use mcsm_ui::tokens::size as sizes;
 use serde_json::Value;
 
 const OAK: &str = "oak";
 const LAB: &str = "lab";
+/// Traffic counts in thousands, files and drives in 1024.
 const MB: u64 = 1_000_000;
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
 
 #[derive(Default)]
 struct FakeDesktop;
@@ -154,8 +158,9 @@ impl Run {
     /// Where `minute` is on a curve, in the window.
     fn at(&self, cx: &mut TestAppContext, curve: &'static str, minute: usize) -> Point<Pixels> {
         let bounds = self.bounds(cx, curve);
+        // A pixel short of the edge, which is outside.
         point(
-            bounds.left() + bounds.size.width * (minute as f32 / 59.),
+            bounds.left() + (bounds.size.width - px(1.)) * (minute as f32 / 59.),
             bounds.top() + px(48.),
         )
     }
@@ -232,18 +237,32 @@ impl Run {
 
 #[test]
 fn units() {
+    // The network counts in thousands.
     assert_eq!(rate(0), "0 KB/s");
     assert_eq!(rate(640_000), "640 KB/s");
     assert_eq!(rate(1_800_000), "1.8 MB/s");
-    assert_eq!(bytes(2_400_000_000), "2.4 GB");
-    assert_eq!(bytes(212_000_000_000), "212 GB");
-    assert_eq!(bytes(310 * MB), "310 MB");
-    // Nothing is rounded to a thousand of a smaller unit.
+    assert_eq!(traffic_size(2_400_000_000), "2.4 GB");
+    assert_eq!(traffic_size(212_000_000_000), "212 GB");
+    assert_eq!(traffic_size(240 * MB), "240 MB");
+    // Files, folders and drives count in 1024, as Explorer does.
+    assert_eq!(file_size(2_400_000_000), "2.2 GB");
+    assert_eq!(file_size(212 * GIB), "212 GB");
+    assert_eq!(file_size(310 * MIB), "310 MB");
+    assert_eq!(file_size(1945 * MIB), "1.9 GB");
+    assert_eq!(file_size(0), "0 KB");
+    assert_eq!(file_size(1), "1 KB");
+    // Nothing is rounded to a whole of the next unit and written in this one.
     assert_eq!(rate(999_600), "1.0 MB/s");
-    assert_eq!(bytes(999_600_000), "1.0 GB");
-    assert_eq!(bytes(99_960_000_000), "100 GB");
-    assert_eq!(bytes(0), "0 KB");
-    assert_eq!(bytes(1), "1 KB");
+    assert_eq!(traffic_size(999_600_000), "1.0 GB");
+    assert_eq!(traffic_size(99_960_000_000), "100 GB");
+    assert_eq!(file_size(MIB - 1), "1 MB");
+    assert_eq!(file_size(GIB - 1), "1.0 GB");
+    // A rate stays short, however fast.
+    assert_eq!(rate(99_900_000), "99.9 MB/s");
+    assert_eq!(rate(99_960_000), "100 MB/s");
+    assert_eq!(rate(999_400_000), "999 MB/s");
+    assert_eq!(rate(999_600_000), "1.0 GB/s");
+    assert_eq!(rate(2_500_000_000), "2.5 GB/s");
 }
 
 #[test]
@@ -265,7 +284,7 @@ fn four_cards_at_once(cx: &mut TestAppContext) {
     run.resize(cx, 940., 600.);
     // With all five parts of the folder, which is the most there is.
     let mut overview = run.overview(cx, OAK);
-    overview.space.folder.other = 40 * MB;
+    overview.space.folder.other = 40 * MIB;
     run.set_overview(cx, OAK, overview);
     let page = Bounds::new(point(px(0.), px(0.)), size(px(940.), px(600. - 24.)));
     for id in [
@@ -337,11 +356,11 @@ fn disk_shows_folder_parts(cx: &mut TestAppContext) {
     run.click(cx, "성능");
     let mut overview = run.overview(cx, LAB);
     overview.space.folder = FolderSize {
-        world: 1_900 * MB,
+        world: 1945 * MIB,
         server: 0,
-        content: 120 * MB,
+        content: 120 * MIB,
         logs: 0,
-        other: 5 * MB,
+        other: 5 * MIB,
     };
     run.set_overview(cx, LAB, overview);
     run.says(cx, "split-bar", "월드 1.9 GB, 모드 120 MB, 그 밖 5 MB");
@@ -456,21 +475,45 @@ fn stopped_server_keeps_history(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn sums_that_are_not_all_say_at_least(cx: &mut TestAppContext) {
     let run = mockup(cx);
-    let mut overview = run.overview(cx, OAK);
-    overview.net = NetState::Measuring {
-        rate: None,
-        total: Net {
-            up: 1_800 * MB,
-            down: 240 * MB,
-        },
-        complete: false,
-    };
-    run.set_overview(cx, OAK, overview);
-    run.says(
-        cx,
-        "net-line",
-        "켠 뒤로 보낸 양 1.8 GB 이상, 받은 양 240 MB 이상",
-    );
+    let cases = [
+        // All there was is rounded to the nearest, the least there was down.
+        (true, 239_600_000, 1_999_999_999, "240 MB", "2.0 GB"),
+        (
+            false,
+            239_600_000,
+            1_999_999_999,
+            "239 MB 이상",
+            "1.9 GB 이상",
+        ),
+        (false, 999_999, 999_999_999, "999 KB 이상", "999 MB 이상"),
+        (false, MB, 1_000_000_000, "1 MB 이상", "1.0 GB 이상"),
+        (
+            false,
+            99_999_999_999,
+            100_999_999_999,
+            "99.9 GB 이상",
+            "100 GB 이상",
+        ),
+        (false, 1_999, 2_000_000, "1 KB 이상", "2 MB 이상"),
+        // Less than one of the smallest unit is not at least one of it.
+        (false, 1, 999, "1 KB 미만", "1 KB 미만"),
+        (false, 0, 1_000, "0 KB 이상", "1 KB 이상"),
+        (true, 999, 999_600, "1 KB", "1 MB"),
+    ];
+    for (complete, up, down, sent, received) in cases {
+        let mut overview = run.overview(cx, OAK);
+        overview.net = NetState::Measuring {
+            rate: None,
+            total: Net { up, down },
+            complete,
+        };
+        run.set_overview(cx, OAK, overview);
+        run.says(
+            cx,
+            "net-line",
+            &format!("켠 뒤로 보낸 양 {sent}, 받은 양 {received}"),
+        );
+    }
     // After a gap there is no rate, and no zero in its place.
     run.says(cx, "net-up", "—");
     run.says(cx, "net-down", "—");
@@ -647,4 +690,202 @@ fn a_curve_that_goes_away_lets_its_minute_go(cx: &mut TestAppContext) {
     run.set_overview(cx, OAK, overview);
     run.says(cx, "cpu-note", "최근 1시간");
     run.says(cx, "cpu-now", "23%");
+}
+
+#[gpui_kit::test]
+fn both_rates_stay_inside_their_card(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    for (width, height) in [(940., 600.), (1079., 720.), (1080., 720.), (1100., 720.)] {
+        run.resize(cx, width, height);
+        for bytes in [999_000, 99_900_000, 999_000_000, 999_000_000_000] {
+            let mut overview = run.overview(cx, OAK);
+            overview.net = NetState::Measuring {
+                rate: Some(Net {
+                    up: bytes,
+                    down: bytes,
+                }),
+                total: Net::default(),
+                complete: true,
+            };
+            run.set_overview(cx, OAK, overview);
+            let card = run.bounds(cx, "net-card");
+            let left = card.left() + sizes::CURVE_CARD_PAD_X;
+            let right = card.right() - sizes::CURVE_CARD_PAD_X;
+            for id in ["net-up-name", "net-up", "net-down-name", "net-down"] {
+                let at = run.bounds(cx, id);
+                assert!(
+                    at.left() >= left && at.right() <= right,
+                    "{id} at {width}x{height}, {}: {at:?} in {left:?}..{right:?}",
+                    rate(bytes)
+                );
+            }
+            assert_eq!(card.size, run.bounds(cx, "cpu-card").size);
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn the_last_minute_tells_of_its_average(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let mut overview = run.overview(cx, OAK);
+    overview.history[59] = Some(Usage {
+        cpu: 50.,
+        memory_mb: 2048,
+        net: Some(Net {
+            up: 111_000,
+            down: 22_000,
+        }),
+    });
+    run.set_overview(cx, OAK, overview);
+    let spoken = |cx: &mut TestAppContext| {
+        let node = run.node(cx, "CPU 최근 1시간");
+        node["value"].as_str().unwrap_or_default().to_string()
+    };
+
+    // With nothing pointed at, the reading of now.
+    run.says(cx, "cpu-now", "23%");
+    run.says(cx, "memory-now", "4.1 / 8 GB");
+    run.says(cx, "net-up", "640 KB/s");
+    run.says(cx, "cpu-note", "최근 1시간");
+    assert_eq!(spoken(cx), "지금, 23%");
+
+    // The last dot is a minute of the history, and says so.
+    let at = run.at(cx, "perf-cpu-oak", 59);
+    run.move_to(cx, at);
+    run.says(cx, "cpu-now", "50%");
+    run.says(cx, "cpu-note", "최근 1분 평균");
+    run.says(cx, "memory-now", "2.0 / 8 GB");
+    run.says(cx, "memory-note", "최근 1분 평균");
+    run.says(cx, "net-up", "111 KB/s");
+    run.says(cx, "net-down", "22 KB/s");
+    run.says(cx, "net-note", "이 서버, 최근 1분 평균");
+    assert_eq!(spoken(cx), "최근 1분 평균, 50%");
+    run.move_to(cx, point(px(0.), px(0.)));
+    run.says(cx, "cpu-now", "23%");
+
+    // Where the history has nothing of it, there is a dash, and no dot.
+    let mut overview = run.overview(cx, OAK);
+    overview.history[59] = None;
+    run.set_overview(cx, OAK, overview);
+    let at = run.at(cx, "perf-memory-oak", 59);
+    run.move_to(cx, at);
+    for id in ["cpu-now", "memory-now", "net-up", "net-down"] {
+        run.says(cx, id, "—");
+    }
+    assert_eq!(spoken(cx), "최근 1분 평균, 값 없음");
+    run.move_to(cx, point(px(0.), px(0.)));
+    run.says(cx, "cpu-now", "23%");
+    assert_eq!(spoken(cx), "지금, 23%");
+}
+
+#[gpui_kit::test]
+fn keys_go_on_from_the_minute_the_charts_show(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    run.tab_to(cx, "perf-cpu-oak");
+    // The mouse chooses on one card, the keyboard is on another.
+    let at = run.at(cx, "perf-memory-oak", 40);
+    run.move_to(cx, at);
+    run.says(cx, "cpu-note", "19분 전");
+    run.press(cx, "left");
+    run.says(cx, "cpu-note", "20분 전");
+    run.says(cx, "memory-note", "20분 전");
+    run.says(cx, "net-note", "이 서버, 20분 전");
+    let node = run.node(cx, "CPU 최근 1시간");
+    let value = node["value"].as_str().unwrap_or_default();
+    assert!(value.starts_with("20분 전, "), "{value}");
+
+    // Escape clears what is shown, wherever it was chosen.
+    let at = run.at(cx, "perf-net-oak", 10);
+    run.move_to(cx, at);
+    run.says(cx, "cpu-note", "49분 전");
+    run.press(cx, "escape");
+    run.says(cx, "cpu-note", "최근 1시간");
+    run.says(cx, "memory-note", "최근 1시간");
+
+    let at = run.at(cx, "perf-memory-oak", 40);
+    run.move_to(cx, at);
+    run.press(cx, "right");
+    run.says(cx, "cpu-note", "18분 전");
+}
+
+#[gpui_kit::test]
+fn a_full_drive_is_not_an_unknown_one(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let mut overview = run.overview(cx, OAK);
+    overview.space.drive_free = Some(0);
+    run.set_overview(cx, OAK, overview);
+    run.says(cx, "disk-line", "드라이브에 0 KB가 남아 있습니다");
+
+    let mut overview = run.overview(cx, OAK);
+    overview.space.drive_free = None;
+    run.set_overview(cx, OAK, overview);
+    run.says(
+        cx,
+        "disk-line",
+        "드라이브의 남은 공간은 아직 알 수 없습니다",
+    );
+}
+
+#[gpui_kit::test]
+fn the_curve_takes_the_height_left_in_its_card(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let cards = [
+        ("perf-cpu-oak", "cpu-card", "cpu-line"),
+        ("perf-memory-oak", "memory-card", "memory-line"),
+        ("perf-net-oak", "net-card", "net-udp"),
+    ];
+    for (width, height, below) in [
+        (1100., 720., sizes::PERF_PAD_BOTTOM),
+        (940., 600., sizes::PERF_SHORT_PAD_Y),
+    ] {
+        run.resize(cx, width, height);
+        for (curve, card, last) in cards {
+            let curve_at = run.bounds(cx, curve);
+            assert!(
+                curve_at.size.height >= sizes::CURVE,
+                "{curve}: {curve_at:?}"
+            );
+            // Nothing is left empty below the sentence.
+            let left = run.bounds(cx, card).bottom() - run.bounds(cx, last).bottom();
+            assert!(
+                (left - below).abs() <= px(1.),
+                "{card} at {width}x{height}: {left:?} below {last}"
+            );
+        }
+    }
+    run.resize(cx, 1100., 720.);
+    let high = run.bounds(cx, "perf-cpu-oak").size.height;
+    assert!(high >= sizes::CURVE + px(30.), "{high:?}");
+}
+
+#[gpui_kit::test]
+fn a_minute_without_the_network_has_the_rest(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let mut overview = run.overview(cx, OAK);
+    if let Some(usage) = &mut overview.history[40] {
+        usage.net = None;
+    }
+    run.set_overview(cx, OAK, overview);
+    run.tab_to(cx, "perf-net-oak");
+    for _ in 0..19 {
+        run.press(cx, "left");
+    }
+    run.says(cx, "cpu-note", "19분 전");
+    run.says(cx, "memory-note", "19분 전");
+    run.says(cx, "net-note", "이 서버, 19분 전");
+    run.says(cx, "cpu-now", "92%");
+    run.says(cx, "memory-now", "3.8 / 8 GB");
+    run.says(cx, "net-up", "—");
+    run.says(cx, "net-down", "—");
+    let node = run.node(cx, "네트워크 최근 1시간");
+    assert_eq!(node["value"].as_str(), Some("19분 전, 값 없음"));
+}
+
+#[gpui_kit::test]
+fn why_nothing_is_measured_has_no_time(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::unsupported_mockup());
+    let at = run.at(cx, "perf-cpu-oak", 40);
+    run.move_to(cx, at);
+    run.says(cx, "cpu-note", "19분 전");
+    run.says(cx, "net-note", "이 서버");
 }

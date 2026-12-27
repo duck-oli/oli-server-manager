@@ -570,7 +570,8 @@ fn mockup_cpu() -> [f32; 60] {
 }
 
 fn mockup_overview() -> Overview {
-    // Sizes of files and amounts of the network are counted in thousands.
+    // Sizes of files and drives count in 1024, amounts of the network in 1000.
+    const MIB: u64 = 1024 * 1024;
     const MB: u64 = 1_000_000;
     let cpu = mockup_cpu();
     let history = std::array::from_fn(|i| {
@@ -598,13 +599,13 @@ fn mockup_overview() -> Overview {
         }),
         space: Space {
             folder: FolderSize {
-                world: 1_900 * MB,
-                server: 310 * MB,
-                content: 120 * MB,
-                logs: 85 * MB,
+                world: 1946 * MIB,
+                server: 310 * MIB,
+                content: 120 * MIB,
+                logs: 85 * MIB,
                 other: 0,
             },
-            drive_free: 212_000 * MB,
+            drive_free: Some(212 * 1024 * MIB),
             pc_memory_free_mb: 5325,
         },
         history,

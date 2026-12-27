@@ -1,8 +1,9 @@
 //! What the chosen server uses of processor, memory, disk and network, now and
 //! in the last hour: four cards of one size.
 //!
-//! The page only reads [`AppModel`]. Sizes of files and amounts of the network
-//! are counted in thousands; memory in 1024 MB to a GB, as it is set.
+//! The page only reads [`AppModel`]. Sizes of files, folders and drives are
+//! counted in 1024, as Explorer does, and memory too, as it is set; rates and
+//! amounts of the network in thousands.
 
 use gpui_kit::{
     AnyElement, Context, Div, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -41,18 +42,47 @@ const MIN_NET_TOP: f32 = 1_000_000.;
 
 type History = [Option<Usage>; MINUTES];
 
-/// A rate of the network, such as "640 KB/s" or "1.8 MB/s".
+/// A rate of the network, such as "640 KB/s" or "1.8 MB/s". Counted in
+/// thousands, and short however fast.
 pub fn rate(bytes_per_s: u64) -> String {
     let kb = bytes_per_s as f64 / 1e3;
     if kb.round() < 1000. {
-        format!("{kb:.0} KB/s")
+        return format!("{kb:.0} KB/s");
+    }
+    let mb = kb / 1e3;
+    let (value, unit) = if mb.round() < 1000. {
+        (mb, "MB/s")
     } else {
-        format!("{:.1} MB/s", kb / 1e3)
+        (mb / 1e3, "GB/s")
+    };
+    if value < 99.95 {
+        format!("{value:.1} {unit}")
+    } else {
+        format!("{value:.0} {unit}")
     }
 }
 
-/// An amount of bytes, such as "310 MB", "2.4 GB" or "212 GB".
-pub fn size(bytes: u64) -> String {
+/// The size of a file, a folder or a drive's room, such as "310 MB" or "2.4 GB",
+/// counted in 1024 as Explorer does.
+pub fn file_size(bytes: u64) -> String {
+    let kb = bytes as f64 / 1024.;
+    let mb = kb / 1024.;
+    let gb = mb / 1024.;
+    if bytes > 0 && kb < 1. {
+        "1 KB".into()
+    } else if kb.round() < 1024. {
+        format!("{kb:.0} KB")
+    } else if mb.round() < 1024. {
+        format!("{mb:.0} MB")
+    } else if gb < 99.95 {
+        format!("{gb:.1} GB")
+    } else {
+        format!("{gb:.0} GB")
+    }
+}
+
+/// An amount of the network, such as "240 MB" or "1.8 GB", counted in thousands.
+pub fn traffic_size(bytes: u64) -> String {
     let kb = bytes as f64 / 1e3;
     let mb = kb / 1e3;
     let gb = mb / 1e3;
@@ -66,6 +96,23 @@ pub fn size(bytes: u64) -> String {
         format!("{gb:.1} GB")
     } else {
         format!("{gb:.0} GB")
+    }
+}
+
+/// An amount of which some was lost: the least there was, so rounded down to
+/// what is written.
+fn at_least(bytes: u64) -> String {
+    match bytes {
+        0 => "0 KB 이상".into(),
+        // There is not one whole KB to be at least.
+        1..1_000 => "1 KB 미만".into(),
+        1_000..1_000_000 => format!("{} KB 이상", bytes / 1_000),
+        1_000_000..1_000_000_000 => format!("{} MB 이상", bytes / 1_000_000),
+        1_000_000_000..100_000_000_000 => {
+            let tenths = bytes / 100_000_000;
+            format!("{}.{} GB 이상", tenths / 10, tenths % 10)
+        }
+        _ => format!("{} GB 이상", bytes / 1_000_000_000),
     }
 }
 
@@ -113,8 +160,24 @@ fn of(limit: u32) -> String {
     text.strip_suffix(".0").map(str::to_owned).unwrap_or(text)
 }
 
-fn ago(minute: usize) -> String {
-    format!("{}분 전", LAST - minute)
+/// When a minute of the history was. The last one is the one that goes on.
+fn when(minute: usize) -> String {
+    if minute < LAST {
+        format!("{}분 전", LAST - minute)
+    } else {
+        "최근 1분 평균".into()
+    }
+}
+
+/// What is read of a minute of a curve. The last one stands for the reading of
+/// `now` until it is pointed at (`chosen`), and then, like the others, for its
+/// `value` of the history.
+fn say_minute(minute: usize, chosen: bool, now: &str, value: Option<String>) -> SharedString {
+    if minute >= LAST && !chosen {
+        return format!("지금, {now}").into();
+    }
+    let value = value.unwrap_or_else(|| "값 없음".into());
+    format!("{}, {value}", when(minute)).into()
 }
 
 /// What a curve is of.
@@ -239,10 +302,9 @@ impl PerformancePage {
         cx.notify();
     }
 
-    /// The minute before now that the cards tell of.
-    fn past(&self) -> Option<usize> {
-        let minute = self.pointed.map(|(_, minute)| minute);
-        minute.filter(|minute| *minute < LAST)
+    /// The minute of the history that the cards tell of, instead of now.
+    fn minute(&self) -> Option<usize> {
+        self.pointed.map(|(_, minute)| minute)
     }
 
     /// Makes a curve show the pointed minute with the others, and tell of its
@@ -250,7 +312,8 @@ impl PerformancePage {
     fn shared(&self, metric: Metric, curve: UsageCurve, cx: &mut Context<Self>) -> UsageCurve {
         let page = cx.entity().downgrade();
         curve
-            .hovered(self.pointed.map(|(_, minute)| minute))
+            .fill()
+            .hovered(self.minute())
             .on_hover(move |minute, _, cx| {
                 let _ = page.update(cx, |page, cx| page.point(metric, minute, cx));
             })
@@ -278,11 +341,11 @@ impl PerformancePage {
         let history = reading.overview.history;
         let values = history.map(|usage| usage.map(height));
         let now = reading.now(say);
-        let value = match self.past() {
+        let value = match self.minute() {
             Some(minute) => reading.then(minute, |usage| Some(say(usage))),
             None => now.clone(),
         };
-        let note = self.past().map_or_else(|| "최근 1시간".into(), ago);
+        let note = self.minute().map_or_else(|| "최근 1시간".into(), when);
 
         let highest = history
             .iter()
@@ -293,12 +356,10 @@ impl PerformancePage {
                 |usage| format!("최고 {}", say(*usage)),
             );
         let name = format!("{} 최근 1시간, 지금 {now}, {highest}", metric.title());
-        let spoken = move |minute: usize| -> SharedString {
-            if minute >= LAST {
-                return format!("지금, {now}").into();
-            }
-            let value = history[minute].map_or_else(|| "값 없음".into(), say);
-            format!("{}, {value}", ago(minute)).into()
+        let chosen = self.minute() == Some(LAST);
+        let spoken = move |minute: usize| {
+            let value = history[minute].map(say);
+            say_minute(minute, chosen, &now, value)
         };
         let warn = (metric == Metric::Cpu).then_some(WARN_AT);
         let curve = usage_curve(curve_id(metric, server), values, warn, Vec::new());
@@ -316,7 +377,7 @@ impl PerformancePage {
             .child(head(title_id, metric.title(), note_id, note))
             .child(large(value_id, value))
             .child(curve)
-            .child(sentence_below(line_id, sentence, short))
+            .child(sentence_below(line_id, sentence, color::DIM, short))
     }
 
     fn disk_card(&self, reading: &Reading, short: bool) -> impl IntoElement + use<> {
@@ -326,14 +387,11 @@ impl PerformancePage {
         let parts = parts(space.folder, reading.kind);
         let total = parts.iter().map(|(bytes, _)| bytes).sum();
         let value = if counted {
-            size(total)
+            file_size(total)
         } else {
             "세는 중".into()
         };
-        let free = match space.drive_free {
-            0 => "드라이브의 남은 공간은 아직 알 수 없습니다".into(),
-            free => format!("드라이브에 {}가 남아 있습니다", size(free)),
-        };
+        let (free, tone) = drive_line(space.drive_free);
         frame("disk-card", short)
             .child(head(
                 "disk-title",
@@ -343,26 +401,28 @@ impl PerformancePage {
             ))
             .child(large("disk-now", value))
             .when(counted, |this| {
-                this.child(split_bar(&parts).sizes(size).compact(short))
+                this.child(split_bar(&parts).sizes(file_size).compact(short))
             })
-            .child(sentence_below("disk-line", free, short))
+            .child(sentence_below("disk-line", free, tone, short))
     }
 
     fn net_card(
         &self,
         server: &str,
         reading: &Reading,
-        short: bool,
+        (short, narrow): (bool, bool),
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let past = self.past();
+        let why = reading.unsupported();
+        // Why there are no numbers is said of now, whatever the others show.
+        let past = self.minute().filter(|_| why.is_none());
         let note = match past {
-            Some(minute) => format!("이 서버, {}", ago(minute)),
+            Some(minute) => format!("이 서버, {}", when(minute)),
             None => "이 서버".into(),
         };
         let card = frame("net-card", short).child(head("net-title", "네트워크", "net-note", note));
         let state = reading.overview.net;
-        if let Some(why) = reading.unsupported() {
+        if let Some(why) = why {
             return card.child(self.unsupported(why));
         }
 
@@ -377,13 +437,13 @@ impl PerformancePage {
                 let then = |pick: fn(Net) -> u64| {
                     reading.then(minute, |usage| usage.net.map(|net| rate(pick(net))))
                 };
-                two_values(then(|net| net.up), then(|net| net.down))
+                two_values(then(|net| net.up), then(|net| net.down), narrow)
             }
             (None, Some(now)) => {
                 let say = |pick: fn(Net) -> u64| {
                     now.map_or_else(|| NOTHING.into(), |net| rate(pick(net)))
                 };
-                two_values(say(|net| net.up), say(|net| net.down))
+                two_values(say(|net| net.up), say(|net| net.down), narrow)
             }
             (None, None) => {
                 let word = if reading.live { "재는 중" } else { OFF };
@@ -414,14 +474,10 @@ impl PerformancePage {
             })
             .map_or_else(|| "기록 없음".into(), |net| format!("최고 {}", both(net)));
         let name = format!("네트워크 최근 1시간, 지금 {now}, {highest}");
-        let spoken = move |minute: usize| -> SharedString {
-            if minute >= LAST {
-                return format!("지금, {now}").into();
-            }
-            let value = history[minute]
-                .and_then(|usage| usage.net)
-                .map_or_else(|| "값 없음".into(), both);
-            format!("{}, {value}", ago(minute)).into()
+        let chosen = past == Some(LAST);
+        let spoken = move |minute: usize| {
+            let value = history[minute].and_then(|usage| usage.net).map(both);
+            say_minute(minute, chosen, &now, value)
         };
         let scale = Scale::Auto {
             min_top: net_top(&history),
@@ -438,21 +494,22 @@ impl PerformancePage {
                 total, complete, ..
             } if reading.live => {
                 // What was lost is not in them, so they are the least there was.
-                let more = if complete { "" } else { " 이상" };
+                let say = if complete { traffic_size } else { at_least };
                 Some(format!(
-                    "켠 뒤로 보낸 양 {}{more}, 받은 양 {}{more}",
-                    size(total.up),
-                    size(total.down)
+                    "켠 뒤로 보낸 양 {}, 받은 양 {}",
+                    say(total.up),
+                    say(total.down)
                 ))
             }
             _ => None,
         };
         card.child(value)
             .child(curve)
-            .children(sums.map(|sums| sentence_below("net-line", sums, short)))
+            .children(sums.map(|sums| sentence_below("net-line", sums, color::DIM, short)))
             .child(sentence_below(
                 "net-udp",
                 "음성 채팅 모드처럼 UDP를 쓰는 것은 빠져 있습니다".into(),
+                color::DIM,
                 short,
             ))
     }
@@ -516,6 +573,20 @@ fn free_memory_line(reading: &Reading) -> String {
     match reading.overview.space.pc_memory_free_mb {
         0 => "이 PC의 남은 메모리는 아직 알 수 없습니다".into(),
         free => format!("이 PC에는 {:.1} GB가 남아 있습니다", gigabytes(free)),
+    }
+}
+
+/// What is said of the room on the drive, and in which color: a full one warns.
+fn drive_line(free: Option<u64>) -> (String, Rgba) {
+    match free {
+        None => (
+            "드라이브의 남은 공간은 아직 알 수 없습니다".into(),
+            color::DIM,
+        ),
+        Some(free) => (
+            format!("드라이브에 {}가 남아 있습니다", file_size(free)),
+            if free == 0 { color::WAIT } else { color::DIM },
+        ),
     }
 }
 
@@ -593,8 +664,9 @@ fn large(id: &'static str, value: String) -> Div {
     value_row().child(line(id, value))
 }
 
-/// Sent and received, each behind the dot of its curve and its name.
-fn two_values(up: String, down: String) -> AnyElement {
+/// Sent and received, each behind the dot of its curve and its name. In a
+/// narrow card the two values are smaller, so that both fit.
+fn two_values(up: String, down: String, narrow: bool) -> AnyElement {
     let one = |dot: Rgba, name_id, name: &'static str, id, value: String| {
         div()
             .flex()
@@ -613,16 +685,24 @@ fn two_values(up: String, down: String) -> AnyElement {
                     .text_color(color::DIM)
                     .child(line(name_id, name)),
             )
-            .child(line(id, value))
+            .child(
+                div()
+                    .when(narrow, |this| this.text(text::HEADING))
+                    .child(line(id, value)),
+            )
     };
     value_row()
-        .gap(sizes::LEGEND_GAP)
+        .gap(if narrow {
+            sizes::LEGEND_GAP_NARROW
+        } else {
+            sizes::LEGEND_GAP
+        })
         .child(one(color::BAR, "net-up-name", "보내기", "net-up", up))
         .child(one(color::DIM, "net-down-name", "받기", "net-down", down))
         .into_any_element()
 }
 
-fn sentence_below(id: &'static str, sentence: String, short: bool) -> Div {
+fn sentence_below(id: &'static str, sentence: String, tone: Rgba, short: bool) -> Div {
     div()
         .mt(if short {
             sizes::PERF_SHORT_LINE_ABOVE
@@ -630,7 +710,7 @@ fn sentence_below(id: &'static str, sentence: String, short: bool) -> Div {
             sizes::PERF_LINE_ABOVE
         })
         .text(text::CAPTION)
-        .text_color(color::DIM)
+        .text_color(tone)
         .child(line(id, sentence))
 }
 
@@ -643,7 +723,9 @@ impl Render for PerformancePage {
         let Some((id, reading)) = found else {
             return div().into_any_element();
         };
-        let short = window.viewport_size().height < sizes::PERF_SHORT_BELOW;
+        let window_size = window.viewport_size();
+        let short = window_size.height < sizes::PERF_SHORT_BELOW;
+        let narrow = window_size.width < sizes::PERF_NARROW_BELOW;
         let row = || {
             div()
                 .flex()
@@ -654,7 +736,7 @@ impl Render for PerformancePage {
         let cpu = self.usage_card(Metric::Cpu, &id, &reading, short, cx);
         let memory = self.usage_card(Metric::Memory, &id, &reading, short, cx);
         let disk = self.disk_card(&reading, short);
-        let net = self.net_card(&id, &reading, short, cx);
+        let net = self.net_card(&id, &reading, (short, narrow), cx);
         // Scrolls only if the text takes more room than it usually does.
         div()
             .id("performance")
@@ -667,5 +749,17 @@ impl Render for PerformancePage {
             .child(row().child(cpu).child(memory))
             .child(row().child(disk).child(net))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_full_drive_warns() {
+        assert_eq!(drive_line(Some(0)).1, color::WAIT);
+        assert_eq!(drive_line(Some(1)).1, color::DIM);
+        assert_eq!(drive_line(None).1, color::DIM);
     }
 }

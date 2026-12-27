@@ -52,8 +52,9 @@ pub struct FolderSize {
 pub struct Space {
     /// As it was when it was counted last. All zero before that.
     pub folder: FolderSize,
-    /// What the user may still write on the drive of the server's folder.
-    pub drive_free: u64,
+    /// What the user may still write on the drive of the server's folder. `None`
+    /// until Windows told it once; after that the last it told.
+    pub drive_free: Option<u64>,
     pub pc_memory_free_mb: u32,
 }
 
