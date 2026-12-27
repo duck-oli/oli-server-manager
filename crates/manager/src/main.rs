@@ -186,6 +186,7 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
             DemoBackend::mockup()
         }
         "schedule-running" => DemoBackend::running_schedule_mockup(),
+        "many" => DemoBackend::many(),
         _ => DemoBackend::mockup(),
     };
     let adding = matches!(

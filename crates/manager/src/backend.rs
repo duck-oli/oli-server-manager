@@ -39,6 +39,7 @@ use mcsm_core::{
     install::{InstallRequest, clean_leftovers},
     java::{self, JavaHome, JavaNeed, JavaStore},
     jobs::{JobState, JobView, Jobs},
+    layout::{Layout, LayoutChange, LayoutStore},
     metrics::Overview,
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
     paths::Paths,
@@ -459,6 +460,10 @@ pub trait Backend: 'static {
 
     fn starts_with_windows(&self) -> Fut<Result<bool>>;
     fn set_starts_with_windows(&self, on: bool) -> Fut<Result<()>>;
+
+    // Layout
+    fn layout(&self) -> Fut<Layout>;
+    fn change_layout(&self, change: LayoutChange) -> Fut<Result<Layout>>;
 }
 
 /// The error of a task that broke off.
@@ -573,6 +578,7 @@ fn ctx_of(paths: &Paths) -> Result<CoreCtx> {
         java: Arc::new(JavaStore::new(paths)),
         catalog: Catalog::open(paths, http.clone()),
         jobs: Arc::new(Jobs::new()),
+        layout: Arc::new(LayoutStore::open(paths)),
         plans: Arc::new(PlanStore::open(paths)),
         paths: paths.clone(),
         http,
@@ -1488,6 +1494,24 @@ impl Backend for CoreBackend {
             autostart::set(autostart::RUN, &exe, on).map_err(of_windows)
         })
     }
+
+    // Layout
+
+    fn layout(&self) -> Fut<Layout> {
+        let (layout, store) = (self.ctx.layout.clone(), self.ctx.store.clone());
+        blocking(&self.runtime, Layout::default, move || {
+            let listed = store.ids();
+            layout.get(&listed)
+        })
+    }
+
+    fn change_layout(&self, change: LayoutChange) -> Fut<Result<Layout>> {
+        let (layout, store) = (self.ctx.layout.clone(), self.ctx.store.clone());
+        result(&self.runtime, move || {
+            let listed = store.ids();
+            layout.change(&listed, &change)
+        })
+    }
 }
 
 impl Drop for CoreBackend {
@@ -2165,6 +2189,29 @@ mod tests {
                 }]
             ),
             "{listed:?}"
+        );
+    }
+
+    #[test]
+    fn a_broken_server_stays_in_the_layout() {
+        let (temp, _runtime, backend) = core();
+        let dir_a = temp.path().join("home").join("MinecraftServers").join("a");
+        let dir_b = temp.path().join("home").join("MinecraftServers").join("b");
+        add(&backend, &dir_a, "a");
+        add(&backend, &dir_b, "b");
+
+        let moved = gpui_kit::block_on(backend.change_layout(LayoutChange::Move {
+            id: "b".to_string(),
+            to: mcsm_core::layout::Spot::First,
+        }))
+        .unwrap();
+        assert_eq!(moved.servers(), vec!["b", "a"]);
+
+        // Removing a's folder makes it unreadable, but it stays listed and in the layout.
+        std::fs::remove_dir_all(&dir_a).unwrap();
+        assert_eq!(
+            gpui_kit::block_on(backend.layout()).servers(),
+            vec!["b", "a"]
         );
     }
 

@@ -126,6 +126,7 @@ impl World {
             java: Arc::new(java),
             catalog: Catalog::open(&paths, http.clone()),
             jobs: Arc::new(Jobs::new()),
+            layout: Arc::new(mcsm_core::layout::LayoutStore::open(&paths)),
             plans: Arc::new(PlanStore::open(&paths)),
             http,
         };

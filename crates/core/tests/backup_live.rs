@@ -81,6 +81,7 @@ fn core(paths: &Paths) -> CoreCtx {
         java: Arc::new(JavaStore::new(paths).with_sources(nowhere, nowhere)),
         catalog: Catalog::open(paths, http.clone()),
         jobs: Arc::new(Jobs::new()),
+        layout: Arc::new(mcsm_core::layout::LayoutStore::open(paths)),
         plans: Arc::new(PlanStore::open(paths)),
         http,
     }

@@ -21,6 +21,7 @@ use mcsm_core::{
     install::{InstallRequest, InstallWarning, Step},
     java::JavaHome,
     jobs::{JobState, JobView},
+    layout::{Group, Item, Layout, LayoutChange, check_change},
     metrics::{FolderSize, Mark, MarkKind, Net, Overview, Space, Usage},
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
     net_agent::{NetState, NoNet},
@@ -106,6 +107,8 @@ pub enum Call {
     RestoreBackup(String, Tab, String, What),
     SetBackupPlan(String, BackupPlan, bool),
     StartWithWindows(bool),
+    // Layout
+    ChangeLayout(LayoutChange),
 }
 
 struct DemoServer {
@@ -192,6 +195,7 @@ struct Inner {
     // Schedules
     schedules: DemoSchedules,
     backups: DemoBackups,
+    layout: DemoLayout,
 }
 
 #[derive(Default)]
@@ -219,6 +223,14 @@ struct DemoBackups {
     starts_with_windows: bool,
     /// Holds back the word that the end of a run is seen to.
     held_settling: Option<watch::Sender<bool>>,
+}
+
+#[derive(Default)]
+struct DemoLayout {
+    layout: Layout,
+    change_error: Option<Error>,
+    hold_changes: bool,
+    waiting_changes: VecDeque<oneshot::Sender<()>>,
 }
 
 pub struct DemoBackend {
@@ -1334,6 +1346,152 @@ impl DemoBackend {
         demo.lock().overdue = true;
         demo
     }
+
+    // Layout
+
+    pub fn set_layout(&self, layout: Layout) {
+        self.lock().layout.layout = layout;
+    }
+
+    pub fn layout_now(&self) -> Layout {
+        let inner = self.lock();
+        let listed: Vec<String> = inner.servers.iter().map(|s| s.config.id.clone()).collect();
+        let mut layout = inner.layout.layout.clone();
+        layout.fit(&listed);
+        layout
+    }
+
+    pub fn fail_next_layout_change(&self, error: Error) {
+        self.lock().layout.change_error = Some(error);
+    }
+
+    pub fn hold_layout_saves(&self) {
+        self.lock().layout.hold_changes = true;
+    }
+
+    pub fn release_next_layout_save(&self) {
+        if let Some(tx) = self.lock().layout.waiting_changes.pop_front() {
+            let _ = tx.send(());
+        }
+    }
+
+    pub fn stop_holding_layout_saves(&self) {
+        let waiting: Vec<_> = {
+            let mut inner = self.lock();
+            inner.layout.hold_changes = false;
+            inner.layout.waiting_changes.drain(..).collect()
+        };
+        for tx in waiting {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Thirty servers with three folders, for `--demo many`.
+    pub fn many() -> DemoBackend {
+        let demo = DemoBackend::new();
+        let specs: [(&str, ServerKind, &str); 30] = [
+            ("참나무 마을", ServerKind::Paper, "26.4.1"),
+            ("모드 실험실", ServerKind::NeoForge, "1.21.1"),
+            ("건축 서버", ServerKind::Paper, "26.4.1"),
+            ("겨울 서버", ServerKind::Fabric, "26.4.1"),
+            ("생존 1기", ServerKind::Paper, "1.20.1"),
+            ("생존 2기", ServerKind::Paper, "1.21.4"),
+            ("생존 3기", ServerKind::Paper, "26.4.1"),
+            ("생존 4기", ServerKind::Purpur, "1.21.4"),
+            ("하드코어 시즌", ServerKind::Vanilla, "1.21.4"),
+            ("모험 서버", ServerKind::Forge, "1.20.1"),
+            ("스카이블럭", ServerKind::Purpur, "26.4.1"),
+            ("미니게임", ServerKind::Paper, "26.4.1"),
+            ("바다 마을", ServerKind::Paper, "26.4.1"),
+            ("공장 서버", ServerKind::Forge, "1.20.1"),
+            ("마법 연구소", ServerKind::NeoForge, "1.21.1"),
+            ("우주 정거장", ServerKind::Fabric, "1.21.4"),
+            ("기계 도시", ServerKind::Forge, "1.20.1"),
+            ("던전 탐험", ServerKind::NeoForge, "1.21.1"),
+            ("별빛 광장", ServerKind::Paper, "26.4.1"),
+            ("사막 요새", ServerKind::Purpur, "26.4.1"),
+            ("눈꽃 마을", ServerKind::Fabric, "26.4.1"),
+            ("레드스톤 연구", ServerKind::Vanilla, "26.4.1"),
+            ("PVP 연습장", ServerKind::Paper, "26.4.1"),
+            ("시험 서버", ServerKind::Vanilla, "26.4.1"),
+            ("플러그인 시험", ServerKind::Paper, "26.4.1"),
+            ("업데이트 확인", ServerKind::Purpur, "26.4.1"),
+            ("백업 시험", ServerKind::Paper, "26.4.1"),
+            ("친구들 서버", ServerKind::Paper, "26.4.1"),
+            ("주말 농장", ServerKind::Fabric, "1.21.4"),
+            ("야생 탐험", ServerKind::Paper, "26.4.1"),
+        ];
+        for (i, (name, kind, game)) in specs.into_iter().enumerate() {
+            let mut server = config(&format!("s{i}"), name, kind, (i % 5) as u8);
+            server.game = game.to_string();
+            demo.add(server);
+        }
+        demo.lock().auto = true;
+        let now = SystemTime::now();
+        demo.set_state(
+            "s0",
+            RunState::Running {
+                since: now - Duration::from_secs(3 * 3600 + 12 * 60),
+            },
+        );
+        demo.set_overview("s0", mockup_overview());
+        demo.set_state(
+            "s3",
+            RunState::Starting {
+                since: now - Duration::from_secs(20),
+            },
+        );
+        demo.set_state(
+            "s6",
+            RunState::Running {
+                since: now - Duration::from_secs(41 * 60),
+            },
+        );
+        demo.set_overview("s6", mockup_overview());
+        demo.set_state(
+            "s11",
+            RunState::Crashed {
+                code: Some(1),
+                report: None,
+            },
+        );
+        demo.set_state(
+            "s12",
+            RunState::Running {
+                since: now - Duration::from_secs(65 * 60),
+            },
+        );
+        demo.set_overview("s12", mockup_overview());
+
+        let ids = |range: std::ops::Range<usize>| -> Vec<String> {
+            range.map(|i| format!("s{i}")).collect()
+        };
+        let mut items = Vec::new();
+        items.extend(ids(0..4).into_iter().map(Item::Server));
+        items.push(Item::Group(Group {
+            id: "group-past".to_string(),
+            name: "지난 시즌".to_string(),
+            open: false,
+            servers: ids(4..9),
+        }));
+        items.extend(ids(9..13).into_iter().map(Item::Server));
+        items.push(Item::Group(Group {
+            id: "group-mods".to_string(),
+            name: "모드팩".to_string(),
+            open: true,
+            servers: ids(13..18),
+        }));
+        items.extend(ids(18..23).into_iter().map(Item::Server));
+        items.push(Item::Group(Group {
+            id: "group-test".to_string(),
+            name: "시험".to_string(),
+            open: false,
+            servers: ids(23..27),
+        }));
+        items.extend(ids(27..30).into_iter().map(Item::Server));
+        demo.set_layout(Layout { items });
+        demo
+    }
 }
 
 /// How many seconds ago, and what.
@@ -2444,6 +2602,47 @@ impl Backend for DemoBackend {
         }
         inner.backups.starts_with_windows = on;
         ready(Ok(()))
+    }
+
+    // Layout
+
+    fn layout(&self) -> Fut<Layout> {
+        ready(self.layout_now())
+    }
+
+    fn change_layout(&self, change: LayoutChange) -> Fut<Result<Layout>> {
+        self.call(Call::ChangeLayout(change.clone()));
+        let wait = {
+            let mut inner = self.lock();
+            if inner.layout.hold_changes {
+                let (tx, rx) = oneshot::channel();
+                inner.layout.waiting_changes.push_back(tx);
+                Some(rx)
+            } else {
+                None
+            }
+        };
+        let inner_arc = self.inner.clone();
+        let apply = move || {
+            let mut inner = inner_arc.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(error) = inner.layout.change_error.take() {
+                return Err(error);
+            }
+            check_change(&change)?;
+            let listed: Vec<String> = inner.servers.iter().map(|s| s.config.id.clone()).collect();
+            let mut next = inner.layout.layout.clone();
+            next.fit(&listed);
+            next.apply(&change);
+            inner.layout.layout = next.clone();
+            Ok(next)
+        };
+        match wait {
+            None => ready(apply()),
+            Some(rx) => Box::pin(async move {
+                let _ = rx.await;
+                apply()
+            }),
+        }
     }
 }
 

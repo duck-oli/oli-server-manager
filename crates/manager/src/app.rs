@@ -7,6 +7,7 @@
 //! server: [`AppModel::answer`] does, when the user says so.
 
 mod backup;
+mod layout;
 mod places;
 pub(crate) mod schedule;
 mod update;
@@ -420,6 +421,7 @@ pub struct AppModel {
     places: places::Places,
     schedules: schedule::ScheduleState,
     backups: backup::BackupState,
+    layout: layout::LayoutState,
     /// How many servers have ended and may still be backed up for that, as far
     /// as the backend has said.
     settling: usize,
@@ -493,6 +495,7 @@ impl AppModel {
                 places: places::Places::default(),
                 schedules: schedule::ScheduleState::default(),
                 backups: backup::BackupState::default(),
+                layout: layout::LayoutState::default(),
                 settling: 0,
                 said_stays: false,
                 at_work: Rc::default(),
@@ -522,6 +525,7 @@ impl AppModel {
         .detach();
 
         self.reload(cx);
+        self.load_layout(cx);
         self.look_at_places(true, cx);
         self.follow_updates(cx);
         self.follow_schedules(cx);
@@ -1609,6 +1613,7 @@ impl AppModel {
             }
         }
         self.loaded = true;
+        self.sync_layout();
         self.tell_recovered(Vec::new(), cx);
         self.arrive(cx);
         // This list is the newest, so what it does not have is not there.
