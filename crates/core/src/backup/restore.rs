@@ -58,6 +58,8 @@ const NEW: &str = "new";
 const OLD: &str = "old";
 /// A file that is written there to have all that was moved on the disk.
 const SETTLED: &str = "settled";
+/// A file there that says which restore the folder is of.
+const MARK: &str = "id";
 const EULA_FILE: &str = "eula.txt";
 const PROPERTIES_FILE: &str = "server.properties";
 const LEVEL_NAME: &str = "level-name";
@@ -243,6 +245,9 @@ pub(super) fn restore(
     this.ctx.store.with_server(id, |server| {
         refuse_running(this, server)?;
         let root = resolved(&server.dir)?;
+        // Before anything is there that would be removed if this fails. What is
+        // there under that name is not the app's, and stays.
+        make_folder(&root.join(RESTORE_DIR))?;
         let asked = Asked { tab, backup, what };
         let record = prepared(this, job, &home, server, &root, &asked).and_then(|prepared| {
             reached(Moment::Unrecorded);
@@ -343,12 +348,16 @@ fn recover_one(this: &Backups, id: &str) -> Result<Recovered> {
     this.ctx.store.with_server(id, |server| {
         let root = resolved(&server.dir)?;
         match record {
-            None if !is_there(&root.join(RESTORE_DIR))? => Ok(Recovered::Nothing),
-            None => {
-                // It ended before anything was moved.
-                leftover(&root, limit, id)?;
-                Ok(Recovered::PutBack)
+            // With something put aside and no record of it nobody knows what it
+            // is, so it stays, and nothing is unpacked over it.
+            None if is_there(&root.join(RESTORE_DIR).join(OLD))? => {
+                Err(Error::RestoreUnfinished(id.to_string()))
             }
+            // What ended before anything was moved left only what it unpacked.
+            None => Ok(match clear(&root, false, limit)? {
+                true => Recovered::PutBack,
+                false => Recovered::Nothing,
+            }),
             Some(record) if record.done => {
                 finish(&root, &file, record, limit)?;
                 Ok(Recovered::Nothing)
@@ -494,9 +503,9 @@ fn unchanged(root: &Path, at: &str, held: &Held) -> Result<()> {
     Ok(())
 }
 
-/// Unpacks the backup, backs up what is there and tells what is to be exchanged,
-/// and what the backup of what is there holds. Nothing of the server is changed,
-/// but `.mcsm-restore`, which was not there, is there then, also when this fails.
+/// Unpacks the backup into `.mcsm-restore`, which was just made, backs up what is
+/// there and tells what is to be exchanged, and what the backup of what is there
+/// holds. Nothing of the server is changed.
 fn prepared(
     this: &Backups,
     job: &Job,
@@ -508,7 +517,6 @@ fn prepared(
     let id = &server.config.id;
     let scratch = root.join(RESTORE_DIR);
     let new = scratch.join(NEW);
-    make_folder(&scratch)?;
     make_folder(&new)?;
     job.stage(Stage::Copying);
     let coming = {
@@ -1202,7 +1210,7 @@ fn finish(root: &Path, file: &Path, mut record: Record, limit: Duration) -> Resu
         write_record(file, &record)?;
         reached(Moment::Marked);
     }
-    if let Err(error) = clear(root, limit) {
+    if let Err(error) = clear(root, true, limit) {
         tracing::warn!(
             kind = error.kind(),
             "cannot remove what putting a backup back left"
@@ -1239,42 +1247,48 @@ fn remove(path: &Path) -> Result<()> {
     erase(path, stamp, true)
 }
 
-/// Removes `.mcsm-restore`, part by part.
-fn clear(root: &Path, limit: Duration) -> Result<()> {
+/// Removes from `.mcsm-restore` what the app puts there, each by its name, and
+/// then the folder itself if nothing else is in it. What else is there is not the
+/// app's and stays, as does a file or a link of that name. What was put `aside`
+/// goes only for one that has a record. Tells whether anything was removed.
+fn clear(root: &Path, aside: bool, limit: Duration) -> Result<bool> {
     let scratch = root.join(RESTORE_DIR);
-    for part in [OLD, NEW] {
-        let folder = scratch.join(part);
-        // Held, so that they stay the folders they are while what is in them goes.
-        // What is no folder goes as it is.
-        let Ok(_held) = hold(&scratch).and_then(|held| Ok((held, hold(&folder)?))) else {
+    let Ok(held) = hold(&scratch) else {
+        return Ok(false);
+    };
+    let mut cleared = false;
+    for part in [OLD, NEW, SETTLED, MARK] {
+        let path = scratch.join(part);
+        if (part == OLD && !aside) || !is_there(&path)? {
             continue;
-        };
-        let names: Vec<OsString> = std::fs::read_dir(&folder)
-            .and_then(|entries| entries.map(|entry| Ok(entry?.file_name())).collect())
-            .map_err(|error| failed(&folder, error))?;
-        for name in names {
-            patiently(limit, || remove(&folder.join(&name)))?;
-            reached(Moment::PartCleared);
         }
+        // Held, so that it stays the folder it is while what is in it goes. What
+        // is no folder goes as it is.
+        if let Ok(_folder) = hold(&path) {
+            let names: Vec<OsString> = std::fs::read_dir(&path)
+                .and_then(|entries| entries.map(|entry| Ok(entry?.file_name())).collect())
+                .map_err(|error| failed(&path, error))?;
+            for name in names {
+                patiently(limit, || remove(&path.join(&name)))?;
+                reached(Moment::PartCleared);
+            }
+        }
+        patiently(limit, || remove(&path))?;
+        reached(Moment::PartCleared);
+        cleared = true;
     }
-    patiently(limit, || remove(&scratch))
-}
-
-/// Removes what a run that ended before anything was moved left in the folder.
-/// With something put aside and no record of it nobody knows what it is, so it
-/// stays, and nothing is unpacked over it.
-fn leftover(root: &Path, limit: Duration, id: &str) -> Result<()> {
-    let scratch = root.join(RESTORE_DIR);
-    if is_there(&scratch.join(OLD))? {
-        return Err(Error::RestoreUnfinished(id.to_string()));
+    drop(held);
+    match std::fs::remove_dir(&scratch) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => Ok(cleared),
+        Err(error) => Err(failed(&scratch, error)),
     }
-    clear(root, limit)
 }
 
 /// Removes what was unpacked for one that is given up. If that fails it goes the
 /// next time.
 fn discard(root: &Path, limit: Duration) {
-    if let Err(error) = clear(root, limit) {
+    if let Err(error) = clear(root, false, limit) {
         tracing::warn!(
             kind = error.kind(),
             "cannot remove what was unpacked of a backup"

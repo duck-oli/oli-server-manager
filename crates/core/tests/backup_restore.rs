@@ -833,6 +833,50 @@ async fn a_server_with_an_unfinished_restore_does_not_start() {
 }
 
 #[tokio::test]
+async fn a_folder_of_that_name_that_is_not_the_apps_is_left_alone() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    let backup = world.auto("a").await;
+    // The user keeps a world there.
+    write(&dir, ".MCSM-RESTORE/world/level.dat", b"theirs");
+    // And with another server it is a file.
+    let other = world.add("b");
+    write(&other, "world/level.dat", b"level");
+    let other_backup = world.auto("b").await;
+    write(&other, SCRATCH, b"theirs");
+    let before = (all_in(&dir), all_in(&other));
+
+    // At two starts of the app.
+    let backups = world.backups();
+    for _ in 0..2 {
+        let recovered = backups.recover();
+        assert!(recovered.is_empty(), "{recovered:?}");
+    }
+    // No backup is unpacked there, and that it cannot be removes nothing.
+    for (id, backup) in [("a", &backup.id), ("b", &other_backup.id)] {
+        let refused = backups.restore(id, Tab::Auto, backup, What::World).await;
+        assert!(
+            matches!(&refused, Err(Error::Exists { name }) if name == SCRATCH),
+            "{id}: {refused:?}"
+        );
+    }
+    assert_same(&all_in(&dir), &before.0);
+    assert_same(&all_in(&other), &before.1);
+
+    // What the app left there goes, by its name, and all else stays.
+    write(&dir, ".MCSM-RESTORE/new/world/level.dat", b"unpacked");
+    write(&dir, ".MCSM-RESTORE/settled", b"\n");
+    let recovered = backups.recover();
+    assert!(
+        matches!(recovered.as_slice(), [(id, Ok(()))] if id == "a"),
+        "{recovered:?}"
+    );
+    assert_same(&all_in(&dir), &before.0);
+    assert!(backups.recover().is_empty());
+}
+
+#[tokio::test]
 async fn a_world_that_is_a_link_is_refused() {
     let world = World::new();
     let dir = world.add("a");
