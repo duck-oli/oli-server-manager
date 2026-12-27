@@ -195,7 +195,11 @@ fn while_a_server_runs_the_folders_stay(cx: &mut TestAppContext) {
 fn a_folder_that_is_not_there_is_told_at_the_start(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::away_mockup());
     assert!(run.has(cx, "지금은 서버를 켤 수 없습니다"));
-    assert!(run.has(cx, "Java 폴더를 찾을 수 없습니다."));
+    // Both in one, as the same helps against both.
+    assert!(run.has(
+        cx,
+        "Java 폴더를 찾을 수 없습니다. 캐시 폴더를 찾을 수 없습니다."
+    ));
     run.close_dialog(cx);
     run.open_settings(cx);
     assert!(run.has(cx, r"D:\게임\자바"));

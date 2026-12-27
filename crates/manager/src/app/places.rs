@@ -22,6 +22,19 @@ pub(super) struct Places {
     leaving: bool,
 }
 
+/// What is wrong with the folders, with what helps against both said once.
+fn told_once(wrong: impl Iterator<Item = Notice>) -> Vec<Notice> {
+    let mut told: Vec<Notice> = Vec::new();
+    for notice in wrong {
+        match told.iter_mut().find(|before| before.fix == notice.fix) {
+            Some(before) if before.what == notice.what => {}
+            Some(before) => before.what = format!("{} {}", before.what, notice.what),
+            None => told.push(notice),
+        }
+    }
+    told
+}
+
 impl AppModel {
     /// Where Java or the cache is. `None` until that is known.
     pub fn kept_in(&self, kind: Kind) -> Option<&KeptIn> {
@@ -48,7 +61,7 @@ impl AppModel {
         cx.spawn(async move |this, cx| {
             let kept = kept.await;
             let _ = this.update(cx, |model, cx| {
-                let wrong: Vec<Notice> = kept.iter().filter_map(|of| of.wrong.clone()).collect();
+                let wrong = told_once(kept.iter().filter_map(|of| of.wrong.clone()));
                 model.places.kept = Some(kept);
                 if first && !wrong.is_empty() {
                     tracing::warn!("a folder the user chose is not there");
