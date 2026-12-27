@@ -8,7 +8,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,6 +22,7 @@ use tokio::sync::{OnceCell, watch};
 use crate::http::Fetch;
 use crate::model::{ArclightLoader, ServerKind};
 use crate::paths::Paths;
+use crate::places::Kind;
 use crate::provider::{Build, Channel, GameVersion, Provider, default_build, provider};
 use crate::store::write_atomic;
 use crate::{Error, Result};
@@ -139,6 +140,8 @@ pub struct Catalog {
     lists: Mutex<HashMap<Key, List>>,
     /// Numbers the requests in the order they start.
     requests: AtomicU64,
+    /// Whether what is read is still written to the disk.
+    keeps: Arc<AtomicBool>,
     /// Tests replace it.
     write: Writer,
     /// Held by the one write in progress.
@@ -178,16 +181,32 @@ impl Catalog {
                 Some((key, list))
             })
             .collect();
-        let write: Writer = Arc::new(move |name: &str, list: &List| write_list(&dir, name, list));
+        let keeps = Arc::new(AtomicBool::new(true));
+        let (kept, paths) = (keeps.clone(), paths.clone());
+        let write: Writer = Arc::new(move |name: &str, list: &List| {
+            // Not made anew where the user's drive was, nor behind one who moves it.
+            if kept.load(Ordering::SeqCst) {
+                paths.kind_present(Kind::Cache)?;
+                write_list(&dir, name, list)?;
+            }
+            Ok(())
+        });
         Arc::new(Catalog {
             fetch,
             lists: Mutex::new(lists),
             requests: AtomicU64::new(0),
+            keeps,
             write,
             saving: Arc::default(),
             refreshing: tokio::sync::Mutex::new(()),
             changed: watch::Sender::new(0),
         })
+    }
+
+    /// Whether what is read from now on goes to the disk: not while its folder is
+    /// being moved.
+    pub fn keep_on_disk(&self, keep: bool) {
+        self.keeps.store(keep, Ordering::SeqCst);
     }
 
     /// Newest first. Empty, and from the start of 1970, when there is no list.

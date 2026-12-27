@@ -209,6 +209,7 @@ impl Install<'_> {
         if !self.req.eula_accepted {
             return Err(Error::EulaNotAccepted);
         }
+        self.tools.paths.present()?;
         self.step(Step::Java);
         let parent = match &self.req.parent_dir {
             Some(parent) => parent.clone(),
@@ -553,11 +554,12 @@ impl Install<'_> {
     }
 
     fn site(&self, rev: &str) -> Result<Site> {
-        // `<local>/<APP_ID>/state`
-        let state = &self.tools.paths.state;
-        let local = state.ancestors().nth(2).unwrap_or(state);
         let shared = std::env::var_os("ProgramData").ok_or(Error::MissingEnv("ProgramData"))?;
-        Ok(Site::choose(local, Path::new(&shared), rev))
+        Ok(Site::choose(
+            &self.tools.paths.buildtools,
+            Path::new(&shared),
+            rev,
+        ))
     }
 
     fn step(&self, step: Step) {

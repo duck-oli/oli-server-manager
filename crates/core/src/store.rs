@@ -29,8 +29,8 @@ use crate::{Error, Result};
 
 pub(crate) const SERVER_FILE: &str = "server.json";
 const LIST_FILE: &str = "servers.json";
-const SETTINGS_FILE: &str = "settings.json";
-const RUN_FILE: &str = "run.json";
+pub(crate) const SETTINGS_FILE: &str = "settings.json";
+pub(crate) const RUN_FILE: &str = "run.json";
 /// The largest `server.json` that is read or written.
 pub(crate) const MAX_CONFIG: u64 = 1 << 20;
 /// The key of `ServerConfig::settings_ready` in `server.json`.
@@ -50,6 +50,15 @@ pub enum Listed {
         /// There is another server.
         other: bool,
     },
+}
+
+impl Listed {
+    pub(crate) fn dir(&self) -> &Path {
+        match self {
+            Listed::Ok(server) => &server.dir,
+            Listed::Broken { dir, .. } => dir,
+        }
+    }
 }
 
 /// What closing the window does to running servers.
@@ -231,6 +240,13 @@ impl NewFolders {
         } else {
             Err(ErrorKind::NotADirectory.into())
         }
+    }
+}
+
+impl NewFolders {
+    /// They are wanted, and stay.
+    pub(crate) fn done(mut self) {
+        self.0.clear();
     }
 }
 
@@ -717,6 +733,12 @@ impl Store {
         // consistent even if a holder of the lock panicked.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// The servers of the list in `state`, for whoever has no store.
+pub(crate) fn listed_in(state: &Path) -> Result<Vec<Listed>> {
+    let entries: Vec<Entry> = read_json(&state.join(LIST_FILE))?.unwrap_or_default();
+    Ok(entries.into_iter().map(load).collect())
 }
 
 /// Refuses a folder that is listed, lies in a listed one or holds one. `dir` is a

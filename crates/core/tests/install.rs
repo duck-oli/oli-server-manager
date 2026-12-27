@@ -20,6 +20,7 @@ use mcsm_core::java::JavaStore;
 use mcsm_core::jobs::{JobState, JobView, Jobs, Ring, overall};
 use mcsm_core::model::{JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
+use mcsm_core::places::{self, Kind};
 use mcsm_core::provider::{
     Build, Channel, GameVersion, InstallPlan, LaunchDetect, Method, Provider,
 };
@@ -123,8 +124,14 @@ struct World {
 
 impl World {
     async fn new() -> World {
+        World::with(|paths, _| paths.clone()).await
+    }
+
+    /// With the paths that `chosen` makes of the usual ones and a folder for it.
+    async fn with(chosen: impl FnOnce(&Paths, &Path) -> Paths) -> World {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let paths = chosen(&paths, dir.path());
         let server = MockServer::start().await;
         let http = Arc::new(
             Http::new(&paths)
@@ -522,7 +529,10 @@ fn nothing_to_start_is_an_error() {
 #[test]
 fn build_dir_avoids_non_ascii_and_spaces() {
     let pd = Path::new("C:/ProgramData");
-    let dir = |local: &str| build_dir(Path::new(local), pd, "26.4.1");
+    let dir = |local: &str| {
+        let own = Path::new(local).join("mc-server-manager/buildtools");
+        build_dir(&own, pd, "26.4.1")
+    };
     assert_eq!(
         dir("C:/Users/u/AppData/Local"),
         Path::new("C:/Users/u/AppData/Local/mc-server-manager/buildtools/26.4.1")
@@ -536,6 +546,31 @@ fn build_dir_avoids_non_ascii_and_spaces() {
             Path::new("C:/ProgramData/mc-server-manager/buildtools/26.4.1")
         );
     }
+}
+
+#[tokio::test]
+async fn without_the_folder_the_user_chose_nothing_is_asked_or_made() {
+    let world = World::with(|paths, dir| {
+        let place = dir.join("usb");
+        places::change(paths, Kind::Java, &place).unwrap();
+        places::open(paths).unwrap()
+    })
+    .await;
+    let fake = world.jar().await;
+    let usb = world.dir.path().join("usb");
+    let away = world.dir.path().join("away");
+    std::fs::rename(&usb, &away).unwrap();
+
+    let (result, _) = world.install(&fake, request("a")).await;
+
+    let is_away = matches!(result, Err(Error::PlaceAway(Kind::Java)));
+    assert!(is_away, "{result:?}");
+    assert_eq!(world.requests().await, 0);
+    assert!(!usb.exists() && !world.paths.servers.exists());
+
+    // Once it is back, all goes on without a new start of the app.
+    std::fs::rename(&away, &usb).unwrap();
+    world.install(&fake, request("a")).await.0.unwrap();
 }
 
 #[tokio::test]
@@ -1075,8 +1110,7 @@ fn ran_in(file: &Path) -> PathBuf {
 
 /// Where this world's Spigot is built.
 fn builds_of(world: &World) -> PathBuf {
-    let local = world.dir.path().join("local");
-    build_dir(&local, Path::new("C:/ProgramData"), GAME)
+    build_dir(&world.paths.buildtools, Path::new("C:/ProgramData"), GAME)
 }
 
 #[tokio::test]

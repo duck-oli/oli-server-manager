@@ -15,7 +15,7 @@ use gpui_kit::{
     div,
     prelude::FluentBuilder as _,
 };
-use mcsm_core::{APP_NAME, model::ServerKind, run::RunState};
+use mcsm_core::{APP_NAME, model::ServerKind, places::Kind, run::RunState};
 use mcsm_ui::{
     BtnStyle, Dot, IconName, WindowButtons, button, card, dialog, icon_button, nav_item, nav_menu,
     server_tile, status_dot,
@@ -801,11 +801,18 @@ impl Shell {
             )
     }
 
-    /// While the servers stop before the app ends, nothing else is offered.
+    /// While the servers stop before the app ends, or its folders are moved, nothing
+    /// else is offered.
     fn quitting(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let model = self.model.read(cx);
         let live = model.live().len();
-        let (title, note): (String, &str) = if live > 0 {
+        let (title, note): (String, &str) = if let Some(kind) = model.moving() {
+            let title = match kind {
+                Kind::Java => "Java 폴더를 옮기는 중",
+                Kind::Cache => "캐시 폴더를 옮기는 중",
+            };
+            (title.to_string(), "다 옮기면 구동기가 다시 켜집니다.")
+        } else if live > 0 {
             (
                 format!("서버 {live}개를 저장하고 끄는 중"),
                 "다 꺼지면 구동기가 끝납니다.",
@@ -819,6 +826,8 @@ impl Shell {
             if model.updating() {
                 let title = "새 버전으로 바꾸는 중".to_string();
                 (title, "곧 구동기가 다시 켜집니다.")
+            } else if model.restarting() {
+                ("구동기를 다시 켜는 중".to_string(), "잠시 기다리세요.")
             } else {
                 (what.to_string(), "곧 구동기가 끝납니다.")
             }
@@ -847,7 +856,8 @@ fn letter(item: &ServerItem) -> String {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let quitting = self.model.read(cx).quitting();
+        let model = self.model.read(cx);
+        let quitting = model.quitting() || model.moving().is_some();
         let model = self.model.clone();
         let actions = TitleActions {
             close: std::rc::Rc::new(move |window, cx| {

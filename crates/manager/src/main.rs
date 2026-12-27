@@ -16,6 +16,10 @@
 //!
 //! With `--demo update` there is a newer version of the app. `--updated` and
 //! `--update-failed` are for the app itself, see `update.rs`.
+//!
+//! In `--demo places` the user has Java and the cache kept elsewhere, with `--demo
+//! away` their drive is not there, and in `--demo moving` they are being moved.
+//! `--setup` and `--remove-data` are for the installer, see `installer.rs`.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -27,18 +31,22 @@ use std::{
 };
 
 use gpui_kit::{App, Entity, QuitMode, Window};
-use mcsm_core::{APP_ID, APP_NAME, paths::Paths};
+use mcsm_core::{
+    APP_ID, APP_NAME,
+    paths::Paths,
+    places::{self, Kind},
+};
 use mcsm_manager::{
     AppModel, Backend, CoreBackend, Desktop, Notification, Page,
     demo::{DEMO_FOLDER, DemoBackend},
-    explain,
+    explain, installer,
     logfile::LogFile,
     messages::kind_of,
     open_main_window,
     session::SessionStop,
     single::{self, Instance},
     tray::{Tray, TrayEvent},
-    update::{self, Exchange, Origin},
+    update::{After, Origin},
     win,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -95,6 +103,10 @@ fn main() {
     // and not from beside the exe. `build.rs` sees to those loaded before.
     // SAFETY: takes a flag only. It cannot fail on a Windows the app runs on.
     unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    // Asked by the installer, which waits for the exit code. No window is opened.
+    if let Some(code) = installer::answer(std::env::args_os().skip(1)) {
+        std::process::exit(code);
+    }
     let mut args = std::env::args().skip(1);
     let demo = (args.next().as_deref() == Some("--demo")).then(|| args.next().unwrap_or_default());
     let origin = Origin::of(std::env::args().skip(1));
@@ -127,8 +139,8 @@ fn main() {
     match demo.as_deref() {
         Some(variant) => try_out(variant, events, heard),
         None => {
-            if let (Some(exchange), Some(guard)) = (real(origin, events, heard), instance) {
-                update::exchange(&exchange, guard);
+            if let (Some(after), Some(guard)) = (real(origin, events, heard), instance) {
+                after.go(guard);
             }
         }
     }
@@ -149,6 +161,9 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "folder" => DemoBackend::folder_mockup(),
         "saved" => DemoBackend::saved_mockup(),
         "update" => DemoBackend::update_mockup(),
+        "places" => DemoBackend::places_mockup(),
+        "away" => DemoBackend::away_mockup(),
+        "moving" => DemoBackend::moving_mockup(),
         _ => DemoBackend::mockup(),
     };
     let adding = matches!(
@@ -156,10 +171,25 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "add" | "installing" | "failed" | "folder" | "saved"
     );
     let folder = matches!(variant, "folder" | "saved");
-    let update = variant == "update";
+    let settings = matches!(variant, "update" | "places" | "moving");
+    let moving = variant == "moving";
     let first = move |model: &Entity<AppModel>, cx: &mut App| {
-        if update {
+        if settings {
             model.update(cx, |model, cx| model.open(Page::AppSettings, cx));
+        }
+        if moving {
+            let model = model.clone();
+            // Once the lists are read.
+            cx.spawn(async move |cx| {
+                let short = Duration::from_millis(300);
+                cx.background_executor().timer(short).await;
+                cx.update(|cx| {
+                    model.update(cx, |model, cx| {
+                        model.move_place(Kind::Java, DEMO_FOLDER.into(), cx);
+                    });
+                });
+            })
+            .detach();
         }
         if !adding {
             return;
@@ -175,12 +205,12 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     run(Rc::new(backend), events, heard, || {}, first);
 }
 
-/// Gives back what is to be put in place of this version, if so.
+/// Gives back what is to be done once the app is over, if anything.
 fn real(
     origin: Origin,
     events: UnboundedSender<TrayEvent>,
     heard: UnboundedReceiver<TrayEvent>,
-) -> Option<Exchange> {
+) -> Option<After> {
     let failed = |error: &mcsm_core::Error| {
         if matches!(origin, Origin::Updated(_)) {
             // The version before takes over, and it could wait for no answer.
@@ -207,6 +237,7 @@ fn real(
     let mut log = None;
     let backend = Paths::detect().and_then(|paths| {
         log = log_to(&paths);
+        let paths = places::open(&paths)?;
         CoreBackend::open(&paths, runtime.handle().clone())
     });
     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);

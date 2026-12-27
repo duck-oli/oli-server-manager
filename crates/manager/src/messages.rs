@@ -10,6 +10,7 @@ use mcsm_core::{
     files::LockReason,
     install::InstallWarning,
     model::JavaVendor,
+    places::{Kind, Refused, Spot},
     run::{Problem, StartError},
 };
 use mcsm_ui::bar::format_size;
@@ -338,9 +339,73 @@ pub fn explain(e: &Error) -> Notice {
             "새 버전이 이 앱을 만든 사람의 것인지 확인하지 못했습니다.",
             "받지 않았습니다. 나중에 다시 확인하세요.",
         ),
+        Error::PlaceAway(Kind::Java) => n(
+            "Java 폴더를 찾을 수 없습니다.",
+            "드라이브를 연결하거나 구동기 설정에서 다른 폴더를 고르세요.",
+        ),
+        Error::PlaceAway(Kind::Cache) => n(
+            "캐시 폴더를 찾을 수 없습니다.",
+            "드라이브를 연결하거나 구동기 설정에서 다른 폴더를 고르세요.",
+        ),
+        Error::PlacesDamaged => n(
+            "Java와 캐시 폴더의 위치를 적어 둔 파일이 손상되었습니다.",
+            "설치 파일을 다시 실행해 위치를 골라 주세요.",
+        ),
+        Error::BadPlace(why) => explain_place(why),
         Error::HoldsServer(_) => n(
             "구동기가 비우려던 폴더에 서버가 있어 그대로 두고 멈췄습니다.",
             "그 서버의 폴더를 다른 곳으로 옮긴 뒤 다시 시도하세요.",
+        ),
+    }
+}
+
+fn spot(spot: Spot) -> &'static str {
+    match spot {
+        Spot::Program => "구동기",
+        Spot::Servers => "서버",
+        Spot::Java => "Java",
+        Spot::Cache => "캐시 파일",
+        Spot::App => "구동기 정보",
+        Spot::Server => "등록된 서버",
+    }
+}
+
+/// Why a place the user chose cannot be taken.
+fn explain_place(why: &Refused) -> Notice {
+    let of = |what: Spot, said: &str, fix: &str| Notice::new(format!("{} {said}", spot(what)), fix);
+    match why {
+        Refused::NotFull(what) => of(
+            *what,
+            "위치가 올바르지 않습니다.",
+            r"C:\처럼 드라이브부터 적어 주세요.",
+        ),
+        Refused::Root(what) => of(
+            *what,
+            "위치로 드라이브 자체는 쓸 수 없습니다.",
+            "드라이브 안의 폴더를 고르세요.",
+        ),
+        Refused::NoDrive(what) => of(
+            *what,
+            "위치의 드라이브를 찾을 수 없습니다.",
+            "드라이브를 연결하거나 다른 폴더를 고르세요.",
+        ),
+        Refused::Locked(what) => of(
+            *what,
+            "위치에 쓸 수 없거나 관리자 권한이 필요합니다.",
+            "다른 폴더를 고르세요.",
+        ),
+        Refused::Nested(inner, outer) => Notice::new(
+            format!("{} 위치가 {} 위치와 겹칩니다.", spot(*inner), spot(*outer)),
+            "서로의 안에 들어가지 않는 폴더를 고르세요.",
+        ),
+        Refused::Taken(what) => of(
+            *what,
+            "위치에 구동기가 만든 폴더가 이미 있습니다.",
+            "다른 폴더를 고르세요.",
+        ),
+        Refused::Runs(server) => Notice::new(
+            format!("'{server}' 서버가 켜져 있습니다."),
+            "서버를 끈 뒤 다시 하세요.",
         ),
     }
 }

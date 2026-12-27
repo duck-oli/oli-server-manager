@@ -65,6 +65,12 @@ pub enum Instance {
     Second,
 }
 
+/// The name of a mutex for the installer, which can only look for one that is always
+/// the same. Windows keeps the sessions of its users apart by itself here.
+fn plain_name(app: &str) -> String {
+    format!(r"Local\{app}-running")
+}
+
 /// Owns all handles. The thread that waits only borrows two of them, so that
 /// none is closed twice, also when the thread cannot be made.
 pub struct Guard {
@@ -72,6 +78,8 @@ pub struct Guard {
     waiting: Option<JoinHandle<()>>,
     _wake: Handle,
     _mutex: Handle,
+    /// Tells the installer that the app runs.
+    _plain: Option<Handle>,
 }
 
 /// A handle someone else owns and closes.
@@ -123,6 +131,9 @@ pub fn acquire(app: &str, on_wake: impl Fn() + Send + 'static) -> io::Result<Ins
         }
         return Ok(Instance::Second);
     }
+    let plain = wide(&plain_name(app));
+    // SAFETY: as above. Without it the installer finds the exe in use, no more.
+    let plain = made(unsafe { CreateMutexW(std::ptr::null(), 0, plain.as_ptr()) }).ok();
     // SAFETY: an event without a name that stays set once set.
     let stop = made(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) })?;
     let (woken_by, stopped_by) = (Borrowed(wake.0), Borrowed(stop.0));
@@ -147,6 +158,7 @@ pub fn acquire(app: &str, on_wake: impl Fn() + Send + 'static) -> io::Result<Ins
         waiting: Some(waiting),
         _wake: wake,
         _mutex: mutex,
+        _plain: plain,
     }))
 }
 
@@ -155,13 +167,19 @@ mod tests {
     use super::*;
     use std::{sync::mpsc, time::Duration};
 
+    fn installer_sees(app: &str) -> bool {
+        let name = wide(&plain_name(app));
+        // SAFETY: the name ends in a zero and outlives the call.
+        made(unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) }).is_ok()
+    }
+
     #[test]
     fn a_second_start_only_wakes_the_first() {
         let app = format!("mcsm-test-{}", std::process::id());
         let (woke, waked) = mpsc::channel();
         let first = acquire(&app, move || woke.send(()).unwrap()).unwrap();
         assert!(matches!(first, Instance::First(_)));
-        assert!(runs(&app));
+        assert!(runs(&app) && installer_sees(&app));
         assert!(waked.try_recv().is_err());
 
         let second = acquire(&app, || panic!("a second one waits for no one")).unwrap();
@@ -169,7 +187,7 @@ mod tests {
         waked.recv_timeout(Duration::from_secs(10)).unwrap();
 
         drop(first);
-        assert!(!runs(&app));
+        assert!(!runs(&app) && !installer_sees(&app));
         // The next start is the first again.
         assert!(matches!(acquire(&app, || ()).unwrap(), Instance::First(_)));
     }

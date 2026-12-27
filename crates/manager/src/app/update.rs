@@ -203,6 +203,9 @@ impl AppModel {
         if self.quitting() {
             return Some("구동기를 끝내는 중입니다");
         }
+        if self.moving().is_some() {
+            return Some("폴더를 다 옮기면 바꿉니다");
+        }
         // Not only `live()`: also one that an earlier run of the app left.
         if self.servers.iter().any(|item| self.in_use(item)) || !self.starting.is_empty() {
             return Some("서버가 모두 꺼지면 바꿉니다");

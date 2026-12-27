@@ -22,6 +22,7 @@ use mcsm_core::jobs::Jobs;
 use mcsm_core::metrics::{FolderSize, MarkKind, Overview};
 use mcsm_core::model::{JAVA_OWN_MB, JavaChoice, LaunchSpec, ServerConfig, ServerKind};
 use mcsm_core::paths::Paths;
+use mcsm_core::places::{self, Kind};
 use mcsm_core::run::{
     ConsoleLine, Level, Options, Orphan, Problem, RunSnapshot, RunState, StartError, Step,
     Supervisor, command_line, split_args,
@@ -610,6 +611,26 @@ async fn an_answer_that_lacks_something_means_running() {
         world.run(id).await;
         assert!(listed(&world, id).settings_ready);
     }
+}
+
+#[tokio::test]
+async fn without_the_folder_the_user_chose_no_server_starts() {
+    let mut world = World::new().await;
+    world.add("a", "");
+    let usb = world.dir.path().join("usb");
+    places::change(&world.paths, Kind::Cache, &usb).unwrap();
+    world.ctx.paths = places::open(&world.paths).unwrap();
+    world.supervisor = supervisor(&world.ctx, &world.free_mb, Options::default());
+    std::fs::remove_dir_all(&usb).unwrap();
+
+    let result = world.start("a").await;
+
+    let away = matches!(
+        result,
+        Err(StartError::Other(Error::PlaceAway(Kind::Cache)))
+    );
+    assert!(away, "{result:?}");
+    assert!(!usb.exists());
 }
 
 /// Such servers cannot be asked, so that they listen has to do.

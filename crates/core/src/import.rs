@@ -245,6 +245,7 @@ impl Import<'_> {
     /// Checks the folder and gets what has to be downloaded. Nothing of the
     /// folder is written.
     async fn prepare(&self, fix: Option<Log4jFix>) -> Result<Ready> {
+        self.tools.paths.present()?;
         let dir = folder(&self.req.dir)?;
         // Nothing is prepared for another folder than the user was asked about.
         self.req.seen.same_folder(&dir)?;

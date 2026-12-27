@@ -602,6 +602,8 @@ impl Supervisor {
         ignore_low_memory: bool,
         cancel: &CancellationToken,
     ) -> Result<(Command, AtStart, Result<NetAgent, NoNet>), StartError> {
+        // Before all else: without its folders the app would put Java elsewhere.
+        self.ctx.paths.present()?;
         let config = &server.config;
         if !can_start_in(&server.dir, &config.launch) {
             return Err(Error::PathTooLong(server.dir.clone()).into());

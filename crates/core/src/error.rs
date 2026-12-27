@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use crate::config::ParseError;
 use crate::files::LockReason;
+use crate::places::{Kind, Refused};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -228,6 +229,16 @@ pub enum Error {
     /// it stays.
     #[error("there is a server in {0}, which was to be removed")]
     HoldsServer(PathBuf),
+    /// The folder of the app's that is not there, such as while its drive is away.
+    #[error("the folder for {0:?} is not there")]
+    PlaceAway(Kind),
+    /// What says where the user has the app keep things cannot be understood, and it
+    /// is not guessed.
+    #[error("cannot tell where the app keeps things")]
+    PlacesDamaged,
+    /// A place the user chose cannot be taken.
+    #[error("the place cannot be used: {0:?}")]
+    BadPlace(Refused),
     /// What is offered as a new version of the app was not signed by who makes it.
     #[error("the new version is not signed by who makes the app")]
     NotSigned,
@@ -301,6 +312,9 @@ impl Error {
             Error::UnsuitableFolder(_) => "unsuitable folder",
             Error::OwnFolder(_) => "own folder",
             Error::HoldsServer(_) => "holds a server",
+            Error::PlaceAway(_) => "place away",
+            Error::PlacesDamaged => "places damaged",
+            Error::BadPlace(_) => "bad place",
             Error::NotSigned => "not signed",
         }
     }
