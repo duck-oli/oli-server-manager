@@ -305,6 +305,16 @@ impl Store {
         entries.into_iter().map(load).collect()
     }
 
+    /// The folders of all listed servers, also of those that cannot be read.
+    pub fn dirs(&self) -> Vec<PathBuf> {
+        let state = self.lock();
+        state
+            .entries
+            .iter()
+            .map(|entry| entry.dir.clone())
+            .collect()
+    }
+
     /// The folder of a listed server.
     pub(crate) fn dir(&self, id: &str) -> Option<PathBuf> {
         let state = self.lock();

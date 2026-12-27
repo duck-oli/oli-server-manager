@@ -346,6 +346,36 @@ pub fn explain(e: &Error) -> Notice {
         ),
         Error::BadSchedule(why) => explain_schedule(*why),
         Error::BackupPlace(why) => explain_place(*why),
+        Error::NoWorld => n(
+            "백업할 월드가 없습니다.",
+            "서버를 한 번 켜서 월드를 만든 뒤 백업하세요.",
+        ),
+        Error::WorldIsLink(name) => Notice::new(
+            format!(
+                "월드 {}이(가) 바로가기라서 백업하지 못했습니다.",
+                file_name(name)
+            ),
+            "원본 월드 폴더를 서버 폴더 안으로 옮기세요.",
+        ),
+        Error::WorldChanging(name) => Notice::new(
+            format!(
+                "백업하는 사이 {}이(가) 계속 바뀌어 백업하지 못했습니다.",
+                file_name(name)
+            ),
+            "잠시 뒤 다시 백업하세요.",
+        ),
+        Error::BackupDamaged(name) => Notice::new(
+            format!("이 백업의 {}이(가) 손상되었습니다.", file_name(name)),
+            "다른 백업을 고르세요.",
+        ),
+        Error::BackupKept => n(
+            "지키기로 한 백업이라 지우지 않았습니다.",
+            "지키기를 끈 뒤 지우세요.",
+        ),
+        Error::UnknownBackup(_) => n(
+            "백업을 찾을 수 없습니다.",
+            "이미 지웠는지 백업 목록에서 확인하세요.",
+        ),
     }
 }
 
@@ -353,7 +383,7 @@ fn explain_schedule(why: BadSchedule) -> Notice {
     let n = |what: &str, fix: &str| Notice::new(what, fix);
     match why {
         BadSchedule::Name => n(
-            "예약 이름이 비었거나 너무 깁니다.",
+            "예약 이름이 비었거나 너무 길거나 한 줄이 아닙니다.",
             "이름을 64자까지 한 줄로 적으세요.",
         ),
         BadSchedule::Minutes => n("쓸 수 없는 간격입니다.", "목록에 있는 간격을 고르세요."),
@@ -368,12 +398,16 @@ fn explain_schedule(why: BadSchedule) -> Notice {
             "단계를 먼저 추가하세요.",
         ),
         BadSchedule::Text => n(
-            "메시지나 명령어가 비었거나 너무 깁니다.",
+            "메시지나 명령어가 비었거나 너무 길거나 한 줄이 아닙니다.",
             "256자까지 한 줄로 적으세요.",
         ),
         BadSchedule::Wait => n(
             "기다리는 시간이 올바르지 않습니다.",
             "1초에서 2시간 사이로 정하세요.",
+        ),
+        BadSchedule::Reserved => n(
+            "자동 백업 예약은 때만 바꿀 수 있습니다.",
+            "이름과 단계는 그대로 두세요.",
         ),
         BadSchedule::TooMany => n(
             "예약이나 단계가 너무 많습니다.",
@@ -473,6 +507,10 @@ pub fn explain_warning(w: &InstallWarning) -> Notice {
                 vendor(*other)
             ),
             "따로 할 일은 없습니다.",
+        ),
+        InstallWarning::NoBackupPlan => Notice::new(
+            "백업 설정을 저장하지 못해 자동 백업이 꺼져 있습니다.",
+            "백업 화면에서 자동 백업을 켜세요.",
         ),
         InstallWarning::NotVerified => Notice::new(
             "배포하는 곳이 확인값을 주지 않아 파일을 확인하지 못했습니다.",
@@ -681,5 +719,11 @@ pub fn kind_of(e: &Error) -> &'static str {
         Error::NotSigned => "not signed",
         Error::BadSchedule(_) => "bad schedule",
         Error::BackupPlace(_) => "backup folder",
+        Error::NoWorld => "no world",
+        Error::WorldIsLink(_) => "world is a link",
+        Error::WorldChanging(_) => "world changing",
+        Error::BackupDamaged(_) => "backup damaged",
+        Error::BackupKept => "backup kept",
+        Error::UnknownBackup(_) => "unknown backup",
     }
 }

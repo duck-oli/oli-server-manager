@@ -453,6 +453,12 @@ fn every_error() -> Vec<Error> {
         Error::OwnFolder(path()),
         Error::HoldsServer(path()),
         Error::NotSigned,
+        Error::NoWorld,
+        Error::WorldIsLink(name()),
+        Error::WorldChanging(name()),
+        Error::BackupDamaged(name()),
+        Error::BackupKept,
+        Error::UnknownBackup(name()),
     ]
     .into_iter()
     .chain(
@@ -466,6 +472,7 @@ fn every_error() -> Vec<Error> {
             BadSchedule::Text,
             BadSchedule::Wait,
             BadSchedule::TooMany,
+            BadSchedule::Reserved,
         ]
         .map(Error::BadSchedule),
     )
@@ -515,6 +522,7 @@ fn every_error_has_what_and_fix() {
             InstallWarning::SpigotHashDiffers,
             InstallWarning::JavaFromOtherVendor(JavaVendor::Adoptium),
             InstallWarning::NotVerified,
+            InstallWarning::NoBackupPlan,
         ]
         .iter()
         .map(explain_warning),

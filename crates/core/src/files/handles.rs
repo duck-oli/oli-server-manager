@@ -255,7 +255,7 @@ pub(crate) fn is_sharing_violation(error: &std::io::Error) -> bool {
     matches!(error.raw_os_error(), Some(32 | 33))
 }
 
-pub(super) fn failed(path: &Path, source: std::io::Error) -> Error {
+pub(crate) fn failed(path: &Path, source: std::io::Error) -> Error {
     // Replacing a file that is open is refused as "access denied".
     let busy = is_sharing_violation(&source)
         || (source.kind() == ErrorKind::PermissionDenied && held_by_another(path));
@@ -283,7 +283,7 @@ pub(super) fn wide(path: &Path) -> Vec<u16> {
 }
 
 /// `path` with the long name of each part that was given as a short one.
-pub(super) fn long_name(path: &Path) -> Result<PathBuf> {
+pub(crate) fn long_name(path: &Path) -> Result<PathBuf> {
     let short = wide(path);
     let mut long = vec![0u16; 32_768];
     // SAFETY: `short` ends in a zero, and `long` has the length that is given.
@@ -349,7 +349,7 @@ fn open_attributes(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-pub(super) fn stamp_of(file: &File) -> std::io::Result<Stamp> {
+pub(crate) fn stamp_of(file: &File) -> std::io::Result<Stamp> {
     // SAFETY: a structure of numbers, for which zeroes are values.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: the handle stays open for the call, which fills `info`.

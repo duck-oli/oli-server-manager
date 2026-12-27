@@ -67,6 +67,8 @@ impl Plans {
             Some(auto) => {
                 auto.when = when;
                 auto.on = true;
+                auto.name = AUTO_BACKUP_NAME.to_string();
+                auto.steps = vec![Step::Backup];
             }
             None => self.schedules.push(Schedule {
                 id: AUTO_BACKUP.to_string(),
@@ -129,6 +131,11 @@ pub struct Schedule {
 impl Schedule {
     pub fn check(&self) -> Result<()> {
         let refused = |why| Err(Error::BadSchedule(why));
+        // Only its time can be changed: it must not come to do something else.
+        if self.id == AUTO_BACKUP && (self.name != AUTO_BACKUP_NAME || self.steps != [Step::Backup])
+        {
+            return refused(BadSchedule::Reserved);
+        }
         if !is_line(&self.name, MAX_NAME) {
             return refused(BadSchedule::Name);
         }
@@ -263,6 +270,8 @@ pub enum BadSchedule {
     Text,
     Wait,
     TooMany,
+    /// The automatic backup with another name or other steps than its own.
+    Reserved,
 }
 
 /// A time as whole seconds since 1970.
@@ -305,7 +314,14 @@ impl PlanStore {
     /// What is remembered for the server. A record that cannot be read is an
     /// error, not an empty one: the next change would be written over it.
     pub fn get(&self, id: &str) -> Result<Plans> {
-        Ok(read_json(&self.file(id)?)?.unwrap_or_default())
+        let file = self.file(id)?;
+        let plans: Plans = read_json(&file)?.unwrap_or_default();
+        // What was not written by `change` is not to be acted on either.
+        plans.check().map_err(|why| Error::Json {
+            path: file,
+            source: serde::de::Error::custom(why),
+        })?;
+        Ok(plans)
     }
 
     /// Changes the record of the server and gives what it is then. Nothing is

@@ -239,6 +239,24 @@ pub enum Error {
     /// A folder that cannot take the backups of a server.
     #[error("the backup folder cannot be used: {0:?}")]
     BackupPlace(BadPlace),
+    /// The server has no world, or an empty one, so there is nothing to back up.
+    #[error("there is no world to back up")]
+    NoWorld,
+    /// A world that is a link, or is reached through one, which is not followed.
+    #[error("the world {0} is a link")]
+    WorldIsLink(String),
+    /// A file of a world was written to each time it was read.
+    #[error("{0} kept changing while it was backed up")]
+    WorldChanging(String),
+    /// What a backup holds of this file, or its list, is not what was stored.
+    #[error("{0} is damaged in the backup")]
+    BackupDamaged(String),
+    /// The user wants to keep it.
+    #[error("the backup is to be kept")]
+    BackupKept,
+    /// The folder has no such backup.
+    #[error("no backup {0}")]
+    UnknownBackup(String),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

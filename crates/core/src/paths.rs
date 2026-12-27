@@ -19,6 +19,10 @@ use crate::{APP_ID, Error, Result};
 /// hold deep library trees, so a long name can push files past Windows' limit.
 const MAX_DIR_NAME: usize = 64;
 
+/// Where the default backup folders of the servers beside it are, so it is no
+/// server's: backups cannot be in a server's folder.
+pub(crate) const BACKUPS_DIR: &str = "_backups";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
     /// Default parent of new server folders.
@@ -178,6 +182,9 @@ pub fn dir_name(display: &str, taken: &dyn Fn(&str) -> bool) -> String {
     if name.is_empty() {
         name = "server".to_string();
     }
+    if name.eq_ignore_ascii_case(BACKUPS_DIR) {
+        name.push('_');
+    }
     let stem_len = name.find('.').unwrap_or(name.len());
     if is_device(&name[..stem_len]) {
         name.insert(stem_len, '_');
@@ -268,6 +275,14 @@ mod tests {
         assert_eq!(dir_name("con.world", &free), "con_.world");
         assert_eq!(dir_name("lpt1", &free), "lpt1_");
         assert_eq!(dir_name("COM10", &free), "COM10");
+    }
+
+    #[test]
+    fn no_folder_gets_the_name_of_the_folder_of_the_backups() {
+        let free = |_: &str| false;
+        assert_eq!(dir_name("_backups", &free), "_backups_");
+        assert_eq!(dir_name("_Backups. ", &free), "_Backups_");
+        assert_eq!(dir_name("_backups 2", &free), "_backups 2");
     }
 
     #[test]

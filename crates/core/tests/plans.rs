@@ -372,6 +372,50 @@ fn a_change_that_would_not_pass_the_check_is_not_written() {
 }
 
 #[test]
+fn a_record_that_would_not_pass_the_check_is_not_read() {
+    let world = World::new();
+    let store = world.store();
+    add(&store, "a", schedule("s")).unwrap();
+    // Parses, but the line break would make a second command.
+    let text = fs::read_to_string(world.file("a")).unwrap();
+    let text = text.replace("5분 뒤 서버를", "a\\nop b");
+    fs::write(world.file("a"), &text).unwrap();
+
+    assert!(matches!(store.get("a"), Err(Error::Json { .. })));
+    let changed = store.change("a", |plans| {
+        plans.schedules.clear();
+        Ok(())
+    });
+    assert!(matches!(changed, Err(Error::Json { .. })));
+    assert_eq!(fs::read_to_string(world.file("a")).unwrap(), text);
+}
+
+#[test]
+fn the_automatic_backup_keeps_its_name_and_its_step() {
+    let good = Plans::for_new_server().auto_backup().unwrap().clone();
+    let mut renamed = good.clone();
+    renamed.name = "other".to_string();
+    let mut commanding = good.clone();
+    commanding.steps = vec![Step::Command {
+        text: "stop".to_string(),
+    }];
+    let mut longer = good.clone();
+    longer.steps.push(Step::Backup);
+    for one in [renamed, commanding, longer] {
+        assert!(matches!(
+            one.check(),
+            Err(Error::BadSchedule(BadSchedule::Reserved))
+        ));
+        let mut plans = Plans {
+            schedules: vec![one],
+            ..Plans::default()
+        };
+        plans.set_auto_backup(Some(good.when));
+        assert_eq!(plans.auto_backup(), Some(&good));
+    }
+}
+
+#[test]
 fn setting_the_interval_and_the_schedule_are_one_thing() {
     let mut plans = Plans::for_new_server();
     plans.schedules.insert(0, schedule("other"));

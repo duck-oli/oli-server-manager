@@ -1113,6 +1113,8 @@ async fn unsuitable_folders_are_refused() {
         root.clone(),
         programs.clone(),
         programs.join("a"),
+        // Where the backups of the servers beside it go.
+        root.join("elsewhere").join("_Backups"),
     ];
     for dir in &refused {
         // A drive is not to be written to.

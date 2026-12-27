@@ -98,6 +98,8 @@ pub enum InstallWarning {
     /// The publisher gives no checksum for the file or, with Spigot, for the jar
     /// that was built here.
     NotVerified,
+    /// The plans of the server could not be written, so it is not backed up.
+    NoBackupPlan,
 }
 
 /// What an old server needs against the hole in its Log4j.
@@ -245,6 +247,7 @@ impl Install<'_> {
         });
         if written.is_err() {
             tracing::warn!("cannot write the plans of a new server: it is not backed up");
+            self.warn(InstallWarning::NoBackupPlan);
         }
     }
 

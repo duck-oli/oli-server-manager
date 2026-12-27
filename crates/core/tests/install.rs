@@ -884,9 +884,10 @@ async fn a_server_whose_plans_cannot_be_written_is_installed_all_the_same() {
     std::fs::create_dir_all(&world.paths.state).unwrap();
     // A file where the folder of the records would be.
     std::fs::write(world.paths.state.join("plans"), "").unwrap();
-    let (result, _) = world.install(&world.jar().await, request("a")).await;
+    let (result, progress) = world.install(&world.jar().await, request("a")).await;
     let server = result.unwrap();
     assert_eq!(world.ctx.store.servers(), [Listed::Ok(server)]);
+    assert_eq!(warnings(&progress), [InstallWarning::NoBackupPlan]);
 }
 
 #[tokio::test]
