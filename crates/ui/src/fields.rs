@@ -13,7 +13,7 @@ use gpui_kit::{
 pub use gpui_kit::component::input::{InputEvent, InputState};
 
 use crate::{
-    controls::{SelectHandler, focus_mark, keyed_focus},
+    controls::{SelectHandler, expandable, focus_mark, keyed_focus},
     icons::{IconName, icon},
     tokens::{self, StyledText as _, TextStyle, color, radius, size, text},
 };
@@ -296,7 +296,21 @@ impl RenderOnce for Choice {
             .role(Role::ComboBox)
             .accessibility_label(self.name.clone())
             .aria_value(chosen.clone().unwrap_or_else(|| self.placeholder.clone()))
-            .aria_expanded(open)
+            .map(|this| {
+                if !usable {
+                    return this.aria_expanded(open);
+                }
+                let menu = menu.clone();
+                expandable(this, open, move |_, cx| {
+                    menu.update(cx, |menu, _| {
+                        if open {
+                            menu.open = false;
+                        } else {
+                            menu.open(start);
+                        }
+                    });
+                })
+            })
             .disabled(self.disabled)
             .relative()
             .w_full()

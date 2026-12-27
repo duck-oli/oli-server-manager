@@ -73,7 +73,8 @@ impl RenderOnce for ServerTile {
         let button = Button::new(self.id)
             .track_focus(&focus)
             .accessibility_label(self.name)
-            .aria_selected(self.selected)
+            // Windows offers no press of a button that is called selected.
+            .when(self.selected, |this| this.aria_description("고른 서버"))
             .tooltip(move |window, cx| tip(name.clone(), window, cx))
             .relative()
             .flex_none()

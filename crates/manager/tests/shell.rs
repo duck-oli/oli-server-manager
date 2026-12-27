@@ -504,16 +504,18 @@ fn rail_shows_state_and_selection(cx: &mut TestAppContext) {
         assert!(run.has(cx, name), "{name}");
     }
     let selected = |run: &Run, cx: &mut TestAppContext, name: &str| {
-        run.step(cx, |window, _| window.find_by_label(name).selected())
+        run.step(cx, |window, _| {
+            window.find_by_label(name).description() == Some("고른 서버")
+        })
     };
-    assert_eq!(selected(&run, cx, "참나무 마을, 켜짐"), Some(true));
+    assert!(selected(&run, cx, "참나무 마을, 켜짐"));
     assert!(run.shows(cx, "참나무 마을 메뉴"));
 
     run.click(cx, "모드 실험실, 꺼짐");
     assert!(run.shows(cx, "모드 실험실 메뉴"));
     assert!(!run.shows(cx, "참나무 마을 메뉴"));
-    assert_eq!(selected(&run, cx, "참나무 마을, 켜짐"), Some(false));
-    assert_eq!(selected(&run, cx, "모드 실험실, 꺼짐"), Some(true));
+    assert!(!selected(&run, cx, "참나무 마을, 켜짐"));
+    assert!(selected(&run, cx, "모드 실험실, 꺼짐"));
     assert_eq!(
         cx.read(|cx| run.model.read(cx).current().unwrap().config.id.clone()),
         LAB
@@ -822,9 +824,10 @@ fn app_settings_hides_nav(cx: &mut TestAppContext) {
     assert!(!run.shows(cx, "참나무 마을 메뉴"));
     assert!(!run.has(cx, "켜기"));
     let selected = run.step(cx, |window, _| {
-        window.find_by_label("참나무 마을, 꺼짐").selected()
+        let tile = window.find_by_label("참나무 마을, 꺼짐");
+        tile.description() == Some("고른 서버")
     });
-    assert_eq!(selected, Some(false), "no white mark beside a server");
+    assert!(!selected, "no white mark beside a server");
 
     run.click(cx, "참나무 마을, 꺼짐");
     assert!(run.shows(cx, "참나무 마을 메뉴"));

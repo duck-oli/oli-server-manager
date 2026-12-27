@@ -18,8 +18,8 @@ use mcsm_ui::{
     Badge, BtnStyle, Chip, CurveMark, Dot, IconName, InputState, RingArc, RingState, Scale,
     Surface, TabItem, WARN_AT, WindowButtons, WindowState, bar, breadcrumb, button, card,
     choice_chips, controls, dialog, icon_button, link, nav_item, nav_menu, number_input, popover,
-    progress_bar, progress_ring, radio_rows, ring_arc, segmented, select, slider, split_bar,
-    status_dot, switch, tabs, text_input, title_bar, title_bar_in, toast,
+    progress_bar, progress_ring, radio_rows, ring_arc, segmented, select, server_tile, slider,
+    split_bar, status_dot, switch, tabs, text_input, title_bar, title_bar_in, toast,
     tokens::{self, color, motion, radius, size as sizes},
     usage_curve,
 };
@@ -914,6 +914,73 @@ fn window_buttons_offer_what_gpui_can_do(cx: &mut TestAppContext) {
     step(cx, window, |window, _| {
         for name in ["최소화", "이전 크기로 복원", "닫기"] {
             assert_eq!(window.find_by_label(name).focused(), None, "{name}");
+        }
+    });
+}
+
+/// Windows gives a program one way to press a control: Expand and Collapse for
+/// what says whether it is open, none for a button that says it is chosen, and
+/// Invoke for any other button.
+#[gpui_kit::test]
+fn what_windows_offers_for_a_button_does_something(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        let more = |id: &'static str, open| {
+            button(id, id, BtnStyle::Secondary)
+                .expanded(open)
+                .on_click(|_, _, _| {})
+        };
+        let item = |id: &'static str, chosen, badge| {
+            nav_item(id, IconName::Folder, id, chosen, badge, false).on_click(|_, _, _| {})
+        };
+        div()
+            .child(more("더 보기", false))
+            .child(more("덜 보기", true))
+            .child(more("흐림", false).disabled(true))
+            .child(select(
+                "종류",
+                "종류",
+                &["가", "나"],
+                Some(0),
+                Surface::Main,
+            ))
+            .child(item("현황", true, None))
+            .child(item("성능", false, None))
+            .child(item("콘텐츠", true, Some(Badge::New(3))))
+            .child(
+                server_tile(
+                    "a",
+                    "참",
+                    color::SERVER_TILES[0],
+                    Dot::Run,
+                    true,
+                    "참나무 마을, 켜짐",
+                )
+                .on_click(|_, _, _| {}),
+            )
+    });
+    listen(cx, window);
+    step(cx, window, |window, _| {
+        let tree = a11y_tree(window);
+        let aria = |name: &str| a11y_node(&tree, name).expect(name)["aria"].clone();
+        let does = |name: &str, action: &str| {
+            let actions = aria(name)["on_action"].clone();
+            let actions = actions.as_array().cloned().unwrap_or_default();
+            actions.contains(&action.into())
+        };
+        for name in ["더 보기", "덜 보기", "종류"] {
+            assert!(!aria(name)["expanded"].is_null(), "{name}");
+            assert!(does(name, "Expand") && does(name, "Collapse"), "{name}");
+        }
+        assert!(!does("흐림", "Expand"));
+        for (name, said) in [
+            ("현황", Some("지금 보는 화면")),
+            ("성능", None),
+            ("콘텐츠", Some("지금 보는 화면, 새 항목 3개")),
+            ("참나무 마을, 켜짐", Some("고른 서버")),
+        ] {
+            assert!(does(name, "Click"), "{name}");
+            assert!(aria(name)["selected"].is_null(), "{name}");
+            assert_eq!(aria(name)["description"].as_str(), said, "{name}");
         }
     });
 }

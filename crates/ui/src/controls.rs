@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use gpui_kit::{
-    AnyElement, AnyView, App, ClickEvent, Div, ElementId, Entity, FocusHandle,
+    AccessibleAction, AnyElement, AnyView, App, ClickEvent, Div, ElementId, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, Orientation, ParentElement, Pixels,
     RenderOnce, Rgba, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
     TestSupportExt as _, Toggled, Window,
@@ -78,6 +78,32 @@ pub fn tip(name: SharedString, window: &mut Window, cx: &mut App) -> AnyView {
         .py(size::TOOLTIP_PAD_Y)
         .text(text::CAPTION)
         .build(window, cx)
+}
+
+/// Says whether `control` is open, and has `activate` open and close it for
+/// assistive technology. Windows then offers Expand and Collapse instead of the
+/// press of a button, and GPUI does nothing for them by itself.
+pub(crate) fn expandable<E: StatefulInteractiveElement>(
+    control: E,
+    open: bool,
+    activate: impl Fn(&mut Window, &mut App) + 'static,
+) -> E {
+    let (change, unchanged) = if open {
+        (AccessibleAction::Collapse, AccessibleAction::Expand)
+    } else {
+        (AccessibleAction::Expand, AccessibleAction::Collapse)
+    };
+    // Only once until the next frame, which says how it is by then.
+    let mut activate = Some(activate);
+    control
+        .aria_expanded(open)
+        .on_a11y_action(change, move |_, window, cx| {
+            if let Some(activate) = activate.take() {
+                activate(window, cx);
+                window.refresh();
+            }
+        })
+        .on_a11y_action(unchanged, |_, _, _| {})
 }
 
 // Buttons
@@ -222,7 +248,14 @@ impl RenderOnce for Btn {
             .track_focus(&focus)
             .accessibility_label(self.name.unwrap_or_else(|| self.label.clone()))
             .disabled(self.disabled)
-            .when_some(self.expanded, |this, expanded| this.aria_expanded(expanded))
+            .when_some(self.expanded, |this, expanded| {
+                match self.on_click.clone().filter(|_| !self.disabled) {
+                    Some(handler) => expandable(this, expanded, move |window, cx| {
+                        handler(&ClickEvent::default(), window, cx);
+                    }),
+                    None => this.aria_expanded(expanded),
+                }
+            })
             .relative()
             .flex_none()
             .h(height)
@@ -579,12 +612,15 @@ impl RenderOnce for NavItem {
             color::DIM
         };
         let name = self.label.clone();
+        let shown = self.selected.then(|| "지금 보는 화면".to_owned());
+        let badge = self.badge.map(Badge::spoken);
+        let described: Vec<_> = shown.into_iter().chain(badge).collect();
         Button::new(self.id)
             .track_focus(&focus)
             .accessibility_label(self.label.clone())
-            .aria_selected(self.selected)
-            .when_some(self.badge, |this, badge| {
-                this.aria_description(badge.spoken())
+            // Windows offers no press of a button that is called selected.
+            .when(!described.is_empty(), |this| {
+                this.aria_description(described.join(", "))
             })
             .when(self.folded, |this| {
                 this.tooltip(move |window, cx| tip(name.clone(), window, cx))
