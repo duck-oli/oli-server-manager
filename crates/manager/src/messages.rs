@@ -371,6 +371,13 @@ pub fn explain_problem(p: &Problem) -> Notice {
             format!("서버를 켜는 데 필요한 {} 파일이 없습니다.", file_name(file)),
             "파일을 되돌려 놓거나 서버를 새로 만드세요.",
         ),
+        Problem::Log4jFile { file } => Notice::new(
+            format!(
+                "Log4j 보안 구멍을 막는 {} 파일을 받지 못해 서버를 켜지 않았습니다.",
+                file_name(file)
+            ),
+            "인터넷 연결을 확인하고 다시 켜세요. 계속되면 서버 폴더에서 이 파일을 지우세요.",
+        ),
         Problem::EulaNotAccepted => Notice::new(
             "Minecraft EULA에 동의하지 않아 서버를 켤 수 없습니다.",
             "켜기를 누르면 뜨는 창에서 동의하세요.",
@@ -402,6 +409,10 @@ pub fn explain_warning(w: &InstallWarning) -> Notice {
         InstallWarning::NotVerified => Notice::new(
             "배포하는 곳이 확인값을 주지 않아 파일을 확인하지 못했습니다.",
             "믿을 수 있는 곳인지 확인하세요.",
+        ),
+        InstallWarning::OldLog4j => Notice::new(
+            "오래된 빌드라면 Log4j 보안 구멍이 있을 수 있습니다.",
+            "이 버전의 최신 빌드를 쓰세요.",
         ),
     }
 }

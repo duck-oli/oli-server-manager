@@ -471,6 +471,9 @@ fn every_problem() -> Vec<Problem> {
         Problem::FilesMissing {
             file: "server.jar".into(),
         },
+        Problem::Log4jFile {
+            file: "log4j2_17-111.xml".into(),
+        },
         Problem::EulaNotAccepted,
     ]
 }
@@ -484,6 +487,7 @@ fn every_error_has_what_and_fix() {
             InstallWarning::SpigotHashDiffers,
             InstallWarning::JavaFromOtherVendor(JavaVendor::Adoptium),
             InstallWarning::NotVerified,
+            InstallWarning::OldLog4j,
         ]
         .iter()
         .map(explain_warning),

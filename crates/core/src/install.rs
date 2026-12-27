@@ -97,6 +97,8 @@ pub enum InstallWarning {
     /// The publisher gives no checksum for the file or, with Spigot, for the jar
     /// that was built here.
     NotVerified,
+    /// An added server whose build may be from before the hole in Log4j was closed.
+    OldLog4j,
 }
 
 /// What an old server needs against the hole in its Log4j.
@@ -706,9 +708,17 @@ fn file_error(path: &Path, source: io::Error) -> Error {
 }
 
 /// What Mojang says to do about the hole in Log4j (CVE-2021-44228) for a version.
-/// Only for Mojang's own server: the other kinds have it fixed in their builds.
+/// Only for Mojang's own server, which Forge runs as it is up to 1.11.2. The other
+/// kinds have closed it in builds of December 2021 and later, not in older ones: see
+/// `may_have_log4j_hole`.
 pub fn log4j_fix(kind: ServerKind, game: &str) -> Option<Log4jFix> {
-    if kind != ServerKind::Vanilla {
+    let era = log4j_era(game)?;
+    let is_mojangs = match kind {
+        ServerKind::Vanilla => true,
+        ServerKind::Forge => era < (1, 12, 0),
+        _ => false,
+    };
+    if !is_mojangs {
         return None;
     }
     let config = |sha1: &str, name: &str| {
@@ -721,7 +731,7 @@ pub fn log4j_fix(kind: ServerKind, game: &str) -> Option<Log4jFix> {
             },
         })
     };
-    match log4j_era(game)? {
+    match era {
         (1, 7..=11, _) => config(
             "4bb89a97a66f350bc9f73b3ca8509632682aea2e",
             "log4j2_17-111.xml",
@@ -733,6 +743,13 @@ pub fn log4j_fix(kind: ServerKind, game: &str) -> Option<Log4jFix> {
         (1, 17, _) | (1, 18, 0) => Some(Log4jFix::Flag),
         _ => None,
     }
+}
+
+/// Whether an old build of this kind and version can have the hole in Log4j with
+/// nothing here to close it. Only the newest build of the version is sure not to.
+pub fn may_have_log4j_hole(kind: ServerKind, game: &str) -> bool {
+    let had_it = log4j_era(game).is_some_and(|era| ((1, 7, 0)..=(1, 18, 0)).contains(&era));
+    had_it && log4j_fix(kind, game).is_none()
 }
 
 /// Whether a server of this version answers the ping of today, which came with the

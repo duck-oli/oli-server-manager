@@ -15,7 +15,8 @@ use crate::config::{ENOUGH, Properties};
 use crate::files::handles::{Identity, identity, is_link, move_new};
 use crate::http::{Artifact, long_path};
 use crate::install::{
-    InstallWarning, Log4jFix, Meter, Progress, Step, TILE_COLORS, Tools, log4j_fix, relative,
+    InstallWarning, Log4jFix, Meter, Progress, Step, TILE_COLORS, Tools, log4j_fix,
+    may_have_log4j_hole, relative,
 };
 use crate::java::{JavaNeed, probe, resolve};
 use crate::model::{ArclightLoader, JavaChoice, LaunchSpec, Server, ServerConfig, ServerKind};
@@ -250,6 +251,9 @@ impl Import<'_> {
         let (launch, _) = self.check(&dir)?;
         if !Eula::of(&dir)?.accepted() && !self.req.eula_accepted {
             return Err(Error::EulaNotAccepted);
+        }
+        if may_have_log4j_hole(self.req.kind, &self.req.game) {
+            self.send(Progress::Warning(InstallWarning::OldLog4j));
         }
         let missing = match fix {
             Some(Log4jFix::ConfigFile { artifact }) => missing(&dir, artifact)?,

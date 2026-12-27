@@ -14,7 +14,7 @@ use mcsm_core::catalog::Catalog;
 use mcsm_core::http::{Artifact, Fetch, Hash, Http};
 use mcsm_core::install::{
     InstallRequest, InstallWarning, Log4jFix, Progress, Step, build_dir, clean_leftovers,
-    detect_launch, install_with, log4j_fix,
+    detect_launch, install_with, log4j_fix, may_have_log4j_hole,
 };
 use mcsm_core::java::JavaStore;
 use mcsm_core::jobs::{JobState, JobView, Jobs, Ring, overall};
@@ -382,7 +382,54 @@ fn log4j_fix_by_version() {
     ] {
         assert!(log4j_fix(ServerKind::Vanilla, g).is_none(), "{g}");
     }
-    assert!(log4j_fix(ServerKind::Paper, "1.12.2").is_none());
+    // Forge runs Mojang's server as it is, and brings a mended Log4j from 1.12 on.
+    for g in ["1.7.10", "1.8.9", "1.11.2"] {
+        let fix = log4j_fix(ServerKind::Forge, g);
+        assert_eq!(fix, log4j_fix(ServerKind::Vanilla, g), "{g}");
+    }
+    for g in [
+        "1.6.4", "1.12", "1.12.2", "1.16.5", "1.17.1", "1.18", "1.20.1",
+    ] {
+        assert!(log4j_fix(ServerKind::Forge, g).is_none(), "{g}");
+    }
+    for kind in [ServerKind::Paper, ServerKind::Fabric, ServerKind::Arclight] {
+        for g in ["1.8.9", "1.12.2"] {
+            assert!(log4j_fix(kind, g).is_none(), "{kind:?} {g}");
+        }
+    }
+}
+
+#[test]
+fn which_servers_may_have_the_hole_in_log4j() {
+    let old = ["1.7", "1.7.10", "1.8.9", "1.11.2"];
+    let later = ["1.12", "1.12.2", "1.16.5", "1.17.1", "1.18", "1.18-rc1"];
+    let safe = ["1.6.4", "1.18.1", "1.20.1", "26.4.1", "mine", ""];
+    let kinds = [
+        ServerKind::Paper,
+        ServerKind::Purpur,
+        ServerKind::Spigot,
+        ServerKind::Fabric,
+        ServerKind::Quilt,
+        ServerKind::Arclight,
+    ];
+    for kind in kinds {
+        for g in old.iter().chain(&later) {
+            assert!(may_have_log4j_hole(kind, g), "{kind:?} {g}");
+        }
+        for g in safe {
+            assert!(!may_have_log4j_hole(kind, g), "{kind:?} {g}");
+        }
+    }
+    // The app closes it itself.
+    for g in old.iter().chain(&safe) {
+        assert!(!may_have_log4j_hole(ServerKind::Forge, g), "{g}");
+    }
+    for g in later {
+        assert!(may_have_log4j_hole(ServerKind::Forge, g), "{g}");
+    }
+    for g in old.iter().chain(&later).chain(&safe) {
+        assert!(!may_have_log4j_hole(ServerKind::Vanilla, g), "{g}");
+    }
 }
 
 fn folder(files: &[(&str, &str)]) -> TempDir {

@@ -29,7 +29,7 @@ use super::log::{LogEvent, event_of};
 use super::meter::{Meter, ask, look_after};
 use super::preflight::AtStart;
 use super::process::{Process, Record, Records, time, warn};
-use super::{FreeDisk, Options, PaceInterval, RunSnapshot, RunState, Step};
+use super::{FindLog4jFix, FreeDisk, Options, PaceInterval, RunSnapshot, RunState, Step};
 use crate::model::Server;
 use crate::net_agent::{NetAgent, NoNet};
 use crate::output::Lines;
@@ -67,6 +67,7 @@ pub(super) struct Shared {
     pub(super) count_interval: Duration,
     pub(super) free_disk: Arc<FreeDisk>,
     pub(super) program_data: Option<PathBuf>,
+    pub(super) log4j_fix: Arc<FindLog4jFix>,
     pub(super) on_step: Arc<dyn Fn(Step) + Send + Sync>,
     /// Where it is noted that a server has run, and which folder each has.
     pub(super) store: Arc<Store>,
@@ -95,6 +96,7 @@ impl Shared {
             count_interval: options.count_interval,
             free_disk: options.free_disk,
             program_data: options.program_data,
+            log4j_fix: options.log4j_fix,
             on_step: options.on_step,
             store,
             counter: Counter::default(),

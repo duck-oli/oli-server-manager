@@ -1,6 +1,6 @@
 //! What is looked at before a server is started.
 
-use std::io;
+use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawSocket;
@@ -12,7 +12,9 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 
 use super::args::{SOURCE, arg_files, split_args};
 use crate::config::{Properties, level_name, load};
-use crate::install::{Log4jFix, inside, launch_files, log4j_fix, pings};
+use crate::files::handles::open_plain;
+use crate::http::Artifact;
+use crate::install::{Log4jFix, inside, launch_files, pings};
 use crate::model::{JavaChoice, LaunchSpec, Server};
 use crate::store::read_up_to;
 use crate::{Error, Result};
@@ -21,6 +23,8 @@ use crate::{Error, Result};
 const MAX_EULA: u64 = 64 * 1024;
 const DEFAULT_PORT: u16 = 25565;
 const DEFAULT_MAX_PLAYERS: u32 = 20;
+/// The largest file against the hole in Log4j. Mojang's have some 1,200 bytes.
+pub(super) const MAX_LOG4J_FILE: usize = 64 * 1024;
 /// Longest folder Windows starts a process in, in UTF-16 units, whatever else it
 /// allows long paths for.
 const MAX_FOLDER: usize = 258;
@@ -53,6 +57,11 @@ pub enum Problem {
     /// A file the server is started from, or that the user's own options name with
     /// `@`, is not in its folder.
     FilesMissing {
+        file: String,
+    },
+    /// The file that closes the hole in the server's Log4j is not in its folder as
+    /// Mojang made it, and could not be put there.
+    Log4jFile {
         file: String,
     },
     EulaNotAccepted,
@@ -112,16 +121,25 @@ fn length(dir: &Path) -> usize {
     units.len() - prefix
 }
 
-/// Reads the server's files, and changes none. May have to look up the name of an
+/// Whether `artifact`, a file against the hole in Log4j, is in `dir` as it was made.
+/// By its bytes: a folder can come from someone else, with a file that only has the
+/// name.
+fn has_log4j_file(dir: &Path, artifact: &Artifact) -> bool {
+    let limit = MAX_LOG4J_FILE as u64;
+    artifact.hash.as_ref().is_some_and(|hash| {
+        open_plain(&dir.join(&artifact.file_name))
+            .and_then(|file| hash.matches(file.take(limit)))
+            .unwrap_or(false)
+    })
+}
+
+/// Reads the server's files, and changes none. `fix` is what the server needs against
+/// the hole in Log4j: without it the server would run with that open. May have to look up the name of an
 /// address, which takes time.
-pub(super) fn inspect(server: &Server) -> Result<Inspected> {
+pub(super) fn inspect(server: &Server, fix: Option<&Log4jFix>) -> Result<Inspected> {
     let Server { dir, config } = server;
     let mut problems = Vec::new();
     let mut files = launch_files(&config.launch).to_vec();
-    // Without it the server would run with the hole it closes.
-    if let Some(Log4jFix::ConfigFile { artifact }) = log4j_fix(config.kind, &config.game) {
-        files.push(artifact.file_name);
-    }
     // Java ends at once if one of these is missing.
     for file in arg_files(&split_args(&config.jvm_args)?) {
         if !opens(dir, file) {
@@ -133,6 +151,13 @@ pub(super) fn inspect(server: &Server) -> Result<Inspected> {
         if !dir.join(inside(dir, &file, SOURCE)?).is_file() {
             problems.push(Problem::FilesMissing { file });
         }
+    }
+    if let Some(Log4jFix::ConfigFile { artifact }) = fix
+        && !has_log4j_file(dir, artifact)
+    {
+        problems.push(Problem::Log4jFile {
+            file: artifact.file_name.clone(),
+        });
     }
 
     let eula = dir.join("eula.txt");

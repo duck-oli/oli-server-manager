@@ -14,8 +14,9 @@ use std::time::{Duration, Instant, SystemTime};
 use mcsm_core::catalog::Catalog;
 use mcsm_core::config::discover;
 use mcsm_core::files::{CopiedIn, Import, OnConflict, RelPath, ServerFiles};
-use mcsm_core::http::Http;
+use mcsm_core::http::{Hash, Http};
 use mcsm_core::import::{ImportRequest, import};
+use mcsm_core::install::{Log4jFix, log4j_fix};
 use mcsm_core::java::JavaStore;
 use mcsm_core::jobs::Jobs;
 use mcsm_core::metrics::{FolderSize, MarkKind, Overview};
@@ -31,7 +32,7 @@ use tempfile::TempDir;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use wiremock::matchers::method;
+use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// How long a test waits for what has to happen.
@@ -459,11 +460,24 @@ fn command_line_for_jar_and_arg_files() -> Result<()> {
         ])
     );
 
-    server.kind = ServerKind::Vanilla;
-    for (game, fix) in [
-        ("1.12.2", "-Dlog4j.configurationFile=log4j2_112-116.xml"),
-        ("1.17.1", "-Dlog4j2.formatMsgNoLookups=true"),
+    for (kind, game, fix) in [
+        (
+            ServerKind::Vanilla,
+            "1.12.2",
+            "-Dlog4j.configurationFile=log4j2_112-116.xml",
+        ),
+        (
+            ServerKind::Vanilla,
+            "1.17.1",
+            "-Dlog4j2.formatMsgNoLookups=true",
+        ),
+        (
+            ServerKind::Forge,
+            "1.7.10",
+            "-Dlog4j.configurationFile=log4j2_17-111.xml",
+        ),
     ] {
+        server.kind = kind;
         server.game = game.to_string();
         assert_eq!(
             command_line(&server, None)?,
@@ -1446,21 +1460,105 @@ async fn an_eula_file_that_is_too_large_is_not_read() {
     );
 }
 
+const LOG4J_FILE: &str = "log4j2_17-111.xml";
+
+/// A world with an old Forge server, whose file against the hole in Log4j is at
+/// `/fix.xml` of the world and has to be `<fix/>`.
+async fn old_forge() -> (World, PathBuf) {
+    let base = Arc::new(OnceLock::<String>::new());
+    let from = base.clone();
+    let options = Options {
+        log4j_fix: Arc::new(move |kind, game| {
+            let fix = log4j_fix(kind, game)?;
+            let Log4jFix::ConfigFile { mut artifact } = fix else {
+                return Some(fix);
+            };
+            artifact.url = format!("{}/fix.xml", from.get().unwrap());
+            artifact.hash = Some(Hash::Sha1(FIX_SHA1.to_string()));
+            Some(Log4jFix::ConfigFile { artifact })
+        }),
+        ..options()
+    };
+    let world = World::with(options).await;
+    base.set(world.http.uri()).unwrap();
+    let mut server = config("a", "");
+    server.kind = ServerKind::Forge;
+    server.game = "1.7.10".to_string();
+    let dir = world.add_config(&server, free_port());
+    (world, dir)
+}
+
+/// Of `<fix/>`.
+const FIX_SHA1: &str = "038f947070993d467aadf0076527ab5da62fd00d";
+
+async fn serve_fix(world: &World, body: &str, times: u64) {
+    Mock::given(method("GET"))
+        .and(path("/fix.xml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .up_to_n_times(times)
+        .mount(&world.http)
+        .await;
+}
+
 /// Without it an old server would run with the hole in its Log4j open.
 #[tokio::test]
-async fn a_missing_log4j_file_blocks_start() {
-    let world = World::new().await;
-    let mut server = config("a", "");
-    server.kind = ServerKind::Vanilla;
-    server.game = "1.12.2".to_string();
-    let dir = world.add_config(&server, free_port());
-    let file = "log4j2_112-116.xml";
-    let missing = Problem::FilesMissing {
-        file: file.to_string(),
-    };
-    assert_eq!(world.problems("a").await, [missing]);
-    std::fs::write(dir.join(file), "").unwrap();
+async fn a_log4j_file_that_is_missing_or_different_is_written_before_a_start() {
+    let (world, dir) = old_forge().await;
+    let file = dir.join(LOG4J_FILE);
+    serve_fix(&world, "<fix/>", 2).await;
+
     world.run("a").await;
+    assert_eq!(std::fs::read(&file).unwrap(), b"<fix/>");
+    world.supervisor.stop("a").await.unwrap();
+
+    // As in a folder that came with a `server.json`.
+    std::fs::write(&file, "<theirs/>").unwrap();
+    world.run("a").await;
+    assert_eq!(std::fs::read(&file).unwrap(), b"<fix/>");
+    world.supervisor.stop("a").await.unwrap();
+
+    // The right one is not asked for again.
+    world.run("a").await;
+    assert_eq!(world.http.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_server_does_not_start_without_the_right_log4j_file() {
+    let (world, dir) = old_forge().await;
+    let file = dir.join(LOG4J_FILE);
+    let problem = || Problem::Log4jFile {
+        file: LOG4J_FILE.to_string(),
+    };
+    // It cannot be had.
+    assert_eq!(world.problems("a").await, [problem()]);
+    assert!(!file.exists());
+
+    // What is had is something else, and what is there stays.
+    serve_fix(&world, "<other/>", 1).await;
+    std::fs::write(&file, "<theirs/>").unwrap();
+    assert_eq!(world.problems("a").await, [problem()]);
+    assert_eq!(std::fs::read(&file).unwrap(), b"<theirs/>");
+
+    // Nothing can be written there.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    serve_fix(&world, "<fix/>", 1).await;
+    assert_eq!(world.problems("a").await, [problem()]);
+    std::fs::remove_dir(&file).unwrap();
+    assert!(runs(&dir).is_empty());
+
+    serve_fix(&world, "<fix/>", 1).await;
+    world.run("a").await;
+}
+
+/// What the app can see to itself is not told, and nothing is written meanwhile.
+#[tokio::test]
+async fn the_log4j_file_comes_after_what_the_user_has_to_do() {
+    let (world, dir) = old_forge().await;
+    std::fs::write(dir.join("eula.txt"), "eula=false\n").unwrap();
+    assert_eq!(world.problems("a").await, [Problem::EulaNotAccepted]);
+    assert!(!dir.join(LOG4J_FILE).exists());
+    assert_eq!(world.http.received_requests().await.unwrap().len(), 0);
 }
 
 #[tokio::test]

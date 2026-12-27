@@ -26,15 +26,16 @@ use futures_util::future::join_all;
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::install::{Log4jFix, log4j_fix};
 use crate::java::{JavaNeed, own_environment, resolve};
 use crate::metrics::{self, Overview};
-use crate::model::{JAVA_OWN_MB, JavaChoice, Server};
+use crate::model::{JAVA_OWN_MB, JavaChoice, Server, ServerKind};
 use crate::net_agent::{NetAgent, NoNet};
-use crate::store::{Listed, Pace};
+use crate::store::{Listed, Pace, write_atomic};
 use crate::{CoreCtx, Error, Result};
 
 pub(crate) use preflight::can_start_in;
-use preflight::{AtStart, Inspected, inspect, is_free, next_listening};
+use preflight::{AtStart, Inspected, MAX_LOG4J_FILE, inspect, is_free, next_listening};
 use process::{Record, time, warn};
 use slot::{Claim, Preparation, Shared, Slot};
 
@@ -147,6 +148,9 @@ pub struct Orphan {
 /// be told.
 pub type FreeDisk = dyn Fn(&Path) -> Option<u64> + Send + Sync;
 
+/// Tells what a server of this kind and game version needs against the hole in Log4j.
+pub type FindLog4jFix = dyn Fn(ServerKind, &str) -> Option<Log4jFix> + Send + Sync;
+
 /// What tests replace.
 #[derive(Clone)]
 pub struct Options {
@@ -166,6 +170,7 @@ pub struct Options {
     pub free_disk: Arc<FreeDisk>,
     /// The folder all users of the PC share, if there is one.
     pub program_data: Option<PathBuf>,
+    pub log4j_fix: Arc<FindLog4jFix>,
     /// Called at each step, which goes on when this returns.
     pub on_step: Arc<dyn Fn(Step) + Send + Sync>,
 }
@@ -197,6 +202,7 @@ impl Default for Options {
             count_interval: COUNT_INTERVAL,
             free_disk: Arc::new(metrics::drive_free),
             program_data: std::env::var_os("ProgramData").map(PathBuf::from),
+            log4j_fix: Arc::new(log4j_fix),
             on_step: Arc::new(|_| {}),
         }
     }
@@ -602,7 +608,7 @@ impl Supervisor {
         }
         // What is wrong with it is told before anything is downloaded.
         command_line(config, None)?;
-        let mut settings = self.check(server, ignore_low_memory).await?;
+        let mut settings = self.mended(server, ignore_low_memory).await?;
 
         let default = self.ctx.store.settings().java_vendor;
         let exe = match (
@@ -646,12 +652,67 @@ impl Supervisor {
         Ok((command, settings, net))
     }
 
+    /// `check`, and puts what closes the hole in an old Log4j into the server's folder
+    /// if that is all that is in the way. Until then it is not told: the user can do
+    /// nothing about it, and it may well be had.
+    async fn mended(
+        &self,
+        server: &Server,
+        ignore_low_memory: bool,
+    ) -> Result<AtStart, StartError> {
+        let mut problems = match self.check(server, ignore_low_memory).await {
+            Err(StartError::Problems(problems)) => problems,
+            other => return other,
+        };
+        let only_log4j = problems
+            .iter()
+            .all(|problem| matches!(problem, Problem::Log4jFile { .. }));
+        if !only_log4j {
+            problems.retain(|problem| !matches!(problem, Problem::Log4jFile { .. }));
+            return Err(StartError::Problems(problems));
+        }
+        if let Err(error) = self.mend(server).await {
+            let id = &server.config.id;
+            tracing::warn!(server = %id, kind = error.kind(), "cannot close the hole in Log4j");
+        }
+        self.check(server, ignore_low_memory).await
+    }
+
+    /// Writes the file against the hole in Log4j into a server's folder, over one that
+    /// is not as Mojang made it.
+    async fn mend(&self, server: &Server) -> Result<()> {
+        let config = &server.config;
+        let fix = (self.shared.log4j_fix)(config.kind, &config.game);
+        let Some(Log4jFix::ConfigFile { artifact }) = fix else {
+            return Ok(());
+        };
+        let bytes = self.ctx.http.small(&artifact.url, MAX_LOG4J_FILE).await?;
+        let is_right = |hash: &crate::http::Hash| hash.matches(&bytes[..]).unwrap_or(false);
+        if !artifact.hash.as_ref().is_some_and(is_right) {
+            return Err(Error::HashMismatch {
+                file: artifact.file_name,
+            });
+        }
+        let (store, server) = (self.ctx.store.clone(), server.clone());
+        let written = tokio::task::spawn_blocking(move || {
+            // The folder stays the server's until it is written.
+            let _held = store.hold(&server)?;
+            write_atomic(&server.dir.join(&artifact.file_name), &bytes)
+        });
+        written.await.map_err(|error| Error::Io {
+            path: PathBuf::new(),
+            source: io::Error::other(error),
+        })?
+    }
+
     /// Finds everything that is in the way of a start, and keeps the port from the
     /// other servers. Gives the settings the server will start with.
     async fn check(&self, server: &Server, ignore_low_memory: bool) -> Result<AtStart, StartError> {
         let config = &server.config;
         let looked_at = server.clone();
-        let inspected = tokio::task::spawn_blocking(move || inspect(&looked_at)).await;
+        let fix = (self.shared.log4j_fix)(config.kind, &config.game);
+        let inspected =
+            tokio::task::spawn_blocking(move || inspect(&looked_at, fix.as_ref())).await;
         let Inspected {
             mut problems,
             settings,

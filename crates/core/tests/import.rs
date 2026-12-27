@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use mcsm_core::catalog::Catalog;
 use mcsm_core::http::{Artifact, Fetch, Http};
 use mcsm_core::import::{Folder, Found, ImportRequest, Seen, import, inspect};
-use mcsm_core::install::Progress;
+use mcsm_core::install::{InstallWarning, Progress};
 use mcsm_core::java::JavaStore;
 use mcsm_core::jobs::{JobState, Jobs};
 use mcsm_core::model::{ArclightLoader, JavaChoice, LaunchSpec, Server, ServerConfig, ServerKind};
@@ -1237,6 +1237,19 @@ async fn inspect_changes_nothing() {
     assert_eq!(snapshot(&dir), before);
     assert_eq!(world.ctx.store.servers(), []);
     assert_eq!(world.server.received_requests().await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn an_old_server_that_may_have_the_hole_in_log4j_is_added_with_a_warning() {
+    let world = World::new().await;
+    for (name, game, warned) in [("a", "1.16.5", true), ("b", GAME, false)] {
+        let (_, mut req) = paper_folder(&world, name);
+        req.game = game.to_string();
+        let (added, progress) = world.import(req).await;
+        added.unwrap();
+        let warning = Progress::Warning(InstallWarning::OldLog4j);
+        assert_eq!(progress.contains(&warning), warned, "{game}");
+    }
 }
 
 #[tokio::test]
