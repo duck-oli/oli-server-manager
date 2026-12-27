@@ -702,6 +702,38 @@ async fn a_region_written_late_survives() {
 }
 
 #[tokio::test]
+async fn a_world_that_vanished_before_its_turn_does_not_hold_up_the_others() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "world_nether/level.dat", b"nether");
+    let backup = world.auto("a").await;
+    write(&dir, "world/level.dat", b"played on");
+    write(&dir, "world_nether/level.dat", b"played on there");
+
+    let (folder, mut seen) = (dir.clone(), 0);
+    world.on_step(move |step| {
+        seen += usize::from(step == Step::Swapping);
+        if step == Step::Swapping && seen == 2 {
+            fs::remove_dir_all(folder.join("world_nether")).unwrap();
+        }
+    });
+    let failed = world
+        .backups()
+        .restore("a", Tab::Auto, &backup.id, What::World, true)
+        .await;
+    assert!(
+        matches!(failed, Err(Error::ChangedOnDisk(_))),
+        "{failed:?}"
+    );
+    // The world that was exchanged already is back, and nothing is left open.
+    assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"played on");
+    assert!(!dir.join(SCRATCH).exists());
+    assert!(!world.place.record("a").exists());
+    assert!(world.backups().recover().is_empty());
+}
+
+#[tokio::test]
 async fn a_folder_of_the_user_in_a_world_is_world() {
     let world = World::new();
     let dir = world.add("a");

@@ -431,14 +431,16 @@ pub(super) fn restore(
 
         // From here on it goes to its end or back, whoever asks for it to stop.
         job.stage(Stage::Swapping);
-        let Err(error) = exchange(this, &root, &record, &held) else {
+        let mut begun = 0;
+        let Err(error) = exchange(this, &root, &record, &held, &mut begun) else {
             job.stage(Stage::Tidying);
             return finish(&root, &file, record, limit).map_err(|error| {
                 tracing::warn!(server = %id, kind = error.kind(), "cannot note that all is put back");
                 unfinished()
             });
         };
-        let back = take_back(this, &root, &record, id).and_then(|()| {
+        // Only what was begun: what vanished before its turn holds up nothing.
+        let back = take_back(this, &root, &record, begun, id).and_then(|()| {
             job.stage(Stage::Tidying);
             finish(&root, &file, record, limit)
         });
@@ -536,7 +538,8 @@ fn recover_one(this: &Backups, id: &str) -> Result<Recovered> {
                     return Err(Error::AlreadyRunning(id.to_string()));
                 }
                 refuse_running(this, server)?;
-                take_back(this, &root, &record, id)?;
+                // Nobody knows how far it got: all of it.
+                take_back(this, &root, &record, record.units.len(), id)?;
                 finish(&root, &file, record, limit)?;
                 Ok(Recovered::PutBack)
             }
@@ -637,7 +640,11 @@ fn held_in(contents: &dyn Contents) -> Held {
 fn unchanged(from: &Path, root: &Path, at: &str, held: &Held) -> Result<()> {
     let changed = |at: &str| Error::ChangedOnDisk(path_of(root, at));
     let (root, place) = (from, path_of(from, at));
-    let found = std::fs::symlink_metadata(&place).map_err(|error| failed(&place, error))?;
+    let found = match std::fs::symlink_metadata(&place) {
+        Ok(found) => found,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Err(changed(at)),
+        Err(error) => return Err(failed(&place, error)),
+    };
     let walked = if found.is_dir() && !is_link(&found) {
         walk(root, &[at.to_string()])?
     } else if last(at).eq_ignore_ascii_case(LOCK_FILE) {
@@ -1335,14 +1342,21 @@ fn moved(from: &Path, to: &Path, limit: Duration) -> Result<()> {
 
 /// Moves what is there aside and what was unpacked into its place, name by name,
 /// and writes the files that are written anew. Nothing goes that is not as `held`
-/// has it. What it leaves when it fails is for `take_back`.
-fn exchange(this: &Backups, root: &Path, record: &Record, held: &Held) -> Result<()> {
+/// has it. What it leaves when it fails is for `take_back`: `begun` tells of how
+/// many of the units something may have been moved.
+fn exchange(
+    this: &Backups,
+    root: &Path,
+    record: &Record,
+    held: &Held,
+    begun: &mut usize,
+) -> Result<()> {
     let limit = this.options.held_limit;
     let scratch = root.join(RESTORE_DIR);
     let (old, new) = (scratch.join(OLD), scratch.join(NEW));
     make_folder(&old)?;
     let _held = hold_scratch(&scratch, record)?;
-    for unit in &record.units {
+    for (index, unit) in record.units.iter().enumerate() {
         (this.options.on_step)(Step::Swapping);
         let place = path_of(root, &unit.at);
         if unit.was_there {
@@ -1353,6 +1367,7 @@ fn exchange(this: &Backups, root: &Path, record: &Record, held: &Held) -> Result
             // Once more, now that it goes: something may have been written since.
             unchanged(root, root, &unit.at, held)?;
             (this.options.on_step)(Step::Moving);
+            *begun = index + 1;
             reached(Moment::Moving);
             moved(&place, &aside, limit)?;
             reached(Moment::Moved);
@@ -1362,6 +1377,7 @@ fn exchange(this: &Backups, root: &Path, record: &Record, held: &Held) -> Result
         }
         if let Some(comes) = &unit.comes {
             let _way = (way(root, &unit.at)?, way(&new, comes)?);
+            *begun = index + 1;
             reached(Moment::Moving);
             moved(
                 &path_of(&new, comes),
@@ -1385,6 +1401,7 @@ fn exchange(this: &Backups, root: &Path, record: &Record, held: &Held) -> Result
 
 /// Makes the folder what it was before `exchange`, however far that got, by the
 /// record and by what is in `old`. It can be done again after it was broken off.
+/// Only the first `begun` units are looked at: the others were not touched.
 ///
 /// What was there is either put aside, or in its place with what was to come
 /// still where it was unpacked. If it is neither, which no step of this leaves,
@@ -1392,13 +1409,20 @@ fn exchange(this: &Backups, root: &Path, record: &Record, held: &Held) -> Result
 /// [`Error::RestoreUnfinished`]. So is nothing through a link on the way. And so
 /// it is if something else is where what came was moved to: that is someone's
 /// own, and is neither moved out of the way nor deleted.
-fn take_back(this: &Backups, root: &Path, record: &Record, id: &str) -> Result<()> {
+fn take_back(
+    this: &Backups,
+    root: &Path,
+    record: &Record,
+    begun: usize,
+    id: &str,
+) -> Result<()> {
+    let units = &record.units[..begun];
     let limit = this.options.held_limit;
     let scratch = root.join(RESTORE_DIR);
     let (old, new) = (scratch.join(OLD), scratch.join(NEW));
     let _held = hold_scratch(&scratch, record)?;
     let unfinished = || Error::RestoreUnfinished(id.to_string());
-    for unit in &record.units {
+    for unit in units {
         let is_aside = spot(&old, &unit.at)?.is_there;
         let in_place = spot(root, &unit.at)?.is_there;
         let unpacked = match &unit.comes {
@@ -1426,7 +1450,7 @@ fn take_back(this: &Backups, root: &Path, record: &Record, id: &str) -> Result<(
             None => std::fs::remove_file(&path).map_err(|error| failed(&path, error))?,
         }
     }
-    for unit in record.units.iter().rev() {
+    for unit in units.iter().rev() {
         let place = path_of(root, &unit.at);
         let aside = path_of(&old, &unit.at);
         let is_aside = is_there(&aside)?;
