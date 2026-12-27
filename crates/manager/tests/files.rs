@@ -203,6 +203,16 @@ impl Run {
         self.names(cx).iter().any(|name| name.contains(text))
     }
 
+    /// Whether a dialog or a notice offers this answer.
+    fn offers(&self, cx: &mut TestAppContext, label: &str) -> bool {
+        self.step(cx, |window, _| {
+            window.find_all_by_label(label).into_iter().any(|found| {
+                let path = format!("{:?}", found.path());
+                path.contains("dialog-") || path.contains("toast-action")
+            })
+        })
+    }
+
     fn has(&self, cx: &mut TestAppContext, name: &str) -> bool {
         self.step(cx, |window, _| !window.find_all_by_label(name).is_empty())
     }
@@ -449,7 +459,7 @@ fn text_opens_in_editor(cx: &mut TestAppContext) {
     // What would run is never opened: Explorer shows it.
     run.click(cx, "paper-26.4.1-90.jar");
     assert_eq!(run.opened(), [Place::Show(at("paper-26.4.1-90.jar"))]);
-    assert!(run.shows(cx, "실행되는 파일이라 탐색기에서 보여줍니다"));
+    assert!(run.shows(cx, "JAR 파일은 열지 않고 탐색기에서 보여줍니다"));
     run.backend.put_data(OAK, "start.bat", 100);
     run.later(cx, 2000);
     run.click(cx, "start.bat");
@@ -924,10 +934,12 @@ fn taken_names_are_asked_about_once_each_with_its_choice(cx: &mut TestAppContext
     run.drop_files(cx, &["eula.txt", "new.txt", "whitelist.json"]);
     assert!(run.shows(cx, "같은 이름이 있습니다"));
     assert!(!run.there("new.txt"), "nothing before the answer");
-    // Replace the second of the two that are taken.
+    // Replace the second of the two that are taken. Each choice says whose it
+    // is.
+    assert!(run.has(cx, "바꾸기, eula.txt") && run.has(cx, "둘 다 두기, eula.txt"));
     run.step(cx, |window, cx| {
-        let at = window.find_all_by_label("바꾸기")[1].bounds().center();
-        click_at(window, at, cx);
+        let chosen = window.find_by_label("바꾸기, whitelist.json");
+        click_at(window, chosen.bounds().center(), cx);
     });
     run.answer(cx, "넣기");
     assert!(run.there("new.txt"));
@@ -1128,7 +1140,13 @@ fn files_are_found_by_name(cx: &mut TestAppContext) {
             "paper-world-defaults.yml"
         ]
     );
-    assert!(run.shows(cx, "config"), "where each is");
+    // Where each is, also to who only hears it.
+    assert!(run.shows(cx, "config"));
+    let described = run.step(cx, |window, _| {
+        let row = window.find_by_label("paper-global.yml");
+        row.description().map(str::to_string)
+    });
+    assert_eq!(described.as_deref(), Some("파일, config 폴더"));
     run.click(cx, "paper-global.yml");
     assert_eq!(run.location(cx), "참나무 마을 / config / paper-global.yml");
     run.click(cx, "파일 닫기");
@@ -1190,15 +1208,13 @@ fn a_world_asks_again_before_its_folder_is_read(cx: &mut TestAppContext) {
     run.backend.hold_file_lists();
     run.press(cx, "backspace");
     run.drop_files(cx, &["world"]);
-    run.answer(cx, "바꾸기");
     assert!(
-        !run.changes()
-            .iter()
-            .any(|call| matches!(call, FileCall::Import(_, _, OnConflict::Replace))),
-        "nothing before it is known to be no world"
+        !run.offers(cx, "바꾸기"),
+        "not before it is known what stands there"
     );
     run.backend.release_file_lists();
     cx.run_until_parked();
+    run.answer(cx, "바꾸기");
     assert!(run.shows(cx, "'world' 월드를 바꿀까요?"));
 }
 
@@ -1210,4 +1226,494 @@ fn files_can_be_dropped_after_the_keyboard_was_used(cx: &mut TestAppContext) {
     run.press(cx, "tab");
     run.drop_files(cx, &["pack.zip"]);
     assert!(run.there("pack.zip"));
+}
+
+// Text that is not saved, while something is under way
+
+const ASKS: &str = "저장하지 않은 내용이 있습니다";
+const BUSY: &str = "다른 작업이 끝난 뒤 다시 하세요";
+
+/// The files page with `server.properties` open and "#1" written at its top,
+/// and the answers of saves held back.
+fn saving(cx: &mut TestAppContext) -> Run {
+    let run = files(cx);
+    run.click(cx, "server.properties");
+    run.edit(cx, "#1\n");
+    run.backend.hold_file_writes();
+    run.press(cx, "ctrl-s");
+    run
+}
+
+fn writes(run: &Run) -> usize {
+    run.file_calls()
+        .iter()
+        .filter(|call| matches!(call, FileCall::Write(_)))
+        .count()
+}
+
+#[gpui_kit::test]
+fn a_text_that_is_being_written_is_not_clean(cx: &mut TestAppContext) {
+    let run = saving(cx);
+    // Back to what the disk had, while "#1" is on its way to it.
+    run.press(cx, "ctrl-z");
+    run.press(cx, "ctrl-z");
+    run.press(cx, "ctrl-z");
+    assert!(run.editor(cx).starts_with("motd="));
+
+    run.click(cx, "현황");
+    run.close(cx);
+    assert_eq!(run.page(cx), Page::Files);
+    assert!(run.window(cx).is_some());
+
+    run.backend.release_file_writes();
+    cx.run_until_parked();
+    // The disk has "#1" now, and the editor has not: it is asked about.
+    assert!(run.shows(cx, ASKS));
+    run.answer(cx, "저장");
+    assert!(run.text_of("server.properties").starts_with("motd="));
+}
+
+#[gpui_kit::test]
+fn leaving_goes_on_once_the_save_is_over(cx: &mut TestAppContext) {
+    let run = saving(cx);
+    run.click(cx, "모드 실험실, 꺼짐");
+    assert_eq!(run.selected_server(cx), OAK);
+    assert!(!run.shows(cx, ASKS));
+    run.backend.release_file_writes();
+    cx.run_until_parked();
+    assert_eq!(run.selected_server(cx), "lab");
+}
+
+#[gpui_kit::test]
+fn closing_the_file_waits_for_the_save(cx: &mut TestAppContext) {
+    let run = saving(cx);
+    run.click(cx, "파일 닫기");
+    assert!(run.location(cx).ends_with("server.properties"));
+    run.backend.release_file_writes();
+    cx.run_until_parked();
+    assert_eq!(run.location(cx), "참나무 마을");
+}
+
+#[gpui_kit::test]
+fn a_save_asked_for_during_one_is_done_after_it(cx: &mut TestAppContext) {
+    let run = saving(cx);
+    run.edit(cx, "#2\n");
+    run.press(cx, "ctrl-s");
+    assert_eq!(writes(&run), 1);
+    run.backend.release_file_writes();
+    cx.run_until_parked();
+    assert_eq!(writes(&run), 2);
+    assert!(run.text_of("server.properties").starts_with("#2\n#1\n"));
+    assert!(run.shows(cx, "저장했습니다"));
+}
+
+#[gpui_kit::test]
+fn a_save_that_fails_while_leaving_waits_asks(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.click(cx, "server.properties");
+    run.edit(cx, "#1\n");
+    run.backend.put_file(OAK, "server.properties", "theirs=1\n");
+    run.backend.hold_file_writes();
+    run.press(cx, "ctrl-s");
+    run.click(cx, "현황");
+    assert!(!run.shows(cx, ASKS));
+    run.backend.release_file_writes();
+    cx.run_until_parked();
+    assert_eq!(run.page(cx), Page::Files);
+    assert!(run.shows(cx, ASKS));
+    // It cannot be saved over what is there now.
+    assert!(!run.offers(cx, "저장"));
+    run.answer(cx, "버리기");
+    assert_eq!(run.page(cx), Page::Overview);
+    assert_eq!(run.text_of("server.properties"), "theirs=1\n");
+}
+
+/// The files page with "#mine" written, on a file that changed on disk.
+fn conflicted(cx: &mut TestAppContext) -> Run {
+    let run = files(cx);
+    run.click(cx, "server.properties");
+    run.edit(cx, "#mine\n");
+    run.backend.put_file(OAK, "server.properties", "theirs=1\n");
+    run.press(cx, "ctrl-s");
+    run
+}
+
+#[gpui_kit::test]
+fn reloading_keeps_the_text_until_the_new_one_is_there(cx: &mut TestAppContext) {
+    let run = conflicted(cx);
+    run.backend.hold_file_reads();
+    run.click(cx, "새로 불러오기");
+    // No typing meanwhile, and no leaving.
+    run.edit(cx, "#typed\n");
+    assert!(run.editor(cx).starts_with("#mine\n"));
+    run.click(cx, "현황");
+    assert_eq!(run.page(cx), Page::Files);
+    assert!(!run.shows(cx, ASKS));
+
+    run.backend.release_file_reads();
+    cx.run_until_parked();
+    assert_eq!(run.page(cx), Page::Overview);
+    run.click(cx, "파일");
+    assert_eq!(run.editor(cx), "theirs=1\n");
+}
+
+#[gpui_kit::test]
+fn a_reload_that_fails_changes_nothing(cx: &mut TestAppContext) {
+    let run = conflicted(cx);
+    run.backend.put_data(OAK, "server.properties", 100);
+    run.click(cx, "새로 불러오기");
+    run.answer(cx, "닫기");
+    assert!(run.shows(cx, "다른 곳에서 이 파일이 바뀌었습니다"));
+    assert!(run.editor(cx).starts_with("#mine\n"));
+    run.click(cx, "현황");
+    assert_eq!(run.page(cx), Page::Files);
+    assert!(run.shows(cx, ASKS));
+    assert!(!run.offers(cx, "저장"));
+}
+
+// What was begun in one place stays there
+
+#[gpui_kit::test]
+fn files_chosen_go_where_they_were_asked_for(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.click(cx, "파일 넣기");
+    run.click(cx, "config");
+    cx.simulate_path_prompt_response(|_: &PathPromptOptions| {
+        Some(vec![PathBuf::from(r"D:\받은 것\pack.zip")])
+    });
+    cx.run_until_parked();
+    assert!(run.there("pack.zip"), "{:?}", run.changes());
+    assert!(!run.there("config/pack.zip"));
+}
+
+#[gpui_kit::test]
+fn a_new_folder_made_late_takes_no_typing_elsewhere(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.backend.hold_file_changes();
+    run.click(cx, "새 폴더");
+    run.click(cx, "config");
+    // A folder of the same name stands here.
+    run.backend.put_dir(OAK, "config/새 폴더");
+    run.later(cx, 2000);
+    run.backend.release_file_changes();
+    cx.run_until_parked();
+    run.type_text(cx, "gone");
+    run.press(cx, "enter");
+    assert_eq!(run.changes(), [FileCall::CreateDir("새 폴더".into())]);
+}
+
+#[gpui_kit::test]
+fn a_file_read_late_does_not_open_elsewhere(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.backend.hold_file_reads();
+    run.click(cx, "eula.txt");
+    run.click(cx, "현황");
+    run.backend.release_file_reads();
+    cx.run_until_parked();
+    run.click(cx, "파일");
+    assert_eq!(run.location(cx), "참나무 마을");
+
+    run.backend.hold_file_reads();
+    run.click(cx, "eula.txt");
+    run.click(cx, "config");
+    run.backend.release_file_reads();
+    cx.run_until_parked();
+    assert_eq!(run.location(cx), "참나무 마을 / config");
+}
+
+// Replacing what is there
+
+#[gpui_kit::test]
+fn what_changed_since_the_question_is_asked_about_again(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.drop_files(cx, &["eula.txt"]);
+    run.backend
+        .put_file(OAK, "eula.txt", "eula=true\n# since\n");
+    run.answer(cx, "바꾸기");
+    let replaced = |run: &Run| {
+        run.changes()
+            .iter()
+            .any(|call| matches!(call, FileCall::Import(_, _, OnConflict::Replace)))
+    };
+    assert!(!replaced(&run));
+    assert!(run.shows(cx, "eula.txt이(가) 이미 있습니다"));
+    run.answer(cx, "바꾸기");
+    assert!(replaced(&run));
+}
+
+#[gpui_kit::test]
+fn half_an_import_says_what_went_in(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.backend.refuse_import(OAK, "new.txt");
+    run.drop_files(cx, &["eula.txt", "new.txt"]);
+    run.answer(cx, "바꾸기");
+    assert!(run.shows(cx, "일부만 넣었습니다"));
+    assert!(run.shows(cx, "넣은 것: eula.txt"));
+    assert!(run.shows(cx, "넣지 못한 것: new.txt"));
+}
+
+// One change at a time
+
+#[gpui_kit::test]
+fn a_retry_gives_up_if_the_entry_is_another_one(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.backend.hold_in_use(OAK, "whitelist.json", 3);
+    run.click(cx, "휴지통으로 보내기, whitelist.json");
+    run.backend
+        .put_file(OAK, "whitelist.json", "[ \"somebody else\" ]\n");
+    run.later(cx, 2000);
+    assert!(run.there("whitelist.json"));
+    assert!(run.shows(cx, "whitelist.json이(가) 그사이 바뀌어 그만두었습니다"));
+    assert_eq!(run.changes().len(), 1);
+}
+
+#[gpui_kit::test]
+fn a_retry_gives_up_if_the_server_started_meanwhile(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    run.backend.hold_in_use(OAK, "eula.txt", 3);
+    run.click(cx, "휴지통으로 보내기, eula.txt");
+    run.set_state(cx, running());
+    run.later(cx, 2000);
+    assert!(run.there("eula.txt"));
+    assert!(run.shows(cx, "서버가 켜지거나 꺼져서 그만두었습니다"));
+    assert_eq!(run.changes().len(), 1);
+}
+
+#[gpui_kit::test]
+fn one_change_at_a_time(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.backend.hold_file_changes();
+    run.click(cx, "휴지통으로 보내기, whitelist.json");
+    for off in [
+        "새 폴더",
+        "파일 넣기",
+        "휴지통으로 보내기, eula.txt",
+        "이름 바꾸기, eula.txt",
+    ] {
+        assert!(run.disabled(cx, off), "{off}");
+    }
+    run.press(cx, "ctrl-shift-n");
+    assert!(run.shows(cx, BUSY));
+    run.drop_files(cx, &["pack.zip"]);
+    run.click_with(cx, "eula.txt", ctrl());
+    run.press(cx, "delete");
+    run.press(cx, "f2");
+    assert_eq!(run.changes().len(), 1, "{:?}", run.changes());
+
+    // A save waits for its turn.
+    run.click(cx, "eula.txt");
+    run.edit(cx, "#1\n");
+    run.press(cx, "ctrl-s");
+    assert_eq!(writes(&run), 0);
+    run.backend.release_file_changes();
+    cx.run_until_parked();
+    assert_eq!(writes(&run), 1);
+    run.click(cx, "파일 닫기");
+    assert!(!run.disabled(cx, "새 폴더"));
+}
+
+#[gpui_kit::test]
+fn delete_does_nothing_with_nothing_chosen(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.click_with(cx, "whitelist.json", ctrl());
+    run.press(cx, "escape");
+    run.press(cx, "delete");
+    run.click_with(cx, "eula.txt", ctrl());
+    run.click_with(cx, "eula.txt", ctrl());
+    run.press(cx, "delete");
+    assert!(run.changes().is_empty(), "{:?}", run.changes());
+}
+
+// Undo and its notice belong to a server
+
+#[gpui_kit::test]
+fn undo_stays_with_its_server(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.click(cx, "휴지통으로 보내기, whitelist.json");
+    assert!(run.offers(cx, "되돌리기"));
+    run.click(cx, "모드 실험실, 꺼짐");
+    assert!(!run.offers(cx, "되돌리기"), "the notice goes");
+    run.click(cx, "파일 목록");
+    run.press(cx, "ctrl-z");
+    assert!(!run.there("whitelist.json"));
+    run.click(cx, "참나무 마을, 켜짐");
+    run.click_with(cx, "eula.txt", ctrl());
+    run.press(cx, "ctrl-z");
+    assert!(run.there("whitelist.json"));
+}
+
+#[gpui_kit::test]
+fn what_ends_elsewhere_gives_no_notice_there(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.backend.hold_file_changes();
+    run.click(cx, "휴지통으로 보내기, whitelist.json");
+    run.click(cx, "모드 실험실, 꺼짐");
+    run.backend.release_file_changes();
+    cx.run_until_parked();
+    assert!(!run.offers(cx, "되돌리기"));
+    assert_eq!(run.recounts(), 1, "it counts where it was begun");
+    run.click(cx, "참나무 마을, 켜짐");
+    run.click_with(cx, "eula.txt", ctrl());
+    run.press(cx, "ctrl-z");
+    assert!(run.there("whitelist.json"));
+}
+
+// What Windows' own program is given
+
+#[gpui_kit::test]
+fn what_is_not_known_to_be_data_is_only_shown(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.backend.put_data(OAK, "thing.xyz", 100);
+    run.backend.put_data(OAK, "shot.png", 100);
+    run.later(cx, 2000);
+    run.click(cx, "thing.xyz");
+    assert_eq!(run.opened(), [Place::Show(at("thing.xyz"))]);
+    assert!(run.shows(cx, "XYZ 파일은 열지 않고 탐색기에서 보여줍니다"));
+    run.click(cx, "shot.png");
+    assert!(run.shows(
+        cx,
+        "shot.png 파일을 Windows에서 정해진 프로그램으로 열까요?"
+    ));
+    assert!(run.shows(cx, "PNG 파일"));
+}
+
+// Reading the folder
+
+#[gpui_kit::test]
+fn a_folder_is_read_once_at_a_time(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.backend.hold_file_lists();
+    run.later(cx, 2000);
+    let read = run.lists();
+    run.set_state(cx, RunState::Stopped);
+    run.click(cx, "휴지통으로 보내기, whitelist.json");
+    run.later(cx, 6000);
+    assert_eq!(run.lists(), read, "one is out already");
+    run.backend.release_file_lists();
+    cx.run_until_parked();
+    assert_eq!(run.lists(), read + 1, "and one more, for what changed");
+}
+
+#[gpui_kit::test]
+fn what_changes_out_of_sight_is_read_once_when_seen(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.backend.hold_file_changes();
+    run.click(cx, "휴지통으로 보내기, whitelist.json");
+    run.click(cx, "현황");
+    let read = run.lists();
+    run.set_state(cx, RunState::Stopped);
+    run.backend.release_file_changes();
+    cx.run_until_parked();
+    run.later(cx, 6000);
+    assert_eq!(run.lists(), read, "not behind another page");
+    run.click(cx, "파일");
+    assert_eq!(run.lists(), read + 1);
+
+    let window = run.open(cx);
+    cx.simulate_window_visibility_change(window, WindowVisibility::Hidden);
+    cx.run_until_parked();
+    let read = run.lists();
+    run.set_state(cx, running());
+    run.later(cx, 6000);
+    assert_eq!(run.lists(), read, "not while the window is not seen");
+    cx.simulate_window_visibility_change(window, WindowVisibility::Visible);
+    cx.run_until_parked();
+    assert_eq!(run.lists(), read + 1);
+}
+
+#[gpui_kit::test]
+fn a_search_that_fails_says_so(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.backend.fail_file_search(OAK);
+    run.click(cx, "이름으로 찾기");
+    run.type_text(cx, "paper");
+    run.later(cx, 500);
+    assert!(!run.shows(cx, "찾는 이름이 없습니다"));
+    assert!(run.shows(cx, "권한"), "{:?}", run.names(cx));
+}
+
+// What is seen of the focus
+
+fn marked(run: &Run, cx: &mut TestAppContext) -> bool {
+    run.step(cx, |window, _| window.try_find("list-mark").is_some())
+}
+
+#[gpui_kit::test]
+fn the_list_marks_the_focus_when_its_row_is_out_of_sight(cx: &mut TestAppContext) {
+    let run = files(cx);
+    for ix in 0..60 {
+        run.backend.put_file(OAK, &format!("note-{ix:02}.txt"), "");
+    }
+    run.later(cx, 2000);
+    run.click_with(cx, "config", ctrl());
+    run.press(cx, "down");
+    assert!(!marked(&run, cx), "the row shows it");
+    run.step(cx, |window, cx| {
+        let delta = ScrollDelta::Pixels(point(px(0.), px(-800.)));
+        window.scroll("file-list", delta, cx);
+    });
+    // A key that moves nothing.
+    run.press(cx, "x");
+    assert!(marked(&run, cx));
+}
+
+#[gpui_kit::test]
+fn row_actions_go_with_the_focus(cx: &mut TestAppContext) {
+    let run = files(cx);
+    let seen = |run: &Run, cx: &mut TestAppContext| {
+        run.step(cx, |window, _| window.find("actions:config").visible())
+    };
+    // To the list by the keyboard, and to its first row.
+    for _ in 0..30 {
+        run.press(cx, "tab");
+        let at_list = run.step(cx, |window, _| {
+            window.find_by_label("파일 목록").focused() == Some(true)
+        });
+        if at_list {
+            break;
+        }
+    }
+    run.press(cx, "down");
+    assert!(seen(&run, cx));
+    // On to the row's own buttons, which stay.
+    run.press(cx, "tab");
+    assert!(seen(&run, cx));
+    // And past them.
+    run.press(cx, "tab");
+    run.press(cx, "tab");
+    assert!(!seen(&run, cx));
+}
+
+#[gpui_kit::test]
+fn a_save_asked_for_during_a_failed_one_is_still_made(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.click(cx, "server.properties");
+    run.edit(cx, "#1\n");
+    run.backend.fail_file_writes(OAK, 1);
+    run.backend.hold_file_writes();
+    run.press(cx, "ctrl-s");
+    run.edit(cx, "#2\n");
+    run.press(cx, "ctrl-s");
+    run.backend.release_file_writes();
+    cx.run_until_parked();
+    assert_eq!(writes(&run), 2);
+    assert!(run.text_of("server.properties").starts_with("#2\n#1\n"));
+}
+
+#[gpui_kit::test]
+fn who_waits_to_leave_hears_why_the_save_failed(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.click(cx, "server.properties");
+    run.edit(cx, "#1\n");
+    run.backend.fail_file_writes(OAK, 1);
+    run.backend.hold_file_writes();
+    run.press(cx, "ctrl-s");
+    run.click(cx, "현황");
+    run.backend.release_file_writes();
+    cx.run_until_parked();
+    assert!(run.shows(cx, ASKS));
+    assert!(run.shows(cx, "파일을 읽거나 쓸 권한이 없습니다."));
+    run.answer(cx, "저장");
+    assert_eq!(run.page(cx), Page::Overview);
+    assert!(run.text_of("server.properties").starts_with("#1\n"));
 }

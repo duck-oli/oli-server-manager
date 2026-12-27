@@ -1,6 +1,6 @@
 //! Opening what is in a server's folder, with Explorer or the user's own
-//! program for that kind of file. Never something that would run, and nothing
-//! through a link.
+//! program for that kind of file. Such a program only gets what is known to hold
+//! data, and nothing is opened through a link.
 
 use std::{
     fs::{File, Metadata},
@@ -26,165 +26,98 @@ use windows_sys::Win32::{
     },
 };
 
-/// The kinds of file Windows, or what is commonly installed, starts as a
-/// program or lets change the PC when it is opened.
-const RUNS: &[&str] = &[
-    "ade",
-    "adp",
-    "app",
-    "appinstaller",
-    "application",
-    "appref-ms",
-    "appx",
-    "appxbundle",
-    "asp",
-    "bas",
-    "bat",
-    "bgi",
-    "cer",
-    "chm",
-    "cmd",
-    "cnt",
-    "com",
-    "cpl",
-    "crt",
-    "csh",
-    "der",
-    "diagcab",
-    "diagcfg",
-    "diagpkg",
-    "exe",
-    "fxp",
-    "gadget",
-    "grp",
-    "hlp",
-    "hpj",
-    "hta",
-    "htc",
-    "img",
-    "inf",
-    "ins",
-    "iso",
-    "isp",
-    "its",
-    "jar",
-    "jnlp",
-    "js",
-    "jse",
-    "ksh",
-    "library-ms",
-    "lnk",
-    "mad",
-    "maf",
-    "mag",
-    "mam",
-    "maq",
-    "mar",
-    "mas",
-    "mat",
-    "mau",
-    "mav",
-    "maw",
-    "mcf",
-    "mda",
-    "mdb",
-    "mde",
-    "mdt",
-    "mdw",
-    "mdz",
-    "msc",
-    "msh",
-    "msh1",
-    "msh1xml",
-    "msh2",
-    "msh2xml",
-    "mshxml",
-    "msi",
-    "msix",
-    "msixbundle",
-    "msp",
-    "mst",
-    "msu",
-    "ocx",
-    "ops",
-    "osd",
-    "pcd",
-    "pif",
-    "pl",
-    "plg",
-    "prf",
-    "prg",
-    "printerexport",
-    "ps1",
-    "ps1xml",
-    "ps2",
-    "ps2xml",
-    "psc1",
-    "psc2",
-    "psd1",
-    "psdm1",
-    "psm1",
-    "pssc",
-    "pst",
-    "py",
-    "pyc",
-    "pyo",
-    "pyw",
-    "pyz",
-    "pyzw",
-    "rb",
-    "reg",
-    "scf",
-    "scr",
-    "sct",
-    "search-ms",
-    "searchconnector-ms",
-    "settingcontent-ms",
-    "sh",
-    "shb",
-    "shs",
-    "theme",
-    "themepack",
-    "tmp",
-    "url",
-    "vb",
-    "vbe",
-    "vbp",
-    "vbs",
-    "vhd",
-    "vhdx",
-    "vsmacros",
-    "vsw",
-    "webpnp",
-    "website",
-    "ws",
-    "wsc",
-    "wsf",
-    "wsh",
-    "xbap",
-    "xll",
-    "xnk",
+/// The kinds of file that only hold data: what Windows' own program for them is
+/// given. Everything else is shown in Explorer, for what opening it does is not
+/// known.
+const DATA: &[&str] = &[
+    // Pictures. Not `svg`, which can hold a script.
+    "avif",
+    "bmp",
+    "gif",
+    "heic",
+    "ico",
+    "jpeg",
+    "jpg",
+    "png",
+    "tif",
+    "tiff",
+    "webp",
+    // Sound and video.
+    "aac",
+    "flac",
+    "m4a",
+    "mid",
+    "mp3",
+    "ogg",
+    "opus",
+    "wav",
+    "wma",
+    "avi",
+    "m4v",
+    "mkv",
+    "mov",
+    "mp4",
+    "webm",
+    "wmv",
+    // Archives that are no program themselves.
+    "7z",
+    "bz2",
+    "gz",
+    "rar",
+    "tar",
+    "tgz",
+    "xz",
+    "zip",
+    "zst",
+    // Documents that hold no macros.
+    "docx",
+    "odp",
+    "ods",
+    "odt",
+    "pdf",
+    "pptx",
+    "xlsx",
+    // Text, for what the editor does not take.
+    "cfg",
+    "conf",
+    "ini",
+    "json",
+    "log",
+    "md",
+    "properties",
+    "toml",
+    "txt",
+    "yaml",
+    "yml",
+    // What a Minecraft server keeps.
+    "dat",
+    "dat_old",
+    "db",
+    "litematic",
+    "mca",
+    "mcmeta",
+    "mcr",
+    "nbt",
+    "schem",
+    "schematic",
+    "sqlite",
 ];
 
-/// Whether opening a file of this name may run something. Such a file is only
-/// ever shown in Explorer.
-pub(crate) fn runs(name: &str) -> bool {
+/// Whether a file of this name only holds data. Any other is only ever shown
+/// in Explorer.
+pub(crate) fn holds_data(name: &str) -> bool {
     // Without an extension, or with one it does not take for one, Windows looks
     // for a program of the name, such as `start.exe` for `start`.
     let Some((stem, extension)) = name.rsplit_once('.') else {
-        return true;
+        return false;
     };
-    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-    if stem.is_empty() || extension.is_empty() || !extension.chars().all(plain) {
-        return true;
+    if stem.is_empty() || !DATA.contains(&extension.to_ascii_lowercase().as_str()) {
+        return false;
     }
-    if RUNS.contains(&extension.to_ascii_lowercase().as_str()) {
-        return true;
-    }
-    // And what this PC itself holds to be a risk.
+    // A second look: what this PC itself holds to be a risk.
     let extension = crate::win::wide(&format!(".{extension}"));
     // SAFETY: the string ends in a zero and outlives the call.
-    unsafe { AssocIsDangerous(extension.as_ptr()) != 0 }
+    unsafe { AssocIsDangerous(extension.as_ptr()) == 0 }
 }
 
 /// What of a server's folder is to be opened.
@@ -210,7 +143,7 @@ pub enum OpenError {
     Link,
     /// Not a report that is a text file.
     NotText,
-    /// A file that opening would run.
+    /// A file that opening might run.
     Runs,
     Failed,
 }
@@ -280,7 +213,7 @@ fn target(dir: &Path, place: &Place) -> Result<Held, OpenError> {
         Place::File(at) => {
             let path = inside(holding(dir, at)?)?.join(at.name());
             let file = plain_file(&path)?;
-            if runs(at.name()) {
+            if !holds_data(at.name()) {
                 return Err(OpenError::Runs);
             }
             (Target::Program(path), Some(file))
@@ -483,50 +416,68 @@ mod tests {
     }
 
     #[test]
-    fn what_windows_would_run_is_known_by_its_name() {
+    fn only_kinds_that_hold_data_go_to_windows() {
         for name in [
-            "a.exe",
-            "a.BAT",
-            "a.cmd",
-            "a.ps1",
-            "a.vbs",
-            "a.lnk",
-            "a.jar",
-            "a.com",
-            "a.scr",
-            "a.msi",
-            "a.js",
-            "a.wsf",
-            "a.hta",
-            "a.reg",
-            "a.url",
-            "a.pif",
-            "a.cpl",
-            "a.msc",
-            "a.py",
-            "a.application",
-            "a.appref-ms",
-            "a.settingcontent-ms",
-            "a.txt.exe",
-            // Without an extension Windows looks for a program of this name,
-            // and it takes one with a space for none.
-            "start",
-            "a.",
-            ".profile",
-            "a. txt",
-            "a.tx t",
+            "a.png",
+            "a.JPG",
+            "a.gif",
+            "a.webp",
+            "a.mp3",
+            "a.ogg",
+            "a.wav",
+            "a.mp4",
+            "a.mkv",
+            "a.pdf",
+            "a.zip",
+            "a.7z",
+            "a.gz",
+            "a.docx",
+            "a.xlsx",
+            "a.pptx",
+            "a.odt",
+            "latest.log",
+            "a.txt",
+            "config.yml",
+            "r.0.0.mca",
+            "level.dat",
+            "a.nbt",
+            "a.schem",
+            "a.litematic",
+            "a.db",
         ] {
-            assert!(runs(name), "{name}");
+            assert!(holds_data(name), "{name}");
         }
         for name in [
-            "a.txt",
-            "a.zip",
-            "a.PNG",
-            "level.dat",
-            "server.properties",
-            "r.0.0.mca",
+            // What runs.
+            "a.exe",
+            "a.BAT",
+            "a.jar",
+            "a.msi",
+            "a.ps1",
+            "a.lnk",
+            "a.py",
+            "a.txt.exe",
+            // What can carry something that runs.
+            "a.svg",
+            "a.html",
+            "a.docm",
+            "a.xlsm",
+            "a.doc",
+            "a.xls",
+            "a.apk",
+            "a.war",
+            "a.iso",
+            // What nothing is known of.
+            "a.xyz",
+            "a.mcpack",
+            "start",
+            "a.",
+            ".png",
+            "a. txt",
+            "a.tx t",
+            "a.png ",
         ] {
-            assert!(!runs(name), "{name}");
+            assert!(!holds_data(name), "{name}");
         }
     }
 

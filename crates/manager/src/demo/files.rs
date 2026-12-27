@@ -72,13 +72,28 @@ struct Tree {
     busy: HashMap<String, u32>,
     no_bin: HashSet<String>,
     stays_in_bin: HashSet<String>,
+    /// What cannot be copied in.
+    no_import: HashSet<String>,
+    search_fails: bool,
+    /// How many saves do not work, from the next on.
+    failing_writes: u32,
 }
 
 #[derive(Default)]
 pub(super) struct Trees {
     trees: HashMap<String, Tree>,
-    /// Holds the lists back until it says `false`.
-    held: Option<watch::Sender<bool>>,
+    /// Holds the answers of a kind back until it says `false`.
+    held: HashMap<Answers, watch::Sender<bool>>,
+}
+
+/// What answers can be held back.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Answers {
+    Lists,
+    Reads,
+    Writes,
+    /// Everything else that changes a folder.
+    Changes,
 }
 
 pub(super) type Shared = Arc<Mutex<Trees>>;
@@ -295,11 +310,27 @@ impl DemoFiles {
             self.state.borrow().state,
             RunState::Stopped | RunState::Crashed { .. }
         );
+        let answers = match call {
+            FileCall::List(_) => Some(Answers::Lists),
+            FileCall::Search(_) => None,
+            FileCall::Read(_) => Some(Answers::Reads),
+            FileCall::Write(_) => Some(Answers::Writes),
+            _ => Some(Answers::Changes),
+        };
         let mut trees = lock(&self.trees);
+        let held = answers
+            .and_then(|answers| trees.held.get(&answers))
+            .map(watch::Sender::subscribe);
         let tree = trees.trees.entry(self.id.clone()).or_default();
         tree.calls.push(call);
+        // Done as it is asked; only the answer waits.
         let done = work(tree, running);
-        Box::pin(std::future::ready(done))
+        Box::pin(async move {
+            if let Some(mut held) = held {
+                let _ = held.wait_for(|held| !*held).await;
+            }
+            done
+        })
     }
 }
 
@@ -309,23 +340,19 @@ fn paths(paths: &[RelPath]) -> Vec<String> {
 
 impl FilesApi for DemoFiles {
     fn list(&self, dir: RelPath) -> Fut<Result<Vec<FileEntry>>> {
-        let listed = self.with(FileCall::List(dir.as_str().into()), |tree, running| {
+        self.with(FileCall::List(dir.as_str().into()), |tree, running| {
             tree.list(dir.as_str(), running)
-        });
-        let held = lock(&self.trees)
-            .held
-            .as_ref()
-            .map(watch::Sender::subscribe);
-        Box::pin(async move {
-            if let Some(mut held) = held {
-                let _ = held.wait_for(|held| !*held).await;
-            }
-            listed.await
         })
     }
 
     fn search(&self, query: String, limit: usize) -> Fut<Result<Vec<(RelPath, FileEntry)>>> {
         self.with(FileCall::Search(query.clone()), |tree, running| {
+            if tree.search_fails {
+                return Err(Error::Io {
+                    path: PathBuf::new(),
+                    source: std::io::ErrorKind::PermissionDenied.into(),
+                });
+            }
             let query = query.to_lowercase();
             let mut found: Vec<(RelPath, FileEntry)> = tree
                 .items
@@ -462,6 +489,13 @@ impl FilesApi for DemoFiles {
             .collect();
         let call = FileCall::Import(names.clone(), into.as_str().into(), on_conflict);
         self.with(call, |tree, running| {
+            let refused = names.iter().any(|name| tree.no_import.contains(name));
+            if refused && on_conflict != OnConflict::Ask {
+                return Err(Error::Io {
+                    path: PathBuf::new(),
+                    source: std::io::ErrorKind::PermissionDenied.into(),
+                });
+            }
             let mut incoming = Vec::new();
             let mut conflicts = Vec::new();
             let mut taken = HashSet::new();
@@ -527,6 +561,13 @@ impl FilesApi for DemoFiles {
     fn write_text(&self, path: RelPath, original: TextFile, text: String) -> Fut<Result<TextFile>> {
         self.with(FileCall::Write(path.as_str().into()), |tree, running| {
             unlocked(guard(&tree.launch, running, path.as_str()), path.name())?;
+            if tree.failing_writes > 0 {
+                tree.failing_writes -= 1;
+                return Err(Error::Io {
+                    path: PathBuf::new(),
+                    source: std::io::ErrorKind::PermissionDenied.into(),
+                });
+            }
             let changed = || Error::ChangedOnDisk(PathBuf::from(path.name()));
             let item = tree.items.get_mut(path.as_str()).ok_or_else(changed)?;
             let Held::Text(now, encoding) = &mut item.kind else {
@@ -644,13 +685,64 @@ impl DemoBackend {
     /// Makes the lists of folders asked for from now on wait for
     /// [`DemoBackend::release_file_lists`].
     pub fn hold_file_lists(&self) {
-        lock(&self.trees).held = Some(watch::Sender::new(true));
+        self.hold(Answers::Lists);
     }
 
     pub fn release_file_lists(&self) {
-        if let Some(held) = lock(&self.trees).held.take() {
+        self.release(Answers::Lists);
+    }
+
+    /// The same for the texts of files that are read.
+    pub fn hold_file_reads(&self) {
+        self.hold(Answers::Reads);
+    }
+
+    pub fn release_file_reads(&self) {
+        self.release(Answers::Reads);
+    }
+
+    /// The same for saves. What is saved is in the file at once.
+    pub fn hold_file_writes(&self) {
+        self.hold(Answers::Writes);
+    }
+
+    pub fn release_file_writes(&self) {
+        self.release(Answers::Writes);
+    }
+
+    /// The same for every other change of a folder.
+    pub fn hold_file_changes(&self) {
+        self.hold(Answers::Changes);
+    }
+
+    pub fn release_file_changes(&self) {
+        self.release(Answers::Changes);
+    }
+
+    fn hold(&self, answers: Answers) {
+        let held = watch::Sender::new(true);
+        lock(&self.trees).held.insert(answers, held);
+    }
+
+    fn release(&self, answers: Answers) {
+        if let Some(held) = lock(&self.trees).held.remove(&answers) {
             held.send_replace(false);
         }
+    }
+
+    /// Copying this in does not work, once it is past the question about names.
+    pub fn refuse_import(&self, id: &str, name: &str) {
+        self.tree(id, |tree| tree.no_import.insert(name.to_string()));
+    }
+
+    /// The next `times` saves do not work.
+    pub fn fail_file_writes(&self, id: &str, times: u32) {
+        self.tree(id, |tree| tree.failing_writes = times);
+    }
+
+    /// Searching this folder does not work.
+    pub fn fail_file_search(&self, id: &str) {
+        self.tree(id, |tree| tree.search_fails = true);
     }
 
     /// The folder of the first server of the mockup.
