@@ -270,6 +270,7 @@ fn change(
     new: Value,
 ) -> Result<(Value, Vec<Edit>), &'static str> {
     const OTHER_KIND: &str = "a value of this kind cannot go here";
+    const INEXACT: &str = "a decimal cannot hold this whole number exactly";
     if matches!(node.shape, Shape::Fixed) {
         return Err("this value can only be changed as text");
     }
@@ -279,6 +280,8 @@ fn change(
     let new = match (&node.value, new) {
         (Value::List(_), new @ Value::List(_)) => new,
         (Value::List(_), _) | (_, Value::List(_) | Value::Complex) => return Err(OTHER_KIND),
+        (Value::Float(_), Value::Int(whole)) if rounds(&whole.to_string()) => return Err(INEXACT),
+        (Value::Float(_), Value::Float(written)) if rounds(&written) => return Err(INEXACT),
         (Value::Float(_), Value::Int(whole)) => Value::Float(format!("{whole}.0")),
         // Paper has words where it also takes numbers and switches, so a YAML
         // value may change its kind.
@@ -314,6 +317,34 @@ fn change(
         }
         _ => Err(OTHER_KIND),
     }
+}
+
+/// The digits of `text` before a point, if nothing but noughts follows one.
+pub fn unpointed(text: &str) -> Option<&str> {
+    match text.split_once('.') {
+        None => Some(text),
+        Some((number, rest)) => {
+            (!rest.is_empty() && rest.bytes().all(|byte| byte == b'0')).then_some(number)
+        }
+    }
+}
+
+/// Whether `text` says a whole number that a 64-bit float, which a decimal of a
+/// file is, would round.
+/// With an exponent it is a decimal by the writer's own choice, and not looked at.
+pub fn rounds(text: &str) -> bool {
+    let Some(number) = unpointed(text) else {
+        return false;
+    };
+    let digits = number.strip_prefix(['+', '-']).unwrap_or(number);
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let digits = digits.trim_start_matches('0');
+    !digits.is_empty()
+        && digits
+            .parse::<f64>()
+            .is_ok_and(|held| format!("{held:.0}") != digits)
 }
 
 /// A number with a fraction, written so that it is read as one.

@@ -182,6 +182,8 @@ impl SettingsPage {
         self.front = front;
         if !front {
             self.list.hide_secrets();
+            // The visit is over, and what it asked for is not wanted any more.
+            self.newest.clear();
         }
         if asked != self.run_asked {
             self.run_asked = asked;

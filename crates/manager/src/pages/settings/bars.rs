@@ -9,7 +9,7 @@ use mcsm_ui::{
     tokens::{StyledText as _, color, size, text},
 };
 
-use super::{SettingsPage, raw::AFTER_SAVE};
+use super::SettingsPage;
 use crate::shell::line;
 
 const NOT_READY: &str = "서버를 처음 켜면 나머지 설정이 나옵니다";
@@ -30,9 +30,7 @@ impl SettingsPage {
         };
         let text = self.raws.contains_key(&path);
         let shown = tab.file.format != Format::Raw && tab.document.is_some() && !tab.gone;
-        let missing = !text && !tab.missing.is_empty();
-        // No text is read while the server is being saved.
-        let held = !text && self.saving();
+        let why = (!text).then(|| self.no_text(tab)).flatten();
         let view = shown.then(|| {
             let label = if text {
                 "목록으로 보기"
@@ -42,12 +40,8 @@ impl SettingsPage {
             // One button for both ways, so that the focus stays on it.
             button("view-toggle", label, BtnStyle::Secondary)
                 .small()
-                .disabled(held || missing || !text && tab.changes().1)
-                .when_some(
-                    held.then_some(AFTER_SAVE)
-                        .or(missing.then_some("파일에 없는 항목을 먼저 복사하거나 버리세요")),
-                    |button, reason| button.reason(reason),
-                )
+                .disabled(why.is_some())
+                .when_some(why, |button, why| button.reason(why))
                 .on_click(cx.listener(move |page, _, window, cx| {
                     if text {
                         page.leave_raw(path.clone(), window, cx);

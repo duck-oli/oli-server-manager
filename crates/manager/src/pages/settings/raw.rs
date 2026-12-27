@@ -15,16 +15,20 @@ use mcsm_ui::{
     tokens::{StyledText as _, color, size, text},
 };
 
-use super::{SettingsPage, file::secret_name};
+use super::{
+    SettingsPage,
+    file::{FileTab, secret_name},
+};
 use crate::{
-    app::Page,
-    messages::{explain, kind_of},
+    messages::{explain, explain_edited_since, kind_of},
     shell::line,
 };
 
 const BOM: char = '\u{FEFF}';
-/// Why a text is not read while its server is being saved.
-pub(super) const AFTER_SAVE: &str = "저장이 끝나면 열 수 있습니다";
+const AFTER_SAVE: &str = "저장이 끝나면 열 수 있습니다";
+const GONE: &str = "파일이 없어졌습니다";
+const MISSING: &str = "파일에 없는 항목을 먼저 복사하거나 버리세요";
+const WRONG: &str = "값이 맞지 않는 항목을 먼저 고치거나 되돌리세요";
 const CHANGING: &str = "파일이 바뀌는 중이라 열지 못했습니다. 다시 눌러 주세요";
 const DOES_NOT_FIT: &str = "적은 값을 원문에 옮길 수 없어 열지 못했습니다. 항목을 확인해 주세요";
 
@@ -153,6 +157,21 @@ impl Raw {
 }
 
 impl SettingsPage {
+    /// Why the text of a tab cannot be opened now: what `open_raw` goes by, and
+    /// the buttons that lead to it.
+    pub(super) fn no_text(&self, tab: &FileTab) -> Option<&'static str> {
+        if tab.gone {
+            Some(GONE)
+        } else if self.saving() {
+            Some(AFTER_SAVE)
+        } else if !tab.missing.is_empty() {
+            // A text would have no place for its draft.
+            Some(MISSING)
+        } else {
+            tab.changes().1.then_some(WRONG)
+        }
+    }
+
     /// Reads a file to show it as text, with what the form changed in it.
     /// `focus` takes the keyboard into the text, for when what was pressed goes
     /// away with the form.
@@ -166,8 +185,12 @@ impl SettingsPage {
         let Some(tab) = self.tab(&path) else {
             return;
         };
-        // A text would have no place for the draft of an entry that is gone.
-        if self.raws.contains_key(&path) || tab.gone || !tab.missing.is_empty() || tab.changes().1 {
+        if self.raws.contains_key(&path) {
+            return;
+        }
+        if let Some(why) = self.no_text(tab) {
+            self.unread = Some((path, why.to_string()));
+            cx.notify();
             return;
         }
         self.ask(path, Wanted::Open { focus }, window, cx);
@@ -176,6 +199,8 @@ impl SettingsPage {
     /// Reads a file for its text, unless it is being written.
     fn ask(&mut self, path: String, to: Wanted, window: &mut Window, cx: &mut Context<Self>) {
         if self.saving() {
+            self.unread = Some((path, AFTER_SAVE.to_string()));
+            cx.notify();
             return;
         }
         let Some((server, tab)) = self.server.clone().zip(self.tab(&path)) else {
@@ -215,17 +240,18 @@ impl SettingsPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The user has gone elsewhere, or a newer reading is on its way.
+        // The user has gone elsewhere, or a newer reading is on its way. A
+        // visit that ended took its readings out of `newest`.
         if self.visit != asked.visit
             || self.server.as_ref() != Some(&asked.server)
             || self.newest.get(&asked.path) != Some(&asked.number)
-            || self.model.read(cx).page() != Page::Settings
+            || !self.front
             || !self.query(cx).is_empty()
         {
             return;
         }
         let path = asked.path;
-        let Some(tab) = self.tab(&path) else {
+        if self.tab(&path).is_none() {
             // The tab went with its file, not by the user's choice.
             if self.picked == asked.picked {
                 let said = format!("'{}' 파일이 없어졌습니다", asked.label);
@@ -233,9 +259,8 @@ impl SettingsPage {
                 cx.notify();
             }
             return;
-        };
-        // A tab of a file that is gone, or cannot be read, says so itself.
-        if self.open.as_ref() != Some(&path) || tab.gone || tab.unreadable.is_some() {
+        }
+        if self.open.as_ref() != Some(&path) {
             return;
         }
         // The text that was to be read over is closed.
@@ -272,6 +297,9 @@ impl SettingsPage {
             Wanted::Anew { editor, held } => {
                 // Typed in again meanwhile: that is not asked to go.
                 if editor.read(cx).value() != held {
+                    let notice = explain_edited_since();
+                    self.unread = Some((path, format!("{} {}", notice.what, notice.fix)));
+                    cx.notify();
                     return;
                 }
                 let Some(raw) = self.raws.get_mut(&path) else {

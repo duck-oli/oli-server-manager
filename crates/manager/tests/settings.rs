@@ -11,7 +11,7 @@ use std::{
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Entity, InputEvent as _, Modifiers, PathPromptOptions,
-    Pixels, Point, Role, TestAppContext, VisualTestContext, Window, px, size,
+    Pixels, Point, Role, TestAppContext, VisualTestContext, Window, WindowVisibility, px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
@@ -2826,6 +2826,133 @@ fn what_is_typed_while_a_reload_is_read_stays(cx: &mut TestAppContext) {
     release_read(&run, cx);
 
     assert_eq!(run.value(cx, "원문"), "# more\n# mine\na: 1\n");
+    assert!(run.shows(cx, "그사이 글이 바뀌어"), "{:?}", run.names(cx));
+}
+
+#[gpui_kit::test]
+fn a_reload_takes_a_file_that_was_broken_at_the_last_look(cx: &mut TestAppContext) {
+    let run = in_conflict(cx);
+    run.backend.put_file(OAK, GLOBAL, "a: [\n");
+    run.set_state(cx, OAK, running());
+    run.click(cx, "새로 불러오기");
+    assert!(run.shows(cx, "형식이 맞지 않습니다"), "{:?}", run.names(cx));
+    assert_eq!(run.value(cx, "원문"), "# mine\na: 1\n");
+
+    run.backend.put_file(OAK, GLOBAL, "a: 3\n");
+    run.click(cx, "새로 불러오기");
+    assert_eq!(run.value(cx, "원문"), "a: 3\n");
+    assert!(
+        !run.shows(cx, "형식이 맞지 않습니다"),
+        "{:?}",
+        run.names(cx)
+    );
+}
+
+#[gpui_kit::test]
+fn both_ways_to_the_text_are_off_for_the_same_reason(cx: &mut TestAppContext) {
+    let backend = stopped_demo();
+    let file = "n: 1\nm: 1\nb:\n  deep:\n    - x: 1\n";
+    backend.put_file(OAK, GLOBAL, file);
+    let run = launch(cx, backend);
+    run.click(cx, "설정");
+    run.click(cx, "Paper 전체");
+    let off = |run: &Run, cx: &mut TestAppContext, why: &str| {
+        for name in ["원문 보기", "deep 원문 보기"] {
+            assert!(run.disabled(cx, name), "{why}: {name}");
+            assert_eq!(run.description(cx, name), why, "{name}");
+        }
+    };
+
+    run.fill(cx, "n", "");
+    off(&run, cx, "값이 맞지 않는 항목을 먼저 고치거나 되돌리세요");
+    run.click(cx, "되돌리기");
+    assert!(!run.disabled(cx, "deep 원문 보기"));
+
+    run.fill(cx, "m", "2");
+    run.backend
+        .put_file(OAK, GLOBAL, "n: 1\nb:\n  deep:\n    - x: 1\n");
+    run.set_state(cx, OAK, running());
+    off(&run, cx, "파일에 없는 항목을 먼저 복사하거나 버리세요");
+}
+
+#[gpui_kit::test]
+fn a_file_of_text_only_opened_during_a_save_says_why_it_waits(cx: &mut TestAppContext) {
+    let backend = stopped_demo();
+    backend.change_config(OAK, |config| config.kind = ServerKind::Arclight);
+    backend.put_file(OAK, "arclight.conf", "a = 1\n");
+    let run = launch(cx, backend);
+    run.click(cx, "설정");
+    run.click(cx, "게임");
+    run.fill(cx, "최대 인원", "30");
+    run.backend.hold_config_saves();
+    run.click(cx, "저장");
+    run.click(cx, "Arclight");
+
+    assert!(!run.has(cx, "원문"));
+    assert!(run.shows(cx, AFTER_SAVE), "{:?}", run.names(cx));
+    run.backend.release_config_saves();
+    cx.run_until_parked();
+    assert!(run.has(cx, "원문"), "{:?}", run.names(cx));
+    assert!(!run.shows(cx, AFTER_SAVE), "{:?}", run.names(cx));
+}
+
+// The end of a visit ends its readings
+
+#[gpui_kit::test]
+fn a_text_asked_for_before_the_user_left_is_not_opened_after_the_return(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    run.click(cx, "게임");
+    hold_one_read(&run, cx, |cx| run.click(cx, "원문 보기"));
+    run.click(cx, "현황");
+    run.click(cx, "설정");
+    release_read(&run, cx);
+
+    assert!(!run.has(cx, "원문"));
+    assert!(!run.shows(cx, CHANGING), "{:?}", run.names(cx));
+    assert!(run.selected(cx, "게임"), "the same tab of the same server");
+}
+
+fn show(run: &Run, cx: &mut TestAppContext, visibility: WindowVisibility) {
+    let window = run.open(cx);
+    cx.simulate_window_visibility_change(window, visibility);
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_hidden_window_ends_the_visit(cx: &mut TestAppContext) {
+    // The answer comes while the window is hidden, or once it is shown again.
+    for while_hidden in [true, false] {
+        let run = settings(cx);
+        run.click(cx, "게임");
+        hold_one_read(&run, cx, |cx| run.click(cx, "원문 보기"));
+        show(&run, cx, WindowVisibility::Hidden);
+        if while_hidden {
+            release_read(&run, cx);
+        }
+        show(&run, cx, WindowVisibility::Visible);
+        if !while_hidden {
+            release_read(&run, cx);
+        }
+
+        assert!(!run.has(cx, "원문"), "{while_hidden}");
+        assert!(!run.shows(cx, CHANGING), "{:?}", run.names(cx));
+        run.close_window(cx);
+    }
+}
+
+#[gpui_kit::test]
+fn a_window_closed_to_the_tray_ends_the_visit(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    run.click(cx, "게임");
+    hold_one_read(&run, cx, |cx| run.click(cx, "원문 보기"));
+    run.close_window(cx);
+    assert!(run.window(cx).is_none(), "it is in the tray");
+    cx.update(|cx| run.model.update(cx, |model, cx| model.show_window(cx)));
+    cx.run_until_parked();
+    release_read(&run, cx);
+
+    assert!(!run.has(cx, "원문"));
+    assert!(!run.shows(cx, CHANGING), "{:?}", run.names(cx));
 }
 
 // What is gone can be looked for again
@@ -2999,6 +3126,29 @@ fn the_same_number_in_a_yaml_file(cx: &mut TestAppContext) {
     assert_eq!(run.value(cx, "rate"), TOO_EXACT);
     assert!(run.shows(cx, TOO_LARGE), "{:?}", run.names(cx));
     assert!(run.shows(cx, &count(1)), "{:?}", run.names(cx));
+}
+
+#[gpui_kit::test]
+fn a_rewrite_between_the_read_and_the_write_is_refused_not_rounded(cx: &mut TestAppContext) {
+    let backend = stopped_demo();
+    backend.put_file(OAK, GLOBAL, "rate: 1\n");
+    let run = launch(cx, backend);
+    run.click(cx, "설정");
+    run.click(cx, "Paper 전체");
+    run.fill(cx, "rate", TOO_EXACT);
+    // The save reads a whole number, and writes to what is a decimal by then.
+    hold_one_read(&run, cx, |cx| run.click(cx, "저장"));
+    run.backend.put_file(OAK, GLOBAL, "rate: 1.5\n");
+    release_read(&run, cx);
+
+    assert_eq!(run.text_of(OAK, GLOBAL), "rate: 1.5\n");
+    assert_eq!(run.value(cx, "rate"), TOO_EXACT);
+    assert!(run.shows(cx, TOO_LARGE), "{:?}", run.names(cx));
+    assert!(
+        run.shows(cx, "'Paper 전체' 탭을 저장하지 못했습니다"),
+        "{:?}",
+        run.names(cx)
+    );
 }
 
 #[gpui_kit::test]

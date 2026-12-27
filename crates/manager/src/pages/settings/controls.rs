@@ -17,7 +17,6 @@ use super::{
     SettingsPage,
     file::{DISTANCE, Row, Widget, on, shown},
     list::{part, row_id},
-    raw::AFTER_SAVE,
 };
 use crate::shell::line;
 
@@ -189,7 +188,7 @@ impl SettingsPage {
                 .into_any_element(),
             Widget::Complex => {
                 let path = path.to_string();
-                let saving = self.saving();
+                let why = self.tab(&path).and_then(|tab| self.no_text(tab));
                 div()
                     .flex()
                     .flex_col()
@@ -205,8 +204,8 @@ impl SettingsPage {
                         button(control_id, "원문 보기", BtnStyle::Secondary)
                             .small()
                             .name(format!("{name} 원문 보기"))
-                            .disabled(saving)
-                            .when(saving, |button| button.reason(AFTER_SAVE))
+                            .disabled(why.is_some())
+                            .when_some(why, |button, why| button.reason(why))
                             .track_focus(&main)
                             .on_click(cx.listener(move |page, _, window, cx| {
                                 page.open_tab(Some(path.clone()), window, cx);

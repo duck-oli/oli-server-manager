@@ -545,6 +545,32 @@ fn complex_values_are_shown_not_edited() {
 }
 
 #[test]
+fn a_decimal_takes_no_whole_number_it_would_round() {
+    for mut d in [yaml("a: 1.5\n"), toml("a = 1.5\n")] {
+        let before = d.text().to_string();
+        // One more than 2 to the 53rd, the first a 64-bit float cannot hold.
+        for value in [
+            Value::Int(9007199254740993),
+            Value::Int(-9007199254740993),
+            float("9007199254740993"),
+            float("9007199254740993.0"),
+            float("99999999999999999999"),
+        ] {
+            let refused = d.set(&p(["a"]), value.clone());
+            assert!(
+                matches!(refused, Err(Error::BadValue { .. })),
+                "{value:?} {refused:?}"
+            );
+            assert_eq!(d.text(), before, "{value:?}");
+        }
+        d.set(&p(["a"]), Value::Int(9007199254740992)).unwrap();
+        assert_eq!(find(&d, "a").value, float("9007199254740992.0"));
+        // With an exponent it is a decimal by the writer's own choice.
+        d.set(&p(["a"]), float("9007199254740993e0")).unwrap();
+    }
+}
+
+#[test]
 fn a_yaml_value_can_change_its_kind() {
     // Paper writes `default` where it also takes a number or a switch.
     let source = "a: default  # keep\nb: 'quoted'\nc: 5\nd: true\ne: 2.5\nf: {g: DISABLED, h: 1}\n";

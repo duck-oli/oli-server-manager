@@ -7,8 +7,9 @@ use std::{
 };
 
 use mcsm_core::config::{
-    Change, ConfigFile, Document, Entry, Format, Value,
+    Change, ConfigFile, Document, Entry, Format, Value, rounds,
     schema::{self, Field, FieldKind, Invalid},
+    unpointed,
 };
 
 use crate::messages::Notice;
@@ -234,33 +235,6 @@ fn kind_name(value: &Value) -> &'static str {
 
 const NOW_WHOLE: &str = "이 항목이 정수로 바뀌었습니다. 정수를 적으세요";
 const TOO_LARGE: &str = "이 항목에는 너무 큰 수입니다. 더 작은 수를 적으세요";
-
-/// The digits of `text` before a point, if nothing but noughts follows one.
-fn unpointed(text: &str) -> Option<&str> {
-    match text.split_once('.') {
-        None => Some(text),
-        Some((number, rest)) => {
-            (!rest.is_empty() && rest.bytes().all(|byte| byte == b'0')).then_some(number)
-        }
-    }
-}
-
-/// Whether `text` says a whole number that a 64-bit float, which a decimal of a
-/// file is, would round.
-fn rounds(text: &str) -> bool {
-    let Some(number) = unpointed(text) else {
-        return false;
-    };
-    let digits = number.strip_prefix(['+', '-']).unwrap_or(number);
-    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return false;
-    }
-    let digits = digits.trim_start_matches('0');
-    !digits.is_empty()
-        && digits
-            .parse::<f64>()
-            .is_ok_and(|held| format!("{held:.0}") != digits)
-}
 
 /// A number or a yes-or-no, if `text` reads as one.
 fn scalar(text: &str) -> Option<Value> {
