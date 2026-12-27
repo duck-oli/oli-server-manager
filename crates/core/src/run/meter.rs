@@ -21,7 +21,7 @@ use super::process::{Process, awake, processors};
 use super::slot::{Shared, Slot};
 use crate::metrics::{FolderSize, History, MarkKind, Overview, Space, Usage, cpu_share};
 use crate::net_agent::{Counted, NetAgent, NetState, NoNet, rate_since};
-use crate::ping::{Players, ping};
+use crate::ping::{self, Players};
 
 /// How many names are kept, whatever the log says.
 const MAX_NAMES: usize = 1000;
@@ -271,6 +271,12 @@ impl Meter {
         Some((settings.port, settings.address.map(|address| address.ip())))
     }
 
+    /// Whether the process answers a ping once it is ready, as far as is known.
+    pub(super) fn answers(&self) -> bool {
+        let state = self.lock();
+        state.run.as_ref().is_none_or(|run| run.settings.answers)
+    }
+
     /// The folder of the process and the `level-name` it was started with.
     pub(super) fn place(&self) -> Option<(PathBuf, String)> {
         let state = self.lock();
@@ -461,17 +467,13 @@ fn keep_looking(slot: &Arc<Slot>) {
         meter.has_room((shared.free_memory_mb)(), drive);
 
         if let Some((process, _, Some(address))) = &target {
-            let answer = ask(&mut runtime, reachable(*address));
+            let answer = ask(&mut runtime, *address);
             // One that has ended since did not give it, or is not there any more.
             if !process.has_ended() {
                 let answers = answer.is_some();
-                meter.answered(process, answer);
-                if answers {
-                    // It may have gone unnoticed that it is ready. Who listens there
-                    // need not be this process: some installations of Java start
-                    // another one, which is the real server.
-                    slot.ready(process);
-                }
+                meter.answered(process, answer.flatten());
+                // It may have gone unnoticed that it is ready.
+                slot.look_if_ready(process, *address, || answers);
             }
         }
         drop(target);
@@ -510,19 +512,16 @@ impl Look {
     }
 }
 
-/// Whether the server at `address` answers those who want to see who is there.
-pub(super) fn serves_players(runtime: &mut Option<Runtime>, address: SocketAddr) -> bool {
-    ask(runtime, reachable(address)).is_some()
-}
-
-/// Asks the server who is there, in this thread.
-fn ask(runtime: &mut Option<Runtime>, address: SocketAddr) -> Option<Players> {
+/// Asks the server that listens at `address` who is there, in this thread. `None` if
+/// it does not answer, and in it if the answer does not say who.
+pub(super) fn ask(runtime: &mut Option<Runtime>, address: SocketAddr) -> Option<Option<Players>> {
     if runtime.is_none() {
         let mut builder = tokio::runtime::Builder::new_current_thread();
         *runtime = builder.enable_all().build().ok();
     }
     // Why there is no answer does not matter, and it says nothing of the server.
-    runtime.as_ref()?.block_on(ping(address)).ok()
+    let answer = ping::answer(reachable(address));
+    runtime.as_ref()?.block_on(answer).ok()
 }
 
 /// Where someone on this PC reaches a server that listens at `address`.

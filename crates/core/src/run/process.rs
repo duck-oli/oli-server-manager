@@ -1,6 +1,7 @@
 //! Processes that are known by their number and their start time, and the record
 //! of the ones that belong to servers.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -11,12 +12,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, FILETIME, NO_ERROR, WAIT_OBJECT_0,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, FILETIME, INVALID_HANDLE_VALUE, NO_ERROR,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
     ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetExitCodeProcess, GetProcessTimes, INFINITE,
@@ -126,13 +131,40 @@ impl Process {
         self.wait(Some(Duration::ZERO))
     }
 
-    /// Whether this very process listens so that `address` reaches it.
+    /// Whether this process, or one it started, listens so that `address` reaches it.
+    /// Some installations of Java start another one, which is the real server.
     pub(super) fn listens_at(&self, address: SocketAddr) -> bool {
         listeners().iter().any(|(listener, pid)| {
-            *pid == self.pid
-                && listener.port() == address.port()
+            listener.port() == address.port()
                 && serves(listener.ip(), address.ip())
+                && (*pid == self.pid || self.is_above(*pid))
         })
+    }
+
+    /// Whether this process started the one with this number, itself or by way of
+    /// others that still run.
+    fn is_above(&self, pid: u32) -> bool {
+        let parents = parents();
+        let started = |pid| Process::open(pid, false).ok()??.started().ok();
+        let mut below = pid;
+        // No more steps than there are processes: numbers are given anew.
+        for _ in 0..parents.len() {
+            let Some(&parent) = parents.get(&below) else {
+                return false;
+            };
+            // One that is younger only has the number of the parent, which is gone.
+            let (Some(older), Some(younger)) = (started(parent), started(below)) else {
+                return false;
+            };
+            if older > younger {
+                return false;
+            }
+            if parent == self.pid {
+                return true;
+            }
+            below = parent;
+        }
+        false
     }
 
     /// The code it ended with.
@@ -183,6 +215,31 @@ fn serves(listener: IpAddr, wanted: IpAddr) -> bool {
     // Windows lists one that listens for both families, as Java does, for each of
     // them. So one that is listed as `::` only does not serve IPv4.
     listener == wanted || (listener.is_unspecified() && listener.is_ipv4() == wanted.is_ipv4())
+}
+
+/// The number of the process that started each, which may be gone.
+fn parents() -> HashMap<u32, u32> {
+    // SAFETY: takes no pointers.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        tracing::warn!("cannot see which process started which");
+        return HashMap::new();
+    }
+    // SAFETY: the handle is new and belongs to no one else.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut parents = HashMap::new();
+    // SAFETY: the snapshot is open, and `entry` says how large it is.
+    let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) } != 0;
+    while more {
+        parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) } != 0;
+    }
+    parents
 }
 
 /// Where something listens for TCP, with the process that does.
@@ -483,7 +540,10 @@ mod tests {
             .unwrap();
         let other = Process::open(child.id(), false).unwrap().unwrap();
         assert!(other.listens_at(address));
-        assert!(!process.listens_at(address));
+        // This program started that one, which did not start this one.
+        assert!(process.listens_at(address));
+        let own = TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(!other.listens_at(own.local_addr().unwrap()));
         drop(stdin);
         // To the end: it cannot finish if no one takes what it still prints.
         printed.for_each(drop);

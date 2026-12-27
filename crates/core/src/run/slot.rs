@@ -26,7 +26,7 @@ use super::commands::{Commands, Refused, StopCommand};
 use super::console::Console;
 use super::counter::Counter;
 use super::log::{LogEvent, event_of};
-use super::meter::{Meter, look_after, serves_players};
+use super::meter::{Meter, ask, look_after};
 use super::preflight::AtStart;
 use super::process::{Process, Record, Records, time, warn};
 use super::{FreeDisk, Options, RunSnapshot, RunState, Step};
@@ -381,6 +381,29 @@ impl Slot {
         }
     }
 
+    /// Looks whether a server that did not say that it is ready is. The process, or one
+    /// it started, has to listen at `address`: another program there can be a server
+    /// too. That comes before a world is loaded or made, which can take minutes, and
+    /// only after it do servers answer. Those that never do are ready once they listen.
+    ///
+    /// Gives whether it listens, as far as that was looked at.
+    pub(super) fn look_if_ready(
+        &self,
+        process: &Arc<Process>,
+        address: SocketAddr,
+        answers: impl FnOnce() -> bool,
+    ) -> bool {
+        let is_starting = self.is_starting(&self.lock(), process);
+        // Asking Windows takes a while, which is not for the lock.
+        if !is_starting || !process.listens_at(address) {
+            return false;
+        }
+        if !self.meter.answers() || answers() {
+            self.ready(process);
+        }
+        true
+    }
+
     fn is_starting(&self, phase: &Phase, process: &Arc<Process>) -> bool {
         matches!(self.state.borrow().state, RunState::Starting { .. }) && is_of(phase, process)
     }
@@ -416,9 +439,6 @@ impl Slot {
     /// Does what depends on time until the process has ended: looks at the port
     /// while the server is starting, says when stopping takes too long, and records
     /// the process if that did not work at first.
-    ///
-    /// A server listens before it loads or makes its world, which can take minutes.
-    /// Only once that is done does it answer, and can someone join.
     fn keep_time(&self, process: &Arc<Process>, address: Option<SocketAddr>) {
         let mut next_look = Instant::now();
         let mut next_write = Instant::now() + RECORD_POLL;
@@ -451,10 +471,8 @@ impl Slot {
                 (RunState::Starting { .. }, _, Some(address)) => {
                     if now >= next_look {
                         drop(phase);
-                        let listens = process.listens_at(address);
-                        if listens && serves_players(&mut runtime, address) {
-                            self.ready(process);
-                        }
+                        let answers = || ask(&mut runtime, address).is_some();
+                        let listens = self.look_if_ready(process, address, answers);
                         next_look = Instant::now() + if listens { ANSWER_POLL } else { PORT_POLL };
                         phase = self.lock();
                         continue;

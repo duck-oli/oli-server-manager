@@ -712,6 +712,18 @@ pub fn log4j_fix(kind: ServerKind, game: &str) -> Option<Log4jFix> {
     }
 }
 
+/// Whether a server of this version answers the ping of today, which came with the
+/// trial `13w41a` of 1.7. One whose version says nothing is taken for a newer one.
+pub(crate) fn pings(game: &str) -> bool {
+    if let Some((year, rest)) = game.split_once('w')
+        && let (Ok(year), Some(Ok(week))) =
+            (year.parse::<u32>(), rest.get(..2).map(str::parse::<u32>))
+    {
+        return (year, week) >= (13, 41);
+    }
+    log4j_era(game).is_none_or(|era| era >= (1, 7, 0))
+}
+
 /// The release a version is, or was a trial of, as three numbers.
 fn log4j_era(game: &str) -> Option<(u32, u32, u32)> {
     // Weekly trials such as `21w40a` name no release. The weeks at which one

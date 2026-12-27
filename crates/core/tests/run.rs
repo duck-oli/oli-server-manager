@@ -579,6 +579,54 @@ async fn an_answering_port_means_running() {
     assert!(!texts(&lines).iter().any(|text| text.contains("Done")));
 }
 
+/// Arclight leaves the description out, and others the players.
+#[tokio::test]
+async fn an_answer_that_lacks_something_means_running() {
+    let world = World::new().await;
+    for (id, answer) in [
+        ("a", r#"{"version":{"name":"x","protocol":775}}"#),
+        ("b", r#"{"description":"x"}"#),
+    ] {
+        let port = free_port();
+        let args = format!("--silent --port {port} --answer-when loaded");
+        let dir = world.add_with(id, &args, port);
+        std::fs::write(dir.join("loaded"), answer).unwrap();
+        world.run(id).await;
+        assert!(listed(&world, id).settings_ready);
+    }
+}
+
+/// Such servers cannot be asked, so that they listen has to do.
+#[tokio::test]
+async fn a_port_means_running_where_there_is_no_answer() {
+    let world = World::new().await;
+    let port = free_port();
+    let dir = world.add_with("off", &format!("--silent --port {port}"), port);
+    let settings = dir.join("server.properties");
+    let text = std::fs::read_to_string(&settings).unwrap();
+    std::fs::write(&settings, text + "enable-status=false\n").unwrap();
+    world.run("off").await;
+
+    let port = free_port();
+    let mut old = config("old", &format!("--silent --port {port}"));
+    old.game = "1.6.4".to_string();
+    world.add_config(&old, port);
+    world.run("old").await;
+}
+
+/// Some installations of Java start another one, which is the real server.
+#[tokio::test]
+async fn the_answer_of_a_process_it_started_means_running() {
+    let world = World::new().await;
+    let port = free_port();
+    let args = format!("--wrap --silent --port {port} --answer-when loaded");
+    let dir = world.add_with("a", &args, port);
+    std::fs::write(dir.join("loaded"), "").unwrap();
+    world.run("a").await;
+    world.supervisor.stop("a").await.unwrap();
+    assert_eq!(world.now("a"), RunState::Stopped);
+}
+
 #[tokio::test]
 async fn the_port_of_another_program_does_not_mean_running() {
     let world = World::new().await;
@@ -2364,25 +2412,21 @@ impl Drop for Answering {
     }
 }
 
+/// Another program took the port while the server was starting, and is a Minecraft
+/// server itself.
 #[tokio::test]
-async fn an_answer_means_running_when_nothing_else_does() {
+async fn the_answer_of_another_program_does_not_mean_running() {
     let world = World::with(quick()).await;
     let port = free_port();
     world.add_with("a", "--silent", port);
     world.start("a").await.unwrap();
-    // Not the server's own process, so the port alone does not tell.
     let _answering = Answering::at(port);
-    world
-        .until("a", |state| matches!(state, RunState::Running { .. }))
-        .await;
-    assert!(listed(&world, "a").settings_ready);
-    let seen = world.seen("a", |now| now.players.online == 4).await;
-    assert_eq!(seen.players.max, 20);
-    assert_eq!(seen.players.names, ["z"]);
-
-    world.supervisor.stop("a").await.unwrap();
-    let players = world.supervisor.overview("a").borrow().players.clone();
-    assert_eq!(players, Default::default());
+    // It has answered, more than once.
+    world.seen("a", |now| now.players.online == 4).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let state = world.now("a");
+    assert!(matches!(state, RunState::Starting { .. }), "{state:?}");
+    assert!(!listed(&world, "a").settings_ready);
 }
 
 #[tokio::test]

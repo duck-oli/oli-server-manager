@@ -88,8 +88,14 @@ fn is_ready(message: &str) -> bool {
 /// line that has no level, such as one of a stack trace.
 ///
 /// The tags are `[time] [thread/LEVEL]:` or `[time LEVEL]:`. Forge adds the
-/// logger as a third one, Fabric as `(logger)` and without the colon.
+/// logger as a third one, Fabric as `(logger)` and without the colon. Before 1.7 a
+/// line begins with `date time [LEVEL]`, CraftBukkit's without the date.
 pub(super) fn parse(line: &str) -> Option<(Level, &str)> {
+    if let Some(rest) = after_time(line) {
+        // One tag only: what follows may be what a player wrote.
+        let (tag, message) = rest.strip_prefix('[')?.split_once("] ")?;
+        return Some((tag_level(tag)?, message));
+    }
     let mut level = None;
     let mut rest = line;
     while let Some((tag, after)) = rest
@@ -111,6 +117,22 @@ pub(super) fn parse(line: &str) -> Option<(Level, &str)> {
         rest = after;
     }
     Some((level, rest.strip_prefix(':').unwrap_or(rest).trim_start()))
+}
+
+/// What follows `2013-09-20 21:51:03 ` or `21:51:03 ` at the start of a line.
+fn after_time(line: &str) -> Option<&str> {
+    let is = |word: &str, form: &str| {
+        word.len() == form.len()
+            && word.bytes().zip(form.bytes()).all(|(is, form)| match form {
+                b'0' => is.is_ascii_digit(),
+                _ => is == form,
+            })
+    };
+    let (mut word, mut rest) = line.split_once(' ')?;
+    if is(word, "0000-00-00") {
+        (word, rest) = rest.split_once(' ')?;
+    }
+    is(word, "00:00:00").then_some(rest)
 }
 
 fn tag_level(tag: &str) -> Option<Level> {
@@ -139,6 +161,9 @@ mod tests {
             r#"[26Dec2026 12:00:00.123] [Server thread/INFO] [net.minecraft.server.dedicated.DedicatedServer/]: Done (3.123s)! For help, type "help""#,
             // Fabric and Quilt
             r#"[12:00:00] [Server thread/INFO] (Minecraft) Done (3.123s)! For help, type "help""#,
+            // Vanilla before 1.7, and CraftBukkit of that time
+            r#"2013-09-20 21:51:03 [INFO] Done (3.123s)! For help, type "help" or "?""#,
+            r#"21:51:03 [INFO] Done (3.123s)! For help, type "help" or "?""#,
             // Another language of the PC
             r#"[12:00:00] [Server thread/INFO]: Done (3,123s)! For help, type "help""#,
         ] {
@@ -155,6 +180,10 @@ mod tests {
             r#"[12:00:00] [Server thread/INFO]: * a Done (1s)! For help, type "help""#,
             r#"[12:00:00 INFO]: <a> [12:00:00 INFO]: Done (1s)! For help, type "help""#,
             r#"[12:00:00] [Server thread/INFO] (Minecraft) [Not Secure] <a> Done (1s)! For help, type "help""#,
+            r#"2013-09-20 21:51:03 [INFO] <a> Done (1s)! For help, type "help""#,
+            r#"2013-09-20 21:51:03 [INFO] [a] Done (1s)! For help, type "help""#,
+            r#"2013-09-20 21:51:03 [WARNING] Done (1s)! For help, type "help""#,
+            r#"a 21:51:03 [INFO] Done (1s)! For help, type "help""#,
             r#"Done (1s)! For help, type "help""#,
             r#"[a] Done (1s)! For help, type "help""#,
             r#"[12:00:00] [Server thread/INFO]: Done (a b)! For help (1s)! For help, type "help""#,

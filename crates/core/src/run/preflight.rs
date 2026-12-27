@@ -12,7 +12,7 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 
 use super::args::{SOURCE, arg_files, split_args};
 use crate::config::{Properties, level_name, load};
-use crate::install::{Log4jFix, inside, launch_files, log4j_fix};
+use crate::install::{Log4jFix, inside, launch_files, log4j_fix, pings};
 use crate::model::{JavaChoice, LaunchSpec, Server};
 use crate::{Error, Result};
 
@@ -68,6 +68,8 @@ pub(super) struct AtStart {
     pub(super) address: Option<SocketAddr>,
     /// The port it was told to listen at. With 0 Windows picks one.
     pub(super) port: u16,
+    /// Whether it answers who wants to know how it stands, once it is ready.
+    pub(super) answers: bool,
     /// Its `level-name`, as it is written there.
     pub(super) world: String,
     pub(super) max_players: u32,
@@ -160,12 +162,20 @@ pub(super) fn inspect(server: &Server) -> Result<Inspected> {
         settings: AtStart {
             address: address(&settings),
             port: port(&settings),
+            answers: answers(&config.game, &settings),
             world: level_name(&settings).to_string(),
             max_players: max_players
                 .and_then(|max| max.parse().ok())
                 .unwrap_or(DEFAULT_MAX_PLAYERS),
         },
     })
+}
+
+/// Whether a server of this version, with these settings, answers a ping.
+fn answers(game: &str, settings: &Properties) -> bool {
+    // Minecraft takes all but `true` for no.
+    let off = |value: &str| !value.eq_ignore_ascii_case("true");
+    pings(game) && !settings.get("enable-status").is_some_and(off)
 }
 
 /// Where the server in `dir` is told to listen when it is started next: the port,
@@ -279,6 +289,19 @@ mod tests {
         let scoped = of("server-port=1\nserver-ip=fe80\\:\\:1%1").map(|at| at.ip());
         assert_eq!(scoped, Some("fe80::1".parse().unwrap()));
         assert_eq!(of("server-port=0"), None);
+    }
+
+    #[test]
+    fn which_servers_answer() {
+        let with = |game: &str, text: &str| answers(game, &Properties::parse(text.as_bytes()));
+        for game in ["1.7", "1.7.10", "13w41a", "14w02a", "26.4.1", "", "mine"] {
+            assert!(with(game, ""), "{game}");
+            assert!(with(game, "enable-status=TRUE"), "{game}");
+            assert!(!with(game, "enable-status=false"), "{game}");
+        }
+        for game in ["1.2.5", "1.6.4", "13w40b", "12w30a"] {
+            assert!(!with(game, ""), "{game}");
+        }
     }
 
     #[test]
