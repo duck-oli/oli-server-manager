@@ -1106,6 +1106,36 @@ async fn what_is_put_aside_without_a_record_keeps_the_server_off() {
 }
 
 #[tokio::test]
+async fn a_world_put_there_by_hand_is_not_taken_for_the_one_that_came() {
+    let world = World::new();
+    let (dir, _, _) = broken_off(&world, "world").await;
+    // Where the world of the backup was moved to, the user has put another since.
+    let elsewhere = world.dir.path().join("elsewhere");
+    fs::rename(dir.join("world"), &elsewhere).unwrap();
+    write(&dir, "world/level.dat", b"theirs");
+    let left = all_in(&dir);
+
+    // It is neither moved out of the way nor deleted with what was unpacked.
+    let backups = world.backups();
+    for _ in 0..2 {
+        assert_unfinished(&backups.recover());
+        assert_same(&all_in(&dir), &left);
+    }
+
+    // The way out by hand: the folder of the app is moved away.
+    let kept = world.dir.path().join("kept");
+    fs::rename(dir.join(SCRATCH), &kept).unwrap();
+    assert_unfinished(&backups.recover());
+    assert!(!world.place.record("a").exists());
+    assert!(backups.recover().is_empty());
+    assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"theirs");
+    assert_eq!(
+        fs::read(kept.join("old/world/level.dat")).unwrap(),
+        b"played on"
+    );
+}
+
+#[tokio::test]
 async fn the_folders_on_the_way_stay_what_they_are_while_a_world_is_moved() {
     let world = World::new();
     let (dir, backup, before) = broken_off(&world, "worlds/main").await;

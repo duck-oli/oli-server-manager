@@ -34,7 +34,8 @@ use super::{Auto, Cause, Contents, Entry, EntryKind};
 use crate::catalog::Catalog;
 use crate::config::{level_name, load, world_path};
 use crate::files::handles::{
-    erase, failed, hold, is_link, locate, long_name, move_new, open_plain, stamp_of,
+    Identity, erase, failed, hold, identity, is_link, keeps_id_on_rename, locate, long_name,
+    move_new, open_plain, stamp_of,
 };
 use crate::files::{RESTORE_DIR, runs_elsewhere};
 use crate::http::long_path;
@@ -134,6 +135,10 @@ struct Unit {
     /// Where what takes its place is in `new`, spelled as the backup has it. It
     /// gets the last of these names.
     comes: Option<String>,
+    /// Which file or folder that is, as moving it leaves it: only that very one
+    /// is moved out of the way again.
+    #[serde(default)]
+    came: Option<Identity>,
 }
 
 /// A file that is not exchanged but written anew: the `server.json` when the whole
@@ -1177,6 +1182,7 @@ fn plan(
             at: place.at,
             was_there: place.is_there,
             comes: comes.is_there.then_some(comes.at),
+            came: None,
         };
         exchanged(root, new, unit, &stays, &mut units)?;
     }
@@ -1191,7 +1197,28 @@ fn plan(
             name: last(&unit.at).to_string(),
         });
     }
+    for unit in &mut units {
+        let comes = unit.comes.as_ref().map(|comes| path_of(new, comes));
+        unit.came = comes.map(|comes| thing_at(&comes)).transpose()?;
+    }
     Ok(units)
+}
+
+/// Which file or folder is at `path`, as moving it within its drive leaves it.
+fn thing_at(path: &Path) -> Result<Identity> {
+    let (volume, number, made) = identity(path)?;
+    // FAT gives what is moved another number.
+    let number = if keeps_id_on_rename(path) { number } else { 0 };
+    Ok((volume, number, made))
+}
+
+/// Whether what is in the place of `unit` is the very thing that came there.
+fn is_what_came(root: &Path, unit: &Unit) -> Result<bool> {
+    let Some(comes) = &unit.comes else {
+        return Ok(false);
+    };
+    let came = path_of(root, &unit.at).with_file_name(last(comes));
+    Ok(unit.came == Some(thing_at(&came)?))
 }
 
 /// Adds `unit` to `units` if nothing in it has to stay. Otherwise it stays itself,
@@ -1232,6 +1259,7 @@ fn exchanged(
             at: format!("{}/{name}", unit.at),
             was_there: true,
             comes: comes.filter(|comes| comes.is_there).map(|comes| comes.at),
+            came: None,
         });
     }
     if let Some(comes) = &unit.comes {
@@ -1247,6 +1275,7 @@ fn exchanged(
                     at: there.at,
                     was_there: false,
                     comes: Some(format!("{comes}/{name}")),
+                    came: None,
                 });
             }
         }
@@ -1360,12 +1389,15 @@ fn exchange(this: &Backups, root: &Path, record: &Record, held: &Held) -> Result
 /// What was there is either put aside, or in its place with what was to come
 /// still where it was unpacked. If it is neither, which no step of this leaves,
 /// nobody knows what the folder holds: nothing is moved then, and it is
-/// [`Error::RestoreUnfinished`]. So is nothing through a link on the way.
+/// [`Error::RestoreUnfinished`]. So is nothing through a link on the way. And so
+/// it is if something else is where what came was moved to: that is someone's
+/// own, and is neither moved out of the way nor deleted.
 fn take_back(this: &Backups, root: &Path, record: &Record, id: &str) -> Result<()> {
     let limit = this.options.held_limit;
     let scratch = root.join(RESTORE_DIR);
     let (old, new) = (scratch.join(OLD), scratch.join(NEW));
     let _held = hold_scratch(&scratch, record)?;
+    let unfinished = || Error::RestoreUnfinished(id.to_string());
     for unit in &record.units {
         let is_aside = spot(&old, &unit.at)?.is_there;
         let in_place = spot(root, &unit.at)?.is_there;
@@ -1374,7 +1406,13 @@ fn take_back(this: &Backups, root: &Path, record: &Record, id: &str) -> Result<(
             None => true,
         };
         if unit.was_there && !is_aside && !(in_place && unpacked) {
-            return Err(Error::RestoreUnfinished(id.to_string()));
+            return Err(unfinished());
+        }
+        // In the place of what is aside, and of what came where nothing was, only
+        // that which came is expected.
+        let came = unit.comes.is_some() && !unpacked;
+        if in_place && (is_aside || came) && !(came && is_what_came(root, unit)?) {
+            return Err(unfinished());
         }
     }
     for file in record.files.iter().rev() {
@@ -1401,6 +1439,9 @@ fn take_back(this: &Backups, root: &Path, record: &Record, id: &str) -> Result<(
             let back = path_of(&new, comes);
             if is_there(&came)? && !is_there(&back)? {
                 let _way = (way(root, &unit.at)?, way(&new, comes)?);
+                if !is_what_came(root, unit)? {
+                    return Err(unfinished());
+                }
                 (this.options.on_step)(Step::Moving);
                 moved(&came, &back, limit)?;
                 reached(Moment::MovedBack);
@@ -1555,6 +1596,7 @@ mod tests {
                 at: at.to_string(),
                 was_there: true,
                 comes: None,
+                came: None,
             }],
             files: vec![Rewritten {
                 name: PROPERTIES_FILE.to_string(),
