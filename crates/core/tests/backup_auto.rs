@@ -322,10 +322,10 @@ fn pieces_stay_while_a_list_cannot_be_read() {
 
     let list = list_file(&home, &first);
     let whole = fs::read(&list).unwrap();
-    for (broken, at) in [(b'x', whole.len() / 2), (b' ', 0), (b'0', 12)] {
+    // In the list, before all of it, and in its hash.
+    for at in [whole.len() / 2, 0, 12] {
         let mut bytes = whole.clone();
-        assert_ne!(bytes[at], broken);
-        bytes[at] = broken;
+        bytes[at] ^= 1;
         fs::write(&list, bytes).unwrap();
         assert!(matches!(
             home.auto_contents(&first),
