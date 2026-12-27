@@ -2,7 +2,10 @@
 //! Bin. Also for a server whose `server.json` cannot be read, on the card the
 //! shell shows for it.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use gpui_kit::{
     App, Context, Div, Entity, IntoElement, ParentElement as _, Styled as _, Window, div,
@@ -20,7 +23,7 @@ use crate::{
     backend::BrokenWhy,
     messages::{Notice, explain, explain_broken, kind_of},
     open::Place,
-    pages::object,
+    pages::{Left, object},
     shell::line,
 };
 
@@ -90,9 +93,11 @@ fn forget(model: &Entity<AppModel>, id: String, anew: Option<PathBuf>, cx: &mut 
         return;
     }
     let done = read.backend().forget(&id);
+    model.update(cx, |model, cx| model.set_removing(&id, true, cx));
     let model = model.clone();
     cx.spawn(async move |cx| {
         let done = done.await;
+        model.update(cx, |model, cx| model.set_removing(&id, false, cx));
         cx.update(|cx| match done {
             Ok(()) => {
                 gone(&model, &id, cx);
@@ -115,18 +120,31 @@ fn forget(model: &Entity<AppModel>, id: String, anew: Option<PathBuf>, cx: &mut 
     .detach();
 }
 
+/// Has the page in front ask about what is not saved, before something else is done.
+pub type AskFirst = Rc<dyn Fn(Left, &mut Window, &mut App)>;
+
 /// What the card of a server that cannot be read offers.
 pub fn broken_buttons(
     model: &Entity<AppModel>,
     id: &str,
     name: &str,
     said: &Notice,
+    ask_first: &AskFirst,
     cx: &App,
 ) -> impl IntoElement + use<> {
     let other = *said == explain_broken(BrokenWhy::OtherServer);
     let (anew, listed) = (model.clone(), id.to_string());
     let why = held(model.read(cx), id);
     let (open, of) = (model.clone(), id.to_string());
+    let (ask_before_forget, ask_before_anew) = (ask_first.clone(), ask_first.clone());
+    // Once the dialog that asked is gone.
+    fn once(then: impl FnOnce(&mut Window, &mut App) + 'static) -> Left {
+        Box::new(move |go, window, cx| {
+            if go {
+                window.defer(cx, then);
+            }
+        })
+    }
     let (forgot, id, name) = (model.clone(), id.to_string(), name.to_string());
     div()
         .flex()
@@ -150,7 +168,11 @@ pub fn broken_buttons(
                     let Some(dir) = dir.map(|item| item.dir.clone()) else {
                         return;
                     };
-                    ask_forget(forgot.clone(), id.clone(), &name, &dir, window, cx);
+                    let (model, id, name) = (forgot.clone(), id.clone(), name.clone());
+                    let then = move |window: &mut Window, cx: &mut App| {
+                        ask_forget(model, id, &name, &dir, window, cx);
+                    };
+                    ask_before_forget(once(then), window, cx);
                 }),
         )
         // Nothing is lost by it: the folder of the listed server is elsewhere.
@@ -163,11 +185,13 @@ pub fn broken_buttons(
                 )
                 .disabled(why.is_some())
                 .when_some(why, |button, why| button.reason(why))
-                .on_click(move |_, _, cx| {
+                .on_click(move |_, window, cx| {
                     let read = anew.read(cx);
                     let item = read.servers().iter().find(|item| item.id == listed);
                     let dir = item.map(|item| item.dir.clone());
-                    forget(&anew, listed.clone(), dir, cx);
+                    let (model, id) = (anew.clone(), listed.clone());
+                    let then = move |_: &mut Window, cx: &mut App| forget(&model, id, dir, cx);
+                    ask_before_anew(once(then), window, cx);
                 }),
             )
         })
@@ -180,7 +204,26 @@ impl SettingsPage {
         (Some(&item.id) == self.server.as_ref()).then(|| item.dir.clone())
     }
 
+    /// What is not saved is asked about first: it would go with the server.
     fn ask_remove(&mut self, trash: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (page, of) = (cx.entity().downgrade(), self.server.clone());
+        let left: Left = Box::new(move |go, window, cx| {
+            if !go {
+                return;
+            }
+            // Once the dialog that asked is gone, which may hold the page.
+            window.defer(cx, move |window, cx| {
+                let _ = page.update(cx, |page, cx| {
+                    if page.server == of {
+                        page.confirm_remove(trash, window, cx);
+                    }
+                });
+            });
+        });
+        self.ask_to_leave(left, window, cx);
+    }
+
+    fn confirm_remove(&mut self, trash: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some((id, dir)) = self.server.clone().zip(self.folder(cx)) else {
             return;
         };
@@ -198,8 +241,8 @@ impl SettingsPage {
             .action(
                 "휴지통으로 보내기",
                 BtnStyle::Danger,
-                move |window, cx| {
-                    let _ = page.update(cx, |page, cx| page.trash(id.clone(), window, cx));
+                move |_, cx| {
+                    let _ = page.update(cx, |page, cx| page.trash(id.clone(), cx));
                     true
                 },
             )
@@ -208,7 +251,7 @@ impl SettingsPage {
 
     /// Moves the folder of `id` to the Recycle Bin. The core reads the server
     /// first, and leaves a folder it cannot read as this one.
-    fn trash(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn trash(&mut self, id: String, cx: &mut Context<Self>) {
         let model = self.model.read(cx);
         // It can have been started since the question came up.
         if held(model, &id).is_some() {
@@ -216,8 +259,12 @@ impl SettingsPage {
         }
         let done = model.backend().trash(&id);
         self.removal = None;
-        cx.spawn_in(window, async move |page, cx| {
+        let model = self.model.clone();
+        model.update(cx, |model, cx| model.set_removing(&id, true, cx));
+        cx.spawn(async move |page, cx| {
             let done = done.await;
+            // Also when the window was closed meanwhile.
+            model.update(cx, |model, cx| model.set_removing(&id, false, cx));
             let _ = page.update(cx, |page, cx| match done {
                 Ok(()) => gone(&page.model, &id, cx),
                 Err(error) if unread(&error) => page.not_trashed(&id, &error, cx),

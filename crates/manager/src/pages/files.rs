@@ -194,9 +194,9 @@ impl FilesPage {
     /// in its place, such as the card of a server that cannot be read.
     fn in_place(&self, cx: &App) -> bool {
         let model = self.model.read(cx);
-        let readable = model
-            .selected()
-            .is_some_and(|item| item.view().is_some() && item.unread().is_none());
+        let readable = model.selected().is_some_and(|item| {
+            item.view().is_some() && item.unread().is_none() && !model.removing(&item.id)
+        });
         model.page() == Page::Files && !model.quitting() && readable
     }
 

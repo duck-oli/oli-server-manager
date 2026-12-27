@@ -38,7 +38,7 @@ mod run;
 mod save;
 mod search;
 
-pub use remove::broken_buttons;
+pub use remove::{AskFirst, broken_buttons};
 
 use file::{FileTab, Lost, tab_label};
 
@@ -75,6 +75,8 @@ pub struct SettingsPage {
     model: Entity<AppModel>,
     /// The server whose settings these are.
     server: Option<String>,
+    /// How it was when it could be read last.
+    known: Option<ServerConfig>,
     /// Whether it was running, and whether the page was in front, at the last
     /// look.
     up: bool,
@@ -134,6 +136,7 @@ impl SettingsPage {
         let run_asked = model.read(cx).run_settings_asked();
         let mut page = SettingsPage {
             server: None,
+            known: None,
             up: false,
             front: false,
             tabs: Vec::new(),
@@ -166,12 +169,22 @@ impl SettingsPage {
     /// Takes over what became of the chosen server.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let model = self.model.read(cx);
-        let selected = model.selected().filter(|item| item.view().is_some());
-        let id = selected.map(|item| item.id.clone());
-        let up = selected
-            .and_then(|item| item.view())
-            .is_some_and(|view| matches!(view.state, RunState::Running { .. }));
-        let front = model.page() == Page::Settings && !model.quitting() && window.is_visible();
+        let selected = model.selected();
+        let view = selected.and_then(|item| item.view());
+        // One that cannot be read for a moment keeps what was typed for it.
+        let away =
+            view.is_none() && selected.is_some_and(|item| Some(&item.id) == self.server.as_ref());
+        let id = selected
+            .filter(|_| view.is_some() || away)
+            .map(|item| item.id.clone());
+        let up = view.is_some_and(|view| matches!(view.state, RunState::Running { .. }));
+        let known = view.map(|view| view.config.clone());
+        let going = selected.is_some_and(|item| model.removing(&item.id));
+        let front = model.page() == Page::Settings
+            && !model.quitting()
+            && window.is_visible()
+            && !away
+            && !going;
         let asked = model.run_settings_asked();
 
         let other = id != self.server;
@@ -179,6 +192,7 @@ impl SettingsPage {
             self.forget_server(window, cx);
             self.server = id;
         }
+        self.known = known.or(self.known.take());
         // The server has made its files by now.
         let started = up && !self.up && !other;
         self.up = up;
@@ -213,6 +227,7 @@ impl SettingsPage {
 
     /// Everything that belongs to one server.
     fn forget_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.known = None;
         self.tabs.clear();
         self.open = None;
         self.reading += 1;
@@ -343,8 +358,10 @@ impl SettingsPage {
     fn config(&self, cx: &Context<Self>) -> Option<ServerConfig> {
         let model = self.model.read(cx);
         let item = model.selected()?;
-        (Some(&item.id) == self.server.as_ref())
-            .then(|| item.view().map(|view| view.config.clone()))?
+        (Some(&item.id) == self.server.as_ref()).then(|| {
+            let now = item.view().map(|view| view.config.clone());
+            now.or_else(|| self.known.clone())
+        })?
     }
 
     /// The changes of all tabs: each entry, and each file changed as text.

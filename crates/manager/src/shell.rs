@@ -1,7 +1,10 @@
 //! The window: title bar, server rail, menu, the head of a page, the list of
 //! downloads and the questions. The pages themselves are in [`crate::pages`].
 
-use std::time::{Duration, SystemTime};
+use std::{
+    rc::Rc,
+    time::{Duration, SystemTime},
+};
 
 use gpui_kit::{
     AnyElement, App, Context, Div, ElementId, Entity, FocusHandle, InteractiveElement as _,
@@ -696,6 +699,9 @@ impl Shell {
             };
             why.map(|why| (item.id.clone(), item.name.clone(), why.clone()))
         });
+        let going = item
+            .filter(|item| page.of_a_server() && model.removing(&item.id))
+            .map(|item| item.name.clone());
         let none = loaded && model.servers().is_empty() && page.of_a_server();
         let nothing_yet = !loaded && page.of_a_server();
 
@@ -735,8 +741,24 @@ impl Shell {
                     ),
             );
         }
+        if let Some(name) = going {
+            return main.child(self.header(name.into(), cx)).child(
+                card().p(size::DIALOG_PAD).child(line(
+                    "removing",
+                    "서버를 삭제하고 있습니다. 끝날 때까지 기다리세요",
+                )),
+            );
+        }
         if let Some((id, name, notice)) = broken {
-            let buttons = settings::broken_buttons(&self.model, &id, &name, &notice, cx);
+            let shell = cx.entity().downgrade();
+            let ask_first: settings::AskFirst = Rc::new(move |left, window, cx| {
+                let _ = shell.update(cx, |shell, cx| {
+                    let page = shell.model.read(cx).page();
+                    shell.pages.ask_to_leave(page, left, window, cx);
+                });
+            });
+            let model = &self.model;
+            let buttons = settings::broken_buttons(model, &id, &name, &notice, &ask_first, cx);
             return main
                 .child(self.header(name.into(), cx))
                 .children(self.left_note(cx))

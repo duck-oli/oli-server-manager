@@ -1880,6 +1880,84 @@ fn a_finished_download_leads_to_its_server_after_the_question(cx: &mut TestAppCo
     assert!(!run.has(cx, "겨울 서버, 다 만들었습니다"));
 }
 
+// Removing, and what is not saved
+
+#[gpui_kit::test]
+fn removing_asks_about_what_is_not_saved_first(cx: &mut TestAppContext) {
+    for (button, asks) in [
+        ("목록에서 빼기", "목록에서 뺄까요?"),
+        ("휴지통으로 보내기", "휴지통으로 보낼까요?"),
+    ] {
+        let run = settings(cx);
+        run.click(cx, "게임");
+        run.fill(cx, "최대 인원", "77");
+        run.click(cx, "서버 실행");
+        run.click(cx, button);
+        assert!(run.shows(cx, "저장하지 않은 항목이 1개 있습니다"));
+        assert!(!run.shows(cx, asks));
+        run.answer(cx, "계속 고치기");
+        assert!(!run.shows(cx, asks));
+        run.click(cx, "게임");
+        assert_eq!(run.value(cx, "최대 인원"), "77");
+
+        run.click(cx, "서버 실행");
+        run.click(cx, button);
+        run.answer(cx, "저장");
+        assert!(run.text_of(OAK, PROPERTIES).contains("max-players=77"));
+        assert!(run.shows(cx, asks), "{:?}", run.names(cx));
+        run.answer(cx, button);
+        assert!(!run.servers(cx).contains(&OAK.to_string()));
+    }
+}
+
+/// What is typed while a server goes would go with it unasked.
+#[gpui_kit::test]
+fn nothing_can_be_typed_while_a_server_is_removed(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    run.click(cx, "서버 실행");
+    run.backend.hold_trash();
+    run.click(cx, "휴지통으로 보내기");
+    run.answer(cx, "휴지통으로 보내기");
+    for page in ["설정", "파일"] {
+        run.click(cx, page);
+        assert!(run.shows(cx, "서버를 삭제하고 있습니다"), "{page}");
+        assert!(
+            !run.has(cx, "서버 이름") && !run.has(cx, "새 폴더"),
+            "{page}"
+        );
+    }
+    run.backend.release_trash();
+    cx.run_until_parked();
+    assert!(!run.shows(cx, "서버를 삭제하고 있습니다"));
+    assert!(!run.servers(cx).contains(&OAK.to_string()));
+}
+
+/// Its `server.json` is held by another program while a list is read.
+#[gpui_kit::test]
+fn what_is_typed_outlasts_a_server_that_cannot_be_read_for_a_moment(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    run.click(cx, "게임");
+    run.fill(cx, "최대 인원", "77");
+    let reload = |cx: &mut TestAppContext| {
+        run.model.update(cx, |model, cx| model.reload(cx));
+        cx.run_until_parked();
+    };
+    run.backend.break_server(OAK, BrokenWhy::Unreadable);
+    reload(cx);
+    assert!(!run.has(cx, "최대 인원"));
+    // Taking it off the list asks, too.
+    run.click(cx, "목록에서 빼기");
+    assert!(run.shows(cx, "저장하지 않은 항목이 1개 있습니다"));
+    run.answer(cx, "계속 고치기");
+    assert!(run.servers(cx).contains(&OAK.to_string()));
+
+    run.backend.mend_server(OAK);
+    reload(cx);
+    assert_eq!(run.value(cx, "최대 인원"), "77");
+    run.click(cx, "저장");
+    assert!(run.text_of(OAK, PROPERTIES).contains("max-players=77"));
+}
+
 // The warning of the raw view
 
 #[gpui_kit::test]

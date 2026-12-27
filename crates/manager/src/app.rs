@@ -375,6 +375,8 @@ pub struct AppModel {
     watching: Option<u64>,
     /// The finished jobs whose server a list read since has, or never will.
     arrived: HashSet<u64>,
+    /// The servers that are being taken off the list or recycled now.
+    removing: HashSet<String>,
     /// Where friends join a server, as it was last read.
     address: Option<(String, Result<String, NoAddress>)>,
     /// How many times it was asked for: only the latest answer counts.
@@ -443,6 +445,7 @@ impl AppModel {
                 add,
                 watching: None,
                 arrived: HashSet::new(),
+                removing: HashSet::new(),
                 address: None,
                 addresses_asked: 0,
                 command_lines: HashMap::new(),
@@ -596,6 +599,21 @@ impl AppModel {
     /// A state as the screens show it, by the server's id.
     pub(crate) fn status_of(&self, id: &str) -> Option<RunState> {
         self.status(self.servers.iter().find(|item| item.id == id)?)
+    }
+
+    /// Whether the server is being removed. No page of it is shown meanwhile: what
+    /// would be typed there would go with it.
+    pub fn removing(&self, id: &str) -> bool {
+        self.removing.contains(id)
+    }
+
+    pub(crate) fn set_removing(&mut self, id: &str, removing: bool, cx: &mut Context<Self>) {
+        if removing {
+            self.removing.insert(id.to_string());
+        } else {
+            self.removing.remove(id);
+        }
+        cx.notify();
     }
 
     /// The downloads of the list, oldest first.
