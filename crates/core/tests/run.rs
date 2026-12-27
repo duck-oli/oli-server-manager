@@ -2430,6 +2430,33 @@ async fn the_answer_of_another_program_does_not_mean_running() {
     assert!(!listed(&world, "a").settings_ready);
 }
 
+/// It was asked before the server got to the port, and answers once it has.
+#[tokio::test]
+async fn the_answer_of_another_program_that_went_away_does_not_mean_running() {
+    let world = World::with(quick()).await;
+    let port = free_port();
+    let args = format!("--silent --ready-when go --port {port} --answer-when never");
+    let dir = world.add_with("a", &args, port);
+    world.start("a").await.unwrap();
+    let other = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let (mut asking, _) = other.accept().unwrap();
+    drop(other);
+    std::fs::write(dir.join("go"), "").unwrap();
+    // Its question stands from before, so what is there now is another.
+    listens(port).await;
+
+    let json = br#"{"players":{"max":20,"online":4}}"#;
+    let head = [json.len() as u8 + 2, 0, json.len() as u8];
+    asking.write_all(&[&head, &json[..]].concat()).unwrap();
+    // Until who asked has read that and goes.
+    asking.set_read_timeout(Some(PATIENCE)).unwrap();
+    asking.read_to_end(&mut Vec::new()).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let state = world.now("a");
+    assert!(matches!(state, RunState::Starting { .. }), "{state:?}");
+    assert!(!listed(&world, "a").settings_ready);
+}
+
 #[tokio::test]
 async fn an_answer_after_the_end_does_not_count() {
     let looks = Arc::new(AtomicU32::new(0));

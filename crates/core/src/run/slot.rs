@@ -381,27 +381,31 @@ impl Slot {
         }
     }
 
-    /// Looks whether a server that did not say that it is ready is. The process, or one
-    /// it started, has to listen at `address`: another program there can be a server
-    /// too. That comes before a world is loaded or made, which can take minutes, and
-    /// only after it do servers answer. Those that never do are ready once they listen.
+    /// Whether the process is starting and, itself or by way of one it started,
+    /// listens at `address`.
+    pub(super) fn starts_at(&self, process: &Arc<Process>, address: SocketAddr) -> bool {
+        let is_starting = self.is_starting(&self.lock(), process);
+        // Asking Windows takes a while, which is not for the lock.
+        is_starting && process.listens_at(address)
+    }
+
+    /// Looks whether a server that did not say that it is ready is, once it was
+    /// `answered` at `address` or was not. It has to have been there (`starts_at`)
+    /// before it was asked, and still has to be: another program there can be a
+    /// server too, and can come and go in between.
     ///
-    /// Gives whether it listens, as far as that was looked at.
+    /// Listening comes before a world is loaded or made, which can take minutes, and
+    /// only after it do servers answer. Those that never do are ready once they
+    /// listen.
     pub(super) fn look_if_ready(
         &self,
         process: &Arc<Process>,
         address: SocketAddr,
-        answers: impl FnOnce() -> bool,
-    ) -> bool {
-        let is_starting = self.is_starting(&self.lock(), process);
-        // Asking Windows takes a while, which is not for the lock.
-        if !is_starting || !process.listens_at(address) {
-            return false;
-        }
-        if !self.meter.answers() || answers() {
+        answered: bool,
+    ) {
+        if (answered || !self.meter.answers()) && self.starts_at(process, address) {
             self.ready(process);
         }
-        true
     }
 
     fn is_starting(&self, phase: &Phase, process: &Arc<Process>) -> bool {
@@ -471,8 +475,12 @@ impl Slot {
                 (RunState::Starting { .. }, _, Some(address)) => {
                     if now >= next_look {
                         drop(phase);
-                        let answers = || ask(&mut runtime, address).is_some();
-                        let listens = self.look_if_ready(process, address, answers);
+                        let listens = self.starts_at(process, address);
+                        if listens {
+                            let answered =
+                                self.meter.answers() && ask(&mut runtime, address).is_some();
+                            self.look_if_ready(process, address, answered);
+                        }
                         next_look = Instant::now() + if listens { ANSWER_POLL } else { PORT_POLL };
                         phase = self.lock();
                         continue;

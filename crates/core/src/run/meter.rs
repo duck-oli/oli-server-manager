@@ -467,13 +467,16 @@ fn keep_looking(slot: &Arc<Slot>) {
         meter.has_room((shared.free_memory_mb)(), drive);
 
         if let Some((process, _, Some(address))) = &target {
+            let listened = slot.starts_at(process, *address);
             let answer = ask(&mut runtime, *address);
             // One that has ended since did not give it, or is not there any more.
             if !process.has_ended() {
                 let answers = answer.is_some();
                 meter.answered(process, answer.flatten());
                 // It may have gone unnoticed that it is ready.
-                slot.look_if_ready(process, *address, || answers);
+                if listened {
+                    slot.look_if_ready(process, *address, answers);
+                }
             }
         }
         drop(target);
