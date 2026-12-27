@@ -253,8 +253,11 @@ impl Fetch for Http {
 
 /// Whether `hex` spells these bytes.
 fn is_hex_of(hex: &str, bytes: &[u8]) -> bool {
-    let spelled: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    spelled.eq_ignore_ascii_case(hex)
+    self::hex(bytes).eq_ignore_ascii_case(hex)
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The error for a failed write of this kind. It has no path or size: the

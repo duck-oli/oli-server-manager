@@ -1,0 +1,391 @@
+//! The pieces that automatic backups are made of: at most 256 KB of a file each,
+//! under the SHA-256 of what they hold, so that what is the same is there once.
+//!
+//! A name is trusted by every later backup. So a piece gets it only when all of it
+//! is on the disk.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
+use tempfile::NamedTempFile;
+
+use super::moment::{Moment, reached};
+use crate::files::handles::failed;
+use crate::http::long_path;
+use crate::store::persist;
+use crate::{Error, Result};
+
+/// The most a piece holds.
+pub(super) const PIECE: usize = 256 * 1024;
+
+/// How a piece is stored, which its first byte says.
+const PLAIN: u8 = 0;
+const DEFLATED: u8 = 1;
+
+/// How the names of files begin that are still written to, as `tempfile` makes them.
+pub(super) const UNFINISHED: &str = ".tmp";
+
+/// The name of a piece: the SHA-256 of what it holds.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PieceId([u8; 32]);
+
+impl PieceId {
+    /// The one of a piece that holds `content`.
+    pub fn of(content: &[u8]) -> PieceId {
+        PieceId(Sha256::digest(content).into())
+    }
+
+    /// Takes only the one way it is written, so that no other name of a file can
+    /// come from a list.
+    pub(super) fn parse(text: &str) -> Option<PieceId> {
+        let digit = |byte: u8| match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            _ => None,
+        };
+        let text: &[u8; 64] = text.as_bytes().try_into().ok()?;
+        let mut id = [0; 32];
+        for (byte, [high, low]) in id.iter_mut().zip(text.as_chunks().0) {
+            *byte = digit(*high)? << 4 | digit(*low)?;
+        }
+        Some(PieceId(id))
+    }
+}
+
+impl fmt::Display for PieceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+impl fmt::Debug for PieceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
+
+impl Serialize for PieceId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for PieceId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<PieceId, D::Error> {
+        let text = <&str>::deserialize(deserializer)?;
+        PieceId::parse(text).ok_or_else(|| serde::de::Error::custom("not the name of a piece"))
+    }
+}
+
+/// A file with the name of a piece.
+pub(super) struct PieceFile {
+    pub(super) id: PieceId,
+    pub(super) path: PathBuf,
+    pub(super) bytes: u64,
+}
+
+/// What is among the pieces.
+#[derive(Default)]
+pub(super) struct Found {
+    pub(super) pieces: Vec<PieceFile>,
+    /// Files that never got their name, with their sizes.
+    pub(super) unfinished: Vec<(PathBuf, u64)>,
+}
+
+/// Looks through the folder `dir` of the pieces. What is not the app's is not told.
+pub(super) fn look(dir: &Path) -> Result<Found> {
+    let mut found = Found::default();
+    for (folder, _) in entries(dir)? {
+        // A file among the folders is none of the app's.
+        if !folder.is_dir() {
+            continue;
+        }
+        for (path, bytes) in entries(&folder)? {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            match PieceId::parse(&name) {
+                // Elsewhere it would never be looked for.
+                Some(id) if path == path_of(dir, id) => {
+                    found.pieces.push(PieceFile { id, path, bytes });
+                }
+                None if name.starts_with(UNFINISHED) => found.unfinished.push((path, bytes)),
+                _ => {}
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// What is in `folder`, with the sizes; nothing if it is not there.
+pub(super) fn entries(folder: &Path) -> Result<Vec<(PathBuf, u64)>> {
+    let unreadable = |error| failed(folder, error);
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(unreadable(error)),
+    };
+    entries
+        .map(|entry| {
+            let entry = entry?;
+            Ok((entry.path(), entry.metadata()?.len()))
+        })
+        .collect::<io::Result<_>>()
+        .map_err(unreadable)
+}
+
+fn path_of(dir: &Path, id: PieceId) -> PathBuf {
+    let name = id.to_string();
+    dir.join(&name[..2]).join(name)
+}
+
+/// What the piece `id` holds. `None` if it is not there or holds something else.
+pub(super) fn read(dir: &Path, id: PieceId) -> Result<Option<Vec<u8>>> {
+    let path = path_of(dir, id);
+    let stored = match std::fs::read(&path) {
+        Ok(stored) => stored,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(failed(&path, error)),
+    };
+    let content = match stored.split_first() {
+        Some((&PLAIN, content)) => Some(content.to_vec()),
+        Some((&DEFLATED, packed)) => inflated(packed),
+        _ => None,
+    };
+    Ok(content.filter(|content| PieceId::of(content) == id))
+}
+
+/// `None` if it is not deflated, or is more than a piece holds.
+fn inflated(packed: &[u8]) -> Option<Vec<u8>> {
+    let mut content = vec![0; PIECE];
+    let mut state = Decompress::new(false);
+    let status = state.decompress(packed, &mut content, FlushDecompress::Finish);
+    if !matches!(status, Ok(Status::StreamEnd)) {
+        return None;
+    }
+    content.truncate(state.total_out() as usize);
+    Some(content)
+}
+
+/// Makes pieces smaller. One for each thread, as it is large.
+pub(super) struct Packer {
+    state: Compress,
+    packed: Vec<u8>,
+}
+
+impl Packer {
+    pub(super) fn new() -> Packer {
+        Packer {
+            // Worlds are mostly compressed already, so more work gains little.
+            state: Compress::new(Compression::fast(), false),
+            packed: vec![0; PIECE],
+        }
+    }
+
+    /// `content` deflated, if that is shorter.
+    fn pack(&mut self, content: &[u8]) -> Option<&[u8]> {
+        self.state.reset();
+        let room = &mut self.packed[..content.len().saturating_sub(1)];
+        let status = self.state.compress(content, room, FlushCompress::Finish);
+        // Otherwise it did not fit.
+        matches!(status, Ok(Status::StreamEnd))
+            .then(|| &self.packed[..self.state.total_out() as usize])
+    }
+}
+
+/// Where a new backup puts its pieces.
+pub(super) struct Writer {
+    dir: PathBuf,
+    /// The pieces that lists use.
+    used: HashSet<PieceId>,
+    /// Whether what is stored is read before it is used again.
+    verify: bool,
+    state: Mutex<Stored>,
+}
+
+struct Stored {
+    /// What the pieces that are there take on the disk.
+    bytes: HashMap<PieceId, u64>,
+    /// Those one thread has seen to, or is seeing to. If it fails, so does the
+    /// whole backup.
+    claimed: HashSet<PieceId>,
+    /// Those that were not there before and that no list misses.
+    new: Vec<PieceId>,
+}
+
+impl Writer {
+    pub(super) fn new(dir: PathBuf, used: HashSet<PieceId>, verify: bool) -> Result<Writer> {
+        let there = look(&dir)?.pieces;
+        Ok(Writer {
+            dir,
+            used,
+            verify,
+            state: Mutex::new(Stored {
+                bytes: there
+                    .into_iter()
+                    .map(|piece| (piece.id, piece.bytes))
+                    .collect(),
+                claimed: HashSet::new(),
+                new: Vec::new(),
+            }),
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, Stored> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether all of these are there, as far as their sizes tell.
+    pub(super) fn has(&self, pieces: &[PieceId]) -> bool {
+        let state = self.state();
+        pieces
+            .iter()
+            .all(|id| state.bytes.get(id).is_some_and(|bytes| *bytes > 1))
+    }
+
+    /// Sees to it that `content` is stored, on the disk and under its name.
+    pub(super) fn put(&self, content: &[u8], packer: &mut Packer) -> Result<PieceId> {
+        let id = PieceId::of(content);
+        let there = {
+            let mut state = self.state();
+            if !state.claimed.insert(id) {
+                return Ok(id);
+            }
+            state.bytes.get(&id).copied()
+        };
+        if there.is_some_and(|bytes| bytes > 1) {
+            // One that no list uses may be there in name only, after a power cut.
+            // What cannot be read at all is written again too.
+            let trusted = self.used.contains(&id) && !self.verify;
+            if trusted || matches!(read(&self.dir, id), Ok(Some(_))) {
+                return Ok(id);
+            }
+        }
+        let (how, bytes) = match packer.pack(content) {
+            Some(packed) => (DEFLATED, packed),
+            None => (PLAIN, content),
+        };
+        self.write(id, how, bytes)?;
+        let mut state = self.state();
+        state.bytes.insert(id, bytes.len() as u64 + 1);
+        if there.is_none() && !self.used.contains(&id) {
+            state.new.push(id);
+        }
+        Ok(id)
+    }
+
+    fn write(&self, id: PieceId, how: u8, bytes: &[u8]) -> Result<()> {
+        let path = path_of(&self.dir, id);
+        let folder = path.parent().unwrap_or(&self.dir);
+        make_folder(folder)?;
+        let write = || {
+            let mut temp = NamedTempFile::new_in(long_path(folder)?)?;
+            temp.write_all(&[how])?;
+            reached(Moment::PieceHalfWritten);
+            temp.write_all(bytes)?;
+            temp.as_file().sync_all()?;
+            reached(Moment::PieceUnnamed);
+            persist(temp, &path)
+        };
+        write().map_err(|error| unwritten(&path, error))
+    }
+
+    /// What those of `pieces` take that no list used before.
+    pub(super) fn new_bytes(&self, pieces: &HashSet<PieceId>) -> u64 {
+        let state = self.state();
+        pieces
+            .difference(&self.used)
+            .filter_map(|id| state.bytes.get(id))
+            .sum()
+    }
+
+    /// Removes what was stored for a backup that is not to be. It can be much, on
+    /// the disk that the server needs to save its world.
+    pub(super) fn take_back(self) {
+        let state = self.state.into_inner();
+        for id in state.unwrap_or_else(PoisonError::into_inner).new {
+            // What stays is removed when tidying up.
+            let _ = std::fs::remove_file(path_of(&self.dir, id));
+        }
+    }
+}
+
+/// Makes `folder` unless it is there. The one it is in is not made: on a drive that
+/// was unplugged none is.
+pub(super) fn make_folder(folder: &Path) -> Result<()> {
+    match std::fs::create_dir(folder) {
+        Err(error) if error.kind() != ErrorKind::AlreadyExists => Err(unwritten(folder, error)),
+        _ => Ok(()),
+    }
+}
+
+/// Why something at `path` in the backup folder could not be written.
+pub(super) fn unwritten(path: &Path, error: io::Error) -> Error {
+    match error.kind() {
+        ErrorKind::StorageFull => Error::DiskFull { need: None },
+        _ => failed(path, error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_shrinks_is_stored_deflated() {
+        let dir = tempfile::tempdir().unwrap();
+        let pieces = Writer::new(dir.path().to_path_buf(), HashSet::new(), false).unwrap();
+        let mut packer = Packer::new();
+        let hashes: Vec<u8> = (0..PIECE as u32 / 32)
+            .flat_map(|number| PieceId::of(&number.to_le_bytes()).0)
+            .collect();
+        for (content, how) in [
+            (vec![0; PIECE], DEFLATED),
+            (b"abcabcabcabcabcabcabcabcabcabc".to_vec(), DEFLATED),
+            (hashes, PLAIN),
+            (vec![7], PLAIN),
+        ] {
+            let id = pieces.put(&content, &mut packer).unwrap();
+            let stored = std::fs::read(path_of(dir.path(), id)).unwrap();
+            assert_eq!(stored[0], how);
+            assert!(stored.len() <= content.len() + 1);
+            assert_eq!(read(dir.path(), id).unwrap(), Some(content));
+        }
+    }
+
+    #[test]
+    fn a_piece_that_holds_too_much_or_too_little_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut packer = Packer::new();
+        let whole = vec![0; PIECE];
+        let packed = packer.pack(&whole).unwrap().to_vec();
+        assert_eq!(inflated(&packed), Some(whole));
+        assert_eq!(inflated(&packed[..packed.len() - 1]), None);
+
+        let mut state = Compress::new(Compression::fast(), false);
+        let mut packed = vec![0; PIECE];
+        state
+            .compress(&[0; PIECE + 1], &mut packed, FlushCompress::Finish)
+            .unwrap();
+        assert_eq!(inflated(&packed[..state.total_out() as usize]), None);
+        assert_eq!(read(dir.path(), PieceId::of(b"x")).unwrap(), None);
+    }
+
+    #[test]
+    fn a_name_is_written_in_one_way() {
+        let id = PieceId::of(b"");
+        let text = id.to_string();
+        assert_eq!(
+            text,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(PieceId::parse(&text), Some(id));
+        for other in [&text[1..], &text.to_uppercase(), &"../a".repeat(16), ""] {
+            assert_eq!(PieceId::parse(other), None);
+        }
+    }
+}

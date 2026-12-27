@@ -453,6 +453,12 @@ fn every_error() -> Vec<Error> {
         Error::OwnFolder(path()),
         Error::HoldsServer(path()),
         Error::NotSigned,
+        Error::NoWorld,
+        Error::WorldIsLink(name()),
+        Error::WorldChanging(name()),
+        Error::BackupDamaged(name()),
+        Error::BackupKept,
+        Error::UnknownBackup(name()),
     ]
     .into_iter()
     .chain(

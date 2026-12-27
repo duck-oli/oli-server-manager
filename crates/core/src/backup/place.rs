@@ -5,6 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
@@ -95,6 +96,9 @@ pub struct Home {
     _folder: File,
     /// Keeps others from writing to the record.
     _record: File,
+    /// Held while the automatic backups are changed: pieces that a new one has
+    /// stored are nobody's until its list is there, and tidying up would remove them.
+    pub(super) changing: Mutex<()>,
 }
 
 impl Home {
@@ -176,6 +180,7 @@ impl Home {
             dir: dir.to_path_buf(),
             _folder: folder,
             _record: file,
+            changing: Mutex::new(()),
         })
     }
 }

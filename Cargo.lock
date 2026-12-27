@@ -4401,6 +4401,7 @@ dependencies = [
  "async-trait",
  "aws-lc-rs",
  "encoding_rs",
+ "flate2",
  "futures-util",
  "md-5",
  "reqwest 0.13.5",

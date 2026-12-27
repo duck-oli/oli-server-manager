@@ -11,6 +11,8 @@ async-trait = "0.1.92"
 # What `rustls` is built with here.
 aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 encoding_rs = "0.8.44"
+# The same code that `zip` packs with.
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 gpui-kit = "=1.1.0"
 md-5 = "0.11.0"

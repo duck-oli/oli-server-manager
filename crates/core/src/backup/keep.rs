@@ -1,0 +1,77 @@
+//! Which automatic backups are to go, by their age and by the room they take.
+
+use std::collections::HashMap;
+use std::time::{Duration, SystemTime};
+
+use super::PieceId;
+
+/// One backup with the pieces it uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Weighed {
+    pub id: String,
+    pub at: SystemTime,
+    pub kept: bool,
+    /// Each with what it takes on the disk.
+    pub pieces: Vec<(PieceId, u64)>,
+}
+
+/// The backups made more than `days` before `now`, the oldest first. The newest
+/// stays however old it is.
+pub fn too_old(all: &[Weighed], now: SystemTime, days: u32) -> Vec<String> {
+    let limit = Duration::from_secs(u64::from(days) * 24 * 60 * 60);
+    removable(all)
+        .into_iter()
+        // One from after `now`, as when the clock was set back, is not old.
+        .filter(|backup| now.duration_since(backup.at).is_ok_and(|age| age > limit))
+        .map(|backup| backup.id.clone())
+        .collect()
+}
+
+/// The backups to delete, the oldest first, until all take no more than `limit`
+/// with the `other_bytes` that are not theirs, or none that may go is left.
+pub fn over_limit(all: &[Weighed], other_bytes: u64, limit: u64) -> Vec<String> {
+    // How many backups use each piece, which takes its room until the last of
+    // them is gone.
+    let mut uses: HashMap<PieceId, usize> = HashMap::new();
+    let mut total = other_bytes;
+    for backup in all {
+        for (piece, bytes) in distinct(backup) {
+            let count = uses.entry(piece).or_default();
+            if *count == 0 {
+                total += bytes;
+            }
+            *count += 1;
+        }
+    }
+    let mut gone = Vec::new();
+    for backup in removable(all) {
+        if total <= limit {
+            break;
+        }
+        for (piece, bytes) in distinct(backup) {
+            if let Some(count) = uses.get_mut(&piece) {
+                *count -= 1;
+                if *count == 0 {
+                    total -= bytes;
+                }
+            }
+        }
+        gone.push(backup.id.clone());
+    }
+    gone
+}
+
+/// All but the kept ones and the newest, the oldest first.
+fn removable(all: &[Weighed]) -> Vec<&Weighed> {
+    let mut oldest_first: Vec<&Weighed> = all.iter().collect();
+    oldest_first
+        .sort_by(|a, b| (a.at, super::auto::order(&a.id)).cmp(&(b.at, super::auto::order(&b.id))));
+    oldest_first.pop();
+    oldest_first.retain(|backup| !backup.kept);
+    oldest_first
+}
+
+/// The pieces of a backup, one that it uses more than once only once.
+fn distinct(backup: &Weighed) -> HashMap<PieceId, u64> {
+    backup.pieces.iter().copied().collect()
+}

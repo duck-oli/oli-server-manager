@@ -1,0 +1,181 @@
+//! Which folders of a server are worlds, and what is in them.
+
+use std::fs::FileType;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use crate::config::world_path;
+use crate::files::handles::{failed, long_name};
+use crate::paths::is_file_name;
+use crate::{Error, Result};
+
+/// The game holds a lock on this file in a world, so it can be neither read nor
+/// put back. It says nothing about the world.
+const LOCK_FILE: &str = "session.lock";
+/// Begins the names of what the app itself puts together in a server folder.
+const OWN_PREFIX: &str = ".mcsm-";
+
+/// The worlds of a server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worlds {
+    /// As the settings have it, with `/` between the names.
+    pub level_name: String,
+    /// Their places in the server folder, with `/` between the names. None is in
+    /// another. Empty for a server that has not made any.
+    pub folders: Vec<String>,
+}
+
+/// The world that `level_name` names, the ones a server puts beside it, and every
+/// other folder right in the server folder that has a `level.dat`.
+///
+/// [`Error::WorldIsLink`] if one of them is a link: leaving it out would look like
+/// a whole backup. [`Error::BadName`] if `level_name` leads out of the folder.
+pub fn find(server_dir: &Path, level_name: &str) -> Result<Worlds> {
+    let level_name =
+        world_path(level_name).ok_or_else(|| Error::BadName(level_name.to_string()))?;
+    let root = resolved(server_dir)?;
+    let mut folders = Vec::new();
+    for suffix in ["", "_nether", "_the_end"] {
+        folders.extend(folder_at(&root, &format!("{level_name}{suffix}"))?);
+    }
+    let unreadable = |error| failed(&root, error);
+    for entry in std::fs::read_dir(&root).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(OWN_PREFIX) || !entry.path().join("level.dat").is_file() {
+            continue;
+        }
+        if is_link(entry.file_type().map_err(unreadable)?) {
+            return Err(Error::WorldIsLink(name));
+        }
+        folders.push(name);
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for folder in &folders {
+        let in_another = folders
+            .iter()
+            .any(|other| is_below(folder, other) && folder != other);
+        if !in_another && !seen.contains(folder) {
+            seen.push(folder.clone());
+        }
+    }
+    Ok(Worlds {
+        level_name,
+        folders: seen,
+    })
+}
+
+/// The place `at`, with the names it has on the disk, if a folder is there.
+fn folder_at(root: &Path, at: &str) -> Result<Option<String>> {
+    let mut path = root.to_path_buf();
+    let mut names: Vec<String> = Vec::new();
+    for part in at.split('/') {
+        path.push(part);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(failed(&path, error)),
+        };
+        // `MAPS~1` and `Maps` are both `maps`, which must not count as others.
+        let long = long_name(&path)?;
+        names.push(
+            long.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into(),
+        );
+        if is_link(meta.file_type()) {
+            return Err(Error::WorldIsLink(names.join("/")));
+        }
+        if !meta.is_dir() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(names.join("/")))
+}
+
+/// Whether `path` is `folder` or in it.
+pub(super) fn is_below(path: &str, folder: &str) -> bool {
+    path.strip_prefix(folder)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The server folder itself may be reached through a link, as everywhere.
+pub(super) fn resolved(server_dir: &Path) -> Result<PathBuf> {
+    std::fs::canonicalize(server_dir).map_err(|error| failed(server_dir, error))
+}
+
+/// The path of a place in the folder `root`.
+pub(super) fn path_of(root: &Path, at: &str) -> PathBuf {
+    let mut path = root.to_path_buf();
+    path.extend(at.split('/'));
+    path
+}
+
+/// A junction or a symbolic link. Not what OneDrive makes of a file, which is a
+/// reparse point too: it is the user's file, and leaving it out would lose it.
+fn is_link(kind: FileType) -> bool {
+    kind.is_symlink()
+}
+
+/// What is in some worlds.
+#[derive(Default)]
+pub(super) struct Walked {
+    /// The worlds and the folders in them, each before those in it.
+    pub(super) dirs: Vec<String>,
+    /// The files with their sizes as the folders have them, which can be old ones.
+    pub(super) files: Vec<(String, u64)>,
+    /// A folder that was there and could not be looked into any more.
+    pub(super) gone: Option<String>,
+}
+
+/// Looks through `folders` of the resolved server folder `root`. Links in them are
+/// left out. A name that Windows would not make again is [`Error::BadName`]: the
+/// whole backup could not be put back for it.
+pub(super) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
+    let mut walked = Walked::default();
+    for folder in folders {
+        let path = path_of(root, folder);
+        let meta = std::fs::symlink_metadata(&path).map_err(|error| failed(&path, error))?;
+        if is_link(meta.file_type()) {
+            return Err(Error::WorldIsLink(folder.clone()));
+        }
+    }
+    let mut left: Vec<String> = folders.to_vec();
+    while let Some(at) = left.pop() {
+        let path = path_of(root, &at);
+        let unreadable = |error| failed(&path, error);
+        let entries = match std::fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound && !folders.contains(&at) => {
+                walked.gone = Some(at);
+                continue;
+            }
+            Err(error) => return Err(unreadable(error)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(unreadable)?;
+            let kind = entry.file_type().map_err(unreadable)?;
+            if is_link(kind) {
+                continue;
+            }
+            let name = entry.file_name();
+            let is_lock = name.eq_ignore_ascii_case(LOCK_FILE);
+            if is_lock && !kind.is_dir() {
+                continue;
+            }
+            let place = format!("{at}/{}", name.to_string_lossy());
+            if !name.to_str().is_some_and(is_file_name) {
+                return Err(Error::BadName(place));
+            }
+            if kind.is_dir() {
+                left.push(place);
+            } else {
+                let size = entry.metadata().map_err(unreadable)?.len();
+                walked.files.push((place, size));
+            }
+        }
+        walked.dirs.push(at);
+    }
+    Ok(walked)
+}

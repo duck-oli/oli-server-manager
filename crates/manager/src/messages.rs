@@ -346,6 +346,36 @@ pub fn explain(e: &Error) -> Notice {
         ),
         Error::BadSchedule(why) => explain_schedule(*why),
         Error::BackupPlace(why) => explain_place(*why),
+        Error::NoWorld => n(
+            "백업할 월드가 없습니다.",
+            "서버를 한 번 켜서 월드를 만든 뒤 백업하세요.",
+        ),
+        Error::WorldIsLink(name) => Notice::new(
+            format!(
+                "월드 {}이(가) 바로가기라서 백업하지 못했습니다.",
+                file_name(name)
+            ),
+            "원본 월드 폴더를 서버 폴더 안으로 옮기세요.",
+        ),
+        Error::WorldChanging(name) => Notice::new(
+            format!(
+                "백업하는 사이 {}이(가) 계속 바뀌어 백업하지 못했습니다.",
+                file_name(name)
+            ),
+            "잠시 뒤 다시 백업하세요.",
+        ),
+        Error::BackupDamaged(name) => Notice::new(
+            format!("이 백업의 {}이(가) 손상되었습니다.", file_name(name)),
+            "다른 백업을 고르세요.",
+        ),
+        Error::BackupKept => n(
+            "지키기로 한 백업이라 지우지 않았습니다.",
+            "지키기를 끈 뒤 지우세요.",
+        ),
+        Error::UnknownBackup(_) => n(
+            "백업을 찾을 수 없습니다.",
+            "이미 지웠는지 백업 목록에서 확인하세요.",
+        ),
     }
 }
 
@@ -689,5 +719,11 @@ pub fn kind_of(e: &Error) -> &'static str {
         Error::NotSigned => "not signed",
         Error::BadSchedule(_) => "bad schedule",
         Error::BackupPlace(_) => "backup folder",
+        Error::NoWorld => "no world",
+        Error::WorldIsLink(_) => "world is a link",
+        Error::WorldChanging(_) => "world changing",
+        Error::BackupDamaged(_) => "backup damaged",
+        Error::BackupKept => "backup kept",
+        Error::UnknownBackup(_) => "unknown backup",
     }
 }
