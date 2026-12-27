@@ -7,7 +7,8 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, VisualTestContext, Window,
+    AnyWindowHandle, App, AppContext as _, Entity, Modifiers, MouseButton, MouseDownEvent,
+    MouseUpEvent, Pixels, PlatformInput, Point, TestAppContext, VisualTestContext, Window,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
@@ -503,6 +504,30 @@ fn a_folder_made_and_renamed_while_held_keeps_its_new_name(cx: &mut TestAppConte
     assert_eq!(g2.id, gid2);
     assert_eq!(g2.name, "모드");
     assert_eq!(run.backend.layout_now().items, final_items);
+}
+
+/// A press and release of the right button at a point of the window.
+fn right_click_at(window: &mut Window, position: Point<Pixels>, cx: &mut App) {
+    let modifiers = Modifiers::default();
+    window.dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Right,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }),
+        cx,
+    );
+    window.dispatch_event(
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Right,
+            position,
+            modifiers,
+            click_count: 1,
+        }),
+        cx,
+    );
 }
 
 fn collect(value: &Value, names: &mut Vec<String>) {
@@ -1301,6 +1326,14 @@ fn what_cannot_be_done_now_is_dimmed_with_its_reason(cx: &mut TestAppContext) {
         why(cx, "menu-delete"),
         said("서버를 끈 뒤에 삭제할 수 있습니다")
     );
+    // A dimmed one is reached by the arrows, to be heard, and does nothing.
+    run.press(cx, "end");
+    assert!(run.step(cx, |window, _| {
+        window.find("menu-delete").focused() == Some(true)
+    }));
+    run.press(cx, "enter");
+    assert_eq!(run.title(cx), None);
+    assert!(run.has_id(cx, "menu-delete"));
     run.press(cx, "escape");
 
     run.right_click(cx, "home-row-unknown");
@@ -1502,4 +1535,54 @@ fn settings_that_are_not_saved_are_asked_about_before_deleting(cx: &mut TestAppC
     assert_eq!(run.orders(), [Call::Trash("a".into())]);
     assert_eq!(cx.read(|cx| run.model.read(cx).page()), Page::Overview);
     assert_eq!(run.server_ids(cx), ["b"]);
+}
+
+#[gpui_kit::test]
+fn the_field_of_a_name_keeps_the_menu_of_its_row_away(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new().with_server("a", "하나");
+    let run = launch(cx, backend);
+    run.click(cx, "홈");
+    run.click(cx, "하나 메뉴");
+    run.click(cx, "이름 바꾸기");
+    run.retype(cx, "아직 적는 중");
+
+    for key in ["menu", "shift-f10"] {
+        run.press(cx, key);
+        assert!(!run.has_id(cx, "menu-power"), "{key}");
+    }
+    run.step(cx, |window, cx| {
+        let field = window.find_by_label("서버 이름").bounds();
+        right_click_at(window, field.center(), cx);
+    });
+    assert!(!run.has_id(cx, "menu-power"));
+    assert!(run.renames().is_empty());
+    assert_eq!(run.value(cx, "서버 이름"), "아직 적는 중");
+}
+
+#[gpui_kit::test]
+fn what_no_longer_fits_the_page_or_the_server_does_nothing(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new()
+        .with_server("a", "하나")
+        .with_server("b", "둘");
+    let run = launch(cx, backend);
+    run.click(cx, "홈");
+
+    // [이름 바꾸기] of a row, once another page is shown.
+    run.click(cx, "하나 메뉴");
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.open(Page::AppSettings, cx));
+    });
+    cx.run_until_parked();
+    run.click_id(cx, "menu-rename");
+    run.click(cx, "홈");
+    assert!(!run.has_label(cx, "서버 이름"));
+
+    // Started while the window for deleting was open: nothing more is asked.
+    run.click(cx, "둘 메뉴");
+    run.click_id(cx, "menu-delete");
+    run.set_state(cx, "b", running_for(0));
+    run.answer(cx, 1);
+    assert_eq!(run.title(cx), None);
+    assert_eq!(run.orders(), []);
 }

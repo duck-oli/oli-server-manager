@@ -111,7 +111,9 @@ pub(crate) fn ask_removal(
     cx: &mut App,
 ) {
     let read = model.read(cx);
-    let Some(item) = read.servers().iter().find(|item| item.id == id) else {
+    // What cannot be removed now is not asked about.
+    let item = read.servers().iter().find(|item| item.id == id);
+    let Some(item) = item.filter(|_| removable(read, id)) else {
         return;
     };
     let (name, dir, id) = (item.name.clone(), item.dir.clone(), id.to_string());

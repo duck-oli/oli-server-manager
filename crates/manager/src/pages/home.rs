@@ -23,7 +23,7 @@ use crate::{
     app::{AppModel, Content, HomeDemo, Page, ServerItem},
     pages::settings::AskFirst,
     server_menu::{
-        Ended, MenuAt, NameField, Named, Rename, Side, ask_delete, group_menu, menu_area,
+        Ended, MenuAt, NameField, Named, Open, Rename, Side, ask_delete, group_menu, menu_area,
         name_field, server_menu,
     },
     shell::{kind_name, lasting, letter, line, state_word},
@@ -384,6 +384,10 @@ impl HomePage {
 
     /// Changes a name where it is shown.
     fn rename(&mut self, of: Named, window: &mut Window, cx: &mut Context<Self>) {
+        // The menu that asked can outlive the page.
+        if self.model.read(cx).page() != Page::Home {
+            return;
+        }
         let Some(field) = name_field(&self.model, of, false, window, cx) else {
             return;
         };
@@ -727,7 +731,7 @@ impl HomePage {
             self.menu_of(&id, cx),
         )
         .full()
-        .demo(demo.then(|| self.menu_of(&id, cx)))
+        .demo(demo.then(|| Rc::new(self.menu_of(&id, cx)) as Open))
         .into_any_element()
     }
 

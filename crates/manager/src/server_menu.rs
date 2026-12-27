@@ -38,7 +38,7 @@ const CHECKING: &str = "서버가 켜져 있는지 확인하고 있습니다";
 const LEFT: &str = "구동기 밖에서 켜져 있습니다";
 const STARTING: &str = "서버를 켜는 중입니다";
 const STOPPING: &str = "서버를 끄는 중입니다";
-/// How long the notice of a copied address says so.
+/// What the notice says once the address is on the clipboard.
 const COPIED: &str = "복사했습니다";
 
 // Where a menu opens
@@ -52,11 +52,13 @@ pub struct MenuAt {
     pub of: Bounds<Pixels>,
 }
 
+type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
+
 /// Where the name is changed.
 #[derive(Clone)]
 pub enum Rename {
     /// In the row of the home page, which this has turn into a field.
-    InRow(Rc<dyn Fn(&mut Window, &mut App)>),
+    InRow(Handler),
     /// In a small field beside the tile.
     Beside,
 }
@@ -79,7 +81,17 @@ impl Side {
     }
 }
 
-type Open = Rc<dyn Fn(MenuAt, &mut Window, &mut App)>;
+/// The menu key, or Shift+F10.
+fn asks_for_menu(event: &KeyDownEvent) -> bool {
+    let (key, held) = (event.keystroke.key.as_str(), event.keystroke.modifiers);
+    match key {
+        "menu" => !held.modified(),
+        "f10" => held.shift && !held.control && !held.alt && !held.platform,
+        _ => false,
+    }
+}
+
+pub(crate) type Open = Rc<dyn Fn(MenuAt, &mut Window, &mut App)>;
 
 /// What opens a menu: the right button on it, and the menu key or Shift+F10
 /// while the focus is in it.
@@ -117,11 +129,8 @@ impl MenuArea {
         self
     }
 
-    pub(crate) fn demo(
-        mut self,
-        demo: Option<impl Fn(MenuAt, &mut Window, &mut App) + 'static>,
-    ) -> Self {
-        self.demo = demo.map(|demo| Rc::new(demo) as Open);
+    pub(crate) fn demo(mut self, demo: Option<Open>) -> Self {
+        self.demo = demo;
         self
     }
 }
@@ -167,15 +176,7 @@ impl RenderOnce for MenuArea {
                 );
             })
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                let stroke = &event.keystroke;
-                let held = stroke.modifiers;
-                let menu_key = stroke.key == "menu" && !held.modified();
-                let shift_f10 = stroke.key == "f10"
-                    && held.shift
-                    && !held.control
-                    && !held.alt
-                    && !held.platform;
-                if menu_key || shift_f10 {
+                if asks_for_menu(event) {
                     cx.stop_propagation();
                     let of = by_key.get();
                     keys(
@@ -212,6 +213,15 @@ enum Act {
 struct Offer {
     act: Act,
     why: Option<String>,
+}
+
+/// What a menu of a server was opened with.
+struct Asked {
+    model: Entity<AppModel>,
+    id: String,
+    at: MenuAt,
+    rename: Rename,
+    ask_first: AskFirst,
 }
 
 /// The entries of the menu of the server `id` as it is now, in their groups.
@@ -291,16 +301,20 @@ pub fn server_menu(
         return;
     };
     let mut menu = context_menu(format!("{} 메뉴", read.name_of(id)));
+    let asked = Rc::new(Asked {
+        model: model.clone(),
+        id: id.to_string(),
+        at,
+        rename,
+        ask_first,
+    });
     for (number, group) in groups.into_iter().enumerate() {
         if number > 0 {
             menu = menu.split();
         }
         for Offer { act, why } in group {
-            let (model, id) = (model.clone(), id.to_string());
-            let (rename, ask_first) = (rename.clone(), ask_first.clone());
-            let entry = entry(act, move |window, cx| {
-                use_entry(&model, &id, act, at, &rename, &ask_first, window, cx);
-            });
+            let asked = asked.clone();
+            let entry = entry(act, move |window, cx| use_entry(&asked, act, window, cx));
             menu = menu.entry(entry.reason(why));
         }
     }
@@ -328,17 +342,8 @@ fn entry(act: Act, on_use: impl Fn(&mut Window, &mut App) + 'static) -> MenuEntr
 
 /// The server can be another than when the menu opened: it is looked at again,
 /// and an entry that does not fit any more does nothing.
-#[allow(clippy::too_many_arguments)]
-fn use_entry(
-    model: &Entity<AppModel>,
-    id: &str,
-    act: Act,
-    at: MenuAt,
-    rename: &Rename,
-    ask_first: &AskFirst,
-    window: &mut Window,
-    cx: &mut App,
-) {
+fn use_entry(asked: &Asked, act: Act, window: &mut Window, cx: &mut App) {
+    let (model, id) = (&asked.model, asked.id.as_str());
     let read = model.read(cx);
     let fits = offers(read, id).is_some_and(|groups| {
         groups
@@ -354,9 +359,12 @@ fn use_entry(
         Act::Stop => model.update(cx, |model, cx| model.stop(id, cx)),
         Act::Restart => model.update(cx, |model, cx| model.restart(id, cx)),
         Act::Address => copy_address(model, id, window, cx),
-        Act::Rename => match rename {
+        Act::Rename => match &asked.rename {
             Rename::InRow(in_row) => in_row(window, cx),
-            Rename::Beside => name_beside(model, Named::Server(id.to_string()), at, window, cx),
+            Rename::Beside => {
+                let of = Named::Server(asked.id.clone());
+                name_beside(model, of, asked.at, window, cx);
+            }
         },
         Act::Explorer => model.update(cx, |model, cx| {
             model.open_place(id, Place::Folder(RelPath::root()), cx);
@@ -374,7 +382,7 @@ fn use_entry(
         Act::NewFolder => model.update(cx, |model, cx| {
             model.change_layout(LayoutChange::new_group(id), cx);
         }),
-        Act::Delete => ask_delete(model, id, ask_first.clone(), window, cx),
+        Act::Delete => ask_delete(model, id, asked.ask_first.clone(), window, cx),
     }
 }
 
@@ -664,11 +672,11 @@ fn write(model: &Entity<AppModel>, of: &Named, name: String, cx: &mut App) {
 
 impl Render for NameField {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (label, surface) = match self.of {
-            Named::Server(_) => ("서버 이름", Surface::Card),
-            Named::Folder(_) => ("폴더 이름", Surface::Card),
+        let label = match self.of {
+            Named::Server(_) => "서버 이름",
+            Named::Folder(_) => "폴더 이름",
         };
-        let field = text_input(&self.input, label, surface);
+        let field = text_input(&self.input, label, Surface::Card);
         let field = match self.wrong {
             Some(wrong) => field.invalid(wrong),
             None => field,
@@ -681,6 +689,13 @@ impl Render for NameField {
                     field.end(window, cx);
                 }
             }))
+            // The menu of the row it is in would take the focus, which saves.
+            .on_key_down(|event, _, cx| {
+                if asks_for_menu(event) {
+                    cx.stop_propagation();
+                }
+            })
+            .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             // A press on what takes no focus is leaving the field as well.
             .on_mouse_down_out(cx.listener(|field, _, window, cx| {
                 if field.input.focus_handle(cx).is_focused(window) {

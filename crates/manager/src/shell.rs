@@ -30,7 +30,7 @@ use crate::{
     downloads,
     eula::eula_dialog,
     pages::{Pages, home, settings, subject},
-    server_menu::{MenuAt, Named, Rename, Side, menu_area, name_beside, server_menu},
+    server_menu::{MenuAt, Named, Open, Rename, Side, menu_area, name_beside, server_menu},
     win,
 };
 
@@ -383,7 +383,6 @@ impl Shell {
     fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let ask_first = Shell::asks_first(cx);
         let model = self.model.read(cx);
-        let model_read = model;
         let page = model.page();
         let selected = model.selected().map(|item| item.id.clone());
         let watching = model.watching().map(|job| job.id);
@@ -398,7 +397,7 @@ impl Shell {
                     .view()
                     .map_or(ix, |view| usize::from(view.config.color));
                 let chosen = page.of_a_server() && selected.as_deref() == Some(&item.id);
-                let (model, id) = (self.model.clone(), item.id.clone());
+                let (chosen_model, id) = (self.model.clone(), item.id.clone());
                 let tile = server_tile(
                     SharedString::from(format!("server-{}", item.id)),
                     letter(item),
@@ -409,7 +408,7 @@ impl Shell {
                 )
                 .image(item.icon.clone())
                 .on_click(move |_, _, cx| {
-                    model.update(cx, |model, cx| model.select(&id, cx));
+                    chosen_model.update(cx, |model, cx| model.select(&id, cx));
                 });
                 let menu = || {
                     let (model, id) = (self.model.clone(), item.id.clone());
@@ -419,7 +418,7 @@ impl Shell {
                         server_menu(&model, &id, at, Rename::Beside, ask_first, window, cx);
                     }
                 };
-                let demo = demo_of_rail(model_read, &self.model, &item.id, menu());
+                let demo = demo_of_rail(model, &self.model, &item.id, menu());
                 menu_area(format!("rail-area-{}", item.id), Side::Beside, tile, menu())
                     .demo(demo)
                     .into_any_element()
@@ -959,13 +958,13 @@ fn demo_of_rail(
     model: &Entity<AppModel>,
     id: &str,
     menu: impl Fn(MenuAt, &mut Window, &mut App) + 'static,
-) -> Option<Box<dyn Fn(MenuAt, &mut Window, &mut App)>> {
+) -> Option<Open> {
     let demo = read.home_demo().filter(|_| id == home::DEMO_SERVER)?;
     match demo {
-        HomeDemo::RailMenu => Some(Box::new(menu)),
+        HomeDemo::RailMenu => Some(Rc::new(menu)),
         HomeDemo::RailRename => {
             let (model, of) = (model.clone(), Named::Server(id.to_string()));
-            Some(Box::new(move |at, window, cx| {
+            Some(Rc::new(move |at, window, cx| {
                 name_beside(&model, of.clone(), at, window, cx);
             }))
         }
