@@ -466,6 +466,7 @@ fn every_error() -> Vec<Error> {
             BadSchedule::Text,
             BadSchedule::Wait,
             BadSchedule::TooMany,
+            BadSchedule::Reserved,
         ]
         .map(Error::BadSchedule),
     )
@@ -515,6 +516,7 @@ fn every_error_has_what_and_fix() {
             InstallWarning::SpigotHashDiffers,
             InstallWarning::JavaFromOtherVendor(JavaVendor::Adoptium),
             InstallWarning::NotVerified,
+            InstallWarning::NoBackupPlan,
         ]
         .iter()
         .map(explain_warning),

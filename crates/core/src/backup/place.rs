@@ -9,14 +9,13 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
 
-use crate::files::handles::{hold, is_link, is_sharing_violation};
+use crate::files::handles::{hold, is_link, is_sharing_violation, move_new};
+use crate::http::long_path;
 use crate::model::Server;
-use crate::paths::{Paths, dir_name};
-use crate::store::{Relation, check_not_ours, find_related, write_json};
+use crate::paths::{BACKUPS_DIR, Paths, dir_name};
+use crate::store::{Relation, check_not_ours, config_bytes, find_related, stage};
 use crate::{Error, Result};
 
-/// In the folder that new servers are made in, the folder of the default places.
-const DEFAULT_PARENT: &str = "_backups";
 const RECORD: &str = "backup.json";
 const SCHEMA: u32 = 1;
 const MAX_RECORD: u64 = 64 * 1024;
@@ -44,7 +43,7 @@ pub enum BadPlace {
 /// Where the backups of a server go unless the user chooses: a folder of its own
 /// name, which nothing else has yet.
 pub fn default_dir(servers_dir: &Path, name: &str) -> PathBuf {
-    let parent = servers_dir.join(DEFAULT_PARENT);
+    let parent = servers_dir.join(BACKUPS_DIR);
     // Only what is seen counts: a drive that is away must not take every name.
     let taken = |name: &str| std::fs::symlink_metadata(parent.join(name)).is_ok();
     parent.join(dir_name(name, &taken))
@@ -52,7 +51,9 @@ pub fn default_dir(servers_dir: &Path, name: &str) -> PathBuf {
 
 /// Whether `dir`, which need not be there yet, may be chosen for backups. What
 /// it leads to counts as much as how it is written. Nothing is made.
-pub fn check(paths: &Paths, servers: &[Server], dir: &Path) -> Result<()> {
+///
+/// `servers` are the folders of all listed servers, as `Store::dirs` gives them.
+pub fn check(paths: &Paths, servers: &[PathBuf], dir: &Path) -> Result<()> {
     if !dir.is_absolute() {
         return Err(bad(BadPlace::NotWritable));
     }
@@ -62,7 +63,7 @@ pub fn check(paths: &Paths, servers: &[Server], dir: &Path) -> Result<()> {
     if is_root(&written) || std::fs::canonicalize(dir).is_ok_and(|real| is_root(&real)) {
         return Err(bad(BadPlace::DriveRoot));
     }
-    let server_dirs: Vec<&Path> = servers.iter().map(|server| server.dir.as_path()).collect();
+    let server_dirs: Vec<&Path> = servers.iter().map(PathBuf::as_path).collect();
     if let Some((_, relation)) = find_related(dir, &server_dirs, 1, |_, _| true) {
         return Err(bad(match relation {
             Relation::Within => BadPlace::HoldsServer,
@@ -101,6 +102,12 @@ impl Home {
     /// folder of another server, or one with backups that no record claims, is
     /// refused and left as it is.
     pub fn create(dir: &Path, server: &Server) -> Result<Home> {
+        Home::create_with(dir, server, || {})
+    }
+
+    /// `between` runs after the folder was found to be nobody's and before it is
+    /// claimed, so that a test can be someone else there.
+    fn create_with(dir: &Path, server: &Server, between: impl FnOnce()) -> Result<Home> {
         std::fs::create_dir_all(dir).map_err(|error| unwritten(&error))?;
         let folder = hold_folder(dir)?;
         let record = dir.join(RECORD);
@@ -111,18 +118,15 @@ impl Home {
             if PARTS.iter().any(|part| holds_something(&dir.join(part))) {
                 return Err(bad(BadPlace::OtherServer));
             }
-            let written = write_json(
+            between();
+            publish(
                 &record,
                 &Record {
                     schema: SCHEMA,
                     server: server.config.id.clone(),
                     name: server.config.name.clone(),
                 },
-            );
-            written.map_err(|error| match error {
-                Error::Io { source, .. } => unwritten(&source),
-                error => error,
-            })?;
+            )?;
         }
         Home::claim(dir, folder, &server.config.id)
     }
@@ -140,51 +144,86 @@ impl Home {
     /// Takes the record for itself and sees that it is of this server.
     fn claim(dir: &Path, folder: File, server_id: &str) -> Result<Home> {
         let path = dir.join(RECORD);
-        let io = |source| Error::Io {
-            path: path.clone(),
-            source,
+        let open = |options: &mut OpenOptions| {
+            options
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&path)
+                .map_err(|error| match error.kind() {
+                    ErrorKind::NotFound => bad(BadPlace::Missing),
+                    ErrorKind::PermissionDenied => bad(BadPlace::NotWritable),
+                    _ if is_sharing_violation(&error) => Error::InUse {
+                        name: RECORD.to_string(),
+                    },
+                    _ => Error::Io {
+                        path: path.clone(),
+                        source: error,
+                    },
+                })
         };
+        // First through a handle that keeps nobody out: one whose folder it is
+        // not must not, even for a moment, keep the owner from taking it.
+        check_record(&open(OpenOptions::new().read(true))?, &path, server_id)?;
         // Writing is asked for so that a second `Home`, which asks for it too,
         // is refused: this one does not share it.
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&path)
-            .map_err(|error| match error.kind() {
-                ErrorKind::NotFound => bad(BadPlace::Missing),
-                ErrorKind::PermissionDenied => bad(BadPlace::NotWritable),
-                _ if is_sharing_violation(&error) => Error::InUse {
-                    name: RECORD.to_string(),
-                },
-                _ => io(error),
-            })?;
-        if is_link(&file.metadata().map_err(io)?) {
-            return Err(bad(BadPlace::Link));
-        }
-        let mut bytes = Vec::new();
-        (&file)
-            .take(MAX_RECORD)
-            .read_to_end(&mut bytes)
-            .map_err(io)?;
-        let unreadable = |source| Error::Json {
-            path: path.clone(),
-            source,
-        };
-        let record: Record = serde_json::from_slice(&bytes).map_err(unreadable)?;
-        if record.schema != SCHEMA {
-            let unknown = serde::de::Error::custom("a format of another version");
-            return Err(unreadable(unknown));
-        }
-        if record.server != server_id {
-            return Err(bad(BadPlace::OtherServer));
-        }
+        let file = open(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(FILE_SHARE_READ),
+        )?;
+        check_record(&file, &path, server_id)?;
         Ok(Home {
             dir: dir.to_path_buf(),
             _folder: folder,
             _record: file,
         })
+    }
+}
+
+/// Fails unless the record behind `file`, which is at `path`, is of this server.
+fn check_record(file: &File, path: &Path, server_id: &str) -> Result<()> {
+    let io = |source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let unreadable = |source| Error::Json {
+        path: path.to_path_buf(),
+        source,
+    };
+    let refused = |why: &str| unreadable(serde::de::Error::custom(why));
+    if is_link(&file.metadata().map_err(io)?) {
+        return Err(bad(BadPlace::Link));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_RECORD + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io)?;
+    if bytes.len() as u64 > MAX_RECORD {
+        return Err(refused("too long"));
+    }
+    let record: Record = serde_json::from_slice(&bytes).map_err(unreadable)?;
+    if record.schema != SCHEMA {
+        return Err(refused("a format of another version"));
+    }
+    if record.server != server_id {
+        return Err(bad(BadPlace::OtherServer));
+    }
+    Ok(())
+}
+
+/// Puts the record where none is. One that someone else put there meanwhile
+/// stays.
+fn publish(path: &Path, record: &Record) -> Result<()> {
+    let unmade = |error| match error {
+        Error::Io { source, .. } => unwritten(&source),
+        error => error,
+    };
+    let bytes = config_bytes(path, record).map_err(unmade)?;
+    let temp = stage(path, &bytes).map_err(unmade)?.into_temp_path();
+    let to = long_path(path).map_err(|error| unwritten(&error))?;
+    match move_new(&temp, &to) {
+        Err(Error::Exists { .. }) => Ok(()),
+        moved => moved.map_err(unmade),
     }
 }
 
@@ -232,6 +271,7 @@ mod tests {
     use crate::Error;
     use crate::model::{JavaChoice, LaunchSpec, Server, ServerConfig, ServerKind};
     use crate::paths::Paths;
+    use crate::store::{Listed, Store};
 
     struct World {
         _dir: TempDir,
@@ -341,7 +381,7 @@ mod tests {
         let world = World::new();
         let server = world.server("a", "oak");
         let other = world.server("b", "lab");
-        let servers = [server.clone(), other.clone()];
+        let servers = [server.dir.clone(), other.dir.clone()];
         let why = |dir: &Path| why(check(&world.paths, &servers, dir));
 
         for inside in [
@@ -392,6 +432,20 @@ mod tests {
         assert_eq!(why(&world.root.join("new").join("folder")), None);
         assert_eq!(why(&default_dir(&world.paths.servers, "oak")), None);
         assert!(!world.root.join("new").exists());
+    }
+
+    #[test]
+    fn a_server_that_cannot_be_read_still_keeps_backups_out() {
+        let world = World::new();
+        let server = world.server("a", "oak");
+        let store = Store::open(&world.paths).unwrap();
+        store.add(&server.dir, &server.config).unwrap();
+        fs::write(server.dir.join("server.json"), "{").unwrap();
+        assert!(matches!(store.servers()[..], [Listed::Broken { .. }]));
+        for inside in [server.dir.clone(), server.dir.join("world")] {
+            let checked = check(&world.paths, &store.dirs(), &inside);
+            assert_eq!(why(checked), Some(BadPlace::InServer), "{inside:?}");
+        }
     }
 
     #[test]
@@ -473,6 +527,59 @@ mod tests {
             assert!(matches!(Home::open(&dir, "a"), Err(Error::Json { .. })));
             assert_eq!(fs::read_to_string(dir.join("backup.json")).unwrap(), text);
         }
+    }
+
+    #[test]
+    fn a_record_that_came_first_is_never_written_over() {
+        let world = World::new();
+        let first = world.server("a", "oak");
+        let second = world.server("b", "lab");
+        let dir = world.root.join("backups");
+        let late = Home::create_with(&dir, &second, || {
+            drop(Home::create(&dir, &first).unwrap());
+        });
+        assert_eq!(why(late), Some(BadPlace::OtherServer));
+        Home::open(&dir, "a").unwrap();
+    }
+
+    #[test]
+    fn of_two_who_claim_a_folder_at_once_one_gets_it() {
+        let world = World::new();
+        let servers = [world.server("a", "oak"), world.server("b", "lab")];
+        for round in 0..50 {
+            let dir = world.root.join(round.to_string());
+            let start = std::sync::Barrier::new(2);
+            // What one gets is kept until both have tried.
+            let made: Vec<_> = std::thread::scope(|scope| {
+                let claims = servers.each_ref().map(|server| {
+                    scope.spawn(|| {
+                        start.wait();
+                        Home::create(&dir, server)
+                    })
+                });
+                claims.map(|claim| claim.join().unwrap()).into()
+            });
+            let winner = made.iter().position(Result::is_ok).expect("nobody got it");
+            assert!(matches!(
+                made[1 - winner],
+                Err(Error::BackupPlace(BadPlace::OtherServer) | Error::InUse { .. })
+            ));
+            drop(made);
+            Home::open(&dir, &servers[winner].config.id).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_record_longer_than_one_is_read_is_refused() {
+        let world = World::new();
+        let dir = world.root.join("backups");
+        fs::create_dir_all(&dir).unwrap();
+        // What is read of it alone would pass.
+        let mut text = r#"{"schema":1,"server":"a","name":"oak"}"#.to_string();
+        text.push_str(&" ".repeat(MAX_RECORD as usize));
+        text.push_str("more");
+        fs::write(dir.join("backup.json"), &text).unwrap();
+        assert!(matches!(Home::open(&dir, "a"), Err(Error::Json { .. })));
     }
 
     #[test]
