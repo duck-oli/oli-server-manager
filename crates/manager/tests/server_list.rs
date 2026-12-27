@@ -7,10 +7,10 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, Modifiers, MouseButton, MouseDownEvent,
-    MouseUpEvent, Pixels, PlatformInput, Point, SharedString, TestAppContext, VisualTestContext,
-    Window, WindowVisibility, px, size,
-    test::{TestQueryExt as _, TestWindowExt as _},
+    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent,
+    MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, SharedString, TestAppContext,
+    VisualTestContext, Window, WindowVisibility, point, px, size,
+    test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
     Error,
@@ -1825,4 +1825,567 @@ fn tab_scrolls_the_home_list_to_what_has_the_focus(cx: &mut TestAppContext) {
             "{key}: {row:?} under {top:?}"
         );
     }
+}
+
+// The row of servers
+
+/// A backend with these servers and folders, in this order. A folder is
+/// `(id, name, open, servers)`; a server alone is `("", id, false, &[])`.
+fn rowed(items: &[(&str, &str, bool, &[&str])]) -> DemoBackend {
+    let mut backend = DemoBackend::new();
+    let mut layout = Layout::default();
+    for &(folder, name, open, servers) in items {
+        if folder.is_empty() {
+            backend = backend.with_server(name, name);
+            layout.items.push(Item::Server(name.to_string()));
+            continue;
+        }
+        for &id in servers {
+            backend = backend.with_server(id, id);
+        }
+        layout.items.push(Item::Group(Group {
+            id: folder.to_string(),
+            name: name.to_string(),
+            open,
+            servers: servers.iter().map(|id| id.to_string()).collect(),
+        }));
+    }
+    backend.set_layout(layout);
+    backend
+}
+
+fn alone(id: &str) -> (&str, &str, bool, &[&str]) {
+    ("", id, false, &[])
+}
+
+/// Where on a tile: in the middle, in its upper part and in its lower part.
+const MIDDLE: f32 = 0.5;
+const UPPER: f32 = 0.1;
+const LOWER: f32 = 0.9;
+
+fn folder_tile_id(id: &str) -> String {
+    format!("folder-{id}")
+}
+
+impl Run {
+    /// The order of the row: a folder is its name and what is in it, in
+    /// brackets, with a `-` if it is closed.
+    fn shape(&self, cx: &mut TestAppContext) -> String {
+        cx.read(|cx| {
+            let items = &self.model.read(cx).layout().items;
+            let item = |item: &Item| match item {
+                Item::Server(id) => id.clone(),
+                Item::Group(group) => {
+                    let closed = if group.open { "" } else { "-" };
+                    format!("{closed}{}[{}]", group.name, group.servers.join(" "))
+                }
+            };
+            items.iter().map(item).collect::<Vec<_>>().join(" ")
+        })
+    }
+
+    fn bounds(&self, cx: &mut TestAppContext, id: &str) -> Bounds<Pixels> {
+        let id = gpui_kit::SharedString::from(id.to_string());
+        self.step(cx, |window, _| window.find(id).bounds())
+    }
+
+    /// The point `part` of the way down the middle of an element.
+    fn on(&self, cx: &mut TestAppContext, id: &str, part: f32) -> Point<Pixels> {
+        let bounds = self.bounds(cx, id);
+        point(bounds.center().x, bounds.top() + bounds.size.height * part)
+    }
+
+    /// Takes the tile `id` and drags it to `to`.
+    fn drag(&self, cx: &mut TestAppContext, id: &str, to: Point<Pixels>) {
+        let from = self.on(cx, id, MIDDLE);
+        self.step(cx, |window, cx| window.drag(from, to, cx));
+    }
+
+    /// Presses on the tile `id` and moves to `to`, without letting go.
+    fn hold(&self, cx: &mut TestAppContext, id: &str, to: Point<Pixels>) {
+        let from = self.on(cx, id, MIDDLE);
+        self.step(cx, |window, cx| {
+            window.pointer_move(from, None, cx);
+            window.pointer_down(from, MouseButton::Left, cx);
+        });
+        self.move_to(cx, to);
+    }
+
+    fn move_to(&self, cx: &mut TestAppContext, to: Point<Pixels>) {
+        self.step(cx, |window, cx| {
+            window.pointer_move(to, Some(MouseButton::Left), cx);
+        });
+    }
+
+    fn let_go(&self, cx: &mut TestAppContext, at: Point<Pixels>) {
+        self.step(cx, |window, cx| {
+            window.pointer_up(at, MouseButton::Left, cx)
+        });
+    }
+
+    fn page(&self, cx: &mut TestAppContext) -> Page {
+        cx.read(|cx| self.model.read(cx).page())
+    }
+
+    fn chosen(&self, cx: &mut TestAppContext) -> Option<String> {
+        cx.read(|cx| self.model.read(cx).selected().map(|item| item.id.clone()))
+    }
+}
+
+#[gpui_kit::test]
+fn dragging_changes_the_order_and_never_opens_or_starts_a_server(cx: &mut TestAppContext) {
+    let run = launch(cx, rowed(&[alone("a"), alone("b"), alone("c")]));
+    run.click(cx, "홈");
+
+    let to = run.on(cx, "server-a", UPPER);
+    run.drag(cx, "server-c", to);
+    assert_eq!(run.shape(cx), "c a b");
+    assert_eq!(run.backend.layout_now().items.len(), 3);
+    assert_eq!(run.page(cx), Page::Home);
+
+    let to = run.on(cx, "server-b", LOWER);
+    run.drag(cx, "server-c", to);
+    assert_eq!(run.shape(cx), "a b c");
+
+    // Dragged and brought back: neither moved nor pressed.
+    let home = run.on(cx, "server-b", MIDDLE);
+    run.hold(cx, "server-b", point(home.x, home.y + px(60.)));
+    run.move_to(cx, home);
+    run.let_go(cx, home);
+    assert_eq!(run.shape(cx), "a b c");
+    assert_eq!(run.page(cx), Page::Home);
+    assert_eq!(run.orders(), Vec::new());
+    assert!(run.renames().is_empty());
+
+    // Up to six pixels it is a press.
+    let at = run.on(cx, "server-b", MIDDLE);
+    let near = point(at.x, at.y + px(6.));
+    run.hold(cx, "server-b", near);
+    run.let_go(cx, near);
+    assert_eq!(run.shape(cx), "a b c");
+    assert_eq!(run.page(cx), Page::Overview);
+    assert_eq!(run.chosen(cx).as_deref(), Some("b"));
+    assert_eq!(run.orders(), Vec::new());
+
+    // And the next press is one, whatever was dragged before.
+    run.click_id(cx, "server-c");
+    assert_eq!(run.chosen(cx).as_deref(), Some("c"));
+}
+
+#[gpui_kit::test]
+fn dropping_in_the_middle_makes_a_folder(cx: &mut TestAppContext) {
+    let run = launch(cx, rowed(&[alone("a"), alone("b"), alone("c"), alone("d")]));
+
+    let to = run.on(cx, "server-b", MIDDLE);
+    run.drag(cx, "server-d", to);
+    assert_eq!(run.shape(cx), "a 새 폴더[b d] c");
+    assert!(run.has_label(cx, "새 폴더 폴더, 서버 2개, 켜짐 0"));
+    assert_eq!(run.backend.layout_now().items.len(), 3);
+
+    // In the middle of the folder: at its end.
+    let folder = cx.read(|cx| match &run.model.read(cx).layout().items[1] {
+        Item::Group(group) => group.id.clone(),
+        other => panic!("{other:?}"),
+    });
+    let to = run.on(cx, &folder_tile_id(&folder), MIDDLE);
+    run.drag(cx, "server-a", to);
+    assert_eq!(run.shape(cx), "새 폴더[b d a] c");
+    assert_eq!(run.orders(), Vec::new());
+}
+
+#[gpui_kit::test]
+fn a_server_is_dragged_into_and_out_of_a_folder(cx: &mut TestAppContext) {
+    let backend = rowed(&[
+        alone("a"),
+        ("g", "열림", true, &["b", "c"]),
+        ("h", "닫힘", false, &["e"]),
+        alone("d"),
+    ]);
+    let run = launch(cx, backend);
+
+    // Into an open folder, between its servers, by halves.
+    let to = run.on(cx, "server-b", 0.6);
+    run.drag(cx, "server-a", to);
+    assert_eq!(run.shape(cx), "열림[b a c] -닫힘[e] d");
+    let to = run.on(cx, "server-b", 0.4);
+    run.drag(cx, "server-d", to);
+    assert_eq!(run.shape(cx), "열림[d b a c] -닫힘[e]");
+
+    // Into a closed one, which stays closed.
+    let to = run.on(cx, &folder_tile_id("h"), MIDDLE);
+    run.drag(cx, "server-d", to);
+    assert_eq!(run.shape(cx), "열림[b a c] -닫힘[e d]");
+
+    // Out, above the folder.
+    let to = run.on(cx, &folder_tile_id("g"), UPPER);
+    run.drag(cx, "server-a", to);
+    assert_eq!(run.shape(cx), "a 열림[b c] -닫힘[e d]");
+
+    // Out, below a folder that is the last thing of the row.
+    let to = run.on(cx, &folder_tile_id("h"), UPPER);
+    run.drag(cx, &folder_tile_id("g"), to);
+    let to = run.on(cx, "server-a", UPPER);
+    run.drag(cx, &folder_tile_id("h"), to);
+    assert_eq!(run.shape(cx), "-닫힘[e d] a 열림[b c]");
+    let last = run.bounds(cx, "server-c");
+    let below = point(last.center().x, last.bottom() + px(30.));
+    run.drag(cx, "server-b", below);
+    assert_eq!(run.shape(cx), "-닫힘[e d] a 열림[c] b");
+
+    // The last server takes its folder with it.
+    let to = run.on(cx, "server-a", UPPER);
+    run.drag(cx, "server-c", to);
+    assert_eq!(run.shape(cx), "-닫힘[e d] c a b");
+}
+
+#[gpui_kit::test]
+fn a_folder_is_dragged_as_a_whole(cx: &mut TestAppContext) {
+    let backend = rowed(&[
+        alone("a"),
+        ("g", "열림", true, &["b", "c"]),
+        alone("d"),
+        ("h", "닫힘", false, &["e", "f"]),
+    ]);
+    let run = launch(cx, backend);
+
+    let to = run.on(cx, "server-a", UPPER);
+    run.drag(cx, &folder_tile_id("g"), to);
+    assert_eq!(run.shape(cx), "열림[b c] a d -닫힘[e f]");
+
+    // There is no folder in a folder: the middle is above or below.
+    let to = run.on(cx, "server-a", 0.4);
+    run.drag(cx, &folder_tile_id("h"), to);
+    assert_eq!(run.shape(cx), "열림[b c] -닫힘[e f] a d");
+    let to = run.on(cx, &folder_tile_id("g"), 0.4);
+    run.drag(cx, &folder_tile_id("h"), to);
+    assert_eq!(run.shape(cx), "-닫힘[e f] 열림[b c] a d");
+
+    // Below the whole of an open folder, not into it.
+    let to = run.on(cx, "server-c", LOWER);
+    run.drag(cx, &folder_tile_id("h"), to);
+    assert_eq!(run.shape(cx), "열림[b c] -닫힘[e f] a d");
+    assert_eq!(run.orders(), Vec::new());
+}
+
+#[gpui_kit::test]
+fn a_drag_that_is_given_up_changes_nothing(cx: &mut TestAppContext) {
+    let run = launch(cx, rowed(&[alone("a"), alone("b"), alone("c")]));
+    run.click(cx, "홈");
+    let to = run.on(cx, "server-a", UPPER);
+
+    // Escape, and the press that is still held is none either.
+    run.hold(cx, "server-c", to);
+    run.press(cx, "escape");
+    run.let_go(cx, to);
+    assert_eq!(run.shape(cx), "a b c");
+    let own = run.on(cx, "server-c", MIDDLE);
+    run.hold(cx, "server-c", to);
+    run.press(cx, "escape");
+    run.move_to(cx, own);
+    run.let_go(cx, own);
+    assert_eq!(run.page(cx), Page::Home);
+
+    // Let go far from the row.
+    let far = point(to.x + px(140.), to.y);
+    run.drag(cx, "server-c", far);
+    assert_eq!(run.shape(cx), "a b c");
+    // Ninety pixels past the row and no further.
+    run.drag(cx, "server-c", point(px(64. + 91.), to.y));
+    assert_eq!(run.shape(cx), "a b c");
+
+    // Another window in front.
+    run.hold(cx, "server-c", to);
+    go_to_another_window(&run, cx);
+    run.let_go(cx, to);
+    assert_eq!(run.shape(cx), "a b c");
+    assert_eq!(run.page(cx), Page::Home);
+    assert_eq!(run.backend.layout_now().items.len(), 3);
+    assert_eq!(run.orders(), Vec::new());
+
+    // What comes next is as ever.
+    run.click_id(cx, "server-b");
+    assert_eq!(run.chosen(cx).as_deref(), Some("b"));
+    run.drag(cx, "server-c", point(px(64. + 80.), to.y));
+    assert_eq!(run.shape(cx), "c a b");
+}
+
+#[gpui_kit::test]
+fn a_list_that_changes_during_a_drag_loses_no_server(cx: &mut TestAppContext) {
+    let backend = rowed(&[alone("a"), alone("b"), alone("c"), alone("d")]);
+    let run = launch(cx, backend);
+    let reload = |cx: &mut TestAppContext| {
+        cx.update(|cx| run.model.update(cx, |model, cx| model.reload(cx)));
+        cx.run_until_parked();
+    };
+
+    // One is added.
+    let to = run.on(cx, "server-a", UPPER);
+    run.hold(cx, "server-c", to);
+    run.backend.add_server("e", "e");
+    reload(cx);
+    run.let_go(cx, to);
+    assert_eq!(run.shape(cx), "c a b d e");
+
+    // The one it was to go beside is gone: nothing changes, and the row has
+    // what is left.
+    let to = run.on(cx, "server-b", MIDDLE);
+    run.hold(cx, "server-d", to);
+    run.backend.forget_quietly("b");
+    reload(cx);
+    let at = run.on(cx, "server-d", MIDDLE);
+    run.let_go(cx, at);
+    assert_eq!(run.shape(cx), "c a d e");
+
+    // The one that is dragged is gone.
+    let to = run.on(cx, "server-c", UPPER);
+    run.hold(cx, "server-e", to);
+    run.backend.forget_quietly("e");
+    reload(cx);
+    run.let_go(cx, to);
+    assert_eq!(run.shape(cx), "c a d");
+    assert_eq!(run.layout_servers(cx), ["c", "a", "d"]);
+}
+
+#[gpui_kit::test]
+fn a_closed_folder_shows_the_most_urgent_state(cx: &mut TestAppContext) {
+    let run = launch(cx, rowed(&[("g", "지난 시즌", false, &["a", "b", "c"])]));
+    let dot = |cx: &mut TestAppContext| {
+        let of = ["run", "wait", "fail"];
+        of.into_iter()
+            .filter(|kind| run.has_id(cx, &format!("folder-g-dot-{kind}")))
+            .collect::<Vec<_>>()
+    };
+    assert!(dot(cx).is_empty());
+    assert!(run.has_label(cx, "지난 시즌 폴더, 서버 3개, 켜짐 0"));
+
+    run.set_state(cx, "a", running_for(3));
+    assert_eq!(dot(cx), ["run"]);
+    assert!(run.has_label(cx, "지난 시즌 폴더, 서버 3개, 켜짐 1"));
+
+    let since = SystemTime::now();
+    run.set_state(cx, "b", RunState::Starting { since });
+    assert_eq!(dot(cx), ["wait"]);
+    let crashed = RunState::Crashed {
+        code: Some(1),
+        report: None,
+    };
+    run.set_state(cx, "c", crashed);
+    assert_eq!(dot(cx), ["fail"]);
+    run.set_state(cx, "c", RunState::Stopped);
+    let stopping = RunState::Stopping {
+        since,
+        overdue: false,
+    };
+    run.set_state(cx, "b", stopping);
+    assert_eq!(dot(cx), ["wait"]);
+    run.set_state(cx, "b", RunState::Stopped);
+    assert_eq!(dot(cx), ["run"]);
+
+    // A press opens it, which is remembered, and closes it again.
+    assert!(!run.has_id(cx, "server-a"));
+    run.click_id(cx, "folder-g");
+    assert!(run.has_id(cx, "server-a"));
+    assert!(dot(cx).is_empty(), "the servers have their own");
+    assert!(matches!(&run.backend.layout_now().items[0], Item::Group(g) if g.open));
+    run.click_id(cx, "folder-g");
+    assert!(!run.has_id(cx, "server-a"));
+    assert_eq!(run.shape(cx), "-지난 시즌[a b c]");
+}
+
+#[gpui_kit::test]
+fn the_mark_is_on_the_folder_that_hides_the_chosen_server(cx: &mut TestAppContext) {
+    let backend = rowed(&[alone("a"), ("g", "지난 시즌", false, &["b", "c"])]);
+    let run = launch(cx, backend);
+    assert!(run.has_id(cx, "server-a-mark"));
+    assert!(!run.has_id(cx, "folder-g-mark"));
+
+    cx.update(|cx| run.model.update(cx, |model, cx| model.select("c", cx)));
+    cx.run_until_parked();
+    assert!(run.has_id(cx, "folder-g-mark"));
+    assert!(!run.has_id(cx, "server-a-mark"));
+    assert_eq!(run.bounds(cx, "folder-g-mark").left(), px(0.));
+    let of = run.node(cx, "지난 시즌 폴더, 서버 2개, 켜짐 0");
+    assert_eq!(of["description"], "고른 서버");
+
+    // Open, the mark is on the server itself.
+    run.click_id(cx, "folder-g");
+    assert!(run.has_id(cx, "server-c-mark"));
+    assert!(!run.has_id(cx, "folder-g-mark"));
+    // At the window's edge in a folder too, and the tile in the middle.
+    assert_eq!(run.bounds(cx, "server-c-mark").left(), px(0.));
+    assert_eq!(run.bounds(cx, "server-c").center().x, px(32.));
+    assert_eq!(run.bounds(cx, "server-a").center().x, px(32.));
+
+    // A page of no server has no chosen one.
+    run.click(cx, "홈");
+    assert!(!run.has_id(cx, "server-c-mark"));
+    run.click_id(cx, "folder-g");
+    assert!(!run.has_id(cx, "folder-g-mark"));
+}
+
+#[gpui_kit::test]
+fn home_and_the_buttons_below_never_scroll_away(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::many());
+    let window = run.open(cx);
+    cx.simulate_window_resize(window, size(px(940.), px(600.)));
+    cx.run_until_parked();
+
+    let fixed = ["home", "add-server", "downloads", "app-settings"];
+    let places = |cx: &mut TestAppContext| fixed.map(|id| run.bounds(cx, id));
+    let before = places(cx);
+    for (id, at) in fixed.iter().zip(before) {
+        assert!(
+            at.top() >= px(36.) && at.bottom() <= px(600.),
+            "{id}: {at:?}"
+        );
+    }
+    // Each below the one before.
+    assert!(before.windows(2).all(|two| two[0].bottom() <= two[1].top()));
+    let seen = |cx: &mut TestAppContext, id: &str| {
+        let id = gpui_kit::SharedString::from(id.to_string());
+        run.step(cx, |window, _| window.find(id).visible())
+    };
+    assert!(seen(cx, "server-s0"));
+    assert!(!seen(cx, "server-s29"));
+
+    run.step(cx, |window, cx| {
+        let down = ScrollDelta::Pixels(point(px(0.), px(-4000.)));
+        window.scroll("servers", down, cx);
+    });
+    assert!(seen(cx, "server-s29"));
+    assert!(!seen(cx, "server-s0"));
+    assert_eq!(places(cx), before);
+    let (list, add) = (run.bounds(cx, "servers"), run.bounds(cx, "add-server"));
+    assert!(list.bottom() <= add.top(), "{list:?} {add:?}");
+}
+
+#[gpui_kit::test]
+fn a_drag_near_an_end_of_the_row_scrolls_it(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::many());
+    let list = run.bounds(cx, "servers");
+    let first = run.bounds(cx, "server-s1").top();
+    let tick = |cx: &mut TestAppContext| {
+        for _ in 0..10 {
+            cx.executor().advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+        }
+    };
+
+    let low = point(list.center().x, list.bottom() - px(10.));
+    run.hold(cx, "server-s0", low);
+    tick(cx);
+    let moved = run.bounds(cx, "server-s1").top();
+    assert!(moved < first, "{moved:?} {first:?}");
+
+    // In the middle it stays.
+    run.move_to(cx, list.center());
+    let still = run.bounds(cx, "server-s1").top();
+    tick(cx);
+    assert_eq!(run.bounds(cx, "server-s1").top(), still);
+
+    // And back near the upper end.
+    run.move_to(cx, point(list.center().x, list.top() + px(10.)));
+    tick(cx);
+    assert!(run.bounds(cx, "server-s1").top() > still);
+
+    // Given up, nothing moves any more.
+    run.press(cx, "escape");
+    let still = run.bounds(cx, "server-s1").top();
+    tick(cx);
+    assert_eq!(run.bounds(cx, "server-s1").top(), still);
+    run.let_go(cx, list.center());
+}
+
+#[gpui_kit::test]
+fn the_order_is_changed_with_the_keyboard(cx: &mut TestAppContext) {
+    let backend = rowed(&[
+        alone("a"),
+        ("g", "열림", true, &["b", "c"]),
+        alone("d"),
+        ("h", "닫힘", false, &["e"]),
+        alone("f"),
+    ]);
+    let run = launch(cx, backend);
+    run.click(cx, "홈");
+    run.tab_to(cx, "a, 꺼짐");
+    // Already at the top.
+    run.press(cx, "alt-up");
+    assert_eq!(run.shape(cx), "a 열림[b c] d -닫힘[e] f");
+
+    // Into the open folder, through it and out at its end.
+    let steps = [
+        "열림[a b c] d -닫힘[e] f",
+        "열림[b a c] d -닫힘[e] f",
+        "열림[b c a] d -닫힘[e] f",
+        "열림[b c] a d -닫힘[e] f",
+        "열림[b c] d a -닫힘[e] f",
+        // Past the closed one.
+        "열림[b c] d -닫힘[e] a f",
+    ];
+    for after in steps {
+        run.press(cx, "alt-down");
+        assert_eq!(run.shape(cx), after);
+        assert!(run.focused(cx, "a, 꺼짐"), "{after}");
+    }
+    for after in steps.iter().rev().skip(1) {
+        run.press(cx, "alt-up");
+        assert_eq!(run.shape(cx), *after);
+        assert!(run.focused(cx, "a, 꺼짐"), "{after}");
+    }
+    run.press(cx, "alt-up");
+    assert_eq!(run.shape(cx), "a 열림[b c] d -닫힘[e] f");
+    assert_eq!(run.page(cx), Page::Home);
+    assert_eq!(run.backend.layout_now().items.len(), 5);
+
+    // A folder moves as one, past an open one as well.
+    run.tab_to(cx, "닫힘 폴더, 서버 1개, 켜짐 0");
+    run.press(cx, "alt-up");
+    run.press(cx, "alt-up");
+    assert_eq!(run.shape(cx), "a -닫힘[e] 열림[b c] d f");
+    assert!(run.focused(cx, "닫힘 폴더, 서버 1개, 켜짐 0"));
+    // Enter opens it and arrows alone move nothing.
+    run.press(cx, "enter");
+    assert_eq!(run.shape(cx), "a 닫힘[e] 열림[b c] d f");
+    run.press(cx, "down");
+    assert_eq!(run.shape(cx), "a 닫힘[e] 열림[b c] d f");
+    assert_eq!(run.orders(), Vec::new());
+}
+
+#[gpui_kit::test]
+fn what_the_keyboard_reaches_in_the_row_is_scrolled_into_view(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::many());
+    run.click(cx, "홈");
+    let seen = |cx: &mut TestAppContext, id: &'static str| {
+        let (node, list) = run.step(cx, |window, _| {
+            (window.find(id).bounds(), window.find("servers").bounds())
+        });
+        node.top() >= list.top() && node.bottom() <= list.bottom()
+    };
+    assert!(!seen(cx, "server-s28"));
+    run.tab_to(cx, "주말 농장, 꺼짐");
+    assert!(seen(cx, "server-s28"));
+
+    // Moving it keeps it in view.
+    for _ in 0..12 {
+        run.press(cx, "alt-up");
+        run.step(cx, |_, _| {});
+    }
+    assert!(seen(cx, "server-s28"));
+}
+
+#[gpui_kit::test]
+fn a_folder_tile_has_its_menu_and_the_field_of_its_name(cx: &mut TestAppContext) {
+    let run = launch(cx, rowed(&[("g", "지난 시즌", false, &["a", "b"])]));
+
+    run.right_click(cx, "folder-g");
+    run.click(cx, "이름 바꾸기");
+    assert_eq!(run.value(cx, "폴더 이름"), "지난 시즌");
+    run.retype(cx, "옛 서버");
+    run.press(cx, "enter");
+    assert_eq!(run.shape(cx), "-옛 서버[a b]");
+
+    run.tab_to(cx, "옛 서버 폴더, 서버 2개, 켜짐 0");
+    run.press(cx, "shift-f10");
+    run.click(cx, "폴더 풀기");
+    assert_eq!(run.shape(cx), "a b");
 }

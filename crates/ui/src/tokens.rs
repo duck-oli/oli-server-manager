@@ -112,6 +112,11 @@ pub mod radius {
     pub const CHIP: Pixels = px(8.);
     /// The right side of the mark at the edge of the rail.
     pub const RAIL_MARK: Pixels = px(4.);
+    /// An open folder of the row of servers, a server in a closed one, and the
+    /// bar that says where a dragged one would go.
+    pub const FOLDER: Pixels = px(15.);
+    pub const FOLDER_MINI: Pixels = px(4.);
+    pub const DROP_BAR: Pixels = px(2.);
     /// More than half of anything: a circle or a pill.
     pub const ROUND: Pixels = px(999.);
 }
@@ -172,16 +177,45 @@ pub mod size {
     /// Cancel in the list of downloads.
     pub const ICON_BUTTON_TINY: Pixels = px(26.);
 
-    /// The server rail: around its contents and between them.
+    /// The server rail: around its contents, between the tiles of its row,
+    /// between that row and home above and adding below, and between the two
+    /// buttons at the bottom.
     pub const RAIL_PAD_TOP: Pixels = px(8.);
-    pub const RAIL_PAD_BOTTOM: Pixels = px(16.);
-    pub const RAIL_GAP: Pixels = px(12.);
+    pub const RAIL_PAD_BOTTOM: Pixels = px(14.);
+    pub const RAIL_GAP: Pixels = px(10.);
+    pub const RAIL_HOME_BELOW: Pixels = px(14.);
+    pub const RAIL_ADD_ABOVE: Pixels = px(12.);
+    pub const RAIL_FOOT_GAP: Pixels = px(6.);
     /// A server in the rail.
     pub const SERVER_TILE: Pixels = px(42.);
     /// Its state, on a ring of the rail's color, this far past the corner.
     pub const SERVER_DOT: Pixels = px(10.);
     pub const SERVER_DOT_RING: Pixels = px(3.);
     pub const SERVER_DOT_PAST: Pixels = px(3.);
+    /// An open folder of the row: around what is in it, between them, and the
+    /// height of its head.
+    pub const FOLDER_PAD: Pixels = px(3.);
+    pub const FOLDER_PAD_BOTTOM: Pixels = px(5.);
+    pub const FOLDER_GAP: Pixels = px(8.);
+    pub const FOLDER_HEAD: Pixels = px(34.);
+    /// The servers on the tile of a closed folder, two in a line.
+    pub const FOLDER_MINI: Pixels = px(15.);
+    pub const FOLDER_MINI_GAP: Pixels = px(3.);
+    /// While something of the row is dragged: the bar that says where it would
+    /// go, this far above or below a tile, and the line around the tile it
+    /// would go into.
+    pub const DROP_BAR: (Pixels, Pixels) = (px(40.), px(3.));
+    pub const DROP_BAR_ABOVE: Pixels = px(7.);
+    pub const DROP_BAR_BELOW: Pixels = px(4.);
+    pub const DROP_LINE: Pixels = px(2.);
+    pub const DROP_GAP: Pixels = px(3.);
+    /// How far the mouse moves before it drags, how far from the row a drop
+    /// still counts, and how near an end of the row it scrolls, by this much
+    /// each time.
+    pub const DRAG_START: Pixels = px(6.);
+    pub const DRAG_GIVE_UP: Pixels = px(90.);
+    pub const DRAG_SCROLL_NEAR: Pixels = px(24.);
+    pub const DRAG_SCROLL_STEP: Pixels = px(8.);
 
     /// The server name and fold button above the menu, and the room below.
     pub const NAV_HEAD: Pixels = px(42.);
@@ -482,6 +516,10 @@ pub const POPUP_CAPTION_OPACITY: f32 = 0.75;
 /// A disabled control.
 pub const DISABLED_OPACITY: f32 = 0.45;
 
+/// A tile of the rail while it is dragged, and the copy that follows the mouse.
+pub const DRAGGED_OPACITY: f32 = 0.35;
+pub const GHOST_OPACITY: f32 = 0.95;
+
 pub mod motion {
     use std::time::Duration;
 
@@ -529,6 +567,8 @@ pub mod text {
     pub const SERVER_NAME: TextStyle = style(16., 21., 600.);
     /// The letter on a server of the rail.
     pub const SERVER_LETTER: TextStyle = style(17., 21., 700.);
+    /// The letter of a server on the tile of a closed folder.
+    pub const FOLDER_LETTER: TextStyle = style(8., 15., 700.);
     /// Card titles and the primary button.
     pub const HEADING: TextStyle = style(14., 21., 600.);
     /// Menu items, other buttons, names of settings.

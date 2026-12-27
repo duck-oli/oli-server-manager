@@ -17,6 +17,7 @@ pub mod messages;
 pub mod notices;
 mod open;
 pub mod pages;
+mod rail;
 mod server_menu;
 pub mod session;
 mod shell;

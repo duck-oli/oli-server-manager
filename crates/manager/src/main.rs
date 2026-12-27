@@ -11,6 +11,9 @@
 //! `--demo many` has thirty servers in folders, and `--demo many-menu`,
 //! `many-rail-menu`, `many-rename`, `many-rail-rename` and `many-delete` show
 //! the menu of one of them, its name being changed and the window for deleting.
+//! `many-rail-folder` has the open folder of the row of servers in view,
+//! `many-folder-rename` changes the name of a folder there, and `many-drag-bar`
+//! and `many-drag-folder` show the two marks of a drag.
 //!
 //! These start on the page for adding a server: `--demo add`; `--demo
 //! installing` and `--demo failed`, where the new server is halfway or cannot
@@ -191,7 +194,8 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         }
         "schedule-running" => DemoBackend::running_schedule_mockup(),
         "many" | "home" | "home-find" | "home-running" | "many-menu" | "many-rail-menu"
-        | "many-rename" | "many-rail-rename" | "many-delete" => DemoBackend::many(),
+        | "many-rename" | "many-rail-rename" | "many-delete" | "many-rail-folder"
+        | "many-folder-rename" | "many-drag-bar" | "many-drag-folder" => DemoBackend::many(),
         _ => DemoBackend::mockup(),
     };
     let home_demo = match variant {
@@ -202,6 +206,10 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "many-rename" => Some(HomeDemo::Rename),
         "many-rail-rename" => Some(HomeDemo::RailRename),
         "many-delete" => Some(HomeDemo::Delete),
+        "many-rail-folder" => Some(HomeDemo::FolderOpen),
+        "many-folder-rename" => Some(HomeDemo::FolderRename),
+        "many-drag-bar" => Some(HomeDemo::DragBar),
+        "many-drag-folder" => Some(HomeDemo::DragFolder),
         _ => None,
     };
     let home = home_demo.is_some() || variant == "home";
