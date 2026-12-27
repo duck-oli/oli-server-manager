@@ -17,13 +17,13 @@ use tokio_util::sync::CancellationToken;
 
 use super::auto::{locked, name_of};
 use super::full::{self, FullMade, in_background, part_in};
-use super::keep::{Weighed, over_limit, over_total, too_old};
+use super::keep::{Weighed, made, over_limit, over_total, too_old};
 use super::live::{Follow, Marks, POLL};
 use super::pieces::{self, PieceFile, UNFINISHED, unwritten};
 use super::place::{self, BadPlace, Home, RECORD};
 use super::restore::{self, Asked, What};
 use super::world::{self, Worlds, path_of, resolved, walk};
-use super::{Auto, BackupInfo, Cause, EntryKind, Listing, Progress};
+use super::{Auto, Cause, EntryKind, Listing, Progress};
 use crate::config::{level_name, load};
 use crate::files::runs_elsewhere;
 use crate::install::pings;
@@ -364,12 +364,13 @@ impl Backups {
             let home = this.open(&id, &dir)?;
             let now = SystemTime::now();
             let (mut all, can_be_limited) = weighed(&home)?;
-            let Some(newest) = all.iter().max_by_key(|backup| backup.at) else {
+            let Some(newest) = all.iter().max_by_key(|backup| made(backup)) else {
                 return Ok(0);
             };
             all.push(Weighed {
                 id: String::new(),
                 at: now,
+                number: Some(newest.number.map_or(1, |number| number.saturating_add(1))),
                 kept: false,
                 pieces: newest.pieces.clone(),
             });
@@ -1222,14 +1223,7 @@ fn weighed(home: &Home) -> Result<(Vec<Weighed>, bool)> {
     if let Some(all) = home.weigh()? {
         return Ok((all, true));
     }
-    let backups = home.auto_listing()?.backups.into_iter();
-    let all = backups.map(|BackupInfo { id, at, kept, .. }| Weighed {
-        id,
-        at,
-        kept,
-        pieces: Vec::new(),
-    });
-    Ok((all.collect(), false))
+    Ok((home.weigh_readable()?, false))
 }
 
 /// What the backups take beside the pieces of the automatic ones.

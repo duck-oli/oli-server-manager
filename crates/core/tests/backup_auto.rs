@@ -1127,6 +1127,7 @@ fn weighed(id: &str, at: SystemTime, kept: bool, pieces: &[(&str, u64)]) -> Weig
     Weighed {
         id: id.to_string(),
         at,
+        number: None,
         kept,
         pieces: pieces
             .iter()

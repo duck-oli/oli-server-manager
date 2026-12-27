@@ -10,6 +10,10 @@ use super::PieceId;
 pub struct Weighed {
     pub id: String,
     pub at: SystemTime,
+    /// Counts up with each backup that is made: the one made last has the highest,
+    /// whatever the clock said. `None` for one from before that was written,
+    /// which was made before all that have one.
+    pub number: Option<u64>,
     pub kept: bool,
     /// Each with what it takes on the disk.
     pub pieces: Vec<(PieceId, u64)>,
@@ -114,14 +118,20 @@ pub fn over_total(
     gone
 }
 
-/// All but the kept ones and the newest, the oldest first.
+/// All but the kept ones and the one made last, the oldest first.
 fn removable(all: &[Weighed]) -> Vec<&Weighed> {
+    let last = all.iter().max_by_key(|backup| made(backup));
     let mut oldest_first: Vec<&Weighed> = all.iter().collect();
     oldest_first
         .sort_by(|a, b| (a.at, super::auto::order(&a.id)).cmp(&(b.at, super::auto::order(&b.id))));
-    oldest_first.pop();
-    oldest_first.retain(|backup| !backup.kept);
+    oldest_first.retain(|backup| !backup.kept && Some(&backup.id) != last.map(|last| &last.id));
     oldest_first
+}
+
+/// What tells which backup was made last: its number, which the clock does not
+/// change. Those without one go by their time, before all that have one.
+pub(super) fn made(backup: &Weighed) -> (Option<u64>, SystemTime, (usize, &str)) {
+    (backup.number, backup.at, super::auto::order(&backup.id))
 }
 
 /// The pieces of a backup, one that it uses more than once only once.

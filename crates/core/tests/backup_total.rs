@@ -39,6 +39,7 @@ fn weighed(id: &str, at: SystemTime, kept: bool, pieces: &[(&str, u64)]) -> Weig
     Weighed {
         id: id.to_string(),
         at,
+        number: None,
         kept,
         pieces: pieces
             .iter()
@@ -144,6 +145,25 @@ fn the_newest_of_each_server_the_kept_and_the_manual_stay() {
     assert_eq!(gone(&twice, 0, 119), ["a/a1", "a/a2", "b/b1"]);
 }
 
+#[test]
+fn the_one_made_last_stays_whatever_the_clock_said() {
+    let numbered = |id: &str, at: SystemTime, number: u64| Weighed {
+        number: Some(number),
+        ..weighed(id, at, false, &[(id, 100)])
+    };
+    // The clock was set back before the last one was made. One is from before
+    // they were counted: it was made before all that are.
+    let all = [(
+        "a".to_string(),
+        vec![
+            numbered("a1", hour(12), 1),
+            numbered("a2", hour(10), 2),
+            weighed("a0", hour(11), false, &[("a0", 100)]),
+        ],
+    )];
+    assert_eq!(gone(&all, 5000, 0), ["a/a0", "a/a1"]);
+}
+
 /// Servers that are off, and the backups of all of them.
 struct World {
     ctx: CoreCtx,
@@ -228,7 +248,7 @@ impl World {
     }
 
     /// One more automatic backup of a server, dated `at`.
-    fn make_at(&self, id: &str, at: SystemTime) {
+    fn make_at(&self, id: &str, cause: Cause, at: SystemTime) -> String {
         let home = Home::open(&self.backups_of(id), id).unwrap();
         let servers = self.ctx.store.servers().into_iter();
         let mut servers = servers.filter_map(|listed| match listed {
@@ -242,8 +262,8 @@ impl World {
             on: &|_, _| {},
             cancel: &cancel,
         };
-        home.back_up(&server, &worlds, EVERY, at, &progress)
-            .unwrap();
+        let made = home.back_up(&server, &worlds, cause, at, &progress);
+        made.unwrap().info.id
     }
 
     /// A server that is off and has a small world. Only the limit of all takes
@@ -545,7 +565,7 @@ async fn nothing_goes_of_a_server_with_a_backup_from_later_than_now() {
     world.fill("b", 3).await;
     // The clock was set back since: which of them is the newest, or the one made
     // before the last restore, their dates do not tell.
-    world.make_at("a", SystemTime::now() + 24 * HOUR);
+    world.make_at("a", EVERY, SystemTime::now() + 24 * HOUR);
 
     // What `a` takes is counted: `b` alone would be under this.
     let b = world.backups.overview("b").await.unwrap().auto.bytes;
@@ -555,6 +575,33 @@ async fn nothing_goes_of_a_server_with_a_backup_from_later_than_now() {
     world.trigger("new").await;
     assert_eq!(world.ids("a").await.len(), 4);
     assert_eq!(world.ids("b").await.len(), 1);
+}
+
+#[tokio::test]
+async fn the_last_made_stay_after_the_clock_was_set_back() {
+    let world = World::new();
+    // One of today, which is later than all that follow say they are.
+    world.fill("a", 1).await;
+    let dir = world.paths.servers.join("a");
+    let mut seed = 100;
+    let mut make = |cause: Cause, at: SystemTime| {
+        seed += 1;
+        fs::write(dir.join("world/region"), noise(seed, REGION)).unwrap();
+        world.make_at("a", cause, at)
+    };
+    // What was there before a restore, then the clock is set back, and what was
+    // there before the next restore, which is the only copy of it. And one more.
+    let first = make(Cause::BeforeRestore, hour(12));
+    let second = make(Cause::BeforeRestore, hour(10));
+    let last = make(EVERY, hour(9));
+
+    world.limit(Some(1));
+    world.trigger("new").await;
+    let mut left = world.ids("a").await;
+    left.sort();
+    let mut expected = [second, last];
+    expected.sort();
+    assert_eq!(left, expected, "{first} was made first");
 }
 
 #[tokio::test]
