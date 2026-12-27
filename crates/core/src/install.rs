@@ -8,6 +8,7 @@ mod stage;
 pub(crate) mod tool;
 mod workshop;
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read};
@@ -20,7 +21,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::config::{InitLimits, Lister, SettingsSource};
+use crate::config::{InitLimits, Lister, SettingsSource, save_changes};
 use crate::http::Http;
 use crate::java::{JavaNeed, JavaStore, Prepared, probe, resolve};
 use crate::jobs::Providers;
@@ -32,6 +33,7 @@ use crate::plans::{PlanStore, Plans};
 use crate::provider::{
     InstallPlan, LaunchDetect, Method, Provider, bad_answer, default_build, provider,
 };
+use crate::run::DEFAULT_PORT;
 use crate::store::{Store, write_atomic, write_config};
 use crate::{CoreCtx, Error, Result};
 
@@ -271,6 +273,9 @@ impl Install<'_> {
         // Before the EULA is written: no server may get so far as to make a world.
         let source = self.list_settings(&config, &java.server, stage).await?;
         config.settings_ready = source != SettingsSource::NotYet;
+        // Held to the end of this, by which the server is listed with it.
+        let port = self.tools.store.free_port();
+        write_port(stage.dir(), &config.id, port.port());
         self.step(Step::Finish);
 
         let eula = stage.dir().join("eula.txt");
@@ -563,6 +568,23 @@ impl Install<'_> {
     fn send(&self, progress: Progress) {
         // No one may be listening any more.
         let _ = self.tx.send(progress);
+    }
+}
+
+/// Puts the port into the settings of a new server. The usual one is what a
+/// server takes without being told. A server whose settings cannot be written
+/// keeps that one, and is installed all the same.
+fn write_port(dir: &Path, id: &str, port: u16) {
+    if port == DEFAULT_PORT {
+        return;
+    }
+    let change = BTreeMap::from([("server-port".to_string(), port.to_string())]);
+    if let Err(error) = save_changes(dir, &change) {
+        let kind = match &error {
+            Error::Io { source, .. } => Some(source.kind()),
+            _ => None,
+        };
+        tracing::warn!(server = id, ?kind, "cannot write the port of a new server");
     }
 }
 

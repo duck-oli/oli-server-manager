@@ -1,6 +1,7 @@
 //! Installing servers, with a provider and a publisher made up here. In place of
 //! Java runs `examples/fake_tool.rs`: no installer and no server is ever started.
 
+use std::collections::BTreeMap;
 use std::io::{Cursor, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
@@ -11,7 +12,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mcsm_core::catalog::Catalog;
+use mcsm_core::config;
 use mcsm_core::http::{Artifact, Fetch, Hash, Http};
+use mcsm_core::import::{ImportRequest, Seen, import};
 use mcsm_core::install::{
     InstallRequest, InstallWarning, Log4jFix, Progress, Step, build_dir, clean_leftovers,
     detect_launch, install_with, log4j_fix, may_have_log4j_hole,
@@ -1104,8 +1107,11 @@ async fn spigot_hash_difference_is_a_warning() {
         let server = result.unwrap();
         assert_eq!(warnings(&progress), expected);
         let jar = format!("spigot-{GAME}.jar");
+        let mut files = names(&server.dir);
+        // Those after the first had a port written, which keeps the list as it was.
+        files.retain(|file| file != "server.properties.bak");
         assert_eq!(
-            names(&server.dir),
+            files,
             ["eula.txt", "server.json", "server.properties", &jar]
         );
         assert_eq!(server.config.launch, LaunchSpec::Jar { file: jar });
@@ -1975,4 +1981,167 @@ async fn new_lines_wake_watchers_now_and_then() {
     assert!(woken >= 3, "{woken} times in {took:?}");
     jobs.cancel(id);
     ended(&jobs, id).await;
+}
+
+/// The port a server's settings name.
+fn port_of(server: &Server) -> String {
+    let settings = config::load(&server.dir).unwrap();
+    settings.get("server-port").unwrap().to_string()
+}
+
+fn set_port(server: &Server, port: &str) {
+    let change = BTreeMap::from([("server-port".to_string(), port.to_string())]);
+    config::save_changes(&server.dir, &change).unwrap();
+}
+
+impl World {
+    async fn made(&self, p: &Fake, name: &str) -> Server {
+        self.install(p, request(name)).await.0.unwrap()
+    }
+}
+
+/// A server that lists these lines as its settings.
+async fn listing(world: &World, lines: &[&str]) -> Fake {
+    let orders = format!("write=server.properties:{}", lines.join("|"));
+    world
+        .provider("server.jar", orders.as_bytes(), Method::RunJar)
+        .await
+}
+
+/// Enough lines to be taken for a server's own list.
+const LISTED: [&str; 11] = [
+    "#Minecraft server properties",
+    "motd=a server",
+    "server-port=25565",
+    "query.port=25565",
+    "max-players=20",
+    "difficulty=easy",
+    "gamemode=survival",
+    "level-name=world",
+    "online-mode=true",
+    "view-distance=10",
+    "pvp=true",
+];
+
+#[tokio::test]
+async fn the_first_server_keeps_the_usual_port() {
+    let world = World::new().await;
+
+    let server = world.made(&world.jar().await, "a").await;
+
+    assert_eq!(port_of(&server), "25565");
+    assert!(!server.dir.join("server.properties.bak").exists());
+}
+
+#[tokio::test]
+async fn a_new_server_gets_the_lowest_port_no_listed_one_has() {
+    let world = World::new().await;
+    let fake = world.jar().await;
+    world.made(&fake, "a").await;
+    set_port(&world.made(&fake, "b").await, "25567");
+
+    assert_eq!(port_of(&world.made(&fake, "c").await), "25566");
+    assert_eq!(port_of(&world.made(&fake, "d").await), "25568");
+}
+
+#[tokio::test]
+async fn two_installs_at_once_get_two_ports() {
+    let world = World::new().await;
+    let fake = world.jar().await;
+
+    let (first, second) = tokio::join!(world.made(&fake, "a"), world.made(&fake, "b"));
+
+    let mut ports = [port_of(&first), port_of(&second)];
+    ports.sort();
+    assert_eq!(ports, ["25565", "25566"]);
+}
+
+#[tokio::test]
+async fn the_rest_of_the_settings_stays_as_the_server_made_it() {
+    let world = World::new().await;
+    let fake = listing(&world, &LISTED).await;
+    let first = world.made(&fake, "a").await;
+    let made = std::fs::read_to_string(first.dir.join("server.properties")).unwrap();
+
+    let second = world.made(&fake, "b").await;
+
+    let written = std::fs::read_to_string(second.dir.join("server.properties")).unwrap();
+    assert_eq!(
+        written,
+        made.replace("server-port=25565", "server-port=25566")
+    );
+    assert!(second.config.settings_ready);
+}
+
+#[tokio::test]
+async fn a_folder_that_is_added_keeps_its_port() {
+    let world = World::new().await;
+    let fake = world.jar().await;
+    world.made(&fake, "a").await;
+    let dir = world.outside("added");
+    std::fs::create_dir(&dir).unwrap();
+    let mut jar = ZipWriter::new(Cursor::new(Vec::new()));
+    jar.start_file("version.json", SimpleFileOptions::default())
+        .unwrap();
+    jar.write_all(br#"{"java_version":25}"#).unwrap();
+    std::fs::write(dir.join("server.jar"), jar.finish().unwrap().into_inner()).unwrap();
+    std::fs::write(dir.join("server.properties"), "server-port=25565\n").unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let add = ImportRequest {
+        seen: Seen::of(&dir).unwrap(),
+        dir: dir.clone(),
+        name: "added".to_string(),
+        kind: ServerKind::Paper,
+        loader: None,
+        game: GAME.to_string(),
+        build: None,
+        memory_mb: 2048,
+        java: JavaChoice::Auto,
+        launch: LaunchSpec::Jar {
+            file: "server.jar".to_string(),
+        },
+        eula_accepted: true,
+    };
+
+    let added = import(&world.ctx, add, tx, CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(added.dir.join("server.properties")).unwrap(),
+        "server-port=25565\n"
+    );
+    // And the next new one stays off it.
+    assert_eq!(port_of(&world.made(&fake, "b").await), "25566");
+}
+
+#[tokio::test]
+async fn a_server_whose_folder_is_away_counts_with_the_usual_port() {
+    let world = World::new().await;
+    let fake = world.jar().await;
+    let away = world.made(&fake, "a").await;
+    set_port(&away, "25600");
+    std::fs::rename(&away.dir, world.outside("away")).unwrap();
+
+    assert_eq!(port_of(&world.made(&fake, "b").await), "25566");
+}
+
+#[tokio::test]
+// Only so that the temporary folder can be removed; on Windows it opens nothing to others.
+#[expect(clippy::permissions_set_readonly_false)]
+async fn a_port_that_cannot_be_written_leaves_the_usual_one() {
+    let world = World::new().await;
+    world.made(&world.jar().await, "a").await;
+    // It leaves an empty list that cannot be changed.
+    let orders = b"readonly=server.properties";
+    let fake = world.provider("server.jar", orders, Method::RunJar).await;
+
+    let (result, _) = world.install(&fake, request("b")).await;
+
+    let server = result.unwrap();
+    let file = server.dir.join("server.properties");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+    let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+    permissions.set_readonly(false);
+    std::fs::set_permissions(&file, permissions).unwrap();
 }
