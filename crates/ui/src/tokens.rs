@@ -205,8 +205,8 @@ pub mod size {
     /// go, this far above or below a tile, and the line around the tile it
     /// would go into.
     pub const DROP_BAR: (Pixels, Pixels) = (px(40.), px(3.));
-    pub const DROP_BAR_ABOVE: Pixels = px(7.);
-    pub const DROP_BAR_BELOW: Pixels = px(4.);
+    pub const DROP_BAR_ABOVE: Pixels = px(6.);
+    pub const DROP_BAR_BELOW: Pixels = px(3.);
     pub const DROP_LINE: Pixels = px(2.);
     pub const DROP_GAP: Pixels = px(3.);
     /// How far the mouse moves before it drags, how far from the row a drop
