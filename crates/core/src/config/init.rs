@@ -43,6 +43,8 @@ const HELD_LIMIT: Duration = Duration::from_secs(5);
 const JAR_DEPTH: usize = 4;
 /// What the folder of a Vanilla server's run is called, before its id.
 const SCRATCH: &str = "settings-";
+/// What a folder for the temporary files of an installer is called, before its id.
+pub(crate) const INSTALLER: &str = "installer-";
 
 /// The folders that runs of this process use now, which cleaning up leaves.
 static SCRATCHES: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
@@ -228,7 +230,7 @@ impl Lister<'_> {
             .args(base_options(config))
             .args(launch_args(&config.launch)?)
             .args(["--initSettings", "nogui"]);
-        let temp = tool::Temp::new(dir, &mut command)?;
+        let temp = tool::Temp::new(dir, self.paths, stragglers, &mut command)?;
         // Only its last lines are kept, and only to know of a full disk.
         let output = tool::Output::new(None);
         let limit = self.limits.of(config.kind);
@@ -268,7 +270,7 @@ impl Lister<'_> {
 
         // Its own: a process left there is no matter of the server's folder.
         let left = Stragglers::default();
-        let scratch = Scratch::new(self.paths, &left)?;
+        let scratch = Scratch::new(self.paths, SCRATCH, &left)?;
         let (scratch, reused) = reuse(dir, &plan.artifact, scratch).await?;
         if !reused {
             let jar = scratch.0.join(name);
@@ -321,13 +323,23 @@ impl Lister<'_> {
     }
 }
 
-/// The folder the Vanilla server runs in, removed when this is let go, unless a
-/// process may still work there: then the next start removes it.
-struct Scratch(PathBuf, Stragglers, Paths);
+/// A folder of the app's own that the Vanilla server runs in or that has the
+/// temporary files of an installer, removed when this is let go, unless a process may
+/// still work there: then the next start removes it.
+pub(crate) struct Scratch(PathBuf, Stragglers, Paths);
 
 impl Scratch {
-    fn new(paths: &Paths, stragglers: &Stragglers) -> Result<Scratch> {
-        let dir = paths.tmp.join(format!("{SCRATCH}{}", Uuid::new_v4()));
+    /// Where a new one would be. `kind` begins its name.
+    pub(crate) fn place(paths: &Paths, kind: &str) -> PathBuf {
+        paths.tmp.join(format!("{kind}{}", Uuid::new_v4()))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
+    pub(crate) fn new(paths: &Paths, kind: &str, stragglers: &Stragglers) -> Result<Scratch> {
+        let dir = Scratch::place(paths, kind);
         // Noted before it is there, so that cleaning up never takes it.
         scratches().insert(dir.clone());
         let scratch = Scratch(dir, stragglers.clone(), paths.clone());
@@ -353,7 +365,7 @@ impl Drop for Scratch {
             let start = std::time::Instant::now();
             while remove(&dir).is_err() {
                 if start.elapsed() > HELD_LIMIT {
-                    tracing::warn!("a folder of a run for the settings stays");
+                    tracing::warn!("a folder among the temporary files stays");
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -367,7 +379,7 @@ fn scratches() -> MutexGuard<'static, BTreeSet<PathBuf>> {
     SCRATCHES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Removes the folders that runs for the settings left in `tmp` when the app
+/// Removes the folders that such runs and installers left in `tmp` when the app
 /// went away. Links are not followed, and nothing else there is touched.
 pub(crate) fn remove_scratches(paths: &Paths) {
     let tmp = &paths.tmp;
@@ -376,7 +388,10 @@ pub(crate) fn remove_scratches(paths: &Paths) {
     }
     for entry in std::fs::read_dir(tmp).into_iter().flatten().flatten() {
         let name = entry.file_name();
-        let id = name.to_str().and_then(|name| name.strip_prefix(SCRATCH));
+        let id = name.to_str().and_then(|name| {
+            let mut kinds = [SCRATCH, INSTALLER].into_iter();
+            kinds.find_map(|kind| name.strip_prefix(kind))
+        });
         // Written as `Scratch` writes it.
         let ours = id.is_some_and(|id| {
             Uuid::try_parse(id).is_ok_and(|uuid| uuid.hyphenated().to_string() == id)
@@ -388,7 +403,7 @@ pub(crate) fn remove_scratches(paths: &Paths) {
             && may_remove(&paths.state, &entry.path(), false)
             && remove(&entry.path()).is_err()
         {
-            tracing::warn!("cannot remove the folder of an earlier run for the settings");
+            tracing::warn!("cannot remove a folder among the temporary files");
         }
     }
 }
@@ -780,7 +795,7 @@ mod tests {
     fn init_cleaning_leaves_a_run_that_is_going_on() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::with_roots(&tmp.path().join("home"), &tmp.path().join("local"));
-        let scratch = Scratch::new(&paths, &Stragglers::default()).unwrap();
+        let scratch = Scratch::new(&paths, SCRATCH, &Stragglers::default()).unwrap();
         let folder = scratch.0.clone();
 
         remove_scratches(&paths);

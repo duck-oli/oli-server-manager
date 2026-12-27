@@ -654,6 +654,39 @@ async fn what_is_run_for_an_install_leaves_no_temporary_files() {
     assert!(!std::env::temp_dir().join(left).exists());
 }
 
+/// Where the folder of the install is too deep for them, they have one of the app's.
+#[tokio::test]
+async fn an_installer_in_a_deep_folder_leaves_no_temporary_files_either() {
+    let world = World::new().await;
+    let left = format!("forge_installer-{}", uuid::Uuid::new_v4());
+    let fake = world.installer(&[&format!("temp={left}/a.jar:x")]).await;
+    let above = world.outside("");
+    let deep = 150 - above.as_os_str().len();
+    let parent = above.join("d".repeat(deep));
+    let request = InstallRequest {
+        parent_dir: Some(parent),
+        ..request("a")
+    };
+
+    let (result, progress) = world.install(&fake, request).await;
+
+    result.unwrap();
+    let said = logs(&progress);
+    let folder = Path::new(said[0].strip_prefix("temporary files go to ").unwrap());
+    let user = std::env::temp_dir().join(left);
+    let there = user.exists();
+    let _ = std::fs::remove_dir_all(user);
+    assert!(!there, "in the user's folder");
+    assert!(folder.starts_with(&world.paths.tmp), "{folder:?}");
+    assert!(!folder.exists());
+
+    // What a crash leaves goes at the next start.
+    let old = format!("installer-{}", uuid::Uuid::new_v4());
+    std::fs::create_dir_all(world.paths.tmp.join(old).join("a")).unwrap();
+    clean_leftovers(&world.paths);
+    assert_eq!(names(&world.paths.tmp), [""; 0]);
+}
+
 /// The orders of a tool that starts another process and then hangs.
 fn hanging(file: &Path) -> [String; 2] {
     [format!("child={}", file.display()), "wait".to_string()]

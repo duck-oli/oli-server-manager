@@ -15,6 +15,7 @@ use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 use crate::files::{
+    STAGE_PREFIX, ServerFiles,
     handles::{Identity, identity},
     pin, runs_elsewhere,
 };
@@ -469,6 +470,13 @@ impl Store {
         check_not_ours(&self.paths, &parent.join("server"))
     }
 
+    /// Runs `work` on the folder at `dir`, a resolved path, unless a listed server is
+    /// that folder or in it. No server is listed until `work` is done.
+    pub(crate) fn unless_listed<T>(&self, dir: &Path, work: impl FnOnce() -> T) -> Option<T> {
+        let state = self.lock();
+        (!has_listed(&state.entries, dir)).then(work)
+    }
+
     /// Whether a server could be listed at `dir`, a resolved path that need not
     /// exist: `AlreadyListed` or `Nested` if not.
     pub(crate) fn check_folder(&self, dir: &Path) -> Result<()> {
@@ -623,6 +631,11 @@ impl Store {
         })
     }
 
+    /// The files of a server of this list, see [`ServerFiles::open`].
+    pub fn files(&self, server: &Server, running: bool) -> ServerFiles {
+        ServerFiles::open(server, running).with_list_in(&self.paths.state)
+    }
+
     /// Holds the folder of a server that is about to be started, after checking once
     /// more that it is the one of this server.
     pub(crate) fn hold(&self, server: &Server) -> Result<File> {
@@ -723,13 +736,20 @@ fn check_folder(entries: &[Entry], dir: &Path) -> Result<()> {
     }
 }
 
+/// Whether a listed server is the folder at `tree` or in it.
+fn has_listed(entries: &[Entry], tree: &Path) -> bool {
+    let listed: Vec<&Path> = entries.iter().map(|entry| entry.dir.as_path()).collect();
+    find_related(tree, &listed, 1, |_, relation| relation != Relation::Around).is_some()
+}
+
 /// Refuses `dir`, where a server is or is to be, if it belongs to the app: if it is
 /// or lies in a folder the app keeps for itself, or in one that servers are being
-/// installed in, wherever that is. All of these are emptied without asking. Where
+/// installed in or files are being copied to first, wherever that is. All of these are emptied without asking. Where
 /// `dir` leads counts as much as how it is written, and it need not be there yet.
 pub(crate) fn check_not_ours(paths: &Paths, dir: &Path) -> Result<()> {
     let place = Place::look(dir, usize::MAX, &mut Disk::default());
-    let installing = place.keys.iter().flatten().any(|part| part == HOLDER);
+    let ours = |part: &String| part == HOLDER || part.starts_with(STAGE_PREFIX);
+    let installing = place.keys.iter().flatten().any(ours);
     let own: Vec<&Path> = paths.own.iter().map(PathBuf::as_path).collect();
     let related = find_related(dir, &own, usize::MAX, |_, _| true);
     if installing || matches!(related, Some((_, Relation::Same | Relation::Around))) {
@@ -762,8 +782,7 @@ pub(crate) fn holds_server(state: &Path, tree: &Path, unfinished: bool) -> Resul
     } else {
         read_json(&list)?.unwrap_or_default()
     };
-    let listed: Vec<&Path> = listed.iter().map(|entry| entry.dir.as_path()).collect();
-    if find_related(tree, &listed, 1, |_, relation| relation != Relation::Around).is_some() {
+    if has_listed(&listed, tree) {
         return Ok(true);
     }
     let root = long_path(tree).map_err(io_error(tree))?;
@@ -1871,6 +1890,18 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), [dir]);
         assert!(store.servers().is_empty());
         assert!(Store::open(&paths).unwrap().servers().is_empty());
+    }
+
+    #[test]
+    fn no_server_is_listed_among_the_copies_of_an_import() {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        for name in [".mcsm-import-Ab12cd", ".MCSM-IMPORT-x"] {
+            let dir = resolved(&tmp).join("a").join(name).join("b");
+            let added = store.add(&dir, &config("b"));
+            assert!(matches!(added, Err(Error::OwnFolder(_))), "{added:?}");
+        }
+        assert!(!tmp.path().join("a").exists());
     }
 
     #[test]

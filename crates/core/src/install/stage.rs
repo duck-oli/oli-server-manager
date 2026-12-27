@@ -178,6 +178,18 @@ impl Stage {
         name: &str,
         cancel: &CancellationToken,
     ) -> Result<Server> {
+        self.publish_with(store, name, cancel, |_| {}).await
+    }
+
+    /// `between` runs after the move to the folder it is given and before that is
+    /// listed, so that a test can do what someone else may do there.
+    async fn publish_with(
+        &self,
+        store: &Store,
+        name: &str,
+        cancel: &CancellationToken,
+        mut between: impl FnMut(&Path),
+    ) -> Result<Server> {
         let start = Instant::now();
         loop {
             if cancel.is_cancelled() {
@@ -185,19 +197,21 @@ impl Stage {
             }
             let target = self.target(store, name);
             let error = match self.place.noted.rename(self.dir(), &target) {
-                // Listed at once: nothing can come between.
-                Ok(true) => match store.adopt(&target) {
-                    Ok(server) => {
-                        // It is a server now, and nothing to clean up.
-                        self.place.noted.leave();
-                        self.settled.store(true, Ordering::Relaxed);
-                        return Ok(server);
+                Ok(true) => {
+                    between(&target);
+                    match store.adopt(&target) {
+                        Ok(server) => {
+                            // It is a server now, and nothing to clean up.
+                            self.place.noted.leave();
+                            self.settled.store(true, Ordering::Relaxed);
+                            return Ok(server);
+                        }
+                        Err(error) => {
+                            self.take_back(store, &target).await;
+                            return Err(error);
+                        }
                     }
-                    Err(error) => {
-                        self.take_back(&target).await;
-                        return Err(error);
-                    }
-                },
+                }
                 Ok(false) => {
                     let name = self.dir().file_name().unwrap_or_default();
                     return Err(Error::Changed {
@@ -223,10 +237,19 @@ impl Stage {
     }
 
     /// Undoes the move to `target`, or removes the folder there where that is
-    /// not possible. Only the folder that was made is touched.
-    async fn take_back(&self, target: &Path) {
-        if matches!(self.place.noted.rename(target, self.dir()), Ok(true)) {
-            return;
+    /// not possible. Only the folder that was made is touched, and not even that if
+    /// a listed server is there by now: then it is that server's for good.
+    async fn take_back(&self, store: &Store, target: &Path) {
+        let back = store.unless_listed(target, || self.place.noted.rename(target, self.dir()));
+        match back {
+            Some(Ok(true)) => return,
+            None => {
+                tracing::warn!("a new server was listed by another meanwhile and stays");
+                self.place.noted.leave();
+                self.settled.store(true, Ordering::Relaxed);
+                return;
+            }
+            Some(_) => {}
         }
         let noted = self.place.noted.clone();
         let target = target.to_path_buf();
@@ -257,7 +280,9 @@ impl Stage {
     }
 
     fn settle(&self) {
-        self.settled.store(true, Ordering::Relaxed);
+        if self.settled.swap(true, Ordering::Relaxed) {
+            return;
+        }
         if self.stragglers.may_be_left() || !clear(&self.place.noted, HELD_LIMIT) {
             self.place.noted.give_up();
         }
@@ -539,7 +564,7 @@ pub(super) mod tests {
         let target = home.paths.servers.join("a");
         fill(&target);
 
-        stage.take_back(&target).await;
+        stage.take_back(&home.store, &target).await;
 
         assert!(filled(&target));
         assert_eq!(std::fs::read_dir(stage.dir()).unwrap().count(), 0);
@@ -548,7 +573,7 @@ pub(super) mod tests {
         std::fs::remove_dir_all(&target).unwrap();
         std::fs::write(stage.dir().join("jar"), "").unwrap();
         std::fs::rename(stage.dir(), &target).unwrap();
-        stage.take_back(&target).await;
+        stage.take_back(&home.store, &target).await;
         assert!(stage.dir().join("jar").is_file());
         assert!(!target.exists());
     }
@@ -635,6 +660,46 @@ pub(super) mod tests {
         }
     }
 
+    /// Someone lists the new folder in the moment before the install does.
+    #[tokio::test]
+    async fn a_server_that_was_listed_by_another_meanwhile_is_not_taken_back() {
+        for dropped in [true, false] {
+            let home = Home::new();
+            let stage = home.stage();
+            let config = serde_json::json!({
+                "schema": 1, "id": "a", "name": "a", "kind": "paper", "loader": null,
+                "game": "26.4.1", "build": "1", "java": "auto", "java_major": 25,
+                "memory_mb": 1024, "jvm_args": "", "launch": { "jar": { "file": "s.jar" } },
+                "color": 0
+            });
+            std::fs::write(stage.dir().join("server.json"), config.to_string()).unwrap();
+            fill(stage.dir());
+            let target = home.paths.servers.join("a");
+
+            let relist = |dir: &Path| {
+                let seen = crate::import::Seen::of(dir).unwrap();
+                home.store.relist(dir, &seen).unwrap();
+            };
+            let cancel = CancellationToken::new();
+            let published = stage.publish_with(&home.store, "a", &cancel, relist).await;
+
+            assert!(
+                matches!(published, Err(Error::AlreadyListed(_))),
+                "{published:?}"
+            );
+            assert!(filled(&target), "right after");
+            if dropped {
+                drop(stage);
+            } else {
+                stage.discard().await;
+            }
+            clean_leftovers(&home.paths);
+            assert!(filled(&target) && target.join("server.json").is_file());
+            assert_eq!(home.store.servers().len(), 1);
+            assert_eq!(home.entries(), [] as [Value; 0]);
+        }
+    }
+
     #[tokio::test]
     async fn a_server_that_cannot_be_taken_back_stays_if_another_is_in_it() {
         let home = Home::new();
@@ -645,7 +710,7 @@ pub(super) mod tests {
         std::fs::create_dir(stage.dir()).unwrap();
         settle_in(&home, &target.join("b"), true);
 
-        stage.take_back(&target).await;
+        stage.take_back(&home.store, &target).await;
 
         assert!(filled(&target.join("b")));
     }

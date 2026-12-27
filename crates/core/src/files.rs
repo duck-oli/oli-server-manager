@@ -40,7 +40,7 @@ use crate::config;
 use crate::http::handle;
 use crate::model::{LaunchSpec, Server};
 use crate::paths::is_file_name;
-use crate::store::{folder_key, persist_if};
+use crate::store::{folder_key, may_remove, persist_if};
 use crate::{Error, Result};
 
 pub(crate) use self::guard::runs_elsewhere;
@@ -53,7 +53,7 @@ pub use self::text::{MAX_TEXT_BYTES, TextEncoding, TextFile, check_syntax};
 const MAX_SEARCHED: usize = 100_000;
 
 /// Begins the name of the folder an import copies into first.
-const STAGE_PREFIX: &str = ".mcsm-import-";
+pub(crate) const STAGE_PREFIX: &str = ".mcsm-import-";
 
 /// A place inside a server's folder, with `/` between the names. Empty is the
 /// folder itself.
@@ -207,7 +207,7 @@ pub enum CopiedIn {
 /// them.
 pub struct Import {
     // First, so that it goes while the folder it is in is still held.
-    staging: TempDir,
+    staging: Staging,
     into: RelPath,
     /// The server folder that was copied into.
     root: Identity,
@@ -216,6 +216,34 @@ pub struct Import {
     incoming: Vec<Incoming>,
     made: Vec<Copied>,
     skipped: Vec<String>,
+}
+
+/// The folder of the copies. Dropping it removes it with all that is in it, unless a
+/// server is.
+struct Staging {
+    /// Only taken by the drop.
+    dir: Option<TempDir>,
+    /// Where the list of servers is, if there is one.
+    state: Option<PathBuf>,
+}
+
+impl Staging {
+    fn path(&self) -> &Path {
+        self.dir.as_ref().map_or(Path::new(""), TempDir::path)
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let Some(dir) = self.dir.take() else {
+            return;
+        };
+        // Without a list, that of nowhere: there is none in the folder.
+        let state = self.state.as_deref().unwrap_or(dir.path());
+        if !may_remove(state, dir.path(), false) {
+            let _ = dir.keep();
+        }
+    }
 }
 
 /// The server folder, checked to be the one that was opened, and held.
@@ -233,6 +261,8 @@ pub struct ServerFiles {
     launch: Vec<Vec<String>>,
     /// The world the running server was started with.
     started: Option<String>,
+    /// Where the list of servers is.
+    state: Option<PathBuf>,
     bin: Box<dyn RecycleBin>,
     /// What the bin would not take, by place.
     refused: Mutex<HashMap<Vec<String>, Stamp>>,
@@ -269,11 +299,19 @@ impl ServerFiles {
             running,
             launch,
             started: None,
+            state: None,
             bin: Box::new(WindowsBin),
             refused: Mutex::default(),
             known: Mutex::default(),
             swap: handle::rename,
         }
+    }
+
+    /// Tells where the list of servers is, so that none is removed with the copies of
+    /// an import.
+    pub(crate) fn with_list_in(mut self, state: &Path) -> ServerFiles {
+        self.state = Some(state.to_path_buf());
+        self
     }
 
     /// Adds the world a running server was started with, which may no longer be
@@ -674,7 +712,7 @@ impl ServerFiles {
         }
 
         // Dropping the stage removes whatever is left in it.
-        let staging = tempfile::Builder::new()
+        let made = tempfile::Builder::new()
             .prefix(STAGE_PREFIX)
             .tempdir_in(&place.path)
             // Not `failed`: the handle held on the folder would look like use.
@@ -682,6 +720,10 @@ impl ServerFiles {
                 path: place.path.clone(),
                 source,
             })?;
+        let staging = Staging {
+            dir: Some(made),
+            state: self.state.clone(),
+        };
         let mut skipped = Vec::new();
         let mut made = Vec::with_capacity(incoming.len());
         for (index, item) in incoming.iter().enumerate() {

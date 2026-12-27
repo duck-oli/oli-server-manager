@@ -1055,6 +1055,32 @@ fn what_changed_during_the_copying_is_not_replaced() {
     }
 }
 
+/// Someone can put a server there while the files are copied.
+#[test]
+fn a_server_in_the_copies_of_an_import_is_not_removed_with_them() {
+    let sandbox = Sandbox::new();
+    let sources = [sandbox.put("from/a", "new")];
+    let files = sandbox.files(false);
+    let import = || {
+        let copied = files.copy_in(&sources, &RelPath::root(), OnConflict::Ask, None);
+        match copied.unwrap() {
+            CopiedIn::Ready(import) => import,
+            CopiedIn::Conflicts(names) => panic!("{names:?}"),
+        }
+    };
+    let import_with = import();
+    let inner = import_with.staging.path().join("b");
+    std::fs::create_dir(&inner).unwrap();
+    std::fs::write(inner.join("server.json"), "{}").unwrap();
+    drop(import_with);
+    assert!(inner.join("server.json").is_file());
+
+    let without = import();
+    let path = without.staging.path().to_path_buf();
+    drop(without);
+    assert!(!path.exists());
+}
+
 /// The guards are asked again, too.
 #[test]
 fn what_is_in_use_by_the_end_of_the_copying_is_not_replaced() {

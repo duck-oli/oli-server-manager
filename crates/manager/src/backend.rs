@@ -1020,7 +1020,7 @@ impl CoreFiles {
         {
             return files.clone();
         }
-        let mut files = ServerFiles::open(server, now.running);
+        let mut files = self.store.files(server, now.running);
         if let Some(world) = &now.world {
             files = files.with_world(world);
         }

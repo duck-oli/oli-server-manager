@@ -16,9 +16,11 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::stage::remove_patiently;
 use super::{Progress, file_error};
+use crate::config::{INSTALLER, Scratch};
 use crate::java::own_environment;
 use crate::job::{JobChild, Stragglers};
 use crate::output::Lines;
+use crate::paths::Paths;
 use crate::{Error, Result};
 
 /// How many of the last lines are kept for an error.
@@ -37,9 +39,16 @@ const TEMP: &str = ".temporary";
 const MAX_TEMP: usize = 180;
 
 /// Where a program puts its temporary files, in the folder it works in: installers
-/// do not remove theirs. A folder that is too deep has none, and the program uses
-/// the user's.
-pub(crate) struct Temp(Option<PathBuf>);
+/// do not remove theirs. Where that is too deep it is a folder of its own among the
+/// app's temporary files, and the user's only if that is too deep, too.
+pub(crate) enum Temp {
+    Beside(PathBuf),
+    /// Removed when this is dropped.
+    Own {
+        _folder: Box<Scratch>,
+    },
+    Users,
+}
 
 impl Temp {
     /// Makes one in `folder` and tells `command` of it.
@@ -47,19 +56,34 @@ impl Temp {
     /// By the environment alone: Java takes its `java.io.tmpdir` from there, and so
     /// do the programs it starts. An option would lose the letters of the path that
     /// the code page of Windows does not have.
-    pub(crate) fn new(folder: &Path, command: &mut Command) -> Result<Temp> {
+    ///
+    /// `stragglers` are those of the program: while it may be left, so is the folder.
+    pub(crate) fn new(
+        folder: &Path,
+        paths: &Paths,
+        stragglers: &Stragglers,
+        command: &mut Command,
+    ) -> Result<Temp> {
+        let fits = |path: &Path| path.as_os_str().encode_wide().count() <= MAX_TEMP;
         let path = folder.join(TEMP);
-        if path.as_os_str().encode_wide().count() > MAX_TEMP {
-            return Ok(Temp(None));
+        if fits(&path) {
+            std::fs::create_dir_all(&path).map_err(|source| file_error(&path, source))?;
+            command.env("TMP", &path).env("TEMP", &path);
+            return Ok(Temp::Beside(path));
         }
-        std::fs::create_dir_all(&path).map_err(|source| file_error(&path, source))?;
-        command.env("TMP", &path).env("TEMP", &path);
-        Ok(Temp(Some(path)))
+        if fits(&Scratch::place(paths, INSTALLER)) {
+            let own = Scratch::new(paths, INSTALLER, stragglers)?;
+            command.env("TMP", own.path()).env("TEMP", own.path());
+            return Ok(Temp::Own {
+                _folder: Box::new(own),
+            });
+        }
+        Ok(Temp::Users)
     }
 
     /// Removes it. Only once the program and all it started are gone.
     pub(crate) async fn remove(self) {
-        if let Some(path) = self.0
+        if let Temp::Beside(path) = self
             && remove_patiently(&path).await.is_err()
         {
             tracing::warn!("cannot remove the temporary files of an installer");
@@ -70,22 +94,25 @@ impl Temp {
 /// Runs `java -jar <jar> <args>` in `folder` until it and all it started are
 /// gone. The lines it prints go to `tx`. If they cannot be shown to be gone,
 /// `stragglers` is marked, and an ending that was good is an error all the same.
-/// With `own_temp` its temporary files go into `folder` too, and are removed.
+/// With `own_temp` its temporary files go into a folder of its own, see [`Temp`], and
+/// are removed.
+#[expect(clippy::too_many_arguments)]
 pub(super) async fn run(
     java: &Path,
     jar: &str,
     args: &[OsString],
     folder: &Path,
     own_temp: bool,
+    paths: &Paths,
     tx: &UnboundedSender<Progress>,
     stragglers: &Stragglers,
 ) -> Result<()> {
     let mut command = command(java, folder);
     command.arg("-jar").arg(jar).args(args);
     let temp = if own_temp {
-        Temp::new(folder, &mut command)?
+        Temp::new(folder, paths, stragglers, &mut command)?
     } else {
-        Temp(None)
+        Temp::Users
     };
     let output = Output::new(Some(tx));
     let status = execute(command, &output, stragglers).await?;
