@@ -19,8 +19,10 @@
 //!
 //! In `--demo places` the user has Java and the cache kept elsewhere, with `--demo
 //! away` their drive is not there, and in `--demo moving` they are being moved.
-//! `--demo schedule` opens the schedules page and `--demo schedule-running` shows
-//! schedules in progress.
+//! `--demo schedule` opens the schedules page, `--demo schedule-running` shows
+//! schedules in progress, and `--demo schedule-open`, `--demo schedule-add`,
+//! `--demo schedule-when`, `--demo schedule-menu` show the opened row, templates
+//! dialog, time dialog, and step menu.
 //! `--setup` and `--remove-data` are for the installer, see `installer.rs`.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -39,7 +41,7 @@ use mcsm_core::{
     places::{self, Kind},
 };
 use mcsm_manager::{
-    AppModel, Backend, CoreBackend, Desktop, Notification, Page,
+    AppModel, Backend, CoreBackend, Desktop, Notification, Page, ScheduleDemo,
     demo::{DEMO_FOLDER, DemoBackend},
     explain, installer,
     logfile::LogFile,
@@ -166,7 +168,9 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "places" => DemoBackend::places_mockup(),
         "away" => DemoBackend::away_mockup(),
         "moving" => DemoBackend::moving_mockup(),
-        "schedule" => DemoBackend::mockup(),
+        "schedule" | "schedule-open" | "schedule-add" | "schedule-when" | "schedule-menu" => {
+            DemoBackend::mockup()
+        }
         "schedule-running" => DemoBackend::running_schedule_mockup(),
         _ => DemoBackend::mockup(),
     };
@@ -176,14 +180,26 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     );
     let folder = matches!(variant, "folder" | "saved");
     let settings = matches!(variant, "update" | "places" | "moving");
-    let schedule = matches!(variant, "schedule" | "schedule-running");
+    let schedule_demo = match variant {
+        "schedule-open" => Some(ScheduleDemo::Open),
+        "schedule-add" => Some(ScheduleDemo::Add),
+        "schedule-when" => Some(ScheduleDemo::When),
+        "schedule-menu" => Some(ScheduleDemo::Menu),
+        _ => None,
+    };
+    let schedule = schedule_demo.is_some() || matches!(variant, "schedule" | "schedule-running");
     let moving = variant == "moving";
     let first = move |model: &Entity<AppModel>, cx: &mut App| {
         if settings {
             model.update(cx, |model, cx| model.open(Page::AppSettings, cx));
         }
         if schedule {
-            model.update(cx, |model, cx| model.open(Page::Schedule, cx));
+            model.update(cx, |model, cx| {
+                if let Some(demo) = schedule_demo {
+                    model.set_schedule_demo(demo, cx);
+                }
+                model.open(Page::Schedule, cx);
+            });
         }
         if moving {
             let model = model.clone();

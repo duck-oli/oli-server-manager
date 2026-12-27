@@ -7,9 +7,10 @@
 //! server: [`AppModel::answer`] does, when the user says so.
 
 mod places;
-mod schedule;
+pub(crate) mod schedule;
 mod update;
 
+pub use schedule::ScheduleDemo;
 pub use update::Update;
 
 use std::{

@@ -71,6 +71,7 @@ pub struct Popup<T: Selectable + IntoElement + 'static> {
     anchor: Anchor,
     width: Option<Pixels>,
     open: Option<bool>,
+    menu: bool,
     on_open_change: Option<SwitchHandler>,
 }
 
@@ -92,6 +93,7 @@ where
         anchor: Anchor::TopLeft,
         width: None,
         open: None,
+        menu: false,
         on_open_change: None,
     }
 }
@@ -114,6 +116,12 @@ impl<T: Selectable + IntoElement + 'static> Popup<T> {
         self
     }
 
+    /// Uses compact menu padding and corners, for a list of menu actions.
+    pub fn menu(mut self) -> Self {
+        self.menu = true;
+        self
+    }
+
     pub fn on_open_change(
         mut self,
         handler: impl Fn(bool, &mut Window, &mut App) + 'static,
@@ -125,7 +133,7 @@ impl<T: Selectable + IntoElement + 'static> Popup<T> {
 
 impl<T: Selectable + IntoElement + 'static> RenderOnce for Popup<T> {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        let (content, width) = (self.content, self.width);
+        let (content, width, menu) = (self.content, self.width, self.menu);
         Popover::new(self.id)
             .anchor(self.anchor)
             .offset(size::POPUP_GAP)
@@ -137,8 +145,12 @@ impl<T: Selectable + IntoElement + 'static> RenderOnce for Popup<T> {
             .content(move |_, window, cx| {
                 div()
                     .when_some(width, |this, width| this.w(width))
-                    .p(size::POPUP_PAD)
-                    .rounded(radius::CARD)
+                    .p(if menu {
+                        size::STEP_GAP
+                    } else {
+                        size::POPUP_PAD
+                    })
+                    .rounded(if menu { radius::CONTROL } else { radius::CARD })
                     .bg(color::RAISED)
                     .text(text::BODY)
                     .text_color(color::TEXT)
@@ -169,6 +181,7 @@ pub struct Dialog {
     cancel: SharedString,
     actions: Vec<Action>,
     on_cancel: Option<PlainHandler>,
+    wide: bool,
 }
 
 /// A question in front of the darkened window. Escape and the cancel button
@@ -180,6 +193,7 @@ pub fn dialog(title: impl Into<SharedString>) -> Dialog {
         cancel: "취소".into(),
         actions: Vec::new(),
         on_cancel: None,
+        wide: false,
     }
 }
 
@@ -215,6 +229,12 @@ impl Dialog {
 
     pub fn on_cancel(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_cancel = Some(Rc::new(handler));
+        self
+    }
+
+    /// Uses [`size::DIALOG_WIDE`] for dialogs with wider controls.
+    pub fn wide(mut self) -> Self {
+        self.wide = true;
         self
     }
 
@@ -267,6 +287,7 @@ impl Dialog {
             cancel,
             actions,
             on_cancel,
+            wide,
         } = self;
         // An answer may open the next dialog, so each one closes itself and
         // not whichever is on top.
@@ -359,7 +380,11 @@ impl Dialog {
                 .close_button(false)
                 .overlay_closable(false)
                 .centered()
-                .w(size::DIALOG)
+                .w(if wide {
+                    size::DIALOG_WIDE
+                } else {
+                    size::DIALOG
+                })
                 .p(size::DIALOG_PAD)
                 .border_0()
                 .shadow(Vec::new())

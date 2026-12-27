@@ -187,6 +187,8 @@ struct DemoSchedules {
     plans_error: Option<Error>,
     change_error: Option<Error>,
     run_error: Option<Error>,
+    hold_changes: bool,
+    waiting_changes: VecDeque<oneshot::Sender<()>>,
 }
 
 pub struct DemoBackend {
@@ -1051,6 +1053,30 @@ impl DemoBackend {
 
     pub fn fail_next_run_schedule(&self, error: Error) {
         self.lock().schedules.run_error = Some(error);
+    }
+
+    /// Schedule saves asked from now on wait for [`DemoBackend::release_next_schedule_save`].
+    pub fn hold_schedule_saves(&self) {
+        self.lock().schedules.hold_changes = true;
+    }
+
+    /// Lets the oldest held schedule save finish.
+    pub fn release_next_schedule_save(&self) {
+        if let Some(tx) = self.lock().schedules.waiting_changes.pop_front() {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Lets all held and future schedule saves finish immediately.
+    pub fn stop_holding_schedule_saves(&self) {
+        let waiting: Vec<_> = {
+            let mut inner = self.lock();
+            inner.schedules.hold_changes = false;
+            inner.schedules.waiting_changes.drain(..).collect()
+        };
+        for tx in waiting {
+            let _ = tx.send(());
+        }
     }
 
     /// The mockup with schedules currently running, for `--demo schedule-running`.
@@ -1987,33 +2013,51 @@ impl Backend for DemoBackend {
 
     fn change_schedules(&self, id: &str, change: ScheduleChange) -> Fut<Result<Plans>> {
         self.call(Call::ChangeSchedules(id.to_string(), change.clone()));
-        let mut inner = self.lock();
-        if let Some(error) = inner.schedules.change_error.take() {
-            return ready(Err(error));
-        }
-        let mut plans = inner.schedules.plans.get(id).cloned().unwrap_or_default();
-        if let Err(error) = apply_schedule_change(&mut plans, change) {
-            return ready(Err(error));
-        }
-        if plans.schedules.len() > 32 {
-            return ready(Err(Error::BadSchedule(BadSchedule::TooMany)));
-        }
-        if let Err(error) = plans.schedules.iter().try_for_each(Schedule::check) {
-            return ready(Err(error));
-        }
-        inner.schedules.plans.insert(id.to_string(), plans.clone());
-        drop(inner);
-        // Runs of schedules that were deleted or switched off end.
-        self.running_schedules.send_modify(|running| {
-            running.retain(|run| {
-                run.server_id != id
-                    || plans
-                        .schedules
-                        .iter()
-                        .any(|one| one.id == run.schedule_id && one.on)
+        let wait = {
+            let mut inner = self.lock();
+            if inner.schedules.hold_changes {
+                let (tx, rx) = oneshot::channel();
+                inner.schedules.waiting_changes.push_back(tx);
+                Some(rx)
+            } else {
+                None
+            }
+        };
+        let inner_arc = self.inner.clone();
+        let running = self.running_schedules.clone();
+        let id = id.to_string();
+        let apply = move || {
+            let mut inner = inner_arc.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(error) = inner.schedules.change_error.take() {
+                return Err(error);
+            }
+            let mut plans = inner.schedules.plans.get(&id).cloned().unwrap_or_default();
+            apply_schedule_change(&mut plans, change)?;
+            if plans.schedules.len() > 32 {
+                return Err(Error::BadSchedule(BadSchedule::TooMany));
+            }
+            plans.schedules.iter().try_for_each(Schedule::check)?;
+            inner.schedules.plans.insert(id.clone(), plans.clone());
+            drop(inner);
+            // Runs of schedules that were deleted or switched off end.
+            running.send_modify(|running| {
+                running.retain(|run| {
+                    run.server_id != id
+                        || plans
+                            .schedules
+                            .iter()
+                            .any(|one| one.id == run.schedule_id && one.on)
+                });
             });
-        });
-        ready(Ok(plans))
+            Ok(plans)
+        };
+        match wait {
+            None => ready(apply()),
+            Some(rx) => Box::pin(async move {
+                let _ = rx.await;
+                apply()
+            }),
+        }
     }
 
     fn schedule_next(&self, id: &str) -> HashMap<String, SystemTime> {

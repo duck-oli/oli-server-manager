@@ -1,13 +1,18 @@
 //! The schedules of the listed servers, as the screens read and change them.
+//!
+//! Changes for a server are queued as semantic operations and replayed over the
+//! last backend-confirmed [`Plans`] so that a change made while a save is under
+//! way is never lost, and a failed save reverts only itself without undoing a
+//! later change.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     time::SystemTime,
 };
 
 use gpui_kit::{Context, Task};
 use mcsm_core::{
-    plans::{Plans, Schedule},
+    plans::{Plans, Power, Schedule, Step, When},
     schedule::Running,
 };
 
@@ -17,12 +22,125 @@ use crate::{
     messages::{Notice, explain, kind_of},
 };
 
+/// Initial UI state for the `--demo schedule-*` screenshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleDemo {
+    Open,
+    Add,
+    When,
+    Menu,
+}
+
+/// One queued change to a single schedule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SchedulePatch {
+    SetName(String),
+    SetWhen(When),
+    SetOn(bool),
+    SetOnlyRunning(bool),
+    AddStep(Step),
+    SetStep { index: usize, step: Step },
+    RemoveStep(usize),
+    MoveStep { from: usize, to: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ScheduleOp {
+    Add(Template),
+    Delete(String),
+    Patch { id: String, patch: SchedulePatch },
+}
+
+impl SchedulePatch {
+    /// Applies this edit to `schedule`, enforcing step invariants:
+    /// - A power step "켜기" that becomes the first step switches `only_running` off.
+    /// - Removing the last step switches `on` off so the empty schedule can be saved.
+    fn apply(&self, schedule: &mut Schedule) {
+        let was_first_start = matches!(
+            schedule.steps.first(),
+            Some(Step::Power {
+                action: Power::Start
+            })
+        );
+        match self {
+            SchedulePatch::SetName(name) => schedule.name.clone_from(name),
+            SchedulePatch::SetWhen(when) => schedule.when = *when,
+            SchedulePatch::SetOn(on) => schedule.on = *on,
+            SchedulePatch::SetOnlyRunning(only) => schedule.only_running = *only,
+            SchedulePatch::AddStep(step) => schedule.steps.push(step.clone()),
+            SchedulePatch::SetStep { index, step } => {
+                if let Some(slot) = schedule.steps.get_mut(*index) {
+                    *slot = step.clone();
+                }
+            }
+            SchedulePatch::RemoveStep(index) => {
+                if *index < schedule.steps.len() {
+                    schedule.steps.remove(*index);
+                }
+            }
+            SchedulePatch::MoveStep { from, to } => {
+                if *from < schedule.steps.len() && *to < schedule.steps.len() && from != to {
+                    let step = schedule.steps.remove(*from);
+                    schedule.steps.insert(*to, step);
+                }
+            }
+        }
+        let is_first_start = matches!(
+            schedule.steps.first(),
+            Some(Step::Power {
+                action: Power::Start
+            })
+        );
+        if is_first_start && !was_first_start {
+            schedule.only_running = false;
+        }
+        if schedule.steps.is_empty() {
+            schedule.on = false;
+        }
+    }
+}
+
+/// Converts a queued op into the `ScheduleChange` to send against `confirmed`.
+/// Returns `None` if a patch targets a schedule that no longer exists in `confirmed`.
+fn to_change(confirmed: &Plans, op: &ScheduleOp) -> Option<ScheduleChange> {
+    match op {
+        ScheduleOp::Add(template) => Some(ScheduleChange::Add(*template)),
+        ScheduleOp::Delete(id) => Some(ScheduleChange::Delete(id.clone())),
+        ScheduleOp::Patch { id, patch } => {
+            let mut schedule = confirmed.schedules.iter().find(|s| s.id == *id)?.clone();
+            patch.apply(&mut schedule);
+            Some(ScheduleChange::Save(schedule))
+        }
+    }
+}
+
+/// Replays queued ops over `confirmed` for optimistic display.
+/// Invalid patches are skipped in preview so bad values never stick on screen,
+/// while still being sent to the backend so it reports the exact error.
+fn replay(confirmed: &Plans, pending: &VecDeque<ScheduleOp>) -> Plans {
+    let mut plans = confirmed.clone();
+    for op in pending {
+        let Some(change) = to_change(&plans, op) else {
+            continue;
+        };
+        let mut next = plans.clone();
+        if apply_schedule_change(&mut next, change).is_ok() {
+            plans = next;
+        }
+    }
+    plans
+}
+
 #[derive(Default)]
 pub(super) struct ScheduleState {
-    /// Plans shown for each server.
+    /// Plans shown for each server (`confirmed` with `pending` replayed over it).
     plans: HashMap<String, Plans>,
-    /// Plans as last confirmed by the backend, used to revert a failed change.
+    /// Plans as last confirmed by the backend.
     confirmed: HashMap<String, Plans>,
+    /// Queued ops not yet confirmed by the backend, oldest first, per server.
+    pending: HashMap<String, VecDeque<ScheduleOp>>,
+    /// Active drain task per server while `pending` is non-empty.
+    draining: HashMap<String, Task<()>>,
     /// Why a server's plans could not be read.
     errors: HashMap<String, Notice>,
     /// When each switched-on schedule is next due, per server.
@@ -31,13 +149,11 @@ pub(super) struct ScheduleState {
     running: Vec<Running>,
     /// Request counter per server so stale reads do not overwrite newer state.
     asked: HashMap<String, u64>,
-    /// Serializes writes per server so the last change wins.
-    saving: HashMap<String, Task<()>>,
-    /// How many saves are currently in flight per server.
-    in_flight_saves: HashMap<String, usize>,
     /// The latest schedule added, with a sequence number so the page opens it once.
     added: Option<(u64, String, String)>,
     added_seq: u64,
+    /// Optional demo mode for `--demo schedule-*`.
+    demo: Option<ScheduleDemo>,
 }
 
 impl AppModel {
@@ -78,9 +194,18 @@ impl AppModel {
         .detach();
     }
 
+    pub fn set_schedule_demo(&mut self, demo: ScheduleDemo, cx: &mut Context<Self>) {
+        self.schedules.demo = Some(demo);
+        cx.notify();
+    }
+
+    pub(crate) fn schedule_demo(&self) -> Option<ScheduleDemo> {
+        self.schedules.demo
+    }
+
     /// Reads the schedules of `id` from the backend.
     pub fn load_schedules(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.schedules.in_flight_saves.get(id).copied().unwrap_or(0) > 0 {
+        if self.has_pending_saves(id) {
             return;
         }
         let asked = {
@@ -96,13 +221,7 @@ impl AppModel {
             let plans = plans.await;
             let _ = this.update(cx, |model, cx| {
                 if model.schedules.asked.get(&of).copied() != Some(asked)
-                    || model
-                        .schedules
-                        .in_flight_saves
-                        .get(&of)
-                        .copied()
-                        .unwrap_or(0)
-                        > 0
+                    || model.has_pending_saves(&of)
                 {
                     return;
                 }
@@ -123,6 +242,13 @@ impl AppModel {
             });
         })
         .detach();
+    }
+
+    fn has_pending_saves(&self, id: &str) -> bool {
+        self.schedules
+            .pending
+            .get(id)
+            .is_some_and(|queue| !queue.is_empty())
     }
 
     /// Loads the schedules of the currently selected server, if it can be read.
@@ -181,91 +307,144 @@ impl AppModel {
     }
 
     pub fn add_schedule(&mut self, id: &str, template: Template, cx: &mut Context<Self>) {
-        self.change_schedules(id, ScheduleChange::Add(template), cx);
+        self.enqueue_schedule_op(id, ScheduleOp::Add(template), cx);
     }
 
-    pub fn save_schedule(&mut self, id: &str, schedule: Schedule, cx: &mut Context<Self>) {
-        self.change_schedules(id, ScheduleChange::Save(schedule), cx);
+    pub(crate) fn patch_schedule(
+        &mut self,
+        id: &str,
+        schedule_id: &str,
+        patch: SchedulePatch,
+        cx: &mut Context<Self>,
+    ) {
+        self.enqueue_schedule_op(
+            id,
+            ScheduleOp::Patch {
+                id: schedule_id.to_string(),
+                patch,
+            },
+            cx,
+        );
     }
 
     pub fn delete_schedule(&mut self, id: &str, schedule_id: &str, cx: &mut Context<Self>) {
-        self.change_schedules(id, ScheduleChange::Delete(schedule_id.to_string()), cx);
+        self.enqueue_schedule_op(id, ScheduleOp::Delete(schedule_id.to_string()), cx);
     }
 
-    fn change_schedules(&mut self, id: &str, change: ScheduleChange, cx: &mut Context<Self>) {
+    fn enqueue_schedule_op(&mut self, id: &str, op: ScheduleOp, cx: &mut Context<Self>) {
         if self.quitting() {
             return;
         }
         // Any earlier read in flight is now stale.
-        let asked = self.schedules.asked.entry(id.to_string()).or_default();
-        *asked += 1;
+        *self.schedules.asked.entry(id.to_string()).or_default() += 1;
 
-        let is_add = matches!(change, ScheduleChange::Add(_));
-
-        // Optimistically update the displayed plans for edits and deletes so controls respond
-        // immediately; failed writes roll back to `confirmed`.
-        if !is_add && let Some(plans) = self.schedules.plans.get_mut(id) {
-            let mut preview = plans.clone();
-            if apply_schedule_change(&mut preview, change.clone()).is_ok() {
-                *plans = preview;
-                cx.notify();
-            }
-        }
-
-        *self
-            .schedules
-            .in_flight_saves
+        self.schedules
+            .pending
             .entry(id.to_string())
-            .or_default() += 1;
-        let ahead = self.schedules.saving.remove(id);
+            .or_default()
+            .push_back(op);
+        self.refresh_displayed_plans(id);
+        cx.notify();
+
+        if self.schedules.draining.contains_key(id) {
+            return;
+        }
         let backend = self.backend.clone();
         let of = id.to_string();
         let task = cx.spawn(async move |this, cx| {
-            if let Some(ahead) = ahead {
-                ahead.await;
-            }
-            let saved = backend.change_schedules(&of, change).await;
-            let _ = this.update(cx, |model, cx| {
-                if let Some(count) = model.schedules.in_flight_saves.get_mut(&of) {
-                    *count = count.saturating_sub(1);
-                }
-                match saved {
-                    Ok(plans) => {
-                        if is_add {
-                            let new_id = plans
-                                .schedules
-                                .iter()
-                                .find(|one| {
-                                    !model.schedules.confirmed.get(&of).is_some_and(|prev| {
-                                        prev.schedules.iter().any(|p| p.id == one.id)
-                                    })
-                                })
-                                .or_else(|| plans.schedules.last())
-                                .map(|one| one.id.clone());
-                            if let Some(new_id) = new_id {
-                                model.schedules.added_seq += 1;
-                                model.schedules.added =
-                                    Some((model.schedules.added_seq, of.clone(), new_id));
+            loop {
+                let next = this.update(cx, |model, _| {
+                    let op = model.schedules.pending.get(&of)?.front()?.clone();
+                    let confirmed = model
+                        .schedules
+                        .confirmed
+                        .get(&of)
+                        .cloned()
+                        .unwrap_or_default();
+                    let is_add = matches!(op, ScheduleOp::Add(_));
+                    match to_change(&confirmed, &op) {
+                        Some(change) => Some(Ok((change, is_add))),
+                        None => {
+                            // Target was deleted by an earlier op: drop this op.
+                            if let Some(queue) = model.schedules.pending.get_mut(&of) {
+                                queue.pop_front();
                             }
+                            model.refresh_displayed_plans(&of);
+                            Some(Err(()))
                         }
-                        model.schedules.errors.remove(&of);
-                        model.schedules.confirmed.insert(of.clone(), plans.clone());
-                        model.schedules.plans.insert(of.clone(), plans);
                     }
-                    Err(error) => {
-                        tracing::warn!(server = %of, kind = kind_of(&error), "cannot save schedules");
-                        if let Some(confirmed) = model.schedules.confirmed.get(&of).cloned() {
-                            model.schedules.plans.insert(of.clone(), confirmed);
+                });
+                let (change, is_add) = match next {
+                    Ok(Some(Ok(work))) => work,
+                    Ok(Some(Err(()))) => continue,
+                    Ok(None) => {
+                        let _ = this.update(cx, |model, cx| {
+                            model.schedules.draining.remove(&of);
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Err(_) => break,
+                };
+
+                let saved = backend.change_schedules(&of, change).await;
+                let updated = this.update(cx, |model, cx| {
+                    if let Some(queue) = model.schedules.pending.get_mut(&of) {
+                        queue.pop_front();
+                    }
+                    match saved {
+                        Ok(plans) => {
+                            if is_add {
+                                let new_id = plans
+                                    .schedules
+                                    .iter()
+                                    .find(|one| {
+                                        !model.schedules.confirmed.get(&of).is_some_and(|prev| {
+                                            prev.schedules.iter().any(|p| p.id == one.id)
+                                        })
+                                    })
+                                    .or_else(|| plans.schedules.last())
+                                    .map(|one| one.id.clone());
+                                if let Some(new_id) = new_id {
+                                    model.schedules.added_seq += 1;
+                                    model.schedules.added =
+                                        Some((model.schedules.added_seq, of.clone(), new_id));
+                                }
+                            }
+                            model.schedules.errors.remove(&of);
+                            model.schedules.confirmed.insert(of.clone(), plans);
                         }
-                        model.fail("예약을 저장하지 못했습니다", vec![explain(&error)], cx);
+                        Err(error) => {
+                            tracing::warn!(
+                                server = %of,
+                                kind = kind_of(&error),
+                                "cannot save schedules"
+                            );
+                            model.fail("예약을 저장하지 못했습니다", vec![explain(&error)], cx);
+                        }
                     }
+                    model.refresh_displayed_plans(&of);
+                    let next = model.backend.schedule_next(&of);
+                    model.schedules.next.insert(of.clone(), next);
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
                 }
-                let next = model.backend.schedule_next(&of);
-                model.schedules.next.insert(of, next);
-                cx.notify();
-            });
+            }
         });
-        self.schedules.saving.insert(id.to_string(), task);
+        self.schedules.draining.insert(id.to_string(), task);
+    }
+
+    fn refresh_displayed_plans(&mut self, id: &str) {
+        let Some(confirmed) = self.schedules.confirmed.get(id) else {
+            return;
+        };
+        let shown = match self.schedules.pending.get(id) {
+            Some(queue) if !queue.is_empty() => replay(confirmed, queue),
+            _ => confirmed.clone(),
+        };
+        self.schedules.plans.insert(id.to_string(), shown);
     }
 
     pub fn run_schedule(&mut self, id: &str, schedule: &str, cx: &mut Context<Self>) {

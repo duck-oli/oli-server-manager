@@ -1,5 +1,7 @@
-//! The page of schedules: listing, switching on/off, running and stopping,
-//! expanding steps, adding an empty schedule, deleting, and keyboard operation.
+//! The page of schedules: listing, templates, inline editing, time dialog,
+//! steps (add, edit, drag & keyboard reorder, remove), switching on/off,
+//! running and stopping, revert on save failure, concurrent saves, and keyboard
+//! operation.
 
 use std::{
     cell::Cell,
@@ -9,7 +11,8 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, VisualTestContext, Window,
+    AnyWindowHandle, App, AppContext as _, Entity, Modifiers, MouseButton, TestAppContext,
+    VisualTestContext, Window,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
@@ -105,6 +108,40 @@ impl Run {
         self.step(cx, |window, cx| window.press(key, cx));
     }
 
+    fn type_in(&self, cx: &mut TestAppContext, name: &str, text: &str) {
+        self.click(cx, name);
+        self.press(cx, "ctrl-a");
+        self.press(cx, "backspace");
+        let window = self.open(cx);
+        let mut visual = VisualTestContext::from_window(window, cx);
+        visual.simulate_input(text);
+        cx.run_until_parked();
+        self.step(cx, |_, _| ());
+    }
+
+    fn type_focused(&self, cx: &mut TestAppContext, text: &str) {
+        let window = self.open(cx);
+        let mut visual = VisualTestContext::from_window(window, cx);
+        visual.simulate_input(text);
+        cx.run_until_parked();
+        self.step(cx, |_, _| ());
+    }
+
+    fn drag(&self, cx: &mut TestAppContext, from_label: &str, to_label: &str) {
+        let (from, to) = self.step(cx, |window, _| {
+            let from = window.find_by_label(from_label).bounds().center();
+            let to = window.find_by_label(to_label).bounds().center();
+            (from, to)
+        });
+        let window = self.open(cx);
+        let mut visual = VisualTestContext::from_window(window, cx);
+        visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        visual.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+        visual.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        self.step(cx, |_, _| ());
+    }
+
     fn has(&self, cx: &mut TestAppContext, name: &str) -> bool {
         self.step(cx, |window, _| window.try_find_by_label(name).is_some())
     }
@@ -161,7 +198,7 @@ impl Run {
 
     /// Tabs until the control named `target` has the focus.
     fn tab_to(&self, cx: &mut TestAppContext, target: &str) {
-        for _ in 0..80 {
+        for _ in 0..120 {
             self.press(cx, "tab");
             if self.focused(cx, target) {
                 return;
@@ -210,6 +247,280 @@ fn tomorrow_at(hour: u8, minute: u8) -> SystemTime {
         ..WindowsClock.local(day)
     };
     WindowsClock.system(&local).unwrap_or(day)
+}
+
+#[gpui_kit::test]
+fn a_template_makes_the_three_steps(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new().with_server(OAK, "참나무 마을");
+    let run = launch(cx, backend);
+    run.open_schedules(cx);
+
+    assert!(run.shows(cx, "예약이 없습니다"));
+    run.click(cx, "예약 추가");
+    assert!(run.has(cx, "매일 다시 시작"));
+    assert!(run.has(cx, "처음부터 만들기"));
+    assert!(run.has(cx, "만들기"));
+
+    // Default choice is "매일 다시 시작".
+    run.click(cx, "만들기");
+    assert!(run.backend.calls().contains(&Call::ChangeSchedules(
+        OAK.into(),
+        ScheduleChange::Add(Template::DailyRestart)
+    )));
+    assert!(run.expanded(cx, "매일 다시 시작, 단계 보기"));
+    assert!(run.checked(cx, "매일 다시 시작"));
+    assert!(run.shows(cx, "매일 06:00"));
+    assert!(run.shows(cx, "5분 뒤 서버를 다시 시작합니다"));
+    assert!(run.shows(cx, "5분"));
+    assert!(run.shows(cx, "다시 시작"));
+
+    let saved = &run.backend.plans_now(OAK).schedules[0];
+    assert_eq!(
+        saved.when,
+        When::Daily {
+            at: TimeOfDay { hour: 6, minute: 0 }
+        }
+    );
+    assert_eq!(
+        saved.steps,
+        vec![
+            Step::Say {
+                text: "5분 뒤 서버를 다시 시작합니다".into()
+            },
+            Step::Wait { seconds: 300 },
+            Step::Power {
+                action: Power::Restart
+            },
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn steps_are_added_edited_moved_and_removed(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new().with_server(OAK, "참나무 마을");
+    let run = launch(cx, backend);
+    run.open_schedules(cx);
+
+    // Create an empty schedule via the templates window.
+    run.click(cx, "예약 추가");
+    run.click(cx, "처음부터 만들기");
+    run.click(cx, "만들기");
+    assert!(run.expanded(cx, "새 예약, 단계 보기"));
+
+    // Rename inline with Enter.
+    run.click(cx, "새 예약, 이름 바꾸기");
+    run.type_in(cx, "새 예약, 이름 입력", "밤 점검");
+    run.press(cx, "enter");
+    assert_eq!(run.backend.plans_now(OAK).schedules[0].name, "밤 점검");
+
+    // Add Message step, type text, save with Enter.
+    run.click(cx, "밤 점검, 단계 추가");
+    run.click(cx, "단계 추가, 메시지");
+    run.type_focused(cx, "곧 닫습니다");
+    run.press(cx, "enter");
+    assert_eq!(
+        run.backend.plans_now(OAK).schedules[0].steps,
+        vec![Step::Say {
+            text: "곧 닫습니다".into()
+        }]
+    );
+
+    // Edit the message step in place and save by moving focus away (blur via Tab).
+    run.click(cx, "밤 점검, 1단계 메시지: 곧 닫습니다");
+    run.type_in(cx, "밤 점검, 1단계 메시지 입력", "1분 뒤 닫습니다");
+    run.press(cx, "tab");
+    assert_eq!(
+        run.backend.plans_now(OAK).schedules[0].steps[0],
+        Step::Say {
+            text: "1분 뒤 닫습니다".into()
+        }
+    );
+
+    // Add Wait step, change via preset list, then via custom input (1s..2h).
+    run.click(cx, "밤 점검, 단계 추가");
+    run.click(cx, "단계 추가, 기다리기");
+    run.click(cx, "밤 점검, 2단계 기다리기: 1분");
+    run.click(cx, "10초");
+    assert_eq!(
+        run.backend.plans_now(OAK).schedules[0].steps[1],
+        Step::Wait { seconds: 10 }
+    );
+    run.click(cx, "밤 점검, 2단계 기다리기: 10초");
+    run.click(cx, "직접 입력");
+    // Out-of-range value is refused.
+    run.type_in(cx, "밤 점검, 2단계 기다리기 입력", "3시간");
+    run.press(cx, "enter");
+    assert!(run.shows(cx, "1초에서 2시간 사이로 정하세요."));
+    assert_eq!(
+        run.backend.plans_now(OAK).schedules[0].steps[1],
+        Step::Wait { seconds: 10 }
+    );
+    // Valid custom wait saves.
+    run.type_in(cx, "밤 점검, 2단계 기다리기 입력", "90초");
+    run.press(cx, "enter");
+    assert_eq!(
+        run.backend.plans_now(OAK).schedules[0].steps[1],
+        Step::Wait { seconds: 90 }
+    );
+
+    // Add Command step, type text, save with Enter.
+    run.click(cx, "밤 점검, 단계 추가");
+    run.click(cx, "단계 추가, 명령어");
+    run.type_focused(cx, "save-all");
+    run.press(cx, "enter");
+    assert_eq!(
+        run.backend.plans_now(OAK).schedules[0].steps[2],
+        Step::Command {
+            text: "save-all".into()
+        }
+    );
+
+    // Add Power step and edit it to Stop.
+    run.click(cx, "밤 점검, 단계 추가");
+    run.click(cx, "단계 추가, 전원");
+    run.click(cx, "밤 점검, 4단계 전원: 다시 시작");
+    run.click(cx, "전원, 끄기");
+    assert_eq!(
+        run.backend.plans_now(OAK).schedules[0].steps[3],
+        Step::Power {
+            action: Power::Stop
+        }
+    );
+
+    // Add Backup step.
+    run.click(cx, "밤 점검, 단계 추가");
+    run.click(cx, "단계 추가, 자동 백업");
+    assert_eq!(
+        run.backend.plans_now(OAK).schedules[0].steps[4],
+        Step::Backup
+    );
+
+    // Move step 1 (Wait 90s) down to index 2 with keyboard Alt+Down.
+    run.tab_to(cx, "밤 점검, 2단계 기다리기");
+    run.press(cx, "alt-down");
+    assert_eq!(
+        run.backend.plans_now(OAK).schedules[0].steps[1],
+        Step::Command {
+            text: "save-all".into()
+        }
+    );
+    assert_eq!(
+        run.backend.plans_now(OAK).schedules[0].steps[2],
+        Step::Wait { seconds: 90 }
+    );
+
+    // Move it back up with Alt+Up.
+    run.press(cx, "alt-up");
+    assert_eq!(
+        run.backend.plans_now(OAK).schedules[0].steps[1],
+        Step::Wait { seconds: 90 }
+    );
+
+    // Move step 0 (Say) onto step 2 (Command) with mouse drag.
+    run.drag(cx, "밤 점검, 1단계 순서 바꾸기", "밤 점검, 3단계 명령어");
+    assert_eq!(
+        run.backend.plans_now(OAK).schedules[0].steps[0],
+        Step::Wait { seconds: 90 }
+    );
+    assert_eq!(
+        run.backend.plans_now(OAK).schedules[0].steps[2],
+        Step::Say {
+            text: "1분 뒤 닫습니다".into()
+        }
+    );
+
+    // Remove a step.
+    run.click(cx, "밤 점검, 1단계 지우기");
+    assert_eq!(run.backend.plans_now(OAK).schedules[0].steps.len(), 4);
+    assert_eq!(
+        run.backend.plans_now(OAK).schedules[0].steps[0],
+        Step::Command {
+            text: "save-all".into()
+        }
+    );
+}
+
+#[gpui_kit::test]
+fn a_first_step_that_starts_switches_only_running_off(cx: &mut TestAppContext) {
+    let backend = DemoBackend::mockup();
+    let run = launch(cx, backend);
+    run.open_schedules(cx);
+
+    // Open "매일 다시 시작" (Say, Wait, Restart; only_running = true).
+    run.click(cx, "매일 다시 시작, 단계 보기");
+    assert!(run.checked(cx, "매일 다시 시작, 켜져 있을 때만"));
+
+    // Change step 3 from Restart to Start: not first yet, so only_running stays on.
+    run.click(cx, "매일 다시 시작, 3단계 전원: 다시 시작");
+    run.click(cx, "전원, 켜기");
+    assert!(run.checked(cx, "매일 다시 시작, 켜져 있을 때만"));
+
+    // Move step 3 (Start) to step 1 with Alt+Up twice -> switches only_running off.
+    run.tab_to(cx, "매일 다시 시작, 3단계 전원");
+    run.press(cx, "alt-up");
+    assert!(run.checked(cx, "매일 다시 시작, 켜져 있을 때만"));
+    run.press(cx, "alt-up");
+    assert!(!run.checked(cx, "매일 다시 시작, 켜져 있을 때만"));
+    assert!(!run.backend.plans_now(OAK).schedules[0].only_running);
+}
+
+#[gpui_kit::test]
+fn the_time_is_checked_before_it_is_saved(cx: &mut TestAppContext) {
+    let backend = DemoBackend::mockup();
+    let run = launch(cx, backend);
+    run.open_schedules(cx);
+
+    let before_calls = run.backend.calls().len();
+    run.click(cx, "매일 다시 시작, 매일 06:00");
+    assert!(run.shows(cx, "언제"));
+
+    // Invalid time "25:00" is refused before saving.
+    run.type_in(cx, "시각", "25:00");
+    run.click(cx, "저장");
+    assert!(run.shows(cx, "0:00부터 23:59 사이로 정하세요."));
+    assert_eq!(run.backend.calls().len(), before_calls);
+
+    // Weekly with no days selected is refused before saving.
+    run.type_in(cx, "시각", "07:30");
+    run.click(cx, "매주");
+    run.click(cx, "저장");
+    assert!(run.shows(cx, "요일을 하나 이상 고르세요."));
+    assert_eq!(run.backend.calls().len(), before_calls);
+
+    // Monthly with invalid day is refused before saving.
+    run.click(cx, "매월");
+    run.type_in(cx, "날짜", "32");
+    run.click(cx, "저장");
+    assert!(run.shows(cx, "1일부터 31일 사이로 고르세요."));
+    assert_eq!(run.backend.calls().len(), before_calls);
+
+    // Valid weekly saves and updates the row.
+    run.click(cx, "매주");
+    run.click(cx, "월");
+    run.click(cx, "수");
+    run.click(cx, "저장");
+    assert!(!run.shows(cx, "요일을 하나 이상 고르세요."));
+    assert!(run.shows(cx, "매주 월, 수 07:30"));
+    assert_eq!(
+        run.backend.plans_now(OAK).schedules[0].when,
+        When::Weekly {
+            days: Days((1 << 0) | (1 << 2)),
+            at: TimeOfDay {
+                hour: 7,
+                minute: 30
+            },
+        }
+    );
+
+    // Automatic backup's time can also be changed via #when.
+    run.click(cx, "자동 백업, 3시간마다");
+    run.click(cx, "6시간");
+    run.click(cx, "저장");
+    assert!(run.shows(cx, "6시간마다"));
+    assert_eq!(
+        run.backend.plans_now(OAK).schedules[1].when,
+        When::Every { minutes: 360 }
+    );
 }
 
 #[gpui_kit::test]
@@ -288,8 +599,10 @@ fn an_empty_schedule_cannot_be_switched_on(cx: &mut TestAppContext) {
     assert!(run.shows(cx, "예약이 없습니다"));
     assert!(run.has(cx, "예약 추가"));
 
-    // Clicking [예약 추가] adds an empty schedule that comes opened and switched off.
+    // Create an empty schedule through the templates window.
     run.click(cx, "예약 추가");
+    run.click(cx, "처음부터 만들기");
+    run.click(cx, "만들기");
     assert!(run.backend.calls().contains(&Call::ChangeSchedules(
         OAK.into(),
         ScheduleChange::Add(Template::Empty)
@@ -315,12 +628,11 @@ fn a_change_that_cannot_be_saved_goes_back(cx: &mut TestAppContext) {
     let run = launch(cx, backend);
     run.open_schedules(cx);
 
+    // 1. Switch on/off fails -> reverts.
     assert!(run.checked(cx, "매일 다시 시작"));
     run.backend
         .fail_next_schedule_change(Error::DiskFull { need: None });
     run.click(cx, "매일 다시 시작");
-
-    // Reverted back to on, menu still counts 3, and failure is told in Korean.
     assert!(run.checked(cx, "매일 다시 시작"));
     assert_eq!(
         run.description(cx, "예약").as_deref(),
@@ -330,7 +642,7 @@ fn a_change_that_cannot_be_saved_goes_back(cx: &mut TestAppContext) {
     assert!(run.shows(cx, "디스크에 공간이 부족합니다."));
     run.press(cx, "escape");
 
-    // Same for "켜져 있을 때만" inside an opened row.
+    // 2. "켜져 있을 때만" fails -> reverts.
     run.click(cx, "매일 다시 시작, 단계 보기");
     assert!(run.checked(cx, "매일 다시 시작, 켜져 있을 때만"));
     run.backend
@@ -338,6 +650,52 @@ fn a_change_that_cannot_be_saved_goes_back(cx: &mut TestAppContext) {
     run.click(cx, "매일 다시 시작, 켜져 있을 때만");
     assert!(run.checked(cx, "매일 다시 시작, 켜져 있을 때만"));
     assert!(run.shows(cx, "예약을 저장하지 못했습니다"));
+    run.press(cx, "escape");
+
+    // 3. Step edit fails -> reverts.
+    run.backend
+        .fail_next_schedule_change(Error::DiskFull { need: None });
+    run.click(cx, "매일 다시 시작, 2단계 기다리기: 5분");
+    run.click(cx, "10초");
+    assert!(run.has(cx, "매일 다시 시작, 2단계 기다리기: 5분"));
+    assert!(run.shows(cx, "예약을 저장하지 못했습니다"));
+    run.press(cx, "escape");
+
+    // 4. Time edit fails -> reverts.
+    run.backend
+        .fail_next_schedule_change(Error::DiskFull { need: None });
+    run.click(cx, "매일 다시 시작, 매일 06:00");
+    run.type_in(cx, "시각", "08:00");
+    run.click(cx, "저장");
+    assert!(run.has(cx, "매일 다시 시작, 매일 06:00"));
+    assert!(run.shows(cx, "예약을 저장하지 못했습니다"));
+    run.press(cx, "escape");
+
+    // 5. Concurrent saves: a change made while a save is under way is not lost,
+    // and a failed first save does not undo a later one.
+    run.backend.hold_schedule_saves();
+    run.click(cx, "매일 다시 시작"); // Save 1: on -> false (held)
+    run.click(cx, "매일 다시 시작, 켜져 있을 때만"); // Save 2: only_running -> false (queued)
+    assert!(!run.checked(cx, "매일 다시 시작"));
+    assert!(!run.checked(cx, "매일 다시 시작, 켜져 있을 때만"));
+
+    // Fail Save 1 while Save 2 is queued -> Save 1 reverts, Save 2 still runs and sticks.
+    run.backend
+        .fail_next_schedule_change(Error::DiskFull { need: None });
+    run.backend.release_next_schedule_save();
+    cx.run_until_parked();
+    run.step(cx, |_, _| ());
+    assert!(run.shows(cx, "예약을 저장하지 못했습니다"));
+    run.press(cx, "escape");
+
+    run.backend.stop_holding_schedule_saves();
+    cx.run_until_parked();
+    run.step(cx, |_, _| ());
+    assert!(run.checked(cx, "매일 다시 시작"));
+    assert!(!run.checked(cx, "매일 다시 시작, 켜져 있을 때만"));
+    let saved = &run.backend.plans_now(OAK).schedules[0];
+    assert!(saved.on);
+    assert!(!saved.only_running);
 }
 
 #[gpui_kit::test]
@@ -557,10 +915,13 @@ fn only_running_is_saved_and_absent_on_automatic_backup(cx: &mut TestAppContext)
     assert!(!run.checked(cx, "매일 다시 시작, 켜져 있을 때만"));
     assert!(!run.backend.plans_now(OAK).schedules[0].only_running);
 
-    // Automatic backup has no "켜져 있을 때만" switch.
+    // Automatic backup has no "켜져 있을 때만", no [단계 추가], no name edit, no step edit.
     run.click(cx, "자동 백업, 단계 보기");
     assert!(run.expanded(cx, "자동 백업, 단계 보기"));
     assert!(!run.has(cx, "자동 백업, 켜져 있을 때만"));
+    assert!(!run.has(cx, "자동 백업, 단계 추가"));
+    assert!(!run.has(cx, "자동 백업, 이름 바꾸기"));
+    assert!(!run.has(cx, "자동 백업, 1단계 지우기"));
 }
 
 #[gpui_kit::test]
@@ -573,10 +934,40 @@ fn everything_works_with_the_keyboard(cx: &mut TestAppContext) {
     run.press(cx, "enter");
     assert_eq!(cx.read(|cx| run.model.read(cx).page()), Page::Schedule);
 
+    // Open the templates dialog via keyboard, choose "처음부터 만들기", and cancel with Escape.
+    run.tab_to(cx, "예약 추가");
+    run.press(cx, "enter");
+    assert!(run.has(cx, "만들기"));
+    run.press(cx, "escape");
+    assert!(!run.has(cx, "만들기"));
+
+    // Open the time dialog via keyboard, change to 일정한 간격, and cancel with Escape.
+    run.tab_to(cx, "매일 다시 시작, 매일 06:00");
+    run.press(cx, "enter");
+    assert!(run.has(cx, "저장"));
+    run.tab_to(cx, "매일");
+    run.press(cx, "left");
+    assert!(run.has(cx, "3시간"));
+    run.press(cx, "escape");
+    assert!(!run.has(cx, "저장"));
+
     // Expand a row via keyboard.
     run.tab_to(cx, "매일 다시 시작, 단계 보기");
     run.press(cx, "enter");
     assert!(run.expanded(cx, "매일 다시 시작, 단계 보기"));
+
+    // Reorder steps via keyboard Alt+Down / Alt+Up.
+    run.tab_to(cx, "매일 다시 시작, 1단계 메시지");
+    run.press(cx, "alt-down");
+    assert_eq!(
+        run.backend.plans_now(OAK).schedules[0].steps[0],
+        Step::Wait { seconds: 300 }
+    );
+    run.press(cx, "alt-up");
+    assert!(matches!(
+        run.backend.plans_now(OAK).schedules[0].steps[0],
+        Step::Say { .. }
+    ));
 
     // Toggle its switch via keyboard.
     run.tab_to(cx, "매일 다시 시작");
@@ -598,6 +989,13 @@ fn everything_works_with_the_keyboard(cx: &mut TestAppContext) {
     run.press(cx, "space");
     assert!(!run.checked(cx, "매일 다시 시작, 켜져 있을 때만"));
 
+    // Open [단계 추가] menu and close with Escape.
+    run.tab_to(cx, "매일 다시 시작, 단계 추가");
+    run.press(cx, "enter");
+    assert!(run.has(cx, "단계 추가, 메시지"));
+    run.press(cx, "escape");
+    assert!(!run.has(cx, "단계 추가, 메시지"));
+
     // Open row menu and cancel via Escape.
     run.tab_to(cx, "매일 다시 시작, 메뉴");
     run.press(cx, "enter");
@@ -605,8 +1003,10 @@ fn everything_works_with_the_keyboard(cx: &mut TestAppContext) {
     run.press(cx, "escape");
     assert!(!run.has(cx, "매일 다시 시작, 지우기"));
 
-    // Add an empty schedule via keyboard.
+    // Open templates dialog and create "매일 다시 시작" via keyboard.
     run.tab_to(cx, "예약 추가");
     run.press(cx, "enter");
-    assert!(run.expanded(cx, "새 예약, 단계 보기"));
+    run.tab_to(cx, "만들기");
+    run.press(cx, "enter");
+    assert_eq!(run.backend.plans_now(OAK).schedules.len(), 4);
 }

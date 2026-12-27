@@ -370,6 +370,7 @@ pub mod size {
     pub const MENU_ITEM_PAD: Pixels = px(8.);
     pub const MENU_MAX: Pixels = px(296.);
     pub const DIALOG: Pixels = px(430.);
+    pub const DIALOG_WIDE: Pixels = px(500.);
     pub const DIALOG_PAD: Pixels = px(24.);
     pub const DIALOG_GAP: Pixels = px(12.);
     /// Where the list of downloads stands, from the window's edges.
@@ -424,9 +425,12 @@ pub mod size {
     pub const SCHEDULE_MORE_ABOVE: Pixels = px(10.);
     pub const SCHEDULE_ONLY_GAP: Pixels = px(10.);
     pub const SCHEDULE_MENU: Pixels = px(170.);
+    pub const SCHEDULE_DAY_FIELD: Pixels = px(64.);
+    pub const SCHEDULE_DAY_PAD: Pixels = px(9.);
     pub const STEP_GAP: Pixels = px(6.);
     pub const STEP_ROW: Pixels = px(52.);
     pub const STEP_PAD_X: Pixels = px(10.);
+    pub const STEP_GRIP: Pixels = px(20.);
     pub const STEP_ICON: Pixels = px(32.);
     pub const STEP_VALUE_HEIGHT: Pixels = px(30.);
     pub const STEP_VALUE_PAD_X: Pixels = px(10.);

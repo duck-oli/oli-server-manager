@@ -42,6 +42,7 @@ gpui_kit::assets::icon_assets!(
         MessageSquare,
         Terminal,
         Clock,
+        Equal,
         X,
     ]
 );
