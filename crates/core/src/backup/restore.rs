@@ -649,8 +649,8 @@ fn held_in(contents: &dyn Contents) -> Held {
 /// backup holds of it: nothing new, nothing gone, and every file of the size and
 /// the time it has there. Only the lock of the game, which says nothing and is
 /// right beside the `level.dat` of a world, may go without being in it. It is
-/// looked at in `from`: the folder of the server
-/// `root`, or where it was put aside.
+/// looked at in `from`: the folder of the server `root`, or where it was put
+/// aside.
 fn unchanged(from: &Path, root: &Path, at: &str, held: &Held) -> Result<()> {
     let changed = |at: &str| Error::ChangedOnDisk(path_of(root, at));
     let (root, place) = (from, path_of(from, at));
