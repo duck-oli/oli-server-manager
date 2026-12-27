@@ -17,6 +17,7 @@ use mcsm_ui::bar::format_size;
 use crate::{
     backend::NoAddress,
     open::{OpenError, Place},
+    pages::subject,
 };
 
 /// What happened and what to do about it.
@@ -331,7 +332,7 @@ pub fn explain_problem(p: &Problem) -> Notice {
             "그 프로그램을 끄거나 설정에서 포트를 바꾸세요.",
         ),
         Problem::PortUsedBy { port, server } => Notice::new(
-            format!("{port} 포트를 '{server}' 서버가 쓰고 있습니다."),
+            format!("{port} 포트를 '{server}'{} 쓰고 있습니다.", subject(server)),
             "그 서버를 끄거나 설정에서 포트를 바꾸세요.",
         ),
         Problem::LowMemory { need_mb, free_mb } => Notice::new(

@@ -41,7 +41,10 @@ use crate::{
         Notice, explain, explain_broken, explain_command, explain_open, explain_start, kind_of,
     },
     open::Place,
-    pages::add_server::{AddForm, Listed as FolderListed},
+    pages::{
+        add_server::{AddForm, Listed as FolderListed},
+        object,
+    },
     shell::Shell,
 };
 
@@ -1786,7 +1789,7 @@ impl AppModel {
                         cx,
                     );
                 } else {
-                    let title = format!("{} 서버를 켜지 않았습니다", self.name_of(id));
+                    let title = format!("{} 켜지 않았습니다", self.quoted(id));
                     self.fail(&title, explain_start(&error), cx);
                 }
             }
@@ -1795,12 +1798,18 @@ impl AppModel {
         cx.notify();
     }
 
+    /// The server in quotes, as what something is done to: "'겨울 서버'를".
+    pub fn quoted(&self, id: &str) -> String {
+        let name = self.name_of(id);
+        format!("'{name}'{}", object(&name))
+    }
+
     /// The name of a listed server, or what stands for an unlisted one.
     pub fn name_of(&self, id: &str) -> String {
         self.servers
             .iter()
             .find(|item| item.id == id)
-            .map_or_else(|| "알 수 없는".to_string(), |item| item.name.clone())
+            .map_or_else(|| "알 수 없는 서버".to_string(), |item| item.name.clone())
     }
 
     /// Tells the user if a call of the backend does not work.

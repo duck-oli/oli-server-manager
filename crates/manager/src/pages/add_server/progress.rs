@@ -22,6 +22,7 @@ use crate::{
     app::Page,
     downloads::doing,
     messages::{explain, explain_warning},
+    pages::object,
     shell::line,
 };
 
@@ -83,7 +84,7 @@ pub(super) fn failed_note(page: &AddServerPage, cx: &mut Context<AddServerPage>)
     } else {
         "만들지"
     };
-    let said = format!("'{}' 서버를 {did} 못했습니다", job.title);
+    let said = format!("'{}'{} {did} 못했습니다", job.title, object(&job.title));
     let (model, id) = (page.model.clone(), job.id);
     Some(
         card()

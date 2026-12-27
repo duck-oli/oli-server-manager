@@ -274,7 +274,7 @@ impl SettingsPage {
 
     fn tell_of(&mut self, of: &Of, said: String, cx: &mut Context<Self>) {
         self.model.update(cx, |model, cx| {
-            let title = format!("'{}' 서버의 설정", model.name_of(&of.server));
+            let title = format!("'{}'의 설정", model.name_of(&of.server));
             let notice = Notice {
                 what: said,
                 fix: String::new(),

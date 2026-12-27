@@ -19,6 +19,7 @@ use crate::{
     app::{AppModel, Page},
     messages::{Notice, explain, kind_of},
     open::Place,
+    pages::object,
     shell::line,
 };
 
@@ -65,7 +66,7 @@ fn ask_forget(
     window: &mut Window,
     cx: &mut App,
 ) {
-    dialog(format!("'{name}' 서버를 목록에서 뺄까요?"))
+    dialog(format!("'{name}'{} 목록에서 뺄까요?", object(name)))
         .text(format!("{}\n{KEPT}", dir.display()))
         .action("목록에서 빼기", BtnStyle::Secondary, move |_, cx| {
             forget(&model, id.clone(), cx);
@@ -151,7 +152,7 @@ impl SettingsPage {
             return;
         }
         let page = cx.entity().downgrade();
-        dialog(format!("'{name}' 서버를 휴지통으로 보낼까요?"))
+        dialog(format!("'{name}'{} 휴지통으로 보낼까요?", object(&name)))
             .text(format!(
                 "{}\n폴더를 통째로 휴지통에 넣고, 서버 목록에서도 뺍니다.",
                 dir.display()
@@ -194,7 +195,7 @@ impl SettingsPage {
             "a server to be removed cannot be read"
         );
         self.model.update(cx, |model, cx| {
-            let title = format!("'{}' 서버를 휴지통에 넣지 않았습니다", model.name_of(id));
+            let title = format!("{} 휴지통에 넣지 않았습니다", model.quoted(id));
             let notice = Notice {
                 what: "server.json을 읽을 수 없습니다.".into(),
                 fix: "탐색기에서 폴더를 확인해 주세요.".into(),
@@ -221,7 +222,7 @@ impl SettingsPage {
             return;
         }
         self.model.update(cx, |model, cx| {
-            let title = format!("'{}' 서버를 삭제하지 못했습니다", model.name_of(id));
+            let title = format!("{} 삭제하지 못했습니다", model.quoted(id));
             model.fail(&title, vec![notice], cx);
         });
     }

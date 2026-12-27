@@ -806,7 +806,7 @@ fn delete_choices(cx: &mut TestAppContext) {
     run.click(cx, "설정");
     run.click(cx, "서버 실행");
     run.click(cx, "휴지통으로 보내기");
-    assert!(run.shows(cx, "'건축 서버' 서버를 휴지통으로 보낼까요?"));
+    assert!(run.shows(cx, "'건축 서버'를 휴지통으로 보낼까요?"));
     assert!(run.shows(cx, r"C:\Users\me\MinecraftServers\건축 서버"));
     assert!(run.focused(cx, "취소"));
     assert!(!run.calls().contains(&Call::Trash(BUILD.to_string())));
@@ -1360,11 +1360,7 @@ fn a_save_under_way_keeps_to_its_server(cx: &mut TestAppContext) {
     );
     assert_eq!(run.saves(BUILD), []);
     assert_eq!(run.text_of(BUILD, PROPERTIES), other);
-    assert!(
-        run.shows(cx, "'참나무 마을' 서버의 설정"),
-        "{:?}",
-        run.names(cx)
-    );
+    assert!(run.shows(cx, "'참나무 마을'의 설정"), "{:?}", run.names(cx));
     run.answer(cx, "닫기");
     assert_eq!(run.value(cx, "최대 인원"), "77");
     assert!(run.shows(cx, &count(1)), "{:?}", run.names(cx));
@@ -1663,7 +1659,7 @@ fn a_server_that_cannot_be_read_by_then_is_not_recycled(cx: &mut TestAppContext)
 
     assert!(run.servers(cx).contains(&OAK.to_string()));
     assert!(
-        run.shows(cx, "서버를 휴지통에 넣지 않았습니다"),
+        run.shows(cx, "'참나무 마을'을 휴지통에 넣지 않았습니다"),
         "{:?}",
         run.names(cx)
     );
@@ -2340,11 +2336,7 @@ fn a_visit_does_not_show_what_became_of_an_earlier_save(cx: &mut TestAppContext)
         run.backend.release_config_saves();
         cx.run_until_parked();
 
-        assert!(
-            run.shows(cx, "'참나무 마을' 서버의 설정"),
-            "{:?}",
-            run.names(cx)
-        );
+        assert!(run.shows(cx, "'참나무 마을'의 설정"), "{:?}", run.names(cx));
         run.answer(cx, "닫기");
         assert!(!run.shows(cx, "저장했습니다"), "{:?}", run.names(cx));
         assert!(!run.shows(cx, "저장하지 못했습니다"), "{:?}", run.names(cx));

@@ -26,7 +26,7 @@ use crate::{
     app::{AppModel, Content, Page, Question, ServerItem},
     downloads,
     eula::eula_dialog,
-    pages::{Pages, settings},
+    pages::{Pages, settings, subject},
     win,
 };
 
@@ -244,30 +244,27 @@ impl Shell {
         };
         let model = self.model.read(cx);
         let names = |ids: &mut dyn Iterator<Item = &str>| {
-            ids.map(|id| model.name_of(id))
-                .collect::<Vec<_>>()
-                .join(", ")
+            let names: Vec<_> = ids.map(|id| format!("'{}'", model.name_of(id))).collect();
+            let particle = names.last().map_or("", subject);
+            names.join(", ") + particle
         };
         let (title, lines, cancel, yes) = match &question {
             Question::Overdue(servers) => {
                 let title = match &servers[..] {
-                    [one] => format!("'{}' 서버를 계속 기다릴까요?", model.name_of(&one.id)),
+                    [one] => format!("{} 계속 기다릴까요?", model.quoted(&one.id)),
                     many => format!("서버 {}개를 계속 기다릴까요?", many.len()),
                 };
                 let names = names(&mut servers.iter().map(|stuck| stuck.id.as_str()));
                 let mut lines = vec![
-                    format!("{names} 서버가 꺼지지 않고 있습니다."),
+                    format!("{names} 꺼지지 않고 있습니다."),
                     "강제로 끄면 저장 안 된 내용이 사라지고 월드가 손상될 수 있습니다.".to_string(),
                 ];
                 for stuck in servers {
                     let Some(notice) = &stuck.failed else {
                         continue;
                     };
-                    let name = model.name_of(&stuck.id);
-                    lines.push(format!(
-                        "{name} 서버를 강제로 끄지 못했습니다. {}",
-                        notice.what
-                    ));
+                    let name = model.quoted(&stuck.id);
+                    lines.push(format!("{name} 강제로 끄지 못했습니다. {}", notice.what));
                     lines.push(notice.fix.clone());
                 }
                 (
@@ -301,7 +298,7 @@ impl Shell {
                 (
                     "남아 있는 서버를 강제로 끌까요?".to_string(),
                     vec![
-                        format!("지난번에 켠 {names} 서버가 아직 켜져 있습니다."),
+                        format!("지난번에 켠 {names} 아직 켜져 있습니다."),
                         "그대로 두면 구동기에서 다룰 수 없습니다. 강제로 끄면 저장하지 못한 \
                          내용이 사라지고 월드가 손상될 수 있습니다."
                             .to_string(),

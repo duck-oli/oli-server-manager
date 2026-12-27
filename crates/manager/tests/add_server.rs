@@ -956,7 +956,7 @@ fn failure_keeps_the_form(cx: &mut TestAppContext) {
     run.add_page(cx);
     run.click(cx, "Paper");
     run.type_into(cx, "이름", "다른 것");
-    assert!(run.shows(cx, "'모드 서버' 서버를 만들지 못했습니다"));
+    assert!(run.shows(cx, "'모드 서버'를 만들지 못했습니다"));
     run.click(cx, "자세히 보기");
     run.click(cx, "고쳐서 다시 만들기");
     assert_eq!(run.value(cx, "이름"), "모드 서버");

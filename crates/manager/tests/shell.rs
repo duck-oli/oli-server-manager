@@ -682,6 +682,7 @@ fn low_memory_dialog_can_continue(cx: &mut TestAppContext) {
         Problem::PortBusy { port: 25565 },
     ]));
     run.click(cx, "켜기");
+    assert!(run.shows(cx, "'참나무 마을'을 켜지 않았습니다"));
     assert!(run.shows(cx, "25565 포트를 다른 프로그램이 쓰고 있습니다."));
     assert!(!run.has(cx, "그래도 켜기"));
 }
