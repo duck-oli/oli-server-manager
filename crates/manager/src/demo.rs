@@ -25,8 +25,13 @@ use mcsm_core::{
     net_agent::{NetState, NoNet},
     ping::Players,
     places::Kind,
+    plans::{
+        AUTO_BACKUP, BadSchedule, Days, LastRun, Plans, Power, RunResult, Schedule,
+        Step as ScheduleStep, TimeOfDay, When,
+    },
     provider::{Build, Channel, GameVersion},
     run::{ConsoleLine, Level, Orphan, Problem, RunSnapshot, RunState, StartError},
+    schedule::{Clock as _, Local, Running, WindowsClock, next as next_schedule},
     store::{AppSettings, CloseBehavior},
     update::Release,
 };
@@ -34,8 +39,8 @@ use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::{
     backend::{
-        Backend, BrokenWhy, FilesApi, Fut, KeptIn, NoAddress, ParentFolder, ServerChanges,
-        ServerEntry,
+        Backend, BrokenWhy, FilesApi, Fut, KeptIn, NoAddress, ParentFolder, ScheduleChange,
+        ServerChanges, ServerEntry, apply_schedule_change,
     },
     messages::explain,
     open::{OpenError, Place},
@@ -84,6 +89,10 @@ pub enum Call {
     ArmUpdate(String),
     MovePlace(Kind, PathBuf),
     ArmRestart,
+    // Schedules
+    ChangeSchedules(String, ScheduleChange),
+    RunSchedule(String, String),
+    StopSchedule(String, String),
 }
 
 struct DemoServer {
@@ -167,6 +176,17 @@ struct Inner {
     /// What the next move of Java or the cache answers, and what holds it.
     move_error: Option<Error>,
     held_move: Option<watch::Sender<bool>>,
+    // Schedules
+    schedules: DemoSchedules,
+}
+
+#[derive(Default)]
+struct DemoSchedules {
+    plans: HashMap<String, Plans>,
+    next: HashMap<String, HashMap<String, SystemTime>>,
+    plans_error: Option<Error>,
+    change_error: Option<Error>,
+    run_error: Option<Error>,
 }
 
 pub struct DemoBackend {
@@ -176,6 +196,7 @@ pub struct DemoBackend {
     catalog: watch::Sender<u64>,
     /// The folders of the servers.
     trees: files::Shared,
+    running_schedules: watch::Sender<Vec<Running>>,
 }
 
 fn ready<T: Send + 'static>(value: T) -> Fut<T> {
@@ -340,6 +361,7 @@ impl DemoBackend {
             jobs: watch::Sender::new(Vec::new()),
             catalog: watch::Sender::new(0),
             trees: files::Shared::default(),
+            running_schedules: watch::Sender::new(Vec::new()),
         }
     }
 
@@ -986,6 +1008,66 @@ impl DemoBackend {
                 state: JobState::Done,
                 server_id: None,
                 warnings: Vec::new(),
+            },
+        ]);
+        demo.set_plans("oak", mockup_plans());
+        demo
+    }
+
+    // Schedules
+
+    pub fn set_plans(&self, id: &str, plans: Plans) {
+        self.lock().schedules.plans.insert(id.to_string(), plans);
+    }
+
+    pub fn plans_now(&self, id: &str) -> Plans {
+        self.lock()
+            .schedules
+            .plans
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_schedule_next(&self, id: &str, next: HashMap<String, SystemTime>) {
+        self.lock().schedules.next.insert(id.to_string(), next);
+    }
+
+    pub fn set_running_schedules(&self, running: Vec<Running>) {
+        self.running_schedules.send_replace(running);
+    }
+
+    pub fn running_schedules_now(&self) -> Vec<Running> {
+        self.running_schedules.borrow().clone()
+    }
+
+    pub fn fail_next_plans(&self, error: Error) {
+        self.lock().schedules.plans_error = Some(error);
+    }
+
+    pub fn fail_next_schedule_change(&self, error: Error) {
+        self.lock().schedules.change_error = Some(error);
+    }
+
+    pub fn fail_next_run_schedule(&self, error: Error) {
+        self.lock().schedules.run_error = Some(error);
+    }
+
+    /// The mockup with schedules currently running, for `--demo schedule-running`.
+    pub fn running_schedule_mockup() -> DemoBackend {
+        let demo = DemoBackend::mockup();
+        demo.set_running_schedules(vec![
+            Running {
+                server_id: "oak".to_string(),
+                schedule_id: "daily-restart".to_string(),
+                step: 1,
+                until: Some(SystemTime::now() + Duration::from_secs(3 * 60 + 12)),
+            },
+            Running {
+                server_id: "oak".to_string(),
+                schedule_id: AUTO_BACKUP.to_string(),
+                step: 0,
+                until: None,
             },
         ]);
         demo
@@ -1886,5 +1968,218 @@ impl Backend for DemoBackend {
             self.set_state(&orphan.server_id, RunState::Stopped);
         }
         ready(Ok(()))
+    }
+
+    // Schedules
+
+    fn plans(&self, id: &str) -> Fut<Result<Plans>> {
+        let mut inner = self.lock();
+        if let Some(error) = inner.schedules.plans_error.take() {
+            return ready(Err(error));
+        }
+        ready(Ok(inner
+            .schedules
+            .plans
+            .get(id)
+            .cloned()
+            .unwrap_or_default()))
+    }
+
+    fn change_schedules(&self, id: &str, change: ScheduleChange) -> Fut<Result<Plans>> {
+        self.call(Call::ChangeSchedules(id.to_string(), change.clone()));
+        let mut inner = self.lock();
+        if let Some(error) = inner.schedules.change_error.take() {
+            return ready(Err(error));
+        }
+        let mut plans = inner.schedules.plans.get(id).cloned().unwrap_or_default();
+        if let Err(error) = apply_schedule_change(&mut plans, change) {
+            return ready(Err(error));
+        }
+        if plans.schedules.len() > 32 {
+            return ready(Err(Error::BadSchedule(BadSchedule::TooMany)));
+        }
+        if let Err(error) = plans.schedules.iter().try_for_each(Schedule::check) {
+            return ready(Err(error));
+        }
+        inner.schedules.plans.insert(id.to_string(), plans.clone());
+        drop(inner);
+        // Runs of schedules that were deleted or switched off end.
+        self.running_schedules.send_modify(|running| {
+            running.retain(|run| {
+                run.server_id != id
+                    || plans
+                        .schedules
+                        .iter()
+                        .any(|one| one.id == run.schedule_id && one.on)
+            });
+        });
+        ready(Ok(plans))
+    }
+
+    fn schedule_next(&self, id: &str) -> HashMap<String, SystemTime> {
+        let inner = self.lock();
+        let plans = inner.schedules.plans.get(id);
+        let on: HashSet<&str> = plans
+            .into_iter()
+            .flat_map(|plans| &plans.schedules)
+            .filter(|one| one.on)
+            .map(|one| one.id.as_str())
+            .collect();
+        if let Some(custom) = inner.schedules.next.get(id) {
+            return custom
+                .iter()
+                .filter(|(sched, _)| on.contains(sched.as_str()))
+                .map(|(sched, at)| (sched.clone(), *at))
+                .collect();
+        }
+        let now = SystemTime::now();
+        plans
+            .into_iter()
+            .flat_map(|plans| &plans.schedules)
+            .filter(|one| one.on)
+            .map(|one| (one.id.clone(), next_schedule(&one.when, now, &WindowsClock)))
+            .collect()
+    }
+
+    fn run_schedule(&self, id: &str, schedule: &str) -> Fut<Result<()>> {
+        self.call(Call::RunSchedule(id.to_string(), schedule.to_string()));
+        let mut inner = self.lock();
+        if let Some(error) = inner.schedules.run_error.take() {
+            return ready(Err(error));
+        }
+        let found = inner
+            .schedules
+            .plans
+            .get(id)
+            .and_then(|plans| plans.schedules.iter().find(|one| one.id == schedule))
+            .cloned();
+        drop(inner);
+        let Some(found) = found else {
+            return ready(Ok(()));
+        };
+        if let Err(error) = found.check() {
+            return ready(Err(error));
+        }
+        if found.steps.is_empty() {
+            return ready(Err(Error::BadSchedule(BadSchedule::NoSteps)));
+        }
+        let until = match found.steps.first() {
+            Some(ScheduleStep::Wait { seconds }) => {
+                Some(SystemTime::now() + Duration::from_secs(u64::from(*seconds)))
+            }
+            _ => None,
+        };
+        self.running_schedules.send_modify(|running| {
+            if !running
+                .iter()
+                .any(|one| one.server_id == id && one.schedule_id == schedule)
+            {
+                running.push(Running {
+                    server_id: id.to_string(),
+                    schedule_id: schedule.to_string(),
+                    step: 0,
+                    until,
+                });
+            }
+        });
+        ready(Ok(()))
+    }
+
+    fn stop_schedule(&self, id: &str, schedule: &str) {
+        self.call(Call::StopSchedule(id.to_string(), schedule.to_string()));
+        self.running_schedules.send_modify(|running| {
+            running.retain(|one| !(one.server_id == id && one.schedule_id == schedule));
+        });
+    }
+
+    fn running_schedules(&self) -> watch::Receiver<Vec<Running>> {
+        self.running_schedules.subscribe()
+    }
+}
+
+/// The schedules of the mockup (`docs/design/backup-schedule.html`).
+fn mockup_plans() -> Plans {
+    let local_at = |days_offset: i64, hour: u8, minute: u8| -> SystemTime {
+        let now = SystemTime::now();
+        let day = if days_offset >= 0 {
+            now + Duration::from_secs(days_offset as u64 * 24 * 3600)
+        } else {
+            now - Duration::from_secs(days_offset.unsigned_abs() * 24 * 3600)
+        };
+        let local = Local {
+            hour,
+            minute,
+            second: 0,
+            ..WindowsClock.local(day)
+        };
+        WindowsClock.system(&local).unwrap_or(day)
+    };
+    let today = WindowsClock.local(SystemTime::now());
+    // Most recent Saturday (weekday 5, where 0 is Monday).
+    let since_sat = (i64::from(today.weekday) - 5).rem_euclid(7);
+    Plans {
+        schedules: vec![
+            Schedule {
+                id: "daily-restart".to_string(),
+                name: "매일 다시 시작".to_string(),
+                on: true,
+                when: When::Daily {
+                    at: TimeOfDay { hour: 6, minute: 0 },
+                },
+                steps: vec![
+                    ScheduleStep::Say {
+                        text: "5분 뒤 서버를 다시 시작합니다".to_string(),
+                    },
+                    ScheduleStep::Wait { seconds: 300 },
+                    ScheduleStep::Power {
+                        action: Power::Restart,
+                    },
+                ],
+                only_running: true,
+                last: Some(LastRun {
+                    at: local_at(0, 6, 0),
+                    result: RunResult::Done,
+                }),
+            },
+            Schedule {
+                id: AUTO_BACKUP.to_string(),
+                name: "자동 백업".to_string(),
+                on: true,
+                when: When::Every { minutes: 180 },
+                steps: vec![ScheduleStep::Backup],
+                only_running: true,
+                last: Some(LastRun {
+                    at: local_at(0, 18, 0),
+                    result: RunResult::Done,
+                }),
+            },
+            Schedule {
+                id: "weekend-start".to_string(),
+                name: "주말 저녁에 켜기".to_string(),
+                on: true,
+                when: When::Weekly {
+                    days: Days((1 << 4) | (1 << 5)),
+                    at: TimeOfDay {
+                        hour: 19,
+                        minute: 0,
+                    },
+                },
+                steps: vec![
+                    ScheduleStep::Power {
+                        action: Power::Start,
+                    },
+                    ScheduleStep::Wait { seconds: 60 },
+                    ScheduleStep::Command {
+                        text: "weather clear".to_string(),
+                    },
+                ],
+                only_running: false,
+                last: Some(LastRun {
+                    at: local_at(-since_sat, 19, 0),
+                    result: RunResult::Done,
+                }),
+            },
+        ],
+        ..Plans::default()
     }
 }

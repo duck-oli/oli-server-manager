@@ -7,6 +7,7 @@
 //! server: [`AppModel::answer`] does, when the user says so.
 
 mod places;
+mod schedule;
 mod update;
 
 pub use update::Update;
@@ -69,6 +70,7 @@ pub enum Page {
     Performance,
     Files,
     Settings,
+    Schedule,
     AddServer,
     AppSettings,
 }
@@ -400,6 +402,7 @@ pub struct AppModel {
     leaving: Option<(u64, Leave)>,
     updates: update::Updates,
     places: places::Places,
+    schedules: schedule::ScheduleState,
     /// Whoever changes the files of a server keeps a copy of this meanwhile.
     at_work: Rc<()>,
 }
@@ -466,6 +469,7 @@ impl AppModel {
                 leaving: None,
                 updates: update::Updates::default(),
                 places: places::Places::default(),
+                schedules: schedule::ScheduleState::default(),
                 at_work: Rc::default(),
             };
             model.start_up(cx);
@@ -495,6 +499,7 @@ impl AppModel {
         self.reload(cx);
         self.look_at_places(true, cx);
         self.follow_updates(cx);
+        self.follow_schedules(cx);
 
         let mut jobs = self.backend.jobs();
         let now = jobs.borrow_and_update().clone();
@@ -921,6 +926,7 @@ impl AppModel {
         }
         self.watch_overview(cx);
         self.read_address(cx);
+        self.load_selected_schedules(cx);
         cx.notify();
     }
 
@@ -953,6 +959,9 @@ impl AppModel {
         self.page = page;
         self.watching = None;
         self.read_address(cx);
+        if page == Page::Schedule {
+            self.load_selected_schedules(cx);
+        }
         cx.notify();
     }
 
@@ -1546,6 +1555,7 @@ impl AppModel {
         }
         self.watch_overview(cx);
         self.read_address(cx);
+        self.load_selected_schedules(cx);
         self.update_live(cx);
         cx.notify();
     }

@@ -19,6 +19,8 @@
 //!
 //! In `--demo places` the user has Java and the cache kept elsewhere, with `--demo
 //! away` their drive is not there, and in `--demo moving` they are being moved.
+//! `--demo schedule` opens the schedules page and `--demo schedule-running` shows
+//! schedules in progress.
 //! `--setup` and `--remove-data` are for the installer, see `installer.rs`.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -164,6 +166,8 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "places" => DemoBackend::places_mockup(),
         "away" => DemoBackend::away_mockup(),
         "moving" => DemoBackend::moving_mockup(),
+        "schedule" => DemoBackend::mockup(),
+        "schedule-running" => DemoBackend::running_schedule_mockup(),
         _ => DemoBackend::mockup(),
     };
     let adding = matches!(
@@ -172,10 +176,14 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     );
     let folder = matches!(variant, "folder" | "saved");
     let settings = matches!(variant, "update" | "places" | "moving");
+    let schedule = matches!(variant, "schedule" | "schedule-running");
     let moving = variant == "moving";
     let first = move |model: &Entity<AppModel>, cx: &mut App| {
         if settings {
             model.update(cx, |model, cx| model.open(Page::AppSettings, cx));
+        }
+        if schedule {
+            model.update(cx, |model, cx| model.open(Page::Schedule, cx));
         }
         if moving {
             let model = model.clone();

@@ -41,9 +41,10 @@ use mcsm_core::{
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
     paths::Paths,
     places::{self, Kind, Spots, can_write},
-    plans::PlanStore,
+    plans::{PlanStore, Plans, Power, Schedule, Step, TimeOfDay, When},
     provider::{Build, GameVersion},
     run::{ConsoleLine, Orphan, RunSnapshot, StartError, Supervisor},
+    schedule::Running,
     store::{AppSettings, Listed, Store},
     update::{Feed, Places, Release, Version},
 };
@@ -169,6 +170,88 @@ pub struct KeptIn {
     pub chosen: Option<PathBuf>,
     /// Why it cannot be used now, if so. No server is started then.
     pub wrong: Option<Notice>,
+}
+
+/// A change to the schedules of one server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduleChange {
+    Add(Template),
+    Save(Schedule),
+    Delete(String),
+    SetInterval(Option<When>),
+}
+
+/// What a new schedule can start from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Template {
+    DailyRestart,
+    Empty,
+}
+
+/// Applies `change` to `plans`. Saving a schedule keeps its stored `last`.
+pub(crate) fn apply_schedule_change(plans: &mut Plans, change: ScheduleChange) -> Result<()> {
+    match change {
+        ScheduleChange::Add(template) => {
+            let mut n = 1u64;
+            let id = loop {
+                let candidate = format!("schedule-{n}");
+                if !plans.schedules.iter().any(|one| one.id == candidate) {
+                    break candidate;
+                }
+                n += 1;
+            };
+            let schedule = match template {
+                Template::DailyRestart => Schedule {
+                    id,
+                    name: "매일 다시 시작".to_string(),
+                    on: true,
+                    when: When::Daily {
+                        at: TimeOfDay { hour: 6, minute: 0 },
+                    },
+                    steps: vec![
+                        Step::Say {
+                            text: "5분 뒤 서버를 다시 시작합니다".to_string(),
+                        },
+                        Step::Wait { seconds: 300 },
+                        Step::Power {
+                            action: Power::Restart,
+                        },
+                    ],
+                    only_running: true,
+                    last: None,
+                },
+                Template::Empty => Schedule {
+                    id,
+                    name: "새 예약".to_string(),
+                    on: false,
+                    when: When::Daily {
+                        at: TimeOfDay { hour: 6, minute: 0 },
+                    },
+                    steps: Vec::new(),
+                    only_running: true,
+                    last: None,
+                },
+            };
+            plans.schedules.push(schedule);
+            Ok(())
+        }
+        ScheduleChange::Save(mut schedule) => {
+            schedule.check()?;
+            if let Some(existing) = plans.schedules.iter_mut().find(|one| one.id == schedule.id) {
+                schedule.last = existing.last.clone();
+                *existing = schedule;
+            }
+            Ok(())
+        }
+        ScheduleChange::Delete(id) => {
+            plans.schedules.retain(|one| one.id != id);
+            Ok(())
+        }
+        ScheduleChange::SetInterval(when) => {
+            plans.set_auto_backup(when);
+            Ok(())
+        }
+    }
 }
 
 /// The methods of [`ServerFiles`], each on the thread pool.
@@ -314,6 +397,14 @@ pub trait Backend: 'static {
     fn move_place(&self, kind: Kind, to: PathBuf) -> Fut<Result<()>>;
     /// The app is to be started again when it has ended, which it is about to.
     fn arm_restart(&self);
+
+    // Schedules
+    fn plans(&self, id: &str) -> Fut<Result<Plans>>;
+    fn change_schedules(&self, id: &str, change: ScheduleChange) -> Fut<Result<Plans>>;
+    fn schedule_next(&self, id: &str) -> HashMap<String, SystemTime>;
+    fn run_schedule(&self, id: &str, schedule: &str) -> Fut<Result<()>>;
+    fn stop_schedule(&self, id: &str, schedule: &str);
+    fn running_schedules(&self) -> watch::Receiver<Vec<Running>>;
 }
 
 /// The error of a task that broke off.
@@ -1071,6 +1162,39 @@ impl Backend for CoreBackend {
     fn arm_restart(&self) {
         self.arm(Some(After::Restart));
     }
+
+    // Schedules
+
+    fn plans(&self, id: &str) -> Fut<Result<Plans>> {
+        let (plans, id) = (self.ctx.plans.clone(), id.to_string());
+        result(&self.runtime, move || plans.get(&id))
+    }
+
+    fn change_schedules(&self, id: &str, change: ScheduleChange) -> Fut<Result<Plans>> {
+        let (plans, id) = (self.ctx.plans.clone(), id.to_string());
+        result(&self.runtime, move || {
+            plans.change(&id, |plans| apply_schedule_change(plans, change))
+        })
+    }
+
+    fn schedule_next(&self, _id: &str) -> HashMap<String, SystemTime> {
+        // Task 7 joins the schedule engine to this.
+        HashMap::new()
+    }
+
+    fn run_schedule(&self, _id: &str, _schedule: &str) -> Fut<Result<()>> {
+        // Task 7 joins the schedule engine to this.
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn stop_schedule(&self, _id: &str, _schedule: &str) {
+        // Task 7 joins the schedule engine to this.
+    }
+
+    fn running_schedules(&self) -> watch::Receiver<Vec<Running>> {
+        // Task 7 joins the schedule engine to this.
+        watch::channel(Vec::new()).1
+    }
 }
 
 /// Where new versions of the app come from.
@@ -1735,5 +1859,61 @@ mod tests {
             Err(Error::NotRunning(_))
         ));
         gpui_kit::block_on(backend.stop_all(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn saving_a_schedule_through_core_backend_keeps_the_stored_last() {
+        use mcsm_core::plans::{LastRun, RunResult};
+        let (_temp, _runtime, backend) = core();
+        assert_eq!(
+            gpui_kit::block_on(backend.plans("a")).unwrap(),
+            Plans::default()
+        );
+
+        let added = gpui_kit::block_on(
+            backend.change_schedules("a", ScheduleChange::Add(Template::DailyRestart)),
+        )
+        .unwrap();
+        assert_eq!(added.schedules.len(), 1);
+        let id = added.schedules[0].id.clone();
+
+        // Simulate the schedule engine writing `last` to the store.
+        let recorded = LastRun {
+            at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            result: RunResult::Done,
+        };
+        backend
+            .ctx
+            .plans
+            .change("a", |plans| {
+                plans.schedules[0].last = Some(recorded.clone());
+                Ok(())
+            })
+            .unwrap();
+
+        // Saving a stale copy with `last: None` preserves the stored `last`.
+        let mut edited = added.schedules[0].clone();
+        edited.on = false;
+        edited.last = None;
+        let saved = gpui_kit::block_on(backend.change_schedules("a", ScheduleChange::Save(edited)))
+            .unwrap();
+        assert!(!saved.schedules[0].on);
+        assert_eq!(saved.schedules[0].last, Some(recorded));
+
+        // Deleting removes it.
+        let after =
+            gpui_kit::block_on(backend.change_schedules("a", ScheduleChange::Delete(id))).unwrap();
+        assert!(after.schedules.is_empty());
+
+        // Switching on an empty schedule is refused.
+        let empty =
+            gpui_kit::block_on(backend.change_schedules("a", ScheduleChange::Add(Template::Empty)))
+                .unwrap();
+        let mut turned_on = empty.schedules[0].clone();
+        turned_on.on = true;
+        assert!(
+            gpui_kit::block_on(backend.change_schedules("a", ScheduleChange::Save(turned_on)))
+                .is_err()
+        );
     }
 }

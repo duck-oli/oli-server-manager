@@ -300,6 +300,7 @@ pub struct IconBtn {
     filled: bool,
     disabled: bool,
     selected: bool,
+    expanded: Option<bool>,
     tab_stop: bool,
     dot: Option<Dot>,
     focus: Option<FocusHandle>,
@@ -320,6 +321,7 @@ pub fn icon_button(id: impl Into<ElementId>, icon: IconName, name: &str) -> Icon
         filled: false,
         disabled: false,
         selected: false,
+        expanded: None,
         tab_stop: true,
         dot: None,
         focus: None,
@@ -374,6 +376,12 @@ impl IconBtn {
         self
     }
 
+    /// For a button that shows and hides more below it.
+    pub fn expanded(mut self, expanded: bool) -> Self {
+        self.expanded = Some(expanded);
+        self
+    }
+
     /// For one of the many buttons of a list, of which the keyboard stops only
     /// at those of the chosen line.
     pub fn tab_stop(mut self, tab_stop: bool) -> Self {
@@ -424,6 +432,14 @@ impl RenderOnce for IconBtn {
             .accessibility_label(self.name)
             .tooltip(move |window, cx| tip(name.clone(), window, cx))
             .disabled(self.disabled)
+            .when_some(self.expanded, |this, expanded| {
+                match self.on_click.clone().filter(|_| !self.disabled) {
+                    Some(handler) => expandable(this, expanded, move |window, cx| {
+                        handler(&ClickEvent::default(), window, cx);
+                    }),
+                    None => this.aria_expanded(expanded),
+                }
+            })
             .group(HOVER)
             .relative()
             .flex_none()

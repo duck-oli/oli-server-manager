@@ -36,6 +36,12 @@ gpui_kit::assets::icon_assets!(
         Eye,
         EyeOff,
         ChevronDown,
+        ChevronRight,
+        Play,
+        Ellipsis,
+        MessageSquare,
+        Terminal,
+        Clock,
         X,
     ]
 );
