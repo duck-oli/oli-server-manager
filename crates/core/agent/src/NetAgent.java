@@ -28,7 +28,7 @@ import jdk.jfr.consumer.RecordingFile;
  * manager that started the server.
  *
  * <p>The bytes come from the flight recorder of Java, which notes each read and
- * write of a socket. Every two seconds, or ten in an old Java, the sums since the
+ * write of a socket. Every second, or ten in an old Java, the sums since the
  * start go to 127.0.0.1 in one packet: {@code <token> <sent> <received>}. Once some
  * were or may have been lost, {@code partial} follows, with how often that was. If
  * nothing can be told it is {@code <token> unsupported} and why: {@code java},
@@ -181,7 +181,11 @@ public final class NetAgent implements Runnable {
                 starts = 0;
                 trySend(socket, Totals.told());
             }
-            pause(source == null ? 2000 : source.interval());
+            if (source == null) {
+                pause(2000);
+            } else {
+                source.await();
+            }
         }
     }
 
@@ -267,6 +271,11 @@ public final class NetAgent implements Runnable {
 
         /** After how many milliseconds it is to be called again. */
         long interval();
+
+        /** Returns when it is to be called again. */
+        default void await() {
+            pause(interval());
+        }
 
         void end();
     }

@@ -29,11 +29,11 @@ use super::log::{LogEvent, event_of};
 use super::meter::{Meter, ask, look_after};
 use super::preflight::AtStart;
 use super::process::{Process, Record, Records, time, warn};
-use super::{FreeDisk, Options, RunSnapshot, RunState, Step};
+use super::{FreeDisk, Options, PaceInterval, RunSnapshot, RunState, Step};
 use crate::model::Server;
 use crate::net_agent::{NetAgent, NoNet};
 use crate::output::Lines;
-use crate::store::{Reservation, Store};
+use crate::store::{Pace, Reservation, Store};
 use crate::{Error, Result};
 
 /// Longest line of the console that is kept, in bytes.
@@ -61,6 +61,8 @@ pub(super) struct Shared {
     pub(super) records: Arc<Records>,
     stop_limit: Duration,
     pub(super) free_memory_mb: Arc<dyn Fn() -> Option<u32> + Send + Sync>,
+    pace: Mutex<Pace>,
+    pub(super) pace_interval: Arc<PaceInterval>,
     pub(super) look_interval: Duration,
     pub(super) count_interval: Duration,
     pub(super) free_disk: Arc<FreeDisk>,
@@ -87,6 +89,8 @@ impl Shared {
             records: store.records(),
             stop_limit: options.stop_limit,
             free_memory_mb: options.free_memory_mb,
+            pace: Mutex::new(store.settings().look_pace),
+            pace_interval: options.pace_interval,
             look_interval: options.look_interval,
             count_interval: options.count_interval,
             free_disk: options.free_disk,
@@ -97,6 +101,14 @@ impl Shared {
             over: AtomicBool::new(false),
             claims: Mutex::default(),
         }
+    }
+
+    pub(super) fn pace(&self) -> Pace {
+        *lock(&self.pace)
+    }
+
+    pub(super) fn set_pace(&self, pace: Pace) {
+        *lock(&self.pace) = pace;
     }
 
     /// Notes where a server will listen, in place of what was noted for it. `Err`

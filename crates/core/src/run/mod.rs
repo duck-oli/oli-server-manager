@@ -30,7 +30,7 @@ use crate::java::{JavaNeed, own_environment, resolve};
 use crate::metrics::{self, Overview};
 use crate::model::{JAVA_OWN_MB, JavaChoice, Server};
 use crate::net_agent::{NetAgent, NoNet};
-use crate::store::Listed;
+use crate::store::{Listed, Pace};
 use crate::{CoreCtx, Error, Result};
 
 pub(crate) use preflight::can_start_in;
@@ -49,6 +49,8 @@ pub(crate) use process::{Process, Records};
 
 const STOP_LIMIT: Duration = Duration::from_secs(60);
 const LOOK_INTERVAL: Duration = Duration::from_secs(10);
+/// How long after one look at what a server uses the next one comes.
+pub type PaceInterval = dyn Fn(Pace) -> Duration + Send + Sync;
 const COUNT_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// How long a process that was ended from outside is waited for.
 const KILL_LIMIT: Duration = Duration::from_secs(5);
@@ -124,7 +126,12 @@ pub struct Options {
     pub stop_limit: Duration,
     /// The free memory of the PC in MB, `None` if it cannot be told.
     pub free_memory_mb: Arc<dyn Fn() -> Option<u32> + Send + Sync>,
-    /// How often it is looked at what a server uses and who is there.
+    /// How often it is looked at what a server uses, at each pace the user can
+    /// choose, as long as someone sees it.
+    pub pace_interval: Arc<PaceInterval>,
+    /// How often it is looked who is there, what room there is and whether a
+    /// server that did not say so is ready. What no one sees is looked at only
+    /// this often.
     pub look_interval: Duration,
     /// How often the folder of a server that runs is counted.
     pub count_interval: Duration,
@@ -157,6 +164,7 @@ impl Default for Options {
         Options {
             stop_limit: STOP_LIMIT,
             free_memory_mb: Arc::new(preflight::free_memory_mb),
+            pace_interval: Arc::new(|pace| Duration::from_secs(pace.seconds())),
             look_interval: LOOK_INTERVAL,
             count_interval: COUNT_INTERVAL,
             free_disk: Arc::new(metrics::drive_free),
@@ -289,6 +297,21 @@ impl Supervisor {
     /// gives, and one that is not listed not at all.
     pub fn overview(&self, id: &str) -> watch::Receiver<Overview> {
         meter::overview(&self.slot(id))
+    }
+
+    /// How often processor, memory and network of the servers are read.
+    pub fn pace(&self) -> Pace {
+        self.shared.pace()
+    }
+
+    /// Reads them this often from now on, also those of the servers that run. The
+    /// settings of the app are what holds at the start.
+    pub fn set_pace(&self, pace: Pace) {
+        self.shared.set_pace(pace);
+        // Those that wait for their next look see that it may be due now.
+        for (_, slot) in self.slots() {
+            slot.meter.wake_up();
+        }
     }
 
     /// Lets the folder of a server be counted again, after something in it was

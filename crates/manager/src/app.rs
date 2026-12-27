@@ -172,6 +172,7 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
         close,
         nav_folded,
         tray_notice_shown,
+        look_pace,
     } = after;
     if *servers_dir != before.servers_dir {
         onto.servers_dir.clone_from(servers_dir);
@@ -187,6 +188,9 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
     }
     if *tray_notice_shown != before.tray_notice_shown {
         onto.tray_notice_shown = *tray_notice_shown;
+    }
+    if *look_pace != before.look_pace {
+        onto.look_pace = *look_pace;
     }
 }
 
@@ -358,6 +362,8 @@ pub struct AppModel {
     window: Option<AnyWindowHandle>,
     /// Watches what the chosen server uses, while a window shows it.
     overview: Option<(String, Task<()>)>,
+    /// Whether the window was closed to the notification area.
+    hidden: bool,
     saving: Option<Task<()>>,
     /// What was chosen on the page for adding a server.
     add: Entity<AddForm>,
@@ -428,6 +434,7 @@ impl AppModel {
                 left: false,
                 window: None,
                 overview: None,
+                hidden: false,
                 saving: None,
                 add,
                 watching: None,
@@ -1054,6 +1061,7 @@ impl AppModel {
                     window.remove_window();
                     self.window = None;
                     self.overview = None;
+                    self.hidden = true;
                     if notify {
                         self.desktop.notify(Notification::StillRunning);
                         self.change_settings(|s| s.tray_notice_shown = true, cx);
@@ -1122,6 +1130,9 @@ impl AppModel {
     pub fn show_window(&mut self, cx: &mut Context<Self>) {
         if self.intent == Intent::QuitAfterDownloads && !self.quit_asked {
             self.intent = Intent::Run;
+        }
+        if std::mem::take(&mut self.hidden) {
+            self.watch_overview(cx);
         }
         let reopen = self.window.is_none();
         if reopen {
@@ -1536,9 +1547,10 @@ impl AppModel {
     }
 
     fn watch_overview(&mut self, cx: &mut Context<Self>) {
+        // No one sees it while there is no window, and it is read less often then.
         let Some(id) = self
             .selected()
-            .filter(|item| item.view().is_some())
+            .filter(|item| item.view().is_some() && !self.hidden)
             .map(|item| item.id.clone())
         else {
             self.overview = None;
@@ -1559,10 +1571,16 @@ impl AppModel {
             loop {
                 let now = overview.borrow_and_update().clone();
                 let applied = this.update(cx, |model, cx| {
+                    // Readings come as often as every second. What a page does not
+                    // show, or shows already, is no reason to draw anything anew.
+                    let shows = matches!(model.page, Page::Overview | Page::Performance);
                     if let Some(view) = model.view_of(&of) {
+                        let before = view.overview.clone();
                         view.told = now;
                         view.show_told();
-                        cx.notify();
+                        if shows && view.overview != before {
+                            cx.notify();
+                        }
                     }
                 });
                 if applied.is_err() || overview.changed().await.is_err() {

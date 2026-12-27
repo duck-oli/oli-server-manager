@@ -20,6 +20,7 @@ use mcsm_core::{
     files::LockReason,
     install::{InstallWarning, Step},
     jobs::{JobState, JobView},
+    metrics::{Overview, Usage},
     model::JavaVendor,
     run::{Orphan, Problem, RunState, StartError},
     store::{AppSettings, CloseBehavior},
@@ -814,6 +815,86 @@ fn download_list_actions(cx: &mut TestAppContext) {
     run.click(cx, "다운로드, 받는 중");
     run.step(cx, |window, cx| window.press("escape", cx));
     assert!(!run.has(cx, "겨울 서버 취소"));
+}
+
+/// A window in the notification area costs nothing: what the chosen server uses
+/// is not asked for, also when the list is read again meanwhile.
+#[gpui_kit::test]
+fn a_hidden_window_watches_no_server(cx: &mut TestAppContext) {
+    let run = launch(cx, three());
+    assert!(run.backend.is_watched(OAK));
+    run.set_state(cx, OAK, running());
+    run.close(cx);
+    assert!(run.window(cx).is_none());
+    assert!(!run.backend.is_watched(OAK));
+
+    // Something was made, so the list is read anew.
+    let made = JobView {
+        server_id: Some(LAB.into()),
+        ..job(1, "봄 서버", JobState::Done)
+    };
+    run.set_jobs(cx, vec![made]);
+    assert!(!run.backend.is_watched(OAK));
+    assert!(!run.backend.is_watched(LAB));
+
+    cx.update(|cx| run.model.update(cx, |model, cx| model.show_window(cx)));
+    cx.run_until_parked();
+    assert!(run.window(cx).is_some());
+    assert!(run.backend.is_watched(OAK));
+}
+
+#[gpui_kit::test]
+fn a_reading_is_drawn_only_where_it_shows_something_new(cx: &mut TestAppContext) {
+    let run = launch(cx, three());
+    run.set_state(cx, OAK, running());
+    let told = Rc::new(Cell::new(0));
+    cx.update(|cx| {
+        let told = told.clone();
+        cx.observe(&run.model, move |_, _| told.set(told.get() + 1))
+            .detach();
+    });
+    let read = |cx: &mut TestAppContext, cpu: f32| {
+        let before = told.get();
+        let usage = Usage {
+            cpu,
+            ..Usage::default()
+        };
+        let overview = Overview {
+            usage: Some(usage),
+            ..Overview::default()
+        };
+        run.backend.set_overview(OAK, overview);
+        cx.run_until_parked();
+        told.get() - before
+    };
+    let now = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            let model = run.model.read(cx);
+            model
+                .current()
+                .unwrap()
+                .overview
+                .usage
+                .map(|usage| usage.cpu)
+        })
+    };
+
+    assert_eq!(read(cx, 1.0), 1);
+    // Told again, the same.
+    assert_eq!(read(cx, 1.0), 0);
+    assert_eq!(read(cx, 2.0), 1);
+    // The performance page shows it too.
+    run.click(cx, "성능");
+    assert_eq!(read(cx, 3.0), 1);
+    // The files and the settings do not, and keep what they show.
+    for page in ["파일", "설정"] {
+        run.click(cx, page);
+        assert_eq!(read(cx, 4.0 + told.get() as f32), 0, "{page}");
+    }
+    let last = now(cx);
+    run.click(cx, "현황");
+    assert_eq!(now(cx), last);
+    assert!(last.is_some_and(|cpu| cpu > 3.0), "{last:?}");
 }
 
 #[gpui_kit::test]
