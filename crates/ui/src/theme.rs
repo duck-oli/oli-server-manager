@@ -3,7 +3,7 @@
 
 use gpui_kit::{
     App, Rgba,
-    component::{Theme, ThemeMode},
+    component::{Theme, ThemeMode, scroll::ScrollbarMode},
 };
 
 use crate::tokens::{self, color, motion, radius, size, text};
@@ -22,6 +22,8 @@ pub(crate) fn apply(cx: &mut App) {
         theme.radius_lg = radius::CARD;
         theme.shadow = false;
         theme.focus_ring = false;
+        // Whether there is more is seen without scrolling.
+        theme.scrollbar_mode = ScrollbarMode::Always;
         theme.motion.duration_fast = motion::QUICK;
         theme.motion.duration_normal = motion::QUICK;
         theme.motion.duration_slow = motion::QUICK;
@@ -74,4 +76,23 @@ pub(crate) fn apply(cx: &mut App) {
             color::CLEAR,
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{
+        TestAppContext,
+        component::{Theme, scroll::ScrollbarMode},
+    };
+
+    /// What Windows hides until it is pointed at is there all the time here.
+    #[gpui_kit::test]
+    fn scroll_bars_are_always_there(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            Theme::set_scrollbar_mode(ScrollbarMode::Hover, cx);
+            super::apply(cx);
+            assert_eq!(Theme::global(cx).scrollbar_mode, ScrollbarMode::Always);
+        });
+    }
 }

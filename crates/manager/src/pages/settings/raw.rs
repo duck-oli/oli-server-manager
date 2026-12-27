@@ -2,8 +2,8 @@
 
 use gpui_kit::{
     AnyElement, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _,
-    Subscription, TestSupportExt as _, Window,
+    IntoElement, ParentElement as _, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, TestSupportExt as _, Window,
     component::input::{Editor, EditorState, InputEvent, Position},
     div, relative,
 };
@@ -50,6 +50,18 @@ fn secret_warning(format: Format, text: &str) -> Option<&'static str> {
 /// breaks.
 fn plain(text: &str) -> String {
     text.strip_prefix(BOM).unwrap_or(text).replace("\r\n", "\n")
+}
+
+/// What a file is read for, to be shown as text.
+pub(super) enum Asked {
+    /// To open it; `focus` takes the keyboard into the text.
+    Open { focus: bool },
+    /// To put it in the place of what is in `editor`, unless that was typed in
+    /// since it held `held`.
+    Anew {
+        editor: Entity<EditorState>,
+        held: SharedString,
+    },
 }
 
 pub(super) struct Raw {
@@ -137,12 +149,23 @@ impl SettingsPage {
         if self.raws.contains_key(&path) || tab.gone || !tab.missing.is_empty() || tab.changes().1 {
             return;
         }
+        // What is being written is read once that is done.
+        if self.saving() {
+            self.after_save.push((path, Asked::Open { focus }));
+            return;
+        }
         let file = tab.file.clone();
         let read = self.model.read(cx).backend().read_config(&id, &file);
+        let asked = self.reading;
         cx.spawn_in(window, async move |page, cx| {
             let read = read.await;
             let _ = page.update_in(cx, |page, window, cx| {
                 if page.server.as_ref() == Some(&id) {
+                    // From before a save, or a newer reading: asked once more.
+                    if page.reading != asked {
+                        page.open_raw(path, focus, window, cx);
+                        return;
+                    }
                     page.start_raw(path.clone(), read, window, cx);
                     if let Some(raw) = page.raws.get(&path).filter(|_| focus) {
                         raw.editor.update(cx, |editor, cx| editor.focus(window, cx));
@@ -265,19 +288,41 @@ impl SettingsPage {
     /// The text as it is on the disk now, in the place of what was typed: only
     /// once it is read, so that a read that fails takes nothing.
     fn read_anew(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((id, tab)) = self.server.clone().zip(self.tab(&path)) else {
-            return;
-        };
-        let file = tab.file.clone();
         let Some(raw) = self.raws.get(&path) else {
             return;
         };
         let editor = raw.editor.clone();
         let held = editor.read(cx).value();
+        self.ask_anew(path, editor, held, window, cx);
+    }
+
+    /// Reads the file for `editor`, which held `held` when that was wanted.
+    fn ask_anew(
+        &mut self,
+        path: String,
+        editor: Entity<EditorState>,
+        held: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.saving() {
+            self.after_save.push((path, Asked::Anew { editor, held }));
+            return;
+        }
+        let Some((id, tab)) = self.server.clone().zip(self.tab(&path)) else {
+            return;
+        };
+        let file = tab.file.clone();
         let read = self.model.read(cx).backend().read_config(&id, &file);
+        let asked = self.reading;
         cx.spawn_in(window, async move |page, cx| {
             let read = read.await;
             let _ = page.update_in(cx, |page, window, cx| {
+                // From before a save, or a newer reading: asked once more.
+                if page.reading != asked {
+                    page.ask_anew(path, editor, held, window, cx);
+                    return;
+                }
                 let Some(raw) = page.raws.get_mut(&path).filter(|raw| raw.editor == editor) else {
                     return;
                 };
@@ -304,6 +349,16 @@ impl SettingsPage {
             });
         })
         .detach();
+    }
+
+    /// Asks for the readings that waited for a save to end.
+    pub(super) fn ask_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (path, asked) in std::mem::take(&mut self.after_save) {
+            match asked {
+                Asked::Open { focus } => self.open_raw(path, focus, window, cx),
+                Asked::Anew { editor, held } => self.ask_anew(path, editor, held, window, cx),
+            }
+        }
     }
 
     /// Says where the text is wrong and puts the cursor there.

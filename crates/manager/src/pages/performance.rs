@@ -724,7 +724,7 @@ impl Render for PerformancePage {
             return div().into_any_element();
         };
         let window_size = window.viewport_size();
-        let short = window_size.height < sizes::PERF_SHORT_BELOW;
+        let short = window_size.height < sizes::SHORT_BELOW;
         let narrow = window_size.width < sizes::PERF_NARROW_BELOW;
         // Two rows share the height of the page.
         let row = || div().flex().flex_1().gap(sizes::CARD_GAP);

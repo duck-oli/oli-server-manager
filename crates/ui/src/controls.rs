@@ -9,7 +9,10 @@ use gpui_kit::{
         Button, Selectable, Slider, SliderIndicator, SliderThumb, SliderTrack, Switch,
         TestTextExt as _, Transition, transition,
     },
-    component::tooltip::Tooltip,
+    component::{
+        scroll::{Scrollbar, ScrollbarHandle},
+        tooltip::Tooltip,
+    },
     div, point,
     prelude::FluentBuilder as _,
     relative,
@@ -18,6 +21,7 @@ use gpui_kit::{
 pub use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 
 use crate::{
+    fields::Surface,
     icons::{IconName, icon},
     tokens::{
         self, StyledText as _, TextStyle, color, motion, radius,
@@ -778,16 +782,21 @@ pub struct Segmented {
     options: Vec<SharedString>,
     selected: usize,
     of: Option<SharedString>,
+    name: Option<SharedString>,
+    surface: Surface,
     on_select: Option<SelectHandler>,
 }
 
-/// Two or three choices side by side.
+/// Two or three choices side by side. In a card, unless [`Segmented::on`] says
+/// else.
 pub fn segmented(id: impl Into<ElementId>, options: &[&str], selected: usize) -> Segmented {
     Segmented {
         id: id.into(),
         options: options.iter().map(SharedString::new).collect(),
         selected,
         of: None,
+        name: None,
+        surface: Surface::Card,
         on_select: None,
     }
 }
@@ -797,6 +806,18 @@ impl Segmented {
     /// reader says it with each.
     pub fn of(mut self, name: impl Into<SharedString>) -> Self {
         self.of = Some(name.into());
+        self
+    }
+
+    /// What the choice is, for a screen reader.
+    pub fn name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// What it stands on.
+    pub fn on(mut self, surface: Surface) -> Self {
+        self.surface = surface;
         self
     }
 
@@ -854,13 +875,13 @@ impl RenderOnce for Segmented {
         place
             .row(self.id, Role::RadioGroup)
             .aria_orientation(Orientation::Horizontal)
-            .when_some(self.of, |this, of| this.aria_label(of))
+            .when_some(self.name.or(self.of), |this, name| this.aria_label(name))
             .flex()
             .flex_none()
             .p(size::SEGMENTED_PAD)
             .gap(size::SEGMENTED_GAP)
             .rounded(radius::CONTROL)
-            .bg(color::MAIN)
+            .bg(self.surface.ground_of_choices())
             .children(options)
     }
 }
@@ -870,6 +891,7 @@ pub struct RadioRows {
     id: ElementId,
     rows: Vec<(SharedString, SharedString)>,
     selected: usize,
+    name: Option<SharedString>,
     on_select: Option<SelectHandler>,
 }
 
@@ -882,11 +904,18 @@ pub fn radio_rows(id: impl Into<ElementId>, rows: &[(&str, &str)], selected: usi
             .map(|(label, help)| (SharedString::new(label), SharedString::new(help)))
             .collect(),
         selected,
+        name: None,
         on_select: None,
     }
 }
 
 impl RadioRows {
+    /// What the choice is, for a screen reader.
+    pub fn name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
     pub fn on_select(mut self, handler: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
         self.on_select = Some(Rc::new(handler));
         self
@@ -957,6 +986,7 @@ impl RenderOnce for RadioRows {
             .collect();
         place
             .row(self.id, Role::RadioGroup)
+            .when_some(self.name, |this, name| this.aria_label(name))
             .aria_orientation(Orientation::Vertical)
             .w_full()
             .flex()
@@ -992,6 +1022,8 @@ pub struct TabRow {
     id: ElementId,
     items: Vec<TabItem>,
     selected: usize,
+    none: bool,
+    name: Option<SharedString>,
     on_select: Option<SelectHandler>,
 }
 
@@ -1002,11 +1034,26 @@ pub fn tabs(id: impl Into<ElementId>, items: &[TabItem], selected: usize) -> Tab
         id: id.into(),
         items: items.to_vec(),
         selected,
+        none: false,
+        name: None,
         on_select: None,
     }
 }
 
 impl TabRow {
+    /// What the tabs are of, for a screen reader.
+    pub fn name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Shows none as chosen, as while something else than a tab is shown. Each
+    /// of them can then be chosen, also the one that was.
+    pub fn none_chosen(mut self, none: bool) -> Self {
+        self.none = none;
+        self
+    }
+
     pub fn on_select(mut self, handler: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
         self.on_select = Some(Rc::new(handler));
         self
@@ -1020,7 +1067,7 @@ struct TabScroll {
 
 impl RenderOnce for TabRow {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let place = Place::new(
+        let mut place = Place::new(
             &self.id,
             self.selected,
             self.items.len(),
@@ -1028,6 +1075,9 @@ impl RenderOnce for TabRow {
             window,
             cx,
         );
+        if self.none {
+            place = place.unset();
+        }
         let scroll: Entity<TabScroll> =
             window.use_keyed_state((self.id.clone(), "scroll"), cx, |_, _| TabScroll {
                 handle: ScrollHandle::new(),
@@ -1080,6 +1130,7 @@ impl RenderOnce for TabRow {
 
         place
             .row(self.id, Role::TabList)
+            .when_some(self.name, |this, name| this.aria_label(name))
             .aria_orientation(Orientation::Horizontal)
             .w_full()
             .min_w_0()
@@ -1211,6 +1262,7 @@ pub struct Chips {
     id: ElementId,
     chips: Vec<Chip>,
     selected: Option<usize>,
+    name: Option<SharedString>,
     on_select: Option<SelectHandler>,
 }
 
@@ -1221,11 +1273,18 @@ pub fn choice_chips(id: impl Into<ElementId>, chips: Vec<Chip>, selected: Option
         id: id.into(),
         chips,
         selected,
+        name: None,
         on_select: None,
     }
 }
 
 impl Chips {
+    /// What the choice is, for a screen reader.
+    pub fn name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
     pub fn on_select(mut self, handler: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
         self.on_select = Some(Rc::new(handler));
         self
@@ -1286,6 +1345,7 @@ impl RenderOnce for Chips {
             .collect();
         place
             .row(self.id, Role::RadioGroup)
+            .when_some(self.name, |this, name| this.aria_label(name))
             .aria_orientation(Orientation::Horizontal)
             .flex()
             .flex_wrap()
@@ -1396,6 +1456,36 @@ where
         .child(region)
         .children(focus_mark(&focus, corner, window))
         .into_any_element()
+}
+
+// Scroll bar
+
+/// `region`, which scrolls by `handle`, with a scroll bar that is there while it
+/// is longer than its place, so that one sees without scrolling that there is
+/// more. The bar lies over the right edge of `region`, whose own padding keeps
+/// what it holds out from under it. `inset` is how far above and below the bar
+/// stops short of `region`: what `region` has around its scrolled part.
+pub fn with_scrollbar<H: ScrollbarHandle + Clone>(
+    region: impl IntoElement,
+    id: &'static str,
+    handle: &H,
+    inset: Pixels,
+) -> Div {
+    div()
+        .relative()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(region)
+        .child(
+            div()
+                .absolute()
+                .top(inset)
+                .bottom(inset)
+                .left_0()
+                .right_0()
+                .child(Scrollbar::vertical(handle).id(id).viewport_from_layout()),
+        )
 }
 
 // Small parts

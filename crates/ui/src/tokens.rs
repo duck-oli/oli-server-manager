@@ -312,10 +312,12 @@ pub mod size {
     /// Between a large value and what it is of.
     pub const READOUT_GAP: Pixels = px(8.);
 
-    /// The four cards of the performance page. In a window lower than
-    /// `PERF_SHORT_BELOW` they give up room. In one narrower than
+    /// In a window lower than this the four cards of the performance page give
+    /// up room, and the overview leaves its curve out while it has the notice
+    /// of a crash.
+    pub const SHORT_BELOW: Pixels = px(680.);
+    /// The four cards of the performance page. In a window narrower than
     /// `PERF_NARROW_BELOW` two values side by side are smaller.
-    pub const PERF_SHORT_BELOW: Pixels = px(680.);
     pub const PERF_NARROW_BELOW: Pixels = px(1080.);
     pub const PERF_PAD_BOTTOM: Pixels = px(16.);
     pub const PERF_SHORT_PAD_Y: Pixels = px(10.);

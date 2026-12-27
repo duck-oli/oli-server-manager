@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use gpui_kit::{
     App, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Render, Role, ScrollHandle, SharedString,
+    ParentElement as _, PathPromptOptions, Pixels, Render, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
     prelude::FluentBuilder as _,
 };
@@ -19,6 +19,7 @@ use mcsm_core::{
 use mcsm_ui::{
     BtnStyle, IconName, button, card, radio_rows,
     tokens::{StyledText as _, color, radius, size, text},
+    with_scrollbar,
 };
 
 use crate::{
@@ -317,23 +318,27 @@ impl Render for AppSettingsPage {
             .unwrap_or_default();
 
         let page = cx.entity().downgrade();
-        let close = radio_rows("close", &close_rows, close).on_select(move |ix, _, cx| {
-            let _ = page.update(cx, |page, cx| {
-                if let Some((choice, ..)) = CLOSE.get(ix) {
-                    let choice = *choice;
-                    page.change(move |settings| settings.close = choice, cx);
-                }
+        let close = radio_rows("close", &close_rows, close)
+            .name("창을 닫을 때")
+            .on_select(move |ix, _, cx| {
+                let _ = page.update(cx, |page, cx| {
+                    if let Some((choice, ..)) = CLOSE.get(ix) {
+                        let choice = *choice;
+                        page.change(move |settings| settings.close = choice, cx);
+                    }
+                });
             });
-        });
         let page = cx.entity().downgrade();
-        let java = radio_rows("vendor", &java_rows, java).on_select(move |ix, _, cx| {
-            let _ = page.update(cx, |page, cx| {
-                if let Some((vendor, ..)) = JAVA.get(ix) {
-                    let vendor = *vendor;
-                    page.change(move |settings| settings.java_vendor = vendor, cx);
-                }
+        let java = radio_rows("vendor", &java_rows, java)
+            .name("Java")
+            .on_select(move |ix, _, cx| {
+                let _ = page.update(cx, |page, cx| {
+                    if let Some((vendor, ..)) = JAVA.get(ix) {
+                        let vendor = *vendor;
+                        page.change(move |settings| settings.java_vendor = vendor, cx);
+                    }
+                });
             });
-        });
 
         let about = div()
             .flex()
@@ -357,8 +362,9 @@ impl Render for AppSettingsPage {
             titled("folder", "새 서버를 만들 폴더", self.folder(&settings, cx)),
             div().child(about),
         ];
-        div()
-            .id("app-settings")
+        let cards = div()
+            .id("app-settings-page")
+            .test_support()
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
@@ -377,7 +383,7 @@ impl Render for AppSettingsPage {
                             .track_focus(part)
                             .child(card)
                     }),
-            )
-            .into_any_element()
+            );
+        with_scrollbar(cards, "app-settings-bar", &self.scroll, Pixels::ZERO).into_any_element()
     }
 }

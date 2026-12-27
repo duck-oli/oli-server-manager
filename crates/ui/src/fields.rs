@@ -32,6 +32,11 @@ impl Surface {
             Self::Main => color::CARD,
         }
     }
+
+    /// The frame of choices side by side: as a field, so that it is seen.
+    pub(crate) fn ground_of_choices(self) -> Rgba {
+        self.field()
+    }
 }
 
 /// A text field or a number field.

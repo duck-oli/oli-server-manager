@@ -75,13 +75,20 @@ impl SettingsPage {
     /// buttons for all of it.
     pub(super) fn save_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let count = self.count(cx);
+        let lost = self.unsavable(cx);
+        let savable = count.saturating_sub(lost);
         let saving = self.saving();
         let said = if saving {
             "저장하는 중".to_string()
-        } else if count > 0 {
-            format!("바꾼 항목 {count}개, 저장한 뒤 다시 시작하면 적용됩니다")
         } else {
-            self.said.unwrap_or("바꾼 항목이 없습니다").to_string()
+            let changed = (savable > 0)
+                .then(|| format!("바꾼 항목 {savable}개, 저장한 뒤 다시 시작하면 적용됩니다"));
+            let gone = (lost > 0).then(|| format!("저장할 수 없는 항목 {lost}개"));
+            match (changed, gone) {
+                (Some(changed), Some(gone)) => format!("{changed}. {gone}"),
+                (Some(one), None) | (None, Some(one)) => one,
+                (None, None) => self.said.unwrap_or("바꾼 항목이 없습니다").to_string(),
+            }
         };
         let lines = |id: &'static str, said: &[String]| {
             let said = said.to_vec();
@@ -118,7 +125,7 @@ impl SettingsPage {
                     )
                     .child(
                         button("save", "저장", BtnStyle::Primary)
-                            .disabled(count == 0 || saving || self.invalid(cx))
+                            .disabled(savable == 0 || saving || self.invalid(cx))
                             .on_click(
                                 cx.listener(|page, _, window, cx| page.save(None, window, cx)),
                             ),

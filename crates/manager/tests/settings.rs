@@ -26,6 +26,7 @@ use mcsm_manager::{
     demo::{Call, ConfigCall, DemoBackend},
     open_main_window,
 };
+use mcsm_ui::tokens::color;
 use serde_json::Value as Json;
 
 const OAK: &str = "oak";
@@ -975,7 +976,7 @@ fn changes_of_the_server_are_merged_and_named(cx: &mut TestAppContext) {
         "{:?}",
         run.names(cx)
     );
-    assert!(run.shows(cx, &count(1)));
+    assert!(run.shows(cx, UNSAVABLE_ONE));
     assert!(!run.shows(cx, "저장했습니다"));
 }
 
@@ -1568,7 +1569,7 @@ fn a_file_that_is_gone_keeps_its_tab_while_it_has_changes(cx: &mut TestAppContex
 
     assert!(run.tabs(cx).contains(&"Paper 전체".to_string()));
     assert!(run.shows(cx, "파일이 없어졌습니다"), "{:?}", run.names(cx));
-    assert!(run.shows(cx, &count(1)));
+    assert!(run.shows(cx, UNSAVABLE_ONE));
     run.click(cx, "내 내용 복사");
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(
@@ -1597,7 +1598,8 @@ fn the_text_of_a_file_that_is_gone_stays(cx: &mut TestAppContext) {
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert!(copied.is_some_and(|text| text.starts_with("# mine\n")));
     // It cannot be saved there, and says so.
-    run.click(cx, "저장");
+    run.click(cx, "원문");
+    run.press(cx, "ctrl-s");
     assert!(run.shows(cx, "'Paper 전체' 탭을 저장하지 못했습니다"));
     assert!(run.has(cx, "원문"));
     run.click(cx, "버리기");
@@ -1960,7 +1962,8 @@ fn a_gone_file_that_is_back_is_a_file_again(cx: &mut TestAppContext) {
     run.backend.remove_file(OAK, GLOBAL);
     run.set_state(cx, OAK, running());
     run.backend.put_file(OAK, GLOBAL, "a: 2\n");
-    run.click(cx, "저장");
+    run.click(cx, "원문");
+    run.press(cx, "ctrl-s");
 
     assert!(!run.shows(cx, "파일이 없어졌습니다"), "{:?}", run.names(cx));
     assert!(run.has(cx, "새로 불러오기"));
@@ -2136,7 +2139,7 @@ fn an_entry_that_is_gone_keeps_its_draft(cx: &mut TestAppContext) {
     run.backend.remove_file(OAK, PROPERTIES);
     run.set_state(cx, OAK, running());
 
-    assert!(run.shows(cx, &count(1)), "{:?}", run.names(cx));
+    assert!(run.shows(cx, UNSAVABLE_ONE), "{:?}", run.names(cx));
     assert!(
         run.shows(cx, "파일에 없는 항목입니다"),
         "{:?}",
@@ -2146,7 +2149,7 @@ fn an_entry_that_is_gone_keeps_its_draft(cx: &mut TestAppContext) {
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(copied.as_deref(), Some("custom=def"));
     // Saving does not add it, and says so.
-    run.click(cx, "저장");
+    run.press(cx, "ctrl-s");
     assert_eq!(run.saves(OAK), []);
     assert_eq!(run.backend.file_text(OAK, PROPERTIES), None);
     assert!(
@@ -2332,4 +2335,342 @@ fn a_visit_does_not_show_what_became_of_an_earlier_save(cx: &mut TestAppContext)
         assert!(!run.shows(cx, "저장하지 못했습니다"), "{:?}", run.names(cx));
         run.click(cx, "게임");
     }
+}
+
+// What the check of the screens found
+
+const FML: &str = "config/fml.toml";
+const UNSAVABLE_ONE: &str = "저장할 수 없는 항목 1개";
+const FIXED: &str = "서버가 쓰는 값이라 바꿀 수 없습니다";
+
+/// Whether the thumb of a scroll bar is painted at the right edge of `id`.
+fn has_thumb(run: &Run, cx: &mut TestAppContext, id: &'static str) -> bool {
+    run.step(cx, |window, _| {
+        let scale = window.scale_factor();
+        let frame = window.find(id).bounds();
+        let thumb = gpui_kit::Background::from(color::RAISED);
+        window.painted_quads().iter().any(|quad| {
+            let at = quad.bounds.map(|part| px(part.0 / scale));
+            quad.background == thumb
+                && at.size.width <= px(10.)
+                && at.size.height >= px(20.)
+                && at.left() >= frame.right() - px(18.)
+                && at.right() <= frame.right()
+                && at.top() >= frame.top()
+                && at.bottom() <= frame.bottom()
+        })
+    })
+}
+
+fn resize(run: &Run, cx: &mut TestAppContext, width: f32, height: f32) {
+    let window = run.open(cx);
+    VisualTestContext::from_window(window, cx).simulate_resize(size(px(width), px(height)));
+    cx.run_until_parked();
+}
+
+/// The names of the tabs that are shown as chosen.
+fn chosen_tabs(run: &Run, cx: &mut TestAppContext) -> Vec<String> {
+    run.step(cx, |window, _| {
+        window
+            .find_all_by_role(Role::Tab)
+            .iter()
+            .filter(|tab| tab.selected() == Some(true))
+            .filter_map(|tab| tab.label().map(str::to_string))
+            .collect()
+    })
+}
+
+fn click_tab(run: &Run, cx: &mut TestAppContext, name: &str) {
+    run.step(cx, |window, cx| {
+        let tab = window
+            .find_all_by_role(Role::Tab)
+            .into_iter()
+            .find(|tab| tab.label() == Some(name))
+            .unwrap_or_else(|| panic!("no tab is called {name}"));
+        let at = tab.bounds().center();
+        click_at(window, at, cx);
+    });
+}
+
+#[gpui_kit::test]
+fn a_tab_longer_than_its_card_has_a_scroll_bar(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    resize(&run, cx, 940., 600.);
+    assert!(has_thumb(&run, cx, "run-card"), "the tab of the start");
+    run.click(cx, "게임");
+    assert!(has_thumb(&run, cx, "settings-card"), "a long file");
+    run.click(cx, "명령어");
+    assert!(!has_thumb(&run, cx, "settings-card"), "a short one");
+}
+
+#[gpui_kit::test]
+fn app_settings_longer_than_the_page_have_a_scroll_bar(cx: &mut TestAppContext) {
+    let run = launch(cx, stopped_demo());
+    resize(&run, cx, 940., 600.);
+    run.click(cx, "구동기 설정");
+    assert!(has_thumb(&run, cx, "app-settings-page"));
+    resize(&run, cx, 1100., 1600.);
+    assert!(!has_thumb(&run, cx, "app-settings-page"));
+}
+
+#[gpui_kit::test]
+fn the_bar_counts_only_what_can_be_saved(cx: &mut TestAppContext) {
+    let backend = stopped_demo();
+    backend.put_file(OAK, PROPERTIES, "motd=a\ncustom=abc\n");
+    let run = launch(cx, backend);
+    run.click(cx, "설정");
+    run.click(cx, "게임");
+    run.fill(cx, "custom", "def");
+    run.backend.put_file(OAK, PROPERTIES, "motd=a\n");
+    run.set_state(cx, OAK, running());
+
+    // Only what is gone is left.
+    assert!(run.shows(cx, UNSAVABLE_ONE), "{:?}", run.names(cx));
+    assert!(!run.shows(cx, "바꾼 항목"), "{:?}", run.names(cx));
+    assert!(run.disabled(cx, "저장"));
+    assert!(!run.disabled(cx, "되돌리기"));
+    // Leaving would lose it, so it still asks.
+    run.click(cx, "현황");
+    assert!(run.shows(cx, "저장하지 않은 항목이 1개 있습니다"));
+    run.answer(cx, "계속 고치기");
+
+    // Both.
+    run.fill(cx, "서버 소개 문구", "b");
+    let both = format!("{}. {UNSAVABLE_ONE}", count(1));
+    assert!(run.shows(cx, &both), "{:?}", run.names(cx));
+    assert!(!run.disabled(cx, "저장"));
+    run.click(cx, "저장");
+    assert_eq!(run.text_of(OAK, PROPERTIES), "motd=b\n");
+    assert!(run.shows(cx, UNSAVABLE_ONE), "{:?}", run.names(cx));
+    assert!(run.disabled(cx, "저장"));
+}
+
+#[gpui_kit::test]
+fn the_text_and_the_entries_of_a_gone_file_cannot_be_saved(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    run.click(cx, "Paper 전체");
+    run.click(cx, "원문 보기");
+    run.click(cx, "원문");
+    run.press(cx, "ctrl-home");
+    run.type_text(cx, "# mine\n");
+    run.backend.remove_file(OAK, GLOBAL);
+    run.set_state(cx, OAK, running());
+    assert!(run.shows(cx, UNSAVABLE_ONE), "{:?}", run.names(cx));
+    assert!(run.disabled(cx, "저장"));
+}
+
+#[gpui_kit::test]
+fn a_wrong_value_of_a_gone_file_does_not_hold_the_others_back(cx: &mut TestAppContext) {
+    let backend = stopped_demo();
+    backend.put_file(OAK, GLOBAL, "rate: 1\n");
+    let run = launch(cx, backend);
+    run.click(cx, "설정");
+    run.click(cx, "Paper 전체");
+    run.fill(cx, "rate", "");
+    assert!(run.disabled(cx, "저장"));
+    run.backend.remove_file(OAK, GLOBAL);
+    run.set_state(cx, OAK, running());
+    run.click(cx, "게임");
+    run.fill(cx, "최대 인원", "30");
+
+    assert!(!run.disabled(cx, "저장"));
+    run.click(cx, "저장");
+    assert!(run.text_of(OAK, PROPERTIES).contains("max-players=30"));
+}
+
+#[gpui_kit::test]
+fn no_tab_is_chosen_while_a_search_is_shown(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    run.click(cx, "게임");
+    assert_eq!(chosen_tabs(&run, cx), ["게임"]);
+    run.fill(cx, "설정 찾기", "spawn");
+    assert_eq!(chosen_tabs(&run, cx), Vec::<String>::new());
+
+    // The one that was open before the search, too.
+    click_tab(&run, cx, "게임");
+    assert_eq!(run.value(cx, "설정 찾기"), "");
+    assert_eq!(chosen_tabs(&run, cx), ["게임"]);
+
+    run.fill(cx, "설정 찾기", "spawn");
+    click_tab(&run, cx, "서버 실행");
+    assert_eq!(run.value(cx, "설정 찾기"), "");
+    assert_eq!(chosen_tabs(&run, cx), ["서버 실행"]);
+}
+
+#[gpui_kit::test]
+fn the_version_of_a_file_is_shown_but_not_changed(cx: &mut TestAppContext) {
+    let backend = stopped_demo();
+    backend.put_file(
+        OAK,
+        "spigot.yml",
+        "config-version: 12\nsettings:\n  config-version: 3\n",
+    );
+    let run = launch(cx, backend);
+    run.click(cx, "설정");
+    run.click(cx, "Spigot");
+    assert!(run.shows(cx, FIXED), "{:?}", run.names(cx));
+    assert!(run.has(cx, "12"), "{:?}", run.names(cx));
+    assert!(!run.has(cx, "config-version (config-version)"));
+    // Only the version of the file: what a part of it says is another thing.
+    assert_eq!(run.value(cx, "config-version (settings)"), "3");
+
+    run.click(cx, "Paper 전체");
+    assert!(run.shows(cx, FIXED));
+    assert!(run.has(cx, "31"));
+    assert!(!run.has(cx, "_version"), "no field");
+    // As text it is as any other.
+    run.click(cx, "원문 보기");
+    assert!(run.value(cx, "원문").contains("_version: 31"));
+}
+
+#[gpui_kit::test]
+fn tab_passes_over_an_entry_that_cannot_be_changed(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    run.click(cx, "Paper 전체");
+    let first = "player-max-chunk-generate-rate";
+    run.click(cx, first);
+    assert!(run.focused(cx, first));
+    run.press(cx, "shift-tab");
+    assert!(!run.focused(cx, first), "it is not stuck");
+}
+
+#[gpui_kit::test]
+fn a_whole_number_the_server_rewrites_as_a_decimal_is_saved(cx: &mut TestAppContext) {
+    let backend = stopped_demo();
+    backend.put_file(OAK, GLOBAL, "rate: 1\n");
+    let run = launch(cx, backend);
+    run.click(cx, "설정");
+    run.click(cx, "Paper 전체");
+    run.fill(cx, "rate", "5");
+    run.backend.put_file(OAK, GLOBAL, "rate: 1.0\n");
+    run.click(cx, "저장");
+
+    // A decimal stays one in the file.
+    assert_eq!(run.text_of(OAK, GLOBAL), "rate: 5.0\n");
+    assert!(run.shows(cx, "저장했습니다"), "{:?}", run.names(cx));
+}
+
+#[gpui_kit::test]
+fn the_same_in_a_toml_file(cx: &mut TestAppContext) {
+    let backend = stopped_demo();
+    backend.change_config(OAK, |config| config.kind = ServerKind::Forge);
+    backend.put_file(OAK, FML, "n = 1\n");
+    let run = launch(cx, backend);
+    run.click(cx, "설정");
+    run.click(cx, "FML");
+    run.fill(cx, "n", "5");
+    run.backend.put_file(OAK, FML, "n = 1.0\n");
+    run.click(cx, "저장");
+
+    assert_eq!(run.text_of(OAK, FML), "n = 5.0\n");
+}
+
+/// Holds the next reading of a file back, and no later one.
+fn hold_one_read(run: &Run, cx: &mut TestAppContext, ask: impl FnOnce(&mut TestAppContext)) {
+    run.backend.hold_config_reads();
+    ask(cx);
+    run.backend.pass_config_reads();
+}
+
+#[gpui_kit::test]
+fn a_text_asked_for_before_a_save_is_read_again(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    run.click(cx, "게임");
+    run.fill(cx, "최대 인원", "30");
+    hold_one_read(&run, cx, |cx| run.click(cx, "원문 보기"));
+    run.click(cx, "저장");
+    assert!(run.text_of(OAK, PROPERTIES).contains("max-players=30"));
+    run.backend.release_config_reads();
+    cx.run_until_parked();
+
+    let shown = run.value(cx, "원문");
+    assert!(shown.contains("max-players=30"), "{shown}");
+    assert!(run.shows(cx, "저장했습니다"), "{:?}", run.names(cx));
+}
+
+#[gpui_kit::test]
+fn a_text_read_over_a_save_takes_no_draft(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    run.click(cx, "게임");
+    run.fill(cx, "최대 인원", "30");
+    hold_one_read(&run, cx, |cx| run.click(cx, "원문 보기"));
+    run.click(cx, "저장");
+    // Back to what the file held when the text was asked for.
+    run.fill(cx, "최대 인원", "20");
+    run.backend.release_config_reads();
+    cx.run_until_parked();
+
+    let shown = run.value(cx, "원문");
+    assert!(shown.contains("max-players=20"), "{shown}");
+    assert!(run.shows(cx, &count(1)), "{:?}", run.names(cx));
+    run.click(cx, "원문");
+    run.press(cx, "ctrl-s");
+    assert!(run.text_of(OAK, PROPERTIES).contains("max-players=20"));
+    assert!(run.shows(cx, "저장했습니다"), "{:?}", run.names(cx));
+}
+
+#[gpui_kit::test]
+fn a_reload_asked_before_a_save_is_read_again(cx: &mut TestAppContext) {
+    let backend = stopped_demo();
+    backend.put_file(OAK, GLOBAL, "a: 1\n");
+    let run = launch(cx, backend);
+    run.click(cx, "설정");
+    run.click(cx, "Paper 전체");
+    run.click(cx, "원문 보기");
+    run.click(cx, "원문");
+    run.press(cx, "ctrl-home");
+    run.type_text(cx, "# mine\n");
+    run.backend.put_file(OAK, GLOBAL, "a: 2\n");
+    run.click(cx, "저장");
+    hold_one_read(&run, cx, |cx| run.click(cx, "새로 불러오기"));
+    // The file is as it was again, so that the text can be saved over it.
+    run.backend.put_file(OAK, GLOBAL, "a: 1\n");
+    run.click(cx, "저장");
+    assert_eq!(run.text_of(OAK, GLOBAL), "# mine\na: 1\n");
+    run.backend.release_config_reads();
+    cx.run_until_parked();
+
+    assert_eq!(run.value(cx, "원문"), "# mine\na: 1\n");
+}
+
+#[gpui_kit::test]
+fn what_is_typed_while_a_reload_is_read_again_stays(cx: &mut TestAppContext) {
+    let backend = stopped_demo();
+    backend.put_file(OAK, GLOBAL, "a: 1\n");
+    let run = launch(cx, backend);
+    run.click(cx, "설정");
+    run.click(cx, "Paper 전체");
+    run.click(cx, "원문 보기");
+    run.click(cx, "원문");
+    run.press(cx, "ctrl-home");
+    run.type_text(cx, "# mine\n");
+    run.backend.put_file(OAK, GLOBAL, "a: 2\n");
+    run.click(cx, "저장");
+    hold_one_read(&run, cx, |cx| run.click(cx, "새로 불러오기"));
+    run.backend.put_file(OAK, GLOBAL, "a: 1\n");
+    run.click(cx, "저장");
+    run.click(cx, "원문");
+    run.press(cx, "ctrl-home");
+    run.type_text(cx, "# more\n");
+    run.backend.release_config_reads();
+    cx.run_until_parked();
+
+    assert_eq!(run.value(cx, "원문"), "# more\n# mine\na: 1\n");
+}
+
+#[gpui_kit::test]
+fn the_tabs_and_the_choices_of_app_settings_have_names(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    let of = |cx: &mut TestAppContext, role: Role| {
+        run.step(cx, |window, _| {
+            window
+                .find_all_by_role(role)
+                .iter()
+                .map(|group| group.label().unwrap_or_default().to_string())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(of(cx, Role::TabList), ["설정 파일"]);
+    run.click(cx, "구동기 설정");
+    assert_eq!(of(cx, Role::RadioGroup), ["창을 닫을 때", "Java"]);
 }

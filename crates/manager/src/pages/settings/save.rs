@@ -304,7 +304,7 @@ impl SettingsPage {
             let tab = self
                 .tabs
                 .iter()
-                .find(|tab| tab.changes().1)
+                .find(|tab| !tab.gone && tab.changes().1)
                 .map_or("서버 실행", |tab| tab.label.as_str());
             self.failures = vec![format!(
                 "'{tab}' 탭에 잘못 적은 항목이 있어 저장하지 않았습니다"
@@ -472,6 +472,7 @@ impl SettingsPage {
             if let Some(read) = read {
                 self.apply(read, window, cx);
             }
+            self.ask_again(window, cx);
         }
         if ok {
             let live = self.model.read(cx).live().contains(&of.server);

@@ -9,8 +9,9 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, MouseButton, MouseDownEvent, MouseUpEvent,
-    PathPromptOptions, Pixels, PlatformInput, TestAppContext, VisualTestContext, Window, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Entity, MouseButton, MouseDownEvent,
+    MouseUpEvent, PathPromptOptions, Pixels, PlatformInput, Role, TestAppContext,
+    VisualTestContext, Window, px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
@@ -30,6 +31,7 @@ use mcsm_manager::{
     pages::add_server::{Field, plain_line, suggested_memory},
     win::local_time,
 };
+use mcsm_ui::tokens::{color, size as sizes};
 
 const DIALOG_ARMS: Duration = Duration::from_millis(600);
 const EULA_TITLE: &str = "Minecraft EULA에 동의하시겠어요?";
@@ -2145,4 +2147,223 @@ fn a_job_gone_before_it_was_seen_leaves_nothing(cx: &mut TestAppContext) {
     run.add_page(cx);
     run.make(cx);
     assert_eq!(run.installs().len(), 2);
+}
+
+// What the check of the screens found
+
+/// Whether the thumb of a scroll bar is painted at the right edge of `id`.
+fn has_thumb(window: &mut Window, id: &'static str) -> bool {
+    let scale = window.scale_factor();
+    let frame = window.find(id).bounds();
+    let thumb = gpui_kit::Background::from(color::RAISED);
+    window.painted_quads().iter().any(|quad| {
+        let at = quad.bounds.map(|part| px(part.0 / scale));
+        quad.background == thumb
+            && at.size.width <= px(10.)
+            && at.size.height >= px(20.)
+            && at.left() >= frame.right() - px(18.)
+            && at.right() <= frame.right()
+            && at.top() >= frame.top()
+            && at.bottom() <= frame.bottom()
+    })
+}
+
+fn thumb(run: &Run, cx: &mut TestAppContext, id: &'static str) -> bool {
+    run.step(cx, |window, _| has_thumb(window, id))
+}
+
+fn bounds(run: &Run, cx: &mut TestAppContext, id: &'static str) -> Bounds<Pixels> {
+    run.step(cx, |window, _| window.find(id).bounds())
+}
+
+#[gpui_kit::test]
+fn what_a_saved_folder_runs_is_in_rows_like_the_others(cx: &mut TestAppContext) {
+    let long = (1..30)
+        .map(|n| format!("-Dnumber{n}=1"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let config = ServerConfig {
+        jvm_args: long,
+        java: JavaChoice::Custom {
+            path: PathBuf::from(r"C:\somewhere\java.exe"),
+        },
+        ..saved_config()
+    };
+    let run = launch(cx, with_folder(Folder::Saved(config)));
+    run.add_folder(cx, OLD);
+    let card = bounds(&run, cx, "add-form");
+    let right = card.right() - sizes::FORM_PAD_X;
+    let values = card.left() + sizes::FORM_PAD_X + sizes::FORM_LABEL;
+    let name = bounds(&run, cx, "saved-name");
+    let launch_ = bounds(&run, cx, "saved-launch");
+    let options = bounds(&run, cx, "saved-options");
+    let path = bounds(&run, cx, "saved-path");
+
+    for (what, at) in [("launch", launch_), ("options", options), ("path", path)] {
+        assert_eq!(at.right(), right, "{what} is at the right");
+        assert!(at.left() >= values, "{what} is beside its name: {at:?}");
+    }
+    // A short value hugs the right edge, as the name of the server does.
+    assert_eq!(name.right(), right);
+    assert!(
+        launch_.left() > values + sizes::FORM_ROW_GAP * 4.,
+        "{launch_:?}"
+    );
+    // A long one wraps.
+    assert!(options.size.height > px(30.), "{options:?}");
+    // One line each, at the top.
+    let tall = sizes::FORM_ROW - sizes::FORM_ROW_PAD * 2.;
+    assert!(options.top() - launch_.top() >= tall);
+    assert!(path.top() - options.top() >= tall);
+    assert!(path.top() < name.top());
+    assert!(!run.shows(cx, "실행 설정"));
+}
+
+#[gpui_kit::test]
+fn a_form_longer_than_its_card_has_a_scroll_bar(cx: &mut TestAppContext) {
+    let demo = with_folder(Folder::Server(found()));
+    let run = launch_sized(cx, demo, px(940.), px(600.));
+    run.add_folder(cx, OLD);
+    assert!(thumb(&run, cx, "add-form"), "without scrolling");
+
+    let window = run.open(cx);
+    VisualTestContext::from_window(window, cx).simulate_resize(size(px(1100.), px(1400.)));
+    cx.run_until_parked();
+    assert!(!thumb(&run, cx, "add-form"), "it all fits");
+}
+
+#[gpui_kit::test]
+fn a_saved_folder_longer_than_its_card_has_a_scroll_bar(cx: &mut TestAppContext) {
+    let demo = with_folder(Folder::Saved(saved_config()));
+    let run = launch_sized(cx, demo, px(940.), px(600.));
+    run.add_folder(cx, OLD);
+    assert!(thumb(&run, cx, "add-form"));
+}
+
+#[gpui_kit::test]
+fn the_record_of_an_installer_has_a_scroll_bar(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.make(cx);
+    let job = run.backend.jobs_now()[0].id;
+    let lines = (1..=50).map(|n| format!("line {n}")).collect();
+    run.backend.set_output(job, lines);
+    cx.run_until_parked();
+    run.click(cx, "설치 기록 보기");
+    assert!(thumb(&run, cx, "job-lines"));
+}
+
+#[gpui_kit::test]
+fn the_choice_above_the_form_has_the_ground_of_a_card(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    let painted = run.step(cx, |window, _| {
+        let scale = window.scale_factor();
+        let frame = window.find("mode").bounds();
+        let card = gpui_kit::Background::from(color::CARD);
+        window.painted_quads().iter().any(|quad| {
+            quad.background == card && quad.bounds.map(|part| px(part.0 / scale)) == frame
+        })
+    });
+    assert!(painted, "it would not be seen on the ground of the page");
+}
+
+#[gpui_kit::test]
+fn an_orange_word_says_which_row_it_is_about(cx: &mut TestAppContext) {
+    let unsure = Found {
+        game: Some("1.16.5".to_string()),
+        launch: vec![
+            LaunchSpec::Jar {
+                file: "a.jar".to_string(),
+            },
+            LaunchSpec::Jar {
+                file: "b.jar".to_string(),
+            },
+        ],
+        ..found()
+    };
+    let unknown = Found {
+        kind: None,
+        game: None,
+        launch: Vec::new(),
+        ..found()
+    };
+    let arclight = Found {
+        kind: Some(ServerKind::Arclight),
+        loader: None,
+        ..found()
+    };
+    let demo = with_folder(Folder::Server(unsure));
+    demo.set_folder(r"C:\servers\unknown", Ok(Folder::Server(unknown)));
+    demo.set_folder(r"C:\servers\arc", Ok(Folder::Server(arclight)));
+    let run = launch(cx, demo);
+    run.add_folder(cx, OLD);
+    let said = |cx: &mut TestAppContext, id: &'static str| {
+        run.step(cx, |window, _| {
+            window
+                .try_find(id)
+                .and_then(|found| found.label().map(str::to_string))
+        })
+    };
+    assert_eq!(
+        said(cx, "kind-mark").as_deref(),
+        Some("종류를 확인해 주세요")
+    );
+    assert_eq!(
+        said(cx, "launch-mark").as_deref(),
+        Some("실행 파일을 확인해 주세요")
+    );
+
+    run.pick_folder(cx, r"C:\servers\unknown");
+    for (id, words) in [
+        ("kind-mark", "종류를 찾지 못했습니다. 직접 고르세요"),
+        ("game-mark", "게임 버전을 찾지 못했습니다. 직접 고르세요"),
+        ("launch-mark", "실행 파일을 찾지 못했습니다. 직접 고르세요"),
+    ] {
+        assert_eq!(said(cx, id).as_deref(), Some(words), "{id}");
+    }
+
+    run.pick_folder(cx, r"C:\servers\arc");
+    assert_eq!(
+        said(cx, "loader-mark").as_deref(),
+        Some("모드 로더를 찾지 못했습니다. 직접 고르세요")
+    );
+}
+
+#[gpui_kit::test]
+fn each_choice_of_one_among_several_has_a_name(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    let groups = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| {
+            window
+                .find_all_by_role(Role::RadioGroup)
+                .iter()
+                .map(|group| group.label().unwrap_or_default().to_string())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(groups(cx), ["추가 방법", "종류"]);
+    run.click(cx, "Arclight");
+    assert_eq!(groups(cx), ["추가 방법", "종류", "모드 로더"]);
+}
+
+#[gpui_kit::test]
+fn a_job_taller_than_its_page_has_a_scroll_bar(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.make(cx);
+    let job = run.backend.jobs_now()[0].id;
+    let lines = (1..=50).map(|n| format!("line {n}")).collect();
+    run.backend.set_output(job, lines);
+    run.backend.fail_job(job, Error::Offline);
+    cx.run_until_parked();
+    run.click(cx, "설치 기록 보기");
+    assert!(!thumb(&run, cx, "job-view"), "it all fits");
+    let window = run.open(cx);
+    VisualTestContext::from_window(window, cx).simulate_resize(size(px(940.), px(420.)));
+    cx.run_until_parked();
+    assert!(thumb(&run, cx, "job-view"));
 }

@@ -45,6 +45,8 @@ const MINUTES: usize = 60;
 const LAST: usize = MINUTES - 1;
 /// Stands where nothing was measured: no zero.
 const NOTHING: &str = "—";
+/// Stands where the value of a server that does not run would be.
+const OFF: &str = "꺼짐";
 
 /// What the curve is of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,14 +68,6 @@ impl Metric {
         match self {
             Metric::Cpu => format!("{:.0}%", usage.cpu),
             Metric::Memory => format!("{:.1} / {} GB", gigabytes(usage.memory_mb), of(limit)),
-        }
-    }
-
-    /// What a server that does not run uses.
-    fn nothing_used(self, limit: u32) -> String {
-        match self {
-            Metric::Cpu => "0%".to_string(),
-            Metric::Memory => format!("0 / {} GB", of(limit)),
         }
     }
 
@@ -254,7 +248,7 @@ impl OverviewPage {
         let limit = view.memory_mb;
         let live = !matches!(view.state, RunState::Stopped | RunState::Crashed { .. });
         let now = match view.overview.usage {
-            _ if !live => metric.nothing_used(limit),
+            _ if !live => OFF.to_string(),
             Some(usage) => metric.say(usage, limit),
             None => NOTHING.to_string(),
         };
@@ -329,6 +323,7 @@ impl OverviewPage {
             &[Metric::Cpu.name(), Metric::Memory.name()],
             usize::from(metric == Metric::Memory),
         )
+        .name("그래프")
         .on_select({
             let page = cx.entity().downgrade();
             move |ix, _, cx| {
@@ -403,7 +398,16 @@ impl Render for OverviewPage {
             }
             _ => None,
         };
-        let curve = self.curve_card(&id, &view, cx);
+        // Where there is little height, the lines that say why it ended have
+        // it; the curve is on the performance page.
+        let crowded = banner.is_some() && window.viewport_size().height < size::SHORT_BELOW;
+        let curve = if crowded {
+            // One that is not there cannot say that it was left.
+            self.minute = None;
+            None
+        } else {
+            Some(self.curve_card(&id, &view, cx))
+        };
         let log = self.log.view(self.model.clone(), id.clone(), window, cx);
         let command = self.command_line(window, cx);
         let players = self
@@ -425,7 +429,7 @@ impl Render for OverviewPage {
             .flex_col()
             .gap(size::CARD_GAP)
             .children(banner)
-            .child(curve)
+            .children(curve)
             .child(
                 div()
                     .flex_1()

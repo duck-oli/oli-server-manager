@@ -2058,3 +2058,31 @@ fn queued_search_does_not_call_the_backend_behind_the_unreadable_server_card(
             .any(|call| matches!(call, FileCall::Search(_)))
     );
 }
+
+// What the check of the screens found
+
+#[gpui_kit::test]
+fn a_list_longer_than_its_card_has_a_scroll_bar(cx: &mut TestAppContext) {
+    let demo = DemoBackend::mockup();
+    for n in 0..60 {
+        demo.put_file("oak", &format!("note-{n}.txt"), "a");
+    }
+    let run = launch(cx, demo);
+    run.click(cx, "파일");
+    let painted = run.step(cx, |window, _| {
+        let scale = window.scale_factor();
+        let frame = window.find("file-card").bounds();
+        let thumb = gpui_kit::Background::from(mcsm_ui::tokens::color::RAISED);
+        window.painted_quads().iter().any(|quad| {
+            let at = quad.bounds.map(|part| px(part.0 / scale));
+            quad.background == thumb
+                && at.size.width <= px(10.)
+                && at.size.height >= px(20.)
+                && at.left() >= frame.right() - px(18.)
+                && at.right() <= frame.right()
+                && at.top() >= frame.top()
+                && at.bottom() <= frame.bottom()
+        })
+    });
+    assert!(painted, "without scrolling");
+}

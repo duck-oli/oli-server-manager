@@ -2,7 +2,8 @@
 
 use gpui_kit::{
     AnyElement, Context, Div, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
+    Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    Window, div,
 };
 use mcsm_core::{
     Error,
@@ -13,6 +14,7 @@ use mcsm_core::{
 use mcsm_ui::{
     BtnStyle, button, card, keyboard_scroll, progress_bar,
     tokens::{StyledText as _, color, radius, size, text},
+    with_scrollbar,
 };
 
 use super::{AddServerPage, SPIGOT_TAKES_LONG, caption, value};
@@ -283,18 +285,24 @@ pub(super) fn view(
                     let id = SharedString::from(format!("job-line-{ix}"));
                     div().flex_none().child(line(id, plain_line(text_)))
                 }));
-            body = body.child(keyboard_scroll(
+            let lines = keyboard_scroll(
                 lines,
                 "설치 기록",
                 radius::CONTROL,
                 &page.output_scroll,
                 &page.output_focus,
                 window,
+            );
+            body = body.child(with_scrollbar(
+                lines,
+                "job-lines-bar",
+                &page.output_scroll,
+                Pixels::ZERO,
             ));
         }
     }
 
-    div()
+    let view = div()
         .id("job-view")
         .test_support()
         .size_full()
@@ -302,6 +310,9 @@ pub(super) fn view(
         .flex()
         .flex_col()
         .overflow_y_scroll()
-        .child(body.child(actions))
+        .track_scroll(&page.job_scroll)
+        .child(body.child(actions));
+    with_scrollbar(view, "job-view-bar", &page.job_scroll, Pixels::ZERO)
+        .size_full()
         .into_any_element()
 }

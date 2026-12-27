@@ -93,6 +93,8 @@ pub struct SettingsPage {
     raws: HashMap<String, raw::Raw>,
     /// What the last save ended with.
     said: Option<&'static str>,
+    /// Readings for the text of a file that a save overtook, by path.
+    after_save: Vec<(String, raw::Asked)>,
     /// What a new read of a file meant for the user's changes.
     notes: Vec<String>,
     failures: Vec<String>,
@@ -134,6 +136,7 @@ impl SettingsPage {
             run: run::RunTab::new(window, cx),
             raws: HashMap::new(),
             said: None,
+            after_save: Vec::new(),
             notes: Vec::new(),
             failures: Vec::new(),
             saves: HashSet::new(),
@@ -204,6 +207,7 @@ impl SettingsPage {
         self.run.forget();
         self.raws.clear();
         self.said = None;
+        self.after_save.clear();
         self.notes.clear();
         self.failures.clear();
         self.removal = None;
@@ -324,12 +328,25 @@ impl SettingsPage {
         run + entries + texts
     }
 
+    /// Those of the changes that have no place to be saved to: of files that
+    /// are gone, and of entries that are.
+    fn unsavable(&self, cx: &Context<Self>) -> usize {
+        let entries: usize = self.tabs.iter().map(FileTab::unsavable).sum();
+        let gone = |path: &str| self.tab(path).is_some_and(|tab| tab.gone);
+        let texts = self
+            .raws
+            .iter()
+            .filter(|(path, raw)| gone(path) && raw.dirty(cx));
+        entries + texts.count()
+    }
+
     /// Whether something the user typed cannot be saved.
     fn invalid(&self, cx: &Context<Self>) -> bool {
         let run = self
             .config(cx)
             .is_some_and(|config| self.run.wrong(&config));
-        run || self.tabs.iter().any(|tab| tab.changes().1)
+        // What is wrong for a file that is gone holds nothing else back.
+        run || self.tabs.iter().any(|tab| !tab.gone && tab.changes().1)
     }
 
     /// Whether the server that is shown is being saved.
@@ -439,15 +456,19 @@ impl SettingsPage {
             at.map_or(0, |at| at + 1)
         });
         let page = cx.entity().downgrade();
-        let row = tabs("settings-tabs", &items, selected).on_select(move |ix, window, cx| {
-            let _ = page.update(cx, |page, cx| {
-                let path = ix
-                    .checked_sub(1)
-                    .and_then(|at| page.tabs.get(at))
-                    .map(|tab| tab.file.path.clone());
-                page.open_tab(path, window, cx);
+        // A search is over every file: no tab is what is seen.
+        let row = tabs("settings-tabs", &items, selected)
+            .name("설정 파일")
+            .none_chosen(!self.query(cx).is_empty())
+            .on_select(move |ix, window, cx| {
+                let _ = page.update(cx, |page, cx| {
+                    let path = ix
+                        .checked_sub(1)
+                        .and_then(|at| page.tabs.get(at))
+                        .map(|tab| tab.file.path.clone());
+                    page.open_tab(path, window, cx);
+                });
             });
-        });
         div()
             .flex()
             .flex_none()

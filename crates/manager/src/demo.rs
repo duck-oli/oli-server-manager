@@ -388,6 +388,12 @@ impl DemoBackend {
         self.lock().held_reads.push_back(watch::Sender::new(true));
     }
 
+    /// Reads asked from now on answer at once again, while those that are held
+    /// stay held.
+    pub fn pass_config_reads(&self) {
+        self.lock().held_reads.push_back(watch::Sender::new(false));
+    }
+
     /// Lets the reads of the oldest [`DemoBackend::hold_config_reads`] answer.
     pub fn release_config_reads(&self) {
         if let Some(held) = self.lock().held_reads.pop_front() {
@@ -829,11 +835,16 @@ impl DemoBackend {
     /// The mockup with its first server turned off a quarter of an hour ago.
     pub fn stopped_mockup() -> DemoBackend {
         let demo = DemoBackend::mockup();
-        demo.push_line("oak", Level::Info, "월드 저장 중");
-        demo.push_line("oak", Level::Info, "서버를 껐습니다");
-        demo.set_state("oak", RunState::Stopped);
-        demo.set_overview("oak", ended(mockup_overview(), 14));
+        demo.turn_off_first();
         demo
+    }
+
+    /// The first server of a mockup was turned off a quarter of an hour ago.
+    fn turn_off_first(&self) {
+        self.push_line("oak", Level::Info, "월드 저장 중");
+        self.push_line("oak", Level::Info, "서버를 껐습니다");
+        self.set_state("oak", RunState::Stopped);
+        self.set_overview("oak", ended(mockup_overview(), 14));
     }
 
     /// The mockup with its first server gone by itself some minutes ago, and

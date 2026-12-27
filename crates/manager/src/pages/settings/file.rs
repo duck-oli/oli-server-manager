@@ -26,6 +26,8 @@ pub enum Widget {
     Secret,
     /// Only the raw view can change it.
     Complex,
+    /// The server's own, only shown.
+    Fixed,
 }
 
 const NOT_ON_OR_OFF: &str = "적은 값이 맞지 않습니다. 켜거나 꺼서 다시 고르세요";
@@ -120,7 +122,16 @@ fn property_widget(key: &str, known: Option<&'static Field>, value: &str) -> Wid
     }
 }
 
+/// Whether the entry says which version of the file this is, as Paper, Spigot
+/// and Purpur write it: the server goes by it when it updates the file.
+fn file_version(key: &[String]) -> bool {
+    matches!(key, [only] if only == "_version" || only == "config-version")
+}
+
 fn tree_widget(key: &[String], value: &Value) -> Widget {
+    if file_version(key) {
+        return Widget::Fixed;
+    }
     let secret = key.last().is_some_and(|last| secret_name(last));
     match value {
         Value::Bool(_) => Widget::Switch,
@@ -392,6 +403,15 @@ impl FileTab {
         self.missing.clear();
     }
 
+    /// How many of the changes have no place to be saved to.
+    pub fn unsavable(&self) -> usize {
+        if self.gone {
+            self.edits.len()
+        } else {
+            self.missing.len()
+        }
+    }
+
     /// Drops what was typed for an entry that is not there any more.
     pub fn drop_missing(&mut self, key: &[String]) {
         self.edits.remove(key);
@@ -419,7 +439,7 @@ impl FileTab {
             self.edits.remove(key);
             return;
         }
-        self.typed_as.insert(key.to_vec(), discriminant(&row.value));
+        self.typed_as.insert(key.to_vec(), draft_kind(&row.value));
         self.edits.insert(key.to_vec(), text);
     }
 
@@ -512,7 +532,16 @@ fn in_file(typed_as: &HashMap<Vec<String>, Discriminant<Value>>, row: &Row, type
 }
 
 fn same_kind(typed_as: &HashMap<Vec<String>, Discriminant<Value>>, row: &Row) -> bool {
-    typed_as.get(&row.key) == Some(&discriminant(&row.value))
+    typed_as.get(&row.key) == Some(&draft_kind(&row.value))
+}
+
+/// The kind of a value as a draft goes by it: a server that writes `1` again as
+/// `1.0` has not changed what belongs there.
+fn draft_kind(value: &Value) -> Discriminant<Value> {
+    match value {
+        Value::Float(_) => discriminant(&Value::Int(0)),
+        value => discriminant(value),
+    }
 }
 
 /// Whether `typed` is what the file holds for this row.

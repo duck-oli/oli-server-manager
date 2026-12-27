@@ -8,7 +8,6 @@ use mcsm_core::{
     config::{Change, ConfigFile, Document, Format, Properties, Value},
     java::JavaHome,
     model::{JavaVendor, ServerConfig, ServerKind},
-    run::RunState,
 };
 
 use super::DemoBackend;
@@ -279,7 +278,7 @@ impl DemoBackend {
     /// [`DemoBackend::settings_mockup`] with its first server turned off.
     pub fn stopped_settings_mockup() -> DemoBackend {
         let demo = DemoBackend::settings_mockup();
-        demo.set_state("oak", RunState::Stopped);
+        demo.turn_off_first();
         demo
     }
 

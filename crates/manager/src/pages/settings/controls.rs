@@ -20,6 +20,8 @@ use super::{
 };
 use crate::shell::line;
 
+const FIXED: &str = "서버가 쓰는 값이라 바꿀 수 없습니다";
+
 pub(super) struct Typed {
     pub(super) input: Entity<InputState>,
     /// What the field was last given or gave. It is only set when the page
@@ -172,6 +174,18 @@ impl SettingsPage {
                     )
                     .into_any_element()
             }
+            Widget::Fixed => div()
+                .flex()
+                .flex_col()
+                .gap(size::FORM_GAP)
+                .child(line(part(&id, "value"), typed.to_string()))
+                .child(
+                    div()
+                        .text(text::CAPTION)
+                        .text_color(color::DIM)
+                        .child(line(part(&id, "fixed"), FIXED)),
+                )
+                .into_any_element(),
             Widget::Complex => {
                 let path = path.to_string();
                 div()

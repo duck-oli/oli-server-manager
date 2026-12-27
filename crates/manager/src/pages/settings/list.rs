@@ -12,6 +12,7 @@ use gpui_kit::{
 use mcsm_ui::{
     BtnStyle, button, card,
     tokens::{StyledText as _, color, size, text},
+    with_scrollbar,
 };
 
 use super::{
@@ -204,7 +205,9 @@ impl SettingsPage {
             cx.processor(|page, ix, window, cx| page.list_item(ix, window, cx)),
         )
         .size_full();
-        card()
+        let area = card()
+            .id("settings-card")
+            .test_support()
             .flex_1()
             .min_h_0()
             .px(size::FORM_PAD_X)
@@ -216,7 +219,10 @@ impl SettingsPage {
             .on_action(cx.listener(|page, _: &PreviousField, window, cx| {
                 page.step_field(false, window, cx);
             }))
-            .child(lines)
+            .child(lines);
+        // The list is what scrolls, inside the card's own room above and below.
+        with_scrollbar(area, "settings-bar", &self.list.state, size::FORM_PAD_Y)
+            .flex_1()
             .into_any_element()
     }
 
@@ -481,6 +487,7 @@ impl SettingsPage {
             Widget::Switch | Widget::Choice(_) | Widget::Distance | Widget::Complex => {
                 vec![self.list.control(&path, &key, cx).main.clone()]
             }
+            Widget::Fixed => Vec::new(),
         }
     }
 
@@ -507,22 +514,26 @@ impl SettingsPage {
             Some(stop) => stop > 0,
             None => false,
         };
-        let entry = |at: &usize| self.list.items[*at].entry().is_some();
-        let next = if forward {
-            (at + 1..self.list.items.len()).find(entry)
-        } else {
-            (0..at).rev().find(entry)
-        };
-        let Some(next) = next.filter(|_| !within) else {
+        if within {
             cx.propagate();
             return;
-        };
-        let stops = self.stops(next, window, cx);
-        let stop = if forward { stops.first() } else { stops.last() };
-        if let Some(stop) = stop {
-            self.list.state.scroll_to_reveal_item(next);
-            window.focus(stop, cx);
-            cx.notify();
         }
+        let further: Vec<usize> = if forward {
+            (at + 1..self.list.items.len()).collect()
+        } else {
+            (0..at).rev().collect()
+        };
+        // Headings and what cannot be changed have nothing to stop at.
+        for next in further {
+            let stops = self.stops(next, window, cx);
+            let stop = if forward { stops.first() } else { stops.last() };
+            if let Some(stop) = stop {
+                self.list.state.scroll_to_reveal_item(next);
+                window.focus(stop, cx);
+                cx.notify();
+                return;
+            }
+        }
+        cx.propagate();
     }
 }

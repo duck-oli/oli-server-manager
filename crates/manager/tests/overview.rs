@@ -10,8 +10,8 @@ use std::{
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, ClipboardItem, Entity, InputEvent as _, Modifiers,
-    MouseMoveEvent, Pixels, Point, ScrollDelta, TestAppContext, VisualTestContext, Window, point,
-    px,
+    MouseMoveEvent, Pixels, Point, Role, ScrollDelta, TestAppContext, VisualTestContext, Window,
+    point, px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
@@ -711,9 +711,9 @@ fn no_zero_before_the_first_measurement(cx: &mut TestAppContext) {
     // A server that is off uses nothing.
     run.move_to(cx, point(px(0.), px(0.)));
     run.set_state(cx, OAK, RunState::Stopped);
-    assert!(run.shows(cx, "0%"));
+    assert!(!run.has(cx, "0%"));
     run.click(cx, "메모리");
-    assert!(run.shows(cx, "0 / 8 GB"));
+    assert!(!run.has(cx, "0 / 8 GB"));
 }
 
 #[gpui_kit::test]
@@ -849,7 +849,7 @@ fn the_keyboard_reaches_every_part_of_the_overview(cx: &mut TestAppContext) {
     for name in [
         "주소 복사",
         "CPU",
-        "CPU 최근 1시간, 지금 0%, 최고 92%",
+        "CPU 최근 1시간, 지금 꺼짐, 최고 92%",
         "콘솔",
     ] {
         run.tab_to(cx, name);
@@ -1331,4 +1331,98 @@ fn an_address_from_before_the_window_closed_cannot_be_copied(cx: &mut TestAppCon
     run.backend.release_list();
     cx.run_until_parked();
     assert_eq!(run.copied(cx), "10.0.0.2:1");
+}
+
+// What the check of the screens found
+
+/// The names of the lines that are seen whole in the console.
+fn seen_in_console(run: &Run, cx: &mut TestAppContext) -> Vec<String> {
+    run.step(cx, |window, _| {
+        let console = window.find("console").bounds();
+        window
+            .find_all_by_role(Role::Label)
+            .iter()
+            .filter(|line| {
+                let at = line.bounds();
+                at.left() >= console.left()
+                    && at.right() <= console.right()
+                    && at.top() >= console.top()
+                    && at.bottom() <= console.bottom()
+            })
+            .filter_map(|line| line.label().map(str::to_string))
+            .collect()
+    })
+}
+
+fn resize(run: &Run, cx: &mut TestAppContext, width: f32, height: f32) {
+    let window = run.open(cx);
+    cx.simulate_window_resize(window, size(px(width), px(height)));
+    cx.run_until_parked();
+}
+
+fn has_curve(run: &Run, cx: &mut TestAppContext) -> bool {
+    run.step(cx, |window, _| window.try_find("usage-oak").is_some())
+}
+
+#[gpui_kit::test]
+fn a_crash_in_a_low_window_leaves_the_console_its_room(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::crashed_mockup());
+    resize(&run, cx, 940., 600.);
+    assert!(run.shows(cx, "서버가 갑자기 꺼졌습니다"));
+    assert!(!has_curve(&run, cx), "the curve is on the performance page");
+    let seen = seen_in_console(&run, cx);
+    assert!(seen.len() >= 6, "{seen:?}");
+    assert!(
+        seen.iter().any(|line| line.contains("OutOfMemoryError")),
+        "{seen:?}"
+    );
+
+    // With height for both, or with no notice, the curve is there.
+    resize(&run, cx, 1100., 720.);
+    assert!(has_curve(&run, cx));
+    resize(&run, cx, 940., 680.);
+    assert!(has_curve(&run, cx), "680 is not lower than 680");
+    resize(&run, cx, 940., 600.);
+    run.set_state(cx, OAK, RunState::Stopped);
+    assert!(has_curve(&run, cx));
+}
+
+#[gpui_kit::test]
+fn a_server_that_is_off_is_said_to_be_off(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let readout = |cx: &mut TestAppContext| {
+        run.step(cx, |window, _| {
+            window.find("readout").label().map(str::to_string)
+        })
+    };
+    run.set_state(cx, OAK, RunState::Stopped);
+    assert_eq!(readout(cx).as_deref(), Some("꺼짐"));
+    assert!(run.has(cx, "CPU 최근 1시간, 지금 꺼짐, 최고 92%"));
+    run.click(cx, "메모리");
+    assert_eq!(readout(cx).as_deref(), Some("꺼짐"));
+    run.set_state(cx, OAK, crashed(None));
+    assert_eq!(readout(cx).as_deref(), Some("꺼짐"));
+}
+
+#[gpui_kit::test]
+fn the_demo_of_a_stopped_server_with_settings_ends_its_history(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::stopped_settings_mockup());
+    let overview = run.overview(cx, OAK);
+    assert_eq!(overview.usage, None);
+    assert_eq!(overview.players.online, 0);
+    assert!(overview.history[46..].iter().all(Option::is_none));
+    assert!(overview.history[45].is_some());
+}
+
+#[gpui_kit::test]
+fn the_choice_of_the_curve_has_a_name(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let names = run.step(cx, |window, _| {
+        window
+            .find_all_by_role(Role::RadioGroup)
+            .iter()
+            .filter_map(|group| group.label().map(str::to_string))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(names, ["그래프"]);
 }

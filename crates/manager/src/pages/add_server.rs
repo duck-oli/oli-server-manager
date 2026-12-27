@@ -11,7 +11,7 @@ use std::{cell::RefCell, path::PathBuf, time::Duration, time::SystemTime};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathPromptOptions, Render, ScrollHandle, SharedString,
+    IntoElement, ParentElement as _, PathPromptOptions, Pixels, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
     prelude::FluentBuilder as _,
 };
@@ -24,6 +24,7 @@ use mcsm_ui::{
     fields::InputEvent,
     keyboard_scroll, segmented, select, switch, text_input,
     tokens::{StyledText as _, color, radius, size, text},
+    with_scrollbar,
 };
 
 use super::{
@@ -46,8 +47,13 @@ pub use progress::plain_line;
 pub const TITLE: &str = "서버 추가";
 
 const SPIGOT_TAKES_LONG: &str = "이 PC에서 직접 만들기 때문에 처음에는 오래 걸립니다";
-const UNSURE: &str = "확인해 주세요";
-const MISSING: &str = "찾지 못했습니다. 직접 고르세요";
+// An orange word says which row it is about.
+const KIND_UNSURE: &str = "종류를 확인해 주세요";
+const KIND_MISSING: &str = "종류를 찾지 못했습니다. 직접 고르세요";
+const LOADER_MISSING: &str = "모드 로더를 찾지 못했습니다. 직접 고르세요";
+const GAME_MISSING: &str = "게임 버전을 찾지 못했습니다. 직접 고르세요";
+const LAUNCH_UNSURE: &str = "실행 파일을 확인해 주세요";
+const LAUNCH_MISSING: &str = "실행 파일을 찾지 못했습니다. 직접 고르세요";
 const TRUST: &str =
     "이 폴더에 저장된 설정이며 서버를 켤 때 실행됩니다. 믿을 수 있는 폴더인지 확인하세요";
 const FOLDER_CHANGED: &str = "그 사이에 폴더가 바뀌어 다시 살펴봤습니다. 내용을 확인해 주세요.";
@@ -178,6 +184,8 @@ pub struct AddServerPage {
     /// the last one that was shown.
     output_open: bool,
     output_scroll: ScrollHandle,
+    /// Of the page of a job, which scrolls if it is taller than the window.
+    job_scroll: ScrollHandle,
     output_last: Option<String>,
     scroll: ScrollHandle,
     /// The form of a saved folder, to scroll it by keyboard.
@@ -216,6 +224,7 @@ impl AddServerPage {
             builds_open: false,
             output_open: false,
             output_scroll: ScrollHandle::new(),
+            job_scroll: ScrollHandle::new(),
             output_last: None,
             scroll: ScrollHandle::new(),
             card_focus: cx.focus_handle(),
@@ -280,11 +289,10 @@ impl AddServerPage {
             .collect();
         let selected = kind.and_then(|kind| KINDS.iter().position(|k| *k == kind));
         let to = self.form.clone();
-        let mut control = wide().child(choice_chips("kinds", chips, selected).on_select(
-            move |ix, _, cx| {
-                to.update(cx, |form, cx| form.set_kind(KINDS[ix], cx));
-            },
-        ));
+        let kinds = choice_chips("kinds", chips, selected).name("종류");
+        let mut control = wide().child(kinds.on_select(move |ix, _, cx| {
+            to.update(cx, |form, cx| form.set_kind(KINDS[ix], cx));
+        }));
         if let Some(kind) = kind {
             control = control.child(
                 caption("kind-about", description(kind))
@@ -297,8 +305,8 @@ impl AddServerPage {
         }
         if let Some(existing) = existing {
             let mark = match existing.kind {
-                None => Some(MISSING),
-                Some(_) => existing.kind_unsure().then_some(UNSURE),
+                None => Some(KIND_MISSING),
+                Some(_) => existing.kind_unsure().then_some(KIND_UNSURE),
             };
             control =
                 control.children(mark.map(|mark| warning("kind-mark", mark).flex().justify_end()));
@@ -322,13 +330,12 @@ impl AddServerPage {
             })
             .collect();
         let to = self.form.clone();
-        let mut control = wide().child(choice_chips("loaders", chips, selected).on_select(
-            move |ix, _, cx| {
-                to.update(cx, |form, cx| form.set_loader(LOADERS[ix], cx));
-            },
-        ));
+        let loaders = choice_chips("loaders", chips, selected).name("모드 로더");
+        let mut control = wide().child(loaders.on_select(move |ix, _, cx| {
+            to.update(cx, |form, cx| form.set_loader(LOADERS[ix], cx));
+        }));
         if selected.is_none() {
-            control = control.child(warning("loader-mark", MISSING).flex().justify_end());
+            control = control.child(warning("loader-mark", LOADER_MISSING).flex().justify_end());
         }
         Some(row_of(wide_label("모드 로더"), control))
     }
@@ -385,7 +392,7 @@ impl AddServerPage {
                     )),
             )
             .children(gone)
-            .children(missing.then(|| warning("game-mark", MISSING)))
+            .children(missing.then(|| warning("game-mark", GAME_MISSING)))
             .children(empty.map(|empty| warning("no-versions", empty)));
         row_of(
             label("게임 버전", read.map(|read| ("list-read", read))),
@@ -480,8 +487,8 @@ impl AddServerPage {
             .map(|launch| launch_name(launch).into())
             .collect();
         let mark = match existing.launch {
-            None => Some(MISSING),
-            Some(_) => existing.launch_unsure().then_some(UNSURE),
+            None => Some(LAUNCH_MISSING),
+            Some(_) => existing.launch_unsure().then_some(LAUNCH_UNSURE),
         };
         let (to, picked) = (self.form.clone(), self.form.clone());
         let control = narrow()
@@ -753,6 +760,12 @@ impl AddServerPage {
         let read_only = |name: &'static str, id: &'static str, text_: String| {
             row_of(wide_label(name), wide().items_end().child(value(id, text_)))
         };
+        // What is run is shown as it is, however long, ending at the right like
+        // the others.
+        let as_is = |name: &'static str, id: &'static str, text_: String| {
+            let shown = mono(id, text_).max_w_full().text_right();
+            row_of(wide_label(name), wide().items_end().child(shown))
+        };
         let java = match &config.java {
             JavaChoice::Auto => "자동".to_string(),
             JavaChoice::Vendor(vendor) => vendor_name(*vendor).to_string(),
@@ -760,21 +773,17 @@ impl AddServerPage {
         };
         // The folder can come from someone else, and these are run. They come
         // first, so that they are seen without scrolling.
-        let mut run = wide()
-            .child(caption("saved-launch-name", "실행 파일"))
-            .child(mono("saved-launch", launch_name(&config.launch)));
+        let launch = launch_name(&config.launch);
+        let mut rows = vec![as_is("실행 파일", "saved-launch", launch)];
         if !config.jvm_args.trim().is_empty() {
-            run = run
-                .child(caption("saved-options-name", "Java 옵션"))
-                .child(mono("saved-options", config.jvm_args.clone()));
+            let options = config.jvm_args.clone();
+            rows.push(as_is("Java 옵션", "saved-options", options));
         }
         if let JavaChoice::Custom { path } = &config.java {
-            run = run
-                .child(caption("saved-path-name", "Java 파일"))
-                .child(mono("saved-path", path.display().to_string()));
+            let path = path.display().to_string();
+            rows.push(as_is("Java 파일", "saved-path", path));
         }
-        vec![
-            row_of(wide_label("실행 설정"), run),
+        rows.extend([
             read_only("이름", "saved-name", config.name.clone()),
             read_only(
                 "종류",
@@ -783,7 +792,8 @@ impl AddServerPage {
             ),
             read_only("메모리", "saved-memory", gigabytes(config.memory_mb)),
             read_only("Java", "saved-java", java),
-        ]
+        ]);
+        rows
     }
 
     fn existing_rows(&self, cx: &mut Context<Self>) -> Vec<Div> {
@@ -1012,6 +1022,7 @@ impl AddServerPage {
         } else {
             card.into_any_element()
         };
+        let card = with_scrollbar(card, "add-form-bar", &self.scroll, Pixels::ZERO);
         div()
             .size_full()
             .min_h_0()
@@ -1024,6 +1035,9 @@ impl AddServerPage {
                         &["새로 만들기", "있는 폴더 추가"],
                         usize::from(mode == Mode::Existing),
                     )
+                    .name("추가 방법")
+                    // It stands on the ground of the page.
+                    .on(Surface::Main)
                     .on_select(move |ix, _, cx| {
                         let mode = if ix == 0 { Mode::New } else { Mode::Existing };
                         to.update(cx, |form, cx| form.set_mode(mode, cx));

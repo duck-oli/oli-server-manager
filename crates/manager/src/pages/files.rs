@@ -23,6 +23,7 @@ use mcsm_ui::{
     BtnStyle, IconName, InputState, Surface, ToastId, breadcrumb, button, card, close_toast,
     focus_mark, icon_button, text_input, toast,
     tokens::{color, radius, size},
+    with_scrollbar,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 
@@ -957,6 +958,8 @@ impl FilesPage {
         .track_scroll(&self.scroll);
         // The list shows the focus where no line can.
         let marked = !self.cursor_seen();
+        let nothing = self.nothing();
+        let listed = nothing.is_none();
         let list = div()
             .id("file-list")
             .test_support()
@@ -967,10 +970,37 @@ impl FilesPage {
             .size_full()
             .min_h_0()
             .on_key_down(cx.listener(Self::on_list_key))
-            .map(|this| match self.nothing() {
+            .map(|this| match nothing {
                 Some(nothing) => this.child(nothing),
                 None => this.child(rows),
             });
+        let area = card()
+            .id("file-card")
+            .test_support()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .p(size::FILE_LIST_PAD)
+            .on_drag_move::<ExternalPaths>(|_, window, cx| pointer_is_back(window, cx))
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(color::RAIL))
+            .on_drop(cx.listener(|page, dropped: &ExternalPaths, window, cx| {
+                page.import_here(dropped.paths().to_vec(), window, cx);
+            }))
+            .child(list)
+            // No line shows the focus while none is chosen.
+            .when(marked, |this| {
+                let mark = focus_mark(&self.focus, radius::CARD, window);
+                this.children(mark.map(|mark| mark.id("list-mark").test_support()))
+            });
+        // Without a list there is nothing to scroll, and the handle still knows
+        // of the last one.
+        let area = if listed {
+            with_scrollbar(area, "file-bar", &self.scroll, size::FILE_LIST_PAD)
+                .flex_1()
+                .into_any_element()
+        } else {
+            area.into_any_element()
+        };
         div()
             .size_full()
             .min_h_0()
@@ -978,25 +1008,7 @@ impl FilesPage {
             .flex_col()
             .on_key_down(cx.listener(Self::on_page_key))
             .child(self.list_bar(cx))
-            .child(
-                card()
-                    .id("file-card")
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .p(size::FILE_LIST_PAD)
-                    .on_drag_move::<ExternalPaths>(|_, window, cx| pointer_is_back(window, cx))
-                    .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(color::RAIL))
-                    .on_drop(cx.listener(|page, dropped: &ExternalPaths, window, cx| {
-                        page.import_here(dropped.paths().to_vec(), window, cx);
-                    }))
-                    .child(list)
-                    // No line shows the focus while none is chosen.
-                    .when(marked, |this| {
-                        let mark = focus_mark(&self.focus, radius::CARD, window);
-                        this.children(mark.map(|mark| mark.id("list-mark").test_support()))
-                    }),
-            )
+            .child(area)
             .into_any_element()
     }
 

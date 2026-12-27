@@ -5,8 +5,9 @@ use std::{collections::HashMap, path::PathBuf};
 
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Div, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, component::input::InputEvent, div,
+    IntoElement, ParentElement as _, Pixels, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
+    component::input::InputEvent, div,
 };
 use mcsm_core::{
     files::RelPath,
@@ -16,6 +17,7 @@ use mcsm_core::{
 use mcsm_ui::{
     BtnStyle, IconName, InputState, Surface, button, card, text_input,
     tokens::{StyledText as _, color, size, text},
+    with_scrollbar,
 };
 
 use super::SettingsPage;
@@ -435,14 +437,15 @@ impl SettingsPage {
             window.focus(&self.run.java_focus, cx);
         }
 
-        card()
+        let lines = card()
             .id("run-card")
+            .test_support()
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.run.scroll)
             .px(size::FORM_PAD_X)
             .py(size::FORM_PAD_Y)
-            .children(lines)
-            .into_any_element()
+            .children(lines);
+        with_scrollbar(lines, "run-bar", &self.run.scroll, Pixels::ZERO).into_any_element()
     }
 }
