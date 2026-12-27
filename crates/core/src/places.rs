@@ -568,7 +568,7 @@ fn erase(app: &Path, owned: &Owned) -> Result<()> {
             }
             Err(error) => return Err(error),
         };
-        if holds_server(&app.join("state"), &real, false)? {
+        if holds_server(&app.join("state"), &real)? {
             log_kept();
             return Err(Error::HoldsServer(path.to_path_buf()));
         }
@@ -739,7 +739,7 @@ pub fn change(paths: &Paths, kind: Kind, parent: &Path) -> Result<()> {
     )?;
     for root in &leaves {
         if let Ok(real) = root.verify()
-            && holds_server(&app.join("state"), &real, false)?
+            && holds_server(&app.join("state"), &real)?
         {
             log_kept();
             return Err(Error::HoldsServer(root.path.clone()));
@@ -1307,7 +1307,7 @@ fn check_removal_plan(base: &Paths, folders: &[RemovalTarget]) -> Result<()> {
             .owned
             .as_ref()
             .is_some_and(|owned| owned.verify().is_ok())
-            && holds_server(&base.state, &target.path, false)?
+            && holds_server(&base.state, &target.path)?
         {
             return Err(Error::HoldsServer(target.path.clone()));
         }

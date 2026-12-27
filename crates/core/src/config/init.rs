@@ -297,7 +297,7 @@ impl Lister<'_> {
             // One that was cut off may be damaged.
             .filter(|list| ended && entries_of(list) >= ENOUGH);
         // Waited for here; dropping it only tries once more.
-        if may_remove(&self.paths.state, &scratch.0, false) {
+        if may_remove(&self.paths.state, &scratch.0) {
             let _ = remove_patiently(&scratch.0).await;
         }
         let Some(list) = list else {
@@ -350,7 +350,7 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        if self.1.may_be_left() || !may_remove(&self.2.state, &self.0, false) {
+        if self.1.may_be_left() || !may_remove(&self.2.state, &self.0) {
             return;
         }
         if remove(&self.0).is_ok() {
@@ -400,7 +400,7 @@ pub(crate) fn remove_scratches(paths: &Paths) {
         if ours
             && entry.file_type().is_ok_and(|kind| kind.is_dir())
             && !scratches().contains(&entry.path())
-            && may_remove(&paths.state, &entry.path(), false)
+            && may_remove(&paths.state, &entry.path())
             && remove(&entry.path()).is_err()
         {
             tracing::warn!("cannot remove a folder among the temporary files");

@@ -1044,3 +1044,27 @@ fn a_drive_is_given_a_folder_and_only_a_full_path_will_do() {
         );
     }
 }
+
+#[test]
+fn a_world_without_a_file_of_the_app_keeps_a_recorded_folder() {
+    for level in ["level.dat", "Level.dat_old"] {
+        let home = Home::new();
+        let (first, second) = (home.place("first"), home.place("second"));
+        change(&home.base, Kind::Cache, &first).unwrap();
+        // Put there by hand: nothing of the app is in it.
+        let world = first.join("cache").join("my-world");
+        std::fs::create_dir_all(world.join("region")).unwrap();
+        std::fs::write(world.join(level), "mine").unwrap();
+
+        let downloads = Removal {
+            downloads: true,
+            records: false,
+        };
+        let result = remove(&home.base, downloads);
+        assert!(matches!(result, Err(Error::HoldsServer(_))), "{result:?}");
+        let result = change(&home.base, Kind::Cache, &second);
+        assert!(matches!(result, Err(Error::HoldsServer(_))), "{result:?}");
+        assert_eq!(std::fs::read(world.join(level)).unwrap(), b"mine");
+        assert_eq!(home.paths().chosen(Kind::Cache), Some(first.as_path()));
+    }
+}

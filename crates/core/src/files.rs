@@ -240,7 +240,7 @@ impl Drop for Staging {
         };
         // Without a list, that of nowhere: there is none in the folder.
         let state = self.state.as_deref().unwrap_or(dir.path());
-        if !may_remove(state, dir.path(), false) {
+        if !may_remove(state, dir.path()) {
             let _ = dir.keep();
         }
     }
