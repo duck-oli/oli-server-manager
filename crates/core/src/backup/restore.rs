@@ -22,6 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 
 use super::auto::from_ticks;
 use super::live::POLL;
@@ -236,13 +237,18 @@ pub(crate) fn is_unfinished(state: &Path, id: &str, dir: &Path) -> bool {
     let Some(file) = record_file(state, id) else {
         return false;
     };
-    // Of a folder that is away nothing is asked. The record stays for when it
-    // is back.
-    is_there(dir).unwrap_or(true)
-        && !matches!(
+    match is_there(dir) {
+        // Of a folder that is away nothing is asked. The record stays for when
+        // it is back.
+        Ok(false) => false,
+        Ok(true) => !matches!(
             standing(&file, id, dir),
             Standing::Clear | Standing::Whole(_)
-        )
+        ),
+        // Nothing is done in a folder that cannot be looked at, and whoever tries
+        // is told why. Only a record says that a restore is unfinished in it.
+        Err(_) => !matches!(read_record(&file, id), Ok(None)),
+    }
 }
 
 /// How far putting a backup back into the folder of a server is.
@@ -267,13 +273,14 @@ enum Standing {
 /// folder `root`, which is there.
 fn standing(file: &Path, id: &str, root: &Path) -> Standing {
     let scratch = root.join(RESTORE_DIR);
-    // If that cannot be told it may be there, and nothing is given up.
-    let is_scratch = is_there(&scratch).unwrap_or(true);
-    let is_aside = is_there(&scratch.join(OLD)).unwrap_or(false);
+    // What cannot be looked at may be there: nobody knows then.
+    let Ok((is_scratch, is_aside, mark)) = look(&scratch) else {
+        return Standing::Unknown;
+    };
     match read_record(file, id) {
         Ok(None) if !is_scratch => Standing::Clear,
         Ok(None) if !is_aside => Standing::Whole(None),
-        Ok(Some(record)) if agrees(&scratch, &record) => match record.done {
+        Ok(Some(record)) if mark.as_ref() == Some(&record.id) => match record.done {
             true => Standing::Whole(Some(record)),
             false => Standing::Open(record),
         },
@@ -284,9 +291,20 @@ fn standing(file: &Path, id: &str, root: &Path) -> Standing {
     }
 }
 
-/// Whether `.mcsm-restore` says that it is of the restore that `record` is of.
-fn agrees(scratch: &Path, record: &Record) -> bool {
-    mark_in(scratch).is_ok_and(|mark| mark.as_ref() == Some(&record.id))
+/// Whether something is at `scratch`, whether something is put aside in it, and
+/// which restore it says it is of. Only "not found" says that something is
+/// absent: any other failure is one.
+fn look(scratch: &Path) -> Result<(bool, bool, Option<String>)> {
+    let found = match std::fs::symlink_metadata(scratch) {
+        Ok(found) => found,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok((false, false, None)),
+        Err(error) => return Err(failed(scratch, error)),
+    };
+    // In a file of that name there is nothing.
+    if found.file_attributes() & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Ok((true, false, None));
+    }
+    Ok((true, is_there(&scratch.join(OLD))?, mark_in(scratch)?))
 }
 
 /// The id of the restore that `.mcsm-restore` says it is of. `None` if nothing
@@ -319,7 +337,7 @@ fn hold_scratch(scratch: &Path, record: &Record) -> Result<Vec<File>> {
             held.push(hold(&folder)?);
         }
     }
-    if !agrees(scratch, record) {
+    if mark_in(scratch)?.as_ref() != Some(&record.id) {
         return Err(Error::Changed {
             name: RESTORE_DIR.to_string(),
         });
@@ -1374,8 +1392,8 @@ fn take_back(root: &Path, record: &Record, limit: Duration, id: &str) -> Result<
 }
 
 /// Notes that the folder is whole, removes what is left in it and then the record.
-/// `Ok` also if something of `.mcsm-restore` could not be removed yet: the record
-/// stays then, so that it goes at the next start of the app.
+/// `Ok` also if something of `.mcsm-restore` could not be removed or looked at
+/// yet: the record stays then, so that it goes at the next start of the app.
 fn finish(root: &Path, file: &Path, mut record: Record, limit: Duration) -> Result<()> {
     if !record.done {
         settle(root)?;
@@ -1431,10 +1449,16 @@ fn remove(path: &Path) -> Result<()> {
 /// record never. Tells whether anything was removed.
 fn clear(root: &Path, of: Option<&Record>, limit: Duration) -> Result<bool> {
     let scratch = root.join(RESTORE_DIR);
-    let Ok(held) = hold(&scratch) else {
-        return Ok(false);
-    };
-    let mark = mark_in(&scratch).ok().flatten();
+    // Only what is not there, or no folder of the app's, has nothing to remove.
+    // Any other failure leaves all as it is, and the record with it.
+    match std::fs::symlink_metadata(&scratch) {
+        Ok(found) if found.is_dir() && !is_link(&found) => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(failed(&scratch, error)),
+    }
+    let held = hold(&scratch)?;
+    let mark = mark_in(&scratch)?;
     let parts: &[&str] = match (of, &mark) {
         // The mark last: until then it says whose the rest is.
         (Some(record), Some(mark)) if *mark == record.id => &[OLD, NEW, SETTLED, MARK],
@@ -1527,5 +1551,37 @@ mod tests {
         let refused = write_record(&file, &record("world", MAX_RECORD as usize / 4));
         assert!(matches!(refused, Err(Error::Io { .. })));
         assert_eq!(first(&file).as_deref(), Some("world"));
+    }
+
+    #[test]
+    fn what_cannot_be_looked_at_is_not_taken_for_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.json");
+        // No folder has such a name: Windows says that, and not that nothing is
+        // there.
+        let unseen = dir.path().join("no|such");
+        let absent = dir.path().join("none");
+        assert!(matches!(standing(&file, "a", &unseen), Standing::Unknown));
+        assert!(matches!(standing(&file, "a", &absent), Standing::Clear));
+
+        let record = Record {
+            schema: SCHEMA,
+            id: Uuid::new_v4().to_string(),
+            done: true,
+            units: Vec::new(),
+            files: Vec::new(),
+        };
+        write_record(&file, &record).unwrap();
+        assert!(matches!(standing(&file, "a", &unseen), Standing::Unknown));
+        assert!(matches!(
+            standing(&file, "a", &absent),
+            Standing::Whole(Some(_))
+        ));
+        // Nor is it taken for cleared: the record stays for it.
+        assert!(clear(&unseen, Some(&record), Duration::ZERO).is_err());
+        assert!(matches!(
+            clear(&absent, Some(&record), Duration::ZERO),
+            Ok(false)
+        ));
     }
 }

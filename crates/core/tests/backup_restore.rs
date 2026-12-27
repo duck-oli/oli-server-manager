@@ -37,6 +37,8 @@ use restore::{PATIENCE, Place, Snapshot, all_in, differences, noise, write};
 const WHILE: Duration = Duration::from_millis(400);
 /// What the app makes in the folder of a server while it puts a backup back.
 const SCRATCH: &str = ".mcsm-restore";
+/// `FILE_FLAG_BACKUP_SEMANTICS`: opens a folder.
+const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
 type Hook = Box<dyn FnMut(Step) + Send>;
 
@@ -973,6 +975,32 @@ async fn broken_off(world: &World, level: &str) -> (PathBuf, BackupInfo, Snapsho
     let mark = fs::read_to_string(dir.join(SCRATCH).join("id")).unwrap();
     assert_eq!(record["id"], mark.as_str());
     (dir, backup, before)
+}
+
+#[tokio::test]
+async fn a_folder_that_cannot_be_opened_keeps_its_record() {
+    let world = World::new();
+    let (dir, _, _) = broken_off(&world, "world").await;
+    // The exchange is noted as done, and another program has the folder open.
+    let file = world.place.record("a");
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    record["done"] = true.into();
+    fs::write(&file, record.to_string()).unwrap();
+    let mut theirs = OpenOptions::new();
+    let theirs = theirs.read(true).share_mode(0).custom_flags(BACKUP_SEMANTICS);
+    let theirs = theirs.open(dir.join(SCRATCH)).unwrap();
+
+    // What was put aside is still there, and so the record stays that it is of.
+    let backups = world.backups();
+    backups.recover();
+    assert!(dir.join(SCRATCH).join("old/world/level.dat").exists());
+    assert!(file.exists(), "the record is forgotten");
+
+    // Once it is let go, the next try finds all as it was and clears it.
+    drop(theirs);
+    assert!(backups.recover().is_empty());
+    assert!(!dir.join(SCRATCH).exists());
+    assert!(!file.exists());
 }
 
 /// Fails unless `recover` tells that the server `a` cannot be made whole.
