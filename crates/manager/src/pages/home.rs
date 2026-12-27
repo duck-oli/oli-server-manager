@@ -197,10 +197,10 @@ impl RowData {
 
         let running = matches!(state, Some(RunState::Running { .. }));
         let players = running
-            .then(|| &view.overview.players)
+            .then_some(&view.overview.players)
             .and_then(|p| (p.max > 0).then(|| format!("{} / {}", p.online, p.max)));
         let memory = running
-            .then(|| view.overview.usage)
+            .then_some(view.overview.usage)
             .flatten()
             .map(|usage| format!("{:.1} GB", usage.memory_mb as f32 / 1024.));
 
