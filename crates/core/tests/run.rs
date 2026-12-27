@@ -391,6 +391,16 @@ async fn file(path: &Path) {
     }
 }
 
+/// Waits until something listens at this port of 127.0.0.1.
+async fn listens(port: u16) {
+    let start = Instant::now();
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    while TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_err() {
+        assert!(start.elapsed() < PATIENCE, "it does not listen");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// Whether the fake server of this world still runs.
 fn is_running(world: &World) -> bool {
     let open = std::fs::OpenOptions::new()
@@ -552,8 +562,19 @@ async fn start_reaches_running() {
 async fn an_answering_port_means_running() {
     let world = World::new().await;
     let port = free_port();
-    world.add_with("a", &format!("--silent --port {port}"), port);
-    world.run("a").await;
+    let args = format!("--silent --port {port} --answer-when loaded");
+    let dir = world.add_with("a", &args, port);
+    world.start("a").await.unwrap();
+    // A real server listens before it loads its world, and answers only after that.
+    listens(port).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let state = world.now("a");
+    assert!(matches!(state, RunState::Starting { .. }), "{state:?}");
+
+    std::fs::write(dir.join("loaded"), "").unwrap();
+    world
+        .until("a", |state| matches!(state, RunState::Running { .. }))
+        .await;
     let (lines, _) = world.supervisor.console("a");
     assert!(!texts(&lines).iter().any(|text| text.contains("Done")));
 }
@@ -580,12 +601,7 @@ async fn another_address_of_the_server_does_not_mean_running() {
     let settings = format!("server-ip=127.0.0.2\nserver-port={port}\n");
     std::fs::write(dir.join("server.properties"), settings).unwrap();
     world.start("a").await.unwrap();
-    let start = Instant::now();
-    let listens = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    while TcpStream::connect_timeout(&listens, Duration::from_millis(100)).is_err() {
-        assert!(start.elapsed() < PATIENCE, "it does not listen");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    listens(port).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let state = world.now("a");
     assert!(matches!(state, RunState::Starting { .. }), "{state:?}");

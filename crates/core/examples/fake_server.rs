@@ -7,6 +7,7 @@
 //! - `--ready-after <ms>` waits before it is ready.
 //! - `--ready-when <file>` waits for a file in the current folder before that.
 //! - `--port <n>` listens on `127.0.0.1` once it is ready.
+//! - `--answer-when <file>` answers there who is on it, once there is this file.
 //! - `--silent` does not print that it is ready.
 //! - `--exit-before-ready` ends with code 0 instead of getting ready.
 //! - `--crash <code>` leaves a crash report once it is ready, and ends.
@@ -88,12 +89,16 @@ fn main() {
     if let Some(file) = value("--ready-when") {
         wait_for(&file);
     }
-    let _listener = number("--port").map(|port| {
+    let listener = number("--port").map(|port| {
         TcpListener::bind(("127.0.0.1", port as u16)).unwrap_or_else(|_| {
             info("**** FAILED TO BIND TO PORT!");
             end(1)
         })
     });
+    if let (Some(listener), Some(file)) = (&listener, value("--answer-when")) {
+        let listener = listener.try_clone().unwrap();
+        std::thread::spawn(move || answer(&listener, &file));
+    }
     if !has("--silent") {
         info("Done (0.123s)! For help, type \"help\"");
     }
@@ -188,6 +193,20 @@ fn left_behind() -> ! {
     std::fs::write("spoke.tmp", format!("{out} {err} {typed}")).unwrap();
     std::fs::rename("spoke.tmp", "spoke").unwrap();
     exit(0)
+}
+
+/// Before there is the file it lets go of whoever asks, as a real server does that
+/// still loads its world.
+fn answer(listener: &TcpListener, file: &str) {
+    for mut stream in listener.incoming().flatten() {
+        if Path::new(file).exists() {
+            let json = br#"{"players":{"max":20,"online":0}}"#;
+            let head = [json.len() as u8 + 2, 0, json.len() as u8];
+            let _ = stream.write_all(&[&head, &json[..]].concat());
+            // Until it has read that and goes.
+            let _ = stream.take(1000).read_to_end(&mut Vec::new());
+        }
+    }
 }
 
 fn close_input() -> ! {

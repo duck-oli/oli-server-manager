@@ -26,7 +26,7 @@ use super::commands::{Commands, Refused, StopCommand};
 use super::console::Console;
 use super::counter::Counter;
 use super::log::{LogEvent, event_of};
-use super::meter::{Meter, look_after};
+use super::meter::{Meter, look_after, serves_players};
 use super::preflight::AtStart;
 use super::process::{Process, Record, Records, time, warn};
 use super::{FreeDisk, Options, RunSnapshot, RunState, Step};
@@ -40,6 +40,8 @@ use crate::{Error, Result};
 const MAX_LINE: usize = 16 * 1024;
 /// How often the port of a server that is starting is looked at.
 const PORT_POLL: Duration = Duration::from_millis(500);
+/// How often one that listens there by now is asked whether it is ready.
+const ANSWER_POLL: Duration = Duration::from_secs(2);
 /// How often a process that could not be recorded is tried again.
 const RECORD_POLL: Duration = Duration::from_secs(1);
 /// How long a command is waited for. It is written at once unless the server does
@@ -414,9 +416,13 @@ impl Slot {
     /// Does what depends on time until the process has ended: looks at the port
     /// while the server is starting, says when stopping takes too long, and records
     /// the process if that did not work at first.
+    ///
+    /// A server listens before it loads or makes its world, which can take minutes.
+    /// Only once that is done does it answer, and can someone join.
     fn keep_time(&self, process: &Arc<Process>, address: Option<SocketAddr>) {
         let mut next_look = Instant::now();
         let mut next_write = Instant::now() + RECORD_POLL;
+        let mut runtime = None;
         let mut phase = self.lock();
         while let Phase::Live(live) = &*phase
             && Arc::ptr_eq(&live.process, process)
@@ -445,10 +451,11 @@ impl Slot {
                 (RunState::Starting { .. }, _, Some(address)) => {
                     if now >= next_look {
                         drop(phase);
-                        if process.listens_at(address) {
+                        let listens = process.listens_at(address);
+                        if listens && serves_players(&mut runtime, address) {
                             self.ready(process);
                         }
-                        next_look = Instant::now() + PORT_POLL;
+                        next_look = Instant::now() + if listens { ANSWER_POLL } else { PORT_POLL };
                         phase = self.lock();
                         continue;
                     }

@@ -510,6 +510,11 @@ impl Look {
     }
 }
 
+/// Whether the server at `address` answers those who want to see who is there.
+pub(super) fn serves_players(runtime: &mut Option<Runtime>, address: SocketAddr) -> bool {
+    ask(runtime, reachable(address)).is_some()
+}
+
 /// Asks the server who is there, in this thread.
 fn ask(runtime: &mut Option<Runtime>, address: SocketAddr) -> Option<Players> {
     if runtime.is_none() {
