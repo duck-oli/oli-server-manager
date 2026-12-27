@@ -211,7 +211,7 @@ fn answer(listener: &TcpListener, file: &str) {
             let usual = br#"{"players":{"max":20,"online":0}}"#;
             let json = if own.is_empty() { &usual[..] } else { &own };
             let head = [json.len() as u8 + 2, 0, json.len() as u8];
-            let _ = stream.write_all(&[&head, &json[..]].concat());
+            let _ = stream.write_all(&[&head[..], json].concat());
             // Until it has read that and goes.
             let _ = stream.take(1000).read_to_end(&mut Vec::new());
         }
