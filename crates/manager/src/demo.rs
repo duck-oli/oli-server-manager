@@ -70,6 +70,7 @@ pub enum Call {
     KillOrphan(String),
     Open(String, Place),
     OpenLogs,
+    OpenNotices,
     ProbeJava(PathBuf),
 }
 
@@ -1602,6 +1603,11 @@ impl Backend for DemoBackend {
 
     fn open_logs(&self) -> Fut<std::result::Result<(), OpenError>> {
         self.call(Call::OpenLogs);
+        ready(self.lock().open_error.take().map_or(Ok(()), Err))
+    }
+
+    fn open_notices(&self) -> Fut<std::result::Result<(), OpenError>> {
+        self.call(Call::OpenNotices);
         ready(self.lock().open_error.take().map_or(Ok(()), Err))
     }
 

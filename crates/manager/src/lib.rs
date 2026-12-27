@@ -11,6 +11,7 @@ mod eula;
 mod lan;
 pub mod logfile;
 pub mod messages;
+pub mod notices;
 mod open;
 pub mod pages;
 pub mod session;

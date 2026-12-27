@@ -20,6 +20,7 @@ use std::{
 
 use crate::{
     lan::join_address,
+    notices,
     open::{self, OpenError, Place},
     win,
 };
@@ -236,6 +237,8 @@ pub trait Backend: 'static {
     fn installed_java(&self, vendor: JavaVendor, major: u32) -> Fut<Option<JavaHome>>;
     /// Opens the folder of the app's logs with Explorer.
     fn open_logs(&self) -> Fut<std::result::Result<(), OpenError>>;
+    /// Opens the licenses of what others made and is in the app.
+    fn open_notices(&self) -> Fut<std::result::Result<(), OpenError>>;
     /// The memory of this PC in MB.
     fn memory_total(&self) -> Fut<u32>;
     /// Whether a server can be made in `dir`, which need not be there yet.
@@ -819,6 +822,15 @@ impl Backend for CoreBackend {
             &self.runtime,
             || Err(OpenError::Failed),
             move || open::open(&logs, &Place::Folder(RelPath::root())),
+        )
+    }
+
+    fn open_notices(&self) -> Fut<std::result::Result<(), OpenError>> {
+        let paths = self.ctx.paths.clone();
+        blocking(
+            &self.runtime,
+            || Err(OpenError::Failed),
+            move || notices::show(&paths),
         )
     }
 

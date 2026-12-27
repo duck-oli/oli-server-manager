@@ -1184,6 +1184,19 @@ fn the_folder_of_the_logs_opens(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_licenses_open(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    run.click(cx, "구동기 설정");
+    run.click(cx, "라이선스 보기");
+    assert!(run.calls().contains(&Call::OpenNotices));
+    assert!(!run.shows(cx, "열지 못했습니다"));
+
+    run.backend.fail_next_open(mcsm_manager::OpenError::Failed);
+    run.click(cx, "라이선스 보기");
+    assert!(run.shows(cx, "라이선스 파일을 열지 못했습니다."));
+}
+
+#[gpui_kit::test]
 fn a_long_file_draws_only_what_is_seen(cx: &mut TestAppContext) {
     let backend = stopped_demo();
     let mut file = String::new();

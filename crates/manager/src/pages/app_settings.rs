@@ -24,8 +24,9 @@ use mcsm_ui::{
 
 use crate::{
     app::{AppModel, Page},
-    backend::ParentFolder,
+    backend::{Fut, ParentFolder},
     messages::Notice,
+    open::OpenError,
     shell::line,
 };
 
@@ -191,16 +192,21 @@ impl AppSettingsPage {
         .detach();
     }
 
-    fn open_logs(&mut self, cx: &mut Context<Self>) {
-        let opened = self.model.read(cx).backend().open_logs();
+    /// Says so if `opened` did not work: "기록 폴더를" could not be opened.
+    fn opening(
+        &self,
+        opened: Fut<Result<(), OpenError>>,
+        what: &'static str,
+        cx: &mut Context<Self>,
+    ) {
         let model = self.model.clone();
         cx.spawn(async move |_, cx| {
             if let Err(error) = opened.await {
-                tracing::warn!(?error, "cannot open the folder of the logs");
+                tracing::warn!(?error, "cannot open what is the app's own");
                 cx.update(|cx| {
                     model.update(cx, |model, cx| {
                         let notice = Notice {
-                            what: "기록 폴더를 열지 못했습니다.".into(),
+                            what: format!("{what} 열지 못했습니다."),
                             fix: "잠시 뒤 다시 해보세요.".into(),
                         };
                         model.fail("열지 못했습니다", vec![notice], cx);
@@ -347,7 +353,18 @@ impl Render for AppSettingsPage {
             .child(
                 button("open-logs", "기록 폴더 열기", BtnStyle::Secondary)
                     .icon(IconName::FolderOpen)
-                    .on_click(cx.listener(|page, _, _, cx| page.open_logs(cx))),
+                    .on_click(cx.listener(|page, _, _, cx| {
+                        let opened = page.model.read(cx).backend().open_logs();
+                        page.opening(opened, "기록 폴더를", cx);
+                    })),
+            )
+            .child(
+                button("open-notices", "라이선스 보기", BtnStyle::Secondary)
+                    .icon(IconName::FileText)
+                    .on_click(cx.listener(|page, _, _, cx| {
+                        let opened = page.model.read(cx).backend().open_notices();
+                        page.opening(opened, "라이선스 파일을", cx);
+                    })),
             )
             .child(
                 div()

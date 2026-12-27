@@ -91,6 +91,7 @@ target\release\mcsm-manager.exe --demo
 | 앱 설정과 서버 목록 | `%LOCALAPPDATA%\mc-server-manager\state` |
 | 앱의 기록 | `%LOCALAPPDATA%\mc-server-manager\logs`. 오늘 것은 `app.log`이고 지난 기록은 14개까지 남깁니다 |
 | 받은 Java | `%LOCALAPPDATA%\mc-server-manager\java` |
+| [라이선스 보기]로 연 글 | `%LOCALAPPDATA%\mc-server-manager\THIRD-PARTY-NOTICES.txt` |
 | 버전 목록과 임시 파일 | `%LOCALAPPDATA%\mc-server-manager`의 `cache`, `tmp`, `agent`, `buildtools` |
 
 `%USERPROFILE%`과 `%LOCALAPPDATA%`는 탐색기 주소 칸에 그대로 넣으면 열립니다. Windows 사용자 이름에 한글이나 띄어쓰기가 있으면 Spigot을 만들거나 네트워크를 잴 때 `%ProgramData%\mc-server-manager`도 쓸 수 있습니다.
@@ -130,14 +131,17 @@ target\release\mcsm-manager.exe --demo
 |---|---|---|
 | Pretendard 글꼴 | SIL Open Font License 1.1 | [Pretendard-LICENSE.txt](crates/ui/assets/fonts/Pretendard-LICENSE.txt) |
 | D2Coding 글꼴 | SIL Open Font License 1.1 | [D2Coding-LICENSE.txt](crates/ui/assets/fonts/D2Coding-LICENSE.txt) |
-| Lucide 아이콘. `gpui-kit-assets` 1.1.0에 든 것 | ISC, 일부는 MIT(Feather에서 온 아이콘) | 이 저장소에는 아직 없습니다. `gpui-kit-assets`의 `LICENSE-LUCIDE`에 있습니다 |
+| Lucide 아이콘. `gpui-kit-assets` 1.1.0에 든 것 | ISC, 일부는 MIT(Feather에서 온 아이콘) | [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) |
 | 창 버튼 아이콘 4개 (`crates/ui/assets/icons`) | 이 앱의 것 | |
 | 네트워크를 재는 Java 도구 `net-agent.jar` | 이 앱의 것. 소스는 [crates/core/agent](crates/core/agent). 다른 라이브러리는 들어 있지 않습니다 | |
-| 화면을 그리는 `gpui-kit` 1.1.0 | Apache License 2.0 | 이 저장소에는 아직 없습니다 |
+| 화면을 그리는 `gpui-kit` 1.1.0 | Apache License 2.0 | [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) |
+| 그 밖의 Rust 라이브러리와 Rust 표준 라이브러리 | 저마다 다름 | [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) |
 
-그 밖에 쓰는 Rust 라이브러리와 버전은 `Cargo.lock`에 있습니다. 앱 자체의 라이선스는 아직 정하지 않았습니다.
+`THIRD-PARTY-NOTICES.txt`에는 앱에 들어간 글꼴, 아이콘, 라이브러리의 이름과 라이선스 글이 모두 있습니다. 앱 파일 안에도 들어 있어 앱 파일만 옮겨도 함께 갑니다. 구동기 설정의 [라이선스 보기]를 누르면 열립니다.
 
-앱 파일을 다른 사람에게 줄 때는 라이선스 글도 함께 줘야 합니다. 아직 없는 글을 모으기 전에는 앱 파일만 따로 나눠 주지 마세요.
+라이브러리, 글꼴, 아이콘, Rust 버전을 바꾸면 Python 3으로 `python tools/third_party_notices.py`를 실행해 다시 만듭니다. 인터넷은 쓰지 않습니다. 라이브러리가 바뀌었는데 다시 만들지 않으면 테스트가 실패합니다. 라이선스 파일이 들어 있지 않은 라이브러리에는 그 라이브러리가 적어 둔 라이선스의 표준 글을 넣었습니다.
+
+앱 자체의 라이선스는 아직 정하지 않았습니다.
 
 마인크래프트 서버와 Java, 위의 서버 프로그램은 앱에 들어 있지 않습니다. 각 제공처에서 받고, 각자의 조건을 따릅니다.
 
