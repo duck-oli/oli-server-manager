@@ -479,6 +479,8 @@ fn every_error() -> Vec<Error> {
         Error::CannotPauseSaving(name()),
         Error::NotSaved(name()),
         Error::SavingMayBeOff(name()),
+        Error::NoWorldInBackup,
+        Error::RestoreUnfinished(name()),
     ]
     .into_iter()
     .chain(

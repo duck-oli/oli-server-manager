@@ -21,6 +21,7 @@ use super::keep::{Weighed, over_limit, too_old};
 use super::live::{Follow, Marks, POLL};
 use super::pieces::{self, PieceFile, UNFINISHED, unwritten};
 use super::place::{self, BadPlace, Home, RECORD};
+use super::restore::{self, What};
 use super::world::{self, Worlds, path_of, resolved, walk};
 use super::{Auto, BackupInfo, Cause, EntryKind, Listing, Progress};
 use crate::config::{level_name, load};
@@ -47,6 +48,9 @@ const TRIES: u32 = 5;
 const SHOW: Duration = Duration::from_millis(50);
 /// How long a backup folder is waited for that is just being let go.
 const HOME_LIMIT: Duration = Duration::from_secs(2);
+/// How long it is waited for what something holds while a backup is put back.
+/// Virus scanners do that for a while with what has just appeared.
+const HELD_LIMIT: Duration = Duration::from_secs(5);
 const CHUNK: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +127,8 @@ pub struct Options {
     pub gigabyte: u64,
     pub free_disk: Arc<FreeDisk>,
     pub settle_auto: Arc<SettleAuto>,
+    /// How long a backup that is put back waits for what something else holds.
+    pub held_limit: Duration,
     /// Called at each step, which goes on when this returns.
     pub on_step: Arc<dyn Fn(Step) + Send + Sync>,
 }
@@ -136,6 +142,9 @@ pub enum Step {
     Copied,
     /// All is in the new folder of the backups, and nothing of it is checked yet.
     Moved,
+    /// Something in the folder of a server is about to make room for what a backup
+    /// has in its place.
+    Swapping,
 }
 
 impl Default for Options {
@@ -146,6 +155,7 @@ impl Default for Options {
             gigabyte: GIGABYTE,
             free_disk: Arc::new(metrics::drive_free),
             settle_auto: Arc::new(File::sync_all),
+            held_limit: HELD_LIMIT,
             on_step: Arc::new(|_| {}),
         }
     }
@@ -163,9 +173,9 @@ struct Desk {
 }
 
 pub struct Backups {
-    ctx: CoreCtx,
-    supervisor: Arc<Supervisor>,
-    options: Options,
+    pub(super) ctx: CoreCtx,
+    pub(super) supervisor: Arc<Supervisor>,
+    pub(super) options: Options,
     desks: Mutex<HashMap<String, Arc<Desk>>>,
     /// Held while the world of a server is copied.
     copying: Arc<tokio::sync::Mutex<()>>,
@@ -407,6 +417,42 @@ impl Backups {
             this.change_folder(job, &server, &plan, &to, take_along)
         })
         .await
+    }
+
+    /// Puts a backup back into the folder of the server: its worlds in the place of
+    /// those there are, or all of the folder. An automatic one holds only worlds.
+    ///
+    /// A server that runs is stopped first, and is not started afterwards. What is
+    /// there is backed up before anything is changed: worlds with the automatic
+    /// backups, the whole folder with the whole ones. Whatever goes wrong, the folder
+    /// is then as it was, or else [`Error::RestoreUnfinished`] says that it is not:
+    /// the server is not started then until `recover`, or asking for this again, has
+    /// made it so.
+    ///
+    /// While the server is stopped for this, [`Self::jobs`] shows it as
+    /// [`Stage::Stopping`]: that stop is none to back up after.
+    pub async fn restore(
+        self: &Arc<Self>,
+        id: &str,
+        tab: Tab,
+        backup: &str,
+        what: What,
+    ) -> Result<()> {
+        let (server, backup) = (id.to_string(), backup.to_string());
+        self.run(id, Work::Restore, move |this, job| {
+            restore::restore(this, job, &server, tab, &backup, what)
+        })
+        .await
+    }
+
+    /// Once when the app starts, before anything is done with a server: makes every
+    /// folder what it was in which a backup was being put back when the app ended.
+    /// Returns the servers of which that is so now, and those of which it could not
+    /// be done, which are not started until it is.
+    pub fn recover(&self) -> Vec<(String, Result<()>)> {
+        let recovered = restore::recover(self);
+        self.has_changed();
+        recovered
     }
 
     /// The servers that run and may not be saving their world, because a backup could
@@ -656,7 +702,7 @@ impl Backups {
     }
 
     /// The worlds of a server, of one that runs those it was started with.
-    fn worlds_of(&self, server: &Server) -> Result<Worlds> {
+    pub(super) fn worlds_of(&self, server: &Server) -> Result<Worlds> {
         let level = match self.supervisor.world(&server.config.id) {
             Some(level) => level,
             None => level_name(&load(&server.dir)?).to_string(),
@@ -727,7 +773,7 @@ impl Backups {
 
     /// The backup folder of a server for whoever has its turn. The first time there
     /// is none it is made, and the first time in this run of the app it is tidied.
-    fn home(&self, id: &str) -> Result<Arc<Home>> {
+    pub(super) fn home(&self, id: &str) -> Result<Arc<Home>> {
         let home = match self.ctx.plans.get(id)?.backup.dir {
             Some(dir) => self.open(id, &dir)?,
             None => self.first_home(id)?,
@@ -1476,6 +1522,16 @@ fn again(error: &Error) -> Error {
         Error::UnknownServer(id) => Error::UnknownServer(id.clone()),
         Error::OtherServer(dir) => Error::OtherServer(dir.clone()),
         Error::Busy(id) => Error::Busy(id.clone()),
+        Error::AlreadyRunning(id) => Error::AlreadyRunning(id.clone()),
+        Error::RunsElsewhere(id) => Error::RunsElsewhere(id.clone()),
+        Error::ChangedOnDisk(path) => Error::ChangedOnDisk(path.clone()),
+        Error::PathTooLong(dir) => Error::PathTooLong(dir.clone()),
+        Error::BadValue { key, reason } => Error::BadValue {
+            key: key.clone(),
+            reason,
+        },
+        Error::NoWorldInBackup => Error::NoWorldInBackup,
+        Error::RestoreUnfinished(id) => Error::RestoreUnfinished(id.clone()),
         Error::CommandsWaiting(id) => Error::CommandsWaiting(id.clone()),
         Error::ConsoleClosed(id) => Error::ConsoleClosed(id.clone()),
         Error::CannotPauseSaving(id) => Error::CannotPauseSaving(id.clone()),
