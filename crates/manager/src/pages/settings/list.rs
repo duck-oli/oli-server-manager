@@ -9,14 +9,14 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, actions, div, list,
 };
 use mcsm_ui::{
-    card,
+    BtnStyle, button, card,
     tokens::{StyledText as _, color, size, text},
 };
 
 use super::{
     SettingsPage,
     controls::Control,
-    file::{FileTab, Widget, to_value},
+    file::{FileTab, Widget},
 };
 use crate::shell::line;
 
@@ -49,7 +49,22 @@ pub(super) enum Item {
         path: String,
         key: Vec<String>,
     },
+    /// An entry that is being changed in the text of its file.
+    Elsewhere {
+        path: String,
+        key: Vec<String>,
+    },
     Said(String),
+}
+
+impl Item {
+    /// The entry of a line that has a control.
+    fn entry(&self) -> Option<(&String, &Vec<String>)> {
+        match self {
+            Item::Entry { path, key } | Item::Elsewhere { path, key } => Some((path, key)),
+            Item::Group(_) | Item::Said(_) => None,
+        }
+    }
 }
 
 /// The lines of a file's tab.
@@ -136,9 +151,9 @@ impl FileList {
         let top = self.state.logical_scroll_top();
         let handles: Vec<Option<FocusHandle>> = items
             .iter()
-            .map(|item| match item {
-                Item::Entry { path, key } => Some(self.control(path, key, cx).row.clone()),
-                Item::Group(_) | Item::Said(_) => None,
+            .map(|item| {
+                let (path, key) = item.entry()?;
+                Some(self.control(path, key, cx).row.clone())
             })
             .collect();
         self.state.splice_focusable(0..self.items.len(), handles);
@@ -208,6 +223,7 @@ impl SettingsPage {
                 .child(line(("settings-said", ix), said))
                 .into_any_element(),
             Some(Item::Entry { path, key }) => self.entry(&path, &key, window, cx),
+            Some(Item::Elsewhere { path, key }) => self.elsewhere(&path, &key, cx),
             None => div().into_any_element(),
         }
     }
@@ -227,16 +243,16 @@ impl SettingsPage {
         };
         let typed = tab.text(&row);
         let format = tab.file.format;
-        let converted = tab
-            .edits
-            .contains_key(key)
-            .then(|| to_value(&row, format, &typed));
+        let converted = tab.edits.contains_key(key).then(|| tab.converted(&row));
         let (note, wrong) = match converted {
             Some(Ok((_, note))) => (note, None),
             Some(Err(wrong)) => (None, Some(wrong)),
             None => (None, None),
         };
         let id = row_id(path, key);
+        // A field says itself why its text is wrong; another control cannot.
+        let field = matches!(row.widget, Widget::Number | Widget::Text | Widget::Secret);
+        let below = wrong.clone().filter(|_| !field);
         let control = self.control_of(path, &row, format, &typed, wrong, window, cx);
         let focus = self.list.control(path, key, cx).row.clone();
         div()
@@ -274,7 +290,60 @@ impl SettingsPage {
                             .text(text::CAPTION)
                             .text_color(color::WAIT)
                             .child(line(part(&id, "note"), note))
+                    }))
+                    .children(below.map(|wrong| {
+                        div()
+                            .text(text::CAPTION)
+                            .text_color(color::FAIL)
+                            .child(line(part(&id, "wrong"), wrong))
                     })),
+            )
+            .into_any_element()
+    }
+
+    /// The line of an entry that is being changed in the text of its file: its
+    /// name, and the way there. No value of it is shown.
+    fn elsewhere(&mut self, path: &str, key: &[String], cx: &mut Context<Self>) -> AnyElement {
+        let Some(name) = self.tab(path).and_then(|tab| tab.row(key)) else {
+            return div().into_any_element();
+        };
+        let name = name.name.clone();
+        let id = row_id(path, key);
+        let control = self.list.control(path, key, cx);
+        let (focus, main) = (control.row.clone(), control.main.clone());
+        let to = path.to_string();
+        div()
+            .id(id.clone())
+            .track_focus(&focus)
+            .w_full()
+            .min_h(size::FORM_ROW)
+            .py(size::FORM_ROW_PAD)
+            .flex()
+            .items_center()
+            .gap(size::FORM_ROW_GAP)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text(text::LABEL).child(name.clone()))
+                    .child(div().text(text::CAPTION).text_color(color::DIM).child(line(
+                        part(&id, "elsewhere"),
+                        "원문 보기에서 고치는 중입니다",
+                    ))),
+            )
+            .child(
+                div().flex_none().child(
+                    button(part(&id, "go"), "원문 보기", BtnStyle::Secondary)
+                        .small()
+                        .name(format!("{name} 원문 보기"))
+                        .track_focus(&main)
+                        .on_click(cx.listener(move |page, _, window, cx| {
+                            page.open_tab(Some(to.clone()), window, cx);
+                            if let Some(raw) = page.raws.get(&to) {
+                                raw.editor.update(cx, |editor, cx| editor.focus(window, cx));
+                            }
+                        })),
+                ),
             )
             .into_any_element()
     }
@@ -286,8 +355,12 @@ impl SettingsPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<FocusHandle> {
-        let Some(Item::Entry { path, key }) = self.list.items.get(at).cloned() else {
-            return Vec::new();
+        let (path, key) = match self.list.items.get(at).cloned() {
+            Some(Item::Entry { path, key }) => (path, key),
+            Some(Item::Elsewhere { path, key }) => {
+                return vec![self.list.control(&path, &key, cx).main.clone()];
+            }
+            _ => return Vec::new(),
         };
         let Some((widget, text)) = self.tab(&path).and_then(|tab| {
             let row = tab.row(&key)?;
@@ -315,13 +388,13 @@ impl SettingsPage {
     /// next line is brought into view and takes the focus. Elsewhere the key
     /// does what it always does.
     fn step_field(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let at = (0..self.list.items.len()).find(|&at| match &self.list.items[at] {
-            Item::Entry { path, key } => self
-                .list
-                .controls
-                .get(&(path.clone(), key.clone()))
-                .is_some_and(|control| control.row.contains_focused(window, cx)),
-            Item::Group(_) | Item::Said(_) => false,
+        let at = (0..self.list.items.len()).find(|&at| {
+            self.list.items[at].entry().is_some_and(|(path, key)| {
+                self.list
+                    .controls
+                    .get(&(path.clone(), key.clone()))
+                    .is_some_and(|control| control.row.contains_focused(window, cx))
+            })
         });
         let Some(at) = at else {
             cx.propagate();
@@ -334,7 +407,7 @@ impl SettingsPage {
             Some(stop) => stop > 0,
             None => false,
         };
-        let entry = |at: &usize| matches!(self.list.items[*at], Item::Entry { .. });
+        let entry = |at: &usize| self.list.items[*at].entry().is_some();
         let next = if forward {
             (at + 1..self.list.items.len()).find(entry)
         } else {

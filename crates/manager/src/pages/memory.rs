@@ -113,7 +113,7 @@ pub fn memory_control(
 ) -> Div {
     let half = memory
         .zip(total)
-        .is_some_and(|(memory, total)| memory * 2 > total);
+        .is_some_and(|(memory, total)| memory > total / 2);
     div()
         .w(size::FORM_CONTROL)
         .flex_none()

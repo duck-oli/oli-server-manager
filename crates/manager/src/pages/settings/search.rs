@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 
+use gpui_kit::App;
+
 use super::{
     file::{FileTab, Row},
     list::Item,
@@ -22,20 +24,27 @@ fn holds(row: &Row, query: &str) -> bool {
     .any(|text| text.to_lowercase().contains(query))
 }
 
-/// The lines of a search. A file that is shown as text has its entries there
-/// and not here.
-pub(super) fn items(tabs: &[FileTab], raws: &HashMap<String, Raw>, query: &str) -> Vec<Item> {
+/// The lines of a search, over every file. An entry of a file whose text has
+/// changes is only named: it is changed there.
+pub(super) fn items(
+    tabs: &[FileTab],
+    raws: &HashMap<String, Raw>,
+    query: &str,
+    cx: &App,
+) -> Vec<Item> {
     let mut items = Vec::new();
-    for tab in tabs {
-        if raws.contains_key(&tab.file.path) {
-            continue;
-        }
+    for tab in tabs.iter().filter(|tab| !tab.gone) {
+        let elsewhere = raws.get(&tab.file.path).is_some_and(|raw| raw.dirty(cx));
         let mut found = tab.rows.iter().filter(|row| holds(row, query)).peekable();
         if found.peek().is_some() {
             items.push(Item::Group(tab.label.clone()));
-            items.extend(found.map(|row| Item::Entry {
-                path: tab.file.path.clone(),
-                key: row.key.clone(),
+            items.extend(found.map(|row| {
+                let (path, key) = (tab.file.path.clone(), row.key.clone());
+                if elsewhere {
+                    Item::Elsewhere { path, key }
+                } else {
+                    Item::Entry { path, key }
+                }
             }));
         }
     }

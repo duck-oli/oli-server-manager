@@ -5,7 +5,7 @@
 //! stays in the page until [저장] or [되돌리기], also while the files are read
 //! again; the shell asks the page before any of it would be lost.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyDownEvent,
@@ -22,11 +22,13 @@ use mcsm_ui::{IconName, InputState, Surface, TabItem, tabs, text_input, tokens::
 use crate::{
     app::{AppModel, Page},
     messages::{Notice, explain, kind_of},
+    pages::Left,
 };
 
 mod bars;
 mod controls;
 mod file;
+mod gone;
 mod java;
 mod list;
 mod raw;
@@ -57,8 +59,12 @@ pub struct SettingsPage {
     tabs: Vec<FileTab>,
     /// The file of the open tab; `None` for the tab of the start.
     open: Option<String>,
-    /// Number of the latest read of the files.
+    /// Number of the latest read of the files, and whether it is under way.
     reading: u64,
+    reading_now: bool,
+    /// Counts the servers the page turned to: what was asked during an earlier
+    /// stay does not touch what is typed in this one.
+    visit: u64,
     search: Entity<InputState>,
     list: list::FileList,
     run: run::RunTab,
@@ -69,7 +75,10 @@ pub struct SettingsPage {
     /// What a new read of a file meant for the user's changes.
     notes: Vec<String>,
     failures: Vec<String>,
-    saving: bool,
+    /// The servers that are being saved.
+    saves: HashSet<String>,
+    /// What waits for a save to end before it leaves, by the server saved.
+    waiting: Vec<(String, Left)>,
     /// Why the server could not be removed.
     removal: Option<Notice>,
     /// The latest asking for the Java choice that was seen.
@@ -98,6 +107,8 @@ impl SettingsPage {
             tabs: Vec::new(),
             open: None,
             reading: 0,
+            reading_now: false,
+            visit: 0,
             search,
             list: list::FileList::new(),
             run: run::RunTab::new(window, cx),
@@ -105,7 +116,8 @@ impl SettingsPage {
             said: None,
             notes: Vec::new(),
             failures: Vec::new(),
-            saving: false,
+            saves: HashSet::new(),
+            waiting: Vec::new(),
             removal: None,
             run_asked,
             _search_heard: heard,
@@ -165,6 +177,8 @@ impl SettingsPage {
         self.tabs.clear();
         self.open = None;
         self.reading += 1;
+        self.reading_now = false;
+        self.visit += 1;
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
         self.list = list::FileList::new();
@@ -173,7 +187,6 @@ impl SettingsPage {
         self.said = None;
         self.notes.clear();
         self.failures.clear();
-        self.saving = false;
         self.removal = None;
     }
 
@@ -183,6 +196,7 @@ impl SettingsPage {
             return;
         };
         self.reading += 1;
+        self.reading_now = true;
         let asked = self.reading;
         let backend = self.model.read(cx).backend().clone();
         cx.spawn_in(window, async move |page, cx| {
@@ -205,6 +219,7 @@ impl SettingsPage {
             }
             let _ = page.update_in(cx, |page, window, cx| {
                 if page.reading == asked {
+                    page.reading_now = false;
                     page.apply(read, window, cx);
                 }
             });
@@ -223,6 +238,8 @@ impl SettingsPage {
             let mut tab = before
                 .remove(&file.path)
                 .unwrap_or_else(|| FileTab::new(file.clone(), tab_label(&file.path)));
+            // It is among the files.
+            tab.gone = false;
             match document {
                 Ok(document) => {
                     let lost = tab.take(document);
@@ -252,14 +269,13 @@ impl SettingsPage {
             }
             self.tabs.push(tab);
         }
-        // What is left has no file any more.
-        for (path, tab) in &before {
-            let typed = self.raws.get(path).is_some_and(|raw| raw.dirty(cx));
+        // What is left has no file any more. What was typed for it is the
+        // user's to drop.
+        for (path, mut tab) in before {
+            let typed = self.raws.get(&path).is_some_and(|raw| raw.dirty(cx));
             if typed || !tab.edits.is_empty() {
-                self.notes.push(format!(
-                    "'{}' 탭의 파일이 없어져 바꾼 값을 버렸습니다",
-                    tab.label
-                ));
+                tab.gone = true;
+                self.tabs.push(tab);
             }
         }
         self.tabs.sort_by_key(|tab| rank(&tab.file.path));
@@ -320,11 +336,18 @@ impl SettingsPage {
         run || self.tabs.iter().any(|tab| tab.changes().1)
     }
 
-    /// Tells the model whether leaving has to ask.
+    /// Whether the server that is shown is being saved.
+    fn saving(&self) -> bool {
+        self.server
+            .as_ref()
+            .is_some_and(|id| self.saves.contains(id))
+    }
+
+    /// Tells the model whether leaving has to ask, or wait.
     fn tell(&self, cx: &mut Context<Self>) {
         // Only the page in front may speak for the page in front.
         if self.model.read(cx).page() == Page::Settings {
-            let edited = self.count(cx) > 0;
+            let edited = self.count(cx) > 0 || self.saving();
             self.model.update(cx, |model, _| model.set_edited(edited));
         }
     }
@@ -371,8 +394,15 @@ impl SettingsPage {
         self.tabs.iter_mut().find(|tab| tab.file.path == path)
     }
 
-    /// Takes back all that is not saved, in every tab.
+    /// Takes back all that is not saved, in every tab. A tab of a file that is
+    /// gone has nothing else and goes.
     fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs.retain(|tab| !tab.gone);
+        let there = |path: &String| self.tabs.iter().any(|tab| tab.file.path == *path);
+        self.raws.retain(|path, _| there(path));
+        if self.open.as_ref().is_some_and(|path| !there(path)) {
+            self.open = None;
+        }
         for tab in &mut self.tabs {
             tab.edits.clear();
         }
@@ -464,11 +494,13 @@ impl Render for SettingsPage {
         }
         let query = self.query(cx);
         let body = if !query.is_empty() {
-            let items = search::items(&self.tabs, &self.raws, &query);
+            let items = search::items(&self.tabs, &self.raws, &query, cx);
             self.list_view(format!("?{query}"), items, cx)
         } else if let Some(path) = self.open.clone() {
             if self.raws.contains_key(&path) {
                 self.raw_view(&path, cx)
+            } else if self.tab(&path).is_some_and(|tab| tab.gone) {
+                self.gone_view(&path, cx)
             } else {
                 let items = self.tab(&path).map(list::items).unwrap_or_default();
                 self.list_view(path, items, cx)

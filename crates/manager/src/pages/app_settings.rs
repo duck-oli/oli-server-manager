@@ -67,6 +67,11 @@ pub struct AppSettingsPage {
     front: bool,
     /// What was found out about a folder for new servers.
     checked: Option<(PathBuf, ParentFolder)>,
+    /// The folder that is being looked at, so that it is asked about once.
+    checking: Option<PathBuf>,
+    /// Number of the latest folder that was picked: an older one that is still
+    /// being looked at changes nothing any more.
+    picked: u64,
     /// A folder that was picked and cannot be written to.
     refused: bool,
     parts: [FocusHandle; PARTS],
@@ -81,6 +86,8 @@ impl AppSettingsPage {
         let mut page = AppSettingsPage {
             front: false,
             checked: None,
+            checking: None,
+            picked: 0,
             refused: false,
             parts: std::array::from_fn(|_| cx.focus_handle()),
             scroll: ScrollHandle::new(),
@@ -103,8 +110,11 @@ impl AppSettingsPage {
             self.refused = false;
             self.checked = None;
         }
-        let unknown =
-            dir.filter(|dir| front && self.checked.as_ref().is_none_or(|(of, _)| of != dir));
+        let unknown = dir.filter(|dir| {
+            front
+                && self.checked.as_ref().is_none_or(|(of, _)| of != dir)
+                && self.checking.as_ref() != Some(dir)
+        });
         if let Some(dir) = unknown {
             self.check(dir, window, cx);
         }
@@ -113,11 +123,16 @@ impl AppSettingsPage {
 
     fn check(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let is = self.model.read(cx).backend().check_parent(dir.clone());
+        self.checking = Some(dir.clone());
         cx.spawn_in(window, async move |page, cx| {
             let is = is.await;
             let _ = page.update(cx, |page, cx| {
-                page.checked = Some((dir, is));
-                cx.notify();
+                // Another folder can have been asked about meanwhile.
+                if page.checking.as_ref() == Some(&dir) {
+                    page.checking = None;
+                    page.checked = Some((dir, is));
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -145,10 +160,21 @@ impl AppSettingsPage {
             let Some(dir) = paths.into_iter().next() else {
                 return;
             };
+            let Ok(asked) = page.update(cx, |page, _| {
+                page.picked += 1;
+                page.picked
+            }) else {
+                return;
+            };
             let is = backend.check_parent(dir.clone()).await;
             let _ = page.update(cx, |page, cx| {
+                // The last choice wins, whichever is looked at first.
+                if page.picked != asked {
+                    return;
+                }
                 page.refused = !is.writable;
                 if is.writable {
+                    page.checking = None;
                     page.checked = Some((dir.clone(), is));
                     page.change(move |settings| settings.servers_dir = dir, cx);
                 }

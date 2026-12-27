@@ -20,6 +20,7 @@ use mcsm_ui::{
 
 use super::SettingsPage;
 use crate::{
+    backend::ServerChanges,
     open::Place,
     pages::memory::{MemoryField, memory_control},
     shell::line,
@@ -72,6 +73,9 @@ pub(super) struct RunTab {
     pub(super) installed: HashMap<(JavaVendor, u32), bool>,
     /// The file the user picked, and its version.
     pub(super) picked: Option<(PathBuf, u32)>,
+    /// Counts the choices of the Java: a file that is still being asked for its
+    /// version is not taken after a newer one.
+    pub(super) asked: u64,
     pub(super) java_wrong: Option<String>,
     rows: [FocusHandle; ROWS],
     pub(super) java_focus: FocusHandle,
@@ -123,6 +127,7 @@ impl RunTab {
             memory_total: None,
             installed: HashMap::new(),
             picked: None,
+            asked: 0,
             java_wrong: None,
             rows: std::array::from_fn(|_| cx.focus_handle()),
             java_focus: cx.focus_handle().tab_index(0).tab_stop(true),
@@ -149,6 +154,7 @@ impl RunTab {
         self.java = None;
         self.options = None;
         self.java_wrong = None;
+        self.asked += 1;
     }
 
     pub(super) fn show_java(&mut self) {
@@ -187,20 +193,37 @@ impl RunTab {
                 .is_some_and(|options| wrong_options(config, options).is_some())
     }
 
-    /// The settings to save, if any of them changed.
-    pub(super) fn changed_config(&mut self, config: ServerConfig) -> Option<ServerConfig> {
+    /// The fields of `config` that are to be saved, if any of them changed.
+    pub(super) fn changes_of(&mut self, config: &ServerConfig) -> Option<ServerChanges> {
         // Spaces at the ends of a name are not kept.
         if let Some(name) = &mut self.name {
             *name = name.trim().to_string();
         }
-        self.prune(&config);
-        (self.count(&config) > 0).then(|| ServerConfig {
-            name: self.name.clone().unwrap_or(config.name.clone()),
-            memory_mb: self.memory.unwrap_or(config.memory_mb),
-            java: self.java.clone().unwrap_or(config.java.clone()),
-            jvm_args: self.options.clone().unwrap_or(config.jvm_args.clone()),
-            ..config
+        self.prune(config);
+        (self.count(config) > 0).then(|| ServerChanges {
+            name: self.name.clone(),
+            java: self.java.clone(),
+            memory_mb: self.memory,
+            jvm_args: self.options.clone(),
         })
+    }
+
+    /// `saved` was written over `before`. A field that was taken back while it
+    /// was being written still shows what was there, which is to be written
+    /// again; one that now holds what was written is pruned with the next look.
+    pub(super) fn written(&mut self, saved: &ServerChanges, before: &ServerConfig) {
+        if saved.name.is_some() {
+            self.name.get_or_insert_with(|| before.name.clone());
+        }
+        if saved.memory_mb.is_some() {
+            self.memory.get_or_insert(before.memory_mb);
+        }
+        if saved.java.is_some() {
+            self.java.get_or_insert_with(|| before.java.clone());
+        }
+        if saved.jvm_args.is_some() {
+            self.options.get_or_insert_with(|| before.jvm_args.clone());
+        }
     }
 }
 

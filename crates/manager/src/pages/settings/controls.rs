@@ -204,6 +204,12 @@ impl SettingsPage {
     fn typed(&mut self, path: &str, key: &[String], typed: String, cx: &mut Context<Self>) {
         if let Some(tab) = self.tab_mut(path) {
             tab.typed(key, typed);
+            // A text of the file that nobody typed in would not show this: the
+            // form is what is looked at from now on.
+            if tab.edits.contains_key(key) && self.raws.get(path).is_some_and(|raw| !raw.dirty(cx))
+            {
+                self.raws.remove(path);
+            }
         }
         self.changed(cx);
     }

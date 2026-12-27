@@ -13,13 +13,55 @@ use mcsm_ui::{
     tokens::{StyledText as _, color, size, text},
 };
 
-use super::SettingsPage;
+use super::{SettingsPage, file::secret_name};
 use crate::{
     messages::{explain, kind_of},
     shell::line,
 };
 
 const BOM: char = '\u{FEFF}';
+
+/// Whether a line of a file sets something that is to be hidden: its key says
+/// so and it has a value. It goes by the lines alone, as any kind of file can
+/// be shown here, also one that cannot be understood.
+fn holds_secret(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        let line = line.strip_prefix("- ").unwrap_or(line);
+        if line.starts_with(['#', '!']) || line.starts_with("//") {
+            return false;
+        }
+        let Some((key, value)) = line.split_once(['=', ':']) else {
+            return false;
+        };
+        secret_name(key) && has_value(value)
+    })
+}
+
+/// Whether what follows a key is a value: not nothing, not an empty text, not
+/// the start of what is under it.
+fn has_value(written: &str) -> bool {
+    let written = written.trim();
+    if let Some(quote) = written
+        .chars()
+        .next()
+        .filter(|first| matches!(first, '"' | '\''))
+    {
+        let inside = &written[1..];
+        return !inside.starts_with(quote);
+    }
+    // A comment can follow.
+    let value = if written.starts_with('#') {
+        ""
+    } else {
+        written.split(" #").next().unwrap_or(written)
+    };
+    let value = value.trim_end().trim_end_matches(',');
+    !matches!(
+        value,
+        "" | "{" | "[" | "{}" | "[]" | "null" | "~" | "|" | ">"
+    )
+}
 
 /// A file's text as an editor takes it: no mark at its start, plain line
 /// breaks.
@@ -99,7 +141,7 @@ impl SettingsPage {
         let Some((id, tab)) = self.server.clone().zip(self.tab(&path)) else {
             return;
         };
-        if self.raws.contains_key(&path) || tab.changes().1 {
+        if self.raws.contains_key(&path) || tab.gone || tab.changes().1 {
             return;
         }
         let file = tab.file.clone();
@@ -221,12 +263,48 @@ impl SettingsPage {
         self.changed(cx);
     }
 
-    /// The text as it is on the disk now, in the place of what was typed.
+    /// The text as it is on the disk now, in the place of what was typed: only
+    /// once it is read, so that a read that fails takes nothing.
     fn read_anew(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.raws.remove(&path);
-        self.failures.clear();
-        self.open_raw(path, true, window, cx);
-        self.changed(cx);
+        let Some((id, tab)) = self.server.clone().zip(self.tab(&path)) else {
+            return;
+        };
+        let file = tab.file.clone();
+        let Some(raw) = self.raws.get(&path) else {
+            return;
+        };
+        let editor = raw.editor.clone();
+        let held = editor.read(cx).value();
+        let read = self.model.read(cx).backend().read_config(&id, &file);
+        cx.spawn_in(window, async move |page, cx| {
+            let read = read.await;
+            let _ = page.update_in(cx, |page, window, cx| {
+                let Some(raw) = page.raws.get_mut(&path).filter(|raw| raw.editor == editor) else {
+                    return;
+                };
+                match read {
+                    // Typed in again meanwhile: that is not asked to go.
+                    Ok(_) if editor.read(cx).value() != held => {}
+                    Ok(document) => {
+                        raw.saved(document.text());
+                        raw.undo(window, cx);
+                        editor.update(cx, |editor, cx| editor.focus(window, cx));
+                        if let Some(tab) = page.tab_mut(&path) {
+                            let lost = tab.take(document);
+                            page.note(lost);
+                        }
+                        page.changed(cx);
+                    }
+                    Err(error) => {
+                        tracing::warn!(kind = kind_of(&error), "cannot read a settings file");
+                        let notice = explain(&error);
+                        page.failures = vec![format!("{} {}", notice.what, notice.fix)];
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Says where the text is wrong and puts the cursor there.
@@ -260,8 +338,9 @@ impl SettingsPage {
         let Some(raw) = self.raws.get(path) else {
             return div().into_any_element();
         };
-        let secret = self.tab(path).is_some_and(|tab| tab.holds_secret());
-        let conflict = raw.conflict.then(|| {
+        let secret = holds_secret(&raw.editor.read(cx).value());
+        let gone = self.tab(path).is_some_and(|tab| tab.gone);
+        let conflict = (raw.conflict && !gone).then(|| {
             let anew = path.to_string();
             let mine = raw.editor.clone();
             card()
@@ -306,6 +385,7 @@ impl SettingsPage {
                     .text_color(color::WAIT)
                     .child(line("raw-secret", "이 파일에는 비밀번호가 들어 있습니다"))
             }))
+            .children(gone.then(|| self.gone_card(path, cx)))
             .children(conflict)
             .child(
                 card()
@@ -334,5 +414,37 @@ impl SettingsPage {
                     .child(wrong)
             }))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::holds_secret;
+
+    #[test]
+    fn a_line_with_a_password_is_seen_in_any_kind_of_file() {
+        for text in [
+            "rcon.password=a",
+            "  secret: a",
+            "  - api-token: 'a'",
+            "\"Token\" : \"a\",",
+            "password = 12 # why",
+            "secret: a#b",
+        ] {
+            assert!(holds_secret(text), "{text}");
+        }
+        for text in [
+            "rcon.password=",
+            "secret: ''",
+            "secret: \"\"  # none",
+            "secret: # none",
+            "token-settings: {",
+            "password: null",
+            "# secret: a",
+            "// token = a",
+            "motd: secret",
+        ] {
+            assert!(!holds_secret(text), "{text}");
+        }
     }
 }

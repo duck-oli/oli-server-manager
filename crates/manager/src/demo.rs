@@ -31,7 +31,7 @@ use mcsm_core::{
 use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::{
-    backend::{Backend, FilesApi, Fut, NoAddress, ParentFolder, ServerEntry},
+    backend::{Backend, FilesApi, Fut, NoAddress, ParentFolder, ServerChanges, ServerEntry},
     open::{OpenError, Place},
 };
 
@@ -131,6 +131,16 @@ struct Inner {
     probed_java: Option<Option<u32>>,
     installed_java: Vec<(JavaVendor, u32)>,
     folder_checks: HashMap<PathBuf, ParentFolder>,
+    /// Holds the answers to saves of settings files back.
+    held_config: Option<watch::Sender<bool>>,
+    /// The same for reads of them, which answer what the file held when asked.
+    held_reads: VecDeque<watch::Sender<bool>>,
+    held_probes: Option<watch::Sender<bool>>,
+    held_trash: Option<watch::Sender<bool>>,
+    /// Holds the checks of one folder back.
+    held_checks: HashMap<PathBuf, watch::Sender<bool>>,
+    /// The folders that were checked, in the order they were asked.
+    checked_folders: Vec<PathBuf>,
 }
 
 pub struct DemoBackend {
@@ -358,6 +368,67 @@ impl DemoBackend {
         if let Some(held) = &self.lock().held_saves {
             held.send_replace(false);
         }
+    }
+
+    /// Makes saves of settings files answer only after
+    /// [`DemoBackend::release_config_saves`].
+    pub fn hold_config_saves(&self) {
+        self.lock().held_config = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_config_saves(&self) {
+        if let Some(held) = self.lock().held_config.take() {
+            held.send_replace(false);
+        }
+    }
+
+    /// Reads of settings files asked from now on answer only after their
+    /// [`DemoBackend::release_config_reads`].
+    pub fn hold_config_reads(&self) {
+        self.lock().held_reads.push_back(watch::Sender::new(true));
+    }
+
+    /// Lets the reads of the oldest [`DemoBackend::hold_config_reads`] answer.
+    pub fn release_config_reads(&self) {
+        if let Some(held) = self.lock().held_reads.pop_front() {
+            held.send_replace(false);
+        }
+    }
+
+    pub fn hold_probes(&self) {
+        self.lock().held_probes = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_probes(&self) {
+        if let Some(held) = self.lock().held_probes.take() {
+            held.send_replace(false);
+        }
+    }
+
+    pub fn hold_trash(&self) {
+        self.lock().held_trash = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_trash(&self) {
+        if let Some(held) = self.lock().held_trash.take() {
+            held.send_replace(false);
+        }
+    }
+
+    /// Makes checks of the folder `dir` wait for [`DemoBackend::release_check`].
+    pub fn hold_check(&self, dir: impl Into<PathBuf>) {
+        let held = watch::Sender::new(true);
+        self.lock().held_checks.insert(dir.into(), held);
+    }
+
+    pub fn release_check(&self, dir: impl Into<PathBuf>) {
+        if let Some(held) = self.lock().held_checks.remove(&dir.into()) {
+            held.send_replace(false);
+        }
+    }
+
+    pub fn checked_folders(&self) -> Vec<PathBuf> {
+        self.lock().checked_folders.clone()
     }
 
     pub fn fail_next_kill(&self, error: Error) {
@@ -767,21 +838,25 @@ impl Backend for DemoBackend {
 
     fn save_settings(&self, settings: AppSettings) -> Fut<Result<()>> {
         self.call(Call::SaveSettings(settings.clone()));
-        if let Some(error) = self.lock().settings_error.take() {
-            return ready(Err(error));
-        }
+        let error = self.lock().settings_error.take();
         let held = self
             .lock()
             .held_saves
             .as_ref()
             .map(watch::Sender::subscribe);
         let Some(mut held) = held else {
+            if let Some(error) = error {
+                return ready(Err(error));
+            }
             self.set_settings(settings);
             return ready(Ok(()));
         };
         let kept = self.settings.clone();
         Box::pin(async move {
             let _ = held.wait_for(|held| !*held).await;
+            if let Some(error) = error {
+                return Err(error);
+            }
             *kept.lock().unwrap_or_else(PoisonError::into_inner) = settings;
             Ok(())
         })
@@ -979,7 +1054,9 @@ impl Backend for DemoBackend {
     }
 
     fn read_config(&self, id: &str, file: &ConfigFile) -> Fut<Result<Document>> {
-        ready(self.read_settings(id, file))
+        let read = self.read_settings(id, file);
+        let gate = self.lock().held_reads.back().map(watch::Sender::subscribe);
+        past(gate, read)
     }
 
     fn save_config(
@@ -988,7 +1065,13 @@ impl Backend for DemoBackend {
         file: &ConfigFile,
         changes: Vec<Change>,
     ) -> Fut<Result<Document>> {
-        ready(self.save_settings_file(id, file, changes))
+        let saved = self.save_settings_file(id, file, changes);
+        let gate = self
+            .lock()
+            .held_config
+            .as_ref()
+            .map(watch::Sender::subscribe);
+        past(gate, saved)
     }
 
     fn save_config_raw(
@@ -998,16 +1081,22 @@ impl Backend for DemoBackend {
         original: String,
         edited: String,
     ) -> Fut<Result<Document>> {
-        ready(self.save_settings_text(id, file, &original, &edited))
+        let saved = self.save_settings_text(id, file, &original, &edited);
+        let gate = self
+            .lock()
+            .held_config
+            .as_ref()
+            .map(watch::Sender::subscribe);
+        past(gate, saved)
     }
 
     fn files(&self, id: &str) -> Arc<dyn FilesApi> {
         self.files_of(id)
     }
 
-    fn update(&self, config: ServerConfig) -> Fut<Result<()>> {
-        self.call(Call::Update(config.id.clone()));
-        let found = self.with_server_mut(&config.id.clone(), |server| server.config = config);
+    fn update(&self, id: &str, changes: ServerChanges) -> Fut<Result<()>> {
+        self.call(Call::Update(id.to_string()));
+        let found = self.with_server_mut(id, |server| changes.apply(&mut server.config));
         ready(found.ok_or_else(|| Error::UnknownServer(String::new())))
     }
 
@@ -1023,12 +1112,23 @@ impl Backend for DemoBackend {
             return ready(Err(error));
         }
         self.lock().servers.retain(|server| server.config.id != id);
-        ready(Ok(()))
+        let gate = self
+            .lock()
+            .held_trash
+            .as_ref()
+            .map(watch::Sender::subscribe);
+        past(gate, Ok(()))
     }
 
     fn probe_java(&self, exe: PathBuf) -> Fut<Result<u32>> {
         self.call(Call::ProbeJava(exe));
-        ready(self.probe())
+        let probed = self.probe();
+        let gate = self
+            .lock()
+            .held_probes
+            .as_ref()
+            .map(watch::Sender::subscribe);
+        past(gate, probed)
     }
 
     fn installed_java(&self, vendor: JavaVendor, major: u32) -> Fut<Option<JavaHome>> {
@@ -1044,7 +1144,11 @@ impl Backend for DemoBackend {
             writable: true,
             one_drive: false,
         };
-        ready(self.lock().folder_checks.get(&dir).copied().unwrap_or(fine))
+        let mut inner = self.lock();
+        inner.checked_folders.push(dir.clone());
+        let is = inner.folder_checks.get(&dir).copied().unwrap_or(fine);
+        let gate = inner.held_checks.get(&dir).map(watch::Sender::subscribe);
+        past(gate, is)
     }
 
     fn open_logs(&self) -> Fut<std::result::Result<(), OpenError>> {

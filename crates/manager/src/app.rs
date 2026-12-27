@@ -35,7 +35,7 @@ use tokio::sync::broadcast::{
 };
 
 use crate::{
-    backend::{Backend, NoAddress, ServerEntry},
+    backend::{Backend, NoAddress, ServerChanges, ServerEntry},
     command_line::CommandLine,
     messages::{
         Notice, explain, explain_broken, explain_command, explain_open, explain_start, kind_of,
@@ -159,6 +159,33 @@ impl ServerView {
     }
 }
 
+/// Gives `onto` the fields that differ between `before` and `after`.
+fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
+    // Named one by one, so that a new field is not forgotten here.
+    let AppSettings {
+        servers_dir,
+        java_vendor,
+        close,
+        nav_folded,
+        tray_notice_shown,
+    } = after;
+    if *servers_dir != before.servers_dir {
+        onto.servers_dir.clone_from(servers_dir);
+    }
+    if *java_vendor != before.java_vendor {
+        onto.java_vendor = *java_vendor;
+    }
+    if *close != before.close {
+        onto.close = *close;
+    }
+    if *nav_folded != before.nav_folded {
+        onto.nav_folded = *nav_folded;
+    }
+    if *tray_notice_shown != before.tray_notice_shown {
+        onto.tray_notice_shown = *tray_notice_shown;
+    }
+}
+
 /// Forgets what was read of a process. The history of the hour is of the server
 /// and stays.
 fn forget_run_readings(overview: &mut Overview) {
@@ -278,8 +305,8 @@ pub struct AppModel {
     page: Page,
     /// `None` until they are read.
     settings: Option<AppSettings>,
-    /// The settings as they were last read or written: what a write that fails
-    /// puts back.
+    /// The settings as they were last read or written: what a write is made
+    /// onto, and what one that fails leaves shown.
     written_settings: Option<AppSettings>,
     /// How often the settings of a server's Java were asked for.
     run_settings: u64,
@@ -307,8 +334,9 @@ pub struct AppModel {
     awaited: Vec<u64>,
     /// Whether it was said that the window was only made small.
     said_minimized: bool,
-    /// How many saves of the settings are not done.
-    unsaved: usize,
+    /// The changes of the settings that are not written yet, oldest first: how
+    /// they were before and after each.
+    unsaved: VecDeque<(AppSettings, AppSettings)>,
     /// Whether the end of the app is decided.
     quit_asked: bool,
     /// The wait for the last settings, and whether it was given up.
@@ -368,7 +396,7 @@ impl AppModel {
                 session: false,
                 awaited: Vec::new(),
                 said_minimized: false,
-                unsaved: 0,
+                unsaved: VecDeque::new(),
                 quit_asked: false,
                 flush: None,
                 flush_over: false,
@@ -794,9 +822,10 @@ impl AppModel {
     ) {
         match &mut self.settings {
             Some(settings) => {
+                let before = settings.clone();
                 change(settings);
-                let settings = settings.clone();
-                self.save_settings(settings, cx);
+                let after = settings.clone();
+                self.save_settings(before, after, cx);
                 cx.notify();
             }
             None => self.changes.push(Box::new(change)),
@@ -1074,7 +1103,7 @@ impl AppModel {
     }
 
     fn written(&self) -> bool {
-        self.unsaved == 0 && self.changes.is_empty()
+        self.unsaved.is_empty() && self.changes.is_empty()
     }
 
     /// Ends the app, once that is decided, unless something has come up since
@@ -1153,10 +1182,11 @@ impl AppModel {
     fn apply_settings(&mut self, mut settings: AppSettings, cx: &mut Context<Self>) {
         self.written_settings = Some(settings.clone());
         if !self.changes.is_empty() {
+            let before = settings.clone();
             for change in self.changes.drain(..) {
                 change(&mut settings);
             }
-            self.save_settings(settings.clone(), cx);
+            self.save_settings(before, settings.clone(), cx);
         }
         self.folded = None;
         self.settings = Some(settings);
@@ -1167,28 +1197,40 @@ impl AppModel {
         cx.notify();
     }
 
-    fn save_settings(&mut self, settings: AppSettings, cx: &mut Context<Self>) {
-        let before = self.saving.take();
+    /// Writes what differs between `before` and `after`, onto what was written
+    /// last: a change whose write failed is not carried into the next one.
+    fn save_settings(&mut self, before: AppSettings, after: AppSettings, cx: &mut Context<Self>) {
+        let ahead = self.saving.take();
         let backend = self.backend.clone();
-        self.unsaved += 1;
+        self.unsaved.push_back((before, after));
         self.saving = Some(cx.spawn(async move |this, cx| {
             // One after the other, so that the last one stays.
-            if let Some(before) = before {
-                before.await;
+            if let Some(ahead) = ahead {
+                ahead.await;
             }
+            let Ok(Some(settings)) = this.read_with(cx, |model, _| {
+                let (before, after) = model.unsaved.front()?;
+                let mut settings = model.written_settings.clone()?;
+                carry(&mut settings, before, after);
+                Some(settings)
+            }) else {
+                return;
+            };
             let saved = backend.save_settings(settings.clone()).await;
             let _ = this.update(cx, |model, cx| {
-                model.unsaved -= 1;
+                model.unsaved.pop_front();
                 match saved {
                     Ok(()) => model.written_settings = Some(settings),
                     Err(error) => {
                         tracing::warn!(kind = kind_of(&error), "cannot save the settings");
-                        // A write that follows holds this change as well; else
-                        // the screens show what is kept.
-                        if model.unsaved == 0
-                            && let Some(written) = &model.written_settings
-                        {
-                            model.settings = Some(written.clone());
+                        // What the screens show: what is kept, with the changes
+                        // that are still to be written.
+                        if let Some(written) = &model.written_settings {
+                            let mut shown = written.clone();
+                            for (before, after) in &model.unsaved {
+                                carry(&mut shown, before, after);
+                            }
+                            model.settings = Some(shown);
                         }
                         model.fail("설정을 저장하지 못했습니다", vec![explain(&error)], cx);
                         cx.notify();
@@ -1199,6 +1241,23 @@ impl AppModel {
                 }
             });
         }));
+    }
+
+    /// What was written to the `server.json` of `id`, ahead of the next list.
+    pub(crate) fn wrote_server(
+        &mut self,
+        id: &str,
+        changes: &ServerChanges,
+        cx: &mut Context<Self>,
+    ) {
+        let item = self.servers.iter_mut().find(|item| item.id == id);
+        if let Some(item) = item
+            && let Content::Server(view) = &mut item.content
+        {
+            changes.apply(&mut view.config);
+            item.name.clone_from(&view.config.name);
+            cx.notify();
+        }
     }
 
     /// Reads the list of servers again.

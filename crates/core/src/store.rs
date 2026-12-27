@@ -377,6 +377,38 @@ impl Store {
         })
     }
 
+    /// Changes the `server.json` of a server as the file is now: only the
+    /// fields `change` gives another value are written, so what another one
+    /// wrote meanwhile stays. `change` may be asked more than once.
+    pub fn change(&self, id: &str, change: impl Fn(&mut ServerConfig)) -> Result<()> {
+        let state = self.lock();
+        let index = state.changeable(id)?;
+        let file = state.entries[index].dir.join(SERVER_FILE);
+        edit_server_json(&file, false, |written| {
+            let bad = |source| Error::Json {
+                path: file.clone(),
+                source,
+            };
+            let fields = |config: &ServerConfig| -> Result<Map<String, Value>> {
+                serde_json::to_value(config)
+                    .and_then(serde_json::from_value)
+                    .map_err(bad)
+            };
+            let mut config: ServerConfig =
+                serde_json::from_value(Value::Object(written.clone())).map_err(bad)?;
+            let before = fields(&config)?;
+            change(&mut config);
+            let mut changed = false;
+            for (key, value) in fields(&config)? {
+                if before.get(&key) != Some(&value) {
+                    written.insert(key, value);
+                    changed = true;
+                }
+            }
+            Ok(changed)
+        })
+    }
+
     /// Notes in a server's `server.json` that its settings files are its own by
     /// now. Nothing else of it is changed.
     pub(crate) fn mark_settings_ready(&self, id: &str) -> Result<()> {
@@ -1165,6 +1197,43 @@ mod tests {
             store.update(&config("nobody")),
             Err(Error::UnknownServer(_))
         ));
+    }
+
+    #[test]
+    fn change_writes_only_what_it_changes() {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        let dir = resolved(&tmp).join("a");
+        store.add(&dir, &config("a")).unwrap();
+        // The caller still holds `config("a")`; another one writes the memory.
+        let file = dir.join(SERVER_FILE);
+        let mut newer: Value = read_json(&file).unwrap().unwrap();
+        newer["memory_mb"] = 4096.into();
+        newer["later"] = serde_json::json!({ "port": 24454 });
+        std::fs::write(&file, to_json(&file, &newer).unwrap()).unwrap();
+
+        store
+            .change("a", |config| config.name = "new".to_string())
+            .unwrap();
+
+        let saved: Value = read_json(&file).unwrap().unwrap();
+        newer["name"] = "new".into();
+        assert_eq!(saved, newer);
+        assert!(matches!(
+            store.change("nobody", |_| {}),
+            Err(Error::UnknownServer(_))
+        ));
+    }
+
+    #[test]
+    fn waiting_save_change_keeps_newer_server_fields() {
+        check_waiting_server_save(
+            |store| {
+                store.change("a", |config| config.memory_mb = 8192).unwrap();
+            },
+            "memory_mb",
+            8192.into(),
+        );
     }
 
     fn check_waiting_server_save(change: impl FnOnce(&Store), key: &str, value: Value) {

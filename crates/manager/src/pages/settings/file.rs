@@ -25,6 +25,9 @@ pub enum Widget {
     Complex,
 }
 
+const NOT_ON_OR_OFF: &str = "적은 값이 맞지 않습니다. 켜거나 꺼서 다시 고르세요";
+const NOW_ANOTHER_KIND: &str = "값의 종류가 달라졌습니다. 다시 적어 주세요";
+
 /// One entry of a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
@@ -57,6 +60,16 @@ pub fn on(text: &str) -> bool {
     text.eq_ignore_ascii_case("true")
 }
 
+fn yes_or_no(text: &str) -> Result<bool, String> {
+    if on(text) {
+        Ok(true)
+    } else if text.eq_ignore_ascii_case("false") {
+        Ok(false)
+    } else {
+        Err(NOT_ON_OR_OFF.into())
+    }
+}
+
 /// A list the field can give back as it was: commas and spaces at the ends of
 /// an item would be lost.
 fn writable_list(items: &[String]) -> bool {
@@ -74,7 +87,8 @@ fn items(typed: &str) -> Vec<String> {
         .collect()
 }
 
-fn secret_name(key: &str) -> bool {
+/// Whether an entry of this name holds something that is to be hidden.
+pub fn secret_name(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
     ["password", "secret", "token"]
         .iter()
@@ -227,7 +241,8 @@ pub fn to_value(row: &Row, format: Format, typed: &str) -> Result<(Value, Option
     let toml = format == Format::Toml;
     let value = match &row.value {
         Value::List(_) => Value::List(items(typed)),
-        Value::Bool(_) => Value::Bool(on(typed)),
+        Value::Bool(_) => Value::Bool(yes_or_no(typed)?),
+        Value::Complex => return Err("원문 보기에서 고칠 수 있습니다".into()),
         Value::Int(_) if toml => Value::Int(typed.trim().parse().map_err(|_| "정수를 적으세요")?),
         Value::Float(_) if toml => match scalar(typed.trim()) {
             Some(Value::Int(number)) => Value::Float(format!("{number}.0")),
@@ -264,6 +279,9 @@ fn check_property(row: &Row, typed: &str) -> Result<(), String> {
         // The shape of what was there says what belongs there.
         None => schema::guess_kind(&shown(&row.value)),
     };
+    if kind == FieldKind::Bool {
+        return yes_or_no(typed).map(|_| ());
+    }
     // A choice keeps what the file had, if that is picked again.
     let FieldKind::Int { min, max } = kind else {
         return Ok(());
@@ -291,6 +309,9 @@ pub struct Lost {
     pub changed: Vec<String>,
 }
 
+/// A tab of the page. A save takes a copy of it, with what the file was read
+/// as and what was typed.
+#[derive(Clone)]
 pub struct FileTab {
     pub file: ConfigFile,
     pub label: String,
@@ -301,6 +322,13 @@ pub struct FileTab {
     pub rows: Vec<Row>,
     /// What was typed, by key. Only what differs from the file.
     pub edits: HashMap<Vec<String>, String>,
+    /// The edits that were a text when they were typed: they do not turn into a
+    /// number or into yes or no, whatever the file holds by now.
+    words: HashSet<Vec<String>>,
+    /// The entries the user last set back to what the file holds.
+    back: HashSet<Vec<String>>,
+    /// The file is not there any more. The tab stays for what was typed.
+    pub gone: bool,
 }
 
 impl FileTab {
@@ -312,6 +340,9 @@ impl FileTab {
             unreadable: None,
             rows: Vec::new(),
             edits: HashMap::new(),
+            words: HashSet::new(),
+            back: HashSet::new(),
+            gone: false,
         }
     }
 
@@ -341,6 +372,7 @@ impl FileTab {
         }
         self.document = Some(document);
         self.unreadable = None;
+        self.gone = false;
         lost
     }
 
@@ -358,14 +390,43 @@ impl FileTab {
 
     /// The user's text for an entry. What the file holds is no change.
     pub fn typed(&mut self, key: &[String], text: String) {
-        let Some(row) = self.row(key) else {
+        let Some(row) = self.rows.iter().find(|row| row.key == key) else {
             return;
         };
         if same(row, &text) {
             self.edits.remove(key);
-        } else {
-            self.edits.insert(key.to_vec(), text);
+            self.back.insert(key.to_vec());
+            return;
         }
+        self.back.remove(key);
+        if matches!(
+            to_value(row, self.file.format, &text),
+            Ok((Value::Text(_), _))
+        ) {
+            self.words.insert(key.to_vec());
+        } else {
+            self.words.remove(key);
+        }
+        self.edits.insert(key.to_vec(), text);
+    }
+
+    /// What an entry comes to in the file, with a note when its kind changes,
+    /// or why what was typed cannot be saved.
+    pub fn converted(&self, row: &Row) -> Result<(Value, Option<String>), String> {
+        let (value, note) = to_value(row, self.file.format, &self.text(row))?;
+        let word = self.words.contains(&row.key) && self.edits.contains_key(&row.key);
+        if word && matches!(value, Value::Bool(_) | Value::Int(_) | Value::Float(_)) {
+            return Err(NOW_ANOTHER_KIND.into());
+        }
+        Ok((value, note))
+    }
+
+    /// The name of the first entry whose text cannot be saved.
+    pub fn unfit(&self) -> Option<&str> {
+        self.rows
+            .iter()
+            .find(|row| self.edits.contains_key(&row.key) && self.converted(row).is_err())
+            .map(|row| row.name.as_str())
     }
 
     /// The changes to save, in the order of the rows, and whether one cannot
@@ -375,39 +436,63 @@ impl FileTab {
         let changes = self
             .rows
             .iter()
-            .filter_map(|row| {
-                let typed = self.edits.get(&row.key)?;
-                match to_value(row, self.file.format, typed) {
-                    Ok((value, _)) => Some((row.key.clone(), value)),
-                    Err(_) => {
-                        invalid = true;
-                        None
-                    }
+            .filter(|row| self.edits.contains_key(&row.key))
+            .filter_map(|row| match self.converted(row) {
+                Ok((value, _)) => Some((row.key.clone(), value)),
+                Err(_) => {
+                    invalid = true;
+                    None
                 }
             })
             .collect();
         (changes, invalid)
     }
 
-    /// Forgets the changes that are saved as they are.
-    pub fn saved(&mut self, saved: &[Change]) {
-        let keys: HashSet<&Vec<String>> = saved
-            .iter()
-            .filter(|(key, value)| {
-                let now = self.row(key).zip(self.edits.get(key));
-                now.and_then(|(row, typed)| to_value(row, self.file.format, typed).ok())
-                    .is_some_and(|(now, _)| now == *value)
-            })
-            .map(|(key, _)| key)
-            .collect();
-        self.edits.retain(|key, _| !keys.contains(key));
+    /// Takes over what the file holds after `sent`, what was typed for each
+    /// entry, was written to it. What was typed since stays, also where it is
+    /// what the file held before.
+    pub fn written(&mut self, document: Document, sent: &[(Vec<String>, String)]) -> Lost {
+        let fresh = rows(&document, self.file.format);
+        for (key, typed) in sent {
+            let Some(at) = self.rows.iter().position(|row| row.key == *key) else {
+                continue;
+            };
+            if self.edits.get(key) == Some(typed) {
+                self.edits.remove(key);
+            }
+            // Set back by hand while it was being written: what the field shows
+            // is to be written again.
+            let taken_back = (!self.edits.contains_key(key) && self.back.contains(key))
+                .then(|| &self.rows[at])
+                .filter(|row| !same(row, typed))
+                .map(|row| shown(&row.value));
+            // What is new in this entry is our own doing.
+            if let Some(new) = fresh.iter().find(|new| new.key == *key) {
+                self.rows[at].value = new.value.clone();
+            }
+            if let Some(back) = taken_back {
+                self.typed(key, back);
+            }
+        }
+        self.take(document)
     }
 
-    /// Whether a value of an entry that is to be hidden is in the file.
-    pub fn holds_secret(&self) -> bool {
-        self.rows
+    /// What was typed, as lines of the file, to be taken elsewhere.
+    pub fn typed_text(&self) -> String {
+        let between = match self.file.format {
+            Format::Properties => "=",
+            Format::Toml => " = ",
+            _ => ": ",
+        };
+        let lines: Vec<String> = self
+            .rows
             .iter()
-            .any(|row| row.widget == Widget::Secret && !shown(&row.value).is_empty())
+            .filter_map(|row| {
+                let typed = self.edits.get(&row.key)?;
+                Some(format!("{}{between}{typed}", row.key.join(".")))
+            })
+            .collect();
+        lines.join("\n")
     }
 }
 
@@ -415,7 +500,8 @@ impl FileTab {
 fn same(row: &Row, typed: &str) -> bool {
     let was = shown(&row.value);
     match (&row.value, row.widget) {
-        (_, Widget::Switch) => on(&was) == on(typed),
+        // A word in the place of yes or no is not the same as either.
+        (_, Widget::Switch) => yes_or_no(typed).is_ok_and(|typed| typed == on(&was)),
         (Value::List(was), _) => *was == items(typed),
         _ => was == typed,
     }

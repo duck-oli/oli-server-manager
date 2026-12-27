@@ -34,7 +34,7 @@ use mcsm_core::{
     java::{self, JavaHome, JavaNeed, JavaStore},
     jobs::{JobView, Jobs},
     metrics::Overview,
-    model::{ArclightLoader, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
+    model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
     paths::Paths,
     provider::{Build, GameVersion},
     run::{ConsoleLine, Orphan, RunSnapshot, RunState, StartError, Supervisor},
@@ -52,6 +52,32 @@ pub type Fut<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 const CATALOG_INTERVAL: Duration = Duration::from_secs(3600);
 /// The most a `server-icon.png` may weigh. The game makes them 64×64.
 const MAX_ICON: u64 = 1024 * 1024;
+
+/// The fields of a server's `server.json` that the settings page changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerChanges {
+    pub name: Option<String>,
+    pub java: Option<JavaChoice>,
+    pub memory_mb: Option<u32>,
+    pub jvm_args: Option<String>,
+}
+
+impl ServerChanges {
+    pub fn apply(&self, config: &mut ServerConfig) {
+        if let Some(name) = &self.name {
+            config.name.clone_from(name);
+        }
+        if let Some(java) = &self.java {
+            config.java.clone_from(java);
+        }
+        if let Some(memory) = self.memory_mb {
+            config.memory_mb = memory;
+        }
+        if let Some(options) = &self.jvm_args {
+            config.jvm_args.clone_from(options);
+        }
+    }
+}
 
 /// A listed server as the screens see it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,7 +222,9 @@ pub trait Backend: 'static {
     ) -> Fut<Result<Document>>;
 
     fn files(&self, id: &str) -> Arc<dyn FilesApi>;
-    fn update(&self, config: ServerConfig) -> Fut<Result<()>>;
+    /// Writes the changed fields into the `server.json` of `id`, as it is by
+    /// then.
+    fn update(&self, id: &str, changes: ServerChanges) -> Fut<Result<()>>;
     fn forget(&self, id: &str) -> Fut<Result<()>>;
     fn trash(&self, id: &str) -> Fut<Result<()>>;
     fn probe_java(&self, exe: PathBuf) -> Fut<Result<u32>>;
@@ -729,9 +757,11 @@ impl Backend for CoreBackend {
         files.clone()
     }
 
-    fn update(&self, config: ServerConfig) -> Fut<Result<()>> {
-        let store = self.ctx.store.clone();
-        result(&self.runtime, move || store.update(&config))
+    fn update(&self, id: &str, changes: ServerChanges) -> Fut<Result<()>> {
+        let (store, id) = (self.ctx.store.clone(), id.to_string());
+        result(&self.runtime, move || {
+            store.change(&id, |config| changes.apply(config))
+        })
     }
 
     fn forget(&self, id: &str) -> Fut<Result<()>> {
@@ -1068,7 +1098,7 @@ mod tests {
             game: "26.4.1".into(),
             build: None,
             memory_mb: 1024,
-            java: mcsm_core::model::JavaChoice::Auto,
+            java: JavaChoice::Auto,
             parent_dir: None,
             // Refused before anything is asked of anyone.
             eula_accepted: false,
@@ -1278,7 +1308,7 @@ mod tests {
                     game: "26.4.1".into(),
                     build: None,
                     memory_mb: 1024,
-                    java: mcsm_core::model::JavaChoice::Auto,
+                    java: JavaChoice::Auto,
                     launch: LaunchSpec::Jar {
                         file: "s.jar".into(),
                     },
