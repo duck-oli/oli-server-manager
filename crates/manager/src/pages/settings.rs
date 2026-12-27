@@ -93,8 +93,14 @@ pub struct SettingsPage {
     raws: HashMap<String, raw::Raw>,
     /// What the last save ended with.
     said: Option<&'static str>,
-    /// Readings for the text of a file that a save overtook, by path.
-    after_save: Vec<(String, raw::Asked)>,
+    /// Numbers each reading for the text of a file.
+    asks: u64,
+    /// The number of the newest of them for each file, by path.
+    newest: HashMap<String, u64>,
+    /// Counts the tabs the user chose.
+    picked: u64,
+    /// Why a file was not read as text, by path.
+    unread: Option<(String, String)>,
     /// What a new read of a file meant for the user's changes.
     notes: Vec<String>,
     failures: Vec<String>,
@@ -136,7 +142,10 @@ impl SettingsPage {
             run: run::RunTab::new(window, cx),
             raws: HashMap::new(),
             said: None,
-            after_save: Vec::new(),
+            asks: 0,
+            newest: HashMap::new(),
+            picked: 0,
+            unread: None,
             notes: Vec::new(),
             failures: Vec::new(),
             saves: HashSet::new(),
@@ -177,6 +186,7 @@ impl SettingsPage {
         if asked != self.run_asked {
             self.run_asked = asked;
             self.open = None;
+            self.picked += 1;
             self.search
                 .update(cx, |search, cx| search.set_value("", window, cx));
             self.run.show_java();
@@ -207,7 +217,8 @@ impl SettingsPage {
         self.run.forget();
         self.raws.clear();
         self.said = None;
-        self.after_save.clear();
+        self.newest.clear();
+        self.unread = None;
         self.notes.clear();
         self.failures.clear();
         self.removal = None;
@@ -230,6 +241,13 @@ impl SettingsPage {
             });
         })
         .detach();
+    }
+
+    /// Reads the files again, as a visit does, for what was gone to be found.
+    fn look_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.failures.clear();
+        self.read(window, cx);
+        cx.notify();
     }
 
     /// Puts what was read into the tabs. Those that are there keep what the
@@ -328,16 +346,25 @@ impl SettingsPage {
         run + entries + texts
     }
 
-    /// Those of the changes that have no place to be saved to: of files that
-    /// are gone, and of entries that are.
+    /// Those of the changes that have no place to be saved to.
     fn unsavable(&self, cx: &Context<Self>) -> usize {
         let entries: usize = self.tabs.iter().map(FileTab::unsavable).sum();
+        entries + self.texts_of_gone(cx)
+    }
+
+    /// Those of them whose file or entry is gone, and may be back.
+    fn lost(&self, cx: &Context<Self>) -> usize {
+        let entries: usize = self.tabs.iter().map(FileTab::lost).sum();
+        entries + self.texts_of_gone(cx)
+    }
+
+    fn texts_of_gone(&self, cx: &Context<Self>) -> usize {
         let gone = |path: &str| self.tab(path).is_some_and(|tab| tab.gone);
         let texts = self
             .raws
             .iter()
             .filter(|(path, raw)| gone(path) && raw.dirty(cx));
-        entries + texts.count()
+        texts.count()
     }
 
     /// Whether something the user typed cannot be saved.
@@ -346,7 +373,7 @@ impl SettingsPage {
             .config(cx)
             .is_some_and(|config| self.run.wrong(&config));
         // What is wrong for a file that is gone holds nothing else back.
-        run || self.tabs.iter().any(|tab| !tab.gone && tab.changes().1)
+        run || self.tabs.iter().any(|tab| !tab.gone && tab.wrong())
     }
 
     /// Whether the server that is shown is being saved.
@@ -370,6 +397,7 @@ impl SettingsPage {
         self.said = None;
         // What a save ran into is over once something else is typed.
         self.failures.clear();
+        self.unread = None;
         self.tell(cx);
         cx.notify();
     }
@@ -382,6 +410,7 @@ impl SettingsPage {
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
         self.list.hide_secrets();
+        self.picked += 1;
         self.open = path.clone();
         if let Some(path) = path {
             self.text_only(&path, window, cx);

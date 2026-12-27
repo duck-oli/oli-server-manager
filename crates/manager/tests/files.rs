@@ -25,6 +25,8 @@ use mcsm_manager::{
 };
 use serde_json::Value;
 
+mod common;
+
 const OAK: &str = "oak";
 const EDITOR: &str = "파일 내용";
 const LOCKED_WORLD: &str = "켜져 있을 때는 지울 수 없습니다";
@@ -2069,20 +2071,6 @@ fn a_list_longer_than_its_card_has_a_scroll_bar(cx: &mut TestAppContext) {
     }
     let run = launch(cx, demo);
     run.click(cx, "파일");
-    let painted = run.step(cx, |window, _| {
-        let scale = window.scale_factor();
-        let frame = window.find("file-card").bounds();
-        let thumb = gpui_kit::Background::from(mcsm_ui::tokens::color::RAISED);
-        window.painted_quads().iter().any(|quad| {
-            let at = quad.bounds.map(|part| px(part.0 / scale));
-            quad.background == thumb
-                && at.size.width <= px(10.)
-                && at.size.height >= px(20.)
-                && at.left() >= frame.right() - px(18.)
-                && at.right() <= frame.right()
-                && at.top() >= frame.top()
-                && at.bottom() <= frame.bottom()
-        })
-    });
+    let painted = run.step(cx, |window, _| common::has_thumb(window, "file-card"));
     assert!(painted, "without scrolling");
 }

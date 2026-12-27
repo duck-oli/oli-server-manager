@@ -33,6 +33,8 @@ use mcsm_manager::{
 };
 use mcsm_ui::tokens::{color, size as sizes};
 
+mod common;
+
 const DIALOG_ARMS: Duration = Duration::from_millis(600);
 const EULA_TITLE: &str = "Minecraft EULA에 동의하시겠어요?";
 
@@ -2151,25 +2153,8 @@ fn a_job_gone_before_it_was_seen_leaves_nothing(cx: &mut TestAppContext) {
 
 // What the check of the screens found
 
-/// Whether the thumb of a scroll bar is painted at the right edge of `id`.
-fn has_thumb(window: &mut Window, id: &'static str) -> bool {
-    let scale = window.scale_factor();
-    let frame = window.find(id).bounds();
-    let thumb = gpui_kit::Background::from(color::RAISED);
-    window.painted_quads().iter().any(|quad| {
-        let at = quad.bounds.map(|part| px(part.0 / scale));
-        quad.background == thumb
-            && at.size.width <= px(10.)
-            && at.size.height >= px(20.)
-            && at.left() >= frame.right() - px(18.)
-            && at.right() <= frame.right()
-            && at.top() >= frame.top()
-            && at.bottom() <= frame.bottom()
-    })
-}
-
 fn thumb(run: &Run, cx: &mut TestAppContext, id: &'static str) -> bool {
-    run.step(cx, |window, _| has_thumb(window, id))
+    run.step(cx, |window, _| common::has_thumb(window, id))
 }
 
 fn bounds(run: &Run, cx: &mut TestAppContext, id: &'static str) -> Bounds<Pixels> {

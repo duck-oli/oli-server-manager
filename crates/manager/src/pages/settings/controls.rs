@@ -3,7 +3,7 @@
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, IntoElement,
     ParentElement as _, SharedString, Styled as _, Subscription, Window,
-    component::input::InputEvent, div,
+    component::input::InputEvent, div, prelude::FluentBuilder as _,
 };
 use mcsm_core::config::{Format, schema};
 use mcsm_ui::{
@@ -17,6 +17,7 @@ use super::{
     SettingsPage,
     file::{DISTANCE, Row, Widget, on, shown},
     list::{part, row_id},
+    raw::AFTER_SAVE,
 };
 use crate::shell::line;
 
@@ -188,6 +189,7 @@ impl SettingsPage {
                 .into_any_element(),
             Widget::Complex => {
                 let path = path.to_string();
+                let saving = self.saving();
                 div()
                     .flex()
                     .flex_col()
@@ -203,6 +205,8 @@ impl SettingsPage {
                         button(control_id, "원문 보기", BtnStyle::Secondary)
                             .small()
                             .name(format!("{name} 원문 보기"))
+                            .disabled(saving)
+                            .when(saving, |button| button.reason(AFTER_SAVE))
                             .track_focus(&main)
                             .on_click(cx.listener(move |page, _, window, cx| {
                                 page.open_tab(Some(path.clone()), window, cx);

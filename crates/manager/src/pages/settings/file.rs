@@ -232,6 +232,36 @@ fn kind_name(value: &Value) -> &'static str {
     }
 }
 
+const NOW_WHOLE: &str = "이 항목이 정수로 바뀌었습니다. 정수를 적으세요";
+const TOO_LARGE: &str = "이 항목에는 너무 큰 수입니다. 더 작은 수를 적으세요";
+
+/// The digits of `text` before a point, if nothing but noughts follows one.
+fn unpointed(text: &str) -> Option<&str> {
+    match text.split_once('.') {
+        None => Some(text),
+        Some((number, rest)) => {
+            (!rest.is_empty() && rest.bytes().all(|byte| byte == b'0')).then_some(number)
+        }
+    }
+}
+
+/// Whether `text` says a whole number that a 64-bit float, which a decimal of a
+/// file is, would round.
+fn rounds(text: &str) -> bool {
+    let Some(number) = unpointed(text) else {
+        return false;
+    };
+    let digits = number.strip_prefix(['+', '-']).unwrap_or(number);
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let digits = digits.trim_start_matches('0');
+    !digits.is_empty()
+        && digits
+            .parse::<f64>()
+            .is_ok_and(|held| format!("{held:.0}") != digits)
+}
+
 /// A number or a yes-or-no, if `text` reads as one.
 fn scalar(text: &str) -> Option<Value> {
     if text == "true" || text == "false" {
@@ -251,6 +281,9 @@ pub fn to_value(row: &Row, format: Format, typed: &str) -> Result<(Value, Option
     if format == Format::Properties {
         check_property(row, typed)?;
         return Ok((Value::Text(typed.to_string()), None));
+    }
+    if matches!(row.value, Value::Float(_)) && rounds(typed.trim()) {
+        return Err(TOO_LARGE.into());
     }
     let toml = format == Format::Toml;
     let value = match &row.value {
@@ -337,8 +370,8 @@ pub struct FileTab {
     /// What was typed, by key. Only what differs from the file, but for what
     /// is typed while the file is being saved.
     pub edits: HashMap<Vec<String>, String>,
-    /// The kind the file held when each edit was typed.
-    typed_as: HashMap<Vec<String>, Discriminant<Value>>,
+    /// What the file held when each edit was typed, for its kind.
+    typed_as: HashMap<Vec<String>, Value>,
     /// The entries that were typed for and are not in the file any more, as
     /// they were last read.
     pub missing: Vec<Row>,
@@ -405,6 +438,12 @@ impl FileTab {
 
     /// How many of the changes have no place to be saved to.
     pub fn unsavable(&self) -> usize {
+        let stranded = self.rows.iter().filter(|row| self.stranded(row));
+        self.lost() + if self.gone { 0 } else { stranded.count() }
+    }
+
+    /// Those of them whose file or entry is gone.
+    pub fn lost(&self) -> usize {
         if self.gone {
             self.edits.len()
         } else {
@@ -439,18 +478,45 @@ impl FileTab {
             self.edits.remove(key);
             return;
         }
-        self.typed_as.insert(key.to_vec(), draft_kind(&row.value));
+        self.typed_as.insert(key.to_vec(), row.value.clone());
         self.edits.insert(key.to_vec(), text);
     }
 
     /// What an entry comes to in the file, with a note when its kind changes,
     /// or why what was typed cannot be saved.
     pub fn converted(&self, row: &Row) -> Result<(Value, Option<String>), String> {
+        if self.now_whole(row) {
+            // "5" and "5.0" say the same whole number.
+            let number = unpointed(self.text(row).trim()).and_then(|number| number.parse().ok());
+            return Ok((Value::Int(number.ok_or(NOW_WHOLE)?), None));
+        }
         let (value, note) = to_value(row, self.file.format, &self.text(row))?;
         if self.edits.contains_key(&row.key) && !same_kind(&self.typed_as, row) {
             return Err(NOW_ANOTHER_KIND.into());
         }
         Ok((value, note))
+    }
+
+    /// Whether the draft of this entry was typed for a decimal, and the TOML
+    /// file holds a whole number there now.
+    fn now_whole(&self, row: &Row) -> bool {
+        self.file.format == Format::Toml
+            && matches!(row.value, Value::Int(_))
+            && self.edits.contains_key(&row.key)
+            && matches!(self.typed_as.get(&row.key), Some(Value::Float(_)))
+    }
+
+    /// Such a draft that is no whole number: the file has no place for it.
+    fn stranded(&self, row: &Row) -> bool {
+        self.now_whole(row) && self.converted(row).is_err()
+    }
+
+    /// Whether something typed is wrong, and so holds a save back. What has no
+    /// place to be saved to holds nothing back.
+    pub fn wrong(&self) -> bool {
+        self.rows.iter().any(|row| {
+            self.edits.contains_key(&row.key) && !self.stranded(row) && self.converted(row).is_err()
+        })
     }
 
     /// The name of the first entry whose text cannot be saved.
@@ -527,12 +593,12 @@ impl FileTab {
 
 /// Whether an edit says what the file holds: the same text, of the same kind.
 /// Text "5" is not the number 5.
-fn in_file(typed_as: &HashMap<Vec<String>, Discriminant<Value>>, row: &Row, typed: &str) -> bool {
+fn in_file(typed_as: &HashMap<Vec<String>, Value>, row: &Row, typed: &str) -> bool {
     same(row, typed) && same_kind(typed_as, row)
 }
 
-fn same_kind(typed_as: &HashMap<Vec<String>, Discriminant<Value>>, row: &Row) -> bool {
-    typed_as.get(&row.key) == Some(&draft_kind(&row.value))
+fn same_kind(typed_as: &HashMap<Vec<String>, Value>, row: &Row) -> bool {
+    typed_as.get(&row.key).map(draft_kind) == Some(draft_kind(&row.value))
 }
 
 /// The kind of a value as a draft goes by it: a server that writes `1` again as
@@ -642,6 +708,35 @@ mod tests {
             to_value(f, Format::Toml, "2").unwrap(),
             (Value::Float("2.0".into()), None)
         );
+    }
+
+    #[test]
+    fn a_decimal_takes_no_whole_number_it_would_round() {
+        let tab = tab("config/a.toml", Format::Toml, "f = 1.5\n");
+        let f = tab.row(&key("f")).unwrap();
+        for typed in [
+            "9007199254740993",
+            "-9007199254740993",
+            "9007199254740993.0",
+            "99999999999999999999",
+        ] {
+            assert_eq!(
+                to_value(f, Format::Toml, typed),
+                Err(TOO_LARGE.to_string()),
+                "{typed}"
+            );
+        }
+        for typed in [
+            "0",
+            "-0",
+            "007",
+            "9007199254740992",
+            "-9007199254740994",
+            "0.1",
+            "1e300",
+        ] {
+            assert!(to_value(f, Format::Toml, typed).is_ok(), "{typed}");
+        }
     }
 
     #[test]

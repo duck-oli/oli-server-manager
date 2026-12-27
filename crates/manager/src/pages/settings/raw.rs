@@ -5,7 +5,9 @@ use gpui_kit::{
     IntoElement, ParentElement as _, Role, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, TestSupportExt as _, Window,
     component::input::{Editor, EditorState, InputEvent, Position},
-    div, relative,
+    div,
+    prelude::FluentBuilder as _,
+    relative,
 };
 use mcsm_core::config::{Document, Format, Value};
 use mcsm_ui::{
@@ -15,11 +17,16 @@ use mcsm_ui::{
 
 use super::{SettingsPage, file::secret_name};
 use crate::{
+    app::Page,
     messages::{explain, kind_of},
     shell::line,
 };
 
 const BOM: char = '\u{FEFF}';
+/// Why a text is not read while its server is being saved.
+pub(super) const AFTER_SAVE: &str = "저장이 끝나면 열 수 있습니다";
+const CHANGING: &str = "파일이 바뀌는 중이라 열지 못했습니다. 다시 눌러 주세요";
+const DOES_NOT_FIT: &str = "적은 값을 원문에 옮길 수 없어 열지 못했습니다. 항목을 확인해 주세요";
 
 /// A parsed file warns for a complex value or a secret path with a value.
 /// For other text, an uncommented line mentioning a secret is enough.
@@ -52,8 +59,22 @@ fn plain(text: &str) -> String {
     text.strip_prefix(BOM).unwrap_or(text).replace("\r\n", "\n")
 }
 
-/// What a file is read for, to be shown as text.
-pub(super) enum Asked {
+/// A reading of a file for its text, as it was asked for. Its answer counts
+/// only while all of this still holds.
+struct Asked {
+    number: u64,
+    visit: u64,
+    server: String,
+    /// The reading of the page then: a save or a newer reading changes it.
+    reading: u64,
+    picked: u64,
+    path: String,
+    label: String,
+    to: Wanted,
+}
+
+/// What a file is read for.
+enum Wanted {
     /// To open it; `focus` takes the keyboard into the text.
     Open { focus: bool },
     /// To put it in the place of what is in `editor`, unless that was typed in
@@ -142,44 +163,136 @@ impl SettingsPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((id, tab)) = self.server.clone().zip(self.tab(&path)) else {
+        let Some(tab) = self.tab(&path) else {
             return;
         };
         // A text would have no place for the draft of an entry that is gone.
         if self.raws.contains_key(&path) || tab.gone || !tab.missing.is_empty() || tab.changes().1 {
             return;
         }
-        // What is being written is read once that is done.
+        self.ask(path, Wanted::Open { focus }, window, cx);
+    }
+
+    /// Reads a file for its text, unless it is being written.
+    fn ask(&mut self, path: String, to: Wanted, window: &mut Window, cx: &mut Context<Self>) {
         if self.saving() {
-            self.after_save.push((path, Asked::Open { focus }));
             return;
         }
-        let file = tab.file.clone();
-        let read = self.model.read(cx).backend().read_config(&id, &file);
-        let asked = self.reading;
+        let Some((server, tab)) = self.server.clone().zip(self.tab(&path)) else {
+            return;
+        };
+        let (file, label) = (tab.file.clone(), tab.label.clone());
+        let read = self.model.read(cx).backend().read_config(&server, &file);
+        self.asks += 1;
+        self.newest.insert(path.clone(), self.asks);
+        self.unread = None;
+        let asked = Asked {
+            number: self.asks,
+            visit: self.visit,
+            server,
+            reading: self.reading,
+            picked: self.picked,
+            path,
+            label,
+            to,
+        };
         cx.spawn_in(window, async move |page, cx| {
             let read = read.await;
             let _ = page.update_in(cx, |page, window, cx| {
-                if page.server.as_ref() == Some(&id) {
-                    // From before a save, or a newer reading: asked once more.
-                    if page.reading != asked {
-                        page.open_raw(path, focus, window, cx);
-                        return;
-                    }
-                    page.start_raw(path.clone(), read, window, cx);
-                    if let Some(raw) = page.raws.get(&path).filter(|_| focus) {
-                        raw.editor.update(cx, |editor, cx| editor.focus(window, cx));
-                    }
-                }
+                page.answered(asked, read, window, cx);
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    /// Takes the answer of a reading, if it still counts. One that does not is
+    /// dropped, and the user asks again.
+    fn answered(
+        &mut self,
+        asked: Asked,
+        read: mcsm_core::Result<Document>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The user has gone elsewhere, or a newer reading is on its way.
+        if self.visit != asked.visit
+            || self.server.as_ref() != Some(&asked.server)
+            || self.newest.get(&asked.path) != Some(&asked.number)
+            || self.model.read(cx).page() != Page::Settings
+            || !self.query(cx).is_empty()
+        {
+            return;
+        }
+        let path = asked.path;
+        let Some(tab) = self.tab(&path) else {
+            // The tab went with its file, not by the user's choice.
+            if self.picked == asked.picked {
+                let said = format!("'{}' 파일이 없어졌습니다", asked.label);
+                self.failures.push(said);
+                cx.notify();
+            }
+            return;
+        };
+        // A tab of a file that is gone, or cannot be read, says so itself.
+        if self.open.as_ref() != Some(&path) || tab.gone || tab.unreadable.is_some() {
+            return;
+        }
+        // The text that was to be read over is closed.
+        if let Wanted::Anew { editor, .. } = &asked.to
+            && !self
+                .raws
+                .get(&path)
+                .is_some_and(|raw| raw.editor == *editor)
+        {
+            return;
+        }
+        if self.reading != asked.reading {
+            self.unread = Some((path, CHANGING.to_string()));
+            cx.notify();
+            return;
+        }
+        let document = match read {
+            Ok(document) => document,
+            Err(error) => {
+                tracing::warn!(kind = kind_of(&error), "cannot read a settings file");
+                let notice = explain(&error);
+                self.unread = Some((path, format!("{} {}", notice.what, notice.fix)));
+                cx.notify();
+                return;
+            }
+        };
+        match asked.to {
+            Wanted::Open { focus } => {
+                self.start_raw(path.clone(), document, window, cx);
+                if let Some(raw) = self.raws.get(&path).filter(|_| focus) {
+                    raw.editor.update(cx, |editor, cx| editor.focus(window, cx));
+                }
+            }
+            Wanted::Anew { editor, held } => {
+                // Typed in again meanwhile: that is not asked to go.
+                if editor.read(cx).value() != held {
+                    return;
+                }
+                let Some(raw) = self.raws.get_mut(&path) else {
+                    return;
+                };
+                raw.saved(document.text());
+                raw.undo(window, cx);
+                editor.update(cx, |editor, cx| editor.focus(window, cx));
+                if let Some(tab) = self.tab_mut(&path) {
+                    let lost = tab.take(document);
+                    self.note(lost);
+                }
+                self.changed(cx);
+            }
+        }
     }
 
     fn start_raw(
         &mut self,
         path: String,
-        read: mcsm_core::Result<Document>,
+        document: Document,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -188,17 +301,6 @@ impl SettingsPage {
         }
         let Some(tab) = self.tab_mut(&path) else {
             return;
-        };
-        let document = match read {
-            Ok(document) => document,
-            Err(error) => {
-                tracing::warn!(kind = kind_of(&error), "cannot read a settings file");
-                let notice = explain(&error);
-                self.failures
-                    .push(format!("{} {}", notice.what, notice.fix));
-                cx.notify();
-                return;
-            }
         };
         let format = tab.file.format;
         let lost = tab.take(document.clone());
@@ -213,6 +315,7 @@ impl SettingsPage {
         {
             // The form keeps what it has; the text would not show it.
             self.note(lost);
+            self.unread = Some((path, DOES_NOT_FIT.to_string()));
             cx.notify();
             return;
         }
@@ -293,72 +396,7 @@ impl SettingsPage {
         };
         let editor = raw.editor.clone();
         let held = editor.read(cx).value();
-        self.ask_anew(path, editor, held, window, cx);
-    }
-
-    /// Reads the file for `editor`, which held `held` when that was wanted.
-    fn ask_anew(
-        &mut self,
-        path: String,
-        editor: Entity<EditorState>,
-        held: SharedString,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.saving() {
-            self.after_save.push((path, Asked::Anew { editor, held }));
-            return;
-        }
-        let Some((id, tab)) = self.server.clone().zip(self.tab(&path)) else {
-            return;
-        };
-        let file = tab.file.clone();
-        let read = self.model.read(cx).backend().read_config(&id, &file);
-        let asked = self.reading;
-        cx.spawn_in(window, async move |page, cx| {
-            let read = read.await;
-            let _ = page.update_in(cx, |page, window, cx| {
-                // From before a save, or a newer reading: asked once more.
-                if page.reading != asked {
-                    page.ask_anew(path, editor, held, window, cx);
-                    return;
-                }
-                let Some(raw) = page.raws.get_mut(&path).filter(|raw| raw.editor == editor) else {
-                    return;
-                };
-                match read {
-                    // Typed in again meanwhile: that is not asked to go.
-                    Ok(_) if editor.read(cx).value() != held => {}
-                    Ok(document) => {
-                        raw.saved(document.text());
-                        raw.undo(window, cx);
-                        editor.update(cx, |editor, cx| editor.focus(window, cx));
-                        if let Some(tab) = page.tab_mut(&path) {
-                            let lost = tab.take(document);
-                            page.note(lost);
-                        }
-                        page.changed(cx);
-                    }
-                    Err(error) => {
-                        tracing::warn!(kind = kind_of(&error), "cannot read a settings file");
-                        let notice = explain(&error);
-                        page.failures = vec![format!("{} {}", notice.what, notice.fix)];
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Asks for the readings that waited for a save to end.
-    pub(super) fn ask_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for (path, asked) in std::mem::take(&mut self.after_save) {
-            match asked {
-                Asked::Open { focus } => self.open_raw(path, focus, window, cx),
-                Asked::Anew { editor, held } => self.ask_anew(path, editor, held, window, cx),
-            }
-        }
+        self.ask(path, Wanted::Anew { editor, held }, window, cx);
     }
 
     /// Says where the text is wrong and puts the cursor there.
@@ -393,6 +431,7 @@ impl SettingsPage {
             return div().into_any_element();
         };
         let gone = self.tab(path).is_some_and(|tab| tab.gone);
+        let saving = self.saving();
         let conflict = (raw.conflict && !gone).then(|| {
             let anew = path.to_string();
             let mine = raw.editor.clone();
@@ -411,11 +450,12 @@ impl SettingsPage {
                         .child(line("raw-conflict", "다른 곳에서 이 파일이 바뀌었습니다")),
                 )
                 .child(
-                    button("reload", "새로 불러오기", BtnStyle::Secondary).on_click(cx.listener(
-                        move |page, _, window, cx| {
+                    button("reload", "새로 불러오기", BtnStyle::Secondary)
+                        .disabled(saving)
+                        .when(saving, |button| button.reason(AFTER_SAVE))
+                        .on_click(cx.listener(move |page, _, window, cx| {
                             page.read_anew(anew.clone(), window, cx);
-                        },
-                    )),
+                        })),
                 )
                 .child(
                     button("copy-mine", "내 내용 복사", BtnStyle::Secondary).on_click(

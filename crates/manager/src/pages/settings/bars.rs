@@ -9,7 +9,7 @@ use mcsm_ui::{
     tokens::{StyledText as _, color, size, text},
 };
 
-use super::SettingsPage;
+use super::{SettingsPage, raw::AFTER_SAVE};
 use crate::shell::line;
 
 const NOT_READY: &str = "서버를 처음 켜면 나머지 설정이 나옵니다";
@@ -31,6 +31,8 @@ impl SettingsPage {
         let text = self.raws.contains_key(&path);
         let shown = tab.file.format != Format::Raw && tab.document.is_some() && !tab.gone;
         let missing = !text && !tab.missing.is_empty();
+        // No text is read while the server is being saved.
+        let held = !text && self.saving();
         let view = shown.then(|| {
             let label = if text {
                 "목록으로 보기"
@@ -40,10 +42,12 @@ impl SettingsPage {
             // One button for both ways, so that the focus stays on it.
             button("view-toggle", label, BtnStyle::Secondary)
                 .small()
-                .disabled(missing || !text && tab.changes().1)
-                .when(missing, |button| {
-                    button.reason("파일에 없는 항목을 먼저 복사하거나 버리세요")
-                })
+                .disabled(held || missing || !text && tab.changes().1)
+                .when_some(
+                    held.then_some(AFTER_SAVE)
+                        .or(missing.then_some("파일에 없는 항목을 먼저 복사하거나 버리세요")),
+                    |button, reason| button.reason(reason),
+                )
                 .on_click(cx.listener(move |page, _, window, cx| {
                     if text {
                         page.leave_raw(path.clone(), window, cx);
@@ -90,6 +94,22 @@ impl SettingsPage {
                 (None, None) => self.said.unwrap_or("바꾼 항목이 없습니다").to_string(),
             }
         };
+        // Only what is gone can be found again.
+        let again = (!saving && self.lost(cx) > 0).then(|| {
+            button("look-again", "다시 확인", BtnStyle::Secondary)
+                .small()
+                .on_click(cx.listener(|page, _, window, cx| page.look_again(window, cx)))
+        });
+        let unread = self
+            .unread
+            .as_ref()
+            .filter(|(path, _)| self.open.as_ref() == Some(path) && self.query(cx).is_empty());
+        let failures: Vec<String> = self
+            .failures
+            .iter()
+            .chain(unread.map(|(_, said)| said))
+            .cloned()
+            .collect();
         let lines = |id: &'static str, said: &[String]| {
             let said = said.to_vec();
             said.into_iter()
@@ -103,9 +123,7 @@ impl SettingsPage {
             .gap(size::FORM_GAP)
             .mt(size::FORM_BAR_ABOVE)
             .children(lines("settings-note", &self.notes).map(|said| said.text_color(color::WAIT)))
-            .children(
-                lines("settings-failure", &self.failures).map(|said| said.text_color(color::FAIL)),
-            )
+            .children(lines("settings-failure", &failures).map(|said| said.text_color(color::FAIL)))
             .child(
                 div()
                     .flex()
@@ -115,8 +133,16 @@ impl SettingsPage {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_color(color::DIM)
-                            .child(line("settings-count", said)),
+                            .flex()
+                            .items_center()
+                            .gap(size::CONTROL_GAP)
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_color(color::DIM)
+                                    .child(line("settings-count", said)),
+                            )
+                            .children(again),
                     )
                     .child(
                         button("undo", "되돌리기", BtnStyle::Secondary)
