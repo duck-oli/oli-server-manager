@@ -8,9 +8,11 @@ use gpui_kit::{
 };
 use mcsm_core::{
     Error,
+    backup::{BackupJob, Stage, Work},
     install::Step,
     jobs::{JobState, JobView},
     run::RunState,
+    schedule::Running,
 };
 use mcsm_manager::{
     AppModel, Desktop, Notification, Page, Update,
@@ -250,6 +252,46 @@ fn what_the_user_is_at_is_waited_for(cx: &mut TestAppContext) {
     run.pass(cx, LONG);
     assert!(!run.left(), "a server that is not made yet");
     cx.update(|cx| form.update(cx, |form, cx| form.set_name("", cx)));
+    run.pass(cx, LONG);
+    assert!(run.left());
+}
+
+#[gpui_kit::test]
+fn an_update_waits_for_backups_and_schedules(cx: &mut TestAppContext) {
+    let run = launch(cx, with_update());
+    run.backend.set_backup_jobs(vec![BackupJob {
+        id: 1,
+        server_id: OAK.into(),
+        work: Work::Restore,
+        stage: Stage::Swapping,
+        done: 0,
+        total: None,
+        state: JobState::Active,
+    }]);
+    run.backend.set_running_schedules(vec![Running {
+        server_id: OAK.into(),
+        schedule_id: "daily".into(),
+        step: 1,
+        until: Some(SystemTime::now() + Duration::from_secs(300)),
+    }]);
+    run.click(cx, DOT);
+    run.click(cx, "업데이트");
+    run.pass(cx, LONG);
+    assert!(!run.left());
+    assert!(run.has(cx, "백업이 끝나면 바꿉니다"));
+
+    run.backend.set_backup_jobs(Vec::new());
+    run.pass(cx, LONG);
+    assert!(!run.left(), "a schedule is being done");
+    assert!(run.has(cx, "예약이 끝나면 바꿉니다"));
+
+    run.backend.set_running_schedules(Vec::new());
+    run.backend.set_schedule_due(true);
+    run.pass(cx, LONG);
+    assert!(!run.left(), "a schedule is due soon");
+    assert!(run.has(cx, "예약이 끝나면 바꿉니다"));
+
+    run.backend.set_schedule_due(false);
     run.pass(cx, LONG);
     assert!(run.left());
 }

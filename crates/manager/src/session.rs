@@ -57,9 +57,12 @@ impl SessionStop {
         (self.then)();
     }
 
-    /// Windows called the end off. The next one asks again.
+    /// Windows called the end off. The next one asks again, and the servers
+    /// that were told to stop are backed up as they would have been otherwise.
     pub fn cancel(&self) {
-        self.begun.set(false);
+        if self.begun.replace(false) {
+            self.backend.session_goes_on();
+        }
         self.stopping.borrow_mut().take();
     }
 
@@ -107,6 +110,10 @@ mod tests {
 
         // Windows called it off, and asks again later.
         session.cancel();
+        session.cancel();
+        let calls = backend.calls();
+        let went_on = calls.iter().filter(|call| **call == Call::SessionGoesOn);
+        assert_eq!(went_on.count(), 1, "what the stop left out is made up for");
         session.begin();
         assert_eq!(stops(&backend), 2);
     }

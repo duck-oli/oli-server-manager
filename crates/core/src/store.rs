@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
+use crate::backup::is_unfinished;
 use crate::files::{
     STAGE_PREFIX, ServerFiles,
     handles::{Identity, identity},
@@ -331,6 +332,22 @@ impl Store {
             .collect()
     }
 
+    /// The ids of all listed servers, also of those that cannot be read. Reads
+    /// no file.
+    pub fn ids(&self) -> Vec<String> {
+        let state = self.lock();
+        state.entries.iter().map(|entry| entry.id.clone()).collect()
+    }
+
+    /// All listed servers with their folders, also those that cannot be read.
+    pub(crate) fn folders(&self) -> Vec<(String, PathBuf)> {
+        let state = self.lock();
+        let entries = state.entries.iter();
+        entries
+            .map(|entry| (entry.id.clone(), entry.dir.clone()))
+            .collect()
+    }
+
     /// The folder of a listed server.
     pub(crate) fn dir(&self, id: &str) -> Option<PathBuf> {
         let state = self.lock();
@@ -639,12 +656,17 @@ impl Store {
     }
 
     /// Reads a server that is to run and keeps it for that: until the reservation
-    /// is dropped it can be neither reserved again nor removed.
+    /// is dropped it can be neither reserved again nor removed. One whose folder is
+    /// between how it was and a backup is not started: its worlds may not be of one
+    /// time.
     pub(crate) fn reserve_run(
         self: &Arc<Self>,
         id: &str,
     ) -> Result<(Server, Reservation<Arc<Store>>)> {
         let (entry, reservation) = Store::reserve(self.clone(), id, Use::Running)?;
+        if is_unfinished(&self.paths.state, id) {
+            return Err(Error::RestoreUnfinished(id.to_string()));
+        }
         Ok((read_server(entry)?, reservation))
     }
 

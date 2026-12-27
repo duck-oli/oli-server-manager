@@ -6,6 +6,7 @@
 //! [`Backend`]; files and the network are not its business. It never ends a
 //! server: [`AppModel::answer`] does, when the user says so.
 
+mod backup;
 mod places;
 pub(crate) mod schedule;
 mod update;
@@ -112,15 +113,21 @@ pub enum CloseAction {
 
 /// `running` counts the servers that run or are about to, `active_jobs` what
 /// is being downloaded, and `notice_shown` says whether the user was told once
-/// that closing leaves the servers running.
+/// that closing leaves the servers running. `keeps`: the schedules need the app
+/// although no server is on.
 pub fn on_close(
     behavior: CloseBehavior,
     running: usize,
     active_jobs: usize,
     notice_shown: bool,
+    keeps: bool,
 ) -> CloseAction {
     if running == 0 && active_jobs == 0 {
-        return CloseAction::Quit;
+        // A schedule that starts a server is only done by an app that is there.
+        return match keeps {
+            true => CloseAction::HideToTray { notify: false },
+            false => CloseAction::Quit,
+        };
     }
     match behavior {
         CloseBehavior::Background => CloseAction::HideToTray {
@@ -138,6 +145,14 @@ pub enum Notification {
     StillRunning,
     /// A download failed, so the app stays for the user to see why.
     DownloadFailed,
+    /// The window was closed and the app stays for the schedules.
+    StaysForSchedules,
+    /// A schedule did not get to its end.
+    ScheduleFailed,
+    /// A server crashed so often that it is not started again.
+    CrashLoop,
+    /// A backup failed, or something else about the backups needs the user.
+    BackupFailed,
 }
 
 /// What the model needs of Windows.
@@ -404,6 +419,12 @@ pub struct AppModel {
     updates: update::Updates,
     places: places::Places,
     schedules: schedule::ScheduleState,
+    backups: backup::BackupState,
+    /// How many servers have ended and may still be backed up for that, as far
+    /// as the backend has said.
+    settling: usize,
+    /// Whether it was said that the app stays for the schedules.
+    said_stays: bool,
     /// Whoever changes the files of a server keeps a copy of this meanwhile.
     at_work: Rc<()>,
 }
@@ -471,6 +492,9 @@ impl AppModel {
                 updates: update::Updates::default(),
                 places: places::Places::default(),
                 schedules: schedule::ScheduleState::default(),
+                backups: backup::BackupState::default(),
+                settling: 0,
+                said_stays: false,
                 at_work: Rc::default(),
             };
             model.start_up(cx);
@@ -501,6 +525,8 @@ impl AppModel {
         self.look_at_places(true, cx);
         self.follow_updates(cx);
         self.follow_schedules(cx);
+        self.follow_told(cx);
+        self.follow_backups(cx);
 
         let mut jobs = self.backend.jobs();
         let now = jobs.borrow_and_update().clone();
@@ -1152,9 +1178,10 @@ impl AppModel {
         let behavior = settings.map(|s| s.close).unwrap_or_default();
         let told = settings.is_some_and(|s| s.tray_notice_shown);
         let running = self.live().len();
-        match on_close(behavior, running, self.active_jobs(), told) {
+        let keeps = self.backend.schedules_keep_app();
+        match on_close(behavior, running, self.active_jobs(), told, keeps) {
             CloseAction::HideToTray { notify } => {
-                self.intent = if running == 0 {
+                self.intent = if running == 0 && !keeps {
                     self.awaited = self
                         .jobs
                         .iter()
@@ -1182,6 +1209,9 @@ impl AppModel {
                     if notify {
                         self.desktop.notify(Notification::StillRunning);
                         self.change_settings(|s| s.tray_notice_shown = true, cx);
+                    } else if running == 0 && keeps && !self.said_stays {
+                        self.said_stays = true;
+                        self.desktop.notify(Notification::StaysForSchedules);
                     }
                 }
             }
@@ -1330,7 +1360,37 @@ impl AppModel {
     }
 
     fn in_the_way(&self) -> bool {
-        !self.live().is_empty() || self.held_by_downloads()
+        !self.live().is_empty() || self.held_by_downloads() || self.held_by_backups()
+    }
+
+    /// Whether a backup holds up the end of the app: one that goes on, or one
+    /// that a server that was told to stop may still get.
+    pub fn held_by_backups(&self) -> bool {
+        // Windows does not wait for it. What is cut off is made up for or taken
+        // back at the next start.
+        !self.session && (self.settling > 0 || self.backing_up())
+    }
+
+    /// A server has ended. Until the backend has seen to that, which may be by
+    /// backing it up, the app does not end.
+    fn settle(&mut self, id: &str, cx: &mut Context<Self>) {
+        let settled = self.backend.settled(id);
+        self.settling += 1;
+        cx.spawn(async move |this, cx| {
+            settled.await;
+            let _ = this.update(cx, |model, cx| {
+                model.settling -= 1;
+                model.check_quit(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The app was started without a window, in the notification area.
+    pub fn started_hidden(&mut self, _: &mut Context<Self>) {
+        self.hidden = true;
+        self.overview = None;
     }
 
     /// Whether a download the close of the window waits for goes on.
@@ -1549,6 +1609,7 @@ impl AppModel {
             }
         }
         self.loaded = true;
+        self.tell_recovered(Vec::new(), cx);
         self.arrive(cx);
         // This list is the newest, so what it does not have is not there.
         if self.selected().is_none() {
@@ -1759,6 +1820,9 @@ impl AppModel {
         }
         if (other_run || ended) && self.selected.as_deref() == Some(id) {
             self.read_address(cx);
+        }
+        if ended {
+            self.settle(id, cx);
         }
         match state {
             RunState::Stopping {
@@ -2003,6 +2067,32 @@ impl AppModel {
             },
             cx,
         );
+    }
+
+    /// Tells of something that went wrong while no one may be looking: in the
+    /// window if there is one, and else beside the icon in the notification area.
+    /// There it waits for the window to be opened, which this does not do.
+    pub(crate) fn tell(
+        &mut self,
+        notification: Notification,
+        title: &str,
+        notices: Vec<Notice>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.window.is_some() || !self.desktop.has_tray() {
+            self.fail(title, notices, cx);
+            return;
+        }
+        let question = Question::Failed {
+            title: title.to_string(),
+            notices,
+        };
+        if !self.questions.iter().any(|(_, asked)| *asked == question) {
+            let number = self.number();
+            self.questions.push_back((number, question));
+        }
+        self.desktop.notify(notification);
+        cx.notify();
     }
 
     /// A number no question has had.

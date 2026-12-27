@@ -430,6 +430,45 @@ fn a_missing_server_json_is_not_made_by_the_user() {
 }
 
 #[test]
+fn what_a_backup_is_put_back_from_is_neither_shown_nor_changed() {
+    let (_tmp, server) = server();
+    let kept = put(&server.dir, ".MCSM-Restore/old/world/level.dat", "kept");
+    put(&server.dir, "a.txt", "x");
+    let files = ServerFiles::open(&server, false);
+    let shown = files.list(&RelPath::root()).unwrap();
+    let names: Vec<&str> = shown.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(names, ["a.txt"]);
+    assert!(files.search("level", 10).is_empty());
+    assert!(files.search("mcsm", 10).is_empty());
+
+    for path in [
+        ".mcsm-restore",
+        ".mcsm-restore/old",
+        ".MCSM-RESTORE/old/world",
+    ] {
+        let trashed = files.trash(&[rel(path)], true);
+        let reason = LockReason::ManagerFile;
+        assert!(
+            matches!(trashed, Err(Error::Locked { reason: found, .. }) if found == reason),
+            "{path}"
+        );
+        assert!(files.rename(&rel(path), "other").is_err(), "{path}");
+    }
+    assert!(files.create_dir(&rel(".mcsm-restore/new")).is_err());
+    assert_eq!(std::fs::read(kept).unwrap(), b"kept");
+}
+
+#[test]
+fn the_folder_a_backup_is_put_back_from_is_not_made_by_the_user() {
+    let (_tmp, server) = server();
+    put(&server.dir, "a/b.txt", "x");
+    let files = ServerFiles::open(&server, false);
+    assert!(files.create_dir(&rel(".mcsm-restore")).is_err());
+    assert!(files.rename(&rel("a"), ".Mcsm-Restore").is_err());
+    assert!(!server.dir.join(".mcsm-restore").exists());
+}
+
+#[test]
 fn the_server_folder_itself_stays() {
     let (_tmp, server) = server();
     let files = ServerFiles::open(&server, false);

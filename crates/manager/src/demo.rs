@@ -14,6 +14,7 @@ use std::{
 
 use mcsm_core::{
     Error, Result,
+    backup::{self, Auto, BackupInfo, BackupJob, Cause, Tab, What, full::FullMade},
     catalog::Cached,
     config::{Change, ConfigFile, Document},
     import::{Folder, Found, ImportRequest, Seen},
@@ -26,12 +27,12 @@ use mcsm_core::{
     ping::Players,
     places::Kind,
     plans::{
-        AUTO_BACKUP, BadSchedule, Days, LastRun, Plans, Power, RunResult, Schedule,
+        AUTO_BACKUP, BackupPlan, BadSchedule, Days, LastRun, Plans, Power, RunResult, Schedule,
         Step as ScheduleStep, TimeOfDay, When,
     },
     provider::{Build, Channel, GameVersion},
     run::{ConsoleLine, Level, Orphan, Problem, RunSnapshot, RunState, StartError},
-    schedule::{Clock as _, Local, Running, WindowsClock, next as next_schedule},
+    schedule::{Clock as _, Local, Running, Told, WindowsClock, next as next_schedule},
     store::{AppSettings, CloseBehavior},
     update::Release,
 };
@@ -93,6 +94,18 @@ pub enum Call {
     ChangeSchedules(String, ScheduleChange),
     RunSchedule(String, String),
     StopSchedule(String, String),
+    // Backups
+    SessionGoesOn,
+    BackUp(String, String),
+    BackUpAuto(String, Cause),
+    CancelBackup(u64),
+    DeleteBackup(String, Tab, String),
+    KeepBackup(String, String, bool),
+    NoteBackup(String, String, String),
+    ExportBackup(String, String, PathBuf),
+    RestoreBackup(String, Tab, String, What),
+    SetBackupPlan(String, BackupPlan, bool),
+    StartWithWindows(bool),
 }
 
 struct DemoServer {
@@ -178,6 +191,7 @@ struct Inner {
     held_move: Option<watch::Sender<bool>>,
     // Schedules
     schedules: DemoSchedules,
+    backups: DemoBackups,
 }
 
 #[derive(Default)]
@@ -189,6 +203,22 @@ struct DemoSchedules {
     run_error: Option<Error>,
     hold_changes: bool,
     waiting_changes: VecDeque<oneshot::Sender<()>>,
+    /// What is said of whether one is due soon and whether the app has to stay.
+    due: bool,
+    keep_app: bool,
+}
+
+#[derive(Default)]
+struct DemoBackups {
+    overviews: HashMap<String, backup::Overview>,
+    /// What the next thing asked of the backups answers.
+    error: Option<Error>,
+    recovered: Vec<(String, Result<()>)>,
+    not_saving: Vec<String>,
+    made: u64,
+    starts_with_windows: bool,
+    /// Holds back the word that the end of a run is seen to.
+    held_settling: Option<watch::Sender<bool>>,
 }
 
 pub struct DemoBackend {
@@ -199,6 +229,49 @@ pub struct DemoBackend {
     /// The folders of the servers.
     trees: files::Shared,
     running_schedules: watch::Sender<Vec<Running>>,
+    told: broadcast::Sender<Told>,
+    backup_jobs: watch::Sender<Vec<BackupJob>>,
+    backups_changed: watch::Sender<u64>,
+}
+
+fn set_state_in(inner: &Mutex<Inner>, id: &str, state: RunState) {
+    let mut inner = inner.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(server) = inner.servers.iter_mut().find(|s| s.config.id == id) else {
+        return;
+    };
+    if !state.is_ours() {
+        server.run = None;
+    } else if server.run.is_none() {
+        server.runs += 1;
+        server.run = Some(server.runs);
+    }
+    server.state.send_replace(RunSnapshot {
+        state,
+        run: server.run,
+        last_run: (server.runs != 0).then_some(server.runs),
+    });
+}
+
+/// Answers a start: with what the test said, or by running the server if states
+/// follow what is asked.
+fn start_in(inner: &Mutex<Inner>, id: &str) -> Result<(), StartError> {
+    let (error, auto) = {
+        let mut inner = inner.lock().unwrap_or_else(PoisonError::into_inner);
+        (inner.start_errors.pop_front(), inner.auto)
+    };
+    if let Some(error) = error {
+        return Err(error);
+    }
+    if auto {
+        let since = SystemTime::now();
+        set_state_in(inner, id, RunState::Running { since });
+    }
+    Ok(())
+}
+
+fn is_backed_up(jobs: &[BackupJob], id: &str) -> bool {
+    jobs.iter()
+        .any(|job| job.server_id == id && matches!(job.state, JobState::Active))
 }
 
 fn ready<T: Send + 'static>(value: T) -> Fut<T> {
@@ -364,6 +437,9 @@ impl DemoBackend {
             catalog: watch::Sender::new(0),
             trees: files::Shared::default(),
             running_schedules: watch::Sender::new(Vec::new()),
+            told: broadcast::Sender::new(16),
+            backup_jobs: watch::Sender::new(Vec::new()),
+            backups_changed: watch::Sender::new(0),
         }
     }
 
@@ -411,19 +487,7 @@ impl DemoBackend {
     }
 
     pub fn set_state(&self, id: &str, state: RunState) {
-        self.with_server_mut(id, |server| {
-            if !state.is_ours() {
-                server.run = None;
-            } else if server.run.is_none() {
-                server.runs += 1;
-                server.run = Some(server.runs);
-            }
-            server.state.send_replace(RunSnapshot {
-                state,
-                run: server.run,
-                last_run: (server.runs != 0).then_some(server.runs),
-            });
-        });
+        set_state_in(&self.inner, id, state);
     }
 
     /// The server has another process, of which no state has told yet.
@@ -766,23 +830,17 @@ impl DemoBackend {
         );
     }
 
-    fn start_with(&self, id: &str) -> Result<(), StartError> {
-        let (error, auto) = {
-            let mut inner = self.lock();
-            (inner.start_errors.pop_front(), inner.auto)
-        };
-        if let Some(error) = error {
-            return Err(error);
+    /// Starts once nothing is done with the backups of the server.
+    fn start_with(&self, id: &str) -> Fut<Result<(), StartError>> {
+        let mut jobs = self.backup_jobs.subscribe();
+        if !is_backed_up(&jobs.borrow(), id) {
+            return ready(start_in(&self.inner, id));
         }
-        if auto {
-            self.set_state(
-                id,
-                RunState::Running {
-                    since: SystemTime::now(),
-                },
-            );
-        }
-        Ok(())
+        let (inner, id) = (self.inner.clone(), id.to_string());
+        Box::pin(async move {
+            let _ = jobs.wait_for(|jobs| !is_backed_up(jobs, &id)).await;
+            start_in(&inner, &id)
+        })
     }
 
     // Adding a server
@@ -1077,6 +1135,86 @@ impl DemoBackend {
         for tx in waiting {
             let _ = tx.send(());
         }
+    }
+
+    /// A run failed, or a server crashes again and again.
+    pub fn tell(&self, told: Told) {
+        let _ = self.told.send(told);
+    }
+
+    /// Whether a schedule is due soon.
+    pub fn set_schedule_due(&self, due: bool) {
+        self.lock().schedules.due = due;
+    }
+
+    /// Whether the app has to stay for the schedules.
+    pub fn set_schedules_keep_app(&self, keep: bool) {
+        self.lock().schedules.keep_app = keep;
+    }
+
+    // Backups
+
+    pub fn set_backup_jobs(&self, jobs: Vec<BackupJob>) {
+        self.backup_jobs.send_replace(jobs);
+    }
+
+    pub fn backup_jobs_now(&self) -> Vec<BackupJob> {
+        self.backup_jobs.borrow().clone()
+    }
+
+    pub fn set_backups(&self, id: &str, overview: backup::Overview) {
+        self.lock()
+            .backups
+            .overviews
+            .insert(id.to_string(), overview);
+        self.backups_changed.send_modify(|count| *count += 1);
+    }
+
+    /// From now on the end of a run is not seen to until it is let go: the
+    /// server may still be backed up.
+    pub fn hold_settling(&self) {
+        self.lock().backups.held_settling = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_settling(&self) {
+        if let Some(gate) = self.lock().backups.held_settling.take() {
+            gate.send_replace(false);
+        }
+    }
+
+    pub fn fail_next_backup(&self, error: Error) {
+        self.lock().backups.error = Some(error);
+    }
+
+    /// What the app finds of the folders in which a backup was being put back.
+    pub fn set_recovered(&self, recovered: Vec<(String, Result<()>)>) {
+        self.lock().backups.recovered = recovered;
+    }
+
+    /// The servers that may not be saving their world.
+    pub fn set_not_saving(&self, servers: Vec<String>) {
+        self.lock().backups.not_saving = servers;
+        self.backups_changed.send_modify(|count| *count += 1);
+    }
+
+    /// What a call to the backups answers: the error that was set, or what
+    /// `change` makes of the backups of the server.
+    fn backed<T: Send + 'static>(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut backup::Overview, u64) -> T,
+    ) -> Fut<Result<T>> {
+        let mut inner = self.lock();
+        if let Some(error) = inner.backups.error.take() {
+            return ready(Err(error));
+        }
+        inner.backups.made += 1;
+        let number = inner.backups.made;
+        let overview = inner.backups.overviews.entry(id.to_string()).or_default();
+        let done = change(overview, number);
+        drop(inner);
+        self.backups_changed.send_modify(|count| *count += 1);
+        ready(Ok(done))
     }
 
     /// The mockup with schedules currently running, for `--demo schedule-running`.
@@ -1539,12 +1677,12 @@ impl Backend for DemoBackend {
         if self.lock().hold_starts {
             return Box::pin(std::future::pending());
         }
-        ready(self.start_with(id))
+        self.start_with(id)
     }
 
     fn restart(&self, id: &str) -> Fut<Result<(), StartError>> {
         self.call(Call::Restart(id.to_string()));
-        ready(self.start_with(id))
+        self.start_with(id)
     }
 
     fn stop(&self, id: &str) -> Fut<Result<()>> {
@@ -1589,6 +1727,16 @@ impl Backend for DemoBackend {
     fn stop_all(&self, _: Duration) -> Fut<()> {
         self.call(Call::StopAll);
         ready(())
+    }
+
+    fn session_goes_on(&self) {
+        self.call(Call::SessionGoesOn);
+    }
+
+    fn settled(&self, _: &str) -> Fut<()> {
+        let inner = self.lock();
+        let gate = inner.backups.held_settling.as_ref();
+        past(gate.map(watch::Sender::subscribe), ())
     }
 
     fn versions(&self, kind: ServerKind, loader: Option<ArclightLoader>) -> Cached<GameVersion> {
@@ -1654,7 +1802,7 @@ impl Backend for DemoBackend {
 
     fn start_agreeing(&self, id: &str, ignore_low_memory: bool) -> Fut<Result<(), StartError>> {
         self.call(Call::StartAgreeing(id.to_string(), ignore_low_memory));
-        ready(self.start_with(id))
+        self.start_with(id)
     }
 
     fn inspect_folder(&self, dir: PathBuf) -> Fut<Result<(Seen, Folder)>> {
@@ -2138,6 +2286,180 @@ impl Backend for DemoBackend {
 
     fn running_schedules(&self) -> watch::Receiver<Vec<Running>> {
         self.running_schedules.subscribe()
+    }
+
+    fn schedules_told(&self) -> broadcast::Receiver<Told> {
+        self.told.subscribe()
+    }
+
+    fn schedule_due(&self, _: Duration) -> bool {
+        self.lock().schedules.due
+    }
+
+    fn schedules_keep_app(&self) -> bool {
+        self.lock().schedules.keep_app
+    }
+
+    // Backups
+
+    fn recovered(&self) -> Fut<Vec<(String, Result<()>)>> {
+        ready(std::mem::take(&mut self.lock().backups.recovered))
+    }
+
+    fn maybe_not_saving(&self) -> Fut<Vec<String>> {
+        ready(self.lock().backups.not_saving.clone())
+    }
+
+    fn backups(&self, id: &str) -> Fut<Result<backup::Overview>> {
+        let mut inner = self.lock();
+        if let Some(error) = inner.backups.error.take() {
+            return ready(Err(error));
+        }
+        ready(Ok(inner
+            .backups
+            .overviews
+            .get(id)
+            .cloned()
+            .unwrap_or_default()))
+    }
+
+    fn backup_jobs(&self) -> watch::Receiver<Vec<BackupJob>> {
+        self.backup_jobs.subscribe()
+    }
+
+    fn backups_changed(&self) -> watch::Receiver<u64> {
+        self.backups_changed.subscribe()
+    }
+
+    fn back_up(&self, id: &str, note: String) -> Fut<Result<FullMade>> {
+        self.call(Call::BackUp(id.to_string(), note.clone()));
+        self.backed(id, |overview, number| {
+            let info = made_up(number, Cause::Manual, note);
+            overview.manual.backups.insert(0, info.clone());
+            FullMade {
+                info,
+                links_left_out: Vec::new(),
+                left_out: Vec::new(),
+            }
+        })
+    }
+
+    fn back_up_auto(&self, id: &str, cause: Cause) -> Fut<Result<Auto>> {
+        self.call(Call::BackUpAuto(id.to_string(), cause.clone()));
+        self.backed(id, |overview, number| {
+            let info = made_up(number, cause, String::new());
+            overview.auto.backups.insert(0, info.clone());
+            Auto::Made(info)
+        })
+    }
+
+    fn cancel_backup(&self, job: u64) {
+        self.call(Call::CancelBackup(job));
+        self.backup_jobs.send_modify(|jobs| {
+            for one in jobs.iter_mut().filter(|one| one.id == job) {
+                one.state = JobState::Cancelled;
+            }
+        });
+    }
+
+    fn delete_backup(&self, id: &str, tab: Tab, backup: &str) -> Fut<Result<()>> {
+        self.call(Call::DeleteBackup(id.to_string(), tab, backup.to_string()));
+        self.backed(id, |overview, _| {
+            let listing = match tab {
+                Tab::Auto => &mut overview.auto,
+                Tab::Manual => &mut overview.manual,
+            };
+            listing.backups.retain(|one| one.id != backup);
+        })
+    }
+
+    fn keep_backup(&self, id: &str, backup: &str, kept: bool) -> Fut<Result<()>> {
+        self.call(Call::KeepBackup(id.to_string(), backup.to_string(), kept));
+        self.backed(id, |overview, _| {
+            let mut all = overview.auto.backups.iter_mut();
+            if let Some(one) = all.find(|one| one.id == backup) {
+                one.kept = kept;
+            }
+        })
+    }
+
+    fn note_backup(&self, id: &str, backup: &str, note: String) -> Fut<Result<()>> {
+        let call = Call::NoteBackup(id.to_string(), backup.to_string(), note.clone());
+        self.call(call);
+        self.backed(id, |overview, _| {
+            let mut all = overview.manual.backups.iter_mut();
+            if let Some(one) = all.find(|one| one.id == backup) {
+                one.note = note;
+            }
+        })
+    }
+
+    fn export_backup(&self, id: &str, backup: &str, to: PathBuf) -> Fut<Result<()>> {
+        self.call(Call::ExportBackup(id.to_string(), backup.to_string(), to));
+        self.backed(id, |_, _| ())
+    }
+
+    fn restore_backup(&self, id: &str, tab: Tab, backup: &str, what: What) -> Fut<Result<()>> {
+        let call = Call::RestoreBackup(id.to_string(), tab, backup.to_string(), what);
+        self.call(call);
+        self.backed(id, |_, _| ())
+    }
+
+    fn backup_plan_deletes(&self, id: &str, _: BackupPlan) -> Fut<Result<usize>> {
+        self.backed(id, |_, _| 0)
+    }
+
+    fn manual_would_exceed(&self, id: &str) -> Fut<Result<bool>> {
+        self.backed(id, |overview, _| overview.is_over())
+    }
+
+    fn set_backup_plan(&self, id: &str, plan: BackupPlan, take_along: bool) -> Fut<Result<()>> {
+        self.call(Call::SetBackupPlan(
+            id.to_string(),
+            plan.clone(),
+            take_along,
+        ));
+        let mut inner = self.lock();
+        if let Some(error) = inner.backups.error.take() {
+            return ready(Err(error));
+        }
+        inner
+            .schedules
+            .plans
+            .entry(id.to_string())
+            .or_default()
+            .backup = plan;
+        ready(Ok(()))
+    }
+
+    fn starts_with_windows(&self) -> Fut<Result<bool>> {
+        ready(Ok(self.lock().backups.starts_with_windows))
+    }
+
+    fn set_starts_with_windows(&self, on: bool) -> Fut<Result<()>> {
+        self.call(Call::StartWithWindows(on));
+        let mut inner = self.lock();
+        if let Some(error) = inner.backups.error.take() {
+            return ready(Err(error));
+        }
+        inner.backups.starts_with_windows = on;
+        ready(Ok(()))
+    }
+}
+
+/// A backup as the demo makes one: of nothing.
+fn made_up(number: u64, cause: Cause, note: String) -> BackupInfo {
+    BackupInfo {
+        id: format!("demo-{number}"),
+        at: SystemTime::now(),
+        cause,
+        note,
+        kind: ServerKind::Paper,
+        game: "26.4.1".to_string(),
+        new_bytes: 0,
+        whole_bytes: 0,
+        left_out: 0,
+        kept: false,
     }
 }
 

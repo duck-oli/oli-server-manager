@@ -9,8 +9,8 @@ mod revive;
 mod run;
 mod when;
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -226,6 +226,18 @@ impl Schedules {
     /// When a schedule is due next. `None` if it is off or not there.
     pub fn next_of(&self, id: &str, schedule: &str) -> Option<SystemTime> {
         self.refreshed().servers.get(id)?.find(schedule)?.due
+    }
+
+    /// When each schedule that is on is due next, by server and by schedule.
+    pub fn due(&self) -> HashMap<String, HashMap<String, SystemTime>> {
+        let inner = self.refreshed();
+        let of = |known: &Known| {
+            let on = known.schedules.iter();
+            on.filter_map(|one| Some((one.schedule.id.clone(), one.due?)))
+                .collect()
+        };
+        let servers = inner.servers.iter();
+        servers.map(|(id, known)| (id.clone(), of(known))).collect()
     }
 
     /// Does a schedule once now, also one that is off. Nothing happens if it goes

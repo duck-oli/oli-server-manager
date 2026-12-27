@@ -612,9 +612,12 @@ impl Shell {
         // One that cannot be read can only be stopped.
         let unread = model.selected().is_some_and(|item| item.unread().is_some());
 
-        let chip = server.as_ref().map(|(_, state)| {
+        let chip = server.as_ref().map(|(id, state)| {
             let (word, dot) = state_word(Some(state));
             let text: SharedString = match state {
+                RunState::Starting { .. } if model.waits_for_backup(id) => {
+                    "백업이 끝나면 켭니다".into()
+                }
                 RunState::Running { since } => format!("{word}, {}", lasting(*since)).into(),
                 RunState::Stopping { .. } => format!("{word}, 월드 저장하고 있습니다").into(),
                 _ => word.into(),
@@ -843,6 +846,8 @@ impl Shell {
             (title.to_string(), Some("다 옮기면 구동기가 다시 켜집니다."))
         } else if live > 0 {
             (format!("서버 {live}개를 저장하고 끄는 중"), None)
+        } else if model.held_by_backups() {
+            ("백업을 마치는 중".to_string(), None)
         } else {
             let what = if model.held_by_downloads() {
                 "받던 파일을 정리하는 중"

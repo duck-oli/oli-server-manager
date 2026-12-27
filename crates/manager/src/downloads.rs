@@ -1,5 +1,7 @@
 //! The download button of the rail and the list it opens: everything the app
-//! fetches, with how far it is, what went wrong and what to do about it.
+//! fetches, with how far it is, what went wrong and what to do about it. What
+//! is done with the backups is there too while it goes on, whatever page is in
+//! front.
 
 use std::sync::Arc;
 
@@ -11,6 +13,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     Error,
+    backup::{BackupJob, Stage, Work},
     install::Step,
     jobs::{self, JobState, JobView, Ring},
 };
@@ -32,6 +35,7 @@ const MB: u64 = 1024 * 1024;
 fn ring(model: &AppModel) -> (RingState, String) {
     let jobs: Vec<JobView> = model.downloads().cloned().collect();
     match jobs::overall(&jobs) {
+        Ring::Idle if model.backing_up() => (RingState::Unknown, "다운로드, 백업 중".to_string()),
         Ring::Idle => (RingState::Idle, "다운로드".to_string()),
         Ring::Unknown => (RingState::Unknown, "다운로드, 받는 중".to_string()),
         Ring::Fraction(done) => {
@@ -81,6 +85,84 @@ pub(crate) fn doing(job: &JobView) -> String {
         Some(total) if total > 0 => format!("{what}, {}", amounts(job.done, total)),
         _ => what.to_string(),
     }
+}
+
+/// What is done with the backups of a server.
+pub(crate) fn backup_title(job: &BackupJob, server: &str) -> String {
+    let what = match job.work {
+        Work::Auto => "자동 백업",
+        Work::Manual => "백업",
+        Work::Restore => "되살리기",
+        Work::Export => "백업 내보내기",
+        Work::Move => "백업 옮기기",
+    };
+    format!("{server} {what}")
+}
+
+/// How far that is.
+pub(crate) fn backup_doing(job: &BackupJob) -> String {
+    let what = match (job.stage, job.work) {
+        (Stage::Waiting, _) => "기다리는 중",
+        (Stage::Saving, _) => "서버가 월드를 저장하는 중",
+        (Stage::Copying, Work::Restore) => "백업을 꺼내는 중",
+        (Stage::Copying, Work::Export) => "내보내는 중",
+        (Stage::Copying, Work::Move) => "옮기는 중",
+        (Stage::Copying, _) => "담는 중",
+        (Stage::Checking, _) => "확인하는 중",
+        (Stage::Tidying, _) => "정리하는 중",
+        (Stage::Stopping, _) => "서버를 끄는 중",
+        (Stage::Swapping, _) => "서버 폴더에 넣는 중",
+    };
+    match job.total {
+        Some(total) if total > 0 => format!("{what}, {}", amounts(job.done, total)),
+        _ => what.to_string(),
+    }
+}
+
+/// Something that is being done with the backups of a server.
+fn backup_entry(shell: &Shell, job: &BackupJob, cx: &mut Context<Shell>) -> AnyElement {
+    let id = job.id;
+    let name = shell.model().read(cx).name_of(&job.server_id);
+    let title: SharedString = backup_title(job, &name).into();
+    let fraction = job
+        .total
+        .filter(|total| *total > 0)
+        .map(|total| job.done as f32 / total as f32);
+    let text_block = div()
+        .flex_1()
+        .min_w_0()
+        .child(div().text(text::LABEL).truncate().child(title.clone()))
+        .child(
+            div()
+                .text(text::CAPTION)
+                .opacity(tokens::POPUP_CAPTION_OPACITY)
+                .child(line(
+                    SharedString::from(format!("backup-{id}")),
+                    backup_doing(job),
+                )),
+        );
+    let model = shell.model().clone();
+    let row = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(size::DOWNLOAD_GAP)
+        .child(text_block)
+        .child(
+            icon_button(
+                SharedString::from(format!("cancel-backup-{id}")),
+                IconName::X,
+                &format!("{title} 취소"),
+            )
+            .tiny()
+            .on_raised()
+            .on_click(move |_, _, cx| {
+                model.update(cx, |model, cx| model.cancel_backup(id, cx));
+            }),
+        )
+        .into_any_element()
+        .pipe_bar(fraction.map(|f| (f, format!("{title} 진행"), u64::MAX - id)));
+    div().py(size::DOWNLOAD_PAD).child(row).into_any_element()
 }
 
 /// The second line of an entry: what it does, or how it ended.
@@ -237,10 +319,12 @@ pub(crate) fn list(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) 
     let model = shell.model().read(cx);
     let jobs: Arc<[JobView]> = model.downloads().cloned().collect();
     let finished = jobs.iter().any(|j| !matches!(j.state, JobState::Active));
-    let entries: Vec<_> = jobs
+    let backups: Vec<BackupJob> = model.backup_jobs().to_vec();
+    let backups = backups
         .iter()
-        .map(|job| entry(shell, job, window, cx))
-        .collect();
+        .filter(|job| matches!(job.state, JobState::Active));
+    let mut entries: Vec<_> = backups.map(|job| backup_entry(shell, job, cx)).collect();
+    entries.extend(jobs.iter().map(|job| entry(shell, job, window, cx)));
     // A list that scrolls cuts at its edges, and the mark of the focus reaches
     // past a row: the list gets that much room and gives it back.
     let spill = size::FOCUS_LINE + size::FOCUS_GAP;

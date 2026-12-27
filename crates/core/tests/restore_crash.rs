@@ -1,0 +1,248 @@
+//! The program ends at a bad moment of bringing a backup back, or of taking back
+//! one that was broken off. This very program, started again as a child, is the
+//! one that ends.
+
+// Not all of it is for these tests.
+#[allow(dead_code)]
+mod restore;
+
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use mcsm_core::Error;
+use mcsm_core::backup::moment::{self, Moment};
+use mcsm_core::backup::{Auto, Cause, Tab, What};
+use mcsm_core::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
+use mcsm_core::run::StartError;
+use tokio::runtime::Runtime;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+
+use restore::{Place, Snapshot, all_in, differences, noise, write};
+
+const WHERE: &str = "MCSM_TEST_CRASH_DIR";
+/// What the child does, at which moment it ends and at which time that comes.
+const WHEN: &str = "MCSM_TEST_CRASH_AT";
+const BACKUP: &str = "MCSM_TEST_CRASH_BACKUP";
+/// How the child ends, unlike a test that passes or fails.
+const ENDED: u32 = 77;
+/// What the app makes in the folder of a server while it puts a backup back.
+const SCRATCH: &str = ".mcsm-restore";
+
+/// What a child does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Task {
+    Restore,
+    Recover,
+}
+
+/// How the folder is to be once all is taken back or finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Left {
+    AsBefore,
+    AsTheBackup,
+}
+
+type End = (Task, Moment, u32);
+
+/// Three worlds are exchanged or taken away, which is five times that something
+/// is moved.
+const MOVES: u32 = 5;
+
+/// Ends this process where it stands. Unlike `abort` it leaves no report of a
+/// crash with Windows, which would be in the profile of whoever runs the tests.
+fn end() -> ! {
+    // SAFETY: the handle is that of this process and needs no closing.
+    unsafe { TerminateProcess(GetCurrentProcess(), ENDED) };
+    unreachable!("the process has ended")
+}
+
+fn config() -> ServerConfig {
+    ServerConfig {
+        schema: 1,
+        id: "a".to_string(),
+        name: "oak".to_string(),
+        kind: ServerKind::Paper,
+        loader: None,
+        game: "26.4.1".to_string(),
+        build: String::new(),
+        java: JavaChoice::Auto,
+        java_major: 25,
+        memory_mb: 1024,
+        jvm_args: String::new(),
+        launch: LaunchSpec::Jar {
+            file: "server.jar".to_string(),
+        },
+        color: 0,
+        settings_ready: true,
+    }
+}
+
+#[test]
+#[ignore = "is started by the other test, to be ended"]
+fn child() {
+    let Some(root) = std::env::var_os(WHERE) else {
+        return;
+    };
+    let when = std::env::var(WHEN).unwrap();
+    let mut when = when.split(' ');
+    let (task, awaited) = (when.next().unwrap(), when.next().unwrap());
+    let count: u32 = when.next().unwrap().parse().unwrap();
+    static AWAITED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static LEFT: AtomicU32 = AtomicU32::new(0);
+    LEFT.store(count, Ordering::SeqCst);
+    AWAITED.set(awaited.to_string()).unwrap();
+    moment::watch(|reached| {
+        let is_awaited = AWAITED.get() == Some(&format!("{reached:?}"));
+        if is_awaited && LEFT.fetch_sub(1, Ordering::SeqCst) == 1 {
+            end();
+        }
+    });
+
+    let place = Place::open(Path::new(&root), |_| {});
+    if task == format!("{:?}", Task::Recover) {
+        place.backups.recover();
+    } else {
+        let backup = std::env::var(BACKUP).unwrap();
+        let restoring = place.backups.restore("a", Tab::Auto, &backup, What::World);
+        Runtime::new().unwrap().block_on(restoring).unwrap();
+    }
+    panic!("the moment never came");
+}
+
+/// A server with a backup of two worlds, which then were played on, beside a
+/// third that came later. Returns the backup and how the folder was at it.
+fn played_on(root: &Path) -> (String, Snapshot) {
+    let place = Place::open(root, |_| {});
+    let dir = place.add(&config());
+    write(&dir, "server.jar", b"the jar");
+    write(&dir, "plugins/a.jar", b"plugin");
+    write(&dir, "world/level.dat", &noise(1, 3000));
+    write(&dir, "world/region/r.0.0.mca", &noise(2, 600_000));
+    write(&dir, "world/playerdata/steve.dat", b"steve");
+    write(&dir, "world_nether/level.dat", b"nether");
+    write(&dir, "world_nether/DIM-1/region/r.0.0.mca", &noise(3, 9000));
+    let made = place.backups.auto("a", Cause::Manual);
+    let Auto::Made(backup) = Runtime::new().unwrap().block_on(made).unwrap() else {
+        panic!("nobody was there");
+    };
+    let then = all_in(&dir);
+
+    write(&dir, "world/level.dat", &noise(4, 3000));
+    write(&dir, "world/region/r.0.0.mca", &noise(5, 500_000));
+    write(&dir, "world/region/r.0.1.mca", &noise(6, 2000));
+    std::fs::remove_file(dir.join("world/playerdata/steve.dat")).unwrap();
+    write(&dir, "world_nether/level.dat", b"played on");
+    write(&dir, "world_the_end/level.dat", b"the end");
+    write(&dir, "world_the_end/DIM1/region/r.0.0.mca", &noise(7, 9000));
+    (backup.id, then)
+}
+
+#[track_caller]
+fn assert_same(now: &Snapshot, expected: &Snapshot, name: &str) {
+    assert_eq!(differences(now, expected), Vec::<String>::new(), "{name}");
+}
+
+#[test]
+fn whenever_it_ends_the_server_is_as_before_or_as_the_backup() {
+    use Left::{AsBefore, AsTheBackup};
+    use Task::{Recover, Restore};
+    let mut ends: Vec<(Vec<End>, Left)> = vec![
+        (vec![(Restore, Moment::Unpacked, 2)], AsBefore),
+        (vec![(Restore, Moment::Unrecorded, 1)], AsBefore),
+        (vec![(Restore, Moment::Recorded, 1)], AsBefore),
+        (vec![(Restore, Moment::Unmarked, 1)], AsBefore),
+        (vec![(Restore, Moment::Marked, 1)], AsTheBackup),
+        (vec![(Restore, Moment::PartCleared, 1)], AsTheBackup),
+        (vec![(Restore, Moment::PartCleared, 2)], AsTheBackup),
+    ];
+    for number in 1..=MOVES {
+        ends.push((vec![(Restore, Moment::Moving, number)], AsBefore));
+        ends.push((vec![(Restore, Moment::Moved, number)], AsBefore));
+        // And once more while that is taken back.
+        let taken_back = (Recover, Moment::MovedBack, number.div_ceil(2));
+        ends.push((vec![(Restore, Moment::Moved, number), taken_back], AsBefore));
+    }
+    // While all that was moved is taken back, at each of them.
+    for number in 1..=MOVES {
+        let all_moved = (Restore, Moment::Unmarked, 1);
+        let taken_back = (Recover, Moment::MovedBack, number);
+        ends.push((vec![all_moved, taken_back], AsBefore));
+    }
+    // What is left once it is taken back, or done, goes in parts too.
+    let half_cleared = (Recover, Moment::PartCleared, 1);
+    ends.push((vec![(Restore, Moment::Moved, 3), half_cleared], AsBefore));
+    ends.push((
+        vec![(Restore, Moment::Marked, 1), half_cleared],
+        AsTheBackup,
+    ));
+
+    // Not all at once: each is a program that packs and unpacks.
+    let next = AtomicU32::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                loop {
+                    let at = next.fetch_add(1, Ordering::SeqCst) as usize;
+                    let Some((ends, left)) = ends.get(at) else {
+                        break;
+                    };
+                    ends_at(ends, *left);
+                }
+            });
+        }
+    });
+}
+
+fn ends_at(ends: &[End], left: Left) {
+    let name = format!("{ends:?}");
+    let root = tempfile::tempdir().unwrap();
+    let (backup, then) = played_on(root.path());
+    let dir = root.path().join("home/MinecraftServers/a");
+    let before = all_in(&dir);
+
+    for (task, moment, count) in ends {
+        let ended = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "child", "--ignored"])
+            .env(WHERE, root.path())
+            .env(WHEN, format!("{task:?} {moment:?} {count}"))
+            .env(BACKUP, &backup)
+            .output()
+            .unwrap();
+        assert_eq!(ended.status.code(), Some(ENDED as i32), "{name}: {ended:?}");
+    }
+
+    let place = Place::open(root.path(), |_| {});
+    let runtime = Runtime::new().unwrap();
+    let (first, last) = (ends[0].1, ends[ends.len() - 1].1);
+    let is_recorded = !matches!(first, Moment::Unpacked | Moment::Unrecorded);
+    assert_eq!(place.record("a").exists(), is_recorded, "{name}");
+    // From the first move on to the mark the folder is neither, and the server is
+    // not started as it is. Whatever else keeps it from starting is another matter.
+    let refused = runtime.block_on(place.supervisor.start("a", false));
+    let is_refused = matches!(refused, Err(StartError::Other(Error::RestoreUnfinished(_))));
+    // Once all was taken back, only what is left of it was still to go.
+    let is_whole = left == Left::AsTheBackup || last == Moment::PartCleared;
+    assert_eq!(is_refused, is_recorded && !is_whole, "{name}");
+
+    let recovered = place.backups.recover();
+    let told: Vec<&str> = recovered.iter().map(|(id, _)| id.as_str()).collect();
+    let failed = recovered.iter().any(|(_, result)| result.is_err());
+    assert!(!failed, "{name}: {recovered:?}");
+    // What was done to its end is nothing to tell of.
+    let is_told = left == Left::AsBefore && last != Moment::PartCleared;
+    assert_eq!(told, if is_told { vec!["a"] } else { vec![] }, "{name}");
+    let expected = match left {
+        Left::AsBefore => &before,
+        Left::AsTheBackup => &then,
+    };
+    assert_same(&all_in(&dir), expected, &name);
+    assert!(!dir.join(SCRATCH).exists(), "{name}");
+    assert!(!place.record("a").exists(), "{name}");
+    assert!(place.backups.recover().is_empty(), "{name}");
+
+    // And from there the backup goes back whole.
+    let restoring = place.backups.restore("a", Tab::Auto, &backup, What::World);
+    runtime.block_on(restoring).unwrap();
+    assert_same(&all_in(&dir), &then, &name);
+}

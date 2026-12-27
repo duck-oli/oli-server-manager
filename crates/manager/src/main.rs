@@ -24,6 +24,9 @@
 //! `--demo schedule-when`, `--demo schedule-menu` show the opened row, templates
 //! dialog, time dialog, and step menu.
 //! `--setup` and `--remove-data` are for the installer, see `installer.rs`.
+//!
+//! `--tray` is how Windows starts the app if the user wants that: without a window,
+//! in the notification area.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -41,7 +44,7 @@ use mcsm_core::{
     places::{self, Kind},
 };
 use mcsm_manager::{
-    AppModel, Backend, CoreBackend, Desktop, Notification, Page, ScheduleDemo,
+    AppModel, Backend, CoreBackend, Desktop, Notification, Page, ScheduleDemo, autostart,
     demo::{DEMO_FOLDER, DemoBackend},
     explain, installer,
     logfile::LogFile,
@@ -81,6 +84,14 @@ impl Desktop for Windows {
                 "서버는 계속 켜져 있습니다. 알림 영역의 아이콘으로 다시 엽니다."
             }
             Notification::DownloadFailed => "받지 못한 것이 있습니다. 구동기를 열어 확인해 주세요.",
+            Notification::StaysForSchedules => {
+                "예약이 있어 구동기는 계속 켜져 있습니다. 알림 영역의 아이콘으로 다시 엽니다."
+            }
+            Notification::ScheduleFailed => "예약이 실패했습니다. 구동기를 열어 확인해 주세요.",
+            Notification::CrashLoop => {
+                "서버가 계속 비정상 종료됩니다. 구동기를 열어 확인해 주세요."
+            }
+            Notification::BackupFailed => "백업에 문제가 생겼습니다. 구동기를 열어 확인해 주세요.",
         };
         if let Some(tray) = &self.tray {
             tray.notify(text);
@@ -114,12 +125,15 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let demo = (args.next().as_deref() == Some("--demo")).then(|| args.next().unwrap_or_default());
     let origin = Origin::of(std::env::args().skip(1));
+    let in_tray = autostart::in_tray(std::env::args().skip(1));
     let (events, heard) = unbounded_channel();
 
     // The demo has no servers to guard.
     let instance = if demo.is_none() {
         let wake = events.clone();
-        match single::acquire(APP_ID, move || {
+        // Windows started this one: the user did not ask for a window, also not
+        // for that of the app that is up already.
+        match single::acquire(APP_ID, !in_tray, move || {
             let _ = wake.send(TrayEvent::Open);
         }) {
             Ok(Instance::Second) => {
@@ -143,7 +157,7 @@ fn main() {
     match demo.as_deref() {
         Some(variant) => try_out(variant, events, heard),
         None => {
-            if let (Some(after), Some(guard)) = (real(origin, events, heard), instance) {
+            if let (Some(after), Some(guard)) = (real(origin, in_tray, events, heard), instance) {
                 after.go(guard);
             }
         }
@@ -226,12 +240,13 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
             }
         });
     };
-    run(Rc::new(backend), events, heard, || {}, first);
+    run(Rc::new(backend), false, events, heard, || {}, first);
 }
 
 /// Gives back what is to be done once the app is over, if anything.
 fn real(
     origin: Origin,
+    in_tray: bool,
     events: UnboundedSender<TrayEvent>,
     heard: UnboundedReceiver<TrayEvent>,
 ) -> Option<After> {
@@ -277,7 +292,8 @@ fn real(
         Ok(backend) => {
             let told = backend.armed();
             let first = move |model: &Entity<AppModel>, cx: &mut App| came_up(origin, model, cx);
-            run(Rc::new(backend), events, heard, written.clone(), first);
+            let backend = Rc::new(backend);
+            run(backend, in_tray, events, heard, written.clone(), first);
             armed = told.lock().unwrap_or_else(PoisonError::into_inner).take();
         }
         Err(error) => failed(&error),
@@ -341,6 +357,8 @@ fn log_to(paths: &Paths) -> Option<Arc<LogFile>> {
 
 fn run(
     backend: Rc<dyn Backend>,
+    // Without a window, as long as there is an icon to open one with.
+    in_tray: bool,
     events: UnboundedSender<TrayEvent>,
     mut heard: UnboundedReceiver<TrayEvent>,
     // Writes the rest of the log, before the process may be gone.
@@ -367,8 +385,13 @@ fn run(
             tracing::warn!("cannot show the icon in the notification area");
         }
         let desktop = Rc::new(Windows { tray: tray.clone() });
+        let hidden = in_tray && desktop.has_tray();
         let model = AppModel::launch(backend.clone(), desktop, cx);
-        open_main_window(&model, cx);
+        if hidden {
+            model.update(cx, |model, cx| model.started_hidden(cx));
+        } else {
+            open_main_window(&model, cx);
+        }
         first(&model, cx);
 
         let of = model.clone();

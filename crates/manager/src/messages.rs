@@ -31,7 +31,7 @@ pub struct Notice {
 }
 
 impl Notice {
-    fn new(what: impl Into<String>, fix: impl Into<String>) -> Notice {
+    pub(crate) fn new(what: impl Into<String>, fix: impl Into<String>) -> Notice {
         Notice {
             what: what.into(),
             fix: fix.into(),
@@ -413,6 +413,11 @@ pub fn explain(e: &Error) -> Notice {
         Error::SavingMayBeOff(_) => n(
             "서버가 월드를 저장하지 않는 상태일 수 있습니다.",
             "서버를 다시 시작하세요.",
+        ),
+        Error::NoWorldInBackup => n("이 백업에는 월드가 없습니다.", "다른 백업을 고르세요."),
+        Error::RestoreUnfinished(_) => n(
+            "되살리기가 중간에 멈춰 서버 폴더를 처음 상태로 돌려놓지 못했습니다.",
+            "서버 폴더를 쓰는 프로그램을 닫고 구동기를 다시 켜세요.",
         ),
     }
 }
