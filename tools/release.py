@@ -64,7 +64,11 @@ def build():
         "-Clink-arg=/PDBALTPATH:%_PDB%",
         "-Ctarget-feature=+crt-static",
     ]
-    env = os.environ | {"CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags)}
+    # The same for what is written in C, which names its own files too.
+    env = os.environ | {
+        "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags),
+        "CFLAGS_x86_64_pc_windows_msvc": f"/d1trimfile:{Path.home()}\\",
+    }
     # Other flags than those of everyday builds, so a folder of its own.
     target = ROOT / "target" / "shipped"
     run("cargo", "build", "--release", "--locked", "--package", "mcsm-manager",
