@@ -101,13 +101,17 @@ fn new_group_id() -> String {
 }
 
 fn clean_group_name(name: &str) -> Result<String> {
-    if name.chars().any(char::is_control) {
+    let trimmed = name.trim();
+    // U+2028 and U+2029 break a line without being control characters.
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
         return Err(Error::BadValue {
             key: "group_name".to_string(),
             reason: "it has a line break or a control character",
         });
     }
-    let trimmed = name.trim();
     if trimmed.is_empty() {
         return Err(Error::BadValue {
             key: "group_name".to_string(),
@@ -137,10 +141,12 @@ pub fn check_change(change: &LayoutChange) -> Result<()> {
 impl Layout {
     /// Removes servers not in `listed`, keeps only the first mention of any
     /// duplicate, appends newly listed servers at the end, and drops empty
-    /// groups.
+    /// groups. A folder whose id is that of a server or of an earlier folder
+    /// gets another, the same one at every read of the same file.
     pub fn fit(&mut self, listed: &[String]) {
         let known: HashSet<&str> = listed.iter().map(String::as_str).collect();
         let mut seen: HashSet<String> = HashSet::with_capacity(listed.len());
+        let mut folders: HashSet<String> = HashSet::new();
         let mut items = Vec::with_capacity(self.items.len());
         for item in std::mem::take(&mut self.items) {
             match item {
@@ -154,6 +160,12 @@ impl Layout {
                         .servers
                         .retain(|id| known.contains(id.as_str()) && seen.insert(id.clone()));
                     if !group.servers.is_empty() {
+                        let (id, mut nth) = (group.id.clone(), 1);
+                        while known.contains(group.id.as_str()) || !folders.insert(group.id.clone())
+                        {
+                            nth += 1;
+                            group.id = format!("{id}-{nth}");
+                        }
                         items.push(Item::Group(group));
                     }
                 }
@@ -875,7 +887,8 @@ mod tests {
             "   ",
             &"가".repeat(65),
             "한 줄\n두 줄",
-            "끝\r",
+            "한 줄\u{2028}두 줄",
+            "한 줄\u{2029}두 줄",
             "탭\t이름",
         ] {
             let err = store.change(
@@ -896,7 +909,7 @@ mod tests {
                 &listed,
                 &LayoutChange::Rename {
                     group: gid.clone(),
-                    name: "  생존 서버  ".to_string(),
+                    name: "\t  생존 서버  \r\n".to_string(),
                 },
             )
             .unwrap();
@@ -919,6 +932,63 @@ mod tests {
             panic!("{closed:?}");
         };
         assert!(!g.open);
+    }
+
+    #[test]
+    fn folders_with_one_id_are_told_apart_when_the_file_is_read() {
+        let (_tmp, paths) = sandbox();
+        let file = paths.state.join(LAYOUT_FILE);
+        std::fs::create_dir_all(&paths.state).unwrap();
+        // Two folders of one id, and one with the id of a server.
+        let written = Layout {
+            items: vec![
+                group("g", "첫째", true, &["a"]),
+                group("g", "둘째", true, &["b"]),
+                group("c", "셋째", true, &["d"]),
+                server("c"),
+            ],
+        };
+        write_json(&file, &written).unwrap();
+        let before = std::fs::read(&file).unwrap();
+
+        let store = LayoutStore::open(&paths);
+        let listed = ids(&["a", "b", "c", "d"]);
+        let read = store.get(&listed);
+        assert_eq!(read.servers(), ["a", "b", "d", "c"]);
+        let folders: Vec<&str> = read
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Group(group) => Some(group.id.as_str()),
+                Item::Server(_) => None,
+            })
+            .collect();
+        assert_eq!(folders.len(), 3);
+        assert_eq!(folders[0], "g");
+        assert_ne!(folders[1], "g");
+        assert!(!listed.contains(&folders[2].to_string()), "{folders:?}");
+        assert_eq!(store.get(&listed), read, "the same at every read");
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+
+        let renamed = store
+            .change(
+                &listed,
+                &LayoutChange::Rename {
+                    group: folders[1].to_string(),
+                    name: "새 이름".to_string(),
+                },
+            )
+            .unwrap();
+        let names: Vec<&str> = renamed
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Group(group) => Some(group.name.as_str()),
+                Item::Server(_) => None,
+            })
+            .collect();
+        assert_eq!(names, ["첫째", "새 이름", "셋째"]);
+        assert_eq!(LayoutStore::open(&paths).get(&listed), renamed);
     }
 
     #[test]
