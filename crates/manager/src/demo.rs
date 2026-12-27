@@ -353,6 +353,11 @@ impl DemoBackend {
         self.with_server_mut(id, |server| server.broken = Some(why));
     }
 
+    /// The server is not in the list any more, and nobody was told.
+    pub fn forget_quietly(&self, id: &str) {
+        self.lock().servers.retain(|server| server.config.id != id);
+    }
+
     /// One that could not be read can be again.
     pub fn mend_server(&self, id: &str) {
         self.with_server_mut(id, |server| server.broken = None);

@@ -182,15 +182,12 @@ pub(super) fn view(
         }
         JobState::Done => {
             body = body.children(warnings(job));
-            if let Some(server) = job.server_id.clone() {
+            if let Some(server) = page.model.read(cx).leads_to(job) {
                 let model = page.model.clone();
                 actions = actions.child(
                     button("job-server", "서버 보기", BtnStyle::Primary).on_click(
                         move |_, _, cx| {
-                            model.update(cx, |model, cx| {
-                                model.select(&server, cx);
-                                model.open(Page::Overview, cx);
-                            });
+                            model.update(cx, |model, cx| model.show(&server, cx));
                         },
                     ),
                 );

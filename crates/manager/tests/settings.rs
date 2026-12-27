@@ -1858,6 +1858,28 @@ fn a_job_that_ends_during_the_question_changes_nothing_before_the_answer(cx: &mu
     }
 }
 
+/// The list of downloads leads to what was made: to the server and its overview.
+#[gpui_kit::test]
+fn a_finished_download_leads_to_its_server_after_the_question(cx: &mut TestAppContext) {
+    let run = settings(cx);
+    set_jobs(&run, cx, vec![making(7, JobState::Done, BUILD)]);
+    run.click(cx, "게임");
+    run.fill(cx, "최대 인원", "77");
+    run.click(cx, "다운로드");
+    run.click(cx, "겨울 서버, 다 만들었습니다");
+    run.answer(cx, "버리기");
+    assert_eq!(run.selected_server(cx), BUILD);
+    assert_eq!(run.page(cx), Page::Overview);
+
+    // Once that server is gone, nothing leads to it.
+    run.backend.forget_quietly(BUILD);
+    run.model.update(cx, |model, cx| model.reload(cx));
+    cx.run_until_parked();
+    run.click(cx, "다운로드");
+    assert!(run.has(cx, "끝난 항목 지우기"));
+    assert!(!run.has(cx, "겨울 서버, 다 만들었습니다"));
+}
+
 // The warning of the raw view
 
 #[gpui_kit::test]

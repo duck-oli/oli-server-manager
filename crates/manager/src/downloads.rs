@@ -160,7 +160,7 @@ fn entry(shell: &Shell, job: &JobView, window: &mut Window, cx: &mut Context<She
                 .into_any_element()
                 .pipe_bar(fraction.map(|f| (f, format!("{title} 받는 중"), id)))
         }
-        JobState::Done => match job.server_id.clone() {
+        JobState::Done => match shell.model().read(cx).leads_to(job) {
             // The whole entry leads to the server that was made.
             Some(server) => {
                 let shell_view = cx.entity();
@@ -181,10 +181,7 @@ fn entry(shell: &Shell, job: &JobView, window: &mut Window, cx: &mut Context<She
                     .child(icon(IconName::Check, size::ICON, color::TEXT))
                     .children(focus_mark(&focus, radius::CONTROL, window))
                     .on_click(move |_, window: &mut Window, cx| {
-                        model.update(cx, |model, cx| {
-                            model.select(&server, cx);
-                            model.open(crate::app::Page::Overview, cx);
-                        });
+                        model.update(cx, |model, cx| model.show(&server, cx));
                         shell_view.update(cx, |shell, cx| shell.close_downloads(window, cx));
                     })
                     .into_any_element()

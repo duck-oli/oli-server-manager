@@ -629,6 +629,14 @@ impl AppModel {
         })
     }
 
+    /// The server that a finished job made, if there still is one to go to. One that
+    /// was made just now may not be listed yet.
+    pub fn leads_to(&self, job: &JobView) -> Option<String> {
+        let server = job.server_id.clone()?;
+        let listed = self.servers.iter().any(|item| item.id == server);
+        (listed || !self.arrived.contains(&job.id)).then_some(server)
+    }
+
     fn active_jobs(&self) -> usize {
         self.jobs
             .iter()
