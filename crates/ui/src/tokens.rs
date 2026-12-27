@@ -454,6 +454,18 @@ pub mod size {
     pub const HOME_META_ICON: Pixels = px(14.);
     pub const HOME_EMPTY_PAD_Y: Pixels = px(26.);
 
+    // The menu of the right button, and the field of a name beside a tile
+    pub const CONTEXT_MENU: Pixels = px(188.);
+    pub const CONTEXT_PAD: Pixels = px(6.);
+    pub const CONTEXT_ITEM_PAD: Pixels = px(10.);
+    pub const CONTEXT_ITEM_GAP: Pixels = px(10.);
+    /// Between two groups of entries.
+    pub const CONTEXT_SPLIT: Pixels = px(6.);
+    /// How near the edge of the window it may come.
+    pub const CONTEXT_MARGIN: Pixels = px(8.);
+    /// Between a tile of the rail and the field beside it.
+    pub const BESIDE_GAP: Pixels = px(10.);
+
     /// The keyboard focus mark, and its distance from the control.
     pub const FOCUS_LINE: Pixels = px(2.);
     pub const FOCUS_GAP: Pixels = px(2.);
