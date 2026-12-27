@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use tokio::sync::{Notify, broadcast, watch};
+use tokio::sync::{Notify, OwnedMutexGuard, broadcast, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -36,6 +36,9 @@ const LATE: Duration = Duration::from_secs(5 * 60);
 /// A clock that is set back by no more than this repeats nothing. One that is set
 /// back further was wrong before, and all is counted anew.
 const SET_BACK: Duration = Duration::from_secs(60 * 60);
+/// How long a schedule, or the restart after a crash, keeps the others from
+/// starting their servers: a PC at home does not stand many that start at once.
+pub const START_TURN: Duration = Duration::from_secs(3 * 60);
 /// How many messages wait for someone who does not listen.
 const TOLD: usize = 64;
 
@@ -92,6 +95,10 @@ pub struct Schedules {
     /// Woken when a run waits in `Inner::ready`.
     woken: Notify,
     numbers: AtomicU64,
+    /// Whose turn it is to start a server, among all servers. It is waited for in
+    /// the order of asking, and only by one who has the turn of its own server:
+    /// who has this one never waits for that.
+    starts: Arc<tokio::sync::Mutex<()>>,
     running: watch::Sender<Vec<Running>>,
     told: broadcast::Sender<Told>,
 }
@@ -160,6 +167,8 @@ impl Planned {
     }
 }
 
+type StartTurn = OwnedMutexGuard<()>;
+
 struct Active {
     number: u64,
     shown: Running,
@@ -196,6 +205,7 @@ impl Schedules {
             settings,
             woken: Notify::new(),
             numbers: AtomicU64::new(0),
+            starts: Arc::default(),
             running: watch::Sender::new(Vec::new()),
             told: broadcast::Sender::new(TOLD),
         })
@@ -500,6 +510,25 @@ impl Schedules {
                 planned.count(now, &*self.clock);
             }
         }
+    }
+
+    /// The turn to start a server. Dropping it lets the next server go.
+    async fn start_turn(&self) -> StartTurn {
+        self.starts.clone().lock_owned().await
+    }
+
+    /// Does `work` and keeps the turn until it is over, but no longer than
+    /// `START_TURN`: a server that is not ready by then goes on starting, and
+    /// only the others wait no more.
+    async fn within_turn<T>(&self, turn: StartTurn, work: impl Future<Output = T>) -> T {
+        let mut work = std::pin::pin!(work);
+        tokio::select! {
+            biased;
+            done = &mut work => return done,
+            _ = self.pass(START_TURN, |_| {}) => {}
+        }
+        drop(turn);
+        work.await
     }
 
     fn sleeps(&self) -> u64 {

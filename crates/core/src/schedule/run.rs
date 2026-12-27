@@ -64,14 +64,17 @@ type Key = (u64, Kind, u64);
 struct Line {
     waiting: BTreeSet<Key>,
     inside: Vec<Key>,
+    /// The one inside that does nothing to the server for now.
+    resting: Option<Key>,
 }
 
 impl Line {
     /// Backups, commands and power go one at a time. A message only waits until
     /// the server is not being switched, or it would find it off.
     fn may_enter(&self, key: &Key) -> bool {
+        let switches = |inside: &Key| inside.1 >= Kind::Stop && self.resting != Some(*inside);
         match key.1 {
-            Kind::Message => self.inside.iter().all(|(_, kind, _)| *kind < Kind::Stop),
+            Kind::Message => !self.inside.iter().any(switches),
             _ => self.inside.is_empty() && self.waiting.first() == Some(key),
         }
     }
@@ -126,6 +129,33 @@ impl Place {
     }
 }
 
+impl Place {
+    /// Waits for `work`, which does nothing to the server, with the turn in hand.
+    /// Messages are let by meanwhile, and are over when this returns.
+    pub(super) async fn resting<T>(&self, work: impl Future<Output = T>) -> T {
+        let rest = Rest(self);
+        self.lane
+            .line
+            .send_modify(|line| line.resting = Some(self.key));
+        let done = work.await;
+        drop(rest);
+        let mut line = self.lane.line.subscribe();
+        let is_alone = |line: &Line| line.inside.iter().all(|key| *key == self.key);
+        // The sender is ours, so it does not end.
+        let _ = line.wait_for(is_alone).await;
+        done
+    }
+}
+
+/// Ends the rest of a place, also if no one waits for it any more.
+struct Rest<'a>(&'a Place);
+
+impl Drop for Rest<'_> {
+    fn drop(&mut self) {
+        self.0.lane.line.send_modify(|line| line.resting = None);
+    }
+}
+
 impl Drop for Place {
     fn drop(&mut self) {
         self.lane.line.send_modify(|line| {
@@ -149,6 +179,15 @@ pub(super) struct Run {
     pub(super) first: Option<Place>,
     /// How often the PC had slept when it began.
     pub(super) sleeps: u64,
+}
+
+/// What a run has seen so far, by which a step is found to be still due.
+#[derive(Clone, Copy)]
+struct Seen {
+    /// How often the PC had slept when the step before was over.
+    sleeps: u64,
+    /// The run of the server that a step of ours ended.
+    ended: Option<u64>,
 }
 
 /// `Err` ends the run before its last step.
@@ -214,10 +253,11 @@ impl Schedules {
     async fn steps(&self, run: &mut Run) -> Going<RunResult> {
         let mut first = run.first.take();
         let run = &*run;
-        let mut sleeps = run.sleeps;
+        let mut seen = Seen {
+            sleeps: run.sleeps,
+            ended: None,
+        };
         let mut state = self.hands.state(&run.server);
-        // The run of the server that a step of ours ended.
-        let mut ended = None;
         let mut result = RunResult::Done;
         for (index, step) in run.schedule.steps.iter().enumerate() {
             self.show(run.number, index, None);
@@ -228,25 +268,13 @@ impl Schedules {
             // This is so for a moment only, when the app starts.
             run.unless_stopped(until(&mut state, |now| *now != RunState::Unknown))
                 .await?;
-            self.is_wanted(run, index).await?;
-            // The time for this step is long over if the PC slept before it.
-            if self.sleeps() != sleeps && !run.is_auto_backup() {
-                return Err(RunResult::Missed);
-            }
-            let now = state.borrow().clone();
-            let ended_by_us = ended.is_some() && now.last_run == ended;
-            if run.schedule.only_running && !is_on(&now.state) && !ended_by_us {
-                return Err(match index {
-                    0 => RunResult::SkippedOff,
-                    _ => RunResult::Stopped,
-                });
-            }
+            let now = self.look(run, index, &state, seen).await?;
             match step {
                 Step::Say { text } => self.send(run, index, &now, &format!("say {text}"))?,
                 Step::Command { text } => {
                     self.send(run, index, &now, text)?;
                     if matches!(text.trim(), "stop" | "/stop") {
-                        ended = now.run.or(ended);
+                        seen.ended = now.run.or(seen.ended);
                     }
                 }
                 Step::Wait { seconds } => {
@@ -257,13 +285,14 @@ impl Schedules {
                     if late > LATE {
                         return Err(RunResult::Missed);
                     }
-                    sleeps = self.sleeps();
+                    seen.sleeps = self.sleeps();
                 }
                 Step::Power { action } => {
                     if *action == Power::Stop {
-                        ended = now.run.or(ended);
+                        seen.ended = now.run.or(seen.ended);
                     }
-                    self.switch(run, index, *action, &mut state).await?;
+                    self.switch(run, index, *action, &mut state, &turn, seen)
+                        .await?;
                 }
                 Step::Backup => {
                     let (hands, server) = (self.hands.clone(), run.server.clone());
@@ -288,6 +317,31 @@ impl Schedules {
             }
         }
         Ok(result)
+    }
+
+    /// What the server does, if the step is still to be done: the user wants it,
+    /// its time is not long over, and the server is on if it has to be.
+    async fn look(
+        &self,
+        run: &Run,
+        index: usize,
+        state: &watch::Receiver<RunSnapshot>,
+        seen: Seen,
+    ) -> Going<RunSnapshot> {
+        self.is_wanted(run, index).await?;
+        // The time for this step is long over if the PC slept before it.
+        if self.sleeps() != seen.sleeps && !run.is_auto_backup() {
+            return Err(RunResult::Missed);
+        }
+        let now = state.borrow().clone();
+        let ended_by_us = seen.ended.is_some() && now.last_run == seen.ended;
+        if run.schedule.only_running && !is_on(&now.state) && !ended_by_us {
+            return Err(match index {
+                0 => RunResult::SkippedOff,
+                _ => RunResult::Stopped,
+            });
+        }
+        Ok(now)
     }
 
     /// Whether the user still wants it, by what is written at this moment.
@@ -328,6 +382,8 @@ impl Schedules {
         index: usize,
         action: Power,
         state: &mut watch::Receiver<RunSnapshot>,
+        turn: &Place,
+        seen: Seen,
     ) -> Going {
         let id = &run.server;
         let now = state.borrow().state.clone();
@@ -338,27 +394,53 @@ impl Schedules {
             }
             Power::Stop if now.is_off() => Ok(()),
             Power::Stop => self.turn_off(run, index, false).await,
-            Power::Restart => {
-                if !now.is_off() {
-                    self.turn_off(run, index, true).await?;
-                }
-                self.turn_on(run, index, state).await
-            }
-            Power::Start => {
-                if matches!(now, RunState::Starting { .. }) {
-                    let settled = |now: &RunState| !matches!(now, RunState::Starting { .. });
-                    run.unless_stopped(until(state, settled)).await?;
-                    // Whoever ended it did not want it to run.
-                    if !is_on(&state.borrow().state) {
-                        return Err(RunResult::Stopped);
+            Power::Restart | Power::Start => {
+                if action == Power::Start {
+                    self.settle(run, state).await?;
+                    // Nothing to do, so nothing to wait for.
+                    if is_on(&state.borrow().state) {
+                        return self.is_wanted(run, index).await;
                     }
                 }
-                if matches!(now, RunState::Stopping { .. }) {
-                    run.unless_stopped(until(state, RunState::is_off)).await?;
-                }
-                self.turn_on(run, index, state).await
+                // Messages to the server go on while it waits, and a restart
+                // leaves it on until then.
+                let starts = turn.resting(self.start_turn());
+                let starts = run.unless_stopped(starts).await?;
+                let start = async {
+                    // Much can have been changed while it waited.
+                    let now = self.look(run, index, state, seen).await?.state;
+                    match action {
+                        Power::Restart if matches!(now, RunState::Left { .. }) => {
+                            return Err(ended_by(index, &Error::RunsElsewhere(id.clone())));
+                        }
+                        Power::Restart if !now.is_off() => {
+                            self.turn_off(run, index, true).await?;
+                        }
+                        Power::Restart => {}
+                        _ => self.settle(run, state).await?,
+                    }
+                    self.turn_on(run, index, state).await
+                };
+                self.within_turn(starts, start).await
             }
         }
+    }
+
+    /// Waits for a server that someone else is switching, before it is started.
+    async fn settle(&self, run: &Run, state: &mut watch::Receiver<RunSnapshot>) -> Going {
+        let now = state.borrow().state.clone();
+        if matches!(now, RunState::Starting { .. }) {
+            let settled = |now: &RunState| !matches!(now, RunState::Starting { .. });
+            run.unless_stopped(until(state, settled)).await?;
+            // Whoever ended it did not want it to run.
+            if !is_on(&state.borrow().state) {
+                return Err(RunResult::Stopped);
+            }
+        }
+        if matches!(now, RunState::Stopping { .. }) {
+            run.unless_stopped(until(state, RunState::is_off)).await?;
+        }
+        Ok(())
     }
 
     async fn turn_off(&self, run: &Run, index: usize, starts_again: bool) -> Going {
