@@ -407,15 +407,16 @@ impl Schedules {
                 let before = state.borrow().last_run;
                 let starts = turn.resting(self.start_turn());
                 let waited = async {
+                    // However short it was on.
+                    let ran = state.wait_for(|now| is_on(&now.state) || now.last_run != before);
                     tokio::select! {
                         biased;
-                        () = until(state, is_on), if action == Power::Start => None,
+                        _ = ran, if action == Power::Start => None,
                         starts = starts => Some(starts),
                     }
                 };
                 let Some(starts) = run.unless_stopped(waited).await? else {
-                    // Someone else started it, so it is done.
-                    return self.is_wanted(run, index).await;
+                    return self.started_by_others(run, index, state).await;
                 };
                 let lease = self.lease(starts, id);
                 // Much can have been changed while it waited.
@@ -435,16 +436,30 @@ impl Schedules {
                             false => lease,
                         }
                     }
-                    // It was on meanwhile, and whoever ended that did not want
-                    // it to run.
                     Power::Start if now.last_run != before => {
-                        return self.is_wanted(run, index).await;
+                        drop(lease);
+                        return self.started_by_others(run, index, state).await;
                     }
                     _ => lease,
                 };
                 self.turn_on(run, index, state).await
             }
         }
+    }
+
+    /// Ends a start that waited while someone else started the server: it is
+    /// done, unless that one ended it again and so did not want it to run.
+    async fn started_by_others(
+        &self,
+        run: &Run,
+        index: usize,
+        state: &mut watch::Receiver<RunSnapshot>,
+    ) -> Going {
+        self.settle(run, state).await?;
+        if !is_on(&state.borrow().state) {
+            return Err(RunResult::Stopped);
+        }
+        self.is_wanted(run, index).await
     }
 
     /// Waits for a server that someone else is switching, before it is started.

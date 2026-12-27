@@ -1581,17 +1581,25 @@ async fn a_start_that_waits_is_done_once_the_server_is_on_by_other_hands() {
     w.let_go("start a").await;
     assert_eq!(w.calls(), [""; 0]);
 
-    // Nor is a server started that the user had on and stopped, however fast.
+    // Nor is a server started that the user had on and stopped, however fast:
+    // the run ends, and holds up nothing more of that server either.
     let w = World::new().await;
     w.put("a", start_at_six());
     w.put("b", start_at_six());
+    let mut backs_up = at_six("x", vec![Step::Backup]);
+    backs_up.when = daily(6, 1);
+    backs_up.only_running = false;
+    w.put("b", backs_up);
     w.hold("start a");
     w.go_to(6, 0, 0).await;
     w.hands.turn_on("b");
     w.hands.set("b", RunState::Stopped);
+    settle().await;
+    assert_eq!(w.result("b", "s"), Some(RunResult::Stopped));
+    w.go_to(6, 1, 0).await;
+    assert_eq!(w.calls(), ["start a", "backup b (이름 x)", "backed up b"]);
     w.let_go("start a").await;
-    assert_eq!(w.calls(), ["start a"]);
-    assert_eq!(w.result("b", "s"), Some(RunResult::Done));
+    assert_eq!(w.calls(), [""; 0]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1614,4 +1622,45 @@ async fn a_revival_that_waits_gives_way_to_the_user() {
     assert_eq!(w.calls(), ["stop b"]);
     w.let_go("start a").await;
     assert_eq!(w.calls(), [""; 0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_was_launched_keeps_the_turn_while_it_stops() {
+    let w = World::new().await;
+    w.put("a", start_at_six());
+    w.put("b", start_at_six());
+    w.hold("start a");
+    let launching = &w.hands.launching;
+    launching.lock().unwrap().insert("start a".to_string());
+    w.go_to(6, 0, 0).await;
+    // The user stops the server, and the schedule with it.
+    let since = w.clock.now();
+    let overdue = false;
+    w.hands.set("a", RunState::Stopping { since, overdue });
+    w.schedules.stop("a", "s");
+    settle().await;
+    assert_eq!(w.calls(), ["start a"]);
+    w.hands.set("a", RunState::Stopped);
+    settle().await;
+    assert_eq!(w.calls(), ["start b"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_turn_that_launched_nothing_goes_on_though_the_server_starts_by_other_hands() {
+    let w = World::new().await;
+    w.add(&["c"]);
+    w.put("a", start_at_six());
+    w.hold("start a");
+    let since = w.clock.now();
+    w.hands.set("b", RunState::Starting { since });
+    w.put("b", restart_at_six());
+    let mut later = start_at_six();
+    later.when = daily(6, 10);
+    w.put("c", later);
+    w.go_to(6, 0, 0).await;
+    assert_eq!(w.calls(), ["start a"]);
+    // The PC slept: the restart is missed when its turn has come.
+    w.go_to(6, 10, 0).await;
+    assert_eq!(w.result("b", "r"), Some(RunResult::Missed));
+    assert_eq!(w.calls(), ["start c"]);
 }

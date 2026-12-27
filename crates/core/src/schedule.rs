@@ -540,21 +540,22 @@ impl Schedules {
         let (lease, dropped) = oneshot::channel::<()>();
         let clock = self.clock.clone();
         let mut state = self.hands.state(id);
+        let before = state.borrow().last_run;
         // Not with the one who starts: a server that it launched and then let
-        // go of is still starting.
+        // go of is still starting, or stopping already.
         tokio::spawn(async move {
             let _turn = turn;
             let settled = async {
                 let _ = dropped.await;
-                let is_starting =
-                    |now: &RunSnapshot| matches!(now.state, RunState::Starting { .. });
-                if is_starting(&state.borrow()) {
-                    let is_settled = |now: &RunSnapshot| {
-                        matches!(now.state, RunState::Running { .. }) || now.state.is_off()
-                    };
-                    // Without a sender it stays as it is.
-                    let _ = state.wait_for(is_settled).await;
-                }
+                // If nothing was launched, there is nothing to wait for,
+                // whatever others do to the server.
+                let is_settled = |now: &RunSnapshot| {
+                    now.last_run == before
+                        || matches!(now.state, RunState::Running { .. })
+                        || now.state.is_off()
+                };
+                // Without a sender it stays as it is.
+                let _ = state.wait_for(is_settled).await;
             };
             tokio::select! {
                 () = settled => {}
