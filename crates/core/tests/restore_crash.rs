@@ -48,6 +48,8 @@ type End = (Task, Moment, u32);
 /// Three worlds are exchanged or taken away, which is five times that something
 /// is moved.
 const MOVES: u32 = 5;
+/// How many things of `.mcsm-restore` go, one after the other, once that is done.
+const CLEARED: u32 = 7;
 
 /// Ends this process where it stands. Unlike `abort` it leaves no report of a
 /// crash with Windows, which would be in the profile of whoever runs the tests.
@@ -148,14 +150,20 @@ fn whenever_it_ends_the_server_is_as_before_or_as_the_backup() {
     use Left::{AsBefore, AsTheBackup};
     use Task::{Recover, Restore};
     let mut ends: Vec<(Vec<End>, Left)> = vec![
+        (vec![(Restore, Moment::Begun, 1)], AsBefore),
+        (vec![(Restore, Moment::Owned, 1)], AsBefore),
         (vec![(Restore, Moment::Unpacked, 2)], AsBefore),
         (vec![(Restore, Moment::Unrecorded, 1)], AsBefore),
         (vec![(Restore, Moment::Recorded, 1)], AsBefore),
         (vec![(Restore, Moment::Unmarked, 1)], AsBefore),
         (vec![(Restore, Moment::Marked, 1)], AsTheBackup),
-        (vec![(Restore, Moment::PartCleared, 1)], AsTheBackup),
-        (vec![(Restore, Moment::PartCleared, 2)], AsTheBackup),
+        (vec![(Restore, Moment::Cleared, 1)], AsTheBackup),
     ];
+    // What is left goes by its name: the three worlds that were put aside and
+    // their folder, the folder of what was unpacked, and the app's two files.
+    for number in 1..=CLEARED {
+        ends.push((vec![(Restore, Moment::PartCleared, number)], AsTheBackup));
+    }
     for number in 1..=MOVES {
         ends.push((vec![(Restore, Moment::Moving, number)], AsBefore));
         ends.push((vec![(Restore, Moment::Moved, number)], AsBefore));
@@ -215,7 +223,13 @@ fn ends_at(ends: &[End], left: Left) {
     let place = Place::open(root.path(), |_| {});
     let runtime = Runtime::new().unwrap();
     let (first, last) = (ends[0].1, ends[ends.len() - 1].1);
-    let is_recorded = !matches!(first, Moment::Unpacked | Moment::Unrecorded);
+    let unrecorded = [
+        Moment::Begun,
+        Moment::Owned,
+        Moment::Unpacked,
+        Moment::Unrecorded,
+    ];
+    let is_recorded = !unrecorded.contains(&first);
     assert_eq!(place.record("a").exists(), is_recorded, "{name}");
     // From the first move on to the mark the folder is neither, and the server is
     // not started as it is. Whatever else keeps it from starting is another matter.
