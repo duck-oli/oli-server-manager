@@ -2760,8 +2760,9 @@ async fn a_slow_pace_leaves_the_drive_at_its_own() {
     })
     .await;
     world.add_with("a", "", 0);
-    world.run("a").await;
+    // Seen from before its start: what no one sees is read at the other pace.
     let seen = world.supervisor.overview("a");
+    world.run("a").await;
     until_counted(&drives, 20).await;
     // What the server uses was read once, to begin from.
     assert_eq!(seen.borrow().usage, None);

@@ -688,9 +688,9 @@ mod tests {
     #[test]
     fn a_process_that_computes_shows_it() {
         let process = Process::open(std::process::id(), false).unwrap().unwrap();
+        let start = Instant::now();
         let before = Look::at(&process).unwrap();
         assert_eq!(before.since(&before), None);
-        let start = Instant::now();
         // Windows counts in steps, so once around may not be enough.
         let (usage, over) = loop {
             let usage = Look::at(&process).unwrap().since(&before);
