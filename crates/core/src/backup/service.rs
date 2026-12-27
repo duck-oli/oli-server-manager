@@ -148,8 +148,7 @@ pub enum Step {
     /// It was looked at for the last time where it is, and is moved now: aside,
     /// or back to where it was.
     Moving,
-    /// The backups of one server that are over the limit of all servers are about
-    /// to be deleted.
+    /// A backup that is over the limit of all servers is about to be deleted.
     Deleting,
 }
 
@@ -1065,8 +1064,8 @@ impl Backups {
     ///
     /// One server is looked at after the other, each under its turn, so that never
     /// two turns are held. `limit` gives the limit as it is now, in bytes, and is
-    /// asked again before the backups of each server go: once there is none,
-    /// nothing more does.
+    /// asked again before each backup that goes: once there is none, nothing more
+    /// does, and once it is another, nothing more of what was over the one before.
     fn over_total_limit(&self, limit: &dyn Fn() -> Option<u64>, deletes: bool) -> usize {
         let Some(first) = limit() else {
             return 0;
@@ -1091,9 +1090,8 @@ impl Backups {
         }
         let mut gone = 0;
         for server in servers {
-            (self.options.on_step)(Step::Deleting);
             // The user may have taken it away or raised it meanwhile.
-            let Some(limit) = limit() else {
+            let Some(planned) = limit() else {
                 break;
             };
             // Looked at again, now that nothing else changes it: what was seen
@@ -1103,9 +1101,14 @@ impl Backups {
                 all.push((server.clone(), autos));
                 others.insert(server.clone(), other);
                 let mut deleted = Vec::new();
-                for (of, backup) in over_total(&all, others.values().sum(), limit) {
+                for (of, backup) in over_total(&all, others.values().sum(), planned) {
                     if &of != server {
                         continue;
+                    }
+                    (self.options.on_step)(Step::Deleting);
+                    // And also since the one before went.
+                    if limit() != Some(planned) {
+                        break;
                     }
                     // One that cannot be deleted does not keep the others.
                     match home.delete_auto(&backup) {

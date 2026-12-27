@@ -640,10 +640,11 @@ async fn a_limit_that_is_taken_away_meanwhile_deletes_nothing_more() {
         world.fill("b", 3).await;
         world.limit(Some(1));
 
-        // The user takes it away when the backups of the first server are gone.
-        let (store, servers) = (world.ctx.store.clone(), AtomicUsize::new(0));
+        // The user takes it away when the first backup is gone: the second of
+        // that server stays too.
+        let (store, going) = (world.ctx.store.clone(), AtomicUsize::new(0));
         world.on_deleting(move || {
-            if servers.fetch_add(1, Ordering::SeqCst) == 1 {
+            if going.fetch_add(1, Ordering::SeqCst) == 1 {
                 let backups_limit_gb = none;
                 let settings = AppSettings {
                     backups_limit_gb,
@@ -653,7 +654,7 @@ async fn a_limit_that_is_taken_away_meanwhile_deletes_nothing_more() {
             }
         });
         world.trigger("new").await;
-        assert_eq!(world.count(&["a", "b"]).await, 4, "{none:?}");
+        assert_eq!(world.count(&["a", "b"]).await, 5, "{none:?}");
     }
 }
 
