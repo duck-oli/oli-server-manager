@@ -5,6 +5,10 @@
 //! way is never lost. A change that cannot be saved takes with it those of its
 //! schedule that wait behind it: they were made on top of it, and a step would
 //! be another one without it.
+//!
+//! The plan of the backups, which is read with them, has a queue of its own: a
+//! change of the folder takes as long as moving what is in it, and no schedule
+//! waits for that.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -13,6 +17,7 @@ use std::{
 
 use gpui_kit::{Context, Task};
 use mcsm_core::{
+    Error,
     plans::{AUTO_BACKUP, BackupPlan, Plans, Power, RunResult, Schedule, Step, When},
     schedule::{Running, Told},
 };
@@ -164,6 +169,9 @@ pub(super) struct ScheduleState {
     pending: HashMap<String, VecDeque<ScheduleOp>>,
     /// Active drain task per server while `pending` is non-empty.
     draining: HashMap<String, Task<()>>,
+    /// The plans of the backups that are not written yet, oldest first, per
+    /// server, each with whether the backups there are go along.
+    plan_writes: HashMap<String, VecDeque<(BackupPlan, bool)>>,
     /// Why a server's plans could not be read.
     errors: HashMap<String, Notice>,
     /// When each switched-on schedule is next due, per server.
@@ -333,8 +341,8 @@ impl AppModel {
                 match plans {
                     Ok(plans) => {
                         model.schedules.errors.remove(&of);
-                        model.schedules.confirmed.insert(of.clone(), plans.clone());
-                        model.schedules.plans.insert(of.clone(), plans);
+                        model.schedules.confirmed.insert(of.clone(), plans);
+                        model.refresh_displayed_plans(&of);
                         let next = model.backend.schedule_next(&of);
                         model.schedules.next.insert(of, next);
                     }
@@ -362,11 +370,11 @@ impl AppModel {
         pending.is_some_and(|queue| queue.iter().any(|op| op.schedule() == Some(schedule)))
     }
 
-    /// Whether a change of any schedule is not on the disk yet. The app does not
-    /// end or take a new version meanwhile.
+    /// Whether a change of any schedule or plan is not on the disk yet. The app
+    /// does not end or take a new version meanwhile.
     pub(super) fn schedules_unsaved(&self) -> bool {
         let mut pending = self.schedules.pending.values();
-        pending.any(|queue| !queue.is_empty())
+        !self.schedules.plan_writes.is_empty() || pending.any(|queue| !queue.is_empty())
     }
 
     /// Loads the schedules of the currently selected server, if it can be read.
@@ -396,21 +404,97 @@ impl AppModel {
         self.enqueue_schedule_op(id, ScheduleOp::Interval(when), cx);
     }
 
-    /// Shows `plan` for a server while it is being saved: what is saved is read
-    /// again after that. The folder stays the one there is until it has been
-    /// changed.
-    pub(super) fn preview_backup_plan(&mut self, id: &str, plan: &BackupPlan) {
-        // What is being read may be from before the change.
-        *self.schedules.asked.entry(id.to_string()).or_default() += 1;
-        let shown = self.schedules.plans.get_mut(id);
-        let confirmed = self.schedules.confirmed.get_mut(id);
-        for plans in [shown, confirmed].into_iter().flatten() {
-            let dir = plans.backup.dir.take();
-            plans.backup = BackupPlan {
-                dir,
-                ..plan.clone()
-            };
+    /// Changes how the backups of a server are kept, and where. It is written
+    /// after what was asked for before it, so that an earlier one never ends
+    /// last, and it lies over what is saved until then.
+    pub fn set_backup_plan(
+        &mut self,
+        id: &str,
+        plan: BackupPlan,
+        take_along: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.quitting() {
+            return;
         }
+        let queue = self
+            .schedules
+            .plan_writes
+            .entry(id.to_string())
+            .or_default();
+        queue.push_back((plan, take_along));
+        let is_first = queue.len() == 1;
+        self.refresh_displayed_plans(id);
+        cx.notify();
+        if !is_first {
+            return;
+        }
+        let (backend, of) = (self.backend.clone(), id.to_string());
+        cx.spawn(async move |this, cx| {
+            loop {
+                let next = this.update(cx, |model, _| {
+                    let queue = model.schedules.plan_writes.get(&of)?;
+                    queue.front().cloned()
+                });
+                let Ok(Some((plan, take_along))) = next else {
+                    break;
+                };
+                let set = backend.set_backup_plan(&of, plan, take_along).await;
+                let stored = backend.plans(&of).await.ok();
+                let more = this.update(cx, |model, cx| {
+                    model.backup_plan_written(&of, set, stored, cx)
+                });
+                if !matches!(more, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The oldest plan of a server was written, or could not be. `stored` is
+    /// what is saved now, if it could be read. Whether more wait.
+    fn backup_plan_written(
+        &mut self,
+        of: &str,
+        set: mcsm_core::Result<()>,
+        stored: Option<Plans>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(queue) = self.schedules.plan_writes.get_mut(of) else {
+            return false;
+        };
+        queue.pop_front();
+        if let Err(error) = set
+            && !matches!(error, Error::Cancelled)
+        {
+            tracing::warn!(server = %of, kind = kind_of(&error), "cannot change the backup plan");
+            // Those that wait were made on top of it.
+            queue.clear();
+            self.fail("백업 설정을 바꾸지 못했습니다", vec![explain(&error)], cx);
+        }
+        let more = self
+            .schedules
+            .plan_writes
+            .get(of)
+            .is_some_and(|queue| !queue.is_empty());
+        if !more {
+            self.schedules.plan_writes.remove(of);
+        }
+        let confirmed = self.schedules.confirmed.get_mut(of);
+        if let (Some(stored), Some(confirmed)) = (stored, confirmed) {
+            confirmed.backup = stored.backup;
+        }
+        self.refresh_displayed_plans(of);
+        // The interval of the backups is a schedule, and the plan is read with
+        // them.
+        self.load_schedules(of, cx);
+        // The end of the app may have waited for this.
+        if self.quit_asked && self.written() {
+            self.leave(cx);
+        }
+        cx.notify();
+        more
     }
 
     pub fn schedules_error(&self, id: &str) -> Option<&Notice> {
@@ -625,10 +709,20 @@ impl AppModel {
         let Some(confirmed) = self.schedules.confirmed.get(id) else {
             return;
         };
-        let shown = match self.schedules.pending.get(id) {
+        let mut shown = match self.schedules.pending.get(id) {
             Some(queue) if !queue.is_empty() => replay(confirmed, queue),
             _ => confirmed.clone(),
         };
+        // What is being written lies over it. The folder stays the one there is
+        // until it has been changed.
+        let writes = self.schedules.plan_writes.get(id);
+        if let Some((plan, _)) = writes.and_then(VecDeque::back) {
+            let dir = shown.backup.dir.take();
+            shown.backup = BackupPlan {
+                dir,
+                ..plan.clone()
+            };
+        }
         self.schedules.plans.insert(id.to_string(), shown);
     }
 
