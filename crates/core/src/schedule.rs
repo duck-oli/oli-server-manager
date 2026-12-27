@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use tokio::sync::{Notify, broadcast, watch};
+use tokio::sync::{Notify, OwnedMutexGuard, broadcast, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -24,11 +24,11 @@ use crate::backup::{Auto, Cause};
 use crate::plans::{
     AUTO_BACKUP, BadSchedule, LastRun, PlanStore, Plans, Power, RunResult, Schedule, Step,
 };
-use crate::run::{RunSnapshot, StartError};
+use crate::run::{RunSnapshot, RunState, StartError};
 use crate::store::AppSettings;
 use crate::{Error, Result};
 
-use run::{Kind, Lane, Run, is_on, kind_of, nap};
+use run::{Kind, Lane, Run, is_on, kind_of, nap, pass};
 pub use when::{Clock, Local, WindowsClock, next};
 
 /// What is later than this is not done any more.
@@ -36,6 +36,9 @@ const LATE: Duration = Duration::from_secs(5 * 60);
 /// A clock that is set back by no more than this repeats nothing. One that is set
 /// back further was wrong before, and all is counted anew.
 const SET_BACK: Duration = Duration::from_secs(60 * 60);
+/// How long a schedule, or the restart after a crash, keeps the others from
+/// starting their servers: a PC at home does not stand many that start at once.
+pub const START_TURN: Duration = Duration::from_secs(3 * 60);
 /// How many messages wait for someone who does not listen.
 const TOLD: usize = 64;
 
@@ -92,6 +95,10 @@ pub struct Schedules {
     /// Woken when a run waits in `Inner::ready`.
     woken: Notify,
     numbers: AtomicU64,
+    /// Whose turn it is to start a server, among all servers. It is waited for in
+    /// the order of asking, and only by one who has the turn of its own server:
+    /// who has this one never waits for that.
+    starts: Arc<tokio::sync::Mutex<()>>,
     running: watch::Sender<Vec<Running>>,
     told: broadcast::Sender<Told>,
 }
@@ -160,6 +167,20 @@ impl Planned {
     }
 }
 
+type StartTurn = OwnedMutexGuard<()>;
+
+/// The turn of the one who starts a server. Dropped, it lets the next server go
+/// once this one is not starting any more.
+struct Lease(oneshot::Sender<()>);
+
+impl Lease {
+    /// Whether the others wait no more: what is started now is started with
+    /// theirs.
+    fn is_over(&self) -> bool {
+        self.0.is_closed()
+    }
+}
+
 struct Active {
     number: u64,
     shown: Running,
@@ -196,6 +217,7 @@ impl Schedules {
             settings,
             woken: Notify::new(),
             numbers: AtomicU64::new(0),
+            starts: Arc::default(),
             running: watch::Sender::new(Vec::new()),
             told: broadcast::Sender::new(TOLD),
         })
@@ -500,6 +522,42 @@ impl Schedules {
                 planned.count(now, &*self.clock);
             }
         }
+    }
+
+    /// The turn to start a server. Dropping it lets the next server go.
+    async fn start_turn(&self) -> StartTurn {
+        self.starts.clone().lock_owned().await
+    }
+
+    /// Gives the turn to the one who starts this server now, for `START_TURN`
+    /// at most: a server that is not ready by then goes on starting, and only
+    /// the others wait no more.
+    fn lease(&self, turn: StartTurn, id: &str) -> Lease {
+        let (lease, dropped) = oneshot::channel::<()>();
+        let clock = self.clock.clone();
+        let mut state = self.hands.state(id);
+        // Not with the one who starts: a server that it launched and then let
+        // go of is still starting.
+        tokio::spawn(async move {
+            let _turn = turn;
+            let settled = async {
+                let _ = dropped.await;
+                let is_starting =
+                    |now: &RunSnapshot| matches!(now.state, RunState::Starting { .. });
+                if is_starting(&state.borrow()) {
+                    let is_settled = |now: &RunSnapshot| {
+                        matches!(now.state, RunState::Running { .. }) || now.state.is_off()
+                    };
+                    // Without a sender it stays as it is.
+                    let _ = state.wait_for(is_settled).await;
+                }
+            };
+            tokio::select! {
+                () = settled => {}
+                _ = pass(&*clock, START_TURN, |_| {}) => {}
+            }
+        });
+        Lease(lease)
     }
 
     fn sleeps(&self) -> u64 {
