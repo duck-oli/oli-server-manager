@@ -68,6 +68,156 @@ fn refused(result: Result<()>) -> Refused {
 }
 
 #[test]
+fn the_program_junction_can_be_identified_without_traversing_it() {
+    let home = Home::new();
+    let real = home.place("program");
+    let alias = home.root.path().join("alias");
+    junction(&alias, &real);
+    let child = real.join("folder");
+    std::fs::create_dir(&child).unwrap();
+    assert_eq!(
+        program_identity(&alias).unwrap(),
+        program_identity(&real).unwrap()
+    );
+    let resolved = program_link_target(&alias.join("folder")).unwrap();
+    assert!(same_name(&resolved, &child));
+}
+
+#[test]
+fn an_unclaimed_reserved_folder_with_content_is_refused_even_with_nothing_to_move() {
+    let home = Home::new();
+    let parent = home.place("unclaimed");
+    let root = parent.join(JAVA_FOLDER);
+    private::make_new(&root).unwrap();
+    std::fs::write(root.join("mine"), "keep").unwrap();
+    let before = home.spots();
+    let wanted = Spots {
+        java: parent.clone(),
+        ..before.clone()
+    };
+    assert_eq!(
+        refused(check(&home.base, &before, &wanted)),
+        Refused::Taken(Spot::Java)
+    );
+    assert_eq!(
+        refused(change(&home.base, Kind::Java, &parent)),
+        Refused::Taken(Spot::Java)
+    );
+    assert_eq!(std::fs::read(root.join("mine")).unwrap(), b"keep");
+}
+
+#[test]
+fn a_replacement_at_a_registered_path_is_neither_used_nor_removed() {
+    let home = Home::new();
+    let parent = home.place("chosen");
+    change(&home.base, Kind::Cache, &parent).unwrap();
+    let real = home.place("another volume");
+    let root = real.join(CACHE_FOLDER);
+    private::make_new(&root).unwrap();
+    std::fs::write(root.join("mine"), "keep").unwrap();
+    std::fs::rename(&parent, parent.with_extension("away")).unwrap();
+    junction(&parent, &real);
+    let not_present = home.paths().kind_present(Kind::Cache).is_err();
+    let removed = remove(
+        &home.base,
+        Removal {
+            downloads: true,
+            records: false,
+        },
+    );
+    assert_eq!(std::fs::read(root.join("mine")).unwrap(), b"keep");
+    assert!(not_present);
+    assert!(!removed.unwrap());
+    change(&home.base, Kind::Cache, &home.place("new cache")).unwrap();
+    clean(&home.paths());
+    assert_eq!(std::fs::read(root.join("mine")).unwrap(), b"keep");
+}
+
+#[test]
+fn recovery_does_not_sweep_a_destination_the_move_never_created() {
+    let home = Home::new();
+    home.fill(&home.base.java);
+    let parent = home.place("destination");
+    let target = parent.join(JAVA_FOLDER);
+    private::make_new(&target).unwrap();
+    let source = Owned::read(&home.base.java).unwrap();
+    home.note(&Chosen {
+        moving: Some(Moving {
+            what: Kind::Java,
+            to: Some(parent),
+            target: Owned {
+                path: target.clone(),
+                id: source.id,
+            },
+            source,
+            wrapper: None,
+            leaves: Vec::new(),
+            copy: false,
+        }),
+        ..Chosen::default()
+    });
+    std::fs::write(target.join("mine"), "keep").unwrap();
+    let paths = home.paths();
+    clean(&paths);
+    assert!(is_full(&paths.java));
+    assert_eq!(std::fs::read(target.join("mine")).unwrap(), b"keep");
+}
+
+#[test]
+fn recovery_does_not_adopt_an_unrelated_destination_when_the_source_is_missing() {
+    let home = Home::new();
+    let parent = home.place("destination");
+    let target = parent.join(JAVA_FOLDER);
+    home.fill(&home.base.java);
+    let source = Owned::read(&home.base.java).unwrap();
+    std::fs::rename(&source.path, home.base.app.join("away")).unwrap();
+    private::make_new(&target).unwrap();
+    std::fs::write(target.join("mine"), "keep").unwrap();
+    home.note(&Chosen {
+        moving: Some(Moving {
+            what: Kind::Java,
+            to: Some(parent),
+            target: Owned {
+                path: target.clone(),
+                id: source.id,
+            },
+            source,
+            wrapper: None,
+            leaves: Vec::new(),
+            copy: false,
+        }),
+        ..Chosen::default()
+    });
+    let paths = home.paths();
+    clean(&paths);
+    assert_eq!(paths.java, home.base.java);
+    assert_eq!(std::fs::read(target.join("mine")).unwrap(), b"keep");
+}
+
+#[test]
+fn removal_checks_a_listed_server_in_shared_buildtools_before_taking_state() {
+    let mut home = Home::new();
+    let shared = home.place("ProgramData").join(crate::APP_ID);
+    private::make_new(&shared).unwrap();
+    let builds = shared.join("buildtools");
+    private::make_new(&builds).unwrap();
+    let server = builds.join("listed");
+    home.list(&server);
+    std::fs::write(server.join("world"), "keep").unwrap();
+    home.base.shared = Some(shared);
+    let what = Removal {
+        downloads: true,
+        records: true,
+    };
+    assert!(matches!(
+        remove(&home.base, what),
+        Err(Error::HoldsServer(_))
+    ));
+    assert!(home.base.state.join("servers.json").is_file());
+    assert_eq!(std::fs::read(server.join("world")).unwrap(), b"keep");
+}
+
+#[test]
 fn without_a_choice_all_is_where_it_was() {
     let home = Home::new();
     let paths = home.paths();
@@ -185,6 +335,10 @@ fn an_end_while_copying_leaves_the_folder_it_came_from() {
         moving: Some(Moving {
             what: Kind::Java,
             to: Some(place.clone()),
+            source: Owned::read(&home.base.java).unwrap(),
+            target: Owned::read(&half).unwrap(),
+            wrapper: None,
+            leaves: Vec::new(),
             copy: true,
         }),
         ..Chosen::default()
@@ -205,11 +359,22 @@ fn an_end_around_renaming_is_told_by_where_the_folder_is() {
         let home = Home::new();
         let place = home.place("d");
         let new = place.join(JAVA_FOLDER);
-        home.fill(if renamed { &new } else { &home.base.java });
+        home.fill(&home.base.java);
+        let source = Owned::read(&home.base.java).unwrap();
+        if renamed {
+            std::fs::rename(&home.base.java, &new).unwrap();
+        }
         home.note(&Chosen {
             moving: Some(Moving {
                 what: Kind::Java,
                 to: Some(place),
+                target: Owned {
+                    path: new.clone(),
+                    id: source.id,
+                },
+                source,
+                wrapper: None,
+                leaves: Vec::new(),
                 copy: false,
             }),
             ..Chosen::default()
@@ -229,12 +394,15 @@ fn an_end_after_the_switch_only_leaves_what_is_removed_later() {
     let place = home.place("d");
     home.fill(&home.base.java);
     std::fs::create_dir_all(&home.base.state).unwrap();
+    let current = new_root(&place.join(JAVA_FOLDER), true).unwrap();
     home.note(&Chosen {
-        java: Some(place.clone()),
-        old: vec![home.base.java.clone()],
+        java: Some(Choice {
+            parent: place.clone(),
+            id: current.id,
+        }),
+        old: vec![Owned::read(&home.base.java).unwrap()],
         ..Chosen::default()
     });
-    make(Kind::Java, &place).unwrap();
     let paths = home.paths();
     assert_eq!(paths.java, place.join(JAVA_FOLDER));
     clean(&paths);
@@ -444,8 +612,41 @@ fn the_installer_hands_over_all_places() {
     // A second time nothing changes, and a folder that was removed is made anew.
     std::fs::remove_dir(&paths.java).unwrap();
     take(&home.base, &wanted).unwrap();
-    assert_eq!(home.paths(), paths);
-    paths.present().unwrap();
+    let repaired = home.paths();
+    assert_eq!(repaired.java, paths.java);
+    assert_ne!(repaired.chosen, paths.chosen);
+    repaired.present().unwrap();
+}
+
+#[test]
+fn sweep_and_recovery_refuse_a_replacement_at_the_same_resolved_path() {
+    let home = Home::new();
+    let place = home.place("destination");
+    let current = place.join(JAVA_FOLDER);
+    let old = new_root(&current, true).unwrap();
+    let copy = Owned::read(&current).unwrap();
+    std::fs::rename(&current, place.join("original")).unwrap();
+    private::make_new(&current).unwrap();
+    std::fs::write(current.join("mine"), "keep").unwrap();
+    home.fill(&home.base.java);
+    let source = Owned::read(&home.base.java).unwrap();
+    home.note(&Chosen {
+        old: vec![old],
+        moving: Some(Moving {
+            what: Kind::Java,
+            to: Some(place),
+            target: copy,
+            source,
+            wrapper: None,
+            leaves: Vec::new(),
+            copy: true,
+        }),
+        ..Chosen::default()
+    });
+    let paths = home.paths();
+    clean(&paths);
+    assert_eq!(std::fs::read(current.join("mine")).unwrap(), b"keep");
+    assert!(is_full(&paths.java));
 }
 
 #[test]

@@ -16,8 +16,12 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use windows_sys::Win32::Foundation::ERROR_UNTRUSTED_MOUNT_POINT;
 
-use crate::files::handles::{Stamp, erase_resolved, is_link, locate, move_new};
+use crate::files::handles::{
+    Identity, Stamp, erase_resolved, hold, id_of, is_at, is_link, keeps_id_on_rename,
+    locate_directory, move_new,
+};
 use crate::http::long_path;
 use crate::install::private;
 use crate::paths::{Paths, simplified};
@@ -89,37 +93,110 @@ pub enum Refused {
 /// `places.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Chosen {
-    /// The folders the user chose, resolved. `None` is the app's own.
+    /// The chosen parent and proof of the app's child. `None` uses local app data.
     #[serde(default)]
-    java: Option<PathBuf>,
+    java: Option<Choice>,
     #[serde(default)]
-    cache: Option<PathBuf>,
+    cache: Option<Choice>,
     /// What is being moved.
     #[serde(default)]
     moving: Option<Moving>,
     /// Folders of ours that are used no more and are still to be removed.
     #[serde(default)]
-    old: Vec<PathBuf>,
+    old: Vec<Owned>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Choice {
+    parent: PathBuf,
+    id: Identity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Owned {
+    path: PathBuf,
+    id: Identity,
+}
+
+impl Owned {
+    fn read(path: &Path) -> Result<Self> {
+        let (id, real) = locate_directory(path).map_err(io_error(path))?;
+        if !same_name(&real, path) {
+            return Err(Error::UnsafeFolder(path.to_path_buf()));
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            id,
+        })
+    }
+
+    fn verify(&self) -> Result<PathBuf> {
+        let (id, real) = locate_directory(&self.path).map_err(io_error(&self.path))?;
+        if id != self.id || !same_name(&real, &self.path) {
+            return Err(Error::UnsafeFolder(self.path.clone()));
+        }
+        Ok(real)
+    }
+
+    fn pin(&self) -> Result<File> {
+        let real = self.verify()?;
+        let file = hold(&real)?;
+        if id_of(&file).map_err(io_error(&real))? != self.id
+            || !is_at(&file, &real).map_err(io_error(&real))?
+        {
+            return Err(Error::UnsafeFolder(self.path.clone()));
+        }
+        Ok(file)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Moving {
     what: Kind,
     to: Option<PathBuf>,
-    /// It is copied: until that is over the one it comes from is the whole one.
-    /// Otherwise it is renamed, and is where it is found.
+    /// Identity of the unit at the source, before trying a rename.
+    source: Owned,
+    /// Identity expected at the destination: the source for a rename, or a
+    /// directory this move exclusively created for copying.
+    target: Owned,
+    /// For a chosen cache, the new wrapper that contains the unit.
+    wrapper: Option<Owned>,
+    leaves: Vec<Owned>,
     copy: bool,
 }
 
+impl Moving {
+    fn root(&self) -> &Owned {
+        self.wrapper.as_ref().unwrap_or(&self.target)
+    }
+
+    fn finish(self, app: &Path, chosen: &mut Chosen) {
+        let id = self.root().id;
+        chosen.set(self.what, self.to.map(|parent| Choice { parent, id }));
+        chosen.leave(app, self.leaves);
+    }
+}
+
 impl Chosen {
-    fn of(&self, kind: Kind) -> Option<&Path> {
+    fn choice(&self, kind: Kind) -> Option<&Choice> {
         match kind {
-            Kind::Java => self.java.as_deref(),
-            Kind::Cache => self.cache.as_deref(),
+            Kind::Java => self.java.as_ref(),
+            Kind::Cache => self.cache.as_ref(),
         }
     }
 
-    fn set(&mut self, kind: Kind, to: Option<PathBuf>) {
+    fn of(&self, kind: Kind) -> Option<&Path> {
+        self.choice(kind).map(|choice| choice.parent.as_path())
+    }
+
+    fn owned(&self, kind: Kind) -> Option<Owned> {
+        self.choice(kind).map(|choice| Owned {
+            path: folder(kind, &choice.parent),
+            id: choice.id,
+        })
+    }
+
+    fn set(&mut self, kind: Kind, to: Option<Choice>) {
         match kind {
             Kind::Java => self.java = to,
             Kind::Cache => self.cache = to,
@@ -134,10 +211,42 @@ impl Chosen {
             Err(Error::Json { .. }) => return Err(Error::PlacesDamaged),
             Err(error) => return Err(error),
         };
-        let moving = chosen.moving.iter().filter_map(|moving| moving.to.as_ref());
-        let mut parents = chosen.java.iter().chain(&chosen.cache).chain(moving);
-        if parents.all(|parent| parent.is_absolute())
-            && chosen.old.iter().all(|old| is_ours(app, old))
+        let valid_move = chosen.moving.as_ref().is_none_or(|moving| {
+            let Moving {
+                what,
+                to,
+                source,
+                target,
+                wrapper,
+                leaves,
+                copy,
+            } = moving;
+            let destination = to.as_deref();
+            let current = chosen.of(*what);
+            to.as_ref().is_none_or(|parent| parent.is_absolute())
+                && same_name(&source.path, &unit(app, *what, current))
+                && same_name(&target.path, &unit(app, *what, destination))
+                && (*copy || source.id == target.id)
+                && match (what, to, wrapper) {
+                    (Kind::Cache, Some(parent), Some(wrapper)) => {
+                        same_name(&wrapper.path, &folder(*what, parent))
+                    }
+                    (Kind::Cache, Some(_), None) | (_, _, Some(_)) => false,
+                    _ => true,
+                }
+                && leaves.iter().all(|old| {
+                    roots(app, *what, current)
+                        .iter()
+                        .any(|root| same_name(root, &old.path))
+                })
+        });
+        if chosen
+            .java
+            .iter()
+            .chain(&chosen.cache)
+            .all(|choice| choice.parent.is_absolute())
+            && chosen.old.iter().all(|old| is_ours(app, &old.path))
+            && valid_move
         {
             Ok(chosen)
         } else {
@@ -156,9 +265,9 @@ impl Chosen {
     }
 
     /// Notes folders that are to be removed, but none that is in use.
-    fn leave(&mut self, app: &Path, folders: Vec<PathBuf>) {
+    fn leave(&mut self, app: &Path, folders: Vec<Owned>) {
         for folder in folders {
-            if std::fs::symlink_metadata(&folder).is_ok() && !self.old.contains(&folder) {
+            if !self.old.contains(&folder) {
                 self.old.push(folder);
             }
         }
@@ -167,7 +276,7 @@ impl Chosen {
             .flat_map(|kind| roots(app, kind, self.of(kind)))
             .collect();
         self.old
-            .retain(|old| !used.iter().any(|used| same_name(used, old)));
+            .retain(|old| !used.iter().any(|used| same_name(used, &old.path)));
     }
 }
 
@@ -251,7 +360,7 @@ impl Paths {
         let beside = |name: &str| paths.cache.with_file_name(name);
         (paths.tmp, paths.buildtools) = (beside("tmp"), beside("buildtools"));
         // Nor is a server to be put where something is still to come or to go.
-        let mut own: Vec<PathBuf> = chosen.old.clone();
+        let mut own: Vec<PathBuf> = chosen.old.iter().map(|old| old.path.clone()).collect();
         let moving = chosen.moving.as_ref();
         let moving = moving.map(|moving| (moving.what, moving.to.as_deref()));
         let used = [Kind::Java, Kind::Cache].map(|kind| (kind, chosen.of(kind)));
@@ -282,13 +391,20 @@ impl Paths {
     }
 
     pub fn kind_present(&self, kind: Kind) -> Result<()> {
-        let Some(parent) = self.chosen.of(kind) else {
+        let Some(own) = self.chosen.owned(kind) else {
             return Ok(());
         };
-        let own = folder(kind, parent);
-        match std::fs::symlink_metadata(&own) {
-            Ok(found) if found.is_dir() && !is_link(&found) => private::check_ours(&own),
-            _ => Err(Error::PlaceAway(kind)),
+        match own.verify() {
+            Ok(real) => private::check_ours(&real),
+            Err(Error::Io { source, .. })
+                if matches!(
+                    source.kind(),
+                    ErrorKind::NotFound | ErrorKind::NotADirectory
+                ) =>
+            {
+                Err(Error::PlaceAway(kind))
+            }
+            Err(error) => Err(error),
         }
     }
 }
@@ -308,19 +424,23 @@ pub fn open(base: &Paths) -> Result<Paths> {
 
 /// Decides which folder is the whole one of a move that was cut off.
 fn settle(app: &Path, chosen: &mut Chosen) {
-    let Some(Moving { what, to, copy }) = chosen.moving.clone() else {
+    let Some(moving) = chosen.moving.clone() else {
         return;
     };
-    let there = |parent: Option<&Path>| is_folder(&unit(app, what, parent));
-    if there(chosen.of(what)) || copy {
-        // What was made of the other one is of no use.
+    if moving.copy || moving.source.verify().is_ok() {
         chosen.moving = None;
-        chosen.leave(app, roots(app, what, to.as_deref()));
-    } else if there(to.as_deref()) {
-        let left = roots(app, what, chosen.of(what));
-        chosen.set(what, to);
+        if moving.copy {
+            chosen.leave(app, vec![moving.root().clone()]);
+        } else if let Some(wrapper) = moving.wrapper
+            && let Ok(real) = wrapper.verify()
+        {
+            // A failed rename never populated this wrapper. If something
+            // else got there first, leave it alone.
+            let _ = std::fs::remove_dir(real);
+        }
+    } else if moving.root().verify().is_ok() && moving.target.verify().is_ok() {
         chosen.moving = None;
-        chosen.leave(app, left);
+        moving.finish(app, chosen);
     }
     // Neither is there: their drive may be away, and then it is seen next time.
 }
@@ -351,7 +471,8 @@ fn sweep(app: &Path, mut chosen: Chosen) {
 
 /// Removes a folder of the app with all in it, unless a server is there. A link in it
 /// is removed and not followed, and nothing is reached through one below `app`.
-fn erase(app: &Path, path: &Path) -> Result<()> {
+fn erase(app: &Path, owned: &Owned) -> Result<()> {
+    let path = &owned.path;
     if path.starts_with(app) && is_a_link(app) {
         return Err(Error::Link {
             name: String::new(),
@@ -359,22 +480,31 @@ fn erase(app: &Path, path: &Path) -> Result<()> {
     }
     let start = Instant::now();
     loop {
-        let (id, real) = match locate(path) {
+        let real = match owned.verify() {
             Ok(found) => found,
             // Its drive has to be there to say so.
-            Err(error)
-                if error.kind() == ErrorKind::NotFound
-                    && (path.starts_with(app) || path.parent().is_some_and(is_folder)) =>
+            Err(Error::Io { source, .. })
+                if source.kind() == ErrorKind::NotFound
+                    && (path.starts_with(app)
+                        || path.parent().is_some_and(|parent| {
+                            Owned::read(parent).is_ok_and(|above| above.id.0 == owned.id.0)
+                        })) =>
             {
                 return Ok(());
             }
-            Err(error) => return Err(io_error(path)(error)),
+            Err(error) => return Err(error),
         };
         if holds_server(&app.join("state"), &real, false)? {
             log_kept();
             return Err(Error::HoldsServer(path.to_path_buf()));
         }
-        match erase_resolved(&real, Stamp { id, file: None }) {
+        match erase_resolved(
+            &real,
+            Stamp {
+                id: owned.id,
+                file: None,
+            },
+        ) {
             Err(Error::InUse { .. } | Error::Io { .. }) if start.elapsed() < HELD_LIMIT => {
                 std::thread::sleep(HELD_POLL);
             }
@@ -387,10 +517,6 @@ fn is_a_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|found| is_link(&found))
 }
 
-fn is_folder(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|found| found.is_dir())
-}
-
 /// Whether something is in the folder at `path`, or something else is there. What
 /// cannot be looked at counts too.
 fn has_content(path: &Path) -> bool {
@@ -400,19 +526,43 @@ fn has_content(path: &Path) -> bool {
     }
 }
 
-/// Makes the app's own folder in `parent`, which only this user can write to where
-/// the drive can keep that apart. One that is there has to be so already.
-fn make(kind: Kind, parent: &Path) -> Result<()> {
-    let own = folder(kind, parent);
-    let mut made = NewFolders::default();
-    made.make(parent).map_err(io_error(parent))?;
-    match private::make_new(&own) {
-        Err(error) if error.kind() != ErrorKind::AlreadyExists => {
-            return Err(io_error(&own)(error));
+/// A pre-existing directory may be replaced only if it is empty. A second
+/// process that wins creation of the new name never grants us ownership.
+fn clear_empty(path: &Path, kind: Kind) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io_error(path)(error)),
+        Ok(meta) if !meta.is_dir() || is_link(&meta) || has_content(path) => {
+            return Err(Error::BadPlace(Refused::Taken(kind.into())));
         }
-        _ => private::check_ours(&own)?,
+        Ok(_) => {}
     }
-    made.done();
+    Owned::read(path)?;
+    std::fs::remove_dir(path).map_err(io_error(path))
+}
+
+fn new_root(path: &Path, private: bool) -> Result<Owned> {
+    if private {
+        private::make_new(path).map_err(io_error(path))?;
+    } else {
+        std::fs::create_dir(path).map_err(io_error(path))?;
+    }
+    let owned = Owned::read(path)?;
+    if private {
+        private::check_ours(path)?;
+    }
+    Ok(owned)
+}
+
+fn drop_old(app: &Path, chosen: &mut Chosen, path: &Path) -> Result<()> {
+    if let Some(at) = chosen
+        .old
+        .iter()
+        .position(|old| same_name(path, &old.path) && old.verify().is_ok())
+    {
+        erase(app, &chosen.old[at])?;
+        chosen.old.remove(at);
+    }
     Ok(())
 }
 
@@ -445,7 +595,14 @@ pub fn change(paths: &Paths, kind: Kind, parent: &Path) -> Result<()> {
     let _turn = turn();
     let app = &paths.app;
     let mut chosen = Chosen::read(app)?;
+    let before = chosen.clone();
     settle(app, &mut chosen);
+    if chosen != before {
+        chosen.write(app)?;
+    }
+    if let Some(moving) = &chosen.moving {
+        return Err(Error::PlaceAway(moving.what));
+    }
     let to = resolve(paths, kind, parent)?;
     let now = chosen.of(kind).map(Path::to_path_buf);
     let same = match (&now, &to) {
@@ -454,126 +611,187 @@ pub fn change(paths: &Paths, kind: Kind, parent: &Path) -> Result<()> {
         _ => false,
     };
     if same {
-        // It can have been removed by hand.
-        return to.map_or(Ok(()), |to| make(kind, &to));
+        let Some(owned) = chosen.owned(kind) else {
+            return Ok(());
+        };
+        let parent = now.as_deref().unwrap_or(app);
+        return match owned.verify() {
+            Ok(real) => private::check_ours(&real),
+            Err(Error::Io { source, .. })
+                if source.kind() == ErrorKind::NotFound
+                    && Owned::read(parent).is_ok_and(|above| above.id.0 == owned.id.0) =>
+            {
+                // It can have been removed by hand on the same volume.
+                let _above = Owned::read(parent)?.pin()?;
+                let made = new_root(&owned.path, true)?;
+                chosen.set(
+                    kind,
+                    now.map(|parent| Choice {
+                        parent,
+                        id: made.id,
+                    }),
+                );
+                chosen.write(app)
+            }
+            Err(error) => Err(error),
+        };
     }
     if let Some(server) = running(paths)? {
         return Err(Error::BadPlace(Refused::Runs(server)));
     }
-    let leaves = roots(app, kind, now.as_deref());
+    let source_roots = roots(app, kind, now.as_deref());
+    let leaves = chosen.owned(kind).map_or_else(
+        || -> Result<Vec<Owned>> {
+            let mut owned = Vec::new();
+            for root in &source_roots {
+                match Owned::read(root) {
+                    Ok(root) => owned.push(root),
+                    Err(Error::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(owned)
+        },
+        |owned| Ok(vec![owned]),
+    )?;
     for root in &leaves {
-        if holds_server(&app.join("state"), root, false)? {
+        if let Ok(real) = root.verify()
+            && holds_server(&app.join("state"), &real, false)?
+        {
             log_kept();
-            return Err(Error::HoldsServer(root.clone()));
+            return Err(Error::HoldsServer(root.path.clone()));
         }
     }
     let comes = roots(app, kind, to.as_deref());
     // It cannot be moved into itself.
     let into = |_, relation| relation == Relation::Around;
-    let leaving: Vec<&Path> = leaves.iter().map(PathBuf::as_path).collect();
+    let leaving: Vec<&Path> = source_roots.iter().map(PathBuf::as_path).collect();
     if comes
         .iter()
         .any(|root| find_related(root, &leaving, usize::MAX, into).is_some())
     {
         return Err(Error::BadPlace(Refused::Nested(kind.into(), Spot::App)));
     }
-    // Left there by an earlier change. What is in the app's own folder is of no use
-    // either once the user has chosen another one.
+    // Left there by an earlier change, and still the same folder.
     for root in &comes {
-        if to.is_none() || chosen.old.iter().any(|old| same_name(old, root)) {
-            erase(app, root)?;
-            chosen.old.retain(|old| !same_name(old, root));
-        }
+        drop_old(app, &mut chosen, root)?;
     }
-    let (from, target) = (
-        unit(app, kind, now.as_deref()),
-        unit(app, kind, to.as_deref()),
-    );
-    let brings = has_content(&from) && is_folder(&from);
-    if brings {
-        if has_content(&comes[0]) {
-            return Err(Error::BadPlace(Refused::Taken(kind.into())));
-        }
-        bring(app, &mut chosen, kind, &to, &from, &target)?;
-    } else if let Some(to) = &to {
-        make(kind, to)?;
+    let from = unit(app, kind, now.as_deref());
+    let source_root = leaves
+        .iter()
+        .find(|root| same_name(&root.path, &source_roots[0]));
+    // Hold the old wrapper while inspecting or using the unit inside it.
+    let wrapper = source_root.filter(|root| !same_name(&root.path, &from));
+    let _source_wrapper = wrapper.and_then(|root| root.pin().ok());
+    let available = source_root.is_some_and(|root| root.verify().is_ok())
+        && (wrapper.is_none() || _source_wrapper.is_some());
+    let source = if available && has_content(&from) {
+        Some(
+            if let Some(root) = source_root.filter(|root| same_name(&root.path, &from)) {
+                root.clone()
+            } else {
+                Owned::read(&from)?
+            },
+        )
+    } else {
+        None
+    };
+    let destination = &comes[0];
+    let above = destination.parent().unwrap_or(app);
+    let mut parents = NewFolders::default();
+    parents.make(above).map_err(io_error(above))?;
+    let _above = Owned::read(above)?.pin()?;
+    clear_empty(destination, kind)?;
+    if let Some(source) = source {
+        let target = unit(app, kind, to.as_deref());
+        let wrapper = if kind == Kind::Cache && to.is_some() {
+            Some(new_root(destination, true)?)
+        } else {
+            None
+        };
+        let moving = Moving {
+            what: kind,
+            to,
+            target: Owned {
+                path: target,
+                id: source.id,
+            },
+            source,
+            wrapper,
+            leaves,
+            copy: false,
+        };
+        bring(app, &mut chosen, moving)?;
+    } else {
+        let choice = match to {
+            Some(parent) => {
+                let root = new_root(destination, true)?;
+                Some(Choice {
+                    parent,
+                    id: root.id,
+                })
+            }
+            None => None,
+        };
+        chosen.set(kind, choice);
+        chosen.leave(app, leaves);
+        chosen.write(app)?;
     }
-
-    let moved = chosen.moving.take().is_some_and(|moving| !moving.copy);
-    chosen.set(kind, to);
-    chosen.leave(app, leaves);
-    if let Err(error) = chosen.write(app) {
-        // What is on the disk still names the old place.
-        if moved {
-            let _ = rename(&target, &from);
-        }
-        return Err(error);
-    }
+    parents.done();
+    drop(_above);
+    drop(_source_wrapper);
     sweep(app, chosen);
     Ok(())
 }
 
-/// Gets what is at `from` to `target`, where nothing is. Afterwards `chosen.moving`
-/// says how. If this fails, nothing of it is left there.
-fn bring(
-    app: &Path,
-    chosen: &mut Chosen,
-    kind: Kind,
-    to: &Option<PathBuf>,
-    from: &Path,
-    target: &Path,
-) -> Result<()> {
-    let noted = |chosen: &mut Chosen, copy| {
-        chosen.moving = Some(Moving {
-            what: kind,
-            to: to.clone(),
-            copy,
-        });
-        chosen.write(app)
-    };
-    let mut parents = NewFolders::default();
-    let above = target.parent().unwrap_or(app);
-    // A folder that others may write to does not become a place of ours by its name.
-    let keeps_out = kind == Kind::Cache || to.is_none() || private::check_ours(from).is_ok();
-    noted(chosen, false)?;
-    let renamed = keeps_out && {
-        let made = match (kind, to) {
-            (Kind::Cache, Some(to)) => make(kind, to),
-            _ => parents.make(above).map_err(io_error(above)),
-        };
-        // Windows removes only an empty one.
-        let _ = std::fs::remove_dir(target);
-        made.is_ok() && rename(from, target).is_ok()
-    };
-    if renamed {
-        parents.done();
-        return Ok(());
-    }
-    let copied = noted(chosen, true)
-        .and_then(|()| match to {
-            Some(to) => make(kind, to),
-            None => parents.make(above).map_err(io_error(above)),
-        })
-        .and_then(|()| copy(from, target))
-        .and_then(|()| compare(from, target));
-    if let Err(error) = copied {
+/// Records the identity a completed rename would have before trying it. A
+/// copy is made only inside directories created and recorded by this move.
+fn bring(app: &Path, chosen: &mut Chosen, mut moving: Moving) -> Result<()> {
+    let made = (|| {
+        let _wrapper = moving.wrapper.as_ref().map(Owned::pin).transpose()?;
+        let from = &moving.source;
+        let above = from.path.parent().unwrap_or(app);
+        let _source_parent = Owned::read(above)?.pin()?;
+        let protected_java = moving.what == Kind::Java && moving.to.is_some();
+        if keeps_id_on_rename(&from.path)
+            && (!protected_java || private::check_ours(&from.path).is_ok())
+        {
+            chosen.moving = Some(moving.clone());
+            chosen.write(app)?;
+            if rename(from, &moving.target.path).is_ok() {
+                return Ok(());
+            }
+        }
+        let _source = from.pin()?;
+        moving.target = new_root(&moving.target.path, protected_java)?;
+        moving.copy = true;
+        chosen.moving = Some(moving.clone());
+        chosen.write(app)?;
+        let _target = moving.target.pin()?;
+        copy(&from.path, &moving.target.path)?;
+        compare(&from.path, &moving.target.path)
+    })();
+    if let Err(error) = made {
+        // If journaling itself failed, the in-memory proof still identifies
+        // the directory made in this process.
+        chosen.moving = Some(moving);
         settle(app, chosen);
         sweep(app, chosen.clone());
         return Err(error);
     }
-    parents.done();
-    Ok(())
+    moving.root().verify()?;
+    moving.target.verify()?;
+    chosen.moving = None;
+    moving.finish(app, chosen);
+    chosen.write(app)
 }
 
 /// Renames a folder to where nothing is, waiting a while for whoever holds a file.
-fn rename(from: &Path, to: &Path) -> Result<()> {
-    let (from, to) = (
-        long_path(from).map_err(io_error(from))?,
-        long_path(to).map_err(io_error(to))?,
-    );
+fn rename(from: &Owned, to: &Path) -> Result<()> {
+    let to = long_path(to).map_err(io_error(to))?;
     let start = Instant::now();
     loop {
-        match move_new(&from, &to) {
+        match move_new(&from.verify()?, &to) {
             // Another drive says so at once.
             Err(Error::InUse { .. }) if start.elapsed() < HELD_LIMIT => {}
             Err(Error::Io { ref source, .. })
@@ -816,19 +1034,20 @@ pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
     }
     let chosen = Chosen::read(&base.app).unwrap_or_default();
     for kind in moved {
-        let from = unit(&base.app, kind, chosen.of(kind));
         let to = resolve(base, kind, wanted.of(kind))?;
         let same = |to: &PathBuf| chosen.of(kind).is_some_and(|now| same_name(now, to));
         let Some(root) = to.filter(|to| !same(to)).map(|to| folder(kind, &to)) else {
             continue;
         };
-        let brings = is_folder(&from) && has_content(&from);
-        let to_go = chosen.old.iter().any(|old| same_name(old, &root));
-        if brings && !to_go && has_content(&root) {
+        let to_go = chosen
+            .old
+            .iter()
+            .any(|old| same_name(&old.path, &root) && old.verify().is_ok());
+        if !to_go && has_content(&root) {
             return refuse(Refused::Taken(kind.into()));
         }
-        if std::fs::symlink_metadata(&root).is_ok() {
-            private::check_ours(&root)?;
+        if !to_go && std::fs::symlink_metadata(&root).is_ok() {
+            Owned::read(&root)?;
         }
     }
     Ok(())
@@ -876,44 +1095,83 @@ pub struct Removal {
     pub records: bool,
 }
 
-/// What of the app `what` names, but for the folder all accounts share.
-fn to_remove(base: &Paths, what: Removal) -> Result<Vec<PathBuf>> {
+/// A single removal plan, checked while the server list is still available.
+struct RemovalTarget {
+    path: PathBuf,
+    /// The recorded identity for a chosen root, or a snapshot of an existing
+    /// directory in the app's fixed local app-data namespace.
+    owned: Option<Owned>,
+}
+
+impl RemovalTarget {
+    fn local(path: PathBuf) -> Self {
+        let owned = Owned::read(&path).ok();
+        Self { path, owned }
+    }
+}
+
+fn to_remove(base: &Paths, what: Removal) -> Result<Vec<RemovalTarget>> {
     let app = &base.app;
     let mut folders = Vec::new();
+    let mut owned = Vec::new();
     if what.downloads {
         let chosen = Chosen::read(app)?;
         for kind in [Kind::Java, Kind::Cache] {
             folders.extend(roots(app, kind, None));
-            if let Some(parent) = chosen.of(kind) {
-                folders.extend(roots(app, kind, Some(parent)));
-            }
+            owned.extend(chosen.owned(kind));
         }
         if let Some(moving) = &chosen.moving {
-            folders.extend(roots(app, moving.what, moving.to.as_deref()));
+            if moving.copy || moving.target.verify().is_ok() {
+                owned.push(moving.root().clone());
+            }
+            owned.extend(moving.leaves.iter().cloned());
         }
-        folders.extend(chosen.old);
+        owned.extend(chosen.old);
         folders.push(app.join("agent"));
+        if let Some(shared) = &base.shared
+            && private::check_ours(shared).is_ok()
+            && let Ok(buildtools) = Owned::read(&shared.join("buildtools"))
+            && private::check_ours(&buildtools.path).is_ok()
+        {
+            owned.push(buildtools);
+        }
     }
+    // A default being tracked by the journal must use the recorded
+    // identity too. Otherwise the local app-data namespace is fixed.
+    folders.retain(|path| !owned.iter().any(|root| same_name(path, &root.path)));
+    let mut plan: Vec<_> = folders.into_iter().map(RemovalTarget::local).collect();
+    plan.extend(owned.into_iter().map(|root| RemovalTarget {
+        path: root.path.clone(),
+        owned: Some(root),
+    }));
     if what.records {
         // The state last: it says where the rest is and which servers there are.
-        folders.push(app.join("logs"));
-        folders.push(app.join("state"));
+        plan.push(RemovalTarget::local(app.join("logs")));
+        plan.push(RemovalTarget::local(app.join("state")));
     }
-    Ok(folders)
+    Ok(plan)
 }
 
 /// Fails if something of `what` must not be removed now: a server runs, or is in it.
 pub fn check_removal(base: &Paths, what: Removal) -> Result<()> {
-    let folders = to_remove(base, what)?;
+    check_removal_plan(base, &to_remove(base, what)?)
+}
+
+fn check_removal_plan(base: &Paths, folders: &[RemovalTarget]) -> Result<()> {
     if folders.is_empty() {
         return Ok(());
     }
     if let Some(server) = running(base)? {
         return Err(Error::BadPlace(Refused::Runs(server)));
     }
-    for folder in folders {
-        if holds_server(&base.state, &folder, false)? {
-            return Err(Error::HoldsServer(folder));
+    for target in folders {
+        if target
+            .owned
+            .as_ref()
+            .is_some_and(|owned| owned.verify().is_ok())
+            && holds_server(&base.state, &target.path, false)?
+        {
+            return Err(Error::HoldsServer(target.path.clone()));
         }
     }
     Ok(())
@@ -922,21 +1180,18 @@ pub fn check_removal(base: &Paths, what: Removal) -> Result<()> {
 /// Removes the app's own folders, no server and nothing it did not make. `false` if
 /// something of it is left, such as on a drive that is away. The app must not run.
 pub fn remove(base: &Paths, what: Removal) -> Result<bool> {
-    check_removal(base, what)?;
     let _turn = turn();
+    let plan = to_remove(base, what)?;
+    check_removal_plan(base, &plan)?;
     let app = &base.app;
     let mut whole = true;
     // One by one: what holds one of them does not keep the others.
-    for folder in to_remove(base, what)? {
-        whole &= erase(app, &folder).is_ok();
-    }
-    if what.downloads
-        && let Some(shared) = &base.shared
-        // It can be that of another account.
-        && is_folder(shared)
-        && private::check_ours(shared).is_ok()
-    {
-        whole &= erase(app, shared).is_ok();
+    for target in plan {
+        whole &= match target.owned {
+            Some(owned) => erase(app, &owned).is_ok(),
+            None => std::fs::symlink_metadata(target.path)
+                .is_err_and(|error| error.kind() == ErrorKind::NotFound),
+        };
     }
     if what.records && !is_a_link(app) {
         let gone = std::fs::remove_file(app.join(NOTICES));
@@ -945,6 +1200,52 @@ pub fn remove(base: &Paths, what: Removal) -> Result<bool> {
         let _ = std::fs::remove_dir(app);
     }
     Ok(whole)
+}
+
+/// The resolved identity of a program directory, including through an alias.
+/// Setup uses it to recognize a reinstall and guard old-location cleanup.
+pub fn program_identity(path: &Path) -> Result<(u32, u64, u64)> {
+    let real = match std::fs::canonicalize(path) {
+        Ok(real) => real,
+        Err(error) if error.raw_os_error() == Some(ERROR_UNTRUSTED_MOUNT_POINT as i32) => {
+            // Inno's RedirectionGuard prevents traversing an untrusted
+            // junction. Inspect its target without following the junction.
+            // Setup can then choose the already registered physical path.
+            program_link_target(path)?
+        }
+        Err(error) => return Err(io_error(path)(error)),
+    };
+    let (id, _) = locate_directory(&real).map_err(io_error(path))?;
+    Ok(id)
+}
+
+fn program_link_target(path: &Path) -> Result<PathBuf> {
+    let mut path = std::path::absolute(path).map_err(io_error(path))?;
+    // Walk from the drive so an intermediate junction is always examined at
+    // its own name before trying to open anything under it.
+    for _ in 0..32 {
+        let ancestors: Vec<_> = path
+            .ancestors()
+            .filter(|dir| dir.parent().is_some())
+            .collect();
+        let link = ancestors
+            .into_iter()
+            .rev()
+            .find_map(|dir| std::fs::read_link(dir).ok().map(|target| (dir, target)));
+        let Some((link, target)) = link else {
+            return std::fs::canonicalize(&path).map_err(io_error(&path));
+        };
+        let target = if target.is_absolute() {
+            target
+        } else {
+            link.parent().unwrap_or(link).join(target)
+        };
+        let tail = path
+            .strip_prefix(link)
+            .map_err(|_| Error::UnsafeFolder(path.clone()))?;
+        path = std::path::absolute(target.join(tail)).map_err(io_error(link))?;
+    }
+    Err(Error::UnsafeFolder(path))
 }
 
 /// Makes a file that Windows removes as soon as it is closed.

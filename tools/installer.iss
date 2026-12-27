@@ -82,15 +82,10 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#ExeName}"; Tasks: desktop
 [Run]
 Filename: "{app}\{#ExeName}"; Description: "구동기 켜기"; Flags: nowait postinstall skipifsilent
 
-[UninstallDelete]
-; What an update that was cut off leaves, see `Places` in `crates/core/src/update.rs`.
-Type: files; Name: "{app}\{#ExeName}.update-new"
-Type: files; Name: "{app}\{#ExeName}.update-new.part"
-Type: files; Name: "{app}\{#ExeName}.update-old"
-
 [Code]
 const
   UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{{#AppId}}_is1';
+  ProgramIdValue = 'ProgramDirectoryId';
   InProgram = 0;
   InServers = 1;
   InJava = 2;
@@ -98,8 +93,8 @@ const
 
 var
   Places: TInputDirWizardPage;
-  { Where the app is by now, or would be if nothing is chosen. }
-  ProgramBefore: String;
+  ProgramBefore, UninstallerBefore, ProgramBeforeId: String;
+  AnswerNumber: Integer;
   RemoveDownloads, RemoveRecords: Boolean;
 
 { An argument in quotes. A backslash before the closing one would take it away. }
@@ -115,8 +110,8 @@ function Ask(Exe, What, Args: String; var Said: TArrayOfString): Integer;
 var
   Answer: String;
 begin
-  Answer := ExpandConstant('{tmp}\answer.txt');
-  DeleteFile(Answer);
+  AnswerNumber := AnswerNumber + 1;
+  Answer := ExpandConstant('{tmp}\answer-') + IntToStr(AnswerNumber) + '.txt';
   SetArrayLength(Said, 0);
   if not Exec(Exe, What + Quoted(Answer) + Args, '', SW_HIDE, ewWaitUntilTerminated, Result) then
     Result := -1;
@@ -141,6 +136,80 @@ begin
   Result := Ask(ExpandConstant('{tmp}\{#ExeName}'), '--setup ' + What, Args, Said) = 0;
 end;
 
+function ProgramId(Dir: String): String;
+var
+  Said: TArrayOfString;
+begin
+  Result := '';
+  if (Dir <> '') and AskSetup('program-id', Quoted(Dir), Said)
+    and (GetArrayLength(Said) = 1)
+  then
+    Result := Said[0];
+end;
+
+procedure ReadRegistration();
+var
+  RecordedId: String;
+begin
+  ProgramBefore := '';
+  UninstallerBefore := '';
+  ProgramBeforeId := '';
+  if not RegQueryStringValue(HKCU, UninstallKey, 'InstallLocation', ProgramBefore)
+    or not RegQueryStringValue(HKCU, UninstallKey, 'UninstallString', UninstallerBefore)
+    or not RegQueryStringValue(HKCU, UninstallKey, ProgramIdValue, RecordedId)
+  then
+    exit;
+  ProgramBefore := RemoveBackslashUnlessRoot(ProgramBefore);
+  UninstallerBefore := RemoveQuotes(UninstallerBefore);
+  if FileExists(AddBackslash(ProgramBefore) + '{#ExeName}')
+    and FileExists(UninstallerBefore)
+    and FileExists(ChangeFileExt(UninstallerBefore, '.dat'))
+  then
+  begin
+    ProgramBeforeId := ProgramId(ProgramBefore);
+    if (ProgramBeforeId <> RecordedId)
+      or (ProgramBeforeId <> ProgramId(ExtractFileDir(UninstallerBefore)))
+    then
+      ProgramBeforeId := '';
+  end;
+  if ProgramBeforeId = '' then
+    ProgramBefore := '';
+end;
+
+function Occupied(Path: String): Boolean;
+begin
+  Result := FileExists(Path) or DirExists(Path);
+end;
+
+function CheckProgram(Dir: String): String;
+var
+  Exe: String;
+begin
+  Result := '';
+  if (ProgramBeforeId <> '') and (ProgramId(Dir) = ProgramBeforeId) then
+    exit;
+  Exe := AddBackslash(Dir) + '{#ExeName}';
+  if Occupied(Exe) or Occupied(Exe + '.update-new')
+    or Occupied(Exe + '.update-new.part') or Occupied(Exe + '.update-old')
+  then
+    Result := '이 폴더에 구동기 또는 업데이트 파일과 이름이 같은 파일이 있습니다. 다른 위치를 고르세요.';
+end;
+
+procedure UseRegisteredProgramDir();
+begin
+  { Keep the registered path when the selected path is an alias of that directory.
+    Inno can then also reopen the same uninstall log with RedirectionGuard on. }
+  if (ProgramBeforeId <> '') and (ProgramId(Places.Values[InProgram]) = ProgramBeforeId)
+    and (ProgramId(ProgramBefore) = ProgramBeforeId)
+  then
+  begin
+    if CompareText(Places.Values[InProgram], ProgramBefore) <> 0 then
+      Log('The selected program path aliases the registered directory.');
+    Places.Values[InProgram] := ProgramBefore;
+    WizardForm.DirEdit.Text := ProgramBefore;
+  end;
+end;
+
 function Chosen(): String;
 begin
   Result := Quoted(Places.Values[InProgram]) + Quoted(Places.Values[InServers])
@@ -151,15 +220,39 @@ end;
 function CheckPlaces(Sender: TWizardPage): Boolean;
 var
   Said: TArrayOfString;
+  Problem: String;
   I: Integer;
 begin
   for I := InProgram to InCache do
     Places.Values[I] := RemoveBackslashUnlessRoot(Trim(Places.Values[I]));
-  Result := AskSetup('check', Quoted(ProgramBefore) + Chosen(), Said);
+  UseRegisteredProgramDir();
+  Problem := CheckProgram(Places.Values[InProgram]);
+  if Problem = '' then
+    if not AskSetup('check', Quoted(ProgramBefore) + Chosen(), Said) then
+      Problem := Joined(Said);
+  Result := Problem = '';
   if Result then
     WizardForm.DirEdit.Text := Places.Values[InProgram]
   else
-    SuppressibleMsgBox(Joined(Said), mbError, MB_OK, IDOK);
+    SuppressibleMsgBox(Problem, mbError, MB_OK, IDOK);
+end;
+
+function ParamOrStored(Name, Stored: String): String;
+var
+  I: Integer;
+  Arg, Prefix: String;
+begin
+  Result := Stored;
+  Prefix := '/' + Name + '=';
+  for I := 1 to ParamCount do
+  begin
+    Arg := ParamStr(I);
+    if CompareText(Copy(Arg, 1, Length(Prefix)), Prefix) = 0 then
+    begin
+      Result := Copy(Arg, Length(Prefix) + 1, Length(Arg));
+      exit;
+    end;
+  end;
 end;
 
 procedure InitializeWizard();
@@ -174,9 +267,7 @@ begin
   Places.OnNextButtonClick := @CheckPlaces;
 
   Places.Values[InProgram] := WizardForm.DirEdit.Text;
-  ProgramBefore := ExpandConstant('{autopf}\{#AppName}');
-  if FileExists(AddBackslash(Places.Values[InProgram]) + '{#ExeName}') then
-    ProgramBefore := Places.Values[InProgram];
+  ReadRegistration();
   if AskSetup('read', '', Said) and (GetArrayLength(Said) = 3) then
   begin
     Places.Values[InServers] := Said[0];
@@ -184,9 +275,9 @@ begin
     Places.Values[InCache] := Said[2];
   end;
   { For an installation without questions. }
-  Places.Values[InServers] := ExpandConstant('{param:SERVERS|' + Places.Values[InServers] + '}');
-  Places.Values[InJava] := ExpandConstant('{param:JAVA|' + Places.Values[InJava] + '}');
-  Places.Values[InCache] := ExpandConstant('{param:CACHE|' + Places.Values[InCache] + '}');
+  Places.Values[InServers] := ParamOrStored('SERVERS', Places.Values[InServers]);
+  Places.Values[InJava] := ParamOrStored('JAVA', Places.Values[InJava]);
+  Places.Values[InCache] := ParamOrStored('CACHE', Places.Values[InCache]);
 end;
 
 { Before anything is installed: if the places cannot be taken, nothing is. }
@@ -194,16 +285,18 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Said: TArrayOfString;
 begin
-  Result := '';
-  if not AskSetup('write', Chosen(), Said) then
-    Result := Joined(Said);
+  UseRegisteredProgramDir();
+  Result := CheckProgram(Places.Values[InProgram]);
+  if Result = '' then
+    if not AskSetup('write', Chosen(), Said) then
+      Result := Joined(Said);
 end;
 
 { The app was somewhere else: its files there go, and nothing beside them. }
 procedure RemoveBefore(Dir, Uninstaller: String);
 begin
   DeleteFile(AddBackslash(Dir) + '{#ExeName}');
-  if CompareText(RemoveBackslash(ExtractFileDir(Uninstaller)), RemoveBackslash(Dir)) = 0 then
+  if ProgramId(ExtractFileDir(Uninstaller)) = ProgramBeforeId then
   begin
     DeleteFile(Uninstaller);
     DeleteFile(ChangeFileExt(Uninstaller, '.dat'));
@@ -213,21 +306,28 @@ begin
   RemoveDir(Dir);
 end;
 
-var
-  DirBefore, UninstallerBefore: String;
-
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  InstalledId, Problem: String;
 begin
   if CurStep = ssInstall then
   begin
-    RegQueryStringValue(HKCU, UninstallKey, 'InstallLocation', DirBefore);
-    RegQueryStringValue(HKCU, UninstallKey, 'UninstallString', UninstallerBefore);
-    UninstallerBefore := RemoveQuotes(UninstallerBefore);
+    Problem := CheckProgram(ExpandConstant('{app}'));
+    if Problem <> '' then
+      RaiseException(Problem);
   end;
-  if (CurStep = ssPostInstall) and (DirBefore <> '')
-    and (CompareText(RemoveBackslash(DirBefore), RemoveBackslash(ExpandConstant('{app}'))) <> 0)
-  then
-    RemoveBefore(RemoveBackslash(DirBefore), UninstallerBefore);
+  if CurStep = ssPostInstall then
+  begin
+    InstalledId := ProgramId(ExpandConstant('{app}'));
+    if InstalledId = '' then
+      Log('Could not identify the installed program directory.')
+    else if not RegWriteStringValue(HKCU, UninstallKey, ProgramIdValue, InstalledId) then
+      Log('Could not record the installed program directory identity.')
+    else if (ProgramBeforeId <> '') and (InstalledId <> ProgramBeforeId)
+      and (ProgramId(ProgramBefore) = ProgramBeforeId)
+    then
+      RemoveBefore(ProgramBefore, UninstallerBefore);
+  end;
 end;
 
 { Removing }
