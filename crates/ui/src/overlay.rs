@@ -146,7 +146,15 @@ pub fn dialog(title: impl Into<SharedString>) -> Dialog {
 impl Dialog {
     pub fn text(self, text: impl Into<SharedString>) -> Self {
         let text = text.into();
-        self.body(move |_, _| div().text_color(color::DIM).child(text.clone()))
+        self.body(move |_, _| {
+            div()
+                .id("dialog-text")
+                .test_support()
+                .role(Role::Label)
+                .aria_label(text.clone())
+                .text_color(color::DIM)
+                .child(text.clone())
+        })
     }
 
     /// Drawn again whenever the dialog is, so make entities before.
@@ -242,7 +250,15 @@ impl Dialog {
                 }));
             let close = close.clone();
             dialog
-                .title(div().text(text::SERVER_NAME).child(title.clone()))
+                .title(
+                    div()
+                        .id("dialog-title")
+                        .test_support()
+                        .role(Role::Heading)
+                        .aria_label(title.clone())
+                        .text(text::SERVER_NAME)
+                        .child(title.clone()),
+                )
                 .close_button(false)
                 .overlay_closable(false)
                 .centered()

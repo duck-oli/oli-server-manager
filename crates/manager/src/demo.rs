@@ -16,7 +16,6 @@ use mcsm_core::{
     Error, Result,
     catalog::Cached,
     config::{Change, ConfigFile, Document, Format},
-    files::{FileEntry, Imported, OnConflict, RelPath, TextFile, Undo},
     import::{Folder, Found, ImportRequest},
     install::{InstallRequest, Step},
     jobs::{JobState, JobView},
@@ -34,6 +33,10 @@ use crate::{
     backend::{Backend, FilesApi, Fut, NoAddress, ServerEntry},
     open::{OpenError, Place},
 };
+
+mod files;
+
+pub use files::FileCall;
 
 /// What the backend was asked to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +110,8 @@ pub struct DemoBackend {
     settings: Arc<Mutex<AppSettings>>,
     jobs: watch::Sender<Vec<JobView>>,
     catalog: watch::Sender<u64>,
+    /// The folders of the servers.
+    trees: files::Shared,
 }
 
 fn ready<T: Send + 'static>(value: T) -> Fut<T> {
@@ -154,6 +159,7 @@ impl DemoBackend {
             })),
             jobs: watch::Sender::new(Vec::new()),
             catalog: watch::Sender::new(0),
+            trees: files::Shared::default(),
         }
     }
 
@@ -414,7 +420,12 @@ impl DemoBackend {
     /// The data of the mockup, with servers that do as they are told.
     pub fn mockup() -> DemoBackend {
         let demo = DemoBackend::new();
-        demo.add(config("oak", "참나무 마을", ServerKind::Paper, 0));
+        let mut oak = config("oak", "참나무 마을", ServerKind::Paper, 0);
+        oak.launch = LaunchSpec::Jar {
+            file: "paper-26.4.1-90.jar".to_string(),
+        };
+        demo.add(oak);
+        demo.mockup_files("oak");
         demo.add(config("lab", "모드 실험실", ServerKind::NeoForge, 1));
         demo.add(config("build", "건축 서버", ServerKind::Vanilla, 2));
         demo.lock().auto = true;
@@ -628,57 +639,6 @@ fn mockup_overview() -> Overview {
             },
             complete: true,
         },
-    }
-}
-
-/// An empty server folder, which can be changed but holds nothing.
-struct DemoFiles;
-
-impl FilesApi for DemoFiles {
-    fn list(&self, _: RelPath) -> Fut<Result<Vec<FileEntry>>> {
-        ready(Ok(Vec::new()))
-    }
-
-    fn search(&self, _: String, _: usize) -> Fut<Result<Vec<(RelPath, FileEntry)>>> {
-        ready(Ok(Vec::new()))
-    }
-
-    fn create_dir(&self, _: RelPath) -> Fut<Result<()>> {
-        ready(Ok(()))
-    }
-
-    fn rename(&self, _: RelPath, _: String) -> Fut<Result<()>> {
-        ready(Ok(()))
-    }
-
-    fn trash(&self, paths: Vec<RelPath>, _: bool) -> Fut<Result<Undo>> {
-        let name = paths.first().map_or_else(String::new, |p| p.name().into());
-        ready(Err(Error::NoRecycleBin { name }))
-    }
-
-    fn delete_for_good(&self, _: Vec<RelPath>, _: bool) -> Fut<Result<()>> {
-        ready(Ok(()))
-    }
-
-    fn undo(&self, _: Undo) -> Fut<Result<()>> {
-        ready(Ok(()))
-    }
-
-    fn import(&self, _: Vec<PathBuf>, _: RelPath, _: OnConflict) -> Fut<Result<Imported>> {
-        ready(Ok(Imported::Done {
-            added: Vec::new(),
-            skipped: Vec::new(),
-        }))
-    }
-
-    fn read_text(&self, path: RelPath) -> Fut<Result<TextFile>> {
-        ready(Err(Error::NotText {
-            name: path.name().into(),
-        }))
-    }
-
-    fn write_text(&self, _: RelPath, original: TextFile, _: String) -> Fut<Result<TextFile>> {
-        ready(Ok(original))
     }
 }
 
@@ -920,8 +880,8 @@ impl Backend for DemoBackend {
         ready(empty_document())
     }
 
-    fn files(&self, _: &str) -> Arc<dyn FilesApi> {
-        Arc::new(DemoFiles)
+    fn files(&self, id: &str) -> Arc<dyn FilesApi> {
+        self.files_of(id)
     }
 
     fn update(&self, config: ServerConfig) -> Fut<Result<()>> {

@@ -28,6 +28,7 @@ gpui_kit::assets::icon_assets!(
         File,
         FileText,
         Upload,
+        Link,
         Pencil,
         ArrowLeft,
         Search,

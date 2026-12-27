@@ -21,7 +21,7 @@ pub use app::{
     AppModel, CloseAction, Content, Desktop, Notification, Page, Question, ServerItem, ServerView,
     Stuck, on_close, open_main_window,
 };
-pub use backend::{Backend, CoreBackend, FilesApi, Fut, NoAddress, ServerEntry};
+pub use backend::{Backend, CoreBackend, FilesApi, Fut, NoAddress, Removed, ServerEntry};
 pub use lan::lan_address;
 pub use messages::{
     Notice, explain, explain_broken, explain_problem, explain_start, explain_warning,

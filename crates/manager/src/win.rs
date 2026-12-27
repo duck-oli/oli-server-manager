@@ -1,8 +1,11 @@
 //! Small things asked of Windows that GPUI has no call for.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use windows_sys::Win32::{
-    Foundation::{FALSE, HWND, LPARAM, TRUE},
+    Foundation::{FALSE, FILETIME, HWND, LPARAM, SYSTEMTIME, TRUE},
     System::Threading::GetCurrentThreadId,
+    System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
     UI::WindowsAndMessaging::{
         EnumThreadWindows, IsWindowVisible, IsZoomed, MB_ICONWARNING, MB_OK, MessageBoxW,
         SPI_GETCLIENTAREAANIMATION, SW_RESTORE, ShowWindow, SystemParametersInfoW,
@@ -13,6 +16,27 @@ use windows_sys::core::BOOL;
 /// `text` as Windows wants it, with its closing zero.
 pub(crate) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
+}
+
+/// The date and time of day where the PC is.
+pub(crate) fn local_time(at: SystemTime) -> SYSTEMTIME {
+    // Windows counts tenths of microseconds from 1601 on.
+    const FROM_1601: u64 = 11_644_473_600 * 10_000_000;
+    let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let ticks = FROM_1601 + (since.as_nanos() / 100) as u64;
+    let ticks = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut universal = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: each call reads and writes only what it is given. Without a time
+    // zone the one of the PC is meant.
+    let told = unsafe {
+        FileTimeToSystemTime(&ticks, &mut universal) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &universal, &mut local) != 0
+    };
+    if told { local } else { universal }
 }
 
 /// Brings the maximized window of this thread back to its size. GPUI 0.3.0

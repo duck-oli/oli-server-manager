@@ -49,6 +49,8 @@ pub struct Shell {
     before_downloads: Option<FocusHandle>,
     /// The number of the question whose dialog is open.
     asked: Option<(u64, DialogId)>,
+    /// The number of the last question about leaving that a page was given.
+    asked_to_leave: Option<u64>,
     _tick: Task<()>,
 }
 
@@ -117,6 +119,7 @@ impl Shell {
         .detach();
         cx.observe_in(&model, window, |shell, _, window, cx| {
             shell.ask(window, cx);
+            shell.ask_to_leave(window, cx);
             cx.notify();
         })
         .detach();
@@ -137,6 +140,7 @@ impl Shell {
             downloads_focus: cx.focus_handle(),
             before_downloads: None,
             asked: None,
+            asked_to_leave: None,
             _tick: tick,
         }
     }
@@ -174,6 +178,24 @@ impl Shell {
             before.focus(window, cx);
         }
         cx.notify();
+    }
+
+    /// Has the page in front ask about its text that is not saved, when
+    /// something is about to take the user away from it.
+    fn ask_to_leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        let (asked, page) = (model.leaving(), model.page());
+        if std::mem::replace(&mut self.asked_to_leave, asked) == asked {
+            return;
+        }
+        let Some(asked) = asked else {
+            return;
+        };
+        let model = self.model.clone();
+        let left = move |go: bool, window: &mut Window, cx: &mut gpui_kit::App| {
+            model.update(cx, |model, cx| model.answer_leave(asked, go, window, cx));
+        };
+        self.pages.ask_to_leave(page, Box::new(left), window, cx);
     }
 
     /// Shows the dialog of the model's first question, and takes back one

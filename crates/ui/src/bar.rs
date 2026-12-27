@@ -113,6 +113,22 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
+/// The size of one file for a list of files: as [`format_size`], but small
+/// ones in bytes and kilobytes, which it lumps together.
+pub fn format_file_size(bytes: u64) -> String {
+    const KB: f64 = 1024.;
+    let kb = bytes as f64 / KB;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if kb.round() < KB {
+        format!("{kb:.0} KB")
+    } else if (kb / KB * 10.).round() < 100. {
+        format!("{:.1} MB", kb / KB)
+    } else {
+        format_size(bytes)
+    }
+}
+
 #[derive(IntoElement)]
 pub struct SplitBar {
     pieces: Vec<Piece>,
@@ -223,5 +239,31 @@ impl RenderOnce for SplitBar {
                         },
                     )),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_is_sized_in_bytes_and_kilobytes_too() {
+        const KB: u64 = 1024;
+        const MB: u64 = 1024 * KB;
+        for (bytes, said) in [
+            (0, "0 B"),
+            (312, "312 B"),
+            (KB - 1, "1023 B"),
+            (KB, "1 KB"),
+            (18 * KB + 100, "18 KB"),
+            // Never 1024 of a unit.
+            (MB - 1, "1.0 MB"),
+            (MB, "1.0 MB"),
+            (3 * MB + 100 * KB, "3.1 MB"),
+            (53 * MB, "53 MB"),
+            (1024 * MB, "1.0 GB"),
+        ] {
+            assert_eq!(format_file_size(bytes), said, "{bytes}");
+        }
     }
 }
