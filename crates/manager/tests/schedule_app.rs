@@ -51,9 +51,13 @@ struct Run {
 }
 
 fn launch(cx: &mut TestAppContext) -> Run {
+    launch_with(cx, DemoBackend::new().with_server(OAK, "참나무 마을"))
+}
+
+fn launch_with(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
     cx.update(mcsm_ui::init);
     cx.update(|cx| cx.set_reduce_motion(true));
-    let backend = Rc::new(DemoBackend::new().with_server(OAK, "참나무 마을"));
+    let backend = Rc::new(backend);
     let desktop = Rc::new(FakeDesktop::default());
     let model = cx.update(|cx| {
         let model = AppModel::launch(backend.clone(), desktop.clone(), cx);
@@ -289,4 +293,15 @@ fn the_app_leaves_only_when_the_backend_has_no_backup_in_hand(cx: &mut TestAppCo
     run.backend.set_backup_work(0);
     cx.run_until_parked();
     assert_eq!(run.desktop.quits.get(), 1);
+}
+
+#[gpui_kit::test]
+fn a_recovery_that_broke_off_as_a_whole_names_no_server(cx: &mut TestAppContext) {
+    let backend = DemoBackend::new().with_server(OAK, "참나무 마을");
+    let broke_off = mcsm_core::Error::RestoreUnfinished(String::new());
+    backend.set_recovered(vec![(String::new(), Err(broke_off))]);
+    let run = launch_with(cx, backend);
+    let told = run.told(cx);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].0, "백업을 되살리다 멈췄습니다");
 }

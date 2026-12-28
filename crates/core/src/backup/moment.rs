@@ -17,6 +17,9 @@ pub enum Moment {
     PieceDeleted,
     /// `.mcsm-restore` is made for a backup that is put back, and nothing is in it.
     Begun,
+    /// A small file of the app's is made in `.mcsm-restore`, and nothing is
+    /// written to it yet.
+    Noting,
     /// It says which restore it is of, and nothing is unpacked yet.
     Owned,
     /// A file of a backup that is put back is unpacked, and others are not yet.
@@ -41,6 +44,9 @@ pub enum Moment {
     Cleared,
     /// Of one that was broken off, something is back where it was.
     MovedBack,
+    /// Of one that was broken off, settings that someone wrote since are kept
+    /// beside, and those from before are not back yet.
+    KeptBeside,
 }
 
 static WATCHER: OnceLock<fn(Moment)> = OnceLock::new();
@@ -50,7 +56,7 @@ pub fn watch(watcher: fn(Moment)) {
     let _ = WATCHER.set(watcher);
 }
 
-pub(super) fn reached(moment: Moment) {
+pub(crate) fn reached(moment: Moment) {
     if let Some(watcher) = WATCHER.get() {
         watcher(moment);
     }

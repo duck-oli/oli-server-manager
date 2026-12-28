@@ -744,6 +744,61 @@ fn what_waits_behind_a_change_that_fails_goes_with_it(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn what_is_open_on_a_schedule_whose_changes_are_dropped_is_closed(cx: &mut TestAppContext) {
+    let saves = |run: &Run| {
+        let asked = run.backend.calls();
+        let saves = asked
+            .iter()
+            .filter(|call| matches!(call, Call::ChangeSchedules(_, ScheduleChange::Save(_))));
+        saves.count()
+    };
+    let run = launch(cx, DemoBackend::mockup());
+    run.open_schedules(cx);
+    run.click(cx, "매일 다시 시작, 단계 보기");
+    let before = steps_of(&run, 0);
+
+    // The message goes below the wait, and is typed in where it is shown.
+    run.backend.hold_schedule_saves();
+    run.tab_to(cx, "매일 다시 시작, 1단계 메시지");
+    run.press(cx, "alt-down");
+    run.click(
+        cx,
+        "매일 다시 시작, 2단계 메시지: 5분 뒤 서버를 다시 시작합니다",
+    );
+    run.type_in(
+        cx,
+        "매일 다시 시작, 2단계 메시지 입력",
+        "곧 다시 시작합니다",
+    );
+    run.backend
+        .fail_next_schedule_change(Error::DiskFull { need: None });
+    run.backend.stop_holding_schedule_saves();
+    cx.run_until_parked();
+    run.step(cx, |_, _| ());
+    run.press(cx, "escape");
+    cx.run_until_parked();
+    assert_eq!(saves(&run), 1, "what was typed is not saved");
+    assert_eq!(
+        steps_of(&run, 0),
+        before,
+        "nor on the wait, the second again"
+    );
+
+    // The same with the choice of how long to wait, which is the first then.
+    run.backend.hold_schedule_saves();
+    run.tab_to(cx, "매일 다시 시작, 1단계 메시지");
+    run.press(cx, "alt-down");
+    run.click(cx, "매일 다시 시작, 1단계 기다리기: 5분");
+    assert!(run.has(cx, "10초"));
+    run.backend
+        .fail_next_schedule_change(Error::DiskFull { need: None });
+    run.backend.stop_holding_schedule_saves();
+    cx.run_until_parked();
+    run.step(cx, |_, _| ());
+    assert!(!run.has(cx, "10초"), "it would change the message");
+}
+
+#[gpui_kit::test]
 fn running_now_waits_for_what_is_being_saved(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::mockup());
     run.open_schedules(cx);

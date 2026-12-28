@@ -39,6 +39,7 @@ fn weighed(id: &str, at: SystemTime, kept: bool, pieces: &[(&str, u64)]) -> Weig
     Weighed {
         id: id.to_string(),
         at,
+        number: None,
         kept,
         pieces: pieces
             .iter()
@@ -144,6 +145,47 @@ fn the_newest_of_each_server_the_kept_and_the_manual_stay() {
     assert_eq!(gone(&twice, 0, 119), ["a/a1", "a/a2", "b/b1"]);
 }
 
+#[test]
+fn the_one_made_last_stays_whatever_the_clock_said() {
+    let numbered = |id: &str, at: SystemTime, number: u64| Weighed {
+        number: Some(number),
+        ..weighed(id, at, false, &[(id, 100)])
+    };
+    // The clock was set back before the last one was made. One is from before
+    // they were counted: it was made before all that are. Which of the two that
+    // may be the last one is, nobody knows: both stay.
+    let all = [(
+        "a".to_string(),
+        vec![
+            numbered("a1", hour(12), 1),
+            numbered("a2", hour(10), 2),
+            weighed("a0", hour(11), false, &[("a0", 100)]),
+            numbered("a3", hour(9), 1),
+        ],
+    )];
+    assert_eq!(gone(&all, 5000, 0), ["a/a3", "a/a0"]);
+}
+
+#[test]
+fn numbers_that_were_counted_elsewhere_do_not_take_the_latest_away() {
+    let numbered = |id: &str, at: SystemTime, number: u64| Weighed {
+        number: Some(number),
+        ..weighed(id, at, false, &[(id, 100)])
+    };
+    // Backups of another folder, which had counted further, were taken along
+    // into the one of the last two. The clock was always right.
+    let all = [(
+        "a".to_string(),
+        vec![
+            numbered("x49", hour(1), 49),
+            numbered("x50", hour(2), 50),
+            numbered("y4", hour(8), 4),
+            numbered("y5", hour(9), 5),
+        ],
+    )];
+    assert_eq!(gone(&all, 5000, 0), ["a/x49", "a/y4"]);
+}
+
 /// Servers that are off, and the backups of all of them.
 struct World {
     ctx: CoreCtx,
@@ -230,7 +272,7 @@ impl World {
     }
 
     /// One more automatic backup of a server, dated `at`.
-    fn make_at(&self, id: &str, at: SystemTime) {
+    fn make_at(&self, id: &str, cause: Cause, at: SystemTime) -> String {
         let home = Home::open(&self.backups_of(id), id).unwrap();
         let servers = self.ctx.store.servers().into_iter();
         let mut servers = servers.filter_map(|listed| match listed {
@@ -244,8 +286,8 @@ impl World {
             on: &|_, _| {},
             cancel: &cancel,
         };
-        home.back_up(&server, &worlds, EVERY, at, &progress)
-            .unwrap();
+        let made = home.back_up(&server, &worlds, cause, at, &progress);
+        made.unwrap().info.id
     }
 
     /// A server that is off and has a small world. Only the limit of all takes
@@ -367,11 +409,11 @@ fn files_in(dir: &Path) -> usize {
 #[tokio::test]
 async fn a_server_that_is_busy_or_away_is_neither_counted_nor_touched() {
     let world = World::new();
-    for id in ["a", "busy", "away", "torn", "open"] {
+    for id in ["a", "busy", "away", "torn", "open", "gone"] {
         world.fill(id, 3).await;
     }
     let all = world.backups.total_bytes().await;
-    let one = all / 5;
+    let one = all / 6;
     assert!(one > 3 * REGION as u64, "{all}");
 
     // Its backups are being taken to another folder.
@@ -403,8 +445,16 @@ async fn a_server_that_is_busy_or_away_is_neither_counted_nor_touched() {
     fs::create_dir_all(record.parent().unwrap()).unwrap();
     let unfinished = r#"{"schema":1,"id":"8e5a4b0e-3f0b-4c57-9d0c-6a1f5a1f0c11","done":false,"units":[],"files":[]}"#;
     fs::write(&record, unfinished).unwrap();
+    // And into the folder of this one, which is on a drive that is not there now.
+    let record_gone = record.with_file_name("gone.json");
+    fs::write(&record_gone, unfinished).unwrap();
+    let (gone, kept) = (
+        world.paths.servers.join("gone"),
+        world.dir.path().join("kept"),
+    );
+    fs::rename(&gone, &kept).unwrap();
 
-    // All five are over this, but what can be counted is not.
+    // All six are over this, but what can be counted is not.
     let limit = u32::try_from(one + one / 2).unwrap();
     assert_eq!(world.backups.total_deletes(limit).await.unwrap(), 0);
     world.limit(Some(limit));
@@ -422,9 +472,12 @@ async fn a_server_that_is_busy_or_away_is_neither_counted_nor_touched() {
     fs::rename(&aside, &away).unwrap();
     fs::remove_file(&torn).unwrap();
     fs::remove_file(&record).unwrap();
-    assert_eq!(world.count(&["busy", "away", "torn", "open"]).await, 12);
+    fs::remove_file(&record_gone).unwrap();
+    fs::rename(&kept, &gone).unwrap();
+    let others = ["busy", "away", "torn", "open", "gone"];
+    assert_eq!(world.count(&others).await, 15);
     // Now they are counted, and theirs go as well.
-    assert_eq!(world.backups.total_deletes(1).await.unwrap(), 8);
+    assert_eq!(world.backups.total_deletes(1).await.unwrap(), 10);
 }
 
 #[tokio::test]
@@ -547,7 +600,7 @@ async fn nothing_goes_of_a_server_with_a_backup_from_later_than_now() {
     world.fill("b", 3).await;
     // The clock was set back since: which of them is the newest, or the one made
     // before the last restore, their dates do not tell.
-    world.make_at("a", SystemTime::now() + 24 * HOUR);
+    world.make_at("a", EVERY, SystemTime::now() + 24 * HOUR);
 
     // What `a` takes is counted: `b` alone would be under this.
     let b = world.backups.overview("b").await.unwrap().auto.bytes;
@@ -557,6 +610,36 @@ async fn nothing_goes_of_a_server_with_a_backup_from_later_than_now() {
     world.trigger("new").await;
     assert_eq!(world.ids("a").await.len(), 4);
     assert_eq!(world.ids("b").await.len(), 1);
+}
+
+#[tokio::test]
+async fn the_last_made_stay_after_the_clock_was_set_back() {
+    let world = World::new();
+    // One of today, which is later than all that follow say they are.
+    let today = world.fill("a", 1).await.remove(0);
+    let dir = world.paths.servers.join("a");
+    let mut seed = 100;
+    let mut make = |cause: Cause, at: SystemTime| {
+        seed += 1;
+        fs::write(dir.join("world/region"), noise(seed, REGION)).unwrap();
+        world.make_at("a", cause, at)
+    };
+    // What was there before a restore, then the clock is set back, and what was
+    // there before the next restore, which is the only copy of it. And two more.
+    let first = make(Cause::BeforeRestore, hour(12));
+    let between = make(EVERY, hour(8));
+    let second = make(Cause::BeforeRestore, hour(10));
+    let last = make(EVERY, hour(9));
+
+    // Of each kind the one with the highest number stays and the one with the
+    // latest time: which of them was made last, nobody knows for sure.
+    world.limit(Some(1));
+    world.trigger("new").await;
+    let mut left = world.ids("a").await;
+    left.sort();
+    let mut expected = [today, first, second, last];
+    expected.sort();
+    assert_eq!(left, expected, "{between} may go");
 }
 
 #[tokio::test]
@@ -595,10 +678,11 @@ async fn a_limit_that_is_taken_away_meanwhile_deletes_nothing_more() {
         world.fill("b", 3).await;
         world.limit(Some(1));
 
-        // The user takes it away when the backups of the first server are gone.
-        let (store, servers) = (world.ctx.store.clone(), AtomicUsize::new(0));
+        // The user takes it away when the first backup is gone: the second of
+        // that server stays too.
+        let (store, going) = (world.ctx.store.clone(), AtomicUsize::new(0));
         world.on_deleting(move || {
-            if servers.fetch_add(1, Ordering::SeqCst) == 1 {
+            if going.fetch_add(1, Ordering::SeqCst) == 1 {
                 let backups_limit_gb = none;
                 let settings = AppSettings {
                     backups_limit_gb,
@@ -608,7 +692,7 @@ async fn a_limit_that_is_taken_away_meanwhile_deletes_nothing_more() {
             }
         });
         world.trigger("new").await;
-        assert_eq!(world.count(&["a", "b"]).await, 4, "{none:?}");
+        assert_eq!(world.count(&["a", "b"]).await, 5, "{none:?}");
     }
 }
 
