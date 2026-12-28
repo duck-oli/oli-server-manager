@@ -1713,3 +1713,55 @@ async fn a_mark_that_holds_something_is_not_taken_along() {
     assert_eq!(fs::read(moved).unwrap(), b"");
     assert!(world.listing("a").await.backups[0].kept);
 }
+
+/// Another program can write to the old place while the backups move: what it
+/// puts where a backup was is not that backup, and is not removed for it.
+#[tokio::test]
+async fn only_what_was_copied_is_removed_at_the_old_place() {
+    let world = World::new();
+    world.add_off("a");
+    world.make("a", EVERY).await;
+    let whole = world.backups.manual("a", "all").await.unwrap().info;
+    let old = world.plan("a").dir.unwrap();
+    let new = world.dir.path().join("other");
+    let zip = old.join("manual").join(&whole.id);
+    let shard = fs::read_dir(old.join("auto/pieces")).unwrap().next();
+    let piece = fs::read_dir(shard.unwrap().unwrap().path()).unwrap().next();
+    let piece = piece.unwrap().unwrap().path();
+    let loose = Arc::new(Mutex::new(false));
+    let (manual, replaced, found) = (
+        old.join("manual"),
+        [zip.clone(), piece.clone()],
+        loose.clone(),
+    );
+    world.on_step(move |step| {
+        if step != Step::Moved {
+            return;
+        }
+        let aside = manual.with_extension("aside");
+        if fs::rename(&manual, &aside).is_ok() {
+            fs::rename(&aside, &manual).unwrap();
+            *found.lock().unwrap() = true;
+        }
+        for file in &replaced {
+            fs::remove_file(file).unwrap();
+            fs::write(file, "mine").unwrap();
+        }
+    });
+    let plan = BackupPlan {
+        dir: Some(new.clone()),
+        ..world.plan("a")
+    };
+    world.backups.set_plan("a", plan, true).await.unwrap();
+
+    assert!(
+        !*loose.lock().unwrap(),
+        "the old folder of the whole backups was not held"
+    );
+    assert_eq!(fs::read(&zip).unwrap(), b"mine");
+    assert_eq!(fs::read(&piece).unwrap(), b"mine");
+    // The backups themselves are at the new place.
+    let overview = world.backups.overview("a").await.unwrap();
+    assert_eq!(overview.auto.backups.len(), 1);
+    assert_eq!(overview.manual.backups.len(), 1);
+}

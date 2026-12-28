@@ -19,12 +19,13 @@ use super::auto::{ToMove, is_mark, list_to_move, locked};
 use super::full::{self, FullMade, in_background, part_in};
 use super::keep::{Weighed, Weight, made, over_all, too_old};
 use super::live::{Follow, Marks, POLL};
-use super::pieces::{self, PieceFile, UNFINISHED, hold_folder, remove_held, unwritten};
+use super::pieces::{self, PieceFile, UNFINISHED, hold_folder, remove_seen, unwritten};
 use super::place::{self, BadPlace, Home, RECORD};
 use super::restore::{self, Asked, What};
 use super::world::{self, Worlds, path_of, resolved, walk};
 use super::{Auto, BackupInfo, Cause, EntryKind, Listing, Progress};
 use crate::config::{level_name, load};
+use crate::files::handles::{Identity, id_of, identity};
 use crate::files::{RelPath, runs_elsewhere};
 use crate::install::pings;
 use crate::jobs::JobState;
@@ -990,8 +991,9 @@ impl Backups {
         // What no backup uses need not go along.
         sweep(&from);
         // The folders of both places stay what they are until all is moved.
-        let held = from.hold_auto()?.unwrap_or_default();
-        let parts = Parts::of(&from)?;
+        let mut held = from.hold_auto()?.unwrap_or_default();
+        held.extend(from.hold_manual()?);
+        let mut parts = Parts::of(&from)?;
         self.check_room(to, parts.bytes())?;
         job.stage(Stage::Copying);
         in_background(|| parts.copy(&from, &mut new, job))?;
@@ -1411,6 +1413,8 @@ struct Parts {
     zips: Vec<(String, u64)>,
     /// The lists and the marks of those that are kept.
     lists: Vec<ToMove>,
+    /// Which file each of them was when it was copied: only that one is removed.
+    seen: HashMap<PathBuf, Identity>,
 }
 
 impl Parts {
@@ -1420,6 +1424,7 @@ impl Parts {
             lists: home.lists_to_move()?,
             pieces: pieces::look_to_move(&pieces_of(home.dir()))?.pieces,
             zips: home.full_to_move()?,
+            seen: HashMap::new(),
         })
     }
 
@@ -1431,8 +1436,9 @@ impl Parts {
     }
 
     /// Copies all of it. The lists come last: one that is there has its pieces.
-    fn copy(&self, from: &Home, new: &mut NewHome, job: &Job) -> Result<()> {
+    fn copy(&mut self, from: &Home, new: &mut NewHome, job: &Job) -> Result<()> {
         let to = new.dir.clone();
+        let mut seen = HashMap::new();
         let total = 2 * self.bytes();
         let mut done = 0;
         let mut count = |bytes: u64| {
@@ -1447,10 +1453,12 @@ impl Parts {
             let target = folder.join(&name);
             // From when they were here before.
             let is_there = matches!(pieces::read(&pieces_of(&to), piece.id), Ok(Some(_)));
+            let unread = |error| unwritten(&piece.path, error);
+            let file = File::open(&piece.path).map_err(unread)?;
+            seen.insert(piece.path.clone(), id_of(&file).map_err(unread)?);
             if !is_there {
                 // No more than a piece is, whatever has its name.
-                let bytes = pieces::read_within(&piece.path, pieces::PIECE as u64 + 1)
-                    .map_err(|error| unwritten(&piece.path, error))?;
+                let bytes = pieces::read_open(file, pieces::PIECE as u64 + 1).map_err(unread)?;
                 new.make_folder(&folder)?;
                 self.put(&target, &bytes, new)?;
             }
@@ -1460,6 +1468,9 @@ impl Parts {
             let folder = to.join("manual");
             new.make_folder(&folder)?;
             let (source, target) = (from.dir().join("manual").join(name), folder.join(name));
+            let unread = |error| unwritten(&source, error);
+            let mut reader = File::open(&source).map_err(unread)?;
+            seen.insert(source.clone(), id_of(&reader).map_err(unread)?);
             if is_there(&target) {
                 if !is_same_file(&source, &target)? {
                     return Err(Error::Exists { name: name.clone() });
@@ -1467,8 +1478,6 @@ impl Parts {
                 count(std::fs::metadata(&target).map_or(0, |meta| meta.len()));
                 continue;
             }
-            let unread = |error| unwritten(&source, error);
-            let mut reader = File::open(&source).map_err(unread)?;
             let mut part = part_in(&folder, UNFINISHED)?;
             let mut buffer = vec![0; CHUNK];
             loop {
@@ -1495,6 +1504,7 @@ impl Parts {
             let folder = lists_of(&to);
             new.make_folder(&folder)?;
             let (source, target) = (&list.source, folder.join(&list.name));
+            seen.insert(source.clone(), identity(source)?);
             if list.is_mark {
                 // Made anew: what the one here holds is not read.
                 match is_there(&target) {
@@ -1516,6 +1526,7 @@ impl Parts {
             }
             count(list.bytes);
         }
+        self.seen = seen;
         Ok(())
     }
 
@@ -1586,8 +1597,17 @@ impl Parts {
         }
         files.extend(self.zips.iter().map(|(name, _)| manual.join(name)));
         let mut left = 0;
-        // Each from its folder, which is held meanwhile.
-        remove_held(files.into_iter(), |_, gone| left += usize::from(!gone));
+        // Each from its folder, which is held meanwhile, and only the file that
+        // was copied: what another put in its place stays.
+        let seen = self.seen;
+        let files = files.into_iter().filter_map(|file| {
+            let id = seen.get(&file).copied();
+            left += usize::from(id.is_none());
+            Some((file, id?))
+        });
+        let mut stayed = 0;
+        remove_seen(files, |_, gone| stayed += usize::from(!gone));
+        left += stayed;
         // A folder that is held cannot be removed.
         drop(held);
         if left > 0 {

@@ -18,7 +18,7 @@ use tempfile::NamedTempFile;
 
 use super::moment::{Moment, reached};
 use super::place::BadPlace;
-use crate::files::handles::{failed, hold};
+use crate::files::handles::{self, Identity, failed, hold, id_of, open_to_delete};
 use crate::http::long_path;
 use crate::store::persist;
 use crate::{Error, Result};
@@ -187,9 +187,34 @@ pub(super) fn hold_folder(folder: &Path) -> Result<Option<File>> {
 
 /// Removes the files at `paths` and tells of each whether it is gone. The
 /// folder each is in is held meanwhile; from one that cannot be, nothing goes.
-pub(super) fn remove_held(paths: impl Iterator<Item = PathBuf>, mut gone: impl FnMut(&Path, bool)) {
+pub(super) fn remove_held(paths: impl Iterator<Item = PathBuf>, gone: impl FnMut(&Path, bool)) {
+    let remove = |path: &Path, ()| std::fs::remove_file(path).is_ok();
+    remove_each(paths.map(|path| (path, ())), remove, gone)
+}
+
+/// As [`remove_held`], and of each only the file that was `seen` there: what
+/// has taken its place since is another's and stays. It is deleted through
+/// the handle it was known by.
+pub(super) fn remove_seen(
+    files: impl Iterator<Item = (PathBuf, Identity)>,
+    gone: impl FnMut(&Path, bool),
+) {
+    let remove = |path: &Path, seen: Identity| {
+        let Ok(held) = open_to_delete(path) else {
+            return false;
+        };
+        id_of(&held).is_ok_and(|id| id == seen) && handles::remove(held, path).is_ok()
+    };
+    remove_each(files, remove, gone)
+}
+
+fn remove_each<T>(
+    files: impl Iterator<Item = (PathBuf, T)>,
+    remove: impl Fn(&Path, T) -> bool,
+    mut gone: impl FnMut(&Path, bool),
+) {
     let mut held: Option<(PathBuf, Option<File>)> = None;
-    for path in paths {
+    for (path, known) in files {
         let folder = path.parent().unwrap_or(Path::new(""));
         if held.as_ref().is_none_or(|(of, _)| of != folder) {
             // The one before is let go first.
@@ -198,7 +223,7 @@ pub(super) fn remove_held(paths: impl Iterator<Item = PathBuf>, mut gone: impl F
             held = Some((folder.to_path_buf(), folder_held));
         }
         let is_held = held.as_ref().is_some_and(|(_, held)| held.is_some());
-        let removed = is_held && std::fs::remove_file(&path).is_ok();
+        let removed = is_held && remove(&path, known);
         gone(&path, removed);
     }
 }
@@ -221,7 +246,11 @@ fn path_of(dir: &Path, id: PieceId) -> PathBuf {
 /// most the app writes there: whatever else has that name is not read into
 /// memory. Such a one is [`ErrorKind::FileTooLarge`].
 pub(super) fn read_within(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
-    let file = File::open(path)?;
+    read_open(File::open(path)?, limit)
+}
+
+/// As [`read_within`], of a file that is open.
+pub(super) fn read_open(file: File, limit: u64) -> io::Result<Vec<u8>> {
     if file.metadata()?.len() > limit {
         return Err(ErrorKind::FileTooLarge.into());
     }
