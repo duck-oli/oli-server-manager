@@ -4,7 +4,7 @@ use std::io::{Cursor, Write};
 use std::path::PathBuf;
 
 use mcsm_core::Error;
-use mcsm_core::content::Sha512;
+use mcsm_core::content::{Sha512, Tab, tabs};
 use mcsm_core::model::ServerKind;
 use mcsm_core::packs::{self, Pack, PackFile, Read};
 use serde_json::{Value, json};
@@ -677,7 +677,12 @@ fn vanilla(game: &str) -> Vec<u8> {
 
 /// What a server pack of these files is read as.
 fn server_pack(files: &[(&str, &[u8])]) -> Read {
-    let mut all = vec![("mods/a.jar", &b"x"[..])];
+    server_pack_with("mods/a.jar", files)
+}
+
+/// What a server pack of these files and one at `own` is read as.
+fn server_pack_with(own: &str, files: &[(&str, &[u8])]) -> Read {
+    let mut all = vec![(own, &b"x"[..])];
     all.extend_from_slice(files);
     read(&zip_of(&all)).unwrap()
 }
@@ -685,8 +690,17 @@ fn server_pack(files: &[(&str, &[u8])]) -> Read {
 /// Checks that nobody is asked about a server pack of these files.
 fn told(files: &[(&str, &[u8])], kind: ServerKind, game: &str, build: Option<&str>) {
     let names: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
-    let Read::Pack(pack) = server_pack(files) else {
-        panic!("{names:?} is asked about: {:?}", server_pack(files));
+    let takes_mods = tabs(kind).contains(&Tab::Mods);
+    let own = if takes_mods {
+        "mods/a.jar"
+    } else {
+        "plugins/a.jar"
+    };
+    let Read::Pack(pack) = server_pack_with(own, files) else {
+        panic!(
+            "{names:?} is asked about: {:?}",
+            server_pack_with(own, files)
+        );
     };
     assert_eq!(
         (pack.kind, pack.game.as_str(), pack.build.as_deref()),
@@ -1009,4 +1023,35 @@ fn two_that_say_different_things_of_a_server_pack_are_asked_about() {
         ServerKind::NeoForge,
         "1.21.1",
     );
+}
+
+#[test]
+fn a_pack_with_mods_for_a_server_that_takes_none_is_asked_about() {
+    let server = vanilla("1.21.1");
+    let paper = jar(
+        "io.papermc.paperclip.Main",
+        &[
+            ("META-INF/versions.list", "0\tx\t1.21.1/paper-1.21.1.jar"),
+            ("version.json", r#"{"id":"1.21.1"}"#),
+        ],
+    );
+    let spigot = jar(
+        "org.bukkit.craftbukkit.bootstrap.Main",
+        &[
+            ("META-INF/versions.list", "0\tx\tspigot-1.21.1-R0.1.jar"),
+            ("version.json", r#"{"id":"1.21.1"}"#),
+        ],
+    );
+    for (name, core, kind) in [
+        ("server.jar", &server, ServerKind::Vanilla),
+        ("paper-1.21.1-100.jar", &paper, ServerKind::Paper),
+        ("spigot.jar", &spigot, ServerKind::Spigot),
+    ] {
+        not_told(&[(name, core.as_slice())], kind, "1.21.1");
+        // What a server does not load as a mod is none.
+        for own in ["mods/a.txt", "mods/old/a.jar", "plugins/a.jar"] {
+            let found = server_pack_with(own, &[(name, core.as_slice())]);
+            assert!(matches!(found, Read::Pack(_)), "{name} {own}: {found:?}");
+        }
+    }
 }

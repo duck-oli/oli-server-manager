@@ -71,7 +71,8 @@ pub enum Read {
     /// them.
     NoMods,
     /// A server pack that does not say what server it is for, or says two things,
-    /// or is for Arclight, whose mod loader is to be chosen. So the user is asked.
+    /// or is for Arclight, whose mod loader is to be chosen, or holds mods for a
+    /// kind that takes none. So the user is asked.
     /// `kind` is what to begin with, Vanilla where nothing was told, `game` is
     /// empty where no version was, and `build` is `None`.
     AskKind(Pack),

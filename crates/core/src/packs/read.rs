@@ -22,7 +22,7 @@ use super::{Inside, Pack, PackFile, Read};
 use crate::backup::world::loads_programs;
 use crate::config::properties::Properties;
 use crate::config::world_path;
-use crate::content::{OnBytes, Sha512};
+use crate::content::{OnBytes, Sha512, Tab, tabs};
 use crate::java::windows_name;
 use crate::model::ServerKind;
 use crate::paths::is_file_name;
@@ -467,9 +467,14 @@ fn of_server(zip: &mut Zip, listed: &[Listed], stem: String) -> Result<Read> {
     }
     let told = tell(zip, &files)?;
     let pack = gathered.into_pack(stem, None, told.kind, told.game, told.build)?;
-    Ok(match told.sure {
+    // A server of such a kind would not load the mods.
+    let mods_lost = pack.mods > 0 && !tabs(pack.kind).contains(&Tab::Mods);
+    Ok(match told.sure && !mods_lost {
         true => Read::Pack(pack),
-        false => Read::AskKind(pack),
+        false => Read::AskKind(Pack {
+            build: None,
+            ..pack
+        }),
     })
 }
 
