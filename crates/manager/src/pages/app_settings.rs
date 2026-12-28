@@ -14,10 +14,8 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 use mcsm_core::{
-    Error,
     model::JavaVendor,
     places::Kind,
-    rights::{Need, Use},
     store::{AppSettings, CloseBehavior, Pace},
 };
 use mcsm_ui::{
@@ -96,9 +94,6 @@ pub struct AppSettingsPage {
     checking: Option<(u64, PathBuf)>,
     /// How many checks were made: an answer counts for the newest only.
     checks: u64,
-    /// Number of the latest folder that was picked: an older one that is still
-    /// being looked at changes nothing any more.
-    picked: u64,
     /// Why a folder that was picked was not taken.
     refused: Option<SharedString>,
     with_windows: WithWindows,
@@ -122,7 +117,6 @@ impl AppSettingsPage {
             checked: None,
             checking: None,
             checks: 0,
-            picked: 0,
             refused: None,
             with_windows: WithWindows::default(),
             limit,
@@ -299,7 +293,7 @@ impl AppSettingsPage {
             multiple: false,
             prompt: Some("고르기".into()),
         });
-        let backend = self.model.read(cx).backend().clone();
+        let model = self.model.clone();
         cx.spawn_in(window, async move |page, cx| {
             let Ok(Ok(Some(paths))) = chosen.await else {
                 return;
@@ -307,50 +301,24 @@ impl AppSettingsPage {
             let Some(dir) = paths.into_iter().next() else {
                 return;
             };
-            let Ok(asked) = page.update(cx, |page, _| {
-                page.picked += 1;
-                page.picked
-            }) else {
-                return;
-            };
-            let mut is = backend.check_parent(dir.clone()).await;
-            let mut refused = None;
-            if !is.own && !is.writable && is.rights == Need::Rights {
-                let Ok(allowed) = page.update(cx, |page, cx| {
-                    let (backend, of) = (page.model.read(cx).backend().clone(), dir.clone());
-                    let work = move || backend.check_folder_rights(of.clone(), Use::Servers);
-                    page.model.update(cx, |model, cx| {
-                        model.with_rights(Wanted::ServersDir, work, cx)
-                    })
-                }) else {
-                    return;
-                };
-                match allowed.await {
-                    // Looked at again: it can be written to now.
-                    Ok(()) => is = backend.check_parent(dir.clone()).await,
-                    // Pressed while Windows was asked about something else.
-                    Err(Error::Cancelled) => return,
-                    Err(error) => {
-                        let why = explain(&error);
-                        refused = Some(format!("{} {}", why.what, why.fix).into());
+            // The model takes it, also with this page gone by then.
+            let shown = dir.clone();
+            let told = move |is: ParentFolder, refused: Option<Notice>, cx: &mut App| {
+                let _ = page.update(cx, |page, cx| {
+                    // One that takes rights all the same is not taken either.
+                    page.refused = refused
+                        .map(|why| format!("{} {}", why.what, why.fix).into())
+                        .or_else(|| unusable(is))
+                        .or_else(|| (!is.writable).then(|| LOCKED.into()));
+                    if page.refused.is_none() {
+                        page.checking = None;
+                        page.checked = Some((shown, is));
                     }
-                }
-            }
-            let _ = page.update(cx, |page, cx| {
-                // The last choice wins, whichever is looked at first.
-                if page.picked != asked {
-                    return;
-                }
-                // One that takes rights all the same is not taken either.
-                page.refused = refused
-                    .or_else(|| unusable(is))
-                    .or_else(|| (!is.writable).then(|| LOCKED.into()));
-                if page.refused.is_none() {
-                    page.checking = None;
-                    page.checked = Some((dir.clone(), is));
-                    page.change(move |settings| settings.servers_dir = dir, cx);
-                }
-                cx.notify();
+                    cx.notify();
+                });
+            };
+            let _ = cx.update(|_, cx| {
+                model.update(cx, |model, cx| model.pick_servers_dir(dir, told, cx));
             });
         })
         .detach();

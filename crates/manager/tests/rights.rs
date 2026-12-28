@@ -4,7 +4,7 @@
 //! place of Windows: nothing here touches a disk or brings up a prompt.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     Error,
-    backup::{BackupJob, Stage, Work},
+    backup::{BackupJob, Cause, Stage, Work},
     core_change::CanChange,
     import::{Folder, Found},
     jobs::JobState,
@@ -26,7 +26,7 @@ use mcsm_core::{
     places::Kind,
     plans::{Plans, When},
     rights::{Need, Never, Use},
-    run::{RunState, StartError},
+    run::{Problem, RunState, StartError},
 };
 use mcsm_manager::{
     AppModel, Backend as _, CoreSeen, Desktop, Notification, Page, ParentFolder,
@@ -36,6 +36,7 @@ use mcsm_manager::{
 use mcsm_ui::tokens::motion;
 
 const OAK: &str = "oak";
+const LAB: &str = "lab";
 const NAME: &str = "참나무 마을";
 /// What a button that waits for Windows is read with.
 const WAITS: &str = "관리자 권한 확인 중";
@@ -44,14 +45,19 @@ const DECLINED_FIX: &str = "다시 시도하거나 다른 폴더를 고르세요
 const NOT_TAKEN: &str = "이 폴더의 권한을 바꾸지 못했습니다.";
 const WINDOWS_FOLDER: &str = "Windows가 쓰는 폴더입니다.";
 const ALLOW: &str = "권한 허용";
+const NEEDS_RIGHTS: &str = "관리자 권한이 필요합니다.";
 
 #[derive(Default)]
 struct FakeDesktop {
     told: RefCell<Vec<Notification>>,
+    /// How often the app was ended.
+    quits: Cell<u32>,
 }
 
 impl Desktop for FakeDesktop {
-    fn quit(&self, _: &mut App) {}
+    fn quit(&self, _: &mut App) {
+        self.quits.set(self.quits.get() + 1);
+    }
     fn notify(&self, notice: Notification) {
         self.told.borrow_mut().push(notice);
     }
@@ -717,17 +723,24 @@ fn failed_backup(id: u64, folder: &str) -> BackupJob {
 fn after_a_failed_backup(cx: &mut TestAppContext) -> Run {
     let run = launch(cx, DemoBackend::empty_mockup().with_server(OAK, NAME));
     run.backend.need_rights(r"D:\backups", Use::Backups);
+    run.backend.set_backup_cause(7, cause_of_seven());
     run.backend
         .set_backup_jobs(vec![failed_backup(7, r"D:\backups")]);
     cx.run_until_parked();
     run
 }
 
-fn backed_up_again(run: &Run) -> Vec<u64> {
+/// Why the backup was to be made that failed as the job 7.
+fn cause_of_seven() -> Cause {
+    Cause::Every { minutes: 180 }
+}
+
+/// The automatic backups that were asked for.
+fn backed_up_again(run: &Run) -> Vec<Cause> {
     let calls = run.backend.calls().into_iter();
     calls
         .filter_map(|call| match call {
-            Call::BackUpAgain(_, job) => Some(job),
+            Call::BackUpAuto(_, cause) => Some(cause),
             _ => None,
         })
         .collect()
@@ -738,7 +751,9 @@ fn an_automatic_backup_brings_no_prompt_but_a_notice_with_the_way(cx: &mut TestA
     let run = after_a_failed_backup(cx);
     assert!(run.backend.prompts().is_empty());
     assert!(run.shows(cx, "'참나무 마을'을 백업하지 못했습니다"));
-    assert!(run.shows(cx, DECLINED));
+    // Nobody has said no to Windows: nothing was asked.
+    assert!(run.shows(cx, NEEDS_RIGHTS), "{:?}", run.names(cx));
+    assert!(!run.shows(cx, DECLINED));
     // Nothing that draws or reads anew asks either.
     run.show_page(cx, Page::Backup);
     run.show_page(cx, Page::Schedule);
@@ -749,7 +764,11 @@ fn an_automatic_backup_brings_no_prompt_but_a_notice_with_the_way(cx: &mut TestA
         run.backend.prompts(),
         [(PathBuf::from(r"D:\backups"), Use::Backups)]
     );
-    assert_eq!(backed_up_again(&run), [7], "that backup, once");
+    assert_eq!(
+        backed_up_again(&run),
+        [cause_of_seven()],
+        "that backup, once"
+    );
 }
 
 #[gpui_kit::test]
@@ -784,6 +803,7 @@ fn the_balloon_of_a_failed_backup_leads_to_the_app_and_the_window_has_the_way(
     assert!(run.window(cx).is_none());
 
     run.backend.need_rights(r"D:\backups", Use::Backups);
+    run.backend.set_backup_cause(7, cause_of_seven());
     run.backend
         .set_backup_jobs(vec![failed_backup(7, r"D:\backups")]);
     cx.run_until_parked();
@@ -799,7 +819,7 @@ fn the_balloon_of_a_failed_backup_leads_to_the_app_and_the_window_has_the_way(
     cx.run_until_parked();
     assert!(run.has(cx, ALLOW));
     run.answer(cx, ALLOW);
-    assert_eq!(backed_up_again(&run), [7]);
+    assert_eq!(backed_up_again(&run), [cause_of_seven()]);
 }
 
 #[gpui_kit::test]
@@ -830,7 +850,10 @@ fn the_window_closed_while_windows_asks_leaves_one_work(cx: &mut TestAppContext)
 
 #[gpui_kit::test]
 fn a_server_removed_while_windows_asks_leaves_one_answer(cx: &mut TestAppContext) {
-    let run = backup_page(cx, DemoBackend::empty_mockup().with_server(OAK, NAME));
+    let demo = DemoBackend::empty_mockup()
+        .with_server(OAK, NAME)
+        .with_server(LAB, "모드 실험실");
+    let run = backup_page(cx, demo);
     run.backend.need_rights(r"D:\backups", Use::Backups);
     run.backend.hold_rights();
     run.click(cx, "지금 백업");
@@ -841,7 +864,18 @@ fn a_server_removed_while_windows_asks_leaves_one_answer(cx: &mut TestAppContext
     run.backend.release_rights();
     cx.run_until_parked();
     assert_eq!(run.backend.prompts().len(), 1);
-    assert!(manual_backups(&run) <= 1);
+    // The work ends for the server it was pressed for, and no other is touched.
+    let of_backups: Vec<String> = run
+        .backend
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::BackUp(server, _) | Call::BackUpAuto(server, _) => Some(server),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(of_backups, [OAK]);
+    assert!(!run.has(cx, WAITS));
 }
 
 // Worlds, cores, contents and packs
@@ -988,10 +1022,10 @@ fn a_retry_of_a_job_that_failed_for_rights_asks_and_the_failed_one_goes(cx: &mut
         "a job asks nothing by itself"
     );
     run.backend.hold_rights();
-    run.click(cx, "다시 시도");
+    run.click(cx, ALLOW);
     assert_eq!(run.backend.prompts().len(), 1);
     assert!(run.has(cx, WAITS));
-    assert!(run.disabled(cx, "다시 시도"));
+    assert!(run.disabled(cx, ALLOW));
     run.backend.release_rights();
     cx.run_until_parked();
     assert_eq!(run.count(|call| matches!(call, Call::RetryJob(_))), 1);
@@ -1023,9 +1057,525 @@ fn a_retry_among_the_downloads_turns_while_windows_is_asked(cx: &mut TestAppCont
     run.show_page(cx, Page::Home);
     run.backend.hold_rights();
     run.click(cx, "다운로드");
-    let retry = "겨울 서버 다시 시도";
+    let retry = "겨울 서버 권한 허용";
     run.click(cx, retry);
     assert_eq!(run.backend.prompts().len(), 1);
     assert!(run.has(cx, WAITS));
     assert!(run.disabled(cx, retry));
+}
+
+// A press that was overtaken
+
+fn parent(writable: bool, rights: Need) -> ParentFolder {
+    ParentFolder {
+        writable,
+        one_drive: false,
+        own: false,
+        rights,
+    }
+}
+
+/// Chooses where the new server of the form is made.
+fn choose_parent(run: &Run, cx: &mut TestAppContext, dir: &str) {
+    let dir = PathBuf::from(dir);
+    cx.update(|cx| {
+        let form = run.model.read(cx).add_form().clone();
+        form.update(cx, |form, cx| form.set_parent(dir, None, cx));
+    });
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_picked_folder_that_was_overtaken_brings_no_prompt(cx: &mut TestAppContext) {
+    let demo = DemoBackend::empty_mockup();
+    demo.set_parent(r"D:\rights", parent(false, Need::Rights));
+    demo.need_rights(r"D:\rights", Use::Servers);
+    let run = launch(cx, demo);
+    run.show_page(cx, Page::AppSettings);
+    let slow = run.backend.hold_folder_checks();
+    run.pick(cx, "만들 폴더 바꾸기", r"D:\rights");
+    run.backend.stop_holding_folder_checks();
+    run.pick(cx, "만들 폴더 바꾸기", r"D:\other");
+
+    slow.send_replace(false);
+    cx.run_until_parked();
+
+    assert!(run.backend.prompts().is_empty());
+    assert_eq!(run.servers_dir(), Path::new(r"D:\other"));
+    assert!(!run.shows(cx, DECLINED));
+}
+
+#[gpui_kit::test]
+fn a_draft_that_was_overtaken_brings_no_prompt(cx: &mut TestAppContext) {
+    let run = new_server(cx);
+    let slow = run.backend.hold_folder_checks();
+    run.make(cx);
+    // Another folder is chosen before the first one is answered for.
+    choose_parent(&run, cx, r"D:\elsewhere");
+
+    slow.send_replace(false);
+    cx.run_until_parked();
+
+    assert!(run.backend.prompts().is_empty());
+    assert_eq!(run.installs(), 0);
+    assert!(!run.shows(cx, DECLINED));
+}
+
+#[gpui_kit::test]
+fn what_is_said_of_an_old_folder_is_not_written_onto_a_new_draft(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.backend.never_give(run.servers_dir(), Never::System);
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    let slow = run.backend.hold_folder_checks();
+    run.make(cx);
+    choose_parent(&run, cx, r"D:\elsewhere");
+
+    slow.send_replace(false);
+    cx.run_until_parked();
+
+    assert!(!run.shows(cx, WINDOWS_FOLDER), "{:?}", run.names(cx));
+}
+
+// One prompt, and one work of one press
+
+/// Two servers, whose backup folder takes rights.
+fn two_to_back_up(cx: &mut TestAppContext) -> Run {
+    let demo = DemoBackend::empty_mockup()
+        .with_server(OAK, NAME)
+        .with_server(LAB, "모드 실험실");
+    let run = launch(cx, demo);
+    run.backend.need_rights(r"D:\backups", Use::Backups);
+    run
+}
+
+fn back_up(run: &Run, cx: &mut TestAppContext, id: &str) {
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.back_up(id, String::new(), cx))
+    });
+    cx.run_until_parked();
+}
+
+fn backups_of(run: &Run, id: &str) -> usize {
+    run.count(|call| matches!(call, Call::BackUp(of, _) if of == id))
+}
+
+#[gpui_kit::test]
+fn a_need_that_comes_back_after_anothers_prompt_ends_quietly(cx: &mut TestAppContext) {
+    let run = two_to_back_up(cx);
+    let slow = run.backend.hold_folder_checks();
+    back_up(&run, cx, OAK);
+    run.backend.stop_holding_folder_checks();
+    back_up(&run, cx, LAB);
+    assert_eq!(run.backend.prompts().len(), 1);
+    assert_eq!(backups_of(&run, LAB), 1);
+
+    slow.send_replace(false);
+    cx.run_until_parked();
+
+    assert_eq!(run.backend.prompts().len(), 1);
+    assert_eq!(backups_of(&run, OAK), 0);
+    assert!(!run.shows(cx, DECLINED));
+}
+
+#[gpui_kit::test]
+fn a_press_made_while_another_prompt_is_up_ends_quietly(cx: &mut TestAppContext) {
+    let run = two_to_back_up(cx);
+    run.backend.hold_rights();
+    back_up(&run, cx, OAK);
+    // The demo gives the folder as soon as it is asked; this one takes rights.
+    run.backend.need_rights(r"D:\backups", Use::Backups);
+    let slow = run.backend.hold_folder_checks();
+    back_up(&run, cx, LAB);
+    run.backend.release_rights();
+    cx.run_until_parked();
+
+    slow.send_replace(false);
+    cx.run_until_parked();
+
+    assert_eq!(run.backend.prompts().len(), 1);
+    assert_eq!(backups_of(&run, LAB), 0);
+    assert!(!run.shows(cx, DECLINED));
+}
+
+#[gpui_kit::test]
+fn a_pack_looked_at_while_windows_asks_for_another_is_not_told_as_declined(
+    cx: &mut TestAppContext,
+) {
+    let run = launch(cx, DemoBackend::pack_mockup());
+    cx.update(|cx| run.model.update(cx, |model, cx| model.select("cobble", cx)));
+    cx.run_until_parked();
+    run.click(cx, "콘텐츠");
+    run.backend.need_rights(r"D:\backups", Use::Backups);
+    run.backend.hold_rights();
+    back_up(&run, cx, OAK);
+    run.backend.need_rights(r"D:\backups", Use::Backups);
+
+    run.click(cx, "Cobblemon 업데이트");
+
+    assert_eq!(run.backend.prompts().len(), 1);
+    assert!(!run.shows(cx, DECLINED), "{:?}", run.names(cx));
+    // Its question goes, and the button can be pressed again.
+    assert!(!run.has(cx, "끄고 업데이트"));
+    assert!(run.has(cx, "Cobblemon 업데이트"));
+}
+
+#[gpui_kit::test]
+fn two_presses_of_a_copy_before_it_is_one_make_one(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::copy_mockup());
+    let slow = run.backend.hold_folder_checks();
+    run.click(cx, "설정");
+    for _ in 0..2 {
+        run.click(cx, "서버 복사");
+        run.answer(cx, "복사");
+        run.answer(cx, "동의하고 복사");
+    }
+    slow.send_replace(false);
+    cx.run_until_parked();
+    assert_eq!(run.count(|call| matches!(call, Call::Copy(_))), 1);
+}
+
+// Closing the window
+
+fn close_window(run: &Run, cx: &mut TestAppContext) {
+    let window = run.open(cx);
+    cx.update_window(window, |_, window, cx| {
+        run.model
+            .update(cx, |model, cx| model.close_requested(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// Ends the job that was begun last.
+fn finish_the_job(run: &Run, cx: &mut TestAppContext) {
+    let job = run.backend.jobs_now().last().unwrap().id;
+    run.backend.finish_job(job, Vec::new());
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_window_closed_during_the_look_keeps_the_app_until_the_work_is_done(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    let slow = run.backend.hold_folder_checks();
+    run.make(cx);
+
+    close_window(&run, cx);
+    assert_eq!(run.desktop.quits.get(), 0);
+
+    slow.send_replace(false);
+    cx.run_until_parked();
+    assert_eq!(run.installs(), 1);
+    // The job it became is waited for as any download.
+    assert_eq!(run.desktop.quits.get(), 0);
+    finish_the_job(&run, cx);
+    assert_eq!(run.desktop.quits.get(), 1);
+}
+
+#[gpui_kit::test]
+fn a_window_closed_while_windows_asks_keeps_the_app_until_the_work_is_done(
+    cx: &mut TestAppContext,
+) {
+    let run = new_server(cx);
+    run.backend.hold_rights();
+    run.make(cx);
+
+    close_window(&run, cx);
+    assert_eq!(run.desktop.quits.get(), 0);
+
+    run.backend.release_rights();
+    cx.run_until_parked();
+    assert_eq!(run.installs(), 1);
+    assert_eq!(run.desktop.quits.get(), 0);
+    finish_the_job(&run, cx);
+    assert_eq!(run.desktop.quits.get(), 1);
+}
+
+#[gpui_kit::test]
+fn an_app_whose_window_was_closed_ends_once_windows_was_said_no(cx: &mut TestAppContext) {
+    let run = new_server(cx);
+    run.backend.answer_rights(RightsAnswer::Declined);
+    run.backend.hold_rights();
+    run.make(cx);
+    close_window(&run, cx);
+    assert_eq!(run.desktop.quits.get(), 0);
+
+    run.backend.release_rights();
+    cx.run_until_parked();
+
+    assert_eq!(run.installs(), 0);
+    assert_eq!(run.desktop.quits.get(), 1);
+}
+
+#[gpui_kit::test]
+fn a_window_that_was_opened_again_keeps_the_app(cx: &mut TestAppContext) {
+    let run = new_server(cx);
+    run.backend.answer_rights(RightsAnswer::Declined);
+    run.backend.hold_rights();
+    run.make(cx);
+    close_window(&run, cx);
+    cx.update(|cx| run.model.update(cx, |model, cx| model.show_window(cx)));
+    cx.run_until_parked();
+
+    run.backend.release_rights();
+    cx.run_until_parked();
+
+    assert_eq!(run.desktop.quits.get(), 0);
+}
+
+#[gpui_kit::test]
+fn ending_the_app_by_its_word_does_not_wait_for_windows(cx: &mut TestAppContext) {
+    let run = new_server(cx);
+    run.backend.hold_rights();
+    run.make(cx);
+    cx.update(|cx| run.model.update(cx, |model, cx| model.quit_from_tray(cx)));
+    cx.run_until_parked();
+    assert_eq!(run.desktop.quits.get(), 1);
+}
+
+// A restart and a start
+
+fn running() -> RunState {
+    RunState::Running {
+        since: std::time::SystemTime::now(),
+    }
+}
+
+/// A server that is on, whose restart takes rights, and Windows stays up.
+fn restart_held(cx: &mut TestAppContext) -> Run {
+    let run = launch(cx, DemoBackend::empty_mockup().with_server(OAK, NAME));
+    run.backend.set_state(OAK, running());
+    cx.run_until_parked();
+    run.backend.need_rights(r"D:\backups", Use::Backups);
+    run.backend.hold_rights();
+    run.click(cx, "다시 시작");
+    assert_eq!(run.backend.prompts().len(), 1);
+    run
+}
+
+fn restarts(run: &Run) -> usize {
+    run.count(|call| matches!(call, Call::Restart(_)))
+}
+
+#[gpui_kit::test]
+fn restart_turns_while_windows_is_asked(cx: &mut TestAppContext) {
+    let run = restart_held(cx);
+    assert!(run.has(cx, WAITS));
+    assert!(run.disabled(cx, "다시 시작"));
+    // The server runs on, and can still be told to stop.
+    assert!(!run.disabled(cx, "끄기"));
+    run.backend.release_rights();
+    cx.run_until_parked();
+    assert_eq!(restarts(&run), 2);
+    assert!(!run.has(cx, WAITS));
+}
+
+#[gpui_kit::test]
+fn a_restart_goes_on_only_for_the_run_it_was_pressed_for(cx: &mut TestAppContext) {
+    let run = restart_held(cx);
+    run.backend.set_state(OAK, RunState::Stopped);
+    run.backend.set_state(OAK, running());
+    cx.run_until_parked();
+
+    run.backend.release_rights();
+    cx.run_until_parked();
+
+    assert_eq!(restarts(&run), 1);
+}
+
+#[gpui_kit::test]
+fn a_start_is_not_tried_again_for_a_server_that_was_started_meanwhile(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup().with_server(OAK, NAME));
+    run.backend
+        .fail_next_start(StartError::Other(needs_backups()));
+    run.backend.hold_rights();
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.start(OAK, false, cx))
+    });
+    cx.run_until_parked();
+    run.backend.set_state(OAK, running());
+    cx.run_until_parked();
+
+    run.backend.release_rights();
+    cx.run_until_parked();
+
+    assert_eq!(run.count(|call| matches!(call, Call::Start(..))), 1);
+    assert!(!run.shows(cx, "켜지 않았습니다"));
+}
+
+#[gpui_kit::test]
+fn the_yes_to_the_eula_is_written_once(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup().with_server(OAK, NAME));
+    run.backend
+        .fail_next_start(StartError::Problems(vec![Problem::EulaNotAccepted]));
+    run.backend
+        .fail_next_start(StartError::Other(needs_backups()));
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.start(OAK, false, cx))
+    });
+    cx.run_until_parked();
+    run.answer(cx, "동의하고 켜기");
+
+    assert_eq!(run.backend.prompts().len(), 1);
+    let agreed = run.count(|call| matches!(call, Call::StartAgreeing(..)));
+    assert_eq!(agreed, 1);
+    assert_eq!(run.count(|call| matches!(call, Call::Start(..))), 2);
+}
+
+// The notice of a failed automatic backup
+
+#[gpui_kit::test]
+fn the_notice_comes_back_until_the_backup_is_made(cx: &mut TestAppContext) {
+    let run = after_a_failed_backup(cx);
+    run.backend.answer_rights(RightsAnswer::Declined);
+    run.answer(cx, ALLOW);
+    assert!(run.shows(cx, DECLINED));
+    assert!(backed_up_again(&run).is_empty());
+
+    run.backend.answer_rights(RightsAnswer::Given);
+    run.answer(cx, ALLOW);
+
+    assert_eq!(backed_up_again(&run), [cause_of_seven()]);
+    assert!(!run.has(cx, ALLOW));
+}
+
+#[gpui_kit::test]
+fn the_notice_comes_back_when_windows_asks_for_something_else(cx: &mut TestAppContext) {
+    let run = after_a_failed_backup(cx);
+    run.backend.hold_rights();
+    back_up(&run, cx, OAK);
+    assert_eq!(run.backend.prompts().len(), 1);
+    run.backend.need_rights(r"D:\backups", Use::Backups);
+
+    run.answer(cx, ALLOW);
+
+    assert_eq!(run.backend.prompts().len(), 1);
+    assert!(run.has(cx, ALLOW));
+}
+
+// The settings of the backups
+
+#[gpui_kit::test]
+fn a_setting_changed_while_a_folder_is_asked_about_is_kept_when_that_is_declined(
+    cx: &mut TestAppContext,
+) {
+    let run = backup_page(cx, with_backups());
+    run.backend.need_rights(r"D:\new", Use::Backups);
+    run.backend.answer_rights(RightsAnswer::Declined);
+    run.backend.hold_rights();
+    run.click(cx, "백업 설정");
+    run.pick(cx, "백업 폴더 바꾸기", r"D:\new");
+    let before = run.backend.plans_now(OAK).backup.on_stop;
+    run.click(cx, "서버를 끌 때 백업");
+
+    run.backend.release_rights();
+    cx.run_until_parked();
+
+    let plan = run.backend.plans_now(OAK).backup;
+    assert_eq!(plan.on_stop, !before);
+    assert_eq!(plan.dir, Some(r"D:\old".into()));
+    assert!(run.shows(cx, DECLINED));
+}
+
+// The folder of what becomes a job
+
+#[gpui_kit::test]
+fn a_copy_goes_to_the_folder_that_was_asked_about(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::copy_mockup());
+    let asked = run.servers_dir();
+    let slow = run.backend.hold_folder_checks();
+    run.click(cx, "설정");
+    run.click(cx, "서버 복사");
+    run.answer(cx, "복사");
+    run.answer(cx, "동의하고 복사");
+    change_servers_dir(&run, cx, r"D:\other");
+
+    slow.send_replace(false);
+    cx.run_until_parked();
+
+    assert_eq!(run.backend.copies()[0].parent_dir, Some(asked));
+}
+
+#[gpui_kit::test]
+fn a_server_of_a_pack_goes_to_the_folder_that_was_asked_about(cx: &mut TestAppContext) {
+    let run = launch(cx, pack_of_a_file());
+    let asked = run.servers_dir();
+    run.add_page(cx);
+    run.click(cx, "모드팩");
+    run.pick_file(cx, "파일로 만들기", r"D:\packs\sky.mrpack");
+    let slow = run.backend.hold_folder_checks();
+    run.make(cx);
+    change_servers_dir(&run, cx, r"D:\other");
+
+    slow.send_replace(false);
+    cx.run_until_parked();
+
+    assert_eq!(run.backend.pack_requests()[0].parent_dir, Some(asked));
+    // The form is done with all the same once its server is there.
+    finish_the_job(&run, cx);
+    run.add_page(cx);
+    run.click(cx, "모드팩");
+    assert!(run.has(cx, "파일로 만들기"), "{:?}", run.names(cx));
+}
+
+fn change_servers_dir(run: &Run, cx: &mut TestAppContext, dir: &str) {
+    let dir = PathBuf::from(dir);
+    cx.update(|cx| {
+        run.model.update(cx, |model, cx| {
+            model.change_settings(|settings| settings.servers_dir = dir, cx)
+        })
+    });
+    cx.run_until_parked();
+}
+
+// Words and buttons
+
+#[gpui_kit::test]
+fn a_chosen_folder_that_is_never_given_says_so_once(cx: &mut TestAppContext) {
+    let demo = DemoBackend::empty_mockup();
+    demo.set_parent(r"D:\never", parent(false, Need::Never(Never::System)));
+    demo.never_give(r"D:\never", Never::System);
+    let run = launch(cx, demo);
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    choose_parent(&run, cx, r"D:\never");
+    run.make(cx);
+
+    let names = run.names(cx);
+    let said = names.iter().filter(|name| name.contains(WINDOWS_FOLDER));
+    assert_eq!(said.count(), 1, "{names:?}");
+}
+
+#[gpui_kit::test]
+fn a_download_that_failed_for_rights_has_the_way_instead_of_trying_again(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::empty_mockup());
+    run.add_page(cx);
+    run.type_into(cx, "이름", "겨울 서버");
+    run.make(cx);
+    let job = run.backend.jobs_now()[0].id;
+    run.backend.need_rights(r"D:\servers", Use::Servers);
+    run.backend.fail_job(
+        job,
+        Error::NeedsRights {
+            folder: r"D:\servers".into(),
+            what: Use::Servers,
+        },
+    );
+    cx.run_until_parked();
+    // On the page it is watched on.
+    assert!(run.has(cx, ALLOW), "{:?}", run.names(cx));
+    assert!(!run.has(cx, "다시 시도"));
+    // And in the list of downloads.
+    run.show_page(cx, Page::Home);
+    run.click(cx, "다운로드");
+    assert!(run.has(cx, "겨울 서버 권한 허용"), "{:?}", run.names(cx));
+    assert!(!run.has(cx, "겨울 서버 다시 시도"));
+    run.click(cx, "겨울 서버 권한 허용");
+    assert_eq!(run.backend.prompts().len(), 1);
+    assert_eq!(run.count(|call| matches!(call, Call::RetryJob(_))), 1);
 }

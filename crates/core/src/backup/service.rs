@@ -256,9 +256,10 @@ impl Backups {
     }
 
     /// Why the automatic backup was to be made that failed as the job `job`, so
-    /// that it can be made anew for the same: `None` if that job was none.
-    pub fn cause_of(&self, job: u64) -> Option<Cause> {
-        locked(&self.board.causes).get(&job).cloned()
+    /// that it can be made anew for the same: `None` if that job was none. It is
+    /// given once, to whoever tells of the failure.
+    pub fn take_cause(&self, job: u64) -> Option<Cause> {
+        locked(&self.board.causes).remove(&job)
     }
 
     /// Asks a job to stop. It counts as active until it has cleaned up.
@@ -2123,8 +2124,8 @@ struct Board {
     last_id: AtomicU64,
     /// Those no one has asked for yet.
     failed: Mutex<Vec<BackupJob>>,
-    /// Why each automatic backup that failed was made, by its job: see
-    /// [`Backups::cause_of`].
+    /// Why each automatic backup that failed was made, by its job, until it is
+    /// taken: see [`Backups::take_cause`].
     causes: Mutex<HashMap<u64, Cause>>,
 }
 
@@ -2609,9 +2610,11 @@ pub(crate) mod tests {
             "{:?}",
             job.state
         );
-        // It can be made anew for the cause it had.
-        assert_eq!(backups.cause_of(job.id), Some(Cause::OnStop));
-        assert_eq!(backups.cause_of(job.id + 1), None);
+        // It can be made anew for the cause it had, which goes with whoever
+        // takes it.
+        assert_eq!(backups.take_cause(job.id + 1), None);
+        assert_eq!(backups.take_cause(job.id), Some(Cause::OnStop));
+        assert_eq!(backups.take_cause(job.id), None);
     }
 
     #[tokio::test]
@@ -2639,7 +2642,7 @@ pub(crate) mod tests {
                 panic!("{failed:?}");
             };
             assert_eq!(job.work, Work::Auto);
-            assert_eq!(backups.cause_of(job.id), Some(cause));
+            assert_eq!(backups.take_cause(job.id), Some(cause));
             assert!(
                 matches!(&job.state, JobState::Failed(error) if needs(error)),
                 "{:?}",

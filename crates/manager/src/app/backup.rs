@@ -6,14 +6,16 @@
 //! a schedule and when it stops. The pages need not tell it again.
 
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     path::PathBuf,
+    rc::Rc,
 };
 
 use gpui_kit::{Context, Task};
 use mcsm_core::{
     Error,
-    backup::{BackupJob, Overview, Stage, Tab, What, Work},
+    backup::{BackupJob, Cause, Overview, Stage, Tab, What, Work},
     files::RelPath,
     jobs::JobState,
 };
@@ -236,6 +238,8 @@ impl AppModel {
     fn apply_backup_jobs(&mut self, jobs: Vec<BackupJob>, cx: &mut Context<Self>) {
         self.backups.jobs = jobs;
         for job in self.backend.take_failed_backups() {
+            // Why an automatic one was to be made goes with what is told of it.
+            let cause = self.backend.take_backup_cause(job.id);
             let JobState::Failed(error) = &job.state else {
                 continue;
             };
@@ -256,7 +260,12 @@ impl AppModel {
             if matches!(**error, Error::NeedsRights { .. }) {
                 match job.work {
                     Work::Auto => {
-                        self.tell_backup_needs_rights(&job.server_id, job.id, error, cx);
+                        // As at a stop, which every automatic backup can be
+                        // told as, should nothing be known of it.
+                        let cause = cause.unwrap_or(Cause::OnStop);
+                        // Nothing was asked of anyone yet.
+                        let said = vec![Notice::new("관리자 권한이 필요합니다.", "")];
+                        self.tell_backup_needs_rights(&job.server_id, cause, said, cx);
                         continue;
                     }
                     Work::Manual => continue,
@@ -285,8 +294,8 @@ impl AppModel {
     fn tell_backup_needs_rights(
         &mut self,
         id: &str,
-        job: u64,
-        error: &Error,
+        cause: Cause,
+        notices: Vec<Notice>,
         cx: &mut Context<Self>,
     ) {
         self.questions.retain(
@@ -294,11 +303,27 @@ impl AppModel {
         );
         let question = Question::BackupNeedsRights {
             id: id.to_string(),
-            job,
+            cause,
             title: format!("{} 백업하지 못했습니다", self.quoted(id)),
-            notices: vec![explain(error)],
+            notices,
         };
         self.tell_question(Notification::BackupFailed, question, cx);
+    }
+
+    /// The notice of a backup that was not taken up is there again, unless a
+    /// later failure has its own by now.
+    fn tell_backup_needs_rights_again(
+        &mut self,
+        id: &str,
+        cause: Cause,
+        notices: Vec<Notice>,
+        cx: &mut Context<Self>,
+    ) {
+        let later = |(_, asked): &(u64, Question)| matches!(asked, Question::BackupNeedsRights { id: of, .. } if of == id);
+        if self.quitting() || self.questions.iter().any(later) {
+            return;
+        }
+        self.tell_backup_needs_rights(id, cause, notices, cx);
     }
 
     /// A restore says that it left a folder half done. That is taken at its
@@ -536,28 +561,58 @@ impl AppModel {
         self.tell(Notification::BackupFailed, &title, vec![explain(error)], cx);
     }
 
-    /// [권한 허용] of the notice of the automatic backup that failed as the job
-    /// `job`: Windows is asked for the folder, and that backup is made.
-    pub(super) fn back_up_allowed(&mut self, id: &str, job: u64, cx: &mut Context<Self>) {
+    /// [권한 허용] of the notice of an automatic backup that was to be made for
+    /// `cause`, and that `said` so: Windows is asked for the folder that the
+    /// backups go to now, and the backup is made. Until it is taken up the
+    /// notice comes back.
+    pub(super) fn back_up_allowed(
+        &mut self,
+        id: &str,
+        cause: Cause,
+        said: Vec<Notice>,
+        cx: &mut Context<Self>,
+    ) {
         if self.quitting() {
             return;
         }
-        let (backend, of) = (self.backend.clone(), id.to_string());
-        let work = move || {
-            let (backend, of) = (backend.clone(), of.clone());
-            async move {
-                match backend.check_backup_folder(&of).await {
-                    Err(error) if is_of_rights(&error) => Err(error),
-                    _ => backend.back_up_again(&of, job).await,
+        let begun = Rc::new(Cell::new(false));
+        let work = {
+            let (backend, of) = (self.backend.clone(), id.to_string());
+            let (begun, cause) = (begun.clone(), cause.clone());
+            move || {
+                let (backend, of) = (backend.clone(), of.clone());
+                let (begun, cause) = (begun.clone(), cause.clone());
+                async move {
+                    match backend.check_backup_folder(&of).await {
+                        Err(error) if is_of_rights(&error) => Err(error),
+                        _ => {
+                            begun.set(true);
+                            backend.back_up_auto(&of, cause).await
+                        }
+                    }
                 }
             }
         };
         let made = self.with_rights(Wanted::BackupAgain(id.to_string()), work, cx);
         let of = id.to_string();
         cx.spawn(async move |this, cx| {
-            if let Err(error) = made.await {
-                let _ = this.update(cx, |model, cx| model.tell_refused_backup(&of, &error, cx));
-            }
+            let Err(error) = made.await else {
+                return;
+            };
+            let _ = this.update(cx, |model, cx| match error {
+                // Ended quietly: Windows was asked about something else.
+                Error::Cancelled if !begun.get() => {
+                    model.tell_backup_needs_rights_again(&of, cause, said, cx);
+                }
+                // Never given: there is nothing to press for.
+                Error::NoRights(_) => model.tell_refused_backup(&of, &error, cx),
+                error if is_of_rights(&error) => {
+                    let said = vec![explain(&error)];
+                    model.tell_backup_needs_rights_again(&of, cause, said, cx);
+                }
+                // How else it fails is told with the other backups.
+                _ => {}
+            });
         })
         .detach();
     }

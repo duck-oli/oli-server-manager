@@ -52,6 +52,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     APP_NAME, Error,
+    backup::Cause,
     jobs::{JobState, JobView},
     metrics::Overview,
     model::ServerConfig,
@@ -409,11 +410,11 @@ pub enum Question {
     Minimized,
     /// Something that did not work. There is nothing to say yes to.
     Failed { title: String, notices: Vec<Notice> },
-    /// The automatic backup that was the job `job` takes rights for a folder.
+    /// An automatic backup, to be made for `cause`, takes rights for a folder.
     /// Yes asks Windows for them and makes it.
     BackupNeedsRights {
         id: String,
-        job: u64,
+        cause: Cause,
         title: String,
         notices: Vec<Notice>,
     },
@@ -1223,7 +1224,8 @@ impl AppModel {
         tracing::info!(server = %id, ignore_low_memory, "start asked");
         let (backend, of) = (self.backend.clone(), id.to_string());
         let start = move || backend.start(&of, ignore_low_memory);
-        self.follow_start(id, ignore_low_memory, start, cx);
+        let wanted = Wanted::Start(id.to_string());
+        self.follow_start(id, ignore_low_memory, wanted, start(), start, cx);
     }
 
     pub fn restart(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -1232,7 +1234,9 @@ impl AppModel {
         }
         tracing::info!(server = %id, "restart asked");
         let (backend, of) = (self.backend.clone(), id.to_string());
-        self.follow_start(id, false, move || backend.restart(&of), cx);
+        let restart = move || backend.restart(&of);
+        let wanted = Wanted::Restart(id.to_string());
+        self.follow_start(id, false, wanted, restart(), restart, cx);
     }
 
     pub fn stop(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -1291,7 +1295,8 @@ impl AppModel {
     /// Asks for the rights a job failed for, and tries it once more. The one
     /// that failed for them goes from the list.
     fn retry_for_rights(&mut self, id: u64, folder: PathBuf, what: Use, cx: &mut Context<Self>) {
-        let then = move |model: &mut AppModel, checked, cx: &mut Context<AppModel>| match checked {
+        let then = move |model: &mut AppModel, checked, _, cx: &mut Context<AppModel>| match checked
+        {
             Ok(()) if model.try_again(id, cx) => {
                 model.mended.insert(id);
                 model.jobs.retain(|job| job.id != id);
@@ -1299,7 +1304,9 @@ impl AppModel {
             Ok(()) => {}
             Err(notice) => model.fail("다시 시도하지 못했습니다", vec![notice], cx),
         };
-        self.once_writable(Wanted::Retry(id), Some(folder), what, then, cx);
+        let still = |_: &AppModel, _: &App| true;
+        let pressed = (Wanted::Retry(id), &id as &dyn std::fmt::Debug);
+        self.once_writable(pressed, Some(folder), what, still, then, cx);
     }
 
     /// Whether there is a new try of a failed job now.
@@ -1389,9 +1396,11 @@ impl AppModel {
                 }
             }
             Question::Minimized | Question::Failed { .. } => {}
-            Question::BackupNeedsRights { id, job, .. } => {
+            Question::BackupNeedsRights {
+                id, cause, notices, ..
+            } => {
                 if yes {
-                    self.back_up_allowed(&id, job, cx);
+                    self.back_up_allowed(&id, cause, notices, cx);
                 }
             }
             Question::PackWaits {
@@ -1440,7 +1449,24 @@ impl AppModel {
         let running = self.live().len();
         let keeps = self.backend.schedules_keep_app();
         let downloads = self.active_downloads().count();
-        match on_close(behavior, running, downloads, told, keeps) {
+        let mut action = on_close(behavior, running, downloads, told, keeps);
+        // A work of the user that is on its way keeps the app as a download
+        // does, unless the app waits for it anyway: what the close does is done
+        // once it is through.
+        if self.rights_under_way() && !self.held_by_backups() && self.held_by_work().is_none() {
+            let ends = match action {
+                CloseAction::Quit | CloseAction::StopThenQuit => true,
+                CloseAction::AskCancelDownloads => downloads == 0,
+                CloseAction::HideToTray { .. } => false,
+            };
+            if ends {
+                action = CloseAction::HideToTray { notify: false };
+            }
+            if matches!(action, CloseAction::HideToTray { .. }) {
+                self.close_waits();
+            }
+        }
+        match action {
             CloseAction::HideToTray { notify } => {
                 self.intent = if running == 0 && !keeps {
                     self.awaited = self.active_downloads().map(|job| job.id).collect();
@@ -1480,6 +1506,42 @@ impl AppModel {
                 self.intent = Intent::Quit;
                 self.quit(cx);
             }
+        }
+        cx.notify();
+    }
+
+    /// What the close of the window does, once the works that it waited for
+    /// are through.
+    fn close_again(&mut self, cx: &mut Context<Self>) {
+        if self.quitting() {
+            return;
+        }
+        // Nothing is decided by what was awaited before the works were through.
+        self.intent = Intent::Run;
+        // A work may have become a job that the screen has not heard of yet.
+        let jobs = self.backend.jobs().borrow().clone();
+        self.apply_jobs(jobs, cx);
+        let settings = self.settings.as_ref();
+        let behavior = settings.map(|s| s.close).unwrap_or_default();
+        let running = self.live().len();
+        let keeps = self.backend.schedules_keep_app();
+        let awaited: Vec<u64> = self.active_downloads().map(|job| job.id).collect();
+        match on_close(behavior, running, awaited.len(), true, keeps) {
+            CloseAction::Quit => {
+                self.intent = Intent::Quit;
+                self.quit(cx);
+            }
+            CloseAction::StopThenQuit => self.begin_quit(false, cx),
+            CloseAction::AskCancelDownloads => {
+                self.show_window(cx);
+                self.ask(Question::CancelDownloads, cx);
+            }
+            CloseAction::HideToTray { .. } if running == 0 && !keeps => {
+                self.awaited = awaited;
+                self.intent = Intent::QuitAfterDownloads;
+                self.check_quit(cx);
+            }
+            CloseAction::HideToTray { .. } => self.intent = Intent::Run,
         }
         cx.notify();
     }
@@ -1528,6 +1590,7 @@ impl AppModel {
 
     /// The window is in front of the user again, so it is no longer closed.
     pub fn window_returned(&mut self, _: &mut Context<Self>) {
+        self.close_is_off();
         if self.intent == Intent::QuitAfterDownloads && !self.quit_asked {
             self.intent = Intent::Run;
         }
@@ -1541,6 +1604,7 @@ impl AppModel {
 
     /// Opens the window, or brings it forward.
     pub fn show_window(&mut self, cx: &mut Context<Self>) {
+        self.close_is_off();
         if self.intent == Intent::QuitAfterDownloads && !self.quit_asked {
             self.intent = Intent::Run;
         }
@@ -1696,7 +1760,8 @@ impl AppModel {
         match self.intent {
             Intent::Run => {}
             Intent::QuitAfterDownloads => {
-                if self.awaits_downloads() || !self.live().is_empty() {
+                let works = self.rights_under_way();
+                if works || self.awaits_downloads() || !self.live().is_empty() {
                     return;
                 }
                 // One that failed before the window was closed is not news.
@@ -2272,39 +2337,63 @@ impl AppModel {
             return;
         }
         tracing::info!(server = %id, "the user accepts the EULA and starts");
+        let agreed = self.backend.start_agreeing(id, ignore_low_memory);
+        // The yes is written by now: what is asked for again is a start.
         let (backend, of) = (self.backend.clone(), id.to_string());
-        let start = move || backend.start_agreeing(&of, ignore_low_memory);
-        self.follow_start(id, ignore_low_memory, start, cx);
+        let again = move || backend.start(&of, ignore_low_memory);
+        let wanted = Wanted::Start(id.to_string());
+        self.follow_start(id, ignore_low_memory, wanted, agreed, again, cx);
     }
 
-    /// Follows a start that the user pressed, which `start` asks for. One that
-    /// takes rights for a folder has Windows asked, and is asked for again.
+    /// Follows a start that the user pressed, which `first` asks for. One that
+    /// takes rights for a folder has Windows asked, and is asked for `again`:
+    /// for a restart only while the run that was pressed for goes on, for a
+    /// start only while the server is off.
     fn follow_start(
         &mut self,
         id: &str,
         ignore_low_memory: bool,
-        start: impl Fn() -> crate::backend::Fut<Result<(), StartError>> + 'static,
+        wanted: Wanted,
+        first: crate::backend::Fut<Result<(), StartError>>,
+        again: impl Fn() -> crate::backend::Fut<Result<(), StartError>> + 'static,
         cx: &mut Context<Self>,
     ) {
         let id = id.to_string();
+        let press = self.press();
+        let restarts = matches!(wanted, Wanted::Restart(_));
+        let run = self.backend.state(&id).borrow().run;
         self.count_start(&id, cx);
-        let started = start();
         cx.spawn(async move |this, cx| {
-            let mut result = started.await;
+            let mut result = first.await;
             if let Err(StartError::Other(Error::NeedsRights { folder, what })) = &result {
                 let (folder, what) = (folder.clone(), *what);
-                // The other ways a start can fail are not for the common way.
-                let again = move || {
-                    let started = start();
-                    async move {
-                        match started.await {
-                            Err(StartError::Other(error)) => Err(error),
-                            other => Ok(other),
-                        }
-                    }
-                };
                 let asked = this.update(cx, |model, cx| {
-                    model.allowed_then(Wanted::Start(id.clone()), folder, what, again, cx)
+                    if !model.may_ask(press) {
+                        return Task::ready(Err(Error::Cancelled));
+                    }
+                    let (backend, of) = (model.backend.clone(), id.clone());
+                    // The other ways a start can fail are not for the common way.
+                    let again = move || {
+                        let still = {
+                            let now = backend.state(&of);
+                            let now = now.borrow();
+                            match restarts {
+                                true => now.run == run,
+                                false => now.state.is_off(),
+                            }
+                        };
+                        let started = still.then(&again);
+                        async move {
+                            match started {
+                                Some(started) => match started.await {
+                                    Err(StartError::Other(error)) => Err(error),
+                                    other => Ok(other),
+                                },
+                                None => Err(Error::Cancelled),
+                            }
+                        }
+                    };
+                    model.allowed_then(wanted, folder, what, again, cx)
                 });
                 if let Ok(asked) = asked {
                     result = asked

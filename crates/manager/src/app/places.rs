@@ -6,7 +6,7 @@ use std::{path::PathBuf, rc::Rc};
 use gpui_kit::{App, Context};
 use mcsm_core::{Error, places::Kind, rights::Use};
 
-use super::{AppModel, Intent, Update, Wanted};
+use super::{AppModel, Intent, Update, Wanted, rights::Press};
 use crate::{
     backend::KeptIn,
     messages::{Notice, explain, kind_of},
@@ -110,11 +110,13 @@ impl AppModel {
             return;
         }
         tracing::info!(?kind, "a folder of the app is moved");
-        self.try_move(kind, to, false, cx);
+        let press = self.press();
+        self.try_move(kind, to, Some(press), cx);
     }
 
-    /// `asked`: Windows has been asked for the folder, and is not asked again.
-    fn try_move(&mut self, kind: Kind, to: PathBuf, asked: bool, cx: &mut Context<Self>) {
+    /// `press`: `None` once Windows has been asked for the folder, which is not
+    /// done again.
+    fn try_move(&mut self, kind: Kind, to: PathBuf, press: Option<Press>, cx: &mut Context<Self>) {
         self.places.moving = Some(kind);
         let moved = self.backend.move_place(kind, to.clone());
         cx.spawn(async move |this, cx| {
@@ -132,12 +134,14 @@ impl AppModel {
                         // A schedule may have started one meanwhile.
                         model.stop_live(cx);
                     }
-                    Err(Error::NeedsRights { folder, what }) if !asked => {
-                        model.ask_to_move(kind, to, folder, what, cx);
-                    }
-                    Err(Error::NeedsRights { .. }) => {
-                        model.not_moved(&Error::RightsNotTaken, cx);
-                    }
+                    Err(Error::NeedsRights { folder, what }) => match press {
+                        Some(press) if model.may_ask(press) => {
+                            model.ask_to_move(kind, to, folder, what, cx);
+                        }
+                        // Windows was asked about something else meanwhile.
+                        Some(_) => {}
+                        None => model.not_moved(&Error::RightsNotTaken, cx),
+                    },
                     Err(error) => model.not_moved(&error, cx),
                 }
                 cx.notify();
@@ -159,6 +163,8 @@ impl AppModel {
     ) {
         let done = || async { Ok(()) };
         let allowed = self.allowed_then(Wanted::Place(kind), folder, what, done, cx);
+        // Until the move has begun.
+        self.work_begins();
         cx.spawn(async move |this, cx| {
             let allowed = allowed.await;
             let _ = this.update(cx, |model, cx| {
@@ -168,12 +174,13 @@ impl AppModel {
                             let why = vec![Notice::new(why, "")];
                             model.fail("폴더를 바꾸지 못했습니다", why, cx);
                         }
-                        None => model.try_move(kind, to, true, cx),
+                        None => model.try_move(kind, to, None, cx),
                     },
                     // The app is to end, or Windows is asked about something else.
                     Err(Error::Cancelled) => {}
                     Err(error) => model.not_moved(&error, cx),
                 }
+                model.work_ends(cx);
                 cx.notify();
             });
         })

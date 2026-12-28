@@ -411,9 +411,9 @@ pub trait Backend: 'static {
     /// [`Self::check_folder_rights`] for the folder that the next backup of a
     /// server is made in, if there is none yet. Makes nothing.
     fn check_backup_folder(&self, id: &str) -> Fut<Result<()>>;
-    /// Makes anew the automatic backup that failed as the job `job`, for the
-    /// cause that one had.
-    fn back_up_again(&self, id: &str, job: u64) -> Fut<Result<Auto>>;
+    /// Why the automatic backup was to be made that failed as the job `job`.
+    /// It is given once. Never waits.
+    fn take_backup_cause(&self, job: u64) -> Option<Cause>;
     /// The ports of a server that is off which something else has: asked before
     /// it is started by hand. Nothing where it cannot be told.
     fn ports_held(&self, id: &str) -> Fut<Vec<Held>>;
@@ -1632,11 +1632,8 @@ impl Backend for CoreBackend {
         self.with_backups(move |backups| async move { backups.ask_ahead(&id).await })
     }
 
-    fn back_up_again(&self, id: &str, job: u64) -> Fut<Result<Auto>> {
-        // What is made anew for a job of which nothing is known any more is
-        // made as at a stop, which every automatic backup can be told as.
-        let cause = self.joined.backups.cause_of(job).unwrap_or(Cause::OnStop);
-        self.back_up_auto(id, cause)
+    fn take_backup_cause(&self, job: u64) -> Option<Cause> {
+        self.joined.backups.take_cause(job)
     }
 
     fn address_news(&self) -> broadcast::Receiver<AddressNews> {
@@ -3534,6 +3531,11 @@ impl Joined {
     async fn restart(&self, id: &str) -> Result<(), StartError> {
         self.until_ready().await;
         self.takes_starts()?;
+        // Where what is done on the way takes rights, the server runs on.
+        self.ctx
+            .contents
+            .ask_before_start(&self.backups, id)
+            .await?;
         let ignore_low_memory = self.ends_to_start_again(id);
         let _restarting = Restarting(self, id);
         self.supervisor.stop(id).await?;
@@ -5195,7 +5197,9 @@ mod tests {
 
         drop(lock);
         gpui_kit::block_on(backend.check_backup_folder("a")).unwrap();
-        let made = gpui_kit::block_on(backend.back_up_again("a", job.id)).unwrap();
+        let taken = backend.take_backup_cause(job.id).unwrap();
+        assert_eq!(backend.take_backup_cause(job.id), None);
+        let made = gpui_kit::block_on(backend.back_up_auto("a", taken)).unwrap();
 
         assert!(
             matches!(&made, Auto::Made(info) if info.cause == cause),
@@ -6691,6 +6695,7 @@ mod tests {
             name: "a (2)".into(),
             pick: Default::default(),
             eula_accepted: false,
+            parent_dir: None,
         });
         let mut jobs = backend.jobs();
         let ended = |jobs: &Vec<JobView>| {

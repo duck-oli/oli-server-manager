@@ -20,7 +20,7 @@ use mcsm_ui::{
 use super::{AddServerPage, SPIGOT_TAKES_LONG, caption, value};
 use crate::{
     app::{Page, WAITS, Wanted},
-    downloads::{can_cancel, doing},
+    downloads::{can_cancel, doing, retry_label},
     messages::{explain, explain_warning},
     pages::object,
     shell::line,
@@ -215,7 +215,7 @@ pub(super) fn view(
             let model = page.model.clone();
             let waits = model.read(cx).asks_rights(&Wanted::Retry(id));
             actions = actions.child(
-                button("job-retry", "다시 시도", BtnStyle::Secondary)
+                button("job-retry", retry_label(job), BtnStyle::Secondary)
                     .turns(waits, WAITS)
                     .on_click(move |_, _, cx| {
                         model.update(cx, |model, cx| model.retry_job(id, cx));

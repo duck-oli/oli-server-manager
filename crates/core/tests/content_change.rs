@@ -1041,6 +1041,42 @@ async fn a_change_that_still_waits_is_given_up_when_it_is_taken_back() {
     assert!(files_below(&dir.join("plugins")).is_empty());
 }
 
+/// A restart stops the server and then does what waits: where the backup that
+/// is made first takes rights, that is said before the server is stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_next_start_takes_rights_for_is_said_before_the_server_is_stopped() {
+    let files = cdn(&[("one.jar", b"one")]).await;
+    let world = World::new(&files.uri());
+    let dir = world.add(ID);
+    write(&dir, "world/level.dat", b"level");
+    world.run(ID).await;
+    let one = plugin(&files.uri(), "one", "1", "one.jar", b"one");
+    world.change(vec![one]).await.unwrap();
+    assert_eq!(world.contents.waiting(ID), 1);
+    let ask = async || world.contents.ask_before_start(&world.backups, ID).await;
+    // Nothing is in the way while nothing is backed up.
+    ask().await.unwrap();
+
+    let every = |plans: &mut mcsm_core::plans::Plans| {
+        plans.set_auto_backup(Some(When::Every { minutes: 180 }));
+        Ok(())
+    };
+    world.ctx.plans.change(ID, every).unwrap();
+    let locked = world.root.join("locked");
+    let lock = Unwritable::new(&locked);
+    let mut settings = world.ctx.store.settings();
+    settings.servers_dir = locked;
+    world.ctx.store.save_settings(&settings).unwrap();
+    let told = ask().await;
+    assert!(matches!(told, Err(Error::NoRights(_))), "{told:?}");
+    // Told, and not done: no backup failed, and what waits, waits.
+    assert!(world.backups.take_failed().is_empty());
+    assert_eq!(world.contents.waiting(ID), 1);
+    drop(lock);
+    ask().await.unwrap();
+    world.stop(ID).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_worlds_are_backed_up_first_if_the_server_has_automatic_backups() {
     let files = cdn(&[
@@ -1211,6 +1247,7 @@ async fn a_copy_takes_along_what_is_off_and_what_waits() {
         name: "the copy".to_string(),
         pick: CopyPick::default(),
         eula_accepted: true,
+        parent_dir: None,
     };
     let job = world
         .ctx
@@ -2178,6 +2215,7 @@ async fn copy_job(world: &World) -> JobView {
         name: "the copy".to_string(),
         pick: CopyPick::default(),
         eula_accepted: true,
+        parent_dir: None,
     };
     let job = world
         .ctx

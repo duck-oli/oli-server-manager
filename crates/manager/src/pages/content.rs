@@ -1137,7 +1137,10 @@ impl ContentPage {
         let running = matches!(view.state, RunState::Running { .. });
         let restart = running.then(|| {
             let (model, server) = (self.model.clone(), self.server.clone());
+            let asked = Wanted::Restart(server.clone().unwrap_or_default());
+            let waits = self.model.read(cx).asks_rights(&asked);
             button("content-restart", "다시 시작", BtnStyle::Secondary)
+                .turns(waits, WAITS)
                 .name("다시 시작해 적용")
                 .icon(IconName::RotateCw)
                 .compact()

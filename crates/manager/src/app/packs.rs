@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui_kit::Context;
+use gpui_kit::{Context, Task};
 use mcsm_core::{
     Error,
     backup::{BackupJob, Work},
@@ -18,6 +18,7 @@ use mcsm_core::{
     packs::{CanUpdate, PackAbout, PackChanged, PackUndo, Source},
     run::RunState,
 };
+use tokio::sync::oneshot;
 
 use super::{AppModel, Narrow, Page, Question, Wanted, content::WHILE_STARTING};
 use crate::{
@@ -347,13 +348,22 @@ impl AppModel {
     }
 
     /// Asks what is to be said before the pack of a server is exchanged for
-    /// `to`: the question of the update shows it, and waits for it.
-    pub(crate) fn ask_can_update(&mut self, id: &str, to: &Version, cx: &mut Context<Self>) {
+    /// `to`: the question of the update shows it, and waits for it. What comes
+    /// back is heard from if the question is to go quietly: the look takes
+    /// rights, and Windows was asked about something else.
+    pub(crate) fn ask_can_update(
+        &mut self,
+        id: &str,
+        to: &Version,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<()> {
+        let (quiet, quieted) = oneshot::channel();
+        let press = self.press();
         let Some(pack) = self.packs.servers.get_mut(id) else {
-            return;
+            return quieted;
         };
         let Some(project) = pack.about.as_ref().and_then(|about| about.project.clone()) else {
-            return;
+            return quieted;
         };
         pack.can = Some((to.id.clone(), CanPack::Asking));
         let source = Source::Modrinth {
@@ -368,6 +378,9 @@ impl AppModel {
             if let CanUpdate::No(Error::NeedsRights { folder, what }) = &can {
                 let (folder, what) = (folder.clone(), *what);
                 let Ok(allowed) = this.update(cx, |model, cx| {
+                    if !model.may_ask(press) {
+                        return Task::ready(Err(Error::Cancelled));
+                    }
                     let (backend, of) = (model.backend.clone(), id.clone());
                     // Looked at once more, as the pack was.
                     let work = move || {
@@ -383,13 +396,21 @@ impl AppModel {
                 }) else {
                     return;
                 };
-                can = allowed.await.unwrap_or_else(|error| {
-                    CanUpdate::No(match error {
-                        // Windows is asked about something else just now.
-                        Error::Cancelled => Error::RightsDeclined,
-                        error => error,
-                    })
-                });
+                can = match allowed.await {
+                    // Nothing is said of it, and it may be pressed again.
+                    Err(Error::Cancelled) => {
+                        let _ = this.update(cx, |model, cx| {
+                            if let Some(pack) = model.packs.servers.get_mut(&id) {
+                                pack.can = None;
+                                cx.notify();
+                            }
+                        });
+                        let _ = quiet.send(());
+                        return;
+                    }
+                    Err(error) => CanUpdate::No(error),
+                    Ok(can) => can,
+                };
             }
             let can = match can {
                 CanUpdate::No(error) => CanPack::No(explain(&error)),
@@ -415,6 +436,7 @@ impl AppModel {
         if let Some(pack) = self.packs.servers.get_mut(id) {
             pack.looking = Some(looking);
         }
+        quieted
     }
 
     /// The question of an update was closed without an answer: the look at

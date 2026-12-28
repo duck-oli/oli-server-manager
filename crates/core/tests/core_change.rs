@@ -2040,6 +2040,7 @@ fn begin_copy(world: &World, from: &str) -> u64 {
         name: "a copy".to_string(),
         pick: CopyPick::default(),
         eula_accepted: true,
+        parent_dir: None,
     };
     let ctx = world.place.ctx.clone();
     ctx.jobs

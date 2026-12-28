@@ -948,6 +948,7 @@ fn request(from: &str, name: &str, pick: CopyPick) -> CopyRequest {
         name: name.to_string(),
         pick,
         eula_accepted: true,
+        parent_dir: None,
     }
 }
 

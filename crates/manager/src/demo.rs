@@ -94,7 +94,6 @@ pub enum Call {
     /// Windows asks for a folder.
     AllowFolder(PathBuf, Use),
     /// The automatic backup that failed as this job is made anew.
-    BackUpAgain(String, u64),
     /// Who has the ports of the server is looked at, before it is started.
     PortsHeld(String),
     /// The server and what was asked to become of its contents.
@@ -2474,6 +2473,10 @@ impl Backend for DemoBackend {
 
     fn restart(&self, id: &str) -> Fut<Result<(), StartError>> {
         self.call(Call::Restart(id.to_string()));
+        // As the core: asked about before the server is stopped.
+        if let Some(refused) = self.refused_for_rights() {
+            return ready(Err(StartError::Other(refused)));
+        }
         self.start_with(id)
     }
 
@@ -2929,7 +2932,8 @@ impl Backend for DemoBackend {
     }
 
     fn check_folder_rights(&self, folder: PathBuf, what: Use) -> Fut<Result<()>> {
-        ready(self.checked_rights(&folder, what))
+        let checked = self.checked_rights(&folder, what);
+        past(self.check_gate(), checked)
     }
 
     fn allow_folder(&self, folder: PathBuf, what: Use, _: Option<isize>) -> Fut<Result<()>> {
@@ -2937,19 +2941,12 @@ impl Backend for DemoBackend {
     }
 
     fn check_backup_folder(&self, _: &str) -> Fut<Result<()>> {
-        ready(self.refused_for_rights().map_or(Ok(()), Err))
+        let checked = self.refused_for_rights().map_or(Ok(()), Err);
+        past(self.check_gate(), checked)
     }
 
-    fn back_up_again(&self, id: &str, job: u64) -> Fut<Result<Auto>> {
-        self.call(Call::BackUpAgain(id.to_string(), job));
-        if let Some(refused) = self.refused_for_rights() {
-            return ready(Err(refused));
-        }
-        self.backed(id, |overview, number| {
-            let info = made_up(number, Cause::OnStop, String::new());
-            overview.auto.backups.insert(0, info.clone());
-            Auto::Made(info)
-        })
+    fn take_backup_cause(&self, job: u64) -> Option<Cause> {
+        self.lock().rights.causes.remove(&job)
     }
 
     fn open(&self, id: &str, place: Place) -> Fut<std::result::Result<(), OpenError>> {
@@ -3705,7 +3702,10 @@ impl Backend for DemoBackend {
             plan.clone(),
             take_along,
         ));
-        if let Some(refused) = self.refused_for_rights() {
+        // As the core: only a folder that is chosen is asked about.
+        if plan.dir.is_some()
+            && let Some(refused) = self.refused_for_rights()
+        {
             return self.held(ready(Err(refused)));
         }
         let mut inner = self.lock();

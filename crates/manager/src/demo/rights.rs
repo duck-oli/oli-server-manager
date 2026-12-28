@@ -2,10 +2,14 @@
 //! Windows answers when it is asked, and how often that was. No prompt of
 //! Windows comes up and no folder is touched.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use mcsm_core::{
     Error, Result,
+    backup::Cause,
     rights::{Need, Never, Use},
 };
 use tokio::sync::watch;
@@ -37,6 +41,10 @@ pub(super) struct DemoRights {
     answer: RightsAnswer,
     prompts: Vec<(PathBuf, Use)>,
     held: Option<watch::Sender<bool>>,
+    /// What the core is asked about a folder from now on waits for this.
+    check_held: Option<watch::Sender<bool>>,
+    /// Why the automatic backup that failed as this job was to be made.
+    pub(super) causes: HashMap<u64, Cause>,
 }
 
 impl DemoBackend {
@@ -64,6 +72,34 @@ impl DemoBackend {
         if let Some(held) = self.lock().rights.held.take() {
             held.send_replace(false);
         }
+    }
+
+    /// What the core is asked about a folder from now on waits until the
+    /// returned gate says `false`, and ends as it would have when it was asked.
+    pub fn hold_folder_checks(&self) -> watch::Sender<bool> {
+        let gate = watch::Sender::new(true);
+        self.lock().rights.check_held = Some(gate.clone());
+        gate
+    }
+
+    /// What is asked from now on is answered at once again.
+    pub fn stop_holding_folder_checks(&self) {
+        self.lock().rights.check_held = None;
+    }
+
+    pub(super) fn check_gate(&self) -> Option<watch::Receiver<bool>> {
+        let inner = self.lock();
+        inner
+            .rights
+            .check_held
+            .as_ref()
+            .map(watch::Sender::subscribe)
+    }
+
+    /// The automatic backup that failed as the job `job` was to be made for
+    /// `cause`.
+    pub fn set_backup_cause(&self, job: u64, cause: Cause) {
+        self.lock().rights.causes.insert(job, cause);
     }
 
     /// The prompts there were, oldest first.
