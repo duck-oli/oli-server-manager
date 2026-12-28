@@ -34,7 +34,7 @@ use crate::files::handles::{
     stamp_for_rename, stamp_of,
 };
 use crate::http::long_path;
-use crate::paths::{is_file_name, is_stored_name};
+use crate::paths::{MAX_FILE_NAME, is_file_name, is_stored_name};
 use crate::store::{SERVER_FILE, persist, read_up_to, stage, write_atomic, write_atomic_if};
 use crate::{Error, Result};
 
@@ -1319,12 +1319,26 @@ fn is_no_file(path: &Path, limit: u64) -> Result<bool> {
     }
 }
 
-/// The place beside `at` with the `nth` name for what someone made of it: `<name>.edited`, `<name>.edited-2` and so on.
+/// The place beside `at` with the `nth` name for what someone made of it:
+/// `<name>.edited`, `<name>.edited-2` and so on. The name is cut short as far
+/// as that takes to be one a file can have: otherwise nothing could be kept
+/// beside a thing with a long name, at any try.
 fn beside(at: &str, nth: u32) -> String {
-    match nth {
-        1 => format!("{at}.edited"),
-        nth => format!("{at}.edited-{nth}"),
-    }
+    let ending = match nth {
+        1 => ".edited".to_string(),
+        nth => format!(".edited-{nth}"),
+    };
+    let (folder, name) = at.rsplit_once('/').unzip();
+    let name = name.unwrap_or(at);
+    let room = MAX_FILE_NAME - ending.len();
+    let mut units = 0;
+    let fits = |letter: &char| {
+        units += letter.len_utf16();
+        units <= room
+    };
+    let base: String = name.chars().take_while(fits).collect();
+    let names: Vec<&str> = folder.into_iter().chain([base.as_str()]).collect();
+    format!("{}{ending}", names.join("/"))
 }
 
 /// A place beside `at` in the folder `root` that nothing has and that `record`
@@ -2169,6 +2183,28 @@ mod tests {
     }
 
     #[test]
+    fn a_name_for_what_is_kept_beside_is_one_a_file_can_have() {
+        assert_eq!(beside("world", 1), "world.edited");
+        assert_eq!(beside("a/b.txt", 3), "a/b.txt.edited-3");
+        let units = |name: &str| last(name).encode_utf16().count();
+        // Cut at the name itself, not at the folders or at its ending, and
+        // never in the middle of a letter that takes two units.
+        let long = format!("worlds/{}", "x".repeat(255));
+        assert_eq!(
+            beside(&long, 1),
+            format!("worlds/{}.edited", "x".repeat(248))
+        );
+        assert_eq!(
+            beside(&long, 12),
+            format!("worlds/{}.edited-12", "x".repeat(245))
+        );
+        let wide = "\u{1f600}".repeat(127);
+        let cut = beside(&wide, 2);
+        assert_eq!(cut, format!("{}.edited-2", "\u{1f600}".repeat(123)));
+        assert!(units(&cut) <= MAX_FILE_NAME && is_stored_name(&cut));
+    }
+
+    #[test]
     fn what_is_made_in_what_came_while_it_waits_to_be_moved_is_kept_beside() {
         let place = Place::new();
         let before = all_in(&place.root);
@@ -2195,6 +2231,30 @@ mod tests {
         let mut expected = [before, kept.to_vec()].concat();
         expected.sort();
         assert_eq!(all_in(&place.root), expected);
+        assert!(!place.is_unfinished() && !place.has_rest());
+    }
+
+    #[test]
+    fn what_is_kept_beside_under_a_long_name_gets_one_that_fits() {
+        let place = Place::new();
+        let swap = place.swap();
+        // With `.edited` it would be longer than a name can be.
+        let long = format!("{}.txt", "\u{ac00}".repeat(245));
+        std::fs::write(place.root.join(&long), "old").unwrap();
+        let begun = swap.new_folder().unwrap();
+        std::fs::write(begun.folder().join(&long), "new").unwrap();
+        ended_before_done(begun, vec![Unit::new(long.as_str(), true, Some(&long))]);
+        std::fs::write(place.root.join(&long), "played").unwrap();
+
+        let told = swap.recover(|| Ok(()), &|_| {}).unwrap();
+        assert_eq!(told, Recovered::TakenBack(Purpose::Restore));
+        let now = place.holds();
+        assert!(now.contains(&pair(&long, "old")), "{now:?}");
+        let kept = now.iter().find(|(name, _)| name.ends_with(".edited"));
+        let (name, text) = kept.unwrap();
+        assert_eq!(text, "played");
+        assert_eq!(name.encode_utf16().count(), 255);
+        assert!(long.starts_with(name.strip_suffix(".edited").unwrap()));
         assert!(!place.is_unfinished() && !place.has_rest());
     }
 

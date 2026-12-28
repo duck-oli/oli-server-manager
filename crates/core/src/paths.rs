@@ -21,7 +21,7 @@ use crate::{APP_ID, Error, Result};
 const MAX_DIR_NAME: usize = 64;
 
 /// The longest name a file can have, in units of UTF-16.
-const MAX_FILE_NAME: usize = 255;
+pub(crate) const MAX_FILE_NAME: usize = 255;
 
 /// Where the default backup folders of the servers beside it are, so it is no
 /// server's: backups cannot be in a server's folder.
