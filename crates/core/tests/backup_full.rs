@@ -244,9 +244,14 @@ fn session_locks_and_our_own_leftovers_stay_out() {
     // Deeper than right in the server folder such a name is the user's own.
     world.write("plugins/.mcsm-import-1a/b.jar", b"theirs");
     world.write("world/.mcsm-half", b"theirs");
+    // And so is a lock anywhere but right beside what makes a folder a world.
+    world.write("plugins/a/session.lock", b"theirs");
+    world.write("world/data/SESSION.LOCK", b"theirs");
+    world.write("session.lock", b"theirs");
+    world.write("old/level.dat_old", b"level");
     let expected = all_in(&world.server.dir);
     world.write("world/session.lock", b"x");
-    world.write("SESSION.LOCK", b"x");
+    world.write("old/SESSION.LOCK", b"x");
     world.write(".mcsm-restore/new/level.dat", b"half");
     world.write(".mcsm-import-1a/b.jar", b"half");
 

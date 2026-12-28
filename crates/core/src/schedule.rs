@@ -57,10 +57,16 @@ pub trait Hands: Send + Sync {
     fn send(&self, id: &str, run: u64, line: &str) -> Result<()>;
     /// Returns once players can join.
     async fn start(&self, id: &str) -> Result<(), StartError>;
+    /// `start` of a server whose run `crashed` has just ended by itself. Too little
+    /// memory that was accepted for that run is accepted again.
+    async fn start_after_crash(&self, id: &str, crashed: u64) -> Result<(), StartError>;
     /// Returns once it is off. If it `starts_again`, `start` follows unless the
     /// user ends the run meanwhile: no backup is made in between, and too little
     /// memory that was accepted is accepted again.
     async fn stop(&self, id: &str, starts_again: bool) -> Result<()>;
+    /// What follows a `stop` that `starts_again` is over, whatever came of it. A
+    /// server that was not started since stays off.
+    fn restart_over(&self, id: &str);
     async fn backup(&self, id: &str, cause: Cause) -> Result<Auto>;
 }
 
@@ -86,6 +92,12 @@ pub enum Told {
     },
     /// The server crashed so often that it is not started again.
     CrashLoop { server_id: String },
+    /// It crashed, and could not be started again.
+    NotRevived {
+        server_id: String,
+        /// Like that of `RunResult::Failed`.
+        kind: String,
+    },
 }
 
 pub struct Schedules {

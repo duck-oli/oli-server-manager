@@ -234,6 +234,31 @@ fn a_schedule_that_failed_is_told_with_its_step(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_server_that_is_not_started_after_a_crash_is_told_with_the_reason(cx: &mut TestAppContext) {
+    let run = launch(cx);
+    let title = "'참나무 마을' 서버를 다시 켜지 못했습니다";
+    let not_revived = |kind: &str| Told::NotRevived {
+        server_id: OAK.to_string(),
+        kind: kind.to_string(),
+    };
+    for (kind, why) in [
+        ("LowMemory", "메모리 부족"),
+        ("PortBusy", "포트 사용 중"),
+        ("NotRunning", "켜는 중 비정상 종료"),
+        ("RestoreUnfinished", "되살리기가 끝나지 않음"),
+    ] {
+        run.tell(cx, not_revived(kind));
+        assert_eq!(run.told(cx), [(title.to_string(), why.to_string())]);
+    }
+    assert!(run.notices().is_empty());
+
+    run.backend.set_schedules_keep_app(true);
+    run.close(cx);
+    run.tell(cx, not_revived("LowMemory"));
+    assert_eq!(run.notices()[1..], [Notification::NotRevived]);
+}
+
+#[gpui_kit::test]
 fn without_a_window_a_schedule_that_failed_is_told_beside_the_icon(cx: &mut TestAppContext) {
     let run = launch(cx);
     run.backend.set_schedules_keep_app(true);

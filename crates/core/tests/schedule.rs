@@ -202,6 +202,10 @@ struct FakeHands {
     /// What does not come to its end for now, by its name in `calls`.
     held: Mutex<HashSet<String>>,
     failing: Mutex<HashSet<String>>,
+    /// What comes of the next start after a crash, if it fails.
+    not_revived: Mutex<Option<StartError>>,
+    /// Each restart that was over, and whether the server was off then.
+    restarts_over: Mutex<Vec<(String, bool)>>,
     panicking: Mutex<HashSet<String>>,
     /// Starts that show the server as starting before they are over, as the
     /// real one does. It stays so if no one waits for them any more.
@@ -239,6 +243,7 @@ impl FakeHands {
                 run,
                 last_run: run.or(now.last_run),
                 killed: false,
+                asked: false,
             };
         });
     }
@@ -300,6 +305,15 @@ impl Hands for FakeHands {
         Ok(())
     }
 
+    async fn start_after_crash(&self, id: &str, crashed: u64) -> Result<(), StartError> {
+        assert_eq!(self.state(id).borrow().last_run, Some(crashed));
+        if let Some(error) = self.not_revived.lock().unwrap().take() {
+            self.call(format!("start {id}"));
+            return Err(error);
+        }
+        self.start(id).await
+    }
+
     async fn stop(&self, id: &str, starts_again: bool) -> Result<()> {
         let call = format!("stop {id}");
         self.call(match starts_again {
@@ -320,6 +334,12 @@ impl Hands for FakeHands {
         }
         self.set(id, RunState::Stopped);
         Ok(())
+    }
+
+    fn restart_over(&self, id: &str) {
+        let now = self.state(id).borrow().state.clone();
+        let mut over = self.restarts_over.lock().unwrap();
+        over.push((id.to_string(), now.is_off()));
     }
 
     async fn backup(&self, id: &str, cause: Cause) -> Result<Auto> {
@@ -371,6 +391,8 @@ impl World {
             calls: Mutex::default(),
             held: Mutex::default(),
             failing: Mutex::default(),
+            not_revived: Mutex::default(),
+            restarts_over: Mutex::default(),
             panicking: Mutex::default(),
             launching: Mutex::default(),
             before_off: Mutex::default(),
@@ -1272,6 +1294,39 @@ async fn a_crash_is_not_answered_against_the_user() {
     assert_eq!(w.told(), []);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_start_after_a_crash_that_fails_is_told_with_its_kind() {
+    let w = World::new().await;
+    w.settings.lock().unwrap().restart_after_crash = true;
+    let (need_mb, free_mb) = (2, 1);
+    let low = Problem::LowMemory { need_mb, free_mb };
+    let crashed_again = Error::NotRunning("a".to_string());
+    let unfinished = Error::RestoreUnfinished("a".to_string());
+    let by_others = Error::AlreadyRunning("a".to_string());
+    for (error, told) in [
+        (StartError::Problems(vec![low]), Some("LowMemory")),
+        (crashed_again.into(), Some("NotRunning")),
+        (unfinished.into(), Some("RestoreUnfinished")),
+        // The user was there and wanted something else.
+        (Error::Cancelled.into(), None),
+        (by_others.into(), None),
+    ] {
+        w.pass(11 * 60).await;
+        w.hands.turn_on("a");
+        settle().await;
+        *w.hands.not_revived.lock().unwrap() = Some(error);
+        w.hands.crash("a");
+        settle().await;
+        w.pass(10).await;
+        assert_eq!(w.calls(), ["start a"]);
+        let told = told.map(|kind| Told::NotRevived {
+            server_id: "a".to_string(),
+            kind: kind.to_string(),
+        });
+        assert_eq!(w.told(), Vec::from_iter(told));
+    }
+}
+
 /// Starts the server at six, also if it is off.
 fn start_at_six() -> Schedule {
     Schedule {
@@ -1309,6 +1364,53 @@ async fn restarts_of_many_servers_go_one_after_the_other() {
     }
     assert_eq!(w.calls(), [""; 0]);
     assert_eq!(w.running(), []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn it_is_said_when_a_restart_is_over_whatever_came_of_it() {
+    let over = |w: &World| std::mem::take(&mut *w.hands.restarts_over.lock().unwrap());
+    let a = |off| vec![("a".to_string(), off)];
+    let restarting = async || {
+        let w = World::new().await;
+        w.hands.turn_on("a");
+        w.put("a", restart_at_six());
+        w
+    };
+    let w = restarting().await;
+    w.go_to(6, 0, 0).await;
+    assert_eq!(over(&w), a(false), "it is on again");
+
+    // The start fails.
+    let w = restarting().await;
+    let failing = &w.hands.failing;
+    failing.lock().unwrap().insert("start a".to_string());
+    w.go_to(6, 0, 0).await;
+    assert_eq!(over(&w), a(true));
+
+    // The schedule is deleted while the server stops, which goes on.
+    let w = restarting().await;
+    w.hold("stop a");
+    w.go_to(6, 0, 0).await;
+    assert_eq!(over(&w), []);
+    w.delete("a", "r");
+    settle().await;
+    assert_eq!(over(&w), a(false));
+
+    // The same, right after the server has stopped.
+    let w = restarting().await;
+    let schedules = w.schedules.clone();
+    let end: Hook = Box::new(move || schedules.stop("a", "r"));
+    *w.hands.before_off.lock().unwrap() = Some(end);
+    w.go_to(6, 0, 0).await;
+    assert_eq!(w.calls(), ["stop a to restart"]);
+    assert_eq!(over(&w).len(), 1);
+
+    // One that stops the server for good is none.
+    let w = World::new().await;
+    w.hands.turn_on("a");
+    w.put("a", at_six("s", vec![power(Power::Stop)]));
+    w.go_to(6, 0, 0).await;
+    assert_eq!(over(&w), []);
 }
 
 #[tokio::test(start_paused = true)]

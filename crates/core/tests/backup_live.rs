@@ -415,17 +415,39 @@ async fn older_versions_are_told_and_answer_in_their_way() {
 
 #[tokio::test]
 async fn a_player_who_says_it_does_not_end_the_wait() {
+    for form in ["", " --system-chat"] {
+        let world = World::new();
+        let dir = world.add("a", &format!("--world --saves-when saved{form}"));
+        world.run("a").await;
+        let backup = world.begin("a", EVERY);
+        file(&dir.join("asked")).await;
+        tokio::time::sleep(WHILE).await;
+        assert_eq!(world.jobs()[0].stage, Stage::Saving);
+        assert_eq!(saves(&dir), IN_ORDER[..2]);
+        fs::write(dir.join("saved"), "").unwrap();
+        assert!(matches!(backup.await.unwrap(), Ok(Auto::Made(_))));
+        assert_eq!(told(&dir, 3).await, IN_ORDER);
+    }
+}
+
+/// As 26.4.1 says it.
+#[tokio::test]
+async fn an_answer_with_the_prefix_of_today_is_understood() {
     let world = World::new();
-    let dir = world.add("a", "--world --saves-when saved");
+    let dir = world.add("a", "--world --system-chat");
     world.run("a").await;
-    let backup = world.begin("a", EVERY);
-    file(&dir.join("asked")).await;
-    tokio::time::sleep(WHILE).await;
-    assert_eq!(world.jobs()[0].stage, Stage::Saving);
-    assert_eq!(saves(&dir), IN_ORDER[..2]);
-    fs::write(dir.join("saved"), "").unwrap();
-    assert!(matches!(backup.await.unwrap(), Ok(Auto::Made(_))));
+    let made = world.make("a", EVERY).await;
     assert_eq!(told(&dir, 3).await, IN_ORDER);
+    world.assert_whole("a", &made.id);
+    world.assert_no_mark();
+    world.backups.manual("a", "").await.unwrap();
+
+    // One that ends, which it says in the same way.
+    let dir = world.add("b", "--world --system-chat --exit-on-save");
+    world.run("b").await;
+    let made = world.make("b", EVERY).await;
+    let last = fs::read_to_string(dir.join("world/level.dat")).unwrap();
+    assert_eq!(world.halves("b", &made.id), [last.clone(), last]);
 }
 
 #[tokio::test]
@@ -906,6 +928,27 @@ async fn a_server_without_a_world_has_nothing_to_back_up() {
     assert!(matches!(failed, Err(Error::NoWorld)), "{failed:?}");
     // The whole of it can be kept all the same.
     world.backups.manual("a", "").await.unwrap();
+}
+
+#[tokio::test]
+async fn one_that_may_be_half_written_pushes_no_other_out() {
+    let world = World::with(|options| options.gigabyte = 1000);
+    let dir = world.add_off("a");
+    let change = |seed| fs::write(dir.join("world/region"), noise(seed, 20_000)).unwrap();
+    world.change_plan("a", |plan| plan.limit_gb = Some(55));
+    for seed in [1, 2] {
+        change(seed);
+        world.make("a", EVERY).await;
+    }
+    assert_eq!(world.listing("a").await.backups.len(), 2);
+    change(3);
+    let made = world.backups.auto_keeping("a", Cause::OnStop).await;
+    assert!(matches!(made, Ok(Auto::Made(_))), "{made:?}");
+    assert_eq!(world.listing("a").await.backups.len(), 3);
+    // The next one tidies as ever.
+    change(4);
+    world.make("a", EVERY).await;
+    assert_eq!(world.listing("a").await.backups.len(), 2);
 }
 
 #[tokio::test]

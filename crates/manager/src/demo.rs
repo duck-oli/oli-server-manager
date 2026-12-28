@@ -362,6 +362,7 @@ fn set_state_in(inner: &Mutex<Inner>, id: &str, state: RunState) {
         run: server.run,
         last_run: (server.runs != 0).then_some(server.runs),
         killed: false,
+        asked: false,
     });
 }
 

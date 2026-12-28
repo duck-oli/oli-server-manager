@@ -1,7 +1,7 @@
 //! Which folders of a server are worlds, and what is in them.
 
-use std::fs::FileType;
-use std::io::ErrorKind;
+use std::fs::{DirEntry, FileType};
+use std::io::{self, ErrorKind};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -13,6 +13,9 @@ use crate::{Error, Result};
 /// The game holds a lock on this file in a world, so it can be neither read nor
 /// put back. It says nothing about the world.
 pub(super) const LOCK_FILE: &str = "session.lock";
+/// The files of which the game keeps one in each world: a lock right beside one
+/// is the game's.
+pub(super) const LEVEL_FILES: [&str; 2] = ["level.dat", "level.dat_old"];
 /// Begins the names of what the app itself puts together in a server folder.
 const OWN_PREFIX: &str = ".mcsm-";
 
@@ -152,9 +155,11 @@ pub(super) struct Walked {
 
 /// Looks through `folders` of the resolved server folder `root`, of which the empty
 /// one is the folder itself. Links in them are left out and named, and so are not
-/// `session.lock` and what the app itself is putting together right in the server
-/// folder: deeper, such a name is the user's. A name that Windows would not make
-/// again is [`Error::BadName`]: the whole backup could not be put back for it.
+/// the `session.lock` of the game, which is right beside a `level.dat` or
+/// `level.dat_old`, and what the app itself is putting together right in the
+/// server folder: anywhere else such a name is the user's, a file like any other.
+/// A name that Windows would not make again is [`Error::BadName`]: the whole
+/// backup could not be put back for it.
 pub(super) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
     let mut walked = Walked::default();
     for folder in folders {
@@ -180,12 +185,18 @@ pub(super) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
             }
             Err(error) => return Err(unreadable(error)),
         };
+        let entries: Vec<DirEntry> = entries.collect::<io::Result<_>>().map_err(unreadable)?;
+        let is_level = |name: &str| {
+            entries
+                .iter()
+                .any(|entry| entry.file_name().eq_ignore_ascii_case(name))
+        };
+        let is_world = LEVEL_FILES.into_iter().any(is_level);
         for entry in entries {
-            let entry = entry.map_err(unreadable)?;
             let kind = entry.file_type().map_err(unreadable)?;
             let name = entry.file_name();
             let shown = name.to_string_lossy();
-            let is_lock = name.eq_ignore_ascii_case(LOCK_FILE);
+            let is_lock = is_world && name.eq_ignore_ascii_case(LOCK_FILE);
             let is_own = at.is_empty() && shown.starts_with(OWN_PREFIX);
             if is_own || (is_lock && !kind.is_dir()) {
                 continue;

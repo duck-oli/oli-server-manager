@@ -17,13 +17,13 @@ use tokio_util::sync::CancellationToken;
 
 use super::auto::{locked, name_of};
 use super::full::{self, FullMade, in_background, part_in};
-use super::keep::{Weighed, over_limit, over_total, too_old};
+use super::keep::{Weighed, made, over_limit, over_total, too_old};
 use super::live::{Follow, Marks, POLL};
 use super::pieces::{self, PieceFile, UNFINISHED, unwritten};
 use super::place::{self, BadPlace, Home, RECORD};
 use super::restore::{self, Asked, What};
 use super::world::{self, Worlds, path_of, resolved, walk};
-use super::{Auto, BackupInfo, Cause, EntryKind, Listing, Progress};
+use super::{Auto, Cause, EntryKind, Listing, Progress};
 use crate::config::{level_name, load};
 use crate::files::{RelPath, runs_elsewhere};
 use crate::install::pings;
@@ -145,8 +145,10 @@ pub enum Step {
     /// Something in the folder of a server is about to make room for what a backup
     /// has in its place.
     Swapping,
-    /// The backups of one server that are over the limit of all servers are about
-    /// to be deleted.
+    /// It was looked at for the last time where it is, and is moved now: aside,
+    /// or back to where it was.
+    Moving,
+    /// A backup that is over the limit of all servers is about to be deleted.
     Deleting,
 }
 
@@ -250,22 +252,32 @@ impl Backups {
     /// After one that was made, what the backups of all servers take over their
     /// limit goes too, if there is one.
     pub async fn auto(self: &Arc<Self>, id: &str, cause: Cause) -> Result<Auto> {
-        let server = id.to_string();
         // Otherwise the one that is put back could be among those that go.
-        let tidies_all = cause != Cause::BeforeRestore;
+        let tidies = cause != Cause::BeforeRestore;
+        self.auto_with(id, cause, tidies).await
+    }
+
+    async fn auto_with(self: &Arc<Self>, id: &str, cause: Cause, tidies: bool) -> Result<Auto> {
+        let server = id.to_string();
         let made = self
             .run(id, Work::Auto, move |this, job| {
-                let made = this.auto_now(job, &server, cause)?;
+                let made = this.auto_now(job, &server, cause, tidies)?;
                 if made == Auto::Nobody {
                     job.forget();
                 }
                 Ok(made)
             })
             .await?;
-        if tidies_all && matches!(made, Auto::Made(_)) {
+        if tidies && matches!(made, Auto::Made(_)) {
             self.tidy_all().await;
         }
         Ok(made)
+    }
+
+    /// `auto`, after which none of the others is deleted: for a world that may be half
+    /// written.
+    pub async fn auto_keeping(self: &Arc<Self>, id: &str, cause: Cause) -> Result<Auto> {
+        self.auto_with(id, cause, false).await
     }
 
     /// Makes a whole backup.
@@ -396,12 +408,13 @@ impl Backups {
             let home = this.open(&id, &dir)?;
             let now = SystemTime::now();
             let (mut all, can_be_limited) = weighed(&home)?;
-            let Some(newest) = all.iter().max_by_key(|backup| backup.at) else {
+            let Some(newest) = all.iter().max_by_key(|backup| made(backup)) else {
                 return Ok(0);
             };
             all.push(Weighed {
                 id: String::new(),
                 at: now,
+                number: Some(newest.number.map_or(1, |number| number.saturating_add(1))),
                 kept: false,
                 pieces: newest.pieces.clone(),
             });
@@ -531,8 +544,8 @@ impl Backups {
     }
 
     /// Makes an automatic backup now. The caller has the turn of the server and that
-    /// of copying.
-    pub(super) fn auto_now(&self, job: &Job, id: &str, cause: Cause) -> Result<Auto> {
+    /// of copying. What is too old or too much goes then, if it `tidies`.
+    pub(super) fn auto_now(&self, job: &Job, id: &str, cause: Cause, tidies: bool) -> Result<Auto> {
         let home = self.home(id)?;
         if matches!(cause, Cause::Every { .. }) && self.is_nobody_new(id, &home)? {
             return Ok(Auto::Nobody);
@@ -563,8 +576,7 @@ impl Backups {
             },
         )?;
         self.supervisor.mark_backup(id, false);
-        // Otherwise the one that is put back could be among those that go.
-        if cause != Cause::BeforeRestore {
+        if tidies {
             job.stage(Stage::Tidying);
             if let Err(error) = self.tidy(id, &home) {
                 tracing::warn!(server = %id, kind = kind(&error), "cannot tidy the backups");
@@ -1099,8 +1111,8 @@ impl Backups {
     ///
     /// One server is looked at after the other, each under its turn, so that never
     /// two turns are held. `limit` gives the limit as it is now, in bytes, and is
-    /// asked again before the backups of each server go: once there is none,
-    /// nothing more does.
+    /// asked again before each backup that goes: once there is none, nothing more
+    /// does, and once it is another, nothing more of what was over the one before.
     fn over_total_limit(&self, limit: &dyn Fn() -> Option<u64>, deletes: bool) -> usize {
         let Some(first) = limit() else {
             return 0;
@@ -1125,9 +1137,8 @@ impl Backups {
         }
         let mut gone = 0;
         for server in servers {
-            (self.options.on_step)(Step::Deleting);
             // The user may have taken it away or raised it meanwhile.
-            let Some(limit) = limit() else {
+            let Some(planned) = limit() else {
                 break;
             };
             // Looked at again, now that nothing else changes it: what was seen
@@ -1137,9 +1148,14 @@ impl Backups {
                 all.push((server.clone(), autos));
                 others.insert(server.clone(), other);
                 let mut deleted = Vec::new();
-                for (of, backup) in over_total(&all, others.values().sum(), limit) {
+                for (of, backup) in over_total(&all, others.values().sum(), planned) {
                     if &of != server {
                         continue;
+                    }
+                    (self.options.on_step)(Step::Deleting);
+                    // And also since the one before went.
+                    if limit() != Some(planned) {
+                        break;
                     }
                     // One that cannot be deleted does not keep the others.
                     match home.delete_auto(&backup) {
@@ -1178,13 +1194,15 @@ impl Backups {
     /// all under its turn. Those of a server that has one from later than now all
     /// count as kept. `None` of a server that is neither counted nor touched:
     /// its turn cannot be had at once, it has no backups, its folder is away, not
-    /// all of its lists can be read, or a backup is put back into its folder and
-    /// what was there may be only in these.
+    /// all of its lists can be read, or a backup is put back into its folder,
+    /// wherever that is now, and what was there may be only in these.
     fn counted<T>(&self, id: &str, then: impl FnOnce(&Home, Vec<Weighed>, u64) -> T) -> Option<T> {
         let desk = self.desk(id);
         let _turn = desk.turn.try_lock().ok()?;
         let server = self.ctx.store.dir(id)?;
-        if restore::is_unfinished(&self.ctx.paths.state, id, &server) {
+        // Also while its folder is away, of which nothing is asked.
+        let state = &self.ctx.paths.state;
+        if restore::is_open(state, id) || restore::is_unfinished(state, id, &server) {
             return None;
         }
         let dir = self.ctx.plans.get(id).ok()?.backup.dir?;
@@ -1257,14 +1275,7 @@ fn weighed(home: &Home) -> Result<(Vec<Weighed>, bool)> {
     if let Some(all) = home.weigh()? {
         return Ok((all, true));
     }
-    let backups = home.auto_listing()?.backups.into_iter();
-    let all = backups.map(|BackupInfo { id, at, kept, .. }| Weighed {
-        id,
-        at,
-        kept,
-        pieces: Vec::new(),
-    });
-    Ok((all.collect(), false))
+    Ok((home.weigh_readable()?, false))
 }
 
 /// What the backups take beside the pieces of the automatic ones.

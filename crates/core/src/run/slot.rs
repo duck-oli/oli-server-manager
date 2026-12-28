@@ -172,6 +172,8 @@ pub(super) struct Slot {
     /// Woken when the phase or the state changes.
     changed: Condvar,
     state: watch::Sender<RunSnapshot>,
+    /// The latest run, if it was started in spite of too little memory.
+    low_memory_run: Mutex<Option<u64>>,
     pub(super) console: Console,
     pub(super) meter: Meter,
 }
@@ -187,6 +189,7 @@ impl Slot {
                 state,
                 ..RunSnapshot::STOPPED
             }),
+            low_memory_run: Mutex::default(),
             console: Console::new(),
             meter: Meter::new(),
         }
@@ -221,6 +224,11 @@ impl Slot {
     /// Whether it was started in spite of too little memory.
     pub(super) fn ignores_low_memory(&self) -> bool {
         matches!(&*self.lock(), Phase::Live(live) if live.ignore_low_memory)
+    }
+
+    /// The same of the latest run, also after it has ended, if that is `run`.
+    pub(super) fn ignored_low_memory(&self, run: u64) -> bool {
+        *lock(&self.low_memory_run) == Some(run)
     }
 
     /// Tells the server to stop, or gives up starting it, and waits until it has
@@ -390,17 +398,19 @@ impl Slot {
 
     /// The lock on the phase has to be held.
     fn set(&self, state: RunState, run: Option<u64>) {
-        self.publish(state, run, false);
+        self.publish(state, run, false, false);
     }
 
-    /// `killed`: the run that has ended was ended by force.
-    fn publish(&self, state: RunState, run: Option<u64>, killed: bool) {
+    /// `killed`: the run that has ended was ended by force. `asked`: it had been told
+    /// to stop.
+    fn publish(&self, state: RunState, run: Option<u64>, killed: bool, asked: bool) {
         self.state.send_modify(|snapshot| {
             *snapshot = RunSnapshot {
                 state,
                 run,
                 last_run: run.or(snapshot.last_run),
                 killed,
+                asked,
             };
         });
         self.changed.notify_all();
@@ -614,6 +624,7 @@ impl Slot {
             RunState::Running { .. } => code == Some(0) && report.is_none(),
             _ => false,
         };
+        let asked = matches!(self.state.borrow().state, RunState::Stopping { .. });
         tracing::info!(server = %self.id, code, killed = live.killed, "server ended");
         let (ended, killed) = (live.ended.clone(), live.killed);
         // First of all, so that whoever sees the new state can start it again.
@@ -627,7 +638,7 @@ impl Slot {
         } else {
             RunState::Crashed { code, report }
         };
-        self.publish(state, None, killed);
+        self.publish(state, None, killed, asked);
         drop(phase);
         ended.cancel();
     }
@@ -778,6 +789,7 @@ impl Preparation {
         let owner = process.clone();
         // Before anything it prints is read.
         let run = slot.meter.begin(&process, dir, settings, net);
+        *lock(&slot.low_memory_run) = ignore_low_memory.then_some(run);
         // The threads are there and wait, so none of these can be refused.
         let _ = writer.send((keyboard, process.clone()));
         let _ = out.send((screen, process.clone()));

@@ -1,5 +1,9 @@
 //! What the lines a server prints say.
 
+/// What 26.4.1 says before all that is not the chat of someone: who joins and
+/// leaves, and what comes of a command. Chat, `/say` and `/me` come without it.
+const TO_ALL: &str = "System chat: ";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
     Info,
@@ -30,8 +34,8 @@ pub fn level_of(line: &str) -> Level {
     parse(line).map_or(Level::Info, |(level, _)| level)
 }
 
-/// What a line of the log says after its time, thread and level, or the whole of
-/// a line without them.
+/// What a line of the log says after its time, thread and level, and the prefix of
+/// today's servers, or the whole of a line without them.
 pub fn message_of(line: &str) -> &str {
     parse(line).map_or(line, |(_, message)| message)
 }
@@ -90,6 +94,9 @@ fn is_ready(message: &str) -> bool {
 /// The tags are `[time] [thread/LEVEL]:` or `[time LEVEL]:`. Forge adds the
 /// logger as a third one, Fabric as `(logger)` and without the colon. Before 1.7 a
 /// line begins with `date time [LEVEL]`, CraftBukkit's without the date.
+///
+/// [`TO_ALL`] is taken off with the tags, once and only right after them: what
+/// someone wrote has their name or a bracket before it.
 pub(super) fn parse(line: &str) -> Option<(Level, &str)> {
     if let Some(rest) = after_time(line) {
         // One tag only: what follows may be what a player wrote.
@@ -116,7 +123,12 @@ pub(super) fn parse(line: &str) -> Option<(Level, &str)> {
     {
         rest = after;
     }
-    Some((level, rest.strip_prefix(':').unwrap_or(rest).trim_start()))
+    let message = rest.strip_prefix(':').unwrap_or(rest).trim_start();
+    let message = match level {
+        Level::Info => message.strip_prefix(TO_ALL).unwrap_or(message),
+        _ => message,
+    };
+    Some((level, message))
 }
 
 /// What follows `2013-09-20 21:51:03 ` or `21:51:03 ` at the start of a line.
@@ -282,6 +294,79 @@ mod tests {
             "a joined the game",
         ] {
             assert_eq!(event_of(line), None, "{line}");
+        }
+    }
+
+    /// The tags of today's servers, before which 26.4.1 says `System chat: `.
+    const TAGS: [&str; 4] = [
+        "[12:00:01] [Server thread/INFO]: ",
+        "[12:00:01 INFO]: ",
+        "[12:00:01] [Server thread/INFO] [minecraft/MinecraftServer]: ",
+        "[12:00:01] [Server thread/INFO] (Minecraft) ",
+    ];
+
+    #[test]
+    fn what_the_server_says_to_all_reads_the_same_in_both_forms() {
+        for tags in TAGS {
+            for form in ["", "System chat: "] {
+                let line = |message: &str| format!("{tags}{form}{message}");
+                let saved = line("Saved the game");
+                assert_eq!(message_of(&saved), "Saved the game", "{saved}");
+                let joined = line("Mindeulle joined the game");
+                let name = "Mindeulle".to_string();
+                assert_eq!(event_of(&joined), Some(LogEvent::Joined(name)), "{joined}");
+                let renamed = line("Neu (formerly known as Alt) joined the game");
+                let name = "Neu".to_string();
+                assert_eq!(
+                    event_of(&renamed),
+                    Some(LogEvent::Joined(name)),
+                    "{renamed}"
+                );
+                let left = line("Mindeulle left the game");
+                let name = "Mindeulle".to_string();
+                assert_eq!(event_of(&left), Some(LogEvent::Left(name)), "{left}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_players_write_gains_nothing_by_the_prefix() {
+        for what in ["Saved the game", "Stopping the server", "b joined the game"] {
+            for form in ["", "System chat: "] {
+                for said in [
+                    format!("<a> {what}"),
+                    format!("<a> System chat: {what}"),
+                    format!("[Not Secure] <a> {what}"),
+                    // By /say, /me, an answer to an admin, and to a team.
+                    format!("[a] {what}"),
+                    format!("* a {what}"),
+                    format!("[a: {what}]"),
+                    format!("-> [t] <a> {what}"),
+                    // By a name, a sign or a plugin.
+                    format!("a was slain by {what}"),
+                    format!("a: {what}"),
+                    format!("a System chat: {what}"),
+                    // Only one is taken off, as it is written.
+                    format!("System chat: System chat: {what}"),
+                    format!("system chat: {what}"),
+                    format!("System chat:{what}"),
+                    format!("System chat:  {what}"),
+                ] {
+                    let line = format!("{}{form}{said}", TAGS[0]);
+                    assert_ne!(message_of(&line), what, "{line}");
+                    assert_eq!(event_of(&line), None, "{line}");
+                }
+            }
+            for line in [
+                // Without the tags, and as no server says it.
+                format!("System chat: {what}"),
+                format!("[a] System chat: {what}"),
+                format!("[12:00:01] [Server thread/WARN]: System chat: {what}"),
+                format!("2013-09-20 21:51:03 [INFO] System chat: {what}"),
+            ] {
+                assert_ne!(message_of(&line), what, "{line}");
+                assert_eq!(event_of(&line), None, "{line}");
+            }
         }
     }
 

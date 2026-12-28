@@ -6,7 +6,7 @@
 //! their time. Such a call gives a [`Fut`] whose work runs on tokio.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     io::Read as _,
     path::{Path, PathBuf},
@@ -74,6 +74,8 @@ const OUTLOOK_INTERVAL: Duration = Duration::from_secs(1);
 /// Names the servers that stopped and are still to be backed up for that, one a
 /// line.
 const NOTE_FILE: &str = "backup-on-start.txt";
+/// Follows the name of one that did not end in order, or of which that is not known.
+const UNCLEAN: &str = "\tunclean";
 
 /// The fields of a server's `server.json` that the settings page changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -718,10 +720,12 @@ impl CoreBackend {
             ready: watch::Sender::new(false),
             recovered: Mutex::default(),
             restarted: Mutex::default(),
+            restored: Mutex::default(),
             seen_to: Mutex::default(),
             session: Mutex::new(false),
             turns: Mutex::default(),
             noting: Mutex::default(),
+            unmet: Mutex::default(),
             in_hand: watch::Sender::new(0),
             #[cfg(test)]
             stand_ins: Mutex::default(),
@@ -872,14 +876,18 @@ impl CoreBackend {
         Ok(CoreBackend::new(ctx_of(paths)?, runtime))
     }
 
+    /// Runs `work` on the folder of a server. What `writes` is not run on one
+    /// that a backup is being put back into, or was when the app ended.
     fn config<T: Send + 'static>(
         &self,
         id: &str,
+        writes: bool,
         work: impl FnOnce(&Path) -> Result<T> + Send + 'static,
     ) -> Fut<Result<T>> {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
-        result(&self.runtime, move || {
-            store.with_server(&id, |server| work(&server.dir))
+        result(&self.runtime, move || match writes {
+            true => store.with_server_to_write(&id, |server| work(&server.dir)),
+            false => store.with_server(&id, |server| work(&server.dir)),
         })
     }
 }
@@ -1015,7 +1023,8 @@ impl Backend for CoreBackend {
         let (supervisor, joined) = (self.supervisor.clone(), self.joined.clone());
         let task = self.runtime.spawn(async move {
             let began = std::time::Instant::now();
-            let running = supervisor.running();
+            let mut running = supervisor.running();
+            running.extend(joined.between_runs());
             // On the disk before any of them is told to stop: Windows may end
             // the app the moment they have, and whoever sees one end from now
             // on passes over its backup.
@@ -1195,7 +1204,7 @@ impl Backend for CoreBackend {
 
     fn read_config(&self, id: &str, file: &ConfigFile) -> Fut<Result<Document>> {
         let file = file.clone();
-        self.config(id, move |dir| config::read(dir, &file))
+        self.config(id, false, move |dir| config::read(dir, &file))
     }
 
     fn save_config(
@@ -1205,7 +1214,7 @@ impl Backend for CoreBackend {
         changes: Vec<Change>,
     ) -> Fut<Result<Document>> {
         let file = file.clone();
-        self.config(id, move |dir| config::save(dir, &file, &changes))
+        self.config(id, true, move |dir| config::save(dir, &file, &changes))
     }
 
     fn save_config_raw(
@@ -1216,7 +1225,7 @@ impl Backend for CoreBackend {
         edited: String,
     ) -> Fut<Result<Document>> {
         let file = file.clone();
-        self.config(id, move |dir| {
+        self.config(id, true, move |dir| {
             config::save_raw(dir, &file, &original, &edited)
         })
     }
@@ -1538,8 +1547,8 @@ impl Backend for CoreBackend {
     }
 
     fn back_up_auto(&self, id: &str, cause: Cause) -> Fut<Result<Auto>> {
-        let id = id.to_string();
-        self.with_backups(move |backups| async move { backups.auto(&id, cause).await })
+        let (id, joined) = (id.to_string(), self.joined.clone());
+        self.with_backups(move |_| async move { joined.auto(&id, cause).await })
     }
 
     fn cancel_backup(&self, job: u64) {
@@ -1575,8 +1584,12 @@ impl Backend for CoreBackend {
         may_stop: bool,
     ) -> Fut<Result<()>> {
         let (id, backup) = (id.to_string(), backup.to_string());
+        let joined = self.joined.clone();
+        joined.restore_begins(&id);
         self.with_backups(move |backups| async move {
-            backups.restore(&id, tab, &backup, what, may_stop).await
+            let restored = backups.restore(&id, tab, &backup, what, may_stop).await;
+            joined.restore_ended(&id);
+            restored
         })
     }
 
@@ -1747,14 +1760,34 @@ impl Again {
     }
 }
 
+/// A server that stopped and is still to be backed up for that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Owed {
+    id: String,
+    /// It ended in order. Otherwise its world may be half written, and no other
+    /// backup is deleted for this one.
+    clean: bool,
+}
+
 /// The servers a note names, none if there is no note.
-fn read_note(file: &Path) -> Vec<String> {
+fn read_owed(file: &Path) -> Vec<Owed> {
     let noted = std::fs::read_to_string(file).unwrap_or_default();
     let lines = noted.lines().map(str::trim);
     lines
-        .filter(|id| !id.is_empty())
-        .map(String::from)
+        .filter(|line| !line.is_empty())
+        .map(|line| Owed {
+            id: line.strip_suffix(UNCLEAN).unwrap_or(line).to_string(),
+            clean: !line.ends_with(UNCLEAN),
+        })
         .collect()
+}
+
+fn note_of(owed: &[Owed]) -> String {
+    let line = |one: &Owed| match one.clean {
+        true => one.id.clone(),
+        false => format!("{}{UNCLEAN}", one.id),
+    };
+    owed.iter().map(line).collect::<Vec<_>>().join("\n")
 }
 
 /// A run that was ended to start its server again.
@@ -1762,6 +1795,20 @@ struct Restarted {
     run: u64,
     /// Too little memory was accepted for it.
     ignore_low_memory: bool,
+    /// The start is still to come.
+    starts_again: bool,
+    /// It has ended and is to be backed up if that start does not come: whether it
+    /// ended in order.
+    owed: Option<bool>,
+}
+
+/// A restart that goes on. Dropping it ends it, whatever came of it.
+struct Restarting<'a>(&'a Joined, &'a str);
+
+impl Drop for Restarting<'_> {
+    fn drop(&mut self) {
+        self.0.stays_off(self.1);
+    }
 }
 
 /// The servers together with their backups: what the user and the schedules
@@ -1783,6 +1830,9 @@ struct Joined {
     recovered: Mutex<Vec<(String, Result<()>)>>,
     /// The latest run of each server that was ended to start it again.
     restarted: Mutex<HashMap<String, Restarted>>,
+    /// The latest run of each server when a backup was asked to be put back into
+    /// it: that server is not started for the end of that run.
+    restored: Mutex<HashMap<String, u64>>,
     /// The servers that were started here, each with the last of its runs whose
     /// end was seen to: it is backed up by then, if it was to be. Whoever sees to
     /// them has the only sender, so that no one waits for one that has ended.
@@ -1796,6 +1846,9 @@ struct Joined {
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Held by whoever reads and writes the note of the servers to back up.
     noting: Mutex<()>,
+    /// Those the note names whose backup failed since the app was started: the next
+    /// start tries again, or any automatic backup that succeeds makes up for it.
+    unmet: Mutex<HashSet<String>>,
     /// How much is done with the backups or was asked for and has not begun.
     in_hand: watch::Sender<usize>,
     /// What a test says of the state of a server, in place of what runs it.
@@ -1916,6 +1969,17 @@ impl Joined {
     /// that has just stopped is owed its backup from that moment, before it is
     /// on any list, and is waited for too.
     async fn start_when_free(&self, id: &str, ignore_low_memory: bool) -> Result<(), StartError> {
+        self.start_for(id, ignore_low_memory, None).await
+    }
+
+    /// `start_when_free`, which is given up if it is for the end of the run
+    /// `crashed` and a restore of the server began since.
+    async fn start_for(
+        &self,
+        id: &str,
+        ignore_low_memory: bool,
+        crashed: Option<u64>,
+    ) -> Result<(), StartError> {
         self.until_ready().await;
         // One start of a server at a time: no other run begins between the
         // look at the one before and the start.
@@ -1932,6 +1996,9 @@ impl Joined {
                 continue;
             }
             self.takes_starts()?;
+            if crashed.is_some() && locked(&self.restored).get(id).copied() == crashed {
+                return Err(Error::Cancelled.into());
+            }
             match self.supervisor.start(id, ignore_low_memory).await {
                 // A backup took the folder in between.
                 Err(StartError::Other(Error::Changing(_)))
@@ -1947,6 +2014,7 @@ impl Joined {
         self.until_ready().await;
         self.takes_starts()?;
         let ignore_low_memory = self.ends_to_start_again(id);
+        let _restarting = Restarting(self, id);
         self.supervisor.stop(id).await?;
         self.start_when_free(id, ignore_low_memory).await
     }
@@ -1965,9 +2033,59 @@ impl Joined {
             let ended = Restarted {
                 run,
                 ignore_low_memory,
+                starts_again: true,
+                owed: None,
             };
             locked(&self.restarted).insert(id.to_string(), ended);
         }
+    }
+
+    /// A backup was asked to be put back into a server.
+    fn restore_begins(&self, id: &str) {
+        if let Some(run) = self.state_of(id).borrow().last_run {
+            locked(&self.restored).insert(id.to_string(), run);
+        }
+    }
+
+    /// That is over. If the server is still on, nothing came of it.
+    fn restore_ended(&self, id: &str) {
+        if self.state_of(id).borrow().run.is_some() {
+            locked(&self.restored).remove(id);
+        }
+    }
+
+    /// The restart of a server is over. If it was not started since, it is owed the
+    /// backup at its stop.
+    fn stays_off(&self, id: &str) {
+        let last = self.state_of(id).borrow().last_run;
+        let owed = {
+            let mut restarted = locked(&self.restarted);
+            let ended = restarted.get_mut(id).filter(|one| Some(one.run) == last);
+            let Some(ended) = ended else {
+                return;
+            };
+            // If it has not ended yet, whoever sees to its end does the rest.
+            ended.starts_again = false;
+            ended.owed.take()
+        };
+        if let (Some(clean), Some(joined)) = (owed, self.me.upgrade()) {
+            let (in_hand, id) = (InHand::of(self), id.to_string());
+            self.runtime.spawn(async move {
+                joined.back_up_for_stop(&id, clean).await;
+                drop(in_hand);
+            });
+        }
+    }
+
+    /// The servers that are off between the stop and the start of a restart, and
+    /// are owed a backup if that does not come.
+    fn between_runs(&self) -> Vec<String> {
+        let restarted = locked(&self.restarted);
+        let owed = restarted.iter().filter(|(_, one)| one.owed.is_some());
+        let owed: Vec<(String, u64)> = owed.map(|(id, one)| (id.clone(), one.run)).collect();
+        drop(restarted);
+        let is_last = |(id, run): &(String, u64)| self.state_of(id).borrow().last_run == Some(*run);
+        owed.into_iter().filter(is_last).map(|(id, _)| id).collect()
     }
 
     /// Whether too little memory was accepted for the last run of a server, which
@@ -1977,6 +2095,33 @@ impl Joined {
         locked(&self.restarted)
             .get(id)
             .is_some_and(|ended| Some(ended.run) == last && ended.ignore_low_memory)
+    }
+
+    /// Starts a server for whoever is not there to see it. Returns once players can
+    /// join, or it is over. `crashed`: as for `start_for`.
+    async fn start_unseen(
+        &self,
+        id: &str,
+        ignore_low_memory: bool,
+        crashed: Option<u64>,
+    ) -> Result<(), StartError> {
+        let stops = self.hears_stops(id);
+        let before = self.state_of(id).borrow().last_run;
+        let start = self.start_for(id, ignore_low_memory, crashed);
+        unless_stopped(stops, start, self.supervisor.stop(id)).await?;
+        // Until players can join, or it is over.
+        let mut state = self.state_of(id);
+        let settled = state
+            .wait_for(|now| {
+                now.last_run > before && !matches!(now.state, RunState::Starting { .. })
+            })
+            .await;
+        match settled.map(|now| (now.state.clone(), now.asked)) {
+            Ok((RunState::Running { .. }, _)) => Ok(()),
+            Ok((RunState::Crashed { .. }, false)) => Err(Error::NotRunning(id.to_string()).into()),
+            // Someone told it to stop.
+            _ => Err(Error::Cancelled.into()),
+        }
     }
 
     /// Stops a server to leave it off. Returns once it has ended and, if it is
@@ -2039,60 +2184,95 @@ impl Joined {
     /// A run of a server has ended as it was told to. It is backed up if that is
     /// what the user wants of a server that stops: not one that is started again
     /// at once or into which a backup is put back, for which it was stopped.
-    async fn after_stop(&self, id: &str, run: u64) {
-        let starts_again = locked(&self.restarted)
-            .get(id)
-            .is_some_and(|ended| ended.run == run);
+    ///
+    /// `clean`: it ended with 0.
+    async fn after_stop(&self, id: &str, run: u64, clean: bool) {
         let is_restored = self.backups.jobs().borrow().iter().any(|job| {
             job.server_id == id
                 && job.work == Work::Restore
                 && matches!(job.state, JobState::Active)
         });
-        if starts_again || is_restored || !self.backs_up_on_stop(id).await {
+        if is_restored {
+            return;
+        }
+        let starts_again = {
+            let mut restarted = locked(&self.restarted);
+            let ended = restarted.get_mut(id);
+            let ended = ended.filter(|one| one.run == run && one.starts_again);
+            ended.map(|ended| ended.owed = Some(clean)).is_some()
+        };
+        // Once Windows ends the start does not come.
+        if starts_again && !*locked(&self.session) {
+            return;
+        }
+        self.back_up_for_stop(id, clean).await;
+    }
+
+    /// Backs up a server that has stopped, if the user wants that, or notes it if
+    /// Windows ends.
+    async fn back_up_for_stop(&self, id: &str, clean: bool) {
+        if self.backs_up_on_stop(id).await == Some(false) {
             return;
         }
         tracing::info!(server = %id, "a server that stopped is backed up");
         // Written down until it is done: if the app does not get that far, as
         // when Windows ends, its next start makes up for it.
-        self.note(id, true).await;
+        self.note(id, Some(clean)).await;
         if *locked(&self.session) {
             // Windows ends, which leaves no time for more than the note.
             return;
         }
-        self.back_up_stopped(id).await;
+        self.back_up_stopped(id, clean).await;
     }
 
-    /// Backs up a server that the note names, and takes it off the note.
-    async fn back_up_stopped(&self, id: &str) {
-        // How it fails is on the list of what is done with the backups.
-        if let Err(error) = self.backups.auto(id, Cause::OnStop).await {
-            tracing::warn!(server = %id, kind = error.kind(), "not backed up after its stop");
+    /// Backs up a server that the note names, and takes it off the note. If that
+    /// fails it stays, but not if the user stopped it.
+    async fn back_up_stopped(&self, id: &str, clean: bool) {
+        let made = match clean {
+            true => self.backups.auto(id, Cause::OnStop).await,
+            false => self.backups.auto_keeping(id, Cause::OnStop).await,
+        };
+        match made {
+            Ok(_) | Err(Error::Cancelled) => self.note(id, None).await,
+            // How it fails is on the list of what is done with the backups.
+            Err(error) => {
+                tracing::warn!(server = %id, kind = error.kind(), "not backed up after its stop");
+                locked(&self.unmet).insert(id.to_string());
+            }
         }
-        self.note(id, false).await;
     }
 
-    /// Notes that a server is still to be backed up for its stop, or not any
-    /// more.
-    async fn note(&self, id: &str, owed: bool) {
+    /// Makes an automatic backup, which also makes up for one that is noted and
+    /// failed.
+    async fn auto(&self, id: &str, cause: Cause) -> Result<Auto> {
+        let made = self.backups.auto(id, cause).await?;
+        if matches!(made, Auto::Made(_)) && locked(&self.unmet).contains(id) {
+            self.note(id, None).await;
+        }
+        Ok(made)
+    }
+
+    /// Notes that a server is still to be backed up for its stop, which was `clean`
+    /// or not, or that it is not any more.
+    async fn note(&self, id: &str, clean: Option<bool>) {
         let (Some(joined), id) = (self.me.upgrade(), id.to_string()) else {
             return;
         };
         let noted = tokio::task::spawn_blocking(move || {
             joined.change_note(|noted| {
-                noted.retain(|other| *other != id);
-                if owed {
-                    noted.push(id);
-                }
+                locked(&joined.unmet).remove(&id);
+                noted.retain(|other| other.id != id);
+                noted.extend(clean.map(|clean| Owed { id, clean }));
             });
         });
         let _ = noted.await;
     }
 
     /// Changes which servers the note names. Without any there is no note.
-    fn change_note<T>(&self, change: impl FnOnce(&mut Vec<String>) -> T) -> T {
+    fn change_note<T>(&self, change: impl FnOnce(&mut Vec<Owed>) -> T) -> T {
         let _noting = locked(&self.noting);
         let file = self.ctx.paths.state.join(NOTE_FILE);
-        let before = read_note(&file);
+        let before = read_owed(&file);
         let mut noted = before.clone();
         let changed = change(&mut noted);
         let written = if noted == before {
@@ -2100,7 +2280,7 @@ impl Joined {
         } else if noted.is_empty() {
             std::fs::remove_file(&file).map_err(of_windows)
         } else {
-            write_atomic(&file, noted.join("\n").as_bytes())
+            write_atomic(&file, note_of(&noted).as_bytes())
         };
         if written.is_err() {
             tracing::warn!("cannot note which servers are still to be backed up");
@@ -2108,53 +2288,61 @@ impl Joined {
         changed
     }
 
-    /// Whether a server is listed and to be backed up when it stops.
-    async fn backs_up_on_stop(&self, id: &str) -> bool {
+    /// Whether a server is listed and to be backed up when it stops. `None` if that
+    /// cannot be read: the backup is asked for all the same, fails for the same
+    /// reason, and is told as any that fails.
+    async fn backs_up_on_stop(&self, id: &str) -> Option<bool> {
         let (ctx, of) = (self.ctx.clone(), id.to_string());
         let read = tokio::task::spawn_blocking(move || {
-            let on_stop = ctx.plans.get(&of).map(|plans| plans.backup.on_stop);
-            on_stop.map(|on_stop| on_stop && ctx.store.ids().contains(&of))
+            if !ctx.store.ids().contains(&of) {
+                return Ok(false);
+            }
+            ctx.plans.get(&of).map(|plans| plans.backup.on_stop)
         });
         match read.await {
-            Ok(Ok(on_stop)) => on_stop,
+            Ok(Ok(on_stop)) => Some(on_stop),
             Ok(Err(error)) => {
                 let kind = error.kind();
                 tracing::warn!(server = %id, kind, "cannot read how a server is backed up");
-                false
+                None
             }
-            Err(_) => false,
+            Err(_) => Some(false),
         }
     }
 
     /// Writes down which of these servers are backed up when they stop, for the
-    /// next start of the app: Windows ends, and there is no time for it now.
+    /// next start of the app: Windows ends, and there is no time for it now. How they
+    /// end is not known yet.
     fn leave_note(&self, running: Vec<String>) {
         let plans = &self.ctx.plans;
-        let on_stop = |id: &String| plans.get(id).is_ok_and(|plans| plans.backup.on_stop);
+        // If that cannot be read now, the next start looks again.
+        let on_stop = |id: &String| plans.get(id).map_or(true, |plans| plans.backup.on_stop);
         let owed: Vec<String> = running.into_iter().filter(on_stop).collect();
         self.change_note(|noted| {
-            for id in owed {
-                if !noted.contains(&id) {
-                    noted.push(id);
-                }
-            }
+            locked(&self.unmet).retain(|id| !owed.contains(id));
+            noted.retain(|one| !owed.contains(&one.id));
+            noted.extend(owed.into_iter().map(|id| Owed { id, clean: false }));
         });
     }
 
-    /// Backs up, once each, the servers that the note names.
+    /// Backs up, once each, the servers that the note names and that were not tried
+    /// since the app was started.
     async fn back_up_noted(&self) {
         let Some(joined) = self.me.upgrade() else {
             return;
         };
         let noted = tokio::task::spawn_blocking(move || joined.change_note(|noted| noted.clone()));
-        for id in noted.await.unwrap_or_default() {
+        for Owed { id, clean } in noted.await.unwrap_or_default() {
+            if locked(&self.unmet).contains(&id) {
+                continue;
+            }
             // One that is not listed or not backed up like this any more.
-            if !self.backs_up_on_stop(&id).await {
-                self.note(&id, false).await;
+            if self.backs_up_on_stop(&id).await == Some(false) {
+                self.note(&id, None).await;
                 continue;
             }
             tracing::info!(server = %id, "a server that stopped earlier is backed up");
-            self.back_up_stopped(&id).await;
+            self.back_up_stopped(&id, clean).await;
         }
     }
 }
@@ -2177,10 +2365,12 @@ async fn see_to_ends(
                 return;
             };
             // Not after a crash, and not if the user ended it by force: the
-            // world may be half written.
-            if now.state == RunState::Stopped && !now.killed {
+            // world may be half written. Some servers end with 1 each time they
+            // are told to stop.
+            let clean = now.state == RunState::Stopped;
+            if (clean || now.asked) && !now.killed {
                 let in_hand = InHand::of(&joined);
-                joined.after_stop(&id, run).await;
+                joined.after_stop(&id, run, clean).await;
                 drop(in_hand);
             }
             last_seen = Some(run);
@@ -2208,24 +2398,12 @@ impl Hands for Joined {
     }
 
     async fn start(&self, id: &str) -> Result<(), StartError> {
-        let stops = self.hears_stops(id);
-        let before = self.state_of(id).borrow().last_run;
-        let ignore_low_memory = self.accepted_before(id);
-        let start = self.start_when_free(id, ignore_low_memory);
-        unless_stopped(stops, start, self.supervisor.stop(id)).await?;
-        // Until players can join, or it is over.
-        let mut state = self.state_of(id);
-        let settled = state
-            .wait_for(|now| {
-                now.last_run > before && !matches!(now.state, RunState::Starting { .. })
-            })
-            .await;
-        match settled.map(|now| now.state.clone()) {
-            Ok(RunState::Running { .. }) => Ok(()),
-            Ok(RunState::Crashed { .. }) => Err(Error::NotRunning(id.to_string()).into()),
-            // Someone told it to stop.
-            _ => Err(Error::Cancelled.into()),
-        }
+        self.start_unseen(id, self.accepted_before(id), None).await
+    }
+
+    async fn start_after_crash(&self, id: &str, crashed: u64) -> Result<(), StartError> {
+        let accepted = self.supervisor.ignored_low_memory(id, crashed);
+        self.start_unseen(id, accepted, Some(crashed)).await
     }
 
     async fn stop(&self, id: &str, starts_again: bool) -> Result<()> {
@@ -2237,10 +2415,14 @@ impl Hands for Joined {
         self.stop_for_good(id).await
     }
 
+    fn restart_over(&self, id: &str) {
+        self.stays_off(id);
+    }
+
     async fn backup(&self, id: &str, cause: Cause) -> Result<Auto> {
         let _in_hand = InHand::of(self);
         self.until_ready().await;
-        self.backups.auto(id, cause).await
+        self.auto(id, cause).await
     }
 }
 
@@ -2337,12 +2519,21 @@ impl CoreFiles {
     }
 
     fn look<T>(&self, work: impl FnOnce(&ServerFiles) -> Result<T>) -> Result<T> {
+        self.look_to(false, work)
+    }
+
+    /// `look`, which for what `adds` something to the folder is not run on a
+    /// server that a backup is being put back into, or was when the app ended.
+    fn look_to<T>(&self, adds: bool, work: impl FnOnce(&ServerFiles) -> Result<T>) -> Result<T> {
         // Before the list is looked at, so that a change after this counts
         // the next time.
         let anew = self.anew.load(Ordering::SeqCst);
-        self.store.with_server(&self.id, |server| {
-            work(&self.opened(anew, server, self.supervisor.in_use(server)))
-        })
+        let work =
+            |server: &Server| work(&self.opened(anew, server, self.supervisor.in_use(server)));
+        match adds {
+            true => self.store.with_server_to_write(&self.id, work),
+            false => self.store.with_server(&self.id, work),
+        }
     }
 
     fn change_now<T>(
@@ -2392,7 +2583,10 @@ impl FilesApi for CoreFiles {
     }
 
     fn create_dir(&self, at: RelPath) -> Fut<Result<()>> {
-        self.with(move |files| files.create_dir(&at))
+        let this = self.clone();
+        result(&self.runtime, move || {
+            this.look_to(true, |files| files.create_dir(&at))
+        })
     }
 
     fn rename(&self, from: RelPath, name: String) -> Fut<Result<()>> {
@@ -2426,7 +2620,9 @@ impl FilesApi for CoreFiles {
         result(&self.runtime, move || {
             // The copying can take long, and the server may be used meanwhile.
             let shown = confirmed.entries.as_deref();
-            let copied = this.look(|files| files.copy_in(&sources, &into, on_conflict, shown))?;
+            let copied = this.look_to(true, |files| {
+                files.copy_in(&sources, &into, on_conflict, shown)
+            })?;
             let import = match copied {
                 CopiedIn::Conflicts(names) => return Ok(Imported::Conflicts(names)),
                 CopiedIn::Ready(import) => import,
@@ -2713,6 +2909,71 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_written_for_the_user_into_a_server_whose_restore_is_unfinished() {
+        let (temp, _runtime, backend) = core();
+        let dir = temp.path().join("a");
+        add(&backend, &dir, "a");
+        std::fs::write(dir.join("server.properties"), "motd=then\n").unwrap();
+        let outside = temp.path().join("new.txt");
+        std::fs::write(&outside, "new").unwrap();
+        // A backup was being put back into its folder when the app ended, or is
+        // being put back now.
+        let record = backend.ctx.paths.state.join("restoring").join("a.json");
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let unfinished = r#"{"schema":1,"id":"8e5a4b0e-3f0b-4c57-9d0c-6a1f5a1f0c11","done":false,"units":[],"files":[]}"#;
+        std::fs::write(&record, unfinished).unwrap();
+
+        let settings = gpui_kit::block_on(backend.config_files("a"));
+        let is_settings = |file: &ConfigFile| file.path == "server.properties";
+        let settings = settings.into_iter().find(is_settings).unwrap();
+        let files = backend.files("a");
+        let written = || {
+            let (then, now) = ("motd=then\n".to_string(), "motd=now\n".to_string());
+            let confirmed = Confirmed {
+                off: true,
+                last_run: None,
+                entries: None,
+            };
+            let saved = backend.save_config("a", &settings, Vec::new());
+            let saved_raw = backend.save_config_raw("a", &settings, then, now);
+            let made = files.create_dir(RelPath::parse("new").unwrap());
+            let put_in = files.import(
+                vec![outside.clone()],
+                RelPath::root(),
+                OnConflict::Ask,
+                confirmed,
+            );
+            [
+                ("save", gpui_kit::block_on(saved).map(drop)),
+                ("save as text", gpui_kit::block_on(saved_raw).map(drop)),
+                ("new folder", gpui_kit::block_on(made)),
+                ("put in", gpui_kit::block_on(put_in).map(drop)),
+            ]
+        };
+        for (what, written) in written() {
+            assert!(
+                matches!(written, Err(Error::RestoreUnfinished(_))),
+                "{what}: {written:?}"
+            );
+        }
+        // Nothing of it is there, not even a copy that waits beside.
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["server.json", "server.properties"]);
+        let settings_now = std::fs::read_to_string(dir.join("server.properties"));
+        assert_eq!(settings_now.unwrap(), "motd=then\n");
+
+        std::fs::remove_file(&record).unwrap();
+        for (what, written) in written() {
+            assert!(written.is_ok(), "{what}: {written:?}");
+        }
+        assert!(dir.join("new").is_dir() && dir.join("new.txt").is_file());
+    }
+
+    #[test]
     fn a_stop_after_a_start_wins_whatever_runs_first() {
         let (temp, _runtime, backend) = core();
         add(&backend, &temp.path().join("a"), "a");
@@ -2968,6 +3229,10 @@ mod tests {
         set.unwrap();
     }
 
+    fn read_note(file: &Path) -> Vec<String> {
+        read_owed(file).into_iter().map(|owed| owed.id).collect()
+    }
+
     fn automatic(backend: &CoreBackend, id: &str) -> Vec<backup::BackupInfo> {
         gpui_kit::block_on(backend.backups(id))
             .unwrap()
@@ -3064,12 +3329,14 @@ mod tests {
                 run: Some(number),
                 last_run: Some(number),
                 killed: false,
+                asked: false,
             });
             states.send_replace(RunSnapshot {
                 state: end,
                 run: None,
                 last_run: Some(number),
                 killed,
+                asked: false,
             });
             until("its end is seen to", || *seen.borrow() == Some(number));
         };
@@ -3235,6 +3502,7 @@ mod tests {
             run: None,
             last_run: Some(run),
             killed: false,
+            asked: false,
         }
     }
 
@@ -3360,7 +3628,64 @@ mod tests {
             state,
             last_run: Some(run),
             killed: false,
+            asked: false,
         }
+    }
+
+    /// Lists a server whose "Java" is a tool of Windows that fails at once, and that
+    /// needs more memory than any PC has.
+    fn add_that_crashes(backend: &CoreBackend, dir: &Path, id: &str) {
+        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let tool = windows.join("System32").join("where.exe");
+        let config: ServerConfig = serde_json::from_value(serde_json::json!({
+            "schema": 1, "id": id, "name": id, "kind": "paper", "loader": null,
+            "game": "26.4.1", "build": "1", "java": { "custom": { "path": tool } },
+            "java_major": 25, "memory_mb": 1_000_000_000, "jvm_args": "",
+            "launch": { "jar": { "file": "s.jar" } }, "color": 0
+        }))
+        .unwrap();
+        backend.ctx.store.add(dir, &config).unwrap();
+        std::fs::write(dir.join("s.jar"), "").unwrap();
+        std::fs::write(dir.join("eula.txt"), "eula=true\n").unwrap();
+        let settings = "server-ip=127.0.0.1\nserver-port=0\n";
+        std::fs::write(dir.join("server.properties"), settings).unwrap();
+    }
+
+    #[test]
+    fn low_memory_is_accepted_again_only_for_the_start_after_that_crash() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let backend = CoreBackend::open(&paths_in(&temp), runtime.handle().clone()).unwrap();
+        add_that_crashes(&backend, &temp.path().join("a"), "a");
+        let too_little = |started: Result<(), StartError>| {
+            assert!(
+                matches!(&started, Err(StartError::Problems(problems))
+                    if matches!(problems[..], [Problem::LowMemory { .. }])),
+                "{started:?}"
+            );
+        };
+        let state = backend.state("a");
+        let has_crashed = |run: u64| {
+            until("it has crashed", || {
+                let now = state.borrow();
+                now.last_run == Some(run) && matches!(now.state, RunState::Crashed { .. })
+            });
+        };
+        let hands: &dyn Hands = &*backend.joined;
+
+        gpui_kit::block_on(backend.start("a", true)).unwrap();
+        let first = state.borrow().last_run.unwrap();
+        has_crashed(first);
+        // A schedule asks anew, and so does the user.
+        too_little(runtime.block_on(hands.start("a")));
+        too_little(gpui_kit::block_on(backend.start("a", false)));
+        let started = runtime.block_on(hands.start_after_crash("a", first));
+        assert!(
+            matches!(started, Err(StartError::Other(Error::NotRunning(_)))),
+            "it was started, and crashed again: {started:?}"
+        );
+        has_crashed(first + 1);
+        too_little(runtime.block_on(hands.start_after_crash("a", first)));
     }
 
     #[test]
@@ -3407,6 +3732,342 @@ mod tests {
         assert!(!asked.is_finished(), "the end of run 1 is not seen to");
         seen.send_replace(Some(1));
         problems(runtime.block_on(asked).unwrap());
+    }
+
+    #[test]
+    fn a_start_after_a_crash_is_given_up_for_a_restore() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let (backend, is_reached, go_on) = holding_copies(&temp, &runtime);
+        started(&backend);
+        let crashed = |run| {
+            let (code, report) = (Some(1), None);
+            snapshot(RunState::Crashed { code, report }, run)
+        };
+        go_on.send(()).unwrap();
+        let cause = Cause::Every { minutes: 180 };
+        let made = gpui_kit::block_on(backend.back_up_auto("a", cause)).unwrap();
+        is_reached.recv_timeout(PATIENCE).unwrap();
+        let Auto::Made(made) = made else {
+            panic!("{made:?}");
+        };
+        let states = watch::Sender::new(crashed(1));
+        backend.joined.stand_in("a", states.subscribe());
+        // Whoever sees to the ends of its runs has seen to all of them.
+        let seen = backend.joined.followed_by("a").unwrap();
+        seen.send_replace(Some(9));
+        let restore = |id: &str| backend.restore_backup("a", Tab::Auto, id, What::World, true);
+        let start = |run| {
+            let joined = backend.joined.clone();
+            runtime.spawn(async move { joined.start_after_crash("a", run).await })
+        };
+        let given_up = |started: Result<(), StartError>| {
+            assert!(
+                matches!(started, Err(StartError::Other(Error::Cancelled))),
+                "{started:?}"
+            );
+        };
+        let goes_on = |started: Result<(), StartError>| {
+            assert!(
+                matches!(started, Err(StartError::Problems(_))),
+                "{started:?}"
+            );
+        };
+
+        // While the start waits, and before it is asked for.
+        let restoring = restore(&made.id);
+        is_reached.recv_timeout(PATIENCE).unwrap();
+        let waiting = start(1);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished(), "it waits for the restore");
+        go_on.send(()).unwrap();
+        gpui_kit::block_on(restoring).unwrap();
+        given_up(runtime.block_on(waiting).unwrap());
+        given_up(runtime.block_on(start(1)).unwrap());
+
+        // That was for this crash, and no later one.
+        states.send_replace(crashed(2));
+        goes_on(runtime.block_on(start(2)).unwrap());
+        // Nor if the server was on, and stayed so because nothing came of it.
+        let since = SystemTime::now();
+        states.send_replace(snapshot(RunState::Running { since }, 3));
+        gpui_kit::block_on(restore("none")).unwrap_err();
+        states.send_replace(crashed(3));
+        goes_on(runtime.block_on(start(3)).unwrap());
+    }
+
+    /// Has the server "a" run and end like this, as whoever runs it would tell, and
+    /// waits until that is seen to.
+    fn ends(
+        backend: &CoreBackend,
+        states: &watch::Sender<RunSnapshot>,
+        run: u64,
+        code: i32,
+        (asked, killed): (bool, bool),
+    ) {
+        let since = SystemTime::now();
+        states.send_replace(snapshot(RunState::Running { since }, run));
+        let state = match code {
+            0 => RunState::Stopped,
+            code => RunState::Crashed {
+                code: Some(code),
+                report: None,
+            },
+        };
+        states.send_replace(RunSnapshot {
+            asked,
+            killed,
+            ..snapshot(state, run)
+        });
+        until("its end is seen to", || {
+            *locked(&backend.joined.seen_to)["a"].borrow() == Some(run)
+        });
+    }
+
+    #[test]
+    fn a_stop_that_was_asked_for_is_backed_up_whatever_the_code() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let options = backup::service::Options {
+            gigabyte: 1,
+            ..Default::default()
+        };
+        let ctx = ctx_of(&paths_in(&temp)).unwrap();
+        let backend = CoreBackend::with(ctx, runtime.handle().clone(), options);
+        add_with_world(&backend, &temp.path().join("a"), "a", true);
+        started(&backend);
+        // No more than the last one has room.
+        let set = backend.ctx.plans.change("a", |plans| {
+            plans.backup.limit_gb = Some(1);
+            Ok(())
+        });
+        set.unwrap();
+        let states = watch::Sender::new(RunSnapshot::STOPPED);
+        backend.joined.stand_in("a", states.subscribe());
+        backend.joined.follow("a");
+        let count = || automatic(&backend, "a").len();
+        let end = |run, code, how| ends(&backend, &states, run, code, how);
+
+        end(1, 0, (true, false));
+        assert_eq!(count(), 1);
+        end(2, 1, (true, false));
+        assert_eq!(count(), 2, "and the good one before is not pushed out");
+        end(3, 1, (false, false));
+        assert_eq!(count(), 2, "it crashed");
+        end(4, 1, (true, true));
+        assert_eq!(count(), 2, "it was ended by force");
+        end(5, 0, (true, false));
+        assert_eq!(count(), 1, "tidied as ever");
+    }
+
+    #[test]
+    fn a_stop_with_plans_that_cannot_be_read_is_told_as_a_failed_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let backend = CoreBackend::open(&paths_in(&temp), runtime.handle().clone()).unwrap();
+        add_with_world(&backend, &temp.path().join("a"), "a", true);
+        started(&backend);
+        let plans = backend.ctx.paths.state.join("plans").join("a.json");
+        std::fs::write(&plans, "{").unwrap();
+        let states = watch::Sender::new(RunSnapshot::STOPPED);
+        backend.joined.stand_in("a", states.subscribe());
+        backend.joined.follow("a");
+        ends(&backend, &states, 1, 0, (true, false));
+        let jobs = backend.backup_jobs().borrow().clone();
+        assert!(
+            matches!(&jobs[..], [job] if job.work == Work::Auto
+                && matches!(&job.state, JobState::Failed(error)
+                    if matches!(**error, Error::Json { .. }))),
+            "{jobs:?}"
+        );
+        // Windows ends: whether it is wanted is looked at by the next start.
+        backend.joined.leave_note(vec!["a".to_string()]);
+        assert_eq!(read_note(&backend.ctx.paths.state.join(NOTE_FILE)), ["a"]);
+    }
+
+    #[test]
+    fn a_noted_backup_that_fails_stays_noted_until_one_succeeds() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = paths_in(&temp);
+        let note = paths.state.join(NOTE_FILE);
+        let away = temp.path().join("away");
+        let failed = |backend: &CoreBackend| {
+            let jobs = backend.backup_jobs().borrow().clone();
+            let failed = jobs
+                .iter()
+                .filter(|job| matches!(job.state, JobState::Failed(_)));
+            failed.map(|job| job.id).collect::<Vec<_>>()
+        };
+        let dir = {
+            let runtime = runtime();
+            let backend = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
+            add_with_world(&backend, &temp.path().join("a"), "a", true);
+            started(&backend);
+            let states = watch::Sender::new(RunSnapshot::STOPPED);
+            backend.joined.stand_in("a", states.subscribe());
+            backend.joined.follow("a");
+            ends(&backend, &states, 1, 0, (true, false));
+            assert!(!note.exists());
+            // The drive with the backups is not there.
+            let dir = backend.ctx.plans.get("a").unwrap().backup.dir.unwrap();
+            std::fs::rename(&dir, &away).unwrap();
+            ends(&backend, &states, 2, 1, (true, false));
+            assert_eq!(failed(&backend).len(), 1);
+            assert_eq!(std::fs::read_to_string(&note).unwrap(), "a\tunclean");
+            dir
+        };
+        let runtime = runtime();
+        let backend = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
+        started(&backend);
+        let told = failed(&backend);
+        assert_eq!(told.len(), 1, "the next start tries it again");
+        // Windows began to end, and goes on.
+        *locked(&backend.joined.session) = true;
+        backend.session_goes_on();
+        let work = backend.backup_work();
+        until("nothing is in hand", || *work.borrow() == 0);
+        assert_eq!(failed(&backend), told, "and that once");
+        assert_eq!(read_note(&note), ["a"]);
+
+        std::fs::rename(&away, &dir).unwrap();
+        let cause = Cause::Every { minutes: 180 };
+        let hands: &dyn Hands = &*backend.joined;
+        let made = runtime.block_on(hands.backup("a", cause)).unwrap();
+        assert!(matches!(made, Auto::Made(_)), "{made:?}");
+        assert!(!note.exists(), "the next one that succeeds makes up for it");
+    }
+
+    #[test]
+    fn a_backup_that_is_not_seen_to_yet_stays_noted_whatever_else_is_made() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let backend = CoreBackend::open(&paths_in(&temp), runtime.handle().clone()).unwrap();
+        add_with_world(&backend, &temp.path().join("a"), "a", true);
+        started(&backend);
+        // One of the running server is made while Windows begins to end.
+        backend.joined.leave_note(vec!["a".to_string()]);
+        let cause = Cause::Every { minutes: 180 };
+        let hands: &dyn Hands = &*backend.joined;
+        runtime.block_on(hands.backup("a", cause)).unwrap();
+        let note = backend.ctx.paths.state.join(NOTE_FILE);
+        assert_eq!(read_note(&note), ["a"], "how it is after its stop");
+    }
+
+    #[test]
+    fn a_noted_backup_that_the_user_stops_is_not_owed_any_more() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let (backend, is_reached, go_on) = holding_copies(&temp, &runtime);
+        started(&backend);
+        let set = backend.ctx.plans.change("a", |plans| {
+            plans.backup.on_stop = true;
+            Ok(())
+        });
+        set.unwrap();
+        let joined = backend.joined.clone();
+        let stopping = runtime.spawn(async move { joined.after_stop("a", 1, true).await });
+        is_reached.recv_timeout(PATIENCE).unwrap();
+        let note = backend.ctx.paths.state.join(NOTE_FILE);
+        assert_eq!(read_note(&note), ["a"]);
+        let job = backend.backup_jobs().borrow()[0].id;
+        backend.cancel_backup(job);
+        go_on.send(()).unwrap();
+        runtime.block_on(stopping).unwrap();
+        assert!(automatic(&backend, "a").is_empty());
+        assert!(!note.exists());
+    }
+
+    #[test]
+    fn a_restart_that_does_not_come_to_the_start_is_followed_by_the_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let backend = CoreBackend::open(&paths_in(&temp), runtime.handle().clone()).unwrap();
+        add_with_world(&backend, &temp.path().join("a"), "a", true);
+        started(&backend);
+        let states = watch::Sender::new(RunSnapshot::STOPPED);
+        backend.joined.stand_in("a", states.subscribe());
+        backend.joined.follow("a");
+        let note = backend.ctx.paths.state.join(NOTE_FILE);
+        let work = backend.backup_work();
+        let count = || {
+            until("nothing is in hand", || *work.borrow() == 0);
+            automatic(&backend, "a").len()
+        };
+        let ends_for_restart = |run, how| {
+            let joined = &backend.joined;
+            joined.ended_to_start_again("a", Some(run), false);
+            ends(&backend, &states, run, 0, how);
+        };
+
+        // By a schedule, which gives up after the stop.
+        ends_for_restart(1, (true, false));
+        assert_eq!(count(), 0);
+        backend.joined.restart_over("a");
+        assert_eq!(count(), 1);
+        backend.joined.restart_over("a");
+        assert_eq!(count(), 1, "once");
+        assert!(!note.exists());
+
+        // One that was started again is owed nothing for the run before.
+        ends_for_restart(2, (true, false));
+        let since = SystemTime::now();
+        states.send_replace(snapshot(RunState::Running { since }, 3));
+        backend.joined.restart_over("a");
+        assert_eq!(count(), 1);
+
+        // Given up while the server still stops.
+        let (overdue, joined) = (false, &backend.joined);
+        joined.ended_to_start_again("a", Some(3), false);
+        states.send_replace(snapshot(RunState::Stopping { since, overdue }, 3));
+        joined.restart_over("a");
+        states.send_replace(snapshot(RunState::Stopped, 3));
+        until("its backup is made", || automatic(&backend, "a").len() == 2);
+
+        // Ended by force: the world may be half written.
+        ends_for_restart(4, (true, true));
+        backend.joined.restart_over("a");
+        assert_eq!(count(), 2);
+
+        // By the user: there is nothing to start it with.
+        states.send_replace(snapshot(RunState::Running { since }, 5));
+        let restarting = runtime.spawn(backend.restart("a"));
+        gpui_kit::block_on(async {
+            // It finds the server still on, and that is the end of it.
+            let started = restarting.await.unwrap();
+            assert!(started.is_err(), "{started:?}");
+        });
+        states.send_replace(snapshot(RunState::Stopped, 5));
+        until("its backup is made", || automatic(&backend, "a").len() == 3);
+
+        // Windows ends between the stop and the start.
+        ends_for_restart(6, (true, false));
+        assert_eq!(count(), 3);
+        gpui_kit::block_on(backend.stop_all(Duration::from_secs(5)));
+        assert_eq!(read_note(&note), ["a"]);
+        assert_eq!(count(), 3, "there is no time for it");
+    }
+
+    #[test]
+    fn a_note_tells_whether_the_server_ended_in_order() {
+        let (_temp, runtime, backend) = core();
+        let note = backend.ctx.paths.state.join(NOTE_FILE);
+        let owed = || std::fs::read_to_string(&note).unwrap_or_default();
+        started(&backend);
+        // Not known when Windows begins to end.
+        add(&backend, &_temp.path().join("a"), "a");
+        let set = backend.ctx.plans.change("a", |plans| {
+            plans.backup.on_stop = true;
+            Ok(())
+        });
+        set.unwrap();
+        *locked(&backend.joined.session) = true;
+        backend.joined.leave_note(vec!["a".to_string()]);
+        assert_eq!(owed(), "a\tunclean");
+        runtime.block_on(backend.joined.after_stop("a", 1, true));
+        assert_eq!(owed(), "a");
+        runtime.block_on(backend.joined.after_stop("a", 2, false));
+        assert_eq!(owed(), "a\tunclean");
+        assert_eq!(read_note(&note), ["a"]);
     }
 
     #[test]

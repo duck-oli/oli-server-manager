@@ -124,16 +124,31 @@ fn in_background<T>(work: impl FnOnce() -> T) -> T {
 
 #[cfg(test)]
 mod tests {
-    use windows_sys::Win32::System::Threading::GetThreadPriority;
+    use windows_sys::Win32::Foundation::{
+        ERROR_THREAD_MODE_ALREADY_BACKGROUND, ERROR_THREAD_MODE_NOT_BACKGROUND, GetLastError,
+    };
 
     use super::*;
 
+    /// Why Windows refuses to change the mode of this thread to this one.
+    fn refusal(mode: THREAD_PRIORITY) -> u32 {
+        // SAFETY: the handle stands for this thread.
+        unsafe {
+            match SetThreadPriority(GetCurrentThread(), mode) {
+                0 => GetLastError(),
+                _ => 0,
+            }
+        }
+    }
+
+    /// Windows itself is asked: the numbers of the priorities are the same if the
+    /// whole process has a low one.
     #[test]
     fn counting_lets_others_go_first() {
-        // SAFETY: the handle stands for this thread.
-        let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
-        let normal = priority();
-        assert!(in_background(priority) < normal);
-        assert_eq!(priority(), normal);
+        let end = THREAD_MODE_BACKGROUND_END;
+        assert_eq!(refusal(end), ERROR_THREAD_MODE_NOT_BACKGROUND);
+        let inside = in_background(|| refusal(THREAD_MODE_BACKGROUND_BEGIN));
+        assert_eq!(inside, ERROR_THREAD_MODE_ALREADY_BACKGROUND);
+        assert_eq!(refusal(end), ERROR_THREAD_MODE_NOT_BACKGROUND);
     }
 }

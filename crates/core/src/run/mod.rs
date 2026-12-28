@@ -119,6 +119,9 @@ pub struct RunSnapshot {
     /// Whether that run was ended by force, with `kill` or `kill_stopping`: it
     /// is `Stopped` like one that ended by itself, but did not save its world.
     pub killed: bool,
+    /// Whether that run had been told to stop before it ended: it can be `Crashed`
+    /// all the same, by the code it ended with.
+    pub asked: bool,
 }
 
 impl RunSnapshot {
@@ -127,6 +130,7 @@ impl RunSnapshot {
         run: None,
         last_run: None,
         killed: false,
+        asked: false,
     };
 }
 
@@ -382,6 +386,12 @@ impl Supervisor {
     /// whoever stops it to start it again.
     pub fn ignores_low_memory(&self, id: &str) -> bool {
         self.slot(id).ignores_low_memory()
+    }
+
+    /// The same of the latest run a server had, also after it has ended, if that is
+    /// `run`: for whoever starts it again after a crash.
+    pub fn ignored_low_memory(&self, id: &str, run: u64) -> bool {
+        self.slot(id).ignored_low_memory(run)
     }
 
     /// Ends a server at once, without letting it save. Its state changes as soon as
