@@ -1,5 +1,6 @@
 //! What is put into a server from outside: mods, plugins, data packs and worlds.
 
+pub mod choose;
 pub mod facts;
 mod list;
 pub mod modrinth;
