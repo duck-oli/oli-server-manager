@@ -301,6 +301,106 @@ async fn a_world_goes_back_and_plugins_stay() {
     assert!(!backups.busy("a"));
 }
 
+/// The names of devices, which a server can be made to write: a player called
+/// Aux has an `aux.dat` in an old world. They are made and removed through a
+/// path that Windows takes as it is written, as the app reaches every file.
+#[tokio::test]
+async fn files_named_like_devices_are_backed_up_and_put_back() {
+    let world = World::new();
+    let dir = world.add("a");
+    let long = fs::canonicalize(&dir).unwrap();
+    assert!(long.to_str().unwrap().starts_with(r"\\?\"));
+    write(&long, "world/level.dat", b"level");
+    let named = [
+        "world/players/aux.dat",
+        "world/players/Con.dat",
+        "world/nul",
+        "world/data/prn/com1.yml",
+        "plugins/Homes/LPT1.yml",
+        "plugins/con",
+        "conin$.txt",
+        // Without an ending these are devices to Windows 11 too.
+        "aux",
+    ];
+    for (number, name) in named.iter().enumerate() {
+        write(&long, name, &noise(number as u64 + 1, 1000));
+    }
+    let then = all_in(&long);
+    let of_world: Vec<&str> = named
+        .into_iter()
+        .filter(|name| name.starts_with("world/"))
+        .collect();
+
+    let auto = world.auto("a").await;
+    let whole = world.backups().manual("a", "").await.unwrap().info;
+    for name in &of_world {
+        let held = world.held("a", Tab::Auto, &auto.id, name);
+        assert_eq!(held.as_ref(), then[*name].as_ref().map(|(bytes, _)| bytes));
+    }
+    let zip = world.dir.path().join("out.zip");
+    world.backups().export("a", &auto.id, &zip).await.unwrap();
+    let mut exported = ZipArchive::new(File::open(&zip).unwrap()).unwrap();
+    for name in &of_world {
+        assert!(exported.by_name(name).is_ok(), "{name}");
+    }
+
+    // The worlds alone.
+    for name in &of_world {
+        fs::remove_file(long.join(name)).unwrap();
+    }
+    write(&long, "world/players/aux.dat", b"another");
+    let backups = world.backups();
+    let restored = backups.restore("a", Tab::Auto, &auto.id, What::World, true);
+    restored.await.unwrap();
+    assert_same(&within(&all_in(&long), "world"), &within(&then, "world"));
+
+    // And the whole server.
+    for name in named {
+        fs::remove_file(long.join(name)).unwrap();
+    }
+    let restored = backups.restore("a", Tab::Manual, &whole.id, What::Whole, true);
+    restored.await.unwrap();
+    let now = all_in(&long);
+    for name in named {
+        assert_eq!(now[name], then[name], "{name}");
+    }
+    assert!(!long.join(SCRATCH).exists());
+
+    for name in named {
+        fs::remove_file(long.join(name)).unwrap();
+    }
+    fs::remove_dir(long.join("world/data/prn")).unwrap();
+}
+
+#[tokio::test]
+async fn a_name_that_cannot_be_backed_up_is_told_with_the_file() {
+    let world = World::new();
+    let dir = world.add("a");
+    let long = fs::canonicalize(&dir).unwrap();
+    write(&long, "world/level.dat", b"level");
+    // Windows would not make it again as it is.
+    write(&long, "world/data/ends with a dot.", b"x");
+    let failed = world.backups().auto("a", Cause::Manual).await;
+    let named = |failed: &Error| matches!(failed, Error::NameUnkept(name) if name == "world/data/ends with a dot.");
+    assert!(failed.as_ref().is_err_and(named), "{failed:?}");
+    let failed = world.backups().manual("a", "").await;
+    assert!(failed.as_ref().is_err_and(named), "{failed:?}");
+    fs::remove_file(long.join("world/data/ends with a dot.")).unwrap();
+
+    // Two that the disk keeps apart, and the app takes for one.
+    write(&long, "world/data/ı.dat", b"1");
+    write(&long, "world/data/i.dat", b"2");
+    assert_eq!(fs::read(long.join("world/data/ı.dat")).unwrap(), b"1");
+    let alike = |failed: &Error| {
+        matches!(failed, Error::NamesAlike(name)
+        if ["world/data/ı.dat", "world/data/i.dat"].contains(&name.as_str()))
+    };
+    let failed = world.backups().auto("a", Cause::Manual).await;
+    assert!(failed.as_ref().is_err_and(alike), "{failed:?}");
+    let failed = world.backups().manual("a", "").await;
+    assert!(failed.as_ref().is_err_and(alike), "{failed:?}");
+}
+
 #[tokio::test]
 async fn a_world_that_came_later_goes_away_and_is_in_the_backup_before() {
     let world = World::new();

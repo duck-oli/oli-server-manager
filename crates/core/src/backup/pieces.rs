@@ -6,8 +6,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::DirEntry;
-use std::io::{self, ErrorKind, Write};
+use std::fs::{DirEntry, File};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -18,7 +18,7 @@ use tempfile::NamedTempFile;
 
 use super::moment::{Moment, reached};
 use super::place::BadPlace;
-use crate::files::handles::failed;
+use crate::files::handles::{failed, hold};
 use crate::http::long_path;
 use crate::store::persist;
 use crate::{Error, Result};
@@ -159,6 +159,36 @@ fn listed(folder: &Path) -> Result<Vec<DirEntry>> {
     .map_err(|error| failed(folder, error))
 }
 
+/// Holds `folder`, which is the app's own, so that it stays the plain folder it
+/// is while something is written or deleted in it: through a link, that would
+/// be somewhere else. `None` if it is not there.
+pub(super) fn hold_folder(folder: &Path) -> Result<Option<File>> {
+    match hold(folder) {
+        Ok(held) => Ok(Some(held)),
+        Err(Error::Link { .. }) => Err(Error::BackupPlace(BadPlace::Link)),
+        Err(Error::Io { source, .. }) if source.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Removes the files at `paths` and tells of each whether it is gone. The
+/// folder each is in is held meanwhile; from one that cannot be, nothing goes.
+pub(super) fn remove_held(paths: impl Iterator<Item = PathBuf>, mut gone: impl FnMut(&Path, bool)) {
+    let mut held: Option<(PathBuf, Option<File>)> = None;
+    for path in paths {
+        let folder = path.parent().unwrap_or(Path::new(""));
+        if held.as_ref().is_none_or(|(of, _)| of != folder) {
+            // The one before is let go first.
+            drop(held.take());
+            let folder_held = hold_folder(folder).ok().flatten();
+            held = Some((folder.to_path_buf(), folder_held));
+        }
+        let is_held = held.as_ref().is_some_and(|(_, held)| held.is_some());
+        let removed = is_held && std::fs::remove_file(&path).is_ok();
+        gone(&path, removed);
+    }
+}
+
 /// Fails if a link is at `folder`, which is the app's own: what it leads to is not,
 /// and things are deleted there.
 pub(super) fn refuse_link(folder: &Path) -> Result<()> {
@@ -173,12 +203,31 @@ fn path_of(dir: &Path, id: PieceId) -> PathBuf {
     dir.join(&name[..2]).join(name)
 }
 
+/// All of a file of the backups that is no longer than `limit`, which is the
+/// most the app writes there: whatever else has that name is not read into
+/// memory. Such a one is [`ErrorKind::FileTooLarge`].
+pub(super) fn read_within(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    if file.metadata()?.len() > limit {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
+    let mut bytes = Vec::new();
+    // It may grow meanwhile.
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    match bytes.len() as u64 > limit {
+        true => Err(ErrorKind::FileTooLarge.into()),
+        false => Ok(bytes),
+    }
+}
+
 /// What the piece `id` holds. `None` if it is not there or holds something else.
 pub(super) fn read(dir: &Path, id: PieceId) -> Result<Option<Vec<u8>>> {
     let path = path_of(dir, id);
-    let stored = match std::fs::read(&path) {
+    // How it is stored, and no more than a piece.
+    let stored = match read_within(&path, PIECE as u64 + 1) {
         Ok(stored) => stored,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::FileTooLarge => return Ok(None),
         Err(error) => return Err(failed(&path, error)),
     };
     let content = match stored.split_first() {
@@ -312,6 +361,7 @@ impl Writer {
         let path = path_of(&self.dir, id);
         let folder = path.parent().unwrap_or(&self.dir);
         make_folder(folder)?;
+        let _held = hold_folder(folder)?;
         let write = || {
             let mut temp = NamedTempFile::new_in(long_path(folder)?)?;
             temp.write_all(&[how])?;
@@ -337,10 +387,12 @@ impl Writer {
     /// the disk that the server needs to save its world.
     pub(super) fn take_back(self) {
         let state = self.state.into_inner();
-        for id in state.unwrap_or_else(PoisonError::into_inner).new {
-            // What stays is removed when tidying up.
-            let _ = std::fs::remove_file(path_of(&self.dir, id));
-        }
+        let mut new = state.unwrap_or_else(PoisonError::into_inner).new;
+        // Those of one folder together.
+        new.sort_unstable();
+        let paths = new.into_iter().map(|id| path_of(&self.dir, id));
+        // What stays is removed when tidying up.
+        remove_held(paths, |_, _| {});
     }
 }
 
@@ -403,6 +455,25 @@ mod tests {
             .unwrap();
         assert_eq!(inflated(&packed[..state.total_out() as usize]), None);
         assert_eq!(read(dir.path(), PieceId::of(b"x")).unwrap(), None);
+    }
+
+    #[test]
+    fn a_file_that_is_longer_than_a_piece_can_be_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        // What it holds is what its name says, but no piece is that long.
+        let content = vec![7; PIECE + 1];
+        let id = PieceId::of(&content);
+        let path = path_of(dir.path(), id);
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, [&[PLAIN][..], &content].concat()).unwrap();
+        assert!(read(dir.path(), id).unwrap().is_none());
+        // The longest there is.
+        let content = vec![7; PIECE];
+        let id = PieceId::of(&content);
+        let path = path_of(dir.path(), id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, [&[PLAIN][..], &content].concat()).unwrap();
+        assert!(read(dir.path(), id).unwrap() == Some(content));
     }
 
     #[test]

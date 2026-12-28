@@ -1113,7 +1113,6 @@ fn a_zip_with_bad_paths_is_refused() {
         &["a/../../x"],
         &["/x"],
         &["C:x"],
-        &["a/con.txt"],
         &["x."],
         &["a//b"],
         &["a/b", "A/B"],
@@ -1123,14 +1122,17 @@ fn a_zip_with_bad_paths_is_refused() {
         forge(&forged, &comment, names);
         let refused = home.full_contents("forged.zip").map(|_| ());
         assert!(
-            matches!(refused, Err(Error::BadName(_))),
+            matches!(refused, Err(Error::NameUnkept(_) | Error::NamesAlike(_))),
             "{names:?}: {refused:?}"
         );
     }
-    // The same way of writing a good zip is taken.
-    forge(&forged, &comment, &["a/", "a/b", "c"]);
+    // The same way of writing a good zip is taken, the name of a device too.
+    forge(&forged, &comment, &["a/", "a/b", "a/con.txt", "c"]);
     let found = holds(&home, "forged.zip");
-    assert_eq!(found.keys().collect::<Vec<_>>(), ["a", "a/b", "c"]);
+    assert_eq!(
+        found.keys().collect::<Vec<_>>(),
+        ["a", "a/b", "a/con.txt", "c"]
+    );
 }
 
 #[test]
@@ -1203,7 +1205,7 @@ fn a_comment_that_cannot_be_true_is_not_believed() {
     let changed = text.replacen(r#""left_out":[]"#, r#""left_out":["A"]"#, 1);
     forge(&forged, changed.as_bytes(), &["a"]);
     let refused = home.full_contents("forged.zip").map(|_| ());
-    assert!(matches!(refused, Err(Error::BadName(_))), "{refused:?}");
+    assert!(matches!(refused, Err(Error::NamesAlike(_))), "{refused:?}");
     // A world that is not in the zip would leave nothing in place of the one there
     // is when only the worlds are put back.
     let changed = text.replacen(r#""worlds":[]"#, r#""worlds":["world"]"#, 1);

@@ -213,6 +213,14 @@ pub fn explain(e: &Error) -> Notice {
             "Windows에서 쓸 수 없는 이름입니다.",
             "다른 이름을 적으세요.",
         ),
+        Error::NameUnkept(name) => Notice::new(
+            format!("{name}은(는) 백업할 수 없는 이름입니다."),
+            "이름을 바꾸거나 지운 뒤 다시 백업하세요.",
+        ),
+        Error::NamesAlike(name) => Notice::new(
+            format!("{name}과(와) 같은 이름으로 다뤄지는 파일이 있습니다."),
+            "둘 중 하나의 이름을 바꾼 뒤 다시 백업하세요.",
+        ),
         Error::RootFolder => n(
             "서버 폴더 자체는 바꿀 수 없습니다.",
             "폴더 안의 파일을 고르세요.",
@@ -336,6 +344,14 @@ pub fn explain(e: &Error) -> Notice {
         Error::UnsuitableFolder(_) => n(
             "이 폴더는 서버로 추가할 수 없습니다.",
             "서버 파일만 들어 있는 폴더를 고르세요.",
+        ),
+        Error::BackupFolder { holds: false, .. } => n(
+            "백업 폴더 안이라 서버로 쓸 수 없습니다.",
+            "폴더를 다른 곳으로 옮긴 뒤 추가하세요.",
+        ),
+        Error::BackupFolder { holds: true, .. } => n(
+            "백업 폴더가 들어 있어 서버로 쓸 수 없습니다.",
+            "백업 폴더가 없는 폴더를 고르세요.",
         ),
         Error::OwnFolder(_) => n(
             "구동기가 쓰는 폴더라 서버를 둘 수 없습니다.",
@@ -510,6 +526,7 @@ fn spot(spot: Spot) -> &'static str {
         Spot::Cache => "캐시 파일",
         Spot::App => "구동기 정보",
         Spot::Server => "등록된 서버",
+        Spot::Backups => "백업",
     }
 }
 

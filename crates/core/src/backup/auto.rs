@@ -23,8 +23,10 @@ use windows_sys::Win32::System::Threading::{
 use super::keep::{MayGo, Weighed, Weight, removable};
 use super::moment::{Moment, reached};
 use super::pieces::{
-    self, PIECE, Packer, Writer, is_unfinished, make_folder, refuse_link, unwritten,
+    self, PIECE, Packer, Writer, hold_folder, is_unfinished, make_folder, refuse_link, remove_held,
+    unwritten,
 };
+use super::place::BadPlace;
 use super::place::Home;
 use super::world::{self, Seen, Walked, Worlds, is_below};
 use super::{BackupInfo, Cause, Contents, Entry, EntryKind, Listing, PieceId, Progress};
@@ -33,7 +35,7 @@ use crate::files::handles::{failed, is_link, open_plain, stamp_of};
 use crate::http::{hex, write_error_to_error};
 use crate::java::Places;
 use crate::model::{Server, ServerKind};
-use crate::paths::is_file_name;
+use crate::paths::{is_file_name, is_stored_name};
 use crate::store::{persist, stage, write_atomic};
 use crate::{Error, Result};
 
@@ -56,6 +58,10 @@ const THREADS: usize = 4;
 const EPOCH_SECONDS: u64 = 11_644_473_600;
 /// The latest time that Windows has, in milliseconds since 1970.
 pub(super) const MAX_MILLIS: u64 = i64::MAX as u64 / 10_000 - EPOCH_SECONDS * 1000;
+
+/// The longest a list is written, and read: that of a world of more than 800 GB.
+/// A larger file with the name of a list is not read into memory.
+const MAX_LIST: u64 = 256 << 20;
 
 /// What the file of a list is around the list itself: its hash comes first.
 const START: &[u8] = br#"{"sha256":""#;
@@ -116,7 +122,7 @@ impl List {
     /// What in it cannot be true, or would lead out of the worlds when it is put
     /// back. The hash tells only that nothing broke.
     fn unsound(&self) -> Option<&str> {
-        let is_place = |path: &str| path.split('/').all(is_file_name);
+        let is_place = |path: &str| path.split('/').all(is_stored_name);
         if world_path(&self.level_name).as_ref() != Some(&self.level_name) {
             return Some(&self.level_name);
         }
@@ -178,7 +184,12 @@ impl List {
             source,
         })?;
         let hash = hex(&Sha256::digest(&body));
-        Ok([START, hash.as_bytes(), MIDDLE, &body, END].concat())
+        let bytes = [START, hash.as_bytes(), MIDDLE, &body, END].concat();
+        // Such a list would not be read again, the whole backup with it.
+        if bytes.len() as u64 > MAX_LIST {
+            return Err(failed(path, ErrorKind::FileTooLarge.into()));
+        }
+        Ok(bytes)
     }
 
     /// `None` unless it is just what `to_bytes` made, of this version of the app.
@@ -326,6 +337,9 @@ impl Home {
         for folder in [self.auto(), self.lists_dir(), self.pieces_dir()] {
             make_folder(&folder)?;
         }
+        let _held = self
+            .hold_auto()?
+            .ok_or(Error::BackupPlace(BadPlace::Missing))?;
         let root = world::resolved(&server.dir)?;
         let main = world::folder_at(&root, &worlds.level_name)?.ok_or(Error::NoWorld)?;
         let at = to_millis(at);
@@ -399,8 +413,11 @@ impl Home {
                     files,
                 };
                 // Such a list would be refused when it is read, the whole backup with it.
-                if let Some(name) = list.unsound().or_else(|| list.clashing()) {
-                    return Err(Error::BadName(name.to_string()));
+                if let Some(name) = list.unsound() {
+                    return Err(Error::NameUnkept(name.to_string()));
+                }
+                if let Some(name) = list.clashing() {
+                    return Err(Error::NamesAlike(name.to_string()));
                 }
                 list.new_bytes = writer.new_bytes(&list.pieces().collect());
                 reached(Moment::ListUnwritten);
@@ -634,6 +651,7 @@ impl Home {
     /// stays until `sweep`, which is worth calling once after all that are to go.
     pub fn delete_auto(&self, id: &str) -> Result<()> {
         let _changing = self.change();
+        let _held = self.hold_auto()?;
         let path = self.existing(id)?;
         if self.is_kept(id) {
             return Err(Error::BackupKept);
@@ -643,6 +661,7 @@ impl Home {
 
     pub fn keep_auto(&self, id: &str, kept: bool) -> Result<()> {
         let _changing = self.change();
+        let _held = self.hold_auto()?;
         self.existing(id)?;
         let mark = self.mark_path(id);
         match std::fs::symlink_metadata(&mark) {
@@ -671,6 +690,7 @@ impl Home {
             tracing::warn!("cannot tidy the folder of the whole backups");
             0
         });
+        let _held = self.hold_auto()?;
         let mut used: HashSet<PieceId> = HashSet::new();
         let lists = self.scan(|_, list| used.extend(list.pieces()))?;
         if lists.unreadable > 0 || !self.lists_dir().is_dir() {
@@ -681,26 +701,46 @@ impl Home {
             .pieces
             .into_iter()
             .filter(|piece| !used.contains(&piece.id));
-        for (path, bytes) in unused
+        let to_go: Vec<(PathBuf, u64)> = unused
             .map(|piece| (piece.path, piece.bytes))
             .chain(found.unfinished)
             .chain(lists.unfinished)
-        {
-            match std::fs::remove_file(&path) {
-                Ok(()) => freed += bytes,
+            .collect();
+        let sizes: HashMap<&Path, u64> = to_go
+            .iter()
+            .map(|(path, bytes)| (path.as_path(), *bytes))
+            .collect();
+        // Each in its folder, which is held while they go.
+        remove_held(to_go.iter().map(|(path, _)| path.clone()), |path, gone| {
+            match gone {
+                true => freed += sizes.get(path).copied().unwrap_or(0),
                 // It goes the next time. The rest need not wait for it.
-                Err(error) => {
-                    let name = name_of(&path);
-                    tracing::warn!(file = %name, kind = ?error.kind(), "cannot remove an unused piece");
+                false => {
+                    let name = name_of(path);
+                    tracing::warn!(file = %name, "cannot remove an unused piece");
                 }
             }
             reached(Moment::PieceDeleted);
-        }
+        });
         Ok(freed)
     }
 
     pub(super) fn change(&self) -> MutexGuard<'_, ()> {
         locked(&self.changing)
+    }
+
+    /// Holds `auto` and the folders of the lists and of the pieces, as far as
+    /// they are there, so that they stay the plain folders they are while
+    /// something is written or deleted in them. `None` without `auto`.
+    pub(super) fn hold_auto(&self) -> Result<Option<Vec<File>>> {
+        let Some(auto) = hold_folder(&self.auto())? else {
+            return Ok(None);
+        };
+        let mut held = vec![auto];
+        for folder in [self.lists_dir(), self.pieces_dir()] {
+            held.extend(hold_folder(&folder)?);
+        }
+        Ok(Some(held))
     }
 
     fn auto(&self) -> PathBuf {
@@ -848,8 +888,19 @@ fn free_id(at: u64, ids: &[String]) -> Result<String> {
 }
 
 fn read_list(path: &Path, id: &str) -> Result<List> {
-    let bytes = std::fs::read(path).map_err(|error| failed(path, error))?;
-    List::from_bytes(&bytes).ok_or_else(|| Error::BackupDamaged(format!("{id}.json")))
+    read_list_within(path, id, MAX_LIST)
+}
+
+/// A file of more than `limit` bytes is no list of ours and is not read into
+/// memory: it counts as one that cannot be read.
+fn read_list_within(path: &Path, id: &str, limit: u64) -> Result<List> {
+    let damaged = || Error::BackupDamaged(format!("{id}.json"));
+    let bytes = match pieces::read_within(path, limit) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::FileTooLarge => return Err(damaged()),
+        Err(error) => return Err(failed(path, error)),
+    };
+    List::from_bytes(&bytes).ok_or_else(damaged)
 }
 
 /// What ids are sorted by among backups of one moment: the later has the higher
@@ -1388,6 +1439,16 @@ mod tests {
         assert_eq!(home.sweep().unwrap(), 0);
         let listed = home.auto_listing().unwrap().backups;
         assert_eq!(listed.len(), 1);
+        // One that is longer than a list may be is not read, as one that is damaged.
+        let id = &listed[0].id;
+        let path = home.list_path(id);
+        let length = std::fs::metadata(&path).unwrap().len();
+        assert!(read_list_within(&path, id, length).is_ok());
+        let refused = read_list_within(&path, id, length - 1).map(drop);
+        assert!(
+            matches!(&refused, Err(Error::BackupDamaged(name)) if *name == format!("{id}.json")),
+            "{refused:?}"
+        );
         let mut contents = home.auto_contents(&listed[0].id).unwrap();
         let mut bytes = Vec::new();
         contents.copy(1, &mut bytes).unwrap();

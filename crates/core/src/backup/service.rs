@@ -19,7 +19,7 @@ use super::auto::{locked, name_of};
 use super::full::{self, FullMade, in_background, part_in};
 use super::keep::{Weighed, Weight, made, over_all, too_old};
 use super::live::{Follow, Marks, POLL};
-use super::pieces::{self, PieceFile, UNFINISHED, unwritten};
+use super::pieces::{self, PieceFile, UNFINISHED, hold_folder, remove_held, unwritten};
 use super::place::{self, BadPlace, Home, RECORD};
 use super::restore::{self, Asked, What};
 use super::world::{self, Worlds, path_of, resolved, walk};
@@ -879,7 +879,7 @@ impl Backups {
 
     /// The backup folder `dir` of a server, which is there already.
     fn open(&self, id: &str, dir: &Path) -> Result<Arc<Home>> {
-        place::check(&self.ctx.paths, &self.ctx.store.dirs(), dir)?;
+        place::check_used(&self.ctx.paths, &self.ctx.store.dirs(), dir)?;
         let desk = self.desk(id);
         let mut kept = locked(&desk.home);
         if let Some(home) = kept.upgrade()
@@ -929,6 +929,7 @@ impl Backups {
             home: Some(Arc::new(home)),
             had_record,
             files: Vec::new(),
+            held: HashMap::new(),
             folders,
         })
     }
@@ -985,6 +986,8 @@ impl Backups {
         };
         // What no backup uses need not go along.
         sweep(&from);
+        // The folders of both places stay what they are until all is moved.
+        let held = from.hold_auto()?.unwrap_or_default();
         let parts = Parts::of(&from)?;
         self.check_room(to, parts.bytes())?;
         job.stage(Stage::Copying);
@@ -996,7 +999,7 @@ impl Backups {
         let _home = self.move_in(id, plan, new)?;
         // From here on the backups are in the new folder, whatever stays in the old.
         job.stage(Stage::Tidying);
-        parts.remove(from);
+        parts.remove(from, held);
         Ok(())
     }
 
@@ -1355,15 +1358,29 @@ struct NewHome {
     had_record: bool,
     /// What was put there.
     files: Vec<PathBuf>,
+    /// The folders that were made in it, held so that they stay the plain
+    /// folders they are while files are put there or taken back. Let go before
+    /// the empty ones are removed.
+    held: HashMap<PathBuf, File>,
     /// Those still empty go when this is dropped.
     folders: NewFolders,
 }
 
 impl NewHome {
+    /// Makes `folder`, which is in it, and holds it with those it is in.
     fn make_folder(&mut self, folder: &Path) -> Result<()> {
         self.folders
             .make(folder)
-            .map_err(|error| unwritten(folder, error))
+            .map_err(|error| unwritten(folder, error))?;
+        let within = folder.ancestors().take_while(|above| *above != self.dir);
+        for folder in within {
+            if !self.held.contains_key(folder)
+                && let Some(held) = hold_folder(folder)?
+            {
+                self.held.insert(folder.to_path_buf(), held);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1439,8 +1456,9 @@ impl Parts {
             // From when they were here before.
             let is_there = matches!(pieces::read(&pieces_of(&to), piece.id), Ok(Some(_)));
             if !is_there {
-                let bytes =
-                    std::fs::read(&piece.path).map_err(|error| unwritten(&piece.path, error))?;
+                // No more than a piece is, whatever has its name.
+                let bytes = pieces::read_within(&piece.path, pieces::PIECE as u64 + 1)
+                    .map_err(|error| unwritten(&piece.path, error))?;
                 new.make_folder(&folder)?;
                 self.put(&target, &bytes, new)?;
             }
@@ -1540,7 +1558,9 @@ impl Parts {
 
     /// Removes it from the folder it was in, and the folder's record if nothing of
     /// the backups is left there. What cannot be removed stays: it is only in the way.
-    fn remove(self, from: Arc<Home>) {
+    /// `held` are the folders of its automatic backups, which stay what they are
+    /// until the files are gone from them.
+    fn remove(self, from: Arc<Home>, held: Vec<File>) {
         let dir = from.dir().to_path_buf();
         let (lists, pieces, manual) = (lists_of(&dir), pieces_of(&dir), dir.join("manual"));
         // The lists first, so that none is there without its pieces.
@@ -1556,9 +1576,10 @@ impl Parts {
         }
         files.extend(self.zips.iter().map(|(name, _)| manual.join(name)));
         let mut left = 0;
-        for file in files {
-            left += usize::from(std::fs::remove_file(file).is_err());
-        }
+        // Each from its folder, which is held meanwhile.
+        remove_held(files.into_iter(), |_, gone| left += usize::from(!gone));
+        // A folder that is held cannot be removed.
+        drop(held);
         if left > 0 {
             tracing::warn!(
                 left,
@@ -1803,6 +1824,8 @@ fn again(error: &Error) -> Error {
         Error::BackupKept => Error::BackupKept,
         Error::UnknownBackup(id) => Error::UnknownBackup(id.clone()),
         Error::BadName(name) => Error::BadName(name.clone()),
+        Error::NameUnkept(name) => Error::NameUnkept(name.clone()),
+        Error::NamesAlike(name) => Error::NamesAlike(name.clone()),
         Error::InUse { name } => Error::InUse { name: name.clone() },
         Error::Exists { name } => Error::Exists { name: name.clone() },
         Error::Link { name } => Error::Link { name: name.clone() },

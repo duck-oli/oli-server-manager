@@ -125,6 +125,14 @@ pub enum Error {
     /// Not a path inside a server's folder, or a name Windows would not keep.
     #[error("not a usable name: {0:?}")]
     BadName(String),
+    /// A file or folder of a server whose name no backup can keep: Windows would
+    /// not make it again as it is.
+    #[error("no backup can keep the name of {0:?}")]
+    NameUnkept(String),
+    /// One of two names of a server that the disk keeps apart and the app takes
+    /// for one, so that a backup could not put both back.
+    #[error("{0:?} and another name are one to the app")]
+    NamesAlike(String),
     /// The server folder itself can be neither renamed nor trashed.
     #[error("the server folder itself cannot be changed")]
     RootFolder,
@@ -223,6 +231,11 @@ pub enum Error {
     /// holds such a one: trashing the server would take all of it.
     #[error("{0} cannot be a server folder")]
     UnsuitableFolder(PathBuf),
+    /// A folder that backups are kept in, one in such a folder, or one that
+    /// `holds` such a folder: the backups there could not be used any more, or
+    /// would go to the Recycle Bin with the server.
+    #[error("{dir} cannot be a server folder for the backups there")]
+    BackupFolder { dir: PathBuf, holds: bool },
     /// A folder the app keeps for itself and empties without asking, or one in
     /// it: no server is made, added or listed there.
     #[error("{0} belongs to the app")]
@@ -334,6 +347,8 @@ impl Error {
             Error::NoJava { .. } => "no java",
             Error::NotJava(_) => "not java",
             Error::BadName(_) => "bad name",
+            Error::NameUnkept(_) => "name unkept",
+            Error::NamesAlike(_) => "names alike",
             Error::RootFolder => "root folder",
             Error::Link { .. } => "link",
             Error::Exists { .. } => "exists",
@@ -360,6 +375,7 @@ impl Error {
             Error::NothingToStart => "nothing to start",
             Error::NotAServer(_) => "not a server",
             Error::UnsuitableFolder(_) => "unsuitable folder",
+            Error::BackupFolder { .. } => "backup folder",
             Error::OwnFolder(_) => "own folder",
             Error::HoldsServer(_) => "holds a server",
             Error::PlaceAway(_) => "place away",

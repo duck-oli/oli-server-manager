@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::ERROR_UNTRUSTED_MOUNT_POINT;
 
+use crate::backup::place::find_backups;
 use crate::files::handles::{
     Identity, Stamp, erase_resolved, hold, id_of, is_at, is_link, keeps_id_on_rename,
     locate_directory, move_new,
@@ -73,6 +74,8 @@ pub enum Spot {
     App,
     /// The folder of a listed server.
     Server,
+    /// A folder that the backups of a server are kept in.
+    Backups,
 }
 
 /// Why a place cannot be taken.
@@ -1131,6 +1134,15 @@ pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
         let servers: Vec<&Path> = listed.iter().map(Listed::dir).collect();
         if find_related(path, &servers, 1, inside).is_some() {
             return refuse(Refused::Nested(*spot, Spot::Server));
+        }
+        // What the app keeps for itself is moved and removed as a whole, and a
+        // server made in a backup folder keeps its backups from being used. The
+        // folder of the servers may hold backups: there they are at first.
+        let counts = |relation| *spot != Spot::Servers || relation != Relation::Within;
+        match find_backups(base, &present.servers, path, counts) {
+            None => {}
+            Some(Relation::Within) => return refuse(Refused::Nested(Spot::Backups, *spot)),
+            Some(_) => return refuse(Refused::Nested(*spot, Spot::Backups)),
         }
     }
 
