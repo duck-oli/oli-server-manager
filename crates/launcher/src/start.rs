@@ -8,8 +8,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -21,7 +20,7 @@ mod pc;
 mod profiles;
 
 pub use official::Official;
-pub use pc::{Installed, Pc, Running, ThisPc};
+pub use pc::{Id, Installed, Pc, Running, ThisPc};
 
 /// How much of the end of a log is looked through for the end of the game.
 const TAIL: u64 = 64 * 1024;
@@ -75,9 +74,19 @@ pub struct Started {
     reports: HashSet<OsString>,
     /// The log from before.
     log: Option<(SystemTime, u64)>,
-    pc: Arc<dyn Pc>,
-    /// Whether its process was seen.
-    seen: AtomicBool,
+    official: Official,
+    /// Which start of that one it is.
+    number: u64,
+    seen: Mutex<Seen>,
+}
+
+/// What a [`Started`] has seen of its game.
+#[derive(Default)]
+struct Seen {
+    /// Its process, once it was there.
+    process: Option<Id>,
+    /// How it was found to have ended, once the process was gone.
+    end: Option<Game>,
 }
 
 impl fmt::Debug for Started {
@@ -90,48 +99,62 @@ impl fmt::Debug for Started {
 
 impl Started {
     /// To be made before the game can begin.
-    fn new(pc: Arc<dyn Pc>, game_dir: &Path, left_out: Vec<String>) -> Started {
+    fn new(official: &Official, game_dir: &Path, left_out: Vec<String>) -> Started {
         Started {
             left_out,
             game_dir: game_dir.to_path_buf(),
             reports: reports(game_dir).into_iter().collect(),
             log: open_log(game_dir).map(|(_, state)| state),
-            pc,
-            seen: AtomicBool::new(false),
+            number: official.next_start(),
+            official: official.clone(),
+            seen: Mutex::default(),
         }
     }
 
     /// Looks into the folder of the game, and whether it runs: one that was ended from
-    /// outside leaves no word there.
+    /// outside leaves no word there. Once its process was seen, it is that one: a game
+    /// that comes after it is another start's, or nobody's.
     pub fn game(&self) -> Game {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(end) = &seen.end {
+            return end.clone();
+        }
+        if seen.process.is_none() && self.official.last_start() != self.number {
+            // What is there now can be of the start that followed.
+            return Game::Waiting;
+        }
+        // Not being able to look says nothing about the game.
+        let running = self.official.running();
+        if let (None, Some(running)) = (seen.process, &running) {
+            let folders = [official::plain(&self.game_dir)];
+            seen.process = self.official.game(running, &folders).map(|it| it.id);
+        }
+        let gone = match (&seen.process, &running) {
+            (Some(own), Some(running)) => !running.iter().any(|it| it.id.is(own)),
+            _ => false,
+        };
+        // Looked for after the process, which writes them before it goes.
+        let told = self.told();
+        if gone {
+            return seen.end.insert(told.unwrap_or(Game::Ended)).clone();
+        }
+        told.unwrap_or(match seen.process {
+            Some(_) => Game::Running,
+            None => Game::Waiting,
+        })
+    }
+
+    /// The end of the game, if its folder tells of it.
+    fn told(&self) -> Option<Game> {
         let mut new = reports(&self.game_dir);
         new.retain(|name| !self.reports.contains(name));
         // Their names begin with the time.
         if let Some(name) = new.into_iter().max() {
-            return Game::Crashed(self.game_dir.join("crash-reports").join(name));
+            let report = self.game_dir.join("crash-reports").join(name);
+            return Some(Game::Crashed(report));
         }
-        if let Some((file, state)) = open_log(&self.game_dir)
-            && Some(state) != self.log
-            && says_the_end(file, state.1)
-        {
-            return Game::Ended;
-        }
-        let folders = [official::plain(&self.game_dir)];
-        // Not being able to look says nothing about the game.
-        let runs = self.pc.running().ok().map(|running| {
-            let places = official::places(&self.pc.installed());
-            running
-                .iter()
-                .any(|it| official::is_game(it, &folders, &places))
-        });
-        if runs == Some(true) {
-            self.seen.store(true, Ordering::Relaxed);
-        }
-        match (self.seen.load(Ordering::Relaxed), runs) {
-            (false, _) => Game::Waiting,
-            (true, Some(false)) => Game::Ended,
-            (true, _) => Game::Running,
-        }
+        let (file, state) = open_log(&self.game_dir)?;
+        (Some(state) != self.log && says_the_end(file, state.1)).then_some(Game::Ended)
     }
 }
 

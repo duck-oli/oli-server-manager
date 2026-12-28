@@ -4,10 +4,13 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mcsm_launcher::Error;
-use mcsm_launcher::start::{Game, Installed, Launch, Official, Pc, Ready, Running, Start, Started};
+use mcsm_launcher::start::{
+    Game, Id, Installed, Launch, Official, Pc, Ready, Running, Start, Started,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -27,6 +30,7 @@ struct FakePc {
     running: Mutex<Vec<Running>>,
     opened: Mutex<Vec<Installed>>,
     refuses: bool,
+    hides_memory: bool,
     /// Is run each time someone looks at what runs.
     on_look: Mutex<Option<Hook>>,
     on_open: Mutex<Option<Hook>>,
@@ -45,7 +49,7 @@ impl Pc for FakePc {
     }
 
     fn memory_mb(&self) -> Option<u32> {
-        Some(16 * 1024)
+        (!self.hides_memory).then_some(16 * 1024)
     }
 
     fn open(&self, launcher: &Installed) -> bool {
@@ -54,6 +58,16 @@ impl Pc for FakePc {
         }
         self.opened.lock().unwrap().push(launcher.clone());
         !self.refuses
+    }
+}
+
+/// Of a process that nobody else is.
+fn new_id() -> Id {
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    let number = LAST.fetch_add(1, Ordering::Relaxed);
+    Id {
+        number,
+        started: Some(u64::from(number)),
     }
 }
 
@@ -131,6 +145,7 @@ impl Home {
 
     fn runs(&self, name: &str, program: Option<&Path>) {
         self.pc.running.lock().unwrap().push(Running {
+            id: new_id(),
             name: name.into(),
             program: program.map(Path::to_path_buf),
             folder: None,
@@ -140,6 +155,7 @@ impl Home {
     /// Java that works in a folder.
     fn java_in(&self, program: Option<&str>, folder: &Path) {
         self.pc.running.lock().unwrap().push(Running {
+            id: new_id(),
             name: "javaw.exe".into(),
             program: program.map(PathBuf::from),
             folder: Some(folder.into()),
@@ -512,6 +528,7 @@ fn opens_when(home: &Home, mut when: impl FnMut() -> bool + Send + 'static) {
         if !open && when() {
             open = true;
             pc.upgrade().unwrap().running.lock().unwrap().push(Running {
+                id: new_id(),
                 name: "MinecraftLauncher.exe".into(),
                 program: Some(OLD_PROGRAM.into()),
                 folder: None,
@@ -1061,8 +1078,14 @@ async fn the_folder_of_the_game_tells_how_it_ended() {
     home.pc.running.lock().unwrap().clear();
     // Gone without a word.
     assert_eq!(started.game(), Game::Ended);
+    // One that comes later is not it.
     home.java_in(None, &game);
-    assert_eq!(started.game(), Game::Running);
+    assert_eq!(started.game(), Game::Ended);
+    fs::write(reports.join("crash-2026-01-01_10.01.00-client.txt"), "").unwrap();
+    assert_eq!(started.game(), Game::Ended);
+
+    home.pc.running.lock().unwrap().clear();
+    let started = home.start("26.4.1").await.unwrap();
     log.push_str("[3] [Render thread/INFO]: Stopping!\r\n");
     fs::write(logs.join("latest.log"), &log).unwrap();
     assert_eq!(started.game(), Game::Ended);
@@ -1071,4 +1094,219 @@ async fn the_folder_of_the_game_tells_how_it_ended() {
     let report = reports.join("crash-2026-01-01_10.05.00-client.txt");
     fs::write(&report, "").unwrap();
     assert_eq!(started.game(), Game::Crashed(report));
+}
+
+#[tokio::test]
+async fn the_game_is_known_by_the_same_signs_whoever_asks() {
+    // Windows does not tell where it works: the places of Java have to do, also that
+    // beside a launcher which was only seen running.
+    let home = Home::new();
+    home.pc.installed.lock().unwrap().clear();
+    let official = home.official();
+    let launcher = Path::new(r"D:\mc\MinecraftLauncher.exe");
+    home.runs("MinecraftLauncher.exe", Some(launcher));
+    assert_eq!(official.ready(), Ready::LauncherOpen);
+    for java in [
+        home.minecraft().join(r"runtime\a\bin\javaw.exe"),
+        r"D:\mc\runtime\a\bin\javaw.exe".into(),
+    ] {
+        home.pc.running.lock().unwrap().clear();
+        let started = official.start(&home.launch("26.4.1")).await.unwrap();
+        home.runs("javaw.exe", Some(&java));
+        assert_eq!(official.ready(), Ready::GameOpen);
+        assert_eq!(started.game(), Game::Running);
+        // It is still the same one when Windows tells more or less of it.
+        let mut running = home.pc.running.lock().unwrap();
+        running[0].program = None;
+        running[0].id.started = None;
+        drop(running);
+        assert_eq!(started.game(), Game::Running);
+    }
+}
+
+#[tokio::test]
+async fn a_number_that_was_given_again_is_another_process() {
+    let home = Home::new();
+    let started = home.start("26.4.1").await.unwrap();
+    home.java_in(None, &ours_of(&home));
+    assert_eq!(started.game(), Game::Running);
+    home.pc.running.lock().unwrap()[0].id.started = Some(u64::MAX);
+    assert_eq!(started.game(), Game::Ended);
+}
+
+#[tokio::test]
+async fn a_start_whose_game_was_never_seen_does_not_take_that_of_the_next() {
+    let home = Home::new();
+    let official = home.official();
+    let first = official.start(&home.launch("26.4.1")).await.unwrap();
+    let second = official.start(&home.launch("26.4.1")).await.unwrap();
+    let game = ours_of(&home);
+    home.java_in(None, &game);
+    fs::create_dir_all(game.join("logs")).unwrap();
+    let log = "[3] [Render thread/INFO]: Stopping!\n";
+    fs::write(game.join("logs/latest.log"), log).unwrap();
+    assert_eq!(first.game(), Game::Waiting);
+    assert_eq!(second.game(), Game::Ended);
+}
+
+#[tokio::test]
+async fn a_refused_try_leaves_the_last_backup_alone() {
+    let home = Home::new();
+    home.start("1.20.1").await.unwrap();
+    let last = home.backup(&format!("{OLD}.last"));
+    assert_eq!(fs::read_to_string(&last).unwrap(), LIST);
+    let version = home.minecraft().join(VERSION);
+    opens_when(&home, move || {
+        fs::read_to_string(&version).unwrap().contains("26.4.1")
+    });
+    assert!(home.start("26.4.1").await.is_err());
+    assert_eq!(fs::read_to_string(&last).unwrap(), LIST);
+    let kept: Vec<_> = fs::read_dir(home.backup("")).unwrap().collect();
+    // The first, the last, and what the jar is of.
+    assert_eq!(kept.len(), 3, "{kept:?}");
+}
+
+#[tokio::test]
+async fn what_a_crash_left_of_a_backup_is_taken_up_or_thrown_away() {
+    // After the exchange: it is what was replaced, and here the first one.
+    let home = Home::new();
+    home.start("26.4.1").await.unwrap();
+    fs::remove_file(home.backup(OLD)).unwrap();
+    let (last, next) = (format!("{OLD}.last"), format!("{OLD}.next"));
+    fs::rename(home.backup(&last), home.backup(&next)).unwrap();
+    home.start("26.4.1").await.unwrap();
+    assert_eq!(fs::read_to_string(home.backup(OLD)).unwrap(), LIST);
+    assert!(!home.backup(&next).exists());
+
+    // Before it: the list is still that, so nothing was replaced.
+    let kept = fs::read_to_string(home.backup(&last)).unwrap();
+    fs::copy(home.minecraft().join(OLD), home.backup(&next)).unwrap();
+    let version = home.minecraft().join(VERSION);
+    opens_when(&home, move || {
+        fs::read_to_string(&version).unwrap().contains("1.20.1")
+    });
+    assert!(home.start("1.20.1").await.is_err());
+    assert_eq!(fs::read_to_string(home.backup(&last)).unwrap(), kept);
+    assert!(!home.backup(&next).exists());
+}
+
+#[tokio::test]
+async fn a_removal_that_stopped_anywhere_is_finished_by_the_next() {
+    fn quiet(home: &Home) {
+        *home.pc.on_look.lock().unwrap() = None;
+        home.pc.running.lock().unwrap().clear();
+    }
+    async fn fails(home: &Home) {
+        assert!(home.official().remove().await.is_err());
+        quiet(home);
+    }
+    let gone = "versions/oli-launcher.gone";
+    for stop in 0..5 {
+        let home = Home::new();
+        home.put(STORE, LIST);
+        let before = home.all();
+        home.start("26.4.1").await.unwrap();
+        home.put("versions/oli-launcher/oli-launcher.jar", "a jar");
+        home.put("versions/oli-launcher/natives/a.dll", "a part");
+        let whole = |home: &Home| {
+            let of = |it: &str| {
+                home.minecraft()
+                    .join("versions/oli-launcher")
+                    .join(it)
+                    .exists()
+            };
+            of("oli-launcher.json") && of("oli-launcher.jar") && of("natives/a.dll")
+        };
+        let (old, store) = (home.minecraft().join(OLD), home.minecraft().join(STORE));
+        let named = |list: &Path| fs::read_to_string(list).unwrap().contains("oli-launcher");
+        match stop {
+            // The first list is changed, and neither the second nor back can be done.
+            0 => {
+                opens_when(&home, move || !named(&old));
+                fails(&home).await;
+                assert_eq!(home.text(OLD), LIST);
+                assert_ne!(home.text(STORE), LIST);
+                assert!(whole(&home));
+            }
+            // Both are, and the version is not begun.
+            1 => {
+                opens_when(&home, move || !named(&store));
+                fails(&home).await;
+                assert_eq!(home.text(STORE), LIST);
+                assert!(whole(&home));
+            }
+            // The note of the jar cannot go.
+            2 => {
+                let note = home.backup("jar-of");
+                fs::remove_file(&note).unwrap();
+                fs::create_dir(&note).unwrap();
+                fails(&home).await;
+                assert!(whole(&home));
+                fs::remove_dir(&note).unwrap();
+            }
+            // Something of the version is held: all of it stays, not half.
+            3 => {
+                use std::os::windows::fs::OpenOptionsExt;
+                let held = fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(1)
+                    .open(home.minecraft().join("versions/oli-launcher/natives/a.dll"))
+                    .unwrap();
+                fails(&home).await;
+                assert!(whole(&home));
+                drop(held);
+            }
+            // It has its other name and is half empty.
+            _ => {
+                home.official().remove().await.unwrap();
+                home.put(&format!("{gone}/oli-launcher.jar"), "a jar");
+            }
+        }
+        if stop == 4 {
+            // A start in between is not in its way.
+            home.start("1.20.1").await.unwrap();
+        }
+        home.official().remove().await.unwrap();
+        assert_eq!(home.all(), before, "{stop}");
+        assert!(!home.minecraft().join("versions/oli-launcher").exists());
+        assert!(!home.minecraft().join(gone).exists());
+    }
+}
+
+#[tokio::test]
+async fn a_start_that_stopped_half_way_is_healed_by_the_next() {
+    let home = Home::new();
+    home.put(STORE, "{\"profiles\":{}}");
+    home.start("1.20.1").await.unwrap();
+    let old = home.minecraft().join(OLD);
+    opens_when(&home, move || {
+        fs::read_to_string(&old).unwrap().contains("1111")
+    });
+    let mut launch = home.launch("26.4.1");
+    launch.memory_mb = 1111;
+    assert!(home.official().start(&launch).await.is_err());
+    // The first list could not go back, so the version stays with it.
+    assert_eq!(home.entry(OLD)["javaArgs"], "-Xmx1111M");
+    assert_eq!(home.entry(STORE)["javaArgs"], "-Xmx4096M");
+    assert_eq!(home.version()["inheritsFrom"], "26.4.1");
+
+    home.pc.running.lock().unwrap().clear();
+    launch.version = "1.19.4".into();
+    launch.memory_mb = 2222;
+    home.official().start(&launch).await.unwrap();
+    assert_eq!(home.entry(OLD), home.entry(STORE));
+    assert_eq!(home.entry(OLD)["javaArgs"], "-Xmx2222M");
+    assert_eq!(home.version()["inheritsFrom"], "1.19.4");
+}
+
+#[tokio::test]
+async fn without_knowing_the_memory_of_the_pc_no_more_than_4_gb_is_taken() {
+    let mut home = Home::new();
+    Arc::get_mut(&mut home.pc).unwrap().hides_memory = true;
+    let mut launch = home.launch("26.4.1");
+    for (asked, given) in [(8192, "-Xmx4096M"), (2048, "-Xmx2048M")] {
+        launch.memory_mb = asked;
+        home.official().start(&launch).await.unwrap();
+        assert_eq!(home.entry(OLD)["javaArgs"], given);
+    }
 }
