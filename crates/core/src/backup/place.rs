@@ -14,12 +14,16 @@ use crate::files::handles::{hold, is_link, is_sharing_violation, move_new};
 use crate::http::long_path;
 use crate::model::Server;
 use crate::paths::{BACKUPS_DIR, Paths, dir_name};
-use crate::store::{Relation, check_not_ours, config_bytes, find_related, stage};
+use crate::store::{
+    MAX_CONFIG, Relation, check_not_ours, config_bytes, find_related, read_up_to, stage,
+};
 use crate::{Error, Result};
 
 pub(super) const RECORD: &str = "backup.json";
 const SCHEMA: u32 = 1;
 const MAX_RECORD: u64 = 64 * 1024;
+/// More than the record of a server with many schedules takes.
+const MAX_PLAN: u64 = 16 * MAX_CONFIG;
 /// The folders the backups themselves are in.
 const PARTS: [&str; 2] = ["auto", "manual"];
 
@@ -50,11 +54,85 @@ pub fn default_dir(servers_dir: &Path, name: &str) -> PathBuf {
     parent.join(dir_name(name, &taken))
 }
 
+/// The backup folders that the records of the servers name, of those that are
+/// listed and of those that were. A record that cannot be read names none:
+/// nobody is kept from adding a server by it.
+fn planned(state: &Path) -> Vec<PathBuf> {
+    let named = |file: PathBuf| {
+        let bytes = read_up_to(&file, MAX_PLAN).ok()?;
+        let record: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let dir = PathBuf::from(record.get("backup")?.get("dir")?.as_str()?);
+        dir.is_absolute().then_some(dir)
+    };
+    let Ok(records) = std::fs::read_dir(state.join("plans")) else {
+        return Vec::new();
+    };
+    let files = records.flatten().map(|entry| entry.path());
+    files.filter_map(named).collect()
+}
+
+/// The folders that backups are kept in.
+pub(crate) struct BackupFolders {
+    /// Those that a record names, and then where the backups go unless the user
+    /// chooses.
+    pub(crate) dirs: Vec<PathBuf>,
+    /// How many of them a record names.
+    named: usize,
+}
+
+impl BackupFolders {
+    /// `servers_dir` is where servers are made now. They can also be below the
+    /// folder servers are made in at first.
+    pub(crate) fn of(paths: &Paths, servers_dir: &Path) -> BackupFolders {
+        let mut dirs = planned(&paths.state);
+        let named = dirs.len();
+        dirs.push(servers_dir.join(BACKUPS_DIR));
+        if servers_dir != paths.servers {
+            dirs.push(paths.servers.join(BACKUPS_DIR));
+        }
+        BackupFolders { dirs, named }
+    }
+
+    /// Whether a folder that stands so to the one at `at` is refused. Where the
+    /// backups go by default is a folder beside the servers: only what is in it
+    /// counts, not what holds it, as the folder of the servers does.
+    pub(crate) fn counts(&self, at: usize, relation: Relation) -> bool {
+        at < self.named || relation != Relation::Within
+    }
+}
+
+/// How `dir`, where a folder of the app is to be, stands to a folder that
+/// backups are kept in, if in a way that `counts`.
+pub(crate) fn find_backups(
+    paths: &Paths,
+    servers_dir: &Path,
+    dir: &Path,
+    counts: impl Fn(Relation) -> bool,
+) -> Option<Relation> {
+    let folders = BackupFolders::of(paths, servers_dir);
+    let dirs: Vec<&Path> = folders.dirs.iter().map(PathBuf::as_path).collect();
+    let counts = |at, relation| folders.counts(at, relation) && counts(relation);
+    find_related(dir, &dirs, 1, counts).map(|(_, relation)| relation)
+}
+
 /// Whether `dir`, which need not be there yet, may be chosen for backups. What
 /// it leads to counts as much as how it is written. Nothing is made.
 ///
 /// `servers` are the folders of all listed servers, as `Store::dirs` gives them.
 pub fn check(paths: &Paths, servers: &[PathBuf], dir: &Path) -> Result<()> {
+    check_for(paths, servers, dir, true)
+}
+
+/// `check` for a folder that holds the backups of a server already. That a
+/// server or a folder of the app lies in it is for whoever chooses a folder:
+/// the backups in it are to be listed, put back and moved away all the same.
+/// Nothing that is removed or moved there is of such a server: only files that
+/// the app has named, right in the folders it has made.
+pub(super) fn check_used(paths: &Paths, servers: &[PathBuf], dir: &Path) -> Result<()> {
+    check_for(paths, servers, dir, false)
+}
+
+fn check_for(paths: &Paths, servers: &[PathBuf], dir: &Path, chosen: bool) -> Result<()> {
     if !dir.is_absolute() {
         return Err(bad(BadPlace::NotWritable));
     }
@@ -65,14 +143,18 @@ pub fn check(paths: &Paths, servers: &[PathBuf], dir: &Path) -> Result<()> {
         return Err(bad(BadPlace::DriveRoot));
     }
     let server_dirs: Vec<&Path> = servers.iter().map(PathBuf::as_path).collect();
-    if let Some((_, relation)) = find_related(dir, &server_dirs, 1, |_, _| true) {
+    let counts = |_, relation| chosen || relation != Relation::Within;
+    if let Some((_, relation)) = find_related(dir, &server_dirs, 1, counts) {
         return Err(bad(match relation {
             Relation::Within => BadPlace::HoldsServer,
             Relation::Same | Relation::Around => BadPlace::InServer,
         }));
     }
-    if check_not_ours(paths, dir).is_err() {
-        return Err(bad(BadPlace::AppFolder));
+    match check_not_ours(paths, dir) {
+        Ok(()) => {}
+        // It holds a folder of the app.
+        Err(Error::UnsuitableFolder(_)) if !chosen => {}
+        Err(_) => return Err(bad(BadPlace::AppFolder)),
     }
     match std::fs::symlink_metadata(dir) {
         Ok(found) if is_link(&found) => Err(bad(BadPlace::Link)),
@@ -382,6 +464,27 @@ mod tests {
         );
         // Asking makes nothing.
         assert!(!servers.join("_backups").join("a_b_").exists());
+    }
+
+    #[test]
+    fn a_folder_in_use_may_hold_a_server_or_a_folder_of_the_app() {
+        let world = World::new();
+        let server = world.server("a", "oak");
+        let servers = [server.dir.clone()];
+        let used = |dir: &Path| why(check_used(&world.paths, &servers, dir));
+        let app = &world.paths.own[0];
+        fs::create_dir_all(app).unwrap();
+        // That belongs to choosing the folder.
+        assert_eq!(used(&world.paths.servers), None);
+        assert_eq!(used(&world.root.join("local")), None);
+        assert_eq!(used(&world.root), None);
+        // In a server it would go with it, and what is the app's is emptied.
+        assert_eq!(used(&server.dir.join("x")), Some(BadPlace::InServer));
+        assert_eq!(used(&server.dir), Some(BadPlace::InServer));
+        assert_eq!(used(app), Some(BadPlace::AppFolder));
+        assert_eq!(used(&app.join("cache")), Some(BadPlace::AppFolder));
+        let root = world.root.ancestors().last().unwrap();
+        assert_eq!(used(root), Some(BadPlace::DriveRoot));
     }
 
     #[test]

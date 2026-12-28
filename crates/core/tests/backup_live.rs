@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 use mcsm_core::backup::place::{BadPlace, Home};
 use mcsm_core::backup::service::{Options, Step};
 use mcsm_core::backup::{
-    Auto, BackupInfo, BackupJob, Backups, Cause, EntryKind, Listing, Stage, Tab, Work,
+    Auto, BackupInfo, BackupJob, Backups, Cause, EntryKind, Listing, Stage, Tab, What, Work,
 };
 use mcsm_core::catalog::Catalog;
 use mcsm_core::http::Http;
@@ -1010,6 +1010,87 @@ async fn the_limit_leaves_the_last_one_from_before_a_restore() {
     let left = world.listing("a").await;
     assert_eq!(world.ids(&left), [&newest, &made[2]]);
     assert_eq!(said, 3);
+}
+
+#[tokio::test]
+async fn backups_are_used_though_a_server_lies_in_their_folder() {
+    let world = World::new();
+    let dir = world.add_off("a");
+    // As it could come about before such a server was refused: one right in the
+    // folder of the backups, and one in a backup that was unpacked beside its zip.
+    let place = world.dir.path().join("kept");
+    let inner = [place.join("birch"), place.join("manual").join("unpacked")];
+    let piece = "0a".to_string() + &"1".repeat(62);
+    let server = world
+        .ctx
+        .store
+        .with_server("a", |server| Ok(server.clone()));
+    drop(Home::create(&place, &server.unwrap()).unwrap());
+    for (id, inner) in ["b", "c"].into_iter().zip(&inner) {
+        world.ctx.store.add(inner, &config(id, "")).unwrap();
+        // Named as what the app removes of its own.
+        for name in [".tmpAbC123", "backup.json", "x.zip", "abcdef.part", &piece] {
+            fs::write(inner.join(name), name).unwrap();
+        }
+        fs::create_dir_all(inner.join("auto/pieces/0a")).unwrap();
+        fs::write(inner.join("auto/pieces/0a").join(&piece), "piece").unwrap();
+        fs::create_dir_all(inner.join("auto/lists")).unwrap();
+        fs::write(inner.join("auto/lists/.tmpAbC123"), "list").unwrap();
+    }
+    world.change_plan("a", |plan| plan.dir = Some(place.clone()));
+    let there: Vec<_> = inner.iter().map(|inner| all_in(inner)).collect();
+
+    // Listed, made, deleted, written out and put back.
+    assert!(world.listing("a").await.backups.is_empty());
+    let first = world.make("a", EVERY).await;
+    fs::write(dir.join("world/region"), noise(3, 400_000)).unwrap();
+    let second = world.make("a", EVERY).await;
+    world.backups.manual("a", "").await.unwrap();
+    world
+        .backups
+        .delete("a", Tab::Auto, &first.id)
+        .await
+        .unwrap();
+    let zip = world.dir.path().join("out.zip");
+    world.backups.export("a", &second.id, &zip).await.unwrap();
+    assert!(zip.is_file());
+    fs::write(dir.join("world/region"), "later").unwrap();
+    let restored = world
+        .backups
+        .restore("a", Tab::Auto, &second.id, What::World, false);
+    restored.await.unwrap();
+    assert_eq!(
+        fs::read(dir.join("world/region")).unwrap(),
+        noise(3, 400_000)
+    );
+    for (inner, there) in inner.iter().zip(&there) {
+        assert_eq!(&all_in(inner), there);
+    }
+
+    // And taken along to another folder. The servers stay where they are.
+    let new = world.dir.path().join("other");
+    let plan = BackupPlan {
+        dir: Some(new.clone()),
+        ..world.plan("a")
+    };
+    let before = world.listing("a").await.backups;
+    assert_eq!(before.len(), 2);
+    world.backups.set_plan("a", plan, true).await.unwrap();
+    assert_eq!(world.listing("a").await.backups, before);
+    assert!(!place.join("auto").exists());
+    for (inner, there) in inner.iter().zip(&there) {
+        assert_eq!(&all_in(inner), there);
+    }
+    // No backups are put where a server lies, as before.
+    let back = BackupPlan {
+        dir: Some(place.clone()),
+        ..world.plan("a")
+    };
+    let refused = world.backups.set_plan("a", back, true).await;
+    assert!(
+        matches!(refused, Err(Error::BackupPlace(BadPlace::HoldsServer))),
+        "{refused:?}"
+    );
 }
 
 #[tokio::test]

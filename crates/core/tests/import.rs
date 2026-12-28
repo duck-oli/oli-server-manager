@@ -635,6 +635,50 @@ async fn copied_folder_gets_its_own_id() {
 }
 
 #[tokio::test]
+async fn a_backup_that_was_unpacked_beside_its_zip_is_added_once_it_is_moved_away() {
+    let world = World::new().await;
+    let backups = world.root().join("backups").join("oak");
+    let planned = world.ctx.plans.change("a", |plans| {
+        plans.backup.dir = Some(backups.clone());
+        Ok(())
+    });
+    planned.unwrap();
+    let jar = paperclip("paper", GAME, 25);
+    let unpacked = backups.join("manual").join("2026-12-27 13.20.05");
+    let files: [(&str, &[u8]); 3] = [
+        ("paper.jar", &jar),
+        ("server.properties", b"server-port=25565\n"),
+        ("world/level.dat", b"world"),
+    ];
+    put(&unpacked, &files);
+    let before = snapshot(&unpacked);
+    let refused = world.inspect(&unpacked);
+    assert!(
+        matches!(&refused, Err(Error::BackupFolder { dir, holds: false }) if *dir == unpacked),
+        "{refused:?}"
+    );
+    let (refused, _) = world
+        .import(request(&unpacked, jar_launch("paper.jar")))
+        .await;
+    assert!(
+        matches!(refused, Err(Error::BackupFolder { holds: false, .. })),
+        "{refused:?}"
+    );
+    assert_eq!(snapshot(&unpacked), before);
+    // And a folder around the backups: they would go to the bin with it.
+    let around = world.inspect(&world.root().join("backups"));
+    assert!(
+        matches!(around, Err(Error::BackupFolder { holds: true, .. })),
+        "{around:?}"
+    );
+
+    let moved = world.root().join("srv").join("oak");
+    std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    std::fs::rename(&unpacked, &moved).unwrap();
+    assert!(matches!(world.inspect(&moved), Ok(Folder::Server(_))));
+}
+
+#[tokio::test]
 async fn relist_writes_nothing_when_it_is_refused() {
     let world = World::new().await;
     let (dir, req) = paper_folder(&world, "a");

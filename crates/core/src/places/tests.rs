@@ -583,6 +583,54 @@ fn places_that_overlap_or_cannot_be_written_to_are_refused() {
 }
 
 #[test]
+fn no_place_is_taken_in_or_around_a_backup_folder() {
+    let home = Home::new();
+    let base = &home.base;
+    let present = home.spots();
+    let place = home.place("d");
+    let backups = place.join("backups").join("oak");
+    std::fs::create_dir_all(&backups).unwrap();
+    let plans = crate::plans::PlanStore::open(base);
+    let planned = plans.change("a", |plans| {
+        plans.backup.dir = Some(backups.clone());
+        Ok(())
+    });
+    planned.unwrap();
+    let with = |change: &dyn Fn(&mut Spots)| {
+        let mut wanted = present.clone();
+        change(&mut wanted);
+        check(base, &present, &wanted)
+    };
+    use Refused::Nested;
+    use Spot::{Backups, Cache, Java, Program, Servers};
+    let is = |change: &dyn Fn(&mut Spots), why: Refused| assert_eq!(refused(with(change)), why);
+    // What the app keeps there is moved and removed as a whole.
+    is(&|w| w.java = backups.clone(), Nested(Java, Backups));
+    is(
+        &|w| w.cache = backups.join("manual"),
+        Nested(Cache, Backups),
+    );
+    is(
+        &|w| w.program = Some(backups.join("app")),
+        Nested(Program, Backups),
+    );
+    is(
+        &|w| w.program = Some(place.clone()),
+        Nested(Backups, Program),
+    );
+    // Servers made in a backup folder would keep its backups from being used.
+    is(&|w| w.servers = backups.clone(), Nested(Servers, Backups));
+    is(&|w| w.servers = backups.join("x"), Nested(Servers, Backups));
+    // The backups are in the folder of the servers unless the user chooses.
+    with(&|w| w.servers = place.clone()).unwrap();
+    with(&|w| w.java = place.join("other")).unwrap();
+
+    // Records that cannot be read refuse nothing.
+    std::fs::write(base.state.join("plans").join("a.json"), "{").unwrap();
+    with(&|w| w.java = backups.clone()).unwrap();
+}
+
+#[test]
 fn what_the_user_has_already_is_not_refused() {
     let home = Home::new();
     // Servers beside everything, as the settings allow.

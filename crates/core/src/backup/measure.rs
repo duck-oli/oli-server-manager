@@ -51,7 +51,10 @@ fn committed() -> u64 {
 /// at the most than before it.
 async fn measured<T>(what: &str, work: impl Future<Output = T>) -> T {
     let before = committed();
-    let (stop, most) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+    let (stop, most) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicU64::new(0)),
+    );
     let (stopped, seen) = (stop.clone(), most.clone());
     let watch = std::thread::spawn(move || {
         while !stopped.load(Ordering::Relaxed) {

@@ -468,6 +468,14 @@ fn every_error() -> Vec<Error> {
         Error::NotAServer(path()),
         Error::UnsuitableFolder(path()),
         Error::OwnFolder(path()),
+        Error::BackupFolder {
+            dir: path(),
+            holds: false,
+        },
+        Error::BackupFolder {
+            dir: path(),
+            holds: true,
+        },
         Error::HoldsServer(path()),
         Error::PlaceAway(Kind::Java),
         Error::PlaceAway(Kind::Cache),
@@ -478,6 +486,7 @@ fn every_error() -> Vec<Error> {
         Error::BadPlace(Refused::Locked(Spot::Servers)),
         Error::BadPlace(Refused::Nested(Spot::Java, Spot::App)),
         Error::BadPlace(Refused::Nested(Spot::Program, Spot::Server)),
+        Error::BadPlace(Refused::Nested(Spot::Java, Spot::Backups)),
         Error::BadPlace(Refused::Taken(Spot::Java)),
         Error::BadPlace(Refused::Runs("겨울".into())),
         Error::NotSigned,

@@ -337,6 +337,14 @@ pub fn explain(e: &Error) -> Notice {
             "이 폴더는 서버로 추가할 수 없습니다.",
             "서버 파일만 들어 있는 폴더를 고르세요.",
         ),
+        Error::BackupFolder { holds: false, .. } => n(
+            "백업 폴더 안이라 서버로 쓸 수 없습니다.",
+            "폴더를 다른 곳으로 옮긴 뒤 추가하세요.",
+        ),
+        Error::BackupFolder { holds: true, .. } => n(
+            "백업 폴더가 들어 있어 서버로 쓸 수 없습니다.",
+            "백업 폴더가 없는 폴더를 고르세요.",
+        ),
         Error::OwnFolder(_) => n(
             "구동기가 쓰는 폴더라 서버를 둘 수 없습니다.",
             "다른 폴더를 고르세요.",
@@ -510,6 +518,7 @@ fn spot(spot: Spot) -> &'static str {
         Spot::Cache => "캐시 파일",
         Spot::App => "구동기 정보",
         Spot::Server => "등록된 서버",
+        Spot::Backups => "백업",
     }
 }
 

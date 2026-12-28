@@ -865,7 +865,7 @@ impl Backups {
 
     /// The backup folder `dir` of a server, which is there already.
     fn open(&self, id: &str, dir: &Path) -> Result<Arc<Home>> {
-        place::check(&self.ctx.paths, &self.ctx.store.dirs(), dir)?;
+        place::check_used(&self.ctx.paths, &self.ctx.store.dirs(), dir)?;
         let desk = self.desk(id);
         let mut kept = locked(&desk.home);
         if let Some(home) = kept.upgrade()
@@ -1220,7 +1220,10 @@ impl Backups {
         // One from later than now says that the clock was set back. Then their
         // dates tell neither which is the newest nor which was made before the
         // last restore, so all are counted and none of them goes.
-        if weight.latest.is_some_and(|latest| latest > SystemTime::now()) {
+        if weight
+            .latest
+            .is_some_and(|latest| latest > SystemTime::now())
+        {
             weight.may_go.clear();
         }
         Some(weight)

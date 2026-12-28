@@ -470,7 +470,9 @@ impl Home {
     /// their age alone.
     pub fn weigh_readable(&self) -> Result<Vec<Weighed>> {
         let heads = self.scan(|_, _| {})?.readable;
-        let weighed = heads.iter().map(|head| head.weighed(self.is_kept(&head.id)));
+        let weighed = heads
+            .iter()
+            .map(|head| head.weighed(self.is_kept(&head.id)));
         Ok(weighed.collect())
     }
 
@@ -536,7 +538,11 @@ impl Home {
             all.push(Weighed {
                 id: String::new(),
                 at: now,
-                number: Some(all[last].number.map_or(1, |number| number.saturating_add(1))),
+                number: Some(
+                    all[last]
+                        .number
+                        .map_or(1, |number| number.saturating_add(1)),
+                ),
                 kept: false,
                 pieces: Vec::new(),
             });

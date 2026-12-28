@@ -16,6 +16,7 @@ use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 use crate::backup::is_unfinished;
+use crate::backup::place::BackupFolders;
 use crate::files::{
     STAGE_PREFIX, ServerFiles,
     handles::{Identity, identity},
@@ -429,7 +430,8 @@ impl Store {
         let dir = simplified(std::fs::canonicalize(&dir).map_err(io_error(&dir))?);
 
         check_not_ours(&self.paths, &dir)?;
-        check_folder(&state.entries, &dir)?;
+        let backups = BackupFolders::of(&self.paths, &state.settings.servers_dir);
+        check_folder(&state.entries, &backups, &dir)?;
         self.check_left(&config.id, &dir)?;
 
         let file = dir.join(SERVER_FILE);
@@ -476,7 +478,8 @@ impl Store {
             return Err(Error::AlreadyListed(config.id));
         }
         check_not_ours(&self.paths, &dir)?;
-        check_folder(&state.entries, &dir)?;
+        let backups = BackupFolders::of(&self.paths, &state.settings.servers_dir);
+        check_folder(&state.entries, &backups, &dir)?;
         self.check_left(&config.id, &dir)?;
         wanted()?;
         let mut entries = state.entries.clone();
@@ -584,11 +587,14 @@ impl Store {
     }
 
     /// Whether a server could be listed at `dir`, a resolved path that need not
-    /// exist: `AlreadyListed` or `Nested` if not.
+    /// exist: `AlreadyListed`, `Nested` or `BackupFolder` if not.
     pub(crate) fn check_folder(&self, dir: &Path) -> Result<()> {
         // Looked at without the lock: folders on a network take a while.
-        let entries = self.lock().entries.clone();
-        check_folder(&entries, dir)
+        let (entries, servers_dir) = {
+            let state = self.lock();
+            (state.entries.clone(), state.settings.servers_dir.clone())
+        };
+        check_folder(&entries, &BackupFolders::of(&self.paths, &servers_dir), dir)
     }
 
     /// Rewrites the `server.json` of the server with the same id. Settings that
@@ -874,12 +880,25 @@ pub(crate) fn listed_in(state: &Path) -> Result<Vec<Listed>> {
     Ok(entries.into_iter().map(load).collect())
 }
 
-/// Refuses a folder that is listed, lies in a listed one or holds one. `dir` is a
-/// resolved path.
-fn check_folder(entries: &[Entry], dir: &Path) -> Result<()> {
-    let listed: Vec<&Path> = entries.iter().map(|entry| entry.dir.as_path()).collect();
-    match find_related(dir, &listed, 1, |_, _| true) {
+/// Refuses a folder that is listed, lies in a listed one or holds one, and one
+/// that is among `backups`, the folders that backups are kept in, lies in one of
+/// them or holds one. `dir` is a resolved path.
+fn check_folder(entries: &[Entry], backups: &BackupFolders, dir: &Path) -> Result<()> {
+    let listed = entries.iter().map(|entry| entry.dir.as_path());
+    // All at once, so that the disk is asked once about each folder.
+    let others: Vec<&Path> = listed
+        .chain(backups.dirs.iter().map(PathBuf::as_path))
+        .collect();
+    let counts =
+        |at: usize, relation| at < entries.len() || backups.counts(at - entries.len(), relation);
+    match find_related(dir, &others, 1, counts) {
         None => Ok(()),
+        // A server in a backup folder keeps its backups from being used, and
+        // one around it takes them along to the Recycle Bin.
+        Some((at, relation)) if at >= entries.len() => Err(Error::BackupFolder {
+            dir: dir.to_path_buf(),
+            holds: relation == Relation::Within,
+        }),
         Some((_, Relation::Same)) => Err(Error::AlreadyListed(dir.display().to_string())),
         // Recycling the outer folder would take the other server with it.
         Some((at, _)) => Err(Error::Nested {
@@ -1963,6 +1982,76 @@ mod tests {
         let outside = with_config(&tmp.path().join("outer"), "b");
         assert!(matches!(outside, Err(Error::Nested { .. })));
         assert_eq!(store.servers().len(), 1);
+    }
+
+    /// Has the record of the server `id` name `dir` as its backup folder.
+    fn plan_backups(paths: &Paths, id: &str, dir: &Path) {
+        let plans = crate::plans::PlanStore::open(paths);
+        let planned = plans.change(id, |plans| {
+            plans.backup.dir = Some(dir.to_path_buf());
+            Ok(())
+        });
+        planned.unwrap();
+    }
+
+    #[test]
+    fn no_server_is_listed_in_or_around_a_backup_folder() {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        let root = resolved(&tmp);
+        // Of a server that is listed, and of one that was.
+        let backups = root.join("drive").join("backups");
+        plan_backups(&paths, "a", &backups.join("oak"));
+        plan_backups(&paths, "gone", &root.join("old"));
+        std::fs::create_dir_all(backups.join("oak").join("manual")).unwrap();
+        let refused = |dir: PathBuf, holds: bool, added: Result<()>| {
+            let is_it = matches!(&added, Err(Error::BackupFolder { dir: of, holds: how })
+                if *of == dir && *how == holds);
+            assert!(is_it, "{dir:?}: {added:?}");
+        };
+        let with_config = |dir: &Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            write_config(dir, &config("b")).unwrap();
+            store.adopt(dir).map(|_| ())
+        };
+        // A backup that was unpacked beside its zip.
+        let unpacked = backups.join("oak").join("manual").join("2026-12-27");
+        for (dir, holds) in [
+            (unpacked, false),
+            (backups.join("oak"), false),
+            (root.join("OLD").join("x"), false),
+            (backups.clone(), true),
+            (root.join("drive"), true),
+            // Where the backups go unless the user chooses.
+            (paths.servers.join("_backups").join("x"), false),
+        ] {
+            refused(dir.clone(), holds, store.add(&dir, &config("b")));
+            refused(dir.clone(), holds, store.check_folder(&dir));
+            refused(dir.clone(), holds, with_config(&dir));
+            assert!(
+                !dir.join(SERVER_FILE).exists()
+                    || std::fs::remove_file(dir.join(SERVER_FILE)).is_ok()
+            );
+        }
+        assert!(store.servers().is_empty());
+        // Beside them a server is fine.
+        store.add(&backups.join("birch"), &config("b")).unwrap();
+    }
+
+    #[test]
+    fn records_that_cannot_be_read_keep_no_server_from_being_listed() {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        let plans = paths.state.join("plans");
+        std::fs::create_dir_all(plans.join("folder.json")).unwrap();
+        std::fs::write(plans.join("broken.json"), "{").unwrap();
+        std::fs::write(plans.join("other.json"), r#"{"backup":{"dir":7}}"#).unwrap();
+        std::fs::write(plans.join("relative.json"), r#"{"backup":{"dir":"x"}}"#).unwrap();
+        store.add(&resolved(&tmp).join("a"), &config("a")).unwrap();
+        // And with a file where their folder would be.
+        std::fs::remove_dir_all(&plans).unwrap();
+        std::fs::write(&plans, "").unwrap();
+        store.add(&resolved(&tmp).join("b"), &config("b")).unwrap();
     }
 
     #[test]

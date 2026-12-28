@@ -223,6 +223,11 @@ pub enum Error {
     /// holds such a one: trashing the server would take all of it.
     #[error("{0} cannot be a server folder")]
     UnsuitableFolder(PathBuf),
+    /// A folder that backups are kept in, one in such a folder, or one that
+    /// `holds` such a folder: the backups there could not be used any more, or
+    /// would go to the Recycle Bin with the server.
+    #[error("{dir} cannot be a server folder for the backups there")]
+    BackupFolder { dir: PathBuf, holds: bool },
     /// A folder the app keeps for itself and empties without asking, or one in
     /// it: no server is made, added or listed there.
     #[error("{0} belongs to the app")]
@@ -360,6 +365,7 @@ impl Error {
             Error::NothingToStart => "nothing to start",
             Error::NotAServer(_) => "not a server",
             Error::UnsuitableFolder(_) => "unsuitable folder",
+            Error::BackupFolder { .. } => "backup folder",
             Error::OwnFolder(_) => "own folder",
             Error::HoldsServer(_) => "holds a server",
             Error::PlaceAway(_) => "place away",

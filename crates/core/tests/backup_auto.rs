@@ -1204,7 +1204,10 @@ fn shared_pieces(world: &World, home: &Home, seed: u64) -> Vec<String> {
     let mut ids = Vec::new();
     for number in 0..8u64 {
         let file = format!("world/r{}", number % 3);
-        world.write(&file, &noise(seed + number, PIECE / 8 + 1000 * number as usize));
+        world.write(
+            &file,
+            &noise(seed + number, PIECE / 8 + 1000 * number as usize),
+        );
         if number == 5 {
             fs::remove_file(world.path("world/r0")).unwrap();
         }
@@ -1252,7 +1255,8 @@ fn a_limit_takes_the_same_however_the_pieces_are_counted() {
     }
     // The kept one, the last from before a restore and the newest stay.
     assert_eq!(most, 5);
-    let of = |places: &[usize]| -> Vec<String> { places.iter().map(|at| ids[*at].clone()).collect() };
+    let of =
+        |places: &[usize]| -> Vec<String> { places.iter().map(|at| ids[*at].clone()).collect() };
     assert_eq!(weight.over(0, 0), of(&[0, 1, 2, 5, 6]));
 
     // With some of them gone, and one more that is made then and has nothing new.
@@ -1269,7 +1273,11 @@ fn a_limit_takes_the_same_however_the_pieces_are_counted() {
     });
     let weight = home.weight(&without, Some(day(30))).unwrap().unwrap();
     for limit in (0..40).map(|number| number * step) {
-        assert_eq!(weight.over(0, limit), over_limit(&rest, 0, limit), "{limit}");
+        assert_eq!(
+            weight.over(0, limit),
+            over_limit(&rest, 0, limit),
+            "{limit}"
+        );
     }
     assert_eq!(weight.over(0, 0), of(&[1, 5, 6, 7]));
 
