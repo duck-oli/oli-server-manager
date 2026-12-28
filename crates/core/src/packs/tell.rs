@@ -7,7 +7,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::archive::{Listed, Zip, check_place, extract, read_entry};
-use super::read::{MANIFEST, MAX_INDEX, version};
+use super::read::{MANIFEST, MAX_INDEX, curseforge_list, version};
 use crate::content::{Tab, tabs};
 use crate::http::write_error_to_error;
 use crate::import::{script_names, told};
@@ -336,39 +336,46 @@ fn loader_named(name: &str) -> Option<ServerKind> {
 }
 
 /// Takes what the `manifest.json` of CurseForge says of the server: the game and
-/// the primary mod loader, such as `forge-47.2.0`. It only has to agree with the
+/// the primary mod loaders, such as `forge-47.2.0`. It only has to agree with the
 /// rest, so it makes no server by itself.
 fn manifest(bytes: &[u8], said: &mut Said) {
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    let Ok(json) = serde_json::from_slice::<Value>(bytes) else {
+    let Some(json) = curseforge_list(bytes) else {
         return;
     };
     let minecraft = &json["minecraft"];
     let loaders = minecraft["modLoaders"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
-    // The one that is marked, or the only one.
-    let primary = loaders
+    // Each that is marked, or the only one.
+    let mut primary: Vec<&Value> = loaders
         .iter()
-        .find(|loader| loader["primary"] == true)
-        .or(match loaders {
-            [only] => Some(only),
-            _ => None,
-        });
-    let id = primary.and_then(|loader| loader["id"].as_str());
-    let id = id.filter(|id| !id.is_empty());
-    let (name, build) = match id.map(|id| id.split_once('-').unwrap_or((id, ""))) {
-        Some((name, build)) => (Some(name), number(build)),
-        None => (None, None),
-    };
-    let kind = name.and_then(loader_named);
-    said.unknown_loader |= name.is_some() && kind.is_none();
+        .filter(|loader| loader["primary"] == true)
+        .collect();
+    if primary.is_empty()
+        && let [only] = loaders
+    {
+        primary.push(only);
+    }
+    let game = minecraft["version"].as_str().and_then(number);
+    // The game counts also where no loader is named.
     said.claims.push(Claim {
-        kind,
-        game: minecraft["version"].as_str().and_then(number),
-        build,
-        whole: false,
+        game: game.clone(),
+        ..Claim::default()
     });
+    for loader in primary {
+        let Some(id) = loader["id"].as_str().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let (name, build) = id.split_once('-').unwrap_or((id, ""));
+        let kind = loader_named(name);
+        said.unknown_loader |= kind.is_none();
+        said.claims.push(Claim {
+            kind,
+            game: game.clone(),
+            build: number(build),
+            whole: false,
+        });
+    }
 }
 
 /// Takes what the `variables.txt` of ServerPackCreator says: lines of `KEY=value`,

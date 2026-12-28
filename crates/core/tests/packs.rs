@@ -655,6 +655,11 @@ fn a_pack_without_its_mods_is_told_apart() {
     ] {
         assert_eq!(read(&zip_of(&entries)).unwrap(), Read::NoMods);
     }
+    let marked = [&b"\xEF\xBB\xBF"[..], manifest].concat();
+    assert_eq!(
+        read(&zip_of(&[("manifest.json", &marked)])).unwrap(),
+        Read::NoMods
+    );
     // With the mods beside it, it is a server pack.
     let whole = zip_of(&[("manifest.json", &manifest[..]), ("mods/a.jar", b"x")]);
     assert!(matches!(read(&whole).unwrap(), Read::AskKind(_)));
@@ -1389,7 +1394,7 @@ fn the_list_of_curseforge_beside_the_mods_has_to_agree() {
     for listed in [
         &b"not json"[..],
         br#"{"name":"a"}"#,
-        br#"{"minecraft":{"version":7,"modLoaders":"forge"}}"#,
+        br#"{"manifestType":"minecraftModpack","minecraft":{"version":7,"modLoaders":"forge"}}"#,
         &long,
     ] {
         told(
@@ -1427,4 +1432,83 @@ fn the_libraries_are_looked_into_in_any_case() {
         "1.20.1",
         Some("47.2.0"),
     );
+}
+
+/// Lists of something else than a modpack of CurseForge's.
+const OTHER_LISTS: [&str; 2] = [
+    r#"{"manifestType":"other","minecraft":{"version":"1.21.1"}}"#,
+    r#"{"minecraft":{"version":"1.21.1","modLoaders":[{"id":"fabric-0.15.0"}]}}"#,
+];
+
+#[test]
+fn only_the_list_of_a_modpack_of_curseforge_has_to_agree() {
+    for other in OTHER_LISTS {
+        told(
+            &[FORGE, ("manifest.json", other.as_bytes())],
+            ServerKind::Forge,
+            "1.20.1",
+            Some("47.2.0"),
+        );
+    }
+}
+
+#[test]
+fn only_the_list_of_a_modpack_of_curseforge_says_the_game_left_unsaid() {
+    // A launcher of Quilt need not name the game.
+    let quilt = jar(
+        "org.quiltmc.loader.impl.launch.server.QuiltServerLauncher",
+        &[],
+    );
+    let listed = manifest("1.21.1", "");
+    told(
+        &[
+            ("quilt-server-launch.jar", &quilt),
+            ("manifest.json", &listed),
+        ],
+        ServerKind::Quilt,
+        "1.21.1",
+        None,
+    );
+    for other in OTHER_LISTS {
+        not_told(
+            &[
+                ("quilt-server-launch.jar", &quilt),
+                ("manifest.json", other.as_bytes()),
+            ],
+            ServerKind::Quilt,
+            "",
+        );
+    }
+}
+
+#[test]
+fn every_loader_that_the_list_marks_counts() {
+    let marked = |ids: &[&str]| {
+        let loaders: Vec<String> = ids
+            .iter()
+            .map(|id| format!(r#"{{"id":"{id}","primary":true}}"#))
+            .collect();
+        manifest("1.20.1", &loaders.join(","))
+    };
+    told(
+        &[
+            FORGE,
+            ("manifest.json", &marked(&["forge-47.2.0", "forge-47.2.0"])),
+        ],
+        ServerKind::Forge,
+        "1.20.1",
+        Some("47.2.0"),
+    );
+    for ids in [
+        ["forge-47.2.0", "fabric-0.15.0"],
+        ["forge-47.2.0", "forge-47.3.0"],
+        ["forge-47.2.0", "liteloader-1.0"],
+        ["fabric-0.15.0", "forge-47.2.0"],
+    ] {
+        not_told(
+            &[FORGE, ("manifest.json", &marked(&ids))],
+            ServerKind::Forge,
+            "1.20.1",
+        );
+    }
 }

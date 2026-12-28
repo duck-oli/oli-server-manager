@@ -518,8 +518,15 @@ fn is_of_curseforge(zip: &mut Zip, manifest: &Listed) -> Result<bool> {
         return Ok(false);
     }
     let bytes = read_entry(zip, manifest.index, manifest.size, MAX_INDEX)?;
-    let json: Option<Value> = serde_json::from_slice(&bytes).ok();
-    Ok(json.is_some_and(|json| json["manifestType"] == "minecraftModpack"))
+    Ok(curseforge_list(&bytes).is_some())
+}
+
+/// The `manifest.json` of a modpack of CurseForge's, if that is what `bytes` are.
+/// Other things are called so too.
+pub(super) fn curseforge_list(bytes: &[u8]) -> Option<Value> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let json: Value = serde_json::from_slice(bytes).ok()?;
+    (json["manifestType"] == "minecraftModpack").then_some(json)
 }
 
 /// A name or a version as it can be shown.
