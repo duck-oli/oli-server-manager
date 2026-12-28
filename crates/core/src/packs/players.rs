@@ -1,17 +1,43 @@
 //! What of a modpack is for the game of a player, beside what a server gets of
 //! it: what an `.mrpack` says of the two sides in its list, and its own file,
 //! from which a player takes its settings. It is noted with the pack, and goes
-//! into what friends are sent.
+//! into what friends are sent. Of a file of the user's, friends are sent a copy
+//! with only what a player takes of it.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
 
+use super::archive::{Listed, Zip, extract, hold, list, open_file, read_entry};
+use super::read::{INDEX, MAX_INDEX, is_refused, is_settings};
 use super::{Pack, Source};
-use crate::content::Sha512;
-use crate::friends::{Friends, take_in};
+use crate::content::facts::facts_of;
+use crate::content::modrinth::VersionFile;
+use crate::content::{Kind, Sha512, fit, sha512_of};
+use crate::files::handles::failed;
+use crate::friends::{Friends, Kept, calls_server_only, take_in};
+use crate::java::windows_name;
 use crate::model::ServerKind;
 use crate::web_files::origin;
+use crate::{Error, Result};
+
+/// What is laid over every game, and over a player's.
+const OVERRIDES: &str = "overrides/";
+const CLIENT_OVERRIDES: &str = "client-overrides/";
+/// Folders of a server that no player takes anything from.
+const OF_SERVERS: [&str; 5] = [
+    "PLUGINS",
+    "DATAPACKS",
+    "WORLD",
+    "WORLD_NETHER",
+    "WORLD_THE_END",
+];
 
 /// What the list of a pack says of a player's game.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +49,9 @@ pub struct Players {
     pub optional: Vec<Sha512>,
     /// The files for players that no server gets.
     pub files: Vec<PlayersFile>,
+    /// Where Modrinth has the files a server gets, as the list of the pack
+    /// says it.
+    pub addresses: Vec<(Sha512, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +86,23 @@ pub(crate) struct PlayersNote {
     pub(crate) players: Players,
 }
 
+impl PlayersNote {
+    /// What can be known of the side of the players of a pack of Modrinth's
+    /// that was noted without it: where its file is.
+    pub(crate) fn of_modrinth(game: &str, kind: ServerKind, file: &VersionFile) -> PlayersNote {
+        PlayersNote {
+            game: game.to_string(),
+            kind,
+            size: file.size,
+            sha512: Some(file.sha512),
+            url: Some(file.url.clone()),
+            modified: 0,
+            curseforge: false,
+            players: Players::default(),
+        }
+    }
+}
+
 /// Where among the records of the app the copy of a pack's file is kept, by its
 /// hash: with the other copies of what friends are sent of the server, so that
 /// it goes with them.
@@ -64,9 +110,35 @@ pub(crate) fn players_dir(state: &Path, id: &str) -> PathBuf {
     Friends::at(state).copies(id).join("pack")
 }
 
+/// Whether the pack that came from `source` is from CurseForge: by its own
+/// list, or by what Windows noted of the download. Reads the disk.
+fn is_of_curseforge(pack: &Pack, source: &Source) -> bool {
+    pack.curseforge || matches!(source, Source::File(file) if origin(file).curseforge)
+}
+
+/// The mods that are noted as come from CurseForge once `files`, by their
+/// places, have come with the pack: those noted `before`, and these if the
+/// pack is from there. Reads the disk.
+pub(super) fn curseforge_mods(
+    pack: &Pack,
+    source: &Source,
+    files: &BTreeMap<String, Sha512>,
+    mut before: BTreeSet<Sha512>,
+) -> BTreeSet<Sha512> {
+    if is_of_curseforge(pack, source) {
+        let in_mods = |at: &str| {
+            let folder = at.split_once('/').map(|(folder, _)| folder);
+            folder.is_some_and(|folder| folder.eq_ignore_ascii_case("mods"))
+        };
+        let mods = files.iter().filter(|(at, _)| in_mods(at));
+        before.extend(mods.map(|(_, sha512)| *sha512));
+    }
+    before
+}
+
 /// What is noted of the side of the players of `pack`, which came from `source`,
-/// for the server `id`. Of a file of the user's a copy is kept: friends are sent
-/// it. Reads and writes the disk.
+/// for the server `id`. Of a file of the user's a copy is made of what a player
+/// takes of it: friends are sent that. Reads and writes the disk.
 pub(super) fn players_note(
     pack: &Pack,
     source: &Source,
@@ -91,19 +163,122 @@ pub(super) fn players_note(
             note.sha512 = Some(file.sha512);
             note.url = Some(file.url.clone());
         }
-        Source::File(file) => match take_in(&players_dir(state, id), file) {
-            Ok(kept) => {
-                note.size = kept.size;
-                note.sha512 = Some(kept.sha512);
-                note.modified = kept.modified;
-                note.curseforge = origin(file).curseforge;
+        Source::File(file) => {
+            note.curseforge = is_of_curseforge(pack, source);
+            let kept = match note.curseforge {
+                // Friends take it from CurseForge, as it is there.
+                true => measured(file),
+                false => client_copy(&players_dir(state, id), file, pack),
+            };
+            match kept {
+                Ok(kept) => {
+                    note.size = kept.size;
+                    note.sha512 = Some(kept.sha512);
+                    note.modified = kept.modified;
+                }
+                // Friends then take no settings from it; the server is as it is.
+                Err(error) => {
+                    let why = error.kind();
+                    tracing::warn!(server = id, "no copy of the modpack is kept: {why}");
+                }
             }
-            // Friends then take no settings from it; the server is as it is.
-            Err(error) => {
-                let why = error.kind();
-                tracing::warn!(server = id, "no copy of the modpack is kept: {why}");
-            }
-        },
+        }
     }
     Some(note)
+}
+
+/// The size and hash of a file of which no copy is kept.
+fn measured(file: &Path) -> Result<Kept> {
+    let size = std::fs::symlink_metadata(file).map_err(|error| failed(file, error))?;
+    Ok(Kept {
+        sha512: sha512_of(file).map_err(|error| failed(file, error))?,
+        size: size.len(),
+        modified: 0,
+    })
+}
+
+/// Puts into `folder`, under its SHA-512, what of the `.mrpack` in `file` is
+/// for a player: its list without the files that are not, what it lays over
+/// every game but for what only a server takes, and what it lays over a
+/// player's.
+fn client_copy(folder: &Path, file: &Path, pack: &Pack) -> Result<Kept> {
+    let unwritten = |error| failed(folder, error);
+    let loaders = fit(pack.kind, None, &pack.game, Kind::Mod);
+    let loaders = loaders.map(|fit| fit.loaders).unwrap_or_default();
+    let mut zip = open_file(hold(file)?, file)?;
+    let listed = list(&mut zip)?;
+    std::fs::create_dir_all(folder).map_err(unwritten)?;
+    let work = tempfile::tempdir_in(folder).map_err(unwritten)?;
+    let made = work.path().join("made");
+    let mut out = ZipWriter::new(File::create(&made).map_err(unwritten)?);
+    for one in listed.iter().filter(|one| !one.folder) {
+        if one.name == INDEX {
+            write_list(&mut zip, one, &mut out, folder)?;
+            continue;
+        }
+        let taken = match one.name.strip_prefix(OVERRIDES) {
+            Some(at) => {
+                !is_for_servers(at) && !is_server_mod(&mut zip, one, at, work.path(), &loaders)?
+            }
+            None => one.name.starts_with(CLIENT_OVERRIDES),
+        };
+        if taken {
+            let entry = zip.by_index_raw(one.index).map_err(|_| Error::BadPack)?;
+            out.raw_copy_file(entry)
+                .map_err(|error| unwritten(error.into()))?;
+        }
+    }
+    // Closed, so that all of it is written before it is read.
+    out.finish().map_err(|error| unwritten(error.into()))?;
+    take_in(folder, &made)
+}
+
+/// Writes the list of the pack without the files that are not for a player.
+fn write_list(
+    zip: &mut Zip,
+    index: &Listed,
+    out: &mut ZipWriter<File>,
+    folder: &Path,
+) -> Result<()> {
+    let unwritten = |error: std::io::Error| failed(folder, error);
+    let bytes = read_entry(zip, index.index, index.size, MAX_INDEX)?;
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let mut list: Value = serde_json::from_slice(bytes).map_err(|_| Error::BadPack)?;
+    if let Some(files) = list.get_mut("files").and_then(Value::as_array_mut) {
+        files.retain(|file| {
+            file["env"]["client"] != "unsupported"
+                && !file["path"].as_str().is_some_and(is_for_servers)
+        });
+    }
+    let bytes = serde_json::to_vec(&list).map_err(|_| Error::BadPack)?;
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    out.start_file(INDEX, deflated)
+        .map_err(|error| unwritten(error.into()))?;
+    out.write_all(&bytes).map_err(unwritten)
+}
+
+/// Whether the place `at` of a game folder is one only a server has something
+/// for: its settings and lists of players, what it is started from, plugins,
+/// data packs and worlds.
+fn is_for_servers(at: &str) -> bool {
+    let first = at.split('/').next().unwrap_or(at);
+    let first = windows_name(Path::new(first));
+    is_refused(at) || is_settings(at) || OF_SERVERS.iter().any(|one| first == Path::new(one))
+}
+
+/// Whether the entry is a mod that says of itself that only a server needs it.
+fn is_server_mod(
+    zip: &mut Zip,
+    entry: &Listed,
+    at: &str,
+    work: &Path,
+    loaders: &[&str],
+) -> Result<bool> {
+    let lower = at.to_ascii_lowercase();
+    if !lower.starts_with("mods/") || !lower.ends_with(".jar") {
+        return Ok(false);
+    }
+    let jar = work.join("mod");
+    extract(zip, entry.index, entry.size, &jar, &mut |_| Ok(()))?;
+    Ok(calls_server_only(&facts_of(&jar)?, loaders))
 }

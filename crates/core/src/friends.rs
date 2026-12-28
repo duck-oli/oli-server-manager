@@ -6,7 +6,7 @@
 
 mod pack;
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufReader, ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -14,14 +14,16 @@ use mcsm_link::{File, MAX_SIZE, Place, Source, folded_name, shown_text};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use tempfile::NamedTempFile;
+use zip::ZipArchive;
 
-pub(crate) use pack::Listing;
 pub use pack::recommended_memory;
+pub(crate) use pack::{Listing, calls_server_only};
 
-use crate::content::facts::facts_of;
+use crate::content::facts::{MAX_ENTRIES, facts_of};
 use crate::content::modrinth::Version;
 use crate::content::{Sha512, sha512_of, written};
 use crate::files::handles::{failed, is_link, open_plain};
+use crate::import::claims_too_many;
 use crate::paths::{Paths, is_file_name};
 use crate::store::{read_json, write_json};
 use crate::web_files::origin;
@@ -33,6 +35,15 @@ static WRITING: Mutex<()> = Mutex::new(());
 
 fn writing() -> MutexGuard<'static, ()> {
     WRITING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Held while a file is put in or taken out, from its copy to the record:
+/// else one could remove the copy that the other has just made. Taken before
+/// [`WRITING`], which is not held while a file is copied.
+static EDITING: Mutex<()> = Mutex::new(());
+
+fn editing() -> MutexGuard<'static, ()> {
+    EDITING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// What the host adds for friends only.
@@ -158,8 +169,10 @@ impl Friends {
     /// shaders need not. Reads and writes the disk.
     ///
     /// [`Error::NotContent`] for what is no jar, or zip, as the place takes
-    /// them, and [`Error::BadName`] for a name no friend could be sent.
+    /// them, or cannot be read as one, and [`Error::BadName`] for a name no
+    /// friend could be sent.
     pub fn put(&self, id: &str, place: Place, own: Own) -> Result<Added> {
+        let _editing = editing();
         let added = match own {
             Own::File(file) => self.copied(id, place, &file)?,
             Own::Modrinth { title, version } => of_modrinth(place, title, &version)?,
@@ -183,6 +196,7 @@ impl Friends {
 
     /// Takes out the file of this name. [`Error::BadName`] if there is none.
     pub fn take_out(&self, id: &str, place: Place, name: &str) -> Result<()> {
+        let _editing = editing();
         let gone = self.change(id, |chosen| {
             let at = position(chosen, place, name)?;
             Ok(chosen.own.remove(at))
@@ -236,6 +250,7 @@ impl Friends {
     /// Removes what was chosen of a server that is removed, with the copies of
     /// the files.
     pub(crate) fn forget(&self, id: &str) -> Result<()> {
+        let _editing = editing();
         let _writing = writing();
         let record = self.record(id)?;
         let removed = |done: std::io::Result<()>, path: &Path| match done {
@@ -282,14 +297,19 @@ impl Friends {
     /// Removes the copies of files that were taken out, as far as nothing else
     /// that is added has their bytes.
     fn drop_copies(&self, id: &str, gone: &[Added]) {
-        let _writing = writing();
-        let Ok(chosen) = self.chosen(id) else {
-            return;
-        };
         for one in gone {
-            if !chosen.own.iter().any(|left| left.sha512 == one.sha512) {
-                let _ = std::fs::remove_file(self.copies(id).join(one.sha512.hex()));
-            }
+            self.drop_unused(id, one.sha512);
+        }
+    }
+
+    /// Removes the copy with this hash, if nothing that is added has it.
+    fn drop_unused(&self, id: &str, sha512: Sha512) {
+        let _writing = writing();
+        let used = self
+            .chosen(id)
+            .map(|chosen| chosen.own.iter().any(|one| one.sha512 == sha512));
+        if used.is_ok_and(|used| !used) {
+            let _ = std::fs::remove_file(self.copies(id).join(sha512.hex()));
         }
     }
 
@@ -300,6 +320,10 @@ impl Friends {
         check_name(place, name)?;
         self.record(id)?;
         let kept = take_in(&self.copies(id), file)?;
+        if !is_archive(&self.copies(id).join(kept.sha512.hex())) {
+            self.drop_unused(id, kept.sha512);
+            return Err(Error::NotContent);
+        }
         let facts = match place {
             Place::Mod => facts_of(&self.copies(id).join(kept.sha512.hex()))?,
             Place::ResourcePack | Place::Shader => Default::default(),
@@ -359,6 +383,25 @@ fn of_modrinth(place: Place, title: String, version: &Version) -> Result<Added> 
         },
         mod_id: None,
     })
+}
+
+/// Whether the file is a zip that can be read, of no more entries than a mod
+/// or a pack that is looked into.
+fn is_archive(file: &Path) -> bool {
+    let Ok(mut file) = open_plain(file) else {
+        return false;
+    };
+    let Ok(length) = file.metadata().map(|meta| meta.len()) else {
+        return false;
+    };
+    // The room for the entries a zip claims is made before they are read.
+    if !matches!(claims_too_many(&file, length), Ok(false)) || file.rewind().is_err() {
+        return false;
+    }
+    let Ok(mut zip) = ZipArchive::new(BufReader::new(file)) else {
+        return false;
+    };
+    zip.len() <= MAX_ENTRIES && (0..zip.len()).all(|at| zip.by_index_raw(at).is_ok())
 }
 
 /// A copy of a file among the records.

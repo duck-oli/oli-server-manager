@@ -8,7 +8,7 @@ pub mod read;
 mod tell;
 mod update;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,8 @@ pub struct Pack {
     /// What the pack says of a player's game. `None` of a server pack, which
     /// says nothing of it.
     pub players: Option<Players>,
+    /// It holds the list of a modpack of CurseForge's.
+    pub curseforge: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,4 +130,13 @@ pub(crate) struct PackNote {
     /// What the pack has for a player's game, for what friends are sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub players: Option<PlayersNote>,
+    /// The side of the players was looked at when this was noted. Without it
+    /// and without `players`, a version of the app before that noted the pack.
+    #[serde(default)]
+    pub sided: bool,
+    /// The mods that came with a pack from CurseForge, by their hashes: of
+    /// this one, and of those the server had before. Friends are not sent
+    /// them from this PC.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub curseforge: BTreeSet<Sha512>,
 }

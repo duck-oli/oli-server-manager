@@ -121,7 +121,7 @@ async fn pack_of(contents: &Arc<Contents>) -> Pack {
     let pack = contents.for_friends(ID).await.unwrap();
     let frame = pack.frame().unwrap();
     let read = Pack::read(&frame[4..]).unwrap();
-    assert_eq!(read.left_out, 0, "the other side leaves something out");
+    // Nothing the other side does not take, and what was left out here is told.
     assert_eq!(read, pack);
     pack
 }
@@ -579,6 +579,7 @@ async fn files_under_names_that_would_not_do_are_left_out() {
     let pack = world.pack().await;
 
     assert_eq!(names(&pack), ["good.jar"]);
+    assert_eq!((pack.left_out, pack.left_out_needed), (3, true));
     let title = &pack.files[0].title;
     assert_eq!(title.chars().count(), 200);
     assert!(title.starts_with("Lineone 가"), "{title}");
@@ -1021,7 +1022,19 @@ async fn with_changes_that_wait_on_a_running_server_the_list_is_of_what_runs() {
         let item = listed.iter().find(|item| item.file == name).unwrap();
         item.at.clone()
     };
-    let edits = vec![Edit::Off(at("off.jar")), Edit::Out(at("out.jar"))];
+    let new = jar("new");
+    let edits = vec![
+        Edit::Off(at("off.jar")),
+        Edit::Out(at("out.jar")),
+        Edit::PutFile {
+            from: world.chosen("new.jar", &new),
+            name: "new.jar".to_string(),
+            kind: Kind::Mod,
+            page: None,
+            curseforge: false,
+            over: None,
+        },
+    ];
     let done = world
         .contents
         .change(
@@ -1040,11 +1053,13 @@ async fn with_changes_that_wait_on_a_running_server_the_list_is_of_what_runs() {
     assert_eq!(during.list, before.list);
     assert_eq!(world.bytes(&off), Some(off.clone()));
     assert_eq!(world.bytes(&out), Some(out.clone()));
+    // What waits to be put in is not there yet.
+    assert_eq!(world.bytes(&new), None);
 
     running.stop().await;
     world.contents.apply(&running.backups, ID).await.unwrap();
     let after = world.pack().await;
-    assert_eq!(names(&after), [""; 0]);
+    assert_eq!(names(&after), ["new.jar"]);
     assert_eq!(after.list, before.list + 1);
 }
 
@@ -1208,8 +1223,10 @@ async fn the_players_mods_of_a_pack_are_sent_as_far_as_they_fit_the_server() {
             (Place::Shader, "shine.zip", false),
         ]
     );
-    // Its file was a file of the user's, of which no copy is there.
+    // Its file was a file of the user's, of which no copy is there: that is
+    // told as missing, and so is the file whose name another has.
     assert_eq!(told.modpack, None);
+    assert_eq!((told.left_out, told.left_out_needed), (2, true));
 
     // The server has another game by now: the mods would not load there.
     fs::write(folder.join("a.json"), pack("1.20.1").to_string()).unwrap();
@@ -1218,4 +1235,279 @@ async fn the_players_mods_of_a_pack_are_sent_as_far_as_they_fit_the_server() {
         names(&older),
         ["optional.jar", "shared.jar", "pretty.zip", "shine.zip"]
     );
+}
+
+/// Writes what is noted of the modpack of the one server.
+fn note_pack(world: &World, more: Value) {
+    let mut pack = json!({
+        "project": null, "slug": null, "name": "Cobble", "version": null,
+        "number": null, "files": {},
+    });
+    for (key, value) in more.as_object().unwrap() {
+        pack[key] = value.clone();
+    }
+    let folder = world.paths.state.join("content");
+    fs::create_dir_all(&folder).unwrap();
+    let record = json!({ "schema": 1, "files": {}, "pack": pack });
+    fs::write(folder.join("a.json"), record.to_string()).unwrap();
+}
+
+fn hex(bytes: &[u8]) -> String {
+    Hash(sha512(bytes)).hex()
+}
+
+#[tokio::test]
+async fn a_mod_that_came_in_a_pack_from_curseforge_is_not_sent_from_this_pc() {
+    let [packed, known, added, kept] = ["packed", "known", "added", "kept"].map(jar);
+    let listed = [of(&known, "known", "client_and_server")];
+    let world = World::knowing(ServerKind::Fabric, &listed).await;
+    world.put("mods/packed.jar", &packed);
+    world.put("mods/known.jar", &known);
+    world.put("mods/added.jar", &added);
+    let of_curseforge = [hex(&packed), hex(&known), hex(&kept)];
+    note_pack(
+        &world,
+        json!({ "sided": true, "curseforge": of_curseforge }),
+    );
+    // The very bytes of a mod of the pack, added for friends only.
+    world.add(Place::Mod, "kept.jar", &kept);
+
+    let pack = world.pack().await;
+
+    for name in ["packed.jar", "kept.jar"] {
+        let from = &named(&pack, name).from;
+        assert!(matches!(from, Source::Web { .. }), "{name}: {from:?}");
+    }
+    let known = &named(&pack, "known.jar").from;
+    assert!(matches!(known, Source::Modrinth { .. }), "{known:?}");
+    assert_eq!(named(&pack, "added.jar").from, Source::Host);
+    assert_eq!(world.bytes(&packed), None);
+    assert_eq!(world.bytes(&kept), None);
+}
+
+/// Where Modrinth has the file of the pack below.
+const PACK_AT: &str = "https://cdn.modrinth.com/data/PROJECT/versions/VERSION/Cobble.mrpack";
+
+/// Has Modrinth know a version of a modpack with these bytes, and expect to be
+/// asked about it this often.
+async fn has_the_pack(world: &World, bytes: &[u8], asked: u64) {
+    let version = json!({
+        "id": "VERSION",
+        "project_id": "PROJECT",
+        "version_number": "1.2",
+        "version_type": "release",
+        "date_published": "2026-12-01T12:00:00Z",
+        "game_versions": ["26.4.1"],
+        "loaders": ["fabric"],
+        "dependencies": [],
+        "files": [{
+            "filename": "Cobble.mrpack",
+            "url": PACK_AT,
+            "hashes": { "sha512": hex(bytes) },
+            "size": bytes.len(),
+            "primary": true
+        }]
+    });
+    Mock::given(method("GET"))
+        .and(path("/v2/versions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json([version]))
+        .expect(asked)
+        .mount(&world.modrinth)
+        .await;
+}
+
+#[tokio::test]
+async fn a_pack_noted_before_the_players_side_is_asked_about_once() {
+    let world = World::new(ServerKind::Fabric).await;
+    let bytes = b"the file of the pack";
+    has_the_pack(&world, bytes, 1).await;
+    let noted = json!({ "project": "PROJECT", "version": "VERSION", "number": "1.2" });
+    note_pack(&world, noted);
+
+    let pack = world.pack().await;
+
+    let modpack = pack.modpack.clone().unwrap();
+    let from = Source::Modrinth {
+        url: PACK_AT.to_string(),
+        project: "PROJECT".to_string(),
+        version: "VERSION".to_string(),
+    };
+    assert_eq!((modpack.from, modpack.size), (from, bytes.len() as u64));
+    assert_eq!(modpack.sha512, sha512(bytes));
+    assert_eq!(pack.left_out, 0);
+    // It is noted: nobody is asked again.
+    assert_eq!(world.pack().await.modpack, pack.modpack);
+    assert_eq!(pack_of(&world.again()).await.modpack, pack.modpack);
+}
+
+#[tokio::test]
+async fn what_cannot_be_known_of_an_old_pack_is_said_to_be_missing() {
+    // Modrinth does not answer for it, a file of the user's with a version of
+    // its own, which only an `.mrpack` has, and a server pack, which says
+    // nothing of players.
+    let cases = [
+        (
+            json!({ "project": "PROJECT", "version": "VERSION", "number": "1.2" }),
+            1,
+        ),
+        (json!({ "number": "1.2" }), 1),
+        (json!({}), 0),
+        // And one noted by now without a players side is a server pack.
+        (json!({ "sided": true, "number": "1.2" }), 0),
+    ];
+    for (noted, missing) in cases {
+        let world = World::new(ServerKind::Fabric).await;
+        note_pack(&world, noted.clone());
+
+        let pack = world.pack().await;
+
+        assert_eq!(pack.modpack, None, "{noted}");
+        assert_eq!(pack.left_out, missing, "{noted}");
+        assert!(!pack.left_out_needed, "{noted}");
+    }
+}
+
+#[tokio::test]
+async fn a_name_that_another_has_is_told_as_left_out() {
+    let world = World::new(ServerKind::Fabric).await;
+    world.put("mods/menu.jar", &jar("menu"));
+    world.add(Place::Mod, "Menu.jar", &jar("another"));
+    let pack = world.pack().await;
+    assert_eq!(names(&pack), ["menu.jar"]);
+    assert_eq!((pack.left_out, pack.left_out_needed), (1, true));
+
+    // One that need not be there.
+    world
+        .friends
+        .must(ID, Place::Mod, "Menu.jar", false)
+        .unwrap();
+    let pack = world.pack().await;
+    assert_eq!((pack.left_out, pack.left_out_needed), (1, false));
+}
+
+/// A file for players of a pack, at an address of this length.
+fn for_players(at: usize, length: usize, optional: bool) -> Value {
+    let long = "x".repeat(length);
+    json!({
+        "at": format!("mods/m{at:04}.jar"),
+        "url": format!("https://cdn.modrinth.com/data/p{at}/versions/v/{long}.jar"),
+        "sha512": hex(format!("{at}").as_bytes()),
+        "size": 5,
+        "optional": optional,
+    })
+}
+
+/// Notes a pack with these files for players, whose own file Modrinth has.
+fn note_players(world: &World, files: Vec<Value>) {
+    note_pack(
+        world,
+        json!({
+            "sided": true,
+            "project": "PROJECT", "version": "VERSION",
+            "players": {
+                "game": "26.4.1", "kind": ServerKind::Fabric, "size": 5,
+                "sha512": hex(b"pack"), "url": PACK_AT, "files": files,
+            },
+        }),
+    );
+}
+
+#[tokio::test]
+async fn a_list_is_held_to_what_can_be_sent_and_tells_what_is_not_on_it() {
+    // Longer together than one message may be. Those the game may not be
+    // without are the last by their names.
+    let world = World::new(ServerKind::Fabric).await;
+    let all = 3000;
+    let files = |needed_from| {
+        let one = |at| for_players(at, 1500, at < needed_from);
+        (0..all).map(one).collect::<Vec<_>>()
+    };
+    note_players(&world, files(2000));
+
+    let pack = world.pack().await;
+
+    assert!(pack.files.len() < all);
+    assert_eq!(pack.left_out, all - pack.files.len());
+    assert!(!pack.left_out_needed);
+    assert_eq!(pack.files.iter().filter(|file| file.must).count(), 1000);
+    assert!(pack.modpack.is_some());
+
+    // With all of them needed, one of them is what is not on it.
+    note_players(&world, files(0));
+    let told = pack_of(&world.again()).await;
+    assert_eq!(told.left_out, all - told.files.len());
+    assert!(told.left_out > 0 && told.left_out_needed);
+}
+
+#[tokio::test]
+async fn a_list_has_no_more_files_than_one_may() {
+    let world = World::new(ServerKind::Fabric).await;
+    let files = (0..=mcsm_link::MAX_FILES).map(|at| for_players(at, 1, true));
+    note_players(&world, files.collect());
+
+    let pack = world.pack().await;
+
+    assert_eq!(pack.files.len(), mcsm_link::MAX_FILES);
+    assert_eq!((pack.left_out, pack.left_out_needed), (1, false));
+}
+
+#[tokio::test]
+async fn putting_in_and_taking_out_at_once_loses_no_copy() {
+    let world = World::new(ServerKind::Fabric).await;
+    // Long enough that taking it in takes a moment.
+    let bytes = zipped(&[("a", &"a".repeat(1 << 20))]);
+    let first = world.chosen("a.zip", &bytes);
+    let second = world.chosen("b.zip", &bytes);
+    let paths = &world.paths;
+    let copy = paths.state.join("friends/a").join(hex(&bytes));
+    let friends = &world.friends;
+    for round in 0..300 {
+        let own = |file: &Path| Own::File(file.to_path_buf());
+        friends.put(ID, Place::ResourcePack, own(&first)).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // It may be gone already, in the place of the other.
+                let friends = Friends::open(paths);
+                let _ = friends.take_out(ID, Place::ResourcePack, "a.zip");
+            });
+            scope.spawn(|| {
+                let friends = Friends::open(paths);
+                friends.put(ID, Place::ResourcePack, own(&second)).unwrap();
+            });
+        });
+        let listed = friends.own(ID).unwrap();
+        assert!(listed.is_empty() || copy.is_file(), "round {round}");
+        for one in listed {
+            friends.take_out(ID, one.place, &one.name).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_own_file_that_is_no_archive_is_not_taken() {
+    let world = World::new(ServerKind::Fabric).await;
+    let friends = &world.friends;
+    let whole = jar("a");
+    for (place, name, bytes) in [
+        (Place::Mod, "a.jar", &b"a text"[..]),
+        (Place::ResourcePack, "b.zip", &b"a text"[..]),
+        (Place::Shader, "c.zip", &b""[..]),
+        // One that is cut short.
+        (Place::Mod, "d.jar", &whole[..whole.len() - 8]),
+    ] {
+        let own = Own::File(world.chosen(name, bytes));
+        let refused = friends.put(ID, place, own);
+        assert!(
+            matches!(refused, Err(Error::NotContent)),
+            "{name}: {refused:?}"
+        );
+    }
+    assert_eq!(friends.own(ID).unwrap(), []);
+    let copies = world.paths.state.join("friends/a");
+    let left = fs::read_dir(copies).map_or(0, |entries| entries.count());
+    assert_eq!(left, 0);
+
+    // A jar that says nothing of itself is one.
+    world.add(Place::Mod, "plain.jar", &zipped(&[("a/b.class", "x")]));
+    assert_eq!(friends.own(ID).unwrap().len(), 1);
 }

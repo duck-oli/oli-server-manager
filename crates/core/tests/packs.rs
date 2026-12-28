@@ -2108,12 +2108,31 @@ mod making {
             ("resourcepacks/pretty.zip", "required"),
             ("shaderpacks/shine.zip", "optional"),
         ] {
-            let file = listed(at, at.as_bytes());
+            // Each of a project of its own.
+            let name = at.rsplit('/').next().unwrap();
+            let project = name.split('.').next().unwrap();
+            let url = format!("https://cdn.modrinth.com/data/{project}/versions/b/{name}");
+            let mut file = listed(at, at.as_bytes());
+            file["downloads"] = json!([url]);
             files.push(for_sides(file, "unsupported", on_client));
         }
+        let of_server = zip_of(&[(
+            "fabric.mod.json",
+            r#"{ "schemaVersion": 1, "id": "guard", "environment": "server" }"#,
+        )]);
         let pack = mrpack(
             &index_for("0.16.9", files),
-            &[("client-overrides/options.txt", b"lang:ko_kr")],
+            &[
+                ("client-overrides/options.txt", b"lang:ko_kr"),
+                ("overrides/config/a.toml", b"of both"),
+                ("overrides/mods/guard.jar", &of_server),
+                ("overrides/plugins/a.jar", b"a plugin"),
+                ("overrides/server.properties", b"motd=of the pack"),
+                ("overrides/ops.json", b"[]"),
+                ("overrides/world/datapacks/a.zip", b"a data pack"),
+                ("server-overrides/config/secret.toml", b"a secret"),
+                ("notes.txt", b"the maker's own"),
+            ],
         );
         let source = world.file("Cobble.mrpack", &pack);
         let Source::File(chosen) = &source else {
@@ -2147,8 +2166,8 @@ mod making {
         assert_eq!(
             sodium.unwrap().from,
             mcsm_link::Source::Modrinth {
-                url: format!("{CDN}sodium.jar"),
-                project: "a".to_string(),
+                url: "https://cdn.modrinth.com/data/sodium/versions/b/sodium.jar".to_string(),
+                project: "sodium".to_string(),
                 version: "b".to_string(),
             }
         );
@@ -2158,13 +2177,47 @@ mod making {
             (modpack.title.as_str(), modpack.number.as_deref()),
             ("Cobble", Some("1.2.3"))
         );
-        assert_eq!(modpack.size, pack.len() as u64);
-        assert_eq!(modpack.sha512, sha512(&pack).0);
         assert_eq!(modpack.from, mcsm_link::Source::Host);
         let mut sent = Vec::new();
         let file = contents.friends_bytes(modpack.sha512);
         std::io::Read::read_to_end(&mut file.unwrap(), &mut sent).unwrap();
-        assert!(sent == pack);
+        // A copy with only what a player takes of it.
+        assert_eq!(modpack.size, sent.len() as u64);
+        assert_eq!(modpack.sha512, sha512(&sent).0);
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(sent)).unwrap();
+        let mut held: Vec<String> = zip
+            .file_names()
+            .map(|name| name.unwrap().into_owned())
+            .collect();
+        held.sort();
+        assert_eq!(
+            held,
+            [
+                "client-overrides/options.txt",
+                "modrinth.index.json",
+                "overrides/config/a.toml",
+            ]
+        );
+        let index = zip.by_name("modrinth.index.json").unwrap();
+        let index: Value = serde_json::from_reader(index).unwrap();
+        let listed: Vec<&str> = index["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                "mods/both.jar",
+                "mods/maybe.jar",
+                "mods/sodium.jar",
+                "mods/map.jar",
+                "resourcepacks/pretty.zip",
+                "shaderpacks/shine.zip",
+            ]
+        );
+        assert_eq!(index["dependencies"]["fabric-loader"], "0.16.9");
         assert!(told.frame().is_ok());
     }
 
@@ -2212,6 +2265,92 @@ mod making {
             }
         );
         assert!(world.ctx.contents.friends_bytes(sha512(&pack).0).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_mod_of_a_modrinth_pack_goes_with_the_address_of_its_index() {
+        let world = World::new().await;
+        let a_mod = world.hosted("mods/a.jar", b"a mod").await;
+        // One that the server is given from another host.
+        let response = ResponseTemplate::new(200).set_body_bytes(b"b mod".to_vec());
+        world.serve("/github.com/a/b.jar", response).await;
+        let mut other = listed("mods/b.jar", b"b mod");
+        other["downloads"] = json!(["https://github.com/a/b.jar", format!("{CDN}b.jar")]);
+        let pack = mrpack(&index_for("0.16.9", vec![a_mod, other]), &[]);
+
+        let job = world
+            .make(request(world.file("Cobble.mrpack", &pack)))
+            .await;
+
+        // Modrinth cannot be asked here what the files are.
+        let id = world.server(&job).config.id;
+        let told = world.ctx.contents.for_friends(&id).await.unwrap();
+        for (file, name) in told.files.iter().zip(["a.jar", "b.jar"]) {
+            let from = mcsm_link::Source::Modrinth {
+                url: format!("{CDN}{name}"),
+                project: "a".to_string(),
+                version: "b".to_string(),
+            };
+            assert_eq!((file.name.as_str(), &file.from), (name, &from));
+        }
+        assert_eq!(told.files.len(), 2);
+    }
+
+    /// What Windows notes beside a file that was downloaded from CurseForge.
+    pub(super) fn from_curseforge(source: &Source) {
+        let Source::File(file) = source else {
+            unreachable!()
+        };
+        let noted = "[ZoneTransfer]\r\nZoneId=3\r\n\
+            ReferrerUrl=https://www.curseforge.com/minecraft/modpacks/a\r\n\
+            HostUrl=https://edge.forgecdn.net/files/a.zip\r\n";
+        std::fs::write(format!("{}:Zone.Identifier", file.display()), noted).unwrap();
+    }
+
+    #[tokio::test]
+    async fn mods_of_a_pack_from_curseforge_go_as_an_address_of_curseforge() {
+        let manifest = br#"{ "manifestType": "minecraftModpack", "files": [],
+            "minecraft": { "version": "1.21.1",
+                "modLoaders": [{ "id": "fabric-0.16.9", "primary": true }] } }"#;
+        let held: (&str, &[u8]) = ("mods/a.jar", b"a mod");
+        let listed_in = mrpack(
+            &index_for("0.16.9", Vec::new()),
+            &[("overrides/mods/a.jar", b"a mod")],
+        );
+        let cases = [
+            // By its list, by the mark of the download, and by neither.
+            (
+                "kind.zip",
+                zip_of(&[("manifest.json", &manifest[..]), held]),
+                false,
+                true,
+            ),
+            ("marked.zip", zip_of(&[held]), true, true),
+            ("marked.mrpack", listed_in, true, true),
+            ("plain.zip", zip_of(&[held]), false, false),
+        ];
+        for (name, pack, marked, of_curseforge) in cases {
+            let world = World::new().await;
+            let source = world.file(name, &pack);
+            if marked {
+                from_curseforge(&source);
+            }
+            let mut wish = request(source);
+            wish.kind = Some((ServerKind::Fabric, "1.21.1".to_string()));
+
+            let job = world.make(wish).await;
+
+            let id = world.server(&job).config.id;
+            let told = world.ctx.contents.for_friends(&id).await.unwrap();
+            let from = &told.files[0].from;
+            let as_wished = match of_curseforge {
+                true => matches!(from, mcsm_link::Source::Web { .. }),
+                false => *from == mcsm_link::Source::Host,
+            };
+            assert!(as_wished, "{name}: {from:?}");
+            let sent = world.ctx.contents.friends_bytes(sha512(b"a mod").0);
+            assert_eq!(sent.is_none(), of_curseforge, "{name}");
+        }
     }
 
     #[tokio::test]
@@ -2737,7 +2876,7 @@ mod updating {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::making::{
-        LISTED, PATIENCE, Publisher, fake_tool, index_for, listed, request, sha512,
+        LISTED, PATIENCE, Publisher, fake_tool, from_curseforge, index_for, listed, request, sha512,
     };
     use super::*;
 
@@ -3191,6 +3330,31 @@ mod updating {
         let modpack = after.modpack.unwrap();
         assert_eq!(modpack.number.as_deref(), Some("2.0.0"));
         assert!(contents.friends_bytes(modpack.sha512).is_some());
+    }
+
+    #[tokio::test]
+    async fn the_origin_of_a_curseforge_pack_stays_through_an_update() {
+        let world = World::new().await;
+        let one = world.file("Cobble.zip", &zip_of(&[("mods/a.jar", b"a mod")]));
+        from_curseforge(&one);
+        let mut wish = request(one);
+        wish.kind = Some((ServerKind::Fabric, "1.21.1".to_string()));
+        let (id, _) = world.make_as(wish).await;
+        // The next one says nothing of where it is from.
+        let two = zip_of(&[("mods/a.jar", &b"a mod"[..]), ("mods/new.jar", b"new")]);
+        let two = world.file("Cobble 2.zip", &two);
+
+        world
+            .backups
+            .update_pack(&id, two, &[], true)
+            .await
+            .unwrap();
+
+        let told = world.ctx.contents.for_friends(&id).await.unwrap();
+        let named = |name: &str| told.files.iter().find(|file| file.name == name).unwrap();
+        let from = &named("a.jar").from;
+        assert!(matches!(from, mcsm_link::Source::Web { .. }), "{from:?}");
+        assert_eq!(named("new.jar").from, mcsm_link::Source::Host);
     }
 
     #[tokio::test]

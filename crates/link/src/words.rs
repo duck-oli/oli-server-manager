@@ -149,12 +149,10 @@ pub struct Pack {
     pub jvm: Vec<String>,
     pub modpack: Option<Modpack>,
     pub files: Vec<File>,
-    /// How many files of what was read this program does not know, as
-    /// `Told::left_out`.
-    #[serde(skip_serializing)]
+    /// How many files are not on the list: those the sender could not put on
+    /// it, and those of what was read that this program does not know.
     pub left_out: usize,
     /// Whether something the game may not be without was among them.
-    #[serde(skip_serializing)]
     pub left_out_needed: bool,
 }
 

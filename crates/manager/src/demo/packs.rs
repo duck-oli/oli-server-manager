@@ -270,6 +270,7 @@ fn read_of(mock: &Mock) -> Read {
         bytes: mock.size_mb * MB,
         left_out: Vec::new(),
         players: None,
+        curseforge: false,
     })
 }
 
@@ -287,6 +288,7 @@ fn of_file() -> Read {
         bytes: 61 * MB,
         left_out: Vec::new(),
         players: None,
+        curseforge: false,
     })
 }
 

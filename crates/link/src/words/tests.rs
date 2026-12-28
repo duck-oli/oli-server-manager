@@ -960,3 +960,22 @@ fn a_sender_can_tell_what_the_other_side_would_not_take() {
     assert!(is_version("47.4.0"));
     assert!(!is_version("../1"));
 }
+
+#[test]
+fn what_the_sender_left_out_is_told_with_the_list() {
+    let mut sent = pack();
+    sent.files[1].must = false;
+    sent.left_out = 3;
+    sent.left_out_needed = true;
+    let read = Pack::read(&body(sent.frame().unwrap()));
+    assert_eq!(read, Ok(sent.clone()));
+    // What the other side does not know is counted on top, and one that is
+    // not needed takes nothing back.
+    for (needed, at) in [(true, "/files/1/place"), (false, "/files/1/place")] {
+        sent.left_out_needed = needed;
+        let mut json = json_of(sent.frame());
+        *json.pointer_mut(at).unwrap() = json!("new");
+        let read = read_pack(&json).unwrap();
+        assert_eq!((read.left_out, read.left_out_needed), (4, needed));
+    }
+}

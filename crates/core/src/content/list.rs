@@ -25,7 +25,7 @@ use crate::config::world;
 use crate::files::RelPath;
 use crate::files::handles::{is_link, open_plain};
 use crate::model::{Server, ServerKind};
-use crate::packs::PackNote;
+use crate::packs::{PackNote, PlayersNote};
 use crate::web_files::curseforge_page;
 use crate::{Error, Result, exchange, files};
 
@@ -405,6 +405,53 @@ impl Contents {
         Ok(())
     }
 
+    /// Asks about the file of the modpack of a server that was noted without
+    /// the side of the players: where Modrinth has it is all that can be had of
+    /// that side by now. What is answered is noted, and not asked again.
+    async fn ask_pack(&self, id: &str, held: &Arc<Held>) -> Result<()> {
+        let noted = {
+            let mut memory = lock(&held.memory);
+            if memory.waits(&Wait::Pack) {
+                return Ok(());
+            }
+            self.record(id, &mut memory).pack.clone()
+        };
+        let note = noted.clone();
+        let note: Option<PackNote> = note.and_then(|note| serde_json::from_value(note).ok());
+        let Some(mut note) = note else {
+            return Ok(());
+        };
+        if note.sided || note.players.is_some() {
+            return Ok(());
+        }
+        let (Some(project), Some(version)) = (&note.project, &note.version) else {
+            return Ok(());
+        };
+        let config = self
+            .store
+            .with_server(id, |server| Ok(server.config.clone()))?;
+        let found = within(self.modrinth.by_ids(std::slice::from_ref(version))).await?;
+        let of_it = |one: &&Version| one.id == *version && one.project == *project;
+        let file = found.iter().find(of_it).and_then(Version::main_file);
+        let Some(file) = file else {
+            lock(&held.memory).hold_off([Wait::Pack], UNKNOWN_FOR);
+            return Ok(());
+        };
+        note.players = Some(PlayersNote::of_modrinth(&config.game, config.kind, file));
+        note.sided = true;
+        {
+            let mut memory = lock(&held.memory);
+            let record = self.record(id, &mut memory);
+            // Not over the note of a pack that has come meanwhile.
+            if record.pack != noted {
+                return Ok(());
+            }
+            record.pack = serde_json::to_value(&note).ok();
+        }
+        self.write(id, held).await;
+        Ok(())
+    }
+
     /// The mods of a server that are on, as they are in its folder now: those
     /// it runs, also while something else waits for its next start. What is new
     /// is hashed and Modrinth asked about it first, as for the list of the mods;
@@ -422,7 +469,8 @@ impl Contents {
         if !quiet {
             let asked: Result<()> = async {
                 self.ask_all(id, &held, &look).await?;
-                self.ask_addresses(id, &held, &look).await
+                self.ask_addresses(id, &held, &look).await?;
+                self.ask_pack(id, &held).await
             }
             .await;
             // A list is made for every friend who asks: what failed is not

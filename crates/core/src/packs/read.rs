@@ -30,7 +30,7 @@ use crate::{Error, Result};
 use mcsm_link::MODRINTH_FILES;
 
 /// The list of a pack of Modrinth's.
-const INDEX: &str = "modrinth.index.json";
+pub(super) const INDEX: &str = "modrinth.index.json";
 /// The list of a pack of CurseForge's.
 pub(super) const MANIFEST: &str = "manifest.json";
 const SETTINGS: &str = "server.properties";
@@ -368,6 +368,7 @@ impl Gathered {
             bytes,
             left_out: self.left_out.into_iter().collect(),
             players: self.players,
+            curseforge: false,
         })
     }
 }
@@ -462,8 +463,12 @@ fn of_modrinth(zip: &mut Zip, listed: &[Listed], index: &Listed, stem: String) -
             gathered.leave(&file.path);
             continue;
         }
-        let url = file.downloads.iter().find_map(|url| allowed(url));
-        let (Some(url), Some(sha512)) = (url, sha512) else {
+        let urls: Vec<String> = file
+            .downloads
+            .iter()
+            .filter_map(|url| allowed(url))
+            .collect();
+        let (Some(url), Some(sha512)) = (urls.first().cloned(), sha512) else {
             return Err(Error::BadPack);
         };
         if file.file_size > MAX_FILE {
@@ -477,6 +482,10 @@ fn of_modrinth(zip: &mut Zip, listed: &[Listed], index: &Listed, stem: String) -
         };
         if gathered.downloads.insert(file.path, download).is_some() {
             return Err(Error::BadPack);
+        }
+        // Where a friend can take it, whatever the server is given it from.
+        if let Some(url) = urls.iter().find(|url| url.starts_with(MODRINTH_FILES)) {
+            players.addresses.push((sha512, url.clone()));
         }
         if not_for_players {
             players.not_for_players.push(sha512);
@@ -513,10 +522,11 @@ fn of_server(zip: &mut Zip, listed: &[Listed], stem: String) -> Result<Read> {
         .collect();
 
     let manifest = files.iter().find(|(at, _)| *at == MANIFEST);
-    if let Some((_, manifest)) = manifest
-        && !files.iter().any(|(at, _)| is_mod(at))
-        && is_of_curseforge(zip, manifest)?
-    {
+    let curseforge = match manifest {
+        Some((_, manifest)) => is_of_curseforge(zip, manifest)?,
+        None => false,
+    };
+    if curseforge && !files.iter().any(|(at, _)| is_mod(at)) {
         return Ok(Read::NoMods);
     }
 
@@ -526,6 +536,7 @@ fn of_server(zip: &mut Zip, listed: &[Listed], stem: String) -> Result<Read> {
     }
     let told = tell(zip, &files)?;
     let pack = gathered.into_pack(stem, None, told.kind, told.game, told.build)?;
+    let pack = Pack { curseforge, ..pack };
     // What a server of such a kind would not load would be lost. All of a server
     // pack is inside it.
     let tabs = tabs(pack.kind);

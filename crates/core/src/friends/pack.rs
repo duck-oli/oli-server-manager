@@ -3,17 +3,19 @@
 //! only, and what is recommended to them.
 //!
 //! What runs is what is in the folder: what is asked of a server that is on
-//! waits outside the folder until its next start.
+//! waits outside the folder until its next start. A jar that is put by hand
+//! into the folder of a server that is on is so listed at once, though the
+//! server loads it at its next start only.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use mcsm_link::{
-    Loader, LoaderKind, MAX_FILES, MAX_OPTIONS, MAX_SIZE, MODRINTH_FILES, Modpack, Pack, Place,
-    Source, folded_name, is_version, jvm_allowed, shown_text,
+    Loader, LoaderKind, MAX_FILES, MAX_FRAME, MAX_OPTIONS, MAX_SIZE, MODRINTH_FILES, Modpack, Pack,
+    Place, Source, folded_name, is_version, jvm_allowed, shown_text,
 };
 use sha2::Digest;
 use tokio::time::Instant;
@@ -90,7 +92,9 @@ impl Listing {
     }
 }
 
-/// A file of a list that this PC sends, as it was when it was hashed.
+/// A file of a list that this PC sends, as it was when it was hashed. Its bytes
+/// are not hashed again when it is sent: whoever takes them checks them by
+/// their hash.
 #[derive(Clone)]
 struct Given {
     /// A folder, and the place of the file below it.
@@ -104,17 +108,26 @@ impl Given {
     /// The file, if it is still what was hashed: no link is followed to it, and
     /// nobody writes to it while it is open.
     fn open(&self) -> Option<File> {
-        crate::files::reach(&self.root, &self.at).ok()?;
-        let file = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(self.root.join(&self.at))
-            .ok()?;
+        let file = reached(&self.root, &self.at, |path| {
+            OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+                .ok()
+        })?;
         let meta = file.metadata().ok()?;
         let same = meta.len() == self.size && written(&meta) == self.modified;
         (meta.is_file() && !is_link(&meta) && same).then_some(file)
     }
+}
+
+/// Does `open` with the place of `at` below `root`, if no link is on the way.
+/// The folders on the way are held until that is done, so that none of them is
+/// exchanged for another meanwhile.
+fn reached<T>(root: &Path, at: &str, open: impl FnOnce(&Path) -> Option<T>) -> Option<T> {
+    let reached = crate::files::reach(root, at).ok()?;
+    open(reached.path())
 }
 
 /// One file of a list, with what is needed to tell it from the others.
@@ -127,11 +140,27 @@ struct Entry {
     mod_id: Option<String>,
 }
 
+/// What is not on a list, though it was to be.
+#[derive(Default)]
+struct Missing {
+    count: usize,
+    /// Something the game may not be without is among it.
+    needed: bool,
+}
+
+impl Missing {
+    fn one(&mut self, needed: bool) {
+        self.count += 1;
+        self.needed |= needed;
+    }
+}
+
 /// The files of a list as they are gathered: what the server has first, then
 /// what the host added, then what the modpack has for players. None of a later
 /// part is taken that would be an earlier one twice in the game.
 #[derive(Default)]
 struct Gathered {
+    missing: Missing,
     entries: Vec<Entry>,
     projects: HashSet<String>,
     mod_ids: HashSet<String>,
@@ -142,6 +171,7 @@ impl Gathered {
     /// already must be, if this one must.
     fn add(&mut self, entry: Entry, demands: bool) {
         if !entry.file.is_sendable() {
+            self.missing.one(entry.file.must);
             return;
         }
         let file = &entry.file;
@@ -162,8 +192,13 @@ impl Gathered {
             one.as_ref().is_some_and(|one| known.contains(one))
         };
         let there = is(&self.projects, &entry.project) || is(&self.mod_ids, &entry.mod_id);
-        if !taken && !(file.place == Place::Mod && there) {
-            self.entries.push(entry);
+        // The same mod is there: nothing is lacking.
+        if file.place == Place::Mod && there {
+            return;
+        }
+        match taken {
+            true => self.missing.one(file.must),
+            false => self.entries.push(entry),
         }
     }
 
@@ -261,61 +296,86 @@ impl Contents {
             .pack
             .and_then(|pack| serde_json::from_value(pack).ok());
         let players = note.as_ref().and_then(|note| note.players.as_ref());
+        let none = BTreeSet::new();
+        let curseforge = note.as_ref().map_or(&none, |note| &note.curseforge);
+        let addresses = players.map(|note| note.players.addresses.iter());
+        let addresses: HashMap<Sha512, &str> = addresses
+            .into_iter()
+            .flatten()
+            .map(|(sha512, url)| (*sha512, url.as_str()))
+            .collect();
 
         let mut gathered = Gathered::default();
         let config = &server.config;
         let loaders = fit(config.kind, config.loader, &config.game, Kind::Mod);
-        let loaders = loaders.map(|fit| fit.loaders).unwrap_or_default();
+        let noted = Noted {
+            loaders: loaders.map(|fit| fit.loaders).unwrap_or_default(),
+            players,
+            curseforge,
+            addresses,
+        };
         for one in found {
-            if let Some(entry) = of_server(&server, &loaders, players, one) {
+            if let Some(entry) = of_server(&server, &noted, one) {
                 gathered.add(entry, false);
             }
         }
         gathered.end_part();
-        for entry in self.of_own(id, listing, &friends, &chosen) {
-            gathered.add(entry, true);
-        }
+        self.of_own(id, listing, &friends, &chosen, curseforge, &mut gathered);
         gathered.end_part();
         for entry in of_players(&server, players) {
             gathered.add(entry, false);
         }
 
-        let mut entries = gathered.entries;
-        entries.sort_by_cached_key(|one| (order(one.file.place), folded_name(&one.file.name)));
-        entries.truncate(MAX_FILES);
-        let mut given = HashMap::new();
-        let mut files = Vec::with_capacity(entries.len());
-        for entry in entries {
-            if let Some(one) = entry.given {
-                given.insert(entry.file.sha512, one);
-            }
-            files.push(entry.file);
+        let modpack = note
+            .as_ref()
+            .and_then(|note| self.modpack(id, listing, note));
+        if note
+            .as_ref()
+            .is_some_and(|note| lacks_pack(note, modpack.is_some()))
+        {
+            gathered.missing.one(false);
         }
-        let modpack = note.as_ref().and_then(|note| {
-            let (modpack, one) = self.modpack(id, listing, note)?;
+        let mut given = HashMap::new();
+        let modpack = modpack.map(|(modpack, one)| {
             if let Some(one) = one {
                 given.insert(modpack.sha512, one);
             }
-            Some(modpack)
+            modpack
         });
 
-        let mods = files.iter().filter(|file| file.place == Place::Mod).count();
-        let memory = chosen.defaults.memory_mb;
-        let memory = memory.unwrap_or_else(|| recommended_memory(mods));
         let options = chosen.defaults.jvm.split_whitespace();
         let mut pack = Pack {
-            list: 0,
-            memory_mb: memory.clamp(MEMORY.0, MEMORY.1),
+            list: u64::MAX,
+            memory_mb: MEMORY.1,
             jvm: options
                 .filter(|option| jvm_allowed(option))
                 .take(MAX_OPTIONS)
                 .map(str::to_string)
                 .collect(),
             modpack,
-            files,
-            left_out: 0,
+            files: Vec::new(),
+            left_out: usize::MAX,
             left_out_needed: false,
         };
+        let Gathered {
+            entries,
+            mut missing,
+            ..
+        } = gathered;
+        for entry in fitting(&pack, entries, &mut missing) {
+            if let Some(one) = entry.given {
+                given.insert(entry.file.sha512, one);
+            }
+            pack.files.push(entry.file);
+        }
+
+        let mods = pack.files.iter().filter(|file| file.place == Place::Mod);
+        let memory = chosen.defaults.memory_mb;
+        let memory = memory.unwrap_or_else(|| recommended_memory(mods.count()));
+        pack.memory_mb = memory.clamp(MEMORY.0, MEMORY.1);
+        pack.left_out = missing.count;
+        pack.left_out_needed = missing.needed;
+        pack.list = 0;
         // Names, numbers and addresses: nothing of it fails to be written.
         let written = serde_json::to_vec(&pack).unwrap_or_default();
         let digest = hex(&sha2::Sha512::digest(written));
@@ -327,24 +387,39 @@ impl Contents {
     }
 
     /// What was added for friends only. One whose copy is no longer what was
-    /// added is left out.
+    /// added is not on the list.
     fn of_own(
         &self,
         id: &str,
         listing: &Listing,
         friends: &Friends,
         chosen: &Chosen,
-    ) -> Vec<Entry> {
-        let entries = chosen.own.iter().filter_map(|added| {
+        curseforge: &BTreeSet<Sha512>,
+        gathered: &mut Gathered,
+    ) {
+        for added in &chosen.own {
             let title = titled(&added.title, &added.name);
             let mut given = None;
             let mut project = None;
+            let class = match added.place {
+                Place::Mod => "mc-mods",
+                Place::ResourcePack => "texture-packs",
+                Place::Shader => "shaders",
+            };
             let from = match &added.from {
+                // The very bytes of a mod of a pack from CurseForge.
+                AddedFrom::Host { .. } if curseforge.contains(&added.sha512) => {
+                    web(None, class, &title)
+                }
                 AddedFrom::Host { modified } => {
                     let hex = added.sha512.hex();
                     let copy = friends.copies(id).join(&hex);
-                    let (size, modified) =
-                        listing.copy_is(&copy, added.sha512, added.size, *modified)?;
+                    let Some((size, modified)) =
+                        listing.copy_is(&copy, added.sha512, added.size, *modified)
+                    else {
+                        gathered.missing.one(added.must);
+                        continue;
+                    };
                     given = Some(Given {
                         root: self.state().to_path_buf(),
                         at: format!("friends/{id}/{hex}"),
@@ -365,16 +440,9 @@ impl Contents {
                         version: version.clone(),
                     }
                 }
-                AddedFrom::Web { page } => {
-                    let class = match added.place {
-                        Place::Mod => "mc-mods",
-                        Place::ResourcePack => "texture-packs",
-                        Place::Shader => "shaders",
-                    };
-                    web(page.as_deref(), class, &title)
-                }
+                AddedFrom::Web { page } => web(page.as_deref(), class, &title),
             };
-            Some(Entry {
+            let entry = Entry {
                 file: mcsm_link::File {
                     place: added.place,
                     name: added.name.clone(),
@@ -388,9 +456,9 @@ impl Contents {
                 given,
                 project,
                 mod_id: added.mod_id.clone(),
-            })
-        });
-        entries.collect()
+            };
+            gathered.add(entry, true);
+        }
     }
 
     /// The pack the server was made of, from whose file friends take its
@@ -437,19 +505,63 @@ impl Contents {
     }
 }
 
+/// Whether the file of the server's modpack, or what a player takes from it,
+/// is lacking: `given` says whether it is on the list.
+fn lacks_pack(note: &PackNote, given: bool) -> bool {
+    match note.players {
+        Some(_) => !given,
+        // Noted before the side of the players was looked at, of an `.mrpack`
+        // or a pack of Modrinth's: a server pack says nothing of players.
+        None => {
+            let of_index = note.version.is_some() || note.number.is_some();
+            !note.sided && (of_index || !note.projects.is_empty())
+        }
+    }
+}
+
+/// Those of `entries` that fit into `pack` as it is sent, those the game may
+/// not be without first; the rest is `missing`. In the order they are listed.
+fn fitting(pack: &Pack, mut entries: Vec<Entry>, missing: &mut Missing) -> Vec<Entry> {
+    let listed = |one: &Entry| (order(one.file.place), folded_name(&one.file.name));
+    entries.sort_by_cached_key(|one| (!one.file.must, listed(one)));
+    let length = |value: serde_json::Result<Vec<u8>>| value.map_or(MAX_FRAME, |it| it.len());
+    let mut used = length(serde_json::to_vec(pack));
+    let mut fit = Vec::with_capacity(entries.len().min(MAX_FILES));
+    for entry in entries {
+        // With the comma before it.
+        let size = length(serde_json::to_vec(&entry.file)).saturating_add(1);
+        match fit.len() < MAX_FILES && used.saturating_add(size) <= MAX_FRAME {
+            true => {
+                used += size;
+                fit.push(entry);
+            }
+            false => missing.one(entry.file.must),
+        }
+    }
+    fit.sort_by_cached_key(listed);
+    fit
+}
+
+/// What is noted of a server's pack that tells of its mods.
+struct Noted<'a> {
+    /// The loaders whose mods the server loads.
+    loaders: Vec<&'static str>,
+    players: Option<&'a PlayersNote>,
+    curseforge: &'a BTreeSet<Sha512>,
+    /// Where Modrinth has a file, as the list of the pack says it.
+    addresses: HashMap<Sha512, &'a str>,
+}
+
 /// A mod of the server as friends get it, if they do.
-fn of_server(
-    server: &Server,
-    loaders: &[&str],
-    players: Option<&PlayersNote>,
-    one: Running,
-) -> Option<Entry> {
+fn of_server(server: &Server, noted: &Noted, one: Running) -> Option<Entry> {
     let Running {
         name,
         at,
         known,
         facts,
     } = one;
+    let players = noted.players;
+    let loaders = &noted.loaders;
     let environment = known.environment.as_deref().unwrap_or_default();
     let of_pack = |listed: fn(&PlayersNote) -> &Vec<Sha512>| {
         players.is_some_and(|players| listed(players).contains(&known.sha512))
@@ -461,8 +573,8 @@ fn of_server(
         return None;
     }
     let must = !(OPTIONAL.contains(&environment) || of_pack(|note| &note.players.optional));
-    let noted = known.title.as_deref().filter(|title| !title.is_empty());
-    let title = titled(noted.or(facts.name.as_deref()).unwrap_or(&name), &name);
+    let told = known.title.as_deref().filter(|title| !title.is_empty());
+    let title = titled(told.or(facts.name.as_deref()).unwrap_or(&name), &name);
     let modrinth = match (&known.url, &known.project, &known.version) {
         (Some(url), Some(project), Some(version)) => Some(Source::Modrinth {
             url: url.clone(),
@@ -471,12 +583,22 @@ fn of_server(
         }),
         _ => None,
     };
-    // What Modrinth has is taken from there. Else what came from CurseForge is
-    // never sent from here, whether the record or the file itself says so.
-    let from = modrinth.filter(Source::is_sendable).unwrap_or_else(|| {
+    // What Modrinth has is taken from there, also where only the list of the
+    // pack has said so. Else what came from CurseForge is never sent from
+    // here, whether the record, the file itself or its pack says so.
+    let indexed = noted.addresses.get(&known.sha512);
+    let indexed = indexed.and_then(|url| at_modrinth(url));
+    let modrinth = modrinth.filter(Source::is_sendable);
+    let modrinth = modrinth.or_else(|| indexed.filter(Source::is_sendable));
+    let project = match &modrinth {
+        Some(Source::Modrinth { project, .. }) => Some(project.clone()),
+        _ => known.project.clone(),
+    };
+    let from = modrinth.unwrap_or_else(|| {
         let here = origin(&server.dir.join(&at));
         let page = known.page.as_deref().and_then(curseforge_page);
-        match known.curseforge || here.curseforge || page.is_some() {
+        let of_pack = noted.curseforge.contains(&known.sha512);
+        match known.curseforge || here.curseforge || page.is_some() || of_pack {
             true => web(page.or(here.page).as_deref(), "mc-mods", &title),
             false => Source::Host,
         }
@@ -499,7 +621,7 @@ fn of_server(
             from,
         },
         given,
-        project: known.project,
+        project,
         mod_id: facts.id,
     })
 }
@@ -525,9 +647,11 @@ fn of_players(server: &Server, players: Option<&PlayersNote>) -> Vec<Entry> {
         }
         // Only Modrinth has an address a friend can be given. The rest is left
         // to whoever reads the pack's own file.
-        let below = file.url.strip_prefix(MODRINTH_FILES)?;
-        let mut parts = below.strip_prefix("data/")?.split('/');
-        let (project, _, version) = (parts.next()?, parts.next()?, parts.next()?);
+        let from = at_modrinth(&file.url)?;
+        let project = match &from {
+            Source::Modrinth { project, .. } => Some(project.clone()),
+            _ => None,
+        };
         Some(Entry {
             file: mcsm_link::File {
                 place,
@@ -537,23 +661,32 @@ fn of_players(server: &Server, players: Option<&PlayersNote>) -> Vec<Entry> {
                 size: file.size,
                 sha512: file.sha512.0,
                 must: !file.optional,
-                from: Source::Modrinth {
-                    url: file.url.clone(),
-                    project: project.to_string(),
-                    version: version.to_string(),
-                },
+                from,
             },
             given: None,
-            project: Some(project.to_string()),
+            project,
             mod_id: None,
         })
     });
     entries.collect()
 }
 
+/// The source that an address of Modrinth's files is, as it names the project
+/// and the version.
+fn at_modrinth(url: &str) -> Option<Source> {
+    let below = url.strip_prefix(MODRINTH_FILES)?;
+    let mut parts = below.strip_prefix("data/")?.split('/');
+    let (project, _, version) = (parts.next()?, parts.next()?, parts.next()?);
+    Some(Source::Modrinth {
+        url: url.to_string(),
+        project: project.to_string(),
+        version: version.to_string(),
+    })
+}
+
 /// Whether the file says that only a server needs it, as far as the loaders of
 /// this server read it.
-fn calls_server_only(facts: &Facts, loaders: &[&str]) -> bool {
+pub(crate) fn calls_server_only(facts: &Facts, loaders: &[&str]) -> bool {
     let read = loaders.iter().find(|loader| facts.loaders.contains(loader));
     match read {
         Some(loader) => facts.server_only.contains(loader),
@@ -601,5 +734,25 @@ fn searched(class: &str, title: &str) -> Source {
         if from.is_sendable() || name.pop().is_none() {
             return from;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_folders_that_were_looked_at_are_held_while_the_file_is_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let mods = dir.path().join("mods");
+        std::fs::create_dir(&mods).unwrap();
+        std::fs::write(mods.join("a.jar"), "a").unwrap();
+
+        // Nobody can put another folder in the place of one of them.
+        let held = reached(dir.path(), "mods/a.jar", |_| {
+            Some(std::fs::rename(&mods, dir.path().join("moved")).is_err())
+        });
+
+        assert_eq!(held, Some(true));
     }
 }

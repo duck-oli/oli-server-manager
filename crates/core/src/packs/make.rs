@@ -20,7 +20,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use super::archive::{Zip, check_place, hold, open_file};
-use super::players::players_note;
+use super::players::{curseforge_mods, players_note};
 use super::read::{allowed, is_refused, is_settings, read_zip, unpack_from, version};
 use super::update::projects_of;
 use super::{Pack, PackFile, PackNote, Read, Source};
@@ -498,6 +498,8 @@ impl Making<'_> {
             ),
             Source::File(_) => (None, None, pack.version.clone()),
         };
+        let source = &self.req.source;
+        let curseforge = curseforge_mods(pack, source, &files, Default::default());
         let note = PackNote {
             project,
             slug: None,
@@ -508,7 +510,9 @@ impl Making<'_> {
             of_core: came.of_core,
             settings: Some(came.said),
             projects: projects_of(pack),
-            players: players_note(pack, &self.req.source, &self.tools.paths.state, &config.id),
+            players: players_note(pack, source, &self.tools.paths.state, &config.id),
+            sided: true,
+            curseforge,
         };
         let record = Record::of_pack(dir, &note);
         self.with.contents.note_new(&config.id, &record)
