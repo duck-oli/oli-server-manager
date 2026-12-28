@@ -254,24 +254,44 @@ fn moves_of(
     let Some(new_way) = since_26_1(version.as_ref(), versions) else {
         return Ok(Verdict::Refused(Why::UnknownVersion));
     };
-    let places = match (rule, new_way, back) {
-        (Rule::FromPaper, true, _) => data_files(world),
-        (Rule::FromPaper | Rule::FromSpigot { open: true }, false, _) => dimensions(world),
+    let (places, are) = match (rule, new_way, back) {
+        (Rule::FromPaper, true, _) => (data_files(world), Are::Files),
+        (Rule::FromPaper | Rule::FromSpigot { open: true }, false, _) => {
+            (dimensions(world), Are::Folders)
+        }
         (Rule::FromSpigot { .. }, true, _) => return Ok(Verdict::Refused(Why::SpigotWorld)),
-        (Rule::ToPaper, false, Some(back)) => back,
+        (Rule::ToPaper, false, Some(back)) => (back, Are::Folders),
         // Since 26.1 neither is kept in a folder of its own.
         (Rule::ToPaper, true, _) => return Ok(Verdict::Fine),
         _ => return Ok(Verdict::Refused(Why::NotTried)),
     };
-    moves_among(root, places)
+    moves_among(root, places, are)
+}
+
+/// What the things are that a rule moves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Are {
+    Files,
+    Folders,
 }
 
 /// Of `places`, those that have something to move, or why they cannot be.
-fn moves_among(root: &Path, places: Vec<Move>) -> Result<Verdict> {
+///
+/// What is of another kind than the rule moves is in the way wherever it lies:
+/// a folder that has the name of a file would go aside with all that is in it.
+fn moves_among(root: &Path, places: Vec<Move>, are: Are) -> Result<Verdict> {
+    let is_other = |at: &str| {
+        let place = path_of(root, at);
+        let found = std::fs::symlink_metadata(&place).map_err(|error| failed(&place, error))?;
+        Ok::<_, Error>(found.is_dir() != (are == Are::Folders))
+    };
     let mut moves = Vec::new();
     for place in places {
         if !matches!(found(root, &place.from)?, Found::There) {
             continue;
+        }
+        if is_other(&place.from)? {
+            return Ok(Verdict::Refused(Why::InTheWay(place.from)));
         }
         match found(root, &place.to)? {
             // Nothing is put aside where nothing is.
@@ -279,7 +299,7 @@ fn moves_among(root: &Path, places: Vec<Move>) -> Result<Verdict> {
                 over: false,
                 ..place
             }),
-            Found::There if place.over => moves.push(place),
+            Found::There if place.over && !is_other(&place.to)? => moves.push(place),
             Found::There => return Ok(Verdict::Refused(Why::InTheWay(place.to))),
             Found::FileAt(at) => return Ok(Verdict::Refused(Why::InTheWay(at))),
         }
@@ -821,6 +841,42 @@ mod tests {
     }
 
     #[test]
+    fn only_files_go_as_files_and_only_folders_as_dimensions() {
+        let refused = |at: &str| Verdict::Refused(Why::InTheWay(at.to_string()));
+        let of_paper = "world/dimensions/minecraft/overworld/data/minecraft";
+        // A folder of the clock's name where the clock goes: it would go
+        // aside with all in it.
+        let folder = Folder::with_world("world", &fixtures::as_26_4_1());
+        folder.write(&format!("{of_paper}/world_clocks.dat"), b"day 12");
+        folder.write("world/data/minecraft/world_clocks.dat/mine.txt", b"mine");
+        assert_eq!(
+            folder.verdict("world", Paper, Vanilla),
+            refused("world/data/minecraft/world_clocks.dat")
+        );
+        // Or where it comes from, as for any of the six.
+        let folder = Folder::with_world("world", &fixtures::as_26_4_1());
+        folder.write(&format!("{of_paper}/weather.dat/mine.txt"), b"mine");
+        assert_eq!(
+            folder.verdict("world", Paper, Vanilla),
+            refused(&format!("{of_paper}/weather.dat"))
+        );
+        // A file where a dimension is looked for, either way.
+        let folder = Folder::with_world("world", &fixtures::as_1_20_1());
+        folder.write("world_nether/DIM-1", b"a file");
+        assert_eq!(
+            folder.verdict("world", Paper, Vanilla),
+            refused("world_nether/DIM-1")
+        );
+        let folder = Folder::with_world("world", &fixtures::as_1_20_1());
+        folder.write("world/DIM1", b"a file");
+        folder.mkdir("world_the_end");
+        assert_eq!(
+            folder.verdict("world", Vanilla, Paper),
+            refused("world/DIM1")
+        );
+    }
+
+    #[test]
     fn a_file_that_is_marked_so_goes_over_the_one_that_is_there() {
         let folder = Folder::with_world("world", &fixtures::as_26_4_1());
         folder.write("world/a.dat", b"a");
@@ -831,16 +887,16 @@ mod tests {
         };
         let root = folder.0.path().to_path_buf();
         assert_eq!(
-            moves_among(&root, vec![place(false)]).unwrap(),
+            moves_among(&root, vec![place(false)], Are::Files).unwrap(),
             Verdict::Refused(Why::InTheWay("world/data/a.dat".to_string()))
         );
         assert_eq!(
-            moves_among(&root, vec![place(true)]).unwrap(),
+            moves_among(&root, vec![place(true)], Are::Files).unwrap(),
             Verdict::Moves(vec![place(true)])
         );
         std::fs::remove_file(folder.path("world/data/a.dat")).unwrap();
         assert_eq!(
-            moves_among(&root, vec![place(true)]).unwrap(),
+            moves_among(&root, vec![place(true)], Are::Files).unwrap(),
             Verdict::Moves(vec![place(false)])
         );
         folder.write("world/data/a.dat", b"made anew");
@@ -851,7 +907,7 @@ mod tests {
             ..moved("world/b.dat", "world/a.dat/b.dat")
         };
         assert_eq!(
-            moves_among(&root, vec![through]).unwrap(),
+            moves_among(&root, vec![through], Are::Files).unwrap(),
             Verdict::Refused(Why::InTheWay("world/a.dat".to_string()))
         );
     }
