@@ -130,6 +130,8 @@ pub struct SettingsPage {
     removal: Option<Notice>,
     /// The latest asking for the Java choice that was seen.
     run_asked: u64,
+    /// How much had been done to players when the files were last asked for.
+    people_seen: u64,
     /// What the line of the core knows.
     core: core::CoreRow,
     _search_heard: Subscription,
@@ -174,6 +176,7 @@ impl SettingsPage {
             waiting: Vec::new(),
             removal: None,
             run_asked,
+            people_seen: 0,
             core: core::CoreRow::default(),
             _search_heard: heard,
             model,
@@ -206,6 +209,8 @@ impl SettingsPage {
             && !away
             && !going;
         let asked = model.run_settings_asked();
+        // The switch of the whitelist is one of the settings.
+        let switched = model.people_changes() != self.people_seen;
 
         let other = id != self.server;
         // A change of the core, or its undo, leaves other files.
@@ -247,6 +252,8 @@ impl SettingsPage {
             }
             self.read(window, cx);
             self.look_up(window, cx);
+        } else if front && switched {
+            self.read(window, cx);
         }
         self.follow_core(window, cx);
         self.fill_run(window, cx);
@@ -283,6 +290,7 @@ impl SettingsPage {
         };
         self.reading += 1;
         let asked = self.reading;
+        self.people_seen = self.model.read(cx).people_changes();
         let backend = self.model.read(cx).backend().clone();
         cx.spawn_in(window, async move |page, cx| {
             let (read, linked) = read_files(backend.as_ref(), &id).await;

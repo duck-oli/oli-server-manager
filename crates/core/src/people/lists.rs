@@ -276,7 +276,8 @@ impl New<'_> {
 
 /// The lists of a server as its files have them, whether it runs or not.
 pub fn read(server_dir: &Path) -> Result<Lists> {
-    let properties = config::load(server_dir)?;
+    let settings = config::read_file(server_dir, SETTINGS)?;
+    let properties = Properties::of_file(settings.as_deref());
     let now = SystemTime::now();
     let mut unread = Vec::new();
     let mut entries = |list| -> Vec<Value> {
@@ -324,7 +325,8 @@ pub fn read(server_dir: &Path) -> Result<Lists> {
         })
         .collect();
     let online = properties.get("online-mode");
-    let whitelist_on = whitelist_named(server_dir)?;
+    // Only what a file says: the basic entries are nobody's choice.
+    let whitelist_on = settings.and_then(|_| whitelist_on(&properties));
     Ok(Lists {
         ops,
         whitelist,

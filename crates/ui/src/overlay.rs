@@ -259,7 +259,8 @@ impl Dialog {
     }
 
     /// Adds an answer. The dialog closes if `handler` returns `true`. Enter in
-    /// a text field gives the first primary answer.
+    /// a text field gives the first primary answer, but in a dialog that is
+    /// [`Dialog::cancel_first`].
     pub fn action(
         mut self,
         label: impl Into<SharedString>,
@@ -297,7 +298,8 @@ impl Dialog {
     }
 
     /// Starts with the focus on the cancel button: for a question whose answer
-    /// is not to be given by a stray Enter.
+    /// is not to be given by a stray Enter. Enter does only what the button
+    /// with the focus does, wherever else it is pressed in the dialog.
     pub fn cancel_first(mut self) -> Self {
         self.starts_on_cancel = true;
         self
@@ -392,6 +394,7 @@ impl Dialog {
             let confirm = actions
                 .iter()
                 .find(|action| action.style == BtnStyle::Primary && !action.consent)
+                .filter(|_| !starts_on_cancel)
                 .map(|action| (action.handler.clone(), action.state.clone()));
             let cancelled = {
                 let (on_cancel, close) = (on_cancel.clone(), close.clone());

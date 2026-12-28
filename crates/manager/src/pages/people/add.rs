@@ -48,12 +48,12 @@ fn choice(
     id: &'static str,
     label: &'static str,
     on: bool,
-    list: List,
-    unread: &[List],
+    unreadable: Option<List>,
     set: fn(&mut Add, bool),
+    searching: bool,
     cx: &mut Context<Asked<Add>>,
 ) -> AnyElement {
-    if unread.contains(&list) {
+    if let Some(list) = unreadable {
         return div()
             .text_color(color::DIM)
             .child(line(id, text::unreadable(list)))
@@ -61,6 +61,8 @@ fn choice(
     }
     let asked = cx.entity().downgrade();
     checkbox(id, label, on)
+        // What was chosen went with the name that is looked up.
+        .disabled(searching)
         .on_change(move |on, _, cx| {
             let _ = asked.update(cx, |asked, cx| {
                 set(&mut asked.what, on);
@@ -78,8 +80,11 @@ impl Question for Add {
             wrong.then(|| SharedString::from(WRONG_NAME))
         });
         let what = &asked.what;
-        let field = named_field(NAME, &what.name, wrong, asked.searching());
-        let (allow, op, unread) = (what.allow, what.op, what.unread.clone());
+        let searching = asked.searching();
+        let field = named_field(NAME, &what.name, wrong, searching);
+        let (allow, op) = (what.allow, what.op);
+        let unreadable = |list| what.unread.contains(&list).then_some(list);
+        let (no_allow, no_op) = (unreadable(List::Whitelist), unreadable(List::Ops));
         let choices = what.choose.then(|| {
             div()
                 .flex()
@@ -88,18 +93,18 @@ impl Question for Add {
                     "add-allow",
                     "화이트리스트에 넣기",
                     allow,
-                    List::Whitelist,
-                    &unread,
+                    no_allow,
                     |add, on| add.allow = on,
+                    searching,
                     cx,
                 ))
                 .child(choice(
                     "add-op",
                     GIVE,
                     op,
-                    List::Ops,
-                    &unread,
+                    no_op,
                     |add, on| add.op = on,
+                    searching,
                     cx,
                 ))
         });

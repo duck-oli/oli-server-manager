@@ -1815,6 +1815,7 @@ pub struct Toggle {
     name: SharedString,
     on: bool,
     disabled: bool,
+    reason: Option<SharedString>,
     tab_stop: bool,
     focus: Option<FocusHandle>,
     on_change: Option<SwitchHandler>,
@@ -1827,6 +1828,7 @@ pub fn switch(id: impl Into<ElementId>, name: impl Into<SharedString>, on: bool)
         name: name.into(),
         on,
         disabled: false,
+        reason: None,
         tab_stop: true,
         focus: None,
         on_change: None,
@@ -1836,6 +1838,12 @@ pub fn switch(id: impl Into<ElementId>, name: impl Into<SharedString>, on: bool)
 impl Toggle {
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Why it is disabled: read aloud with it. Write it where it is seen.
+    pub fn reason(mut self, reason: impl Into<SharedString>) -> Self {
+        self.reason = Some(reason.into());
         self
     }
 
@@ -1908,6 +1916,7 @@ impl RenderOnce for Toggle {
                     .bg(thumb),
             )
             .children(focus_mark(&focus, size::SWITCH_HEIGHT / 2., window))
+            .when_some(self.reason, |this, reason| this.aria_description(reason))
             .when_some(self.on_change, |this, handler| {
                 this.on_change(move |next, _, window, cx| handler(next, window, cx))
             })
@@ -1920,6 +1929,7 @@ pub struct Check {
     name: SharedString,
     note: Option<SharedString>,
     on: bool,
+    disabled: bool,
     on_change: Option<SwitchHandler>,
 }
 
@@ -1932,6 +1942,7 @@ pub fn checkbox(id: impl Into<ElementId>, name: impl Into<SharedString>, on: boo
         name: name.into(),
         note: None,
         on,
+        disabled: false,
         on_change: None,
     }
 }
@@ -1940,6 +1951,11 @@ impl Check {
     /// A line below the name, which is read after it.
     pub fn note(mut self, note: impl Into<SharedString>) -> Self {
         self.note = Some(note.into());
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
         self
     }
 
@@ -1962,7 +1978,7 @@ impl RenderOnce for Check {
             .justify_center()
             .rounded(radius::BADGE)
             .bg(if on { color::ACCENT } else { color::RAISED })
-            .when(!on, |this| {
+            .when(!on && !self.disabled, |this| {
                 this.group_hover(HOVER, |style| style.bg(color::OVER))
             })
             .when(on, |this| {
@@ -1979,6 +1995,7 @@ impl RenderOnce for Check {
             );
         Checkbox::new(self.id)
             .checked(on)
+            .disabled(self.disabled)
             .accessibility_label(self.name)
             .track_focus(&focus)
             .group(HOVER)
@@ -1989,7 +2006,13 @@ impl RenderOnce for Check {
             .gap(size::CHECK_GAP)
             .py(size::CHECK_PAD)
             .rounded(radius::CONTROL)
-            .cursor_pointer()
+            .map(|this| {
+                if self.disabled {
+                    this.opacity(tokens::DISABLED_OPACITY)
+                } else {
+                    this.cursor_pointer()
+                }
+            })
             .when_some(self.note, |this, note| this.aria_description(note))
             .child(square)
             .child(words)

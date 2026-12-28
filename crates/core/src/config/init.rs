@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::properties::DEFAULTS;
+use super::basic_entries;
 use super::{Properties, SERVER_PROPERTIES, read_file};
 use crate::cores::is_core;
 use crate::http::{Artifact, Hash, Http};
@@ -203,7 +203,7 @@ impl Lister<'_> {
         }
 
         tracing::warn!("the settings of a server are not listed until it has run");
-        if let Err(error) = write_basic_entries(dir) {
+        if let Err(error) = write_basic_entries(dir, &config.game) {
             tolerate(error)?;
         }
         Ok(SettingsSource::NotYet)
@@ -536,8 +536,8 @@ fn entries_of(properties: &[u8]) -> usize {
 
 /// So that there is something to change before the first run. A file that has
 /// entries is left alone.
-fn write_basic_entries(dir: &Path) -> Result<()> {
-    write_list(dir, DEFAULTS).map(drop)
+fn write_basic_entries(dir: &Path, game: &str) -> Result<()> {
+    write_list(dir, &basic_entries(Some(game))).map(drop)
 }
 
 /// Writes `server.properties`, returning `false` if it has entries or changes
@@ -718,7 +718,7 @@ mod tests {
         let newer = b"# newer comment\n";
         let writer = crate::store::write_while_save_waits(&file, newer.to_vec());
 
-        let saved = write_list(dir.path(), DEFAULTS).unwrap();
+        let saved = write_list(dir.path(), &basic_entries(None)).unwrap();
         writer.join().unwrap();
 
         assert!(!saved, "the newer comment was overwritten");
@@ -987,7 +987,8 @@ mod tests {
 
             assert_eq!(source.unwrap(), expected, "{unsure}");
             let list = std::fs::read(dir.join(SERVER_PROPERTIES)).unwrap();
-            assert_eq!(list == DEFAULTS, unsure, "{unsure}");
+            let basic = basic_entries(Some(&config.game));
+            assert_eq!(list == basic, unsure, "{unsure}");
             assert!(!stragglers.may_be_left(), "nothing of the server's folder");
             let scratches = std::fs::read_dir(&paths.tmp).unwrap().count();
             assert_eq!(scratches, usize::from(unsure), "{unsure}");

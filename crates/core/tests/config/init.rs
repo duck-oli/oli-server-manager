@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mcsm_core::catalog::Catalog;
-use mcsm_core::config::{InitLimits, SettingsSource, init_settings, load};
+use mcsm_core::config::{InitLimits, SettingsSource, basic_entries, init_settings};
 use mcsm_core::http::{Artifact, Fetch, Hash, Http};
 use mcsm_core::install::{InstallRequest, Progress, Step, clean_leftovers, install_with};
 use mcsm_core::java::{JavaHome, JavaStore};
@@ -693,8 +693,9 @@ async fn init_vanilla_does_not_try_itself_twice() {
     assert!(world.asked.lock().unwrap().is_empty());
     // An empty file gets the basic entries.
     let written = fs::read(dir.join("server.properties")).unwrap();
-    let basic = load(tempfile::tempdir().unwrap().path()).unwrap();
-    assert_eq!(written, basic.to_bytes());
+    assert_eq!(written, basic_entries(Some(GAME)));
+    // Since 26.3 the game has the whitelist on by itself.
+    assert!(String::from_utf8_lossy(&written).contains("white-list=true\r\n"));
 }
 
 #[tokio::test]
@@ -1161,8 +1162,7 @@ async fn init_install_removes_a_list_that_a_cut_off_run_wrote_over() {
     assert!(!server.config.settings_ready);
     // Neither the half-made list nor the server's own: the basic entries.
     let written = fs::read(server.dir.join("server.properties")).unwrap();
-    let basic = load(tempfile::tempdir().unwrap().path()).unwrap();
-    assert_eq!(written, basic.to_bytes());
+    assert_eq!(written, basic_entries(Some(&server.config.game)));
 }
 
 #[tokio::test]

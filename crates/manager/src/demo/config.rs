@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use mcsm_core::{
     Error, Result,
-    config::{Change, ConfigFile, Document, Format, Properties, Value},
+    config::{Change, ConfigFile, Document, Format, Properties, Value, basic_entries},
     java::JavaHome,
     model::{JavaVendor, ServerConfig, ServerKind},
 };
@@ -22,11 +22,6 @@ pub enum ConfigCall {
     /// The file and the text it was given.
     SaveRaw(String, String),
 }
-
-/// What a server without the file is shown, as the core has it.
-const DEFAULTS: &str = "server-port=25565\r\nmotd=A Minecraft Server\r\nmax-players=20\r\n\
-    difficulty=easy\r\ngamemode=survival\r\nview-distance=10\r\nwhite-list=false\r\n\
-    online-mode=true\r\n";
 
 fn yaml(path: &str) -> ConfigFile {
     let label = path.rsplit('/').next().unwrap_or(path).to_string();
@@ -127,7 +122,13 @@ impl DemoBackend {
     fn config_text(&self, id: &str, file: &ConfigFile) -> Option<String> {
         let text = self.file_text(id, &file.path);
         match text {
-            None if file.path == "server.properties" => Some(DEFAULTS.to_string()),
+            // As the core has it, by the version of the server.
+            None if file.path == "server.properties" => {
+                let inner = self.lock();
+                let server = inner.servers.iter().find(|server| server.config.id == id);
+                let game = server.map(|server| server.config.game.as_str());
+                Some(String::from_utf8_lossy(&basic_entries(game)).into_owned())
+            }
             text => text,
         }
     }
