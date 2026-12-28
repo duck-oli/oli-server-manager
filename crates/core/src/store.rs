@@ -1,6 +1,7 @@
 //! The server list, each server's `server.json`, and the app settings.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::ops::Deref;
@@ -25,7 +26,7 @@ use crate::import::Seen;
 use crate::install::HOLDER;
 use crate::model::{JavaVendor, Server, ServerConfig};
 use crate::paths::{Paths, simplified};
-use crate::run::{Records, can_start_in};
+use crate::run::{DEFAULT_PORT, Records, can_start_in, listed_port};
 use crate::{Error, Result};
 
 pub(crate) const SERVER_FILE: &str = "server.json";
@@ -150,6 +151,8 @@ struct State {
     /// The servers whose files are being changed now, by id, and by how many. They
     /// may run, but are neither started nor removed meanwhile.
     changing: HashMap<String, usize>,
+    /// The ports that installs hold for the servers they are making.
+    ports: HashSet<u16>,
 }
 
 /// What a server is reserved for.
@@ -218,6 +221,24 @@ impl Drop for Changing<'_> {
                 state.changing.remove(&self.id);
             }
         }
+    }
+}
+
+/// Keeps a port from other installs until dropped.
+pub(crate) struct PortGuard<'a> {
+    store: &'a Store,
+    port: u16,
+}
+
+impl PortGuard<'_> {
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+impl Drop for PortGuard<'_> {
+    fn drop(&mut self) {
+        self.store.lock().ports.remove(&self.port);
     }
 }
 
@@ -314,6 +335,7 @@ impl Store {
                 settings,
                 busy: HashMap::new(),
                 changing: HashMap::new(),
+                ports: HashSet::new(),
             }),
             listing: Mutex::new(()),
             recycle: Box::new(|dir| trash::delete(dir).map_err(|error| error.to_string())),
@@ -351,6 +373,36 @@ impl Store {
         entries
             .map(|entry| (entry.id.clone(), entry.dir.clone()))
             .collect()
+    }
+
+    /// The lowest port from the usual one up that no listed server has and no
+    /// install holds, for a server that is being made. The usual one if there is
+    /// none. Reads the settings of every listed server.
+    pub(crate) fn free_port(&self) -> PortGuard<'_> {
+        self.free_port_with(|| {})
+    }
+
+    /// `between` runs after the settings were read and before a port is taken, so
+    /// that a test can do there what an install that ends meanwhile does.
+    fn free_port_with(&self, mut between: impl FnMut()) -> PortGuard<'_> {
+        loop {
+            // Read without the lock: folders on a network take a while.
+            let read = self.folders();
+            let listed: HashSet<u16> = read.iter().map(|(_, dir)| listed_port(dir)).collect();
+            between();
+            let mut state = self.lock();
+            // A server that was listed meanwhile is not among those read, and the
+            // install that made it may hold its port no more.
+            let now = state.entries.iter().map(|entry| (&entry.id, &entry.dir));
+            if !now.eq(read.iter().map(|(id, dir)| (id, dir))) {
+                continue;
+            }
+            let port = (DEFAULT_PORT..=u16::MAX)
+                .find(|port| !listed.contains(port) && !state.ports.contains(port))
+                .unwrap_or(DEFAULT_PORT);
+            state.ports.insert(port);
+            return PortGuard { store: self, port };
+        }
     }
 
     /// The folder of a listed server.
@@ -854,14 +906,31 @@ pub(crate) fn check_not_ours(paths: &Paths, dir: &Path) -> Result<()> {
     }
 }
 
-/// Whether a server is in the folder at `tree`, or is that folder: a listed one, or
-/// anything with a `server.json`. Asked before the app removes a folder of its own
-/// with all that is in it. No link is followed. An error means that it cannot be
-/// told, and that nothing is to be removed for now.
+/// Whether a server is in the folder at `tree`, or is that folder: a listed one,
+/// anything with a `server.json`, or a world, which somebody may have put there by
+/// hand. Asked before the app removes or moves a folder of its own with all that is
+/// in it. No link is followed. An error means that it cannot be told, and that
+/// nothing is to be removed for now.
 ///
-/// `state` is where the list is. `unfinished`: the `server.json` of `tree` itself is
-/// that of a server the app is still making.
-pub(crate) fn holds_server(state: &Path, tree: &Path, unfinished: bool) -> Result<bool> {
+/// `state` is where the list is.
+pub(crate) fn holds_server(state: &Path, tree: &Path) -> Result<bool> {
+    find_server(state, tree, false, true)
+}
+
+/// `holds_server` for a folder the app has filled itself for what it is doing: for a
+/// run, an install or copies. A world in it is one of that work, and goes with it.
+/// `unfinished`: the `server.json` of `tree` itself is that of a server the app is
+/// still making.
+pub(crate) fn holds_made_server(state: &Path, tree: &Path, unfinished: bool) -> Result<bool> {
+    find_server(state, tree, unfinished, false)
+}
+
+fn find_server(state: &Path, tree: &Path, unfinished: bool, worlds: bool) -> Result<bool> {
+    let is_world = |name: &OsStr| {
+        worlds
+            && (name.eq_ignore_ascii_case("level.dat")
+                || name.eq_ignore_ascii_case("level.dat_old"))
+    };
     let list = state.join(LIST_FILE);
     let listed: Vec<Entry> = if list.is_dir() {
         Vec::new()
@@ -889,6 +958,7 @@ pub(crate) fn holds_server(state: &Path, tree: &Path, unfinished: bool) -> Resul
                 left.push(entry.path());
             } else if entry.file_name().eq_ignore_ascii_case(SERVER_FILE)
                 && !(unfinished && folder == root)
+                || is_world(&entry.file_name())
             {
                 return Ok(true);
             }
@@ -897,10 +967,10 @@ pub(crate) fn holds_server(state: &Path, tree: &Path, unfinished: bool) -> Resul
     Ok(false)
 }
 
-/// `holds_server` for one who only wants to know whether to remove the folder, and
-/// leaves it for a later time if not. What it leaves for a server is logged.
-pub(crate) fn may_remove(state: &Path, tree: &Path, unfinished: bool) -> bool {
-    match holds_server(state, tree, unfinished) {
+/// `holds_made_server` for one who only wants to know whether to remove the folder,
+/// and leaves it for a later time if not. What it leaves for a server is logged.
+pub(crate) fn may_remove(state: &Path, tree: &Path) -> bool {
+    match holds_made_server(state, tree, false) {
         Ok(false) => true,
         Ok(true) => {
             log_kept();
@@ -1474,6 +1544,45 @@ mod tests {
             color: 0,
             settings_ready: false,
         }
+    }
+
+    #[test]
+    fn each_install_holds_a_port_of_its_own_until_it_ends() {
+        let (_tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+
+        let first = store.free_port();
+        let second = store.free_port();
+        assert_eq!((first.port(), second.port()), (25565, 25566));
+
+        drop(first);
+        assert_eq!(store.free_port().port(), 25565);
+    }
+
+    /// An install ends while another one reads the ports of the list.
+    #[test]
+    fn a_server_listed_while_the_ports_are_read_keeps_its_number() {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        let mut ending = Some(store.free_port());
+
+        let port = store.free_port_with(|| {
+            if ending.is_some() {
+                store.add(&tmp.path().join("a"), &config("a")).unwrap();
+                ending = None;
+            }
+        });
+
+        assert_eq!(port.port(), 25566);
+    }
+
+    #[test]
+    fn with_no_port_left_a_server_gets_the_usual_one() {
+        let (_tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        store.lock().ports.extend(25565..=u16::MAX);
+
+        assert_eq!(store.free_port().port(), 25565);
     }
 
     #[test]

@@ -21,6 +21,7 @@ use mcsm_core::{
     install::{InstallRequest, InstallWarning, Step},
     java::JavaHome,
     jobs::{JobState, JobView},
+    layout::{Group, Item, Layout, LayoutChange, check_change},
     metrics::{FolderSize, Mark, MarkKind, Net, Overview, Space, Usage},
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
     net_agent::{NetState, NoNet},
@@ -103,9 +104,17 @@ pub enum Call {
     KeepBackup(String, String, bool),
     NoteBackup(String, String, String),
     ExportBackup(String, String, PathBuf),
-    RestoreBackup(String, Tab, String, What),
+    /// The last says whether the server may be stopped for it.
+    RestoreBackup(String, Tab, String, What, bool),
     SetBackupPlan(String, BackupPlan, bool),
+    BackupPlanDeletes(String, BackupPlan),
+    ShowBackup(String, String),
+    OpenBackupFolder(String),
+    NewerGame(String, String),
     StartWithWindows(bool),
+    // Layout
+    ChangeLayout(LayoutChange),
+    TotalBackupDeletes(u32),
 }
 
 struct DemoServer {
@@ -192,6 +201,10 @@ struct Inner {
     // Schedules
     schedules: DemoSchedules,
     backups: DemoBackups,
+    // Layout
+    layout: DemoLayout,
+    overview_calls: Vec<String>,
+    cards: DemoCards,
 }
 
 #[derive(Default)]
@@ -219,6 +232,104 @@ struct DemoBackups {
     starts_with_windows: bool,
     /// Holds back the word that the end of a run is seen to.
     held_settling: Option<watch::Sender<bool>>,
+    /// How many automatic backups any new plan is said to delete.
+    plan_deletes: usize,
+    /// The game versions that are said to be newer than the server's.
+    newer_games: Vec<String>,
+    /// How many links a whole backup is said to have gone without.
+    links_left_out: usize,
+    /// Holds back the list of the backups.
+    held_listing: Option<watch::Sender<bool>>,
+    /// Holds back what is answered about a plan or a restore.
+    held_answers: Option<watch::Sender<bool>>,
+}
+
+#[derive(Default)]
+struct DemoLayout {
+    layout: Layout,
+    change_error: Option<Error>,
+    hold_changes: bool,
+    waiting_changes: VecDeque<oneshot::Sender<()>>,
+    held_read: Option<oneshot::Receiver<()>>,
+}
+
+/// What the cards "서버" and "백업" of the app's settings are answered with.
+#[derive(Default)]
+struct DemoCards {
+    /// Holds back whether Windows starts the app.
+    held_autostart: Option<watch::Sender<bool>>,
+    autostart_unreadable: bool,
+    /// What the backups of all servers take, and how many of them go with a
+    /// limit of all.
+    total_bytes: u64,
+    total_deletes: usize,
+    /// Whether the answers to how many go are held back, and what holds each.
+    holds_deletes: bool,
+    held_deletes: VecDeque<watch::Sender<bool>>,
+}
+
+impl DemoBackend {
+    /// Whether Windows starts the app is not answered until it is let go.
+    pub fn hold_autostart(&self) {
+        self.lock().cards.held_autostart = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_autostart(&self) {
+        if let Some(gate) = self.lock().cards.held_autostart.take() {
+            gate.send_replace(false);
+        }
+    }
+
+    pub fn fail_autostart_reads(&self, fail: bool) {
+        self.lock().cards.autostart_unreadable = fail;
+    }
+
+    /// Tells that something about the backups is different, as they do.
+    pub fn set_total_backup_bytes(&self, bytes: u64) {
+        self.lock().cards.total_bytes = bytes;
+        self.backups_changed.send_modify(|changes| *changes += 1);
+    }
+
+    /// What is asked from now on is answered with `count`.
+    pub fn set_total_backup_deletes(&self, count: usize) {
+        self.lock().cards.total_deletes = count;
+    }
+
+    /// Asked from now on, how many go is not answered until it is let go.
+    pub fn hold_total_backup_deletes(&self) {
+        self.lock().cards.holds_deletes = true;
+    }
+
+    /// Lets the oldest of the held ones be answered.
+    pub fn release_total_backup_deletes(&self) {
+        if let Some(gate) = self.lock().cards.held_deletes.pop_front() {
+            gate.send_replace(false);
+        }
+    }
+
+    /// The mockup with a limit of all backups and no server on, for `--demo total`.
+    pub fn total_mockup() -> DemoBackend {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let demo = DemoBackend::stopped_mockup();
+        for id in demo.server_ids() {
+            demo.set_state(&id, RunState::Stopped);
+        }
+        demo.set_jobs(Vec::new());
+        demo.settings_lock().backups_limit_gb = Some(100);
+        demo.set_total_backup_bytes(86 * GIB);
+        demo
+    }
+
+    /// The same before there is a limit, with more than the first one takes, for
+    /// `--demo total-question`.
+    pub fn total_question_mockup() -> DemoBackend {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let demo = DemoBackend::total_mockup();
+        demo.settings_lock().backups_limit_gb = None;
+        demo.set_total_backup_bytes(130 * GIB);
+        demo.set_total_backup_deletes(12);
+        demo
+    }
 }
 
 pub struct DemoBackend {
@@ -232,6 +343,7 @@ pub struct DemoBackend {
     told: broadcast::Sender<Told>,
     backup_jobs: watch::Sender<Vec<BackupJob>>,
     backups_changed: watch::Sender<u64>,
+    backup_work: watch::Sender<usize>,
 }
 
 fn set_state_in(inner: &Mutex<Inner>, id: &str, state: RunState) {
@@ -249,6 +361,7 @@ fn set_state_in(inner: &Mutex<Inner>, id: &str, state: RunState) {
         state,
         run: server.run,
         last_run: (server.runs != 0).then_some(server.runs),
+        killed: false,
     });
 }
 
@@ -441,6 +554,7 @@ impl DemoBackend {
             told: broadcast::Sender::new(16),
             backup_jobs: watch::Sender::new(Vec::new()),
             backups_changed: watch::Sender::new(0),
+            backup_work: watch::Sender::new(0),
         }
     }
 
@@ -461,6 +575,26 @@ impl DemoBackend {
         let color = (self.lock().servers.len() % 5) as u8;
         self.add(config(id, name, ServerKind::Paper, color));
         self
+    }
+
+    /// Adds a stopped server of a given kind and game version.
+    pub fn with_server_kind(
+        self,
+        id: &str,
+        name: &str,
+        kind: ServerKind,
+        game: &str,
+    ) -> DemoBackend {
+        let color = (self.lock().servers.len() % 5) as u8;
+        let mut cfg = config(id, name, kind, color);
+        cfg.game = game.to_string();
+        self.add(cfg);
+        self
+    }
+
+    /// Server ids passed to [`Backend::overview`], in call order.
+    pub fn overview_calls(&self) -> Vec<String> {
+        self.lock().overview_calls.clone()
     }
 
     fn add(&self, config: ServerConfig) {
@@ -1160,6 +1294,12 @@ impl DemoBackend {
         self.backup_jobs.send_replace(jobs);
     }
 
+    /// How much the backend has in hand of the backups, also what it was asked
+    /// for and has not begun, which is on no list.
+    pub fn set_backup_work(&self, work: usize) {
+        self.backup_work.send_replace(work);
+    }
+
     pub fn backup_jobs_now(&self) -> Vec<BackupJob> {
         self.backup_jobs.borrow().clone()
     }
@@ -1199,6 +1339,55 @@ impl DemoBackend {
         self.backups_changed.send_modify(|count| *count += 1);
     }
 
+    /// From now on the list of the backups is not given until it is let go.
+    pub fn hold_backup_listing(&self) {
+        self.lock().backups.held_listing = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_backup_listing(&self) {
+        if let Some(gate) = self.lock().backups.held_listing.take() {
+            gate.send_replace(false);
+        }
+    }
+
+    /// From now on how many backups go by a plan, a plan that was written and a
+    /// restore are not answered until they are let go.
+    pub fn hold_backup_answers(&self) {
+        self.lock().backups.held_answers = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_backup_answers(&self) {
+        if let Some(gate) = self.lock().backups.held_answers.take() {
+            gate.send_replace(false);
+        }
+    }
+
+    fn held<T: Send + 'static>(&self, answer: Fut<T>) -> Fut<T> {
+        let gate = self
+            .lock()
+            .backups
+            .held_answers
+            .as_ref()
+            .map(watch::Sender::subscribe);
+        let held = past(gate, answer);
+        Box::pin(async move { held.await.await })
+    }
+
+    /// How many automatic backups any new plan is said to delete.
+    pub fn set_plan_deletes(&self, count: usize) {
+        self.lock().backups.plan_deletes = count;
+    }
+
+    /// The game versions whose backups are said to be from a later one.
+    pub fn set_newer_games(&self, games: &[&str]) {
+        self.lock().backups.newer_games = games.iter().map(|game| game.to_string()).collect();
+    }
+
+    /// Whole backups made from now on go without this many links.
+    pub fn set_links_left_out(&self, count: usize) {
+        self.lock().backups.links_left_out = count;
+    }
+
     /// What a call to the backups answers: the error that was set, or what
     /// `change` makes of the backups of the server.
     fn backed<T: Send + 'static>(
@@ -1227,12 +1416,14 @@ impl DemoBackend {
                 server_id: "oak".to_string(),
                 schedule_id: "daily-restart".to_string(),
                 step: 1,
+                doing: ScheduleStep::Wait { seconds: 300 },
                 until: Some(SystemTime::now() + Duration::from_secs(3 * 60 + 12)),
             },
             Running {
                 server_id: "oak".to_string(),
                 schedule_id: AUTO_BACKUP.to_string(),
                 step: 0,
+                doing: ScheduleStep::Backup,
                 until: None,
             },
         ]);
@@ -1277,7 +1468,7 @@ impl DemoBackend {
         demo
     }
 
-    /// The mockup with its first server gone by itself some minutes ago, and
+    /// The mockup with its first server gone by itself a minute ago, and
     /// its report there.
     pub fn crashed_mockup() -> DemoBackend {
         let demo = DemoBackend::mockup();
@@ -1307,7 +1498,7 @@ impl DemoBackend {
         );
         let mut overview = ended(mockup_overview(), 6);
         overview.marks.push(Mark {
-            minutes_ago: 6,
+            steps_ago: 6,
             kind: MarkKind::Crashed,
         });
         demo.set_overview("oak", overview);
@@ -1336,6 +1527,159 @@ impl DemoBackend {
         demo.lock().overdue = true;
         demo
     }
+
+    // Layout
+
+    pub fn set_layout(&self, layout: Layout) {
+        self.lock().layout.layout = layout;
+    }
+
+    pub fn layout_now(&self) -> Layout {
+        let inner = self.lock();
+        let listed: Vec<String> = inner.servers.iter().map(|s| s.config.id.clone()).collect();
+        let mut layout = inner.layout.layout.clone();
+        layout.fit(&listed);
+        layout
+    }
+
+    pub fn fail_next_layout_change(&self, error: Error) {
+        self.lock().layout.change_error = Some(error);
+    }
+
+    /// The next read of the layout answers only once this is sent to.
+    pub fn hold_layout_read(&self) -> oneshot::Sender<()> {
+        let (tx, rx) = oneshot::channel();
+        self.lock().layout.held_read = Some(rx);
+        tx
+    }
+
+    pub fn hold_layout_saves(&self) {
+        self.lock().layout.hold_changes = true;
+    }
+
+    pub fn release_next_layout_save(&self) {
+        if let Some(tx) = self.lock().layout.waiting_changes.pop_front() {
+            let _ = tx.send(());
+        }
+    }
+
+    pub fn stop_holding_layout_saves(&self) {
+        let waiting: Vec<_> = {
+            let mut inner = self.lock();
+            inner.layout.hold_changes = false;
+            inner.layout.waiting_changes.drain(..).collect()
+        };
+        for tx in waiting {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Thirty servers with three folders, for `--demo many`.
+    pub fn many() -> DemoBackend {
+        let demo = DemoBackend::new();
+        let specs: [(&str, ServerKind, &str); 30] = [
+            ("참나무 마을", ServerKind::Paper, "26.4.1"),
+            ("모드 실험실", ServerKind::NeoForge, "1.21.1"),
+            ("건축 서버", ServerKind::Paper, "26.4.1"),
+            ("겨울 서버", ServerKind::Fabric, "26.4.1"),
+            ("생존 1기", ServerKind::Paper, "1.20.1"),
+            ("생존 2기", ServerKind::Paper, "1.21.4"),
+            ("생존 3기", ServerKind::Paper, "26.4.1"),
+            ("생존 4기", ServerKind::Purpur, "1.21.4"),
+            ("하드코어 시즌", ServerKind::Vanilla, "1.21.4"),
+            ("모험 서버", ServerKind::Forge, "1.20.1"),
+            ("스카이블럭", ServerKind::Purpur, "26.4.1"),
+            ("미니게임", ServerKind::Paper, "26.4.1"),
+            ("바다 마을", ServerKind::Paper, "26.4.1"),
+            ("공장 서버", ServerKind::Forge, "1.20.1"),
+            ("마법 연구소", ServerKind::NeoForge, "1.21.1"),
+            ("우주 정거장", ServerKind::Fabric, "1.21.4"),
+            ("기계 도시", ServerKind::Forge, "1.20.1"),
+            ("던전 탐험", ServerKind::NeoForge, "1.21.1"),
+            ("별빛 광장", ServerKind::Paper, "26.4.1"),
+            ("사막 요새", ServerKind::Purpur, "26.4.1"),
+            ("눈꽃 마을", ServerKind::Fabric, "26.4.1"),
+            ("레드스톤 연구", ServerKind::Vanilla, "26.4.1"),
+            ("PVP 연습장", ServerKind::Paper, "26.4.1"),
+            ("시험 서버", ServerKind::Vanilla, "26.4.1"),
+            ("플러그인 시험", ServerKind::Paper, "26.4.1"),
+            ("업데이트 확인", ServerKind::Purpur, "26.4.1"),
+            ("백업 시험", ServerKind::Paper, "26.4.1"),
+            ("친구들 서버", ServerKind::Paper, "26.4.1"),
+            ("주말 농장", ServerKind::Fabric, "1.21.4"),
+            ("야생 탐험", ServerKind::Paper, "26.4.1"),
+        ];
+        for (i, (name, kind, game)) in specs.into_iter().enumerate() {
+            let mut server = config(&format!("s{i}"), name, kind, (i % 5) as u8);
+            server.game = game.to_string();
+            demo.add(server);
+        }
+        demo.lock().auto = true;
+        let now = SystemTime::now();
+        demo.set_state(
+            "s0",
+            RunState::Running {
+                since: now - Duration::from_secs(3 * 3600 + 12 * 60),
+            },
+        );
+        demo.set_overview("s0", mockup_overview());
+        demo.set_state(
+            "s3",
+            RunState::Starting {
+                since: now - Duration::from_secs(20),
+            },
+        );
+        demo.set_state(
+            "s6",
+            RunState::Running {
+                since: now - Duration::from_secs(41 * 60),
+            },
+        );
+        demo.set_overview("s6", mockup_overview());
+        demo.set_state(
+            "s11",
+            RunState::Crashed {
+                code: Some(1),
+                report: None,
+            },
+        );
+        demo.set_state(
+            "s12",
+            RunState::Running {
+                since: now - Duration::from_secs(65 * 60),
+            },
+        );
+        demo.set_overview("s12", mockup_overview());
+
+        let ids = |range: std::ops::Range<usize>| -> Vec<String> {
+            range.map(|i| format!("s{i}")).collect()
+        };
+        let mut items = Vec::new();
+        items.extend(ids(0..4).into_iter().map(Item::Server));
+        items.push(Item::Group(Group {
+            id: "group-past".to_string(),
+            name: "지난 시즌".to_string(),
+            open: false,
+            servers: ids(4..9),
+        }));
+        items.extend(ids(9..13).into_iter().map(Item::Server));
+        items.push(Item::Group(Group {
+            id: "group-mods".to_string(),
+            name: "모드팩".to_string(),
+            open: true,
+            servers: ids(13..18),
+        }));
+        items.extend(ids(18..23).into_iter().map(Item::Server));
+        items.push(Item::Group(Group {
+            id: "group-test".to_string(),
+            name: "시험".to_string(),
+            open: false,
+            servers: ids(23..27),
+        }));
+        items.extend(ids(27..30).into_iter().map(Item::Server));
+        demo.set_layout(Layout { items });
+        demo
+    }
 }
 
 /// How many seconds ago, and what.
@@ -1349,13 +1693,13 @@ const MOCKUP_LINES: [(u64, Level, &str); 7] = [
     (0, Level::Info, "<이끼돌> 지금 가는 중"),
 ];
 
-/// How a server looks that ended `minutes_ago`: nothing since then, and no one
+/// How a server looks that ended `steps_ago`: nothing since then, and no one
 /// there.
-fn ended(mut overview: Overview, minutes_ago: usize) -> Overview {
+fn ended(mut overview: Overview, steps_ago: usize) -> Overview {
     overview.usage = None;
     overview.players = Players::default();
     overview.net = NetState::Waiting;
-    let gone = overview.history.len() - minutes_ago;
+    let gone = overview.history.len() - steps_ago;
     overview.history[gone..].fill(None);
     overview
 }
@@ -1392,8 +1736,8 @@ fn mockup_overview() -> Overview {
             }),
         })
     });
-    let joined = |minutes_ago, name: &str| Mark {
-        minutes_ago,
+    let joined = |steps_ago, name: &str| Mark {
+        steps_ago,
         kind: MarkKind::Joined(name.to_string()),
     };
     Overview {
@@ -1418,7 +1762,14 @@ fn mockup_overview() -> Overview {
             pc_memory_free_mb: 5325,
         },
         history,
-        marks: vec![joined(51, "민들레"), joined(39, "도토리")],
+        marks: vec![
+            joined(51, "민들레"),
+            joined(39, "도토리"),
+            Mark {
+                steps_ago: 20,
+                kind: MarkKind::Backup { manual: false },
+            },
+        ],
         players: Players {
             online: 4,
             max: 20,
@@ -1648,6 +1999,7 @@ impl Backend for DemoBackend {
     }
 
     fn overview(&self, id: &str) -> Fut<watch::Receiver<Overview>> {
+        self.lock().overview_calls.push(id.to_string());
         let overview = self
             .with_server_mut(id, |server| server.overview.subscribe())
             .unwrap_or_else(|| watch::channel(Overview::default()).1);
@@ -2254,12 +2606,12 @@ impl Backend for DemoBackend {
         if let Err(error) = found.check() {
             return ready(Err(error));
         }
-        if found.steps.is_empty() {
+        let Some(doing) = found.steps.first().cloned() else {
             return ready(Err(Error::BadSchedule(BadSchedule::NoSteps)));
-        }
-        let until = match found.steps.first() {
-            Some(ScheduleStep::Wait { seconds }) => {
-                Some(SystemTime::now() + Duration::from_secs(u64::from(*seconds)))
+        };
+        let until = match doing {
+            ScheduleStep::Wait { seconds } => {
+                Some(SystemTime::now() + Duration::from_secs(u64::from(seconds)))
             }
             _ => None,
         };
@@ -2272,6 +2624,7 @@ impl Backend for DemoBackend {
                     server_id: id.to_string(),
                     schedule_id: schedule.to_string(),
                     step: 0,
+                    doing,
                     until,
                 });
             }
@@ -2317,12 +2670,10 @@ impl Backend for DemoBackend {
         if let Some(error) = inner.backups.error.take() {
             return ready(Err(error));
         }
-        ready(Ok(inner
-            .backups
-            .overviews
-            .get(id)
-            .cloned()
-            .unwrap_or_default()))
+        let overview = inner.backups.overviews.get(id);
+        let overview = overview.cloned().unwrap_or_default();
+        let gate = inner.backups.held_listing.as_ref();
+        past(gate.map(watch::Sender::subscribe), Ok(overview))
     }
 
     fn backup_jobs(&self) -> watch::Receiver<Vec<BackupJob>> {
@@ -2333,14 +2684,19 @@ impl Backend for DemoBackend {
         self.backups_changed.subscribe()
     }
 
+    fn backup_work(&self) -> watch::Receiver<usize> {
+        self.backup_work.subscribe()
+    }
+
     fn back_up(&self, id: &str, note: String) -> Fut<Result<FullMade>> {
         self.call(Call::BackUp(id.to_string(), note.clone()));
+        let links = self.lock().backups.links_left_out;
         self.backed(id, |overview, number| {
             let info = made_up(number, Cause::Manual, note);
             overview.manual.backups.insert(0, info.clone());
             FullMade {
                 info,
-                links_left_out: Vec::new(),
+                links_left_out: vec!["link".to_string(); links],
                 left_out: Vec::new(),
             }
         })
@@ -2401,18 +2757,45 @@ impl Backend for DemoBackend {
         self.backed(id, |_, _| ())
     }
 
-    fn restore_backup(&self, id: &str, tab: Tab, backup: &str, what: What) -> Fut<Result<()>> {
-        let call = Call::RestoreBackup(id.to_string(), tab, backup.to_string(), what);
+    fn restore_backup(
+        &self,
+        id: &str,
+        tab: Tab,
+        backup: &str,
+        what: What,
+        may_stop: bool,
+    ) -> Fut<Result<()>> {
+        let call = Call::RestoreBackup(id.to_string(), tab, backup.to_string(), what, may_stop);
         self.call(call);
-        self.backed(id, |_, _| ())
+        let on = self
+            .lock()
+            .servers
+            .iter()
+            .any(|server| server.config.id == id && !server.state.borrow().state.is_off());
+        if on && !may_stop {
+            return self.held(ready(Err(Error::AlreadyRunning(id.to_string()))));
+        }
+        self.held(self.backed(id, |_, _| ()))
     }
 
-    fn backup_plan_deletes(&self, id: &str, _: BackupPlan) -> Fut<Result<usize>> {
-        self.backed(id, |_, _| 0)
+    fn backup_plan_deletes(&self, id: &str, plan: BackupPlan) -> Fut<Result<usize>> {
+        self.call(Call::BackupPlanDeletes(id.to_string(), plan));
+        let mut inner = self.lock();
+        let answer = match inner.backups.error.take() {
+            Some(error) => Err(error),
+            None => Ok(inner.backups.plan_deletes),
+        };
+        drop(inner);
+        self.held(ready(answer))
     }
 
     fn manual_would_exceed(&self, id: &str) -> Fut<Result<bool>> {
-        self.backed(id, |overview, _| overview.is_over())
+        let mut inner = self.lock();
+        if let Some(error) = inner.backups.error.take() {
+            return ready(Err(error));
+        }
+        let overview = inner.backups.overviews.get(id);
+        ready(Ok(overview.is_some_and(backup::Overview::is_over)))
     }
 
     fn set_backup_plan(&self, id: &str, plan: BackupPlan, take_along: bool) -> Fut<Result<()>> {
@@ -2423,19 +2806,56 @@ impl Backend for DemoBackend {
         ));
         let mut inner = self.lock();
         if let Some(error) = inner.backups.error.take() {
-            return ready(Err(error));
+            drop(inner);
+            return self.held(ready(Err(error)));
         }
-        inner
+        let limit = plan.limit_gb.map(|gb| u64::from(gb) << 30);
+        if let Some(overview) = inner.backups.overviews.get_mut(id) {
+            overview.limit = limit;
+        }
+        let saved = &mut inner
             .schedules
             .plans
             .entry(id.to_string())
             .or_default()
-            .backup = plan;
-        ready(Ok(()))
+            .backup;
+        // Without a folder the one there is stays, as in the core.
+        let dir = plan.dir.clone().or_else(|| saved.dir.take());
+        *saved = BackupPlan { dir, ..plan };
+        drop(inner);
+        self.backups_changed.send_modify(|count| *count += 1);
+        self.held(ready(Ok(())))
+    }
+
+    fn show_backup(&self, id: &str, backup: &str) -> Fut<std::result::Result<(), OpenError>> {
+        self.call(Call::ShowBackup(id.to_string(), backup.to_string()));
+        ready(self.lock().open_error.take().map_or(Ok(()), Err))
+    }
+
+    fn open_backup_folder(&self, id: &str) -> Fut<std::result::Result<(), OpenError>> {
+        self.call(Call::OpenBackupFolder(id.to_string()));
+        ready(self.lock().open_error.take().map_or(Ok(()), Err))
+    }
+
+    fn newer_game(&self, backup: &str, now: &str) -> Fut<bool> {
+        self.call(Call::NewerGame(backup.to_string(), now.to_string()));
+        let newer = &self.lock().backups.newer_games;
+        ready(newer.iter().any(|game| game == backup))
     }
 
     fn starts_with_windows(&self) -> Fut<Result<bool>> {
-        ready(Ok(self.lock().backups.starts_with_windows))
+        let inner = self.lock();
+        let gate = inner.cards.held_autostart.as_ref();
+        let gate = gate.map(watch::Sender::subscribe);
+        let answer = if inner.cards.autostart_unreadable {
+            Err(Error::Io {
+                path: PathBuf::new(),
+                source: std::io::ErrorKind::PermissionDenied.into(),
+            })
+        } else {
+            Ok(inner.backups.starts_with_windows)
+        };
+        past(gate, answer)
     }
 
     fn set_starts_with_windows(&self, on: bool) -> Fut<Result<()>> {
@@ -2446,6 +2866,71 @@ impl Backend for DemoBackend {
         }
         inner.backups.starts_with_windows = on;
         ready(Ok(()))
+    }
+
+    // Layout
+
+    fn layout(&self) -> Fut<Layout> {
+        let read = self.layout_now();
+        let held = self.lock().layout.held_read.take();
+        match held {
+            Some(held) => Box::pin(async move {
+                let _ = held.await;
+                read
+            }),
+            None => ready(read),
+        }
+    }
+
+    fn change_layout(&self, change: LayoutChange) -> Fut<Result<Layout>> {
+        self.call(Call::ChangeLayout(change.clone()));
+        let wait = {
+            let mut inner = self.lock();
+            if inner.layout.hold_changes {
+                let (tx, rx) = oneshot::channel();
+                inner.layout.waiting_changes.push_back(tx);
+                Some(rx)
+            } else {
+                None
+            }
+        };
+        let inner_arc = self.inner.clone();
+        let apply = move || {
+            let mut inner = inner_arc.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(error) = inner.layout.change_error.take() {
+                return Err(error);
+            }
+            check_change(&change)?;
+            let listed: Vec<String> = inner.servers.iter().map(|s| s.config.id.clone()).collect();
+            let mut next = inner.layout.layout.clone();
+            next.fit(&listed);
+            next.apply(&change);
+            inner.layout.layout = next.clone();
+            Ok(next)
+        };
+        match wait {
+            None => ready(apply()),
+            Some(rx) => Box::pin(async move {
+                let _ = rx.await;
+                apply()
+            }),
+        }
+    }
+
+    fn total_backup_bytes(&self) -> Fut<Result<u64>> {
+        ready(Ok(self.lock().cards.total_bytes))
+    }
+
+    fn total_backup_deletes(&self, limit_gb: u32) -> Fut<Result<usize>> {
+        self.call(Call::TotalBackupDeletes(limit_gb));
+        let mut inner = self.lock();
+        let gate = inner.cards.holds_deletes.then(|| {
+            let gate = watch::Sender::new(true);
+            let held = gate.subscribe();
+            inner.cards.held_deletes.push_back(gate);
+            held
+        });
+        past(gate, Ok(inner.cards.total_deletes))
     }
 }
 

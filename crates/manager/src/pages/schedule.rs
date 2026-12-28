@@ -442,7 +442,7 @@ impl SchedulePage {
             }));
 
         let status_item: Option<AnyElement> = if let Some(run) = running {
-            let text = format_running(schedule, run, now);
+            let text = format_running(run, now);
             Some(
                 div()
                     .flex()

@@ -8,6 +8,13 @@
 //! cannot measure the network. `--demo settings` has the settings files of the
 //! first server, and in `--demo settings-stopped` that server is off.
 //!
+//! `--demo many` has thirty servers in folders, and `--demo many-menu`,
+//! `many-rail-menu`, `many-rename`, `many-rail-rename` and `many-delete` show
+//! the menu of one of them, its name being changed and the window for deleting.
+//! `many-rail-folder` has the open folder of the row of servers in view,
+//! `many-folder-rename` changes the name of a folder there, and `many-drag-bar`
+//! and `many-drag-folder` show the two marks of a drag.
+//!
 //! These start on the page for adding a server: `--demo add`; `--demo
 //! installing` and `--demo failed`, where the new server is halfway or cannot
 //! be made; `--demo folder`, which has looked into a folder; and `--demo
@@ -24,7 +31,11 @@
 //! `--demo schedule-when`, `--demo schedule-menu` show the opened row, templates
 //! dialog, time dialog, and step menu.
 //! `--demo backup`, `--demo backup-manual`, `--demo backup-running`,
-//! `--demo backup-empty`, and `--demo backup-restore` show the backup page states.
+//! `--demo backup-empty`, and `--demo backup-restore` show the backup page states,
+//! `--demo backup-settings` its settings, and `--demo backup-folder` the question
+//! about a new folder for the backups.
+//! `--demo total` shows the limit of all backups in the app's settings, and
+//! `--demo total-question` what is asked before a limit that deletes some.
 //! `--setup` and `--remove-data` are for the installer, see `installer.rs`.
 //!
 //! `--tray` is how Windows starts the app if the user wants that: without a window,
@@ -46,8 +57,8 @@ use mcsm_core::{
     places::{self, Kind},
 };
 use mcsm_manager::{
-    AppModel, Backend, BackupDemo, CoreBackend, Desktop, Notification, Page, ScheduleDemo,
-    autostart,
+    AppModel, Backend, BackupDemo, CoreBackend, Desktop, HomeDemo, Notification, Page,
+    ScheduleDemo, autostart,
     demo::{DEMO_FOLDER, DemoBackend},
     explain, installer,
     logfile::LogFile,
@@ -189,17 +200,40 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
             DemoBackend::mockup()
         }
         "schedule-running" => DemoBackend::running_schedule_mockup(),
-        "backup" | "backup-manual" | "backup-restore" => DemoBackend::mockup(),
+        "many" | "home" | "home-find" | "home-running" | "many-menu" | "many-rail-menu"
+        | "many-rename" | "many-rail-rename" | "many-delete" | "many-rail-folder"
+        | "many-folder-rename" | "many-drag-bar" | "many-drag-folder" => DemoBackend::many(),
+        "backup" | "backup-manual" | "backup-restore" | "backup-settings" | "backup-folder" => {
+            DemoBackend::mockup()
+        }
         "backup-running" => DemoBackend::running_backup_mockup(),
         "backup-empty" => DemoBackend::empty_backup_mockup(),
+        "total" => DemoBackend::total_mockup(),
+        "total-question" => DemoBackend::total_question_mockup(),
         _ => DemoBackend::mockup(),
     };
+    let home_demo = match variant {
+        "home-find" => Some(HomeDemo::Search("생존")),
+        "home-running" => Some(HomeDemo::Running),
+        "many-menu" => Some(HomeDemo::Menu),
+        "many-rail-menu" => Some(HomeDemo::RailMenu),
+        "many-rename" => Some(HomeDemo::Rename),
+        "many-rail-rename" => Some(HomeDemo::RailRename),
+        "many-delete" => Some(HomeDemo::Delete),
+        "many-rail-folder" => Some(HomeDemo::FolderOpen),
+        "many-folder-rename" => Some(HomeDemo::FolderRename),
+        "many-drag-bar" => Some(HomeDemo::DragBar),
+        "many-drag-folder" => Some(HomeDemo::DragFolder),
+        _ => None,
+    };
+    let home = home_demo.is_some() || variant == "home";
     let adding = matches!(
         variant,
         "add" | "installing" | "failed" | "folder" | "saved"
     );
     let folder = matches!(variant, "folder" | "saved");
-    let settings = matches!(variant, "update" | "places" | "moving");
+    let total = matches!(variant, "total" | "total-question");
+    let settings = total || matches!(variant, "update" | "places" | "moving");
     let schedule_demo = match variant {
         "schedule-open" => Some(ScheduleDemo::Open),
         "schedule-add" => Some(ScheduleDemo::Add),
@@ -211,14 +245,27 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     let backup_demo = match variant {
         "backup-manual" => Some(BackupDemo::Manual),
         "backup-restore" => Some(BackupDemo::Restore),
+        "backup-settings" => Some(BackupDemo::Settings),
+        "backup-folder" => Some(BackupDemo::Folder),
         _ => None,
     };
     let backup =
         backup_demo.is_some() || matches!(variant, "backup" | "backup-running" | "backup-empty");
     let moving = variant == "moving";
     let first = move |model: &Entity<AppModel>, cx: &mut App| {
+        if home {
+            model.update(cx, |model, cx| {
+                if let Some(demo) = home_demo {
+                    model.set_home_demo(demo, cx);
+                }
+                model.open(Page::Home, cx);
+            });
+        }
         if settings {
             model.update(cx, |model, cx| model.open(Page::AppSettings, cx));
+        }
+        if total {
+            model.update(cx, |model, cx| model.set_total_demo(cx));
         }
         if schedule {
             model.update(cx, |model, cx| {

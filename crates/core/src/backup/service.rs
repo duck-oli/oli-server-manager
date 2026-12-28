@@ -25,11 +25,11 @@ use super::restore::{self, Asked, What};
 use super::world::{self, Worlds, path_of, resolved, walk};
 use super::{Auto, Cause, EntryKind, Listing, Progress};
 use crate::config::{level_name, load};
-use crate::files::runs_elsewhere;
+use crate::files::{RelPath, runs_elsewhere};
 use crate::install::pings;
 use crate::jobs::JobState;
 use crate::model::Server;
-use crate::paths::BACKUPS_DIR;
+use crate::paths::{BACKUPS_DIR, simplified};
 use crate::plans::BackupPlan;
 use crate::run::{FreeDisk, RunState, Supervisor};
 use crate::store::{Changing, NewFolders, persist, write_atomic};
@@ -275,6 +275,41 @@ impl Backups {
         let (server, note) = (id.to_string(), note.to_string());
         self.run(id, Work::Manual, move |this, job| {
             this.whole_now(job, &server, Cause::Manual, &note)
+        })
+        .await
+    }
+
+    /// Where a whole backup that is listed is: the folder of the backups, written
+    /// as other programs of Windows take it, and its place in it.
+    pub async fn whole_place(
+        self: &Arc<Self>,
+        id: &str,
+        backup: &str,
+    ) -> Result<(PathBuf, RelPath)> {
+        let (this, id, backup) = (self.clone(), id.to_string(), backup.to_string());
+        blocking(move || {
+            let unknown = || Error::UnknownBackup(backup.clone());
+            let dir = this.ctx.plans.get(&id)?.backup.dir.ok_or_else(unknown)?;
+            let home = this.open(&id, &dir)?;
+            let listed = home.full_listing()?.backups;
+            if !listed.iter().any(|one| one.id == backup) {
+                return Err(unknown());
+            }
+            let at = RelPath::parse(&format!("manual/{backup}"))?;
+            Ok((simplified(resolved(home.dir())?), at))
+        })
+        .await
+    }
+
+    /// Where the folder of the backups of a server is, written as other programs
+    /// of Windows take it. One that is not there, or is a link, is told as such.
+    pub async fn folder_place(self: &Arc<Self>, id: &str) -> Result<PathBuf> {
+        let (this, id) = (self.clone(), id.to_string());
+        blocking(move || {
+            let dir = this.ctx.plans.get(&id)?.backup.dir;
+            let dir = dir.ok_or(Error::BackupPlace(BadPlace::Missing))?;
+            let home = this.open(&id, &dir)?;
+            Ok(simplified(resolved(home.dir())?))
         })
         .await
     }
@@ -530,6 +565,7 @@ impl Backups {
                 discard: &|made| home.delete_auto(&made.info.id),
             },
         )?;
+        self.supervisor.mark_backup(id, false);
         // Otherwise the one that is put back could be among those that go.
         if cause != Cause::BeforeRestore {
             job.stage(Stage::Tidying);
@@ -551,7 +587,7 @@ impl Backups {
         let home = self.home(id)?;
         let bytes = self.ctx.store.with_server(id, whole_bytes)?;
         self.check_room(home.dir(), bytes)?;
-        self.copy(
+        let made = self.copy(
             job,
             id,
             &Copying {
@@ -561,7 +597,9 @@ impl Backups {
                 },
                 discard: &|made: &FullMade| home.delete_full(&made.info.id),
             },
-        )
+        )?;
+        self.supervisor.mark_backup(id, true);
+        Ok(made)
     }
 
     /// Copies a server while it does not change: while it is off and kept so, or

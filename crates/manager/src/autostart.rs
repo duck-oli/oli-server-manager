@@ -143,31 +143,61 @@ fn command(exe: &Path) -> String {
     format!("\"{}\" {TRAY}", exe.display())
 }
 
+/// Whether what is written there is ours: the program it names has the file
+/// name of `exe`, wherever it is. Another program can have taken the same name.
+fn is_ours(written: &str, exe: &Path) -> bool {
+    let program = match written.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next(),
+        None => written.split(' ').next(),
+    };
+    let name = |path: &Path| Some(path.file_name()?.to_string_lossy().to_lowercase());
+    let named = name(Path::new(program.unwrap_or_default()));
+    named.is_some() && named == name(exe)
+}
+
 /// Whether the app starts with Windows, by the key `key` of the user. A value
-/// that names another place is from where the app was before: it counts, and is
-/// made to name `exe`.
+/// that names another place is from where the app was before: it counts once it
+/// is made to name `exe`. One of another program does not, and is left.
 pub fn is_on(key: &str, exe: &Path) -> io::Result<bool> {
+    is_on_mending(key, exe, || set(key, exe, true))
+}
+
+/// `mend` makes the value name `exe`.
+fn is_on_mending(key: &str, exe: &Path, mend: impl FnOnce() -> io::Result<()>) -> io::Result<bool> {
     let Some(run) = Key::open(key, KEY_QUERY_VALUE)? else {
         return Ok(false);
     };
     let Some(written) = run.text(VALUE)? else {
         return Ok(false);
     };
-    if written != command(exe) && set(key, exe, true).is_err() {
-        // It is asked again the next time.
+    if written == command(exe) {
+        return Ok(true);
+    }
+    if !is_ours(&written, exe) {
+        return Ok(false);
+    }
+    let mended = mend();
+    if mended.is_err() {
+        // It would start nothing. It is asked again the next time.
         tracing::warn!("cannot tell Windows where the app is now");
     }
-    Ok(true)
+    Ok(mended.is_ok())
 }
 
-/// Has the app `exe` start with Windows, or not any more.
+/// Has the app `exe` start with Windows, or not any more. A value of another
+/// program that has the same name is neither written over nor removed.
 pub fn set(key: &str, exe: &Path, on: bool) -> io::Result<()> {
-    if on {
-        return Key::make(key)?.set_text(VALUE, &command(exe));
-    }
-    match Key::open(key, KEY_SET_VALUE)? {
-        Some(run) => run.remove(VALUE),
-        None => Ok(()),
+    let run = Key::open(key, KEY_QUERY_VALUE)?;
+    let written = run.map(|run| run.text(VALUE)).transpose()?.flatten();
+    let is_theirs = written.is_some_and(|written| !is_ours(&written, exe));
+    match (on, is_theirs) {
+        (true, true) => Err(io::ErrorKind::AlreadyExists.into()),
+        (true, false) => Key::make(key)?.set_text(VALUE, &command(exe)),
+        (false, true) => Ok(()),
+        (false, false) => match Key::open(key, KEY_SET_VALUE)? {
+            Some(run) => run.remove(VALUE),
+            None => Ok(()),
+        },
     }
 }
 
@@ -250,6 +280,37 @@ mod tests {
         let name = place.0.clone();
         drop(place);
         assert!(Key::open(&name, KEY_QUERY_VALUE).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_entry_of_another_program_is_left_as_it_is() {
+        let place = Place::new();
+        let here = Path::new(r"D:\app\mc-server-manager.exe");
+        // Something else took the same name.
+        for theirs in [r#""C:\other\tool.exe" --go"#, r"C:\other\tool.exe"] {
+            let write = Key::make(&place.0).unwrap();
+            write.set_text(VALUE, theirs).unwrap();
+            assert!(!is_on(&place.0, here).unwrap(), "it is not ours");
+            assert_eq!(place.written().as_deref(), Some(theirs));
+            assert!(set(&place.0, here, true).is_err(), "not written over");
+            set(&place.0, here, false).unwrap();
+            assert_eq!(place.written().as_deref(), Some(theirs), "not removed");
+        }
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_mended_does_not_count() {
+        let place = Place::new();
+        let (here, before) = (Path::new(r"D:\new\App.exe"), Path::new(r"C:\old\app.exe"));
+        set(&place.0, before, true).unwrap();
+        let refused = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(!is_on_mending(&place.0, here, refused).unwrap());
+        // It is ours, by its file name: the next time it is mended.
+        assert!(is_on(&place.0, here).unwrap());
+        assert_eq!(
+            place.written().as_deref(),
+            Some(r#""D:\new\App.exe" --tray"#)
+        );
     }
 
     #[test]

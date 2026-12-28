@@ -1040,7 +1040,7 @@ impl AddServerPage {
                 div().flex().flex_none().mb(size::CARD_GAP).child(
                     segmented(
                         "mode",
-                        &["새로 만들기", "있는 폴더 추가"],
+                        &["새로 만들기", "서버 불러오기"],
                         usize::from(mode == Mode::Existing),
                     )
                     .name("추가 방법")

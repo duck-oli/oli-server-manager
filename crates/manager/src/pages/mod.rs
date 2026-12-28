@@ -14,6 +14,7 @@ pub mod add_server;
 pub mod app_settings;
 pub mod backup;
 pub mod files;
+pub mod home;
 pub mod memory;
 pub mod overview;
 pub mod performance;
@@ -67,6 +68,7 @@ pub struct Pages {
     schedule: Entity<schedule::SchedulePage>,
     add_server: Entity<add_server::AddServerPage>,
     app_settings: Entity<app_settings::AppSettingsPage>,
+    home: Entity<home::HomePage>,
 }
 
 impl Pages {
@@ -81,6 +83,7 @@ impl Pages {
             add_server: cx.new(|cx| add_server::AddServerPage::new(model.clone(), window, cx)),
             app_settings: cx
                 .new(|cx| app_settings::AppSettingsPage::new(model.clone(), window, cx)),
+            home: cx.new(|cx| home::HomePage::new(model.clone(), window, cx)),
         }
     }
 
@@ -94,6 +97,7 @@ impl Pages {
             Page::Schedule => schedule::TITLE,
             Page::AddServer => add_server::TITLE,
             Page::AppSettings => app_settings::TITLE,
+            Page::Home => home::TITLE,
         }
     }
 
@@ -121,6 +125,7 @@ impl Pages {
             Page::Schedule => self.schedule.clone().into_any_element(),
             Page::AddServer => self.add_server.clone().into_any_element(),
             Page::AppSettings => self.app_settings.clone().into_any_element(),
+            Page::Home => self.home.clone().into_any_element(),
         }
     }
 }
@@ -129,9 +134,32 @@ impl Pages {
 pub(crate) const OWN_FOLDER: &str =
     "구동기가 쓰는 폴더라 서버를 둘 수 없습니다. 다른 폴더를 고르세요";
 
+/// How long ago `seconds` was, as the curves say it: "40초 전", "3분 전",
+/// "3분 10초 전".
+pub(crate) fn time_ago(seconds: u32) -> String {
+    match (seconds / 60, seconds % 60) {
+        (0, seconds) => format!("{seconds}초 전"),
+        (minutes, 0) => format!("{minutes}분 전"),
+        (minutes, seconds) => format!("{minutes}분 {seconds}초 전"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_ago_reads_seconds_and_minutes() {
+        for (seconds, expected) in [
+            (10, "10초 전"),
+            (50, "50초 전"),
+            (60, "1분 전"),
+            (70, "1분 10초 전"),
+            (590, "9분 50초 전"),
+        ] {
+            assert_eq!(time_ago(seconds), expected);
+        }
+    }
 
     #[test]
     fn particles_fit_the_last_letter() {
