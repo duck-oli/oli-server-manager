@@ -480,6 +480,7 @@ fn every_error() -> Vec<Error> {
             holds: true,
         },
         Error::HoldsServer(path()),
+        Error::HoldsBackups(path()),
         Error::PlaceAway(Kind::Java),
         Error::PlaceAway(Kind::Cache),
         Error::PlacesDamaged,

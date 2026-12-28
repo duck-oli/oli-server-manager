@@ -382,6 +382,10 @@ pub fn explain(e: &Error) -> Notice {
             "구동기가 비우려던 폴더에 서버가 있어 그대로 두고 멈췄습니다.",
             "그 서버의 폴더를 다른 곳으로 옮긴 뒤 다시 시도하세요.",
         ),
+        Error::HoldsBackups(_) => n(
+            "구동기가 비우려던 폴더에 백업이 있어 그대로 두고 멈췄습니다.",
+            "그 서버의 백업 폴더를 다른 곳으로 옮긴 뒤 다시 시도하세요.",
+        ),
         Error::BadSchedule(why) => explain_schedule(*why),
         Error::BackupPlace(why) => explain_backup_place(*why),
         Error::NoWorld => n(

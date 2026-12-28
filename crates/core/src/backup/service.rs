@@ -943,7 +943,13 @@ impl Backups {
         let desk = self.desk(id);
         // Whoever reads the new plan waits here and gets this one.
         let mut kept = locked(&desk.home);
-        self.write_plan(id, plan, Some(&new.dir))?;
+        // Checked once more against the folders of the app as they are chosen
+        // by now, and published before another can be: the app removes and
+        // moves its own with all that is in them.
+        crate::places::at_present(&self.ctx.paths, |now| {
+            place::check_published(now, &self.ctx.store.dirs(), &new.dir)?;
+            self.write_plan(id, plan, Some(&new.dir))
+        })?;
         let home = new.home.take().expect("it is taken only here");
         *kept = Arc::downgrade(&home);
         Ok(home)

@@ -1765,3 +1765,37 @@ async fn only_what_was_copied_is_removed_at_the_old_place() {
     assert_eq!(overview.auto.backups.len(), 1);
     assert_eq!(overview.manual.backups.len(), 1);
 }
+
+/// The folders of the app are chosen in another place than those of the
+/// backups: what was free when a folder was asked for may be the app's by the
+/// time the backups are there.
+#[tokio::test]
+async fn a_folder_the_app_took_meanwhile_gets_no_backups() {
+    let world = World::new();
+    world.add_off("a");
+    world.make("a", EVERY).await;
+    let old = world.plan("a").dir.unwrap();
+    let new = world.dir.path().join("other");
+    let (paths, taken) = (world.paths.clone(), new.clone());
+    world.on_step(move |step| {
+        if step == Step::Moved {
+            mcsm_core::places::change(&paths, mcsm_core::places::Kind::Cache, &taken).unwrap();
+        }
+    });
+    let (before, there) = (world.plan("a"), all_in(&old));
+    let plan = BackupPlan {
+        dir: Some(new.clone()),
+        ..world.plan("a")
+    };
+    let failed = world.backups.set_plan("a", plan, true).await;
+    assert!(
+        matches!(failed, Err(Error::BackupPlace(BadPlace::AppFolder))),
+        "{failed:?}"
+    );
+    assert_eq!(world.plan("a"), before);
+    assert_eq!(all_in(&old), there);
+    assert_eq!(world.listing("a").await.backups.len(), 1);
+    // Nothing of the backups is left where the app keeps its own.
+    assert!(!new.join("backup.json").exists());
+    assert!(!new.join("auto").exists());
+}

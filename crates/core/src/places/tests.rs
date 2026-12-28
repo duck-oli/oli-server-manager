@@ -1489,3 +1489,47 @@ fn without_an_open_move_a_removal_needs_not_write_the_places() {
     drop(held);
     installed_again(&home, false).unwrap();
 }
+
+/// The backups of a server, however they came to lie in a folder of the app:
+/// the worlds in them are in no other place.
+#[test]
+fn the_home_of_backups_in_a_folder_of_the_app_keeps_it_there() {
+    for mark in ["Backup.json", "auto/lists/1-1.json", "auto/pieces/0a/0a"] {
+        let home = Home::new();
+        let (first, second) = (home.place("first"), home.place("second"));
+        change(&home.base, Kind::Cache, &first).unwrap();
+        let mark = first.join("cache").join("oak").join(mark);
+        std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
+        std::fs::write(&mark, "a backup").unwrap();
+
+        let downloads = Removal {
+            downloads: true,
+            records: false,
+        };
+        let result = remove(&home.base, downloads);
+        assert!(matches!(result, Err(Error::HoldsBackups(_))), "{result:?}");
+        let result = change(&home.base, Kind::Cache, &second);
+        assert!(matches!(result, Err(Error::HoldsBackups(_))), "{result:?}");
+        assert_eq!(std::fs::read(&mark).unwrap(), b"a backup");
+        assert_eq!(home.paths().chosen(Kind::Cache), Some(first.as_path()));
+    }
+}
+
+/// What was asked before can be otherwise by the time the folder is taken.
+#[test]
+fn no_folder_of_the_app_is_moved_into_a_backup_folder_chosen_meanwhile() {
+    let home = Home::new();
+    let place = home.place("d");
+    let plans = crate::plans::PlanStore::open(&home.base);
+    let planned = plans.change("a", |plans| {
+        plans.backup.dir = Some(place.clone());
+        Ok(())
+    });
+    planned.unwrap();
+    for (kind, spot) in [(Kind::Cache, Spot::Cache), (Kind::Java, Spot::Java)] {
+        let result = change(&home.base, kind, &place);
+        assert_eq!(refused(result), Refused::Nested(spot, Spot::Backups));
+        assert_eq!(home.paths().chosen(kind), None);
+    }
+    assert_eq!(std::fs::read_dir(&place).unwrap().count(), 0);
+}
