@@ -531,6 +531,14 @@ impl Backups {
     /// Returns the servers of which that is so now, and those of which it could not
     /// be done, which are not started until it is.
     pub fn recover(&self) -> Vec<(String, Result<()>)> {
+        let recovered = self.recover_naming().into_iter();
+        recovered.map(|(id, done)| (id, done.map(drop))).collect()
+    }
+
+    /// [`Self::recover`], which names for each folder that it made what it was
+    /// what it kept beside there, by its place in the folder: what someone
+    /// made or wrote since the backup came, which is in no backup.
+    pub fn recover_naming(&self) -> Vec<(String, Result<Vec<String>>)> {
         let recovered = restore::recover(self);
         self.has_changed();
         recovered

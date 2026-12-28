@@ -167,8 +167,8 @@ fn told(this: &Backups, step: SwapStep) {
 }
 
 /// Takes back what an earlier run of the app was putting back when it ended, see
-/// [`Backups::recover`].
-pub(super) fn recover(this: &Backups) -> Vec<(String, Result<()>)> {
+/// [`Backups::recover_naming`].
+pub(super) fn recover(this: &Backups) -> Vec<(String, Result<Vec<String>>)> {
     let mut ids = recorded(&this.ctx.paths.state);
     // And what ended before anything was written down, which is only in the way.
     // A folder that cannot be looked into now, as on a drive that is away, has
@@ -188,11 +188,12 @@ pub(super) fn recover(this: &Backups) -> Vec<(String, Result<()>)> {
         }
         match recover_one(this, &id) {
             // Also if only what was unpacked was left, as it was told before.
-            Ok(Recovered::Tidied | Recovered::TakenBack(_)) => {
-                tracing::info!(server = %id, "took back a backup that was put back in part");
-                told.push((id, Ok(())));
+            Ok((Recovered::Tidied | Recovered::TakenBack(_), kept)) => {
+                let kept_beside = kept.len();
+                tracing::info!(server = %id, kept_beside, "took back a backup that was put back in part");
+                told.push((id, Ok(kept)));
             }
-            Ok(Recovered::Nothing) => {}
+            Ok((Recovered::Nothing, _)) => {}
             Err(error) => {
                 tracing::warn!(server = %id, kind = error.kind(), "cannot take back what was broken off");
                 told.push((id, Err(error)));
@@ -203,11 +204,12 @@ pub(super) fn recover(this: &Backups) -> Vec<(String, Result<()>)> {
 }
 
 /// Makes the folder of a server whole again, by the record and by what
-/// `.mcsm-restore` says of itself, and tells what that took.
-fn recover_one(this: &Backups, id: &str) -> Result<Recovered> {
+/// `.mcsm-restore` says of itself, and tells what that took and what it kept
+/// beside.
+fn recover_one(this: &Backups, id: &str) -> Result<(Recovered, Vec<String>)> {
     // What cannot be the name of a record has none.
     if !is_file_name(id) {
-        return Ok(Recovered::Nothing);
+        return Ok((Recovered::Nothing, Vec::new()));
     }
     this.ctx.store.with_server(id, |server| {
         let root = resolved(&server.dir)?;
@@ -220,7 +222,7 @@ fn recover_one(this: &Backups, id: &str) -> Result<Recovered> {
             refuse_running(this, server)?;
             Ok(kept)
         };
-        swap_in(this, id, &root).recover(may_move, &|step| told(this, step))
+        swap_in(this, id, &root).recover_naming(may_move, &|step| told(this, step))
     })
 }
 

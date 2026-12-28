@@ -42,10 +42,11 @@ pub enum Moment {
     PartCleared,
     /// Nothing is left of `.mcsm-restore`, and its record is still there.
     Cleared,
-    /// Of one that was broken off, something is back where it was.
+    /// Of one that was broken off, something is back where it was: in its
+    /// place, or where it was put to come.
     MovedBack,
-    /// Of one that was broken off, settings that someone wrote since are kept
-    /// beside, and those from before are not back yet.
+    /// Of one that was broken off, something that someone made or wrote since
+    /// is kept beside, and what was there before is not back yet.
     KeptBeside,
 }
 

@@ -1354,22 +1354,22 @@ async fn a_world_with_a_link_in_it_is_taken_back_file_by_file() {
         world.on_step(|_| {});
         ends += 1;
 
-        // A file put by hand where one came is not taken for it.
+        // A file put by hand where one came is not taken for it, and holds up
+        // nothing: it is kept beside the one from before.
         let came = dir.join("world/level.dat");
         let aside = dir.join("level.dat-aside");
         fs::rename(&came, &aside).unwrap();
         fs::write(&came, b"theirs").unwrap();
-        let left = all_in(&dir);
-        assert_unfinished(&backups.recover());
-        assert_same(&all_in(&dir), &left);
-        fs::remove_file(&came).unwrap();
-        fs::rename(&aside, &came).unwrap();
 
         let recovered = backups.recover();
         assert!(
             matches!(recovered.as_slice(), [(id, Ok(()))] if id == "a"),
             "{nth}: {recovered:?}"
         );
+        let kept = dir.join("world/level.dat.edited");
+        assert_eq!(fs::read(&kept).unwrap(), b"theirs", "{nth}");
+        fs::remove_file(kept).unwrap();
+        fs::remove_file(aside).unwrap();
         assert_same(&all_in(&dir), &before);
         assert!(!world.place.record("a").exists(), "{nth}");
     }
@@ -1434,29 +1434,40 @@ async fn a_world_that_was_played_on_after_it_came_is_kept_beside_the_one_from_be
 }
 
 #[tokio::test]
-async fn what_no_step_of_a_restore_leaves_is_not_taken_back() {
+async fn a_world_whose_old_one_is_gone_from_aside_is_as_it_is_and_holds_up_nothing() {
     let world = World::new();
     let (dir, backup, _) = broken_off(&world, "world").await;
     // The world that was put aside is gone, and what came is in its place.
     fs::remove_dir_all(dir.join(SCRATCH).join("old/world")).unwrap();
-    let left = all_in(&dir);
 
+    // Nothing is left to put back for it, so nothing is done with it. The rest
+    // is as before, and the server is one like any other.
     let backups = world.backups();
-    for _ in 0..2 {
-        assert_unfinished(&backups.recover());
-        assert_same(&all_in(&dir), &left);
-    }
-    let again = backups
-        .restore("a", Tab::Auto, &backup.id, What::World, true)
-        .await;
+    let recovered = backups.recover();
     assert!(
-        matches!(again, Err(Error::RestoreUnfinished(_))),
-        "{again:?}"
+        matches!(recovered.as_slice(), [(id, Ok(()))] if id == "a"),
+        "{recovered:?}"
     );
-    assert_same(&all_in(&dir), &left);
+    let read = |name: &str| fs::read(dir.join(name)).unwrap();
+    assert_eq!(read("world/level.dat"), b"level");
+    assert_eq!(read("world_nether/level.dat"), b"played on there");
+    assert!(!dir.join(SCRATCH).exists());
+    assert!(!world.place.record("a").exists());
+    assert!(backups.recover().is_empty());
+    backups
+        .restore("a", Tab::Auto, &backup.id, What::World, true)
+        .await
+        .unwrap();
+    assert_eq!(read("world_nether/level.dat"), b"nether");
+}
 
-    // The one way out: without the folder nothing can be put back any more. That
-    // is told once, and then the server is one like any other.
+#[tokio::test]
+async fn without_the_folder_of_the_app_nothing_is_put_back_and_that_is_told_once() {
+    let world = World::new();
+    let (dir, backup, _) = broken_off(&world, "world").await;
+    let backups = world.backups();
+    // The one way out by hand: without the folder nothing can be put back any
+    // more. That is told once, and then the server is one like any other.
     fs::remove_dir_all(dir.join(SCRATCH)).unwrap();
     let left = all_in(&dir);
     assert_unfinished(&backups.recover());
@@ -1527,33 +1538,28 @@ async fn what_is_put_aside_without_a_record_keeps_the_server_off() {
 }
 
 #[tokio::test]
-async fn a_world_put_there_by_hand_is_not_taken_for_the_one_that_came() {
+async fn a_world_put_there_by_hand_is_kept_beside_the_one_from_before() {
     let world = World::new();
-    let (dir, _, _) = broken_off(&world, "world").await;
+    let (dir, _, before) = broken_off(&world, "world").await;
     // Where the world of the backup was moved to, the user has put another since.
     let elsewhere = world.dir.path().join("elsewhere");
     fs::rename(dir.join("world"), &elsewhere).unwrap();
     write(&dir, "world/level.dat", b"theirs");
-    let left = all_in(&dir);
 
-    // It is neither moved out of the way nor deleted with what was unpacked.
+    // It is not deleted with what was unpacked, and it holds up nothing.
     let backups = world.backups();
-    for _ in 0..2 {
-        assert_unfinished(&backups.recover());
-        assert_same(&all_in(&dir), &left);
-    }
-
-    // The way out by hand: the folder of the app is moved away.
-    let kept = world.dir.path().join("kept");
-    fs::rename(dir.join(SCRATCH), &kept).unwrap();
-    assert_unfinished(&backups.recover());
+    let recovered = backups.recover();
+    assert!(
+        matches!(recovered.as_slice(), [(id, Ok(()))] if id == "a"),
+        "{recovered:?}"
+    );
+    let kept = dir.join("world.edited");
+    assert_eq!(fs::read(kept.join("level.dat")).unwrap(), b"theirs");
+    fs::remove_dir_all(kept).unwrap();
+    assert_same(&all_in(&dir), &before);
     assert!(!world.place.record("a").exists());
     assert!(backups.recover().is_empty());
-    assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"theirs");
-    assert_eq!(
-        fs::read(kept.join("old/world/level.dat")).unwrap(),
-        b"played on"
-    );
+    assert_eq!(fs::read(elsewhere.join("level.dat")).unwrap(), b"level");
 }
 
 #[tokio::test]
@@ -1636,6 +1642,40 @@ async fn the_folders_on_the_way_stay_what_they_are_while_a_world_is_moved() {
 #[tokio::test]
 async fn a_restore_is_not_taken_back_through_a_link() {
     let world = World::new();
+    let (dir, _, _) = broken_off(&world, "worlds/main").await;
+    let backups = world.backups();
+    let elsewhere = world.dir.path().join("elsewhere");
+    write(&elsewhere, "main/level.dat", b"theirs");
+    let theirs = all_in(&elsewhere);
+
+    // The folder that the worlds are in leads somewhere else by now. Nothing
+    // goes through it, and it holds up nothing: the link is kept beside, and
+    // the world from before is back in a folder of that name.
+    let (worlds, kept) = (dir.join("worlds"), dir.join("worlds-then"));
+    fs::rename(&worlds, &kept).unwrap();
+    junction(&worlds, &elsewhere);
+    let recovered = backups.recover();
+    assert!(
+        matches!(recovered.as_slice(), [(id, Ok(()))] if id == "a"),
+        "{recovered:?}"
+    );
+    assert_same(&all_in(&elsewhere), &theirs);
+    let now = all_in(&dir);
+    assert!(now.contains_key("worlds.edited (link)"), "{:?}", now.keys());
+    assert!(!fs::symlink_metadata(&worlds).unwrap().is_symlink());
+    let back = fs::read(worlds.join("main/level.dat")).unwrap();
+    assert_eq!(back, b"played on");
+    // What the user moved away with the folder is where it was moved to.
+    let read = |name: &str| fs::read(kept.join(name)).unwrap();
+    assert_eq!(read("main/level.dat"), b"level");
+    assert_eq!(read("main_nether/level.dat"), b"played on there");
+    assert!(!dir.join(SCRATCH).exists());
+    assert!(!world.place.record("a").exists());
+}
+
+#[tokio::test]
+async fn a_restore_is_not_taken_back_through_a_link_in_the_folder_of_the_app() {
+    let world = World::new();
     let (dir, _, before) = broken_off(&world, "worlds/main").await;
     let backups = world.backups();
     let elsewhere = world.dir.path().join("elsewhere");
@@ -1655,15 +1695,7 @@ async fn a_restore_is_not_taken_back_through_a_link() {
         );
     };
 
-    // The folder that the worlds are in leads somewhere else by now.
-    let (worlds, kept) = (dir.join("worlds"), dir.join("worlds-then"));
-    fs::rename(&worlds, &kept).unwrap();
-    junction(&worlds, &elsewhere);
-    refused("on the way to a world");
-    fs::remove_dir(&worlds).unwrap();
-    fs::rename(&kept, &worlds).unwrap();
-
-    // And so does the folder of what was put aside.
+    // The folder of what was put aside leads somewhere else by now.
     let (old, kept) = (dir.join(SCRATCH).join("old"), dir.join("old-then"));
     fs::rename(&old, &kept).unwrap();
     junction(&old, &elsewhere);
