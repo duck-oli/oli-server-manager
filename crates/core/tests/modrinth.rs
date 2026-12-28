@@ -3,7 +3,7 @@
 //! tabs and loaders each kind of server has.
 
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mcsm_core::Error;
 use mcsm_core::content::modrinth::{
@@ -705,11 +705,328 @@ async fn nothing_points_outside_of_modrinth_or_of_a_folder() {
     // A link made from it leads to the project all the same.
     assert_eq!(page.hits[0].slug, "l9m9tuPN");
 
-    for project in ["", ".", ".."] {
-        let refused = modrinth.versions(project, &fabric()).await;
-        assert!(matches!(refused, Err(Error::BadName(_))), "{refused:?}");
-    }
     assert_eq!(requests(&server).await.len(), 2);
+}
+
+#[tokio::test]
+async fn only_the_name_of_a_project_goes_into_the_address() {
+    let (server, modrinth, _dir) = setup().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    let long = "a".repeat(64);
+    let longer = "a".repeat(65);
+
+    for project in [
+        "", ".", "..", ".a", "%2e%2e", "a/b", "a\\b", "a?x=1", "a#b", "a b", &longer,
+    ] {
+        let refused = modrinth.versions(project, &fabric()).await;
+        assert!(
+            matches!(refused, Err(Error::BadName(_))),
+            "{project}: {refused:?}"
+        );
+    }
+    assert_eq!(requests(&server).await.len(), 0);
+    for project in ["P7dR8mSH", "fabric-api_2.0", &long] {
+        modrinth.versions(project, &fabric()).await.expect(project);
+    }
+    assert_eq!(requests(&server).await.len(), 3);
+}
+
+#[tokio::test]
+async fn a_slug_too_long_for_an_address_gives_way_to_the_id() {
+    let (server, modrinth, _dir) = setup().await;
+    let slugged = |slug: String| {
+        let mut hit = hit_json();
+        hit["slug"] = json!(slug);
+        hit
+    };
+    let hits = vec![slugged("a".repeat(64)), slugged("a".repeat(65))];
+    answer(&server, "GET", "/v2/search", found(hits)).await;
+
+    let page = modrinth
+        .search(&query(What::Content(Kind::Mod), None))
+        .await
+        .unwrap();
+
+    let slugs: Vec<&str> = page.hits.iter().map(|hit| hit.slug.as_str()).collect();
+    assert_eq!(slugs, ["a".repeat(64).as_str(), "l9m9tuPN"]);
+}
+
+#[tokio::test]
+async fn an_answer_of_which_nothing_can_be_used_is_a_bad_one() {
+    let (server, modrinth, _dir) = setup().await;
+    let mut hit = hit_json();
+    hit["date_modified"] = json!("yesterday");
+    answer(&server, "GET", "/v2/search", found(vec![hit.clone(), hit])).await;
+    let project = json!({ "id": "../up", "slug": "a", "title": "A", "categories": [] });
+    answer(&server, "GET", "/v2/projects", json!([project])).await;
+    let mut dated = version_json("dated", "yesterday");
+    let mut away = version_json("away", "2026-12-04T00:00:00Z");
+    away["files"][0]["url"] = json!("https://example.com/mod.jar");
+    answer(&server, "GET", "/v2/versions", json!([dated, away])).await;
+    // Left out for its kind alone would be no fault, but the other one is broken.
+    let mut nightly = version_json("nightly", "2026-12-04T00:00:00Z");
+    nightly["version_type"] = json!("nightly");
+    dated["id"] = json!("other");
+    answer(
+        &server,
+        "GET",
+        "/v2/project/P7dR8mSH/version",
+        json!([nightly, dated]),
+    )
+    .await;
+    answer(
+        &server,
+        "POST",
+        "/v2/version_files",
+        json!({ "not a hash": version_json("one", "2026-12-04T00:00:00Z") }),
+    )
+    .await;
+    answer(
+        &server,
+        "POST",
+        "/v2/version_files/update",
+        json!({ hash(1).hex(): version_json("one", "yesterday") }),
+    )
+    .await;
+    let one = ["one".to_string()];
+
+    let results = [
+        modrinth
+            .search(&query(What::Content(Kind::Mod), None))
+            .await
+            .map(drop),
+        modrinth.projects(&one).await.map(drop),
+        modrinth.by_ids(&one).await.map(drop),
+        modrinth.versions("P7dR8mSH", &fabric()).await.map(drop),
+        modrinth.by_hashes(&[hash(1)]).await.map(drop),
+        modrinth
+            .newest(&[hash(1)], &fabric(), false)
+            .await
+            .map(drop),
+    ];
+
+    for (asked, result) in results.into_iter().enumerate() {
+        assert!(
+            matches!(result, Err(Error::BadAnswer { .. })),
+            "{asked}: {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn files_of_an_unknown_kind_of_version_alone_are_no_bad_answer() {
+    let (server, modrinth, _dir) = setup().await;
+    let mut nightly = version_json("nightly", "2026-12-04T00:00:00Z");
+    nightly["version_type"] = json!("nightly");
+    answer(
+        &server,
+        "POST",
+        "/v2/version_files",
+        json!({ hash(1).hex(): nightly }),
+    )
+    .await;
+
+    let known = modrinth.by_hashes(&[hash(1)]).await.unwrap();
+
+    assert!(known.is_empty(), "{known:?}");
+}
+
+#[tokio::test]
+async fn a_file_name_windows_forbids_is_no_fault_of_the_answer() {
+    let (server, modrinth, _dir) = setup().await;
+    let named = |id: &str, name: &str| {
+        let mut version = version_json(id, "2026-12-04T00:00:00Z");
+        version["files"] = json!([file_json(name, 1, true)]);
+        version
+    };
+    let mut attached = named("attached", "mod.jar");
+    attached["files"] = json!([
+        file_json("mod.jar", 1, true),
+        file_json("aux.txt", 2, false)
+    ]);
+    let listed = json!([
+        named("colon", "mod:1.21.jar"),
+        named("device", "CON.jar"),
+        named("dot", "mod.jar."),
+        named("long", &format!("{}.jar", "a".repeat(252))),
+        attached,
+    ]);
+    answer(&server, "GET", "/v2/versions", listed.clone()).await;
+    answer(&server, "GET", "/v2/project/P7dR8mSH/version", listed).await;
+    for at in ["/v2/version_files", "/v2/version_files/update"] {
+        // The second question has nothing but such a file.
+        let known = |request: &Request| {
+            let first = sent(request)["hashes"][0].as_str().unwrap().to_string();
+            let mut version = version_json("one", "2026-12-04T00:00:00Z");
+            if first == hash(500).hex() {
+                version["files"][0]["filename"] = json!("CON.jar");
+            }
+            ResponseTemplate::new(200).set_body_json(json!({ first: version }))
+        };
+        Mock::given(method("POST"))
+            .and(path(at))
+            .respond_with(known)
+            .mount(&server)
+            .await;
+    }
+    let one = ["one".to_string()];
+    let files: Vec<Sha512> = (0..501).map(hash).collect();
+
+    assert_eq!(modrinth.by_ids(&one).await.unwrap(), []);
+    assert_eq!(modrinth.versions("P7dR8mSH", &fabric()).await.unwrap(), []);
+    for found in [
+        modrinth.by_hashes(&files).await.unwrap(),
+        modrinth.newest(&files, &fabric(), false).await.unwrap(),
+    ] {
+        assert_eq!(found.keys().collect::<Vec<_>>(), [&hash(0)]);
+    }
+}
+
+#[tokio::test]
+async fn what_is_left_out_without_fault_has_to_be_in_order_all_the_same() {
+    let (server, modrinth, _dir) = setup().await;
+    let mut nightly = version_json("nightly", "2026-12-04T00:00:00Z");
+    nightly["version_type"] = json!("nightly");
+    let mut dated = version_json("dated", "yesterday");
+    dated["version_type"] = json!("nightly");
+    let mut away = version_json("away", "2026-12-04T00:00:00Z");
+    away["files"] = json!([file_json("CON.jar", 1, true)]);
+    away["files"][0]["url"] = json!("https://example.com/CON.jar");
+    let bare = json!({ "version_type": "nightly" });
+    for (id, version) in [("bare", bare), ("dated", dated), ("away", away)] {
+        answer(
+            &server,
+            "GET",
+            &format!("/v2/project/{id}/version"),
+            json!([version]),
+        )
+        .await;
+    }
+    answer(
+        &server,
+        "POST",
+        "/v2/version_files",
+        json!({ "not a hash": nightly }),
+    )
+    .await;
+
+    let mut results = Vec::new();
+    for id in ["bare", "dated", "away"] {
+        results.push(modrinth.versions(id, &fabric()).await.map(drop));
+    }
+    results.push(modrinth.by_hashes(&[hash(1)]).await.map(drop));
+
+    for (asked, result) in results.into_iter().enumerate() {
+        assert!(
+            matches!(result, Err(Error::BadAnswer { .. })),
+            "{asked}: {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_the_files_that_were_asked_about_are_taken() {
+    let (server, modrinth, _dir) = setup().await;
+    let version = version_json("one", "2026-12-04T00:00:00Z");
+    answer(
+        &server,
+        "POST",
+        "/v2/version_files",
+        json!({ hash(1).hex().to_uppercase(): version, hash(2).hex(): version }),
+    )
+    .await;
+
+    let known = modrinth.by_hashes(&[hash(1)]).await.unwrap();
+
+    assert_eq!(known.keys().collect::<Vec<_>>(), [&hash(1)]);
+}
+
+#[tokio::test]
+async fn a_date_is_read_only_if_it_is_one() {
+    let (server, modrinth, _dir) = setup().await;
+    let good = [
+        ("behind", "2025-01-02T03:04:05-05:30", 1735806845),
+        ("ahead", "2025-01-02T23:59:00+23:59", 1735776000),
+        ("far", "2025-01-02T00:00:00.5-23:59", 1735862340),
+    ];
+    let bad = [
+        "2026-12-04-05T14:24:17Z",
+        "2026-12-04T14:24:17+24:00",
+        "2026-12-04T14:24:17+00:60",
+        "2026-12-04T14:24:17-99:99",
+        "2026-12-04T14:24:17.Z",
+        "2026-02-29T00:00:00Z",
+        "1969-12-31T23:59:59Z",
+    ];
+    let mut listed: Vec<Value> = good
+        .iter()
+        .map(|(id, date, _)| version_json(id, date))
+        .collect();
+    listed.extend(
+        bad.iter()
+            .enumerate()
+            .map(|(n, date)| version_json(&format!("bad{n}"), date)),
+    );
+    answer(&server, "GET", "/v2/versions", json!(listed)).await;
+
+    let versions = modrinth.by_ids(&["ahead".to_string()]).await.unwrap();
+
+    let read: Vec<(&str, SystemTime)> = versions
+        .iter()
+        .map(|v| (v.id.as_str(), v.published))
+        .collect();
+    let wanted = good.map(|(id, _, at)| (id, UNIX_EPOCH + Duration::from_secs(at)));
+    assert_eq!(read, wanted);
+}
+
+#[tokio::test]
+async fn a_need_that_names_something_by_no_id_is_left_out() {
+    let (server, modrinth, _dir) = setup().await;
+    let mut version = version_json("one", "2026-12-04T00:00:00Z");
+    version["dependencies"] = json!([
+        { "project_id": "AANobbMI", "version_id": "../bad", "dependency_type": "incompatible" },
+        { "project_id": "../bad", "version_id": null, "dependency_type": "required" },
+        { "project_id": "", "dependency_type": "required" },
+        { "project_id": "Orvt0mRa", "version_id": null, "dependency_type": "required" },
+    ]);
+    answer(&server, "GET", "/v2/versions", json!([version])).await;
+
+    let versions = modrinth.by_ids(&["one".to_string()]).await.unwrap();
+
+    assert_eq!(
+        versions[0].needs,
+        [Need {
+            project: Some("Orvt0mRa".to_string()),
+            version: None,
+            how: How::Required,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_list_that_is_null_is_an_empty_one() {
+    let (server, modrinth, _dir) = setup().await;
+    let project = json!({
+        "id": "P7dR8mSH",
+        "slug": "fabric-api",
+        "title": "Fabric API",
+        "categories": ["library"],
+        "additional_categories": null
+    });
+    answer(&server, "GET", "/v2/projects", json!([project])).await;
+    let mut version = version_json("one", "2026-12-04T00:00:00Z");
+    version["dependencies"] = json!(null);
+    answer(&server, "GET", "/v2/versions", json!([version])).await;
+    let one = ["one".to_string()];
+
+    let projects = modrinth.projects(&one).await.unwrap();
+    let versions = modrinth.by_ids(&one).await.unwrap();
+
+    assert_eq!(projects[0].categories, ["library"]);
+    assert!(versions[0].needs.is_empty(), "{versions:?}");
 }
 
 #[tokio::test]
