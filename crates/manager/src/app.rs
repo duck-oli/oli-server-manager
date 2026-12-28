@@ -194,16 +194,26 @@ pub struct ServerView {
     pub console: VecDeque<ConsoleLine>,
     /// The number of that run, as the backend gave it with the state.
     run: Option<u64>,
+    /// The number of the newest run there was, also once it has ended.
+    newest: Option<u64>,
     /// What was last told of it, which can be of another run.
     told: Overview,
 }
 
 impl ServerView {
-    /// Takes over what was told last, but nothing of another run than its own.
+    /// Takes over what was told last, but nothing of another run than its own,
+    /// and no curve of a run before the newest one.
     fn show_told(&mut self) {
         self.overview = self.told.clone();
         if self.told.run != self.run {
             forget_run_readings(&mut self.overview);
+        }
+        // Readings come later than states, and not at all while no page shows
+        // the server. What is of a later run than the state knows of stays.
+        let is_old = |newest| self.told.history_run < newest;
+        if self.newest.is_some_and(is_old) {
+            self.overview.history = Overview::default().history;
+            self.overview.marks.clear();
         }
     }
 }
@@ -247,8 +257,8 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
     }
 }
 
-/// Forgets what was read of a process. The history of the hour is of the server
-/// and stays.
+/// Forgets what was read of a process. The history stays, which is of the last
+/// run until the next one is told of.
 fn forget_run_readings(overview: &mut Overview) {
     overview.usage = None;
     overview.players = Players::default();
@@ -1822,6 +1832,7 @@ impl AppModel {
                 overview: Overview::default(),
                 console: lines.into(),
                 run: snapshot.run,
+                newest: snapshot.last_run,
                 told: Overview::default(),
             })),
             icon,
@@ -1948,15 +1959,24 @@ impl AppModel {
     }
 
     fn apply_state(&mut self, id: &str, snapshot: RunSnapshot, cx: &mut Context<Self>) {
-        let RunSnapshot { state, run, .. } = snapshot;
+        let RunSnapshot {
+            state,
+            run,
+            last_run,
+            ..
+        } = snapshot;
         let Some(view) = self.view_of(id) else {
             return;
         };
         let other_run = view.run != run;
         view.state = state.clone();
-        if other_run {
+        // A whole run can have gone unseen, which leaves `run` as it was.
+        if other_run || view.newest != last_run {
             view.run = run;
+            view.newest = last_run;
             view.show_told();
+        }
+        if other_run {
             self.command_line_mut(id).forget_refusal();
         }
         // A start reads the settings of its server, port included, and after the
