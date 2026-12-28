@@ -151,9 +151,9 @@ impl ContentPage {
                 pad: (size::WEB_PAD_X, size::WEB_PAD_Y),
             };
             let address = web::address(Some(finding.kind));
-            let web = cx.new(|cx| Web::new(backend, address, offer, cx));
+            let web = cx.new(|cx| Web::new(backend, address, offer, window, cx));
             let chosen = cx.subscribe_in(&web, window, |page, _, chosen: &Chosen, window, cx| {
-                page.put_own(vec![Source::Downloaded(chosen.0.clone())], window, cx);
+                page.put_own(vec![Source::Path(chosen.0.path.clone())], window, cx);
             });
             (web, chosen)
         });
@@ -184,6 +184,13 @@ impl ContentPage {
     pub(super) fn put_from_web(&self, files: &[PathBuf], cx: &mut Context<Self>) {
         if let Some(web) = self.web() {
             web.update(cx, |web, cx| web.put_in(files, cx));
+        }
+    }
+
+    /// The putting of these files was taken back: each is offered again.
+    pub(super) fn give_back_to_web(&self, files: &[PathBuf], cx: &mut Context<Self>) {
+        if let Some(web) = self.web() {
+            web.update(cx, |web, cx| web.give_back(files, cx));
         }
     }
 

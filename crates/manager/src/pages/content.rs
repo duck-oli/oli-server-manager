@@ -621,7 +621,7 @@ impl ContentPage {
                 match made {
                     Ok(done) => {
                         page.put_from_web(&from, cx);
-                        page.done(server, done, said, window, cx);
+                        page.done(server, done, said, from, window, cx);
                     }
                     Err(error) => {
                         let title = match said {
@@ -655,12 +655,14 @@ impl ContentPage {
         });
     }
 
-    /// Says what was done, with the way back.
+    /// Says what was done, with the way back. `from` are the files of the user
+    /// that the change took.
     fn done(
         &mut self,
         server: String,
         done: Done,
         said: Said,
+        from: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -701,7 +703,7 @@ impl ContentPage {
                 let _ = page.update(cx, |page, cx| {
                     // The notice closes itself, and is being worked on now.
                     page.toast = None;
-                    page.take_back(&server, change.clone(), window, cx);
+                    page.take_back(&server, change.clone(), from.clone(), window, cx);
                 });
             });
         }
@@ -713,6 +715,7 @@ impl ContentPage {
         &mut self,
         server: &str,
         change: ChangeId,
+        from: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -728,8 +731,9 @@ impl ContentPage {
             let taken = taken.await;
             let _ = page.update_in(cx, |page, window, cx| {
                 page.busy.remove(&server);
-                if let Err(error) = taken {
-                    page.fail(&server, "되돌리지 못했습니다", &error, cx);
+                match taken {
+                    Ok(_) => page.give_back_to_web(&from, cx),
+                    Err(error) => page.fail(&server, "되돌리지 못했습니다", &error, cx),
                 }
                 page.load(window, cx);
                 cx.notify();

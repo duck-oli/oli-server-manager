@@ -16,7 +16,6 @@ use gpui_kit::{
 use mcsm_core::{
     Error,
     content::{Edit, ItemId, Kind, Looked, Own, Tab, worlds::FoundWorld},
-    web_files::WebFile,
 };
 use mcsm_ui::{
     BtnStyle,
@@ -45,8 +44,6 @@ pub(super) enum Source {
     Path(PathBuf),
     /// What was downloaded, and looked at already.
     Looked(Box<Looked>),
-    /// A file of the downloads folder, with the page it came from.
-    Downloaded(WebFile),
 }
 
 /// The putting of one drop or choice that is under way.
@@ -233,14 +230,6 @@ impl Flow {
         let found = match source {
             Source::Looked(looked) => Found::Content(looked),
             Source::Path(path) => self.find(path).await,
-            Source::Downloaded(file) => match self.find(file.path).await {
-                // Noted with it, so that the page can be told of later.
-                Found::Content(mut looked) => {
-                    looked.page = file.page;
-                    Found::Content(looked)
-                }
-                found => found,
-            },
         };
         if !self.still(cx) {
             return Err(Gone);

@@ -130,7 +130,7 @@ fn only_files_that_came_since_and_are_whole_are_shown() {
 }
 
 #[test]
-fn a_folder_that_cannot_be_read_is_told_and_then_shows_nothing() {
+fn a_folder_that_cannot_be_read_is_told_and_then_keeps_the_last_answer() {
     let dir = tempfile::tempdir().unwrap();
     assert!(Watching::begin(&dir.path().join("no-such-folder")).is_err());
 
@@ -139,8 +139,13 @@ fn a_folder_that_cannot_be_read_is_told_and_then_shows_nothing() {
     let mut watching = Watching::begin(&folder).unwrap();
     write(&folder, "new.jar", b"four");
     watching.new_ones();
-    fs::remove_dir_all(&folder).unwrap();
-    assert!(watching.new_ones().is_empty());
+    assert_eq!(names(&watching.new_ones()), ["new.jar"]);
+    // A look that fails, as of a drive that is busy, takes nothing back.
+    let away = dir.path().join("away");
+    fs::rename(&folder, &away).unwrap();
+    assert_eq!(names(&watching.new_ones()), ["new.jar"]);
+    fs::rename(&away, &folder).unwrap();
+    assert_eq!(names(&watching.new_ones()), ["new.jar"]);
 }
 
 #[test]
@@ -287,23 +292,27 @@ impl World {
         watching.new_ones().remove(0)
     }
 
-    /// What the page does with [넣기].
-    async fn put(&self, file: &WebFile) -> Looked {
-        let looked = self
-            .contents
+    /// What becomes of a file that the user puts in, however it was named.
+    async fn look(&self, file: &Path) -> Looked {
+        self.contents
             .look_at(
                 ID,
-                Own::File(file.path.clone()),
+                Own::File(file.to_path_buf()),
                 Arc::new(|_, _| {}),
                 CancellationToken::new(),
             )
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    /// What the page does with [넣기].
+    async fn put(&self, file: &WebFile) -> Looked {
+        let looked = self.look(&file.path).await;
         let edit = Edit::PutFile {
             from: looked.from.clone(),
             name: looked.name.clone(),
             kind: Kind::Plugin,
-            page: file.page.clone(),
+            page: looked.page.clone(),
             over: None,
         };
         self.contents
@@ -353,6 +362,26 @@ async fn the_downloaded_file_stays_where_it_is() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].from, From::Own);
     assert_eq!(items[0].page.as_deref(), Some(PAGE));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_page_is_read_when_the_file_is_looked_at_however_it_is_put_in() {
+    let world = World::new(NOWHERE);
+    // Picked or dropped by hand: no watching has seen it.
+    let by_hand = write(&world.downloads, "Shop-4.0.jar", &plugin("Shop"));
+    came(&by_hand, &format!("ReferrerUrl={PAGE}\r\n"));
+    assert_eq!(world.look(&by_hand).await.page.as_deref(), Some(PAGE));
+
+    // Noted only after the watching found it whole, as by a slow virus scan.
+    let mut watching = Watching::begin(&world.downloads).unwrap();
+    let late = write(&world.downloads, "Late-1.0.jar", &plugin("Late"));
+    watching.new_ones();
+    assert_eq!(watching.new_ones()[0].page, None);
+    came(&late, &format!("ReferrerUrl={PAGE}\r\n"));
+    assert_eq!(world.look(&late).await.page.as_deref(), Some(PAGE));
+
+    let plain = write(&world.downloads, "Own-1.0.jar", &plugin("Own"));
+    assert_eq!(world.look(&plain).await.page, None);
 }
 
 fn version(number: &str, bytes: &[u8]) -> Value {

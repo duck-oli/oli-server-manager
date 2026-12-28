@@ -62,6 +62,8 @@ pub(crate) struct Web {
     watching: Option<Task<()>>,
     /// Ends the watching. Set anew each time the page is opened.
     ending: Option<Task<()>>,
+    /// While it is asked whether the file whose button was pressed is there.
+    choosing: Option<Task<()>>,
     /// What the watching that is under way, or was last, has found.
     found: Vec<WebFile>,
     /// What one before it had found, which is offered still.
@@ -80,14 +82,23 @@ impl Web {
         backend: Rc<dyn Backend>,
         address: &'static str,
         offer: Offer,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Files can be deleted or moved away in Explorer meanwhile.
+        cx.observe_window_activation(window, |web, window, cx| {
+            if window.is_window_active() {
+                web.look(cx);
+            }
+        })
+        .detach();
         Web {
             backend,
             address,
             offer,
             watching: None,
             ending: None,
+            choosing: None,
             found: Vec::new(),
             earlier: Vec::new(),
             taken: HashSet::new(),
@@ -119,6 +130,8 @@ impl Web {
                 });
             }));
         }
+        // The watching tells nothing of what an earlier one found.
+        self.look(cx);
         let half_an_hour = cx.background_executor().timer(FOR);
         self.ending = Some(cx.spawn(async move |this, cx| {
             half_an_hour.await;
@@ -130,18 +143,10 @@ impl Web {
         cx.notify();
     }
 
-    /// The finding is left for what came of it: the watching ends, and the
-    /// files that are there stay.
-    pub(crate) fn rest(&mut self, cx: &mut Context<Self>) {
-        if self.watching.take().is_some() {
-            cx.notify();
-        }
-        self.ending = None;
-    }
-
     /// The screen is left: the watching ends, and no name is kept of what was
     /// seen.
     pub(crate) fn leave(&mut self, cx: &mut Context<Self>) {
+        self.choosing = None;
         if self.watching.is_none() && self.found.is_empty() && self.earlier.is_empty() {
             return;
         }
@@ -172,11 +177,62 @@ impl Web {
         all.filter(|file| !self.taken.contains(&file.path))
     }
 
+    /// Takes the card from each file that is not there any more. A watching
+    /// tells only of what came while it runs.
+    pub(crate) fn look(&mut self, cx: &mut Context<Self>) {
+        let files: Vec<PathBuf> = self.offered().map(|file| file.path.clone()).collect();
+        if files.is_empty() {
+            return;
+        }
+        let gone = self.backend.gone_files(files);
+        cx.spawn(async move |this, cx| {
+            let gone = gone.await;
+            let _ = this.update(cx, |this, cx| this.forget(&gone, cx));
+        })
+        .detach();
+    }
+
+    fn forget(&mut self, gone: &[PathBuf], cx: &mut Context<Self>) {
+        if gone.is_empty() {
+            return;
+        }
+        self.found.retain(|file| !gone.contains(&file.path));
+        self.earlier.retain(|file| !gone.contains(&file.path));
+        cx.notify();
+    }
+
+    /// The button of a file was pressed. It is told of only if it is there
+    /// still; else its card just goes.
+    fn choose(&mut self, file: WebFile, window: &mut Window, cx: &mut Context<Self>) {
+        let gone = self.backend.gone_files(vec![file.path.clone()]);
+        self.choosing = Some(cx.spawn_in(window, async move |this, cx| {
+            let gone = gone.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if gone.is_empty() {
+                    cx.emit(Chosen(file));
+                } else {
+                    this.forget(&gone, cx);
+                    // The button that was pressed is gone with its card.
+                    this.focus(window, cx);
+                }
+            });
+        }));
+    }
+
     /// Whether something is under way.
     pub(crate) fn mark(&mut self, busy: bool, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.busy, busy) != busy {
             cx.notify();
         }
+    }
+
+    /// The putting of these was taken back.
+    pub(crate) fn give_back(&mut self, files: &[PathBuf], cx: &mut Context<Self>) {
+        for file in files {
+            self.taken.remove(file);
+        }
+        self.look(cx);
+        cx.notify();
     }
 
     /// These were put in.
@@ -213,8 +269,8 @@ impl Web {
         .compact()
         .disabled(self.busy)
         .when_some(self.offer.sign, |button, sign| button.icon(sign))
-        .on_click(move |_, _, cx| {
-            let _ = web.update(cx, |_, cx| cx.emit(Chosen(chosen.clone())));
+        .on_click(move |_, window, cx| {
+            let _ = web.update(cx, |web, cx| web.choose(chosen.clone(), window, cx));
         });
         div()
             .flex()

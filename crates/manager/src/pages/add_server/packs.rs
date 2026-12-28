@@ -304,7 +304,7 @@ impl AddServerPage {
                 sizes: true,
                 pad: (size::PACK_WEB_PAD_X, size::PACK_WEB_PAD_Y),
             };
-            let web = cx.new(|cx| Web::new(backend, web::address(None), offer, cx));
+            let web = cx.new(|cx| Web::new(backend, web::address(None), offer, window, cx));
             // The way a file of the user's own takes.
             let chosen = cx.subscribe(&web, |page, _, chosen: &Chosen, cx| {
                 let form = page.model.read(cx).pack_form().clone();
@@ -329,9 +329,10 @@ impl AddServerPage {
         }
     }
 
-    /// The watching of the downloads folder ends with the finding it belongs
-    /// to. A chosen pack's form has left that, and of what came nothing is kept
-    /// once the way of adding or the page is another.
+    /// The watching of the downloads folder goes on behind the form of a chosen
+    /// pack, which may ask for another file. It ends, and nothing is kept of
+    /// what came, once a server is being made or the way of adding or the page
+    /// is another.
     pub(super) fn settle_pack_web(&mut self, cx: &mut Context<Self>) {
         let web = self.packs.as_ref().and_then(|view| view.web.as_ref());
         let Some(web) = web.map(|(web, _)| web.clone()) else {
@@ -341,11 +342,8 @@ impl AddServerPage {
         let form = model.pack_form().read(cx);
         let away =
             model.page() != Page::AddServer || model.watching().is_some() || !form.is_front();
-        let chosen = form.chosen().is_some();
         if away {
             web.update(cx, |web, cx| web.leave(cx));
-        } else if chosen {
-            web.update(cx, |web, cx| web.rest(cx));
         }
     }
 
@@ -415,6 +413,10 @@ impl AddServerPage {
                 view.memory = None;
             } else {
                 self.focus_pack_finding(window, cx);
+                // The list is shown again: what is gone is not on it.
+                if let Some((web, _)) = self.packs.as_ref().and_then(|view| view.web.as_ref()) {
+                    web.update(cx, |web, cx| web.look(cx));
+                }
             }
         }
         if chosen {

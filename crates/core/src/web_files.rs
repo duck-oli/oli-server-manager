@@ -2,9 +2,10 @@
 //! cannot ask itself: what has come into the downloads folder since it began to
 //! look, and the page a file was downloaded from.
 //!
-//! The folder is the user's own. Of it, only the names of jars, zips and
-//! modpacks are read, they are kept only as long as it is watched, and nothing
-//! of it is noted or logged.
+//! The folder is the user's own. Of it, only jars, zips and modpacks are looked
+//! at: their names, their sizes and what Windows noted of where they came from.
+//! None of that is logged, and of what is not put into a server none is kept
+//! once the screen that asked is left.
 
 use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
@@ -86,10 +87,30 @@ impl Watching {
     /// into it, so this is asked about once a second. Reads the disk, which can
     /// take a while.
     pub fn new_ones(&mut self) -> Vec<WebFile> {
-        // A folder that cannot be read now has nothing to show.
-        let Ok(there) = listed(&self.folder) else {
-            return Vec::new();
-        };
+        // A look that fails, as of a drive that is busy, takes nothing back.
+        if let Ok(there) = listed(&self.folder) {
+            self.note(there);
+        }
+        let mut found: Vec<(u64, WebFile)> = self
+            .new
+            .iter()
+            .filter_map(|(name, new)| {
+                let (number, page) = new.whole.clone()?;
+                let file = WebFile {
+                    path: self.folder.join(name),
+                    name: name.clone(),
+                    size: new.size,
+                    page,
+                };
+                Some((number, file))
+            })
+            .collect();
+        found.sort_by_key(|(number, _)| Reverse(*number));
+        found.into_iter().map(|(_, file)| file).collect()
+    }
+
+    /// Notes what has become of the files of the folder, which has these now.
+    fn note(&mut self, there: HashSet<String>) {
         // What is gone and comes again is new.
         self.old.retain(|name| there.contains(name));
         self.new.retain(|name, _| there.contains(name));
@@ -121,22 +142,6 @@ impl Watching {
                 }
             }
         }
-        let mut found: Vec<(u64, WebFile)> = self
-            .new
-            .iter()
-            .filter_map(|(name, new)| {
-                let (number, page) = new.whole.clone()?;
-                let file = WebFile {
-                    path: self.folder.join(name),
-                    name: name.clone(),
-                    size: new.size,
-                    page,
-                };
-                Some((number, file))
-            })
-            .collect();
-        found.sort_by_key(|(number, _)| Reverse(*number));
-        found.into_iter().map(|(_, file)| file).collect()
     }
 }
 

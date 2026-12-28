@@ -8,7 +8,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    io::Read as _,
+    io::{ErrorKind, Read as _},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
@@ -583,6 +583,8 @@ pub trait Backend: 'static {
     /// the last one first: watched until the receiver is dropped. It is closed
     /// if the folder cannot be watched.
     fn watch_downloads(&self) -> watch::Receiver<Vec<WebFile>>;
+    /// Which of these files are not there any more.
+    fn gone_files(&self, files: Vec<PathBuf>) -> Fut<Vec<PathBuf>>;
 
     // What the user puts in by hand, and the worlds
     /// Whether what was let go of is a folder.
@@ -813,6 +815,17 @@ fn lies_in_one_drive(dir: &Path, roots: &[PathBuf]) -> bool {
         || parts
             .iter()
             .any(|part| part == "onedrive" || part.starts_with("onedrive - "))
+}
+
+/// Those of these that are not there. One that cannot be asked about is taken
+/// to be there.
+fn gone_of(files: Vec<PathBuf>) -> Vec<PathBuf> {
+    files
+        .into_iter()
+        .filter(|file| {
+            matches!(std::fs::symlink_metadata(file), Err(error) if error.kind() == ErrorKind::NotFound)
+        })
+        .collect()
 }
 
 /// Looks at the folder once a second and tells what has come into it, until
@@ -2122,6 +2135,10 @@ impl Backend for CoreBackend {
         self.runtime
             .spawn(watch_folder(web_files::downloads_folder, tell));
         told
+    }
+
+    fn gone_files(&self, files: Vec<PathBuf>) -> Fut<Vec<PathBuf>> {
+        blocking(&self.runtime, Vec::new, move || gone_of(files))
     }
 
     fn must_warn(&self, id: &str) -> Fut<bool> {
@@ -5879,6 +5896,15 @@ mod tests {
             "{state:?}"
         );
         assert_eq!(backend.ctx.store.servers().len(), 1);
+    }
+
+    #[test]
+    fn a_file_is_gone_only_where_there_is_none() {
+        let folder = tempfile::tempdir().unwrap();
+        let there = folder.path().join("there.jar");
+        std::fs::write(&there, "four").unwrap();
+        let away = folder.path().join("away.jar");
+        assert_eq!(gone_of(vec![there, away.clone()]), [away]);
     }
 
     #[test]

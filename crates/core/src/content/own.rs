@@ -22,6 +22,7 @@ use crate::files::handles::{is_link, open_plain};
 use crate::http::{Artifact, may_ask};
 use crate::model::Server;
 use crate::paths::is_file_name;
+use crate::web_files::came_from;
 use crate::{Error, Result};
 
 /// How deep and through how much a data pack folder is looked. No pack comes
@@ -60,7 +61,7 @@ pub struct Looked {
     /// False where it is told that it does not run in this server, which is
     /// asked about before it is put in.
     pub fits: bool,
-    /// The web page it came from, for whoever knows it: `look_at` does not.
+    /// The page of CurseForge it was downloaded from, if Windows was told.
     pub page: Option<String>,
 }
 
@@ -120,12 +121,14 @@ impl Contents {
         };
 
         let (at, called, stop) = (from.clone(), name.clone(), cancel.clone());
-        let (facts, sha512) = self
+        let (facts, sha512, page) = self
             .blocking(move |_| match folder {
-                true => Ok((read_folder(&at, &stop)?, None)),
+                true => Ok((read_folder(&at, &stop)?, None, None)),
                 false => {
                     let read = read_file(&at, &called, &stop);
-                    read.map(|(facts, sha512)| (facts, Some(sha512)))
+                    // Read now, however the file was named, and as the browser
+                    // has noted it beside the file by now.
+                    read.map(|(facts, sha512)| (facts, Some(sha512), came_from(&at)))
                 }
             })
             .await?;
@@ -181,7 +184,7 @@ impl Contents {
             known,
             has,
             fits,
-            page: None,
+            page,
         })
     }
 

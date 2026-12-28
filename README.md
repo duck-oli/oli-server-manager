@@ -155,7 +155,7 @@ Windows 설정의 "설치된 앱"에서 "oli server manager"를 제거합니다.
 | GitLab (`gitlab.com`) | 모드팩이 이곳에 있다고 적은 파일. 그 파일의 주소를 보냅니다 |
 
 - 요청에는 앱 이름과 버전(`mc-server-manager/0.2.0`)만 적습니다. 다른 인터넷 요청처럼 받는 쪽은 내 IP 주소를 볼 수 있습니다.
-- CurseForge에는 앱이 아무것도 묻지 않습니다. [CurseForge 열기]를 누르면 기본 브라우저로 그 페이지를 열고, 그 화면에 있는 30분 동안 다운로드 폴더에 새로 생기는 `.jar`, `.zip`, `.mrpack`의 이름만 봅니다. 눌러서 넣은 파일은 위의 Modrinth처럼 해시로 알아봅니다.
+- CurseForge에는 앱이 아무것도 묻지 않습니다. [CurseForge 열기]를 누르면 기본 브라우저로 그 페이지를 열고, 그 화면에 있는 30분 동안 다운로드 폴더에 새로 생기는 `.jar`, `.zip`, `.mrpack`의 이름, 크기, Windows가 파일 옆에 적어 둔 받은 주소를 봅니다. 눌러서 넣은 파일은 위의 Modrinth처럼 해시로 알아봅니다. 모드, 플러그인, 데이터팩 파일을 넣을 때(직접 고르거나 끌어다 놓은 것도) 그 주소가 CurseForge의 페이지면 서버의 기록에 남깁니다.
 - 사용 기록을 모아 보내는 기능은 없습니다.
 - Fabric, Quilt, Forge, NeoForge의 설치 프로그램과 BuildTools, 그리고 켜진 서버는 각자 만든 곳의 프로그램입니다. 필요한 파일을 스스로 더 받거나 다른 곳에 연결할 수 있습니다.
 - Spigot을 만들 때 BuildTools는 `%USERPROFILE%\.m2`에 라이브러리를 약 170MB 받아 두고, `%USERPROFILE%\.config\jgit\config`에 설정 몇 줄을 적습니다. 앱은 이 둘을 지우지 않습니다. Maven이나 JGit을 쓰는 다른 프로그램이 없으면 지워도 됩니다. Spigot을 다시 만들면 또 생깁니다.

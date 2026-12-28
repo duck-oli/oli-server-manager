@@ -1314,9 +1314,12 @@ fn a_pack_that_came_is_chosen_the_way_a_file_of_ones_own_is(cx: &mut TestAppCont
     assert!(run.shows(cx, "SkyVillage-Server-1.12.zip, 380 MB"));
     run.click(cx, "SkyVillage-Server-1.12.zip 고르기");
     assert!(run.has(cx, "목록으로"));
-    // The finding screen is left: nothing is watched behind the form.
-    assert_eq!(run.backend.watching(), 0);
+    // Another file may be asked for by the form: the same watching goes on.
+    assert_eq!(run.backend.watching(), 1);
+    assert_eq!(run.backend.watches_begun(), 1);
     run.make(cx);
+    // It ends when the job starts.
+    assert_eq!(run.backend.watching(), 0);
     let asked: Vec<Source> = run
         .backend
         .pack_requests()
@@ -1333,7 +1336,77 @@ fn what_came_is_still_there_after_the_form_of_one_is_left(cx: &mut TestAppContex
     run.click(cx, "목록으로");
     assert!(run.has(cx, "SkyVillage-Server-1.12.zip 고르기"));
     assert!(!run.shows(cx, WAITING));
+    assert_eq!(run.backend.watching(), 1);
+}
+
+/// The download of a pack that players take, which has no mods in it.
+fn client_pack() -> WebFile {
+    let name = "SkyVillage-1.12.zip";
+    WebFile {
+        path: PathBuf::from(r"D:\받은 것").join(name),
+        name: name.to_string(),
+        ..server_pack()
+    }
+}
+
+#[gpui_kit::test]
+fn the_server_pack_that_comes_while_the_form_is_open_is_on_the_list(cx: &mut TestAppContext) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    run.backend.set_pack_read(Ok(Read::NoMods));
+    run.click(cx, "CurseForge");
+    run.click(cx, "CurseForge 열기");
+    run.backend.set_came(vec![client_pack()]);
+    cx.run_until_parked();
+    run.click(cx, "SkyVillage-1.12.zip 고르기");
+    assert!(run.shows(cx, "서버용 묶음(Server Pack)을 받아 주세요"));
+
+    // Got from the page that is still open in the browser.
+    run.backend.set_came(vec![server_pack(), client_pack()]);
+    cx.run_until_parked();
+    run.click(cx, "목록으로");
+    assert!(run.has(cx, "SkyVillage-Server-1.12.zip 고르기"));
+    assert_eq!(run.backend.watches_begun(), 1);
+}
+
+#[gpui_kit::test]
+fn the_watching_behind_a_form_ends_with_its_half_hour_or_the_page(cx: &mut TestAppContext) {
+    let run = downloaded(cx);
+    run.click(cx, "SkyVillage-Server-1.12.zip 고르기");
+    run.wait(cx, Duration::from_secs(29 * 60));
+    assert_eq!(run.backend.watching(), 1);
+    run.wait(cx, Duration::from_secs(60));
     assert_eq!(run.backend.watching(), 0);
+
+    run.click(cx, "목록으로");
+    run.click(cx, "CurseForge 열기");
+    run.click(cx, "SkyVillage-Server-1.12.zip 고르기");
+    assert_eq!(run.backend.watching(), 1);
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.open(Page::Content, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(run.backend.watching(), 0);
+}
+
+#[gpui_kit::test]
+fn a_pack_file_that_is_gone_takes_its_card_with_it(cx: &mut TestAppContext) {
+    // Found gone when the list is shown again.
+    let run = downloaded(cx);
+    run.backend.set_came(vec![server_pack(), client_pack()]);
+    cx.run_until_parked();
+    run.click(cx, "SkyVillage-Server-1.12.zip 고르기");
+    run.wait(cx, Duration::from_secs(30 * 60));
+    run.backend.remove_download(SERVER_PACK);
+    run.click(cx, "목록으로");
+    assert!(!run.has(cx, "SkyVillage-Server-1.12.zip 고르기"));
+    assert!(run.has(cx, "SkyVillage-1.12.zip 고르기"));
+
+    // Or when it is asked for: nothing is chosen, and nothing is said of it.
+    run.backend.remove_download("SkyVillage-1.12.zip");
+    run.click(cx, "SkyVillage-1.12.zip 고르기");
+    assert!(!run.has(cx, "SkyVillage-1.12.zip 고르기"));
+    assert!(!run.has(cx, "목록으로"));
 }
 
 #[gpui_kit::test]

@@ -61,6 +61,10 @@ pub(super) struct DemoOwn {
     put_as_it_is: Option<Why>,
     /// What has come into the downloads folder, and who watches it.
     downloads_came: Vec<WebFile>,
+    /// The names of those that are not there any more.
+    gone: HashSet<String>,
+    /// The page noted beside a file, by its name.
+    noted: HashMap<String, String>,
     watchers: Vec<watch::Sender<Vec<WebFile>>>,
     watches: usize,
     unwatchable: bool,
@@ -272,9 +276,26 @@ impl DemoBackend {
     /// begins to, is told.
     pub fn set_came(&self, files: Vec<WebFile>) {
         let own = &mut self.lock().own;
+        for file in &files {
+            own.gone.remove(&file.name);
+            if let Some(page) = &file.page {
+                own.noted.insert(file.name.clone(), page.clone());
+            }
+        }
         own.downloads_came.clone_from(&files);
         for watcher in &own.watchers {
             watcher.send_replace(files.clone());
+        }
+    }
+
+    /// A file of the downloads folder is deleted or moved away: whoever watches
+    /// the folder now is told.
+    pub fn remove_download(&self, name: &str) {
+        let own = &mut self.lock().own;
+        own.gone.insert(name.to_string());
+        own.downloads_came.retain(|file| file.name != name);
+        for watcher in &own.watchers {
+            watcher.send_replace(own.downloads_came.clone());
         }
     }
 
@@ -295,6 +316,13 @@ impl DemoBackend {
     /// How often it was begun to watch it.
     pub fn watches_begun(&self) -> usize {
         self.lock().own.watches
+    }
+
+    /// Which of these were removed from the downloads folder.
+    pub(super) fn gone_downloads(&self, mut files: Vec<PathBuf>) -> Vec<PathBuf> {
+        let gone = &self.lock().own.gone;
+        files.retain(|file| gone.contains(&name_of(file)));
+        files
     }
 
     pub(super) fn watch_came(&self) -> watch::Receiver<Vec<WebFile>> {
@@ -372,6 +400,13 @@ impl DemoBackend {
                 },
             },
         };
+        // As the core reads it beside a file.
+        let noted = (!url && !folder).then(|| inner.own.noted.get(&key));
+        let noted = noted.flatten().cloned();
+        let answer = answer.map(|looked| Looked {
+            page: noted.or(looked.page.clone()),
+            ..looked
+        });
         let gate = gate(&inner.own.held_looks);
         Box::pin(async move {
             tokio::select! {

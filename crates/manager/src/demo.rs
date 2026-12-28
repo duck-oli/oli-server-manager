@@ -3363,6 +3363,10 @@ impl Backend for DemoBackend {
         self.watch_came()
     }
 
+    fn gone_files(&self, files: Vec<PathBuf>) -> Fut<Vec<PathBuf>> {
+        ready(self.gone_downloads(files))
+    }
+
     fn must_warn(&self, id: &str) -> Fut<bool> {
         ready(!self.warned_of(id))
     }

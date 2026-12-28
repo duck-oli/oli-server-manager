@@ -2952,6 +2952,59 @@ fn a_file_that_came_is_offered_and_goes_in_the_way_of_ones_own(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn a_file_whose_putting_is_taken_back_is_on_offer_again(cx: &mut TestAppContext) {
+    let backend = DemoBackend::content_mockup();
+    backend.set_warned(OAK);
+    backend.set_state(OAK, RunState::Stopped);
+    let run = shown(cx, backend);
+    run.click(cx, "플러그인 찾기");
+    run.click(cx, "CurseForge");
+    run.click(cx, "CurseForge 열기");
+    run.came(cx, &["ShopKeeper-4.0.jar"]);
+    run.click(cx, "ShopKeeper-4.0.jar 넣기");
+    assert!(!run.has(cx, "ShopKeeper-4.0.jar 넣기"));
+    run.click(cx, "되돌리기");
+    assert!(run.has(cx, "ShopKeeper-4.0.jar 넣기"));
+}
+
+#[gpui_kit::test]
+fn a_file_that_is_gone_takes_its_card_with_it(cx: &mut TestAppContext) {
+    let run = curseforge(cx);
+    run.click(cx, "CurseForge 열기");
+    run.came(cx, &["a.jar", "b.jar", "c.jar", "d.jar"]);
+    run.wait(cx, Duration::from_secs(30 * 60));
+
+    // Asked for: the card goes, nothing is put in and no window says why.
+    run.backend.remove_download("a.jar");
+    run.tab_to(cx, "a.jar 넣기");
+    run.press(cx, "enter");
+    assert!(!run.has(cx, "a.jar 넣기"));
+    assert!(run.changes().is_empty());
+    assert!(!run.shows(cx, "넣지 못했습니다"));
+    assert!(run.focused(cx, "CurseForge 열기"));
+    assert!(run.has(cx, "b.jar 넣기"));
+
+    // The page is opened again.
+    run.backend.remove_download("b.jar");
+    run.click(cx, "CurseForge 열기");
+    assert!(!run.has(cx, "b.jar 넣기"));
+
+    // The window comes to the front again. What an earlier watching had found
+    // is not seen to go by the one that runs now.
+    run.backend.remove_download("c.jar");
+    let window = run.open(cx);
+    VisualTestContext::from_window(window, cx).deactivate_window();
+    cx.run_until_parked();
+    run.step(cx, |_, _| {});
+    cx.update_window(window, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    run.step(cx, |_, _| {});
+    assert!(!run.has(cx, "c.jar 넣기"));
+    assert!(run.has(cx, "d.jar 넣기"));
+}
+
+#[gpui_kit::test]
 fn a_file_that_is_being_looked_at_can_be_given_up(cx: &mut TestAppContext) {
     let run = curseforge(cx);
     run.click(cx, "CurseForge 열기");
