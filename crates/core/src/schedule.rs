@@ -64,6 +64,9 @@ pub trait Hands: Send + Sync {
     /// user ends the run meanwhile: no backup is made in between, and too little
     /// memory that was accepted is accepted again.
     async fn stop(&self, id: &str, starts_again: bool) -> Result<()>;
+    /// What follows a `stop` that `starts_again` is over, whatever came of it. A
+    /// server that was not started since stays off.
+    fn restart_over(&self, id: &str);
     async fn backup(&self, id: &str, cause: Cause) -> Result<Auto>;
 }
 

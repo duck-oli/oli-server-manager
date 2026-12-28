@@ -204,6 +204,8 @@ struct FakeHands {
     failing: Mutex<HashSet<String>>,
     /// What comes of the next start after a crash, if it fails.
     not_revived: Mutex<Option<StartError>>,
+    /// Each restart that was over, and whether the server was off then.
+    restarts_over: Mutex<Vec<(String, bool)>>,
     panicking: Mutex<HashSet<String>>,
     /// Starts that show the server as starting before they are over, as the
     /// real one does. It stays so if no one waits for them any more.
@@ -334,6 +336,12 @@ impl Hands for FakeHands {
         Ok(())
     }
 
+    fn restart_over(&self, id: &str) {
+        let now = self.state(id).borrow().state.clone();
+        let mut over = self.restarts_over.lock().unwrap();
+        over.push((id.to_string(), now.is_off()));
+    }
+
     async fn backup(&self, id: &str, cause: Cause) -> Result<Auto> {
         let why = match cause {
             Cause::Every { minutes } => format!("every {minutes}"),
@@ -384,6 +392,7 @@ impl World {
             held: Mutex::default(),
             failing: Mutex::default(),
             not_revived: Mutex::default(),
+            restarts_over: Mutex::default(),
             panicking: Mutex::default(),
             launching: Mutex::default(),
             before_off: Mutex::default(),
@@ -1355,6 +1364,53 @@ async fn restarts_of_many_servers_go_one_after_the_other() {
     }
     assert_eq!(w.calls(), [""; 0]);
     assert_eq!(w.running(), []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn it_is_said_when_a_restart_is_over_whatever_came_of_it() {
+    let over = |w: &World| std::mem::take(&mut *w.hands.restarts_over.lock().unwrap());
+    let a = |off| vec![("a".to_string(), off)];
+    let restarting = async || {
+        let w = World::new().await;
+        w.hands.turn_on("a");
+        w.put("a", restart_at_six());
+        w
+    };
+    let w = restarting().await;
+    w.go_to(6, 0, 0).await;
+    assert_eq!(over(&w), a(false), "it is on again");
+
+    // The start fails.
+    let w = restarting().await;
+    let failing = &w.hands.failing;
+    failing.lock().unwrap().insert("start a".to_string());
+    w.go_to(6, 0, 0).await;
+    assert_eq!(over(&w), a(true));
+
+    // The schedule is deleted while the server stops, which goes on.
+    let w = restarting().await;
+    w.hold("stop a");
+    w.go_to(6, 0, 0).await;
+    assert_eq!(over(&w), []);
+    w.delete("a", "r");
+    settle().await;
+    assert_eq!(over(&w), a(false));
+
+    // The same, right after the server has stopped.
+    let w = restarting().await;
+    let schedules = w.schedules.clone();
+    let end: Hook = Box::new(move || schedules.stop("a", "r"));
+    *w.hands.before_off.lock().unwrap() = Some(end);
+    w.go_to(6, 0, 0).await;
+    assert_eq!(w.calls(), ["stop a to restart"]);
+    assert_eq!(over(&w).len(), 1);
+
+    // One that stops the server for good is none.
+    let w = World::new().await;
+    w.hands.turn_on("a");
+    w.put("a", at_six("s", vec![power(Power::Stop)]));
+    w.go_to(6, 0, 0).await;
+    assert_eq!(over(&w), []);
 }
 
 #[tokio::test(start_paused = true)]

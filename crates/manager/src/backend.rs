@@ -1023,7 +1023,8 @@ impl Backend for CoreBackend {
         let (supervisor, joined) = (self.supervisor.clone(), self.joined.clone());
         let task = self.runtime.spawn(async move {
             let began = std::time::Instant::now();
-            let running = supervisor.running();
+            let mut running = supervisor.running();
+            running.extend(joined.between_runs());
             // On the disk before any of them is told to stop: Windows may end
             // the app the moment they have, and whoever sees one end from now
             // on passes over its backup.
@@ -1794,6 +1795,20 @@ struct Restarted {
     run: u64,
     /// Too little memory was accepted for it.
     ignore_low_memory: bool,
+    /// The start is still to come.
+    starts_again: bool,
+    /// It has ended and is to be backed up if that start does not come: whether it
+    /// ended in order.
+    owed: Option<bool>,
+}
+
+/// A restart that goes on. Dropping it ends it, whatever came of it.
+struct Restarting<'a>(&'a Joined, &'a str);
+
+impl Drop for Restarting<'_> {
+    fn drop(&mut self) {
+        self.0.stays_off(self.1);
+    }
 }
 
 /// The servers together with their backups: what the user and the schedules
@@ -1999,6 +2014,7 @@ impl Joined {
         self.until_ready().await;
         self.takes_starts()?;
         let ignore_low_memory = self.ends_to_start_again(id);
+        let _restarting = Restarting(self, id);
         self.supervisor.stop(id).await?;
         self.start_when_free(id, ignore_low_memory).await
     }
@@ -2017,6 +2033,8 @@ impl Joined {
             let ended = Restarted {
                 run,
                 ignore_low_memory,
+                starts_again: true,
+                owed: None,
             };
             locked(&self.restarted).insert(id.to_string(), ended);
         }
@@ -2034,6 +2052,40 @@ impl Joined {
         if self.state_of(id).borrow().run.is_some() {
             locked(&self.restored).remove(id);
         }
+    }
+
+    /// The restart of a server is over. If it was not started since, it is owed the
+    /// backup at its stop.
+    fn stays_off(&self, id: &str) {
+        let last = self.state_of(id).borrow().last_run;
+        let owed = {
+            let mut restarted = locked(&self.restarted);
+            let ended = restarted.get_mut(id).filter(|one| Some(one.run) == last);
+            let Some(ended) = ended else {
+                return;
+            };
+            // If it has not ended yet, whoever sees to its end does the rest.
+            ended.starts_again = false;
+            ended.owed.take()
+        };
+        if let (Some(clean), Some(joined)) = (owed, self.me.upgrade()) {
+            let (in_hand, id) = (InHand::of(self), id.to_string());
+            self.runtime.spawn(async move {
+                joined.back_up_for_stop(&id, clean).await;
+                drop(in_hand);
+            });
+        }
+    }
+
+    /// The servers that are off between the stop and the start of a restart, and
+    /// are owed a backup if that does not come.
+    fn between_runs(&self) -> Vec<String> {
+        let restarted = locked(&self.restarted);
+        let owed = restarted.iter().filter(|(_, one)| one.owed.is_some());
+        let owed: Vec<(String, u64)> = owed.map(|(id, one)| (id.clone(), one.run)).collect();
+        drop(restarted);
+        let is_last = |(id, run): &(String, u64)| self.state_of(id).borrow().last_run == Some(*run);
+        owed.into_iter().filter(is_last).map(|(id, _)| id).collect()
     }
 
     /// Whether too little memory was accepted for the last run of a server, which
@@ -2135,15 +2187,31 @@ impl Joined {
     ///
     /// `clean`: it ended with 0.
     async fn after_stop(&self, id: &str, run: u64, clean: bool) {
-        let starts_again = locked(&self.restarted)
-            .get(id)
-            .is_some_and(|ended| ended.run == run);
         let is_restored = self.backups.jobs().borrow().iter().any(|job| {
             job.server_id == id
                 && job.work == Work::Restore
                 && matches!(job.state, JobState::Active)
         });
-        if starts_again || is_restored || self.backs_up_on_stop(id).await == Some(false) {
+        if is_restored {
+            return;
+        }
+        let starts_again = {
+            let mut restarted = locked(&self.restarted);
+            let ended = restarted.get_mut(id);
+            let ended = ended.filter(|one| one.run == run && one.starts_again);
+            ended.map(|ended| ended.owed = Some(clean)).is_some()
+        };
+        // Once Windows ends the start does not come.
+        if starts_again && !*locked(&self.session) {
+            return;
+        }
+        self.back_up_for_stop(id, clean).await;
+    }
+
+    /// Backs up a server that has stopped, if the user wants that, or notes it if
+    /// Windows ends.
+    async fn back_up_for_stop(&self, id: &str, clean: bool) {
+        if self.backs_up_on_stop(id).await == Some(false) {
             return;
         }
         tracing::info!(server = %id, "a server that stopped is backed up");
@@ -2345,6 +2413,10 @@ impl Hands for Joined {
             return self.supervisor.stop(id).await;
         }
         self.stop_for_good(id).await
+    }
+
+    fn restart_over(&self, id: &str) {
+        self.stays_off(id);
     }
 
     async fn backup(&self, id: &str, cause: Cause) -> Result<Auto> {
@@ -3903,6 +3975,76 @@ mod tests {
         runtime.block_on(stopping).unwrap();
         assert!(automatic(&backend, "a").is_empty());
         assert!(!note.exists());
+    }
+
+    #[test]
+    fn a_restart_that_does_not_come_to_the_start_is_followed_by_the_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let backend = CoreBackend::open(&paths_in(&temp), runtime.handle().clone()).unwrap();
+        add_with_world(&backend, &temp.path().join("a"), "a", true);
+        started(&backend);
+        let states = watch::Sender::new(RunSnapshot::STOPPED);
+        backend.joined.stand_in("a", states.subscribe());
+        backend.joined.follow("a");
+        let note = backend.ctx.paths.state.join(NOTE_FILE);
+        let work = backend.backup_work();
+        let count = || {
+            until("nothing is in hand", || *work.borrow() == 0);
+            automatic(&backend, "a").len()
+        };
+        let ends_for_restart = |run, how| {
+            let joined = &backend.joined;
+            joined.ended_to_start_again("a", Some(run), false);
+            ends(&backend, &states, run, 0, how);
+        };
+
+        // By a schedule, which gives up after the stop.
+        ends_for_restart(1, (true, false));
+        assert_eq!(count(), 0);
+        backend.joined.restart_over("a");
+        assert_eq!(count(), 1);
+        backend.joined.restart_over("a");
+        assert_eq!(count(), 1, "once");
+        assert!(!note.exists());
+
+        // One that was started again is owed nothing for the run before.
+        ends_for_restart(2, (true, false));
+        let since = SystemTime::now();
+        states.send_replace(snapshot(RunState::Running { since }, 3));
+        backend.joined.restart_over("a");
+        assert_eq!(count(), 1);
+
+        // Given up while the server still stops.
+        let (overdue, joined) = (false, &backend.joined);
+        joined.ended_to_start_again("a", Some(3), false);
+        states.send_replace(snapshot(RunState::Stopping { since, overdue }, 3));
+        joined.restart_over("a");
+        states.send_replace(snapshot(RunState::Stopped, 3));
+        until("its backup is made", || automatic(&backend, "a").len() == 2);
+
+        // Ended by force: the world may be half written.
+        ends_for_restart(4, (true, true));
+        backend.joined.restart_over("a");
+        assert_eq!(count(), 2);
+
+        // By the user: there is nothing to start it with.
+        states.send_replace(snapshot(RunState::Running { since }, 5));
+        let restarting = runtime.spawn(backend.restart("a"));
+        gpui_kit::block_on(async {
+            // It finds the server still on, and that is the end of it.
+            let started = restarting.await.unwrap();
+            assert!(started.is_err(), "{started:?}");
+        });
+        states.send_replace(snapshot(RunState::Stopped, 5));
+        until("its backup is made", || automatic(&backend, "a").len() == 3);
+
+        // Windows ends between the stop and the start.
+        ends_for_restart(6, (true, false));
+        assert_eq!(count(), 3);
+        gpui_kit::block_on(backend.stop_all(Duration::from_secs(5)));
+        assert_eq!(read_note(&note), ["a"]);
+        assert_eq!(count(), 3, "there is no time for it");
     }
 
     #[test]

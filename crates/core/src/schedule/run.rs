@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::{Clock, LATE, Schedules, Told};
+use super::{Clock, Hands, LATE, Schedules, Told};
 use crate::Error;
 use crate::backup::{Auto, Cause};
 use crate::plans::{AUTO_BACKUP, LastRun, Power, RunResult, Schedule, Step, When};
@@ -218,6 +218,15 @@ impl Run {
     }
 }
 
+/// Says that a restart is over, also if the run is ended in the middle of it.
+struct Restarting<'a>(&'a dyn Hands, &'a str);
+
+impl Drop for Restarting<'_> {
+    fn drop(&mut self) {
+        self.0.restart_over(self.1);
+    }
+}
+
 /// Takes a run off the list of those that go on, also if it panics: it would
 /// never be started again.
 struct Listed<'a>(&'a Schedules, u64);
@@ -419,6 +428,8 @@ impl Schedules {
                     return self.started_by_others(run, index, state).await;
                 };
                 let lease = self.lease(starts, id);
+                // Until the end of this step, however it comes.
+                let mut _restarting = None;
                 // Much can have been changed while it waited.
                 let now = self.look(run, index, state, seen).await?;
                 let _lease = match action {
@@ -426,6 +437,7 @@ impl Schedules {
                         return Err(ended_by(index, &Error::RunsElsewhere(id.clone())));
                     }
                     Power::Restart if !now.state.is_off() => {
+                        _restarting = Some(Restarting(&*self.hands, id));
                         self.turn_off(run, index, true).await?;
                         if !lease.is_over() {
                             lease
