@@ -2761,6 +2761,10 @@ mod tests {
             editor.set_len(0).unwrap();
             editor.seek(SeekFrom::Start(0)).unwrap();
             editor.write_all(b"mine").unwrap();
+            // It lets go only later. Between the look at the file and its
+            // replacing a save can still slip through, in a few microseconds
+            // that a busy PC stretches: that is not what is tried here.
+            std::thread::sleep(Duration::from_millis(200));
         });
         let failed = begun.run(units, files, &free, &|_| {});
         saving.join().unwrap();

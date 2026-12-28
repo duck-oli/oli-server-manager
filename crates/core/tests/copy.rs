@@ -394,6 +394,19 @@ fn saves(dir: &Path) -> Vec<String> {
     text.lines().map(String::from).collect()
 }
 
+/// The same once it holds `lines` lines: a fake server writes down what it
+/// was told a moment after the copy that told it has ended.
+async fn saves_of(dir: &Path, lines: usize) -> Vec<String> {
+    let start = Instant::now();
+    loop {
+        let told = saves(dir);
+        if told.len() >= lines || start.elapsed() > PATIENCE {
+            return told;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A file that no other program can open until this is dropped.
 fn lock(file: &Path) -> fs::File {
     OpenOptions::new()
@@ -822,7 +835,8 @@ async fn a_running_server_pauses_and_saves_again_however_it_ends() {
 
     // To its end.
     let (made, job) = world.copy("a", ALL).await;
-    assert_eq!(saves(&dir), ["save-off", "save-all flush", "save-on"]);
+    let told = saves_of(&dir, 3).await;
+    assert_eq!(told, ["save-off", "save-all flush", "save-on"]);
     let half = |name: &str| fs::read_to_string(made.dir.join("world").join(name)).unwrap();
     assert_eq!(half("level.dat"), half("region.mca"), "it saved meanwhile");
     assert_eq!(warnings(&job), []);
@@ -834,8 +848,9 @@ async fn a_running_server_pauses_and_saves_again_however_it_ends() {
     let error = world.fail(world.request("a", ALL)).await;
     assert!(matches!(*error, Error::InUse { .. }), "{error:?}");
     drop(held);
-    assert_eq!(saves(&dir).len(), 6);
-    assert_eq!(saves(&dir)[3..], ["save-off", "save-all flush", "save-on"]);
+    let told = saves_of(&dir, 6).await;
+    assert_eq!(told.len(), 6, "{told:?}");
+    assert_eq!(told[3..], ["save-off", "save-all flush", "save-on"]);
     world.assert_no_mark();
 
     // Cancelled.
@@ -847,7 +862,8 @@ async fn a_running_server_pauses_and_saves_again_however_it_ends() {
     gate.open();
     let job = world.ended(job).await;
     assert!(matches!(job.state, JobState::Cancelled), "{:?}", job.state);
-    assert_eq!(saves(&dir)[6..], ["save-off", "save-all flush", "save-on"]);
+    let told = saves_of(&dir, 9).await;
+    assert_eq!(told[6..], ["save-off", "save-all flush", "save-on"]);
     world.assert_no_mark();
 
     world.assert_nothing_left(&["a", &made.config.id]);
@@ -873,7 +889,8 @@ async fn a_locked_plugin_file_is_counted_and_a_locked_region_fails() {
     let error = world.fail(world.request("a", ALL)).await;
     drop(held);
     assert!(matches!(*error, Error::InUse { .. }), "{error:?}");
-    assert_eq!(saves(&dir).last().map(String::as_str), Some("save-on"));
+    let told = saves_of(&dir, 6).await;
+    assert_eq!(told.last().map(String::as_str), Some("save-on"));
     world.assert_nothing_left(&["a", &made.config.id]);
 
     // What is not asked for is not in the way.
@@ -1176,7 +1193,8 @@ async fn a_copy_without_its_whole_core_fails() {
         matches!(&*error, Error::InUse { name } if name == "a.jar"),
         "{error:?}"
     );
-    assert_eq!(saves(&dir).last().map(String::as_str), Some("save-on"));
+    let told = saves_of(&dir, 3).await;
+    assert_eq!(told.last().map(String::as_str), Some("save-on"));
     world.assert_nothing_left(&["a", "b", "c"]);
 }
 

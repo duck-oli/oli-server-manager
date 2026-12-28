@@ -818,8 +818,6 @@ impl Listening {
     }
 }
 
-/// A port for the game of a copy that no listed server listens at, for whatever
-/// it does: the store looks only at the ports of the games. Held until dropped.
 /// Lists the copy in `stage` by `name`. Its plans are written down under the
 /// id it will have, both in `planned`. `between` is called once the folder
 /// has its name and before it is listed.
@@ -849,6 +847,8 @@ async fn list(
     Err(error)
 }
 
+/// A port for the game of a copy that no listed server listens at, for whatever
+/// it does: the store looks only at the ports of the games. Held until dropped.
 fn free_game_port<'a>(store: &'a Store, taken: &HashSet<u16>) -> PortGuard<'a> {
     let mut passed = Vec::new();
     loop {

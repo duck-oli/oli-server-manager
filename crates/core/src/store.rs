@@ -656,7 +656,7 @@ impl Store {
     /// is done.
     pub(crate) fn unless_has<T>(&self, id: &str, work: impl FnOnce() -> T) -> Option<T> {
         let state = self.lock();
-        (!state.entries.iter().any(|entry| entry.id == id)).then(work)
+        (!state.entries.iter().any(|entry| same_id(&entry.id, id))).then(work)
     }
 
     /// Whether a server could be listed at `dir`, a resolved path that need not
