@@ -35,6 +35,9 @@ pub enum Moment {
     Moved,
     /// All is in its place, which the record does not say yet.
     Unmarked,
+    /// It is written down what came of an exchange for another core, which the
+    /// record does not say yet.
+    Concluded,
     /// The record says that the folder is whole. What was put aside is still there.
     Marked,
     /// A part of what was put aside or left of the unpacking is gone, and the rest

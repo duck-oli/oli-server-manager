@@ -25,7 +25,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::backup::moment::{Moment, reached};
 use crate::backup::restore::{
-    held_in, recover_one, refuse_running, stopped, swap_in, told, unchanged,
+    Asked, OfCore, held_in, mark_of, recover_one, refuse_running, restore, stopped, swap_in, told,
+    unchanged,
 };
 use crate::backup::service::{Job, blocking, whole_bytes};
 use crate::backup::world::{path_of, resolved};
@@ -33,8 +34,8 @@ use crate::backup::{Backups, Cause, Stage, Tab, What, Work, is_newer};
 use crate::config::{level_name, load, world_path};
 use crate::cores::{CoreFile, CoreKey, CoreList};
 use crate::exchange::{
-    Purpose, Rewritten, SwapStep, Unit, in_place, is_open, is_unfinished, read_whole, spot,
-    unwritten,
+    Outcome, Purpose, Rewritten, SwapStep, Unit, concluded, forget_outcome, in_place, is_open,
+    is_unfinished, read_whole, spot, unwritten,
 };
 use crate::files::handles::{failed, is_link};
 use crate::files::runs_elsewhere;
@@ -61,6 +62,8 @@ const CHUNK: usize = 256 * 1024;
 /// What of a `server.json` says which core the server has. The rest of it is
 /// what the user chose, and stays.
 const OF_THE_CORE: [&str; 6] = ["kind", "loader", "game", "build", "java_major", "launch"];
+/// What Forge and NeoForge give to Java, which is the user's to change.
+const JVM_ARGS: &str = "user_jvm_args.txt";
 
 /// The core that a server is to get.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,19 +108,23 @@ pub struct Undo {
     /// The whole backup that was made before the change.
     pub backup: String,
     pub at: SystemTime,
-    /// Whether the folder of the backups can be looked into now. If not, as
-    /// on a drive that is away, nobody knows whether the backup is there.
+    /// Whether that backup can be read now. If not, as on a drive that is
+    /// away or while another program has it open, nobody knows whether it is
+    /// there.
     pub reachable: bool,
 }
 
 /// What is written down of a change that came about.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct UndoNote {
     schema: u32,
     kind: ServerKind,
     loader: Option<ArclightLoader>,
     game: String,
     backup: String,
+    /// Which backup that is by what it holds, see `mark_of`: another one
+    /// under its name is not put back for it.
+    mark: String,
     /// In milliseconds since 1970.
     at: u64,
     /// What the app had noted as the files of the core then, which is what
@@ -125,6 +132,40 @@ struct UndoNote {
     core: Option<CoreList>,
     /// The core that came, with the files the app put there for it.
     comes: CoreList,
+    /// In the note of what is not at its end yet: what is being done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    doing: Option<Doing>,
+}
+
+/// What is being exchanged in the folder of a server for its core. With what
+/// the exchange says came of it, see [`concluded`], this tells what the notes
+/// of the server have to say, whenever the app ended.
+#[derive(Clone, Serialize, Deserialize)]
+struct Doing {
+    /// The change is taken back, by its backup. Otherwise it is made.
+    undo: bool,
+    /// Which exchange it is, see `Begun::mark`.
+    exchange: String,
+}
+
+/// How a server was when a change of its core was asked for: what is done
+/// when its turn comes is done to that, or not at all.
+#[derive(PartialEq, Eq)]
+struct Seen {
+    core: CoreKey,
+    /// The backup and the time of the change that could be taken back.
+    undo: Option<(String, u64)>,
+}
+
+impl Seen {
+    fn of(state: &Path, server: &Server) -> Seen {
+        let id = &server.config.id;
+        let undo = undo_file(state, id).and_then(|file| read_undo(&file));
+        Seen {
+            core: core_of(&server.config),
+            undo: undo.map(|note| (note.backup, note.at)),
+        }
+    }
 }
 
 /// The core that is ready, in a folder beside the servers.
@@ -166,6 +207,10 @@ impl Backups {
     /// that it is not: the server is not started then until `recover`, or
     /// asking for this again, has made it so. Once the first file is moved it
     /// goes to its end or back, whoever stops it.
+    ///
+    /// It is done to the server as it is when this is asked for. If its core
+    /// is another one when its turn comes, or another change of it can be
+    /// taken back by then, nothing is done and it is [`Error::Changing`].
     pub async fn change_core(self: &Arc<Self>, id: &str, wish: CoreWish) -> Result<()> {
         let (this, server, wanted) = (self.clone(), id.to_string(), wish.clone());
         // Before anything is asked of the publisher.
@@ -180,22 +225,23 @@ impl Backups {
             java: looked.java,
         };
         let server = id.to_string();
+        let seen = looked.seen;
         self.run_after(
             id,
             Work::Core,
             |cancel| fetched(tools, [looked.beside, Some(looked.servers)], want, cancel),
-            move |this, job, had| changed(this, job, &server, had),
+            move |this, job, had| changed(this, job, &server, had, &seen),
         )
         .await
     }
 
     /// The core that the server had before its last change, if that can be
     /// taken back: until it is, or the backup that was made then is gone.
-    /// Reads the disk.
+    /// Reads the disk, and changes nothing that a job of the server is at.
     pub fn undo_of_core(&self, id: &str) -> Option<Undo> {
         let state = &self.ctx.paths.state;
-        self.settle_change(id);
-        let note = read_undo(&undo_file(state, id)?)?;
+        let file = undo_file(state, id)?;
+        let note = read_undo(&file)?;
         let at = UNIX_EPOCH + Duration::from_millis(note.at);
         let undo = |reachable| Undo {
             kind: note.kind,
@@ -205,85 +251,49 @@ impl Backups {
             at,
             reachable,
         };
-        // Only a folder that can be looked into says that the backup is gone.
+        // Only a backup folder that can be looked into says that it is gone.
         let Ok(plans) = self.ctx.plans.get(id) else {
             return Some(undo(false));
         };
-        let listed = plans.backup.dir.map(|dir| {
+        let read = plans.backup.dir.map(|dir| {
             let home = self.open(id, &dir)?;
-            home.full_listing()
+            Ok(mark_of(&*home.full_contents(&note.backup)?))
         });
-        match listed {
-            Some(Err(_)) => Some(undo(false)),
-            Some(Ok(listing)) if listing.backups.iter().any(|one| one.id == note.backup) => {
-                Some(undo(true))
-            }
-            Some(Ok(_)) | None => {
-                forget_undo(state, id);
-                None
-            }
+        match read {
+            Some(Ok(mark)) if mark == note.mark => return Some(undo(true)),
+            // Another one under its name, none of this server, or none at all.
+            Some(Ok(_) | Err(Error::UnknownBackup(_))) | None => {}
+            // It cannot be read just now, which says nothing of whether it
+            // is there.
+            Some(Err(_)) => return Some(undo(false)),
         }
+        // Not under the hands of a job, which may write another just now: it
+        // sees to the note itself.
+        let Some(_turn) = self.turn_now(id) else {
+            return Some(undo(false));
+        };
+        let is_it = |now: UndoNote| (now.backup, now.at) == (note.backup.clone(), note.at);
+        if read_undo(&file).is_some_and(is_it) {
+            forget_undo(state, id);
+        }
+        None
     }
 
     /// Changes the core back to what it was before its last change: the backup
     /// that was made then is put back, all of it, as [`Self::restore`] does.
     /// What the server is now is backed up first, and what the user chose for
     /// it since stays.
-    pub async fn undo_core(self: &Arc<Self>, id: &str) -> Result<()> {
-        let (this, server) = (self.clone(), id.to_string());
-        let read = blocking(move || {
-            this.settle_change(&server);
-            let file = undo_file(&this.ctx.paths.state, &server);
-            Ok(file.and_then(|file| read_undo(&file)))
-        });
-        let note = read.await?;
-        let note = note.ok_or_else(|| Error::UnknownBackup(String::new()))?;
-        self.restore(id, Tab::Manual, &note.backup, What::Whole, true)
-            .await?;
-        let (this, server) = (self.clone(), id.to_string());
-        blocking(move || {
-            let state = &this.ctx.paths.state;
-            // The files of the core are those from before again.
-            let noted = match &note.core {
-                Some(list) => note_core(state, &server, list),
-                None => {
-                    forget_core(state, &server);
-                    Ok(())
-                }
-            };
-            if noted.is_err() {
-                tracing::warn!(server = %server, "cannot note the core that is back");
-            }
-            forget_undo(state, &server);
-            Ok(())
+    ///
+    /// `undo` is what [`Self::undo_of_core`] told and the user agreed to. If
+    /// that is not what can be taken back when its turn comes, as after
+    /// another change, nothing is done and it is [`Error::Changing`]. The
+    /// backup has to be the very one that was made then.
+    pub async fn undo_core(self: &Arc<Self>, id: &str, undo: &Undo) -> Result<()> {
+        let (server, agreed) = (id.to_string(), undo.clone());
+        self.run(id, Work::Restore, move |this, job| {
+            undone(this, job, &server, &agreed)
         })
         .await
-    }
-
-    /// Sees to what a change left that the app did not live to the end of:
-    /// it is written down before the first file is moved how it is taken
-    /// back, and that counts once the server has the core that was to come.
-    /// If it has not, the change was taken back, and nothing is left to undo.
-    fn settle_change(&self, id: &str) {
-        let state = &self.ctx.paths.state;
-        let Some(file) = pending_file(state, id) else {
-            return;
-        };
-        // While it goes on, or is not taken back yet, nothing tells which.
-        let in_between = || is_open(state, id) || self.busy(id);
-        let Some(note) = read_undo(&file).filter(|_| !in_between()) else {
-            return;
-        };
-        let has_come = self.ctx.store.with_server(id, |server| {
-            let unfinished = is_unfinished(state, id, &server.dir);
-            Ok((!unfinished).then(|| core_of(&server.config) == note.comes.key))
-        });
-        match has_come {
-            Ok(Some(true)) => settled(state, id, &note),
-            Ok(Some(false)) => forget_pending(state, id),
-            // Nobody knows now.
-            Ok(None) | Err(_) => {}
-        }
     }
 
     /// What is in the way of changing the core of a server, and else what is
@@ -294,7 +304,7 @@ impl Backups {
             return Err(Error::Changing(id.to_string()));
         }
         self.ctx.store.with_server(id, |server| {
-            self.moves_for(server, wish.kind)?;
+            self.moves_for(server, wish.kind, false)?;
             let mut concerns = Vec::new();
             if content_stops(server, wish) {
                 concerns.push(Concern::ContentStops);
@@ -306,6 +316,7 @@ impl Backups {
                 java: server.config.java.clone(),
                 beside: server.dir.parent().map(Path::to_path_buf),
                 servers: self.ctx.store.settings().servers_dir,
+                seen: Seen::of(&self.ctx.paths.state, server),
             };
             Ok((concerns, looked))
         })
@@ -315,15 +326,21 @@ impl Backups {
     /// Fails if the core cannot be changed: the server runs where the app
     /// cannot stop it, its folder is not whole, or its world cannot be taken
     /// along.
-    fn moves_for(&self, server: &Server, to: ServerKind) -> Result<Vec<Move>> {
+    ///
+    /// Until it `is_stopped` for this, a server that this app runs is one
+    /// that can be: the game has the lock of its world then, as it has for
+    /// whoever else runs it.
+    fn moves_for(&self, server: &Server, to: ServerKind, is_stopped: bool) -> Result<Vec<Move>> {
         let id = &server.config.id;
-        if runs_elsewhere(&server.dir) {
-            return Err(Error::RunsElsewhere(id.clone()));
-        }
-        // Nothing can be typed to one that an earlier run of the app left.
         let now = self.supervisor.state(id).borrow().state.clone();
-        if matches!(now, RunState::Left { .. } | RunState::Unknown) {
+        // Nothing can be typed to one that an earlier run of the app left.
+        let is_left = matches!(now, RunState::Left { .. } | RunState::Unknown)
+            || (now.is_off() && self.supervisor.in_use(server));
+        if is_left {
             return Err(Error::AlreadyRunning(id.clone()));
+        }
+        if (is_stopped || now.is_off()) && runs_elsewhere(&server.dir) {
+            return Err(Error::RunsElsewhere(id.clone()));
         }
         if is_unfinished(&self.ctx.paths.state, id, &server.dir) {
             return Err(Error::RestoreUnfinished(id.clone()));
@@ -383,6 +400,7 @@ struct Looked {
     beside: Option<PathBuf>,
     /// Where it is made ready if it cannot be there: with the new servers.
     servers: PathBuf,
+    seen: Seen,
 }
 
 /// Whether two folders are on the same drive, as far as their paths tell.
@@ -493,13 +511,18 @@ async fn fetched(
 
 /// The rest of a change, with the core that is ready: the caller has the turn
 /// of the server and that of copying.
-fn changed(this: &Backups, job: &Job, id: &str, had: Had) -> Result<()> {
+fn changed(this: &Backups, job: &Job, id: &str, had: Had, seen: &Seen) -> Result<()> {
     let Had { folder, ready } = had;
     let state = &this.ctx.paths.state;
     // All that can be known to be in the way, before the server is stopped
     // for it.
     this.ctx.store.with_server(id, |server| {
-        this.moves_for(server, ready.list.key.kind)?;
+        // What was asked for was asked of another server than it is by now.
+        if Seen::of(state, server) != *seen {
+            return Err(Error::Changing(id.to_string()));
+        }
+        this.moves_for(server, ready.list.key.kind, false)?;
+        refuse_folders(&resolved(&server.dir)?, &ready.list)?;
         can_start(server, &ready.launch)?;
         this.check_rooms(server, &ready)
     })?;
@@ -513,19 +536,138 @@ fn changed(this: &Backups, job: &Job, id: &str, had: Had) -> Result<()> {
         Error::RestoreUnfinished(id.to_string())
     })?;
     let noted = noted_core(state, id);
-    let note = this.ctx.store.with_server(id, |server| {
+    let done = this.ctx.store.with_server(id, |server| {
         exchanged(this, job, server, &ready, folder.dir(), noted)
-    })?;
+    });
     // The folder in which the core was made ready has served.
     drop(folder);
+    // Whatever came of it: the notes say so before the turn is given up.
+    settle(this, id);
+    done?;
     tracing::info!(
         server = %id,
         kind = ?ready.list.key.kind,
         game = %ready.list.key.game,
         "the core is changed"
     );
-    settled(state, id, &note);
     Ok(())
+}
+
+/// The rest of taking a change back: the caller has the turn of the server and
+/// that of copying.
+fn undone(this: &Backups, job: &Job, id: &str, agreed: &Undo) -> Result<()> {
+    let state = &this.ctx.paths.state;
+    let stale = || Error::Changing(id.to_string());
+    let note = undo_file(state, id).and_then(|file| read_undo(&file));
+    // What can be taken back by now is not what the user agreed to.
+    let note = note
+        .filter(|note| is_agreed(note, agreed))
+        .ok_or_else(stale)?;
+    // Written down right before the first file is moved, with the exchange
+    // that it is: a server that has its old core again has no way back to
+    // take any more, whenever the program ends.
+    let begun = |exchange: &str| {
+        let doing = Some(Doing {
+            undo: true,
+            exchange: exchange.to_string(),
+        });
+        write_pending(
+            state,
+            id,
+            &UndoNote {
+                doing,
+                ..note.clone()
+            },
+        )
+    };
+    let asked = Asked {
+        tab: Tab::Manual,
+        backup: &note.backup,
+        what: What::Whole,
+        of_core: Some(OfCore {
+            mark: &note.mark,
+            begun: &begun,
+        }),
+    };
+    let done = restore(this, job, id, asked, true);
+    settle(this, id);
+    done
+}
+
+/// Whether `note` is of the change that the user was told can be taken back.
+fn is_agreed(note: &UndoNote, agreed: &Undo) -> bool {
+    let told = (
+        agreed.kind,
+        agreed.loader,
+        agreed.game.as_str(),
+        agreed.backup.as_str(),
+        millis(agreed.at),
+    );
+    (
+        note.kind,
+        note.loader,
+        note.game.as_str(),
+        note.backup.as_str(),
+        note.at,
+    ) == told
+}
+
+/// Brings what is noted of the core of a server up to what came of the last
+/// change of it, or of taking one back: which files the app put there, and
+/// whether a change can be taken back. That is written down with the
+/// exchange, see [`concluded`], so it can be done whenever the program ended,
+/// and as often as it is asked.
+///
+/// Only for whoever has the turn of the server: between the first note of a
+/// job and its exchange this would take the note for one that never began.
+pub(crate) fn settle(this: &Backups, id: &str) {
+    let state = &this.ctx.paths.state;
+    let Some(note) = pending_file(state, id).and_then(|file| read_undo(&file)) else {
+        return;
+    };
+    // While the folder is between the two, nothing tells which it will be.
+    if is_open(state, id) {
+        return;
+    }
+    let exchange = note.doing.as_ref().map(|doing| doing.exchange.as_str());
+    let said = concluded(state, id).filter(|(mark, _)| Some(mark.as_str()) == exchange);
+    // One that says nothing never got to its first file.
+    let came = matches!(said, Some((_, Outcome::Came)));
+    let takes_back = note.doing.as_ref().is_some_and(|doing| doing.undo);
+    match (came, takes_back) {
+        (false, _) => forget_pending(state, id),
+        (true, false) => settled(state, id, &note),
+        (true, true) => {
+            // The files of the core are those from before again.
+            let noted = match &note.core {
+                Some(list) => note_core(state, id, list),
+                None => {
+                    forget_core(state, id);
+                    Ok(())
+                }
+            };
+            if noted.is_err() {
+                tracing::warn!(server = %id, "cannot note the core that is back");
+            }
+            forget_undo(state, id);
+        }
+    }
+    // Last, and only once the notes say it: until then all of this is done
+    // again.
+    let is_noted = pending_file(state, id).is_some_and(|file| !file.exists());
+    if said.is_some() && is_noted {
+        forget_outcome(state, id);
+    }
+}
+
+/// [`settle`] for every server, when the app starts: none has a job yet. One
+/// that has by now sees to it itself.
+pub(crate) fn settle_all(this: &Backups) {
+    for (id, _) in this.ctx.store.folders() {
+        if let Some(_turn) = this.turn_now(&id) {
+            settle(this, &id);
+        }
+    }
 }
 
 /// The change of a core has come about: what the app put into the server is
@@ -554,7 +696,7 @@ fn core_of(config: &ServerConfig) -> CoreKey {
 }
 
 /// Backs the server up and exchanges its core for the one in `from`. The
-/// server is off and kept so.
+/// server is off and kept so. What is noted of it is left for [`settle`].
 fn exchanged(
     this: &Backups,
     job: &Job,
@@ -562,48 +704,59 @@ fn exchanged(
     ready: &Ready,
     from: &Path,
     noted: Option<CoreList>,
-) -> Result<UndoNote> {
+) -> Result<()> {
     refuse_running(this, server)?;
     let id = &server.config.id;
     let root = resolved(&server.dir)?;
     // Once more, now that nothing writes to its world.
-    let moves = this.moves_for(server, ready.list.key.kind)?;
+    let moves = this.moves_for(server, ready.list.key.kind, true)?;
     can_start(server, &ready.launch)?;
     let home = this.home(id)?;
     let made = this.whole_now(job, id, Cause::BeforeCoreChange, "")?;
-    let held = held_in(&*home.full_contents(&made.info.id)?);
+    let (held, mark) = {
+        let contents = home.full_contents(&made.info.id)?;
+        (held_in(&*contents), mark_of(&*contents))
+    };
     job.check()?;
     let state = &this.ctx.paths.state;
+
+    let begun = swap_in(this, id, &root).new_folder(Purpose::Core)?;
     let note = UndoNote {
         schema: SCHEMA,
         kind: server.config.kind,
         loader: server.config.loader,
         game: server.config.game.clone(),
         backup: made.info.id,
+        mark,
         at: millis(made.info.at),
         core: noted,
         comes: ready.list.clone(),
+        doing: Some(Doing {
+            undo: false,
+            exchange: begun.mark().to_string(),
+        }),
     };
-
-    let begun = swap_in(this, id, &root).new_folder(Purpose::Core)?;
     let prepared = || {
         job.stage(Stage::Copying);
         copy_core(from, begun.folder(), &ready.list.files, job)?;
-        let units = planned(&root, server, &ready.list, note.core.as_ref(), &moves)?;
+        let plan = planned(&root, server, &ready.list, note.core.as_ref(), &moves)?;
         // What goes is deleted in the end: all of it has to be in that backup
         // as it is.
-        for unit in units.iter().filter(|unit| unit.was_there) {
+        for unit in plan.units.iter().filter(|unit| unit.was_there) {
             unchanged(&root, &root, &unit.at, &held)?;
         }
         let file = rewritten(server, &root, ready)?;
+        // Since it was stopped another program may have started it, which
+        // nothing here prevents.
+        refuse_running(this, server)?;
         // Before the first file is moved: a server that has the new core has
         // its way back, whenever the program ends.
         write_pending(state, id, &note)?;
         reached(Moment::Unrecorded);
         job.check()?;
-        Ok((units, vec![file]))
+        Ok((plan.units, plan.stays, vec![file]))
     };
-    let (units, files) = match prepared() {
+    let (units, stays, files) = match prepared() {
         Ok(prepared) => prepared,
         Err(error) => {
             // Nothing of the server was touched.
@@ -619,15 +772,33 @@ fn exchanged(
         SwapStep::Tidying => job.stage(Stage::Tidying),
         step => told(this, step),
     };
-    match begun.run(units, files, &may_go, &on_step) {
-        Ok(()) => Ok(note),
-        // What becomes of it is known once the folder is whole again.
-        Err(error @ Error::RestoreUnfinished(_)) => Err(error),
-        Err(error) => {
-            forget_pending(state, id);
-            Err(error)
+    // Nor is it done before all that came is what its publisher made, where
+    // it lies now: until here something could still write to it.
+    let came = || is_whole(&root, &ready.list, &stays);
+    begun.checking(came).run(units, files, &may_go, &on_step)
+}
+
+/// Fails unless every file of the core `list` is in the server folder `root`
+/// as the list has it, but those that `stay` as the user has them.
+fn is_whole(root: &Path, list: &CoreList, stay: &HashSet<String>) -> Result<()> {
+    for file in &list.files {
+        if stay.contains(&file.path.to_lowercase()) {
+            continue;
+        }
+        let place = path_of(root, &file.path);
+        let unread = |error| failed(&place, error);
+        let found = std::fs::symlink_metadata(&place).map_err(unread)?;
+        let read = match found.is_file() && !is_link(&found) {
+            true => hashed(&mut File::open(&place).map_err(unread)?, unread, |_| Ok(()))?,
+            false => (0, [0; 32]),
+        };
+        if read != (file.size, file.sha256) {
+            return Err(Error::HashMismatch {
+                file: file.path.clone(),
+            });
         }
     }
+    Ok(())
 }
 
 /// Fails unless Java's launcher can open what the new core is started from in
@@ -733,26 +904,60 @@ fn make_folders(to: &Path, at: &str, made: &mut HashSet<String>) -> Result<()> {
     Ok(())
 }
 
+/// What is exchanged in the folder of a server for another core.
+struct Plan {
+    units: Vec<Unit>,
+    /// The files of the new core that do not come, by their places in small
+    /// letters: what the user has there stays.
+    stays: HashSet<String>,
+}
+
+/// What is at the place `at` of the server folder `root`, a link itself.
+fn found_at(root: &Path, at: &str) -> Result<std::fs::Metadata> {
+    let place = path_of(root, at);
+    std::fs::symlink_metadata(&place).map_err(|error| failed(&place, error))
+}
+
+/// Fails if a folder is where a file of the core `list` comes in the server
+/// folder `root`: it would go aside with all in it, which may be a world.
+/// Only a folder that is missing comes as one, with all in it.
+fn refuse_folders(root: &Path, list: &CoreList) -> Result<()> {
+    for file in &list.files {
+        let found = spot(root, &file.path)?;
+        if found.is_there && found_at(root, &found.at)?.is_dir() {
+            return Err(Error::CoreChangeRefused(Why::FolderInTheWay(found.at)));
+        }
+    }
+    Ok(())
+}
+
 /// Tells what is exchanged in the folder `root` of the server: the files of
-/// the core that comes, each in its place, with whatever is there; what goes
-/// of the old one; and what of the world is moved.
+/// the core that comes, each in its place, with whatever file is there; what
+/// goes of the old one; and what of the world is moved.
 ///
 /// Of the old core only that goes which the app put there, as far as it is
 /// still what it put there, and what the server was started from. All else
-/// stays: what a core unpacked by itself, and what the user added.
+/// stays: what a core unpacked by itself, and what the user added. So do the
+/// arguments for Java that the user wrote, whatever the new core brings.
 fn planned(
     root: &Path,
     server: &Server,
     list: &CoreList,
     noted: Option<&CoreList>,
     moves: &[Move],
-) -> Result<Vec<Unit>> {
+) -> Result<Plan> {
+    refuse_folders(root, list)?;
     // By its place in small letters, as Windows takes both spellings for one.
     let mut units: BTreeMap<String, Unit> = BTreeMap::new();
+    let mut stays = HashSet::new();
     for file in &list.files {
         // As far as the folders on the way are there. Where one is missing,
         // it comes with all in it, as one.
         let found = spot(root, &file.path)?;
+        if found.is_there && is_users_own(root, &found.at, noted)? {
+            stays.insert(file.path.to_lowercase());
+            continue;
+        }
         let depth = found.at.split('/').count();
         let comes: Vec<&str> = file.path.split('/').take(depth).collect();
         let unit = Unit::new(found.at.clone(), found.is_there, Some(&comes.join("/")));
@@ -796,7 +1001,24 @@ fn planned(
             &spelled(root, &one.to)?,
         ));
     }
-    Ok(units)
+    Ok(Plan { units, stays })
+}
+
+/// Whether the file at `at` in the server folder `root` holds the arguments
+/// for Java as the user wrote them: it is not the one that the app put there
+/// with the core that is `noted`. Where nothing is noted nobody knows, and it
+/// is taken for the user's.
+fn is_users_own(root: &Path, at: &str, noted: Option<&CoreList>) -> Result<bool> {
+    if !at.eq_ignore_ascii_case(JVM_ARGS) {
+        return Ok(false);
+    }
+    let found = found_at(root, at)?;
+    if !found.is_file() || is_link(&found) {
+        return Ok(false);
+    }
+    let mut noted = noted.into_iter().flat_map(|noted| &noted.files);
+    let noted = noted.find(|file| file.path.eq_ignore_ascii_case(at));
+    Ok(!noted.is_some_and(|noted| is_as_noted(&path_of(root, at), noted)))
 }
 
 /// Whether the file at `place` is still what the app put there.

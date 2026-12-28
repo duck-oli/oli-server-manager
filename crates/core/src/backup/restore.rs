@@ -14,6 +14,7 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 use super::auto::from_ticks;
 use super::live::POLL;
@@ -86,14 +87,16 @@ pub fn is_newer(backup_game: &str, now_game: &str, catalog: &Catalog) -> bool {
 
 /// Puts a backup back, see [`Backups::restore`]. The caller has the turn of the
 /// server and that of copying.
-pub(super) fn restore(
+pub(crate) fn restore(
     this: &Backups,
     job: &Job,
     id: &str,
     asked: Asked,
     may_stop: bool,
 ) -> Result<()> {
-    let Asked { tab, backup, what } = asked;
+    let Asked {
+        tab, backup, what, ..
+    } = asked;
     if (tab, what) == (Tab::Auto, What::Whole) {
         return Err(Error::BadValue {
             key: "what".to_string(),
@@ -113,7 +116,7 @@ pub(super) fn restore(
     let home = this.home(id)?;
     match tab {
         Tab::Auto => home.auto_contents(backup).map(drop)?,
-        Tab::Manual => home.full_contents(backup).map(drop)?,
+        Tab::Manual => asked.is_the_one(&*home.full_contents(backup)?)?,
     }
     let _kept = stopped(this, job, id, may_stop)?;
     job.stage(Stage::Waiting);
@@ -127,9 +130,12 @@ pub(super) fn restore(
         refuse_running(this, server)?;
         let root = resolved(&server.dir)?;
         let swap = swap_in(this, id, &root);
-        let begun = swap.new_folder(Purpose::Restore)?;
+        let begun = swap.new_folder(asked.purpose())?;
         let prepared = prepared(this, job, &home, server, &root, begun.folder(), &asked);
         let prepared = prepared.and_then(|prepared| {
+            if let Some(of_core) = &asked.of_core {
+                (of_core.begun)(begun.mark())?;
+            }
             reached(Moment::Unrecorded);
             job.check()?;
             Ok(prepared)
@@ -219,6 +225,9 @@ pub(super) fn recover(this: &Backups) -> Vec<(String, TakenBack, Result<()>)> {
             }
         }
     }
+    // What is noted of the cores says what came of it, also where nothing
+    // was left to take back.
+    crate::core_change::settle_all(this);
     told
 }
 
@@ -283,6 +292,8 @@ pub(crate) fn stopped<'a>(
             break;
         }
         job.stage(Stage::Stopping);
+        // Before it is told: whoever sees the run end knows what ended it.
+        this.stops(id);
         let stop = job.cancel.run_until_cancelled(this.supervisor.stop(id));
         let stop = tokio::runtime::Handle::current().block_on(stop);
         stop.ok_or(Error::Cancelled)??;
@@ -292,10 +303,70 @@ pub(crate) fn stopped<'a>(
 }
 
 /// Which backup is asked for, and how much of it.
-pub(super) struct Asked<'a> {
-    pub(super) tab: Tab,
-    pub(super) backup: &'a str,
-    pub(super) what: What,
+pub(crate) struct Asked<'a> {
+    pub(crate) tab: Tab,
+    pub(crate) backup: &'a str,
+    pub(crate) what: What,
+    /// It is put back to take a change of the core back.
+    pub(crate) of_core: Option<OfCore<'a>>,
+}
+
+/// What putting a backup back does when it takes back a change of the core.
+pub(crate) struct OfCore<'a> {
+    /// Which backup it has to be, see [`mark_of`]: another one under its name
+    /// is [`Error::UnknownBackup`], and nothing is put back.
+    pub(crate) mark: &'a str,
+    /// Told which exchange it is right before that begins, when nothing of
+    /// the server is moved yet. If it fails nothing is.
+    pub(crate) begun: &'a dyn Fn(&str) -> Result<()>,
+}
+
+impl Asked<'_> {
+    /// What the exchange is for, which whoever finds it broken off is told.
+    fn purpose(&self) -> Purpose {
+        match self.of_core {
+            Some(_) => Purpose::Core,
+            None => Purpose::Restore,
+        }
+    }
+
+    /// Fails unless the backup that was opened is the one that is meant.
+    fn is_the_one(&self, contents: &dyn Contents) -> Result<()> {
+        match &self.of_core {
+            Some(of_core) if mark_of(contents) != of_core.mark => {
+                Err(Error::UnknownBackup(self.backup.to_string()))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Tells one backup from another by what it holds: every file and folder with
+/// its size and the time it was written, and where its worlds are. Two that
+/// say the same of all of that are put back to the same.
+pub(crate) fn mark_of(contents: &dyn Contents) -> String {
+    let mut hash = Sha256::new();
+    let mut add = |text: &str| {
+        hash.update((text.len() as u64).to_le_bytes());
+        hash.update(text.as_bytes());
+    };
+    add(contents.level_name());
+    for world in contents.worlds() {
+        add(world);
+    }
+    for entry in contents.entries() {
+        add(&entry.path);
+        let said = match entry.kind {
+            EntryKind::File { size, modified } => {
+                let since = modified.duration_since(SystemTime::UNIX_EPOCH);
+                format!("{size} {}", since.unwrap_or_default().as_nanos())
+            }
+            EntryKind::Dir => String::new(),
+        };
+        add(&said);
+    }
+    let hash = hash.finalize();
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// What of a backup was unpacked.
@@ -422,6 +493,8 @@ fn prepared(
             Tab::Auto => home.auto_contents(asked.backup)?,
             Tab::Manual => home.full_contents(asked.backup)?,
         };
+        // On the one that is unpacked from: it is opened once.
+        asked.is_the_one(&*contents)?;
         unpack(&mut *contents, asked.what, new, job)?
     };
     if let Some(config) = &coming.config {

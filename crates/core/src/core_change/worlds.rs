@@ -54,6 +54,8 @@ pub enum Why {
     NotTried,
     /// Something is at this place already, where something of the world has to go.
     InTheWay(String),
+    /// A folder is at this place, where a file of the new core comes.
+    FolderInTheWay(String),
     /// The list of versions does not tell whether the world is from before 26.1:
     /// it lacks the version, or that is one of 26.1 before its release.
     UnknownVersion,
@@ -129,14 +131,19 @@ pub fn world_moves(
     if matches!(rule, Rule::Stays) {
         return Ok(Verdict::Fine);
     }
-    let world = world_path(level_name).ok_or_else(|| Error::BadName(level_name.to_string()))?;
-    let root = resolved(root)?;
-    let Some(level) = level_file(&root, &world)? else {
-        return Ok(Verdict::Fine);
-    };
+    // Also where no world is yet: what such a server makes of one was not
+    // looked at either.
     if matches!(rule, Rule::NeverTried) {
         return Ok(Verdict::Refused(Why::NotTried));
     }
+    let world = world_path(level_name).ok_or_else(|| Error::BadName(level_name.to_string()))?;
+    let root = resolved(root)?;
+    let Some(level) = level_file(&root, &world)? else {
+        return Ok(match rule {
+            Rule::FromSpigot { open: false } => Verdict::Refused(Why::NotTried),
+            _ => Verdict::Fine,
+        });
+    };
     let version = level_version(&level)?;
     let Some(new_way) = since_26_1(version.as_ref(), versions) else {
         return Ok(Verdict::Refused(Why::UnknownVersion));
@@ -393,14 +400,31 @@ mod tests {
     }
 
     #[test]
-    fn where_there_is_no_world_nothing_is_to_be_done() {
+    fn where_there_is_no_world_nothing_is_to_be_done_between_kinds_that_were_tried() {
         let folder = Folder::new();
         folder.mkdir("world");
+        let tried = |from, to| {
+            let with_world = split("world", &fixtures::as_1_20_1());
+            with_world.verdict("world", from, to) != Verdict::Refused(Why::NotTried)
+        };
+        let mut refused = 0;
         for from in ALL {
             for to in ALL {
-                assert_eq!(folder.verdict("world", from, to), Verdict::Fine);
+                // What nobody tried is not opened by the world being new.
+                let expected = match tried(from, to) {
+                    true => Verdict::Fine,
+                    false => Verdict::Refused(Why::NotTried),
+                };
+                refused += usize::from(expected != Verdict::Fine);
+                assert_eq!(
+                    folder.verdict("world", from, to),
+                    expected,
+                    "{from:?} {to:?}"
+                );
             }
         }
+        // To and from Arclight, to Spigot, and from Spigot to Paper and Purpur.
+        assert_eq!(refused, 16 + 7 + 2);
     }
 
     #[test]

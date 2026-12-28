@@ -31,7 +31,7 @@ use async_trait::async_trait;
 use mcsm_core::{
     CoreCtx, Error, Result,
     backup::{
-        self, Auto, BackupJob, Backups, Cause, Tab, TakenBack, What, Work, full::FullMade,
+        self, Auto, BackupJob, Backups, Cause, Tab, TakenBack, What, full::FullMade,
         place::BadPlace,
     },
     catalog::{Cached, Catalog},
@@ -43,7 +43,7 @@ use mcsm_core::{
     import::{self, Folder, ImportRequest, Seen},
     install::{InstallRequest, clean_leftovers},
     java::{self, JavaHome, JavaNeed, JavaStore},
-    jobs::{JobState, JobView, Jobs},
+    jobs::{JobView, Jobs},
     layout::{Layout, LayoutChange, LayoutStore},
     metrics::Overview,
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
@@ -500,8 +500,10 @@ pub trait Backend: 'static {
     /// The core the server had before its last change, while that can be
     /// taken back.
     fn undo_of_core(&self, id: &str) -> Fut<Option<CoreUndo>>;
-    /// Puts back the backup that was made before the core was changed last.
-    fn undo_core(&self, id: &str) -> Fut<Result<()>>;
+    /// Puts back the backup that was made before the core was changed last:
+    /// `undo` is what `undo_of_core` told and the user agreed to. If that is
+    /// not what can be taken back any more it is `Error::Changing`.
+    fn undo_core(&self, id: &str, undo: CoreUndo) -> Fut<Result<()>>;
     /// How many cores are kept, and what they take in bytes.
     fn kept_cores(&self) -> Fut<(usize, u64)>;
     /// Removes the cores that are kept, but those in use right now.
@@ -1727,9 +1729,9 @@ impl Backend for CoreBackend {
         Box::pin(async move { asked.await.ok().flatten() })
     }
 
-    fn undo_core(&self, id: &str) -> Fut<Result<()>> {
+    fn undo_core(&self, id: &str, undo: CoreUndo) -> Fut<Result<()>> {
         let id = id.to_string();
-        self.with_backups(move |backups| async move { backups.undo_core(&id).await })
+        self.with_backups(move |backups| async move { backups.undo_core(&id, &undo).await })
     }
 
     fn kept_cores(&self) -> Fut<(usize, u64)> {
@@ -2126,19 +2128,22 @@ impl Joined {
 
     /// A run of a server has ended as it was told to. It is backed up if that is
     /// what the user wants of a server that stops: not one that is started again
-    /// at once, into which a backup is put back or that gets another core, for
-    /// which it was stopped: all of it is backed up for that anyway.
+    /// at once, and not a run that was stopped to put a backup back or to
+    /// change the core, which backs the server up anyway. If that made no
+    /// backup after all, this does.
     async fn after_stop(&self, id: &str, run: u64) {
         let starts_again = locked(&self.restarted)
             .get(id)
             .is_some_and(|ended| ended.run == run);
-        let is_restored = self.backups.jobs().borrow().iter().any(|job| {
-            job.server_id == id
-                && matches!(job.work, Work::Restore | Work::Core)
-                && matches!(job.state, JobState::Active)
-        });
-        if starts_again || is_restored || !self.backs_up_on_stop(id).await {
+        if starts_again || !self.backs_up_on_stop(id).await {
             return;
+        }
+        if self.backups.stopped_by_job(id, run).is_some() {
+            // What it comes to is known once that job is over.
+            self.backups.until_free(id).await;
+            if self.backups.stopped_by_job(id, run) == Some(true) {
+                return;
+            }
         }
         tracing::info!(server = %id, "a server that stopped is backed up");
         // Written down until it is done: if the app does not get that far, as

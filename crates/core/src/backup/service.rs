@@ -194,6 +194,9 @@ pub struct Backups {
     /// Held while what is over the limit of all servers is deleted.
     tidying: Mutex<()>,
     marks: Marks,
+    /// Of each server the run that a job stopped last, and whether a backup
+    /// was made of it since.
+    stopped: Mutex<HashMap<String, (u64, bool)>>,
     board: Arc<Board>,
     changed: watch::Sender<u64>,
     /// When this was made. Who was on a server before is not known.
@@ -212,6 +215,7 @@ impl Backups {
     ) -> Arc<Backups> {
         Arc::new(Backups {
             marks: Marks::open(&ctx.paths),
+            stopped: Mutex::default(),
             ctx,
             supervisor,
             options,
@@ -510,6 +514,7 @@ impl Backups {
                     tab,
                     backup: &backup,
                     what,
+                    of_core: None,
                 },
                 may_stop,
             )
@@ -579,6 +584,7 @@ impl Backups {
             },
         )?;
         self.supervisor.mark_backup(id, false);
+        self.backed_up(id);
         // Otherwise the one that is put back could be among those that go.
         if cause != Cause::BeforeRestore {
             job.stage(Stage::Tidying);
@@ -612,6 +618,7 @@ impl Backups {
             },
         )?;
         self.supervisor.mark_backup(id, true);
+        self.backed_up(id);
         Ok(made)
     }
 
@@ -847,6 +854,39 @@ impl Backups {
         Ok(())
     }
 
+    /// The turn of a server, if nothing has it just now: nothing gets it
+    /// until this is let go of.
+    pub(crate) fn turn_now(&self, id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.desk(id).turn.clone().try_lock_owned().ok()
+    }
+
+    /// Notes that the run of a server that goes on is stopped by a job, for
+    /// whoever backs up a server that stops.
+    pub(crate) fn stops(&self, id: &str) {
+        let run = self.supervisor.state(id).borrow().run;
+        if let Some(run) = run {
+            locked(&self.stopped).insert(id.to_string(), (run, false));
+        }
+    }
+
+    /// Whether a job stopped this run of a server, as putting a backup back
+    /// and changing the core do, and if so whether that job backed the server
+    /// up since. Such a stop needs no backup of its own, unless the job made
+    /// none after all: that is known once the server is free again, see
+    /// [`Self::until_free`].
+    pub fn stopped_by_job(&self, id: &str, run: u64) -> Option<bool> {
+        let stopped = locked(&self.stopped).get(id).copied();
+        stopped.filter(|(of, _)| *of == run).map(|(_, made)| made)
+    }
+
+    /// A backup of a server was made. One that a job stopped for it is
+    /// backed up by that.
+    fn backed_up(&self, id: &str) {
+        if let Some((_, made)) = locked(&self.stopped).get_mut(id) {
+            *made = true;
+        }
+    }
+
     fn desk(&self, id: &str) -> Arc<Desk> {
         locked(&self.desks)
             .entry(id.to_string())
@@ -999,7 +1039,7 @@ impl Backups {
 
     /// Runs `work` as a job, once the server and, if it is to be copied, the copying
     /// are free for it.
-    async fn run<T: Send + 'static>(
+    pub(crate) async fn run<T: Send + 'static>(
         self: &Arc<Self>,
         id: &str,
         work: Work,
@@ -1065,8 +1105,11 @@ impl Backups {
             job.end(Some(&Error::Cancelled));
             return Err(Error::Cancelled);
         };
-        let this = self.clone();
+        let (this, id) = (self.clone(), id.to_string());
         blocking(move || {
+            // What an earlier run of the app left of a change of the core is
+            // noted before anything else is done with the server.
+            crate::core_change::settle(&this, &id);
             let result = todo(&this, &job);
             this.has_changed();
             // Whoever sees that it has ended can go on at once.

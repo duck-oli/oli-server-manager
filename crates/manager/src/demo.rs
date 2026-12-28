@@ -2727,14 +2727,18 @@ impl Backend for DemoBackend {
         ready(self.lock().backups.undos.get(id).cloned())
     }
 
-    fn undo_core(&self, id: &str) -> Fut<Result<()>> {
+    fn undo_core(&self, id: &str, agreed: CoreUndo) -> Fut<Result<()>> {
         self.call(Call::UndoCore(id.to_string()));
         let mut inner = self.lock();
         if let Some(error) = inner.backups.error.take() {
             return ready(Err(error));
         }
+        // Only what the user was told of.
+        if inner.backups.undos.get(id) != Some(&agreed) {
+            return ready(Err(Error::Changing(id.to_string())));
+        }
         let Some(undo) = inner.backups.undos.remove(id) else {
-            return ready(Err(Error::UnknownBackup(String::new())));
+            return ready(Err(Error::Changing(id.to_string())));
         };
         if let Some(server) = inner.servers.iter_mut().find(|one| one.config.id == id) {
             server.config.kind = undo.kind;

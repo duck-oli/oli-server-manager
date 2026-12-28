@@ -140,6 +140,8 @@ pub(crate) struct Begun<'a> {
     /// What was written into `.mcsm-restore` to say which exchange it is of.
     /// Only a folder that still says so is this one's.
     mark: String,
+    /// Asked once all is in its place, see [`Begun::checking`].
+    check: Option<Box<dyn Fn() -> Result<()> + 'a>>,
 }
 
 impl<'a> Swap<'a> {
@@ -190,6 +192,7 @@ impl<'a> Swap<'a> {
             purpose,
             new,
             mark,
+            check: None,
         })
     }
 
@@ -237,6 +240,7 @@ impl<'a> Swap<'a> {
                 let purpose = record.purpose;
                 // Nobody knows how far it got: all of it.
                 take_back(root, &record, record.units.len(), id, limit, on_step)?;
+                conclude(self.state, id, &record, Outcome::TakenBack)?;
                 finish(root, &file, record, limit)?;
                 Ok(Recovered::TakenBack(purpose))
             }
@@ -244,7 +248,20 @@ impl<'a> Swap<'a> {
     }
 }
 
-impl Begun<'_> {
+impl<'a> Begun<'a> {
+    /// Which exchange this is, as its record and `.mcsm-restore` say, and as
+    /// [`concluded`] tells of it afterwards.
+    pub(crate) fn mark(&self) -> &str {
+        &self.mark
+    }
+
+    /// Has `check` asked once all is in its place and before anything says
+    /// that it is: if it fails, all is taken back as after any other failure.
+    pub(crate) fn checking(mut self, check: impl Fn() -> Result<()> + 'a) -> Begun<'a> {
+        self.check = Some(Box::new(check));
+        self
+    }
+
     /// Where what is to come is put, each thing at the place that its unit
     /// names as `comes`. What is there when the exchange ends without it, or is
     /// given up, is removed: nothing may be moved there that is to be kept.
@@ -367,9 +384,12 @@ impl Begun<'_> {
         // From here on it goes to its end or back, whoever asks for it to stop.
         on_step(SwapStep::Swapping);
         let mut begun = 0;
-        let Err(error) = exchange(root, &record, limit, may_go, on_step, &mut begun) else {
+        let exchanged = exchange(root, &record, limit, may_go, on_step, &mut begun)
+            .and_then(|()| self.check.as_ref().map_or(Ok(()), |check| check()));
+        let Err(error) = exchanged else {
             on_step(SwapStep::Tidying);
-            return finish(root, &file, record, limit).map_err(|error| {
+            let came = conclude(state, id, &record, Outcome::Came);
+            return came.and_then(|()| finish(root, &file, record, limit)).map_err(|error| {
                 tracing::warn!(server = %id, kind = error.kind(), "cannot note that all is in its place");
                 unfinished()
             });
@@ -377,6 +397,7 @@ impl Begun<'_> {
         // Only what was begun: what vanished before its turn holds up nothing.
         let back = take_back(root, &record, begun, id, limit, on_step).and_then(|()| {
             on_step(SwapStep::Tidying);
+            conclude(state, id, &record, Outcome::TakenBack)?;
             finish(root, &file, record, limit)
         });
         match back {
@@ -450,8 +471,74 @@ pub(crate) fn purpose_of(state: &Path, id: &str) -> Purpose {
 }
 
 /// Removes that note, once nothing is left that it could tell of. If it stays
-/// it tells nothing wrong: the next exchange notes what it is for.
+/// it tells nothing wrong: the next exchange notes what it is for. One that
+/// says what came of an exchange stays for whoever asked for that one.
 fn forget_intent(state: &Path, id: &str) {
+    if let Some(file) = intent_file(state, id)
+        && std::fs::metadata(&file).is_ok_and(|note| note.len() == 0)
+    {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+/// What came of an exchange for another core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// All of it is in its place.
+    Came,
+    /// The folder is as it was before.
+    TakenBack,
+}
+
+const CAME: &str = "came";
+const BACK: &str = "back";
+
+/// Writes down what came of the exchange of `record`, before the record says
+/// that the folder is whole: from then on nothing else tells which of the two
+/// it is. Only of one for another core, in the note that said so: whoever
+/// asked for it brings its own notes up to that, also at a later start of the
+/// app, and takes it away then. Of a backup that is put back nothing is
+/// written.
+fn conclude(state: &Path, id: &str, record: &Record, outcome: Outcome) -> Result<()> {
+    let Some(file) = intent_file(state, id).filter(|_| record.purpose == Purpose::Core) else {
+        return Ok(());
+    };
+    let word = match outcome {
+        Outcome::Came => CAME,
+        Outcome::TakenBack => BACK,
+    };
+    let folder = state.join(RECORDS);
+    std::fs::create_dir_all(&folder).map_err(|error| failed(&folder, error))?;
+    let io = |source| Error::Io {
+        path: file.clone(),
+        source,
+    };
+    let staged = stage(&file, format!("{} {word}", record.id).as_bytes())?;
+    let written = staged.as_file().try_clone().map_err(io)?;
+    persist(staged, &file).map_err(io)?;
+    written.sync_all().map_err(io)?;
+    reached(Moment::Concluded);
+    Ok(())
+}
+
+/// What came of the last exchange for another core in the folder of the
+/// server `id`, with the mark of that exchange, see [`Begun::mark`]. `None`
+/// if none got that far, or what it left was taken away. While a record of
+/// the server is open this does not hold yet.
+pub(crate) fn concluded(state: &Path, id: &str) -> Option<(String, Outcome)> {
+    let said = read_up_to(&intent_file(state, id)?, 2 * MAX_MARK).ok()?;
+    let said = String::from_utf8(said).ok()?;
+    let (mark, word) = said.split_once(' ')?;
+    let outcome = match word {
+        CAME => Outcome::Came,
+        BACK => Outcome::TakenBack,
+        _ => return None,
+    };
+    Some((mark.to_string(), outcome))
+}
+
+/// Takes away what [`concluded`] tells, once it is of no use any more.
+pub(crate) fn forget_outcome(state: &Path, id: &str) {
     if let Some(file) = intent_file(state, id) {
         let _ = std::fs::remove_file(file);
     }
@@ -2302,6 +2389,91 @@ mod tests {
             assert_eq!(place.holds(), before);
             assert!(!place.has_rest());
         }
+    }
+
+    #[test]
+    fn what_came_of_an_exchange_for_another_core_is_written_down() {
+        let place = Place::new();
+        let swap = place.swap();
+        let said = || concluded(&place.state, "a");
+        let unit = || vec![Unit::new("a.txt", true, Some("a.txt"))];
+
+        // One that gets to its end.
+        let begun = swap.new_folder(Purpose::Core).unwrap();
+        let mark = begun.mark().to_string();
+        std::fs::write(begun.folder().join("a.txt"), "a new").unwrap();
+        begun.run(unit(), Vec::new(), &free, &|_| {}).unwrap();
+        assert_eq!(said(), Some((mark, Outcome::Came)));
+        assert!(!place.has_rest());
+
+        // The next one says nothing until it is over. Its last check fails:
+        // all is taken back, and it says so.
+        let begun = swap.new_folder(Purpose::Core).unwrap();
+        assert_eq!(said(), None);
+        let mark = begun.mark().to_string();
+        std::fs::write(begun.folder().join("a.txt"), "a newer").unwrap();
+        let before = place.holds();
+        let checked = Cell::new(0);
+        let check = || {
+            // Asked once, when all is in its place.
+            checked.set(checked.get() + 1);
+            assert!(place.holds().contains(&pair("a.txt", "a newer")));
+            Err(Error::Cancelled)
+        };
+        let failed = begun
+            .checking(check)
+            .run(unit(), Vec::new(), &free, &|_| {});
+        assert!(matches!(failed, Err(Error::Cancelled)), "{failed:?}");
+        assert_eq!(checked.get(), 1);
+        assert_eq!(place.holds(), before);
+        assert_eq!(said(), Some((mark, Outcome::TakenBack)));
+        assert!(!place.is_unfinished() && !place.has_rest());
+
+        // One that is taken back at a later start of the app says so as well.
+        let begun = swap.new_folder(Purpose::Core).unwrap();
+        let mark = begun.mark().to_string();
+        std::fs::write(begun.folder().join("a.txt"), "the newest").unwrap();
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            begun.run(unit(), Vec::new(), &free, &|step| {
+                if step == SwapStep::Tidying {
+                    resume_unwind(Box::new(()));
+                }
+            })
+        }));
+        assert!(ended.is_err());
+        let told = swap.recover(|| Ok(()), &|_| {}).unwrap();
+        assert_eq!(told, Recovered::TakenBack(Purpose::Core));
+        assert_eq!(place.holds(), before);
+        assert_eq!(said(), Some((mark, Outcome::TakenBack)));
+        // Until whoever asked for it has taken it away.
+        forget_outcome(&place.state, "a");
+        assert_eq!(said(), None);
+    }
+
+    #[test]
+    fn of_a_backup_that_is_put_back_nothing_more_is_written_than_before() {
+        let place = Place::new();
+        let swap = place.swap();
+        let begun = swap.new_folder(Purpose::Restore).unwrap();
+        std::fs::write(begun.folder().join("a.txt"), "a new").unwrap();
+        let units = vec![Unit::new("a.txt", true, Some("a.txt"))];
+        // What its record says is what it said before there was another core.
+        let seen = std::cell::RefCell::new(Vec::new());
+        let record = place.state.join(RECORDS).join("a.json");
+        let on_step = |step| {
+            if step == SwapStep::Swapping {
+                *seen.borrow_mut() = std::fs::read(&record).unwrap();
+            }
+        };
+        begun.run(units, Vec::new(), &free, &on_step).unwrap();
+        let seen: serde_json::Value = serde_json::from_slice(&seen.borrow()).unwrap();
+        // In whatever order they are written.
+        let mut keys: Vec<&String> = seen.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["done", "files", "id", "purpose", "schema", "units"]);
+        // And nothing is left among the records, as nothing was added.
+        assert!(names_of(&place.state.join(RECORDS)).is_empty());
+        assert_eq!(concluded(&place.state, "a"), None);
     }
 
     #[test]

@@ -58,7 +58,7 @@ const NEW: [(&str, &[u8]); 3] = [
 enum Mode {
     Answers,
     Offline,
-    /// Never answers.
+    /// Does not answer while it is this.
     Hangs,
 }
 
@@ -69,11 +69,13 @@ struct Offer(Arc<Mutex<Mode>>);
 
 impl Offer {
     async fn asked(&self) -> Result<()> {
-        let mode = *self.0.lock().unwrap();
-        match mode {
-            Mode::Answers => Ok(()),
-            Mode::Offline => Err(Error::Offline),
-            Mode::Hangs => std::future::pending().await,
+        loop {
+            let mode = *self.0.lock().unwrap();
+            match mode {
+                Mode::Answers => return Ok(()),
+                Mode::Offline => return Err(Error::Offline),
+                Mode::Hangs => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
         }
     }
 }
@@ -213,7 +215,12 @@ impl World {
     /// A server that can be started: the fake one, which holds nothing of the
     /// game, so nobody agrees to anything here.
     fn add_fake(&self, id: &str) -> PathBuf {
-        let dir = self.place.add(&config(id, ""));
+        self.add_fake_with(id, "")
+    }
+
+    /// As `add_fake`, with what the fake server is told to do.
+    fn add_fake_with(&self, id: &str, told: &str) -> PathBuf {
+        let dir = self.place.add(&config(id, told));
         self.servers.lock().unwrap().push(dir.clone());
         fs::write(dir.join("server.jar"), "").unwrap();
         fs::write(dir.join("eula.txt"), "eula=true\n").unwrap();
@@ -258,6 +265,34 @@ impl World {
     fn undo_file(&self, id: &str) -> PathBuf {
         let undos = self.place.paths.state.join("undo");
         undos.join(format!("{id}.json"))
+    }
+
+    /// Where a change or an undo that is not at its end yet is written down.
+    fn pending_file(&self, id: &str) -> PathBuf {
+        self.undo_file(id).with_extension("next")
+    }
+
+    /// The file of a whole backup.
+    fn zip(&self, id: &str, backup: &str) -> PathBuf {
+        let dir = self.place.ctx.plans.get(id).unwrap().backup.dir.unwrap();
+        dir.join("manual").join(backup)
+    }
+
+    /// Has the next job wait at `step` until what this gives is sent to, and
+    /// tells when it is there.
+    fn pause_at(&self, step: Step) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, waiting) = std::sync::mpsc::channel();
+        let (go_on, gone_on) = std::sync::mpsc::channel::<()>();
+        let gone_on = Mutex::new(gone_on);
+        let mut told = false;
+        self.on_step(move |now| {
+            if now == step && !told {
+                told = true;
+                reached.send(()).unwrap();
+                let _ = gone_on.lock().unwrap().recv();
+            }
+        });
+        (waiting, go_on)
     }
 
     async fn change(&self, id: &str, kind: ServerKind) -> Result<()> {
@@ -623,7 +658,7 @@ async fn nothing_changes_when_the_download_the_backup_or_the_copy_fails() {
     assert!(world.listed("a").await.is_empty());
 
     // A file of the user's is where a folder of the new core has to be: what
-    // comes cannot be put there, which is found after the backup is made.
+    // comes cannot be put there, which is seen before the server is stopped.
     write(&dir, "versions", b"a file");
     let before = all_in(&dir);
     let failed = world.change("a", ServerKind::Purpur).await;
@@ -696,8 +731,17 @@ async fn cancelling_before_the_swap_leaves_all_as_it_was() {
 #[tokio::test]
 async fn a_running_server_is_stopped_first_and_not_started_after() {
     let world = World::new();
-    let dir = world.add_fake("a");
+    let dir = world.add_fake_with("a", "--world");
     world.run("a").await;
+    // As the game does, it has the lock of its world: that is no other
+    // program's.
+    let lock = fs::read(dir.join("world/session.lock"));
+    assert!(lock.is_err(), "the fake server holds no lock");
+    let asked = world
+        .backups()
+        .can_change_core("a", &wish(ServerKind::Purpur))
+        .await;
+    assert!(matches!(asked, CanChange::Yes { .. }), "{asked:?}");
 
     world.change("a", ServerKind::Purpur).await.unwrap();
 
@@ -940,7 +984,7 @@ async fn undoing_brings_back_the_core_and_the_world() {
     assert!(undo.reachable);
     assert_eq!(undo.backup, world.listed("a").await[0].id);
 
-    world.backups().undo_core("a").await.unwrap();
+    world.backups().undo_core("a", &undo).await.unwrap();
 
     let now = all_in(&dir);
     // What the new core brought and the old one did not have stays behind, as
@@ -989,7 +1033,8 @@ async fn the_undo_is_gone_with_its_backup_and_waits_for_a_drive() {
     let undo = world.backups().undo_of_core("a").expect("it stays");
     assert!(!undo.reachable);
     assert!(world.undo_file("a").exists());
-    assert!(world.backups().undo_core("a").await.is_err());
+    assert!(world.backups().undo_core("a", &undo).await.is_err());
+    assert!(world.undo_file("a").exists());
     fs::rename(&away, &home).unwrap();
     assert!(world.backups().undo_of_core("a").unwrap().reachable);
 
@@ -1084,6 +1129,381 @@ async fn a_server_of_another_program_or_in_another_job_is_refused() {
     );
 }
 
+#[tokio::test]
+async fn a_folder_where_a_file_of_the_new_core_comes_refuses_the_change() {
+    let world = World::new();
+    // The world itself has the name of the file that starts the new core.
+    let dir = world.add("a");
+    fs::remove_file(dir.join("server.jar")).unwrap();
+    write(&dir, "custom.jar", b"the user's own jar");
+    let launch = |config: &mut ServerConfig| {
+        config.launch = LaunchSpec::Jar {
+            file: "custom.jar".to_string(),
+        };
+    };
+    world.place.ctx.store.change("a", launch).unwrap();
+    write(&dir, "server.properties", b"level-name=server.jar\n");
+    write(&dir, "server.jar/level.dat", &level(Some(GAME)));
+    write(&dir, "server.jar/region/r.0.0.mca", b"the world");
+    let before = all_in(&dir);
+
+    let refused = world.change("a", ServerKind::Purpur).await;
+
+    assert!(
+        matches!(&refused, Err(Error::CoreChangeRefused(Why::FolderInTheWay(at))) if at == "server.jar"),
+        "{refused:?}"
+    );
+    world.assert_untouched("a", &before);
+    // It was neither stopped nor backed up for it.
+    assert!(world.listed("a").await.is_empty());
+
+    // A folder of the user's that appears after that was looked at, when the
+    // server is backed up already.
+    let dir = world.add("b");
+    let before = all_in(&dir);
+    let made = dir.clone();
+    world.on_step(move |step| {
+        if step == Step::Copied {
+            fs::create_dir_all(made.join("libraries/lib.jar")).unwrap();
+            fs::write(made.join("libraries/lib.jar/notes.txt"), "mine").unwrap();
+        }
+    });
+    let refused = world.change("b", ServerKind::Purpur).await;
+    assert!(
+        matches!(&refused, Err(Error::CoreChangeRefused(Why::FolderInTheWay(at))) if at == "libraries/lib.jar"),
+        "{refused:?}"
+    );
+    assert_eq!(
+        fs::read(dir.join("libraries/lib.jar/notes.txt")).unwrap(),
+        b"mine"
+    );
+    fs::remove_dir_all(dir.join("libraries")).unwrap();
+    world.assert_untouched("b", &before);
+    assert_eq!(world.config("b").kind, ServerKind::Paper);
+}
+
+#[tokio::test]
+async fn what_came_is_read_once_more_where_it_lies_before_the_change_is_done() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "libraries/lib.jar", b"the user's own");
+    let before = all_in(&dir);
+    let config = world.config("a");
+    // While the first thing goes aside, something writes to a file that was
+    // read back before: one in a folder that comes as a whole, as long as
+    // before.
+    let staged = dir.join(SCRATCH).join("new/versions/26.4.1/game.jar");
+    let mut written = false;
+    world.on_step(move |step| {
+        if step == Step::Moving && !written {
+            written = true;
+            fs::write(&staged, b"the gamE").unwrap();
+        }
+    });
+
+    let failed = world.change("a", ServerKind::Purpur).await;
+
+    assert!(
+        matches!(&failed, Err(Error::HashMismatch { file }) if file == "versions/26.4.1/game.jar"),
+        "{failed:?}"
+    );
+    // All of it was taken back, and the server starts as it was.
+    world.assert_untouched("a", &before);
+    assert_eq!(world.config("a"), config);
+    assert!(!mcsm_core_unfinished(&world, "a"));
+    assert!(!dir.join(SCRATCH).exists());
+    assert!(!world.pending_file("a").exists());
+}
+
+#[tokio::test]
+async fn a_server_that_another_program_starts_while_it_is_changed_keeps_its_core() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/session.lock", b"");
+    let before = all_in(&dir);
+    // Right after it was backed up, when it was off: the game of another
+    // program takes the lock of its world.
+    let lock = dir.join("world/session.lock");
+    let held = Arc::new(Mutex::new(None));
+    let keeps = held.clone();
+    world.on_step(move |step| {
+        if step == Step::Copied {
+            let taken = OpenOptions::new().read(true).share_mode(0).open(&lock);
+            *keeps.lock().unwrap() = Some(taken.unwrap());
+        }
+    });
+
+    let refused = world.change("a", ServerKind::Purpur).await;
+
+    assert!(
+        matches!(&refused, Err(Error::RunsElsewhere(id)) if id == "a"),
+        "{refused:?}"
+    );
+    drop(held.lock().unwrap().take());
+    world.assert_untouched("a", &before);
+    assert_eq!(world.config("a").kind, ServerKind::Paper);
+}
+
+#[tokio::test]
+async fn the_undo_takes_only_the_backup_that_was_made_for_it() {
+    let world = World::new();
+    let dir = world.add("a");
+    world.change("a", ServerKind::Purpur).await.unwrap();
+    let undo = world.backups().undo_of_core("a").expect("there is one");
+    let zip = world.zip("a", &undo.backup);
+
+    // Another program has it open just now: nobody knows whether it is the
+    // one, and what is written down stays.
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&zip)
+        .unwrap();
+    let now = world.backups().undo_of_core("a").expect("it stays");
+    assert!(!now.reachable);
+    assert!(world.undo_file("a").exists());
+    drop(held);
+    assert!(world.backups().undo_of_core("a").unwrap().reachable);
+
+    // Another backup of this server lies under its name.
+    write(&dir, "world/region/r.0.0.mca", b"played on");
+    let other = world.backups().manual("a", "").await.unwrap();
+    fs::remove_file(&zip).unwrap();
+    fs::rename(world.zip("a", &other.info.id), &zip).unwrap();
+    let before = all_in(&dir);
+
+    let refused = world.backups().undo_core("a", &undo).await;
+
+    assert!(
+        matches!(&refused, Err(Error::UnknownBackup(_))),
+        "{refused:?}"
+    );
+    // Nothing was put back, and nothing was backed up for it.
+    assert_eq!(differing(&all_in(&dir), &before), Vec::<String>::new());
+    assert_eq!(world.config("a").kind, ServerKind::Purpur);
+    assert_eq!(world.listed("a").await.len(), 1);
+    // The one that was made for it is gone for sure, and so is the way back.
+    assert!(world.backups().undo_of_core("a").is_none());
+    assert!(!world.undo_file("a").exists());
+}
+
+#[tokio::test]
+async fn an_undo_that_was_agreed_to_before_another_change_is_refused() {
+    let world = World::new();
+    world.add("a");
+    world.keep(ServerKind::Vanilla, &NEW);
+    world.change("a", ServerKind::Purpur).await.unwrap();
+    let first = world.backups().undo_of_core("a").expect("there is one");
+
+    // The next change is at its first file.
+    let (waiting, go_on) = world.pause_at(Step::Swapping);
+    let backups = world.backups().clone();
+    let changing =
+        tokio::spawn(async move { backups.change_core("a", wish(ServerKind::Vanilla)).await });
+    tokio::task::spawn_blocking(move || waiting.recv().unwrap())
+        .await
+        .unwrap();
+    // Looking at what can be taken back takes nothing away that the change
+    // has written down.
+    assert!(world.pending_file("a").exists());
+    assert_eq!(world.backups().undo_of_core("a").as_ref(), Some(&first));
+    assert!(world.pending_file("a").exists());
+    // What the user agreed to waits for its turn.
+    let (backups, agreed) = (world.backups().clone(), first.clone());
+    let undoing = tokio::spawn(async move { backups.undo_core("a", &agreed).await });
+    tokio::time::sleep(WHILE).await;
+    assert!(!undoing.is_finished());
+
+    go_on.send(()).unwrap();
+    changing.await.unwrap().unwrap();
+    let refused = undoing.await.unwrap();
+    assert!(
+        matches!(&refused, Err(Error::Changing(id)) if id == "a"),
+        "{refused:?}"
+    );
+    // The server is what the second change made it, and that is what can be
+    // taken back.
+    assert_eq!(world.config("a").kind, ServerKind::Vanilla);
+    let second = world.backups().undo_of_core("a").expect("there is one");
+    assert_eq!(second.kind, ServerKind::Purpur);
+    assert_ne!(second.backup, first.backup);
+    assert_eq!(world.listed("a").await.len(), 2);
+    world.backups().undo_core("a", &second).await.unwrap();
+    assert_eq!(world.config("a").kind, ServerKind::Purpur);
+    assert!(world.backups().undo_of_core("a").is_none());
+}
+
+#[tokio::test]
+async fn a_change_that_was_asked_of_a_server_that_is_another_by_now_is_refused() {
+    let world = World::new();
+    let dir = world.add("a");
+    world.keep(ServerKind::Vanilla, &NEW);
+    world.change("a", ServerKind::Purpur).await.unwrap();
+    let undo = world.backups().undo_of_core("a").expect("there is one");
+
+    // Asked for while it is Purpur, and waiting for the publisher.
+    *world.offer.0.lock().unwrap() = Mode::Hangs;
+    let backups = world.backups().clone();
+    let changing =
+        tokio::spawn(async move { backups.change_core("a", wish(ServerKind::Vanilla)).await });
+    world.until_stage(Stage::Fetching).await;
+    // Meanwhile the change before it is taken back.
+    world.backups().undo_core("a", &undo).await.unwrap();
+    assert_eq!(world.config("a").kind, ServerKind::Paper);
+    let before = all_in(&dir);
+    *world.offer.0.lock().unwrap() = Mode::Answers;
+
+    let refused = changing.await.unwrap();
+
+    assert!(
+        matches!(&refused, Err(Error::Changing(id)) if id == "a"),
+        "{refused:?}"
+    );
+    world.assert_untouched("a", &before);
+    assert_eq!(world.config("a").kind, ServerKind::Paper);
+}
+
+#[tokio::test]
+async fn kinds_that_were_never_tried_are_refused_for_a_server_without_a_world_too() {
+    let world = World::new();
+    // It was never started: there is no world yet.
+    let dir = world.add_fake("a");
+    world.keep(ServerKind::Spigot, &[("server.jar", b"")]);
+    world.keep(ServerKind::Vanilla, &[("server.jar", b"")]);
+    let before = all_in(&dir);
+
+    let asked = world
+        .backups()
+        .can_change_core("a", &wish(ServerKind::Spigot))
+        .await;
+    assert!(
+        matches!(
+            &asked,
+            CanChange::No(Error::CoreChangeRefused(Why::NotTried))
+        ),
+        "{asked:?}"
+    );
+    let refused = world.change("a", ServerKind::Spigot).await;
+    assert!(
+        matches!(&refused, Err(Error::CoreChangeRefused(Why::NotTried))),
+        "{refused:?}"
+    );
+    world.assert_untouched("a", &before);
+
+    // Between kinds that were tried it may change, with no world in the way.
+    world.change("a", ServerKind::Vanilla).await.unwrap();
+    assert_eq!(world.config("a").kind, ServerKind::Vanilla);
+}
+
+#[tokio::test]
+async fn only_the_run_that_a_change_stopped_counts_as_stopped_for_it() {
+    let world = World::new();
+    let dir = world.add_fake_with("a", "--stop-when go");
+    let run_of = || world.place.supervisor.state("a").borrow().run.unwrap();
+    let backups = world.backups().clone();
+
+    // The user stops it while the new core is fetched: that is none of the
+    // change's, and the server is backed up for its stop as ever.
+    world.run("a").await;
+    let run = run_of();
+    *world.offer.0.lock().unwrap() = Mode::Hangs;
+    let changes = backups.clone();
+    let changing =
+        tokio::spawn(async move { changes.change_core("a", wish(ServerKind::Purpur)).await });
+    let job = world.until_stage(Stage::Fetching).await;
+    fs::write(dir.join("go"), "").unwrap();
+    world.place.supervisor.stop("a").await.unwrap();
+    world.until("a", |state| *state == RunState::Stopped).await;
+    backups.cancel(job);
+    let cancelled = changing.await.unwrap();
+    assert!(matches!(cancelled, Err(Error::Cancelled)), "{cancelled:?}");
+    assert_eq!(backups.stopped_by_job("a", run), None);
+    *world.offer.0.lock().unwrap() = Mode::Answers;
+    fs::remove_file(dir.join("go")).unwrap();
+
+    // The change stops it and fails before it has backed it up: the backup
+    // for its stop is still owed.
+    world.run("a").await;
+    let run = run_of();
+    let changes = backups.clone();
+    let changing =
+        tokio::spawn(async move { changes.change_core("a", wish(ServerKind::Purpur)).await });
+    world.until_stage(Stage::Stopping).await;
+    *world.free.lock().unwrap() = Some(1000);
+    fs::write(dir.join("go"), "").unwrap();
+    let failed = changing.await.unwrap();
+    assert!(matches!(failed, Err(Error::NoRoom { .. })), "{failed:?}");
+    assert_eq!(world.state("a"), RunState::Stopped);
+    assert_eq!(backups.stopped_by_job("a", run), Some(false));
+    *world.free.lock().unwrap() = Some(1 << 40);
+
+    // The change stops it and backs all of it up.
+    world.run("a").await;
+    let run = run_of();
+    world.change("a", ServerKind::Purpur).await.unwrap();
+    assert_eq!(backups.stopped_by_job("a", run), Some(true));
+    // Not any other run.
+    assert_eq!(backups.stopped_by_job("a", run + 1), None);
+}
+
+#[tokio::test]
+async fn arguments_for_java_that_the_user_wrote_stay() {
+    let world = World::new();
+    let comes: [(&str, &[u8]); 2] = [
+        ("server.jar", b"the new jar"),
+        ("user_jvm_args.txt", b"# as it comes\n"),
+    ];
+    let came: [(&str, &[u8]); 2] = [
+        ("server.jar", b"the old jar"),
+        ("user_jvm_args.txt", b"# as it came\n"),
+    ];
+    let args = |dir: &Path| fs::read(dir.join("user_jvm_args.txt")).unwrap();
+
+    // Changed since the app put it there.
+    let dir = world.add("a");
+    world.place.ctx.cores.empty().unwrap();
+    world.keep(ServerKind::Purpur, &comes);
+    write(&dir, "user_jvm_args.txt", b"-Xmx6G\n");
+    world.note("a", &came);
+    let before = all_in(&dir);
+    world.change("a", ServerKind::Purpur).await.unwrap();
+    let now = all_in(&dir);
+    assert_eq!(
+        now.get("user_jvm_args.txt"),
+        before.get("user_jvm_args.txt")
+    );
+    assert_eq!(
+        bytes_of(&now, "server.jar").as_deref(),
+        Some(&b"the new jar"[..])
+    );
+    assert_eq!(world.config("a").kind, ServerKind::Purpur);
+    assert!(!dir.join(SCRATCH).exists());
+
+    // As the app put it there: the one of the new core takes its place.
+    let dir = world.add("b");
+    write(&dir, "user_jvm_args.txt", b"# as it came\n");
+    world.note("b", &came);
+    world.change("b", ServerKind::Purpur).await.unwrap();
+    assert_eq!(args(&dir), b"# as it comes\n");
+
+    // Where the app noted nothing, nobody knows whose it is: it stays.
+    let dir = world.add("c");
+    write(&dir, "user_jvm_args.txt", b"-Xmx6G\n");
+    world.change("c", ServerKind::Purpur).await.unwrap();
+    assert_eq!(args(&dir), b"-Xmx6G\n");
+
+    // The new core has none: what the user changed stays where it is, as
+    // every changed file of an old core does.
+    world.place.ctx.cores.empty().unwrap();
+    world.keep(ServerKind::Purpur, &[("server.jar", b"the new jar")]);
+    let dir = world.add("d");
+    write(&dir, "user_jvm_args.txt", b"-Xmx6G\n");
+    world.note("d", &came);
+    world.change("d", ServerKind::Purpur).await.unwrap();
+    assert_eq!(args(&dir), b"-Xmx6G\n");
+    assert_eq!(world.config("d").kind, ServerKind::Purpur);
+}
+
 // The program ends at a bad moment of a change. This very program, started
 // again as a child, is the one that ends.
 
@@ -1123,11 +1543,21 @@ fn child() {
     });
 
     let world = World::open(PathBuf::from(&root));
-    if task == "recover" {
-        world.backups().recover_telling();
-    } else {
-        let changing = world.change("a", ServerKind::Vanilla);
-        Runtime::new().unwrap().block_on(changing).unwrap();
+    let runtime = Runtime::new().unwrap();
+    match task {
+        "recover" => drop(world.backups().recover_telling()),
+        // To the core it has, as to mend it.
+        "same" => runtime
+            .block_on(world.change("a", ServerKind::Paper))
+            .unwrap(),
+        "undo" => {
+            let undo = world.backups().undo_of_core("a").unwrap();
+            let undoing = world.backups().undo_core("a", &undo);
+            runtime.block_on(undoing).unwrap();
+        }
+        _ => runtime
+            .block_on(world.change("a", ServerKind::Vanilla))
+            .unwrap(),
     }
     // The moment never came.
     std::process::exit(0);
@@ -1206,6 +1636,7 @@ fn whenever_the_app_ends_the_folder_is_the_old_or_the_new_one() {
         Moment::Moving,
         Moment::Moved,
         Moment::Unmarked,
+        Moment::Concluded,
         Moment::Marked,
         Moment::PartCleared,
         Moment::Cleared,
@@ -1316,4 +1747,116 @@ fn ends_at(moment: Moment, count: u32, back: Option<u32>, old: &Left, new: &Left
         assert_eq!(world.config("a"), new.1, "{name}");
     }
     true
+}
+
+/// A server that is about to get the core it has once more, or to have a
+/// change of its core taken back.
+fn about_to(task: &str, root: &Path) -> World {
+    let world = World::open(root.to_path_buf());
+    world.add("a");
+    world.note("a", &[("server.jar", b"the old jar")]);
+    if task == "same" {
+        world.place.ctx.cores.empty().unwrap();
+        world.keep(ServerKind::Paper, &NEW);
+        let build = |config: &mut ServerConfig| config.build = "9".to_string();
+        world.place.ctx.store.change("a", build).unwrap();
+    } else {
+        Runtime::new()
+            .unwrap()
+            .block_on(world.change("a", ServerKind::Purpur))
+            .unwrap();
+    }
+    world
+}
+
+/// Tells whether the moment came. If it did, what the app has noted of the
+/// core is what the folder holds by now, without anyone asking for it.
+fn notes_after(task: &str, moment: Moment, count: u32) -> bool {
+    let name = format!("{task} {moment:?} {count}");
+    let root = tempfile::tempdir().unwrap();
+    drop(about_to(task, root.path()));
+    if !ended(root.path(), task, moment, count) {
+        return false;
+    }
+
+    let world = World::open(root.path().to_path_buf());
+    let recovered = world.backups().recover_telling();
+    assert!(
+        recovered.iter().all(|(_, _, done)| done.is_ok()),
+        "{name}: {recovered:?}"
+    );
+    let jar = fs::read(world.place.dir("a").join("server.jar")).unwrap();
+    let noted: CoreList = serde_json::from_slice(&fs::read(world.note_file("a")).unwrap()).unwrap();
+    let kind = world.config("a").kind;
+    assert!(!world.pending_file("a").exists(), "{name}");
+    if task == "same" {
+        // Nothing but the files tells the two apart.
+        let came = jar == b"the new jar";
+        assert_eq!(world.undo_file("a").exists(), came, "{name}");
+        let files = if came { NEW.len() } else { 1 };
+        assert_eq!(noted.files.len(), files, "{name}");
+    } else {
+        let is_back = jar == b"the old jar";
+        assert_eq!(world.undo_file("a").exists(), !is_back, "{name}");
+        let expected = if is_back {
+            ServerKind::Paper
+        } else {
+            ServerKind::Purpur
+        };
+        assert_eq!((kind, noted.key.kind), (expected, expected), "{name}");
+    }
+    // As often as it is asked.
+    let notes = || {
+        (
+            fs::read(world.undo_file("a")).ok(),
+            fs::read(world.note_file("a")).ok(),
+        )
+    };
+    let before = notes();
+    assert!(world.backups().recover_telling().is_empty(), "{name}");
+    assert_eq!(notes(), before, "{name}");
+    let undo = world.backups().undo_of_core("a");
+    assert_eq!(undo.is_some(), before.0.is_some(), "{name}");
+    true
+}
+
+#[test]
+fn whenever_the_app_ends_the_notes_say_what_the_folder_holds() {
+    let moments = [
+        Moment::Unrecorded,
+        Moment::Recorded,
+        Moment::Moving,
+        Moment::Moved,
+        Moment::Unmarked,
+        Moment::Concluded,
+        Moment::Marked,
+        Moment::PartCleared,
+        Moment::Cleared,
+    ];
+    let mut ends = Vec::new();
+    for task in ["same", "undo"] {
+        for moment in moments {
+            for count in 1..=2 {
+                ends.push((task, moment, count));
+            }
+        }
+    }
+    let next = AtomicU32::new(0);
+    let came = AtomicU32::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                loop {
+                    let at = next.fetch_add(1, Ordering::SeqCst) as usize;
+                    let Some((task, moment, count)) = ends.get(at) else {
+                        break;
+                    };
+                    if notes_after(task, *moment, *count) {
+                        came.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+    });
+    assert!(came.load(Ordering::SeqCst) > 20, "{came:?}");
 }
