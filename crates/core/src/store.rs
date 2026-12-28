@@ -943,19 +943,29 @@ pub(crate) fn holds_made_server(state: &Path, tree: &Path, unfinished: bool) -> 
     find_server(state, tree, unfinished, false)
 }
 
+/// `holds_made_server` for a folder the app is copying a server into: only a
+/// listed server counts. A `server.json` below it is a file of the server that is
+/// copied, as any other, and goes with what is left of the copy.
+pub(crate) fn holds_listed_server(state: &Path, tree: &Path) -> Result<bool> {
+    Ok(has_listed(&listed_now(state)?, tree))
+}
+
+/// The list as it is on the disk.
+fn listed_now(state: &Path) -> Result<Vec<Entry>> {
+    let list = state.join(LIST_FILE);
+    if list.is_dir() {
+        return Ok(Vec::new());
+    }
+    Ok(read_json(&list)?.unwrap_or_default())
+}
+
 fn find_server(state: &Path, tree: &Path, unfinished: bool, worlds: bool) -> Result<bool> {
     let is_world = |name: &OsStr| {
         worlds
             && (name.eq_ignore_ascii_case("level.dat")
                 || name.eq_ignore_ascii_case("level.dat_old"))
     };
-    let list = state.join(LIST_FILE);
-    let listed: Vec<Entry> = if list.is_dir() {
-        Vec::new()
-    } else {
-        read_json(&list)?.unwrap_or_default()
-    };
-    if has_listed(&listed, tree) {
+    if has_listed(&listed_now(state)?, tree) {
         return Ok(true);
     }
     let root = long_path(tree).map_err(io_error(tree))?;

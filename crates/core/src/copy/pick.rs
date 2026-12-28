@@ -23,6 +23,8 @@ const OWN: [&str; 2] = ["server.json", "eula.txt"];
 const OWN_PREFIX: &str = ".mcsm-";
 /// The lock of the game on a world.
 const LOCK_FILE: &str = "session.lock";
+/// Ends the name of what the app keeps of a file as it was before a change.
+const BACKUP_END: &str = ".bak";
 /// Where the data packs of a world are.
 pub(super) const DATAPACKS: &str = "datapacks";
 
@@ -52,6 +54,14 @@ const BANS: [&str; 4] = [
 /// it. `worlds` are the folders of its worlds, and `core` tells whether a place is
 /// of what it is started from. What is of nothing else is content.
 pub(crate) fn part_of(path: &str, worlds: &[String], core: &dyn Fn(&str) -> bool) -> Part {
+    // What is kept of a file as it was before a change is of what that file is of:
+    // old settings hold what the settings hold.
+    if let Some(kept) = strip_end(path, BACKUP_END) {
+        let part = part_of(kept, worlds, core);
+        if part != Part::Never {
+            return part;
+        }
+    }
     let is_one_of = |names: &[&str]| names.iter().any(|name| path.eq_ignore_ascii_case(name));
     if let Some(inside) = worlds.iter().find_map(|world| below(path, world)) {
         return match inside.split('/').next() {
@@ -99,10 +109,10 @@ pub(super) fn below<'a>(path: &'a str, folder: &str) -> Option<&'a str> {
 /// is left of one was never whole. What it keeps of a file as it was, `*.bak`,
 /// is none.
 fn is_scratch(name: &str) -> bool {
-    // `.tmp` and six letters or digits, or a download that is not whole.
+    // `.tmp` and six letters or digits. Downloads, `*.part`, the app makes only in
+    // folders of its own: in a server such a file is the user's.
     let random = name.strip_prefix(".tmp").unwrap_or_default();
-    (random.len() == 6 && random.bytes().all(|byte| byte.is_ascii_alphanumeric()))
-        || ends_with(name, ".part")
+    random.len() == 6 && random.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
 fn starts_with(name: &str, start: &str) -> bool {
@@ -110,11 +120,11 @@ fn starts_with(name: &str, start: &str) -> bool {
         .is_some_and(|found| found.eq_ignore_ascii_case(start))
 }
 
-fn ends_with(name: &str, end: &str) -> bool {
-    name.len()
-        .checked_sub(end.len())
-        .and_then(|at| name.get(at..))
-        .is_some_and(|found| found.eq_ignore_ascii_case(end))
+/// `name` without `end`, whatever its case, if it ends so and is more than that.
+fn strip_end<'a>(name: &'a str, end: &str) -> Option<&'a str> {
+    let at = name.len().checked_sub(end.len()).filter(|at| *at > 0)?;
+    let found = name.get(at..)?;
+    found.eq_ignore_ascii_case(end).then(|| &name[..at])
 }
 
 #[cfg(test)]
@@ -152,12 +162,13 @@ mod tests {
                     "plugins/a.jar",
                     "plugins/a/config.yml",
                     "config/a.toml",
-                    "config/paper-global.yml.bak",
+                    "plugins/a.jar.part",
+                    "paper.jar.part",
+                    "eula.txt.bak",
                     "world/datapacks/a.zip",
                     "World/Datapacks/a/pack.mcmeta",
                     "maps/Lobby/datapacks/a.zip",
                     "usercache.json",
-                    "server.properties.bak",
                     "server.json.bak",
                     "a folder never seen/deep/file",
                     "maps/other/level.dat",
@@ -185,9 +196,11 @@ mod tests {
                     "config/paper-global.yml",
                     "config/paper-world-defaults.yml",
                     "server-icon.png",
+                    "server.properties.bak",
+                    "config/paper-global.yml.BAK",
                 ],
             ),
-            (Part::Ops, &["ops.json", "ops.txt"]),
+            (Part::Ops, &["ops.json", "ops.txt", "ops.json.bak"]),
             (Part::Whitelist, &["whitelist.json", "white-list.txt"]),
             (
                 Part::Bans,
@@ -227,8 +240,7 @@ mod tests {
                     ".mcsm-aside",
                     ".tmpAb12Cd",
                     "plugins/a/.tmpAb12Cd",
-                    "plugins/a.jar.part",
-                    "paper.jar.part",
+                    "logs/latest.log.bak",
                 ],
             ),
         ];

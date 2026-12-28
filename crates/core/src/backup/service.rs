@@ -51,6 +51,8 @@ const HOME_LIMIT: Duration = Duration::from_secs(2);
 /// How long it is waited for what something holds while a backup is put back.
 /// Virus scanners do that for a while with what has just appeared.
 const HELD_LIMIT: Duration = Duration::from_secs(5);
+/// How long a copy of a server waits for what is done with its backups.
+const TURN_LIMIT: Duration = Duration::from_secs(5);
 const CHUNK: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +131,8 @@ pub struct Options {
     pub settle_auto: Arc<SettleAuto>,
     /// How long a backup that is put back waits for what something else holds.
     pub held_limit: Duration,
+    /// How long a copy of a server waits for its turn.
+    pub turn_limit: Duration,
     /// Called at each step, which goes on when this returns.
     pub on_step: Arc<dyn Fn(Step) + Send + Sync>,
 }
@@ -161,6 +165,7 @@ impl Default for Options {
             free_disk: Arc::new(metrics::drive_free),
             settle_auto: Arc::new(File::sync_all),
             held_limit: HELD_LIMIT,
+            turn_limit: TURN_LIMIT,
             on_step: Arc::new(|_| {}),
         }
     }
@@ -190,6 +195,8 @@ pub struct Backups {
     tidying: Mutex<()>,
     marks: Marks,
     board: Arc<Board>,
+    /// The servers that are read for a copy of them, which is no job of the board.
+    read: Arc<watch::Sender<HashSet<String>>>,
     changed: watch::Sender<u64>,
     /// When this was made. Who was on a server before is not known.
     since: SystemTime,
@@ -215,6 +222,7 @@ impl Backups {
             placing: Mutex::default(),
             tidying: Mutex::default(),
             board: Arc::default(),
+            read: Arc::default(),
             changed: watch::Sender::new(0),
             since: SystemTime::now(),
         })
@@ -231,16 +239,21 @@ impl Backups {
         }
     }
 
-    /// Whether a job of this server goes on or waits for its turn.
+    /// Whether a job of this server goes on or waits for its turn, or the server
+    /// is read for a copy of it, which [`Self::jobs`] does not show.
     pub fn busy(&self, id: &str) -> bool {
-        is_busy(&self.board.views.borrow(), id)
+        is_busy(&self.board.views.borrow(), id) || self.read.borrow().contains(id)
     }
 
-    /// Returns once no job of this server goes on. If it is off it can be started then.
+    /// Returns once no job of this server goes on and it is not read for a copy.
+    /// If it is off it can be started then.
     pub async fn until_free(&self, id: &str) {
-        let mut jobs = self.jobs();
-        // The board is ours, so it does not go away.
-        let _ = jobs.wait_for(|jobs| !is_busy(jobs, id)).await;
+        let (mut jobs, mut read) = (self.jobs(), self.read.subscribe());
+        while self.busy(id) {
+            // Both are ours, so they do not go away.
+            let _ = jobs.wait_for(|jobs| !is_busy(jobs, id)).await;
+            let _ = read.wait_for(|read| !read.contains(id)).await;
+        }
     }
 
     /// Makes an automatic backup, of a running server as of one that is off, and
@@ -540,25 +553,32 @@ impl Backups {
     /// meanwhile, and what it has made by then is its own to take away.
     ///
     /// Until this ends the server has its turn, so that no backup is put back into
-    /// it. One that has something done with its backups already is not waited for:
-    /// that is [`Error::Changing`]. Once begun it runs to its end, whatever becomes
-    /// of the call.
+    /// it, and is [`Self::busy`], so that whoever starts it waits as for a backup:
+    /// a run that ends meanwhile is not started again until all is read. One that
+    /// has something done with its backups is waited for a little while, as much
+    /// of that is over at once, and then is [`Error::Changing`]. Once begun it runs
+    /// to its end, whatever becomes of the call.
     pub(crate) async fn read_for_copy<T: Send + 'static>(
         self: &Arc<Self>,
         id: &str,
         cancel: &CancellationToken,
         take: impl Fn(&Server, &Worlds, bool, &Progress) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let turn = self.desk(id).turn.clone().try_lock_owned();
-        let turn = turn.map_err(|_| Error::Changing(id.to_string()))?;
-        let copying = self.copying.clone().lock_owned();
-        let Some(copying) = cancel.run_until_cancelled(copying).await else {
-            return Err(Error::Cancelled);
+        let turns = async {
+            let turn = self.desk(id).turn.clone().lock_owned();
+            let turn = tokio::time::timeout(self.options.turn_limit, turn).await;
+            let turn = turn.map_err(|_| Error::Changing(id.to_string()))?;
+            // From before it waits for the others: who starts it now would have it
+            // taken from under the copy.
+            let read = Reading::begin(&self.read, id);
+            Ok((turn, read, self.copying.clone().lock_owned().await))
         };
+        let turns = cancel.run_until_cancelled(turns).await;
+        let turns = turns.unwrap_or(Err(Error::Cancelled))?;
         let job = Job::unlisted(cancel.clone());
         let (this, id) = (self.clone(), id.to_string());
         blocking(move || {
-            let _turns = (turn, copying);
+            let _turns = turns;
             let copying = Copying {
                 reads_back: false,
                 take: &|server, worlds, running, _, p| take(server, worlds, running, p),
@@ -1249,6 +1269,32 @@ impl Backups {
         }
         let other = beside_pieces(&home).ok()?;
         Some(then(&home, autos, other))
+    }
+}
+
+/// A server that is read for a copy of it, until this is dropped.
+struct Reading {
+    read: Arc<watch::Sender<HashSet<String>>>,
+    id: String,
+}
+
+impl Reading {
+    fn begin(read: &Arc<watch::Sender<HashSet<String>>>, id: &str) -> Reading {
+        read.send_modify(|read| {
+            read.insert(id.to_string());
+        });
+        Reading {
+            read: read.clone(),
+            id: id.to_string(),
+        }
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.read.send_modify(|read| {
+            read.remove(&self.id);
+        });
     }
 }
 

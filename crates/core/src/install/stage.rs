@@ -70,12 +70,19 @@ pub(crate) struct Stage {
 impl Stage {
     /// Makes a folder under `parent`, which is made too if it is missing.
     pub(crate) fn new(paths: &Paths, store: &Store, parent: &Path) -> Result<Stage> {
-        Stage::named(paths, store, parent, &Uuid::new_v4().to_string())
+        Stage::named(paths, store, parent, &Uuid::new_v4().to_string(), false)
     }
 
-    /// `new` with the name the folder is to have. Whatever has it already is not
-    /// touched.
-    fn named(paths: &Paths, store: &Store, parent: &Path, name: &str) -> Result<Stage> {
+    /// `new` for a server that is copied into the folder. What is left of it goes
+    /// whatever its files are called: a `server.json` among them is none that a
+    /// server was made with.
+    pub(crate) fn for_copy(paths: &Paths, store: &Store, parent: &Path) -> Result<Stage> {
+        Stage::named(paths, store, parent, &Uuid::new_v4().to_string(), true)
+    }
+
+    /// `new` with the name the folder is to have, and whether a server is copied
+    /// into it. Whatever has the name already is not touched.
+    fn named(paths: &Paths, store: &Store, parent: &Path, name: &str, copy: bool) -> Result<Stage> {
         let unusable = |source: io::Error| match source.kind() {
             io::ErrorKind::StorageFull => Error::DiskFull { need: None },
             _ => Error::FolderNotWritable(parent.to_path_buf()),
@@ -116,7 +123,7 @@ impl Stage {
             }
         }
         // Only what this call made is ever removed, so it is written down now.
-        let noted = Noted::new(&paths.state.join(journal::RECORD), dir)?;
+        let noted = Noted::new(&paths.state.join(journal::RECORD), dir, copy)?;
         Ok(Stage {
             place: Place {
                 noted,
@@ -515,7 +522,7 @@ pub(super) mod tests {
         std::fs::write(holder.join("file"), "mine").unwrap();
 
         for name in ["taken", "file"] {
-            let result = Stage::named(&home.paths, &home.store, &home.paths.servers, name);
+            let result = Stage::named(&home.paths, &home.store, &home.paths.servers, name, false);
             assert!(matches!(result, Err(Error::FolderNotWritable(_))), "{name}");
         }
         clean_leftovers(&home.paths);
@@ -614,6 +621,48 @@ pub(super) mod tests {
         clean_leftovers(&home.paths);
         assert!(left.iter().all(|dir| !dir.exists()));
         assert_eq!(home.entries(), [] as [Value; 0]);
+    }
+
+    /// A copy brings the files of the user, whatever they are called.
+    #[tokio::test]
+    async fn what_a_copy_left_goes_also_with_a_server_json_below_it() {
+        let home = Home::new();
+        let fill = |stage: &Stage| {
+            let below = stage.dir().join("plugins").join("x");
+            std::fs::create_dir_all(&below).unwrap();
+            std::fs::write(below.join("server.json"), "{}").unwrap();
+            std::fs::write(stage.dir().join("server.json"), "{}").unwrap();
+        };
+        let copy = || Stage::for_copy(&home.paths, &home.store, &home.paths.servers).unwrap();
+
+        // Cut off by the end of the app.
+        let stage = copy();
+        fill(&stage);
+        let left = crash(stage);
+        clean_leftovers(&home.paths);
+        assert!(!left.exists());
+
+        // Dropped, and discarded.
+        let stage = copy();
+        fill(&stage);
+        let dropped = stage.dir().to_path_buf();
+        drop(stage);
+        let stage = copy();
+        fill(&stage);
+        let discarded = stage.dir().to_path_buf();
+        stage.discard().await;
+        assert!(!dropped.exists() && !discarded.exists());
+        assert_eq!(home.entries(), [] as [Value; 0]);
+        assert!(!home.paths.servers.join(HOLDER).exists());
+
+        // A listed server in it stays, as in any stage.
+        let stage = copy();
+        fill(&stage);
+        let inner = stage.dir().join("deep").join("b");
+        settle_in(&home, &inner, true);
+        let kept = crash(stage);
+        clean_leftovers(&home.paths);
+        assert!(filled(&inner) && kept.join("plugins").exists());
     }
 
     /// How a server can have got into a folder of ours before that was refused.

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::File;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
@@ -25,13 +25,13 @@ use crate::cores::{CoreList, is_core};
 use crate::files::handles::stamp_of;
 use crate::http::long_path;
 use crate::install::{
-    InstallWarning, Progress, Stage, Step, TILE_COLORS, Tools, file_error, launch_files, note_core,
-    noted_core, remove,
+    InstallWarning, Progress, Stage, Step, TILE_COLORS, Tools, file_error, inside, launch_files,
+    note_core, noted_core, remove,
 };
 use crate::model::{Server, ServerConfig, ServerKind};
 use crate::plans::{AUTO_BACKUP, Plans, Schedule};
-use crate::run::DEFAULT_PORT;
-use crate::store::{Store, write_atomic, write_config};
+use crate::run::{DEFAULT_PORT, arg_files, split_args};
+use crate::store::{PortGuard, Store, write_atomic, write_config};
 use crate::{CoreCtx, Error, Result};
 
 pub(crate) use pick::{Part, part_of};
@@ -41,6 +41,9 @@ const SPARE: u64 = 256 * 1024 * 1024;
 const CHUNK: usize = 256 * 1024;
 const PROPERTIES_FILE: &str = "server.properties";
 const EULA_FILE: &str = "eula.txt";
+/// How many ports are passed over for the game of a copy before one is taken as
+/// it comes.
+const PORT_TRIES: usize = 64;
 
 /// What a server listens at beside the game, if it is told to: the setting that
 /// says so, the one with the port, and the port the game takes without one.
@@ -158,6 +161,9 @@ struct Taken {
     level_name: String,
     /// What the app noted as the core it put there.
     core: Option<CoreList>,
+    /// What the server is started with, as far as it has that: the copy cannot
+    /// do without any of it.
+    started: Vec<String>,
     /// How many links were not followed.
     links: usize,
     /// How many files the running server kept to itself.
@@ -175,12 +181,15 @@ impl Copy<'_> {
         if tools.store.dir(&self.req.from).is_none() {
             return Err(Error::UnknownServer(self.req.from.clone()));
         }
+        // Before anything is made: plans that cannot be read are not taken for
+        // none, when the user asked for them.
+        let plans = self.plans()?;
         let parent = tools.store.settings().servers_dir;
         // Shared with the thread that reads the server, which goes on to its end
         // whatever becomes of this: the folder is there for as long.
-        let stage = Arc::new(Stage::new(&tools.paths, &tools.store, &parent)?);
+        let stage = Arc::new(Stage::for_copy(&tools.paths, &tools.store, &parent)?);
         match self.work(&stage).await {
-            Ok((server, taken, plans)) => {
+            Ok((server, taken)) => {
                 // Its folder has moved. Nothing is waited for from here on: a
                 // caller that lets go now would not learn of the server that is
                 // listed.
@@ -198,11 +207,20 @@ impl Copy<'_> {
         }
     }
 
-    async fn work(&self, stage: &Arc<Stage>) -> Result<(Server, Taken, Plans)> {
+    async fn work(&self, stage: &Arc<Stage>) -> Result<(Server, Taken)> {
         let (tools, req) = (self.tools, self.req);
         self.send(Progress::Step(Step::Copy));
         self.check(stage).await?;
-        let taken = self.read(stage).await?;
+        let shown = Arc::new(Shown::new(self.tx.clone()));
+        let taken = self.read(stage, &shown).await?;
+        shown.over();
+        // A copy that is listed can be started.
+        for file in &taken.started {
+            let place = path_of(stage.dir(), file);
+            if !long_path(&place).is_ok_and(|place| place.is_file()) {
+                return Err(file_error(Path::new(file), ErrorKind::NotFound.into()));
+            }
+        }
         for (count, warning) in [
             (taken.links, InstallWarning::LinksLeftOut as fn(u32) -> _),
             (taken.left_out, InstallWarning::FilesLeftOut),
@@ -212,8 +230,6 @@ impl Copy<'_> {
                 self.send(Progress::Warning(warning(count)));
             }
         }
-        // Read now: the server that is copied can be gone once this one is listed.
-        let plans = self.plans();
 
         let store = &tools.store;
         let config = ServerConfig {
@@ -225,18 +241,19 @@ impl Copy<'_> {
             ..taken.config.clone()
         };
         // Held to the end of this, by which the server is listed with it.
-        let port = store.free_port();
-        write_settings(stage.dir(), &taken.level_name, port.port(), store)?;
+        let listed = Listening::of(store);
+        let port = free_game_port(store, &listed.reached);
+        write_settings(stage.dir(), &taken.level_name, port.port(), listed)?;
         self.send(Progress::Step(Step::Finish));
         // Only reached with the user's own yes.
         write_atomic(&stage.dir().join(EULA_FILE), b"eula=true\n")?;
         write_config(stage.dir(), &config)?;
         let server = stage.publish(store, &req.name, self.cancel).await?;
-        Ok((server, taken, plans))
+        Ok((server, taken))
     }
 
-    /// Whether the copy can be started where it goes, and has the room. Nothing
-    /// is written, and the server is not told anything.
+    /// Whether the copy can be started where it goes, has all it is started with,
+    /// and has the room. Nothing is written, and the server is not told anything.
     async fn check(&self, stage: &Arc<Stage>) -> Result<()> {
         let (tools, backups) = (self.tools.clone(), self.backups.clone());
         let (req, stage) = (self.req.clone(), stage.clone());
@@ -248,8 +265,10 @@ impl Copy<'_> {
                 let worlds = worlds_of(server)?;
                 let core = noted_core(&tools.paths.state, &req.from);
                 let sorting = Sorting::of(server, &worlds, core.as_ref());
-                let files = walk(&resolved(&server.dir)?, &[String::new()])?.files;
-                let wanted = files
+                let walked = walk(&resolved(&server.dir)?, &[String::new()])?;
+                sorting.refuse_links(&walked.links)?;
+                let wanted = walked
+                    .files
                     .iter()
                     .filter(|(path, _)| sorting.wants(&req.pick, path));
                 let bytes: u64 = wanted.map(|(_, seen)| seen.size).sum();
@@ -264,15 +283,15 @@ impl Copy<'_> {
     }
 
     /// Copies what was chosen into the stage, while the server does not change.
-    async fn read(&self, stage: &Arc<Stage>) -> Result<Taken> {
-        let (stage, tx) = (stage.clone(), self.tx.clone());
+    async fn read(&self, stage: &Arc<Stage>, shown: &Arc<Shown>) -> Result<Taken> {
+        let (stage, shown) = (stage.clone(), shown.clone());
         let (state, pick) = (self.tools.paths.state.clone(), self.req.pick);
         let read = move |server: &Server, worlds: &Worlds, running: bool, p: &Reading| {
             let reading = Read {
                 to: stage.dir(),
                 pick: &pick,
                 running,
-                tx: &tx,
+                shown: &shown,
             };
             let core = noted_core(&state, &server.config.id);
             reading.take(server, worlds, core, p)
@@ -283,14 +302,11 @@ impl Copy<'_> {
     }
 
     /// The plans the copy begins with.
-    fn plans(&self) -> Plans {
+    fn plans(&self) -> Result<Plans> {
         if !self.req.pick.plans {
-            return Plans::for_new_server();
+            return Ok(Plans::for_new_server());
         }
-        let Ok(mut plans) = self.tools.plans.get(&self.req.from) else {
-            tracing::warn!(server = %self.req.from, "cannot read the plans of a server that is copied");
-            return Plans::for_new_server();
-        };
+        let mut plans = self.tools.plans.get(&self.req.from)?;
         // A backup folder is of one server.
         plans.backup.dir = None;
         for schedule in &mut plans.schedules {
@@ -300,7 +316,7 @@ impl Copy<'_> {
             }
             schedule.last = None;
         }
-        plans
+        Ok(plans)
     }
 
     /// The server is listed by now, so a failure does not undo it.
@@ -347,29 +363,61 @@ fn broke_off() -> Error {
 struct Sorting<'a> {
     worlds: &'a Worlds,
     kind: ServerKind,
-    /// What the server is started from and what the app put in as its core, in
+    /// What the server is started with and what the app put in as its core, in
     /// lower case.
     core: HashSet<String>,
+    /// What the server is started with: the files of its launch, and those its
+    /// JVM options name.
+    started: Vec<String>,
 }
 
 impl<'a> Sorting<'a> {
     fn of(server: &Server, worlds: &'a Worlds, noted: Option<&CoreList>) -> Sorting<'a> {
-        let started = launch_files(&server.config.launch).iter();
+        let launch = launch_files(&server.config.launch).iter();
+        let mut started: Vec<String> = launch.map(|file| file.replace('\\', "/")).collect();
+        // Java ends at once if one of these is missing. One that leads out of the
+        // folder is not the server's to take along.
+        let options = split_args(&server.config.jvm_args).unwrap_or_default();
+        let named = arg_files(&options).filter_map(|file| inside(&server.dir, file, "").ok());
+        started.extend(named);
         let noted = noted.iter().flat_map(|list| &list.files);
-        let places = started.chain(noted.map(|file| &file.path));
+        let places = started.iter().chain(noted.map(|file| &file.path));
         Sorting {
             worlds,
             kind: server.config.kind,
-            core: places
-                .map(|place| place.replace('\\', "/").to_lowercase())
-                .collect(),
+            core: places.map(|place| place.to_lowercase()).collect(),
+            started,
         }
     }
 
     fn part(&self, path: &str) -> Part {
-        part_of(path, &self.worlds.folders, &|path| {
-            self.core.contains(&path.to_lowercase()) || is_core(self.kind, path)
-        })
+        // Wherever it is and whatever it is called.
+        if self.core.contains(&path.to_lowercase()) {
+            return Part::Core;
+        }
+        part_of(path, &self.worlds.folders, &|path| is_core(self.kind, path))
+    }
+
+    /// Fails if one of `links`, which are not followed, is of the core or has
+    /// a place of the core below it: the copy would be listed and not start.
+    fn refuse_links(&self, links: &[String]) -> Result<()> {
+        let is_of_core = |link: &&String| {
+            let holds = |place: &String| pick::below(place, link).is_some();
+            self.part(link) == Part::Core
+                || self.part(&below_link(link)) == Part::Core
+                || self.core.iter().any(holds)
+        };
+        match links.iter().find(is_of_core) {
+            Some(link) => Err(Error::Link { name: link.clone() }),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the user is told that a copy with this choice went without what
+    /// the link at `path` leads to.
+    fn misses_link(&self, pick: &CopyPick, path: &str) -> bool {
+        // What is below it would never go along.
+        self.wants(pick, path) && self.part(&below_link(path)) != Part::Never
     }
 
     /// Whether a copy with this choice takes what is at `path`.
@@ -401,13 +449,52 @@ impl<'a> Sorting<'a> {
     }
 }
 
+/// A place below a link, to ask what the files there would be of.
+fn below_link(link: &str) -> String {
+    format!("{link}/-")
+}
+
+/// Tells the watchers how many bytes are read. A server that ends meanwhile is
+/// read anew, and may have more by then: what is told never goes back, and is
+/// of the amount that was there at first.
+struct Shown {
+    tx: UnboundedSender<Progress>,
+    /// What was told last, and of how much.
+    told: Mutex<(u64, Option<u64>)>,
+}
+
+impl Shown {
+    fn new(tx: UnboundedSender<Progress>) -> Shown {
+        Shown {
+            tx,
+            told: Mutex::default(),
+        }
+    }
+
+    fn bytes(&self, done: u64, total: u64) {
+        let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
+        let total = *told.1.get_or_insert(total);
+        told.0 = told.0.max(done.min(total));
+        let _ = self.tx.send(Progress::Bytes {
+            done: told.0,
+            total: Some(total),
+        });
+    }
+
+    /// All is read.
+    fn over(&self) {
+        let done = self.told.lock().unwrap_or_else(PoisonError::into_inner).0;
+        let _ = self.tx.send(Progress::Bytes { done, total: None });
+    }
+}
+
 /// One reading of a server into the stage.
 struct Read<'a> {
     /// The folder of the stage.
     to: &'a Path,
     pick: &'a CopyPick,
     running: bool,
-    tx: &'a UnboundedSender<Progress>,
+    shown: &'a Shown,
 }
 
 impl Read<'_> {
@@ -424,11 +511,7 @@ impl Read<'_> {
         let root = resolved(&server.dir)?;
         let sorting = Sorting::of(server, worlds, core.as_ref());
         let on = |done, total| {
-            let bytes = Progress::Bytes {
-                done,
-                total: Some(total),
-            };
-            let _ = self.tx.send(bytes);
+            self.shown.bytes(done, total);
             // Looks whether the server is ending, which writes to its world.
             (p.on)(done, total);
         };
@@ -443,10 +526,13 @@ impl Read<'_> {
         };
         let (links, left_out) =
             in_background(|| self.gather(&root, worlds, &sorting, &mut copier))?;
+        let has = |file: &&String| path_of(&root, file).is_file();
+        let started = sorting.started.iter().filter(has).cloned().collect();
         Ok(Taken {
             config: server.config.clone(),
             level_name: worlds.level_name.clone(),
             core,
+            started,
             links,
             left_out,
         })
@@ -486,7 +572,9 @@ impl Read<'_> {
                     return Err(Error::WorldIsLink(world.clone()));
                 }
             }
-            links = walked.links.iter().filter(|link| wanted(link)).count();
+            sorting.refuse_links(&walked.links)?;
+            let missed = |link: &&String| sorting.misses_link(self.pick, link);
+            links = walked.links.iter().filter(missed).count();
             copier.follow(all, &walked.files);
             walked.files.retain(|(path, _)| {
                 wanted(path) && !copier.put.contains_key(path) && !left.contains(path)
@@ -502,13 +590,18 @@ impl Read<'_> {
                 match copier.copy(&path) {
                     Ok(true) => {}
                     Ok(false) => gone.push(path),
-                    Err(why) => self.leave(&mut left, all, &path, why)?,
+                    Err(why) => self.leave(&mut left, sorting, &path, why)?,
                 }
             }
             Ok((true, gone))
         })?;
         for name in still_gone.into_iter().filter(|name| wanted(name)) {
-            self.leave(&mut left, all, &name, Error::WorldChanging(name.clone()))?;
+            self.leave(
+                &mut left,
+                sorting,
+                &name,
+                Error::WorldChanging(name.clone()),
+            )?;
         }
         // The copy would have nothing in place of the world there is.
         if world_lost {
@@ -518,19 +611,22 @@ impl Read<'_> {
     }
 
     /// Goes without `path`, which could not be taken for `why`. Fails with that
-    /// where nothing may be missed: of a server that is off, and of a world.
+    /// where nothing may be missed: of a server that is off, of a world, and of
+    /// what the server is started from.
     fn leave(
         &self,
         left: &mut BTreeSet<String>,
-        worlds: &[String],
+        sorting: &Sorting,
         path: &str,
         why: Error,
     ) -> Result<()> {
+        let worlds = &sorting.worlds.folders;
         let held_or_changing = matches!(why, Error::InUse { .. } | Error::WorldChanging(_));
         let of_a_world = worlds
             .iter()
             .any(|world| is_below(path, world) || is_below(world, path));
-        if !self.running || !held_or_changing || of_a_world {
+        let of_the_core = sorting.part(path) == Part::Core;
+        if !self.running || !held_or_changing || of_a_world || of_the_core {
             return Err(why);
         }
         left.insert(path.to_string());
@@ -654,10 +750,10 @@ fn empty(dir: &Path) -> Result<()> {
 /// Gives the copy in `dir` ports of its own. One that came without settings gets
 /// a list of its own, which names the world the copy has.
 ///
-/// `port` is for the game. What else the copy listens at keeps its port unless a
-/// listed server listens there too, and gets the next one that is free if so:
-/// the server that was copied is listed, so each of these is another.
-fn write_settings(dir: &Path, level_name: &str, port: u16, store: &Store) -> Result<()> {
+/// `port` is for the game. What else the copy listens at keeps its port unless
+/// one of the `listed` servers listens there too, and gets the next one that is
+/// free if so: the server that was copied is listed, so each of these is another.
+fn write_settings(dir: &Path, level_name: &str, port: u16, listed: Listening) -> Result<()> {
     let file = dir.join(PROPERTIES_FILE);
     let mut settings = match std::fs::read(&file) {
         Ok(bytes) => Properties::parse(&bytes),
@@ -669,25 +765,57 @@ fn write_settings(dir: &Path, level_name: &str, port: u16, store: &Store) -> Res
         Err(error) => return Err(file_error(&file, error)),
     };
     settings.set("server-port", &port.to_string());
-    let folders = store.folders();
-    let listed: Vec<Properties> = folders.iter().flat_map(|(_, dir)| load(dir)).collect();
-    let taken_by = |listeners: &[Listener]| -> HashSet<u16> {
-        let ports = |of: &Properties| {
-            let ports = listeners
-                .iter()
-                .filter_map(|listener| port_of(of, listener));
-            ports.collect::<Vec<u16>>()
-        };
-        listed.iter().flat_map(ports).collect()
-    };
-    // The game and these two are reached the same way, and the query another.
-    let mut taken = taken_by(&[RCON, MANAGEMENT]);
-    taken.extend(listed.iter().map(game_port));
-    taken.insert(port);
-    own_port(&mut settings, &RCON, &mut taken);
-    own_port(&mut settings, &MANAGEMENT, &mut taken);
-    own_port(&mut settings, &QUERY, &mut taken_by(&[QUERY]));
+    let Listening {
+        mut reached,
+        mut asked,
+    } = listed;
+    reached.insert(port);
+    own_port(&mut settings, &RCON, &mut reached);
+    own_port(&mut settings, &MANAGEMENT, &mut reached);
+    own_port(&mut settings, &QUERY, &mut asked);
     write_atomic(&file, &settings.to_bytes())
+}
+
+/// The ports the listed servers listen at.
+struct Listening {
+    /// For the game, RCON and the management server, which are reached the same
+    /// way.
+    reached: HashSet<u16>,
+    /// For the query, which is reached another way.
+    asked: HashSet<u16>,
+}
+
+impl Listening {
+    /// Reads the settings of every listed server.
+    fn of(store: &Store) -> Listening {
+        let folders = store.folders();
+        let listed: Vec<Properties> = folders.iter().flat_map(|(_, dir)| load(dir)).collect();
+        let on = |listener: Listener| {
+            let ports = listed.iter().filter_map(move |of| port_of(of, &listener));
+            ports.collect::<HashSet<u16>>()
+        };
+        let mut reached = on(RCON);
+        reached.extend(on(MANAGEMENT));
+        reached.extend(listed.iter().map(game_port));
+        Listening {
+            reached,
+            asked: on(QUERY),
+        }
+    }
+}
+
+/// A port for the game of a copy that no listed server listens at, for whatever
+/// it does: the store looks only at the ports of the games. Held until dropped.
+fn free_game_port<'a>(store: &'a Store, taken: &HashSet<u16>) -> PortGuard<'a> {
+    let mut passed = Vec::new();
+    loop {
+        let port = store.free_port();
+        if !taken.contains(&port.port()) || passed.len() == PORT_TRIES {
+            return port;
+        }
+        // Held meanwhile, so that the store gives the next one.
+        passed.push(port);
+    }
 }
 
 /// The port the game listens at.
