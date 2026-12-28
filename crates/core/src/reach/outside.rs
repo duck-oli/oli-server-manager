@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::http::Http;
 use crate::plans::unix_seconds;
-use crate::reach::object;
+use crate::reach::{Astray, Found, object};
 use crate::{Error, Result};
 
 const ADDRESS_BASE: &str = "https://api.ipify.org";
@@ -22,7 +22,7 @@ const MAX_ADDRESS: usize = 64;
 /// An answer holds the icon of the server, which is some KB.
 const MAX_STATUS: usize = 1 << 20;
 /// How long mcstatus.io gives the same answer again.
-const KEPT_THERE: Duration = Duration::from_secs(60);
+pub(super) const KEPT_THERE: Duration = Duration::from_secs(60);
 /// The longest an answer of either service may take.
 const ANSWER_LIMIT: Duration = Duration::from_secs(30);
 /// The longest a domain and one label of it can be, and the longest its lookup
@@ -30,6 +30,8 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(30);
 const MAX_DOMAIN: usize = 253;
 const MAX_LABEL: usize = 63;
 const LOOKUP_LIMIT: Duration = Duration::from_secs(10);
+/// Where a name points, for tests that ask no one.
+type Names = fn(&str) -> Option<Vec<Ipv4Addr>>;
 
 /// Whether the server can be reached from outside.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +66,7 @@ pub struct Outside {
     address_base: String,
     status_base: String,
     limit: Duration,
+    names: Option<Names>,
 }
 
 impl Outside {
@@ -73,6 +76,7 @@ impl Outside {
             address_base: ADDRESS_BASE.to_string(),
             status_base: STATUS_BASE.to_string(),
             limit: ANSWER_LIMIT,
+            names: None,
         }
     }
 
@@ -87,6 +91,57 @@ impl Outside {
     pub fn with_limit(mut self, limit: Duration) -> Outside {
         self.limit = limit;
         self
+    }
+
+    /// Replaces how names are looked up, for tests.
+    pub fn with_names(mut self, names: Names) -> Outside {
+        self.names = Some(names);
+        self
+    }
+
+    /// The one press of the page: learns the address of the home, and then asks
+    /// whether `port` can be reached by it, or by `domain`. `answers` is whether
+    /// the server tells of itself; without that, no answer means nothing.
+    ///
+    /// Where the address cannot be learned and there is no domain, nothing is
+    /// asked about. Dropping this ends the requests.
+    pub async fn look(
+        &self,
+        domain: Option<&str>,
+        port: u16,
+        bedrock: Option<u16>,
+        answers: bool,
+    ) -> Found {
+        let at_home = self.address().await.ok();
+        let astray = match (domain, at_home) {
+            (Some(domain), Some(home)) => Astray::of(self.points_to(domain).await.as_deref(), home),
+            _ => None,
+        };
+        let host = domain
+            .map(str::to_string)
+            .or_else(|| at_home.map(|address| address.to_string()));
+        let mut checked = match host {
+            Some(host) => self.check(&host, port, bedrock).await,
+            None => Checked {
+                at: SystemTime::now(),
+                java: Answer::Unknown,
+                bedrock: bedrock.map(|_| Answer::Unknown),
+                again_in: None,
+            },
+        };
+        if !answers && checked.java == Answer::Closed {
+            checked.java = Answer::Unknown;
+        }
+        Found {
+            at_home,
+            port,
+            checked,
+            astray,
+            domain: domain.map(str::to_string),
+            // The firewall is not for this to look at.
+            shut_here: false,
+            repeat: false,
+        }
     }
 
     /// The address of the home on the internet.
@@ -141,6 +196,9 @@ impl Outside {
     /// name that does not exist, so it is not to be read as nothing being wrong
     /// with the domain.
     pub async fn points_to(&self, domain: &str) -> Option<Vec<Ipv4Addr>> {
+        if let Some(names) = self.names {
+            return names(domain);
+        }
         if !is_host(domain) {
             return None;
         }

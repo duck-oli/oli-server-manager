@@ -509,7 +509,7 @@ fn writable_elsewhere(folder: &Path) -> bool {
 /// `Error::RightsNotPutBack`.
 pub fn allow(paths: &Paths, folder: &Path, what: Use) -> Result<()> {
     allow_with(paths, folder, what, grant::this_pc, |line| {
-        elevated::run(line, WAIT)
+        elevated::run(line, WAIT, None)
     })
 }
 

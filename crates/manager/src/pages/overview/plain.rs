@@ -8,7 +8,7 @@ const CUT: &str = "… (나머지는 기록 파일에 있습니다)";
 
 /// `text` without what colors, reorders or hides it, on one line and not longer
 /// than `MAX_SHOWN`.
-pub(super) fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let mut shown = String::with_capacity(text.len().min(MAX_SHOWN * 4));
     let mut chars = text.chars().peekable();
     let mut count = 0;

@@ -113,12 +113,15 @@ pub fn look(java: &Path, ports: &[Port]) -> Wall {
 /// [`NotAllowed::ThisJava`]. No rule that was there is deleted.
 /// `Error::Cancelled` if the user said no to Windows.
 ///
+/// `owner` is the window the question of Windows comes in front of, the handle of
+/// which Windows asks for; without one it may only blink in the task bar.
+///
 /// What Windows starts is the file this app itself runs from, as
 /// [`note_app`](crate::elevated::note_app) saw it first. Without that, or with
 /// another file in its place, nothing is asked and it is [`NotAllowed::Failed`].
 /// What remains is that a program of the user can have exchanged the file before
 /// the app was started, as with every app that is installed for one user.
-pub fn allow(java: &Path, ports: &[Port], over_block: bool) -> Result<()> {
+pub fn allow(java: &Path, ports: &[Port], over_block: bool, owner: Option<isize>) -> Result<()> {
     let ports = keys(ports);
     if ports.is_empty() {
         return Ok(());
@@ -140,7 +143,7 @@ pub fn allow(java: &Path, ports: &[Port], over_block: bool) -> Result<()> {
         return Ok(());
     }
     let java = java.path.to_str().ok_or_else(place)?;
-    admin::run(java, &ports, over_block)
+    admin::run(java, &ports, over_block, owner)
 }
 
 /// The ports that are to be open, each once.

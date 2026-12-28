@@ -24,11 +24,11 @@ use crate::paths::is_file_name;
 use crate::store::{persist, persist_if, stage};
 use crate::{Error, Result};
 
-use properties::DEFAULTS;
+use properties::basic_of;
 
 pub(crate) use init::{ENOUGH, INSTALLER, Lister, Scratch, remove_scratches};
 pub use init::{InitLimits, SettingsSource, init_settings};
-pub use properties::{Properties, load, save_changes};
+pub use properties::{Properties, basic_entries, load, save_changes};
 
 /// The largest settings file that is read.
 pub(crate) const MAX_BYTES: usize = 5 * 1024 * 1024;
@@ -850,7 +850,8 @@ pub fn read(server_dir: &Path, f: &ConfigFile) -> Result<Document> {
     let path = server_dir.join(&f.path);
     let bytes = read_own(server_dir, &f.path)?;
     if is_server_properties(f) {
-        let properties = Properties::parse(bytes.as_deref().unwrap_or(DEFAULTS));
+        let bytes = bytes.unwrap_or_else(|| basic_of(server_dir));
+        let properties = Properties::parse(&bytes);
         return property_document(f, &properties);
     }
     let bytes = bytes.ok_or_else(|| missing(&path))?;
@@ -984,7 +985,7 @@ pub(crate) fn read_own(dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
 /// `None` when the file does not exist. No more than the limit is read, so that
 /// a damaged file cannot fill the memory. `name` is the file's place in `dir`. As the
 /// server does, this follows links.
-fn read_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
     read_with(dir, name, |path| File::open(path))
 }
 

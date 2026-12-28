@@ -43,6 +43,11 @@ fn choose(interfaces: &[Interface]) -> Option<Ipv4Addr> {
         .map(|at| at.address)
 }
 
+/// The address of this PC at home, or `None` without a network. Asks Windows.
+pub(crate) fn lan_ip() -> Option<Ipv4Addr> {
+    choose(&interfaces())
+}
+
 /// `192.168.0.12:25565`, or `None` without a network. No packet is sent to find
 /// it. Asks Windows, which can take a moment.
 pub fn lan_address(port: u16) -> Option<String> {

@@ -14,7 +14,13 @@ use gpui_kit::{
     div,
     prelude::FluentBuilder as _,
 };
-use mcsm_core::{APP_NAME, model::ServerKind, places::Kind, run::RunState};
+use mcsm_core::{
+    APP_NAME,
+    model::ServerKind,
+    places::Kind,
+    reach::{Held, Holder, Proto},
+    run::RunState,
+};
 use mcsm_ui::{
     Badge, BtnStyle, Dot, IconName, WindowButtons, button, card, dialog, icon_button, nav_item,
     nav_menu, status_dot,
@@ -25,27 +31,29 @@ use mcsm_ui::{
 
 use crate::{
     address::CopyAddress,
-    app::{AppModel, Content, Instead, PackChange, Page, Question, ServerItem},
+    app::{AppModel, Content, Instead, PackChange, Page, Question, ServerItem, one_address},
     downloads,
     eula::{self, eula_dialog},
-    pages::{Pages, settings, subject},
+    pages::{Pages, connection::words_of_astray, settings, subject},
     rail::RailState,
     win,
 };
 
 /// The pages of the menu, in order.
-const MENU: [(Page, IconName); 5] = [
+const MENU: [(Page, IconName); 6] = [
     (Page::Overview, IconName::LayoutDashboard),
     (Page::Performance, IconName::Activity),
+    (Page::Users, IconName::Users),
     (Page::Files, IconName::Folder),
     (Page::Content, IconName::Package),
     (Page::Settings, IconName::SlidersHorizontal),
 ];
 
 /// The lower group of the menu, separated by `NAV_GROUP_GAP`.
-const LOWER_MENU: [(Page, IconName); 2] = [
+const LOWER_MENU: [(Page, IconName); 3] = [
     (Page::Backup, IconName::Archive),
     (Page::Schedule, IconName::CalendarClock),
+    (Page::Connection, IconName::Globe),
 ];
 
 /// How often the time a server has been running is written anew.
@@ -354,6 +362,8 @@ impl Shell {
                 notices
                     .iter()
                     .flat_map(|n| [n.what.clone(), n.fix.clone()])
+                    // Words of a server come without what to do about them.
+                    .filter(|line| !line.is_empty())
                     .collect(),
                 "닫기",
                 None,
@@ -397,6 +407,32 @@ impl Shell {
                         true
                     })
                     .open(window, cx);
+            }
+            Question::PortsHeld { id, held } => (
+                format!("'{}' · 그래도 켤까요?", model.name_of(id)),
+                held.iter().map(said_of_held).collect(),
+                "취소",
+                Some(("그래도 켜기", BtnStyle::Primary)),
+            ),
+            Question::AddressMoved { servers, .. } => {
+                // No server is named where it is of more than one.
+                let title = match servers.as_slice() {
+                    [only] => format!("'{}' · 접속 주소가 바뀌었습니다", model.name_of(&only.id)),
+                    _ => "접속 주소가 바뀌었습니다".to_string(),
+                };
+                let astray = servers
+                    .iter()
+                    .filter_map(|server| server.astray)
+                    .map(|astray| words_of_astray(astray).to_string());
+                let addresses = servers.iter().map(|server| server.address.clone());
+                let mut lines: Vec<String> = Vec::new();
+                for line in astray.chain(addresses) {
+                    if !lines.contains(&line) {
+                        lines.push(line);
+                    }
+                }
+                let copy = one_address(servers).map(|_| ("복사", BtnStyle::Primary));
+                (title, lines, "닫기", copy)
             }
             // With the dialog of its own, whose yes only a press gives.
             Question::Eula { id, .. } => {
@@ -666,7 +702,7 @@ impl Shell {
                         .icon(IconName::Power)
                         .disabled(state == RunState::Unknown)
                         .on_click(move |_, _, cx| {
-                            power.update(cx, |model, cx| model.start(&power_id, false, cx));
+                            power.update(cx, |model, cx| model.press_start(&power_id, cx));
                         })
                 } else if matches!(state, RunState::Left { .. }) {
                     // There is no way to tell it to stop: the question comes back.
@@ -949,4 +985,20 @@ impl Render for Shell {
                 this.children(downloads::list(self, window, cx))
             })
     }
+}
+
+/// A port that something else has, as it is said before a start.
+fn said_of_held(held: &Held) -> String {
+    let kind = match held.proto {
+        Proto::Tcp => "TCP",
+        Proto::Udp => "UDP",
+    };
+    let who = match &held.by {
+        Holder::Server(name) | Holder::Program(Some(name)) => {
+            let name = format!("'{name}'");
+            format!("{name}{}", subject(&name))
+        }
+        Holder::Program(None) => "다른 프로그램이".to_string(),
+    };
+    format!("{}({kind}) 포트를 {who} 쓰고 있습니다.", held.number)
 }

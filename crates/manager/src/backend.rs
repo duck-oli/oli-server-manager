@@ -9,6 +9,7 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     io::{ErrorKind, Read as _},
+    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
@@ -20,7 +21,7 @@ use std::{
 
 use crate::{
     autostart, installed,
-    lan::join_address,
+    lan::{join_address, lan_ip},
     messages::{Notice, explain},
     notices,
     open::{self, OpenError, Place},
@@ -60,9 +61,14 @@ use mcsm_core::{
         forget_kept_settings, kept_settings, pack_about, read_kept,
     },
     paths::Paths,
+    people::{self, Account, Found, Names, People, lists, live},
     places::{self, Kind, Spots, can_write},
     plans::{BackupPlan, PlanStore, Plans, Power, Schedule, Step, TimeOfDay, When},
     provider::{Build, GameVersion},
+    reach::{
+        self, Answer, Found as FoundOutside, Held, Kept, Lookout, News, NotAllowed, Outside,
+        OwnPort, Port, PortKey, ServerSays, Started, Wall, firewall,
+    },
     run::{ConsoleLine, Orphan, RunSnapshot, RunState, StartError, Supervisor},
     schedule::{Hands, Running, Schedules, Told, WindowsClock},
     store::{AppSettings, Listed, Store, write_atomic},
@@ -309,11 +315,105 @@ pub trait FilesApi: Send + Sync {
 /// takes back.
 pub use mcsm_core::core_change::Seen as CoreSeen;
 
+/// How a change of the lists of players is taken back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WayBack {
+    Lists(lists::Undo),
+    /// Of the demo, which touches no files: the change that takes it back.
+    Demo(lists::Edit),
+}
+
+/// What came of changing the lists of a server, or of sending a player away.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Changed {
+    /// It is as asked. No way back where there is none now: a running server
+    /// whose commands cannot bring back what was there.
+    Done(Option<WayBack>),
+    /// The server did not take it. `said` are the first lines its console had,
+    /// and none where nothing was sent to it.
+    NotTaken { said: Vec<String>, sent: bool },
+}
+
+/// What the page of the connection shows of a server, read anew each time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Connection {
+    pub kept: Kept,
+    pub says: ServerSays,
+    /// The ports of the server, that of the game first.
+    pub ports: Vec<Port>,
+    /// The port of Geyser that is asked about, where it can be.
+    pub bedrock: Option<u16>,
+    /// For each port, the name of another server that runs and has it, where
+    /// this one does not run.
+    pub taken: Vec<Option<String>>,
+    /// The addresses of this PC at home and of its router.
+    pub lan: Option<Ipv4Addr>,
+    pub gateway: Option<Ipv4Addr>,
+    /// Whether there is a Java of this server that the firewall can be told of.
+    pub java: bool,
+    /// What the firewall does, where the page asks: `None` otherwise.
+    pub wall: Option<Wall>,
+}
+
+/// What the start of a server found that the user is to be told of its address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddressNews {
+    pub server: String,
+    pub news: News,
+}
+
+/// What the user changes of what is kept of a connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionChange {
+    /// The domain to give out, or `None` for the address of the home.
+    Domain(Option<(String, Option<u16>)>),
+    AddPort(OwnPort),
+    RemovePort(PortKey),
+    /// Whether a port is one of those to open.
+    OpenPort(PortKey, bool),
+}
+
 pub trait Backend: 'static {
     /// Every listed server, also those that cannot be read.
     fn servers(&self) -> Fut<Vec<ServerEntry>>;
     fn settings(&self) -> Fut<AppSettings>;
     fn save_settings(&self, settings: AppSettings) -> Fut<Result<()>>;
+
+    /// What is shown of how friends reach the server. Reads files and asks
+    /// Windows, and nobody outside.
+    fn connection(&self, id: &str) -> Fut<Result<Connection>>;
+    /// Asks the two services outside, and keeps nothing. Dropping it ends the
+    /// requests.
+    fn check_outside(&self, id: &str) -> Fut<Result<FoundOutside>>;
+    /// Keeps what [`Backend::check_outside`] found.
+    fn note_check(&self, id: &str, found: FoundOutside) -> Fut<Result<()>>;
+    fn change_connection(&self, id: &str, change: ConnectionChange) -> Fut<Result<()>>;
+    /// Lets the server's Java through the firewall of Windows, which asks the
+    /// user, in front of the window `owner`.
+    fn allow_in_firewall(
+        &self,
+        id: &str,
+        over_block: bool,
+        owner: Option<isize>,
+    ) -> Fut<Result<()>>;
+    /// What the starts of servers found of their addresses, from now on.
+    fn address_news(&self) -> broadcast::Receiver<AddressNews>;
+    /// The ports of a server that is off which something else has: asked before
+    /// it is started by hand. Nothing where it cannot be told.
+    fn ports_held(&self, id: &str) -> Fut<Vec<Held>>;
+
+    /// Who is there, who was there and who is on a list of the server.
+    fn people(&self, id: &str) -> Fut<Result<People>>;
+    /// By command while the server runs, in its files while it is off.
+    fn edit_people(&self, id: &str, edit: lists::Edit) -> Fut<Result<Changed>>;
+    fn undo_people(&self, id: &str, way: WayBack) -> Fut<Result<Changed>>;
+    /// Sends away someone who is connected to a running server.
+    fn kick(&self, id: &str, name: String, reason: Option<String>) -> Fut<Result<Changed>>;
+    /// Bans a player and the address they are connected from, of a running
+    /// server.
+    fn ban_with_ip(&self, id: &str, who: Account, reason: Option<String>) -> Fut<Result<Changed>>;
+    /// Whom a name stands for on the server.
+    fn find_player(&self, id: &str, name: String) -> Fut<Result<Found>>;
 
     /// What `borrow` gives must be copied and let go at once.
     fn state(&self, id: &str) -> watch::Receiver<RunSnapshot>;
@@ -722,6 +822,171 @@ pub trait Backend: 'static {
     fn change_layout(&self, change: LayoutChange) -> Fut<Result<Layout>>;
 }
 
+/// Whether only this PC can reach the server, which listens at `ip`. A name
+/// that was not looked up is judged by what the settings say of it.
+fn keeps_to_this_pc(store: &Store, id: &str, ip: Option<IpAddr>) -> bool {
+    match ip {
+        Some(ip) => ip.to_canonical().is_loopback(),
+        None => server_of(store, id).is_ok_and(|server| ServerSays::of(&server.dir).only_here),
+    }
+}
+
+fn server_of(store: &Store, id: &str) -> Result<Server> {
+    let server = store.servers().into_iter().find_map(|listed| match listed {
+        Listed::Ok(server) if server.config.id == id => Some(server),
+        _ => None,
+    });
+    server.ok_or_else(|| Error::UnknownServer(id.to_string()))
+}
+
+/// The ports of the server: that of the game as it listens, not as the file
+/// says now.
+fn ports_of(server: &Server, kept: &Kept, supervisor: &Supervisor) -> Vec<Port> {
+    let mut ports = reach::ports(&server.dir, kept);
+    let listening = supervisor.listening(&server.config.id).ok();
+    let listening = listening.map(|(port, _)| port).filter(|port| *port > 0);
+    if let (Some(port), Some(first)) = (listening, ports.first_mut()) {
+        first.number = port;
+    }
+    ports
+}
+
+/// The Java of the server that the firewall can be told of: none before it was
+/// ever fetched.
+fn java_of(ctx: &CoreCtx, config: &ServerConfig) -> Option<PathBuf> {
+    if let JavaChoice::Custom { path } = &config.java {
+        return path.is_file().then(|| path.clone());
+    }
+    let default = ctx.store.settings().java_vendor;
+    let vendor = java::resolve(&config.java, default, config.java_major).unwrap_or(default);
+    let found = ctx.java.find(vendor, config.java_major, JavaNeed::Run);
+    found.map(|java| java.exe)
+}
+
+/// Reads what is shown of a connection. Files and Windows are asked: not for
+/// the thread that draws.
+fn connection_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Connection> {
+    let server = server_of(&ctx.store, id)?;
+    let kept = ctx.reach.get(id);
+    let ports = ports_of(&server, &kept, supervisor);
+    let server_port = ports.first().map_or(25565, |port| port.number);
+    // Only before it is started is it told that another has a port of its.
+    let others = match supervisor.state(id).borrow().state.is_off() {
+        true => ports_of_the_running(ctx, supervisor, id),
+        false => Vec::new(),
+    };
+    let taken = ports.iter().map(|port| reach::taken(port, &others));
+    let taken = taken.collect();
+    // The firewall is read only where the page says something of it.
+    let looks = kept
+        .checked(server_port)
+        .is_some_and(|checked| checked.java != Answer::Open);
+    let java = java_of(ctx, &server.config);
+    let wall = java.as_deref().filter(|_| looks);
+    let wall = wall.map(|java| firewall::look(java, &ports));
+    Ok(Connection {
+        says: ServerSays::of(&server.dir),
+        bedrock: reach::bedrock_ping(&server.dir),
+        lan: lan_ip(),
+        gateway: reach::gateway(),
+        java: java.is_some(),
+        wall,
+        taken,
+        ports,
+        kept,
+    })
+}
+
+/// The servers that run, but `id`.
+fn running_but(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Vec<Server> {
+    let others = ctx
+        .store
+        .servers()
+        .into_iter()
+        .filter_map(|listed| match listed {
+            Listed::Ok(server) if server.config.id != id => Some(server),
+            _ => None,
+        });
+    others
+        .filter(|other| !supervisor.state(&other.config.id).borrow().state.is_off())
+        .collect()
+}
+
+/// The names and ports of the servers that run, but `id`.
+fn ports_of_the_running(
+    ctx: &CoreCtx,
+    supervisor: &Supervisor,
+    id: &str,
+) -> Vec<(String, Vec<Port>)> {
+    running_but(ctx, supervisor, id)
+        .iter()
+        .map(|other| {
+            let kept = ctx.reach.get(&other.config.id);
+            let ports = ports_of(other, &kept, supervisor);
+            (other.config.name.clone(), ports)
+        })
+        .collect()
+}
+
+/// The ports of a server that is off which a server that runs or another program
+/// has. Files and Windows are asked: not for the thread that draws.
+fn held_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Vec<Held>> {
+    let server = server_of(&ctx.store, id)?;
+    let kept = ctx.reach.get(id);
+    let ports = ports_of(&server, &kept, supervisor);
+    // The address it is told to listen at.
+    let at = |id: &str| supervisor.listening(id).ok().and_then(|(_, at)| at);
+    let others: Vec<reach::Other> = running_but(ctx, supervisor, id)
+        .iter()
+        .map(|other| {
+            let kept = ctx.reach.get(&other.config.id);
+            reach::Other {
+                name: other.config.name.clone(),
+                ports: ports_of(other, &kept, supervisor),
+                at: at(&other.config.id),
+            }
+        })
+        .collect();
+    Ok(reach::held(&ports, at(id), &others))
+}
+
+/// Whom a look at the address asks.
+fn outside_of(ctx: &CoreCtx) -> Outside {
+    let outside = Outside::new(ctx.http.clone());
+    // No test asks the real service: one that is to be answered says who.
+    #[cfg(test)]
+    let outside = outside.with_sources("http://127.0.0.1:9", "http://127.0.0.1:9");
+    outside
+}
+
+/// What a check asks about.
+struct Asks {
+    domain: Option<String>,
+    port: u16,
+    bedrock: Option<u16>,
+    answers: bool,
+    /// The firewall blocks now, which a "no" would then be of.
+    shut_here: bool,
+}
+
+fn asks_of(ctx: &CoreCtx, supervisor: &Supervisor, id: &str) -> Result<Asks> {
+    let server = server_of(&ctx.store, id)?;
+    let kept = ctx.reach.get(id);
+    let ports = ports_of(&server, &kept, supervisor);
+    let server_port = ports.first().map_or(25565, |port| port.number);
+    let says = ServerSays::of(&server.dir);
+    let java = java_of(ctx, &server.config);
+    let blocked =
+        java.is_some_and(|java| matches!(firewall::look(&java, &ports), Wall::Blocked { .. }));
+    Ok(Asks {
+        shut_here: says.only_here || blocked,
+        port: kept.asked_port(server_port),
+        bedrock: reach::bedrock_ping(&server.dir),
+        answers: says.answers,
+        domain: kept.domain,
+    })
+}
+
 /// The error of a task that broke off.
 fn broke_off() -> Error {
     Error::Io {
@@ -906,6 +1171,21 @@ fn ctx_of(paths: &Paths) -> Result<CoreCtx> {
     })
 }
 
+/// The way back of a change that was made: `by_command` of a running server,
+/// which not every change has.
+fn way_back(back: Option<lists::Undo>, by_command: bool) -> Option<WayBack> {
+    let back = back.filter(|back| !by_command || back.can_be_told());
+    back.map(WayBack::Lists)
+}
+
+/// What a running server told of a change.
+fn changed(told: live::Told) -> Changed {
+    match told {
+        live::Told::Done(back) => Changed::Done(way_back(back, true)),
+        live::Told::NotTaken { said, sent } => Changed::NotTaken { said, sent },
+    }
+}
+
 /// Every listed server, as the screens see it.
 fn list(store: &Store) -> Vec<ServerEntry> {
     store
@@ -1022,12 +1302,15 @@ impl CoreBackend {
             restarted: Mutex::default(),
             restored: watch::Sender::default(),
             seen_to: Mutex::default(),
+            looked_at: Mutex::default(),
             session: Mutex::new(false),
             closing: Mutex::default(),
             turns: Mutex::default(),
             noting: Mutex::default(),
             unmet: Mutex::default(),
             in_hand: watch::Sender::new(0),
+            lookout: Mutex::new(Arc::new(Lookout::new(outside_of(&ctx)))),
+            address_news: broadcast::Sender::new(16),
             #[cfg(test)]
             stand_ins: Mutex::default(),
             #[cfg(test)]
@@ -1088,6 +1371,12 @@ impl CoreBackend {
             #[cfg(test)]
             held: Mutex::default(),
         }
+    }
+
+    /// Replaces whom the looks at the address ask, for tests.
+    #[cfg(test)]
+    fn looks_with(&self, outside: Outside) {
+        *locked(&self.joined.lookout) = Arc::new(Lookout::new(outside));
     }
 
     #[cfg(test)]
@@ -1220,6 +1509,8 @@ impl Backend for CoreBackend {
             look_pace: Default::default(),
             restart_after_crash: false,
             backups_limit_gb: None,
+            asked_outside: false,
+            look_at_address: true,
         };
         blocking(&self.runtime, broke, move || store.settings())
     }
@@ -1230,6 +1521,196 @@ impl Backend for CoreBackend {
             store.save_settings(&settings)?;
             supervisor.set_pace(settings.look_pace);
             Ok(())
+        })
+    }
+
+    fn connection(&self, id: &str) -> Fut<Result<Connection>> {
+        let (ctx, supervisor) = (self.ctx.clone(), self.supervisor.clone());
+        let id = id.to_string();
+        result(&self.runtime, move || connection_of(&ctx, &supervisor, &id))
+    }
+
+    fn check_outside(&self, id: &str) -> Fut<Result<FoundOutside>> {
+        let (ctx, supervisor) = (self.ctx.clone(), self.supervisor.clone());
+        let id = id.to_string();
+        let task = self.runtime.spawn(async move {
+            let http = ctx.http.clone();
+            let asks = tokio::task::spawn_blocking(move || asks_of(&ctx, &supervisor, &id));
+            let asks = asks.await.unwrap_or_else(|_| Err(broke_off()))?;
+            let outside = Outside::new(http);
+            let domain = asks.domain.as_deref();
+            let mut found = outside
+                .look(domain, asks.port, asks.bedrock, asks.answers)
+                .await;
+            found.shut_here = asks.shut_here;
+            Ok(found)
+        });
+        // Nobody waits for the answer of one that is let go.
+        let task = AbortOnDrop(task);
+        Box::pin(async move {
+            let mut task = task;
+            let done = (&mut task.0).await;
+            done.unwrap_or_else(|_| Err(broke_off()))
+        })
+    }
+
+    fn note_check(&self, id: &str, found: FoundOutside) -> Fut<Result<()>> {
+        let (store, reach) = (self.ctx.store.clone(), self.ctx.reach.clone());
+        let id = id.to_string();
+        result(&self.runtime, move || {
+            let inside = lan_ip();
+            reach.change(&store, &id, |kept| kept.note(&found, inside))?;
+            Ok(())
+        })
+    }
+
+    fn change_connection(&self, id: &str, change: ConnectionChange) -> Fut<Result<()>> {
+        let (store, reach) = (self.ctx.store.clone(), self.ctx.reach.clone());
+        let id = id.to_string();
+        result(&self.runtime, move || {
+            reach.change(&store, &id, |kept| match change {
+                ConnectionChange::Domain(domain) => kept.set_domain(domain),
+                ConnectionChange::AddPort(port) => {
+                    kept.add_port(port);
+                }
+                ConnectionChange::RemovePort(key) => kept.remove_port(key),
+                ConnectionChange::OpenPort(key, open) => kept.set_open(key, open),
+            })?;
+            Ok(())
+        })
+    }
+
+    fn allow_in_firewall(
+        &self,
+        id: &str,
+        over_block: bool,
+        owner: Option<isize>,
+    ) -> Fut<Result<()>> {
+        let (ctx, supervisor) = (self.ctx.clone(), self.supervisor.clone());
+        let id = id.to_string();
+        result(&self.runtime, move || {
+            let server = server_of(&ctx.store, &id)?;
+            let java = java_of(&ctx, &server.config).ok_or(Error::Firewall(NotAllowed::Failed))?;
+            let kept = ctx.reach.get(&id);
+            let ports = ports_of(&server, &kept, &supervisor);
+            firewall::allow(&java, &ports, over_block, owner)
+        })
+    }
+
+    fn address_news(&self) -> broadcast::Receiver<AddressNews> {
+        self.joined.address_news.subscribe()
+    }
+
+    fn ports_held(&self, id: &str) -> Fut<Vec<Held>> {
+        let (ctx, supervisor) = (self.ctx.clone(), self.supervisor.clone());
+        let id = id.to_string();
+        // What cannot be read is no reason to ask.
+        blocking(&self.runtime, Vec::new, move || {
+            held_of(&ctx, &supervisor, &id).unwrap_or_default()
+        })
+    }
+
+    fn people(&self, id: &str) -> Fut<Result<People>> {
+        let (store, supervisor) = (self.ctx.store.clone(), self.supervisor.clone());
+        let id = id.to_string();
+        let task = self.runtime.spawn(async move {
+            let (is_on, run) = {
+                let now = supervisor.state(&id);
+                let now = now.borrow();
+                let is_on = matches!(
+                    now.state,
+                    RunState::Running { .. } | RunState::Stopping { .. }
+                );
+                (is_on, now.run)
+            };
+            // Those of this run: what is read of a process comes later than its
+            // state, and can still be of the one before.
+            let online = match is_on {
+                true => {
+                    let overview = supervisor.overview(&id);
+                    let overview = overview.borrow();
+                    let names = (overview.run == run).then(|| overview.players.names.clone());
+                    names.unwrap_or_default()
+                }
+                false => Vec::new(),
+            };
+            tokio::task::spawn_blocking(move || {
+                let dir =
+                    listed_dir(&store, &id).ok_or_else(|| Error::UnknownServer(id.clone()))?;
+                people::people(&dir, &online)
+            })
+            .await
+            .unwrap_or_else(|_| Err(broke_off()))
+        });
+        Box::pin(async move { task.await.unwrap_or_else(|_| Err(broke_off())) })
+    }
+
+    fn edit_people(&self, id: &str, edit: lists::Edit) -> Fut<Result<Changed>> {
+        let (joined, id) = (self.joined.clone(), id.to_string());
+        task(&self.runtime, async move {
+            // Not while a restore that was cut off is being put right.
+            joined.until_ready().await;
+            let supervisor = joined.supervisor.clone();
+            if !supervisor.state(&id).borrow().state.is_off() {
+                let told = supervisor.tell_lists(&id, &edit).await?;
+                return Ok(changed(told));
+            }
+            tokio::task::spawn_blocking(move || {
+                let back = supervisor.edit_lists(&id, &edit)?;
+                Ok(Changed::Done(way_back(back, false)))
+            })
+            .await
+            .unwrap_or_else(|_| Err(broke_off()))
+        })
+    }
+
+    fn undo_people(&self, id: &str, way: WayBack) -> Fut<Result<Changed>> {
+        let WayBack::Lists(back) = way else {
+            // Only the demo makes another one.
+            return Box::pin(async { Err(Error::Cancelled) });
+        };
+        let (joined, id) = (self.joined.clone(), id.to_string());
+        task(&self.runtime, async move {
+            joined.until_ready().await;
+            let supervisor = joined.supervisor.clone();
+            if !supervisor.state(&id).borrow().state.is_off() {
+                let told = supervisor.tell_undo(&id, &back).await?;
+                return Ok(changed(told));
+            }
+            tokio::task::spawn_blocking(move || {
+                supervisor.undo_lists(&id, &back)?;
+                Ok(Changed::Done(None))
+            })
+            .await
+            .unwrap_or_else(|_| Err(broke_off()))
+        })
+    }
+
+    fn kick(&self, id: &str, name: String, reason: Option<String>) -> Fut<Result<Changed>> {
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        task(&self.runtime, async move {
+            let told = supervisor.kick(&id, &name, reason.as_deref()).await?;
+            Ok(changed(told))
+        })
+    }
+
+    fn ban_with_ip(&self, id: &str, who: Account, reason: Option<String>) -> Fut<Result<Changed>> {
+        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        task(&self.runtime, async move {
+            let told = supervisor.ban_with_ip(&id, &who, reason.as_deref()).await?;
+            Ok(changed(told))
+        })
+    }
+
+    fn find_player(&self, id: &str, name: String) -> Fut<Result<Found>> {
+        let (store, id) = (self.ctx.store.clone(), id.to_string());
+        let names = Names::new(self.ctx.http.clone());
+        task(&self.runtime, async move {
+            let dir = tokio::task::spawn_blocking(move || {
+                listed_dir(&store, &id).ok_or(Error::UnknownServer(id))
+            });
+            let dir = dir.await.unwrap_or_else(|_| Err(broke_off()))?;
+            names.find(&dir, &name).await
         })
     }
 
@@ -1674,13 +2155,18 @@ impl Backend for CoreBackend {
     }
 
     fn address(&self, id: &str) -> Fut<std::result::Result<String, NoAddress>> {
-        let (supervisor, id) = (self.supervisor.clone(), id.to_string());
+        let (supervisor, reach) = (self.supervisor.clone(), self.ctx.reach.clone());
+        let id = id.to_string();
         blocking(
             &self.runtime,
             || Err(NoAddress::Unknown),
             move || match supervisor.listening(&id) {
                 Ok((0, _)) => Err(NoAddress::RandomPort),
-                Ok((port, ip)) => join_address(port, ip),
+                Ok((port, ip)) => match join_address(port, ip) {
+                    Err(NoAddress::OnlyThisPc) => Err(NoAddress::OnlyThisPc),
+                    // What was found to work from outside goes before.
+                    at_home => reach.get(&id).confirmed(port, lan_ip()).map_or(at_home, Ok),
+                },
                 Err(_) => Err(NoAddress::Unknown),
             },
         )
@@ -2702,6 +3188,8 @@ struct Joined {
     /// end was seen to: it is backed up by then, if it was to be. Whoever sees to
     /// them has the only sender, so that no one waits for one that has ended.
     seen_to: Mutex<HashMap<String, watch::Receiver<Option<u64>>>>,
+    /// The servers whose runs have the address looked at.
+    looked_at: Mutex<HashSet<String>>,
     /// Windows is ending: no server is started any more, and there is no time
     /// to back up one that stops. Whoever acts on it holds it meanwhile, so
     /// that it is not called off between the look and the deed.
@@ -2718,6 +3206,10 @@ struct Joined {
     unmet: Mutex<HashSet<String>>,
     /// How much is done with the backups or was asked for and has not begun.
     in_hand: watch::Sender<usize>,
+    /// Looks at the address as servers are started.
+    lookout: Mutex<Arc<Lookout>>,
+    /// What those looks found, for the window.
+    address_news: broadcast::Sender<AddressNews>,
     /// What a test says of the state of a server, in place of what runs it.
     #[cfg(test)]
     stand_ins: Mutex<HashMap<String, watch::Receiver<RunSnapshot>>>,
@@ -3111,9 +3603,48 @@ impl Joined {
     fn follow(&self, id: &str) {
         let states = self.state_of(id);
         if let Some(seen) = self.followed_by(id) {
+            // Read here, so that a run that begins right after is one to look at.
+            let last = states.borrow().last_run;
+            let looked = states.clone();
+            // It does not end with the one beside it, so one is started once.
+            if locked(&self.looked_at).insert(id.to_string()) {
+                self.runtime
+                    .spawn(look_at_runs(self.me.clone(), id.to_string(), looked, last));
+            }
             self.runtime
                 .spawn(see_to_ends(self.me.clone(), id.to_string(), states, seen));
         }
+    }
+
+    /// Looks once at the address for the run `run` of a server, which has just
+    /// begun. The start does not wait for it.
+    async fn look_at_address(&self, id: &str, run: u64) {
+        let (supervisor, store) = (self.supervisor.clone(), self.ctx.store.clone());
+        let of = id.to_string();
+        let found = tokio::task::spawn_blocking(move || {
+            let (port, ip) = supervisor.listening(&of).ok()?;
+            // With port 0 Windows picks one at each start, so no address can be
+            // given; nor of a server that only this PC can reach.
+            let given = port > 0 && !keeps_to_this_pc(&store, &of, ip);
+            given.then(|| (port, lan_ip()))
+        });
+        let Ok(Some((port, lan))) = found.await else {
+            return;
+        };
+        let lookout = locked(&self.lookout).clone();
+        let states = self.state_of(id);
+        let goes_on = move || states.borrow().run == Some(run);
+        let (news, server) = (self.address_news.clone(), id.to_string());
+        let tell = |found| {
+            // Nobody listens once the window's side is gone.
+            let _ = news.send(AddressNews {
+                server: server.clone(),
+                news: found,
+            });
+        };
+        let (reach, store) = (&self.ctx.reach, &self.ctx.store);
+        let started = Started { id, port, lan };
+        lookout.look(reach, store, started, goes_on, tell).await;
     }
 
     /// Notes that someone looks at how the runs of a server end from now on, who
@@ -3432,6 +3963,36 @@ impl Joined {
             }
             tracing::info!(server = %id, "a server that stopped earlier is backed up");
             self.back_up_stopped(&id, clean).await;
+        }
+    }
+}
+
+/// Has the address looked at for every run of a server that begins after the
+/// run `last`: by hand, by a schedule, by a restart or after a crash. Ends with
+/// the backend.
+async fn look_at_runs(
+    joined: Weak<Joined>,
+    id: String,
+    mut states: watch::Receiver<RunSnapshot>,
+    mut last: Option<u64>,
+) {
+    loop {
+        let begun = {
+            let now = states.borrow_and_update();
+            now.run.filter(|_| now.state.is_ours())
+        };
+        if let Some(run) = begun
+            && last != Some(run)
+        {
+            last = Some(run);
+            let Some(joined) = joined.upgrade() else {
+                return;
+            };
+            let id = id.clone();
+            tokio::spawn(async move { joined.look_at_address(&id, run).await });
+        }
+        if states.changed().await.is_err() {
+            return;
         }
     }
 }
@@ -3765,12 +4326,14 @@ impl FilesApi for CoreFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mcsm_core::reach::{Answer, Checked, Holder, Proto};
     use mcsm_core::{
         backup::Work,
         jobs::JobState,
         run::{Problem, RunState},
         store::{CloseBehavior, Pace},
     };
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
     fn core() -> (tempfile::TempDir, tokio::runtime::Runtime, CoreBackend) {
         let temp = tempfile::tempdir().unwrap();
@@ -4020,6 +4583,73 @@ mod tests {
     }
 
     /// Lists a server that cannot start: nothing of it is there.
+    /// A server that is off, with an operator of level 2.
+    fn with_an_operator(backend: &CoreBackend, dir: &Path) -> Account {
+        add(backend, dir, "a");
+        let who = Account {
+            name: "jeb_".to_string(),
+            uuid: mcsm_core::people::offline_uuid("jeb_"),
+        };
+        std::fs::write(dir.join("server.properties"), "online-mode=false\n").unwrap();
+        let ops = format!(
+            r#"[{{"uuid":"{}","name":"jeb_","level":2,"bypassesPlayerLimit":false}}]"#,
+            who.uuid
+        );
+        std::fs::write(dir.join("ops.json"), ops).unwrap();
+        who
+    }
+
+    fn level_of(backend: &CoreBackend, name: &str) -> Option<u8> {
+        let people = gpui_kit::block_on(backend.people("a")).unwrap();
+        let person = people.persons.iter().find(|person| person.name == name);
+        person.and_then(|person| person.op)
+    }
+
+    #[test]
+    fn the_players_of_a_server_that_is_off_are_read_and_changed_in_its_files() {
+        let (temp, _runtime, backend) = core();
+        let dir = temp.path().join("home").join("MinecraftServers").join("a");
+        let who = with_an_operator(&backend, &dir);
+        assert_eq!(level_of(&backend, "jeb_"), Some(2));
+
+        let done = gpui_kit::block_on(backend.edit_people("a", lists::Edit::Deop(who.clone())));
+        let Ok(Changed::Done(Some(way))) = done else {
+            panic!("{done:?}");
+        };
+        assert_eq!(level_of(&backend, "jeb_"), None);
+        // A command of a running server could not bring the level back.
+        let undone = gpui_kit::block_on(backend.undo_people("a", way));
+        assert_eq!(undone.unwrap(), Changed::Done(None));
+        assert_eq!(level_of(&backend, "jeb_"), Some(2));
+
+        let found = gpui_kit::block_on(backend.find_player("a", "jeb_".to_string()));
+        assert_eq!(found.unwrap(), Found::Account(who));
+        let kicked = gpui_kit::block_on(backend.kick("a", "jeb_".to_string(), None));
+        assert!(matches!(kicked, Err(Error::NotRunning(_))), "{kicked:?}");
+    }
+
+    #[test]
+    fn a_running_server_offers_no_way_back_that_its_commands_cannot_go() {
+        let (temp, _runtime, backend) = core();
+        let dir = temp.path().join("home").join("MinecraftServers").join("a");
+        let who = with_an_operator(&backend, &dir);
+        let back = lists::edit(&dir, &lists::Edit::Deop(who.clone()), SystemTime::now());
+        let back = back.unwrap().unwrap();
+        // `op` gives the level of the server, not the 2 that was there.
+        assert_eq!(way_back(Some(back.clone()), true), None);
+        assert_eq!(
+            way_back(Some(back.clone()), false),
+            Some(WayBack::Lists(back))
+        );
+
+        let allowed = lists::edit(&dir, &lists::Edit::Allow(who), SystemTime::now());
+        let allowed = allowed.unwrap().unwrap();
+        assert_eq!(
+            way_back(Some(allowed.clone()), true),
+            Some(WayBack::Lists(allowed))
+        );
+    }
+
     fn add(backend: &CoreBackend, dir: &Path, id: &str) {
         let config: ServerConfig = serde_json::from_value(serde_json::json!({
             "schema": 1, "id": id, "name": id, "kind": "paper", "loader": null,
@@ -5983,5 +6613,298 @@ mod tests {
             let closed = tokio::time::timeout(patience, told.changed()).await;
             assert!(closed.expect("it is not told").is_err());
         });
+    }
+
+    /// What a check of the server `port` found, outside at a made-up home.
+    fn found(java: Answer, port: u16) -> FoundOutside {
+        FoundOutside {
+            at_home: Some(Ipv4Addr::new(93, 184, 216, 34)),
+            port,
+            checked: Checked {
+                at: SystemTime::now(),
+                java,
+                bedrock: None,
+                again_in: None,
+            },
+            astray: None,
+            domain: None,
+            shut_here: false,
+            repeat: false,
+        }
+    }
+
+    fn server_with(backend: &CoreBackend, dir: &Path, properties: &str) {
+        add(backend, dir, "a");
+        std::fs::write(dir.join("server.properties"), properties).unwrap();
+    }
+
+    #[test]
+    fn what_is_shown_of_a_connection_is_read_from_the_folder_and_what_is_kept() {
+        let (temp, _runtime, backend) = core();
+        let dir = temp.path().join("a");
+        server_with(&backend, &dir, "server-port=25570\nenable-status=false\n");
+        let own = OwnPort {
+            name: "지도".to_string(),
+            number: 8100,
+            proto: Proto::Tcp,
+        };
+        let add = ConnectionChange::AddPort(own.clone());
+        gpui_kit::block_on(backend.change_connection("a", add)).unwrap();
+
+        let shown = gpui_kit::block_on(backend.connection("a")).unwrap();
+        let ports: Vec<_> = shown.ports.iter().map(|p| (p.number, p.open)).collect();
+        assert_eq!(ports, [(25570, true), (8100, true)]);
+        assert_eq!(shown.kept.extra, [own]);
+        assert!(!shown.says.answers);
+        assert_eq!(shown.taken, [None, None]);
+        // Nothing is known of it outside, so the firewall is not looked at.
+        assert_eq!((shown.wall, shown.java), (None, false));
+    }
+
+    #[test]
+    fn the_address_above_is_the_one_outside_once_a_check_found_it_open() {
+        let (temp, _runtime, backend) = core();
+        server_with(&backend, &temp.path().join("a"), "server-port=25570\n");
+        let address = || gpui_kit::block_on(backend.address("a"));
+        let outside = "93.184.216.34:25570";
+        let note = |java| gpui_kit::block_on(backend.note_check("a", found(java, 25570)));
+
+        assert_ne!(address(), Ok(outside.to_string()));
+        note(Answer::Closed).unwrap();
+        assert_ne!(address(), Ok(outside.to_string()));
+        note(Answer::Open).unwrap();
+        assert_eq!(address(), Ok(outside.to_string()));
+        // Of another port it was not found.
+        std::fs::write(
+            temp.path().join("a").join("server.properties"),
+            "server-port=25571\n",
+        )
+        .unwrap();
+        assert_ne!(address(), Ok("93.184.216.34:25571".to_string()));
+    }
+
+    #[test]
+    fn a_pc_that_moved_at_home_gives_the_address_it_has_there() {
+        let (temp, _runtime, backend) = core();
+        server_with(&backend, &temp.path().join("a"), "server-port=25570\n");
+        gpui_kit::block_on(backend.note_check("a", found(Answer::Open, 25570))).unwrap();
+        // What this PC had when friends could connect: one it cannot have now.
+        let (store, reach) = (&backend.ctx.store, &backend.ctx.reach);
+        let before = Ipv4Addr::new(192, 0, 2, 1);
+        reach
+            .change(store, "a", |kept| kept.inside = Some(before))
+            .unwrap();
+        let address = gpui_kit::block_on(backend.address("a"));
+        // Without a network there is nothing to compare it with.
+        if lan_ip().is_some() {
+            assert_ne!(address, Ok("93.184.216.34:25570".to_string()));
+        }
+    }
+
+    #[test]
+    fn a_check_of_a_server_for_this_pc_only_is_asked_as_shut_here() {
+        let (temp, _runtime, backend) = core();
+        let dir = temp.path().join("a");
+        add(&backend, &dir, "a");
+        for (properties, shut) in [("server-ip=127.0.0.1\n", true), ("", false)] {
+            std::fs::write(dir.join("server.properties"), properties).unwrap();
+            let asks = asks_of(&backend.ctx, &backend.supervisor, "a").unwrap();
+            assert_eq!(asks.shut_here, shut, "{properties:?}");
+        }
+    }
+
+    #[test]
+    fn a_server_that_listens_to_this_pc_only_has_no_address_to_give() {
+        let (temp, _runtime, backend) = core();
+        let dir = temp.path().join("a");
+        server_with(&backend, &dir, "server-ip=127.0.0.1\n");
+        gpui_kit::block_on(backend.note_check("a", found(Answer::Open, 25565))).unwrap();
+        let address = gpui_kit::block_on(backend.address("a"));
+        assert_eq!(address, Err(NoAddress::OnlyThisPc));
+    }
+
+    #[test]
+    fn nothing_is_kept_of_a_server_that_is_not_listed_and_no_rules_are_put_in() {
+        let (temp, _runtime, backend) = core();
+        let kept = gpui_kit::block_on(backend.note_check("x", found(Answer::Open, 25565)));
+        assert!(matches!(kept, Err(Error::UnknownServer(_))), "{kept:?}");
+        // Without a Java there is nothing the firewall can be told of, and
+        // Windows is not asked for anything.
+        server_with(&backend, &temp.path().join("a"), "");
+        let allowed = gpui_kit::block_on(backend.allow_in_firewall("a", false, None));
+        assert!(matches!(allowed, Err(Error::Firewall(_))), "{allowed:?}");
+    }
+
+    // The look at the address when a server starts, and the ports before it
+
+    const OLD_HOME: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 35);
+
+    /// The server "a" at port 25570, checked when the home had `OLD_HOME`, and
+    /// an ipify on this computer that answers another address after `delay`.
+    fn checked_before(
+        temp: &tempfile::TempDir,
+        runtime: &tokio::runtime::Runtime,
+        backend: &CoreBackend,
+        delay: Duration,
+    ) -> MockServer {
+        server_with(backend, &temp.path().join("a"), "server-port=25570\n");
+        home_was_old(backend);
+        let server = runtime.block_on(MockServer::start());
+        let answer = ResponseTemplate::new(200)
+            .set_body_string("93.184.216.34")
+            .set_delay(delay);
+        runtime.block_on(
+            Mock::given(method("GET"))
+                .respond_with(answer)
+                .mount(&server),
+        );
+        let http = backend.ctx.http.clone();
+        backend.looks_with(Outside::new(http).with_sources(&server.uri(), &server.uri()));
+        server
+    }
+
+    fn home_was_old(backend: &CoreBackend) {
+        let (store, reach) = (&backend.ctx.store, &backend.ctx.reach);
+        reach
+            .change(store, "a", |kept| kept.outside = Some(OLD_HOME))
+            .unwrap();
+    }
+
+    fn requests(runtime: &tokio::runtime::Runtime, server: &MockServer) -> usize {
+        let asked = runtime.block_on(server.received_requests());
+        asked.unwrap_or_default().len()
+    }
+
+    #[test]
+    fn a_run_that_begins_looks_at_the_address_and_tells_what_is_new() {
+        let (temp, runtime, backend) = core();
+        let ipify = checked_before(&temp, &runtime, &backend, Duration::ZERO);
+        let states = watch::Sender::new(snapshot(RunState::Stopped, 0));
+        backend.joined.stand_in("a", states.subscribe());
+        backend.joined.follow("a");
+        let mut news = backend.address_news();
+        let mut next = || {
+            let next = async { tokio::time::timeout(PATIENCE, news.recv()).await };
+            runtime.block_on(next).unwrap().unwrap()
+        };
+        let told = |again| AddressNews {
+            server: "a".to_string(),
+            news: News::Moved {
+                home: Ipv4Addr::new(93, 184, 216, 34),
+                address: "93.184.216.34:25570".to_string(),
+                astray: None,
+                again,
+            },
+        };
+        let since = SystemTime::now();
+        states.send_replace(snapshot(RunState::Starting { since }, 1));
+        assert_eq!(next(), told(false));
+        assert_eq!(requests(&runtime, &ipify), 1);
+
+        // Another state of the same run is no start.
+        home_was_old(&backend);
+        states.send_replace(snapshot(RunState::Running { since }, 1));
+        std::thread::sleep(Duration::from_millis(300));
+        let kept = backend.ctx.reach.get("a");
+        assert_eq!(kept.outside, Some(OLD_HOME), "not looked at again");
+        states.send_replace(snapshot(RunState::Stopped, 1));
+        states.send_replace(snapshot(RunState::Starting { since }, 2));
+        assert_eq!(next(), told(true));
+    }
+
+    #[test]
+    fn what_is_found_for_a_run_that_is_over_is_dropped() {
+        let (temp, runtime, backend) = core();
+        let delay = Duration::from_millis(600);
+        let ipify = checked_before(&temp, &runtime, &backend, delay);
+        let states = watch::Sender::new(snapshot(RunState::Stopped, 0));
+        backend.joined.stand_in("a", states.subscribe());
+        backend.joined.follow("a");
+        let mut news = backend.address_news();
+        let since = SystemTime::now();
+        states.send_replace(snapshot(RunState::Starting { since }, 1));
+        until("ipify is asked", || requests(&runtime, &ipify) == 1);
+        states.send_replace(snapshot(RunState::Stopped, 1));
+        std::thread::sleep(delay + Duration::from_millis(500));
+        assert!(news.try_recv().is_err());
+        assert_eq!(backend.ctx.reach.get("a").outside, Some(OLD_HOME));
+    }
+
+    #[test]
+    fn a_server_that_nobody_can_be_given_an_address_of_is_not_looked_at() {
+        for line in [
+            "server-ip=127.0.0.1",
+            "server-ip=localhost",
+            "server-ip=::1",
+            "server-port=0",
+        ] {
+            let (temp, runtime, backend) = core();
+            let ipify = checked_before(&temp, &runtime, &backend, Duration::ZERO);
+            let file = temp.path().join("a").join("server.properties");
+            std::fs::write(file, format!("{line}\n")).unwrap();
+            let states = watch::Sender::new(snapshot(RunState::Stopped, 0));
+            backend.joined.stand_in("a", states.subscribe());
+            backend.joined.follow("a");
+            let mut news = backend.address_news();
+            let since = SystemTime::now();
+            states.send_replace(snapshot(RunState::Starting { since }, 1));
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(requests(&runtime, &ipify), 0, "{line}");
+            assert!(news.try_recv().is_err(), "{line}");
+            assert_eq!(backend.ctx.reach.get("a").outside, Some(OLD_HOME), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_follower_that_is_replaced_leaves_one_that_looks() {
+        let (_temp, _runtime, backend) = core();
+        let states = watch::Sender::new(snapshot(RunState::Stopped, 0));
+        backend.joined.stand_in("a", states.subscribe());
+        let before = states.receiver_count();
+        backend.joined.follow("a");
+        // One that sees to the ends of the runs and one that looks.
+        assert_eq!(states.receiver_count(), before + 2);
+        // As if the first of the two had ended.
+        locked(&backend.joined.seen_to).clear();
+        backend.joined.follow("a");
+        assert_eq!(states.receiver_count(), before + 3);
+    }
+
+    #[test]
+    fn a_start_that_is_refused_looks_at_nothing() {
+        let (temp, runtime, backend) = core();
+        let ipify = checked_before(&temp, &runtime, &backend, Duration::ZERO);
+        // No one agreed to the EULA, and there is nothing to start.
+        let started = gpui_kit::block_on(backend.start("a", false));
+        assert!(started.is_err(), "{started:?}");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(requests(&runtime, &ipify), 0);
+    }
+
+    #[test]
+    fn the_ports_another_program_has_are_told_before_a_start() {
+        let (temp, _runtime, backend) = core();
+        let dir = temp.path().join("a");
+        // This test is the program that has them, on this computer only.
+        let game = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let voice = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let game = game.local_addr().unwrap().port();
+        let number = voice.local_addr().unwrap().port();
+        server_with(&backend, &dir, &format!("server-port={game}\n"));
+        let settings = dir.join("plugins/voicechat/voicechat-server.properties");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, format!("port={number}\n")).unwrap();
+
+        let found = gpui_kit::block_on(backend.ports_held("a"));
+        let mine = std::env::current_exe().unwrap();
+        let mine = mine.file_name().unwrap().to_string_lossy().into_owned();
+        // The port of the game is what the start itself refuses.
+        let expected = Held {
+            number,
+            proto: Proto::Udp,
+            by: Holder::Program(Some(mine)),
+        };
+        assert_eq!(found, [expected]);
+        assert_eq!(gpui_kit::block_on(backend.ports_held("x")), []);
     }
 }

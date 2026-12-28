@@ -3,22 +3,32 @@
 //! no address along. `outside` asks the two services.
 
 pub mod firewall;
+mod found;
+mod held;
 mod outside;
 mod ports;
+mod says;
+mod start;
 
 use std::fmt;
 use std::io::ErrorKind;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::SystemTime;
 
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 pub use firewall::{NotAllowed, Wall};
+use found::Told;
+pub use found::{Astray, Found};
+pub use held::{Held, Holder, Other, held};
 pub use outside::{Answer, Checked, Outside, split_domain};
 pub use ports::{Port, What, bedrock_ping, gateway, ports, taken};
+pub use says::ServerSays;
+pub use start::{Lookout, News, Started};
 
 use crate::paths::{Paths, is_file_name};
 use crate::store::{Store, read_up_to, write_json};
@@ -26,6 +36,9 @@ use crate::{Error, Result};
 
 /// The folder of the records, below `state`.
 const FOLDER: &str = "connection";
+/// Beside the records, below `state`: what the starts of servers have told the
+/// user of, for all servers together.
+const TOLD: &str = "connection-told.json";
 /// The largest record that is read.
 const MAX_RECORD: u64 = 1 << 20;
 
@@ -77,6 +90,16 @@ pub struct Kept {
     pub inside: Option<Ipv4Addr>,
     /// How many checks in a row found the server not reachable.
     pub fails: u8,
+    /// The port the last check asked about.
+    pub asked_port: Option<u16>,
+    /// Where the last check found the domain to lead, if not home.
+    pub astray: Option<Astray>,
+    /// This PC itself kept friends out while the last check asked.
+    pub shut_here: bool,
+    /// When the address of the home was seen not to be the one friends were
+    /// last told any more: the look at a start of the server notes it, and a
+    /// check that learns the address takes it back.
+    pub moved: Option<SystemTime>,
 }
 
 impl Kept {
@@ -116,6 +139,10 @@ impl fmt::Debug for Kept {
             .field("outside", &self.outside.is_some())
             .field("inside", &self.inside.is_some())
             .field("fails", &self.fails)
+            .field("asked_port", &self.asked_port)
+            .field("astray", &self.astray)
+            .field("shut_here", &self.shut_here)
+            .field("moved", &self.moved)
             .finish()
     }
 }
@@ -141,6 +168,7 @@ where
 /// The records of all servers, `state\connection\<id>.json`.
 pub struct Reach {
     dir: PathBuf,
+    told: PathBuf,
     /// Held from reading a record to writing it, so that no change is lost.
     changing: Mutex<()>,
 }
@@ -149,6 +177,7 @@ impl Reach {
     pub fn open(paths: &Paths) -> Arc<Reach> {
         Arc::new(Reach {
             dir: paths.state.join(FOLDER),
+            told: paths.state.join(TOLD),
             changing: Mutex::new(()),
         })
     }
@@ -182,6 +211,25 @@ impl Reach {
         });
         written.unwrap_or_else(|| Err(Error::UnknownServer(id.to_string())))?;
         Ok(kept)
+    }
+
+    /// Changes what the starts of servers have told the user of, and gives what
+    /// `change` says. If that cannot be read or written, news is at worst told
+    /// once more than it should be.
+    fn told<T>(&self, change: impl FnOnce(&mut Told) -> T) -> T {
+        let _changing = self.lock();
+        let bytes = read_up_to(&self.told, MAX_RECORD).ok();
+        let before: Told = bytes.and_then(|bytes| object(&bytes)).unwrap_or_default();
+        let mut told = before.clone();
+        let said = change(&mut told);
+        if told != before {
+            let folder = self.told.parent().map_or(Ok(()), std::fs::create_dir_all);
+            let written = folder.is_ok() && write_json(&self.told, &told).is_ok();
+            if !written {
+                tracing::warn!("cannot keep what was told of an address");
+            }
+        }
+        said
     }
 
     /// Removes what is kept for the server, if anything.

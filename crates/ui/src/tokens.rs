@@ -287,7 +287,8 @@ pub mod size {
     pub const RING: Pixels = px(34.);
     pub const RING_LINE: Pixels = px(2.5);
     pub const RING_DOT_INSET: Pixels = px(4.);
-    /// The one in a button, in place of its icon.
+    /// The small ring that turns: in a button in place of its icon, or beside one
+    /// while it waits.
     pub const SPINNER: Pixels = px(16.);
     pub const SPINNER_LINE: Pixels = px(2.);
 
@@ -519,6 +520,59 @@ pub mod size {
     pub const PUT_GAP: Pixels = px(12.);
     pub const PUT_LABEL_ABOVE: Pixels = px(18.);
     pub const PUT_LABEL_BELOW: Pixels = px(8.);
+
+    /// A line of the page of players, its face and what stands in it.
+    pub const USER_ROW: Pixels = px(52.);
+    pub const USER_ROW_PAD_X: Pixels = px(10.);
+    pub const USER_ROW_GAP: Pixels = px(14.);
+    pub const USER_FACE: Pixels = px(32.);
+    pub const USER_BADGE_GAP: Pixels = px(6.);
+    pub const USER_BADGE_PAD_X: Pixels = px(8.);
+    pub const USER_BADGE_PAD_Y: Pixels = px(2.);
+    /// The field that looks for a player.
+    pub const USERS_SEARCH: Pixels = px(190.);
+
+    /// The page of the connection. The card of the address: around it, above and
+    /// below the line with the address, and the least height of the line that
+    /// says how it is.
+    pub const REACH_PAD: Pixels = px(18.);
+    pub const REACH_LINE_ABOVE: Pixels = px(8.);
+    pub const REACH_LINE_BELOW: Pixels = px(12.);
+    pub const REACH_SAID: Pixels = px(20.);
+    /// The lines of what may be in the way: their room, their height, their two
+    /// first columns and what stands around them.
+    pub const WHY_ABOVE: Pixels = px(12.);
+    pub const WHY_GAP: Pixels = px(4.);
+    pub const WHY_ROW: Pixels = px(44.);
+    pub const WHY_ICON: Pixels = px(20.);
+    pub const WHY_NAME: Pixels = px(118.);
+    pub const WHY_COLUMNS: Pixels = px(10.);
+    pub const WHY_PAD_LEFT: Pixels = px(12.);
+    pub const WHY_PAD_RIGHT: Pixels = px(8.);
+    /// The card of the ports: around it, beside its head, a line, and the
+    /// columns of a number, a protocol and what is known of it.
+    pub const PORTS_PAD: Pixels = px(6.);
+    pub const PORTS_PAD_TOP: Pixels = px(12.);
+    pub const PORTS_HEAD_PAD: Pixels = px(12.);
+    pub const PORT_ROW: Pixels = px(44.);
+    pub const PORT_NUMBER: Pixels = px(80.);
+    pub const PORT_PROTO: Pixels = px(50.);
+    pub const PORT_STATE: Pixels = px(150.);
+    pub const PORT_COLUMNS: Pixels = px(14.);
+    /// The card of the address at home, and between its name and it.
+    pub const REACH_FOOT_PAD: Pixels = px(12.);
+    pub const REACH_FOOT_PAD_LEFT: Pixels = px(18.);
+    pub const REACH_FOOT_NAME_GAP: Pixels = px(10.);
+    /// The steps of the guide: the square with its number, between it and its
+    /// words, between two steps, and the cells of its table.
+    pub const GUIDE_NUMBER_BOX: Pixels = px(22.);
+    pub const GUIDE_STEP_GAP: Pixels = px(10.);
+    pub const GUIDE_STEPS_GAP: Pixels = px(12.);
+    pub const GUIDE_CELL_PAD: Pixels = px(3.);
+    pub const GUIDE_CELL_GAP: Pixels = px(12.);
+    pub const GUIDE_PROTO: Pixels = px(28.);
+    pub const GUIDE_NUMBER: Pixels = px(84.);
+    pub const GUIDE_ADDRESS: Pixels = px(92.);
     /// A button in a line of a list.
     pub const CONTROL_COMPACT: Pixels = px(32.);
 

@@ -14,7 +14,9 @@ mod core_change;
 mod layout;
 mod pack_form;
 mod packs;
+mod people;
 mod places;
+mod reach;
 pub(crate) mod schedule;
 mod update;
 
@@ -26,11 +28,16 @@ pub use layout::HomeDemo;
 pub(crate) use pack_form::{Look, Narrow, PackForm, kinds_for, numbers};
 pub(crate) use packs::{CanPack, ServerPack};
 pub use packs::{PackChange, PackDemo};
+pub use people::PeopleDemo;
+pub(crate) use people::{Act, Doing, Held, Line, NO_SUCH_PLAYER, Said, no_number_fix};
+pub use reach::ReachDemo;
+pub(crate) use reach::Told;
 pub use schedule::ScheduleDemo;
 pub use update::Update;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    net::Ipv4Addr,
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -38,8 +45,8 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context, Entity, Image, ImageFormat,
-    Task, WeakEntity, Window, size,
+    AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, ClipboardItem, Context, Entity, Image,
+    ImageFormat, Task, WeakEntity, Window, size,
 };
 use mcsm_core::{
     APP_NAME, Error,
@@ -48,6 +55,7 @@ use mcsm_core::{
     model::ServerConfig,
     net_agent::NetState,
     ping::Players,
+    reach::{Astray, Held as PortHeld},
     run::{ConsoleLine, Orphan, Problem, RunSnapshot, RunState, StartError},
     store::{AppSettings, CloseBehavior},
 };
@@ -85,12 +93,16 @@ pub enum Page {
     #[default]
     Overview,
     Performance,
+    /// The players of the server.
+    Users,
     Files,
     /// The mods, plugins and data packs of the server.
     Content,
     Settings,
     Backup,
     Schedule,
+    /// How friends reach the server.
+    Connection,
     AddServer,
     AppSettings,
     Home,
@@ -179,6 +191,10 @@ pub enum Notification {
     ContentLeft,
     /// Something about a world.
     World,
+    /// A start found that friends have an old address.
+    AddressMoved,
+    /// A start found that this PC has another address at home.
+    HomeMoved,
 }
 
 /// What the model needs of Windows.
@@ -238,6 +254,8 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
         look_pace,
         restart_after_crash,
         backups_limit_gb,
+        asked_outside,
+        look_at_address,
     } = after;
     if *servers_dir != before.servers_dir {
         onto.servers_dir.clone_from(servers_dir);
@@ -262,6 +280,12 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
     }
     if *backups_limit_gb != before.backups_limit_gb {
         onto.backups_limit_gb = *backups_limit_gb;
+    }
+    if *asked_outside != before.asked_outside {
+        onto.asked_outside = *asked_outside;
+    }
+    if *look_at_address != before.look_at_address {
+        onto.look_at_address = *look_at_address;
     }
 }
 
@@ -342,6 +366,23 @@ pub struct Stuck {
     pub failed: Option<Notice>,
 }
 
+/// A server of which it is told that the address of the home changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovedServer {
+    pub id: String,
+    /// What to give friends now.
+    pub address: String,
+    /// Of a server with a domain: why it does not lead there.
+    pub astray: Option<Astray>,
+}
+
+/// The address to give, if it is the same for all of them.
+pub(crate) fn one_address(servers: &[MovedServer]) -> Option<&str> {
+    let first = &servers.first()?.address;
+    let same = servers.iter().all(|server| server.address == *first);
+    same.then_some(first.as_str())
+}
+
 /// Something the user has to answer, one at a time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Question {
@@ -365,6 +406,15 @@ pub enum Question {
     Minimized,
     /// Something that did not work. There is nothing to say yes to.
     Failed { title: String, notices: Vec<Notice> },
+    /// Others have ports that the server opens. Yes starts it all the same.
+    PortsHeld { id: String, held: Vec<PortHeld> },
+    /// A start found that friends have an address that is not `home`, the one
+    /// of the home now: one window for all servers this concerns. Yes copies
+    /// the address to give them, where it is the same for all of them.
+    AddressMoved {
+        home: Ipv4Addr,
+        servers: Vec<MovedServer>,
+    },
     /// A server did not start after its contents were to change. Yes does what
     /// `way` says.
     NotStarted {
@@ -491,6 +541,8 @@ pub struct AppModel {
     cores: core_change::CoreState,
     layout: layout::LayoutState,
     content: content::ContentState,
+    people: people::PeopleState,
+    reach: reach::ReachState,
     /// How many servers have ended and may still be backed up for that, as far
     /// as the backend has said.
     settling: usize,
@@ -574,6 +626,8 @@ impl AppModel {
                 cores: core_change::CoreState::default(),
                 layout: layout::LayoutState::default(),
                 content: content::ContentState::default(),
+                people: people::PeopleState::default(),
+                reach: reach::ReachState::default(),
                 settling: 0,
                 said_stays: false,
                 at_work: Rc::default(),
@@ -608,6 +662,7 @@ impl AppModel {
         self.follow_updates(cx);
         self.follow_schedules(cx);
         self.follow_told(cx);
+        self.follow_address_news(cx);
         self.follow_backups(cx);
         self.follow_content(cx);
 
@@ -1032,6 +1087,9 @@ impl AppModel {
         if moves && self.hold_back(Leave::Select(id.to_string()), cx) {
             return;
         }
+        if self.selected.as_deref() != Some(id) {
+            self.leave_reach();
+        }
         self.selected = Some(id.to_string());
         self.watching = None;
         if !self.page.of_a_server() {
@@ -1076,6 +1134,9 @@ impl AppModel {
     pub fn open(&mut self, page: Page, cx: &mut Context<Self>) {
         if page != self.page && self.hold_back(Leave::Open(page), cx) {
             return;
+        }
+        if page != Page::Connection {
+            self.leave_reach();
         }
         self.page = page;
         self.watching = None;
@@ -1155,6 +1216,8 @@ impl AppModel {
 
     pub fn stop(&mut self, id: &str, cx: &mut Context<Self>) {
         tracing::info!(server = %id, "stop asked");
+        // Of a start that still looks at the ports there is nothing to stop yet.
+        self.end_look(id, cx);
         let stopped = self.backend.stop(id);
         self.report(stopped, "서버를 끄지 못했습니다", cx);
     }
@@ -1273,6 +1336,17 @@ impl AppModel {
             } => {
                 if yes {
                     self.drop_and_change(&id, change, may_stop, cx);
+                }
+            }
+            Question::PortsHeld { id, .. } => {
+                // A schedule can have started it while this was asked.
+                if yes && self.status_of(&id).is_some_and(|state| state.is_off()) {
+                    self.start(&id, false, cx);
+                }
+            }
+            Question::AddressMoved { servers, .. } => {
+                if let Some(address) = one_address(&servers).filter(|_| yes) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(address.to_string()));
                 }
             }
             Question::NotStarted { id, way, .. } => {
@@ -1947,8 +2021,10 @@ impl AppModel {
                 let applied = this.update(cx, |model, cx| {
                     // Readings come as often as every second. What a page does not
                     // show, or shows already, is no reason to draw anything anew.
-                    let shows =
-                        matches!(model.page, Page::Overview | Page::Performance | Page::Home);
+                    let shows = matches!(
+                        model.page,
+                        Page::Overview | Page::Performance | Page::Users | Page::Home
+                    );
                     if let Some(view) = model.view_of(&of) {
                         let before = view.overview.clone();
                         view.told = now;
@@ -2141,9 +2217,7 @@ impl AppModel {
         cx: &mut Context<Self>,
     ) {
         let id = id.to_string();
-        *self.starting.entry(id.clone()).or_default() += 1;
-        self.update_live(cx);
-        cx.notify();
+        self.count_start(&id, cx);
         cx.spawn(async move |this, cx| {
             let result = started.await;
             let _ = this.update(cx, |model, cx| {
@@ -2153,6 +2227,22 @@ impl AppModel {
         .detach();
     }
 
+    /// A start of the server is under way from now on: it counts as running.
+    fn count_start(&mut self, id: &str, cx: &mut Context<Self>) {
+        *self.starting.entry(id.to_string()).or_default() += 1;
+        self.update_live(cx);
+        cx.notify();
+    }
+
+    fn uncount_start(&mut self, id: &str) {
+        if let Some(count) = self.starting.get_mut(id) {
+            *count -= 1;
+            if *count == 0 {
+                self.starting.remove(id);
+            }
+        }
+    }
+
     fn started(
         &mut self,
         id: &str,
@@ -2160,12 +2250,7 @@ impl AppModel {
         result: Result<(), StartError>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(count) = self.starting.get_mut(id) {
-            *count -= 1;
-            if *count == 0 {
-                self.starting.remove(id);
-            }
-        }
+        self.uncount_start(id);
         match result {
             Ok(()) | Err(StartError::Other(Error::Cancelled)) => {}
             Err(error) => {
@@ -2298,14 +2383,24 @@ impl AppModel {
         notices: Vec<Notice>,
         cx: &mut Context<Self>,
     ) {
-        if self.window.is_some() || !self.desktop.has_tray() {
-            self.fail(title, notices, cx);
-            return;
-        }
         let question = Question::Failed {
             title: title.to_string(),
             notices,
         };
+        self.tell_question(notification, question, cx);
+    }
+
+    /// [`AppModel::tell`] with a window of its own kind.
+    fn tell_question(
+        &mut self,
+        notification: Notification,
+        question: Question,
+        cx: &mut Context<Self>,
+    ) {
+        if self.window.is_some() || !self.desktop.has_tray() {
+            self.ask(question, cx);
+            return;
+        }
         if !self.questions.iter().any(|(_, asked)| *asked == question) {
             let number = self.number();
             self.questions.push_back((number, question));
@@ -2448,6 +2543,8 @@ pub fn open_main_window(model: &Entity<AppModel>, cx: &mut App) {
         let handle = window.window_handle();
         model.update(cx, |model, cx| {
             model.window = Some(handle);
+            // Nor do they wait for anything asked before.
+            model.leave_reach();
             // The pages are new, so they hold no text.
             model.edited = false;
             model.leaving = None;

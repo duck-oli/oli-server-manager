@@ -622,7 +622,7 @@ impl AppModel {
                     PackChange::Update(_) => "업데이트했습니다",
                     PackChange::Undo(_) => "되돌렸습니다",
                 };
-                self.say(id, said, cx);
+                self.say_of_pack(id, said, cx);
             }
             // The user's own doing, in the downloads.
             Err(Error::Cancelled) => {}
@@ -704,7 +704,7 @@ impl AppModel {
     }
 
     /// Says what was done, if the page of contents of that server is in front.
-    fn say(&mut self, id: &str, said: &'static str, cx: &mut Context<Self>) {
+    fn say_of_pack(&mut self, id: &str, said: &'static str, cx: &mut Context<Self>) {
         if self.page != Page::Content || self.selected.as_deref() != Some(id) {
             return;
         }

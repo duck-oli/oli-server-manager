@@ -70,13 +70,14 @@ pub(crate) enum Ended {
 
 /// Starts the app once more as an administrator, which Windows asks the user
 /// about, and waits for its end, no longer than `wait`. `line` is what follows the
-/// name of the program.
+/// name of the program. The question comes in front of the window `owner`, by its
+/// handle; without one it may only blink in the task bar.
 ///
 /// What is started is the very file this app runs from: it is held from before the
 /// question until the new process is there, and compared with what
 /// [`note_app`] saw. A program of the user that exchanged it before the app was
 /// started is not found out, as with every app that is installed for one user.
-pub(crate) fn run(line: &str, wait: Duration) -> Ended {
+pub(crate) fn run(line: &str, wait: Duration, owner: Option<isize>) -> Ended {
     let Some((app, held)) = own_file() else {
         return Ended::NotStarted;
     };
@@ -93,6 +94,7 @@ pub(crate) fn run(line: &str, wait: Duration) -> Ended {
     let mut start = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        hwnd: owner.map_or(std::ptr::null_mut(), |window| window as _),
         lpVerb: verb.as_ptr(),
         lpFile: app.as_ptr(),
         lpParameters: line.as_ptr(),

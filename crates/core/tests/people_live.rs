@@ -341,7 +341,7 @@ async fn done(asked: JoinHandle<Result<Told>>) -> Undo {
 
 async fn not_taken(asked: JoinHandle<Result<Told>>) -> Vec<String> {
     match answer(asked).await {
-        Told::NotTaken { said } => said,
+        Told::NotTaken { said, .. } => said,
         other => panic!("{other:?}"),
     }
 }
@@ -468,6 +468,8 @@ async fn a_server_that_is_not_of_bukkit_gets_no_prefix() {
 async fn what_is_so_already_is_not_sent() {
     let world = World::running(LONG).await;
     world.write(OPS, &op(4, false));
+    // As a server that runs has it: what the settings do not name is not so yet.
+    world.set("white-list=false");
     for edit in [
         Edit::Op(steve()),
         Edit::Disallow(steve()),
@@ -613,7 +615,13 @@ async fn what_a_command_would_not_take_for_that_one_is_not_sent() {
         world.kick(".abcdefghijklmnop", None),
     ];
     for asked in asked {
-        assert_eq!(answer(asked).await, Told::NotTaken { said: Vec::new() });
+        assert_eq!(
+            answer(asked).await,
+            Told::NotTaken {
+                said: Vec::new(),
+                sent: false
+            }
+        );
     }
     // Nobody is put on a list under such a name, by command as by file.
     for asked in [
@@ -648,7 +656,13 @@ async fn a_name_that_two_numbers_have_on_a_list_is_not_taken_off_by_command() {
     );
     world.write(OPS, &both);
     let asked = world.tell(Edit::Deop(steve()));
-    assert_eq!(answer(asked).await, Told::NotTaken { said: Vec::new() });
+    assert_eq!(
+        answer(asked).await,
+        Told::NotTaken {
+            said: Vec::new(),
+            sent: false
+        }
+    );
     assert_eq!(world.typed(), Vec::<String>::new());
 }
 
@@ -924,7 +938,13 @@ async fn what_a_command_cannot_make_again_is_only_brought_back_in_the_files() {
     let typed = world.typed();
     for (undo, ..) in &undos {
         let asked = world.tell_undo(undo);
-        assert_eq!(answer(asked).await, Told::NotTaken { said: Vec::new() });
+        assert_eq!(
+            answer(asked).await,
+            Told::NotTaken {
+                said: Vec::new(),
+                sent: false
+            }
+        );
     }
     assert_eq!(world.typed(), typed);
     // With the server off the file gets back what it had.
@@ -980,16 +1000,40 @@ async fn a_kick_takes_no_other_one_by_mistake() {
     world.there(&["Steve"]).await;
     // A command finds a name in any spelling: this one is not the one there.
     let asked = world.kick("steve", None);
-    assert_eq!(answer(asked).await, Told::NotTaken { said: Vec::new() });
+    assert_eq!(
+        answer(asked).await,
+        Told::NotTaken {
+            said: Vec::new(),
+            sent: false
+        }
+    );
     // Nor is it their address that a ban of that name is to take.
     let asked = world.ban_with_ip(account("steve", STEVE), None);
-    assert_eq!(answer(asked).await, Told::NotTaken { said: Vec::new() });
+    assert_eq!(
+        answer(asked).await,
+        Told::NotTaken {
+            said: Vec::new(),
+            sent: false
+        }
+    );
     world.log("steve joined the game");
     world.there(&["Steve", "steve"]).await;
     let asked = world.kick("steve", None);
-    assert_eq!(answer(asked).await, Told::NotTaken { said: Vec::new() });
+    assert_eq!(
+        answer(asked).await,
+        Told::NotTaken {
+            said: Vec::new(),
+            sent: false
+        }
+    );
     let asked = world.ban_with_ip(steve(), None);
-    assert_eq!(answer(asked).await, Told::NotTaken { said: Vec::new() });
+    assert_eq!(
+        answer(asked).await,
+        Told::NotTaken {
+            said: Vec::new(),
+            sent: false
+        }
+    );
     assert_eq!(world.typed(), Vec::<String>::new());
 }
 
@@ -1246,7 +1290,13 @@ async fn what_had_several_entries_is_only_brought_back_in_the_files() {
         let undo = done(asked).await;
         assert!(!undo.can_be_told(), "{before}");
         let asked = world.tell_undo(&undo);
-        assert_eq!(answer(asked).await, Told::NotTaken { said: Vec::new() });
+        assert_eq!(
+            answer(asked).await,
+            Told::NotTaken {
+                said: Vec::new(),
+                sent: false
+            }
+        );
     }
     assert_eq!(world.typed().len(), 2);
 }
@@ -1458,7 +1508,13 @@ async fn what_is_no_name_or_address_is_never_so_already() {
         Edit::PardonIp("example".into()),
     ] {
         let asked = world.tell(edit);
-        assert_eq!(answer(asked).await, Told::NotTaken { said: Vec::new() });
+        assert_eq!(
+            answer(asked).await,
+            Told::NotTaken {
+                said: Vec::new(),
+                sent: false
+            }
+        );
     }
     // An address no command takes is one all the same.
     let asked = world.tell(Edit::PardonIp("::1".into()));
@@ -1620,4 +1676,53 @@ async fn one_who_was_listed_before_does_not_keep_a_late_stranger() {
     world.write(OPS, &came);
     assert_eq!(world.sent(2).await[1], "minecraft:deop Steve");
     world.write(OPS, &theirs);
+}
+
+// Whether anything was sent, which a screen says in its own words.
+
+#[tokio::test]
+async fn a_command_that_nothing_is_said_to_was_sent_all_the_same() {
+    let world = World::not_reading(SHORT).await;
+    for asked in [world.tell(Edit::Op(steve())), world.kick("Steve", None)] {
+        let told = answer(asked).await;
+        assert_eq!(
+            told,
+            Told::NotTaken {
+                said: Vec::new(),
+                sent: true
+            }
+        );
+    }
+    // What no command says of that one is not sent at all.
+    let asked = world.tell(Edit::Deop(account("a b", STEVE)));
+    assert_eq!(
+        answer(asked).await,
+        Told::NotTaken {
+            said: Vec::new(),
+            sent: false
+        }
+    );
+}
+
+#[tokio::test]
+async fn an_undo_that_stops_at_its_second_command_has_sent_the_first() {
+    let world = World::running(LONG).await;
+    let asked = world.ban_with_ip(steve(), None);
+    world.sent(2).await;
+    world.write(BANNED_IPS, &ip_ban("10.0.0.7", "a"));
+    world.write(BANNED, &ban(STEVE, "forever", "a"));
+    let undo = done(asked).await;
+    // Another number is listed under the name by now: a pardon by name could
+    // take that one, so none is sent for the player.
+    let another = ban(OTHER, "forever", "b");
+    world.write(BANNED, &both(&ban(STEVE, "forever", "a"), &another));
+    let asked = world.tell_undo(&undo);
+    world.sent(3).await;
+    world.write(BANNED_IPS, "[]");
+    let told = answer(asked).await;
+    assert!(
+        matches!(told, Told::NotTaken { sent: true, .. }),
+        "{told:?}"
+    );
+    assert_eq!(world.typed().len(), 3);
 }

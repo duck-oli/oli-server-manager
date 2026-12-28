@@ -4,8 +4,8 @@ use std::{f32::consts::TAU, rc::Rc, time::Instant};
 
 use gpui_kit::{
     App, Bounds, ClickEvent, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
-    Path, PathBuilder, Pixels, Point, RenderOnce, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window,
+    Path, PathBuilder, Pixels, Point, RenderOnce, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
     base::{Button, Selectable, Transition, transition},
     canvas, div, point,
     prelude::FluentBuilder as _,
@@ -174,7 +174,15 @@ impl RenderOnce for ProgressRing {
                 this.child(
                     canvas(
                         |_, _, _| {},
-                        move |bounds, _, window, _| paint(bounds, arc, window),
+                        move |bounds, _, window, _| {
+                            paint(
+                                bounds,
+                                arc,
+                                size::RING + size::RING_LINE,
+                                size::RING_LINE,
+                                window,
+                            )
+                        },
                     )
                     .absolute()
                     .inset_0()
@@ -219,7 +227,7 @@ impl RenderOnce for Spinner {
             |_, _, _| {},
             move |bounds, _, window, _| {
                 if let Some(arc) = arc {
-                    paint_ring(bounds, arc, size::SPINNER, size::SPINNER_LINE, window);
+                    paint(bounds, arc, size::SPINNER, size::SPINNER_LINE, window);
                 }
             },
         )
@@ -228,33 +236,54 @@ impl RenderOnce for Spinner {
     }
 }
 
-fn paint(bounds: Bounds<Pixels>, arc: RingArc, window: &mut Window) {
-    paint_ring(bounds, arc, size::RING, size::RING_LINE, window);
+/// The [`spinner`] where it stands for itself: something goes on whose length
+/// nobody knows.
+#[derive(IntoElement)]
+pub struct Turning {
+    id: ElementId,
+    name: SharedString,
 }
 
-fn paint_ring(
-    bounds: Bounds<Pixels>,
-    arc: RingArc,
-    across: Pixels,
-    line: Pixels,
-    window: &mut Window,
-) {
+/// `name` says what goes on.
+pub fn turning(id: impl Into<ElementId>, name: impl Into<SharedString>) -> Turning {
+    Turning {
+        id: id.into(),
+        name: name.into(),
+    }
+}
+
+impl RenderOnce for Turning {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        div()
+            .id(self.id)
+            .test_support()
+            .role(Role::ProgressIndicator)
+            .aria_label(self.name)
+            .flex_none()
+            .size(size::SPINNER)
+            .child(spinner())
+    }
+}
+
+/// The empty ring and on it the filled part, `side` wide with the line.
+fn paint(bounds: Bounds<Pixels>, arc: RingArc, side: Pixels, line: Pixels, window: &mut Window) {
     let full = RingArc {
         start: 0.,
         sweep: 1.,
     };
     for (arc, color) in [(full, color::OVER), (arc, color::BAR)] {
-        if let Some(path) = arc_path(bounds.center(), arc, across, line) {
+        if let Some(path) = arc_path(bounds.center(), arc, side, line) {
             window.paint_path(path, color);
         }
     }
 }
 
-fn arc_path(center: Point<Pixels>, arc: RingArc, across: Pixels, width: Pixels) -> Option<Path> {
+fn arc_path(center: Point<Pixels>, arc: RingArc, side: Pixels, width: Pixels) -> Option<Path> {
     if arc.sweep <= 0. {
         return None;
     }
-    let radius = across / 2.;
+    // The line is inside what was given to it.
+    let radius = (side - width) / 2.;
     let at = |turn: f32| {
         let (sin, cos) = (turn * TAU).sin_cos();
         point(center.x + radius * sin, center.y - radius * cos)

@@ -31,6 +31,22 @@
 //!
 //! In `--demo places` the user has Java and the cache kept elsewhere, with `--demo
 //! away` their drive is not there, and in `--demo moving` they are being moved.
+//! `--demo users` is the page of players, `--demo users-w` and `--demo users-ban`
+//! its tabs of the whitelist and the bans, `--demo users-menu` the menu of a
+//! line, `--demo users-notice` what is said after a change, `--demo users-busy`
+//! a change under way, `--demo users-overview` the menu on the overview, and
+//! `--demo users-off`, `-starting`, `-many` and `-unread` how the page looks
+//! then. `--demo users-add`, `-add-wrong`, `-ban-add`, `-ban-ask`, `-op-ask`
+//! and `-w-ask` are the windows of the page.
+//! `--demo reach` is the page of the connection before anything was asked,
+//! `--demo reach-ok`, `-bad`, `-moved`, `-unknown`, `-cached`, `-lan`, `-off`,
+//! `-anyone` and `-allowing` how it looks then, and `--demo reach-ask`,
+//! `-guide`, `-domain`, `-add`, `-menu`, `-web` and `-block` its windows and
+//! menu.
+//! `--demo reach-news`, `-news-domain` and `-news-home` show what a start found
+//! of the address, `--demo reach-taken` the question before a start whose ports
+//! are taken, and `--demo reach-switch` the switch of that look in the app's
+//! settings.
 //! `--demo schedule` opens the schedules page, `--demo schedule-running` shows
 //! schedules in progress, and `--demo schedule-open`, `--demo schedule-add`,
 //! `--demo schedule-when`, `--demo schedule-menu` show the opened row, templates
@@ -85,12 +101,14 @@ use mcsm_core::{
     model::ServerKind,
     packs::PackChanged,
     paths::Paths,
+    people::lists::List,
     places::{self, Kind},
+    reach::{Answer, Astray, Held, Holder, News, Proto, Wall},
     run::RunState,
 };
 use mcsm_manager::{
     AppModel, Backend, BackupDemo, ContentDemo, CoreBackend, CoreDemo, CoreSeen, Desktop, HomeDemo,
-    Notification, PackDemo, Page, ScheduleDemo, autostart,
+    Notification, PackDemo, Page, PeopleDemo, ReachDemo, ScheduleDemo, autostart,
     demo::{DEMO_FOLDER, DemoBackend},
     explain, installer,
     logfile::LogFile,
@@ -146,6 +164,9 @@ impl Desktop for Windows {
                 "콘텐츠 일부를 바꾸지 않았습니다. 구동기를 열어 확인해 주세요."
             }
             Notification::World => "월드에 알릴 것이 있습니다. 구동기를 열어 확인해 주세요.",
+            // No address: Windows keeps a notice after the app.
+            Notification::AddressMoved => "접속 주소가 바뀌었습니다. 구동기를 열어 확인해 주세요.",
+            Notification::HomeMoved => "이 PC의 주소가 바뀌었습니다. 구동기를 열어 확인해 주세요.",
         };
         if let Some(tray) = &self.tray {
             tray.notify(text);
@@ -338,6 +359,8 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
             }
             demo
         }
+        players if players.starts_with("users") => players_demo(players),
+        reach if reach.starts_with("reach") => reach_demo(reach),
         _ => DemoBackend::mockup(),
     };
     let core_demo = core_demo(variant, &backend);
@@ -362,7 +385,11 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     );
     let folder = matches!(variant, "folder" | "saved");
     let total = matches!(variant, "total" | "total-question");
-    let settings = total || matches!(variant, "update" | "places" | "moving" | "kept-cores");
+    let settings = total
+        || matches!(
+            variant,
+            "update" | "places" | "moving" | "kept-cores" | "reach-switch"
+        );
     let core = variant.starts_with("core");
     let content = variant.starts_with("content");
     let content_demo = match variant {
@@ -388,6 +415,38 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         _ => None,
     };
     let pack = variant.starts_with("pack");
+    // Those of a start that are seen elsewhere than on that page.
+    let taken = variant == "reach-taken";
+    let look_switch = variant == "reach-switch";
+    let reach = variant.starts_with("reach") && !taken && !look_switch;
+    let news = address_news_demo(variant);
+    let connection_demo = match variant {
+        "reach-ask" => Some(ReachDemo::Ask),
+        "reach-guide" => Some(ReachDemo::Guide),
+        "reach-domain" => Some(ReachDemo::Domain),
+        "reach-add" => Some(ReachDemo::AddPort),
+        "reach-menu" => Some(ReachDemo::Menu),
+        "reach-web" => Some(ReachDemo::WebMap),
+        "reach-block" => Some(ReachDemo::Block),
+        "reach-allowing" => Some(ReachDemo::Allowing),
+        _ => None,
+    };
+    let players = variant.starts_with("users");
+    let players_demo = match variant {
+        "users-w" => Some(PeopleDemo::Whitelist),
+        "users-ban" => Some(PeopleDemo::Banned),
+        "users-unread" => Some(PeopleDemo::Ops),
+        "users-menu" => Some(PeopleDemo::Menu),
+        "users-notice" | "users-busy" => Some(PeopleDemo::Deopped),
+        "users-overview" => Some(PeopleDemo::Overview),
+        "users-add" => Some(PeopleDemo::Add),
+        "users-add-wrong" => Some(PeopleDemo::AddWrong),
+        "users-ban-add" => Some(PeopleDemo::AddBan),
+        "users-ban-ask" => Some(PeopleDemo::Ban),
+        "users-op-ask" => Some(PeopleDemo::OpQuestion),
+        "users-w-ask" => Some(PeopleDemo::WhitelistQuestion),
+        _ => None,
+    };
     let schedule_demo = match variant {
         "schedule-open" => Some(ScheduleDemo::Open),
         "schedule-add" => Some(ScheduleDemo::Add),
@@ -424,6 +483,7 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     let pointed = variant == "pointed";
     let performance = pace.is_some() || pointed || variant == "started";
     let read = backend.clone();
+    let spoken = backend.clone();
     let first = move |model: &Entity<AppModel>, cx: &mut App| {
         if performance {
             model.update(cx, |model, cx| model.open(Page::Performance, cx));
@@ -506,6 +566,41 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
                 model.open(Page::Content, cx);
             });
         }
+        if players {
+            model.update(cx, |model, cx| {
+                if let Some(demo) = players_demo {
+                    model.set_people_demo(demo);
+                }
+                let page = match players_demo {
+                    Some(PeopleDemo::Overview) => Page::Overview,
+                    _ => Page::Users,
+                };
+                model.open(page, cx);
+            });
+        }
+        if reach {
+            model.update(cx, |model, cx| {
+                if let Some(demo) = connection_demo {
+                    model.set_reach_demo(demo);
+                }
+                model.open(Page::Connection, cx);
+            });
+        }
+        if taken || news.is_some() {
+            let (model, backend) = (model.clone(), spoken.clone());
+            // Once the lists are read.
+            cx.spawn(async move |cx| {
+                let short = Duration::from_millis(500);
+                cx.background_executor().timer(short).await;
+                match news {
+                    Some(news) => backend.tell_address("oak", news),
+                    None => cx.update(|cx| {
+                        model.update(cx, |model, cx| model.press_start("oak", cx));
+                    }),
+                }
+            })
+            .detach();
+        }
         if schedule {
             model.update(cx, |model, cx| {
                 if let Some(demo) = schedule_demo {
@@ -573,6 +668,126 @@ fn point_at_the_cpu_curve(model: &Entity<AppModel>, cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// What a `--demo reach-news*` variant says a start found.
+fn address_news_demo(variant: &str) -> Option<News> {
+    let moved = |astray| News::Moved {
+        home: std::net::Ipv4Addr::new(203, 0, 113, 9),
+        address: "203.0.113.9".to_string(),
+        astray,
+        again: false,
+    };
+    match variant {
+        "reach-news" => Some(moved(None)),
+        "reach-news-domain" => Some(moved(Some(Astray::Elsewhere))),
+        "reach-news-home" => Some(News::Home),
+        _ => None,
+    }
+}
+
+/// The server of a `--demo reach*` variant.
+fn reach_demo(variant: &str) -> DemoBackend {
+    let backend = DemoBackend::reach_mockup();
+    let moment = Duration::from_secs(5);
+    // Else the question comes, or nothing was asked yet.
+    if !matches!(variant, "reach" | "reach-ask") {
+        let mut settings = backend.settings_now();
+        settings.asked_outside = true;
+        backend.set_settings(settings);
+    }
+    match variant {
+        "reach-ok" | "reach-domain" => backend.found_before("oak", Answer::Open, moment),
+        "reach-bad" | "reach-guide" | "reach-allowing" => {
+            backend.found_before("oak", Answer::Closed, moment);
+            backend.change_kept("oak", |kept| {
+                kept.fails = if variant == "reach-guide" { 3 } else { 1 };
+            });
+            if variant == "reach-allowing" {
+                backend.hold_allows();
+            }
+        }
+        "reach-block" => {
+            backend.set_wall("oak", Wall::Blocked { by_rule: true });
+            backend.found_before("oak", Answer::Closed, moment);
+        }
+        "reach-moved" => {
+            backend.found_before("oak", Answer::Open, moment);
+            backend.change_kept("oak", |kept| kept.moved = Some(SystemTime::now()));
+        }
+        "reach-news" => {
+            backend.found_before("oak", Answer::Open, moment);
+            backend.change_kept("oak", |kept| {
+                kept.outside = Some([203, 0, 113, 9].into());
+                kept.moved = Some(SystemTime::now());
+            });
+        }
+        "reach-news-domain" => {
+            backend.change_kept("oak", |kept| {
+                kept.set_domain(Some(("play.example.com".to_string(), None)));
+            });
+            backend.found_before("oak", Answer::Open, moment);
+            backend.change_kept("oak", |kept| {
+                kept.astray = Some(Astray::Elsewhere);
+                kept.moved = Some(SystemTime::now());
+            });
+        }
+        "reach-news-home" => {
+            backend.found_before("oak", Answer::Open, moment);
+            backend.set_lan("oak", Some([192, 168, 0, 24].into()));
+        }
+        "reach-taken" => {
+            backend.set_state("oak", RunState::Stopped);
+            let held = |number, proto, by| Held { number, proto, by };
+            let program = Holder::Program(Some("example.exe".to_string()));
+            backend.set_held(
+                "oak",
+                vec![
+                    held(19132, Proto::Udp, Holder::Server("야생 서버".to_string())),
+                    held(8100, Proto::Tcp, program),
+                ],
+            );
+        }
+        "reach-unknown" => backend.found_before("oak", Answer::Unknown, moment),
+        "reach-cached" => {
+            backend.found_before("oak", Answer::Closed, Duration::from_secs(20));
+        }
+        "reach-lan" => {
+            backend.found_before("oak", Answer::Open, moment);
+            backend.set_lan("oak", Some([192, 168, 0, 24].into()));
+        }
+        "reach-off" => {
+            backend.found_before("oak", Answer::Open, Duration::from_secs(3600 * 5));
+            backend.set_state("oak", RunState::Stopped);
+        }
+        "reach-anyone" => {
+            backend.found_before("oak", Answer::Open, moment);
+            backend.set_says("oak", |says| {
+                says.whitelist_on = Some(false);
+                says.online_mode = false;
+            });
+        }
+        _ => {}
+    }
+    backend
+}
+
+/// The server of a `--demo users*` variant.
+fn players_demo(variant: &str) -> DemoBackend {
+    let backend = DemoBackend::users_mockup();
+    match variant {
+        "users-off" => backend.set_state("oak", RunState::Stopped),
+        "users-starting" => {
+            let since = SystemTime::now();
+            backend.set_state("oak", RunState::Starting { since });
+        }
+        "users-many" => backend.add_many_players("oak", 30),
+        "users-unread" => backend.set_people_unread("oak", vec![List::Ops]),
+        // The change that is asked for never ends.
+        "users-busy" => backend.hold_people_changes(),
+        _ => {}
+    }
+    backend
 }
 
 /// What a `--demo core*` or `kept-cores` variant shows on top of the page, with

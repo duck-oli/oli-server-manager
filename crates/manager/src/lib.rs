@@ -28,12 +28,13 @@ pub mod win;
 
 pub use app::{
     AppModel, BackupDemo, CloseAction, Content, ContentDemo, CoreDemo, CoreOp, Desktop, HomeDemo,
-    Instead, Notification, PackChange, PackDemo, Page, Question, ScheduleDemo, ServerItem,
-    ServerView, Stuck, Update, on_close, open_main_window,
+    Instead, Notification, PackChange, PackDemo, Page, PeopleDemo, Question, ReachDemo,
+    ScheduleDemo, ServerItem, ServerView, Stuck, Update, on_close, open_main_window,
 };
 pub use backend::{
-    Backend, BrokenWhy, CoreBackend, CoreSeen, FilesApi, Fut, KeptIn, NoAddress, ParentFolder,
-    Removed, ScheduleChange, ServerChanges, ServerEntry, Template,
+    Backend, BrokenWhy, Changed, Connection, ConnectionChange, CoreBackend, CoreSeen, FilesApi,
+    Fut, KeptIn, NoAddress, ParentFolder, Removed, ScheduleChange, ServerChanges, ServerEntry,
+    Template, WayBack,
 };
 pub use lan::lan_address;
 pub use messages::{

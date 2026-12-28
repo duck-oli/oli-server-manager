@@ -47,15 +47,26 @@ pub enum Told {
     /// a kick and for an undo.
     Done(Option<Undo>),
     /// It is not, or not all of it: what the files show now stays. `said` are the
-    /// first lines the console had after the command, for the screen only, and
-    /// none where nothing was sent.
-    NotTaken { said: Vec<String> },
+    /// first lines the console had after the command, for the screen only. A
+    /// server can say nothing to one that was sent: `sent` tells whether any was.
+    NotTaken { said: Vec<String>, sent: bool },
 }
 
 impl Told {
     /// What is told where no command is about exactly whom it should be.
     fn not_sent() -> Told {
-        Told::NotTaken { said: Vec::new() }
+        Told::NotTaken {
+            said: Vec::new(),
+            sent: false,
+        }
+    }
+
+    /// The same, where something was sent before it was refused.
+    fn after(mut self, has_sent: bool) -> Told {
+        if let Told::NotTaken { sent, .. } = &mut self {
+            *sent |= has_sent;
+        }
+        self
     }
 }
 
@@ -387,6 +398,7 @@ impl Asking<'_> {
     fn not_taken(&mut self) -> Told {
         Told::NotTaken {
             said: std::mem::take(&mut self.said),
+            sent: true,
         }
     }
 
@@ -486,7 +498,7 @@ impl Asking<'_> {
                 Err(_) => continue,
             };
             if matches!(edit, Edit::Op(_)) && op_level(&self.dir)? != USUAL_LEVEL {
-                return Ok(Told::not_sent());
+                return Ok(Told::not_sent().after(has_sent));
             }
             let told = match self.tell(&edit, added.as_ref()).await {
                 // What was sent before stays sent: the files have what there is.
@@ -494,7 +506,7 @@ impl Asking<'_> {
                 told => told?,
             };
             if matches!(told, Told::NotTaken { .. }) {
-                return Ok(told);
+                return Ok(told.after(has_sent));
             }
             has_sent |= told != Told::Done(None);
         }

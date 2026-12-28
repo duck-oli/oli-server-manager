@@ -137,6 +137,16 @@ pub struct AppSettings {
     /// each server has a limit.
     #[serde(default)]
     pub backups_limit_gb: Option<u32>,
+    /// The user said once that the address of this PC may be asked outside.
+    #[serde(default)]
+    pub asked_outside: bool,
+    /// Whether the address friends use is looked at when a server is started.
+    #[serde(default = "yes")]
+    pub look_at_address: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// What the list remembers, so a server can be removed even when its folder
@@ -395,6 +405,8 @@ impl Store {
             look_pace: Pace::default(),
             restart_after_crash: false,
             backups_limit_gb: None,
+            asked_outside: false,
+            look_at_address: true,
         });
         if settings.servers_dir.as_os_str().is_empty() {
             settings.servers_dir = paths.servers.clone();

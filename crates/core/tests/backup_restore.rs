@@ -558,6 +558,27 @@ async fn the_level_name_follows_the_world() {
 }
 
 #[tokio::test]
+async fn a_settings_file_made_for_the_level_name_leaves_the_whitelist_as_it_was() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "server.properties", b"level-name=first\n");
+    write(&dir, "first/level.dat", b"first");
+    let backup = world.auto("a").await;
+    fs::remove_file(dir.join("server.properties")).unwrap();
+
+    world
+        .backups()
+        .restore("a", Tab::Auto, &backup.id, What::World, true)
+        .await
+        .unwrap();
+
+    let settings = fs::read_to_string(dir.join("server.properties")).unwrap();
+    assert!(settings.contains("level-name=first"), "{settings}");
+    // The server is of a version that has it on where nothing is said.
+    assert!(settings.contains("white-list=true"), "{settings}");
+}
+
+#[tokio::test]
 async fn a_damaged_backup_changes_nothing() {
     let world = World::new();
     let dir = world.add("a");

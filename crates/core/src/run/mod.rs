@@ -50,7 +50,7 @@ pub use console::ConsoleLine;
 pub(crate) use log::is_name;
 pub use log::{Level, LogEvent, decode_line, event_of, level_of, message_of};
 pub use preflight::Problem;
-pub(crate) use process::{Process, Records};
+pub(crate) use process::{Process, Records, listeners, program_name, udp_sockets};
 
 const STOP_LIMIT: Duration = Duration::from_secs(60);
 const LOOK_INTERVAL: Duration = Duration::from_secs(10);

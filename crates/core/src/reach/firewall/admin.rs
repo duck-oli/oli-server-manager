@@ -292,8 +292,18 @@ impl Drop for Alone {
 }
 
 /// Has the app put the rules in with administrator rights, and waits for its end.
-pub(super) fn run(java: &str, ports: &[PortKey], over_block: bool) -> Result<()> {
-    came_to(elevated::run(&command_line(java, ports, over_block), WAIT))
+/// The question of Windows comes in front of the window `owner`.
+pub(super) fn run(
+    java: &str,
+    ports: &[PortKey],
+    over_block: bool,
+    owner: Option<isize>,
+) -> Result<()> {
+    came_to(elevated::run(
+        &command_line(java, ports, over_block),
+        WAIT,
+        owner,
+    ))
 }
 
 fn came_to(ended: Ended) -> Result<()> {

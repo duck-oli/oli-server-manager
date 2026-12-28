@@ -197,6 +197,7 @@ pub struct Dialog {
     actions: Vec<Action>,
     on_cancel: Option<PlainHandler>,
     wide: bool,
+    starts_on_cancel: bool,
 }
 
 /// A question in front of the darkened window. Escape and the cancel button
@@ -211,6 +212,7 @@ pub fn dialog(title: impl Into<SharedString>) -> Dialog {
         actions: Vec::new(),
         on_cancel: None,
         wide: false,
+        starts_on_cancel: false,
     }
 }
 
@@ -286,7 +288,8 @@ impl Dialog {
     }
 
     /// Adds an answer. The dialog closes if `handler` returns `true`. Enter in
-    /// a text field gives the first primary answer.
+    /// a text field gives the first primary answer, but in a dialog that is
+    /// [`Dialog::cancel_first`].
     pub fn action(
         mut self,
         label: impl Into<SharedString>,
@@ -300,6 +303,34 @@ impl Dialog {
             consent: false,
             state: None,
         });
+        self
+    }
+
+    /// An [`Dialog::action`] whose label, and whether it can be given, go by
+    /// what is so when the dialog is drawn: `state` is asked then, so whatever
+    /// it reads has to draw the dialog anew when it changes. Enter in a text
+    /// field gives it as the button does, while it can be given.
+    pub fn checked_action(
+        mut self,
+        state: impl Fn(&App) -> (SharedString, bool) + 'static,
+        style: BtnStyle,
+        handler: impl Fn(&mut Window, &mut App) -> bool + 'static,
+    ) -> Self {
+        self.actions.push(Action {
+            label: SharedString::default(),
+            style,
+            handler: Rc::new(handler),
+            consent: false,
+            state: Some(Rc::new(state)),
+        });
+        self
+    }
+
+    /// Starts with the focus on the cancel button: for a question whose answer
+    /// is not to be given by a stray Enter. Enter does only what the button
+    /// with the focus does, wherever else it is pressed in the dialog.
+    pub fn cancel_first(mut self) -> Self {
+        self.starts_on_cancel = true;
         self
     }
 
@@ -371,6 +402,7 @@ impl Dialog {
             actions,
             on_cancel,
             wide,
+            starts_on_cancel,
         } = self;
         // An answer may open the next dialog, so each one closes itself and
         // not whichever is on top.
@@ -386,16 +418,15 @@ impl Dialog {
         let came = cx.background_executor().now();
         // Of each answer, the press on it that has not been let go yet.
         let presses: Vec<Rc<Cell<Option<Press>>>> = actions.iter().map(|_| Rc::default()).collect();
-        let cancel_focus = actions
-            .iter()
-            .any(|action| action.consent)
+        let cancel_focus = (starts_on_cancel || actions.iter().any(|action| action.consent))
             .then(|| cx.focus_handle());
         let first = cancel_focus.clone();
         let id = window.open_dialog(cx, move |dialog, window, cx| {
             let confirm = actions
                 .iter()
                 .find(|action| action.style == BtnStyle::Primary && !action.consent)
-                .map(|action| action.handler.clone());
+                .filter(|_| !starts_on_cancel)
+                .map(|action| (action.handler.clone(), action.state.clone()));
             let cancelled = {
                 let (on_cancel, close) = (on_cancel.clone(), close.clone());
                 move |window: &mut Window, cx: &mut App| {
@@ -497,7 +528,11 @@ impl Dialog {
                 .text_color(color::TEXT)
                 // `false`: the dialog has closed itself, if it had to.
                 .on_ok(move |_, window, cx| {
-                    if confirm.as_ref().is_some_and(|confirm| confirm(window, cx)) {
+                    let answered = confirm.as_ref().is_some_and(|(handler, state)| {
+                        let usable = state.as_ref().is_none_or(|state| state(cx).1);
+                        usable && handler(window, cx)
+                    });
+                    if answered {
                         close(window, cx);
                     }
                     false

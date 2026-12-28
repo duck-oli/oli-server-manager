@@ -10,7 +10,7 @@ use mcsm_core::config::{
     ConfigFile, Document, Entry, Format, Value, discover, has_links, load, read, save,
     save_changes, save_raw,
 };
-use mcsm_core::model::ServerKind;
+use mcsm_core::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
 use tempfile::TempDir;
 
 #[path = "config/init.rs"]
@@ -1343,4 +1343,78 @@ fn a_backup_that_is_a_link_holds_the_save_back() {
     assert!(matches!(saved, Err(Error::Link { .. })), "{saved:?}");
     let now = fs::read_to_string(dir.path().join("server.properties")).unwrap();
     assert_eq!(now, "pvp=true\n");
+}
+
+/// The `server.json` of a server of this version of the game.
+fn server_of(dir: &Path, game: &str) {
+    let config = ServerConfig {
+        schema: 1,
+        id: "a".into(),
+        name: "a".into(),
+        kind: ServerKind::Paper,
+        loader: None,
+        game: game.into(),
+        build: "7".into(),
+        java: JavaChoice::Auto,
+        java_major: 25,
+        memory_mb: 1024,
+        jvm_args: String::new(),
+        launch: LaunchSpec::Jar {
+            file: "server.jar".into(),
+        },
+        color: 0,
+        settings_ready: false,
+    };
+    put(dir, "server.json", serde_json::to_vec(&config).unwrap());
+}
+
+#[test]
+fn a_server_without_the_file_has_the_whitelist_as_its_version_does() {
+    let f = file("server.properties", Format::Properties);
+    let cases = [
+        (Some("26.4.1"), "true"),
+        (Some("26.3"), "true"),
+        (Some("26.2"), "false"),
+        (Some("1.21.4"), "false"),
+        (None, "false"),
+    ];
+    for (game, on) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(game) = game {
+            server_of(dir.path(), game);
+        }
+        let shown = read(dir.path(), &f).unwrap();
+        let line = format!("white-list={on}\r\n");
+        assert!(shown.text().contains(&line), "{game:?}: {}", shown.text());
+        let loaded = load(dir.path()).unwrap();
+        assert_eq!(loaded.get("white-list"), Some(on), "{game:?}");
+        // What stands in for the file is what is edited as text.
+        save_raw(dir.path(), &f, shown.text(), "motd=typed\n").unwrap();
+    }
+}
+
+#[test]
+fn a_server_json_that_cannot_be_read_names_no_version() {
+    let dir = tempfile::tempdir().unwrap();
+    put(dir.path(), "server.json", "{\"game\":\"26.4.1\"");
+    let loaded = load(dir.path()).unwrap();
+    assert_eq!(loaded.get("white-list"), Some("false"));
+}
+
+#[test]
+fn saving_another_setting_of_a_server_without_the_file_leaves_the_whitelist_on() {
+    let f = file("server.properties", Format::Properties);
+    let dir = tempfile::tempdir().unwrap();
+    server_of(dir.path(), "26.4.1");
+    save(dir.path(), &f, &[(p(["motd"]), text("hello"))]).unwrap();
+    let written = fs::read_to_string(dir.path().join("server.properties")).unwrap();
+    assert!(written.contains("motd=hello"), "{written}");
+    assert!(written.contains("white-list=true"), "{written}");
+
+    let dir = tempfile::tempdir().unwrap();
+    server_of(dir.path(), "26.4.1");
+    let port = [("server-port".to_string(), "25570".to_string())];
+    save_changes(dir.path(), &port.into()).unwrap();
+    let written = fs::read_to_string(dir.path().join("server.properties")).unwrap();
+    assert!(written.contains("white-list=true"), "{written}");
 }

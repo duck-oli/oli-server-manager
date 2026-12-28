@@ -358,7 +358,7 @@ fn use_entry(asked: &Asked, act: Act, window: &mut Window, cx: &mut App) {
         return;
     }
     match act {
-        Act::Start => model.update(cx, |model, cx| model.start(id, false, cx)),
+        Act::Start => model.update(cx, |model, cx| model.press_start(id, cx)),
         Act::Stop => model.update(cx, |model, cx| model.stop(id, cx)),
         Act::Restart => model.update(cx, |model, cx| model.restart(id, cx)),
         Act::Address => copy_address(model, id, window, cx),

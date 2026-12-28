@@ -367,7 +367,6 @@ impl<'a> Install<'a> {
         let Begun { config, core } = begun;
         // Held to the end of this, by which the server is listed with it.
         let port = tools.store.free_port();
-        write_port(stage.dir(), &config.id, port.port());
         making.step(Step::Finish);
 
         // Before the EULA is written: no server may get so far as to make a world.
@@ -375,6 +374,8 @@ impl<'a> Install<'a> {
         // Only reached with the user's own yes.
         write_atomic(&eula, b"eula=true\n")?;
         write_config(stage.dir(), &config)?;
+        // After it: a server without settings starts from those of its version.
+        write_port(stage.dir(), &config.id, port.port());
         noted(&config)?;
         let server = stage
             .publish(&tools.store, &self.req.name, making.cancel)

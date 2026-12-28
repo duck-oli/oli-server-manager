@@ -6,8 +6,9 @@
 use std::path::PathBuf;
 
 use gpui_kit::{
-    AnyElement, Context, Entity, IntoElement, ParentElement as _, Render, SharedString,
-    Styled as _, Window, component::input::InputEvent, div, prelude::FluentBuilder as _,
+    AnyElement, Context, Entity, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Point,
+    Render, SharedString, Styled as _, Window, component::input::InputEvent, div,
+    prelude::FluentBuilder as _,
 };
 use mcsm_core::{
     content::ChangeId,
@@ -17,14 +18,15 @@ use mcsm_core::{
 use mcsm_ui::{
     BtnStyle, CurveMark, Dot, FULL_AT, IconName, InputState, WARN_AT, button, card, icon_button,
     segmented, status_dot,
-    tokens::{StyledText as _, color, size, text},
+    tokens::{StyledText as _, color, motion, size, text},
     usage_curve,
 };
 
 use crate::{
-    app::{AppModel, Page, ServerView},
+    app::{AppModel, Line, Page, PeopleDemo, ServerView},
+    messages::{explain, kind_of},
     open::Place,
-    pages::memory,
+    pages::{memory, people::menu as people_menu},
     shell::line,
 };
 
@@ -37,7 +39,7 @@ pub use crate::lan::lan_address;
 
 use command::{Command, Typing};
 use console::Log;
-use plain::plain;
+pub(crate) use plain::plain;
 use players::Roster;
 
 pub const TITLE: &str = "현황";
@@ -119,6 +121,8 @@ pub struct OverviewPage {
     log: Log,
     command: Command,
     roster: Roster,
+    /// The number of the latest menu of a player that was asked for.
+    menu_asked: u64,
 }
 
 impl OverviewPage {
@@ -135,6 +139,7 @@ impl OverviewPage {
             log: Log::new(cx),
             command: Command::new(window, cx),
             roster: Roster::new(cx),
+            menu_asked: 0,
             model,
         };
         page.sync(window, cx);
@@ -149,6 +154,8 @@ impl OverviewPage {
         let other = id != self.server;
         if other {
             self.server = id;
+            // A menu that was asked for is of the server that was left.
+            self.menu_asked += 1;
             self.log.clear();
             self.roster.clear();
             self.command = Command::new(window, cx);
@@ -169,8 +176,109 @@ impl OverviewPage {
         let kept = model.command_line(&item.id);
         let kept = kept.map(|kept| (kept.text().to_string(), kept.revision()));
         self.log.sync(&view.console);
+        self.roster.keep(&view.overview.players.names, window);
         self.command.set_typing(typing, window, cx);
         self.command.take_over(kept, window, cx);
+        if shown {
+            self.show_demo(window, cx);
+        }
+    }
+
+    /// The keys of the list of those who are there.
+    fn on_players_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let names = self.model.read(cx).current();
+        let names = names.map_or_else(Vec::new, |view| view.overview.players.names.clone());
+        let (taken, menu) = self.roster.key(event, &names, window);
+        if taken {
+            cx.stop_propagation();
+        }
+        if let Some((name, place)) = menu {
+            self.open_player_menu(name, place, window, cx);
+        }
+    }
+
+    /// Opens the menu of one who is there, once the lists say what is to be said
+    /// of them.
+    fn open_player_menu(
+        &mut self,
+        name: String,
+        place: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        if let Some(view) = self.model.read(cx).current() {
+            // The keyboard goes on from the one the mouse was last on.
+            self.roster.point_at(&name, &view.overview.players.names);
+            cx.notify();
+        }
+        self.menu_asked += 1;
+        let asked = self.menu_asked;
+        let people = self.model.read(cx).backend().people(&server);
+        cx.spawn_in(window, async move |page, cx| {
+            let people = people.await;
+            let _ = page.update_in(cx, |page, window, cx| {
+                // Not over the menu of another one that was asked for since.
+                let shown = page.model.read(cx).page() == Page::Overview;
+                if page.menu_asked != asked || page.server.as_ref() != Some(&server) || !shown {
+                    return;
+                }
+                match people {
+                    Ok(people) => {
+                        let mut persons = people.persons.iter();
+                        if let Some(person) = persons.find(|p| p.online && p.name == name) {
+                            people_menu::open(
+                                &page.model,
+                                &server,
+                                person,
+                                &people.unread,
+                                place,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(kind = kind_of(&error), "cannot read the players");
+                        page.model.update(cx, |model, cx| {
+                            model.fail("접속자를 읽지 못했습니다", vec![explain(&error)], cx);
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the menu of the first of them, for a picture of `--demo`.
+    fn show_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.read(cx).people_demo() != Some(PeopleDemo::Overview) {
+            return;
+        }
+        let current = self.model.read(cx).current();
+        let Some(name) = current.and_then(|view| view.overview.players.names.first().cloned())
+        else {
+            return;
+        };
+        self.model.update(cx, |model, _| model.take_people_demo());
+        // Once the lines are drawn and the window has its size, so that the menu
+        // has its place.
+        cx.spawn_in(window, async move |page, cx| {
+            cx.background_executor().timer(motion::TOAST / 4).await;
+            let _ = page.update_in(cx, |page, window, cx| {
+                if let Some(place) = page.roster.first_place() {
+                    page.open_player_menu(name, place, window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn on_input(
@@ -445,9 +553,16 @@ impl Render for OverviewPage {
         };
         let log = self.log.view(self.model.clone(), id.clone(), window, cx);
         let command = self.command_line(window, cx);
+        let busy = {
+            let model = self.model.read(cx);
+            let names = view.overview.players.names.iter();
+            names
+                .map(|name| model.player_doing(&id, &Line::Player(name.clone())))
+                .collect::<Vec<_>>()
+        };
         let players = self
             .roster
-            .view(&view.state, &view.overview.players, window);
+            .view(&view.state, &view.overview.players, &busy, window, cx);
         let logs = {
             let model = self.model.clone();
             let id = id.clone();
