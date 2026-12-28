@@ -11,7 +11,7 @@ use std::ptr;
 
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
 use windows_sys::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, INVALID_HANDLE_VALUE, UNICODE_STRING,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, FILETIME, INVALID_HANDLE_VALUE, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::Packaging::Appx::GetPackagesByPackageFamily;
 use windows_sys::Win32::System::Com::{
@@ -21,6 +21,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
     RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
@@ -28,8 +29,9 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, PEB, PROCESS_BASIC_INFORMATION, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ, QueryFullProcessImageNameW,
+    GetProcessTimes, IsWow64Process, OpenProcess, PEB, PROCESS_BASIC_INFORMATION,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -59,9 +61,26 @@ pub enum Installed {
     Old(PathBuf),
 }
 
+/// A process among all there ever are: Windows gives a number again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Id {
+    pub number: u32,
+    /// When it was started, as Windows counts. `None` if it does not tell.
+    pub started: Option<u64>,
+}
+
+impl Id {
+    /// Whether both are one process, as far as Windows tells.
+    pub(super) fn is(&self, other: &Id) -> bool {
+        self.number == other.number
+            && (self.started == other.started || self.started.is_none() || other.started.is_none())
+    }
+}
+
 /// A process of the user who is signed in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Running {
+    pub id: Id,
     pub name: String,
     /// `None` if Windows does not tell.
     pub program: Option<PathBuf>,
@@ -135,6 +154,10 @@ impl Pc for ThisPc {
                 let end = name.iter().position(|&unit| unit == 0);
                 let name = String::from_utf16_lossy(&name[..end.unwrap_or(name.len())]);
                 running.push(Running {
+                    id: Id {
+                        number: pid,
+                        started: started(pid),
+                    },
                     program: program(pid),
                     folder: is_java(&name).then(|| working_folder(pid)).flatten(),
                     name,
@@ -290,14 +313,36 @@ fn registered_in(root: HKEY, apps: &str, view: u32) -> Vec<PathBuf> {
         .filter_map(|name| Key::open(all.0, name, view))
         .filter(|app| app.text("DisplayName").as_deref() == Some(LISTED_AS))
         .filter_map(|app| app.text("InstallLocation"))
+        .filter_map(expanded)
         .map(PathBuf::from)
         .filter(|folder| folder.is_absolute())
         .collect()
 }
 
+/// A text of the registry with its variables, such as `%ProgramFiles%`, filled in.
+fn expanded(text: String) -> Option<String> {
+    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let mut whole = vec![0; MAX_PATH];
+    // SAFETY: the text ends in a zero, and `whole` is as long as is said.
+    let length =
+        unsafe { ExpandEnvironmentStringsW(text.as_ptr(), whole.as_mut_ptr(), whole.len() as u32) }
+            as usize;
+    // With the zero at its end.
+    let whole = whole.get(..length.checked_sub(1)?)?;
+    String::from_utf16(whole).ok()
+}
+
+/// What was read of a process as a path, if it can be one: whole, and from its drive.
+fn folder_of(text: &[u16]) -> Option<PathBuf> {
+    let text = String::from_utf16(text).ok()?;
+    let folder = PathBuf::from(&text);
+    (folder.is_absolute() && !text.contains(char::is_control)).then_some(folder)
+}
+
 /// The folder a process works in, `None` if Windows does not let us see it. No more
 /// than that is read of the process: beside it stands its command, and in that of a
-/// game the token of the account.
+/// game the token of the account. `None` also for one that is not of 64 bits, which
+/// has it elsewhere.
 fn working_folder(pid: u32) -> Option<PathBuf> {
     let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ;
     // SAFETY: takes no pointers.
@@ -307,6 +352,12 @@ fn working_folder(pid: u32) -> Option<PathBuf> {
     }
     // SAFETY: the handle is new and belongs to no one else.
     let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    let mut narrow = 1;
+    // SAFETY: the process is open, and `narrow` outlives the call.
+    let told = unsafe { IsWow64Process(process.as_raw_handle(), &mut narrow) };
+    if told == 0 || narrow != 0 || cfg!(not(target_pointer_width = "64")) {
+        return None;
+    }
     let mut basic = PROCESS_BASIC_INFORMATION::default();
     // SAFETY: the process is open, and `basic` is as large as is said.
     let status = unsafe {
@@ -335,7 +386,7 @@ fn working_folder(pid: u32) -> Option<PathBuf> {
     if folder.is_empty() || !read_into(&process, at, &mut folder) {
         return None;
     }
-    Some(OsString::from_wide(&folder).into())
+    folder_of(&folder)
 }
 
 fn read_of<const N: usize>(process: &OwnedHandle, at: usize) -> Option<[u8; N]> {
@@ -359,6 +410,23 @@ fn read_into<T: Copy>(process: &OwnedHandle, at: usize, into: &mut [T]) -> bool 
         )
     };
     done != 0 && read == size
+}
+
+/// When a process was started, as Windows counts.
+fn started(pid: u32) -> Option<u64> {
+    // SAFETY: takes no pointers.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return None;
+    }
+    // SAFETY: the handle is new and belongs to no one else.
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    let mut times = [FILETIME::default(); 4];
+    let [started, ended, kernel, user] = &mut times;
+    // SAFETY: the process is open, and the times outlive the call.
+    let done = unsafe { GetProcessTimes(process.as_raw_handle(), started, ended, kernel, user) };
+    let [started, ..] = times;
+    (done != 0).then(|| u64::from(started.dwHighDateTime) << 32 | u64::from(started.dwLowDateTime))
 }
 
 fn session(pid: u32) -> Option<u32> {
@@ -425,6 +493,58 @@ mod tests {
         assert_eq!(std::fs::canonicalize(seen.unwrap()).unwrap(), folder.1);
         // That of the system is not ours to see.
         assert_eq!(working_folder(4), None);
+    }
+
+    #[test]
+    fn a_process_of_another_width_does_not_tell_its_folder() {
+        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let mut other = std::process::Command::new(windows.join(r"SysWOW64\cmd.exe"))
+            .args(["/c", "set /p x="])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let seen = working_folder(other.id());
+        drop(other.stdin.take());
+        other.wait().unwrap();
+        assert_eq!(seen, None);
+    }
+
+    #[test]
+    fn what_cannot_be_a_folder_is_not_one() {
+        let of = |text: &str| folder_of(&text.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(of(r"C:\한글 a\"), Some(r"C:\한글 a\".into()));
+        for text in ["", "games", r"\games", "C:\\a\0b", "C:\\a\u{1}"] {
+            assert_eq!(of(text), None, "{text:?}");
+        }
+        assert_eq!(folder_of(&[0x43, 0x3a, 0x5c, 0xd800]), None);
+    }
+
+    #[test]
+    fn a_path_in_the_registry_can_hold_variables() {
+        let windows = std::env::var("SystemRoot").unwrap();
+        let expected = Some(format!(r"{windows}\한글"));
+        assert_eq!(expanded(r"%SystemRoot%\한글".into()), expected);
+        assert_eq!(expanded(r"C:\plain".into()), Some(r"C:\plain".into()));
+        // Written there as one that holds some.
+        let key = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+        let shell = Key::open(HKEY_LOCAL_MACHINE, key, 0)
+            .unwrap()
+            .text("ComSpec");
+        let shell = shell.and_then(expanded).unwrap();
+        assert!(PathBuf::from(shell).is_absolute());
+    }
+
+    #[test]
+    fn a_process_is_known_by_its_start_too() {
+        let own = std::process::id();
+        let id = |running: Vec<Running>| {
+            let found = running.into_iter().find(|it| it.id.number == own);
+            found.unwrap().id
+        };
+        let first = id(ThisPc.running().unwrap());
+        assert!(first.started.is_some());
+        assert_eq!(id(ThisPc.running().unwrap()), first);
     }
 
     #[test]
