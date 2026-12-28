@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use tokio::sync::watch;
@@ -81,6 +82,7 @@ impl Schedules {
         lane: &Arc<Lane>,
         state: &mut watch::Receiver<RunSnapshot>,
     ) -> Option<(u64, u64)> {
+        let _reviving = Reviving::new(&self.reviving);
         let turns = async {
             self.pass(PAUSE, |_| {}).await;
             let turn = lane.place(self.number(), Kind::Start).turn().await;
@@ -99,6 +101,8 @@ impl Schedules {
         }
         let _lease = self.lease(starts, id);
         match self.hands.start_after_crash(id, crashed, stops).await {
+            // The run of now may be one the user has started since: it is looked at anew.
+            Ok(()) if self.hands.stops(id) != stops => None,
             // It can crash again before anyone looks.
             Ok(()) => state.borrow().last_run.map(|run| (run, stops)),
             // By the user, somewhere else in the app.
@@ -115,8 +119,29 @@ impl Schedules {
         }
     }
 
+    /// Whether a start after a crash is still to come or under way.
+    pub fn is_reviving(&self) -> bool {
+        self.reviving.load(Ordering::SeqCst) > 0
+    }
+
     fn wants_revival(&self) -> bool {
         (self.settings)().restart_after_crash
+    }
+}
+
+/// Counts a start after a crash until it is over, however that comes.
+struct Reviving<'a>(&'a AtomicUsize);
+
+impl Reviving<'_> {
+    fn new(count: &AtomicUsize) -> Reviving<'_> {
+        count.fetch_add(1, Ordering::SeqCst);
+        Reviving(count)
+    }
+}
+
+impl Drop for Reviving<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

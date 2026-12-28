@@ -1481,6 +1481,86 @@ async fn whoever_stops_a_server_is_obeyed_by_what_was_asked_for_before() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_server_the_user_has_started_since_is_left_on() {
+    let again = |w: &World, id: &str| {
+        w.hands.told_to_stop(id);
+        w.hands.set(id, RunState::Stopped);
+        w.hands.turn_on(id);
+    };
+    // While a restart waits for its turn.
+    let w = World::new().await;
+    for id in ["a", "b"] {
+        w.hands.turn_on(id);
+        w.put(id, restart_at_six());
+    }
+    w.hold("start a");
+    w.go_to(6, 0, 0).await;
+    again(&w, "b");
+    w.let_go("start a").await;
+    assert_eq!(w.calls(), ["stop a to restart", "start a"]);
+    assert_eq!(w.result("b", "r"), Some(RunResult::Stopped));
+    assert!(w.is_running("b"));
+
+    // While what ends it waits for a backup, or for its time.
+    for step in [power(Power::Stop), power(Power::Restart), command("stop")] {
+        for before in [Step::Backup, Step::Wait { seconds: 60 }] {
+            let w = World::new().await;
+            w.hands.turn_on("a");
+            w.hold("backup a");
+            let waits = before == Step::Backup;
+            w.put("a", at_six("s", vec![before, step.clone()]));
+            w.go_to(6, 0, 0).await;
+            again(&w, "a");
+            w.let_go("backup a").await;
+            w.pass(60).await;
+            let calls = w.calls();
+            assert_eq!(calls.len(), if waits { 2 } else { 0 }, "{calls:?}");
+            assert_eq!(w.result("a", "s"), Some(RunResult::Stopped), "{step:?}");
+            assert!(w.is_running("a"));
+        }
+    }
+
+    // One that is stopped while a restart waits for its time stays off.
+    let w = World::new().await;
+    w.hands.turn_on("a");
+    let steps = vec![Step::Wait { seconds: 60 }, power(Power::Restart)];
+    let mut one = at_six("s", steps);
+    one.only_running = false;
+    w.put("a", one);
+    w.go_to(6, 0, 0).await;
+    w.hands.told_to_stop("a");
+    w.hands.set("a", RunState::Stopped);
+    w.pass(60).await;
+    assert_eq!(w.calls(), [""; 0]);
+    assert_eq!(w.result("a", "s"), Some(RunResult::Stopped));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_crash_of_a_run_of_the_user_is_answered_whatever_was_stopped_before() {
+    let w = World::new().await;
+    w.settings.lock().unwrap().restart_after_crash = true;
+    w.hands.turn_on("a");
+    settle().await;
+    w.hold("start a");
+    assert!(!w.schedules.is_reviving());
+    w.hands.crash("a");
+    settle().await;
+    assert!(w.schedules.is_reviving(), "it is still to come");
+    w.pass(10).await;
+    assert_eq!(w.calls(), ["start a"]);
+    assert!(w.schedules.is_reviving(), "it is under way");
+    // The user stops it and starts it before that start is over.
+    w.hands.told_to_stop("a");
+    w.hands.turn_on("a");
+    w.let_go("start a").await;
+    assert!(!w.schedules.is_reviving());
+    w.hands.crash("a");
+    settle().await;
+    w.pass(10).await;
+    assert_eq!(w.calls(), ["start a"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn it_is_said_when_a_restart_is_over_whatever_came_of_it() {
     let over = |w: &World| std::mem::take(&mut *w.hands.restarts_over.lock().unwrap());
     let a = |off| vec![("a".to_string(), off)];
