@@ -789,6 +789,21 @@ impl Store {
         work(&read_server(Entry { id, dir })?)
     }
 
+    /// `with_server` for whoever writes into the folder for the user. Not into one
+    /// that a backup is being put back into, or was when the app ended: what is
+    /// written there can go with what is taken back, or keep it from being taken
+    /// back.
+    pub fn with_server_to_write<T>(
+        &self,
+        id: &str,
+        work: impl FnOnce(&Server) -> Result<T>,
+    ) -> Result<T> {
+        self.with_server(id, |server| {
+            self.refuse_unfinished(id, &server.dir)?;
+            work(server)
+        })
+    }
+
     fn reserve<S: Deref<Target = Store>>(
         store: S,
         id: &str,
@@ -2155,6 +2170,9 @@ mod tests {
         assert!(refused(store.change("a", |config| config.memory_mb = 1)));
         assert!(refused(store.mark_settings_ready("a")));
         assert!(refused(store.accept_eula("a")));
+        // Nor does anyone write into its folder for the user.
+        assert!(refused(store.with_server_to_write("a", |_| Ok(()))));
+        store.with_server("a", |_| Ok(())).unwrap();
         assert!(!resolved(&tmp).join("a").join("eula.txt").exists());
         let now = std::fs::read(resolved(&tmp).join("a").join(SERVER_FILE)).unwrap();
         assert_eq!(now, settings);
@@ -2163,6 +2181,7 @@ mod tests {
         assert_eq!(store.ids(), ["a"]);
 
         std::fs::remove_file(&record).unwrap();
+        store.with_server_to_write("a", |_| Ok(())).unwrap();
         store.change("a", |config| config.memory_mb = 1).unwrap();
         store.mark_settings_ready("a").unwrap();
         store.update(&config("a")).unwrap();
