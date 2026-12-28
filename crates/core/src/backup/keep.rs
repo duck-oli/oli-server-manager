@@ -185,9 +185,9 @@ pub fn over_total(
     gone
 }
 
-/// How many of the newest stay if the server never ended in order: any of them may
-/// be half written.
-const NEVER_CLEAN: usize = 3;
+/// How many of the newest stay if the server did not end in order before one that was
+/// just made: any of them may be half written.
+const NOT_CLEAN: usize = 3;
 
 /// All but the kept ones, the one made last and the last clean one, the oldest
 /// first. The one with the highest number may be the last, and so may the one with
@@ -201,10 +201,12 @@ pub(super) fn removable(all: &[Weighed]) -> Vec<&Weighed> {
         last.extend(some.iter().take(count).map(|one| one.id.as_str()));
         last
     };
-    let last = match all.iter().any(|backup| backup.clean) {
-        true => [last(false, 1), last(true, 1)].concat(),
-        false => last(false, NEVER_CLEAN),
-    };
+    let mut newest = last(false, 1);
+    let is_unclean = |backup: &Weighed| !backup.clean && newest.contains(&backup.id.as_str());
+    if all.iter().any(is_unclean) {
+        newest = last(false, NOT_CLEAN);
+    }
+    let last = [newest, last(true, 1)].concat();
     let is_last = |backup: &Weighed| last.contains(&backup.id.as_str());
     let mut oldest_first: Vec<&Weighed> = all.iter().collect();
     oldest_first.sort_by(|a, b| latest(a).cmp(&latest(b)));

@@ -174,15 +174,21 @@ impl AppModel {
                 return;
             }
             let mut quiet = 0;
-            while quiet < QUIET {
+            loop {
                 cx.background_executor().timer(SEE).await;
                 let Ok(held) = this.read_with(cx, |model, cx| model.holds_update(cx).is_some())
                 else {
                     return;
                 };
                 quiet = if held { 0 } else { quiet + 1 };
+                if quiet >= QUIET {
+                    let left = this.update(cx, |model, cx| model.leave_for_update(&release, cx));
+                    if left.unwrap_or(true) {
+                        return;
+                    }
+                    quiet = 0;
+                }
             }
-            let _ = this.update(cx, |model, cx| model.leave_for_update(&release, cx));
         }));
         cx.notify();
     }
@@ -244,9 +250,13 @@ impl AppModel {
         None
     }
 
-    fn leave_for_update(&mut self, release: &Release, cx: &mut Context<Self>) {
-        if self.holds_update(cx).is_some() {
-            return;
+    /// Gives whether the app ends now.
+    fn leave_for_update(&mut self, release: &Release, cx: &mut Context<Self>) -> bool {
+        // From here on none is started. One can have been, though, a moment ago.
+        self.backend.take_starts(false);
+        if self.any_runs() || self.holds_update(cx).is_some() {
+            self.backend.take_starts(true);
+            return false;
         }
         tracing::info!(version = %release.version, "the app ends for the new version");
         self.backend.arm_update(release);
@@ -254,6 +264,7 @@ impl AppModel {
         self.intent = Intent::Quit;
         self.quit(cx);
         cx.notify();
+        true
     }
 }
 

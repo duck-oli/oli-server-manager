@@ -250,8 +250,8 @@ fn refuse_running(this: &Backups, server: &Server) -> Result<()> {
 fn stopped<'a>(this: &'a Backups, job: &Job, id: &str, may_stop: bool) -> Result<Changing<'a>> {
     for _ in 0..STOPS {
         job.check()?;
-        let now = this.supervisor.state(id).borrow().state.clone();
-        match now {
+        let now = this.supervisor.state(id).borrow().clone();
+        match now.state {
             // Nothing can be typed to it.
             RunState::Left { .. } | RunState::Unknown => break,
             RunState::Stopped | RunState::Crashed { .. } => {
@@ -267,6 +267,13 @@ fn stopped<'a>(this: &'a Backups, job: &Job, id: &str, may_stop: bool) -> Result
             break;
         }
         job.stage(Stage::Stopping);
+        let run = now
+            .run
+            .filter(|_| !matches!(now.state, RunState::Stopping { .. }));
+        // One that someone else stops is theirs.
+        if let Some(run) = run {
+            job.stops(this.stops_for_itself(id, run));
+        }
         let stop = job.cancel.run_until_cancelled(this.supervisor.stop(id));
         let stop = tokio::runtime::Handle::current().block_on(stop);
         stop.ok_or(Error::Cancelled)??;

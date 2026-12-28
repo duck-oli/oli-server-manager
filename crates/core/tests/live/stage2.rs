@@ -64,7 +64,12 @@ impl Hands for Joined {
         self.world.supervisor.send_to(id, run, line)
     }
 
-    async fn start(&self, id: &str) -> Result<(), StartError> {
+    // Nobody but the schedules tells a server anything here.
+    fn stops(&self, _: &str) -> u64 {
+        0
+    }
+
+    async fn start(&self, id: &str, _: u64) -> Result<(), StartError> {
         self.backups.until_free(id).await;
         room().await;
         self.world.keep_local(id);
@@ -87,8 +92,13 @@ impl Hands for Joined {
         }
     }
 
-    async fn start_after_crash(&self, id: &str, _crashed: u64) -> Result<(), StartError> {
-        self.start(id).await
+    async fn start_after_crash(
+        &self,
+        id: &str,
+        _crashed: u64,
+        stops: u64,
+    ) -> Result<(), StartError> {
+        self.start(id, stops).await
     }
 
     async fn stop(&self, id: &str, _starts_again: bool) -> mcsm_core::Result<()> {

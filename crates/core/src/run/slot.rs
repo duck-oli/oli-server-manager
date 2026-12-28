@@ -25,6 +25,7 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use super::commands::{Commands, Refused, StopCommand};
 use super::console::Console;
 use super::counter::Counter;
+use super::ends::{End, Ends};
 use super::log::{LogEvent, event_of};
 use super::meter::{Meter, ask, look_after};
 use super::preflight::AtStart;
@@ -71,6 +72,7 @@ pub(super) struct Shared {
     /// Where it is noted that a server has run, and which folder each has.
     pub(super) store: Arc<Store>,
     pub(super) counter: Counter,
+    pub(super) ends: Ends,
     /// Whether the supervisor is gone, and nothing is to be looked at any more.
     pub(super) over: AtomicBool,
     /// Where each server that runs or is about to listens, by id.
@@ -84,7 +86,7 @@ pub(super) struct Claim {
 }
 
 impl Shared {
-    pub(super) fn new(store: Arc<Store>, options: Options) -> Shared {
+    pub(super) fn new(store: Arc<Store>, ends: Ends, options: Options) -> Shared {
         Shared {
             records: store.records(),
             stop_limit: options.stop_limit,
@@ -98,6 +100,7 @@ impl Shared {
             on_step: options.on_step,
             store,
             counter: Counter::default(),
+            ends,
             over: AtomicBool::new(false),
             claims: Mutex::default(),
         }
@@ -208,6 +211,14 @@ impl Slot {
             self.set(state, None);
         }
         drop(phase);
+    }
+
+    /// Nothing if it runs by now.
+    pub(super) fn has_other_world(&self, is_bad: bool) {
+        let phase = self.lock();
+        if !matches!(*phase, Phase::Live(_)) {
+            self.shared.ends.set(&self.id, is_bad.then_some(End::Bad));
+        }
     }
 
     /// Whether it has a process.
@@ -630,6 +641,8 @@ impl Slot {
         // First of all, so that whoever sees the new state can start it again.
         self.shared.release(&self.id);
         drop(live);
+        let is_bad = !in_order || killed;
+        self.shared.ends.set(&self.id, is_bad.then_some(End::Bad));
         let in_order = in_order || killed;
         // Before the state says so, so that whoever sees that sees no one there.
         self.meter.end(process, !in_order);
@@ -767,6 +780,8 @@ impl Preparation {
         drop(command);
 
         let process = Arc::new(Process::from(child));
+        // Until it has ended in order: the app, or Windows, may be gone by then.
+        slot.shared.ends.set(id, Some(End::Unseen));
         let record = Record::of(id, dir, &settings.world, &process);
         let record = record.inspect_err(|error| {
             // Does not happen with the handle of a process of our own.

@@ -489,7 +489,7 @@ fn run(
             // Also run by GPUI when the session ends, which then ends the
             // process: it waits for the stop that began, and starts no other.
             // The app ends otherwise only when no server runs.
-            session.before_exit(!model.read(cx).live().is_empty());
+            session.before_exit(model.read(cx).any_runs());
             if let Some(tray) = &tray {
                 tray.remove();
             }

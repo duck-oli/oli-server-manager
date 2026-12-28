@@ -1291,6 +1291,7 @@ impl AppModel {
             // An end that only Windows wanted is off with it.
             if self.intent != Intent::Quit && !self.left {
                 self.quit_asked = false;
+                self.backend.take_starts(true);
                 self.flush = None;
                 self.flush_over = false;
             }
@@ -1334,6 +1335,7 @@ impl AppModel {
 
     fn begin_quit(&mut self, cancel_jobs: bool, cx: &mut Context<Self>) {
         self.intent = Intent::Quit;
+        self.backend.take_starts(false);
         self.keep_overdue_only();
         if cancel_jobs {
             let active = self
@@ -1366,6 +1368,7 @@ impl AppModel {
     fn quit(&mut self, cx: &mut Context<Self>) {
         if !self.quit_asked {
             self.quit_asked = true;
+            self.backend.take_starts(false);
             self.keep_overdue_only();
             // What was chosen last is written first, but the end does not wait
             // for a disk that hangs.
@@ -1404,7 +1407,17 @@ impl AppModel {
     }
 
     fn in_the_way(&self) -> bool {
-        !self.live().is_empty() || self.held_by_downloads() || self.held_by_backups()
+        self.any_runs()
+            || !self.live().is_empty()
+            || self.held_by_downloads()
+            || self.held_by_backups()
+    }
+
+    /// Whether a server runs by what the backend says at this moment, which the
+    /// screen may not have heard yet: it is stopped as soon as it has.
+    pub fn any_runs(&self) -> bool {
+        let runs = |id: &str| self.backend.state(id).borrow().state.is_ours();
+        self.servers.iter().any(|item| runs(&item.id))
     }
 
     /// Whether a backup holds up the end of the app: one that goes on or was

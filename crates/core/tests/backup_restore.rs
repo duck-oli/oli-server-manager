@@ -134,6 +134,11 @@ impl World {
         self.place.supervisor.state(id).borrow().state.clone()
     }
 
+    fn last_run(&self, id: &str) -> u64 {
+        let last = self.place.supervisor.state(id).borrow().last_run;
+        last.unwrap()
+    }
+
     async fn auto(&self, id: &str) -> BackupInfo {
         match self.backups().auto(id, Cause::Manual).await.unwrap() {
             Auto::Made(info) => info,
@@ -183,14 +188,15 @@ impl World {
         *self.hook.lock().unwrap() = Some(Box::new(hook));
     }
 
-    async fn until_stage(&self, stage: Stage) {
+    async fn until_stage(&self, stage: Stage) -> u64 {
         let mut jobs = self.backups().jobs();
         let is_there = |job: &mcsm_core::backup::BackupJob| {
             (job.work, job.stage) == (Work::Restore, stage) && matches!(job.state, JobState::Active)
         };
         let reached = jobs.wait_for(|jobs| jobs.iter().any(is_there));
         let reached = tokio::time::timeout(PATIENCE, reached).await;
-        reached.expect("no job comes to that stage").unwrap();
+        let jobs = reached.expect("no job comes to that stage").unwrap();
+        jobs.iter().find(|job| is_there(job)).unwrap().id
     }
 }
 
@@ -1004,6 +1010,54 @@ async fn a_running_server_is_stopped_first_and_stays_off() {
     tokio::time::sleep(WHILE).await;
     assert_eq!(world.state("a"), RunState::Stopped);
     assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), then);
+    assert!(
+        world
+            .backups()
+            .own_stop_over("a", world.last_run("a"))
+            .await
+    );
+}
+
+#[tokio::test]
+async fn a_restore_owns_only_the_stop_it_asked_for() {
+    let world = World::new();
+    let dir = world.add_fake("a", "--world --stop-when may-end");
+    world.run("a").await;
+    let backup = world.auto("a").await;
+    let restore = || {
+        let (backups, id) = (world.backups().clone(), backup.id.clone());
+        tokio::spawn(async move {
+            backups
+                .restore("a", Tab::Auto, &id, What::World, true)
+                .await
+        })
+    };
+    for by_user in [true, false] {
+        if by_user {
+            let supervisor = world.place.supervisor.clone();
+            tokio::spawn(async move { supervisor.stop("a").await });
+            world
+                .until("a", |state| matches!(state, RunState::Stopping { .. }))
+                .await;
+        }
+        let run = world.last_run("a");
+        let restoring = restore();
+        let job = world.until_stage(Stage::Stopping).await;
+        world
+            .until("a", |state| matches!(state, RunState::Stopping { .. }))
+            .await;
+        assert_eq!(world.backups().is_own_stop("a", run), !by_user);
+        // It is given up before it has backed up anything.
+        world.backups().cancel(job);
+        restoring.await.unwrap().unwrap_err();
+        assert!(!world.backups().own_stop_over("a", run).await);
+        fs::write(dir.join("may-end"), "").unwrap();
+        world.until("a", |state| state.is_off()).await;
+        fs::remove_file(dir.join("may-end")).unwrap();
+        if by_user {
+            world.run("a").await;
+        }
+    }
 }
 
 #[tokio::test]

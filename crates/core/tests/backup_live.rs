@@ -931,6 +931,12 @@ async fn a_server_without_a_world_has_nothing_to_back_up() {
     assert!(matches!(failed, Err(Error::NoWorld)), "{failed:?}");
     // The whole of it can be kept all the same.
     world.backups.manual("a", "").await.unwrap();
+
+    // That it failed is told all the same, and once.
+    let failed = world.backups.take_failed();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(matches!(&failed[0].state, JobState::Failed(why) if matches!(**why, Error::NoWorld)));
+    assert!(world.backups.take_failed().is_empty());
 }
 
 #[tokio::test]
@@ -943,17 +949,23 @@ async fn one_that_may_be_half_written_never_pushes_the_last_good_one_out() {
         other => panic!("{other:?}"),
     };
     world.change_plan("a", |plan| plan.limit_gb = Some(55));
-    let mut good = String::new();
+    let mut made = Vec::new();
     for seed in [1, 2] {
         change(seed);
-        good = world.make("a", EVERY).await.id;
+        made.insert(0, world.make("a", EVERY).await.id);
     }
-    // Room for two: the oldest goes, as ever.
+    let good = made[0].clone();
+    // Room for two, but the newest three stay as well.
     for seed in [3, 4, 5] {
         change(seed);
         let last = unclean().await;
         let left = world.listing("a").await;
-        assert_eq!(world.ids(&left), [&last, &good]);
+        made.insert(0, last);
+        let mut kept = made[..3].to_vec();
+        if !kept.contains(&good) {
+            kept.push(good.clone());
+        }
+        assert_eq!(world.ids(&left), kept);
     }
     change(6);
     let next = world.make("a", EVERY).await.id;
@@ -1011,8 +1023,42 @@ async fn a_list_says_when_the_server_did_not_end_in_order() {
         state.wait_for(|now| now.state.is_off()).await.unwrap();
         assert!(says(&world.make("a", EVERY).await.id), "{command}");
     }
+    // A start that is given up tells nothing of the run before.
+    let given_up = async {
+        tokio::join!(
+            biased;
+            world.supervisor.start("a", false),
+            world.supervisor.stop("a"),
+        )
+    };
+    assert!(given_up.await.0.is_err());
+    let now = world.supervisor.state("a").borrow().state.clone();
+    assert_eq!(now, RunState::Stopped);
+    let bad = world.make("a", EVERY).await.id;
+    assert!(says(&bad), "no other run has ended since");
+    // Nor does a new start of the app.
+    let next = Backups::new(world.ctx.clone(), supervisor(&world.ctx));
+    let Ok(Auto::Made(made)) = next.auto("a", EVERY).await else {
+        panic!("nobody was there");
+    };
+    assert!(says(&made.id), "the app was started anew");
+
     world.run("a").await;
-    assert!(!says(&world.make("a", EVERY).await.id), "it runs again");
+    let good = world.make("a", EVERY).await.id;
+    assert!(!says(&good), "it runs again");
+    world.supervisor.kill("a").unwrap();
+    world.until("a", |state| state.is_off()).await;
+    // What is put back is as good as it was when it was backed up.
+    for (backup, is_bad) in [(good, false), (bad, true)] {
+        let put_back = world
+            .backups
+            .restore("a", Tab::Auto, &backup, What::World, false);
+        put_back.await.unwrap();
+        assert_eq!(says(&world.make("a", EVERY).await.id), is_bad);
+    }
+    world.run("a").await;
+    world.supervisor.stop("a").await.unwrap();
+    assert!(!says(&world.make("a", EVERY).await.id), "it ended with 0");
 }
 
 #[tokio::test]

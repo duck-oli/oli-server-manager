@@ -192,15 +192,19 @@ async fn the_limit_of_all_leaves_the_last_good_one_of_each_server() {
     let world = World::new();
     let made = world.fill("a", 2).await;
     let dir = world.paths.servers.join("a");
-    fs::write(dir.join("world/region"), noise(900, REGION)).unwrap();
-    let bad = world.backups.auto_unclean("a", Cause::OnStop).await;
-    let Ok(Auto::Made(bad)) = bad else {
-        panic!("{bad:?}");
-    };
+    let mut bad = Vec::new();
+    for seed in 900..904 {
+        fs::write(dir.join("world/region"), noise(seed, REGION)).unwrap();
+        match world.backups.auto_unclean("a", Cause::OnStop).await {
+            Ok(Auto::Made(made)) => bad.insert(0, made.id),
+            other => panic!("{other:?}"),
+        }
+    }
     world.limit(Some(1));
     // After a backup of another server.
     world.trigger("b").await;
-    assert_eq!(world.ids("a").await, [bad.id, made[0].clone()]);
+    bad.truncate(3);
+    assert_eq!(world.ids("a").await, [&bad[..], &made[..1]].concat());
 }
 
 /// Servers that are off, and the backups of all of them.

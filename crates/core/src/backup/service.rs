@@ -191,6 +191,7 @@ pub struct Backups {
     tidying: Mutex<()>,
     marks: Marks,
     board: Arc<Board>,
+    own_stops: Arc<OwnStops>,
     changed: watch::Sender<u64>,
     /// When this was made. Who was on a server before is not known.
     since: SystemTime,
@@ -216,6 +217,7 @@ impl Backups {
             placing: Mutex::default(),
             tidying: Mutex::default(),
             board: Arc::default(),
+            own_stops: Arc::default(),
             changed: watch::Sender::new(0),
             since: SystemTime::now(),
         })
@@ -223,6 +225,12 @@ impl Backups {
 
     pub fn jobs(&self) -> watch::Receiver<Vec<BackupJob>> {
         self.board.views.subscribe()
+    }
+
+    /// The jobs that failed since this was asked last, each of them once: also those
+    /// whose place in [`Self::jobs`] another one has taken since.
+    pub fn take_failed(&self) -> Vec<BackupJob> {
+        std::mem::take(&mut *locked(&self.board.failed))
     }
 
     /// Asks a job to stop. It counts as active until it has cleaned up.
@@ -499,7 +507,7 @@ impl Backups {
     /// `recover`, or asking for this again, has made it so.
     ///
     /// While the server is stopped for this, [`Self::jobs`] shows it as
-    /// [`Stage::Stopping`]: that stop is none to back up after. Unless it
+    /// [`Stage::Stopping`], and that stop is an [`OwnStop`]. Unless it
     /// `may_stop` the server, one that is on when its turn comes is left on:
     /// that is [`Error::AlreadyRunning`], and nothing is changed.
     pub async fn restore(
@@ -512,6 +520,7 @@ impl Backups {
     ) -> Result<()> {
         let (server, backup) = (id.to_string(), backup.to_string());
         self.run(id, Work::Restore, move |this, job| {
+            let is_bad = tab == Tab::Auto && !this.is_clean(&server, &backup);
             restore::restore(
                 this,
                 job,
@@ -522,9 +531,58 @@ impl Backups {
                     what,
                 },
                 may_stop,
-            )
+            )?;
+            this.supervisor.has_other_world(&server, is_bad);
+            Ok(())
         })
         .await
+    }
+
+    /// Whether the server had ended in order, or ran, when an automatic backup was
+    /// made of it.
+    fn is_clean(&self, id: &str, backup: &str) -> bool {
+        let all = || {
+            let Some(dir) = self.ctx.plans.get(id)?.backup.dir else {
+                return Ok(Vec::new());
+            };
+            self.open(id, &dir)?.weigh_readable()
+        };
+        let mut all = all().unwrap_or_default().into_iter();
+        !all.any(|one| one.id == backup && !one.clean)
+    }
+
+    /// Says that this run of a server is about to be ended for work that backs the
+    /// server up itself.
+    pub fn stops_for_itself(&self, id: &str, run: u64) -> OwnStop {
+        let ended = Ended {
+            run,
+            is_over: false,
+            has_backup: false,
+        };
+        self.own_stops.send_modify(|all| {
+            all.insert(id.to_string(), ended);
+        });
+        OwnStop {
+            all: self.own_stops.clone(),
+            id: id.to_string(),
+            run,
+        }
+    }
+
+    pub fn is_own_stop(&self, id: &str, run: u64) -> bool {
+        let all = self.own_stops.borrow();
+        all.get(id).is_some_and(|ended| ended.run == run)
+    }
+
+    /// Returns once the work is over that ended this run for itself, with whether the
+    /// server was backed up for it.
+    pub async fn own_stop_over(&self, id: &str, run: u64) -> bool {
+        let mut all = self.own_stops.subscribe();
+        let of = |all: &HashMap<String, Ended>| all.get(id).copied().filter(|one| one.run == run);
+        // The sender is ours, so it does not go away.
+        let over = all.wait_for(|all| of(all).is_none_or(|one| one.is_over || one.has_backup));
+        let over = over.await.ok().and_then(|all| of(&all));
+        over.is_some_and(|one| one.has_backup)
     }
 
     /// Once when the app starts, before anything is done with a server: makes every
@@ -557,8 +615,8 @@ impl Backups {
     }
 
     /// Makes an automatic backup now. The caller has the turn of the server and that
-    /// of copying. If it is not `clean` the server did not end in order; that of a
-    /// run of now is known here.
+    /// of copying. If it is not `clean` the server did not end in order, which is known
+    /// here of its last run.
     pub(super) fn auto_now(&self, job: &Job, id: &str, cause: Cause, clean: bool) -> Result<Auto> {
         let home = self.home(id)?;
         if matches!(cause, Cause::Every { .. }) && self.is_nobody_new(id, &home)? {
@@ -580,8 +638,7 @@ impl Backups {
             &Copying {
                 reads_back: false,
                 take: &|server, worlds, running, at, p| {
-                    let ended = self.supervisor.state(id).borrow().clone();
-                    let is_bad = ended.killed || matches!(ended.state, RunState::Crashed { .. });
+                    let is_bad = self.supervisor.ended_badly(id);
                     home.back_up_with(
                         server,
                         worlds,
@@ -595,6 +652,9 @@ impl Backups {
             },
         )?;
         self.supervisor.mark_backup(id, false);
+        if cause == Cause::BeforeRestore {
+            job.has_backup();
+        }
         // Otherwise the one that is put back could be among those that go.
         if cause != Cause::BeforeRestore {
             job.stage(Stage::Tidying);
@@ -628,6 +688,9 @@ impl Backups {
             },
         )?;
         self.supervisor.mark_backup(id, true);
+        if cause == Cause::BeforeRestore {
+            job.has_backup();
+        }
         Ok(made)
     }
 
@@ -1689,11 +1752,52 @@ struct Board {
     views: watch::Sender<Vec<BackupJob>>,
     cancels: Mutex<HashMap<u64, CancellationToken>>,
     last_id: AtomicU64,
+    /// Those no one has asked for yet.
+    failed: Mutex<Vec<BackupJob>>,
 }
 
 fn is_busy(jobs: &[BackupJob], id: &str) -> bool {
     jobs.iter()
         .any(|job| job.server_id == id && matches!(job.state, JobState::Active))
+}
+
+/// The latest run of a server that some work ended for itself.
+#[derive(Debug, Clone, Copy)]
+struct Ended {
+    run: u64,
+    is_over: bool,
+    has_backup: bool,
+}
+
+type OwnStops = watch::Sender<HashMap<String, Ended>>;
+
+/// Held by work that ends a run of a server for itself, from before that until the
+/// work is over, whatever came of it. It backs the server up itself then: the backup
+/// at a stop is made only if it did not.
+pub struct OwnStop {
+    all: Arc<OwnStops>,
+    id: String,
+    run: u64,
+}
+
+impl OwnStop {
+    /// The server was backed up as it had ended, or nothing of it is owed that.
+    pub fn has_backup(&self) {
+        self.change(|ended| ended.has_backup = true);
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Ended)) {
+        self.all.send_if_modified(|all| {
+            let ended = all.get_mut(&self.id).filter(|one| one.run == self.run);
+            ended.map(change).is_some()
+        });
+    }
+}
+
+impl Drop for OwnStop {
+    fn drop(&mut self) {
+        self.change(|ended| ended.is_over = true);
+    }
 }
 
 /// A job that goes on. If it is dropped before its end it was given up or broke off.
@@ -1703,6 +1807,7 @@ pub(super) struct Job {
     pub(super) cancel: CancellationToken,
     /// When the watchers heard of it last.
     shown: Mutex<Option<Instant>>,
+    own_stop: Mutex<Option<OwnStop>>,
     has_ended: bool,
 }
 
@@ -1729,7 +1834,19 @@ impl Job {
             id,
             cancel,
             shown: Mutex::default(),
+            own_stop: Mutex::default(),
             has_ended: false,
+        }
+    }
+
+    /// The run of the server that it stops for itself.
+    pub(super) fn stops(&self, stop: OwnStop) {
+        *locked(&self.own_stop) = Some(stop);
+    }
+
+    fn has_backup(&self) {
+        if let Some(stop) = &*locked(&self.own_stop) {
+            stop.has_backup();
         }
     }
 
@@ -1778,6 +1895,9 @@ impl Job {
 
     fn end(mut self, failure: Option<&Error>) {
         self.has_ended = true;
+        if failure.is_none() {
+            self.has_backup();
+        }
         self.finish(match failure {
             None => JobState::Done,
             Some(Error::Cancelled) => JobState::Cancelled,
@@ -1787,7 +1907,13 @@ impl Job {
 
     fn finish(&self, state: JobState) {
         locked(&self.board.cancels).remove(&self.id);
-        self.update(|job| job.state = state);
+        self.update(|job| {
+            job.state = state;
+            // Before anyone hears that it is over.
+            if matches!(job.state, JobState::Failed(_)) {
+                locked(&self.board.failed).push(job.clone());
+            }
+        });
     }
 
     fn update(&self, change: impl FnOnce(&mut BackupJob)) {
