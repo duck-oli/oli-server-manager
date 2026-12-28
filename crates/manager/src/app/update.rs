@@ -253,10 +253,11 @@ impl AppModel {
 
     /// Gives whether the app ends now.
     fn leave_for_update(&mut self, release: &Release, cx: &mut Context<Self>) -> bool {
-        // From here on none is started. One can have been, though, a moment ago.
-        self.backend.take_starts(false);
-        if self.any_runs() || self.holds_update(cx).is_some() {
-            self.backend.take_starts(true);
+        // From here on none is started. One can have been, though, a moment ago:
+        // it is looked once more while none gets past, and for an end that is
+        // not taken none is given up.
+        let mut in_the_way = || self.any_runs() || self.holds_update(cx).is_some();
+        if !self.backend.end_starts_unless(&mut in_the_way) {
             return false;
         }
         tracing::info!(version = %release.version, "the app ends for the new version");

@@ -738,7 +738,7 @@ impl Backups {
         }
         self.ctx.store.with_server(id, |server| {
             let worlds = self.worlds_of(server)?;
-            if world::loads_programs(&worlds.level_name) {
+            if world::Programs::of(server).loads(&worlds.level_name) {
                 return Err(Error::WorldLoadsPrograms(worlds.level_name));
             }
             if worlds.folders.is_empty() {
@@ -984,7 +984,7 @@ impl Backups {
             Some(level) => level,
             None => level_name(&load(&server.dir)?).to_string(),
         };
-        world::find(&server.dir, &level)
+        world::find_of(server, &level)
     }
 
     /// Whether it is certain that nobody was on the server since its last automatic

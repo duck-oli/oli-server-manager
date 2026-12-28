@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 
 use crate::config::world_path;
 use crate::files::handles::{failed, long_name};
+use crate::install::{launch_files, relative};
+use crate::model::Server;
 use crate::paths::is_stored_name;
+use crate::run::{arg_files, split_args};
 use crate::{Error, Result};
 
 /// The game holds a lock on this file in a world, so it can be neither read nor
@@ -36,11 +39,59 @@ const PROGRAM_FOLDERS: [&str; 10] = [
 ];
 
 /// Whether the place `at` is such a folder or in one, in whatever letters.
-pub(crate) fn loads_programs(at: &str) -> bool {
+fn is_program_folder(at: &str) -> bool {
     let first = at.split('/').next().unwrap_or(at);
     PROGRAM_FOLDERS
         .iter()
         .any(|folder| first.eq_ignore_ascii_case(folder))
+}
+
+/// Which folders a server loads programs from: the fixed ones, and wherever the
+/// files lie that this server is started from. The one rule for what a backup
+/// lists as a world and for what is put back as one.
+#[derive(Debug, Default)]
+pub struct Programs {
+    /// The jar or the argument files of the server, and the argument files among
+    /// its own options, by their places in the server folder in small letters.
+    started_from: Vec<String>,
+}
+
+impl Programs {
+    /// Of the server as it is set up now. A path that Java is never given, as one
+    /// that leads out of the folder, starts nothing.
+    pub fn of(server: &Server) -> Programs {
+        let config = &server.config;
+        let own = split_args(&config.jvm_args).unwrap_or_default();
+        let launch = launch_files(&config.launch).iter().map(String::as_str);
+        let files = launch.chain(arg_files(&own));
+        let places = files.filter_map(|file| relative(file, "server.json").ok());
+        Programs {
+            started_from: places
+                .map(|file| on_disk(&server.dir, &file).to_lowercase())
+                .collect(),
+        }
+    }
+
+    /// Whether the place `at` is a folder the server loads programs from, is in
+    /// a fixed one, or has in it what the server is started from.
+    pub(crate) fn loads(&self, at: &str) -> bool {
+        let at = at.to_lowercase();
+        let starts = |file: &String| is_below(file, &at);
+        is_program_folder(&at) || self.started_from.iter().any(starts)
+    }
+}
+
+/// The place `at` with the names its parts have on the disk, as far as they are
+/// there: `BIN~1` and `Binaries` are one folder.
+fn on_disk(dir: &Path, at: &str) -> String {
+    let mut path = dir.to_path_buf();
+    let names = at.split('/').map(|part| {
+        path.push(part);
+        let long = long_name(&path).ok();
+        let name = long.as_deref().and_then(Path::file_name);
+        name.map_or_else(|| part.to_string(), |name| name.to_string_lossy().into())
+    });
+    names.collect::<Vec<String>>().join("/")
 }
 
 /// The worlds of a server.
@@ -59,21 +110,31 @@ pub struct Worlds {
 ///
 /// [`Error::WorldIsLink`] if one of them is a link: leaving it out would look like
 /// a whole backup. [`Error::BadName`] if `level_name` leads out of the folder.
+pub fn find_of(server: &Server, level_name: &str) -> Result<Worlds> {
+    find_but(&server.dir, level_name, &Programs::of(server))
+}
+
+/// [`find_of`] for a folder of which only the fixed folders of programs are
+/// known.
 pub fn find(server_dir: &Path, level_name: &str) -> Result<Worlds> {
+    find_but(server_dir, level_name, &Programs::default())
+}
+
+fn find_but(server_dir: &Path, level_name: &str, programs: &Programs) -> Result<Worlds> {
     let level_name =
         world_path(level_name).ok_or_else(|| Error::BadName(level_name.to_string()))?;
     let root = resolved(server_dir)?;
     let mut folders = Vec::new();
     for suffix in ["", "_nether", "_the_end"] {
         let folder = folder_at(&root, &format!("{level_name}{suffix}"))?;
-        folders.extend(folder.filter(|folder| !loads_programs(folder)));
+        folders.extend(folder.filter(|folder| !programs.loads(folder)));
     }
     let unreadable = |error| failed(&root, error);
     for entry in std::fs::read_dir(&root).map_err(unreadable)? {
         let entry = entry.map_err(unreadable)?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let kind = entry.file_type().map_err(unreadable)?;
-        if name.starts_with(OWN_PREFIX) || kind.is_file() || loads_programs(&name) {
+        if name.starts_with(OWN_PREFIX) || kind.is_file() || programs.loads(&name) {
             continue;
         }
         let level = entry.path().join("level.dat");
