@@ -77,6 +77,7 @@ pub(crate) fn doing(job: &JobView) -> String {
     let what = match job.step {
         Step::Java => "Java 받는 중",
         Step::Download => "서버 파일 받는 중",
+        Step::Kept => "보관한 코어를 쓰는 중",
         Step::Setup => "설치하는 중",
         Step::Settings => "설정 목록을 만드는 중",
         Step::Finish => "마무리하는 중",

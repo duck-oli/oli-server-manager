@@ -126,7 +126,9 @@ impl World {
             java: Arc::new(java),
             catalog: Catalog::open(&paths, http.clone()),
             jobs: Arc::new(Jobs::new()),
+            layout: Arc::new(mcsm_core::layout::LayoutStore::open(&paths)),
             plans: Arc::new(PlanStore::open(&paths)),
+            cores: mcsm_core::cores::Cores::open(&paths),
             http,
         };
         let exe = java_exe(&paths);
@@ -701,6 +703,7 @@ async fn stop_is_graceful() {
         stopping.await.unwrap();
     }
     assert_eq!(world.now("a"), RunState::Stopped);
+    assert!(!world.supervisor.state("a").borrow().killed);
     // It said so itself: it was not ended from outside.
     assert_eq!(runs(&dir).last().unwrap().0, "end");
     gone(&world).await;
@@ -731,6 +734,7 @@ async fn stop_overdue_never_kills() {
     world.supervisor.kill("a").unwrap();
     stopping.await.unwrap().unwrap();
     assert_eq!(world.now("a"), RunState::Stopped);
+    assert!(world.supervisor.state("a").borrow().killed);
     gone(&world).await;
 }
 
@@ -772,6 +776,8 @@ async fn kill_stopping_ends_only_the_stop_it_names() {
     world.supervisor.kill_stopping("a", since).unwrap();
     stopping.await.unwrap().unwrap();
     assert_eq!(world.now("a"), RunState::Stopped);
+    // It says so, for whoever would back up a server that stopped.
+    assert!(world.supervisor.state("a").borrow().killed);
     gone(&world).await;
 }
 
@@ -2966,7 +2972,7 @@ async fn usage_is_measured_while_it_runs() {
     assert!((0.0..=100.0).contains(&usage.cpu), "{usage:?}");
     assert!((1..1000).contains(&usage.memory_mb), "{usage:?}");
     assert_eq!(usage.net, None);
-    // The minute may just have passed.
+    // The step may just have passed, though the running server fills the last one.
     let last = |now: &Overview| now.history[59].or(now.history[58]);
     assert!(last(&seen).is_some());
 

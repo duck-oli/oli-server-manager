@@ -71,18 +71,23 @@ impl Schedules {
         lane: &Arc<Lane>,
         state: &mut watch::Receiver<RunSnapshot>,
     ) -> Option<u64> {
-        let turn = async {
+        let turns = async {
             self.pass(PAUSE, |_| {}).await;
-            lane.place(self.number(), Kind::Start).turn().await
+            let turn = lane.place(self.number(), Kind::Start).turn().await;
+            let starts = turn.resting(self.start_turn()).await;
+            (turn, starts)
         };
-        let _turn = tokio::select! {
+        // Whatever becomes of the server while it waits, it is as it was after
+        // the crash when its turn has come.
+        let (_turn, starts) = tokio::select! {
             biased;
             _ = state.changed() => return None,
-            turn = turn => turn,
+            turns = turns => turns,
         };
         if !self.wants_revival() {
             return None;
         }
+        let _lease = self.lease(starts, id);
         match self.hands.start(id).await {
             // It can crash again before anyone looks.
             Ok(()) => state.borrow().last_run,

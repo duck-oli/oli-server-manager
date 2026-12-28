@@ -17,6 +17,8 @@ pub mod messages;
 pub mod notices;
 mod open;
 pub mod pages;
+mod rail;
+mod server_menu;
 pub mod session;
 mod shell;
 pub mod single;
@@ -25,7 +27,7 @@ pub mod update;
 pub mod win;
 
 pub use app::{
-    AppModel, BackupDemo, CloseAction, Content, Desktop, Notification, Page, Question,
+    AppModel, BackupDemo, CloseAction, Content, Desktop, HomeDemo, Notification, Page, Question,
     ScheduleDemo, ServerItem, ServerView, Stuck, Update, on_close, open_main_window,
 };
 pub use backend::{

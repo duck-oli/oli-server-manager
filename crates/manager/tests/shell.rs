@@ -497,6 +497,7 @@ fn every_error() -> Vec<Error> {
         Error::SavingMayBeOff(name()),
         Error::NoWorldInBackup,
         Error::RestoreUnfinished(name()),
+        Error::CoreDamaged,
         Error::BadLevelFile(path()),
     ]
     .into_iter()
@@ -554,6 +555,14 @@ fn every_problem() -> Vec<Problem> {
         },
         Problem::EulaNotAccepted,
     ]
+}
+
+#[test]
+fn a_folder_that_is_in_the_way_is_named() {
+    for (spot, name) in [(Spot::Java, " java 폴더"), (Spot::Cache, " cache 폴더")] {
+        let notice = explain(&Error::BadPlace(Refused::Taken(spot)));
+        assert!(notice.what.contains(name), "{}", notice.what);
+    }
 }
 
 #[test]
@@ -1777,7 +1786,7 @@ fn a_save_that_hangs_holds_the_end_up_for_two_seconds_at_most(cx: &mut TestAppCo
 /// of it is cut off.
 fn assert_focus_shows(run: &Run, cx: &mut TestAppContext, name: &str) {
     let mut found = false;
-    for _ in 0..24 {
+    for _ in 0..40 {
         run.step(cx, |window, cx| window.press("tab", cx));
         found = run.step(cx, |window, _| {
             window.find_by_label(name).focused() == Some(true)

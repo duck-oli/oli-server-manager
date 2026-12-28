@@ -48,7 +48,9 @@ impl Place {
             java: Arc::new(JavaStore::new(&paths).with_sources(nowhere, nowhere)),
             catalog: Catalog::open(&paths, http.clone()),
             jobs: Arc::new(Jobs::new()),
+            layout: Arc::new(mcsm_core::layout::LayoutStore::open(&paths)),
             plans: Arc::new(PlanStore::open(&paths)),
+            cores: mcsm_core::cores::Cores::open(&paths),
             http,
         };
         let options = run::Options {

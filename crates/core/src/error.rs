@@ -292,6 +292,10 @@ pub enum Error {
     /// what was there could not be put back yet. The server is not started as it is.
     #[error("server {0} is between how it was and a backup")]
     RestoreUnfinished(String),
+    /// What is kept of a core is not what was stored, or is not there. Whoever
+    /// wanted it downloads it anew, so this is not shown.
+    #[error("the kept core is damaged")]
+    CoreDamaged,
     /// A `level.dat` that cannot be read as one.
     #[error("{0} cannot be read as the file of a world")]
     BadLevelFile(PathBuf),
@@ -384,6 +388,7 @@ impl Error {
             Error::SavingMayBeOff(_) => "saving may be off",
             Error::NoWorldInBackup => "no world in the backup",
             Error::RestoreUnfinished(_) => "restore unfinished",
+            Error::CoreDamaged => "core damaged",
             Error::BadLevelFile(_) => "bad level file",
         }
     }

@@ -8,12 +8,13 @@ use mcsm_ui::{
 
 use crate::shell::line;
 
+pub(crate) const TITLE: &str = "Minecraft EULA에 동의하시겠어요?";
 const EULA_URL: &str = "https://aka.ms/MinecraftEULA";
 
 /// The dialog about the EULA, still without the button that says yes: that is
 /// added with [`Dialog::consent`], so that only a press of its own agrees.
 pub(crate) fn eula_dialog() -> Dialog {
-    dialog("Minecraft EULA에 동의하시겠어요?").body(|_, _| {
+    dialog(TITLE).body(|_, _| {
         div()
             .flex()
             .flex_col()

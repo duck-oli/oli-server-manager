@@ -10,18 +10,20 @@ use std::{
     path::PathBuf,
 };
 
-use gpui_kit::Context;
+use gpui_kit::{Context, Task};
 use mcsm_core::{
     Error,
     backup::{BackupJob, Overview, Tab, What, Work},
+    files::RelPath,
     jobs::JobState,
-    plans::BackupPlan,
 };
+use tokio::sync::watch;
 
-use super::{AppModel, Notification};
+use super::{AppModel, Notification, Page};
 use crate::{
     backend::Fut,
-    messages::{Notice, explain, kind_of},
+    messages::{Notice, explain, explain_open, kind_of},
+    open::{OpenError, Place},
 };
 
 /// Initial UI state for the `--demo backup-*` screenshots.
@@ -29,6 +31,9 @@ use crate::{
 pub enum BackupDemo {
     Manual,
     Restore,
+    Settings,
+    /// The settings with the question about a new folder.
+    Folder,
 }
 
 #[derive(Default)]
@@ -50,6 +55,11 @@ pub(super) struct BackupState {
     recovered: Vec<(String, mcsm_core::Result<()>)>,
     /// Optional demo mode for `--demo backup-*`.
     demo: Option<BackupDemo>,
+    /// For `--demo total` and `--demo total-question`.
+    total_demo: bool,
+    /// How much the backend has in hand of the backups: its own count, read
+    /// when the app is about to leave, and no copy of it.
+    work: Option<watch::Receiver<usize>>,
 }
 
 fn is_active(job: &BackupJob) -> bool {
@@ -77,6 +87,18 @@ impl AppModel {
                     .update(cx, |model, cx| model.apply_backup_jobs(now, cx))
                     .is_err()
                 {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let mut work = self.backend.backup_work();
+        self.backups.work = Some(work.clone());
+        cx.spawn(async move |this, cx| {
+            // The end of the app may wait for it to come to nothing.
+            while work.changed().await.is_ok() {
+                if this.update(cx, |model, cx| model.check_quit(cx)).is_err() {
                     break;
                 }
             }
@@ -171,6 +193,10 @@ impl AppModel {
                 continue;
             };
             tracing::warn!(server = %job.server_id, kind = kind_of(error), "a backup job failed");
+            // Told by [`AppModel::restore_backup`], which may ask anew instead.
+            if job.work == Work::Restore && matches!(**error, Error::AlreadyRunning(_)) {
+                continue;
+            }
             let server = self.quoted(&job.server_id);
             let title = match job.work {
                 Work::Auto | Work::Manual => format!("{server} 백업하지 못했습니다"),
@@ -203,10 +229,16 @@ impl AppModel {
         active.or_else(|| jobs.next_back())
     }
 
-    /// Whether something is done with the backups of any server. The app does
-    /// not end or take a new version meanwhile.
+    /// Whether something is done with the backups of any server.
     pub fn backing_up(&self) -> bool {
         self.backups.jobs.iter().any(is_active)
+    }
+
+    /// Whether the backend has something of the backups in hand, also what was
+    /// asked for and has not begun, as it says itself at this moment.
+    pub(super) fn backups_in_hand(&self) -> bool {
+        let in_hand = self.backups.work.as_ref();
+        in_hand.is_some_and(|work| *work.borrow() > 0)
     }
 
     /// Whether the start of a server waits for what is done with its backups.
@@ -232,6 +264,17 @@ impl AppModel {
 
     pub(crate) fn backup_demo(&self) -> Option<BackupDemo> {
         self.backups.demo
+    }
+
+    /// Has the app's settings show the limit of all backups as `--demo total` and
+    /// `--demo total-question` do: with 100 GB chosen and in view.
+    pub fn set_total_demo(&mut self, cx: &mut Context<Self>) {
+        self.backups.total_demo = true;
+        cx.notify();
+    }
+
+    pub(crate) fn total_demo(&self) -> bool {
+        self.backups.total_demo
     }
 
     /// Loads the backups of the currently selected server, if it can be read.
@@ -336,52 +379,104 @@ impl AppModel {
         cx.notify();
     }
 
-    /// Puts a backup back into the folder of its server, which is stopped for it.
+    /// Puts a backup back into the folder of its server, which is stopped for it
+    /// if `may_stop` says that the user agreed to that. The task gives `true`
+    /// if the server turned out to be on without it and the page of its backups
+    /// is in front: that is to ask anew. A server that is on is told of in the
+    /// task otherwise, so it is to be waited for or detached; how it fails
+    /// else is told with the other backups.
     pub fn restore_backup(
         &mut self,
         id: &str,
         tab: Tab,
         backup: &str,
         what: What,
+        may_stop: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Task<bool> {
         if self.quitting() {
-            return;
+            return Task::ready(false);
         }
         tracing::info!(server = %id, "a backup is to be put back");
-        // It goes on by itself, and how it fails is told with the other backups.
-        drop(self.backend.restore_backup(id, tab, backup, what));
+        let done = self.backend.restore_backup(id, tab, backup, what, may_stop);
         cx.notify();
+        let of = id.to_string();
+        cx.spawn(async move |this, cx| {
+            if !matches!(done.await, Err(Error::AlreadyRunning(_))) {
+                return false;
+            }
+            let asks_anew = this.update(cx, |model, cx| {
+                let in_front = model.window.is_some()
+                    && model.page() == Page::Backup
+                    && model.selected().is_some_and(|item| item.id == of);
+                let asks_anew = !may_stop && in_front;
+                if !asks_anew {
+                    model.tell_restore_refused(&of, cx);
+                }
+                asks_anew
+            });
+            asks_anew.unwrap_or(false)
+        })
     }
 
-    /// Changes how the backups of a server are kept, and where.
-    pub fn set_backup_plan(
-        &mut self,
-        id: &str,
-        plan: BackupPlan,
-        take_along: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if self.quitting() {
-            return;
-        }
-        let (set, of) = (
-            self.backend.set_backup_plan(id, plan, take_along),
-            id.to_string(),
-        );
+    /// A restore that left a server alone which is on, told as any other that
+    /// fails.
+    pub(crate) fn tell_restore_refused(&mut self, id: &str, cx: &mut Context<Self>) {
+        let title = format!("{} 되살리지 못했습니다", self.quoted(id));
+        let notice = explain(&Error::AlreadyRunning(id.to_string()));
+        self.tell(Notification::BackupFailed, &title, vec![notice], cx);
+    }
+
+    /// Shows a whole backup in Explorer.
+    pub fn show_backup(&mut self, id: &str, backup: &str, cx: &mut Context<Self>) {
+        let shown = self.backend.show_backup(id, backup);
+        self.tell_unopened(shown, cx);
+    }
+
+    /// Opens the folder of a server's backups in Explorer.
+    pub fn open_backup_folder(&mut self, id: &str, cx: &mut Context<Self>) {
+        let opened = self.backend.open_backup_folder(id);
+        self.tell_unopened(opened, cx);
+    }
+
+    /// Says so if what was asked of Explorer did not open.
+    fn tell_unopened(&mut self, opened: Fut<Result<(), OpenError>>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let set = set.await;
+            let Err(error) = opened.await else {
+                return;
+            };
+            tracing::warn!(?error, "cannot open what is of the backups");
             let _ = this.update(cx, |model, cx| {
-                match set {
-                    Ok(()) | Err(Error::Cancelled) => {}
-                    Err(error) => {
-                        tracing::warn!(server = %of, kind = kind_of(&error), "cannot change the backup plan");
-                        model.fail("백업 설정을 바꾸지 못했습니다", vec![explain(&error)], cx);
-                    }
-                }
-                // The interval of the backups is a schedule, and the plan is read
-                // with them.
-                model.load_schedules(&of, cx);
+                let notice = explain_open(error, &Place::Show(RelPath::root()));
+                model.fail("열지 못했습니다", vec![notice], cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Says where the backups of a server that was just removed are, if it has
+    /// any: they are not removed with it.
+    pub(crate) fn tell_backups_left(&mut self, id: &str, name: String, cx: &mut Context<Self>) {
+        let (plans, listed) = (self.backend.plans(id), self.backend.backups(id));
+        cx.spawn(async move |this, cx| {
+            let Some(dir) = plans.await.ok().and_then(|plans| plans.backup.dir) else {
+                return;
+            };
+            // Those that cannot be read now, as on a drive that is away, are
+            // there all the same.
+            let none = listed.await.is_ok_and(|overview| {
+                overview.auto.backups.is_empty()
+                    && overview.manual.backups.is_empty()
+                    && overview.auto.unreadable + overview.manual.unreadable == 0
+            });
+            if none {
+                return;
+            }
+            let _ = this.update(cx, |model, cx| {
+                let title = format!("'{name}'의 백업은 남아 있습니다");
+                let notice =
+                    Notice::new(dir.display().to_string(), "필요 없으면 이 폴더를 지우세요.");
+                model.fail(&title, vec![notice], cx);
             });
         })
         .detach();

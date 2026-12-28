@@ -19,7 +19,7 @@ use crate::{Error, Result};
 
 /// The largest `eula.txt` that is read, as when a folder is added.
 const MAX_EULA: u64 = 64 * 1024;
-const DEFAULT_PORT: u16 = 25565;
+pub(crate) const DEFAULT_PORT: u16 = 25565;
 const DEFAULT_MAX_PLAYERS: u32 = 20;
 /// Longest folder Windows starts a process in, in UTF-16 units, whatever else it
 /// allows long paths for.
@@ -189,6 +189,11 @@ pub(super) fn next_listening(dir: &Path) -> Result<(u16, Option<IpAddr>)> {
     let settings = load(dir)?;
     let ip = numeric_address(&settings).map(|address| address.ip());
     Ok((port(&settings), ip))
+}
+
+/// The port the settings in `dir` name, or the usual one where they cannot be read.
+pub(crate) fn listed_port(dir: &Path) -> u16 {
+    load(dir).map_or(DEFAULT_PORT, |settings| port(&settings))
 }
 
 fn port(settings: &Properties) -> u16 {

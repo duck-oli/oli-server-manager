@@ -19,6 +19,7 @@ use mcsm_core::catalog::Catalog;
 use mcsm_core::http::Http;
 use mcsm_core::java::JavaStore;
 use mcsm_core::jobs::{JobState, Jobs};
+use mcsm_core::metrics::MarkKind;
 use mcsm_core::model::ServerConfig;
 use mcsm_core::paths::Paths;
 use mcsm_core::plans::{BackupPlan, PlanStore};
@@ -81,7 +82,9 @@ fn core(paths: &Paths) -> CoreCtx {
         java: Arc::new(JavaStore::new(paths).with_sources(nowhere, nowhere)),
         catalog: Catalog::open(paths, http.clone()),
         jobs: Arc::new(Jobs::new()),
+        layout: Arc::new(mcsm_core::layout::LayoutStore::open(paths)),
         plans: Arc::new(PlanStore::open(paths)),
+        cores: mcsm_core::cores::Cores::open(paths),
         http,
     }
 }
@@ -1320,4 +1323,53 @@ async fn what_a_stopped_app_left_goes_at_the_first_use() {
     assert!(left.exists());
     next.manual("a", "").await.unwrap();
     assert!(!left.exists());
+}
+
+/// The curve of the overview marks a backup that succeeded, automatic or whole,
+/// and none that failed.
+#[tokio::test]
+async fn a_backup_that_succeeds_is_marked_on_the_curve() {
+    let world = World::new();
+    world.add_off("a");
+    let overview = world.supervisor.overview("a");
+    let marks = || -> Vec<MarkKind> {
+        let marks = overview.borrow().marks.clone();
+        marks.into_iter().map(|mark| mark.kind).collect()
+    };
+
+    *world.free.lock().unwrap() = Some(0);
+    assert!(world.backups.auto("a", EVERY).await.is_err());
+    assert_eq!(marks(), []);
+
+    *world.free.lock().unwrap() = Some(1 << 40);
+    world.make("a", EVERY).await;
+    assert_eq!(marks(), [MarkKind::Backup { manual: false }]);
+
+    world.backups.manual("a", "").await.unwrap();
+    assert_eq!(
+        marks(),
+        [
+            MarkKind::Backup { manual: false },
+            MarkKind::Backup { manual: true }
+        ]
+    );
+}
+
+/// Only a whole backup that is listed has a place to be shown.
+#[tokio::test]
+async fn only_a_listed_whole_backup_has_a_place_to_be_shown() {
+    let world = World::new();
+    world.add_off("a");
+    let made = world.backups.manual("a", "").await.unwrap().info;
+
+    let (dir, at) = world.backups.whole_place("a", &made.id).await.unwrap();
+    assert!(dir.join(at.as_str()).is_file());
+    assert!(!dir.to_string_lossy().starts_with(r"\\?\"));
+
+    // A file beside the backups is none of them.
+    fs::write(dir.join("manual/other.zip"), "not a backup").unwrap();
+    for unlisted in ["other.zip", "none.zip", "..", "../backup.json"] {
+        let shown = world.backups.whole_place("a", unlisted).await;
+        assert!(matches!(shown, Err(Error::UnknownBackup(_))), "{unlisted}");
+    }
 }

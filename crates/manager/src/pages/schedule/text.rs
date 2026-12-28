@@ -4,7 +4,7 @@
 use std::time::SystemTime;
 
 use mcsm_core::{
-    plans::{LastRun, Power, RunResult, Schedule, Step, TimeOfDay, When},
+    plans::{LastRun, Power, RunResult, Step, TimeOfDay, When},
     schedule::{Clock as _, Local, Running, WindowsClock},
 };
 
@@ -130,9 +130,11 @@ pub(super) fn format_wait(seconds: u32) -> String {
     }
 }
 
-pub(super) fn format_running(schedule: &Schedule, run: &Running, now: SystemTime) -> String {
-    match schedule.steps.get(run.step) {
-        Some(Step::Wait { .. }) => match run.until {
+/// What a run does now, by the step it is at itself: the list on the page may
+/// have been edited since it began.
+pub(super) fn format_running(run: &Running, now: SystemTime) -> String {
+    match &run.doing {
+        Step::Wait { .. } => match run.until {
             Some(until) => {
                 let left = until.duration_since(now).unwrap_or_default().as_secs();
                 if left >= 3600 {
@@ -148,19 +150,18 @@ pub(super) fn format_running(schedule: &Schedule, run: &Running, now: SystemTime
             }
             None => "기다리는 중".to_string(),
         },
-        Some(Step::Power {
+        Step::Power {
             action: Power::Start,
-        }) => "켜는 중".to_string(),
-        Some(Step::Power {
+        } => "켜는 중".to_string(),
+        Step::Power {
             action: Power::Stop,
-        }) => "끄는 중".to_string(),
-        Some(Step::Power {
+        } => "끄는 중".to_string(),
+        Step::Power {
             action: Power::Restart,
-        }) => "다시 시작하는 중".to_string(),
-        Some(Step::Backup) => "백업하는 중".to_string(),
-        Some(Step::Say { .. }) => "메시지 보내는 중".to_string(),
-        Some(Step::Command { .. }) => "명령어 보내는 중".to_string(),
-        None => "실행 중".to_string(),
+        } => "다시 시작하는 중".to_string(),
+        Step::Backup => "백업하는 중".to_string(),
+        Step::Say { .. } => "메시지 보내는 중".to_string(),
+        Step::Command { .. } => "명령어 보내는 중".to_string(),
     }
 }
 

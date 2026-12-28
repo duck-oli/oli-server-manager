@@ -12,7 +12,7 @@ use crate::{Error, Result};
 
 /// The game holds a lock on this file in a world, so it can be neither read nor
 /// put back. It says nothing about the world.
-const LOCK_FILE: &str = "session.lock";
+pub(super) const LOCK_FILE: &str = "session.lock";
 /// Begins the names of what the app itself puts together in a server folder.
 const OWN_PREFIX: &str = ".mcsm-";
 
@@ -152,9 +152,9 @@ pub(super) struct Walked {
 
 /// Looks through `folders` of the resolved server folder `root`, of which the empty
 /// one is the folder itself. Links in them are left out and named, and so are not
-/// `session.lock` and what the app itself is putting together. A name that Windows
-/// would not make again is [`Error::BadName`]: the whole backup could not be put
-/// back for it.
+/// `session.lock` and what the app itself is putting together right in the server
+/// folder: deeper, such a name is the user's. A name that Windows would not make
+/// again is [`Error::BadName`]: the whole backup could not be put back for it.
 pub(super) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
     let mut walked = Walked::default();
     for folder in folders {
@@ -186,7 +186,8 @@ pub(super) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
             let name = entry.file_name();
             let shown = name.to_string_lossy();
             let is_lock = name.eq_ignore_ascii_case(LOCK_FILE);
-            if shown.starts_with(OWN_PREFIX) || (is_lock && !kind.is_dir()) {
+            let is_own = at.is_empty() && shown.starts_with(OWN_PREFIX);
+            if is_own || (is_lock && !kind.is_dir()) {
                 continue;
             }
             let place = if at.is_empty() {

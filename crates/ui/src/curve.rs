@@ -1,5 +1,5 @@
 //! The shape and the colors of a usage curve, without drawing it. `x` is in
-//! minutes from the first value.
+//! steps from the first value.
 
 use std::ops::Range;
 
@@ -9,7 +9,7 @@ pub const WARN_AT: f32 = 75.0;
 /// are drawn there, so none is ever above 100.
 pub const FULL_AT: f32 = 99.9;
 /// How long the warning color takes to fade, on each side.
-pub const BLEND_MINUTES: f32 = 2.0;
+pub const BLEND_STEPS: f32 = 2.0;
 
 /// The parts without a gap.
 pub fn runs(v: &[Option<f32>]) -> Vec<Range<usize>> {
@@ -74,7 +74,7 @@ pub fn value_at(v: &[f32], m: &[f32], x: f32) -> f32 {
     narrow(from + (to - from) * t * t * (3. - 2. * t) + start * t * u * u - end * t * t * u)
 }
 
-/// How steep the curve is at `x`, per minute.
+/// How steep the curve is at `x`, per step.
 pub(crate) fn slope_at(v: &[f32], m: &[f32], x: f32) -> f32 {
     let Some((i, t)) = segment(v, x) else {
         return 0.;
@@ -118,7 +118,7 @@ pub fn over(v: &[f32], m: &[f32], limit: f32) -> Vec<(f32, f32)> {
 }
 
 /// The color at `x`: 0 is the bar color, 1 the warning color. Every range is
-/// fully 1 and fades within `width` minutes outside of it.
+/// fully 1 and fades within `width` steps outside of it.
 pub fn blend(x: f32, over: &[(f32, f32)], width: f32) -> f32 {
     over.iter()
         .map(|&(start, end)| {
@@ -155,7 +155,7 @@ pub(crate) fn on_scale(value: Option<f32>, top: f32) -> Option<f32> {
 }
 
 /// Cuts `from..to` into parts to paint: one for each stretch of a single
-/// color, and parts of at most `step` minutes where the color changes.
+/// color, and parts of at most `step` steps where the color changes.
 pub(crate) fn strips(
     from: f32,
     to: f32,

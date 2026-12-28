@@ -11,6 +11,7 @@ pub mod backup;
 pub mod catalog;
 pub mod config;
 pub mod core_change;
+pub mod cores;
 pub mod error;
 pub mod files;
 pub mod http;
@@ -19,6 +20,7 @@ pub mod install;
 pub mod java;
 pub mod job;
 pub mod jobs;
+pub mod layout;
 pub mod level;
 pub mod metrics;
 pub mod model;
@@ -45,5 +47,7 @@ pub struct CoreCtx {
     pub java: Arc<java::JavaStore>,
     pub catalog: Arc<catalog::Catalog>,
     pub jobs: Arc<jobs::Jobs>,
+    pub layout: Arc<layout::LayoutStore>,
     pub plans: Arc<plans::PlanStore>,
+    pub cores: Arc<cores::Cores>,
 }
