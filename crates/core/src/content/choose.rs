@@ -89,20 +89,29 @@ struct Here {
     known: Option<Known>,
 }
 
-/// The place in `here` of the one of this kind that is of the project: one that
-/// is on, else one that a put takes the place of, else one that is off.
-fn of_project(here: &[Here], puts: &[Put], project: &str, kind: Kind) -> Option<usize> {
+/// The kinds whose files can do for what is needed of `kind`.
+fn stand_ins(kind: Kind) -> &'static [Kind] {
+    match kind {
+        Kind::Mod | Kind::Plugin => &[Kind::DataPack],
+        Kind::DataPack => &[Kind::Mod, Kind::Plugin],
+    }
+}
+
+/// Whether a put takes the place of the one at `at`.
+fn replaced(puts: &[Put], at: &ItemId) -> bool {
+    puts.iter().any(|put| put.over.as_ref() == Some(at))
+}
+
+/// The place in `here` of the one of one of these kinds that is of the project:
+/// one that is on, else one that a put takes the place of, else one that is off.
+fn of_project(here: &[Here], puts: &[Put], project: &str, kinds: &[Kind]) -> Option<usize> {
     let of = here.iter().enumerate().filter(|(_, here)| {
         let known = here.known.as_ref();
-        here.kind == kind && known.and_then(|known| known.project.as_deref()) == Some(project)
+        kinds.contains(&here.kind)
+            && known.and_then(|known| known.project.as_deref()) == Some(project)
     });
-    of.min_by_key(|(_, here)| {
-        let replaced = puts
-            .iter()
-            .any(|put| put.over.as_ref() == Some(&here.item.at));
-        (!here.item.on, !replaced)
-    })
-    .map(|(at, _)| at)
+    of.min_by_key(|(_, here)| (!here.item.on, !replaced(puts, &here.item.at)))
+        .map(|(at, _)| at)
 }
 
 /// Whether what is put in runs: it takes no place, or that of one that is on or
@@ -182,7 +191,7 @@ impl Contents {
                 .into_iter()
                 .find(|listed| listed.id == project || listed.slug == project)
                 .ok_or(Error::HttpStatus(404))?;
-            let there = of_project(&here, &[], &listed.id, kind).map(|at| &here[at]);
+            let there = of_project(&here, &[], &listed.id, &[kind]).map(|at| &here[at]);
             let same = |there: &Here| {
                 let noted = there
                     .known
@@ -416,7 +425,7 @@ impl Contents {
                         }
                         continue;
                     };
-                    let there = match of_project(here, &puts, project, kind) {
+                    let there = match of_project(here, &puts, project, &[kind]) {
                         Some(at) => Some(at),
                         None => {
                             let key = (project.clone(), kind);
@@ -487,11 +496,41 @@ impl Contents {
             drop(asking);
             answered.sort_by_key(|(place, ..)| *place);
 
+            // What comes in as the kind that was wanted, known before what only
+            // stands in is looked at.
+            let coming: HashSet<(String, Kind)> = answered
+                .iter()
+                .filter_map(|(_, want, got)| match got {
+                    Got::Version(kind, _) if *kind == want.kind => {
+                        Some((want.project.clone(), *kind))
+                    }
+                    _ => None,
+                })
+                .collect();
+            // A need ends in `puts`, in `on`, met by what runs already, or in
+            // `missing`. A mod, a plugin and a data pack of one project are files
+            // for different folders: each is put in once if it is needed. One that
+            // only stands in is not, where another that can stand in is put in.
+            // Where that one is off, it is found there, and woken.
             for (_, want, got) in answered {
+                let stood_in = |puts: &[Put]| {
+                    stand_ins(want.kind).iter().any(|&kind| {
+                        let project = &want.project;
+                        coming.contains(&(project.clone(), kind))
+                            || puts
+                                .iter()
+                                .any(|put| put.kind == kind && put.version.project == *project)
+                    })
+                };
                 match got {
                     Got::Version(kind, version) => {
+                        if kind != want.kind && stood_in(&puts) {
+                            continue;
+                        }
                         found.entry((want.project.clone(), kind)).or_default();
-                        let in_already = puts.iter().any(|put| put.version.project == want.project);
+                        let in_already = puts
+                            .iter()
+                            .any(|put| put.kind == kind && put.version.project == want.project);
                         if let Some(listed) = listed.get(&want.project)
                             && !in_already
                         {
@@ -500,6 +539,11 @@ impl Contents {
                         }
                     }
                     Got::There(at) => {
+                        // What is put in goes before what is only there and off.
+                        let only_there = !here[at].item.on && !replaced(&puts, &here[at].item.at);
+                        if only_there && stood_in(&puts) {
+                            continue;
+                        }
                         found.insert((want.project.clone(), want.kind), Some(at));
                         found.insert((want.project, here[at].kind), Some(at));
                         if want.runs {
@@ -548,16 +592,9 @@ impl Contents {
         if made_so {
             return Ok(Got::Nothing);
         }
-        let others: &[Kind] = match want.kind {
-            Kind::Mod | Kind::Plugin => &[Kind::DataPack],
-            Kind::DataPack => &[Kind::Mod, Kind::Plugin],
-        };
+        let others = stand_ins(want.kind);
         // What is there as any of them counts before any of them is asked for.
-        let there = others
-            .iter()
-            .filter_map(|&kind| of_project(here, puts, &want.project, kind))
-            .min_by_key(|&at| !here[at].item.on);
-        if let Some(at) = there {
+        if let Some(at) = of_project(here, puts, &want.project, others) {
             return Ok(Got::There(at));
         }
         for &kind in others {
@@ -670,6 +707,7 @@ fn clashes(puts: &[Put], here: &[Here], on: &[usize]) -> Vec<Clash> {
             for &with in meant.into_iter().flatten() {
                 let other = &parties[with];
                 let version = need.version.as_deref();
+                // Nor does a project clash with itself, as whatever kinds it is there.
                 if other.project == party.project
                     || version.is_some_and(|version| version != other.version)
                     || !(party.new || other.new)
