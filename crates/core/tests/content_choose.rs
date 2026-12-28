@@ -1002,7 +1002,7 @@ async fn mods_and_plugins_do_not_stand_for_one_another() {
 }
 
 #[tokio::test]
-async fn what_is_met_by_another_kind_is_looked_for_once_and_put_once() {
+async fn what_is_met_by_another_kind_is_looked_for_once_and_put_once_of_each_kind() {
     let pack = |of: Value| made_for(of, "datapack");
     let shop = modrinth(Shop {
         versions: vec![
@@ -1017,8 +1017,9 @@ async fn what_is_met_by_another_kind_is_looked_for_once_and_put_once() {
     let world = World::new(ServerKind::Fabric, &shop);
 
     let choice = world.choose(Kind::Mod, "a").await;
-    assert_eq!(ids(&choice), ["a1", "b1", "c1"]);
-    assert!(choice.missing.is_empty());
+    // The pack of "b" needs the pack of "a", beside the mod of it that needs "b".
+    assert_eq!(ids(&choice), ["a1", "b1", "a-pack", "c1"]);
+    assert!(choice.missing.is_empty() && choice.clashes.is_empty());
     // As a mod for this game, as a mod for any, and as a data pack.
     assert_eq!(asked(&shop, "b").await, 3);
 }
@@ -1169,4 +1170,163 @@ async fn what_is_there_as_any_kind_that_may_stand_in_is_not_put_beside_it() {
     let choice = world.choose(Kind::DataPack, "a").await;
     assert_eq!(ids(&choice), ["a1"]);
     assert!(choice.missing.is_empty(), "{choice:?}");
+}
+
+/// What updating the items at these paths takes.
+async fn updates(world: &World, paths: &[(Kind, &str)]) -> Choice {
+    let mut items = Vec::new();
+    for &(kind, path) in paths {
+        items.push(item(world, kind, path).await);
+    }
+    world.contents.choose_updates(ID, &items).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_project_is_put_in_once_of_each_kind_that_is_needed() {
+    let forge = |of: Value| made_for(of, "forge");
+    let spigot = |of: Value| made_for(of, "spigot");
+    let fabric = |of: Value| made_for(of, "fabric");
+    let pack = |of: Value| made_for(of, "datapack");
+    let v = |project: &str, id: &str| version(project, id, "release", 1);
+    let newer = |project: &str, id: &str| version(project, id, "release", 5);
+
+    // A mod and a plugin that each need their own kind of one project.
+    let m2 = forge(needs(newer("m", "m2"), &["x"]));
+    let p2 = spigot(needs(newer("p", "p2"), &["x"]));
+    // No project is in the way of itself.
+    let itself = json!([on("incompatible", "x", Value::Null)]);
+    let shop = modrinth(Shop {
+        versions: vec![
+            forge(v("m", "m1")),
+            m2.clone(),
+            spigot(v("p", "p1")),
+            p2.clone(),
+            with(forge(v("x", "x-mod")), "dependencies", itself),
+            spigot(v("x", "x-plugin")),
+        ],
+        newest: vec![("m1", m2), ("p1", p2)],
+    })
+    .await;
+    let world = World::new(ServerKind::Arclight, &shop);
+    world.put("mods/m.jar", &jar("m1"));
+    world.put("plugins/p.jar", &jar("p1"));
+    let both = [(Kind::Mod, "mods/m.jar"), (Kind::Plugin, "plugins/p.jar")];
+    let choice = updates(&world, &both).await;
+    assert_eq!(ids(&choice), ["m2", "p2", "x-mod", "x-plugin"]);
+    assert!(choice.missing.is_empty() && choice.clashes.is_empty());
+
+    // A data pack of a project beside a mod that needs it as a mod.
+    let m2 = fabric(needs(newer("m", "m2"), &["x"]));
+    let x2 = pack(newer("x", "x2"));
+    let shop = modrinth(Shop {
+        versions: vec![
+            fabric(v("m", "m1")),
+            m2.clone(),
+            pack(v("x", "x1")),
+            x2.clone(),
+            fabric(v("x", "x-mod")),
+        ],
+        newest: vec![("m1", m2), ("x1", x2)],
+    })
+    .await;
+    let world = World::new(ServerKind::Fabric, &shop);
+    world.put("mods/m.jar", &jar("m1"));
+    world.put("world/datapacks/x.zip", &jar("x1"));
+    let both = [
+        (Kind::Mod, "mods/m.jar"),
+        (Kind::DataPack, "world/datapacks/x.zip"),
+    ];
+    let choice = updates(&world, &both).await;
+    assert_eq!(ids(&choice), ["m2", "x2", "x-mod"]);
+    assert!(choice.missing.is_empty());
+
+    // A mod that is off and updated, beside a data pack that needs its project:
+    // with a data pack of that project, and without one.
+    let x2 = fabric(newer("x", "x2"));
+    let d2 = pack(needs(newer("d", "d2"), &["x"]));
+    for as_pack in [true, false] {
+        let mut versions = vec![
+            fabric(v("x", "x1")),
+            x2.clone(),
+            pack(v("d", "d1")),
+            d2.clone(),
+        ];
+        versions.extend(as_pack.then(|| pack(v("x", "x-pack"))));
+        let shop = modrinth(Shop {
+            versions,
+            newest: vec![("x1", x2.clone()), ("d1", d2.clone())],
+        })
+        .await;
+        let world = World::new(ServerKind::Fabric, &shop);
+        world.put("mods/x.jar.disabled", &jar("x1"));
+        world.put("world/datapacks/d.zip", &jar("d1"));
+        let both = [
+            (Kind::Mod, "mods/x.jar"),
+            (Kind::DataPack, "world/datapacks/d.zip"),
+        ];
+        let choice = updates(&world, &both).await;
+        assert!(choice.missing.is_empty(), "{choice:?}");
+        match as_pack {
+            true => {
+                assert_eq!(ids(&choice), ["d2", "x2", "x-pack"]);
+                assert!(choice.on.is_empty(), "{choice:?}");
+            }
+            false => {
+                assert_eq!(ids(&choice), ["d2", "x2"]);
+                assert_eq!(turned_on(&choice), ["mods/x.jar"]);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn of_those_that_stand_in_the_one_that_is_updated_is_turned_on() {
+    let d2 = made_for(needs(version("d", "d2", "release", 5), &["x"]), "datapack");
+    let newer = made_for(version("x", "plugin2", "release", 5), "spigot");
+    let shop = modrinth(Shop {
+        versions: vec![
+            made_for(version("d", "d1", "release", 1), "datapack"),
+            d2.clone(),
+            made_for(version("x", "mod1", "release", 1), "forge"),
+            made_for(version("x", "plugin1", "release", 1), "spigot"),
+            newer.clone(),
+        ],
+        newest: vec![("d1", d2), ("plugin1", newer)],
+    })
+    .await;
+    let world = World::new(ServerKind::Arclight, &shop);
+    world.put("mods/x.jar.disabled", &jar("mod1"));
+    world.put("plugins/x.jar.disabled", &jar("plugin1"));
+    world.put("world/datapacks/d.zip", &jar("d1"));
+
+    let both = [
+        (Kind::Plugin, "plugins/x.jar"),
+        (Kind::DataPack, "world/datapacks/d.zip"),
+    ];
+    let choice = updates(&world, &both).await;
+    assert_eq!(turned_on(&choice), ["plugins/x.jar"]);
+}
+
+#[tokio::test]
+async fn what_is_put_in_stands_in_before_what_is_only_there_and_off() {
+    let forge = |of: Value| made_for(of, "forge");
+    let shop = modrinth(Shop {
+        versions: vec![
+            forge(needs(version("a", "a1", "release", 1), &["d", "m"])),
+            made_for(needs(version("d", "d1", "release", 1), &["x"]), "datapack"),
+            forge(needs(version("m", "m1", "release", 1), &["x"])),
+            forge(version("x", "x-mod", "release", 1)),
+            made_for(version("x", "x-plugin", "release", 1), "spigot"),
+        ],
+        ..Shop::default()
+    })
+    .await;
+    let world = World::new(ServerKind::Arclight, &shop);
+    world.put("plugins/x.jar.disabled", &jar("x-plugin"));
+
+    // The data pack's need is looked at before the mod's.
+    let choice = world.choose(Kind::Mod, "a").await;
+    assert_eq!(ids(&choice), ["a1", "d1", "m1", "x-mod"]);
+    assert!(choice.on.is_empty(), "{choice:?}");
+    assert!(choice.missing.is_empty());
 }

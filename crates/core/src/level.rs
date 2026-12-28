@@ -42,14 +42,19 @@ pub fn level_version(level_dat: &Path) -> Result<Option<LevelVersion>> {
         _ if level_dat.is_dir() => bad(),
         _ => failed(level_dat, error),
     })?;
+    version_of(&packed).ok_or_else(bad)
+}
+
+/// [`level_version`] of the bytes of a `level.dat`. `None` if they are not one.
+pub(crate) fn version_of(packed: &[u8]) -> Option<Option<LevelVersion>> {
     let mut bytes = Vec::new();
-    let unpacked = GzDecoder::new(packed.as_slice())
+    let unpacked = GzDecoder::new(packed)
         .take(MAX_SIZE + 1)
         .read_to_end(&mut bytes);
     if unpacked.is_err() || bytes.len() as u64 > MAX_SIZE {
-        return Err(bad());
+        return None;
     }
-    Nbt(&bytes).level().ok_or_else(bad)
+    Nbt(&bytes).level()
 }
 
 /// What is left to read of a document of NBT. It is read as it goes by and nothing
@@ -406,6 +411,15 @@ mod tests {
     fn the_version_is_read_from_a_level_file_as_the_game_writes_it() {
         assert_eq!(read(&fixtures::as_26_4_1()).unwrap(), found("26.4.1", 5000));
         assert_eq!(read(&fixtures::as_1_20_1()).unwrap(), found("1.20.1", 3465));
+    }
+
+    #[test]
+    fn the_level_files_of_real_servers_are_read() {
+        // As Vanilla wrote them for new worlds, in which no player ever was.
+        let of_1_20_1 = include_bytes!("../tests/fixtures/level_1.20.1.dat");
+        let of_26_4_1 = include_bytes!("../tests/fixtures/level_26.4.1.dat");
+        assert_eq!(read(of_1_20_1).unwrap(), found("1.20.1", 3465));
+        assert_eq!(read(of_26_4_1).unwrap(), found("26.4.1", 5141));
     }
 
     #[test]

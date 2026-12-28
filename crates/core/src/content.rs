@@ -5,6 +5,8 @@ pub mod choose;
 pub mod facts;
 mod list;
 pub mod modrinth;
+mod own;
+pub mod worlds;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -29,6 +31,8 @@ pub(crate) use change::copy_notes;
 pub use change::{Applied, Bin, ChangeId, Done, Edit, Told};
 
 use change::{Before, Next};
+pub use own::{Looked, Own};
+
 use facts::Facts;
 use modrinth::{Channel, Modrinth, Need, Version};
 
@@ -346,6 +350,8 @@ pub struct Contents {
     http: Arc<Http>,
     /// In place of the Recycle Bin, for tests.
     bin: Mutex<Option<Bin>>,
+    /// Where downloads are kept until they are put in.
+    cache: PathBuf,
     modrinth: Modrinth,
     servers: Mutex<HashMap<String, Arc<Held>>>,
     /// Held while a record is written or removed, so that a late write does not
@@ -428,6 +434,7 @@ impl Contents {
             store,
             http,
             bin: Mutex::default(),
+            cache: paths.cache.clone(),
             modrinth,
             servers: Mutex::default(),
             writing: Mutex::default(),

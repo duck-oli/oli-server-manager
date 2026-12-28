@@ -252,6 +252,14 @@ pub enum Error {
     /// `server.properties`.
     #[error("{0} holds no server")]
     NotAServer(PathBuf),
+    /// Neither a mod, a plugin nor a data pack: not a jar or zip that can be
+    /// read, or a folder that is no data pack.
+    #[error("this is no mod, plugin or data pack")]
+    NotContent,
+    /// An address that is not downloaded from: not https, or one into this
+    /// computer or the home network. It is not told, as it is someone else's text.
+    #[error("nothing is downloaded from this address")]
+    BadAddress,
     /// A drive, a folder of the user, of Windows or of the app, or one that
     /// holds such a one: trashing the server would take all of it.
     #[error("{0} cannot be a server folder")]
@@ -357,6 +365,14 @@ pub enum Error {
     /// A `level.dat` that cannot be read as one.
     #[error("{0} cannot be read as the file of a world")]
     BadLevelFile(PathBuf),
+    /// A world the settings have the server open, or that is open now, so it is
+    /// not deleted.
+    #[error("the world is in use")]
+    WorldInUse,
+    /// A file that was to be unpacked is not a zip, is damaged or locked with a
+    /// password, or holds more than is taken.
+    #[error("{0} cannot be unpacked")]
+    BadArchive(String),
 }
 
 impl Error {
@@ -429,6 +445,8 @@ impl Error {
             Error::StillRunning => "still running",
             Error::NothingToStart => "nothing to start",
             Error::NotAServer(_) => "not a server",
+            Error::NotContent => "not content",
+            Error::BadAddress => "bad address",
             Error::UnsuitableFolder(_) => "unsuitable folder",
             Error::BackupFolder { .. } => "backup folder",
             Error::OwnFolder(_) => "own folder",
@@ -458,6 +476,8 @@ impl Error {
             Error::CoreUnsettled(_) => "core unsettled",
             Error::CoreDamaged => "core damaged",
             Error::BadLevelFile(_) => "bad level file",
+            Error::WorldInUse => "world in use",
+            Error::BadArchive(_) => "bad archive",
         }
     }
 }

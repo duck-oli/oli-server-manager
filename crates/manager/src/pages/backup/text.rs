@@ -48,6 +48,7 @@ pub(super) fn format_cause(cause: &Cause) -> String {
         Cause::BeforeRestore => "되살리기 직전".to_string(),
         Cause::BeforeCoreChange => "코어 바꾸기 직전".to_string(),
         Cause::BeforeContent => "콘텐츠 바꾸기 직전".to_string(),
+        Cause::BeforeWorld => "월드 바꾸기 직전".to_string(),
         Cause::Manual => "수동 백업".to_string(),
         Cause::Unknown(_) => "백업".to_string(),
     }
@@ -172,6 +173,7 @@ pub(super) fn work_label(work: Work) -> &'static str {
         Work::Export => "백업 내보내기",
         Work::Move => "백업 옮기기",
         Work::Core => "코어 바꾸기",
+        Work::World => "월드 바꾸기",
     }
 }
 
@@ -214,6 +216,7 @@ mod tests {
         assert_eq!(format_cause(&Cause::BeforeRestore), "되살리기 직전");
         assert_eq!(format_cause(&Cause::BeforeCoreChange), "코어 바꾸기 직전");
         assert_eq!(format_cause(&Cause::BeforeContent), "콘텐츠 바꾸기 직전");
+        assert_eq!(format_cause(&Cause::BeforeWorld), "월드 바꾸기 직전");
         let later = serde_json::from_str::<Cause>(r#"{"before_update":{"to":"27.1"}}"#);
         assert_eq!(format_cause(&later.unwrap()), "백업");
         assert_eq!(

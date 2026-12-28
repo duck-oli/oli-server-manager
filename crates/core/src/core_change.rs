@@ -51,6 +51,7 @@ use crate::store::{MAX_CONFIG, SERVER_FILE, config_bytes, read_up_to, write_json
 use crate::{Error, Result};
 
 use worlds::saved_by;
+pub(crate) use worlds::{DATA_FILES, Lands};
 pub use worlds::{Move, Verdict, Why, refused_kinds, world_moves};
 
 /// The folder among the app's records in which it is written down how the last

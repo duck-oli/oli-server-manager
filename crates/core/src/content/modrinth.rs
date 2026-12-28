@@ -210,6 +210,11 @@ impl Modrinth {
         Modrinth { fetch, base, also }
     }
 
+    /// The server of a test, as `http://host:port/`. `None` in the app.
+    pub(super) fn test_host(&self) -> Option<&str> {
+        self.also.as_deref()
+    }
+
     pub async fn search(&self, query: &Query) -> Result<Page> {
         let index = match query.sort {
             Sort::Relevance => "relevance",

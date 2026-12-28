@@ -98,6 +98,7 @@ pub(crate) fn backup_title(job: &BackupJob, server: &str) -> String {
         Work::Export => "백업 내보내기",
         Work::Move => "백업 옮기기",
         Work::Core => "코어 바꾸기",
+        Work::World => "월드 바꾸기",
     };
     format!("{server} {what}")
 }

@@ -380,6 +380,14 @@ pub fn explain(e: &Error) -> Notice {
             "이 폴더에서 서버를 찾지 못했습니다.",
             "server.properties나 서버 jar가 있는 폴더를 고르세요.",
         ),
+        Error::NotContent => n(
+            "모드, 플러그인, 데이터팩이 아닙니다.",
+            "jar나 zip 파일, 데이터팩 폴더를 고르세요.",
+        ),
+        Error::BadAddress => n(
+            "받을 수 없는 주소입니다.",
+            "https로 시작하는 인터넷 주소를 넣으세요.",
+        ),
         Error::UnsuitableFolder(_) => n(
             "이 폴더는 서버로 추가할 수 없습니다.",
             "서버 파일만 들어 있는 폴더를 고르세요.",
@@ -526,6 +534,14 @@ pub fn explain(e: &Error) -> Notice {
         Error::BadLevelFile(_) => n(
             "월드의 level.dat 파일을 읽을 수 없습니다.",
             "백업에서 월드를 되살리세요.",
+        ),
+        Error::WorldInUse => n(
+            "쓰는 중인 월드는 지울 수 없습니다.",
+            "서버를 끄거나 다른 월드로 바꾼 뒤 지우세요.",
+        ),
+        Error::BadArchive(name) => Notice::new(
+            format!("{}의 압축을 풀 수 없습니다.", file_name(name)),
+            "파일을 다시 받거나 다시 압축해 주세요.",
         ),
     }
 }

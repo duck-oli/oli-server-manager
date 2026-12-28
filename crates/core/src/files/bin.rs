@@ -3,10 +3,12 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use trash::TrashItem;
 
+use super::Recycle;
 use crate::store::folder_key;
 
 /// Where trashed things go. Tests replace it.
@@ -23,6 +25,23 @@ pub(super) enum Refused {
     NoBin,
     InUse,
     Other(String),
+}
+
+/// A function in the place of the bin, from which nothing comes back.
+pub(super) struct Instead(pub(super) Arc<Recycle>);
+
+impl RecycleBin for Instead {
+    fn recycle(&self, path: &Path) -> std::result::Result<(), Refused> {
+        (self.0)(path).map_err(|error| Refused::Other(error.to_string()))
+    }
+
+    fn items(&self) -> std::result::Result<Vec<TrashItem>, String> {
+        Ok(Vec::new())
+    }
+
+    fn restore(&self, _: &TrashItem) -> std::result::Result<(), String> {
+        Err("it is not in the Recycle Bin".to_string())
+    }
 }
 
 pub(super) struct WindowsBin;

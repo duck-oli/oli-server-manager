@@ -82,6 +82,7 @@ impl AppModel {
                 Work::Core => Some("코어를 바꾸는 중"),
                 // Also a change of the core that is taken back.
                 Work::Restore => Some("백업을 되살리는 중"),
+                Work::World => Some("월드를 바꾸는 중"),
                 _ => None,
             },
         }
