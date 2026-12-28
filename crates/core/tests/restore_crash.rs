@@ -128,9 +128,9 @@ fn kind(whole: bool) -> (Tab, What) {
 }
 
 /// A server with a backup of two worlds, which then were played on, beside a
-/// third that came later. If the backup is of the `whole` server, its files and
-/// plugins were changed since too. Returns the backup and how the folder was at
-/// it.
+/// third that came later. If the backup is of the `whole` server, its files,
+/// its plugins and its version were changed since too. Returns the backup and
+/// how the folder was at it.
 fn played_on(root: &Path, whole: bool) -> (String, Snapshot) {
     let place = Place::open(root, |_| {});
     let dir = place.add(&config());
@@ -155,6 +155,10 @@ fn played_on(root: &Path, whole: bool) -> (String, Snapshot) {
     };
     let then = all_in(&dir);
     if whole {
+        // The server is of another version since, which the backup takes back:
+        // its `server.json` is written anew, however its keys are ordered.
+        let later = |config: &mut ServerConfig| config.game = "26.5".to_string();
+        place.ctx.store.change("a", later).unwrap();
         // Files that were there and come again, each under the name it has.
         write(&dir, "server.jar", b"another jar");
         write(&dir, "server.properties", b"motd=now\n");
