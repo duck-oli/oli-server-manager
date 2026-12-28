@@ -115,10 +115,11 @@ enum Rule {
     /// Moves if the folders are there that Paper keeps the Nether and the End
     /// in: it takes them from the world itself only into ones it can make.
     ToPaper,
-    /// As Spigot left it, of which only a world from before 26.1 can be taken,
-    /// and that only where `open`.
+    /// As Spigot left it, of which only a world from before 26.1 can be taken:
+    /// `moved` for a kind that keeps the Nether and the End in the world. Paper
+    /// was made from Spigot and keeps them at the same places.
     FromSpigot {
-        open: bool,
+        moved: bool,
     },
     NeverTried,
 }
@@ -132,8 +133,8 @@ fn rule(from: ServerKind, to: ServerKind) -> Rule {
         (InWorld, InWorld) | (Paper, Paper) => Rule::Stays,
         (InWorld, Paper) => Rule::ToPaper,
         (Paper, InWorld) => Rule::FromPaper,
-        (Spigot, InWorld) => Rule::FromSpigot { open: true },
-        (Spigot, Paper) => Rule::FromSpigot { open: false },
+        (Spigot, InWorld) => Rule::FromSpigot { moved: true },
+        (Spigot, Paper) => Rule::FromSpigot { moved: false },
         (Arclight, _) | (_, Arclight) | (InWorld | Paper, Spigot) | (Spigot, Spigot) => {
             Rule::NeverTried
         }
@@ -298,10 +299,7 @@ fn moves_of(
     versions: &[GameVersion],
 ) -> Result<Verdict> {
     let Some(version) = level else {
-        return Ok(match rule {
-            Rule::FromSpigot { open: false } => Verdict::Refused(Why::NotTried),
-            _ => Verdict::Fine,
-        });
+        return Ok(Verdict::Fine);
     };
     // Paper takes a Nether and an End out of the world by itself, but not
     // into a folder that is there already, as an earlier change away from it
@@ -319,9 +317,10 @@ fn moves_of(
     };
     let (places, are) = match (rule, new_way, back) {
         (Rule::FromPaper, true, _) => (data_files(world), Are::Files),
-        (Rule::FromPaper | Rule::FromSpigot { open: true }, false, _) => {
+        (Rule::FromPaper | Rule::FromSpigot { moved: true }, false, _) => {
             (dimensions(world), Are::Folders)
         }
+        (Rule::FromSpigot { moved: false }, false, _) => return Ok(Verdict::Fine),
         (Rule::FromSpigot { .. }, true, _) => return Ok(Verdict::Refused(Why::SpigotWorld)),
         (Rule::ToPaper, false, Some(back)) => (back, Are::Folders),
         // Since 26.1 neither is kept in a folder of its own.
@@ -641,7 +640,7 @@ mod tests {
         // A server that runs goes by the world it was started with: none yet.
         let kinds: Vec<_> = refused(Some("new")).into_iter().map(|of| of.0).collect();
         // And never its own kind, which is no change of it.
-        assert_eq!(kinds, [Paper, Arclight]);
+        assert_eq!(kinds, [Arclight]);
     }
 
     #[test]
@@ -689,8 +688,8 @@ mod tests {
                 );
             }
         }
-        // To and from Arclight, to Spigot, and from Spigot to Paper and Purpur.
-        assert_eq!(refused, 16 + 7 + 2);
+        // To and from Arclight, and to Spigot.
+        assert_eq!(refused, 16 + 7);
     }
 
     #[test]
@@ -704,6 +703,20 @@ mod tests {
         // From before 1.9 is before 26.1 too.
         let folder = split("mine", &fixtures::from_before_1_9());
         assert_eq!(folder.verdict("mine", Paper, Vanilla), dimensions("mine"));
+    }
+
+    #[test]
+    fn paper_takes_a_spigot_world_from_before_26_1_where_it_is() {
+        let folder = split("world", &fixtures::as_1_20_1());
+        for to in [Paper, Purpur] {
+            assert_eq!(folder.verdict("world", Spigot, to), Verdict::Fine, "{to:?}");
+        }
+        // The world is still asked what it is.
+        let folder = split("world", &fixtures::level_dat("99.9", 4700));
+        assert_eq!(
+            folder.verdict("world", Spigot, Paper),
+            Verdict::Refused(Why::UnknownVersion)
+        );
     }
 
     #[test]
@@ -1015,9 +1028,6 @@ mod tests {
         }
         for from in FIVE.into_iter().chain([Paper, Purpur]) {
             assert_eq!(folder.verdict("world", from, Spigot), never, "{from:?}");
-        }
-        for to in [Paper, Purpur] {
-            assert_eq!(folder.verdict("world", Spigot, to), never, "{to:?}");
         }
 
         let folder = Folder::with_world("world", &fixtures::as_26_4_1());

@@ -49,6 +49,10 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
 
+/// The program ending during a change of the core.
+#[path = "live_stop/stage25.rs"]
+mod stage25;
+
 /// How much memory of the PC, in MB, has to be free before a server is started.
 const FREE_MEMORY: u64 = 3584;
 const PATIENCE: Duration = Duration::from_secs(45);
@@ -64,7 +68,19 @@ const CHILD: &str = "MCSM_STOP_CHILD";
 const ENDED: u32 = 77;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Waits while the file that `MCSM_LIVE_HOLD` names is there: someone else on
+/// this PC has a server on then.
+async fn held() {
+    let Some(hold) = std::env::var_os("MCSM_LIVE_HOLD").map(PathBuf::from) else {
+        return;
+    };
+    while hold.exists() {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
 async fn room() {
+    held().await;
     let start = Instant::now();
     loop {
         let mut status = MEMORYSTATUSEX {
