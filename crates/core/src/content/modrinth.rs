@@ -210,6 +210,11 @@ impl Modrinth {
         Modrinth { fetch, base, also }
     }
 
+    /// How the addresses begin that files and images may be taken from.
+    pub(super) fn our_hosts(&self) -> impl Iterator<Item = &str> {
+        [CDN].into_iter().chain(self.also.as_deref())
+    }
+
     /// The server of a test, as `http://host:port/`. `None` in the app.
     pub(super) fn test_host(&self) -> Option<&str> {
         self.also.as_deref()

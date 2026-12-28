@@ -15,7 +15,7 @@ use sha2::Digest;
 use tokio::time::Instant;
 
 use super::facts::{Facts, facts_of, facts_of_folder};
-use super::modrinth::{Channel, HASHES, How, IDS, Project, Version};
+use super::modrinth::{Channel, HASHES, How, IDS, Page, Project, Query, Version};
 use super::{
     Contents, Fit, From, Held, Item, ItemId, Kind, Known, Newer, Offer, Record, Sha512, Wait, fit,
     lock, tab, tabs,
@@ -98,6 +98,29 @@ impl Contents {
             Ok(contents.items(&id, &held, &server, kind, &entries))
         })
         .await
+    }
+
+    /// The projects of which the server has something of this kind, or is to
+    /// have once what waits is done.
+    pub async fn projects(&self, id: &str, kind: Kind) -> Result<HashSet<String>> {
+        let listed = self.list(id, kind).await?;
+        let mut projects: HashSet<String> = listed
+            .into_iter()
+            .filter_map(|item| match item.from {
+                From::Modrinth { project, .. } => Some(project),
+                From::Own => None,
+            })
+            .collect();
+        let id = id.to_string();
+        let coming = self.blocking(move |contents| contents.coming(&id, kind));
+        projects.extend(coming.await);
+        Ok(projects)
+    }
+
+    /// One page of what Modrinth finds. It is sent what is searched for, what
+    /// is narrowed by and the order.
+    pub async fn search(&self, query: &Query) -> Result<Page> {
+        within(self.modrinth.search(query)).await
     }
 
     /// Where the settings of the plugin or mod at `at` are, if it has made any:

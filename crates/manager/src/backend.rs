@@ -38,8 +38,9 @@ use mcsm_core::{
     catalog::{Cached, Catalog},
     config::{self, Change, ConfigFile, Document},
     content::{
-        self, ChangeId, Contents, Done, Edit, Item, ItemId, Left, choose::Choice,
-        modrinth::Modrinth,
+        self, ChangeId, Contents, Done, Edit, Item, ItemId, Left,
+        choose::Choice,
+        modrinth::{self, Modrinth},
     },
     copy::{CopyRequest, CopySizes, copy_sizes},
     core_change::{CanChange, CoreWish, Undo as CoreUndo, refused_kinds},
@@ -500,6 +501,16 @@ pub trait Backend: 'static {
     fn content_changed(&self) -> watch::Receiver<u64>;
     /// How many changes wait for the next start of a server.
     fn content_waiting(&self, id: &str) -> Fut<usize>;
+    /// One page of what Modrinth finds.
+    fn search_content(&self, query: modrinth::Query) -> Fut<Result<modrinth::Page>>;
+    /// The projects of which a server has something of this kind, or is to have
+    /// once what waits is done.
+    fn content_projects(&self, id: &str, kind: content::Kind) -> Fut<Result<HashSet<String>>>;
+    /// The versions that one from Modrinth can be changed to, the newest first.
+    fn content_versions(&self, id: &str, item: ItemId) -> Fut<Result<Vec<modrinth::Version>>>;
+    /// The picture at this address of Modrinth's, to be drawn. Fetching it is
+    /// given up once the answer is dropped.
+    fn content_icon(&self, url: String) -> Fut<Result<Vec<u8>>>;
     /// What putting in a version of a project takes. Without a `version`, the
     /// one that fits best.
     fn choose_content(
@@ -508,6 +519,14 @@ pub trait Backend: 'static {
         kind: content::Kind,
         project: String,
         version: Option<String>,
+    ) -> Fut<Result<Choice>>;
+    /// What changing this very file to another version takes.
+    fn choose_content_over(
+        &self,
+        id: &str,
+        kind: content::Kind,
+        item: ItemId,
+        version: String,
     ) -> Fut<Result<Choice>>;
     /// What updating these takes. Those without an update are passed over.
     fn choose_updates(&self, id: &str, items: Vec<ItemId>) -> Fut<Result<Choice>>;
@@ -659,6 +678,15 @@ fn result<T: Send + 'static, E: From<Error> + Send + 'static>(
 ) -> Fut<std::result::Result<T, E>> {
     let task = runtime.spawn_blocking(work);
     Box::pin(async move { task.await.unwrap_or_else(|_| Err(broke_off().into())) })
+}
+
+/// Ends a task whose answer nobody waits for any more.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 fn task<T: Send + 'static, E: From<Error> + Send + 'static>(
@@ -1776,6 +1804,38 @@ impl Backend for CoreBackend {
         blocking(&self.runtime, || 0, move || contents.waiting(&id))
     }
 
+    fn search_content(&self, query: modrinth::Query) -> Fut<Result<modrinth::Page>> {
+        let contents = self.ctx.contents.clone();
+        task(&self.runtime, async move { contents.search(&query).await })
+    }
+
+    fn content_projects(&self, id: &str, kind: content::Kind) -> Fut<Result<HashSet<String>>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        task(
+            &self.runtime,
+            async move { contents.projects(&id, kind).await },
+        )
+    }
+
+    fn content_versions(&self, id: &str, item: ItemId) -> Fut<Result<Vec<modrinth::Version>>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        task(
+            &self.runtime,
+            async move { contents.versions(&id, &item).await },
+        )
+    }
+
+    fn content_icon(&self, url: String) -> Fut<Result<Vec<u8>>> {
+        let contents = self.ctx.contents.clone();
+        let fetching = self.runtime.spawn(async move { contents.icon(&url).await });
+        let fetching = AbortOnDrop(fetching);
+        Box::pin(async move {
+            let mut fetching = fetching;
+            let done = (&mut fetching.0).await;
+            done.unwrap_or_else(|_| Err(broke_off()))
+        })
+    }
+
     fn choose_content(
         &self,
         id: &str,
@@ -1787,6 +1847,19 @@ impl Backend for CoreBackend {
         task(&self.runtime, async move {
             let version = version.as_deref();
             contents.choose(&id, kind, &project, version).await
+        })
+    }
+
+    fn choose_content_over(
+        &self,
+        id: &str,
+        kind: content::Kind,
+        item: ItemId,
+        version: String,
+    ) -> Fut<Result<Choice>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        task(&self.runtime, async move {
+            contents.choose_over(&id, kind, &item, &version).await
         })
     }
 

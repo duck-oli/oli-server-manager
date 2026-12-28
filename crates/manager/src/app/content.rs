@@ -32,6 +32,10 @@ pub enum ContentDemo {
     Need,
     /// The menu of the first line is open.
     Menu,
+    /// Something is being found.
+    Find,
+    /// The versions of the first line are listed.
+    Versions,
 }
 
 /// What can be done about a server that did not start after its contents were

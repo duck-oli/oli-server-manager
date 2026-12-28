@@ -22,7 +22,9 @@ use mcsm_core::{
     config::{Change, ConfigFile, Document},
     content::{
         ChangeId, Done, Edit, Item as ContentItem, ItemId, Kind as ContentKind, Left,
-        Told as ContentTold, choose::Choice,
+        Told as ContentTold,
+        choose::Choice,
+        modrinth::{Page as SearchPage, Query, Version},
     },
     copy::{CopyRequest, CopySizes},
     core_change::{CanChange, CoreWish, Undo as CoreUndo, Why},
@@ -3214,15 +3216,40 @@ impl Backend for DemoBackend {
         ready(self.waiting_of(id))
     }
 
+    fn search_content(&self, query: Query) -> Fut<Result<SearchPage>> {
+        self.searched(query)
+    }
+
+    fn content_projects(&self, id: &str, kind: ContentKind) -> Fut<Result<HashSet<String>>> {
+        ready(Ok(self.projects_in(id, kind)))
+    }
+
+    fn content_versions(&self, id: &str, item: ItemId) -> Fut<Result<Vec<Version>>> {
+        self.versions_for(id, &item)
+    }
+
+    fn content_icon(&self, url: String) -> Fut<Result<Vec<u8>>> {
+        self.icon_of(url)
+    }
+
     fn choose_content(
         &self,
-        _: &str,
-        _: ContentKind,
-        _: String,
-        _: Option<String>,
+        id: &str,
+        kind: ContentKind,
+        project: String,
+        version: Option<String>,
     ) -> Fut<Result<Choice>> {
-        // Nothing of the demo is chosen yet: the window for it is not made.
-        ready(Err(Error::Offline))
+        self.chosen_new(id, kind, project, version)
+    }
+
+    fn choose_content_over(
+        &self,
+        id: &str,
+        kind: ContentKind,
+        item: ItemId,
+        version: String,
+    ) -> Fut<Result<Choice>> {
+        self.chosen_over(id, kind, &item, &version)
     }
 
     fn choose_updates(&self, id: &str, items: Vec<ItemId>) -> Fut<Result<Choice>> {

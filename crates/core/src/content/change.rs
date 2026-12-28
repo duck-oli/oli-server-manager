@@ -608,6 +608,18 @@ impl Contents {
             .collect()
     }
 
+    /// The projects of what waits to be put in of this kind.
+    pub(super) fn coming(&self, id: &str, kind: Kind) -> Vec<String> {
+        let held = self.held(id);
+        let next = self.read_next(id, &held);
+        let steps = next.filter(|next| next.noting.is_none());
+        let steps = steps.map(|next| next.steps).into_iter().flatten();
+        steps
+            .filter(|step| step.kind == kind)
+            .filter_map(|step| step.then?.known?.project)
+            .collect()
+    }
+
     /// Removes what waits for a server that is no longer listed, and what was
     /// kept of it.
     pub(super) fn forget_changes(&self, id: &str) {
