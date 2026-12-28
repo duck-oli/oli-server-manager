@@ -1,15 +1,17 @@
-//! Reading what a stranger sends. The words are read straight into shapes of
-//! their own: a list is given up once it is longer than it may be, and a word of
-//! a newer version leaves out only what says it. What is not known is passed over
-//! without being kept and without a call for each level of it, so it may nest as
-//! deeply as the frame lets it.
+//! Reading what a stranger sends. An entry of a list, and whatever has a tag, is
+//! first taken as the text it is, which takes nothing from the memory, and only
+//! counted. Then its tag is read by itself: under one of a newer version nothing
+//! else is looked at, under a known one only the parts of that one. What is
+//! passed over may nest as deeply as the frame lets it, without a call for each
+//! level.
 
 use std::fmt;
 use std::marker::PhantomData;
 
 use serde::de::value::{Error as WordError, StringDeserializer};
-use serde::de::{DeserializeOwned, IgnoredAny, IntoDeserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{IntoDeserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, de};
+use serde_json::value::RawValue;
 
 use super::{
     Ask, Error, File, Kind, Loader, LoaderKind, MAX_FILES, MAX_FRAME, MAX_MEMORY_MB, MAX_OPTIONS,
@@ -27,16 +29,17 @@ impl Told {
         struct Version {
             version: u32,
         }
+        let body = text(body)?;
         // Before the rest, whose shape a newer version may have changed.
-        let Version { version } = parsed(body)?;
+        let Version { version } = words(body)?;
         if let Some(who) = outdated(version, VERSION) {
             return Err(Error::Outdated { who });
         }
-        let wire: WireTold = parsed(body)?;
+        let wire: WireTold = words(body)?;
         let mut left_out = 0;
         let mut servers = Vec::new();
-        for card in wire.servers.0 {
-            servers.extend(card.card(&mut left_out));
+        for raw in wire.servers.0 {
+            servers.extend(card(raw, &mut left_out)?);
         }
         let mut told = Told {
             version,
@@ -53,28 +56,31 @@ impl Told {
 
 impl Pack {
     pub fn read(body: &[u8]) -> Result<Pack> {
-        let wire: WirePack = parsed(body)?;
+        let wire: WirePack = words(text(body)?)?;
+        let mut options = Vec::new();
+        for raw in wire.jvm.0 {
+            options.push(words::<String>(raw.get())?);
+        }
         let mut pack = Pack {
             list: wire.list,
             memory_mb: wire.memory_mb.clamp(MIN_MEMORY_MB, MAX_MEMORY_MB),
             // Counted as they were read, and sieved only now.
-            jvm: jvm::allowed(&wire.jvm.0),
+            jvm: jvm::allowed(&options),
             modpack: None,
             files: Vec::new(),
             left_out: 0,
             left_out_needed: false,
         };
-        if let Some(wire) = wire.modpack {
-            match wire.modpack()? {
+        if let Some(raw) = wire.modpack {
+            match modpack(raw)? {
                 Some(modpack) => pack.modpack = Some(modpack),
                 None => pack.leave_out(true),
             }
         }
-        for wire in wire.files.0 {
-            let must = wire.must;
-            match wire.file()? {
+        for raw in wire.files.0 {
+            match file(raw)? {
                 Some(file) => pack.files.push(file),
-                None => pack.leave_out(must),
+                None => pack.leave_out(needed(raw)),
             }
         }
         pack.check()?;
@@ -99,26 +105,45 @@ impl Pack {
 
 impl Ask {
     pub fn read(body: &[u8]) -> Result<Ask> {
-        let wire: WireAsk = parsed(body)?;
-        let part = Error::Bad("a question without its parts");
-        let id = wire.id.ok_or(part);
-        let port = wire.port.ok_or(part);
-        let ask = match wire.ask.as_str() {
+        #[derive(Deserialize)]
+        struct Tag {
+            ask: String,
+        }
+        #[derive(Deserialize)]
+        struct Id {
+            id: String,
+        }
+        #[derive(Deserialize)]
+        struct Bytes {
+            #[serde(deserialize_with = "hex::deserialize")]
+            sha512: [u8; 64],
+            from: u64,
+        }
+        #[derive(Deserialize)]
+        struct IdAndPort {
+            id: String,
+            port: u16,
+        }
+        let raw: &RawValue = words(text(body)?)?;
+        let Tag { ask } = entry(raw)?;
+        let ask = match ask.as_str() {
             "servers" => Ask::Servers,
             "watch" => Ask::Watch,
-            "pack" => Ask::Pack { id: id? },
-            "bytes" => Ask::Bytes {
-                sha512: wire.sha512.ok_or(part)?.0,
-                from: wire.from.ok_or(part)?,
+            "pack" => Ask::Pack {
+                id: entry::<Id>(raw)?.id,
             },
-            "game" => Ask::Game {
-                id: id?,
-                port: port?,
-            },
-            "udp" => Ask::Udp {
-                id: id?,
-                port: port?,
-            },
+            "bytes" => {
+                let Bytes { sha512, from } = entry(raw)?;
+                Ask::Bytes { sha512, from }
+            }
+            "game" => {
+                let IdAndPort { id, port } = entry(raw)?;
+                Ask::Game { id, port }
+            }
+            "udp" => {
+                let IdAndPort { id, port } = entry(raw)?;
+                Ask::Udp { id, port }
+            }
             _ => return Err(Error::Bad("a question that is not known")),
         };
         ask.check()?;
@@ -126,11 +151,16 @@ impl Ask {
     }
 }
 
-fn parsed<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
+/// The body as text, all of which has to be UTF-8, also what is passed over.
+fn text(body: &[u8]) -> Result<&str> {
     if body.len() > MAX_FRAME {
         return Err(Error::TooLong);
     }
-    serde_json::from_slice(body).map_err(|error| {
+    std::str::from_utf8(body).map_err(|_| Error::Bad("not the words"))
+}
+
+fn words<'a, T: Deserialize<'a>>(text: &'a str) -> Result<T> {
+    serde_json::from_str(text).map_err(|error| {
         // What serde says of it may quote it, so it is not passed on.
         if error.to_string().starts_with(TOO_MANY) {
             Error::Bad(TOO_MANY)
@@ -140,192 +170,228 @@ fn parsed<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
     })
 }
 
-#[derive(Deserialize)]
-struct WireTold {
-    servers: Bounded<WireCard, MAX_SERVERS>,
-}
-
-#[derive(Deserialize)]
-struct WireCard {
-    id: String,
-    name: String,
-    kind: Word<Kind>,
-    game: String,
-    loader: Option<WireLoader>,
-    state: Word<State>,
-    online: u32,
-    address: Option<String>,
-    ports: Bounded<WirePort, MAX_PORTS>,
-    list: u64,
-}
-
-#[derive(Deserialize)]
-struct WireLoader {
-    kind: Word<LoaderKind>,
-    version: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct WirePort {
-    number: u16,
-    proto: Word<Proto>,
-}
-
-impl WireCard {
-    /// `None` for one whose kind this program does not know.
-    fn card(self, left_out: &mut usize) -> Option<ServerCard> {
-        let loader = match self.loader {
-            None => Some(None),
-            Some(WireLoader { kind, version }) => match kind {
-                Word::Known(kind) => Some(Some(Loader { kind, version })),
-                Word::New => None,
-            },
-        };
-        let (Word::Known(kind), Some(loader)) = (self.kind, loader) else {
-            *left_out += 1;
-            return None;
-        };
-        let mut ports = Vec::new();
-        for port in self.ports.0 {
-            match port.proto {
-                Word::Known(proto) => ports.push(Port {
-                    number: port.number,
-                    proto,
-                }),
-                Word::New => *left_out += 1,
-            }
-        }
-        Some(ServerCard {
-            id: self.id,
-            name: self.name,
-            kind,
-            game: self.game,
-            loader,
-            state: match self.state {
-                Word::Known(state) => state,
-                Word::New => State::Off,
-            },
-            online: self.online,
-            address: self.address,
-            ports,
-            list: self.list,
-        })
+/// Some of the parts of an entry. It has to name them: serde would take a list
+/// for them as well, in their order.
+fn entry<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Result<T> {
+    if !raw.get().starts_with('{') {
+        return Err(Error::Bad("not the words"));
     }
+    words(raw.get())
 }
 
 #[derive(Deserialize)]
-struct WirePack {
+struct WireTold<'a> {
+    #[serde(borrow)]
+    servers: Bounded<&'a RawValue, MAX_SERVERS>,
+}
+
+/// `None` for one whose kind, or whose loader's, this program does not know.
+fn card(raw: &RawValue, left_out: &mut usize) -> Result<Option<ServerCard>> {
+    #[derive(Deserialize)]
+    struct Tags<'a> {
+        kind: Word<Kind>,
+        #[serde(borrow)]
+        loader: Option<&'a RawValue>,
+    }
+    #[derive(Deserialize)]
+    struct LoaderTag {
+        kind: Word<LoaderKind>,
+    }
+    #[derive(Deserialize)]
+    struct LoaderParts {
+        version: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Parts<'a> {
+        id: String,
+        name: String,
+        game: String,
+        state: Word<State>,
+        online: u32,
+        address: Option<String>,
+        #[serde(borrow)]
+        ports: Bounded<&'a RawValue, MAX_PORTS>,
+        list: u64,
+    }
+    let tags: Tags = entry(raw)?;
+    let Word::Known(kind) = tags.kind else {
+        *left_out += 1;
+        return Ok(None);
+    };
+    let loader = match tags.loader {
+        None => None,
+        Some(loader) => {
+            let Word::Known(kind) = entry::<LoaderTag>(loader)?.kind else {
+                *left_out += 1;
+                return Ok(None);
+            };
+            let LoaderParts { version } = entry(loader)?;
+            Some(Loader { kind, version })
+        }
+    };
+    let parts: Parts = entry(raw)?;
+    let mut ports = Vec::new();
+    for raw in parts.ports.0 {
+        ports.extend(port(raw, left_out)?);
+    }
+    Ok(Some(ServerCard {
+        id: parts.id,
+        name: parts.name,
+        kind,
+        game: parts.game,
+        loader,
+        state: match parts.state {
+            Word::Known(state) => state,
+            Word::New => State::Off,
+        },
+        online: parts.online,
+        address: parts.address,
+        ports,
+        list: parts.list,
+    }))
+}
+
+/// `None` for one of a protocol this program does not know.
+fn port(raw: &RawValue, left_out: &mut usize) -> Result<Option<Port>> {
+    #[derive(Deserialize)]
+    struct Tag {
+        proto: Word<Proto>,
+    }
+    #[derive(Deserialize)]
+    struct Parts {
+        number: u16,
+    }
+    let Word::Known(proto) = entry::<Tag>(raw)?.proto else {
+        *left_out += 1;
+        return Ok(None);
+    };
+    let Parts { number } = entry(raw)?;
+    Ok(Some(Port { number, proto }))
+}
+
+#[derive(Deserialize)]
+struct WirePack<'a> {
     list: u64,
     memory_mb: u32,
-    jvm: Bounded<String, MAX_OPTIONS>,
-    modpack: Option<WireModpack>,
-    files: Bounded<WireFile, MAX_FILES>,
+    #[serde(borrow)]
+    jvm: Bounded<&'a RawValue, MAX_OPTIONS>,
+    #[serde(borrow)]
+    modpack: Option<&'a RawValue>,
+    #[serde(borrow)]
+    files: Bounded<&'a RawValue, MAX_FILES>,
 }
 
+/// Where an entry is from, to be looked at before the rest of it.
 #[derive(Deserialize)]
-struct WireModpack {
-    title: String,
-    number: Option<String>,
-    size: u64,
-    #[serde(deserialize_with = "hex::deserialize")]
-    sha512: [u8; 64],
-    from: WireSource,
+struct Origin<'a> {
+    #[serde(borrow)]
+    from: &'a RawValue,
 }
 
-impl WireModpack {
-    /// `None` for one from where this program does not know.
-    fn modpack(self) -> Result<Option<Modpack>> {
-        let Some(from) = self.from.source()? else {
-            return Ok(None);
-        };
-        Ok(Some(Modpack {
-            title: unturned(&self.title),
-            number: self.number.as_deref().map(unturned),
-            size: self.size,
-            sha512: self.sha512,
-            from,
-        }))
+/// `None` for one from where this program does not know.
+fn modpack(raw: &RawValue) -> Result<Option<Modpack>> {
+    #[derive(Deserialize)]
+    struct Parts {
+        title: String,
+        number: Option<String>,
+        size: u64,
+        #[serde(deserialize_with = "hex::deserialize")]
+        sha512: [u8; 64],
     }
+    let Some(from) = source(entry::<Origin>(raw)?.from)? else {
+        return Ok(None);
+    };
+    let parts: Parts = entry(raw)?;
+    Ok(Some(Modpack {
+        title: unturned(&parts.title),
+        number: parts.number.as_deref().map(unturned),
+        size: parts.size,
+        sha512: parts.sha512,
+        from,
+    }))
 }
 
-#[derive(Deserialize)]
-struct WireFile {
-    place: Word<Place>,
-    name: String,
-    title: String,
-    number: Option<String>,
-    size: u64,
-    #[serde(deserialize_with = "hex::deserialize")]
-    sha512: [u8; 64],
-    must: bool,
-    from: WireSource,
-}
-
-impl WireFile {
-    /// `None` for one of a place, or from where, this program does not know.
-    fn file(self) -> Result<Option<File>> {
-        let Word::Known(place) = self.place else {
-            return Ok(None);
-        };
-        let Some(from) = self.from.source()? else {
-            return Ok(None);
-        };
-        Ok(Some(File {
-            place,
-            name: self.name,
-            title: unturned(&self.title),
-            number: self.number.as_deref().map(unturned),
-            size: self.size,
-            sha512: self.sha512,
-            must: self.must,
-            from,
-        }))
+/// `None` for one of a place, or from where, this program does not know.
+fn file(raw: &RawValue) -> Result<Option<File>> {
+    #[derive(Deserialize)]
+    struct Tag {
+        place: Word<Place>,
     }
-}
-
-/// A `Source` with all the parts any of them has. Those of a kind that is new
-/// may be of any shape.
-#[derive(Deserialize)]
-struct WireSource {
-    at: String,
-    url: Option<Text>,
-    project: Option<Text>,
-    version: Option<Text>,
-    page: Option<Text>,
-}
-
-impl WireSource {
-    fn source(self) -> Result<Option<Source>> {
-        let text = |part: Option<Text>| {
-            part.and_then(|part| part.0)
-                .ok_or(Error::Bad("a source without its parts"))
-        };
-        Ok(Some(match self.at.as_str() {
-            "modrinth" => Source::Modrinth {
-                url: text(self.url)?,
-                project: text(self.project)?,
-                version: text(self.version)?,
-            },
-            "host" => Source::Host,
-            "web" => Source::Web {
-                page: text(self.page)?,
-            },
-            _ => return Ok(None),
-        }))
+    #[derive(Deserialize)]
+    struct Parts {
+        name: String,
+        title: String,
+        number: Option<String>,
+        size: u64,
+        #[serde(deserialize_with = "hex::deserialize")]
+        sha512: [u8; 64],
+        must: bool,
     }
+    let Word::Known(place) = entry::<Tag>(raw)?.place else {
+        return Ok(None);
+    };
+    let Some(from) = source(entry::<Origin>(raw)?.from)? else {
+        return Ok(None);
+    };
+    let parts: Parts = entry(raw)?;
+    Ok(Some(File {
+        place,
+        name: parts.name,
+        title: unturned(&parts.title),
+        number: parts.number.as_deref().map(unturned),
+        size: parts.size,
+        sha512: parts.sha512,
+        must: parts.must,
+        from,
+    }))
 }
 
-#[derive(Deserialize)]
-struct WireAsk {
-    ask: String,
-    id: Option<String>,
-    sha512: Option<Hash>,
-    from: Option<u64>,
-    port: Option<u16>,
+/// Whether a file that is left out is one the game may not be without. One that
+/// does not say so in a way that can be read counts as one.
+fn needed(raw: &RawValue) -> bool {
+    #[derive(Deserialize)]
+    struct Must {
+        must: bool,
+    }
+    entry::<Must>(raw).map(|file| file.must).unwrap_or(true)
 }
 
-#[derive(Deserialize)]
-struct Hash(#[serde(deserialize_with = "hex::deserialize")] [u8; 64]);
+/// `None` for a kind of source that is new.
+fn source(raw: &RawValue) -> Result<Option<Source>> {
+    #[derive(Deserialize)]
+    struct Tag {
+        at: String,
+    }
+    #[derive(Deserialize)]
+    struct Modrinth {
+        url: String,
+        project: String,
+        version: String,
+    }
+    #[derive(Deserialize)]
+    struct Web {
+        page: String,
+    }
+    Ok(Some(match entry::<Tag>(raw)?.at.as_str() {
+        "modrinth" => {
+            let Modrinth {
+                url,
+                project,
+                version,
+            } = entry(raw)?;
+            Source::Modrinth {
+                url,
+                project,
+                version,
+            }
+        }
+        "host" => Source::Host,
+        "web" => Source::Web {
+            page: entry::<Web>(raw)?.page,
+        },
+        _ => return Ok(None),
+    }))
+}
 
 /// A list of at most `MOST`, given up at the next one.
 struct Bounded<T, const MOST: usize>(Vec<T>);
@@ -369,58 +435,5 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Word<T> {
         let word = String::deserialize(deserializer)?;
         let word: StringDeserializer<WordError> = word.into_deserializer();
         Ok(T::deserialize(word).map_or(Word::New, Word::Known))
-    }
-}
-
-/// A text, or `None` for anything else, which is passed over.
-struct Text(Option<String>);
-
-impl<'de> Deserialize<'de> for Text {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Anything;
-
-        impl<'de> Visitor<'de> for Anything {
-            type Value = Text;
-
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("anything")
-            }
-
-            fn visit_str<E: de::Error>(self, text: &str) -> Result<Text, E> {
-                Ok(Text(Some(text.to_string())))
-            }
-
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Text, E> {
-                Ok(Text(None))
-            }
-
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Text, E> {
-                Ok(Text(None))
-            }
-
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Text, E> {
-                Ok(Text(None))
-            }
-
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Text, E> {
-                Ok(Text(None))
-            }
-
-            fn visit_unit<E: de::Error>(self) -> Result<Text, E> {
-                Ok(Text(None))
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Text, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(Text(None))
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Text, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(Text(None))
-            }
-        }
-
-        deserializer.deserialize_any(Anything)
     }
 }
