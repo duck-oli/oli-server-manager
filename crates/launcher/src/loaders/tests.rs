@@ -672,7 +672,7 @@ async fn what_fits_its_own_version_file_is_not_broken() {
     assert_eq!(pc.read(LIB), "their lib");
     assert_eq!(pc.read(CLIENT), "patched");
     assert_eq!(pc.read(&version_path()), theirs.to_string());
-    assert_eq!(note(&pc)["ours"], false);
+    assert_eq!(note(&pc)["ours"], Value::Null);
 }
 
 #[tokio::test]
@@ -895,28 +895,143 @@ async fn a_file_that_differs_where_no_hash_counts_is_told_and_nothing_is_moved()
     assert_eq!(pc.read(SRG), "theirs");
 }
 
+/// The build before, which shares a file that does not come out the same twice.
+async fn ready_the_build_before(pc: &mut Pc) -> Result<LoaderVersion, Error> {
+    let other = |text: &str| text.replace("68.0.2", "68.0.1");
+    let mut orders: Vec<String> = work().iter().map(|order| other(order)).collect();
+    orders.push(write(SRG, "packed otherwise"));
+    let profile: Value = serde_json::from_str(&other(&profile().to_string())).unwrap();
+    forge(pc, &profile, &orders);
+    pc.fake.page(
+        format!("{FORGE}/26.4.1-68.0.1/forge-26.4.1-68.0.1-installer.jar.sha256"),
+        "a".repeat(64),
+    );
+    pc.ready("26.4.1", LoaderKind::Forge, Some("68.0.1")).await
+}
+
 #[tokio::test]
 async fn a_file_that_another_loader_of_the_app_noted_stays() {
     let mut pc = Pc::with_java();
     forge(&pc, &profile(), &with_srg());
     forge_ready(&mut pc).await.unwrap();
-    // The build before, which shares a file that does not come out the same twice.
-    let other = |text: &str| text.replace("68.0.2", "68.0.1");
-    let mut orders: Vec<String> = work().iter().map(|order| other(order)).collect();
-    orders.push(write(SRG, "packed otherwise"));
-    let profile: Value = serde_json::from_str(&other(&profile().to_string())).unwrap();
-    forge(&pc, &profile, &orders);
-    pc.fake.page(
-        format!("{FORGE}/26.4.1-68.0.1/forge-26.4.1-68.0.1-installer.jar.sha256"),
-        "a".repeat(64),
-    );
 
-    pc.ready("26.4.1", LoaderKind::Forge, Some("68.0.1"))
-        .await
-        .unwrap();
+    ready_the_build_before(&mut pc).await.unwrap();
 
     assert_eq!(pc.read(SRG), "mapped");
     assert!(!pc.minecraft().join(format!("{SRG}.oli-aside")).exists());
+}
+
+#[tokio::test]
+async fn a_run_that_was_not_through_lets_no_file_of_another_loader_stay() {
+    let mut pc = Pc::with_java();
+    forge(&pc, &profile(), &with_srg());
+    forge_ready(&mut pc).await.unwrap();
+    let mut begun = note(&pc);
+    begun["whole"] = false.into();
+    std::fs::write(pc.notes().join(format!("{ID}.json")), begun.to_string()).unwrap();
+
+    let failed = ready_the_build_before(&mut pc).await;
+
+    assert!(told(&failed, "srg-1.jar"), "{failed:?}");
+    assert_eq!(pc.read(SRG), "mapped");
+}
+
+/// Holds `file` so that it cannot be read, while it can still be renamed.
+fn unreadable(file: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Shared for deleting alone.
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(4)
+        .open(file)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_file_that_cannot_be_read_is_told_and_stays() {
+    let mut pc = Pc::with_java();
+    forge(&pc, &profile(), &work());
+    pc.put(CLIENT, "patched");
+    // While it is laid.
+    let held = unreadable(&pc.minecraft().join(CLIENT));
+
+    let failed = forge_ready(&mut pc).await;
+
+    assert!(matches!(failed, Err(Error::Core(_))), "{failed:?}");
+    drop(held);
+    assert_eq!(pc.files(), [CLIENT]);
+    assert_eq!(pc.read(CLIENT), "patched");
+
+    // And in the look whether the loader is whole.
+    forge_ready(&mut pc).await.unwrap();
+    pc.fake.asked();
+    let held = unreadable(&pc.minecraft().join(CLIENT));
+
+    let failed = forge_ready(&mut pc).await;
+
+    assert!(matches!(failed, Err(Error::Core(_))), "{failed:?}");
+    assert_eq!(pc.fake.asked(), [""; 0]);
+    drop(held);
+    assert!(!pc.minecraft().join(format!("{CLIENT}.oli-aside")).exists());
+}
+
+/// A run that broke off before the version file was laid: nothing was there as one.
+async fn broken_off(pc: &mut Pc) {
+    pc.put("libraries/net", "");
+    forge_ready(pc).await.unwrap_err();
+    std::fs::remove_file(pc.minecraft().join("libraries/net")).unwrap();
+}
+
+#[tokio::test]
+async fn what_the_user_installed_after_a_run_broke_off_is_theirs() {
+    let usable = version_file().replace("a.Main", "b.Main");
+    let mut pc = Pc::with_java();
+    forge(&pc, &profile(), &work());
+    broken_off(&mut pc).await;
+    pc.put(&version_path(), &usable);
+    pc.put(LIB, "lib");
+
+    forge_ready(&mut pc).await.unwrap();
+
+    assert_eq!(pc.read(&version_path()), usable);
+    assert!(
+        !pc.minecraft()
+            .join(format!("{}.oli-aside", version_path()))
+            .exists()
+    );
+    assert_eq!(note(&pc)["ours"], Value::Null);
+
+    // One that cannot be used, and one whose library nobody can give.
+    let mut other: Value = serde_json::from_str(&version_file()).unwrap();
+    other["libraries"][0] = library("a:lib:1", "a/lib/1/lib-1.jar", "their lib");
+    for theirs in ["theirs".to_owned(), other.to_string()] {
+        let mut pc = Pc::with_java();
+        forge(&pc, &profile(), &work());
+        broken_off(&mut pc).await;
+        pc.put(&version_path(), &theirs);
+
+        let failed = forge_ready(&mut pc).await;
+
+        assert!(told(&failed, &format!("{ID}.json")), "{failed:?}");
+        assert_eq!(pc.read(&version_path()), theirs);
+    }
+}
+
+#[tokio::test]
+async fn a_changed_version_file_of_ours_stays_ours_when_its_repair_breaks_off() {
+    let mut pc = Pc::with_java();
+    forge(&pc, &profile(), &work());
+    forge_ready(&mut pc).await.unwrap();
+    let changed = version_file().replace("a.Main", "b.Main");
+    pc.put(&version_path(), &changed);
+    std::fs::remove_dir_all(pc.minecraft().join("libraries/net")).unwrap();
+    broken_off(&mut pc).await;
+    assert_eq!(note(&pc)["ours"], sha1(&changed));
+
+    forge_ready(&mut pc).await.unwrap();
+
+    assert_eq!(pc.read(&version_path()), version_file());
+    assert_eq!(pc.read(&format!("{}.oli-aside", version_path())), changed);
 }
 
 #[tokio::test]
@@ -994,13 +1109,15 @@ async fn a_run_is_noted_before_its_first_file_and_one_that_broke_off_is_gone_thr
 
     let begun = note(&pc);
     assert_eq!(begun["whole"], false);
-    assert_eq!(begun["ours"], true);
+    // No version file was there, so it claims none.
+    assert_eq!(begun["ours"], Value::Null);
     assert_eq!(begun["version"], sha1(&version_file()));
     assert_eq!(begun["files"].as_array().unwrap().len(), 4);
 
     std::fs::remove_file(pc.minecraft().join("libraries/net")).unwrap();
     forge_ready(&mut pc).await.unwrap();
     assert_eq!(note(&pc)["whole"], true);
+    assert_eq!(note(&pc)["ours"], sha1(&version_file()));
 
     // All is there, but the run was not through.
     let mut begun = note(&pc);
@@ -1606,12 +1723,21 @@ async fn told_while_ready(
     (made, told)
 }
 
-/// Fabric and NeoForge as their publishers have them today: made ready, asked again,
-/// and mended after a hand has broken something. Fetches about 60 MB; no game and no
-/// launcher is started.
 #[tokio::test]
-#[ignore = "asks the publishers of the loaders and fetches about 60 MB"]
-async fn the_real_fabric_and_neoforge_are_mended() {
+#[ignore = "asks the publisher of the loader"]
+async fn the_real_fabric_is_mended() {
+    mended(LoaderKind::Fabric).await;
+}
+
+#[tokio::test]
+#[ignore = "asks the publisher of the loader and fetches about 60 MB"]
+async fn the_real_neoforge_is_mended() {
+    mended(LoaderKind::NeoForge).await;
+}
+
+/// A loader as its publisher has it today: made ready, asked again, and mended after
+/// a hand has broken something. No game and no launcher is started.
+async fn mended(kind: LoaderKind) {
     let root = tempfile::tempdir().unwrap();
     let paths = mcsm_core::paths::Paths::with_roots(root.path(), &root.path().join("local"));
     let outside = Arc::new(super::Web {
@@ -1624,74 +1750,90 @@ async fn the_real_fabric_and_neoforge_are_mended() {
         name.push(".oli-aside");
         std::fs::read(name).unwrap()
     };
-    for kind in [LoaderKind::Fabric, LoaderKind::NeoForge] {
-        let mut loader = Loader {
-            kind,
-            version: None,
-        };
-        let (made, _) = told_while_ready(&paths, &minecraft, &outside, &loader).await;
-        loader.version = Some(made.version.clone());
-        let again = told_while_ready(&paths, &minecraft, &outside, &loader).await;
-        assert_eq!(again, (made.clone(), 0));
+    let mut loader = Loader {
+        kind,
+        version: None,
+    };
+    let (made, _) = told_while_ready(&paths, &minecraft, &outside, &loader).await;
+    loader.version = Some(made.version.clone());
+    let again = told_while_ready(&paths, &minecraft, &outside, &loader).await;
+    assert_eq!(again, (made.clone(), 0));
 
-        let id = &made.id;
-        let version = minecraft.join(format!("versions/{id}/{id}.json"));
-        let whole_version = std::fs::read(&version).unwrap();
-        let note = std::fs::read(paths.state.join(format!("loaders/{id}.json"))).unwrap();
-        let note: Value = serde_json::from_slice(&note).unwrap();
-        assert_eq!(note["whole"], true);
-        let noted: Vec<&Value> = note["files"].as_array().unwrap().iter().collect();
-        println!("{} files noted", noted.len());
+    let id = &made.id;
+    let version = minecraft.join(format!("versions/{id}/{id}.json"));
+    let whole_version = std::fs::read(&version).unwrap();
+    let note = std::fs::read(paths.state.join(format!("loaders/{id}.json"))).unwrap();
+    let note: Value = serde_json::from_slice(&note).unwrap();
+    assert_eq!(note["whole"], true);
+    let noted: Vec<&Value> = note["files"].as_array().unwrap().iter().collect();
+    println!("{} files noted", noted.len());
 
-        // One library, broken by hand. Fabric's are fetched by the official launcher,
-        // and are none of the app's.
-        let broken: Vec<PathBuf> = if kind == LoaderKind::Fabric {
-            let library =
-                minecraft.join("libraries/net/fabricmc/intermediary/26.4.1/intermediary.jar");
-            std::fs::create_dir_all(library.parent().unwrap()).unwrap();
-            vec![library]
-        } else {
-            // One the version file names, and the largest: the patched game.
-            let file: Value = serde_json::from_slice(&whole_version).unwrap();
-            let named = file["libraries"][0]["downloads"]["artifact"]["path"]
-                .as_str()
-                .unwrap();
-            let largest = noted
-                .iter()
-                .max_by_key(|file| file["size"].as_u64())
-                .unwrap();
-            [named, largest["path"].as_str().unwrap()]
-                .map(|path| minecraft.join("libraries").join(path))
-                .to_vec()
-        };
-        let whole: Vec<Vec<u8>> = broken
+    // One library, broken by hand. Fabric's are fetched by the official launcher,
+    // and are none of the app's.
+    let broken: Vec<PathBuf> = if kind == LoaderKind::Fabric {
+        // As the official launcher fetches one that the profile names.
+        let file: Value = serde_json::from_slice(&whole_version).unwrap();
+        let library = file["libraries"]
+            .as_array()
+            .unwrap()
             .iter()
-            .map(|file| std::fs::read(file).unwrap_or_default())
-            .collect();
-        for file in &broken {
-            println!("broken: {}", file.file_name().unwrap().to_string_lossy());
-            std::fs::write(file, "broken").unwrap();
-        }
-        let after = told_while_ready(&paths, &minecraft, &outside, &loader).await;
-        assert_eq!(after.0, made);
-        if kind == LoaderKind::Fabric {
-            assert_eq!(after.1, 0);
-            assert_eq!(std::fs::read(&broken[0]).unwrap(), b"broken");
-        } else {
-            for (file, whole) in broken.iter().zip(&whole) {
-                assert!(std::fs::read(file).unwrap() == *whole, "{file:?}");
-                assert_eq!(aside(file), b"broken");
-            }
-        }
-
-        // And the version file of ours, changed by hand.
-        std::fs::write(&version, "changed").unwrap();
-        told_while_ready(&paths, &minecraft, &outside, &loader).await;
-        assert!(std::fs::read(&version).unwrap() == whole_version);
-        assert_eq!(aside(&version), b"changed");
-        let last = told_while_ready(&paths, &minecraft, &outside, &loader).await;
-        assert_eq!(last, (made, 0));
+            .find(|it| it["name"].as_str().unwrap().contains(":fabric-loader:"))
+            .unwrap();
+        let path = super::version::maven_path(library["name"].as_str().unwrap()).unwrap();
+        let url = format!(
+            "{}{}",
+            library["url"].as_str().unwrap(),
+            path.to_string_lossy().replace('\\', "/")
+        );
+        let bytes = outside.get(&url).await.unwrap();
+        println!("{url}: {} bytes", bytes.len());
+        let at = minecraft.join("libraries").join(path);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(&at, bytes).unwrap();
+        let seeded = told_while_ready(&paths, &minecraft, &outside, &loader).await;
+        assert_eq!(seeded, (made.clone(), 0));
+        vec![at]
+    } else {
+        // One the version file names, and the largest: the patched game.
+        let file: Value = serde_json::from_slice(&whole_version).unwrap();
+        let named = file["libraries"][0]["downloads"]["artifact"]["path"]
+            .as_str()
+            .unwrap();
+        let largest = noted
+            .iter()
+            .max_by_key(|file| file["size"].as_u64())
+            .unwrap();
+        [named, largest["path"].as_str().unwrap()]
+            .map(|path| minecraft.join("libraries").join(path))
+            .to_vec()
+    };
+    let whole: Vec<Vec<u8>> = broken
+        .iter()
+        .map(|file| std::fs::read(file).unwrap_or_default())
+        .collect();
+    for file in &broken {
+        println!("broken: {}", file.file_name().unwrap().to_string_lossy());
+        std::fs::write(file, "broken").unwrap();
     }
+    let after = told_while_ready(&paths, &minecraft, &outside, &loader).await;
+    assert_eq!(after.0, made);
+    if kind == LoaderKind::Fabric {
+        assert_eq!(after.1, 0);
+        assert_eq!(std::fs::read(&broken[0]).unwrap(), b"broken");
+    } else {
+        for (file, whole) in broken.iter().zip(&whole) {
+            assert!(std::fs::read(file).unwrap() == *whole, "{file:?}");
+            assert_eq!(aside(file), b"broken");
+        }
+    }
+
+    // And the version file of ours, changed by hand.
+    std::fs::write(&version, "changed").unwrap();
+    told_while_ready(&paths, &minecraft, &outside, &loader).await;
+    assert!(std::fs::read(&version).unwrap() == whole_version);
+    assert_eq!(aside(&version), b"changed");
+    let last = told_while_ready(&paths, &minecraft, &outside, &loader).await;
+    assert_eq!(last, (made, 0));
     let left = std::fs::read_dir(&paths.tmp).map(Iterator::count);
     assert_eq!(left.unwrap_or(0), 0);
 }

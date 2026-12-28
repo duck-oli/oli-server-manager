@@ -86,7 +86,7 @@ pub(super) fn lay(
     // A version file the app laid, which it may take away.
     let own = there
         .as_ref()
-        .filter(|_| note.as_ref().is_some_and(|it| it.ours));
+        .filter(|text| note.as_ref().is_some_and(|it| it.claims(text)));
     // One that is another's stays, and its list counts.
     let theirs = match (&there, own) {
         (Some(text), None) => Some(usable(text).ok_or_else(|| Error::LoaderDiffers(name.clone()))?),
@@ -101,7 +101,7 @@ pub(super) fn lay(
     let listed = |files: Vec<Noted>| -> Vec<Listed> {
         files.iter().filter_map(|it| it.listed().ok()).collect()
     };
-    let noted = listed(Note::all_files(notes));
+    let noted = listed(Note::all_whole_files(notes));
     let of_this = listed(note.map(|it| it.files).unwrap_or_default());
 
     let judge = |library: &MadeLibrary, to: &Path| -> Result<Step> {
@@ -116,10 +116,13 @@ pub(super) fn lay(
         let mut hashes = list.iter().filter(here).filter(|it| it.sha1.is_some());
         // The version's own list goes before all else.
         if let Some(first) = hashes.next() {
-            let fits = first.is_at(to) || hashes.any(|it| it.is_at(to));
+            let fits = is_any(std::iter::once(first).chain(hashes), to)?;
             return Ok(if fits { Step::Keep } else { Step::Replace });
         }
-        if same(&library.from, to)? || noted.iter().filter(here).any(|it| it.is_at(to)) {
+        if same(&library.from, to)?
+            || is_any(noted.iter().filter(here), to)?
+            || is_any(of_this.iter().filter(here), to)?
+        {
             Ok(Step::Keep)
         } else if of_this.iter().any(|it| here(&it)) {
             Ok(Step::Replace)
@@ -165,7 +168,9 @@ pub(super) fn lay(
     let mut record = Note {
         game: made.game.clone(),
         whole: false,
-        ours: theirs.is_none(),
+        // Only what is there now: what comes there before the app lays its own is not
+        // the app's.
+        ours: own.map(|text| sha1_of(text)),
         version: sha1_of(match (&theirs, &there) {
             (Some(_), Some(text)) => text,
             _ => &made.version_file,
@@ -203,8 +208,11 @@ pub(super) fn lay(
         };
         if settle(minecraft, &version_file, &write, &judge)? {
             let stays = text_at(&minecraft.join(&version_file))?.unwrap_or_default();
-            record.ours = false;
+            record.ours = None;
             record.version = sha1_of(&stays);
+        } else {
+            // Laid, and written below right after.
+            record.ours = Some(record.version.clone());
         }
     }
     record.whole = true;
@@ -232,11 +240,21 @@ fn satisfied(
                 minecraft.join(way)
             }
         };
-        if !listed.is_at(&at) {
+        if !is_any(std::iter::once(&listed), &at)? {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// Whether the file at `at` is one of those `listed` tells of.
+fn is_any<'a>(listed: impl Iterator<Item = &'a Listed>, at: &Path) -> Result<bool> {
+    for one in listed {
+        if one.is_at(at).map_err(failed(at))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Lays what `write` writes at `way`, where `judge` finds room or a broken file;

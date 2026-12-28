@@ -23,8 +23,9 @@ pub(super) struct Note {
     pub game: String,
     /// Set when the run is through: until then it is gone through again.
     pub whole: bool,
-    /// Whether the version file is the app's: another's stays another's.
-    pub ours: bool,
+    /// The SHA-1 of a version file of the app's that was there when this was written,
+    /// see [`Note::claims`].
+    pub ours: Option<String>,
     /// The SHA-1 of the version file the note is of.
     pub version: String,
     pub files: Vec<Noted>,
@@ -45,16 +46,26 @@ impl Note {
     pub fn of(notes: &Path, id: &str, game: &str, there: Option<&[u8]>) -> Option<Note> {
         let note = Note::read(&Note::place(notes, id))?;
         let changed = there.is_some_and(|text| sha1_of(text) != note.version);
-        (note.game == game && (note.ours || !changed)).then_some(note)
+        let claimed = there.is_some_and(|text| note.claims(text));
+        (note.game == game && (claimed || !changed)).then_some(note)
     }
 
-    /// Every file that any note names.
-    pub fn all_files(notes: &Path) -> Vec<Noted> {
+    /// Whether `text` is a version file of the app's. After a run that is through, what
+    /// is there is, also once it is changed. A run that is not through claims only the
+    /// very file that was there: none that someone else has put there since.
+    pub fn claims(&self, text: &[u8]) -> bool {
+        let same = |sha1: &String| self.whole || *sha1 == sha1_of(text);
+        self.ours.as_ref().is_some_and(same)
+    }
+
+    /// Every file that the note of a finished run names.
+    pub fn all_whole_files(notes: &Path) -> Vec<Noted> {
         std::fs::read_dir(notes)
             .into_iter()
             .flatten()
             .flatten()
             .filter_map(|entry| Note::read(&entry.path()))
+            .filter(|note| note.whole)
             .flat_map(|note| note.files)
             .collect()
     }
@@ -197,7 +208,7 @@ pub(super) fn is_whole(
     let note = Note::of(notes, id, game, Some(&text));
     let Some(file) = VersionFile::usable(&text, id, game) else {
         return match note {
-            Some(note) if note.ours => Ok(false),
+            Some(note) if note.claims(&text) => Ok(false),
             _ => Err(Error::LoaderDiffers(format!("{id}.json"))),
         };
     };
@@ -216,7 +227,11 @@ pub(super) fn is_whole(
         no_link(minecraft, &libraries.join(&listed.path))?;
     }
     let libraries = minecraft.join(libraries);
-    Ok(files
-        .iter()
-        .all(|listed| listed.is_at(&libraries.join(&listed.path))))
+    for listed in &files {
+        let at = libraries.join(&listed.path);
+        if !listed.is_at(&at).map_err(failed(&at))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }

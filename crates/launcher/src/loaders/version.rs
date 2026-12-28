@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use mcsm_core::http::Hash;
@@ -129,17 +130,20 @@ impl Library {
 }
 
 impl Listed {
-    /// Whether the file at `at` is the one that is named.
-    pub fn is_at(&self, at: &Path) -> bool {
-        let Ok(found) = at.metadata() else {
-            return false;
+    /// Whether the file at `at` is the one that is named. One that is there and cannot
+    /// be read is neither: that is an error.
+    pub fn is_at(&self, at: &Path) -> io::Result<bool> {
+        let found = match at.metadata() {
+            Ok(found) => found,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
         };
         if !found.is_file() || self.size.is_some_and(|size| size != found.len()) {
-            return false;
+            return Ok(false);
         }
         match &self.sha1 {
-            Some(sha1) => has_sha1(at, sha1),
-            None => true,
+            Some(sha1) => Hash::Sha1(sha1.clone()).matches(File::open(at)?),
+            None => Ok(true),
         }
     }
 }
