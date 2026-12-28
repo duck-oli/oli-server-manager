@@ -1408,3 +1408,28 @@ fn a_pack_that_came_and_is_not_noted_is_said_as_that(cx: &mut TestAppContext) {
     assert!(run.shows(cx, "모드팩은 바뀌었지만 기록하지 못했습니다."));
     assert!(!run.shows(cx, "업데이트하지 못했습니다"));
 }
+
+#[gpui_kit::test]
+fn an_answer_of_an_earlier_question_does_not_count_for_a_new_one(cx: &mut TestAppContext) {
+    // An update that the user called off in the downloads, and one that
+    // failed.
+    for ended in [Error::Cancelled, Error::Offline] {
+        let backend = DemoBackend::pack_mockup();
+        backend.set_pack_update(Err(ended));
+        let run = contents(cx, backend);
+        run.update(cx, "끄고 업데이트");
+        run.press(cx, "escape");
+        assert_eq!(run.backend.pack_updates().len(), 1);
+
+        // Then a mod is switched, and it is asked for again.
+        run.click(cx, "Lithium 켜기");
+        run.click(cx, "Cobblemon 업데이트");
+        run.answer(cx, "버리고 업데이트");
+        assert!(dropped(&run.backend));
+        // The question of the update comes before anything is stopped.
+        assert!(run.shows(cx, "Cobblemon 1.8.5로 업데이트할까요?"));
+        assert_eq!(run.backend.pack_updates().len(), 1);
+        run.answer(cx, "끄고 업데이트");
+        assert_eq!(run.backend.pack_updates().len(), 2);
+    }
+}

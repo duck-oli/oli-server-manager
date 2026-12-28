@@ -47,6 +47,8 @@ pub(super) struct PackPart {
     pub(super) scroll: UniformListScrollHandle,
     /// Where the ⋯ of the pack is.
     dots: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// It is being asked what waits, before the question of an update.
+    asking_update: bool,
 }
 
 impl PackPart {
@@ -58,6 +60,7 @@ impl PackPart {
             focus: cx.focus_handle().tab_stop(true),
             scroll: UniformListScrollHandle::new(),
             dots: Rc::default(),
+            asking_update: false,
         }
     }
 
@@ -627,10 +630,18 @@ impl ContentPage {
         let Some(server) = self.server.clone() else {
             return;
         };
+        // One question, also for a second press.
+        if std::mem::replace(&mut self.pack.asking_update, true) {
+            return;
+        }
+        // What an earlier question was answered counts for none after it.
+        self.model
+            .update(cx, |model, _| model.forget_can_update(&server));
         let waiting = self.model.read(cx).backend().content_waiting(&server);
         cx.spawn_in(window, async move |page, cx| {
             let count = waiting.await;
             let _ = page.update_in(cx, |page, window, cx| {
+                page.pack.asking_update = false;
                 // Only over the page it was asked from.
                 if page.server.as_ref() != Some(&server) || !page.shown {
                     return;

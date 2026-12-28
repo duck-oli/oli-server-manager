@@ -447,16 +447,20 @@ impl AppModel {
         if self.quitting() || unheld(self, id).is_some() {
             return;
         }
+        self.set_pack_busy(id, true, cx);
         let dropped = self.backend.drop_content_waiting(id);
         let id = id.to_string();
         cx.spawn(async move |this, cx| {
             let dropped = dropped.await;
-            let _ = this.update(cx, |model, cx| match dropped {
-                Ok(()) => {
-                    model.packs.update_wanted = Some((id, to));
-                    cx.notify();
+            let _ = this.update(cx, |model, cx| {
+                model.set_pack_busy(&id, false, cx);
+                match dropped {
+                    Ok(()) => {
+                        model.packs.update_wanted = Some((id, to));
+                        cx.notify();
+                    }
+                    Err(error) => model.pack_failed(&id, change.failed(), &error, cx),
                 }
-                Err(error) => model.pack_failed(&id, change.failed(), &error, cx),
             });
         })
         .detach();
