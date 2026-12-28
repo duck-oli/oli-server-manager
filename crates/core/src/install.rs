@@ -80,6 +80,8 @@ pub enum Step {
     /// An installer or BuildTools runs. The other servers skip it.
     Setup,
     Settings,
+    /// The files of the server that is copied are read.
+    Copy,
     Finish,
 }
 
@@ -113,6 +115,10 @@ pub enum InstallWarning {
     NoBackupPlan,
     /// An added server whose build may be from before the hole in Log4j was closed.
     OldLog4j,
+    /// A copy went without this many links, which were not followed.
+    LinksLeftOut(u32),
+    /// A copy went without this many files that the running server kept to itself.
+    FilesLeftOut(u32),
 }
 
 /// What installing takes: a `CoreCtx` without the jobs, which can therefore be

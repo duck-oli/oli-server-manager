@@ -6,8 +6,8 @@ use gpui_kit::{
     RenderOnce, Rgba, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
     TestSupportExt as _, Toggled, Window,
     base::{
-        Button, Selectable, Slider, SliderIndicator, SliderThumb, SliderTrack, Switch,
-        TestTextExt as _, Transition, transition,
+        Button, Checkbox, CheckboxState, Selectable, Slider, SliderIndicator, SliderThumb,
+        SliderTrack, Switch, TestTextExt as _, Transition, transition,
     },
     component::{
         scroll::{Scrollbar, ScrollbarAxis, ScrollbarHandle},
@@ -1776,6 +1776,94 @@ impl RenderOnce for Toggle {
             .children(focus_mark(&focus, size::SWITCH_HEIGHT / 2., window))
             .when_some(self.on_change, |this, handler| {
                 this.on_change(move |next, _, window, cx| handler(next, window, cx))
+            })
+    }
+}
+
+#[derive(IntoElement)]
+pub struct Check {
+    id: ElementId,
+    name: SharedString,
+    note: Option<SharedString>,
+    on: bool,
+    on_change: Option<SwitchHandler>,
+}
+
+/// A box that is ticked or not, with its name beside it. All of it is pressed,
+/// the name too. For a choice of each line; a setting that is on or off has a
+/// [`switch`].
+pub fn checkbox(id: impl Into<ElementId>, name: impl Into<SharedString>, on: bool) -> Check {
+    Check {
+        id: id.into(),
+        name: name.into(),
+        note: None,
+        on,
+        on_change: None,
+    }
+}
+
+impl Check {
+    /// A line below the name, which is read after it.
+    pub fn note(mut self, note: impl Into<SharedString>) -> Self {
+        self.note = Some(note.into());
+        self
+    }
+
+    pub fn on_change(mut self, handler: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self {
+        self.on_change = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for Check {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focus = keyed_focus(&self.id, window, cx);
+        let on = self.on;
+        let square = div()
+            .size(size::CHECKBOX)
+            .mt(size::CHECK_TOP)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(radius::BADGE)
+            .bg(if on { color::ACCENT } else { color::RAISED })
+            .when(!on, |this| {
+                this.group_hover(HOVER, |style| style.bg(color::OVER))
+            })
+            .when(on, |this| {
+                this.child(icon(IconName::Check, size::CHECK_ICON, color::ON_ACCENT))
+            });
+        let words = div()
+            .flex_1()
+            .min_w_0()
+            .child(div().text(text::LABEL).child(self.name.clone()))
+            .children(
+                self.note
+                    .clone()
+                    .map(|note| div().text(text::CAPTION).text_color(color::DIM).child(note)),
+            );
+        Checkbox::new(self.id)
+            .checked(on)
+            .accessibility_label(self.name)
+            .track_focus(&focus)
+            .group(HOVER)
+            .relative()
+            .flex()
+            .items_start()
+            .w_full()
+            .gap(size::CHECK_GAP)
+            .py(size::CHECK_PAD)
+            .rounded(radius::CONTROL)
+            .cursor_pointer()
+            .when_some(self.note, |this, note| this.aria_description(note))
+            .child(square)
+            .child(words)
+            .children(focus_mark(&focus, radius::CONTROL, window))
+            .when_some(self.on_change, |this, handler| {
+                this.on_change(move |state, _, window, cx| {
+                    handler(state == CheckboxState::Checked, window, cx)
+                })
             })
     }
 }

@@ -36,6 +36,7 @@ use mcsm_core::{
     },
     catalog::{Cached, Catalog},
     config::{self, Change, ConfigFile, Document},
+    copy::{CopyRequest, CopySizes, copy_sizes},
     core_change::{CanChange, CoreWish, Seen as CoreSeen, Undo as CoreUndo},
     cores::Cores,
     files::{CopiedIn, FileEntry, Imported, OnConflict, RelPath, ServerFiles, TextFile, Undo},
@@ -359,6 +360,12 @@ pub trait Backend: 'static {
     fn retry_job(&self, id: u64) -> Option<u64>;
     fn clear_finished_jobs(&self);
 
+    /// Copies a server into a new one, shown and stopped as an install is, and
+    /// gives the job's id.
+    fn copy_server(&self, request: CopyRequest) -> u64;
+    /// How much of the server `id` there is to copy.
+    fn copy_sizes(&self, id: &str) -> Fut<Result<CopySizes>>;
+
     fn config_files(&self, id: &str) -> Fut<Vec<ConfigFile>>;
     /// Whether there are more of them behind links, which are not followed.
     fn config_links(&self, id: &str) -> Fut<bool>;
@@ -452,6 +459,8 @@ pub trait Backend: 'static {
     fn core_changes_recovered(&self) -> Fut<Vec<(String, Result<Vec<String>>)>>;
     /// The servers that run and may not be saving their world.
     fn maybe_not_saving(&self) -> Fut<Vec<String>>;
+    /// Whether a restore has left the folder of a server half done, as it is now.
+    fn restore_unfinished(&self, id: &str) -> Fut<bool>;
     fn backups(&self, id: &str) -> Fut<Result<backup::Overview>>;
     /// What is done with the backups. One that has ended is listed until the next
     /// one of its server begins.
@@ -1238,6 +1247,17 @@ impl Backend for CoreBackend {
         self.ctx.jobs.clear_finished();
     }
 
+    fn copy_server(&self, request: CopyRequest) -> u64 {
+        let _runtime = self.runtime.enter();
+        let backups = self.joined.backups.clone();
+        self.ctx.jobs.start_copy(self.ctx.clone(), backups, request)
+    }
+
+    fn copy_sizes(&self, id: &str) -> Fut<Result<CopySizes>> {
+        let (ctx, id) = (self.ctx.clone(), id.to_string());
+        task(&self.runtime, async move { copy_sizes(&ctx, &id).await })
+    }
+
     fn config_files(&self, id: &str) -> Fut<Vec<ConfigFile>> {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
         blocking(&self.runtime, Vec::new, move || {
@@ -1597,6 +1617,16 @@ impl Backend for CoreBackend {
     fn maybe_not_saving(&self) -> Fut<Vec<String>> {
         let backups = self.joined.backups.clone();
         blocking(&self.runtime, Vec::new, move || backups.maybe_not_saving())
+    }
+
+    fn restore_unfinished(&self, id: &str) -> Fut<bool> {
+        let (backups, id) = (self.joined.backups.clone(), id.to_string());
+        // What cannot be looked at may be half done.
+        blocking(
+            &self.runtime,
+            || true,
+            move || backups.restore_unfinished(&id),
+        )
     }
 
     fn backups(&self, id: &str) -> Fut<Result<backup::Overview>> {
@@ -4908,5 +4938,39 @@ mod tests {
             gpui_kit::block_on(backend.change_schedules("a", ScheduleChange::Save(turned_on)))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_server_is_weighed_and_a_copy_without_the_yes_makes_none() {
+        let (temp, _runtime, backend) = core();
+        let dir = temp.path().join("a");
+        add(&backend, &dir, "a");
+        std::fs::create_dir_all(dir.join("world")).unwrap();
+        std::fs::write(dir.join("world/level.dat"), "0123456789").unwrap();
+        std::fs::write(dir.join("notes.txt"), "12345").unwrap();
+
+        let sizes = gpui_kit::block_on(backend.copy_sizes("a")).unwrap();
+        assert_eq!(sizes.world, 10);
+        assert!(sizes.all >= 15, "{}", sizes.all);
+
+        let job = backend.copy_server(CopyRequest {
+            from: "a".into(),
+            name: "a (2)".into(),
+            pick: Default::default(),
+            eula_accepted: false,
+        });
+        let mut jobs = backend.jobs();
+        let ended = |jobs: &Vec<JobView>| {
+            jobs.iter()
+                .any(|view| view.id == job && !matches!(view.state, JobState::Active))
+        };
+        let now = gpui_kit::block_on(jobs.wait_for(ended)).unwrap().clone();
+        let state = now.into_iter().find(|view| view.id == job).unwrap().state;
+        assert!(
+            matches!(&state, JobState::Failed(error)
+                if matches!(**error, Error::EulaNotAccepted)),
+            "{state:?}"
+        );
+        assert_eq!(backend.ctx.store.servers().len(), 1);
     }
 }

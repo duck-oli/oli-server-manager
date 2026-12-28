@@ -329,8 +329,13 @@ impl Backups {
     /// `undo` is what [`Self::undo_of_core`] told and the user agreed to. If
     /// that is not what can be taken back when its turn comes, as after
     /// another change, nothing is done and it is [`Error::Changing`]. The
-    /// backup has to be the very one that was made then.
+    /// backup has to be the very one that was made then. Nor is it waited
+    /// for a copy that is being made of the server: that is
+    /// [`Error::Changing`] too.
     pub async fn undo_core(self: &Arc<Self>, id: &str, undo: &Undo) -> Result<()> {
+        if self.is_copied(id) {
+            return Err(Error::Changing(id.to_string()));
+        }
         let (server, agreed) = (id.to_string(), undo.clone());
         self.run(id, Work::Restore, move |this, job| {
             undone(this, job, &server, &agreed)

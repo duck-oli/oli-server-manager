@@ -1038,7 +1038,7 @@ pub(super) fn from_millis(millis: u64) -> SystemTime {
 }
 
 /// The time that Windows writes as `ticks`, no more than fit an `i64`.
-pub(super) fn from_ticks(ticks: u64) -> SystemTime {
+pub(crate) fn from_ticks(ticks: u64) -> SystemTime {
     const SECOND: u64 = 10_000_000;
     let since = Duration::new(ticks / SECOND, (ticks % SECOND) as u32 * 100);
     UNIX_EPOCH - Duration::from_secs(EPOCH_SECONDS) + since
@@ -1061,7 +1061,7 @@ struct Reader<'a> {
 }
 
 /// Why a file could not be taken this time.
-pub(super) enum Untaken {
+pub(crate) enum Untaken {
     /// It could not be read, which may pass.
     Unread(io::Error),
     Failed(Error),
@@ -1246,7 +1246,7 @@ impl Reader<'_> {
 ///
 /// Returns what was still going away when it looked the last time, which is for
 /// the caller to fail for or to go without.
-pub(super) fn gather(
+pub(crate) fn gather(
     root: &Path,
     folders: &[String],
     mut found: impl FnMut(Walked) -> Result<(bool, Vec<String>)>,
@@ -1274,7 +1274,7 @@ pub(super) fn gather(
 /// Whether the file at `path`, which its folder has as `now`, is still the one that
 /// was `read`. The folder may have it as it was before, so if they differ the file
 /// itself is asked.
-pub(super) fn is_as_read(path: &Path, now: Seen, read: Seen) -> bool {
+pub(crate) fn is_as_read(path: &Path, now: Seen, read: Seen) -> bool {
     now == read
         || open(path)
             .and_then(|file| stamp_of(&file))
@@ -1283,7 +1283,7 @@ pub(super) fn is_as_read(path: &Path, now: Seen, read: Seen) -> bool {
 
 /// Has `once` take the file `path`, which is at `at`, until it does not change
 /// meanwhile, and tells `changed` of each time it did. `None` if it is gone.
-pub(super) fn take<T>(
+pub(crate) fn take<T>(
     path: &str,
     at: &Path,
     mut changed: impl FnMut(),
@@ -1314,7 +1314,7 @@ pub(super) fn take<T>(
 
 /// Opens a file of a server. Whoever writes to it, renames or deletes it is not
 /// kept from that.
-pub(super) fn open(path: &Path) -> io::Result<File> {
+pub(crate) fn open(path: &Path) -> io::Result<File> {
     let file = open_plain(path)?;
     let meta = file.metadata()?;
     if meta.file_type().is_symlink() {
@@ -1330,7 +1330,7 @@ pub(super) fn open(path: &Path) -> io::Result<File> {
 }
 
 /// Reads until `buffer` is full or the file ends.
-pub(super) fn fill(file: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn fill(file: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
     let mut length = 0;
     while length < buffer.len() {
         match file.read(&mut buffer[length..]) {
@@ -1344,25 +1344,25 @@ pub(super) fn fill(file: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
 }
 
 /// Tells how far it is, from all threads in turn, so that it never goes back.
-pub(super) struct Meter<'a> {
+pub(crate) struct Meter<'a> {
     on: &'a (dyn Fn(u64, u64) + Sync),
     /// What is done and what there is.
     bytes: Mutex<(u64, u64)>,
 }
 
 impl<'a> Meter<'a> {
-    pub(super) fn new(on: &'a (dyn Fn(u64, u64) + Sync)) -> Meter<'a> {
+    pub(crate) fn new(on: &'a (dyn Fn(u64, u64) + Sync)) -> Meter<'a> {
         Meter {
             on,
             bytes: Mutex::default(),
         }
     }
 
-    pub(super) fn expect(&self, more: u64) {
+    pub(crate) fn expect(&self, more: u64) {
         locked(&self.bytes).1 += more;
     }
 
-    pub(super) fn add(&self, more: u64) {
+    pub(crate) fn add(&self, more: u64) {
         let mut bytes = locked(&self.bytes);
         // What is read twice, or has grown, is not told.
         bytes.0 = (bytes.0 + more).min(bytes.1);

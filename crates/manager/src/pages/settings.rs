@@ -28,6 +28,7 @@ use crate::{
 
 mod bars;
 mod controls;
+mod copy;
 mod file;
 mod gone;
 mod java;
@@ -38,6 +39,8 @@ mod run;
 mod save;
 mod search;
 
+pub use copy::{CopyDemo, show_copy_demo};
+pub(crate) use copy::{not_copyable, open_copy};
 pub use remove::{AskFirst, broken_buttons};
 pub(crate) use remove::{forget, held, no_inline, once, removable, trash};
 pub(crate) use run::wrong_name;

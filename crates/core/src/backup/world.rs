@@ -134,7 +134,7 @@ pub(super) fn folder_at(root: &Path, at: &str) -> Result<Option<String>> {
 }
 
 /// Whether `path` is `folder` or in it.
-pub(super) fn is_below(path: &str, folder: &str) -> bool {
+pub(crate) fn is_below(path: &str, folder: &str) -> bool {
     path.strip_prefix(folder)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
@@ -161,22 +161,84 @@ fn is_link(kind: FileType) -> bool {
 
 /// The size of a file and when it was last written, as Windows counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Seen {
-    pub(super) size: u64,
-    pub(super) modified: u64,
+pub(crate) struct Seen {
+    pub(crate) size: u64,
+    pub(crate) modified: u64,
+}
+
+/// Whether the worlds of a server are whole in what is read of it, look after
+/// look, while it may be changing: for a whole backup and for a copy alike.
+pub(crate) struct WorldsWhole<'a> {
+    all: &'a [String],
+    /// The worlds that had files at first: one that never had any is taken as it is.
+    lived_in: Option<Vec<&'a String>>,
+    /// Whether one of those had none the last time it was looked through, or a
+    /// world was not there at all.
+    lost: bool,
+}
+
+impl<'a> WorldsWhole<'a> {
+    pub(crate) fn of(all: &'a [String]) -> WorldsWhole<'a> {
+        WorldsWhole {
+            all,
+            lived_in: None,
+            lost: false,
+        }
+    }
+
+    /// Takes note of what one look through the server folder found.
+    /// [`Error::WorldIsLink`] if a world is a link or is reached through one:
+    /// what is read would look like a whole world without being one.
+    pub(crate) fn look(&mut self, walked: &Walked) -> Result<()> {
+        let has_files = |world: &String| {
+            let mut files = walked.files.iter();
+            files.any(|(path, _)| is_below(path, world))
+        };
+        let all = self.all;
+        let lived_in = self
+            .lived_in
+            .get_or_insert_with(|| all.iter().filter(|at| has_files(at)).collect());
+        self.lost = !lived_in.iter().all(|world| has_files(world))
+            || !all.iter().all(|world| walked.dirs.contains(world));
+        let linked = |world: &&String| walked.links.iter().any(|link| is_below(world, link));
+        match all.iter().find(linked) {
+            Some(world) => Err(Error::WorldIsLink(world.clone())),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Error::NoWorld`] if a world was gone or empty at the last look: what
+    /// was read has nothing in place of the world there is.
+    pub(crate) fn check(&self) -> Result<()> {
+        match self.lost {
+            true => Err(Error::NoWorld),
+            false => Ok(()),
+        }
+    }
+}
+
+/// Whether a backup or a copy of a server may go without the file at `path`,
+/// which could not be taken for `why`: only one that a running server holds or
+/// keeps changing, and nothing of a world, nor what a world is in.
+pub(crate) fn may_be_left_out(running: bool, worlds: &[String], path: &str, why: &Error) -> bool {
+    let held_or_changing = matches!(why, Error::InUse { .. } | Error::WorldChanging(_));
+    let of_a_world = worlds
+        .iter()
+        .any(|world| is_below(path, world) || is_below(world, path));
+    running && held_or_changing && !of_a_world
 }
 
 /// What is in some folders of a server.
 #[derive(Default)]
-pub(super) struct Walked {
+pub(crate) struct Walked {
     /// The folders and those in them, each before those in it.
-    pub(super) dirs: Vec<String>,
+    pub(crate) dirs: Vec<String>,
     /// The junctions and symbolic links, which are not followed.
-    pub(super) links: Vec<String>,
+    pub(crate) links: Vec<String>,
     /// The files as the folders have them, which can be how they were before.
-    pub(super) files: Vec<(String, Seen)>,
+    pub(crate) files: Vec<(String, Seen)>,
     /// The folders that were there and could not be looked into any more.
-    pub(super) gone: Vec<String>,
+    pub(crate) gone: Vec<String>,
 }
 
 /// Looks through `folders` of the resolved server folder `root`, of which the empty
@@ -186,7 +248,7 @@ pub(super) struct Walked {
 /// server folder: anywhere else such a name is the user's, a file like any other.
 /// A name that Windows would not make again is [`Error::NameUnkept`]: the whole
 /// backup could not be put back for it. The name of a device is none such.
-pub(super) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
+pub(crate) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
     let mut walked = Walked::default();
     for folder in folders {
         let path = path_of(root, folder);

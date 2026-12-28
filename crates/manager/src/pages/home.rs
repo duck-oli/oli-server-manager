@@ -196,6 +196,9 @@ impl RowData {
                 Some(RunState::Starting { .. }) if model.waits_for_backup(&item.id) => {
                     ("백업이 끝나면 켭니다".to_string(), false)
                 }
+                Some(RunState::Starting { .. }) if model.waits_for_copy(&item.id) => {
+                    ("복사가 끝나면 켭니다".to_string(), false)
+                }
                 Some(RunState::Running { since }) => {
                     (format!("{word}, {}", lasting(*since)), false)
                 }

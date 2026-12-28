@@ -36,6 +36,6 @@ pub use backend::{
 };
 pub use lan::lan_address;
 pub use messages::{
-    Notice, explain, explain_broken, explain_problem, explain_start, explain_warning,
+    Notice, explain, explain_broken, explain_copy, explain_problem, explain_start, explain_warning,
 };
 pub use open::{OpenError, Place};

@@ -79,7 +79,7 @@ pub(crate) fn launch_args(launch: &LaunchSpec) -> Result<(Vec<String>, Vec<Strin
 }
 
 /// The argument files that options name.
-pub(super) fn arg_files(args: &[String]) -> impl Iterator<Item = &str> {
+pub(crate) fn arg_files(args: &[String]) -> impl Iterator<Item = &str> {
     args.iter().filter_map(|arg| arg.strip_prefix('@'))
 }
 

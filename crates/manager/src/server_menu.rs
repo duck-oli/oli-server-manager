@@ -203,6 +203,7 @@ enum Act {
     Restart,
     Address,
     Rename,
+    Copy,
     Explorer,
     LeaveFolder,
     NewFolder,
@@ -268,6 +269,7 @@ fn offers(model: &AppModel, id: &str) -> Option<[Vec<Offer>; 3]> {
     };
     let kept = vec![
         offer(Act::Rename, needs_reading.clone()),
+        offer(Act::Copy, settings::not_copyable(model, id)),
         offer(Act::Explorer, removing.clone()),
         offer(folder, needs_reading),
     ];
@@ -328,6 +330,7 @@ fn entry(act: Act, on_use: impl Fn(&mut Window, &mut App) + 'static) -> MenuEntr
         Act::Restart => ("menu-restart", "다시 시작", IconName::RotateCw),
         Act::Address => ("menu-address", "주소 복사", IconName::Globe),
         Act::Rename => ("menu-rename", "이름 바꾸기", IconName::Pencil),
+        Act::Copy => ("menu-copy", "서버 복사", IconName::Copy),
         Act::Explorer => ("menu-explorer", "탐색기로 열기", IconName::FolderOpen),
         Act::LeaveFolder => ("menu-leave-folder", "폴더에서 빼기", IconName::Folder),
         Act::NewFolder => ("menu-new-folder", "새 폴더에 넣기", IconName::FolderPlus),
@@ -366,6 +369,7 @@ fn use_entry(asked: &Asked, act: Act, window: &mut Window, cx: &mut App) {
                 name_beside(model, of, asked.at, window, cx);
             }
         },
+        Act::Copy => ask_copy(model, id, asked.ask_first.clone(), window, cx),
         Act::Explorer => model.update(cx, |model, cx| {
             model.open_place(id, Place::Folder(RelPath::root()), cx);
         }),
@@ -721,6 +725,27 @@ impl Render for NameField {
 }
 
 // Deleting
+
+/// Opens the window for copying the server, once what is not saved about it has
+/// been asked about: the copy is of what is saved.
+fn ask_copy(
+    model: &Entity<AppModel>,
+    id: &str,
+    ask_first: AskFirst,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let read = model.read(cx);
+    // Only the page about this server holds what would be lost.
+    let shown = read.page().of_a_server() && read.selected().is_some_and(|item| item.id == id);
+    let (model, id) = (model.clone(), id.to_string());
+    let then: Left = settings::once(move |window, cx| settings::open_copy(&model, &id, window, cx));
+    if shown {
+        ask_first(then, window, cx);
+    } else {
+        then(true, window, cx);
+    }
+}
 
 /// Asks about deleting the server: what is not saved about it first, then the
 /// one window with both ways.

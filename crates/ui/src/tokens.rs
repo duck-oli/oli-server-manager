@@ -247,6 +247,13 @@ pub mod size {
     pub const TAB_GAP: Pixels = px(4.);
     pub const TAB_BADGE_GAP: Pixels = px(7.);
 
+    pub const CHECKBOX: Pixels = px(18.);
+    pub const CHECK_ICON: Pixels = px(12.);
+    pub const CHECK_GAP: Pixels = px(8.);
+    pub const CHECK_PAD: Pixels = px(9.);
+    /// The box stands beside the first line of what is written.
+    pub const CHECK_TOP: Pixels = px(1.);
+
     pub const RADIO: Pixels = px(16.);
     pub const RADIO_DOT: Pixels = px(6.);
     pub const RADIO_TOP: Pixels = px(3.);
@@ -408,6 +415,10 @@ pub mod size {
     pub const DIALOG_WIDE: Pixels = px(500.);
     pub const DIALOG_PAD: Pixels = px(24.);
     pub const DIALOG_GAP: Pixels = px(12.);
+    /// The names at the left of a form in a dialog, and the two columns of
+    /// what can be ticked in one.
+    pub const DIALOG_LABEL: Pixels = px(84.);
+    pub const DIALOG_COLUMNS: Pixels = px(18.);
     /// Where the list of downloads stands, from the window's edges.
     pub const DOWNLOADS_LEFT: Pixels = px(74.);
     pub const DOWNLOADS_BOTTOM: Pixels = px(18.);

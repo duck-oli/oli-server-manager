@@ -52,6 +52,8 @@ const HOME_LIMIT: Duration = Duration::from_secs(2);
 /// How long it is waited for what something holds while a backup is put back.
 /// Virus scanners do that for a while with what has just appeared.
 const HELD_LIMIT: Duration = Duration::from_secs(5);
+/// How long a copy of a server waits for what is done with its backups.
+const TURN_LIMIT: Duration = Duration::from_secs(5);
 const CHUNK: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +137,8 @@ pub struct Options {
     pub settle_auto: Arc<SettleAuto>,
     /// How long a backup that is put back waits for what something else holds.
     pub held_limit: Duration,
+    /// How long a copy of a server waits for its turn.
+    pub turn_limit: Duration,
     /// Called at each step, which goes on when this returns.
     pub on_step: Arc<dyn Fn(Step) + Send + Sync>,
 }
@@ -167,6 +171,7 @@ impl Default for Options {
             free_disk: Arc::new(metrics::drive_free),
             settle_auto: Arc::new(File::sync_all),
             held_limit: HELD_LIMIT,
+            turn_limit: TURN_LIMIT,
             on_step: Arc::new(|_| {}),
         }
     }
@@ -197,6 +202,8 @@ pub struct Backups {
     marks: Marks,
     board: Arc<Board>,
     own_stops: Arc<OwnStops>,
+    /// The servers that are read for a copy of them, which is no job of the board.
+    read: Arc<watch::Sender<HashSet<String>>>,
     changed: watch::Sender<u64>,
     /// When this was made. Who was on a server before is not known.
     since: SystemTime,
@@ -223,6 +230,7 @@ impl Backups {
             tidying: Mutex::default(),
             board: Arc::default(),
             own_stops: Arc::default(),
+            read: Arc::default(),
             changed: watch::Sender::new(0),
             since: SystemTime::now(),
         })
@@ -245,16 +253,42 @@ impl Backups {
         }
     }
 
-    /// Whether a job of this server goes on or waits for its turn.
+    /// Whether a job of this server goes on or waits for its turn, or the server
+    /// is read for a copy of it, which [`Self::jobs`] does not show.
     pub fn busy(&self, id: &str) -> bool {
-        is_busy(&self.board.views.borrow(), id)
+        is_busy(&self.board.views.borrow(), id) || self.read.borrow().contains(id)
     }
 
-    /// Returns once no job of this server goes on. If it is off it can be started then.
+    /// Whether the server is read for a copy of it just now.
+    pub(crate) fn is_copied(&self, id: &str) -> bool {
+        self.read.borrow().contains(id)
+    }
+
+    /// Whether a job gives the server another core, or is about to: also while
+    /// the core is still made ready, when nothing of the server is held yet.
+    fn changes_core(&self, id: &str) -> bool {
+        let jobs = self.board.views.borrow();
+        let is_active = |job: &&BackupJob| matches!(job.state, JobState::Active);
+        let mut jobs = jobs.iter().filter(is_active);
+        jobs.any(|job| job.server_id == id && job.work == Work::Core)
+    }
+
+    /// Whether a restore has left the folder of this server between how it was
+    /// and a backup, as it is now. This reads the disk.
+    pub fn restore_unfinished(&self, id: &str) -> bool {
+        let dir = self.ctx.store.dir(id);
+        dir.is_some_and(|dir| crate::exchange::is_unfinished(&self.ctx.paths.state, id, &dir))
+    }
+
+    /// Returns once no job of this server goes on and it is not read for a copy.
+    /// If it is off it can be started then.
     pub async fn until_free(&self, id: &str) {
-        let mut jobs = self.jobs();
-        // The board is ours, so it does not go away.
-        let _ = jobs.wait_for(|jobs| !is_busy(jobs, id)).await;
+        let (mut jobs, mut read) = (self.jobs(), self.read.subscribe());
+        while self.busy(id) {
+            // Both are ours, so they do not go away.
+            let _ = jobs.wait_for(|jobs| !is_busy(jobs, id)).await;
+            let _ = read.wait_for(|read| !read.contains(id)).await;
+        }
     }
 
     /// Makes an automatic backup, of a running server as of one that is off, and
@@ -628,6 +662,62 @@ impl Backups {
     /// Changes whenever what `overview` or `maybe_not_saving` gives may be different.
     pub fn changed(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
+    }
+
+    /// Has `take` read the files of a server for a copy of it, while they do not
+    /// change, as a whole backup reads them: a server that is off is kept so, and
+    /// one that runs is told not to save, and to save again however this ends.
+    /// `take` is told whether the server runs. It begins anew if the server ended
+    /// meanwhile, and what it has made by then is its own to take away.
+    ///
+    /// Until this ends the server has its turn, so that no backup is put back into
+    /// it, and is [`Self::busy`], so that whoever starts it waits as for a backup:
+    /// a run that ends meanwhile is not started again until all is read. One that
+    /// has something done with its backups is waited for a little while, as much
+    /// of that is over at once, and then is [`Error::Changing`]. One that is
+    /// getting another core is that at once. Once begun it runs to its end,
+    /// whatever becomes of the call.
+    pub(crate) async fn read_for_copy<T: Send + 'static>(
+        self: &Arc<Self>,
+        id: &str,
+        cancel: &CancellationToken,
+        take: impl Fn(&Server, &Worlds, bool, &Progress) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        // Not waited for, as it takes long: the copy would be of a server
+        // between two cores, or of the one that is not wanted any more.
+        if self.changes_core(id) {
+            return Err(Error::Changing(id.to_string()));
+        }
+        let turns = async {
+            let turn = self.desk(id).turn.clone().lock_owned();
+            let turn = tokio::time::timeout(self.options.turn_limit, turn).await;
+            let turn = turn.map_err(|_| Error::Changing(id.to_string()))?;
+            // From before it waits for the others: who starts it now would have it
+            // taken from under the copy.
+            let read = Reading::begin(&self.read, id);
+            // Let go in this order: whoever has the turn next may say the same of
+            // the server, and is not to have that taken away.
+            Ok((read, turn, self.copying.clone().lock_owned().await))
+        };
+        let turns = cancel.run_until_cancelled(turns).await;
+        let turns = turns.unwrap_or(Err(Error::Cancelled))?;
+        let job = Job::unlisted(cancel.clone());
+        let (this, id) = (self.clone(), id.to_string());
+        blocking(move || {
+            let _turns = turns;
+            let copying = Copying {
+                reads_back: false,
+                take: &|server, worlds, running, _, p| take(server, worlds, running, p),
+                discard: &|_| Ok(()),
+            };
+            this.copy(&job, &id, &copying)
+        })
+        .await
+    }
+
+    /// What the drive of `dir` has left, `None` if that cannot be told.
+    pub(crate) fn free_at(&self, dir: &Path) -> Option<u64> {
+        (self.options.free_disk)(dir)
     }
 
     /// Makes an automatic backup now. The caller has the turn of the server and that
@@ -1399,6 +1489,32 @@ impl Backups {
     }
 }
 
+/// A server that is read for a copy of it, until this is dropped.
+struct Reading {
+    read: Arc<watch::Sender<HashSet<String>>>,
+    id: String,
+}
+
+impl Reading {
+    fn begin(read: &Arc<watch::Sender<HashSet<String>>>, id: &str) -> Reading {
+        read.send_modify(|read| {
+            read.insert(id.to_string());
+        });
+        Reading {
+            read: read.clone(),
+            id: id.to_string(),
+        }
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.read.send_modify(|read| {
+            read.remove(&self.id);
+        });
+    }
+}
+
 /// How a server is when it can be copied.
 enum Found<'a> {
     Off(Changing<'a>),
@@ -1920,6 +2036,20 @@ impl Job {
         }
     }
 
+    /// A job that the list of the backups does not show, since something else
+    /// does, and that `cancel` stops.
+    fn unlisted(cancel: CancellationToken) -> Job {
+        Job {
+            // One of its own, which nobody watches.
+            board: Arc::default(),
+            id: 0,
+            cancel,
+            shown: Mutex::default(),
+            own_stop: Mutex::default(),
+            has_ended: false,
+        }
+    }
+
     /// Fails once the user has stopped it.
     pub(crate) fn check(&self) -> Result<()> {
         match self.cancel.is_cancelled() {
@@ -2072,5 +2202,96 @@ fn again(error: &Error) -> Error {
             path: PathBuf::new(),
             source: io::Error::other(other.to_string()),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+    use crate::catalog::Catalog;
+    use crate::http::Http;
+    use crate::java::JavaStore;
+    use crate::jobs::Jobs;
+    use crate::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
+    use crate::paths::Paths;
+    use crate::plans::PlanStore;
+    use crate::store::Store;
+
+    fn one_server(root: &Path) -> Arc<Backups> {
+        let paths = Paths::with_roots(&root.join("home"), &root.join("local"));
+        let http = Arc::new(Http::new(&paths).unwrap());
+        let ctx = CoreCtx {
+            paths: paths.clone(),
+            store: Arc::new(Store::open(&paths).unwrap()),
+            java: Arc::new(JavaStore::new(&paths)),
+            catalog: Catalog::open(&paths, http.clone()),
+            jobs: Arc::new(Jobs::new()),
+            layout: Arc::new(crate::layout::LayoutStore::open(&paths)),
+            plans: Arc::new(PlanStore::open(&paths)),
+            cores: crate::cores::Cores::open(&paths),
+            http,
+        };
+        let config = ServerConfig {
+            schema: 1,
+            id: "a".into(),
+            name: "a".into(),
+            kind: ServerKind::Paper,
+            loader: None,
+            game: "26.4.1".into(),
+            build: "7".into(),
+            java: JavaChoice::Auto,
+            java_major: 25,
+            memory_mb: 1024,
+            jvm_args: String::new(),
+            launch: LaunchSpec::Jar {
+                file: "server.jar".into(),
+            },
+            color: 0,
+            settings_ready: false,
+        };
+        ctx.store.add(&paths.servers.join("a"), &config).unwrap();
+        let supervisor = Supervisor::new(ctx.clone());
+        Backups::new(ctx, supervisor)
+    }
+
+    /// Whoever has the turn next may be another copy of the same server, which
+    /// puts its own word in: that of the one before is not to take it away.
+    #[test]
+    fn what_says_a_server_is_read_goes_before_its_turn_is_let_go() {
+        const PATIENCE: Duration = Duration::from_secs(30);
+        let dir = tempfile::tempdir().unwrap();
+        let backups = one_server(dir.path());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (reached, is_reached) = mpsc::channel();
+        let (go, may_go) = mpsc::channel();
+        let may_go = Mutex::new(may_go);
+        let reading = {
+            let backups = backups.clone();
+            runtime.spawn(async move {
+                let cancel = CancellationToken::new();
+                backups
+                    .read_for_copy("a", &cancel, move |_, _, _, _| {
+                        reached.send(()).unwrap();
+                        locked(&may_go).recv_timeout(PATIENCE).unwrap();
+                        Ok(())
+                    })
+                    .await
+            })
+        };
+        is_reached.recv_timeout(PATIENCE).unwrap();
+        let turn = backups.desk("a").turn.clone();
+        {
+            // While this looks, nothing can be taken out of what says so.
+            let read = backups.read.borrow();
+            go.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(read.contains("a"));
+            let free = turn.try_lock().is_ok();
+            assert!(!free, "the turn is free while the server counts as read");
+        }
+        runtime.block_on(reading).unwrap().unwrap();
+        assert!(!backups.busy("a"));
     }
 }

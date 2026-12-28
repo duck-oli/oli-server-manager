@@ -106,7 +106,7 @@ impl Workshop {
     /// of the programs that will run there.
     pub(super) fn open(site: &Site, record: &Path, stragglers: &Stragglers) -> Result<Workshop> {
         let above = site.make()?;
-        let noted = Noted::new(record, site.new_folder()?)?;
+        let noted = Noted::new(record, site.new_folder()?, false)?;
         let mut shop = Workshop {
             noted,
             above,

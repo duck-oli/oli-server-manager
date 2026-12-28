@@ -588,6 +588,7 @@ fn a_folder_that_is_in_the_way_is_named() {
 #[test]
 fn every_error_has_what_and_fix() {
     let mut notices: Vec<_> = every_error().iter().map(explain).collect();
+    notices.extend(every_error().iter().map(mcsm_manager::explain_copy));
     notices.extend(every_problem().iter().map(explain_problem));
     notices.extend(
         [
@@ -596,6 +597,8 @@ fn every_error_has_what_and_fix() {
             InstallWarning::NotVerified,
             InstallWarning::NoBackupPlan,
             InstallWarning::OldLog4j,
+            InstallWarning::LinksLeftOut(2),
+            InstallWarning::FilesLeftOut(3),
         ]
         .iter()
         .map(explain_warning),

@@ -28,7 +28,7 @@ use super::auto::{
 };
 use super::pieces::{self, UNFINISHED, make_folder, unwritten};
 use super::place::{BadPlace, Home};
-use super::world::{self, Seen, Worlds, is_below};
+use super::world::{self, Seen, Worlds, WorldsWhole, is_below, may_be_left_out};
 use super::{BackupInfo, Cause, Contents, Entry, EntryKind, Listing, Progress};
 use crate::config::world_path;
 use crate::files::handles::{self, failed, hold, is_link, open_to_delete, stamp_of};
@@ -472,28 +472,13 @@ fn pack_server(
     let mut packing = Packing::new(&part, p.cancel);
     let mut buffer = vec![0; CHUNK];
     let (mut dirs, mut links) = (BTreeSet::new(), BTreeSet::new());
-    // The worlds that had files at first: one that never had any is taken as it is.
-    let mut lived_in: Option<Vec<&String>> = None;
-    // Whether one of those had none the last time it was looked through, or a world
-    // was not there at all.
-    let mut world_lost = false;
+    let all = &worlds.folders;
+    let mut whole = WorldsWhole::of(all);
     let still_gone = gather(root, &[String::new()], |mut walked| {
-        let has_files = |world: &String| {
-            let mut files = walked.files.iter();
-            files.any(|(path, _)| is_below(path, world))
-        };
-        let all = &worlds.folders;
-        let lived_in =
-            lived_in.get_or_insert_with(|| all.iter().filter(|at| has_files(at)).collect());
-        world_lost = !lived_in.iter().all(|world| has_files(world))
-            || !all.iter().all(|world| walked.dirs.contains(world));
+        // It would look like a whole backup without being one.
+        whole.look(&walked)?;
         dirs = walked.dirs.into_iter().collect();
         links = walked.links.into_iter().collect();
-        // It would look like a whole backup without being one.
-        let linked = |world: &&String| links.iter().any(|link| is_below(world, link));
-        if let Some(world) = all.iter().find(linked) {
-            return Err(Error::WorldIsLink(world.clone()));
-        }
         packing.follow(root, all, &walked.files)?;
         walked
             .files
@@ -532,9 +517,7 @@ fn pack_server(
     // What is in the zip as a folder needs no naming.
     left.names.retain(|name| !dirs.contains(name));
     // Putting it back would leave nothing in place of the world there is.
-    if world_lost {
-        return Err(Error::NoWorld);
-    }
+    whole.check()?;
     for path in &dirs {
         packing.check()?;
         packing.dir(path)?;
@@ -586,13 +569,9 @@ impl<'a> LeftOut<'a> {
     /// Leaves out `path`, which could not be taken for `why`. Fails with that
     /// where nothing may be left out.
     fn leave(&mut self, path: &str, why: Error) -> Result<()> {
-        let held_or_changing = matches!(why, Error::InUse { .. } | Error::WorldChanging(_));
         // Of a world nothing is missed, nor of what one is in.
-        let of_a_world = self
-            .worlds
-            .iter()
-            .any(|world| is_below(path, world) || is_below(world, path));
-        if !self.running || !held_or_changing || of_a_world || self.names.len() == MAX_LEFT_OUT {
+        let may = may_be_left_out(self.running, self.worlds, path, &why);
+        if !may || self.names.len() == MAX_LEFT_OUT {
             return Err(why);
         }
         self.names.insert(path.to_string());
@@ -1108,7 +1087,7 @@ fn unzipped(path: &Path, error: ZipError) -> Error {
 }
 
 /// Does the work on a thread of its own, which lets the game go first.
-pub(super) fn in_background<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+pub(crate) fn in_background<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     std::thread::scope(|scope| {
         let thread = scope.spawn(|| {
             give_way();

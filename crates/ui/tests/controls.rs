@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 use mcsm_ui::{
     Badge, BtnStyle, Chip, CurveMark, Dot, IconName, InputState, RingArc, RingState, Scale,
-    Surface, TabItem, WARN_AT, WindowButtons, WindowState, bar, breadcrumb, button, card,
+    Surface, TabItem, WARN_AT, WindowButtons, WindowState, bar, breadcrumb, button, card, checkbox,
     choice_chips, controls, dialog, icon_button, link, moving_bar, nav_item, nav_menu,
     number_input, popover, progress_bar, progress_ring, radio_rows, ring_arc, segmented, select,
     server_tile, slider, split_bar, status_dot, switch, tabs, text_input, title_bar, title_bar_in,
@@ -658,6 +658,44 @@ fn switch_and_slider_answer_the_keyboard(cx: &mut TestAppContext) {
     cx.update(|cx| assert_eq!(state.read(cx).value().end(), 3.));
 }
 
+/// A box and what is written beside it are one control.
+#[gpui_kit::test]
+fn checkbox_is_pressed_as_a_whole_by_mouse_and_keyboard(cx: &mut TestAppContext) {
+    let on = Rc::new(Cell::new(false));
+    let window = open(cx, {
+        let on = on.clone();
+        move |_, _| {
+            let target = on.clone();
+            div().w(px(200.)).child(
+                checkbox("world", "월드", on.get())
+                    .note("2.4 GB")
+                    .on_change(move |next, _, _| target.set(next)),
+            )
+        }
+    });
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, cx| window.press("space", cx));
+    assert!(on.get());
+    let end = step(cx, window, |window, _| {
+        let found = window.find_by_label("월드");
+        assert_eq!(found.checked(), Some(true));
+        assert_eq!(found.description(), Some("2.4 GB"));
+        // All of the line is the control, and only the box is painted blue.
+        assert_eq!(found.bounds().size.width, px(200.));
+        let scale = window.scale_factor();
+        let blue = gpui_kit::Background::from(color::ACCENT);
+        assert!(window.painted_quads().iter().any(|quad| {
+            quad.background == blue
+                && px(quad.bounds.size.width.0 / scale) == sizes::CHECKBOX
+                && px(quad.bounds.size.height.0 / scale) == sizes::CHECKBOX
+        }));
+        found.bounds().top_right() + gpui_kit::point(px(-4.), px(20.))
+    });
+    // A press on the end of the line, where nothing is drawn.
+    VisualTestContext::from_window(window, cx).simulate_click(end, Modifiers::default());
+    assert!(!on.get());
+}
+
 #[gpui_kit::test]
 fn invalid_input_says_why(cx: &mut TestAppContext) {
     cx.update(mcsm_ui::init);
@@ -940,6 +978,11 @@ fn tokens_hold_the_dimensions_of_design_md() {
         format!("바깥 양쪽 {}초", (mcsm_ui::BLEND_STEPS * 10.) as u32),
         format!("서버 줄({})", one(sizes::RAIL)),
         format!("높이: 메뉴 {}", one(sizes::NAV_ITEM)),
+        format!(
+            "| 체크박스 | {}, 모서리 {}",
+            pair((sizes::CHECKBOX, sizes::CHECKBOX)),
+            one(radius::BADGE)
+        ),
         format!("런처의 접속 버튼 {}", one(sizes::LAUNCHER_BUTTON)),
     ] {
         assert!(design.contains(&text), "DESIGN.md does not say {text:?}");

@@ -14,7 +14,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -23,10 +23,11 @@ use flate2::write::GzEncoder;
 use mcsm_core::backup::moment::{self, Moment};
 use mcsm_core::backup::service::{Options, Step};
 use mcsm_core::backup::{BackupInfo, Backups, Cause, EntryKind, Stage, Tab, TakenBack, Work};
+use mcsm_core::copy::{CopyPick, CopyRequest};
 use mcsm_core::core_change::{CanChange, Concern, CoreWish, Why};
 use mcsm_core::cores::{CoreFile, CoreKey, CoreList};
 use mcsm_core::http::{Artifact, Fetch, Hash};
-use mcsm_core::jobs::{JobState, Jobs};
+use mcsm_core::jobs::{JobState, JobView, Jobs};
 use mcsm_core::model::{LaunchSpec, ServerConfig, ServerKind};
 use mcsm_core::provider::{Build, Channel, GameVersion, InstallPlan, Method, Provider};
 use mcsm_core::run::{RunState, StartError};
@@ -1464,6 +1465,123 @@ async fn only_the_run_that_a_change_stopped_counts_as_stopped_for_it() {
     assert!(backups.own_stop_over("a", run).await);
     // Not any other run.
     assert!(!backups.is_own_stop("a", run + 1));
+}
+
+/// Has the first job that comes to `step` wait there until what this gives is
+/// sent to or dropped, and tells when it is there.
+fn held_at(world: &World, step: Step) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (tell, reached) = mpsc::channel();
+    let (open, opened) = mpsc::channel::<()>();
+    let mut once = Some((tell, opened));
+    world.on_step(move |at| {
+        if at == step
+            && let Some((tell, opened)) = once.take()
+        {
+            tell.send(()).unwrap();
+            let _ = opened.recv();
+        }
+    });
+    (reached, open)
+}
+
+async fn until_reached(reached: &mpsc::Receiver<()>) {
+    let start = Instant::now();
+    while reached.try_recv().is_err() {
+        assert!(start.elapsed() < PATIENCE, "it does not come there");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn begin_copy(world: &World, from: &str) -> u64 {
+    let request = CopyRequest {
+        from: from.to_string(),
+        name: "a copy".to_string(),
+        pick: CopyPick::default(),
+        eula_accepted: true,
+    };
+    let ctx = world.place.ctx.clone();
+    ctx.jobs
+        .start_copy(ctx.clone(), world.backups().clone(), request)
+}
+
+/// How a copy ended.
+async fn copied(world: &World, job: u64) -> JobState {
+    let mut jobs = world.place.ctx.jobs.watch();
+    let of = |jobs: &[JobView]| jobs.iter().find(|one| one.id == job).cloned().unwrap();
+    let over = jobs.wait_for(|jobs| !matches!(of(jobs).state, JobState::Active));
+    let jobs = tokio::time::timeout(PATIENCE, over).await;
+    of(&jobs.expect("the copy does not end").unwrap()).state
+}
+
+#[tokio::test]
+async fn a_server_that_is_copied_gets_no_other_core_and_not_its_old_one() {
+    let world = World::new();
+    let dir = world.add("a");
+    world.change("a", ServerKind::Purpur).await.unwrap();
+    let undo = world.backups().undo_of_core("a").unwrap();
+    world.keep(ServerKind::Vanilla, &NEW);
+    let before = all_in(&dir);
+
+    let (reached, open) = held_at(&world, Step::Copying);
+    let job = begin_copy(&world, "a");
+    until_reached(&reached).await;
+
+    // Neither is waited for, nor done once the copy is over.
+    let vanilla = wish(ServerKind::Vanilla);
+    let asked = world.backups().can_change_core("a", &vanilla).await;
+    let is_refused = matches!(&asked, CanChange::No(Error::Changing(id)) if id == "a");
+    assert!(is_refused, "{asked:?}");
+    let refused = world.change("a", ServerKind::Vanilla).await;
+    assert!(matches!(&refused, Err(Error::Changing(_))), "{refused:?}");
+    let refused = world.backups().undo_core("a", &undo).await;
+    assert!(matches!(&refused, Err(Error::Changing(_))), "{refused:?}");
+    assert_eq!(differing(&all_in(&dir), &before), Vec::<String>::new());
+
+    drop(open);
+    let ended = copied(&world, job).await;
+    assert!(matches!(ended, JobState::Done), "{ended:?}");
+    assert_eq!(world.config("a").kind, ServerKind::Purpur);
+    // What could be taken back still can be.
+    assert_eq!(world.backups().undo_of_core("a"), Some(undo.clone()));
+    world.backups().undo_core("a", &undo).await.unwrap();
+    assert_eq!(world.config("a").kind, ServerKind::Paper);
+}
+
+#[tokio::test]
+async fn a_server_whose_core_is_changed_is_not_copied() {
+    let world = World::new();
+    world.add("a");
+    let listed = || world.place.ctx.store.servers().len();
+    let refused_at_once = |job: JobState| match job {
+        JobState::Failed(error) => assert!(matches!(&*error, Error::Changing(_)), "{error:?}"),
+        state => panic!("it ended as {state:?}"),
+    };
+
+    // While the core is fetched, when nothing of the server is held yet.
+    *world.offer.0.lock().unwrap() = Mode::Hangs;
+    let changes = world.backups().clone();
+    let changing = tokio::spawn(async move { change_of(changes, "a", ServerKind::Purpur).await });
+    let job = world.until_stage(Stage::Fetching).await;
+    refused_at_once(copied(&world, begin_copy(&world, "a")).await);
+    world.backups().cancel(job);
+    let cancelled = changing.await.unwrap();
+    assert!(matches!(cancelled, Err(Error::Cancelled)), "{cancelled:?}");
+    *world.offer.0.lock().unwrap() = Mode::Answers;
+
+    // And while it is backed up for the change.
+    let (reached, open) = held_at(&world, Step::Copying);
+    let changes = world.backups().clone();
+    let changing = tokio::spawn(async move { change_of(changes, "a", ServerKind::Purpur).await });
+    until_reached(&reached).await;
+    refused_at_once(copied(&world, begin_copy(&world, "a")).await);
+    assert_eq!(listed(), 1);
+    drop(open);
+    changing.await.unwrap().unwrap();
+
+    // Once it has its core it is copied as it is then.
+    let ended = copied(&world, begin_copy(&world, "a")).await;
+    assert!(matches!(ended, JobState::Done), "{ended:?}");
+    assert_eq!(listed(), 2);
 }
 
 #[tokio::test]

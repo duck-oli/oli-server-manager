@@ -714,6 +714,55 @@ pub fn explain_warning(w: &InstallWarning) -> Notice {
             "오래된 빌드라면 Log4j 보안 구멍이 있을 수 있습니다.",
             "이 버전의 최신 빌드를 쓰세요.",
         ),
+        InstallWarning::LinksLeftOut(count) => Notice::new(
+            format!("링크 {count}개를 빼고 복사했습니다."),
+            "필요하면 새 서버 폴더에 직접 넣으세요.",
+        ),
+        InstallWarning::FilesLeftOut(count) => Notice::new(
+            format!("잠긴 파일 {count}개를 빼고 복사했습니다."),
+            "서버를 끄고 복사하면 모두 담깁니다.",
+        ),
+    }
+}
+
+/// Why a copy of a server failed. Some of what [`explain`] says is about a
+/// backup or about opening a file, which a copy is neither.
+pub fn explain_copy(error: &Error) -> Notice {
+    match error {
+        Error::CannotPauseSaving(_) => Notice::new(
+            "구동기가 켜지 않은 서버라 복사하지 못했습니다.",
+            "서버를 끄고 구동기에서 다시 켠 뒤 복사하세요.",
+        ),
+        Error::NotSaved(_) => Notice::new(
+            "서버가 월드를 저장했다고 알리지 않아 복사하지 못했습니다.",
+            "잠시 뒤 다시 복사하고, 계속되면 서버를 끄고 복사하세요.",
+        ),
+        Error::WorldIsLink(name) => Notice::new(
+            format!(
+                "월드 {}이(가) 바로가기라서 복사하지 못했습니다.",
+                file_name(name)
+            ),
+            "원본 월드 폴더를 서버 폴더 안으로 옮기세요.",
+        ),
+        Error::WorldChanging(name) => Notice::new(
+            format!(
+                "복사하는 사이 {}이(가) 계속 바뀌어 복사하지 못했습니다.",
+                file_name(name)
+            ),
+            "잠시 뒤 다시 복사하세요.",
+        ),
+        Error::Link { name } => Notice::new(
+            format!(
+                "{}은(는) 바로가기라서 복사하지 못했습니다.",
+                file_name(name)
+            ),
+            "바로가기 대신 원본을 그 자리에 넣으세요.",
+        ),
+        Error::NameUnkept(name) => Notice::new(
+            format!("{name}은(는) 복사할 수 없는 이름입니다."),
+            "이름을 바꾸거나 지운 뒤 다시 복사하세요.",
+        ),
+        _ => explain(error),
     }
 }
 
