@@ -518,6 +518,10 @@ pub fn explain(e: &Error) -> Notice {
             "월드의 level.dat 파일을 읽을 수 없습니다.",
             "백업에서 월드를 되살리세요.",
         ),
+        Error::ListUnreadable { file } => Notice::new(
+            format!("{file} 명단을 읽을 수 없어 바꾸지 않았습니다."),
+            "파일을 확인하세요. 옛 형식(.txt)의 명단이면 서버를 한 번 켰다 끄세요.",
+        ),
     }
 }
 

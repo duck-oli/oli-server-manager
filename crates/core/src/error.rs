@@ -349,6 +349,9 @@ pub enum Error {
     /// A `level.dat` that cannot be read as one.
     #[error("{0} cannot be read as the file of a world")]
     BadLevelFile(PathBuf),
+    /// A list of players that cannot be read, which nothing is written to.
+    #[error("the list {file} cannot be read")]
+    ListUnreadable { file: &'static str },
 }
 
 impl Error {
@@ -448,6 +451,7 @@ impl Error {
             Error::CoreUnsettled(_) => "core unsettled",
             Error::CoreDamaged => "core damaged",
             Error::BadLevelFile(_) => "bad level file",
+            Error::ListUnreadable { .. } => "list unreadable",
         }
     }
 }

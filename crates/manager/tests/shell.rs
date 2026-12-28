@@ -523,6 +523,7 @@ fn every_error() -> Vec<Error> {
         Error::CoreUnsettled("oak".into()),
         Error::CoreDamaged,
         Error::BadLevelFile(path()),
+        Error::ListUnreadable { file: "ops.json" },
     ]
     .into_iter()
     .chain(

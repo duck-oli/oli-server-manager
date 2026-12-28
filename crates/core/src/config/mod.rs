@@ -31,7 +31,7 @@ pub use init::{InitLimits, SettingsSource, init_settings};
 pub use properties::{Properties, load, save_changes};
 
 /// The largest settings file that is read.
-const MAX_BYTES: usize = 5 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 5 * 1024 * 1024;
 /// How deep maps and lists may be inside one another.
 const MAX_DEPTH: usize = 64;
 /// The longest key.
@@ -972,7 +972,7 @@ fn missing(path: &Path) -> Error {
 
 /// `read_file` for a file that is shown or edited: one that is a link, or behind
 /// one, is refused.
-fn read_own(dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read_own(dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
     match reach(dir, name) {
         Ok(_kept) => read_with(dir, name, open_plain),
         // The folder it would be in is not there either.
@@ -1028,7 +1028,7 @@ fn read_with(
 /// stop. Neither is written through a link: that is [`Error::Link`], and nothing is
 /// written then. `before_replace` runs between reading and replacing, so that a test can
 /// write to the file there.
-fn rewrite<T>(
+pub(crate) fn rewrite<T>(
     dir: &Path,
     relative: &str,
     mut make: impl FnMut(Option<&[u8]>) -> Result<(T, Vec<u8>)>,

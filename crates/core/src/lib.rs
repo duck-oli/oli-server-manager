@@ -29,6 +29,7 @@ pub mod model;
 pub mod net_agent;
 mod output;
 pub mod paths;
+pub mod people;
 pub mod ping;
 pub mod places;
 pub mod plans;
