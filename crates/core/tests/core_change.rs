@@ -1219,8 +1219,17 @@ async fn what_came_is_read_once_more_where_it_lies_before_the_change_is_done() {
         matches!(&failed, Err(Error::HashMismatch { file }) if file == "versions/26.4.1/game.jar"),
         "{failed:?}"
     );
-    // All of it was taken back, and the server starts as it was.
-    world.assert_untouched("a", &before);
+    // All of it was taken back, and the server starts as it was. What was
+    // written to since it was read is not deleted with the rest, as nobody
+    // knows whose that is: the folder it came in is kept beside.
+    let mut expected = before.clone();
+    let now = all_in(&dir);
+    let kept = "versions.edited/26.4.1/game.jar";
+    for kept in ["versions.edited", "versions.edited/26.4.1", kept] {
+        expected.insert(kept.to_string(), now[kept].clone());
+    }
+    assert_eq!(now[kept].as_ref().unwrap().0, b"the gamE");
+    world.assert_untouched("a", &expected);
     assert_eq!(world.config("a"), config);
     assert!(!mcsm_core_unfinished(&world, "a"));
     assert!(!dir.join(SCRATCH).exists());
@@ -1427,7 +1436,7 @@ async fn only_the_run_that_a_change_stopped_counts_as_stopped_for_it() {
     backups.cancel(job);
     let cancelled = changing.await.unwrap();
     assert!(matches!(cancelled, Err(Error::Cancelled)), "{cancelled:?}");
-    assert_eq!(backups.stopped_by_job("a", run), None);
+    assert!(!backups.is_own_stop("a", run));
     *world.offer.0.lock().unwrap() = Mode::Answers;
     fs::remove_file(dir.join("go")).unwrap();
 
@@ -1443,16 +1452,18 @@ async fn only_the_run_that_a_change_stopped_counts_as_stopped_for_it() {
     let failed = changing.await.unwrap();
     assert!(matches!(failed, Err(Error::NoRoom { .. })), "{failed:?}");
     assert_eq!(world.state("a"), RunState::Stopped);
-    assert_eq!(backups.stopped_by_job("a", run), Some(false));
+    assert!(backups.is_own_stop("a", run));
+    assert!(!backups.own_stop_over("a", run).await);
     *world.free.lock().unwrap() = Some(1 << 40);
 
     // The change stops it and backs all of it up.
     world.run("a").await;
     let run = run_of();
     world.change("a", ServerKind::Purpur).await.unwrap();
-    assert_eq!(backups.stopped_by_job("a", run), Some(true));
+    assert!(backups.is_own_stop("a", run));
+    assert!(backups.own_stop_over("a", run).await);
     // Not any other run.
-    assert_eq!(backups.stopped_by_job("a", run + 1), None);
+    assert!(!backups.is_own_stop("a", run + 1));
 }
 
 #[tokio::test]
@@ -1855,6 +1866,10 @@ const WHERE: &str = "MCSM_TEST_CORE_CRASH_DIR";
 const WHEN: &str = "MCSM_TEST_CORE_CRASH_AT";
 /// How the child ends, unlike a test that passes or fails.
 const ENDED: u32 = 77;
+/// Moments at the first of which the child ends, whichever comes.
+const AMONG: &str = "MCSM_TEST_CORE_CRASH_AMONG";
+/// The file in which a child that ends so says at which of them.
+const ENDED_AT: &str = "ended-at";
 
 /// Ends this process where it stands. Unlike `abort` it leaves no report of a
 /// crash with Windows, which would be in the profile of whoever runs the tests.
@@ -1870,6 +1885,25 @@ fn child() {
     let Some(root) = std::env::var_os(WHERE) else {
         return;
     };
+    if let Ok(among) = std::env::var(AMONG) {
+        static AMONG_THESE: std::sync::OnceLock<(String, PathBuf)> = std::sync::OnceLock::new();
+        let told = Path::new(&root).join(ENDED_AT);
+        AMONG_THESE.set((among, told)).unwrap();
+        moment::watch(|reached| {
+            let (among, told) = AMONG_THESE.get().unwrap();
+            let reached = format!("{reached:?}");
+            if among.split(' ').any(|moment| moment == reached) {
+                fs::write(told, reached).unwrap();
+                end();
+            }
+        });
+        drop(
+            World::open(PathBuf::from(&root))
+                .backups()
+                .recover_telling(),
+        );
+        std::process::exit(0);
+    }
     let when = std::env::var(WHEN).unwrap();
     let mut when = when.split(' ');
     let (task, awaited) = (when.next().unwrap(), when.next().unwrap());
@@ -2017,6 +2051,163 @@ fn whenever_the_app_ends_the_folder_is_the_old_or_the_new_one() {
     });
     // The moves of the core and of the world all came.
     assert!(came.load(Ordering::SeqCst) > 40, "{came:?}");
+}
+
+/// Has a child take back in the app at `root`, which ends at the first of the
+/// moments `among`. Tells at which, or `None` if it took back to the end.
+fn taken_back_until(root: &Path, among: &[&str]) -> Option<String> {
+    let ended = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child", "--ignored"])
+        .env(WHERE, root)
+        .env(AMONG, among.join(" "))
+        .output()
+        .unwrap();
+    let told = root.join(ENDED_AT);
+    match ended.status.code() {
+        Some(0) => None,
+        Some(code) if code == ENDED as i32 => {
+            let at = fs::read_to_string(&told).unwrap();
+            fs::remove_file(told).unwrap();
+            Some(at)
+        }
+        _ => panic!("{ended:?}"),
+    }
+}
+
+/// A change ends when all is exchanged. Then the server folder is changed by
+/// hand, without the app. Taking the change back ends after each thing that it
+/// does, again and again, until a try gets to the end: nothing of what was
+/// made since is gone, and the server has the core it had.
+#[test]
+fn taking_back_a_change_that_was_changed_since_goes_on_after_every_end() {
+    changed_since_and_taken_back(true);
+}
+
+#[test]
+fn what_was_kept_beside_a_change_that_is_taken_back_is_told_with_it() {
+    changed_since_and_taken_back(false);
+}
+
+/// See the two tests: taken back by children that end again and again, or at
+/// once by the app that tells of it.
+fn changed_since_and_taken_back(ending: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let world = about_to_change(root.path());
+    let dir = world.place.dir("a");
+    let before = (holds(&dir), world.config("a"));
+    drop(world);
+    assert!(ended(root.path(), "change", Moment::Unmarked, 1));
+
+    // The jar that came is another one, and something is put into a folder
+    // that came.
+    write(&dir, "server.jar", b"another jar");
+    write(&dir, "versions/26.4.1/mine.txt", b"mine");
+    // Of what was moved within the world: other rules are where the rules
+    // came from, the weather is written where it is now, and something is put
+    // into the folder that was made for both.
+    let of_paper = "world/dimensions/minecraft/overworld/data/minecraft";
+    write(&dir, &format!("{of_paper}/game_rules.dat"), b"other rules");
+    write(&dir, "world/data/minecraft/weather.dat", b"stormy");
+    write(&dir, "world/data/minecraft/mine.dat", b"mine");
+    // And the `server.json` that was written anew is written.
+    let file = dir.join("server.json");
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    json["name"] = "by hand".into();
+    fs::write(&file, json.to_string()).unwrap();
+
+    let mut expected = before.0.clone();
+    let mut kept = |name: &str, bytes: Option<&[u8]>| {
+        expected.insert(name.to_string(), bytes.map(<[u8]>::to_vec));
+    };
+    kept("server.jar.edited", Some(b"another jar"));
+    kept("server.json.edited", Some(json.to_string().as_bytes()));
+    kept("versions.edited", None);
+    kept("versions.edited/26.4.1", None);
+    kept("versions.edited/26.4.1/game.jar", Some(b"the game"));
+    kept("versions.edited/26.4.1/mine.txt", Some(b"mine"));
+    // The rules that were moved are beside where they went, as others are
+    // where they came from. The weather is back as it was written since.
+    kept(&format!("{of_paper}/game_rules.dat"), Some(b"other rules"));
+    kept("world/data/minecraft/game_rules.dat.edited", Some(b"rules"));
+    kept(&format!("{of_paper}/weather.dat"), Some(b"stormy"));
+    // A folder that was made stays with what is in it.
+    kept("world/data", None);
+    kept("world/data/minecraft", None);
+    kept("world/data/minecraft/mine.dat", Some(b"mine"));
+
+    let mut ends = Vec::new();
+    if ending {
+        // After each thing that is on the disk for good, and once at each moment
+        // that leaves nothing new: those come again at every try.
+        let lasting = ["KeptBeside", "MovedBack", "Marked", "PartCleared"];
+        let mut once = vec!["Noting", "Concluded", "Unmarked", "Cleared"];
+        loop {
+            let among = [&lasting[..], &once[..]].concat();
+            let Some(at) = taken_back_until(root.path(), &among) else {
+                break;
+            };
+            once.retain(|moment| *moment != at);
+            ends.push(at);
+            assert!(ends.len() < 100, "it does not get on: {ends:?}");
+        }
+        let times = |moment: &str| ends.iter().filter(|at| *at == moment).count();
+        // The jar, the folder that came, the rules and a copy of the `server.json`
+        // are kept beside. What came and was changed goes to where it was put for
+        // it first, the weather goes back, and so do the three files of the core.
+        assert_eq!(times("KeptBeside"), 4, "{ends:?}");
+        assert_eq!(times("MovedBack"), 7, "{ends:?}");
+        for moment in ["Noting", "Concluded", "Unmarked", "Marked", "Cleared"] {
+            assert_eq!(times(moment), 1, "{moment}: {ends:?}");
+        }
+    }
+
+    let name = format!("{ends:?}");
+    let world = World::open(root.path().to_path_buf());
+    if !ending {
+        // All that was kept is told, by its place in the folder.
+        let mut told = world.backups().recover_telling();
+        let (id, what, kept) = told.pop().unwrap();
+        assert!(told.is_empty());
+        assert_eq!((id.as_str(), what), ("a", TakenBack::CoreChange));
+        let mut kept = kept.unwrap();
+        kept.sort();
+        let all = [
+            "server.jar.edited",
+            "server.json.edited",
+            "versions.edited",
+            "world/data/minecraft/game_rules.dat.edited",
+        ];
+        assert_eq!(kept, all);
+    }
+    let now = (holds(&dir), world.config("a"));
+    assert_eq!(now.0, expected, "{name}");
+    assert_eq!(now.1, before.1, "{name}");
+    assert!(!dir.join(SCRATCH).exists(), "{name}");
+    assert!(!world.place.record("a").exists(), "{name}");
+    assert!(world.backups().recover_telling().is_empty(), "{name}");
+    // It has the core it had, and so say the notes.
+    assert!(world.backups().undo_of_core("a").is_none(), "{name}");
+    let noted = fs::read(world.note_file("a")).unwrap();
+    let noted: CoreList = serde_json::from_slice(&noted).unwrap();
+    assert_eq!(noted.key.kind, ServerKind::Paper, "{name}");
+
+    // And from there the change goes through, past what was kept beside.
+    Runtime::new()
+        .unwrap()
+        .block_on(world.change("a", ServerKind::Vanilla))
+        .unwrap();
+    assert_eq!(world.config("a").kind, ServerKind::Vanilla, "{name}");
+    let now = holds(&dir);
+    for (at, held) in [
+        ("server.jar", &b"the new jar"[..]),
+        ("server.jar.edited", b"another jar"),
+        ("world/data/minecraft/game_rules.dat", b"other rules"),
+        ("world/data/minecraft/game_rules.dat.edited", b"rules"),
+        ("world/data/minecraft/weather.dat", b"stormy"),
+        ("versions.edited/26.4.1/mine.txt", b"mine"),
+    ] {
+        assert_eq!(now.get(at), Some(&Some(held.to_vec())), "{at}: {name}");
+    }
 }
 
 type Left = (BTreeMap<String, Option<Vec<u8>>>, ServerConfig);

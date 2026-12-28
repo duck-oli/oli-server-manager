@@ -583,6 +583,54 @@ fn places_that_overlap_or_cannot_be_written_to_are_refused() {
 }
 
 #[test]
+fn no_place_is_taken_in_or_around_a_backup_folder() {
+    let home = Home::new();
+    let base = &home.base;
+    let present = home.spots();
+    let place = home.place("d");
+    let backups = place.join("backups").join("oak");
+    std::fs::create_dir_all(&backups).unwrap();
+    let plans = crate::plans::PlanStore::open(base);
+    let planned = plans.change("a", |plans| {
+        plans.backup.dir = Some(backups.clone());
+        Ok(())
+    });
+    planned.unwrap();
+    let with = |change: &dyn Fn(&mut Spots)| {
+        let mut wanted = present.clone();
+        change(&mut wanted);
+        check(base, &present, &wanted)
+    };
+    use Refused::Nested;
+    use Spot::{Backups, Cache, Java, Program, Servers};
+    let is = |change: &dyn Fn(&mut Spots), why: Refused| assert_eq!(refused(with(change)), why);
+    // What the app keeps there is moved and removed as a whole.
+    is(&|w| w.java = backups.clone(), Nested(Java, Backups));
+    is(
+        &|w| w.cache = backups.join("manual"),
+        Nested(Cache, Backups),
+    );
+    is(
+        &|w| w.program = Some(backups.join("app")),
+        Nested(Program, Backups),
+    );
+    is(
+        &|w| w.program = Some(place.clone()),
+        Nested(Backups, Program),
+    );
+    // Servers made in a backup folder would keep its backups from being used.
+    is(&|w| w.servers = backups.clone(), Nested(Servers, Backups));
+    is(&|w| w.servers = backups.join("x"), Nested(Servers, Backups));
+    // The backups are in the folder of the servers unless the user chooses.
+    with(&|w| w.servers = place.clone()).unwrap();
+    with(&|w| w.java = place.join("other")).unwrap();
+
+    // Records that cannot be read refuse nothing.
+    std::fs::write(base.state.join("plans").join("a.json"), "{").unwrap();
+    with(&|w| w.java = backups.clone()).unwrap();
+}
+
+#[test]
 fn what_the_user_has_already_is_not_refused() {
     let home = Home::new();
     // Servers beside everything, as the settings allow.
@@ -1440,4 +1488,88 @@ fn without_an_open_move_a_removal_needs_not_write_the_places() {
     assert!(!first.join("java").exists());
     drop(held);
     installed_again(&home, false).unwrap();
+}
+
+/// The backups of a server, however they came to lie in a folder of the app:
+/// the worlds in them are in no other place.
+#[test]
+fn the_home_of_backups_in_a_folder_of_the_app_keeps_it_there() {
+    for mark in ["Backup.json", "auto/lists/1-1.json", "auto/pieces/0a/0a"] {
+        let home = Home::new();
+        let (first, second) = (home.place("first"), home.place("second"));
+        change(&home.base, Kind::Cache, &first).unwrap();
+        let mark = first.join("cache").join("oak").join(mark);
+        std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
+        std::fs::write(&mark, "a backup").unwrap();
+
+        let downloads = Removal {
+            downloads: true,
+            records: false,
+        };
+        let result = remove(&home.base, downloads);
+        assert!(matches!(result, Err(Error::HoldsBackups(_))), "{result:?}");
+        let result = change(&home.base, Kind::Cache, &second);
+        assert!(matches!(result, Err(Error::HoldsBackups(_))), "{result:?}");
+        assert_eq!(std::fs::read(&mark).unwrap(), b"a backup");
+        assert_eq!(home.paths().chosen(Kind::Cache), Some(first.as_path()));
+    }
+}
+
+/// What was asked before can be otherwise by the time the folder is taken.
+#[test]
+fn no_folder_of_the_app_is_moved_into_a_backup_folder_chosen_meanwhile() {
+    let home = Home::new();
+    let place = home.place("d");
+    let plans = crate::plans::PlanStore::open(&home.base);
+    let planned = plans.change("a", |plans| {
+        plans.backup.dir = Some(place.clone());
+        Ok(())
+    });
+    planned.unwrap();
+    for (kind, spot) in [(Kind::Cache, Spot::Cache), (Kind::Java, Spot::Java)] {
+        let result = change(&home.base, kind, &place);
+        assert_eq!(refused(result), Refused::Nested(spot, Spot::Backups));
+        assert_eq!(home.paths().chosen(kind), None);
+    }
+    assert_eq!(std::fs::read_dir(&place).unwrap().count(), 0);
+}
+
+/// What a restore that was cut off has put aside is found again only by its
+/// record: without it the server does not start, and the world is not put back.
+#[test]
+fn the_records_stay_while_a_restore_is_unfinished() {
+    let home = Home::new();
+    home.fill(&home.base.java);
+    let record = home.base.state.join("restoring").join("a.json");
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(&record, "{}").unwrap();
+    std::fs::write(home.base.state.join("servers.json"), "[]").unwrap();
+    let records = |downloads: bool| Removal {
+        downloads,
+        records: true,
+    };
+    let unfinished = |result: Result<()>| {
+        assert!(
+            matches!(&result, Err(Error::RestoreUnfinished(id)) if id == "a"),
+            "{result:?}"
+        );
+    };
+    for downloads in [false, true] {
+        unfinished(check_removal(&home.base, records(downloads)));
+        unfinished(remove(&home.base, records(downloads)).map(drop));
+    }
+    assert!(record.is_file());
+    assert!(home.base.state.join("servers.json").is_file());
+    assert!(is_full(&home.base.java));
+
+    // What was downloaded can go all the same, and all of it once that is done.
+    let downloads = Removal {
+        downloads: true,
+        records: false,
+    };
+    assert!(remove(&home.base, downloads).unwrap());
+    assert!(record.is_file());
+    std::fs::remove_file(&record).unwrap();
+    assert!(remove(&home.base, records(true)).unwrap());
+    assert!(!home.base.state.exists());
 }

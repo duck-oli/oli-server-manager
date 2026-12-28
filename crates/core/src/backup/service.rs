@@ -15,16 +15,17 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::auto::{locked, name_of};
+use super::auto::{ToMove, is_mark, list_to_move, locked};
 use super::full::{self, FullMade, in_background, part_in};
-use super::keep::{Weighed, made, over_limit, over_total, too_old};
+use super::keep::{Weighed, Weight, made, over_all, too_old};
 use super::live::{Follow, Marks, POLL};
-use super::pieces::{self, PieceFile, UNFINISHED, unwritten};
+use super::pieces::{self, PieceFile, UNFINISHED, hold_folder, remove_seen, unwritten};
 use super::place::{self, BadPlace, Home, RECORD};
 use super::restore::{self, Asked, TakenBack, What};
 use super::world::{self, Worlds, path_of, resolved, walk};
-use super::{Auto, Cause, EntryKind, Listing, Progress};
+use super::{Auto, BackupInfo, Cause, EntryKind, Listing, Progress};
 use crate::config::{level_name, load};
+use crate::files::handles::{Identity, id_of, identity};
 use crate::files::{RelPath, runs_elsewhere};
 use crate::install::pings;
 use crate::jobs::JobState;
@@ -194,10 +195,8 @@ pub struct Backups {
     /// Held while what is over the limit of all servers is deleted.
     tidying: Mutex<()>,
     marks: Marks,
-    /// Of each server the run that a job stopped last, and whether a backup
-    /// was made of it since.
-    stopped: Mutex<HashMap<String, (u64, bool)>>,
     board: Arc<Board>,
+    own_stops: Arc<OwnStops>,
     changed: watch::Sender<u64>,
     /// When this was made. Who was on a server before is not known.
     since: SystemTime,
@@ -215,7 +214,6 @@ impl Backups {
     ) -> Arc<Backups> {
         Arc::new(Backups {
             marks: Marks::open(&ctx.paths),
-            stopped: Mutex::default(),
             ctx,
             supervisor,
             options,
@@ -224,6 +222,7 @@ impl Backups {
             placing: Mutex::default(),
             tidying: Mutex::default(),
             board: Arc::default(),
+            own_stops: Arc::default(),
             changed: watch::Sender::new(0),
             since: SystemTime::now(),
         })
@@ -231,6 +230,12 @@ impl Backups {
 
     pub fn jobs(&self) -> watch::Receiver<Vec<BackupJob>> {
         self.board.views.subscribe()
+    }
+
+    /// The jobs that failed since this was asked last, each of them once: also those
+    /// whose place in [`Self::jobs`] another one has taken since.
+    pub fn take_failed(&self) -> Vec<BackupJob> {
+        std::mem::take(&mut *locked(&self.board.failed))
     }
 
     /// Asks a job to stop. It counts as active until it has cleaned up.
@@ -261,12 +266,16 @@ impl Backups {
     /// After one that was made, what the backups of all servers take over their
     /// limit goes too, if there is one.
     pub async fn auto(self: &Arc<Self>, id: &str, cause: Cause) -> Result<Auto> {
+        self.auto_of(id, cause, true).await
+    }
+
+    async fn auto_of(self: &Arc<Self>, id: &str, cause: Cause, clean: bool) -> Result<Auto> {
         let server = id.to_string();
         // Otherwise the one that is put back could be among those that go.
         let tidies_all = cause != Cause::BeforeRestore;
         let made = self
             .run(id, Work::Auto, move |this, job| {
-                let made = this.auto_now(job, &server, cause)?;
+                let made = this.auto_now(job, &server, cause, clean)?;
                 if made == Auto::Nobody {
                     job.forget();
                 }
@@ -277,6 +286,11 @@ impl Backups {
             self.tidy_all().await;
         }
         Ok(made)
+    }
+
+    /// `auto` of a server that did not end in order, which its list then says.
+    pub async fn auto_unclean(self: &Arc<Self>, id: &str, cause: Cause) -> Result<Auto> {
+        self.auto_of(id, cause, false).await
     }
 
     /// Makes a whole backup.
@@ -406,25 +420,30 @@ impl Backups {
             };
             let home = this.open(&id, &dir)?;
             let now = SystemTime::now();
-            let (mut all, can_be_limited) = weighed(&home)?;
+            let mut all = home.weigh_readable()?;
             let Some(newest) = all.iter().max_by_key(|backup| made(backup)) else {
                 return Ok(0);
             };
+            let clean = newest.clean;
             all.push(Weighed {
                 id: String::new(),
                 at: now,
                 number: Some(newest.number.map_or(1, |number| number.saturating_add(1))),
                 kept: false,
-                pieces: newest.pieces.clone(),
+                clean,
+                pieces: Vec::new(),
             });
             let old: HashSet<String> = match plan.keep_days {
                 Some(days) => too_old(&all, now, days).into_iter().collect(),
                 None => HashSet::new(),
             };
-            all.retain(|backup| !old.contains(&backup.id));
+            // While a list cannot be read only the age counts, as in `tidy`.
             let too_much = match this.limit_of(&plan) {
-                Some(limit) if can_be_limited => over_limit(&all, beside_pieces(&home)?, limit),
-                _ => Vec::new(),
+                Some(limit) => match home.weight(&old, Some(now))? {
+                    Some(weight) => weight.over(beside_pieces(&home)?, limit),
+                    None => Vec::new(),
+                },
+                None => Vec::new(),
             };
             Ok(old.len() + too_much.len())
         })
@@ -493,7 +512,7 @@ impl Backups {
     /// `recover`, or asking for this again, has made it so.
     ///
     /// While the server is stopped for this, [`Self::jobs`] shows it as
-    /// [`Stage::Stopping`]: that stop is none to back up after. Unless it
+    /// [`Stage::Stopping`], and that stop is an [`OwnStop`]. Unless it
     /// `may_stop` the server, one that is on when its turn comes is left on:
     /// that is [`Error::AlreadyRunning`], and nothing is changed.
     pub async fn restore(
@@ -506,6 +525,7 @@ impl Backups {
     ) -> Result<()> {
         let (server, backup) = (id.to_string(), backup.to_string());
         self.run(id, Work::Restore, move |this, job| {
+            let is_bad = tab == Tab::Auto && !this.is_clean(&server, &backup);
             restore::restore(
                 this,
                 job,
@@ -517,9 +537,58 @@ impl Backups {
                     of_core: None,
                 },
                 may_stop,
-            )
+            )?;
+            this.supervisor.has_other_world(&server, is_bad);
+            Ok(())
         })
         .await
+    }
+
+    /// Whether the server had ended in order, or ran, when an automatic backup was
+    /// made of it.
+    fn is_clean(&self, id: &str, backup: &str) -> bool {
+        let all = || {
+            let Some(dir) = self.ctx.plans.get(id)?.backup.dir else {
+                return Ok(Vec::new());
+            };
+            self.open(id, &dir)?.weigh_readable()
+        };
+        let mut all = all().unwrap_or_default().into_iter();
+        !all.any(|one| one.id == backup && !one.clean)
+    }
+
+    /// Says that this run of a server is about to be ended for work that backs the
+    /// server up itself.
+    pub fn stops_for_itself(&self, id: &str, run: u64) -> OwnStop {
+        let ended = Ended {
+            run,
+            is_over: false,
+            has_backup: false,
+        };
+        self.own_stops.send_modify(|all| {
+            all.insert(id.to_string(), ended);
+        });
+        OwnStop {
+            all: self.own_stops.clone(),
+            id: id.to_string(),
+            run,
+        }
+    }
+
+    pub fn is_own_stop(&self, id: &str, run: u64) -> bool {
+        let all = self.own_stops.borrow();
+        all.get(id).is_some_and(|ended| ended.run == run)
+    }
+
+    /// Returns once the work is over that ended this run for itself, with whether the
+    /// server was backed up for it.
+    pub async fn own_stop_over(&self, id: &str, run: u64) -> bool {
+        let mut all = self.own_stops.subscribe();
+        let of = |all: &HashMap<String, Ended>| all.get(id).copied().filter(|one| one.run == run);
+        // The sender is ours, so it does not go away.
+        let over = all.wait_for(|all| of(all).is_none_or(|one| one.is_over || one.has_backup));
+        let over = over.await.ok().and_then(|all| of(&all));
+        over.is_some_and(|one| one.has_backup)
     }
 
     /// Once when the app starts, before anything is done with a server: makes every
@@ -528,13 +597,23 @@ impl Backups {
     /// be done, which are not started until it is.
     pub fn recover(&self) -> Vec<(String, Result<()>)> {
         let recovered = self.recover_telling().into_iter();
+        recovered
+            .map(|(id, _, done)| (id, done.map(drop)))
+            .collect()
+    }
+
+    /// [`Self::recover`], which names for each folder that it made what it was
+    /// what it kept beside there, by its place in the folder: what someone
+    /// made or wrote since the backup came, which is in no backup.
+    pub fn recover_naming(&self) -> Vec<(String, Result<Vec<String>>)> {
+        let recovered = self.recover_telling().into_iter();
         recovered.map(|(id, _, done)| (id, done)).collect()
     }
 
-    /// As [`Self::recover`], which this is with what was being done in each
-    /// folder, as far as anything says: a backup was being put back, or the
-    /// server was getting another core.
-    pub fn recover_telling(&self) -> Vec<(String, TakenBack, Result<()>)> {
+    /// As [`Self::recover_naming`], which this is with what was being done in
+    /// each folder, as far as anything says: a backup was being put back, or
+    /// the server was getting another core.
+    pub fn recover_telling(&self) -> Vec<(String, TakenBack, Result<Vec<String>>)> {
         let recovered = restore::recover(self);
         self.has_changed();
         recovered
@@ -552,14 +631,18 @@ impl Backups {
     }
 
     /// Makes an automatic backup now. The caller has the turn of the server and that
-    /// of copying.
-    pub(super) fn auto_now(&self, job: &Job, id: &str, cause: Cause) -> Result<Auto> {
+    /// of copying. If it is not `clean` the server did not end in order, which is known
+    /// here of its last run.
+    pub(super) fn auto_now(&self, job: &Job, id: &str, cause: Cause, clean: bool) -> Result<Auto> {
         let home = self.home(id)?;
         if matches!(cause, Cause::Every { .. }) && self.is_nobody_new(id, &home)? {
             return Ok(Auto::Nobody);
         }
         self.ctx.store.with_server(id, |server| {
             let worlds = self.worlds_of(server)?;
+            if world::loads_programs(&worlds.level_name) {
+                return Err(Error::WorldLoadsPrograms(worlds.level_name));
+            }
             if worlds.folders.is_empty() {
                 return Err(Error::NoWorld);
             }
@@ -570,11 +653,12 @@ impl Backups {
             id,
             &Copying {
                 reads_back: false,
-                take: &|server, worlds, _, at, p| {
+                take: &|server, worlds, running, at, p| {
+                    let is_bad = self.supervisor.ended_badly(id);
                     home.back_up_with(
                         server,
                         worlds,
-                        cause.clone(),
+                        (cause.clone(), running || clean && !is_bad),
                         at,
                         p,
                         &*self.options.settle_auto,
@@ -584,7 +668,10 @@ impl Backups {
             },
         )?;
         self.supervisor.mark_backup(id, false);
-        self.backed_up(id);
+        // Whatever it stopped the server for: it is backed up by this.
+        if matches!(cause, Cause::BeforeRestore | Cause::BeforeCoreChange) {
+            job.has_backup();
+        }
         // Otherwise the one that is put back could be among those that go.
         if cause != Cause::BeforeRestore {
             job.stage(Stage::Tidying);
@@ -618,7 +705,9 @@ impl Backups {
             },
         )?;
         self.supervisor.mark_backup(id, true);
-        self.backed_up(id);
+        if matches!(cause, Cause::BeforeRestore | Cause::BeforeCoreChange) {
+            job.has_backup();
+        }
         Ok(made)
     }
 
@@ -839,13 +928,16 @@ impl Backups {
             }
         };
         if let Some(days) = plan.keep_days {
-            delete(too_old(&weighed(home)?.0, SystemTime::now(), days));
+            delete(too_old(&home.weigh_readable()?, SystemTime::now(), days));
         }
         home.sweep()?;
+        // The last one from before a restore stays, as with the limit of all
+        // servers: the world as it was then is only in that one. While a list
+        // cannot be read, deleting for the room frees nothing.
         if let Some(limit) = self.limit_of(&plan)
-            && let (all, true) = weighed(home)?
+            && let Some(weight) = home.weight(&HashSet::new(), None)?
         {
-            let too_much = over_limit(&all, beside_pieces(home)?, limit);
+            let too_much = weight.over(beside_pieces(home)?, limit);
             if !too_much.is_empty() {
                 delete(too_much);
                 home.sweep()?;
@@ -858,40 +950,6 @@ impl Backups {
     /// until this is let go of.
     pub(crate) fn turn_now(&self, id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         self.desk(id).turn.clone().try_lock_owned().ok()
-    }
-
-    /// Notes that the run of a server that goes on is stopped by a job, for
-    /// whoever backs up a server that stops.
-    pub(crate) fn stops(&self, id: &str) {
-        let run = self.supervisor.state(id).borrow().run;
-        if let Some(run) = run {
-            locked(&self.stopped).insert(id.to_string(), (run, false));
-        }
-    }
-
-    /// Whether a job stopped this run of a server, as putting a backup back
-    /// and changing the core do, and if so whether that job backed the server
-    /// up since. Such a stop needs no backup of its own, unless the job made
-    /// none after all: that is known once the server is free again, see
-    /// [`Self::until_free`].
-    pub fn stopped_by_job(&self, id: &str, run: u64) -> Option<bool> {
-        let stopped = locked(&self.stopped).get(id).copied();
-        stopped.filter(|(of, _)| *of == run).map(|(_, made)| made)
-    }
-
-    /// Says that a job stopped this run, and whether it backed the server up
-    /// since: for tests of what follows a stop, where no server runs.
-    #[doc(hidden)]
-    pub fn say_stopped_by_job(&self, id: &str, run: u64, backed_up: bool) {
-        locked(&self.stopped).insert(id.to_string(), (run, backed_up));
-    }
-
-    /// A backup of a server was made. One that a job stopped for it is
-    /// backed up by that.
-    fn backed_up(&self, id: &str) {
-        if let Some((_, made)) = locked(&self.stopped).get_mut(id) {
-            *made = true;
-        }
     }
 
     fn desk(&self, id: &str) -> Arc<Desk> {
@@ -919,7 +977,7 @@ impl Backups {
 
     /// The backup folder `dir` of a server, which is there already.
     pub(crate) fn open(&self, id: &str, dir: &Path) -> Result<Arc<Home>> {
-        place::check(&self.ctx.paths, &self.ctx.store.dirs(), dir)?;
+        place::check_used(&self.ctx.paths, &self.ctx.store.dirs(), dir)?;
         let desk = self.desk(id);
         let mut kept = locked(&desk.home);
         if let Some(home) = kept.upgrade()
@@ -969,6 +1027,7 @@ impl Backups {
             home: Some(Arc::new(home)),
             had_record,
             files: Vec::new(),
+            held: HashMap::new(),
             folders,
         })
     }
@@ -978,7 +1037,13 @@ impl Backups {
         let desk = self.desk(id);
         // Whoever reads the new plan waits here and gets this one.
         let mut kept = locked(&desk.home);
-        self.write_plan(id, plan, Some(&new.dir))?;
+        // Checked once more against the folders of the app as they are chosen
+        // by now, and published before another can be: the app removes and
+        // moves its own with all that is in them.
+        crate::places::at_present(&self.ctx.paths, |now| {
+            place::check_published(now, &self.ctx.store.dirs(), &new.dir)?;
+            self.write_plan(id, plan, Some(&new.dir))
+        })?;
         let home = new.home.take().expect("it is taken only here");
         *kept = Arc::downgrade(&home);
         Ok(home)
@@ -1025,7 +1090,10 @@ impl Backups {
         };
         // What no backup uses need not go along.
         sweep(&from);
-        let parts = Parts::of(&from)?;
+        // The folders of both places stay what they are until all is moved.
+        let mut held = from.hold_auto()?.unwrap_or_default();
+        held.extend(from.hold_manual()?);
+        let mut parts = Parts::of(&from)?;
         self.check_room(to, parts.bytes())?;
         job.stage(Stage::Copying);
         in_background(|| parts.copy(&from, &mut new, job))?;
@@ -1036,7 +1104,7 @@ impl Backups {
         let _home = self.move_in(id, plan, new)?;
         // From here on the backups are in the new folder, whatever stays in the old.
         job.stage(Stage::Tidying);
-        parts.remove(from);
+        parts.remove(from, held);
         Ok(())
     }
 
@@ -1215,15 +1283,17 @@ impl Backups {
         let Some(first) = limit() else {
             return 0;
         };
+        // Of each server only what its backups take and what each would free:
+        // their pieces are looked at for one server at a time.
         let mut all = Vec::new();
         let mut others = HashMap::new();
         for id in self.ctx.store.ids() {
-            if let Some((autos, other)) = self.counted(&id, |_, autos, other| (autos, other)) {
-                all.push((id.clone(), autos));
+            if let Some((weight, other)) = self.counted(&id, |_, weight, other| (weight, other)) {
+                all.push((id.clone(), weight));
                 others.insert(id, other);
             }
         }
-        let too_much = over_total(&all, others.values().sum(), first);
+        let too_much = over_all(&all, others.values().sum(), first);
         if !deletes {
             return too_much.len();
         }
@@ -1241,12 +1311,12 @@ impl Backups {
             };
             // Looked at again, now that nothing else changes it: what was seen
             // before may be gone, be kept or be its newest by now.
-            let deleted = self.counted(server, |home, autos, other| {
+            let deleted = self.counted(server, |home, weight, other| {
                 all.retain(|(id, _)| id != server);
-                all.push((server.clone(), autos));
+                all.push((server.clone(), weight.clone()));
                 others.insert(server.clone(), other);
-                let mut deleted = Vec::new();
-                for (of, backup) in over_total(&all, others.values().sum(), planned) {
+                let mut deleted = 0;
+                for (of, backup) in over_all(&all, others.values().sum(), planned) {
                     if &of != server {
                         continue;
                     }
@@ -1257,29 +1327,31 @@ impl Backups {
                     }
                     // One that cannot be deleted does not keep the others.
                     match home.delete_auto(&backup) {
-                        Ok(()) => deleted.push(backup),
+                        Ok(()) => deleted += 1,
                         Err(error) => {
                             tracing::warn!(server = %server, kind = kind(&error), "cannot delete a backup");
                         }
                     }
                 }
-                if !deleted.is_empty() {
-                    sweep(home);
+                if deleted == 0 {
+                    return (deleted, Some(weight));
                 }
-                deleted
+                sweep(home);
+                // What is left of it counts for the servers that follow.
+                (deleted, self.weight_of(home))
             });
+            all.retain(|(id, _)| id != server);
             match deleted {
-                Some(deleted) => {
-                    gone += deleted.len();
-                    for (id, autos) in &mut all {
-                        if id == server {
-                            autos.retain(|backup| !deleted.contains(&backup.id));
-                        }
-                    }
+                Some((deleted, Some(left))) => {
+                    gone += deleted;
+                    all.push((server.clone(), left));
                 }
                 // It is no longer counted, so less is over for those that follow.
+                Some((deleted, None)) => {
+                    gone += deleted;
+                    others.remove(server);
+                }
                 None => {
-                    all.retain(|(id, _)| id != server);
                     others.remove(server);
                 }
             }
@@ -1294,7 +1366,7 @@ impl Backups {
     /// its turn cannot be had at once, it has no backups, its folder is away, not
     /// all of its lists can be read, or a backup is put back into its folder,
     /// wherever that is now, and what was there may be only in these.
-    fn counted<T>(&self, id: &str, then: impl FnOnce(&Home, Vec<Weighed>, u64) -> T) -> Option<T> {
+    fn counted<T>(&self, id: &str, then: impl FnOnce(&Home, Weight, u64) -> T) -> Option<T> {
         let desk = self.desk(id);
         let _turn = desk.turn.try_lock().ok()?;
         let server = self.ctx.store.dir(id)?;
@@ -1305,16 +1377,25 @@ impl Backups {
         }
         let dir = self.ctx.plans.get(id).ok()?.backup.dir?;
         let home = self.open(id, &dir).ok()?;
-        let mut autos = home.weigh_for_total().ok()??;
+        let weight = self.weight_of(&home)?;
+        let other = beside_pieces(&home).ok()?;
+        Some(then(&home, weight, other))
+    }
+
+    /// The automatic backups of a server as the limit of all servers weighs
+    /// them. `None` while not all of its lists can be read.
+    fn weight_of(&self, home: &Home) -> Option<Weight> {
+        let mut weight = home.weight(&HashSet::new(), None).ok()??;
         // One from later than now says that the clock was set back. Then their
         // dates tell neither which is the newest nor which was made before the
         // last restore, so all are counted and none of them goes.
-        let now = SystemTime::now();
-        if autos.iter().any(|backup| backup.at > now) {
-            autos.iter_mut().for_each(|backup| backup.kept = true);
+        if weight
+            .latest
+            .is_some_and(|latest| latest > SystemTime::now())
+        {
+            weight.may_go.clear();
         }
-        let other = beside_pieces(&home).ok()?;
-        Some(then(&home, autos, other))
+        Some(weight)
     }
 }
 
@@ -1365,15 +1446,6 @@ fn sweep(home: &Home) {
     if let Err(error) = home.sweep() {
         tracing::warn!(kind = kind(&error), "cannot tidy the pieces of the backups");
     }
-}
-
-/// What `keep` decides by, and whether deleting for the room makes sense: while a
-/// list cannot be read it frees nothing, and only the age counts.
-fn weighed(home: &Home) -> Result<(Vec<Weighed>, bool)> {
-    if let Some(all) = home.weigh()? {
-        return Ok((all, true));
-    }
-    Ok((home.weigh_readable()?, false))
 }
 
 /// What the backups take beside the pieces of the automatic ones.
@@ -1438,15 +1510,29 @@ struct NewHome {
     had_record: bool,
     /// What was put there.
     files: Vec<PathBuf>,
+    /// The folders that were made in it, held so that they stay the plain
+    /// folders they are while files are put there or taken back. Let go before
+    /// the empty ones are removed.
+    held: HashMap<PathBuf, File>,
     /// Those still empty go when this is dropped.
     folders: NewFolders,
 }
 
 impl NewHome {
+    /// Makes `folder`, which is in it, and holds it with those it is in.
     fn make_folder(&mut self, folder: &Path) -> Result<()> {
         self.folders
             .make(folder)
-            .map_err(|error| unwritten(folder, error))
+            .map_err(|error| unwritten(folder, error))?;
+        let within = folder.ancestors().take_while(|above| *above != self.dir);
+        for folder in within {
+            if !self.held.contains_key(folder)
+                && let Some(held) = hold_folder(folder)?
+            {
+                self.held.insert(folder.to_path_buf(), held);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1473,41 +1559,33 @@ struct Parts {
     /// The whole backups that are of the server.
     zips: Vec<(String, u64)>,
     /// The lists and the marks of those that are kept.
-    lists: Vec<(String, u64)>,
+    lists: Vec<ToMove>,
+    /// Which file each of them was when it was copied: only that one is removed.
+    seen: HashMap<PathBuf, Identity>,
 }
 
 impl Parts {
     /// Fails if a backup of ours there cannot be read: it would be left behind.
     fn of(home: &Home) -> Result<Parts> {
-        let readable = home.auto_listing()?.backups;
-        let lists: Vec<(String, u64)> = pieces::entries(&lists_of(home.dir()))?
-            .into_iter()
-            .map(|(path, bytes)| (name_of(&path), bytes))
-            .filter(|(name, _)| is_list_or_mark(name))
-            .collect();
-        let is_unread = |(name, _): &&(String, u64)| {
-            let id = name.strip_suffix(".json");
-            id.is_some_and(|id| !readable.iter().any(|one| one.id == id))
-        };
-        if let Some((name, _)) = lists.iter().find(is_unread) {
-            return Err(Error::BackupDamaged(name.clone()));
-        }
         Ok(Parts {
-            pieces: pieces::look(&pieces_of(home.dir()))?.pieces,
+            lists: home.lists_to_move()?,
+            pieces: pieces::look_to_move(&pieces_of(home.dir()))?.pieces,
             zips: home.full_to_move()?,
-            lists,
+            seen: HashMap::new(),
         })
     }
 
     fn bytes(&self) -> u64 {
         let pieces = self.pieces.iter().map(|piece| piece.bytes);
-        let others = self.zips.iter().chain(&self.lists).map(|(_, bytes)| *bytes);
-        pieces.chain(others).sum()
+        let zips = self.zips.iter().map(|(_, bytes)| *bytes);
+        let lists = self.lists.iter().map(|list| list.bytes);
+        pieces.chain(zips).chain(lists).sum()
     }
 
     /// Copies all of it. The lists come last: one that is there has its pieces.
-    fn copy(&self, from: &Home, new: &mut NewHome, job: &Job) -> Result<()> {
+    fn copy(&mut self, from: &Home, new: &mut NewHome, job: &Job) -> Result<()> {
         let to = new.dir.clone();
+        let mut seen = HashMap::new();
         let total = 2 * self.bytes();
         let mut done = 0;
         let mut count = |bytes: u64| {
@@ -1516,14 +1594,18 @@ impl Parts {
         };
         for piece in &self.pieces {
             job.check()?;
-            let name = name_of(&piece.path);
+            // As the app names it, whatever letters it has here.
+            let name = piece.id.to_string();
             let folder = pieces_of(&to).join(&name[..2]);
             let target = folder.join(&name);
             // From when they were here before.
             let is_there = matches!(pieces::read(&pieces_of(&to), piece.id), Ok(Some(_)));
+            let unread = |error| unwritten(&piece.path, error);
+            let file = File::open(&piece.path).map_err(unread)?;
+            seen.insert(piece.path.clone(), id_of(&file).map_err(unread)?);
             if !is_there {
-                let bytes =
-                    std::fs::read(&piece.path).map_err(|error| unwritten(&piece.path, error))?;
+                // No more than a piece is, whatever has its name.
+                let bytes = pieces::read_open(file, pieces::PIECE as u64 + 1).map_err(unread)?;
                 new.make_folder(&folder)?;
                 self.put(&target, &bytes, new)?;
             }
@@ -1533,6 +1615,9 @@ impl Parts {
             let folder = to.join("manual");
             new.make_folder(&folder)?;
             let (source, target) = (from.dir().join("manual").join(name), folder.join(name));
+            let unread = |error| unwritten(&source, error);
+            let mut reader = File::open(&source).map_err(unread)?;
+            seen.insert(source.clone(), id_of(&reader).map_err(unread)?);
             if is_there(&target) {
                 if !is_same_file(&source, &target)? {
                     return Err(Error::Exists { name: name.clone() });
@@ -1540,8 +1625,6 @@ impl Parts {
                 count(std::fs::metadata(&target).map_or(0, |meta| meta.len()));
                 continue;
             }
-            let unread = |error| unwritten(&source, error);
-            let mut reader = File::open(&source).map_err(unread)?;
             let mut part = part_in(&folder, UNFINISHED)?;
             let mut buffer = vec![0; CHUNK];
             loop {
@@ -1561,22 +1644,36 @@ impl Parts {
             new.files.push(target);
         }
         // The marks before the lists they are for.
-        let is_list = |name: &str| name.ends_with(".json");
-        let marks = self.lists.iter().filter(|(name, _)| !is_list(name));
-        let lists = self.lists.iter().filter(|(name, _)| is_list(name));
-        for (name, bytes) in marks.chain(lists) {
+        let marks = self.lists.iter().filter(|list| list.is_mark);
+        let lists = self.lists.iter().filter(|list| !list.is_mark);
+        for list in marks.chain(lists) {
             job.check()?;
             let folder = lists_of(&to);
             new.make_folder(&folder)?;
-            let (source, target) = (lists_of(from.dir()).join(name), folder.join(name));
-            if !is_there(&target) {
-                let bytes = std::fs::read(&source).map_err(|error| unwritten(&source, error))?;
+            let (source, target) = (&list.source, folder.join(&list.name));
+            seen.insert(source.clone(), identity(source)?);
+            if list.is_mark {
+                // Made anew: what the one here holds is not read.
+                match is_there(&target) {
+                    true if !is_mark(&target) => {
+                        let name = list.name.clone();
+                        return Err(Error::Exists { name });
+                    }
+                    true => {}
+                    false => self.put(&target, b"", new)?,
+                }
+            } else if !is_there(&target) {
+                // No more than a list is, and only what is one, whatever has
+                // become of the file since it was looked at.
+                let bytes = list_to_move(source, &list.name)?;
                 self.put(&target, &bytes, new)?;
-            } else if !is_same_file(&source, &target)? {
-                return Err(Error::Exists { name: name.clone() });
+            } else if !is_same_file(source, &target)? {
+                let name = list.name.clone();
+                return Err(Error::Exists { name });
             }
-            count(*bytes);
+            count(list.bytes);
         }
+        self.seen = seen;
         Ok(())
     }
 
@@ -1612,26 +1709,34 @@ impl Parts {
             done += bytes;
             job.show(done, total, false);
         }
-        for (name, _) in &self.lists {
-            let [old, copied] = [from.dir(), home.dir()].map(|dir| lists_of(dir).join(name));
-            if !is_same_file(&old, &copied)? {
-                return Err(Error::BackupDamaged(name.clone()));
+        for list in &self.lists {
+            let copied = lists_of(home.dir()).join(&list.name);
+            let arrived = match list.is_mark {
+                true => is_mark(&copied),
+                false => is_same_file(&list.source, &copied)?,
+            };
+            if !arrived {
+                return Err(Error::BackupDamaged(list.name.clone()));
             }
         }
-        Ok(())
+        // Every backup that was read here is read there, kept as it was.
+        let (here, there) = (from.auto_listing()?, home.auto_listing()?);
+        let arrived = |one: &BackupInfo| there.backups.contains(one);
+        match here.backups.iter().find(|one| !arrived(one)) {
+            Some(one) => Err(Error::BackupDamaged(one.id.clone())),
+            None => Ok(()),
+        }
     }
 
     /// Removes it from the folder it was in, and the folder's record if nothing of
     /// the backups is left there. What cannot be removed stays: it is only in the way.
-    fn remove(self, from: Arc<Home>) {
+    /// `held` are the folders of its automatic backups, which stay what they are
+    /// until the files are gone from them.
+    fn remove(self, from: Arc<Home>, held: Vec<File>) {
         let dir = from.dir().to_path_buf();
         let (lists, pieces, manual) = (lists_of(&dir), pieces_of(&dir), dir.join("manual"));
         // The lists first, so that none is there without its pieces.
-        let mut files: Vec<PathBuf> = self
-            .lists
-            .iter()
-            .map(|(name, _)| lists.join(name))
-            .collect();
+        let mut files: Vec<PathBuf> = self.lists.into_iter().map(|list| list.source).collect();
         let mut folders = HashSet::new();
         for piece in self.pieces {
             folders.extend(piece.path.parent().map(Path::to_path_buf));
@@ -1639,9 +1744,19 @@ impl Parts {
         }
         files.extend(self.zips.iter().map(|(name, _)| manual.join(name)));
         let mut left = 0;
-        for file in files {
-            left += usize::from(std::fs::remove_file(file).is_err());
-        }
+        // Each from its folder, which is held meanwhile, and only the file that
+        // was copied: what another put in its place stays.
+        let seen = self.seen;
+        let files = files.into_iter().filter_map(|file| {
+            let id = seen.get(&file).copied();
+            left += usize::from(id.is_none());
+            Some((file, id?))
+        });
+        let mut stayed = 0;
+        remove_seen(files, |_, gone| stayed += usize::from(!gone));
+        left += stayed;
+        // A folder that is held cannot be removed.
+        drop(held);
         if left > 0 {
             tracing::warn!(
                 left,
@@ -1673,14 +1788,6 @@ impl Parts {
             let _ = std::fs::remove_dir(dir);
         }
     }
-}
-
-/// Whether a file among the lists has a name the app gives there.
-fn is_list_or_mark(name: &str) -> bool {
-    let id = name.strip_suffix(".json").or(name.strip_suffix(".keep"));
-    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    id.and_then(|id| id.split_once('-'))
-        .is_some_and(|(at, number)| at.len() >= 13 && is_number(at) && is_number(number))
 }
 
 fn is_there(path: &Path) -> bool {
@@ -1715,11 +1822,52 @@ struct Board {
     views: watch::Sender<Vec<BackupJob>>,
     cancels: Mutex<HashMap<u64, CancellationToken>>,
     last_id: AtomicU64,
+    /// Those no one has asked for yet.
+    failed: Mutex<Vec<BackupJob>>,
 }
 
 fn is_busy(jobs: &[BackupJob], id: &str) -> bool {
     jobs.iter()
         .any(|job| job.server_id == id && matches!(job.state, JobState::Active))
+}
+
+/// The latest run of a server that some work ended for itself.
+#[derive(Debug, Clone, Copy)]
+struct Ended {
+    run: u64,
+    is_over: bool,
+    has_backup: bool,
+}
+
+type OwnStops = watch::Sender<HashMap<String, Ended>>;
+
+/// Held by work that ends a run of a server for itself, from before that until the
+/// work is over, whatever came of it. It backs the server up itself then: the backup
+/// at a stop is made only if it did not.
+pub struct OwnStop {
+    all: Arc<OwnStops>,
+    id: String,
+    run: u64,
+}
+
+impl OwnStop {
+    /// The server was backed up as it had ended, or nothing of it is owed that.
+    pub fn has_backup(&self) {
+        self.change(|ended| ended.has_backup = true);
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Ended)) {
+        self.all.send_if_modified(|all| {
+            let ended = all.get_mut(&self.id).filter(|one| one.run == self.run);
+            ended.map(change).is_some()
+        });
+    }
+}
+
+impl Drop for OwnStop {
+    fn drop(&mut self) {
+        self.change(|ended| ended.is_over = true);
+    }
 }
 
 /// A job that goes on. If it is dropped before its end it was given up or broke off.
@@ -1729,6 +1877,7 @@ pub(crate) struct Job {
     pub(crate) cancel: CancellationToken,
     /// When the watchers heard of it last.
     shown: Mutex<Option<Instant>>,
+    own_stop: Mutex<Option<OwnStop>>,
     has_ended: bool,
 }
 
@@ -1755,7 +1904,19 @@ impl Job {
             id,
             cancel,
             shown: Mutex::default(),
+            own_stop: Mutex::default(),
             has_ended: false,
+        }
+    }
+
+    /// The run of the server that it stops for itself.
+    pub(super) fn stops(&self, stop: OwnStop) {
+        *locked(&self.own_stop) = Some(stop);
+    }
+
+    fn has_backup(&self) {
+        if let Some(stop) = &*locked(&self.own_stop) {
+            stop.has_backup();
         }
     }
 
@@ -1804,6 +1965,9 @@ impl Job {
 
     fn end(mut self, failure: Option<&Error>) {
         self.has_ended = true;
+        if failure.is_none() {
+            self.has_backup();
+        }
         self.finish(match failure {
             None => JobState::Done,
             Some(Error::Cancelled) => JobState::Cancelled,
@@ -1813,7 +1977,13 @@ impl Job {
 
     fn finish(&self, state: JobState) {
         locked(&self.board.cancels).remove(&self.id);
-        self.update(|job| job.state = state);
+        self.update(|job| {
+            job.state = state;
+            // Before anyone hears that it is over.
+            if matches!(job.state, JobState::Failed(_)) {
+                locked(&self.board.failed).push(job.clone());
+            }
+        });
     }
 
     fn update(&self, change: impl FnOnce(&mut BackupJob)) {
@@ -1886,6 +2056,9 @@ fn again(error: &Error) -> Error {
         Error::BackupKept => Error::BackupKept,
         Error::UnknownBackup(id) => Error::UnknownBackup(id.clone()),
         Error::BadName(name) => Error::BadName(name.clone()),
+        Error::NameUnkept(name) => Error::NameUnkept(name.clone()),
+        Error::NamesAlike(name) => Error::NamesAlike(name.clone()),
+        Error::WorldLoadsPrograms(name) => Error::WorldLoadsPrograms(name.clone()),
         Error::InUse { name } => Error::InUse { name: name.clone() },
         Error::Exists { name } => Error::Exists { name: name.clone() },
         Error::Link { name } => Error::Link { name: name.clone() },

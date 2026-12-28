@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::world_path;
 use crate::files::handles::{failed, long_name};
-use crate::paths::is_file_name;
+use crate::paths::is_stored_name;
 use crate::{Error, Result};
 
 /// The game holds a lock on this file in a world, so it can be neither read nor
@@ -18,6 +18,30 @@ pub(super) const LOCK_FILE: &str = "session.lock";
 pub(super) const LEVEL_FILES: [&str; 2] = ["level.dat", "level.dat_old"];
 /// Begins the names of what the app itself puts together in a server folder.
 const OWN_PREFIX: &str = ".mcsm-";
+
+/// The folders right in a server folder that a server loads programs or their
+/// settings from. None is a world, whatever is in it: what is put back as a world
+/// would run with the next start.
+const PROGRAM_FOLDERS: [&str; 10] = [
+    "plugins",
+    "mods",
+    "coremods",
+    "libraries",
+    "versions",
+    "cache",
+    "config",
+    "bundler",
+    ".fabric",
+    ".quilt",
+];
+
+/// Whether the place `at` is such a folder or in one, in whatever letters.
+pub(crate) fn loads_programs(at: &str) -> bool {
+    let first = at.split('/').next().unwrap_or(at);
+    PROGRAM_FOLDERS
+        .iter()
+        .any(|folder| first.eq_ignore_ascii_case(folder))
+}
 
 /// The worlds of a server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +54,8 @@ pub struct Worlds {
 }
 
 /// The world that `level_name` names, the ones a server puts beside it, and every
-/// other folder right in the server folder that has a `level.dat`.
+/// other folder right in the server folder that has a `level.dat`. A folder the
+/// server loads programs from is none, also when `level_name` names it.
 ///
 /// [`Error::WorldIsLink`] if one of them is a link: leaving it out would look like
 /// a whole backup. [`Error::BadName`] if `level_name` leads out of the folder.
@@ -40,14 +65,15 @@ pub fn find(server_dir: &Path, level_name: &str) -> Result<Worlds> {
     let root = resolved(server_dir)?;
     let mut folders = Vec::new();
     for suffix in ["", "_nether", "_the_end"] {
-        folders.extend(folder_at(&root, &format!("{level_name}{suffix}"))?);
+        let folder = folder_at(&root, &format!("{level_name}{suffix}"))?;
+        folders.extend(folder.filter(|folder| !loads_programs(folder)));
     }
     let unreadable = |error| failed(&root, error);
     for entry in std::fs::read_dir(&root).map_err(unreadable)? {
         let entry = entry.map_err(unreadable)?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let kind = entry.file_type().map_err(unreadable)?;
-        if name.starts_with(OWN_PREFIX) || kind.is_file() {
+        if name.starts_with(OWN_PREFIX) || kind.is_file() || loads_programs(&name) {
             continue;
         }
         let level = entry.path().join("level.dat");
@@ -155,11 +181,11 @@ pub(super) struct Walked {
 
 /// Looks through `folders` of the resolved server folder `root`, of which the empty
 /// one is the folder itself. Links in them are left out and named, and so are not
-/// the `session.lock` of the game, which is right beside a `level.dat` or
+/// the `session.lock` of the game, which is right beside a file `level.dat` or
 /// `level.dat_old`, and what the app itself is putting together right in the
 /// server folder: anywhere else such a name is the user's, a file like any other.
-/// A name that Windows would not make again is [`Error::BadName`]: the whole
-/// backup could not be put back for it.
+/// A name that Windows would not make again is [`Error::NameUnkept`]: the whole
+/// backup could not be put back for it. The name of a device is none such.
 pub(super) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
     let mut walked = Walked::default();
     for folder in folders {
@@ -186,10 +212,12 @@ pub(super) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
             Err(error) => return Err(unreadable(error)),
         };
         let entries: Vec<DirEntry> = entries.collect::<io::Result<_>>().map_err(unreadable)?;
+        // A file of that name: a folder called so makes no world of the one it
+        // is in.
         let is_level = |name: &str| {
-            entries
-                .iter()
-                .any(|entry| entry.file_name().eq_ignore_ascii_case(name))
+            let is_file = |entry: &DirEntry| entry.file_type().is_ok_and(|kind| kind.is_file());
+            let named = |entry: &&DirEntry| entry.file_name().eq_ignore_ascii_case(name);
+            entries.iter().filter(named).any(is_file)
         };
         let is_world = LEVEL_FILES.into_iter().any(is_level);
         for entry in entries {
@@ -210,8 +238,8 @@ pub(super) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
                 walked.links.push(place);
                 continue;
             }
-            if !name.to_str().is_some_and(is_file_name) {
-                return Err(Error::BadName(place));
+            if !name.to_str().is_some_and(is_stored_name) {
+                return Err(Error::NameUnkept(place));
             }
             if kind.is_dir() {
                 left.push(place);

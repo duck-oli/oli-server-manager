@@ -208,7 +208,7 @@ pub fn in_tray(args: impl IntoIterator<Item = String>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     use windows_sys::Win32::System::Registry::RegDeleteTreeW;
 
@@ -219,11 +219,12 @@ mod tests {
 
     impl Place {
         fn new() -> Place {
-            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            // A count, not the time: two tests can begin in the same moment.
+            static MADE: AtomicU32 = AtomicU32::new(0);
             Place(format!(
                 r"Software\mc-server-manager-test-{}-{}",
                 std::process::id(),
-                nanos.as_nanos()
+                MADE.fetch_add(1, Ordering::Relaxed)
             ))
         }
 
@@ -280,6 +281,15 @@ mod tests {
         let name = place.0.clone();
         drop(place);
         assert!(Key::open(&name, KEY_QUERY_VALUE).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_entry_goes_with_the_app() {
+        let setup = include_str!("../../../tools/installer.iss");
+        let line = format!(
+            r#"Root: HKCU; Subkey: "{RUN}"; ValueName: "{VALUE}"; Flags: uninsdeletevalue dontcreatekey"#
+        );
+        assert!(setup.lines().any(|one| one == line));
     }
 
     #[test]

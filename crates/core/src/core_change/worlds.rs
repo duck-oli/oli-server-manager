@@ -5,7 +5,7 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use crate::backup::world::{path_of, resolved};
+use crate::backup::world::{loads_programs, path_of, resolved};
 use crate::config::world_path;
 use crate::files::handles::failed;
 use crate::level::{LevelVersion, level_version};
@@ -117,9 +117,10 @@ fn rule(from: ServerKind, to: ServerKind) -> Rule {
 /// to find the world `level_name` of one of the kind `from`. `versions` is the
 /// Vanilla list of the catalog, the newest first.
 ///
-/// Moves nothing. [`Error::BadName`] if `level_name` leads out of the folder, and
-/// [`Error::WorldIsLink`] if what is to be looked at or moved is a link or is
-/// reached through one.
+/// Moves nothing. [`Error::BadName`] if `level_name` leads out of the folder,
+/// [`Error::WorldLoadsPrograms`] if it names a folder the server loads programs
+/// from, and [`Error::WorldIsLink`] if what is to be looked at or moved is a
+/// link or is reached through one.
 pub fn world_moves(
     root: &Path,
     level_name: &str,
@@ -137,6 +138,11 @@ pub fn world_moves(
         return Ok(Verdict::Refused(Why::NotTried));
     }
     let world = world_path(level_name).ok_or_else(|| Error::BadName(level_name.to_string()))?;
+    // As for a backup, such a folder is no world, whatever is in it: nothing
+    // is moved into one, where the new core has its own files.
+    if loads_programs(&world) {
+        return Err(Error::WorldLoadsPrograms(level_name.to_string()));
+    }
     let root = resolved(root)?;
     let Some(level) = level_file(&root, &world)? else {
         return Ok(match rule {
@@ -624,6 +630,20 @@ mod tests {
         let folder = Folder::new();
         let got = folder.moves("../world", Paper, Vanilla);
         assert!(matches!(got, Err(Error::BadName(_))), "{got:?}");
+    }
+
+    #[test]
+    fn nothing_is_moved_into_a_folder_the_server_loads_programs_from() {
+        for name in ["plugins", "Versions", "libraries/world"] {
+            let folder = split(name, &fixtures::as_1_20_1());
+            let got = folder.moves(name, Paper, Vanilla);
+            assert!(
+                matches!(&got, Err(Error::WorldLoadsPrograms(named)) if named == name),
+                "{name}: {got:?}"
+            );
+            // Where nothing of a world moves, its name is not asked about.
+            assert_eq!(folder.verdict(name, Paper, Purpur), Verdict::Fine, "{name}");
+        }
     }
 
     #[test]

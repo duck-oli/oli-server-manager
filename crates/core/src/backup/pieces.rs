@@ -6,8 +6,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::DirEntry;
-use std::io::{self, ErrorKind, Write};
+use std::fs::{DirEntry, File};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -18,7 +18,7 @@ use tempfile::NamedTempFile;
 
 use super::moment::{Moment, reached};
 use super::place::BadPlace;
-use crate::files::handles::failed;
+use crate::files::handles::{self, Identity, failed, hold, id_of, open_to_delete};
 use crate::http::long_path;
 use crate::store::persist;
 use crate::{Error, Result};
@@ -103,10 +103,24 @@ pub(super) struct Found {
 /// Looks through the folder `dir` of the pieces. What is not the app's is not told,
 /// and no folder is looked into but those the app makes there.
 pub(super) fn look(dir: &Path) -> Result<Found> {
+    look_as(dir, false)
+}
+
+/// As [`look`], with the pieces in whatever letters too: Windows finds one by
+/// its name so, and so it is read. For moving them; nothing is deleted by this.
+pub(super) fn look_to_move(dir: &Path) -> Result<Found> {
+    look_as(dir, true)
+}
+
+fn look_as(dir: &Path, any_letters: bool) -> Result<Found> {
+    let lower = |name: &str| match any_letters {
+        true => name.to_ascii_lowercase(),
+        false => name.to_string(),
+    };
     let mut found = Found::default();
     for entry in listed(dir)? {
         let name = entry.file_name();
-        let shard = name.to_string_lossy();
+        let shard = lower(&name.to_string_lossy());
         let is_shard = shard.len() == 2
             && shard
                 .bytes()
@@ -118,9 +132,9 @@ pub(super) fn look(dir: &Path) -> Result<Found> {
         }
         for (path, bytes) in entries(&entry.path())? {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            match PieceId::parse(&name) {
+            match PieceId::parse(&lower(&name)) {
                 // Elsewhere it would never be looked for.
-                Some(id) if name.starts_with(shard.as_ref()) => {
+                Some(id) if id.to_string().starts_with(&shard) => {
                     found.pieces.push(PieceFile { id, path, bytes });
                 }
                 None if is_unfinished(&name) => found.unfinished.push((path, bytes)),
@@ -159,6 +173,61 @@ fn listed(folder: &Path) -> Result<Vec<DirEntry>> {
     .map_err(|error| failed(folder, error))
 }
 
+/// Holds `folder`, which is the app's own, so that it stays the plain folder it
+/// is while something is written or deleted in it: through a link, that would
+/// be somewhere else. `None` if it is not there.
+pub(super) fn hold_folder(folder: &Path) -> Result<Option<File>> {
+    match hold(folder) {
+        Ok(held) => Ok(Some(held)),
+        Err(Error::Link { .. }) => Err(Error::BackupPlace(BadPlace::Link)),
+        Err(Error::Io { source, .. }) if source.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Removes the files at `paths` and tells of each whether it is gone. The
+/// folder each is in is held meanwhile; from one that cannot be, nothing goes.
+pub(super) fn remove_held(paths: impl Iterator<Item = PathBuf>, gone: impl FnMut(&Path, bool)) {
+    let remove = |path: &Path, ()| std::fs::remove_file(path).is_ok();
+    remove_each(paths.map(|path| (path, ())), remove, gone)
+}
+
+/// As [`remove_held`], and of each only the file that was `seen` there: what
+/// has taken its place since is another's and stays. It is deleted through
+/// the handle it was known by.
+pub(super) fn remove_seen(
+    files: impl Iterator<Item = (PathBuf, Identity)>,
+    gone: impl FnMut(&Path, bool),
+) {
+    let remove = |path: &Path, seen: Identity| {
+        let Ok(held) = open_to_delete(path) else {
+            return false;
+        };
+        id_of(&held).is_ok_and(|id| id == seen) && handles::remove(held, path).is_ok()
+    };
+    remove_each(files, remove, gone)
+}
+
+fn remove_each<T>(
+    files: impl Iterator<Item = (PathBuf, T)>,
+    remove: impl Fn(&Path, T) -> bool,
+    mut gone: impl FnMut(&Path, bool),
+) {
+    let mut held: Option<(PathBuf, Option<File>)> = None;
+    for (path, known) in files {
+        let folder = path.parent().unwrap_or(Path::new(""));
+        if held.as_ref().is_none_or(|(of, _)| of != folder) {
+            // The one before is let go first.
+            drop(held.take());
+            let folder_held = hold_folder(folder).ok().flatten();
+            held = Some((folder.to_path_buf(), folder_held));
+        }
+        let is_held = held.as_ref().is_some_and(|(_, held)| held.is_some());
+        let removed = is_held && remove(&path, known);
+        gone(&path, removed);
+    }
+}
+
 /// Fails if a link is at `folder`, which is the app's own: what it leads to is not,
 /// and things are deleted there.
 pub(super) fn refuse_link(folder: &Path) -> Result<()> {
@@ -173,12 +242,35 @@ fn path_of(dir: &Path, id: PieceId) -> PathBuf {
     dir.join(&name[..2]).join(name)
 }
 
+/// All of a file of the backups that is no longer than `limit`, which is the
+/// most the app writes there: whatever else has that name is not read into
+/// memory. Such a one is [`ErrorKind::FileTooLarge`].
+pub(super) fn read_within(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    read_open(File::open(path)?, limit)
+}
+
+/// As [`read_within`], of a file that is open.
+pub(super) fn read_open(file: File, limit: u64) -> io::Result<Vec<u8>> {
+    if file.metadata()?.len() > limit {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
+    let mut bytes = Vec::new();
+    // It may grow meanwhile.
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    match bytes.len() as u64 > limit {
+        true => Err(ErrorKind::FileTooLarge.into()),
+        false => Ok(bytes),
+    }
+}
+
 /// What the piece `id` holds. `None` if it is not there or holds something else.
 pub(super) fn read(dir: &Path, id: PieceId) -> Result<Option<Vec<u8>>> {
     let path = path_of(dir, id);
-    let stored = match std::fs::read(&path) {
+    // How it is stored, and no more than a piece.
+    let stored = match read_within(&path, PIECE as u64 + 1) {
         Ok(stored) => stored,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::FileTooLarge => return Ok(None),
         Err(error) => return Err(failed(&path, error)),
     };
     let content = match stored.split_first() {
@@ -312,6 +404,7 @@ impl Writer {
         let path = path_of(&self.dir, id);
         let folder = path.parent().unwrap_or(&self.dir);
         make_folder(folder)?;
+        let _held = hold_folder(folder)?;
         let write = || {
             let mut temp = NamedTempFile::new_in(long_path(folder)?)?;
             temp.write_all(&[how])?;
@@ -337,10 +430,12 @@ impl Writer {
     /// the disk that the server needs to save its world.
     pub(super) fn take_back(self) {
         let state = self.state.into_inner();
-        for id in state.unwrap_or_else(PoisonError::into_inner).new {
-            // What stays is removed when tidying up.
-            let _ = std::fs::remove_file(path_of(&self.dir, id));
-        }
+        let mut new = state.unwrap_or_else(PoisonError::into_inner).new;
+        // Those of one folder together.
+        new.sort_unstable();
+        let paths = new.into_iter().map(|id| path_of(&self.dir, id));
+        // What stays is removed when tidying up.
+        remove_held(paths, |_, _| {});
     }
 }
 
@@ -403,6 +498,25 @@ mod tests {
             .unwrap();
         assert_eq!(inflated(&packed[..state.total_out() as usize]), None);
         assert_eq!(read(dir.path(), PieceId::of(b"x")).unwrap(), None);
+    }
+
+    #[test]
+    fn a_file_that_is_longer_than_a_piece_can_be_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        // What it holds is what its name says, but no piece is that long.
+        let content = vec![7; PIECE + 1];
+        let id = PieceId::of(&content);
+        let path = path_of(dir.path(), id);
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, [&[PLAIN][..], &content].concat()).unwrap();
+        assert!(read(dir.path(), id).unwrap().is_none());
+        // The longest there is.
+        let content = vec![7; PIECE];
+        let id = PieceId::of(&content);
+        let path = path_of(dir.path(), id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, [&[PLAIN][..], &content].concat()).unwrap();
+        assert!(read(dir.path(), id).unwrap() == Some(content));
     }
 
     #[test]

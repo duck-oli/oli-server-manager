@@ -13,6 +13,8 @@ pub mod auto;
 pub mod full;
 pub mod keep;
 mod live;
+#[cfg(test)]
+mod measure;
 #[doc(hidden)]
 pub mod moment;
 mod pieces;

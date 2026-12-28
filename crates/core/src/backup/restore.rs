@@ -21,10 +21,12 @@ use super::live::POLL;
 use super::moment::{Moment, reached};
 use super::place::Home;
 use super::service::{Backups, Job, Stage, Step, Tab};
-use super::world::{LEVEL_FILES, LOCK_FILE, Seen, Walked, is_below, path_of, resolved, walk};
+use super::world::{
+    LEVEL_FILES, LOCK_FILE, Seen, Walked, is_below, loads_programs, path_of, resolved, walk,
+};
 use super::{Auto, Cause, Contents, Entry, EntryKind};
 use crate::catalog::Catalog;
-use crate::config::{level_name, load, world_path};
+use crate::config::{Properties, level_name, world_path};
 use crate::exchange::{
     MAX_SETTINGS, PROPERTIES_FILE, Purpose, Recovered, Rewritten, Spot, Swap, SwapStep, Unit,
     in_place, is_own, is_there, last, name_of, purpose_of, read_whole, recorded, spot, unwritten,
@@ -33,7 +35,7 @@ use crate::files::handles::{failed, hold, is_link};
 use crate::files::{RESTORE_DIR, runs_elsewhere};
 use crate::install::launch_files;
 use crate::model::{Server, ServerConfig, ServerKind};
-use crate::paths::is_file_name;
+use crate::paths::{is_file_name, is_stored_name};
 use crate::run::{RunState, can_start_in};
 use crate::store::{Changing, MAX_CONFIG, SERVER_FILE, config_bytes};
 use crate::{Error, Result};
@@ -123,12 +125,21 @@ pub(crate) fn restore(
     crate::core_change::settle_or_drop(this, id);
     let _kept = stopped(this, job, id, may_stop)?;
     job.stage(Stage::Waiting);
+    // From before it is looked at what goes until all is over nobody writes
+    // into the folder for the user: what is written then would be in neither
+    // backup, or would keep this from being taken back.
+    let _alone = this.ctx.store.reserve_exchange(id, || job.check())?;
     let unfinished = || Error::RestoreUnfinished(id.to_string());
     // Not over one that was broken off: what that put aside would be lost.
-    recover_one(this, id).map_err(|error| {
+    let (_, kept) = recover_one(this, id).map_err(|error| {
         tracing::warn!(server = %id, kind = error.kind(), "cannot take back what was broken off");
         unfinished()
     })?;
+    // Nobody is told here: whoever asked for this one hears of this one.
+    if !kept.is_empty() {
+        let kept_beside = kept.len();
+        tracing::info!(server = %id, kept_beside, "took back what was broken off before another is put back");
+    }
     // Once more for what was taken back just now: the next exchange takes
     // away what tells how that ended.
     crate::core_change::settle_or_drop(this, id);
@@ -186,7 +197,7 @@ pub(crate) fn told(this: &Backups, step: SwapStep) {
 
 /// Takes back what an earlier run of the app was exchanging when it ended, see
 /// [`Backups::recover_telling`].
-pub(super) fn recover(this: &Backups) -> Vec<(String, TakenBack, Result<()>)> {
+pub(super) fn recover(this: &Backups) -> Vec<(String, TakenBack, Result<Vec<String>>)> {
     let mut ids = recorded(&this.ctx.paths.state);
     // And what ended before anything was written down, which is only in the way.
     // A folder that cannot be looked into now, as on a drive that is away, has
@@ -211,20 +222,25 @@ pub(super) fn recover(this: &Backups) -> Vec<(String, TakenBack, Result<()>)> {
         };
         match recover_one(this, &id) {
             // Also if only what was unpacked was left, as it was told before.
-            Ok(Recovered::Tidied(Purpose::Restore) | Recovered::TakenBack(Purpose::Restore)) => {
-                tracing::info!(server = %id, "took back a backup that was put back in part");
-                told.push((id, TakenBack::Restore, Ok(())));
+            Ok((
+                Recovered::Tidied(Purpose::Restore) | Recovered::TakenBack(Purpose::Restore),
+                kept,
+            )) => {
+                let kept_beside = kept.len();
+                tracing::info!(server = %id, kept_beside, "took back a backup that was put back in part");
+                told.push((id, TakenBack::Restore, Ok(kept)));
             }
-            Ok(Recovered::TakenBack(Purpose::Core)) => {
-                tracing::info!(server = %id, "took back a change of the core that was not finished");
-                told.push((id, TakenBack::CoreChange, Ok(())));
+            Ok((Recovered::TakenBack(Purpose::Core), kept)) => {
+                let kept_beside = kept.len();
+                tracing::info!(server = %id, kept_beside, "took back a change of the core that was not finished");
+                told.push((id, TakenBack::CoreChange, Ok(kept)));
             }
             // Nothing of the server had been touched for it, and the user was
             // told then that it failed, if the app lived to tell.
-            Ok(Recovered::Tidied(Purpose::Core)) => {
+            Ok((Recovered::Tidied(Purpose::Core), _)) => {
                 tracing::info!(server = %id, "removed what was put together for another core");
             }
-            Ok(Recovered::Nothing) => {}
+            Ok((Recovered::Nothing, _)) => {}
             Err(error) => {
                 tracing::warn!(server = %id, kind = error.kind(), "cannot take back what was broken off");
                 told.push((id, what, Err(error)));
@@ -238,11 +254,12 @@ pub(super) fn recover(this: &Backups) -> Vec<(String, TakenBack, Result<()>)> {
 }
 
 /// Makes the folder of a server whole again, by the record and by what
-/// `.mcsm-restore` says of itself, and tells what that took.
-pub(crate) fn recover_one(this: &Backups, id: &str) -> Result<Recovered> {
+/// `.mcsm-restore` says of itself, and tells what that took and what it kept
+/// beside.
+pub(crate) fn recover_one(this: &Backups, id: &str) -> Result<(Recovered, Vec<String>)> {
     // What cannot be the name of a record has none.
     if !is_file_name(id) {
-        return Ok(Recovered::Nothing);
+        return Ok((Recovered::Nothing, Vec::new()));
     }
     this.ctx.store.with_server(id, |server| {
         let root = resolved(&server.dir)?;
@@ -255,7 +272,7 @@ pub(crate) fn recover_one(this: &Backups, id: &str) -> Result<Recovered> {
             refuse_running(this, server)?;
             Ok(kept)
         };
-        swap_in(this, id, &root).recover(may_move, &|step| told(this, step))
+        swap_in(this, id, &root).recover_naming(may_move, &|step| told(this, step))
     })
 }
 
@@ -281,8 +298,8 @@ pub(crate) fn stopped<'a>(
 ) -> Result<Changing<'a>> {
     for _ in 0..STOPS {
         job.check()?;
-        let now = this.supervisor.state(id).borrow().state.clone();
-        match now {
+        let now = this.supervisor.state(id).borrow().clone();
+        match now.state {
             // Nothing can be typed to it.
             RunState::Left { .. } | RunState::Unknown => break,
             RunState::Stopped | RunState::Crashed { .. } => {
@@ -298,8 +315,13 @@ pub(crate) fn stopped<'a>(
             break;
         }
         job.stage(Stage::Stopping);
-        // Before it is told: whoever sees the run end knows what ended it.
-        this.stops(id);
+        let run = now
+            .run
+            .filter(|_| !matches!(now.state, RunState::Stopping { .. }));
+        // One that someone else stops is theirs.
+        if let Some(run) = run {
+            job.stops(this.stops_for_itself(id, run));
+        }
         let stop = job.cancel.run_until_cancelled(this.supervisor.stop(id));
         let stop = tokio::runtime::Handle::current().block_on(stop);
         stop.ok_or(Error::Cancelled)??;
@@ -463,8 +485,8 @@ pub(crate) fn unchanged(from: &Path, root: &Path, at: &str, held: &Held) -> Resu
 }
 
 /// Whether the file at the place `at` is the lock of the game, which the backup
-/// passed over: one that it does not hold, right beside a `level.dat` or
-/// `level.dat_old` that it holds.
+/// passed over: one that it does not hold, right beside a file `level.dat` or
+/// `level.dat_old` that it holds. A folder of such a name is none.
 fn is_game_lock(at: &str, held: &Held) -> bool {
     let (folder, name) = at.rsplit_once('/').unwrap_or(("", at));
     let is_level = |path: &String| {
@@ -474,7 +496,10 @@ fn is_game_lock(at: &str, held: &Held) -> bool {
                 .iter()
                 .any(|level| name.eq_ignore_ascii_case(level))
     };
-    name.eq_ignore_ascii_case(LOCK_FILE) && !held.contains_key(at) && held.keys().any(is_level)
+    let mut files = held.iter().filter(|(_, file)| file.is_some());
+    name.eq_ignore_ascii_case(LOCK_FILE)
+        && !held.contains_key(at)
+        && files.any(|(path, _)| is_level(path))
 }
 
 /// Unpacks the backup into `.mcsm-restore`, which was just made, backs up what is
@@ -521,7 +546,7 @@ fn prepared(
             let (kept, held) = if now.is_empty() {
                 (Kept::Nothing, Held::new())
             } else {
-                match this.auto_now(job, id, Cause::BeforeRestore) {
+                match this.auto_now(job, id, Cause::BeforeRestore, true) {
                     Ok(Auto::Made(made)) => {
                         let contents = home.auto_contents(&made.id)?;
                         (
@@ -530,9 +555,9 @@ fn prepared(
                         )
                     }
                     Ok(Auto::Nobody) => return Err(Error::NoWorld),
-                    // The world that the settings name is gone or empty, and the
-                    // others are still not to be lost.
-                    Err(Error::NoWorld) => whole()?,
+                    // The world that the settings name is gone or empty, or is
+                    // none, and the others are still not to be lost.
+                    Err(Error::NoWorld | Error::WorldLoadsPrograms(_)) => whole()?,
                     Err(error) => return Err(error),
                 }
             };
@@ -545,7 +570,7 @@ fn prepared(
         unchanged(root, root, &unit.at, &held)?;
     }
     let files = match asked.what {
-        What::World => level_named(server, root, &coming.level_name)?,
+        What::World => level_named(root, &coming.level_name)?,
         What::Whole => merged(server, root, coming.config.as_ref())?,
     };
     Ok((units, files.into_iter().collect(), held))
@@ -556,7 +581,14 @@ fn prepared(
 /// returns.
 fn unpack(contents: &mut dyn Contents, what: What, new: &Path, job: &Job) -> Result<Coming> {
     let entries = contents.entries().to_vec();
-    let worlds = contents.worlds().to_vec();
+    // A backup can come from anyone. A folder the server loads programs from is
+    // left out: the worlds go back without it. Not so the world the server is to
+    // open, without which there would be none.
+    let is_world = |world: &&String| !loads_programs(world);
+    let worlds: Vec<String> = contents.worlds().iter().filter(is_world).cloned().collect();
+    if what == What::World && loads_programs(contents.level_name()) {
+        return Err(Error::WorldLoadsPrograms(contents.level_name().to_string()));
+    }
     let is_wanted = |path: &str| match what {
         What::World => worlds.iter().any(|world| is_below(path, world)),
         What::Whole => !is_own(path),
@@ -745,12 +777,14 @@ fn merged(
 
 /// The settings with the world of the backup as the one to open, unless they
 /// name it already.
-fn level_named(server: &Server, root: &Path, level: &str) -> Result<Option<Rewritten>> {
-    let mut settings = load(&server.dir)?;
+fn level_named(root: &Path, level: &str) -> Result<Option<Rewritten>> {
+    // Both from one reading: what is written anew is what was there but for
+    // the name of the world.
+    let before = read_whole(&root.join(PROPERTIES_FILE), MAX_SETTINGS)?;
+    let mut settings = Properties::of_file(before.as_deref());
     if world_path(level_name(&settings)).as_deref() == Some(level) {
         return Ok(None);
     }
-    let before = read_whole(&root.join(PROPERTIES_FILE), MAX_SETTINGS)?;
     settings.set(LEVEL_NAME, level);
     Ok(Some(Rewritten {
         name: PROPERTIES_FILE.to_string(),
@@ -765,8 +799,8 @@ fn names_in(folder: &Path) -> Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in std::fs::read_dir(folder).map_err(unread)? {
         let name = entry.map_err(unread)?.file_name();
-        let name = name.into_string().ok().filter(|name| is_file_name(name));
-        names.push(name.ok_or_else(|| Error::BadName(name_of(folder)))?);
+        let name = name.into_string().ok().filter(|name| is_stored_name(name));
+        names.push(name.ok_or_else(|| Error::NameUnkept(name_of(folder)))?);
     }
     names.sort();
     Ok(names)
@@ -793,7 +827,12 @@ fn plan(
     match what {
         What::World => {
             for world in coming.worlds.iter().chain(going) {
-                places.push(spot(root, world).map_err(world_link)?);
+                let place = spot(root, world).map_err(world_link)?;
+                // By the name the folder has on the disk.
+                if loads_programs(&place.at) {
+                    return Err(Error::WorldLoadsPrograms(place.at));
+                }
+                places.push(place);
             }
         }
         What::Whole => {
@@ -914,4 +953,19 @@ fn exchanged(
     within
         .into_iter()
         .try_for_each(|unit| exchanged(root, new, unit, stays, units))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lock_beside_a_folder_named_like_a_level_is_not_the_games() {
+        let file = Some((1, SystemTime::UNIX_EPOCH));
+        let held = |level: Option<(u64, SystemTime)>| {
+            Held::from([("a".to_string(), None), ("a/Level.dat".to_string(), level)])
+        };
+        assert!(is_game_lock("a/session.lock", &held(file)));
+        assert!(!is_game_lock("a/session.lock", &held(None)));
+    }
 }

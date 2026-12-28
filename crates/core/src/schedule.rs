@@ -55,12 +55,23 @@ pub trait Hands: Send + Sync {
     fn state(&self, id: &str) -> watch::Receiver<RunSnapshot>;
     /// Types a line to this run of the server and to no other.
     fn send(&self, id: &str, run: u64, line: &str) -> Result<()>;
-    /// Returns once players can join.
-    async fn start(&self, id: &str) -> Result<(), StartError>;
+    /// How often a server was told to stay off, by the user or because the app or
+    /// Windows ends: not by a schedule. Like `state` in how it is asked for.
+    fn stops(&self, id: &str) -> u64;
+    /// Returns once players can join. `Cancelled` if the server was told to stay off
+    /// since `stops` was what the function of that name gave.
+    async fn start(&self, id: &str, stops: u64) -> Result<(), StartError>;
+    /// `start` of a server whose run `crashed` has just ended by itself. Too little
+    /// memory that was accepted for that run is accepted again.
+    async fn start_after_crash(&self, id: &str, crashed: u64, stops: u64)
+    -> Result<(), StartError>;
     /// Returns once it is off. If it `starts_again`, `start` follows unless the
     /// user ends the run meanwhile: no backup is made in between, and too little
     /// memory that was accepted is accepted again.
     async fn stop(&self, id: &str, starts_again: bool) -> Result<()>;
+    /// What follows a `stop` that `starts_again` is over, whatever came of it. A
+    /// server that was not started since stays off.
+    fn restart_over(&self, id: &str);
     async fn backup(&self, id: &str, cause: Cause) -> Result<Auto>;
 }
 
@@ -86,6 +97,12 @@ pub enum Told {
     },
     /// The server crashed so often that it is not started again.
     CrashLoop { server_id: String },
+    /// It crashed, and could not be started again.
+    NotRevived {
+        server_id: String,
+        /// Like that of `RunResult::Failed`.
+        kind: String,
+    },
 }
 
 pub struct Schedules {

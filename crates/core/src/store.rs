@@ -15,6 +15,7 @@ use serde_json::{Map, Value};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
+use crate::backup::place::BackupFolders;
 use crate::core_change::forget_undo;
 use crate::exchange::is_unfinished;
 use crate::files::{
@@ -152,6 +153,13 @@ struct State {
     /// The servers whose files are being changed now, by id, and by how many. They
     /// may run, but are neither started nor removed meanwhile.
     changing: HashMap<String, usize>,
+    /// Of those, the servers into whose folder something is written for the
+    /// user now, by how many.
+    writing: HashMap<String, usize>,
+    /// The servers in whose folder something is exchanged for something else.
+    /// Nothing is written into them for the user from when it is looked at
+    /// what goes until that is over.
+    exchanging: HashSet<String>,
     /// The ports that installs hold for the servers they are making.
     ports: HashSet<u16>,
 }
@@ -176,6 +184,16 @@ impl State {
             .ok_or_else(|| Error::UnknownServer(id.to_string()))?;
         if self.busy.get(id) == Some(&Use::Recycling) {
             return Err(Error::Busy(id.to_string()));
+        }
+        Ok(index)
+    }
+
+    /// Where a server is in the list, if its settings may be written now: not
+    /// while something in its folder is exchanged, as after that was broken off.
+    fn writable(&self, id: &str) -> Result<usize> {
+        let index = self.changeable(id)?;
+        if self.exchanging.contains(id) {
+            return Err(Error::RestoreUnfinished(id.to_string()));
         }
         Ok(index)
     }
@@ -222,6 +240,44 @@ impl Drop for Changing<'_> {
                 state.changing.remove(&self.id);
             }
         }
+    }
+}
+
+/// Keeps a listed server for whoever writes into its folder for the user,
+/// until dropped: an exchange in that folder waits for it.
+pub(crate) struct Writing<'a> {
+    kept: Changing<'a>,
+}
+
+impl Writing<'_> {
+    /// It ran, or was about to, when this was made.
+    pub(crate) fn running(&self) -> bool {
+        self.kept.running
+    }
+}
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        let mut state = self.kept.store.lock();
+        if let Some(count) = state.writing.get_mut(&self.kept.id) {
+            *count -= 1;
+            if *count == 0 {
+                state.writing.remove(&self.kept.id);
+            }
+        }
+    }
+}
+
+/// Keeps everyone from writing into the folder of a listed server for the user,
+/// until dropped.
+pub(crate) struct Exchanging<'a> {
+    store: &'a Store,
+    id: String,
+}
+
+impl Drop for Exchanging<'_> {
+    fn drop(&mut self) {
+        self.store.lock().exchanging.remove(&self.id);
     }
 }
 
@@ -336,6 +392,8 @@ impl Store {
                 settings,
                 busy: HashMap::new(),
                 changing: HashMap::new(),
+                writing: HashMap::new(),
+                exchanging: HashSet::new(),
                 ports: HashSet::new(),
             }),
             listing: Mutex::new(()),
@@ -430,7 +488,8 @@ impl Store {
         let dir = simplified(std::fs::canonicalize(&dir).map_err(io_error(&dir))?);
 
         check_not_ours(&self.paths, &dir)?;
-        check_folder(&state.entries, &dir)?;
+        let backups = BackupFolders::of(&self.paths, &state.settings.servers_dir);
+        check_folder(&state.entries, &backups, &dir)?;
         self.check_left(&config.id, &dir)?;
 
         let file = dir.join(SERVER_FILE);
@@ -473,11 +532,16 @@ impl Store {
         let bytes = crate::import::read_config(&dir)?
             .ok_or_else(|| io_error(&file)(ErrorKind::NotFound.into()))?;
         let config: ServerConfig = parse_json(&file, &bytes)?;
-        if state.entries.iter().any(|entry| entry.id == config.id) {
+        if state
+            .entries
+            .iter()
+            .any(|entry| same_id(&entry.id, &config.id))
+        {
             return Err(Error::AlreadyListed(config.id));
         }
         check_not_ours(&self.paths, &dir)?;
-        check_folder(&state.entries, &dir)?;
+        let backups = BackupFolders::of(&self.paths, &state.settings.servers_dir);
+        check_folder(&state.entries, &backups, &dir)?;
         self.check_left(&config.id, &dir)?;
         wanted()?;
         let mut entries = state.entries.clone();
@@ -533,7 +597,11 @@ impl Store {
             if !can_start_in(&dir, &config.launch) {
                 return Err(Error::PathTooLong(dir.clone()));
             }
-            let listed = self.lock().entries.iter().any(|e| e.id == config.id);
+            let listed = self
+                .lock()
+                .entries
+                .iter()
+                .any(|e| same_id(&e.id, &config.id));
             let id = Uuid::new_v4().to_string();
             // A server runs that has this id, and none in this folder.
             let elsewhere =
@@ -585,11 +653,14 @@ impl Store {
     }
 
     /// Whether a server could be listed at `dir`, a resolved path that need not
-    /// exist: `AlreadyListed` or `Nested` if not.
+    /// exist: `AlreadyListed`, `Nested` or `BackupFolder` if not.
     pub(crate) fn check_folder(&self, dir: &Path) -> Result<()> {
         // Looked at without the lock: folders on a network take a while.
-        let entries = self.lock().entries.clone();
-        check_folder(&entries, dir)
+        let (entries, servers_dir) = {
+            let state = self.lock();
+            (state.entries.clone(), state.settings.servers_dir.clone())
+        };
+        check_folder(&entries, &BackupFolders::of(&self.paths, &servers_dir), dir)
     }
 
     /// Rewrites the `server.json` of the server with the same id. Settings that
@@ -597,7 +668,7 @@ impl Store {
     /// this version does not know of stay too.
     pub fn update(&self, config: &ServerConfig) -> Result<()> {
         let state = self.lock();
-        let index = state.changeable(&config.id)?;
+        let index = state.writable(&config.id)?;
         self.refuse_unfinished(&config.id, &state.entries[index].dir)?;
         let (_held, dir) = hold_dir(&state.entries[index].dir)?;
         let file = dir.join(SERVER_FILE);
@@ -620,7 +691,7 @@ impl Store {
     /// wrote meanwhile stays. `change` may be asked more than once.
     pub fn change(&self, id: &str, change: impl Fn(&mut ServerConfig)) -> Result<()> {
         let state = self.lock();
-        let index = state.changeable(id)?;
+        let index = state.writable(id)?;
         self.refuse_unfinished(id, &state.entries[index].dir)?;
         let (_held, dir) = hold_dir(&state.entries[index].dir)?;
         let file = dir.join(SERVER_FILE);
@@ -653,7 +724,7 @@ impl Store {
     /// now. Nothing else of it is changed.
     pub(crate) fn mark_settings_ready(&self, id: &str) -> Result<()> {
         let state = self.lock();
-        let index = state.changeable(id)?;
+        let index = state.writable(id)?;
         self.refuse_unfinished(id, &state.entries[index].dir)?;
         let (_held, dir) = hold_dir(&state.entries[index].dir)?;
         let file = dir.join(SERVER_FILE);
@@ -751,6 +822,60 @@ impl Store {
         Ok(kept)
     }
 
+    /// `reserve_change` for whoever writes into the folder for the user. Not
+    /// while something is exchanged there, from before it is told what: what is
+    /// written then would be in no backup, or would keep the exchange from
+    /// being taken back.
+    pub(crate) fn reserve_write(&self, id: &str) -> Result<Writing<'_>> {
+        let kept = self.reserve_change(id)?;
+        self.register_writer(id, kept)
+    }
+
+    /// Counts whoever has `kept` among those that write into the folder.
+    fn register_writer<'a>(&'a self, id: &str, kept: Changing<'a>) -> Result<Writing<'a>> {
+        let mut state = self.lock();
+        state.writable(id)?;
+        *state.writing.entry(id.to_string()).or_default() += 1;
+        drop(state);
+        let writing = Writing { kept };
+        // Once more, now that an exchange waits for this one: one that began
+        // and broke off since the first look has left its record, and waits
+        // for nobody any more.
+        self.refuse_unfinished(id, &self.dir(id).unwrap_or_default())?;
+        Ok(writing)
+    }
+
+    /// Keeps everyone from writing into the folder of a server for the user
+    /// while something in it is exchanged. Whoever came later than this is
+    /// refused at once, as with an exchange that was broken off. Whoever is
+    /// writing already is waited for, but not for ever: after a while, or when
+    /// `check` fails, this fails and all write again.
+    pub(crate) fn reserve_exchange(
+        &self,
+        id: &str,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<Exchanging<'_>> {
+        let mut state = self.lock();
+        state.changeable(id)?;
+        if !state.exchanging.insert(id.to_string()) {
+            return Err(Error::Changing(id.to_string()));
+        }
+        drop(state);
+        let kept = Exchanging {
+            store: self,
+            id: id.to_string(),
+        };
+        let end = Instant::now() + WRITERS_LIMIT;
+        while self.lock().writing.contains_key(id) {
+            check()?;
+            if Instant::now() >= end {
+                return Err(Error::Changing(id.to_string()));
+            }
+            std::thread::sleep(PERSIST_POLL);
+        }
+        Ok(kept)
+    }
+
     /// As `reserve_change`, for whoever makes whole again a folder that a backup was
     /// being put back into.
     pub(crate) fn reserve_mending(&self, id: &str) -> Result<Changing<'_>> {
@@ -799,6 +924,8 @@ impl Store {
         id: &str,
         work: impl FnOnce(&Server) -> Result<T>,
     ) -> Result<T> {
+        // An exchange that begins meanwhile waits for this.
+        let _kept = self.reserve_write(id)?;
         self.with_server(id, |server| {
             self.refuse_unfinished(id, &server.dir)?;
             work(server)
@@ -882,12 +1009,25 @@ pub(crate) fn listed_in(state: &Path) -> Result<Vec<Listed>> {
     Ok(entries.into_iter().map(load).collect())
 }
 
-/// Refuses a folder that is listed, lies in a listed one or holds one. `dir` is a
-/// resolved path.
-fn check_folder(entries: &[Entry], dir: &Path) -> Result<()> {
-    let listed: Vec<&Path> = entries.iter().map(|entry| entry.dir.as_path()).collect();
-    match find_related(dir, &listed, 1, |_, _| true) {
+/// Refuses a folder that is listed, lies in a listed one or holds one, and one
+/// that is among `backups`, the folders that backups are kept in, lies in one of
+/// them or holds one. `dir` is a resolved path.
+fn check_folder(entries: &[Entry], backups: &BackupFolders, dir: &Path) -> Result<()> {
+    let listed = entries.iter().map(|entry| entry.dir.as_path());
+    // All at once, so that the disk is asked once about each folder.
+    let others: Vec<&Path> = listed
+        .chain(backups.dirs.iter().map(PathBuf::as_path))
+        .collect();
+    let counts =
+        |at: usize, relation| at < entries.len() || backups.counts(at - entries.len(), relation);
+    match find_related(dir, &others, 1, counts) {
         None => Ok(()),
+        // A server in a backup folder keeps its backups from being used, and
+        // one around it takes them along to the Recycle Bin.
+        Some((at, relation)) if at >= entries.len() => Err(Error::BackupFolder {
+            dir: dir.to_path_buf(),
+            holds: relation == Relation::Within,
+        }),
         Some((_, Relation::Same)) => Err(Error::AlreadyListed(dir.display().to_string())),
         // Recycling the outer folder would take the other server with it.
         Some((at, _)) => Err(Error::Nested {
@@ -1163,6 +1303,13 @@ impl Place {
     }
 }
 
+/// Whether two ids are one where it counts: the plans and the records of a
+/// server are in files named after its id, and Windows finds a file by its name
+/// in any case of letters.
+fn same_id(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
 /// Whether this can be an id of the app's own, and not a text that someone wrote.
 fn is_plain_id(id: &str) -> bool {
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-';
@@ -1231,6 +1378,13 @@ const PERSIST_LIMIT: Duration = if cfg!(test) {
     Duration::from_secs(2)
 };
 const PERSIST_POLL: Duration = Duration::from_millis(20);
+/// How long an exchange in the folder of a server waits for those who are
+/// writing into it for the user.
+const WRITERS_LIMIT: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(30)
+};
 
 /// `write_atomic` that asks `check` before every try, see `persist_if`.
 pub(crate) fn write_atomic_if(
@@ -1964,6 +2118,9 @@ mod tests {
 
         let same_id = with_config(&tmp.path().join("b"), "a");
         assert!(matches!(same_id, Err(Error::AlreadyListed(_))));
+        // The files that are named after an id are the same ones for Windows.
+        let other_case = with_config(&tmp.path().join("c"), "A");
+        assert!(matches!(other_case, Err(Error::AlreadyListed(_))));
         let same_dir = with_config(&listed, "b");
         assert!(matches!(same_dir, Err(Error::AlreadyListed(_))));
         let inside = with_config(&listed.join("sub"), "b");
@@ -1971,6 +2128,76 @@ mod tests {
         let outside = with_config(&tmp.path().join("outer"), "b");
         assert!(matches!(outside, Err(Error::Nested { .. })));
         assert_eq!(store.servers().len(), 1);
+    }
+
+    /// Has the record of the server `id` name `dir` as its backup folder.
+    fn plan_backups(paths: &Paths, id: &str, dir: &Path) {
+        let plans = crate::plans::PlanStore::open(paths);
+        let planned = plans.change(id, |plans| {
+            plans.backup.dir = Some(dir.to_path_buf());
+            Ok(())
+        });
+        planned.unwrap();
+    }
+
+    #[test]
+    fn no_server_is_listed_in_or_around_a_backup_folder() {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        let root = resolved(&tmp);
+        // Of a server that is listed, and of one that was.
+        let backups = root.join("drive").join("backups");
+        plan_backups(&paths, "a", &backups.join("oak"));
+        plan_backups(&paths, "gone", &root.join("old"));
+        std::fs::create_dir_all(backups.join("oak").join("manual")).unwrap();
+        let refused = |dir: PathBuf, holds: bool, added: Result<()>| {
+            let is_it = matches!(&added, Err(Error::BackupFolder { dir: of, holds: how })
+                if *of == dir && *how == holds);
+            assert!(is_it, "{dir:?}: {added:?}");
+        };
+        let with_config = |dir: &Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            write_config(dir, &config("b")).unwrap();
+            store.adopt(dir).map(|_| ())
+        };
+        // A backup that was unpacked beside its zip.
+        let unpacked = backups.join("oak").join("manual").join("2026-12-27");
+        for (dir, holds) in [
+            (unpacked, false),
+            (backups.join("oak"), false),
+            (root.join("OLD").join("x"), false),
+            (backups.clone(), true),
+            (root.join("drive"), true),
+            // Where the backups go unless the user chooses.
+            (paths.servers.join("_backups").join("x"), false),
+        ] {
+            refused(dir.clone(), holds, store.add(&dir, &config("b")));
+            refused(dir.clone(), holds, store.check_folder(&dir));
+            refused(dir.clone(), holds, with_config(&dir));
+            assert!(
+                !dir.join(SERVER_FILE).exists()
+                    || std::fs::remove_file(dir.join(SERVER_FILE)).is_ok()
+            );
+        }
+        assert!(store.servers().is_empty());
+        // Beside them a server is fine.
+        store.add(&backups.join("birch"), &config("b")).unwrap();
+    }
+
+    #[test]
+    fn records_that_cannot_be_read_keep_no_server_from_being_listed() {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        let plans = paths.state.join("plans");
+        std::fs::create_dir_all(plans.join("folder.json")).unwrap();
+        std::fs::write(plans.join("broken.json"), "{").unwrap();
+        std::fs::write(plans.join("other.json"), r#"{"backup":{"dir":7}}"#).unwrap();
+        std::fs::write(plans.join("relative.json"), r#"{"backup":{"dir":"x"}}"#).unwrap();
+        store.add(&resolved(&tmp).join("a"), &config("a")).unwrap();
+        // And with a file where their folder would be.
+        std::fs::remove_dir_all(&plans).unwrap();
+        std::fs::write(&plans, "").unwrap();
+        store.add(&resolved(&tmp).join("b"), &config("b")).unwrap();
     }
 
     #[test]
@@ -2150,6 +2377,66 @@ mod tests {
         assert!(store.servers().is_empty());
         assert!(Store::open(&paths).unwrap().servers().is_empty());
         assert!(matches!(store.forget("a"), Err(Error::UnknownServer(_))));
+    }
+
+    #[test]
+    fn nothing_is_written_for_the_user_while_something_is_exchanged() {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        store.add(&resolved(&tmp).join("a"), &config("a")).unwrap();
+        let refused =
+            |result: Result<()>| matches!(result, Err(Error::RestoreUnfinished(id)) if id == "a");
+
+        // Whoever is writing already is waited for, but not for ever.
+        let writing = store.reserve_write("a").unwrap();
+        let waited = store.reserve_exchange("a", || Ok(())).map(drop);
+        assert!(matches!(waited, Err(Error::Changing(id)) if id == "a"));
+        let stopped = store.reserve_exchange("a", || Err(Error::Cancelled));
+        assert!(matches!(stopped.map(drop), Err(Error::Cancelled)));
+        std::thread::scope(|scope| {
+            let exchanging = scope.spawn(|| store.reserve_exchange("a", || Ok(())).map(drop));
+            std::thread::sleep(Duration::from_millis(50));
+            // And whoever comes meanwhile is refused at once.
+            assert!(refused(store.reserve_write("a").map(drop)));
+            drop(writing);
+            exchanging.join().unwrap().unwrap();
+        });
+
+        let exchanging = store.reserve_exchange("a", || Ok(())).unwrap();
+        assert!(refused(store.reserve_write("a").map(drop)));
+        assert!(refused(store.with_server_to_write("a", |_| Ok(()))));
+        assert!(refused(store.update(&config("a"))));
+        assert!(refused(store.change("a", |config| config.memory_mb = 1)));
+        assert!(refused(store.mark_settings_ready("a")));
+        // Reading it, and a backup of it, are not held up.
+        store.with_server("a", |_| Ok(())).unwrap();
+        store.reserve_change("a").unwrap();
+        drop(exchanging);
+        store.with_server_to_write("a", |_| Ok(())).unwrap();
+        store.change("a", |config| config.memory_mb = 1).unwrap();
+    }
+
+    #[test]
+    fn a_writer_that_was_let_in_before_an_exchange_broke_off_is_refused_after_it() {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        store.add(&resolved(&tmp).join("a"), &config("a")).unwrap();
+        // Nothing was exchanged when it was let in. Before it is counted as a
+        // writer, an exchange begins and breaks off, so that nothing waits for
+        // it any more and a record is open.
+        let kept = store.reserve_change("a").unwrap();
+        drop(store.reserve_exchange("a", || Ok(())).unwrap());
+        let record = paths.state.join("restoring").join("a.json");
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let id = Uuid::new_v4();
+        let unfinished =
+            format!(r#"{{"schema":1,"id":"{id}","done":false,"units":[],"files":[]}}"#);
+        std::fs::write(&record, unfinished).unwrap();
+
+        let writing = store.register_writer("a", kept).map(drop);
+        assert!(matches!(writing, Err(Error::RestoreUnfinished(id)) if id == "a"));
+        // And it is not counted: the next exchange does not wait for it.
+        drop(store.reserve_exchange("a", || Ok(())).unwrap());
     }
 
     #[test]

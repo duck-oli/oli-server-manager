@@ -35,7 +35,7 @@ use crate::files::handles::{self, failed, hold, is_link, open_to_delete, stamp_o
 use crate::http::{long_path, write_error_to_error};
 use crate::java::Places;
 use crate::model::{Server, ServerKind};
-use crate::paths::is_file_name;
+use crate::paths::{is_file_name, is_stored_name};
 use crate::schedule::{Clock, WindowsClock};
 use crate::store::persist_if;
 use crate::{Error, Result};
@@ -118,7 +118,7 @@ impl About {
             let before = &comment[..find(comment, NOTE)?];
             serde_json::from_slice(&[before, NOTE, br#""}"#].concat()).ok()
         })?;
-        let is_place = |path: &String| path.split('/').all(is_file_name);
+        let is_place = |path: &String| path.split('/').all(is_stored_name);
         let sound = about.schema == SCHEMA
             && about.at <= MAX_MILLIS
             && world_path(&about.level_name).as_ref() == Some(&about.level_name)
@@ -248,7 +248,8 @@ impl Home {
 
     /// Every file of a whole backup, and the worlds as they were then. Paths that
     /// lead out of a folder, or that Windows cannot take, are
-    /// [`Error::BadName`].
+    /// [`Error::NameUnkept`], and two that Windows takes for one
+    /// [`Error::NamesAlike`].
     pub fn full_contents(&self, id: &str) -> Result<Box<dyn Contents>> {
         let _manual = self.hold_manual()?;
         let path = self.zip_path(id)?;
@@ -354,7 +355,7 @@ impl Home {
     /// Holds the `manual` folder, so that it stays the plain folder it is: through
     /// a link, what is written and removed here would be somewhere else. `None`
     /// if it is not there.
-    fn hold_manual(&self) -> Result<Option<File>> {
+    pub(super) fn hold_manual(&self) -> Result<Option<File>> {
         match hold(&self.manual()) {
             Ok(held) => Ok(Some(held)),
             Err(Error::Link { .. }) => Err(Error::BackupPlace(BadPlace::Link)),
@@ -933,8 +934,8 @@ impl ZipContents {
                 Some(path) => (path, true),
                 None => (&*name, false),
             };
-            if !path.split('/').all(is_file_name) {
-                return Err(Error::BadName(name.to_string()));
+            if !path.split('/').all(is_stored_name) {
+                return Err(Error::NameUnkept(name.to_string()));
             }
             if entry.is_symlink() || entry.encrypted() {
                 return Err(damaged());
@@ -967,7 +968,7 @@ impl ZipContents {
         let paths = paths.chain(left_out.iter().map(|path| (Path::new(path), true)));
         // As Windows takes them: none lands on another.
         if let Err(path) = Places::of(paths) {
-            return Err(Error::BadName(path.display().to_string()));
+            return Err(Error::NamesAlike(path.display().to_string()));
         }
         dirs.sort_by(|(a, _), (b, _)| a.path.cmp(&b.path));
         files.sort_by(|(a, _), (b, _)| a.path.cmp(&b.path));

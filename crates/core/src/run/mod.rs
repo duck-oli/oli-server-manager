@@ -7,6 +7,7 @@ mod args;
 mod commands;
 mod console;
 mod counter;
+mod ends;
 mod log;
 mod meter;
 mod net;
@@ -34,6 +35,7 @@ use crate::net_agent::{NetAgent, NoNet};
 use crate::store::{Listed, Pace};
 use crate::{CoreCtx, Error, Result};
 
+use ends::Ends;
 use preflight::{AtStart, Inspected, inspect, is_free, next_listening};
 pub(crate) use preflight::{DEFAULT_PORT, can_start_in, listed_port};
 use process::{Record, time, warn};
@@ -119,6 +121,9 @@ pub struct RunSnapshot {
     /// Whether that run was ended by force, with `kill` or `kill_stopping`: it
     /// is `Stopped` like one that ended by itself, but did not save its world.
     pub killed: bool,
+    /// Whether that run had been told to stop before it ended: it can be `Crashed`
+    /// all the same, by the code it ended with.
+    pub asked: bool,
 }
 
 impl RunSnapshot {
@@ -127,6 +132,7 @@ impl RunSnapshot {
         run: None,
         last_run: None,
         killed: false,
+        asked: false,
     };
 }
 
@@ -226,9 +232,10 @@ impl Supervisor {
 
     pub fn with_options(ctx: CoreCtx, options: Options) -> Arc<Supervisor> {
         let store = ctx.store.clone();
+        let ends = Ends::open(ctx.paths.state.join("not-ended.json"));
         let supervisor = Arc::new(Supervisor {
             ctx,
-            shared: Arc::new(Shared::new(store, options)),
+            shared: Arc::new(Shared::new(store, ends, options)),
             slots: Mutex::default(),
             left: Mutex::default(),
         });
@@ -327,10 +334,11 @@ impl Supervisor {
         seen: Option<(bool, Option<u64>)>,
         work: impl FnOnce(&Server, bool) -> Result<T>,
     ) -> Result<T> {
-        let kept = self.ctx.store.reserve_change(id)?;
+        // Not while something is exchanged in the folder, which waits for this.
+        let kept = self.ctx.store.reserve_write(id)?;
         self.ctx.store.with_server(id, |server| {
             // One that is being prepared is kept for its run before it is `Starting`.
-            let running = kept.running || self.in_use(server);
+            let running = kept.running() || self.in_use(server);
             let last_run = self.state(id).borrow().last_run;
             if seen.is_some_and(|seen| seen != (!running, last_run)) {
                 return Err(Error::RunSince(id.to_string()));
@@ -382,6 +390,12 @@ impl Supervisor {
     /// whoever stops it to start it again.
     pub fn ignores_low_memory(&self, id: &str) -> bool {
         self.slot(id).ignores_low_memory()
+    }
+
+    /// The same of the latest run a server had, also after it has ended, if that is
+    /// `run`: for whoever starts it again after a crash.
+    pub fn ignored_low_memory(&self, id: &str, run: u64) -> bool {
+        self.slot(id).ignored_low_memory(run)
     }
 
     /// Ends a server at once, without letting it save. Its state changes as soon as
@@ -453,6 +467,30 @@ impl Supervisor {
     /// A backup of the server was made, whole or automatic.
     pub(crate) fn mark_backup(&self, id: &str, manual: bool) {
         self.slot(id).meter.backed_up(manual);
+    }
+
+    /// Whether the world of a server may be half written: its last run did not end in
+    /// order, whatever was done with the server since, or has not ended.
+    pub(crate) fn ended_badly(&self, id: &str) -> bool {
+        self.shared.ends.is_bad(id)
+    }
+
+    /// The servers that are off by now and whose last run ended while no app was there
+    /// to see it, until [`Self::end_is_known`].
+    pub fn ended_unseen(&self) -> Vec<String> {
+        let mut unseen = self.shared.ends.unseen();
+        unseen.retain(|id| self.state(id).borrow().state.is_off());
+        unseen
+    }
+
+    /// Whoever asked for `ended_unseen` has done what there was to do for it.
+    pub fn end_is_known(&self, id: &str) {
+        self.has_other_world(id, true);
+    }
+
+    /// Another world was put in the place of that of a server that is off.
+    pub(crate) fn has_other_world(&self, id: &str, is_bad: bool) {
+        self.slot(id).has_other_world(is_bad);
     }
 
     /// How often processor, memory and network of the servers are read.

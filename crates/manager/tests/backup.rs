@@ -18,7 +18,7 @@ use mcsm_core::{
     run::RunState,
 };
 use mcsm_manager::{
-    AppModel, Desktop, Notification,
+    AppModel, Desktop, Notification, Page,
     demo::{Call, DemoBackend},
     open_main_window,
 };
@@ -283,10 +283,23 @@ fn a_failure_is_told_in_the_tray_only_without_a_window(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn a_failure_is_told_also_if_the_next_backup_has_begun_by_then(cx: &mut TestAppContext) {
+    let run = launch(cx, one_server(), true);
+    // The list of the jobs has only the next one when the screen looks.
+    let first = job(1, Work::Auto, failed(Error::NoWorld));
+    run.backend.set_backup_jobs(vec![first]);
+    run.set_jobs(cx, vec![job(2, Work::Auto, JobState::Active)]);
+    assert!(run.has(cx, "'참나무 마을'을 백업하지 못했습니다"));
+    run.dismiss(cx);
+    run.set_jobs(cx, vec![job(2, Work::Auto, JobState::Done)]);
+    assert_eq!(run.told(cx), None);
+}
+
+#[gpui_kit::test]
 fn what_the_start_of_the_app_found_is_told(cx: &mut TestAppContext) {
     let backend = one_server().with_server("lab", "실험실");
     backend.set_recovered(vec![
-        (OAK.to_string(), Ok(())),
+        (OAK.to_string(), Ok(Vec::new())),
         (
             "lab".to_string(),
             Err(Error::RestoreUnfinished("lab".into())),
@@ -333,7 +346,7 @@ fn what_the_start_of_the_app_found_is_told(cx: &mut TestAppContext) {
 fn a_change_of_the_core_that_was_taken_back_is_told_as_one(cx: &mut TestAppContext) {
     let backend = one_server().with_server("lab", "실험실");
     backend.set_core_recovered(vec![
-        (OAK.to_string(), Ok(())),
+        (OAK.to_string(), Ok(Vec::new())),
         (
             "lab".to_string(),
             Err(Error::RestoreUnfinished("lab".into())),
@@ -363,9 +376,9 @@ fn a_change_of_the_core_that_was_taken_back_is_told_as_one(cx: &mut TestAppConte
 #[gpui_kit::test]
 fn what_was_taken_back_is_told_also_if_it_is_known_before_the_servers_are(cx: &mut TestAppContext) {
     let backend = one_server().with_server("lab", "실험실");
-    backend.set_recovered(vec![(OAK.to_string(), Ok(()))]);
+    backend.set_recovered(vec![(OAK.to_string(), Ok(Vec::new()))]);
     backend.set_core_recovered(vec![
-        (OAK.to_string(), Ok(())),
+        (OAK.to_string(), Ok(Vec::new())),
         (
             "lab".to_string(),
             Err(Error::RestoreUnfinished("lab".into())),
@@ -398,9 +411,45 @@ fn what_was_taken_back_is_told_also_if_it_is_known_before_the_servers_are(cx: &m
 }
 
 #[gpui_kit::test]
+fn what_was_kept_beside_a_core_that_was_taken_back_is_named(cx: &mut TestAppContext) {
+    let backend = one_server();
+    let kept = ["libraries.edited", "server.jar.edited"].map(String::from);
+    backend.set_core_recovered(vec![(OAK.to_string(), Ok(kept.to_vec()))]);
+    let run = launch(cx, backend, true);
+    assert_eq!(
+        run.told(cx).as_deref(),
+        Some("'참나무 마을'의 코어를 바꾸다 멈췄습니다")
+    );
+    // With the words of the notice of a backup that was taken back.
+    assert!(run.has(
+        cx,
+        "코어 바꾸기를 끝내지 못해 처음 상태로 돌려놓았습니다. 그 뒤에 바뀐 것은 libraries.edited, server.jar.edited로 남겨 두었습니다."
+    ));
+    assert!(run.has(cx, "서버 설정에서 다시 바꿀 수 있습니다."));
+}
+
+#[gpui_kit::test]
+fn what_was_kept_beside_is_named_when_a_folder_is_as_it_was_again(cx: &mut TestAppContext) {
+    let backend = one_server();
+    // The world was played on after the backup came, and the settings written.
+    let kept = ["world.edited", "server.properties.edited-2"].map(String::from);
+    backend.set_recovered(vec![(OAK.to_string(), Ok(kept.to_vec()))]);
+    let run = launch(cx, backend, true);
+    assert_eq!(
+        run.told(cx).as_deref(),
+        Some("'참나무 마을'의 백업을 되살리다 멈췄습니다")
+    );
+    assert!(run.has(
+        cx,
+        "서버 폴더를 되살리기 전으로 돌려놓았습니다. 그 뒤에 바뀐 것은 world.edited, server.properties.edited-2로 남겨 두었습니다."
+    ));
+    assert!(run.has(cx, "백업 화면에서 다시 되살릴 수 있습니다."));
+}
+
+#[gpui_kit::test]
 fn a_start_in_the_notification_area_has_no_window(cx: &mut TestAppContext) {
     let backend = one_server();
-    backend.set_recovered(vec![(OAK.to_string(), Ok(()))]);
+    backend.set_recovered(vec![(OAK.to_string(), Ok(Vec::new()))]);
     let run = launch(cx, backend, false);
     assert!(!run.has_window(cx));
     assert!(cx.read(|cx| run.model.read(cx).loaded()));
@@ -426,6 +475,39 @@ fn what_is_done_with_the_backups_is_in_the_list_of_downloads(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn a_change_reads_only_the_backups_on_the_screen_again(cx: &mut TestAppContext) {
+    const BIRCH: &str = "birch";
+    let run = launch(cx, one_server().with_server(BIRCH, "자작나무 숲"), true);
+    let read = |id: &str| run.backend.backups_read(id);
+    let has = |cx: &mut TestAppContext, id: &str| {
+        cx.read(|cx| run.model.read(cx).backups_of(id).is_some())
+    };
+    // The backups of both were looked at, those of the first one last.
+    run.model(cx, |model, cx| {
+        model.select(BIRCH, cx);
+        model.open(Page::Backup, cx);
+    });
+    run.model(cx, |model, cx| model.select(OAK, cx));
+    assert_eq!((read(OAK), read(BIRCH)), (1, 1));
+
+    run.backend.set_total_backup_bytes(1);
+    cx.run_until_parked();
+    assert_eq!((read(OAK), read(BIRCH)), (2, 1));
+    // What is not shown is not kept either: it is read when it is looked at.
+    assert!(has(cx, OAK) && !has(cx, BIRCH));
+    run.model(cx, |model, cx| model.select(BIRCH, cx));
+    assert_eq!((read(OAK), read(BIRCH)), (2, 2));
+
+    // Nothing is read for a page that does not show them.
+    run.model(cx, |model, cx| model.open(Page::Overview, cx));
+    run.backend.set_total_backup_bytes(2);
+    cx.run_until_parked();
+    assert_eq!((read(OAK), read(BIRCH)), (2, 2));
+    run.model(cx, |model, cx| model.open(Page::Backup, cx));
+    assert_eq!((read(OAK), read(BIRCH)), (2, 3));
+}
+
+#[gpui_kit::test]
 fn the_backups_of_a_server_are_read_and_changed(cx: &mut TestAppContext) {
     let run = launch(cx, one_server(), true);
     let listed = |cx: &mut TestAppContext, tab: Tab| {
@@ -439,7 +521,7 @@ fn the_backups_of_a_server_are_read_and_changed(cx: &mut TestAppContext) {
             listing.backups
         })
     };
-    run.model(cx, |model, cx| model.load_backups(OAK, cx));
+    run.model(cx, |model, cx| model.open(Page::Backup, cx));
     assert!(listed(cx, Tab::Manual).is_empty());
 
     // What changes is read again by itself.

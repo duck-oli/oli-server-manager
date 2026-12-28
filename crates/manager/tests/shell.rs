@@ -419,6 +419,9 @@ fn every_error() -> Vec<Error> {
         Error::NoJava { major: 25 },
         Error::NotJava(path()),
         Error::BadName("con".into()),
+        Error::NameUnkept("world/a.".into()),
+        Error::NamesAlike("world/i.dat".into()),
+        Error::WorldLoadsPrograms("plugins".into()),
         Error::RootFolder,
         Error::Link { name: name() },
         Error::Exists { name: name() },
@@ -469,7 +472,16 @@ fn every_error() -> Vec<Error> {
         Error::NotAServer(path()),
         Error::UnsuitableFolder(path()),
         Error::OwnFolder(path()),
+        Error::BackupFolder {
+            dir: path(),
+            holds: false,
+        },
+        Error::BackupFolder {
+            dir: path(),
+            holds: true,
+        },
         Error::HoldsServer(path()),
+        Error::HoldsBackups(path()),
         Error::PlaceAway(Kind::Java),
         Error::PlaceAway(Kind::Cache),
         Error::PlacesDamaged,
@@ -479,6 +491,7 @@ fn every_error() -> Vec<Error> {
         Error::BadPlace(Refused::Locked(Spot::Servers)),
         Error::BadPlace(Refused::Nested(Spot::Java, Spot::App)),
         Error::BadPlace(Refused::Nested(Spot::Program, Spot::Server)),
+        Error::BadPlace(Refused::Nested(Spot::Java, Spot::Backups)),
         Error::BadPlace(Refused::Taken(Spot::Java)),
         Error::BadPlace(Refused::Runs("겨울".into())),
         Error::NotSigned,
@@ -1624,6 +1637,27 @@ fn a_quit_that_was_asked_for_outlives_a_shutdown_that_is_called_off(cx: &mut Tes
     update(&run, cx, |model, cx| model.session_ending(cx));
     update(&run, cx, |model, cx| model.session_cancelled(cx));
     assert!(run.shows(cx, "서버 1개를 저장하고 끄는 중"));
+    run.set_state(cx, OAK, RunState::Stopped);
+    assert_eq!(run.desktop.quits.get(), 1);
+}
+
+#[gpui_kit::test]
+fn no_start_is_let_in_from_the_moment_the_end_is_decided(cx: &mut TestAppContext) {
+    let run = launch(cx, three());
+    run.set_state(cx, OAK, running());
+    run.close(cx);
+    assert!(!run.backend.refuses_starts(), "it only hides");
+    update(&run, cx, |model, cx| model.quit_from_tray(cx));
+    assert!(run.backend.refuses_starts());
+
+    // Without a server. One that began, unheard, is stopped before the app leaves.
+    let run = launch(cx, three());
+    run.backend.set_state(OAK, running());
+    cx.update(|cx| run.model.update(cx, |model, cx| model.quit_from_tray(cx)));
+    assert!(run.backend.refuses_starts());
+    cx.run_until_parked();
+    assert_eq!(run.desktop.quits.get(), 0);
+    assert_eq!(run.count(&Call::Stop(OAK.into())), 1);
     run.set_state(cx, OAK, RunState::Stopped);
     assert_eq!(run.desktop.quits.get(), 1);
 }

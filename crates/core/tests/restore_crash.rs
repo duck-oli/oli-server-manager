@@ -23,6 +23,10 @@ use restore::{Place, Snapshot, all_in, differences, noise, write};
 const WHERE: &str = "MCSM_TEST_CRASH_DIR";
 /// What the child does, at which moment it ends and at which time that comes.
 const WHEN: &str = "MCSM_TEST_CRASH_AT";
+/// Instead: the child takes back, and ends at the first of these moments.
+const AMONG: &str = "MCSM_TEST_CRASH_AMONG";
+/// The file in which a child that ends so says at which of them.
+const ENDED_AT: &str = "ended-at";
 const BACKUP: &str = "MCSM_TEST_CRASH_BACKUP";
 /// Whether the child puts back all of the server.
 const WHOLE: &str = "MCSM_TEST_CRASH_WHOLE";
@@ -91,6 +95,23 @@ fn child() {
     let Some(root) = std::env::var_os(WHERE) else {
         return;
     };
+    if let Ok(among) = std::env::var(AMONG) {
+        static AMONG_THESE: std::sync::OnceLock<(String, std::path::PathBuf)> =
+            std::sync::OnceLock::new();
+        let told = Path::new(&root).join(ENDED_AT);
+        AMONG_THESE.set((among, told)).unwrap();
+        moment::watch(|reached| {
+            let (among, told) = AMONG_THESE.get().unwrap();
+            let reached = format!("{reached:?}");
+            if among.split(' ').any(|moment| moment == reached) {
+                std::fs::write(told, reached).unwrap();
+                end();
+            }
+        });
+        // To its end, if none of them comes any more.
+        Place::open(Path::new(&root), |_| {}).backups.recover();
+        return;
+    }
     let when = std::env::var(WHEN).unwrap();
     let mut when = when.split(' ');
     let (task, awaited) = (when.next().unwrap(), when.next().unwrap());
@@ -328,6 +349,137 @@ fn a_server_json_that_is_kept_beside_is_never_missing() {
     assert_eq!(kept, by_hand.as_bytes());
     assert_same(&now, &before, "taken back");
     assert!(!place.record("a").exists());
+}
+
+/// Has a child take back in the app at `root`, which ends at the first of the
+/// moments `among`. Tells at which, or `None` if it took back to the end.
+fn taken_back_until(root: &Path, among: &[&str]) -> Option<String> {
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    let ended = child
+        .args(["--exact", "child", "--ignored"])
+        .env(WHERE, root)
+        .env(AMONG, among.join(" "))
+        .output()
+        .unwrap();
+    let told = root.join(ENDED_AT);
+    match ended.status.code() {
+        Some(0) => None,
+        Some(code) if code == ENDED as i32 => {
+            let at = std::fs::read_to_string(&told).unwrap();
+            std::fs::remove_file(told).unwrap();
+            Some(at)
+        }
+        _ => panic!("{ended:?}"),
+    }
+}
+
+/// What is in `folder` now, as it is once it is kept beside as `kept`.
+fn kept_as(now: &Snapshot, folder: &str, kept: &str) -> Snapshot {
+    let below = format!("{folder}/");
+    let inside = now
+        .iter()
+        .filter(|(name, _)| *name == folder || name.starts_with(&below));
+    inside
+        .map(|(name, what)| (name.replacen(folder, kept, 1), what.clone()))
+        .collect()
+}
+
+#[test]
+fn taking_back_what_was_changed_since_goes_on_after_every_end() {
+    std::thread::scope(|scope| {
+        scope.spawn(|| changed_since_and_ended_again_and_again(false));
+        scope.spawn(|| changed_since_and_ended_again_and_again(true));
+    });
+}
+
+/// A restore ends when all is exchanged. Then the server is played on and
+/// changed by hand, without the app. Taking that back ends after each thing
+/// that it does, again and again, until a try gets to the end.
+fn changed_since_and_ended_again_and_again(whole: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let (backup, then) = played_on(root.path(), whole);
+    let dir = root.path().join("home/MinecraftServers/a");
+    let before = all_in(&dir);
+    ended(
+        root.path(),
+        (Task::Restore, Moment::Unmarked, 1),
+        &backup,
+        whole,
+    );
+
+    // A region is built in the world that came. The nether that came gives way
+    // to another folder, and something is put where the end was taken away.
+    write(&dir, "world/region/r.5.5.mca", &noise(8, 4000));
+    std::fs::remove_dir_all(dir.join("world_nether")).unwrap();
+    write(&dir, "world_nether/level.dat", b"another nether");
+    write(&dir, "world_the_end/level.dat", b"another end");
+    let mut changed = vec!["world", "world_nether", "world_the_end"];
+    let mut by_hand = None;
+    if whole {
+        // And of the whole server: a plugin is added, the settings that came
+        // are written, and so is the `server.json` that was written anew.
+        write(&dir, "plugins/c.jar", b"a third");
+        write(&dir, "server.properties", b"motd=since\n");
+        changed.extend(["plugins", "server.properties"]);
+        let file = dir.join("server.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        json["name"] = "by hand".into();
+        std::fs::write(&file, json.to_string()).unwrap();
+        by_hand = Some(json.to_string());
+    }
+    let since = all_in(&dir);
+    let mut expected = before.clone();
+    for place in changed {
+        expected.extend(kept_as(&since, place, &format!("{place}.edited")));
+    }
+
+    // After each thing that is on the disk for good, and once at each moment
+    // that leaves nothing new: those come again at every try.
+    let lasting = ["KeptBeside", "MovedBack", "Marked", "PartCleared"];
+    let mut once = vec!["Noting", "Unmarked", "Cleared"];
+    let mut ends = Vec::new();
+    loop {
+        let among = [&lasting[..], &once[..]].concat();
+        let Some(at) = taken_back_until(root.path(), &among) else {
+            break;
+        };
+        once.retain(|moment| *moment != at);
+        ends.push(at);
+        assert!(ends.len() < 100, "it does not get on: {ends:?}");
+    }
+    let times = |moment: &str| ends.iter().filter(|at| *at == moment).count();
+    // Each thing that was changed is kept beside. What came goes to where it
+    // was put for it, but for the end, for which nothing came, and what was
+    // there goes back.
+    let (kept, back) = if whole { (6, 11) } else { (3, 5) };
+    assert_eq!(times("KeptBeside"), kept, "{ends:?}");
+    assert_eq!(times("MovedBack"), back, "{ends:?}");
+    assert_eq!((times("Noting"), times("Unmarked")), (1, 1), "{ends:?}");
+    assert_eq!((times("Marked"), times("Cleared")), (1, 1), "{ends:?}");
+
+    let name = format!("whole: {whole}, {ends:?}");
+    let place = Place::open(root.path(), |_| {});
+    let mut now = all_in(&dir);
+    if let Some(by_hand) = by_hand {
+        // A copy, made when it was kept.
+        let kept = now.remove("server.json.edited").unwrap().unwrap().0;
+        assert_eq!(kept, by_hand.as_bytes(), "{name}");
+    }
+    assert_same(&now, &expected, &name);
+    assert!(!place.record("a").exists(), "{name}");
+    assert!(place.backups.recover().is_empty(), "{name}");
+
+    // And from there the backup goes back whole.
+    let (tab, what) = kind(whole);
+    let restoring = place.backups.restore("a", tab, &backup, what, true);
+    Runtime::new().unwrap().block_on(restoring).unwrap();
+    let now = all_in(&dir);
+    let differing = then
+        .iter()
+        .filter(|(name, held)| *name != "server.json" && now.get(*name) != Some(*held));
+    let differing: Vec<&String> = differing.map(|(name, _)| name).collect();
+    assert_eq!(differing, Vec::<&String>::new(), "{name}");
 }
 
 fn ends_at(ends: &[End], left: Left, whole: bool) {

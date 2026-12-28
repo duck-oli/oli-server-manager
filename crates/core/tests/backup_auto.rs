@@ -182,7 +182,7 @@ fn a_name_that_could_not_be_put_back_is_refused() {
     let refused = world.try_back_up(&world.home(), day(0));
     fs::remove_file(folder.join("ends in a dot.")).unwrap();
     assert!(
-        matches!(&refused, Err(Error::BadName(name)) if name == "world/ends in a dot."),
+        matches!(&refused, Err(Error::NameUnkept(name)) if name == "world/ends in a dot."),
         "{:?}",
         refused.err()
     );
@@ -367,6 +367,61 @@ fn pieces_stay_while_a_list_cannot_be_read() {
     // The list is mended, and nothing it needs is gone.
     fs::write(&list, whole).unwrap();
     all_of(&mut *home.auto_contents(&first).unwrap()).unwrap();
+}
+
+#[test]
+fn the_one_made_while_a_list_cannot_be_read_still_has_the_highest_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    let home = world.home();
+    world.write("world/level.dat", &noise(1, PIECE));
+    world.back_up(&home, day(0));
+    let second = world.back_up(&home, day(1)).info.id;
+    // The last one cannot be read just when the next is made.
+    let list = list_file(&home, &second);
+    let whole = fs::read(&list).unwrap();
+    fs::write(&list, b"").unwrap();
+    let third = world.back_up(&home, day(2)).info.id;
+    fs::write(&list, whole).unwrap();
+
+    let all = home.weigh_readable().unwrap();
+    let number = |id: &str| all.iter().find(|one| one.id == id).unwrap().number;
+    assert!(number(&third) > number(&second));
+    // And the next one is above both.
+    let fourth = world.back_up(&home, day(3)).info.id;
+    let all = home.weigh_readable().unwrap();
+    let number = |id: &str| all.iter().find(|one| one.id == id).unwrap().number;
+    assert!(number(&fourth) > number(&third));
+}
+
+#[test]
+fn each_one_made_while_lists_cannot_be_read_is_above_the_one_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    let home = world.home();
+    world.write("world/level.dat", &noise(1, PIECE));
+    world.back_up(&home, day(0));
+    let second = world.back_up(&home, day(1)).info.id;
+    // The last one cannot be read when the next is made, and then neither of
+    // the two when the one after it is.
+    let hide = |id: &str| {
+        let list = list_file(&home, id);
+        let whole = fs::read(&list).unwrap();
+        fs::write(&list, b"").unwrap();
+        (list, whole)
+    };
+    let hidden = hide(&second);
+    let third = world.back_up(&home, day(2)).info.id;
+    let also_hidden = hide(&third);
+    let fourth = world.back_up(&home, day(3)).info.id;
+    for (list, whole) in [hidden, also_hidden] {
+        fs::write(list, whole).unwrap();
+    }
+
+    let all = home.weigh_readable().unwrap();
+    let number = |id: &str| all.iter().find(|one| one.id == id).unwrap().number;
+    assert!(number(&third) > number(&second));
+    assert!(number(&fourth) > number(&third));
 }
 
 #[test]
@@ -698,7 +753,6 @@ fn a_list_that_points_outside_is_refused() {
         "C:/x",
         "/x",
         "a/con",
-        "world/con",
         "world/x:y",
         "world//x",
         "world/x\\\\y",
@@ -708,6 +762,10 @@ fn a_list_that_points_outside_is_refused() {
     ] {
         refused("world/target", path);
     }
+    // The name of a device is an ordinary one in a list.
+    fs::write(&list, &whole).unwrap();
+    forge(&list, "world/target", "world/con");
+    home.auto_contents(&id).unwrap();
     for (from, to) in [
         (r#""level_name":"world""#, r#""level_name":"../world""#),
         (r#""worlds":["world"]"#, r#""worlds":["world",".."]"#),
@@ -1129,6 +1187,7 @@ fn weighed(id: &str, at: SystemTime, kept: bool, pieces: &[(&str, u64)]) -> Weig
         at,
         number: None,
         kept,
+        clean: true,
         pieces: pieces
             .iter()
             .map(|(name, bytes)| (PieceId::of(name.as_bytes()), *bytes))
@@ -1152,6 +1211,36 @@ fn old_ones_go_but_never_the_kept_or_the_newest() {
     assert!(too_old(&all, day(0), 14).is_empty());
     assert!(too_old(&all[..1], day(400), 14).is_empty());
     assert!(too_old(&[], day(400), 14).is_empty());
+}
+
+#[test]
+fn the_newest_of_a_server_that_ended_in_order_stays_too() {
+    let unclean = |id: &str, at| Weighed {
+        clean: false,
+        ..weighed(id, day(at), false, &[(id, 100)])
+    };
+    let clean = |id: &str, at| weighed(id, day(at), false, &[(id, 100)]);
+    let gone = |all: &[Weighed]| {
+        let old = too_old(all, day(400), 14);
+        assert_eq!(old, over_limit(all, 0, 0));
+        old
+    };
+    let once = [
+        clean("a", 0),
+        clean("b", 1),
+        unclean("c", 2),
+        unclean("d", 3),
+        unclean("e", 4),
+        unclean("f", 5),
+    ];
+    // Three of those that may be half written, as if there were no older one.
+    assert_eq!(gone(&once), ["a", "c"]);
+    let since = [clean("a", 0), unclean("b", 1), clean("c", 2)];
+    assert_eq!(gone(&since), ["a", "b"]);
+    // One that never ends in order.
+    let never = [0, 1, 2, 3, 4].map(|at| unclean(["a", "b", "c", "d", "e"][at], at as u64));
+    assert_eq!(gone(&never), ["a", "b"]);
+    assert!(gone(&never[..3]).is_empty());
 }
 
 #[test]
@@ -1189,6 +1278,131 @@ fn what_is_weighed_is_what_the_pieces_take() {
     let all = home.weigh().unwrap().unwrap();
     let bytes: u64 = all[0].pieces.iter().map(|(_, bytes)| bytes).sum();
     assert_eq!(bytes, 2 * (PIECE as u64 + 1));
+}
+
+/// Some backups of a server whose files come, change and go, so that their
+/// pieces are shared by some of them. One is kept, two were made before a
+/// restore. Returns their ids, the oldest first.
+fn shared_pieces(world: &World, home: &Home, seed: u64) -> Vec<String> {
+    world.write("world/level.dat", b"level");
+    let cancel = CancellationToken::new();
+    let progress = Progress {
+        on: &|_, _| {},
+        cancel: &cancel,
+    };
+    let mut ids = Vec::new();
+    for number in 0..8u64 {
+        let file = format!("world/r{}", number % 3);
+        world.write(
+            &file,
+            &noise(seed + number, PIECE / 8 + 1000 * number as usize),
+        );
+        if number == 5 {
+            fs::remove_file(world.path("world/r0")).unwrap();
+        }
+        let cause = match number {
+            1 | 4 => Cause::BeforeRestore,
+            _ => Cause::Manual,
+        };
+        let worlds = world::find(&world.server.dir, "world").unwrap();
+        let made = home.back_up(&world.server, &worlds, cause, day(number), &progress);
+        ids.push(made.unwrap().info.id);
+    }
+    home.keep_auto(&ids[3], true).unwrap();
+    ids
+}
+
+/// All of them with their pieces, as a limit of the room has them: the last
+/// from before a restore is kept.
+fn reference(home: &Home, spared: &str) -> Vec<Weighed> {
+    let mut all = home.weigh().unwrap().unwrap();
+    for backup in &mut all {
+        backup.kept |= backup.id == spared;
+    }
+    all
+}
+
+#[test]
+fn a_limit_takes_the_same_however_the_pieces_are_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    let home = world.home();
+    let ids = shared_pieces(&world, &home, 500);
+    let nothing = std::collections::HashSet::new();
+
+    let all = reference(&home, &ids[4]);
+    let weight = home.weight(&nothing, None).unwrap().unwrap();
+    assert_eq!(weight.latest, Some(day(7)));
+    let step = PIECE as u64 / 16;
+    let mut most = 0;
+    for limit in (0..40).map(|number| number * step) {
+        for other in [0, 5000] {
+            let gone = weight.over(other, limit);
+            assert_eq!(gone, over_limit(&all, other, limit), "{limit}");
+            most = most.max(gone.len());
+        }
+    }
+    // The kept one, the last from before a restore and the newest stay.
+    assert_eq!(most, 5);
+    let of =
+        |places: &[usize]| -> Vec<String> { places.iter().map(|at| ids[*at].clone()).collect() };
+    assert_eq!(weight.over(0, 0), of(&[0, 1, 2, 5, 6]));
+
+    // With some of them gone, and one more that is made then and has nothing new.
+    let without: std::collections::HashSet<String> = [&ids[0], &ids[2]].map(String::clone).into();
+    let mut rest = reference(&home, &ids[4]);
+    rest.retain(|backup| !without.contains(&backup.id));
+    let newest = rest.iter().find(|backup| backup.id == ids[7]).unwrap();
+    rest.push(Weighed {
+        id: String::new(),
+        at: day(30),
+        number: Some(newest.number.unwrap() + 1),
+        kept: false,
+        clean: true,
+        pieces: newest.pieces.clone(),
+    });
+    let weight = home.weight(&without, Some(day(30))).unwrap().unwrap();
+    for limit in (0..40).map(|number| number * step) {
+        assert_eq!(
+            weight.over(0, limit),
+            over_limit(&rest, 0, limit),
+            "{limit}"
+        );
+    }
+    assert_eq!(weight.over(0, 0), of(&[1, 5, 6, 7]));
+
+    // And of two servers together.
+    let other_dir = tempfile::tempdir().unwrap();
+    let other_world = World::at(other_dir.path());
+    let other_home = other_world.home();
+    let other_ids = shared_pieces(&other_world, &other_home, 503);
+    let both = [
+        ("a".to_string(), reference(&home, &ids[4])),
+        ("b".to_string(), reference(&other_home, &other_ids[4])),
+    ];
+    let weights = [&home, &other_home].map(|home| home.weight(&nothing, None).unwrap().unwrap());
+    let weighed = [
+        ("a".to_string(), weights[0].clone()),
+        ("b".to_string(), weights[1].clone()),
+    ];
+    for limit in (0..80).map(|number| number * step) {
+        let gone = mcsm_core::backup::keep::over_all(&weighed, 700, limit);
+        let expected = mcsm_core::backup::keep::over_total(&both, 700, limit);
+        assert_eq!(gone, expected, "{limit}");
+    }
+}
+
+#[test]
+fn nothing_is_weighed_while_a_list_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    let home = world.home();
+    shared_pieces(&world, &home, 600);
+    let nothing = std::collections::HashSet::new();
+    assert!(home.weight(&nothing, None).unwrap().is_some());
+    fs::write(dir.path().join("backups/auto/lists/other.json"), "{}").unwrap();
+    assert!(home.weight(&nothing, None).unwrap().is_none());
+    assert_eq!(home.weigh_readable().unwrap().len(), 8);
 }
 
 /// Prints how long a world of 2 GB takes.
@@ -1256,4 +1470,35 @@ fn how_long_two_gigabytes_take() {
     let start = Instant::now();
     home.sweep().unwrap();
     println!("swept: {:.2?}", start.elapsed());
+}
+
+/// The world as it was before a backup was put back is only in the last one
+/// from before a restore: it stays however old it is, like the newest.
+#[test]
+fn the_last_one_from_before_a_restore_is_never_too_old() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    let home = world.home();
+    world.write("world/level.dat", b"level");
+    let worlds = world::find(&world.server.dir, "world").unwrap();
+    let cancel = CancellationToken::new();
+    let progress = Progress {
+        on: &|_, _| {},
+        cancel: &cancel,
+    };
+    let make = |cause: Cause, at: SystemTime| {
+        let made = home.back_up(&world.server, &worlds, cause, at, &progress);
+        made.unwrap().info.id
+    };
+    let first = make(Cause::Manual, day(0));
+    let before = make(Cause::BeforeRestore, day(1));
+    let last_before = make(Cause::BeforeRestore, day(2));
+    let newest = make(Cause::Manual, day(40));
+
+    let old = too_old(&home.weigh_readable().unwrap(), day(41), 7);
+    assert_eq!(old, [first, before]);
+    let weighed = home.weigh_readable().unwrap();
+    let kept = |id: &String| weighed.iter().find(|one| one.id == *id).unwrap().kept;
+    assert!(kept(&last_before));
+    assert!(!kept(&newest));
 }

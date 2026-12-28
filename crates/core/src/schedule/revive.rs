@@ -9,7 +9,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::run::{Kind, Lane, start_kind};
 use super::{Schedules, Told};
-use crate::run::{RunSnapshot, RunState};
+use crate::Error;
+use crate::run::{RunSnapshot, RunState, StartError};
 
 /// How long after a crash the server is started.
 const PAUSE: Duration = Duration::from_secs(10);
@@ -31,14 +32,22 @@ impl Schedules {
 
     async fn answer_crashes(&self, id: &str, lane: &Arc<Lane>) {
         let mut state = self.hands.state(id);
-        // The run that was seen to be up and that no one told to stop.
+        // The run that was seen to be up and that no one told to stop, and how often
+        // the user had told the server to stop by then.
         let mut up = None;
         let mut crashes = VecDeque::new();
         loop {
             let now = state.borrow_and_update().clone();
             up = match now.state {
-                RunState::Running { .. } => now.run,
-                RunState::Crashed { .. } if up.is_some() && up == now.last_run => {
+                RunState::Running { .. } => {
+                    let before = up.filter(|(run, _)| Some(*run) == now.run);
+                    before.or_else(|| now.run.map(|run| (run, self.hands.stops(id))))
+                }
+                RunState::Crashed { .. }
+                    if let Some((crashed, stops)) = up
+                        && now.last_run == Some(crashed)
+                        && !now.asked =>
+                {
                     let at = self.clock.now();
                     crashes.retain(|crash| is_near(*crash, at));
                     crashes.push_back(at);
@@ -51,7 +60,7 @@ impl Schedules {
                         });
                         None
                     } else {
-                        up = self.revive(id, lane, &mut state).await;
+                        up = self.revive(id, (crashed, stops), lane, &mut state).await;
                         continue;
                     }
                 }
@@ -64,13 +73,14 @@ impl Schedules {
     }
 
     /// Starts the server in a while, unless something becomes of it before. Gives
-    /// the run that is up then.
+    /// the run that is up then, like `crashed` with the stops of the user before it.
     async fn revive(
         &self,
         id: &str,
+        (crashed, stops): (u64, u64),
         lane: &Arc<Lane>,
         state: &mut watch::Receiver<RunSnapshot>,
-    ) -> Option<u64> {
+    ) -> Option<(u64, u64)> {
         let turns = async {
             self.pass(PAUSE, |_| {}).await;
             let turn = lane.place(self.number(), Kind::Start).turn().await;
@@ -88,12 +98,18 @@ impl Schedules {
             return None;
         }
         let _lease = self.lease(starts, id);
-        match self.hands.start(id).await {
+        match self.hands.start_after_crash(id, crashed, stops).await {
             // It can crash again before anyone looks.
-            Ok(()) => state.borrow().last_run,
+            Ok(()) => state.borrow().last_run.map(|run| (run, stops)),
+            // By the user, somewhere else in the app.
+            Err(StartError::Other(Error::Cancelled | Error::AlreadyRunning(_))) => None,
             Err(error) => {
                 let kind = start_kind(&error);
                 tracing::warn!(server = %id, kind, "not started after a crash");
+                self.tell(Told::NotRevived {
+                    server_id: id.to_string(),
+                    kind,
+                });
                 None
             }
         }

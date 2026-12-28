@@ -1426,6 +1426,53 @@ async fn low_memory_can_be_overridden() {
 }
 
 #[tokio::test]
+async fn that_low_memory_was_accepted_is_known_of_the_run_that_crashed() {
+    let world = World::new().await;
+    world.add("a", "");
+    let accepted = |run| world.supervisor.ignored_low_memory("a", run);
+    let last_run = || world.supervisor.state("a").borrow().last_run.unwrap();
+    let crash = async || {
+        world.supervisor.send("a", "exit 3").unwrap();
+        let crashed = |state: &RunState| matches!(state, RunState::Crashed { .. });
+        world.until("a", crashed).await;
+        last_run()
+    };
+    world.run("a").await;
+    let first = crash().await;
+    assert!(!accepted(first), "nothing was asked");
+
+    world.supervisor.start("a", true).await.unwrap();
+    let running = |state: &RunState| matches!(state, RunState::Running { .. });
+    world.until("a", running).await;
+    let second = crash().await;
+    assert!(accepted(second));
+    assert!(!accepted(first));
+
+    world.run("a").await;
+    assert!(!accepted(second) && !accepted(last_run()), "it is over");
+}
+
+#[tokio::test]
+async fn how_a_server_ends_that_was_told_to_stop_is_told_apart_from_a_crash() {
+    let world = World::new().await;
+    world.add("a", "");
+    let ended = |now: &mcsm_core::run::RunSnapshot| now.state.is_off() && now.last_run.is_some();
+    let mut state = world.supervisor.state("a");
+    for (command, asked) in [("exit 3", false), ("stop", true)] {
+        world.run("a").await;
+        world.supervisor.send("a", command).unwrap();
+        let now = state.wait_for(ended).await.unwrap().clone();
+        assert_eq!(now.asked, asked, "{command}: {now:?}");
+    }
+    world.add("b", "--stop-code 1");
+    world.run("b").await;
+    world.supervisor.stop("b").await.unwrap();
+    let now = world.supervisor.state("b").borrow().clone();
+    assert!(matches!(now.state, RunState::Crashed { .. }), "{now:?}");
+    assert!(now.asked && !now.killed);
+}
+
+#[tokio::test]
 async fn every_problem_is_told_at_once() {
     let world = World::new().await;
     let missing = world.dir.path().join("no java").join("java.exe");

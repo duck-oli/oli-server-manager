@@ -21,7 +21,7 @@ use crate::{APP_ID, Error, Result};
 const MAX_DIR_NAME: usize = 64;
 
 /// The longest name a file can have, in units of UTF-16.
-const MAX_FILE_NAME: usize = 255;
+pub(crate) const MAX_FILE_NAME: usize = 255;
 
 /// Where the default backup folders of the servers beside it are, so it is no
 /// server's: backups cannot be in a server's folder.
@@ -174,6 +174,14 @@ fn known_folder(id: &GUID) -> Option<PathBuf> {
 /// Whether a name from outside can be a file in a folder of ours: no
 /// separator or drive, not `..`, and a name Windows keeps as it is.
 pub(crate) fn is_file_name(name: &str) -> bool {
+    is_stored_name(name) && !is_device(name.split('.').next().unwrap_or(name))
+}
+
+/// `is_file_name` for a name that is on the disk, in a backup or in a record
+/// of what is put back. There the name of a device is an ordinary one, as a
+/// server can be made to write such a file: all of these are reached by `\\?\`
+/// paths, which Windows takes as they are written.
+pub(crate) fn is_stored_name(name: &str) -> bool {
     !name.is_empty()
         && name.encode_utf16().count() <= MAX_FILE_NAME
         // Also refuses `..` itself.
@@ -181,7 +189,6 @@ pub(crate) fn is_file_name(name: &str) -> bool {
         && !name
             .chars()
             .any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c))
-        && !is_device(name.split('.').next().unwrap_or(name))
 }
 
 /// Turns a server's display name into a folder name Windows accepts.
@@ -346,6 +353,21 @@ mod tests {
         }
         for name in [".", "..", "...", "a..", "a/..", r"..\a", "a/../b"] {
             assert!(!is_file_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_name_of_a_device_is_ordinary_only_where_it_is_stored() {
+        for name in [
+            "con", "Aux.dat", "NUL", "com1.yml", "lpt9", "prn.a.b", "CONOUT$", "COM¹",
+        ] {
+            assert!(!is_file_name(name), "{name}");
+            assert!(is_stored_name(name), "{name}");
+        }
+        for name in [
+            "", "..", "a.", "a ", "a:b", "a/b", r"a\b", "a\nb", "con.", "nul ",
+        ] {
+            assert!(!is_stored_name(name), "{name:?}");
         }
     }
 

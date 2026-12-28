@@ -41,6 +41,7 @@ fn weighed(id: &str, at: SystemTime, kept: bool, pieces: &[(&str, u64)]) -> Weig
         at,
         number: None,
         kept,
+        clean: true,
         pieces: pieces
             .iter()
             .map(|(name, bytes)| (PieceId::of(name.as_bytes()), *bytes))
@@ -184,6 +185,26 @@ fn numbers_that_were_counted_elsewhere_do_not_take_the_latest_away() {
         ],
     )];
     assert_eq!(gone(&all, 5000, 0), ["a/x49", "a/y4"]);
+}
+
+#[tokio::test]
+async fn the_limit_of_all_leaves_the_last_good_one_of_each_server() {
+    let world = World::new();
+    let made = world.fill("a", 2).await;
+    let dir = world.paths.servers.join("a");
+    let mut bad = Vec::new();
+    for seed in 900..904 {
+        fs::write(dir.join("world/region"), noise(seed, REGION)).unwrap();
+        match world.backups.auto_unclean("a", Cause::OnStop).await {
+            Ok(Auto::Made(made)) => bad.insert(0, made.id),
+            other => panic!("{other:?}"),
+        }
+    }
+    world.limit(Some(1));
+    // After a backup of another server.
+    world.trigger("b").await;
+    bad.truncate(3);
+    assert_eq!(world.ids("a").await, [&bad[..], &made[..1]].concat());
 }
 
 /// Servers that are off, and the backups of all of them.

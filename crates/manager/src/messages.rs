@@ -64,6 +64,30 @@ fn list(names: &[String]) -> String {
         .join(", ")
 }
 
+/// What is told once a folder in which a backup was being put back is as it
+/// was before. `kept` is what someone made or wrote there after the backup
+/// came, by the names it has now beside what was there before: it is in no
+/// backup, so it is named.
+pub fn taken_back(kept: &[String]) -> Notice {
+    let mut what = "서버 폴더를 되살리기 전으로 돌려놓았습니다.".to_string();
+    if !kept.is_empty() {
+        let names = list(kept);
+        what.push_str(&format!(" 그 뒤에 바뀐 것은 {names}로 남겨 두었습니다."));
+    }
+    Notice::new(what, "백업 화면에서 다시 되살릴 수 있습니다.")
+}
+
+/// The same of a change of the core that was broken off, with the same words
+/// for what was kept beside.
+pub fn core_taken_back(kept: &[String]) -> Notice {
+    let mut what = "코어 바꾸기를 끝내지 못해 처음 상태로 돌려놓았습니다.".to_string();
+    if !kept.is_empty() {
+        let names = list(kept);
+        what.push_str(&format!(" 그 뒤에 바뀐 것은 {names}로 남겨 두었습니다."));
+    }
+    Notice::new(what, "서버 설정에서 다시 바꿀 수 있습니다.")
+}
+
 pub fn explain(e: &Error) -> Notice {
     let n = |what: &str, fix: &str| Notice::new(what, fix);
     match e {
@@ -214,6 +238,18 @@ pub fn explain(e: &Error) -> Notice {
             "Windows에서 쓸 수 없는 이름입니다.",
             "다른 이름을 적으세요.",
         ),
+        Error::NameUnkept(name) => Notice::new(
+            format!("{name}은(는) 백업할 수 없는 이름입니다."),
+            "이름을 바꾸거나 지운 뒤 다시 백업하세요.",
+        ),
+        Error::WorldLoadsPrograms(name) => Notice::new(
+            format!("{name} 폴더는 월드로 쓸 수 없습니다."),
+            "서버 설정의 level-name을 다른 이름으로 바꾸세요.",
+        ),
+        Error::NamesAlike(name) => Notice::new(
+            format!("{name}과(와) 같은 이름으로 다뤄지는 파일이 있습니다."),
+            "둘 중 하나의 이름을 바꾼 뒤 다시 백업하세요.",
+        ),
         Error::RootFolder => n(
             "서버 폴더 자체는 바꿀 수 없습니다.",
             "폴더 안의 파일을 고르세요.",
@@ -338,6 +374,14 @@ pub fn explain(e: &Error) -> Notice {
             "이 폴더는 서버로 추가할 수 없습니다.",
             "서버 파일만 들어 있는 폴더를 고르세요.",
         ),
+        Error::BackupFolder { holds: false, .. } => n(
+            "백업 폴더 안이라 서버로 쓸 수 없습니다.",
+            "폴더를 다른 곳으로 옮긴 뒤 추가하세요.",
+        ),
+        Error::BackupFolder { holds: true, .. } => n(
+            "백업 폴더가 들어 있어 서버로 쓸 수 없습니다.",
+            "백업 폴더가 없는 폴더를 고르세요.",
+        ),
         Error::OwnFolder(_) => n(
             "구동기가 쓰는 폴더라 서버를 둘 수 없습니다.",
             "다른 폴더를 고르세요.",
@@ -362,6 +406,10 @@ pub fn explain(e: &Error) -> Notice {
         Error::HoldsServer(_) => n(
             "구동기가 비우려던 폴더에 서버가 있어 그대로 두고 멈췄습니다.",
             "그 서버의 폴더를 다른 곳으로 옮긴 뒤 다시 시도하세요.",
+        ),
+        Error::HoldsBackups(_) => n(
+            "구동기가 비우려던 폴더에 백업이 있어 그대로 두고 멈췄습니다.",
+            "그 서버의 백업 폴더를 다른 곳으로 옮긴 뒤 다시 시도하세요.",
         ),
         Error::BadSchedule(why) => explain_schedule(*why),
         Error::BackupPlace(why) => explain_backup_place(*why),
@@ -543,6 +591,7 @@ fn spot(spot: Spot) -> &'static str {
         Spot::Cache => "캐시 파일",
         Spot::App => "구동기 정보",
         Spot::Server => "등록된 서버",
+        Spot::Backups => "백업",
     }
 }
 
@@ -823,6 +872,9 @@ pub fn explain_run_failure(kind: &str) -> &'static str {
         "BackupUnsettled" => "백업 저장 확인 못 함",
         "NotSaved" => "월드 저장 확인 못 함",
         "SavingMayBeOff" => "월드 저장이 꺼져 있을 수 있음",
+        "RestoreUnfinished" => "되살리기가 끝나지 않음",
+        "NameUnkept" => "백업할 수 없는 이름이 있음",
+        "NamesAlike" => "같은 이름으로 다뤄지는 파일이 있음",
         "EulaNotAccepted" => "EULA 미동의",
         "PortBusy" | "PortUsedBy" => "포트 사용 중",
         "LowMemory" => "메모리 부족",

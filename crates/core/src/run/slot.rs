@@ -25,6 +25,7 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use super::commands::{Commands, Refused, StopCommand};
 use super::console::Console;
 use super::counter::Counter;
+use super::ends::{End, Ends};
 use super::log::{LogEvent, event_of};
 use super::meter::{Meter, ask, look_after};
 use super::preflight::AtStart;
@@ -71,6 +72,7 @@ pub(super) struct Shared {
     /// Where it is noted that a server has run, and which folder each has.
     pub(super) store: Arc<Store>,
     pub(super) counter: Counter,
+    pub(super) ends: Ends,
     /// Whether the supervisor is gone, and nothing is to be looked at any more.
     pub(super) over: AtomicBool,
     /// Where each server that runs or is about to listens, by id.
@@ -84,7 +86,7 @@ pub(super) struct Claim {
 }
 
 impl Shared {
-    pub(super) fn new(store: Arc<Store>, options: Options) -> Shared {
+    pub(super) fn new(store: Arc<Store>, ends: Ends, options: Options) -> Shared {
         Shared {
             records: store.records(),
             stop_limit: options.stop_limit,
@@ -98,6 +100,7 @@ impl Shared {
             on_step: options.on_step,
             store,
             counter: Counter::default(),
+            ends,
             over: AtomicBool::new(false),
             claims: Mutex::default(),
         }
@@ -172,6 +175,8 @@ pub(super) struct Slot {
     /// Woken when the phase or the state changes.
     changed: Condvar,
     state: watch::Sender<RunSnapshot>,
+    /// The latest run, if it was started in spite of too little memory.
+    low_memory_run: Mutex<Option<u64>>,
     pub(super) console: Console,
     pub(super) meter: Meter,
 }
@@ -187,6 +192,7 @@ impl Slot {
                 state,
                 ..RunSnapshot::STOPPED
             }),
+            low_memory_run: Mutex::default(),
             console: Console::new(),
             meter: Meter::new(),
         }
@@ -207,6 +213,14 @@ impl Slot {
         drop(phase);
     }
 
+    /// Nothing if it runs by now.
+    pub(super) fn has_other_world(&self, is_bad: bool) {
+        let phase = self.lock();
+        if !matches!(*phase, Phase::Live(_)) {
+            self.shared.ends.set(&self.id, is_bad.then_some(End::Bad));
+        }
+    }
+
     /// Whether it has a process.
     pub(super) fn is_live(&self) -> bool {
         matches!(*self.lock(), Phase::Live(_))
@@ -221,6 +235,11 @@ impl Slot {
     /// Whether it was started in spite of too little memory.
     pub(super) fn ignores_low_memory(&self) -> bool {
         matches!(&*self.lock(), Phase::Live(live) if live.ignore_low_memory)
+    }
+
+    /// The same of the latest run, also after it has ended, if that is `run`.
+    pub(super) fn ignored_low_memory(&self, run: u64) -> bool {
+        *lock(&self.low_memory_run) == Some(run)
     }
 
     /// Tells the server to stop, or gives up starting it, and waits until it has
@@ -390,17 +409,19 @@ impl Slot {
 
     /// The lock on the phase has to be held.
     fn set(&self, state: RunState, run: Option<u64>) {
-        self.publish(state, run, false);
+        self.publish(state, run, false, false);
     }
 
-    /// `killed`: the run that has ended was ended by force.
-    fn publish(&self, state: RunState, run: Option<u64>, killed: bool) {
+    /// `killed`: the run that has ended was ended by force. `asked`: it had been told
+    /// to stop.
+    fn publish(&self, state: RunState, run: Option<u64>, killed: bool, asked: bool) {
         self.state.send_modify(|snapshot| {
             *snapshot = RunSnapshot {
                 state,
                 run,
                 last_run: run.or(snapshot.last_run),
                 killed,
+                asked,
             };
         });
         self.changed.notify_all();
@@ -614,11 +635,14 @@ impl Slot {
             RunState::Running { .. } => code == Some(0) && report.is_none(),
             _ => false,
         };
+        let asked = matches!(self.state.borrow().state, RunState::Stopping { .. });
         tracing::info!(server = %self.id, code, killed = live.killed, "server ended");
         let (ended, killed) = (live.ended.clone(), live.killed);
         // First of all, so that whoever sees the new state can start it again.
         self.shared.release(&self.id);
         drop(live);
+        let is_bad = !in_order || killed;
+        self.shared.ends.set(&self.id, is_bad.then_some(End::Bad));
         let in_order = in_order || killed;
         // Before the state says so, so that whoever sees that sees no one there.
         self.meter.end(process, !in_order);
@@ -627,7 +651,7 @@ impl Slot {
         } else {
             RunState::Crashed { code, report }
         };
-        self.publish(state, None, killed);
+        self.publish(state, None, killed, asked);
         drop(phase);
         ended.cancel();
     }
@@ -756,6 +780,8 @@ impl Preparation {
         drop(command);
 
         let process = Arc::new(Process::from(child));
+        // Until it has ended in order: the app, or Windows, may be gone by then.
+        slot.shared.ends.set(id, Some(End::Unseen));
         let record = Record::of(id, dir, &settings.world, &process);
         let record = record.inspect_err(|error| {
             // Does not happen with the handle of a process of our own.
@@ -778,6 +804,7 @@ impl Preparation {
         let owner = process.clone();
         // Before anything it prints is read.
         let run = slot.meter.begin(&process, dir, settings, net);
+        *lock(&slot.low_memory_run) = ignore_low_memory.then_some(run);
         // The threads are there and wait, so none of these can be refused.
         let _ = writer.send((keyboard, process.clone()));
         let _ = out.send((screen, process.clone()));

@@ -8,7 +8,10 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -229,10 +232,12 @@ struct DemoSchedules {
 #[derive(Default)]
 struct DemoBackups {
     overviews: HashMap<String, backup::Overview>,
+    /// How often those of each server were read.
+    read: HashMap<String, usize>,
     /// What the next thing asked of the backups answers.
     error: Option<Error>,
-    recovered: Vec<(String, Result<()>)>,
-    core_recovered: Vec<(String, Result<()>)>,
+    recovered: Vec<(String, Result<Vec<String>>)>,
+    core_recovered: Vec<(String, Result<Vec<String>>)>,
     /// What each server can be changed back to.
     undos: HashMap<String, CoreUndo>,
     /// How often a core was changed or changed back: what was asked before
@@ -297,6 +302,11 @@ impl DemoBackend {
         self.lock().cards.autostart_unreadable = fail;
     }
 
+    /// How often the backups of a server were read.
+    pub fn backups_read(&self, id: &str) -> usize {
+        self.lock().backups.read.get(id).copied().unwrap_or(0)
+    }
+
     /// Tells that something about the backups is different, as they do.
     pub fn set_total_backup_bytes(&self, bytes: u64) {
         self.lock().cards.total_bytes = bytes;
@@ -345,6 +355,13 @@ impl DemoBackend {
     }
 }
 
+#[derive(Default)]
+struct FailedBackups {
+    seen: HashSet<u64>,
+    /// Those not asked for yet.
+    fresh: Vec<BackupJob>,
+}
+
 pub struct DemoBackend {
     inner: Arc<Mutex<Inner>>,
     settings: Arc<Mutex<AppSettings>>,
@@ -355,6 +372,8 @@ pub struct DemoBackend {
     running_schedules: watch::Sender<Vec<Running>>,
     told: broadcast::Sender<Told>,
     backup_jobs: watch::Sender<Vec<BackupJob>>,
+    failed_backups: Mutex<FailedBackups>,
+    refuses_starts: AtomicBool,
     backups_changed: watch::Sender<u64>,
     backup_work: watch::Sender<usize>,
 }
@@ -375,6 +394,7 @@ fn set_state_in(inner: &Mutex<Inner>, id: &str, state: RunState) {
         run: server.run,
         last_run: (server.runs != 0).then_some(server.runs),
         killed: false,
+        asked: false,
     });
 }
 
@@ -566,6 +586,8 @@ impl DemoBackend {
             running_schedules: watch::Sender::new(Vec::new()),
             told: broadcast::Sender::new(16),
             backup_jobs: watch::Sender::new(Vec::new()),
+            failed_backups: Mutex::default(),
+            refuses_starts: AtomicBool::new(false),
             backups_changed: watch::Sender::new(0),
             backup_work: watch::Sender::new(0),
         }
@@ -1304,6 +1326,15 @@ impl DemoBackend {
     // Backups
 
     pub fn set_backup_jobs(&self, jobs: Vec<BackupJob>) {
+        let failed = jobs
+            .iter()
+            .filter(|job| matches!(job.state, JobState::Failed(_)));
+        for job in failed {
+            let mut known = self.failed_backups();
+            if known.seen.insert(job.id) {
+                known.fresh.push(job.clone());
+            }
+        }
         self.backup_jobs.send_replace(jobs);
     }
 
@@ -1311,6 +1342,16 @@ impl DemoBackend {
     /// for and has not begun, which is on no list.
     pub fn set_backup_work(&self, work: usize) {
         self.backup_work.send_replace(work);
+    }
+
+    /// Whether the app has said that no start is let in any more.
+    pub fn refuses_starts(&self) -> bool {
+        self.refuses_starts.load(Ordering::SeqCst)
+    }
+
+    fn failed_backups(&self) -> MutexGuard<'_, FailedBackups> {
+        let failed = self.failed_backups.lock();
+        failed.unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn backup_jobs_now(&self) -> Vec<BackupJob> {
@@ -1342,12 +1383,12 @@ impl DemoBackend {
     }
 
     /// What the app finds of the folders in which a backup was being put back.
-    pub fn set_recovered(&self, recovered: Vec<(String, Result<()>)>) {
+    pub fn set_recovered(&self, recovered: Vec<(String, Result<Vec<String>>)>) {
         self.lock().backups.recovered = recovered;
     }
 
     /// What the app finds of the servers that were getting another core.
-    pub fn set_core_recovered(&self, recovered: Vec<(String, Result<()>)>) {
+    pub fn set_core_recovered(&self, recovered: Vec<(String, Result<Vec<String>>)>) {
         self.lock().backups.core_recovered = recovered;
     }
 
@@ -2101,6 +2142,10 @@ impl Backend for DemoBackend {
         ready(Ok(()))
     }
 
+    fn take_starts(&self, takes: bool) {
+        self.refuses_starts.store(!takes, Ordering::SeqCst);
+    }
+
     fn stop_all(&self, _: Duration) -> Fut<()> {
         self.call(Call::StopAll);
         ready(())
@@ -2680,11 +2725,11 @@ impl Backend for DemoBackend {
 
     // Backups
 
-    fn recovered(&self) -> Fut<Vec<(String, Result<()>)>> {
+    fn recovered(&self) -> Fut<Vec<(String, Result<Vec<String>>)>> {
         ready(std::mem::take(&mut self.lock().backups.recovered))
     }
 
-    fn core_changes_recovered(&self) -> Fut<Vec<(String, Result<()>)>> {
+    fn core_changes_recovered(&self) -> Fut<Vec<(String, Result<Vec<String>>)>> {
         ready(std::mem::take(&mut self.lock().backups.core_recovered))
     }
 
@@ -2775,6 +2820,7 @@ impl Backend for DemoBackend {
 
     fn backups(&self, id: &str) -> Fut<Result<backup::Overview>> {
         let mut inner = self.lock();
+        *inner.backups.read.entry(id.to_string()).or_default() += 1;
         if let Some(error) = inner.backups.error.take() {
             return ready(Err(error));
         }
@@ -2786,6 +2832,10 @@ impl Backend for DemoBackend {
 
     fn backup_jobs(&self) -> watch::Receiver<Vec<BackupJob>> {
         self.backup_jobs.subscribe()
+    }
+
+    fn take_failed_backups(&self) -> Vec<BackupJob> {
+        std::mem::take(&mut self.failed_backups().fresh)
     }
 
     fn backups_changed(&self) -> watch::Receiver<u64> {

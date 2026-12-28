@@ -53,6 +53,12 @@ struct Entry {
 }
 
 impl Properties {
+    /// The settings that a file with these bytes holds. Without a file they are
+    /// the basic entries.
+    pub fn of_file(bytes: Option<&[u8]>) -> Properties {
+        Properties::parse(bytes.unwrap_or(DEFAULTS))
+    }
+
     pub fn parse(bytes: &[u8]) -> Properties {
         // The server reads the whole file as UTF-8, or else as Latin-1.
         let utf8 = std::str::from_utf8(bytes).is_ok();
@@ -382,7 +388,7 @@ fn escape(text: &str, is_key: bool) -> String {
 /// Reads a server's settings. Without a file this is the basic entries.
 pub fn load(server_dir: &Path) -> Result<Properties> {
     let bytes = read_file(server_dir, FILE)?;
-    Ok(Properties::parse(bytes.as_deref().unwrap_or(DEFAULTS)))
+    Ok(Properties::of_file(bytes.as_deref()))
 }
 
 /// Puts the user's changes into the file as it is now, so that what the server

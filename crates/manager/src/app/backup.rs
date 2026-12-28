@@ -22,7 +22,7 @@ use tokio::sync::watch;
 use super::{AppModel, Notification, Page};
 use crate::{
     backend::Fut,
-    messages::{Notice, explain, explain_open, kind_of},
+    messages::{Notice, core_taken_back, explain, explain_open, kind_of, taken_back},
     open::{OpenError, Place},
 };
 
@@ -40,8 +40,6 @@ pub enum BackupDemo {
 pub(super) struct BackupState {
     /// What is done with the backups, and what was done last for each server.
     jobs: Vec<BackupJob>,
-    /// The failed ones the user was told of.
-    told: HashSet<u64>,
     /// The backups of the servers a page has asked for.
     overviews: HashMap<String, Overview>,
     /// Why those of a server could not be read.
@@ -52,9 +50,9 @@ pub(super) struct BackupState {
     not_saving: HashSet<String>,
     /// What the start of the app found, until the servers are listed with their
     /// names.
-    recovered: Vec<(String, mcsm_core::Result<()>)>,
+    recovered: Vec<(String, mcsm_core::Result<Vec<String>>)>,
     /// The same of the servers that were getting another core then.
-    core_recovered: Vec<(String, mcsm_core::Result<()>)>,
+    core_recovered: Vec<(String, mcsm_core::Result<Vec<String>>)>,
     /// Optional demo mode for `--demo backup-*`.
     demo: Option<BackupDemo>,
     /// For `--demo total` and `--demo total-question`.
@@ -133,7 +131,7 @@ impl AppModel {
     /// when the app ended, once the servers are listed with their names.
     pub(super) fn tell_recovered(
         &mut self,
-        recovered: Vec<(String, mcsm_core::Result<()>)>,
+        recovered: Vec<(String, mcsm_core::Result<Vec<String>>)>,
         cx: &mut Context<Self>,
     ) {
         self.backups.recovered.extend(recovered);
@@ -147,10 +145,7 @@ impl AppModel {
                 false => format!("'{}'의 백업을 되살리다 멈췄습니다", self.name_of(&id)),
             };
             let notice = match recovered {
-                Ok(()) => Notice::new(
-                    "서버 폴더를 되살리기 전으로 돌려놓았습니다.",
-                    "백업 화면에서 다시 되살릴 수 있습니다.",
-                ),
+                Ok(kept) => taken_back(&kept),
                 Err(error) => {
                     tracing::warn!(server = %id, kind = kind_of(&error), "a folder is not whole");
                     // Whatever was in the way, the server is not started as it is.
@@ -166,7 +161,7 @@ impl AppModel {
     /// their names.
     pub(super) fn tell_core_recovered(
         &mut self,
-        recovered: Vec<(String, mcsm_core::Result<()>)>,
+        recovered: Vec<(String, mcsm_core::Result<Vec<String>>)>,
         cx: &mut Context<Self>,
     ) {
         self.backups.core_recovered.extend(recovered);
@@ -176,10 +171,7 @@ impl AppModel {
         for (id, recovered) in std::mem::take(&mut self.backups.core_recovered) {
             let title = format!("'{}'의 코어를 바꾸다 멈췄습니다", self.name_of(&id));
             let notice = match recovered {
-                Ok(()) => Notice::new(
-                    "코어 바꾸기를 끝내지 못해 처음 상태로 돌려놓았습니다.",
-                    "서버 설정에서 다시 바꿀 수 있습니다.",
-                ),
+                Ok(kept) => core_taken_back(&kept),
                 Err(error) => {
                     tracing::warn!(server = %id, kind = kind_of(&error), "a folder is not whole");
                     // Whatever was in the way, the server is not started as it is.
@@ -190,12 +182,18 @@ impl AppModel {
         }
     }
 
-    /// Something about the backups may be different: what a page has read of them
-    /// is read again, and it is looked whether a server may not be saving.
+    /// Something about the backups may be different: those on the screen are
+    /// read again, and it is looked whether a server may not be saving.
     fn backups_changed(&mut self, cx: &mut Context<Self>) {
-        let shown: Vec<String> = self.backups.overviews.keys().cloned().collect();
-        for id in shown {
-            self.load_backups(&id, cx);
+        // Reading them takes long with many backups of a large world. Those of
+        // the other servers are read when their page is opened, and are not
+        // kept until then.
+        let selected = self.selected().map(|item| item.id.clone());
+        let of_selected = |id: &String| Some(id) == selected.as_ref();
+        self.backups.overviews.retain(|id, _| of_selected(id));
+        self.backups.errors.retain(|id, _| of_selected(id));
+        if self.window.is_some() && self.page == Page::Backup {
+            self.load_selected_backups(cx);
         }
         let not_saving = self.backend.maybe_not_saving();
         cx.spawn(async move |this, cx| {
@@ -220,16 +218,7 @@ impl AppModel {
 
     fn apply_backup_jobs(&mut self, jobs: Vec<BackupJob>, cx: &mut Context<Self>) {
         self.backups.jobs = jobs;
-        let failed: Vec<BackupJob> = self
-            .backups
-            .jobs
-            .iter()
-            .filter(|job| matches!(job.state, JobState::Failed(_)))
-            .filter(|job| !self.backups.told.contains(&job.id))
-            .cloned()
-            .collect();
-        for job in failed {
-            self.backups.told.insert(job.id);
+        for job in self.backend.take_failed_backups() {
             let JobState::Failed(error) = &job.state else {
                 continue;
             };
@@ -250,8 +239,6 @@ impl AppModel {
             };
             self.tell(Notification::BackupFailed, &title, vec![explain(error)], cx);
         }
-        let listed: HashSet<u64> = self.backups.jobs.iter().map(|job| job.id).collect();
-        self.backups.told.retain(|job| listed.contains(job));
         // The end of the app may have waited for one of them.
         self.check_quit(cx);
         cx.notify();

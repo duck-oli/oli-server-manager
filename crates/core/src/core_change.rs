@@ -614,12 +614,20 @@ fn changed(
     job.check()?;
     let _kept = stopped(this, job, id, true)?;
     job.stage(Stage::Waiting);
+    // From before it is looked at what goes until all is over nobody writes
+    // into the folder for the user, as when a backup is put back.
+    let _alone = this.ctx.store.reserve_exchange(id, || job.check())?;
     // Not over an exchange that was broken off: what that put aside would be
     // lost.
-    recover_one(this, id).map_err(|error| {
+    let (_, kept) = recover_one(this, id).map_err(|error| {
         tracing::warn!(server = %id, kind = error.kind(), "cannot take back what was broken off");
         Error::RestoreUnfinished(id.to_string())
     })?;
+    // Nobody is told here: whoever asked for this change hears of this one.
+    if !kept.is_empty() {
+        let kept_beside = kept.len();
+        tracing::info!(server = %id, kept_beside, "took back what was broken off before the core is changed");
+    }
     settle(this, id)?;
     let noted = noted_core(state, id);
     let done = this.ctx.store.with_server(id, |server| {
