@@ -190,6 +190,7 @@ pub struct Backups {
     tidying: Mutex<()>,
     marks: Marks,
     board: Arc<Board>,
+    own_stops: Arc<OwnStops>,
     changed: watch::Sender<u64>,
     /// When this was made. Who was on a server before is not known.
     since: SystemTime,
@@ -215,6 +216,7 @@ impl Backups {
             placing: Mutex::default(),
             tidying: Mutex::default(),
             board: Arc::default(),
+            own_stops: Arc::default(),
             changed: watch::Sender::new(0),
             since: SystemTime::now(),
         })
@@ -504,7 +506,7 @@ impl Backups {
     /// `recover`, or asking for this again, has made it so.
     ///
     /// While the server is stopped for this, [`Self::jobs`] shows it as
-    /// [`Stage::Stopping`]: that stop is none to back up after. Unless it
+    /// [`Stage::Stopping`], and that stop is an [`OwnStop`]. Unless it
     /// `may_stop` the server, one that is on when its turn comes is left on:
     /// that is [`Error::AlreadyRunning`], and nothing is changed.
     pub async fn restore(
@@ -546,6 +548,40 @@ impl Backups {
         };
         let mut all = all().unwrap_or_default().into_iter();
         !all.any(|one| one.id == backup && !one.clean)
+    }
+
+    /// Says that this run of a server is about to be ended for work that backs the
+    /// server up itself.
+    pub fn stops_for_itself(&self, id: &str, run: u64) -> OwnStop {
+        let ended = Ended {
+            run,
+            is_over: false,
+            has_backup: false,
+        };
+        self.own_stops.send_modify(|all| {
+            all.insert(id.to_string(), ended);
+        });
+        OwnStop {
+            all: self.own_stops.clone(),
+            id: id.to_string(),
+            run,
+        }
+    }
+
+    pub fn is_own_stop(&self, id: &str, run: u64) -> bool {
+        let all = self.own_stops.borrow();
+        all.get(id).is_some_and(|ended| ended.run == run)
+    }
+
+    /// Returns once the work is over that ended this run for itself, with whether the
+    /// server was backed up for it.
+    pub async fn own_stop_over(&self, id: &str, run: u64) -> bool {
+        let mut all = self.own_stops.subscribe();
+        let of = |all: &HashMap<String, Ended>| all.get(id).copied().filter(|one| one.run == run);
+        // The sender is ours, so it does not go away.
+        let over = all.wait_for(|all| of(all).is_none_or(|one| one.is_over || one.has_backup));
+        let over = over.await.ok().and_then(|all| of(&all));
+        over.is_some_and(|one| one.has_backup)
     }
 
     /// Once when the app starts, before anything is done with a server: makes every
@@ -604,6 +640,9 @@ impl Backups {
             },
         )?;
         self.supervisor.mark_backup(id, false);
+        if cause == Cause::BeforeRestore {
+            job.has_backup();
+        }
         // Otherwise the one that is put back could be among those that go.
         if cause != Cause::BeforeRestore {
             job.stage(Stage::Tidying);
@@ -637,6 +676,9 @@ impl Backups {
             },
         )?;
         self.supervisor.mark_backup(id, true);
+        if cause == Cause::BeforeRestore {
+            job.has_backup();
+        }
         Ok(made)
     }
 
@@ -1683,6 +1725,45 @@ fn is_busy(jobs: &[BackupJob], id: &str) -> bool {
         .any(|job| job.server_id == id && matches!(job.state, JobState::Active))
 }
 
+/// The latest run of a server that some work ended for itself.
+#[derive(Debug, Clone, Copy)]
+struct Ended {
+    run: u64,
+    is_over: bool,
+    has_backup: bool,
+}
+
+type OwnStops = watch::Sender<HashMap<String, Ended>>;
+
+/// Held by work that ends a run of a server for itself, from before that until the
+/// work is over, whatever came of it. It backs the server up itself then: the backup
+/// at a stop is made only if it did not.
+pub struct OwnStop {
+    all: Arc<OwnStops>,
+    id: String,
+    run: u64,
+}
+
+impl OwnStop {
+    /// The server was backed up as it had ended, or nothing of it is owed that.
+    pub fn has_backup(&self) {
+        self.change(|ended| ended.has_backup = true);
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Ended)) {
+        self.all.send_if_modified(|all| {
+            let ended = all.get_mut(&self.id).filter(|one| one.run == self.run);
+            ended.map(change).is_some()
+        });
+    }
+}
+
+impl Drop for OwnStop {
+    fn drop(&mut self) {
+        self.change(|ended| ended.is_over = true);
+    }
+}
+
 /// A job that goes on. If it is dropped before its end it was given up or broke off.
 pub(super) struct Job {
     board: Arc<Board>,
@@ -1690,6 +1771,7 @@ pub(super) struct Job {
     pub(super) cancel: CancellationToken,
     /// When the watchers heard of it last.
     shown: Mutex<Option<Instant>>,
+    own_stop: Mutex<Option<OwnStop>>,
     has_ended: bool,
 }
 
@@ -1716,7 +1798,19 @@ impl Job {
             id,
             cancel,
             shown: Mutex::default(),
+            own_stop: Mutex::default(),
             has_ended: false,
+        }
+    }
+
+    /// The run of the server that it stops for itself.
+    pub(super) fn stops(&self, stop: OwnStop) {
+        *locked(&self.own_stop) = Some(stop);
+    }
+
+    fn has_backup(&self) {
+        if let Some(stop) = &*locked(&self.own_stop) {
+            stop.has_backup();
         }
     }
 
@@ -1765,6 +1859,9 @@ impl Job {
 
     fn end(mut self, failure: Option<&Error>) {
         self.has_ended = true;
+        if failure.is_none() {
+            self.has_backup();
+        }
         self.finish(match failure {
             None => JobState::Done,
             Some(Error::Cancelled) => JobState::Cancelled,

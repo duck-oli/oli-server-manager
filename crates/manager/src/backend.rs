@@ -2240,17 +2240,23 @@ impl Joined {
 
     /// A run of a server has ended as it was told to. It is backed up if that is
     /// what the user wants of a server that stops: not one that is started again
-    /// at once or into which a backup is put back, for which it was stopped.
+    /// at once, or that was stopped for work that has backed it up itself.
     ///
     /// `clean`: it ended with 0.
     async fn after_stop(&self, id: &str, run: u64, clean: bool) {
-        let is_restored = self.backups.jobs().borrow().iter().any(|job| {
-            job.server_id == id
-                && job.work == Work::Restore
-                && matches!(job.state, JobState::Active)
-        });
-        if is_restored {
-            return;
+        if self.backups.is_own_stop(id, run) {
+            if self.backs_up_on_stop(id).await == Some(false) {
+                return;
+            }
+            // The app may end before that work has made its backup.
+            self.note(id, Some(clean)).await;
+            if *locked(&self.session) {
+                return;
+            }
+            if self.backups.own_stop_over(id, run).await {
+                self.note(id, None).await;
+                return;
+            }
         }
         // One that is started again is noted until then: the start may not come,
         // and the app may end before that is known.
@@ -4103,6 +4109,83 @@ mod tests {
         runtime.block_on(hands.backup("a", cause)).unwrap();
         let note = backend.ctx.paths.state.join(NOTE_FILE);
         assert_eq!(read_note(&note), ["a"], "how it is after its stop");
+    }
+
+    #[test]
+    fn a_stop_beside_a_restore_that_has_not_begun_is_backed_up() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let (backend, is_reached, go_on) = holding_copies(&temp, &runtime);
+        started(&backend);
+        add_with_world(&backend, &temp.path().join("b"), "b", true);
+        go_on.send(()).unwrap();
+        let made = gpui_kit::block_on(backend.back_up_auto("b", Cause::Manual)).unwrap();
+        is_reached.recv_timeout(PATIENCE).unwrap();
+        let Auto::Made(made) = made else {
+            panic!("{made:?}");
+        };
+        let since = SystemTime::now();
+        let states = watch::Sender::new(snapshot(RunState::Running { since }, 1));
+        backend.joined.stand_in("b", states.subscribe());
+        backend.joined.follow("b");
+
+        // The copying is held by another server.
+        let other = backend.back_up("a", String::new());
+        is_reached.recv_timeout(PATIENCE).unwrap();
+        let restoring = backend.restore_backup("b", Tab::Auto, &made.id, What::World, true);
+        let restore = || {
+            let jobs = backend.backup_jobs().borrow().clone();
+            let of = |job: &&BackupJob| job.server_id == "b" && job.work == Work::Restore;
+            jobs.iter().find(of).map(|job| job.id)
+        };
+        until("the restore waits", || restore().is_some());
+        states.send_replace(RunSnapshot {
+            asked: true,
+            ..snapshot(RunState::Stopped, 1)
+        });
+        let note = backend.ctx.paths.state.join(NOTE_FILE);
+        until("it is noted", || read_note(&note) == ["b"]);
+        backend.cancel_backup(restore().unwrap());
+        gpui_kit::block_on(restoring).unwrap_err();
+        for _ in 0..2 {
+            go_on.send(()).unwrap();
+        }
+        gpui_kit::block_on(other).unwrap();
+        until("it is backed up", || automatic(&backend, "b").len() == 2);
+        until("the note is taken off", || !note.exists());
+    }
+
+    #[test]
+    fn a_stop_for_other_work_is_backed_up_only_if_that_did_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let backend = CoreBackend::open(&paths_in(&temp), runtime.handle().clone()).unwrap();
+        add_with_world(&backend, &temp.path().join("a"), "a", true);
+        started(&backend);
+        let states = watch::Sender::new(RunSnapshot::STOPPED);
+        backend.joined.stand_in("a", states.subscribe());
+        backend.joined.follow("a");
+        let since = SystemTime::now();
+        let note = backend.ctx.paths.state.join(NOTE_FILE);
+        for (run, has_backup, made) in [(1, true, 0), (2, false, 1)] {
+            states.send_replace(snapshot(RunState::Running { since }, run));
+            let work = backend.joined.backups.stops_for_itself("a", run);
+            states.send_replace(RunSnapshot {
+                asked: true,
+                ..snapshot(RunState::Stopped, run)
+            });
+            until("it is noted", || read_note(&note) == ["a"]);
+            assert_eq!(automatic(&backend, "a").len(), 0, "the work goes on");
+            if has_backup {
+                work.has_backup();
+            }
+            drop(work);
+            until("its end is seen to", || {
+                *locked(&backend.joined.seen_to)["a"].borrow() == Some(run)
+            });
+            assert_eq!(automatic(&backend, "a").len(), made);
+            assert!(!note.exists());
+        }
     }
 
     #[test]
