@@ -1,23 +1,29 @@
 //! Laying a loader into the folder of the official launcher: its libraries, and then
-//! its version file. Nothing is written over. A file that is there and is broken is
-//! put aside beside itself, and the right one is laid.
+//! its version file. Every file is judged before the first is touched, and the run is
+//! noted before the first is laid. Nothing is written over: a file that a hash shows
+//! to be broken is put aside beside itself, and the right one is laid. One that
+//! differs and of which no hash says anything is the user's to see to.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use mcsm_core::store::read_up_to;
 use tokio_util::sync::CancellationToken;
+use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 
 use super::installer::Work;
-use super::version::{MAX_VERSION, VersionFile};
-use super::whole::{Note, Noted, no_link, sha1_of, version_path};
+use super::version::{Listed, VersionFile};
+use super::whole::{Note, Noted, no_link, sha1_of, text_at, version_path};
 use super::{LoaderVersion, failed};
 use crate::{Error, Result};
 
 /// What is added to the name of a broken file that is put aside.
 const ASIDE: &str = ".oli-aside";
+/// How many broken files of one name are kept.
+const ASIDES: u32 = 9;
 /// How often a place is looked at again, as others write there too.
 const TRIES: u32 = 5;
 /// How long a new file is waited for that a virus scanner holds.
@@ -43,12 +49,14 @@ pub(super) struct MadeLibrary {
     pub path: PathBuf,
 }
 
-/// What a file that is there is, for the one that was to be laid in its place.
-enum There {
-    Ours,
-    /// Another, which is as it should be.
-    Theirs,
-    Broken,
+/// What is to be done where a file goes.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Step {
+    /// What is there stays.
+    Keep,
+    Lay,
+    /// What is there is broken, and is put aside first.
+    Replace,
 }
 
 /// Lays `made` into `minecraft` and notes it in `notes`. The version file goes last,
@@ -66,146 +74,213 @@ pub(super) fn lay(
     };
     let libraries = Path::new("libraries");
     let version_file = version_path(&made.id);
-    // Nothing is touched before every way is looked at, and what is there as the
-    // version file is known to be none that is the user's to see to.
     no_link(minecraft, &version_file)?;
     for library in &made.libraries {
         no_link(minecraft, &libraries.join(&library.path))?;
     }
-    let name = format!("{}.json", made.id);
-    let path = minecraft.join(&version_file);
-    let note = Note::read(notes, &made.id);
-    let ours_before = note.as_ref().is_some_and(|note| note.version.is_some());
-    // What fits a hash that its own version file or the note of an earlier run gives
-    // it is not broken, even if this run made it otherwise.
-    let mut sound = match read_up_to(&path, MAX_VERSION) {
-        Ok(text) => match VersionFile::usable(&text, &made.id, &made.game) {
-            Some(file) => file.named(true)?,
-            None if ours_before => Vec::new(),
-            None => return Err(Error::LoaderDiffers(name)),
-        },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(failed(&path)(error).into()),
-    };
-    sound.retain(|listed| listed.sha1.is_some());
-    for noted in note.iter().flat_map(|note| &note.files) {
-        sound.push(noted.listed()?);
-    }
 
-    let libraries = minecraft.join(libraries);
-    let mut noted = Vec::new();
+    let name = format!("{}.json", made.id);
+    let usable = |text: &[u8]| VersionFile::usable(text, &made.id, &made.game);
+    let there = text_at(&minecraft.join(&version_file))?;
+    let note = Note::of(notes, &made.id, &made.game, there.as_deref());
+    // A version file the app laid, which it may take away.
+    let own = there
+        .as_ref()
+        .filter(|_| note.as_ref().is_some_and(|it| it.ours));
+    // One that is another's stays, and its list counts.
+    let theirs = match (&there, own) {
+        (Some(text), None) => Some(usable(text).ok_or_else(|| Error::LoaderDiffers(name.clone()))?),
+        _ => None,
+    };
+    let list = match &theirs {
+        Some(file) => file.named(true)?,
+        None => usable(&made.version_file)
+            .expect("it was checked when it was made")
+            .named(true)?,
+    };
+    let listed = |files: Vec<Noted>| -> Vec<Listed> {
+        files.iter().filter_map(|it| it.listed().ok()).collect()
+    };
+    let noted = listed(Note::all_files(notes));
+    let of_this = listed(note.map(|it| it.files).unwrap_or_default());
+
+    let judge = |library: &MadeLibrary, to: &Path| -> Result<Step> {
+        match std::fs::symlink_metadata(to) {
+            Ok(found) if found.is_file() => {}
+            // A folder or a link where a file goes is none of the app's to move.
+            Ok(_) => return Err(differs(to)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Step::Lay),
+            Err(error) => return Err(failed(to)(error).into()),
+        }
+        let here = |it: &&Listed| it.path == library.path;
+        let mut hashes = list.iter().filter(here).filter(|it| it.sha1.is_some());
+        // The version's own list goes before all else.
+        if let Some(first) = hashes.next() {
+            let fits = first.is_at(to) || hashes.any(|it| it.is_at(to));
+            return Ok(if fits { Step::Keep } else { Step::Replace });
+        }
+        if same(&library.from, to)? || noted.iter().filter(here).any(|it| it.is_at(to)) {
+            Ok(Step::Keep)
+        } else if of_this.iter().any(|it| here(&it)) {
+            Ok(Step::Replace)
+        } else {
+            Err(differs(to))
+        }
+    };
+
+    let mut steps = Vec::new();
+    let mut files = Vec::new();
+    // What will be where, once it is laid.
+    let mut planned = HashMap::new();
     for library in &made.libraries {
         going_on()?;
-        let to = libraries.join(&library.path);
-        let kept = settle(
-            &to,
-            &|file| io::copy(&mut File::open(&library.from)?, file).map(drop),
-            &|there| {
-                let mut hashes = sound.iter().filter(|listed| listed.path == library.path);
-                Ok(if same(&library.from, there)? {
-                    There::Ours
-                } else if hashes.any(|listed| listed.is_at(there)) {
-                    There::Theirs
-                } else {
-                    There::Broken
-                })
-            },
-        )?;
-        let checked = if kept { &to } else { &library.from };
-        noted.push(Noted::of(&library.path, checked)?);
+        let way = libraries.join(&library.path);
+        let to = minecraft.join(&way);
+        let step = judge(library, &to)?;
+        if step == Step::Replace {
+            free_aside(minecraft, &way)?;
+        }
+        let becomes = match step {
+            Step::Keep => to,
+            _ => library.from.clone(),
+        };
+        files.push(Noted::of(&library.path, &becomes)?);
+        planned.insert(library.path.as_path(), becomes);
+        steps.push(step);
+    }
+    if let Some(file) = &theirs
+        && !satisfied(file, made.all, minecraft, &planned)?
+    {
+        return Err(Error::LoaderDiffers(name));
+    }
+    let step = match &there {
+        None => Step::Lay,
+        Some(text) if theirs.is_some() || *text == made.version_file => Step::Keep,
+        Some(_) => Step::Replace,
+    };
+    if step == Step::Replace {
+        free_aside(minecraft, &version_file)?;
     }
 
-    going_on()?;
-    let folder = path.parent().expect("it is in a folder");
-    std::fs::create_dir_all(folder).map_err(failed(folder))?;
-    let kept = settle(
-        &path,
-        &|file| file.write_all(&made.version_file),
-        &|there| {
-            let text = read_up_to(there, MAX_VERSION).ok();
-            if text.as_ref() == Some(&made.version_file) {
-                return Ok(There::Ours);
+    let mut record = Note {
+        game: made.game.clone(),
+        whole: false,
+        ours: theirs.is_none(),
+        version: sha1_of(match (&theirs, &there) {
+            (Some(_), Some(text)) => text,
+            _ => &made.version_file,
+        }),
+        files,
+    };
+    record.write(notes, &made.id)?;
+
+    for (at, (library, step)) in made.libraries.iter().zip(steps).enumerate() {
+        if step == Step::Keep {
+            continue;
+        }
+        going_on()?;
+        let way = libraries.join(&library.path);
+        let copy = |file: &mut File| io::copy(&mut File::open(&library.from)?, file).map(drop);
+        if settle(minecraft, &way, &copy, &|to| judge(library, to))? {
+            record.files[at] = Noted::of(&library.path, &minecraft.join(way))?;
+        }
+    }
+    if step != Step::Keep {
+        going_on()?;
+        let write = |file: &mut File| file.write_all(&made.version_file);
+        let judge = |to: &Path| {
+            let Some(text) = text_at(to)? else {
+                return Ok(Step::Lay);
+            };
+            if text != made.version_file && own == Some(&text) {
+                return Ok(Step::Replace);
             }
-            match text.and_then(|text| VersionFile::usable(&text, &made.id, &made.game)) {
-                // Another writing of the same, such as the user's own install.
-                Some(file) if are_there(&file, made.all, minecraft)? => Ok(There::Theirs),
-                None if ours_before => Ok(There::Broken),
+            // Another's, which came first, such as the user's own install.
+            match usable(&text) {
+                Some(file) if satisfied(&file, made.all, minecraft, &planned)? => Ok(Step::Keep),
                 _ => Err(Error::LoaderDiffers(name.clone())),
             }
-        },
-    )?;
-    let note = Note {
-        game: made.game,
-        version: (!kept).then(|| sha1_of(&made.version_file)),
-        files: noted,
-    };
-    note.write(notes, &made.id)?;
+        };
+        if settle(minecraft, &version_file, &write, &judge)? {
+            let stays = text_at(&minecraft.join(&version_file))?.unwrap_or_default();
+            record.ours = false;
+            record.version = sha1_of(&stays);
+        }
+    }
+    record.whole = true;
+    record.write(notes, &made.id)?;
     Ok(LoaderVersion {
         id: made.id,
         version,
     })
 }
 
-/// Whether the libraries `file` names are there, see [`VersionFile::named`].
-fn are_there(file: &VersionFile, all: bool, minecraft: &Path) -> Result<bool> {
-    let libraries = Path::new("libraries");
+/// Whether the libraries `file` names will be there, see [`VersionFile::named`];
+/// `planned` tells of those that are to be laid.
+fn satisfied(
+    file: &VersionFile,
+    all: bool,
+    minecraft: &Path,
+    planned: &HashMap<&Path, PathBuf>,
+) -> Result<bool> {
     for listed in file.named(all)? {
-        let way = libraries.join(&listed.path);
-        no_link(minecraft, &way)?;
-        if !listed.is_at(&minecraft.join(way)) {
+        let at = match planned.get(listed.path.as_path()) {
+            Some(at) => at.clone(),
+            None => {
+                let way = Path::new("libraries").join(&listed.path);
+                no_link(minecraft, &way)?;
+                minecraft.join(way)
+            }
+        };
+        if !listed.is_at(&at) {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-/// Sees to it that `to` holds what `write` writes, or what `judge` lets stay; whether
-/// it is the latter. What is found broken is put aside, also what someone else put
-/// there meanwhile.
-fn settle(
-    to: &Path,
+/// Lays what `write` writes at `way`, where `judge` finds room or a broken file;
+/// whether something that someone else has put there meanwhile stays instead. The new
+/// file is ready beside before a broken one is moved.
+pub(super) fn settle(
+    minecraft: &Path,
+    way: &Path,
     write: &dyn Fn(&mut File) -> io::Result<()>,
-    judge: &dyn Fn(&Path) -> Result<There>,
+    judge: &dyn Fn(&Path) -> Result<Step>,
 ) -> Result<bool> {
+    let to = minecraft.join(way);
+    let folder = to.parent().expect("it is in a folder");
+    std::fs::create_dir_all(folder).map_err(failed(folder))?;
     for _ in 0..TRIES {
-        match std::fs::symlink_metadata(to) {
-            Ok(found) if found.is_file() => match judge(to)? {
-                There::Ours => return Ok(false),
-                There::Theirs => return Ok(true),
-                There::Broken => put_aside(to)?,
-            },
-            // A folder or a link where a file goes is none of the app's to move.
-            Ok(_) => {
-                let name = to.file_name().unwrap_or_default();
-                return Err(Error::LoaderDiffers(name.to_string_lossy().into_owned()));
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let folder = to.parent().expect("it is in a folder");
-                std::fs::create_dir_all(folder).map_err(failed(folder))?;
-                if publish_new(to, write, &mut || {})? {
-                    return Ok(false);
-                }
-            }
-            Err(error) => return Err(failed(to)(error).into()),
+        let step = judge(&to)?;
+        if step == Step::Keep {
+            return Ok(true);
+        }
+        let mut clear = || match step {
+            Step::Replace => put_aside(minecraft, way),
+            _ => Ok(()),
+        };
+        if publish_new(&to, write, &mut clear)? {
+            return Ok(false);
         }
     }
-    Err(mcsm_core::Error::ChangedOnDisk(to.to_path_buf()).into())
+    Err(mcsm_core::Error::ChangedOnDisk(to).into())
 }
 
 /// Puts what `write` writes at `to` if nothing is there, whole or not at all; whether
-/// it did. `between` is called right before, so that a test can do what someone else
-/// may do in that moment.
+/// it did. `before` is called once the new file is written beside, right before it
+/// takes its place.
 pub(super) fn publish_new(
     to: &Path,
     write: &dyn Fn(&mut File) -> io::Result<()>,
-    between: &mut dyn FnMut(),
+    before: &mut dyn FnMut() -> Result<()>,
 ) -> Result<bool> {
     let folder = to.parent().expect("it is in a folder");
     let mut part = tempfile::NamedTempFile::new_in(folder).map_err(failed(folder))?;
     write(part.as_file_mut()).map_err(failed(to))?;
+    before()?;
     let began = Instant::now();
     loop {
-        between();
         match part.persist_noclobber(to) {
             Ok(_) => return Ok(true),
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
@@ -222,15 +297,59 @@ pub(super) fn publish_new(
     }
 }
 
-/// Moves a broken file beside itself under a name of the app's, in the place of what
-/// was put aside there before.
-fn put_aside(file: &Path) -> Result<()> {
-    let mut name = file.file_name().unwrap_or_default().to_owned();
-    name.push(ASIDE);
-    match std::fs::rename(file, file.with_file_name(name)) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(failed(file)(error).into()),
+/// The first name beside the file at `way` that nothing has yet, for it to be moved
+/// to when it is broken.
+fn free_aside(minecraft: &Path, way: &Path) -> Result<PathBuf> {
+    let name = way.file_name().unwrap_or_default();
+    for number in 1..=ASIDES {
+        let mut aside = name.to_owned();
+        aside.push(ASIDE);
+        if number > 1 {
+            aside.push(format!("-{number}"));
+        }
+        let aside = way.with_file_name(aside);
+        no_link(minecraft, &aside)?;
+        let at = minecraft.join(&aside);
+        match std::fs::symlink_metadata(&at) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(aside),
+            Err(error) => return Err(failed(&at)(error).into()),
+        }
+    }
+    Err(differs(way))
+}
+
+/// Moves a broken file beside itself, over nothing.
+fn put_aside(minecraft: &Path, way: &Path) -> Result<()> {
+    let from = minecraft.join(way);
+    let to = minecraft.join(free_aside(minecraft, way)?);
+    match rename_new(&from, &to) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(failed(&from)(error).into()),
         _ => Ok(()),
     }
+}
+
+/// Renames a file in its folder, never over something that is there, which the
+/// standard library does.
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    // In its long form, so that a long way is no hindrance.
+    let folder = std::fs::canonicalize(from.parent().expect("it is in a folder"))?;
+    let wide = |file: &Path| -> Vec<u16> {
+        let path = folder.join(file.file_name().unwrap_or_default());
+        path.as_os_str().encode_wide().chain([0]).collect()
+    };
+    let (old, new) = (wide(from), wide(to));
+    // SAFETY: both end in a zero and outlive the call.
+    match unsafe { MoveFileExW(old.as_ptr(), new.as_ptr(), 0) } {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
+/// The file at `path` is there and cannot be used.
+fn differs(path: &Path) -> Error {
+    let name = path.file_name().unwrap_or_default();
+    Error::LoaderDiffers(name.to_string_lossy().into_owned())
 }
 
 /// Whether two files have the same contents.

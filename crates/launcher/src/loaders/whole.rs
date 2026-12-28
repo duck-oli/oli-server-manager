@@ -1,5 +1,5 @@
 //! Whether a loader in the folder of the launcher is whole: by its version file, and
-//! by what the app noted of the run that made it. A link anywhere on the way there
+//! by what the app noted of the run that laid it. A link anywhere on the way there
 //! is refused, as what is read or written through it is somewhere else.
 
 use std::fs::File;
@@ -17,13 +17,16 @@ use crate::{Error, Result};
 /// Far more than any note takes.
 const MAX_NOTE: u64 = 4 << 20;
 
-/// What a finished run has checked of a loader.
+/// What a run has checked of a loader, written before its first file is laid.
 #[derive(Serialize, Deserialize)]
 pub(super) struct Note {
     pub game: String,
-    /// The SHA-1 of the version file, if it is the one that was laid: another's stays
-    /// another's.
-    pub version: Option<String>,
+    /// Set when the run is through: until then it is gone through again.
+    pub whole: bool,
+    /// Whether the version file is the app's: another's stays another's.
+    pub ours: bool,
+    /// The SHA-1 of the version file the note is of.
+    pub version: String,
     pub files: Vec<Noted>,
 }
 
@@ -37,9 +40,28 @@ pub(super) struct Noted {
 }
 
 impl Note {
-    /// The note of the version `id`. One that cannot be read is none.
-    pub fn read(notes: &Path, id: &str) -> Option<Note> {
-        let text = read_up_to(&Note::place(notes, id), MAX_NOTE).ok()?;
+    /// The note of the version `id` for `game`, if it says something while `there` is
+    /// its version file: once another's has changed, the note is of what is no more.
+    pub fn of(notes: &Path, id: &str, game: &str, there: Option<&[u8]>) -> Option<Note> {
+        let note = Note::read(&Note::place(notes, id))?;
+        let changed = there.is_some_and(|text| sha1_of(text) != note.version);
+        (note.game == game && (note.ours || !changed)).then_some(note)
+    }
+
+    /// Every file that any note names.
+    pub fn all_files(notes: &Path) -> Vec<Noted> {
+        std::fs::read_dir(notes)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| Note::read(&entry.path()))
+            .flat_map(|note| note.files)
+            .collect()
+    }
+
+    /// One that cannot be read is none.
+    fn read(file: &Path) -> Option<Note> {
+        let text = read_up_to(file, MAX_NOTE).ok()?;
         serde_json::from_slice(&text).ok()
     }
 
@@ -139,10 +161,21 @@ pub(super) fn version_path(id: &str) -> PathBuf {
     Path::new("versions").join(id).join(format!("{id}.json"))
 }
 
+/// The text of the version file at `path`, if something is there. One too large to be
+/// used reads as empty, which no version file is.
+pub(super) fn text_at(path: &Path) -> Result<Option<Vec<u8>>> {
+    match read_up_to(path, MAX_VERSION) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::FileTooLarge => Ok(Some(Vec::new())),
+        Err(error) => Err(failed(path)(error).into()),
+    }
+}
+
 /// Whether the version `id` in the folder of the launcher is whole: its file can be
-/// that of this game, the libraries it names are there, and so is every file noted of
-/// the run that made it. With `all` not set, the libraries the launcher can fetch by
-/// itself are left to it.
+/// that of this game and the libraries it names are there. Where the app has noted a
+/// run, that run is through, and the version file and every file of it are as noted.
+/// With `all` not set, the libraries the launcher can fetch by itself are left to it.
 ///
 /// A version file that cannot be one of a loader, and is not one the app laid, is the
 /// user's to see to: [`Error::LoaderDiffers`].
@@ -158,23 +191,24 @@ pub(super) fn is_whole(
     if all {
         no_link(minecraft, Path::new("libraries"))?;
     }
-    let note = Note::read(notes, id).filter(|note| note.game == game);
-    let path = minecraft.join(&version);
-    let text = match read_up_to(&path, MAX_VERSION) {
-        Ok(text) => Some(text),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) if error.kind() == io::ErrorKind::FileTooLarge => None,
-        Err(error) => return Err(failed(&path)(error).into()),
+    let Some(text) = text_at(&minecraft.join(&version))? else {
+        return Ok(false);
     };
-    let Some(file) = text.and_then(|text| VersionFile::usable(&text, id, game)) else {
-        return match note.and_then(|note| note.version) {
-            Some(_) => Ok(false),
-            None => Err(Error::LoaderDiffers(format!("{id}.json"))),
+    let note = Note::of(notes, id, game, Some(&text));
+    let Some(file) = VersionFile::usable(&text, id, game) else {
+        return match note {
+            Some(note) if note.ours => Ok(false),
+            _ => Err(Error::LoaderDiffers(format!("{id}.json"))),
         };
     };
     let mut files = file.named(all)?;
-    for noted in note.iter().flat_map(|note| &note.files) {
-        files.push(noted.listed()?);
+    if let Some(note) = note {
+        if !note.whole || note.version != sha1_of(&text) {
+            return Ok(false);
+        }
+        for noted in &note.files {
+            files.push(noted.listed()?);
+        }
     }
     // Every way is looked at before any file is judged.
     let libraries = Path::new("libraries");
