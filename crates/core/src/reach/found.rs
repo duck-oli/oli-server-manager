@@ -268,6 +268,8 @@ impl Kept {
         if self.extra.iter().any(same) {
             return false;
         }
+        self.taken_out
+            .retain(|other| (other.number, other.proto) != (port.number, port.proto));
         self.extra.push(port);
         true
     }
@@ -280,6 +282,8 @@ impl Kept {
         if self.extra.len() != before {
             self.closed.retain(|other| *other != key);
             self.opened.retain(|other| *other != key);
+            // Only as long as it is out, and each once.
+            self.taken_out.push(key);
         }
     }
 }

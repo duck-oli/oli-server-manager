@@ -16,7 +16,9 @@ use gpui_kit::{
 };
 use mcsm_core::{
     Error,
-    reach::{Answer, Astray, Held, Holder, News, NotAllowed, Port, PortKey, Proto, Wall, What},
+    reach::{
+        Answer, Astray, Held, Holder, News, NotAllowed, OwnPort, Port, PortKey, Proto, Wall, What,
+    },
     run::RunState,
 };
 use mcsm_manager::{
@@ -1155,6 +1157,122 @@ fn a_block_that_was_not_seen_is_asked_about_when_windows_tells_of_it(cx: &mut Te
     assert!(run.said(cx, "막는 규칙을 끌까요?"));
     run.answer(cx, "끄고 허용하기");
     assert_eq!(run.allows(), [false, true]);
+}
+
+fn tcp(number: u16) -> PortKey {
+    PortKey {
+        number,
+        proto: Proto::Tcp,
+    }
+}
+
+fn own_port(number: u16) -> OwnPort {
+    OwnPort {
+        name: "지도".to_string(),
+        number,
+        proto: Proto::Tcp,
+    }
+}
+
+#[gpui_kit::test]
+fn a_port_that_came_up_since_the_page_was_read_is_not_let_in(cx: &mut TestAppContext) {
+    for by_rule in [false, true] {
+        let (backend, _) = blocked(by_rule);
+        let run = page_of(cx, backend);
+        run.click(cx, "확인");
+        if by_rule {
+            run.click(cx, "허용하기");
+        }
+        run.backend.change_kept(OAK, |kept| {
+            kept.add_port(own_port(8123));
+        });
+        assert!(!run.has(cx, "지도"));
+        let press = |cx: &mut TestAppContext| match by_rule {
+            true => run.answer(cx, "끄고 허용하기"),
+            false => run.click(cx, "허용하기"),
+        };
+        press(cx);
+        // Windows was not asked, and the page shows what there is now.
+        assert!(run.allows().is_empty());
+        assert!(run.has(cx, "지도"));
+        assert!(run.said(cx, "막고 있습니다"));
+        // It can be asked again, about just that.
+        if by_rule {
+            run.click(cx, "허용하기");
+        }
+        press(cx);
+        assert_eq!(run.allows(), [by_rule]);
+        assert!(run.said(cx, "허용되어 있습니다"));
+    }
+}
+
+const LEFT_OPEN: &str = "Windows 방화벽에는 열려 있습니다";
+
+fn closes(run: &Run) -> usize {
+    run.count(|call| matches!(call, Call::Close(..)))
+}
+
+#[gpui_kit::test]
+fn a_port_that_is_not_to_be_open_can_be_closed_in_windows_too(cx: &mut TestAppContext) {
+    let backend = agreed();
+    let voice = PortKey {
+        number: 24454,
+        proto: Proto::Udp,
+    };
+    backend.set_ours(OAK, vec![tcp(25565), voice]);
+    let run = page_of(cx, backend);
+    assert!(!run.has(cx, "Simple Voice Chat 닫기"));
+    run.click(cx, "Simple Voice Chat 메뉴");
+    run.click(cx, "열지 않기");
+    let left = format!("24454, UDP, 열지 않음, {LEFT_OPEN}");
+    assert_eq!(run.description(cx, "Simple Voice Chat"), left);
+
+    // A no to Windows changes nothing.
+    run.backend.fail_allow(Error::Cancelled);
+    run.click(cx, "Simple Voice Chat 닫기");
+    assert_eq!(closes(&run), 1);
+    assert_eq!(run.description(cx, "Simple Voice Chat"), left);
+
+    run.backend.hold_allows();
+    run.click(cx, "Simple Voice Chat 닫기");
+    assert!(run.disabled(cx, "Simple Voice Chat 닫기"));
+    run.click(cx, "Simple Voice Chat 닫기");
+    assert_eq!(closes(&run), 2);
+    run.backend.release_allows();
+    cx.run_until_parked();
+    assert_eq!(
+        run.description(cx, "Simple Voice Chat"),
+        "24454, UDP, 열지 않음"
+    );
+    assert!(!run.has(cx, "Simple Voice Chat 닫기"));
+}
+
+#[gpui_kit::test]
+fn a_port_taken_out_of_the_list_is_offered_to_be_closed_at_once(cx: &mut TestAppContext) {
+    let backend = agreed();
+    backend.change_kept(OAK, |kept| {
+        kept.add_port(own_port(8123));
+    });
+    backend.set_ours(OAK, vec![tcp(25565), tcp(8123)]);
+    let run = page_of(cx, backend);
+    assert!(!run.has(cx, "8123 TCP"));
+    run.click(cx, "지도 메뉴");
+    run.click(cx, "빼기");
+    assert!(!run.has(cx, "지도"));
+    assert_eq!(run.description(cx, "8123 TCP"), LEFT_OPEN);
+    run.click(cx, "8123 TCP 닫기");
+    assert_eq!(closes(&run), 1);
+    assert!(!run.has(cx, "8123 TCP"));
+}
+
+#[gpui_kit::test]
+fn a_rule_that_cannot_be_taken_away_is_said(cx: &mut TestAppContext) {
+    let backend = agreed();
+    backend.set_ours(OAK, vec![tcp(8100)]);
+    let run = page_of(cx, backend);
+    run.backend.fail_allow(Error::Firewall(NotAllowed::Managed));
+    run.click(cx, "BlueMap 닫기");
+    assert!(run.said(cx, "닫지 못했습니다"));
 }
 
 #[gpui_kit::test]

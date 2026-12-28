@@ -42,7 +42,8 @@
 //! `--demo reach-ok`, `-bad`, `-moved`, `-unknown`, `-cached`, `-lan`, `-off`,
 //! `-anyone` and `-allowing` how it looks then, and `--demo reach-ask`,
 //! `-guide`, `-domain`, `-add`, `-menu`, `-web` and `-block` its windows and
-//! menu.
+//! menu. In `--demo reach-left` the firewall lets in two ports that are not to be
+//! open any more.
 //! `--demo reach-news`, `-news-domain` and `-news-home` show what a start found
 //! of the address, `--demo reach-taken` the question before a start whose ports
 //! are taken, and `--demo reach-switch` the switch of that look in the app's
@@ -108,7 +109,7 @@ use mcsm_core::{
     paths::Paths,
     people::lists::List,
     places::{self, Kind},
-    reach::{Answer, Astray, Held, Holder, News, Proto, Wall},
+    reach::{Answer, Astray, Held, Holder, News, OwnPort, PortKey, Proto, Wall},
     rights::{Need, Never, Use},
     run::RunState,
 };
@@ -820,6 +821,21 @@ fn reach_demo(variant: &str) -> DemoBackend {
         "reach-block" => {
             backend.set_wall("oak", Wall::Blocked { by_rule: true });
             backend.found_before("oak", Answer::Closed, moment);
+        }
+        "reach-left" => {
+            backend.found_before("oak", Answer::Open, moment);
+            let key = |number, proto| PortKey { number, proto };
+            let (voice, own) = (key(24454, Proto::Udp), key(8123, Proto::Tcp));
+            backend.set_ours("oak", vec![voice, own]);
+            backend.change_kept("oak", |kept| {
+                kept.add_port(OwnPort {
+                    name: "지도".to_string(),
+                    number: own.number,
+                    proto: own.proto,
+                });
+                kept.remove_port(own);
+                kept.set_open(voice, false);
+            });
         }
         "reach-moved" => {
             backend.found_before("oak", Answer::Open, moment);

@@ -47,7 +47,7 @@ use mcsm_core::{
         Step as ScheduleStep, TimeOfDay, When,
     },
     provider::{Build, Channel, GameVersion},
-    reach::{Found as FoundOutside, Held},
+    reach::{Found as FoundOutside, Held, PortKey, firewall::Asked},
     rights::{Need, Use},
     run::{ConsoleLine, Level, Orphan, Problem, RunSnapshot, RunState, StartError},
     schedule::{Clock as _, Local, Running, Told, WindowsClock, next as next_schedule},
@@ -91,6 +91,8 @@ pub enum Call {
     ChangeConnection(String, ConnectionChange),
     /// The last says whether rules that block the Java are switched off.
     Allow(String, bool),
+    /// A rule of the app's own for this port is taken away.
+    Close(String, PortKey),
     /// Windows asks for a folder.
     AllowFolder(PathBuf, Use),
     /// The automatic backup that failed as this job is made anew.
@@ -2924,8 +2926,24 @@ impl Backend for DemoBackend {
         reach::change(self, id, change)
     }
 
-    fn allow_in_firewall(&self, id: &str, over_block: bool, _: Option<isize>) -> Fut<Result<()>> {
-        reach::allow(self, id, over_block)
+    fn allow_in_firewall(
+        &self,
+        id: &str,
+        asked: Asked,
+        over_block: bool,
+        _: Option<isize>,
+    ) -> Fut<Result<()>> {
+        reach::rules(self, id, &asked, reach::Wish::Allow { over_block })
+    }
+
+    fn close_in_firewall(
+        &self,
+        id: &str,
+        asked: Asked,
+        port: PortKey,
+        _: Option<isize>,
+    ) -> Fut<Result<()>> {
+        reach::rules(self, id, &asked, reach::Wish::Close(port))
     }
 
     fn check_folder_rights(&self, folder: PathBuf, what: Use) -> Fut<Result<()>> {

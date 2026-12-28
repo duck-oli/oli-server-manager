@@ -5,6 +5,7 @@
 use std::{
     collections::HashMap,
     net::Ipv4Addr,
+    path::Path,
     time::{Duration, SystemTime},
 };
 
@@ -12,7 +13,7 @@ use mcsm_core::{
     Error, Result,
     reach::{
         Answer, Checked, Found, Held, Kept, News, NotAllowed, Port, PortKey, Proto, ServerSays,
-        Wall, What,
+        Wall, What, firewall::Asked,
     },
 };
 use tokio::sync::watch;
@@ -53,6 +54,8 @@ struct Known {
     gateway: Option<Ipv4Addr>,
     java: bool,
     wall: Wall,
+    /// The ports that rules of the app let in.
+    ours: Vec<PortKey>,
 }
 
 fn port(what: What, name: &str, number: u16, proto: Proto, open: bool) -> Port {
@@ -94,6 +97,7 @@ impl Default for Known {
             gateway: Some(ROUTER),
             java: true,
             wall: Wall::Blocked { by_rule: false },
+            ours: Vec::new(),
         }
     }
 }
@@ -122,6 +126,22 @@ impl Known {
         ports
     }
 
+    /// No file is looked at: the Java of the demo has no place.
+    fn asked(&self) -> Option<Asked> {
+        self.java.then(|| Asked::of(Path::new(""), &self.ports()))
+    }
+
+    fn left_open(&self) -> Vec<PortKey> {
+        let asked = self.asked();
+        let mut left = self.ours.clone();
+        left.retain(|key| {
+            asked
+                .as_ref()
+                .is_some_and(|asked| !asked.ports().contains(key))
+        });
+        left
+    }
+
     fn server_port(&self) -> u16 {
         self.ports.first().map_or(25565, |port| port.number)
     }
@@ -147,7 +167,8 @@ impl Known {
             taken,
             lan: self.lan,
             gateway: self.gateway,
-            java: self.java,
+            asked: self.asked(),
+            left_open: self.left_open(),
             wall: (self.java && !open).then_some(self.wall),
         }
     }
@@ -226,8 +247,25 @@ pub(super) fn change(demo: &DemoBackend, id: &str, change: ConnectionChange) -> 
     }))
 }
 
-pub(super) fn allow(demo: &DemoBackend, id: &str, over_block: bool) -> Fut<Result<()>> {
-    demo.call(Call::Allow(id.to_string(), over_block));
+/// Which question of Windows is answered.
+pub(super) enum Wish {
+    Allow { over_block: bool },
+    Close(PortKey),
+}
+
+pub(super) fn rules(demo: &DemoBackend, id: &str, asked: &Asked, wish: Wish) -> Fut<Result<()>> {
+    let same = known(&mut demo.lock(), id).is_ok_and(|known| match wish {
+        Wish::Allow { .. } => known.asked().as_ref() == Some(asked),
+        Wish::Close(port) => known.left_open().contains(&port),
+    });
+    // Windows is not asked then.
+    if !same {
+        return ready(Err(Error::Firewall(NotAllowed::Changed)));
+    }
+    demo.call(match wish {
+        Wish::Allow { over_block } => Call::Allow(id.to_string(), over_block),
+        Wish::Close(port) => Call::Close(id.to_string(), port),
+    });
     let mut inner = demo.lock();
     let error = inner.reach.allow_error.take();
     let gate = inner
@@ -237,12 +275,17 @@ pub(super) fn allow(demo: &DemoBackend, id: &str, over_block: bool) -> Fut<Resul
         .map(watch::Sender::subscribe);
     let done = match error {
         Some(error) => Err(error),
-        None => known(&mut inner, id).and_then(|known| match known.wall {
-            Wall::Blocked { by_rule: true } if !over_block => {
+        None => known(&mut inner, id).and_then(|known| match (wish, known.wall) {
+            (Wish::Close(port), _) => {
+                known.ours.retain(|other| *other != port);
+                Ok(())
+            }
+            (Wish::Allow { over_block: false }, Wall::Blocked { by_rule: true }) => {
                 Err(Error::Firewall(NotAllowed::ThisJava))
             }
-            _ => {
+            (Wish::Allow { .. }, _) => {
                 known.wall = Wall::Open;
+                known.ours = asked.ports().to_vec();
                 Ok(())
             }
         }),
@@ -331,6 +374,11 @@ impl DemoBackend {
 
     pub fn set_wall(&self, id: &str, wall: Wall) {
         self.change_known(id, |known| known.wall = wall);
+    }
+
+    /// The ports that rules of the app let in, from when they were allowed.
+    pub fn set_ours(&self, id: &str, ours: Vec<PortKey>) {
+        self.change_known(id, |known| known.ours = ours);
     }
 
     pub fn set_java(&self, id: &str, there: bool) {

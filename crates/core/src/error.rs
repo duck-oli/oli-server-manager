@@ -549,6 +549,7 @@ impl Error {
                 NotAllowed::OtherRule => "firewall has another rule",
                 NotAllowed::ThisJava => "firewall blocks this java",
                 NotAllowed::JavaPlace => "no firewall rule for this java",
+                NotAllowed::Changed => "firewall asked for something else",
                 NotAllowed::Failed => "firewall",
             },
             Error::NeedsRights { .. } => "needs rights",
