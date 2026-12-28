@@ -179,3 +179,26 @@ async fn whether_the_ports_are_free_is_said_as_it_was_seen() {
     assert_eq!(released(|| Ok(true)).await, Released::Held);
     assert!(began.elapsed() < Duration::from_millis(1100));
 }
+
+#[tokio::test(start_paused = true)]
+async fn what_is_sent_to_a_server_ends_when_it_has_stopped() {
+    // The door knows of no server.
+    let (house, _kept) = house(0);
+    let way = Way {
+        id: "one".into(),
+        port: Port {
+            number: 1,
+            proto: Proto::Udp,
+        },
+        run: 1,
+        at: Ipv4Addr::LOCALHOST.into(),
+    };
+    let looked = Instant::now();
+    let stuck = house.while_it_holds(&way, looked, std::future::pending::<()>());
+    let ended = timeout(Duration::from_secs(5), stuck).await;
+    assert_eq!(ended.expect("it is still sent"), None);
+    assert!(looked.elapsed() <= Duration::from_millis(1010));
+    // What goes at once is not asked for.
+    let sent = house.while_it_holds(&way, Instant::now(), async { 5 });
+    assert_eq!(sent.await, Some(5));
+}

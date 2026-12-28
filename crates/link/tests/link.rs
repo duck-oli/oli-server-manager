@@ -1024,7 +1024,7 @@ async fn files_leave_room_on_the_way() {
 
 #[tokio::test]
 async fn one_who_does_not_read_and_begins_games_holds_up_nobody_else() {
-    let (port, _comes) = echo().await;
+    let (port, mut comes) = echo().await;
     let door = TestDoor::with(vec![tcp(port)]);
     let folder = tempfile::tempdir().unwrap();
     std::fs::write(folder.path().join("mod"), noise(1_500_000)).unwrap();
@@ -1043,15 +1043,13 @@ async fn one_who_does_not_read_and_begins_games_holds_up_nobody_else() {
     }
     sleep(Duration::from_millis(300)).await;
     let friend = join(3, &door, &host).await;
+    // Somebody plays all the time by another way, so that all of it is at the pace.
+    door.told.send_modify(|told| told.servers[0].online = 1);
     let games = async {
         for _ in 0..10 {
             let (_send, _recv) = stranger.say(&game(port)).await;
             sleep(Duration::from_millis(100)).await;
         }
-        // The last goes on, so that the rest comes at the pace.
-        let last = stranger.say(&game(port)).await;
-        sleep(LONG).await;
-        drop(last);
     };
     let began = Instant::now();
     let file = async {
@@ -1060,11 +1058,15 @@ async fn one_who_does_not_read_and_begins_games_holds_up_nobody_else() {
         coming.read_to_end(&mut read).await.unwrap();
         assert_eq!(read.len(), 1_500_000);
     };
-    tokio::select! {
-        () = games => panic!("it does not come"),
-        () = file => {}
-    }
-    let took = began.elapsed();
+    let file = async {
+        file.await;
+        began.elapsed()
+    };
+    let ((), took) = tokio::join!(games, file);
+    let begun = std::iter::from_fn(|| comes.try_recv().ok()).count();
+    assert_eq!(begun, 10);
+    // 1.5 MB at 1 MB/s. The last piece has not to pass before it is there.
+    assert!(took > Duration::from_millis(1450), "{took:?}");
     assert!(took < Duration::from_millis(2600), "{took:?}");
 }
 

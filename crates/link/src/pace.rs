@@ -20,8 +20,9 @@ const TICK: Duration = Duration::from_millis(1);
 /// The longest, after which it is looked again whether anybody still plays, and what
 /// the line was measured to carry.
 const LOOK: Duration = Duration::from_millis(250);
-/// A wait takes a little longer than it was to. So much may be made up for.
-const LATE: Duration = Duration::from_millis(5);
+/// On a busy PC a wait takes longer than it was to. So much may be made up for: about
+/// one piece at the first rate.
+const LATE: Duration = Duration::from_millis(20);
 /// No friend waits longer than this for what is on its way to them.
 const MOST: Duration = Duration::from_secs(2);
 
@@ -40,8 +41,7 @@ struct Line {
 
 impl Line {
     fn time_of(&self, bytes: usize) -> Duration {
-        // An hour is as good as any longer.
-        Duration::from_secs_f64((bytes as f64 / self.rate).min(3600.0))
+        Duration::from_secs_f64(bytes as f64 / self.rate)
     }
 }
 
@@ -66,7 +66,7 @@ impl Pace {
         // What was charged passes at the new rate from here on.
         let left = line.free.saturating_duration_since(Instant::now());
         let left = left.as_secs_f64() * line.rate / rate;
-        line.free = Instant::now() + Duration::from_secs_f64(left.min(3600.0));
+        line.free = Instant::now() + Duration::from_secs_f64(left);
         line.rate = rate;
     }
 
@@ -131,52 +131,108 @@ pub(crate) struct Backlog(Mutex<Behind>);
 struct Behind {
     /// Not waited for yet.
     bytes: usize,
+    /// Another one after each time they were waited for.
+    period: u64,
     until: Instant,
+    /// While whose play it is waited until then.
+    play: u64,
 }
 
 impl Backlog {
     pub fn new() -> Backlog {
         Backlog(Mutex::new(Behind {
             bytes: 0,
+            period: 0,
             until: Instant::now(),
+            play: 0,
         }))
     }
 
-    /// Writes some of `bytes` at the pace, and says how many.
-    pub async fn write(
-        &self,
-        pace: &Pace,
-        to: &mut (impl AsyncWrite + Unpin),
-        bytes: &[u8],
-        played: impl Fn() -> bool,
-    ) -> io::Result<usize> {
-        while played()
-            && let Some(wait) = self.wait(pace)
-        {
-            sleep(wait).await;
-        }
-        let written = pace.write(to, bytes, &played).await?;
-        if !written.paced {
-            self.0.lock().unwrap().bytes += written.bytes;
-        }
-        Ok(written.bytes)
-    }
-
-    /// So much is no longer on its way.
-    pub fn arrived(&self, bytes: usize) {
-        let mut behind = self.0.lock().unwrap();
-        behind.bytes = behind.bytes.saturating_sub(bytes);
-    }
-
     /// As `Pace::wait`. The bytes are turned into time once, however often games begin.
-    fn wait(&self, pace: &Pace) -> Option<Duration> {
+    fn wait(&self, pace: &Pace, play: Option<u64>) -> Option<Duration> {
         let mut behind = self.0.lock().unwrap();
         let now = Instant::now();
+        if play != Some(behind.play) {
+            // The games it was waited for have ended.
+            behind.until = now;
+        }
+        behind.play = play?;
         let bytes = std::mem::take(&mut behind.bytes);
+        if bytes > 0 {
+            behind.period += 1;
+        }
         let time = pace.line.lock().unwrap().time_of(bytes);
         behind.until = (behind.until.max(now) + time).min(now + MOST);
         let left = behind.until - now;
         (!left.is_zero()).then(|| left.clamp(TICK, LOOK))
+    }
+}
+
+/// What of one file is on its way. Whatever becomes of it, it is not for ever.
+pub(crate) struct OnWay<'a> {
+    backlog: &'a Backlog,
+    bytes: usize,
+    /// How many of them it has put into the backlog, in which period.
+    ahead: usize,
+    period: u64,
+}
+
+impl OnWay<'_> {
+    pub fn new(backlog: &Backlog) -> OnWay<'_> {
+        OnWay {
+            backlog,
+            bytes: 0,
+            ahead: 0,
+            period: 0,
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Writes some of `bytes` at the pace, and says how many.
+    pub async fn write(
+        &mut self,
+        pace: &Pace,
+        to: &mut (impl AsyncWrite + Unpin),
+        bytes: &[u8],
+        play: impl Fn() -> Option<u64>,
+    ) -> io::Result<usize> {
+        while let Some(wait) = self.backlog.wait(pace, play()) {
+            sleep(wait).await;
+        }
+        let written = pace.write(to, bytes, &|| play().is_some()).await?;
+        self.bytes += written.bytes;
+        if !written.paced {
+            let mut behind = self.backlog.0.lock().unwrap();
+            if self.period != behind.period {
+                (self.ahead, self.period) = (0, behind.period);
+            }
+            self.ahead += written.bytes;
+            behind.bytes += written.bytes;
+        }
+        Ok(written.bytes)
+    }
+
+    /// The friend says so. One who says it too early fills the way of their own game
+    /// only: each connection has its own `SEND_WINDOW`.
+    pub fn read(&mut self, bytes: usize) {
+        self.bytes = self.bytes.saturating_sub(bytes);
+        // What went ahead is the last of it, and so is read last. Nothing is taken from
+        // what other files put there, or what was waited for.
+        let read = self.ahead.saturating_sub(self.bytes);
+        self.ahead -= read;
+        let mut behind = self.backlog.0.lock().unwrap();
+        if self.period == behind.period {
+            behind.bytes -= read;
+        }
+    }
+}
+
+impl Drop for OnWay<'_> {
+    fn drop(&mut self) {
+        self.read(usize::MAX);
     }
 }
 
@@ -297,35 +353,97 @@ mod tests {
         }
     }
 
+    /// How long it took to write so much, in ms.
+    async fn sends(file: &mut OnWay<'_>, pace: &Pace, bytes: usize, play: Option<u64>) -> u128 {
+        let began = Instant::now();
+        let mut left = bytes;
+        while left > 0 {
+            let piece = vec![0; left.min(PIECE)];
+            left -= file
+                .write(pace, &mut sink(), &piece, || play)
+                .await
+                .unwrap();
+        }
+        began.elapsed().as_millis()
+    }
+
     #[tokio::test(start_paused = true)]
     async fn what_went_before_a_game_is_waited_for_once_and_by_that_friend() {
         let pace = Pace::new();
         let (one, other) = (Backlog::new(), Backlog::new());
-        let wait = async |friend: &Backlog, played: bool| {
-            let began = Instant::now();
-            let mut to = sink();
-            let wrote = friend.write(&pace, &mut to, &[0; 1000], || played);
-            assert_eq!(wrote.await.unwrap(), 1000);
-            began.elapsed().as_millis()
-        };
-        for _ in 0..500 {
-            assert_eq!(wait(&one, false).await, 0);
-        }
-        one.arrived(100_000);
-        assert!(wait(&other, true).await <= 1);
-        assert!((399..=402).contains(&wait(&one, true).await));
+        let (mut one, mut other) = (OnWay::new(&one), OnWay::new(&other));
+        assert_eq!(sends(&mut one, &pace, 500_000, None).await, 0);
+        one.read(100_000);
+        assert!(sends(&mut other, &pace, 1000, Some(1)).await <= 1);
+        assert!((399..=402).contains(&sends(&mut one, &pace, 1000, Some(1)).await));
         // Games that end and begin again bring nothing new.
-        for _ in 0..10 {
-            assert!(wait(&one, true).await <= 2);
+        for play in 2..12 {
+            assert!(sends(&mut one, &pace, 1000, Some(play)).await <= 2);
         }
         // However much it is, and also when the friend has read nothing.
-        for _ in 0..10_000 {
-            wait(&one, false).await;
-        }
-        assert!((1999..=2002).contains(&wait(&one, true).await));
-        // Nor is it waited for when nobody plays any more.
-        wait(&one, false).await;
-        one.0.lock().unwrap().until = Instant::now() + MOST;
-        assert_eq!(wait(&one, false).await, 0);
+        assert_eq!(sends(&mut one, &pace, 10_000_000, None).await, 0);
+        assert!((1999..=2002).contains(&sends(&mut one, &pace, 1000, Some(12)).await));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_takes_back_only_what_it_went_ahead_with() {
+        let pace = Pace::new();
+        let backlog = Backlog::new();
+        let (mut old, mut new) = (OnWay::new(&backlog), OnWay::new(&backlog));
+        // One goes at the pace. Then the game ends, and another goes without.
+        sends(&mut old, &pace, 200_000, Some(1)).await;
+        sends(&mut new, &pace, 200_000, None).await;
+        old.read(50_000);
+        drop(old);
+        assert!((199..=202).contains(&sends(&mut new, &pace, 1000, Some(2)).await));
+
+        // What was waited for is not taken back from what came later either.
+        let (mut old, mut newer) = (OnWay::new(&backlog), OnWay::new(&backlog));
+        sends(&mut old, &pace, 100_000, None).await;
+        assert!(sends(&mut old, &pace, 1000, Some(3)).await >= 99);
+        sends(&mut newer, &pace, 100_000, None).await;
+        drop(old);
+        assert!((99..=102).contains(&sends(&mut newer, &pace, 1000, Some(4)).await));
+
+        // Of one file the older bytes are read first.
+        sends(&mut newer, &pace, 100_000, None).await;
+        newer.read(newer.bytes() - 60_000);
+        assert!((59..=62).contains(&sends(&mut new, &pace, 1000, Some(5)).await));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_ends_with_the_last_game() {
+        let pace = Pace::new();
+        let backlog = Backlog::new();
+        let mut file = OnWay::new(&backlog);
+        sends(&mut file, &pace, 1_000_000, None).await;
+        let some = Duration::from_millis(100);
+        assert!(
+            timeout(some, sends(&mut file, &pace, 1000, Some(1)))
+                .await
+                .is_err()
+        );
+        // Nobody looked while nobody played.
+        assert!(sends(&mut file, &pace, 1000, Some(2)).await <= 2);
+        // And somebody did.
+        sends(&mut file, &pace, 1_000_000, None).await;
+        assert!(
+            timeout(some, sends(&mut file, &pace, 1000, Some(3)))
+                .await
+                .is_err()
+        );
+        assert_eq!(sends(&mut file, &pace, 1, None).await, 0);
+        assert!(sends(&mut file, &pace, 1000, Some(3)).await <= 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_slowest_line_holds_too() {
+        let pace = Pace::new();
+        pace.measured(1);
+        let began = Instant::now();
+        all(&pace, 3 * PIECE).await;
+        // Two of them had to pass, at 0.8 bytes in a second.
+        let least = Duration::from_secs(2 * PIECE as u64 * 10 / 8);
+        assert!(began.elapsed() >= least - Duration::from_secs(1));
     }
 }

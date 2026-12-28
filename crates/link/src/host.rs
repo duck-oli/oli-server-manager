@@ -8,7 +8,7 @@ use std::{
     net::{IpAddr, Ipv4Addr},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -34,7 +34,7 @@ use crate::{
         Stream, WINDOW,
     },
     owner,
-    pace::{Backlog, Pace},
+    pace::{Backlog, OnWay, Pace},
     udp::Datagrams,
     words::{Ask, Pack, Port, Proto, Told},
 };
@@ -164,7 +164,7 @@ impl Host {
     /// Takes leave of every friend, so that they know at once, and leaves no port
     /// open. A file that is being looked for is waited for. iroh lets go of the ports
     /// in a task of its own, which is waited for up to `RELEASE`, a second: only with
-    /// `Released::Free` can they be taken again for certain.
+    /// `Released::Free` was each of them seen to be let go.
     pub async fn close(mut self) -> Released {
         self.stop.cancel();
         while self.tasks.join_next().await.is_some() {}
@@ -174,7 +174,7 @@ impl Host {
         let sockets = self.endpoint.bound_sockets();
         self.endpoint.close().await;
         drop(self.endpoint);
-        let released = released(|| owner::has_one_of(&sockets)).await;
+        let released = released(|| owner::has_any(&sockets)).await;
         if released != Released::Free {
             tracing::warn!(?released, "a port of the connection may still be open");
         }
@@ -188,7 +188,7 @@ pub enum Released {
     Free,
     /// This program still had one after `RELEASE`.
     Held,
-    /// Windows does not tell.
+    /// Windows does not tell, or another program has one by now.
     Unknown,
 }
 
@@ -209,6 +209,8 @@ struct House {
     pace: Pace,
     /// How many games are carried.
     games: AtomicUsize,
+    /// How often the last game has ended.
+    play: AtomicU64,
     looks: Arc<Semaphore>,
     /// Everything that reads the disk, also for friends who are gone meanwhile.
     disk: TaskTracker,
@@ -239,6 +241,7 @@ impl House {
             door,
             pace: Pace::new(),
             games: AtomicUsize::new(0),
+            play: AtomicU64::new(0),
             looks: Arc::new(Semaphore::new(LOOKS)),
             disk: TaskTracker::new(),
             count: watch::Sender::new(0),
@@ -331,10 +334,11 @@ impl House {
         })
     }
 
-    /// Whether anybody plays on any server, also by a way that is not this one.
-    fn is_played(&self, servers: &watch::Receiver<Told>) -> bool {
-        self.games.load(Ordering::Relaxed) > 0
-            || servers.borrow().servers.iter().any(|card| card.online > 0)
+    /// While anybody plays on any server, also by a way that is not this one: a number
+    /// that is another after nobody did.
+    fn play(&self, servers: &watch::Receiver<Told>) -> Option<u64> {
+        let plays = self.games.load(Ordering::SeqCst) > 0 || is_online(servers);
+        plays.then(|| self.play.load(Ordering::SeqCst))
     }
 
     /// Where a friend may go, if the server has the port at this moment.
@@ -363,6 +367,25 @@ impl House {
     async fn withdrawn(&self, way: &Way) {
         while self.holds(way) {
             sleep(LOOK).await;
+        }
+    }
+
+    /// Does something that goes this way, as long as it holds. It was last looked at
+    /// at `looked`.
+    async fn while_it_holds<T>(
+        &self,
+        way: &Way,
+        looked: Instant,
+        work: impl Future<Output = T>,
+    ) -> Option<T> {
+        let withdrawn = async {
+            sleep_until(looked + LOOK).await;
+            self.withdrawn(way).await;
+        };
+        tokio::select! {
+            biased;
+            done = work => Some(done),
+            () = withdrawn => None,
         }
     }
 
@@ -631,14 +654,11 @@ impl Guest {
         let mut left = length.checked_sub(from).ok_or(NetError::NotThere)?;
         send(&mut stream, &[1]).await?;
         let servers = house.door.servers();
-        let played = || house.is_played(&servers);
-        let mut on_way = OnWay {
-            backlog: &self.backlog,
-            bytes: 0,
-        };
+        let play = || house.play(&servers);
+        let mut on_way = OnWay::new(&self.backlog);
         let mut piece = vec![0; PIECE];
         while left > 0 {
-            while on_way.bytes + PIECE > FILE_ON_WAY {
+            while on_way.bytes() + PIECE > FILE_ON_WAY {
                 let mut said = [0; 16];
                 let read = stream.recv.read(&mut said).await;
                 let read = read.ok().flatten().ok_or(NetError::Away)?;
@@ -658,9 +678,8 @@ impl Guest {
             let mut rest = &piece[..read];
             while !rest.is_empty() {
                 let to = &mut stream.send;
-                let wrote = self.backlog.write(&house.pace, to, rest, played).await;
+                let wrote = on_way.write(&house.pace, to, rest, play).await;
                 let wrote = wrote.map_err(|_| NetError::Away)?;
-                on_way.bytes += wrote;
                 rest = &rest[wrote..];
             }
             left -= read as u64;
@@ -730,34 +749,20 @@ impl Guest {
             match datagram {
                 // The server's port can be closed for a moment.
                 Some(datagram) if to_server => {
-                    socket.send(&datagram).await.ok();
+                    let sent = socket.send(&datagram);
+                    if self
+                        .house
+                        .while_it_holds(&way, looked, sent)
+                        .await
+                        .is_none()
+                    {
+                        return Ok(());
+                    }
                 }
                 Some(datagram) => flow.send(&datagram),
                 None => {}
             }
         }
-    }
-}
-
-/// What of one file is on its way. Whatever becomes of it, it is not for ever.
-struct OnWay<'a> {
-    backlog: &'a Backlog,
-    bytes: usize,
-}
-
-impl OnWay<'_> {
-    /// The friend says so. One who says it too early fills the way of their own game
-    /// only: each connection has its own `SEND_WINDOW`.
-    fn read(&mut self, bytes: usize) {
-        let bytes = bytes.min(self.bytes);
-        self.bytes -= bytes;
-        self.backlog.arrived(bytes);
-    }
-}
-
-impl Drop for OnWay<'_> {
-    fn drop(&mut self) {
-        self.read(usize::MAX);
     }
 }
 
@@ -787,19 +792,27 @@ fn source(at: IpAddr, friend: Ipv4Addr) -> IpAddr {
     if is_apart(at) { friend.into() } else { at }
 }
 
+/// Whether the servers tell of anybody who plays.
+fn is_online(servers: &watch::Receiver<Told>) -> bool {
+    servers.borrow().servers.iter().any(|card| card.online > 0)
+}
+
 /// Counted as long as it lives.
 struct Game<'a>(&'a House);
 
 impl Game<'_> {
     fn begin(house: &House) -> Game<'_> {
-        house.games.fetch_add(1, Ordering::Relaxed);
+        house.games.fetch_add(1, Ordering::SeqCst);
         Game(house)
     }
 }
 
 impl Drop for Game<'_> {
     fn drop(&mut self) {
-        self.0.games.fetch_sub(1, Ordering::Relaxed);
+        let last = self.0.games.fetch_sub(1, Ordering::SeqCst) == 1;
+        if last && !is_online(&self.0.door.servers()) {
+            self.0.play.fetch_add(1, Ordering::SeqCst);
+        }
     }
 }
 
