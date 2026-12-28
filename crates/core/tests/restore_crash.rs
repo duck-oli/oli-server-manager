@@ -263,6 +263,69 @@ fn whenever_it_ends_the_server_is_as_before_or_as_the_backup() {
     });
 }
 
+/// Has a child do its task in the app at `root`, which ends at its moment.
+fn ended(root: &Path, (task, moment, count): End, backup: &str, whole: bool) {
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    if whole {
+        child.env(WHOLE, "1");
+    }
+    let ended = child
+        .args(["--exact", "child", "--ignored"])
+        .env(WHERE, root)
+        .env(WHEN, format!("{task:?} {moment:?} {count}"))
+        .env(BACKUP, backup)
+        .output()
+        .unwrap();
+    let name = format!("{task:?} {moment:?} {count}, whole: {whole}");
+    assert_eq!(ended.status.code(), Some(ENDED as i32), "{name}: {ended:?}");
+}
+
+#[test]
+fn a_server_json_that_is_kept_beside_is_never_missing() {
+    let root = tempfile::tempdir().unwrap();
+    let (backup, _) = played_on(root.path(), true);
+    let dir = root.path().join("home/MinecraftServers/a");
+    let file = dir.join("server.json");
+    let before = all_in(&dir);
+    // The restore wrote it anew and ended, and then someone wrote it by hand.
+    ended(
+        root.path(),
+        (Task::Restore, Moment::Unmarked, 1),
+        &backup,
+        true,
+    );
+    let mut by_hand: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    by_hand["name"] = "by hand".into();
+    let by_hand = by_hand.to_string();
+    std::fs::write(&file, &by_hand).unwrap();
+
+    // Taking it back ends when that is beside: without one the server could not
+    // even be read, and nothing would ever be taken back.
+    ended(
+        root.path(),
+        (Task::Recover, Moment::KeptBeside, 1),
+        &backup,
+        true,
+    );
+    let beside = dir.join("server.json.edited");
+    assert_eq!(std::fs::read_to_string(&beside).unwrap(), by_hand);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), by_hand);
+
+    let place = Place::open(root.path(), |_| {});
+    let recovered = place.backups.recover();
+    assert!(
+        matches!(recovered.as_slice(), [(id, Ok(()))] if id == "a"),
+        "{recovered:?}"
+    );
+    let mut now = all_in(&dir);
+    // Kept once, however often it was begun.
+    let kept = now.remove("server.json.edited").unwrap().unwrap().0;
+    assert_eq!(kept, by_hand.as_bytes());
+    assert_same(&now, &before, "taken back");
+    assert!(!place.record("a").exists());
+}
+
 fn ends_at(ends: &[End], left: Left, whole: bool) {
     let name = format!("{ends:?}, whole: {whole}");
     let root = tempfile::tempdir().unwrap();
@@ -270,19 +333,8 @@ fn ends_at(ends: &[End], left: Left, whole: bool) {
     let dir = root.path().join("home/MinecraftServers/a");
     let before = all_in(&dir);
 
-    for (task, moment, count) in ends {
-        let mut child = Command::new(std::env::current_exe().unwrap());
-        if whole {
-            child.env(WHOLE, "1");
-        }
-        let ended = child
-            .args(["--exact", "child", "--ignored"])
-            .env(WHERE, root.path())
-            .env(WHEN, format!("{task:?} {moment:?} {count}"))
-            .env(BACKUP, &backup)
-            .output()
-            .unwrap();
-        assert_eq!(ended.status.code(), Some(ENDED as i32), "{name}: {ended:?}");
+    for end in ends {
+        ended(root.path(), *end, &backup, whole);
     }
 
     let place = Place::open(root.path(), |_| {});

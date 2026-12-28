@@ -363,8 +363,9 @@ fn hold_scratch(scratch: &Path, record: &Record) -> Result<Vec<File>> {
     Ok(held)
 }
 
-/// Makes a small file of the app's own in `.mcsm-restore`, never through
-/// something that is there. It is on the disk when this returns.
+/// Makes a small file, never through something that is there: one of the app's
+/// own in `.mcsm-restore`, or a copy of settings that someone wrote. It is on the
+/// disk when this returns.
 fn note(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut options = OpenOptions::new();
     let made = options.write(true).create_new(true).open(path);
@@ -1476,10 +1477,13 @@ fn take_back(this: &Backups, root: &Path, record: &Record, begun: usize, id: &st
         if now == file.before {
             continue;
         }
-        // Neither as it was nor as it was written here: someone's own, which
-        // is kept beside. With the one from before the folder is whole.
-        if now.as_ref().is_some_and(|now| *now != file.after) {
-            moved(&path, &free_beside(&path)?, limit)?;
+        // Neither as it was nor as it was written here: someone's own, of which
+        // a copy is kept beside. Only then the one from before takes its place,
+        // in one step: at no moment is there none, without which the server could
+        // not even be read. With the one from before the folder is whole.
+        if let Some(now) = now.as_ref().filter(|now| **now != file.after) {
+            keep_beside(&path, now)?;
+            reached(Moment::KeptBeside);
         }
         match &file.before {
             Some(before) => write_atomic(&path, before)?,
@@ -1517,17 +1521,25 @@ fn take_back(this: &Backups, root: &Path, record: &Record, begun: usize, id: &st
     Ok(())
 }
 
-/// A name beside the file at `path` that nothing has, for what someone wrote
-/// there.
-fn free_beside(path: &Path) -> Result<PathBuf> {
+/// Keeps `bytes`, which someone wrote to the file at `path`, in a file beside it
+/// under a name that nothing has. One that an earlier try kept is not kept again.
+fn keep_beside(path: &Path, bytes: &[u8]) -> Result<()> {
     let name = name_of(path);
+    let is_kept = |beside: &Path| {
+        let found = std::fs::metadata(beside);
+        found.is_ok_and(|found| found.len() == bytes.len() as u64)
+            && std::fs::read(beside).is_ok_and(|kept| kept == bytes)
+    };
     let mut free = path.with_file_name(format!("{name}.edited"));
     let mut nth = 1;
     while is_there(&free)? {
+        if is_kept(&free) {
+            return Ok(());
+        }
         nth += 1;
         free = path.with_file_name(format!("{name}.edited-{nth}"));
     }
-    Ok(free)
+    note(&free, bytes)
 }
 
 /// Removes a file, if it is there.

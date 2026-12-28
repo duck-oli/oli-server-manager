@@ -44,6 +44,9 @@ pub enum Moment {
     Cleared,
     /// Of one that was broken off, something is back where it was.
     MovedBack,
+    /// Of one that was broken off, settings that someone wrote since are kept
+    /// beside, and those from before are not back yet.
+    KeptBeside,
 }
 
 static WATCHER: OnceLock<fn(Moment)> = OnceLock::new();
