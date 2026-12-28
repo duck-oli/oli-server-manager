@@ -708,6 +708,11 @@ impl Backups {
         let (this, id) = (self.clone(), id.to_string());
         blocking(move || {
             let _turns = turns;
+            // What is noted of the core says which files are the app's: as
+            // the last change left it, not as it was before. If it cannot be
+            // settled now the older note is read, by which only files stay
+            // that could have gone.
+            let _ = crate::core_change::settle(&this, &id);
             let copying = Copying {
                 reads_back: false,
                 take: &|server, worlds, running, _, p| take(server, worlds, running, p),
