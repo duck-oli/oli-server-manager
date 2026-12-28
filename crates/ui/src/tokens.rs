@@ -129,8 +129,6 @@ pub mod size {
 
     pub const WINDOW: (Pixels, Pixels) = (px(1100.), px(720.));
     pub const WINDOW_MIN: (Pixels, Pixels) = (px(940.), px(600.));
-    /// The launcher window, title bar included. It has no other size.
-    pub const LAUNCHER: (Pixels, Pixels) = (px(340.), px(490.));
 
     pub const TITLE_BAR: Pixels = px(36.);
     pub const TITLE_BAR_PAD: Pixels = px(16.);

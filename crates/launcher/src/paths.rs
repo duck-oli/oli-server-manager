@@ -1,0 +1,181 @@
+//! Where the launcher keeps things: `%LOCALAPPDATA%\oli-launcher`. Every part takes
+//! a [`Paths`], so that tests and `--demo` never come near that folder.
+
+use std::path::{Path, PathBuf};
+
+use crate::Result;
+
+/// The name of the app's folder, and of what Windows knows it by.
+pub const APP_ID: &str = "oli-launcher";
+/// The name shown to the user.
+pub const APP_NAME: &str = "oli launcher";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paths {
+    /// The folder of the app, with all that follows in it.
+    pub root: PathBuf,
+    /// The list of the managers, and the key of this PC.
+    pub state: PathBuf,
+    /// The folders of the games, one for each server.
+    pub games: PathBuf,
+    pub java: PathBuf,
+    /// The files that were fetched, kept by their hash.
+    pub cache: PathBuf,
+    /// Where a mod loader is made. What is named `loader-*` in it is removed.
+    pub tmp: PathBuf,
+    pub log: PathBuf,
+}
+
+impl Paths {
+    /// Those of the signed-in user.
+    pub fn detect() -> Result<Paths> {
+        let local = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty());
+        let local = local.ok_or(mcsm_core::Error::MissingEnv("LOCALAPPDATA"))?;
+        Ok(Paths::under(Path::new(&local)))
+    }
+
+    /// Those under a folder that stands for `%LOCALAPPDATA%`.
+    pub fn under(local: &Path) -> Paths {
+        let root = local.join(APP_ID);
+        Paths {
+            state: root.join("state"),
+            games: root.join("games"),
+            java: root.join("java"),
+            cache: root.join("cache"),
+            tmp: root.join("tmp"),
+            log: root.join("log"),
+            root,
+        }
+    }
+
+    /// Makes the folders that are not there. The app's own is made so that no other
+    /// account of the PC gets into it: the secrets of the managers are in it.
+    pub fn make(&self) -> Result<()> {
+        let failed = |path: &Path| {
+            let path = path.to_path_buf();
+            move |source| mcsm_core::Error::Io { path, source }
+        };
+        if let Some(above) = self.root.parent() {
+            std::fs::create_dir_all(above).map_err(failed(above))?;
+        }
+        match mcsm_core::rights::make_private(&self.root) {
+            // As it was made before, or by the user.
+            Ok(()) | Err(mcsm_core::Error::Exists { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let folders = [
+            &self.state,
+            &self.games,
+            &self.java,
+            &self.cache,
+            &self.tmp,
+            &self.log,
+        ];
+        for folder in folders {
+            std::fs::create_dir_all(folder).map_err(failed(folder))?;
+        }
+        Ok(())
+    }
+
+    /// What the parts of the core take, with the folders of the launcher in place of
+    /// those of the server manager.
+    pub fn core(&self) -> mcsm_core::paths::Paths {
+        let mut core = mcsm_core::paths::Paths::with_roots(&self.root, &self.root);
+        core.servers = self.games.clone();
+        core.java = self.java.clone();
+        core.cache = self.cache.clone();
+        core.tmp = self.tmp.clone();
+        core.buildtools = self.tmp.join("buildtools");
+        core.agent = self.tmp.join("agent");
+        core.logs = self.log.clone();
+        core.state = self.state.clone();
+        core.own = vec![self.root.clone()];
+        core
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::one::tests::owner_and_access;
+
+    #[test]
+    fn all_of_the_launcher_is_under_its_own_folder() {
+        let paths = Paths::under(Path::new(r"X:\local"));
+        assert_eq!(paths.root, Path::new(r"X:\local\oli-launcher"));
+        for (folder, name) in [
+            (&paths.state, "state"),
+            (&paths.games, "games"),
+            (&paths.java, "java"),
+            (&paths.cache, "cache"),
+            (&paths.tmp, "tmp"),
+            (&paths.log, "log"),
+        ] {
+            assert_eq!(folder, &paths.root.join(name));
+        }
+    }
+
+    /// The paths of the core are by themselves those of the server manager.
+    #[test]
+    fn no_folder_of_the_core_is_the_server_managers() {
+        let paths = Paths::under(Path::new(r"X:\local"));
+        let core = paths.core();
+        assert_eq!(core.java, paths.java);
+        assert_eq!(core.cache, paths.cache);
+        assert_eq!(core.tmp, paths.tmp);
+        assert_eq!(core.state, paths.state);
+        assert_eq!(core.logs, paths.log);
+        for folder in [&core.java, &core.cache, &core.tmp, &core.state, &core.logs]
+            .into_iter()
+            .chain([&core.buildtools, &core.agent, &core.servers])
+            .chain(&core.own)
+        {
+            assert!(folder.starts_with(&paths.root), "{folder:?}");
+        }
+    }
+
+    #[test]
+    fn the_folders_are_made_and_closed_to_other_accounts() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(&temp.path().join("local"));
+        paths.make().unwrap();
+        for folder in [
+            &paths.state,
+            &paths.games,
+            &paths.java,
+            &paths.cache,
+            &paths.tmp,
+            &paths.log,
+        ] {
+            assert!(folder.is_dir(), "{folder:?}");
+        }
+        let (owner, access, user) = owner_and_access(&paths.root);
+        assert_eq!(owner, user);
+        // Nothing from the folder above, and nobody but the user and who could do
+        // anything anyway.
+        assert!(access.starts_with("D:P"), "{access}");
+        assert_eq!(access.matches("(A;").count(), 3, "{access}");
+        for who in [&user, "SY", "BA"] {
+            assert!(access.contains(&format!(";;;{who})")), "{who}: {access}");
+        }
+        // Made again, nothing changes and nothing is refused.
+        paths.make().unwrap();
+    }
+
+    #[test]
+    fn what_is_no_folder_is_not_taken_for_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(temp.path());
+        std::fs::write(&paths.root, "a file").unwrap();
+        assert!(paths.make().is_err());
+        assert_eq!(std::fs::read_to_string(&paths.root).unwrap(), "a file");
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_made_is_an_error_that_says_so() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("file"), "").unwrap();
+        let error = Paths::under(&temp.path().join("file")).make().unwrap_err();
+        assert!(matches!(error, crate::Error::Core(_)), "{error:?}");
+    }
+}

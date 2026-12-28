@@ -1,10 +1,12 @@
-//! Tells the linker what every build of the app gets, however it is built.
+//! Tells the linker what every build of the app gets, however it is built. The
+//! launcher takes all of it too, and for now the same icon.
 
 use std::{env, fs, path::Path};
 
-const ICON: &str = "assets/app.ico";
+// From the folder of either of the two apps.
+const ICON: &str = "../manager/assets/app.ico";
 
-fn main() {
+pub fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed={ICON}");
     if env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|env| env == "msvc") {

@@ -14,6 +14,7 @@ pub mod icons;
 pub mod overlay;
 pub mod rail;
 pub mod ring;
+pub mod system;
 pub mod theme;
 pub mod title_bar;
 pub mod tokens;

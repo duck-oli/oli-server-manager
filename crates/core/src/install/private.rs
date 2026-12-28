@@ -6,14 +6,14 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::Path;
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GENERIC_EXECUTE, GENERIC_READ, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
-    SDDL_REVISION_1, SE_FILE_OBJECT,
+    SDDL_REVISION_1, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorDacl,
@@ -231,6 +231,33 @@ fn private_to(user: &User) -> io::Result<String> {
     Ok(format!(
         "O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
     ))
+}
+
+/// Whether the user of this process owns the object of this handle.
+pub(crate) fn owned_by_user(handle: RawHandle) -> io::Result<bool> {
+    let user = User::current()?;
+    let mut owner = null_mut();
+    let mut descriptor = null_mut();
+    // SAFETY: the handle is open, and the parts asked for are written to what
+    // outlives the call.
+    let error = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if error != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(error as i32));
+    }
+    let _freed = Descriptor(descriptor);
+    // SAFETY: `owner` is part of the descriptor, which still lives.
+    Ok(!owner.is_null() && unsafe { EqualSid(owner, user.sid()) != 0 })
 }
 
 /// Who owns something and who may do what with it.

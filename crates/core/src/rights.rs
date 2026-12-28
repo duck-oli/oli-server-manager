@@ -20,8 +20,9 @@ mod grant;
 mod list;
 mod policy;
 
-use std::ffi::OsString;
+use std::ffi::{OsString, c_void};
 use std::io::ErrorKind;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -591,6 +592,34 @@ pub fn make_private(folder: &Path) -> Result<()> {
         }
     })?;
     private::check_ours(folder)
+}
+
+/// Who the user of this process is, as a security descriptor writes it.
+pub fn user_sid() -> std::io::Result<String> {
+    private::User::current()?.text()
+}
+
+/// A security descriptor that lets in only the user of this process, who owns what is
+/// made with it: for what Windows makes that is no file, such as a pipe.
+pub struct OnlyUser(private::Descriptor);
+
+impl OnlyUser {
+    pub fn new() -> std::io::Result<OnlyUser> {
+        let user = user_sid()?;
+        let text = format!("O:{user}D:P(A;;FA;;;{user})");
+        private::Descriptor::parse(&text).map(OnlyUser)
+    }
+
+    /// For `SECURITY_ATTRIBUTES`, as long as this lives.
+    pub fn descriptor(&self) -> *mut c_void {
+        self.0.0
+    }
+}
+
+/// Whether the user of this process owns what is open there, as far as Windows says.
+/// What anybody else made is not to be trusted with anything.
+pub fn made_by_user(open: &impl AsRawHandle) -> std::io::Result<bool> {
+    private::owned_by_user(open.as_raw_handle())
 }
 
 /// The exit code, if the app was started to give a folder.

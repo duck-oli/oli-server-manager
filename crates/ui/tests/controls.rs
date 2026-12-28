@@ -953,7 +953,6 @@ fn tokens_hold_the_dimensions_of_design_md() {
     };
     let one = |value: gpui_kit::Pixels| f32::from(value).to_string();
     for text in [
-        format!("고정 {}", pair(sizes::LAUNCHER)),
         format!(
             "기본 {}, 최소 {}",
             pair(sizes::WINDOW),

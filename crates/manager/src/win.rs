@@ -1,5 +1,8 @@
 //! Small things asked of Windows that GPUI has no call for.
 
+// Shared with the launcher.
+pub use mcsm_ui::system::{animations_enabled, message_box};
+
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::{
@@ -12,8 +15,7 @@ use windows_sys::Win32::{
         Threading::GetCurrentThreadId,
     },
     UI::WindowsAndMessaging::{
-        EnumThreadWindows, IsWindowVisible, IsZoomed, MB_ICONWARNING, MB_OK, MessageBoxW,
-        SPI_GETCLIENTAREAANIMATION, SW_RESTORE, ShowWindow, SystemParametersInfoW,
+        EnumThreadWindows, IsWindowVisible, IsZoomed, SW_RESTORE, ShowWindow,
     },
 };
 use windows_sys::core::BOOL;
@@ -90,16 +92,6 @@ pub(crate) fn own_window() -> Option<isize> {
     (found != 0).then_some(found)
 }
 
-/// Whether the user has animations in windows on, which they are unless
-/// turned off.
-pub fn animations_enabled() -> bool {
-    let mut on: BOOL = TRUE;
-    // SAFETY: `on` outlives the call, which writes a BOOL to it.
-    let answered =
-        unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0) };
-    answered == 0 || on != 0
-}
-
 /// The memory of this PC in MB: what is built in, which is what the user
 /// bought, else what Windows can use. 0 if Windows says neither.
 pub fn memory_mb() -> u32 {
@@ -117,18 +109,4 @@ pub fn memory_mb() -> u32 {
         return 0;
     }
     u32::try_from(status.ullTotalPhys / (1024 * 1024)).unwrap_or(u32::MAX)
-}
-
-/// Says something before there is a window to say it in.
-pub fn message_box(title: &str, text: &str) {
-    let (title, text) = (wide(title), wide(text));
-    // SAFETY: both strings end in a zero and outlive the call.
-    unsafe {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            text.as_ptr(),
-            title.as_ptr(),
-            MB_OK | MB_ICONWARNING,
-        );
-    }
 }

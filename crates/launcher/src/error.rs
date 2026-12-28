@@ -41,6 +41,12 @@ pub enum Error {
     /// file of the loader goes. It names that one alone, and nothing of it is touched.
     #[error("{0} is there and cannot be used")]
     LoaderDiffers(String),
+    /// The launcher knows as many managers as it keeps.
+    #[error("too many managers are kept")]
+    TooMany,
+    /// What was to be written cannot be put into words.
+    #[error("the list cannot be written")]
+    NotWritten,
     /// What the publisher of a loader gave is not what such a thing is.
     #[error("the loader is not what it should be: {0}")]
     BadLoader(&'static str),

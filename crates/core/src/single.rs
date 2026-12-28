@@ -16,7 +16,10 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow},
 };
 
-use crate::win::wide;
+/// `text` as Windows wants it, with its closing zero.
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
 
 struct Handle(HANDLE);
 
@@ -49,7 +52,9 @@ fn names(app: &str, session: u32) -> (String, String) {
     )
 }
 
-fn session() -> u32 {
+/// The user's session, which names of things of the app that must not meet
+/// those of another user carry.
+pub fn session() -> u32 {
     let mut session = 0;
     // SAFETY: `session` outlives the call.
     unsafe {

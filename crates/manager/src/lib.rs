@@ -12,7 +12,6 @@ mod eula;
 mod installed;
 pub mod installer;
 mod lan;
-pub mod logfile;
 pub mod messages;
 pub mod notices;
 mod open;
@@ -21,7 +20,6 @@ mod rail;
 mod server_menu;
 pub mod session;
 mod shell;
-pub mod single;
 pub mod tray;
 pub mod update;
 pub mod win;
@@ -37,6 +35,8 @@ pub use backend::{
     Template, WayBack,
 };
 pub use lan::lan_address;
+// Shared with the launcher.
+pub use mcsm_core::{logfile, single};
 pub use messages::{
     Notice, explain, explain_broken, explain_copy, explain_problem, explain_start, explain_warning,
 };

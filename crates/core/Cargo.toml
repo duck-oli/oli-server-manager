@@ -24,6 +24,8 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "
 tokio-util.workspace = true
 toml_edit.workspace = true
 tracing.workspace = true
+# Writes what `tracing` records into an app's log file.
+tracing-subscriber.workspace = true
 trash.workspace = true
 uuid.workspace = true
 # The rules of the firewall.
@@ -34,7 +36,6 @@ zip.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }
-tracing-subscriber.workspace = true
 wiremock.workspace = true
 
 # It stands in for `java.exe` itself, which a test harness would not let it.
