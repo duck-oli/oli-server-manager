@@ -44,10 +44,10 @@ thread_local! {
 /// Marked when a job could not be shown to be over. What its processes worked
 /// in may then still be written to, and is to be left as it is.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Stragglers(Arc<AtomicBool>);
+pub struct Stragglers(Arc<AtomicBool>);
 
 impl Stragglers {
-    pub(crate) fn may_be_left(&self) -> bool {
+    pub fn may_be_left(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
 

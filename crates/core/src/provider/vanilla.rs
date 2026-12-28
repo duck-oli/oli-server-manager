@@ -55,6 +55,8 @@ struct JavaVersion {
 
 #[derive(Deserialize)]
 struct Downloads {
+    /// Read only where it is asked for: what a server needs does not hang on it.
+    client: Option<Value>,
     server: Option<Download>,
 }
 
@@ -114,6 +116,19 @@ pub async fn mojang_java(f: &dyn Fetch, game: &str) -> Result<u32> {
     let entry = find(manifest(f).await?, game)?;
     let (_, file) = version_file(f, entry).await?;
     Ok(java_of(&file))
+}
+
+/// The SHA-1 Mojang publishes for the game of a version, as the official launcher
+/// fetches it.
+pub async fn mojang_client_sha1(f: &dyn Fetch, game: &str) -> Result<String> {
+    let entry = find(manifest(f).await?, game)?;
+    let (url, file) = version_file(f, entry).await?;
+    let client: Download = file
+        .downloads
+        .client
+        .and_then(|client| serde_json::from_value(client).ok())
+        .ok_or_else(|| bad_answer(&url, "no game"))?;
+    checksum(&url, client.sha1, 40)
 }
 
 /// What installing a version's server takes, and the file that says so.

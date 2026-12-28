@@ -114,13 +114,26 @@ pub(super) async fn run(
     } else {
         Temp::Users
     };
+    run_command(command, tx, stragglers).await?;
+    temp.remove().await;
+    Ok(())
+}
+
+/// Runs an installer until it and all it started are gone, as [`run`] does with one
+/// it has made itself: an ending that is not good is an error, with the last lines it
+/// printed. Dropping this kills them. Also for those outside the core who set up
+/// something of their own.
+pub async fn run_command(
+    command: Command,
+    tx: &UnboundedSender<Progress>,
+    stragglers: &Stragglers,
+) -> Result<()> {
     let output = Output::new(Some(tx));
     let status = execute(command, &output, stragglers).await?;
     if status.success() {
         return if stragglers.may_be_left() {
             Err(Error::StillRunning)
         } else {
-            temp.remove().await;
             Ok(())
         };
     }
@@ -135,7 +148,7 @@ pub(super) async fn run(
 }
 
 /// A Java program to be run in `folder`, whose arguments are still to be given.
-pub(crate) fn command(java: &Path, folder: &Path) -> Command {
+pub fn command(java: &Path, folder: &Path) -> Command {
     let mut command = Command::new(java);
     command
         .current_dir(folder)

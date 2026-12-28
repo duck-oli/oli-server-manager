@@ -26,7 +26,7 @@ use crate::paths::is_file_name;
 use crate::{Error, Result};
 
 pub use neoforge::neoforge_game;
-pub use vanilla::mojang_java;
+pub use vanilla::{mojang_client_sha1, mojang_java};
 
 /// Whether a version or build id can be put into an address as it is.
 pub(crate) use mcsm_link::is_url_segment;
@@ -197,7 +197,7 @@ fn dotted(version: &str) -> Option<Vec<u32>> {
 
 /// What orders versions, the greater the newer: the numbers, then whether it is
 /// finished, then which trial it is, as in `-beta.9`, `-pre5` or `-rc-4`.
-fn version_key(version: &str) -> (Vec<u32>, bool, String, u32) {
+pub fn version_key(version: &str) -> (Vec<u32>, bool, String, u32) {
     let (release, trial) = version.split_once('-').unwrap_or((version, ""));
     let label = trial.chars().filter(char::is_ascii_alphabetic).collect();
     let digits: String = trial.chars().filter(char::is_ascii_digit).collect();

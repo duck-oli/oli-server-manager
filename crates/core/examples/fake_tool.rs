@@ -2,8 +2,9 @@
 //! instead of running an installer. Uses nothing but the standard library, so
 //! that the tests can build it by themselves.
 //!
-//! Called as `java -jar <jar> <orders...>`. Orders are also read from the lines
-//! of the "jar", for tools whose arguments are not the test's to choose. What is
+//! Called as `java -jar <jar> <orders...>`, with any `-D` options before it. Orders
+//! are also read from the lines of the "jar", which may be a zip that stores them as
+//! they are, for tools whose arguments are not the test's to choose. What is
 //! not an order is ignored. In order texts `|` starts a new line, and `¦` stands
 //! for a `|` in the file, for a script that is written to be run later.
 //!
@@ -19,6 +20,7 @@
 //! - `args=<file>` writes down the arguments and the current folder.
 //! - `ls=<file>` writes down what lies in the current folder.
 //! - `exe=<file>` writes down which program this is.
+//! - `env=<file>:<name>` writes down an environment variable.
 //! - `print=<n>` prints `line 1` to `line <n>`, `say=<text>` one line.
 //! - `flood=<n>` prints `n` MiB without a line break.
 //! - `ansi` prints Korean the way a Korean Windows without UTF-8 does.
@@ -37,21 +39,26 @@ use std::time::Duration;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
+    let at = args
+        .iter()
+        .position(|arg| !arg.starts_with("-D"))
+        .unwrap_or(0);
+    match args.get(at).map(String::as_str) {
         Some("-version") => eprintln!("openjdk version \"25.0.5\" 2026-10-20"),
         Some("--keep") => {
             let _file = alone(Path::new(&args[1])).unwrap();
             forever();
         }
         Some("-jar") => {
-            let jar = std::fs::read_to_string(&args[1]).unwrap_or_default();
+            let jar = std::fs::read(&args[at + 1]).unwrap_or_default();
+            let jar = String::from_utf8_lossy(&jar);
             let output = args
                 .iter()
                 .position(|arg| arg == "--output-dir")
-                .map(|at| args[at + 1].clone())
+                .map(|found| args[found + 1].clone())
                 .unwrap_or_default();
             let mut held = Vec::new();
-            for order in args[2..].iter().map(String::as_str).chain(jar.lines()) {
+            for order in args[at + 2..].iter().map(String::as_str).chain(jar.lines()) {
                 obey(order, &args, Path::new(&output), &mut held);
             }
         }
@@ -101,6 +108,11 @@ fn obey(order: &str, args: &[String], output: &Path, held: &mut Vec<File>) {
                 .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
                 .collect();
             std::fs::write(what, names.join("\n")).unwrap();
+        }
+        "env" => {
+            let (name, variable) = what.split_once(':').unwrap();
+            let value = std::env::var(variable).unwrap_or_default();
+            write(Path::new(""), &format!("{name}:{value}"));
         }
         "exe" => {
             let exe = std::env::current_exe().unwrap();

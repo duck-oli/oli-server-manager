@@ -1,0 +1,318 @@
+//! The mod loaders of the client, made ready without a window: what the official
+//! launcher needs of one is laid into its folder, as the loader's own installer
+//! would. That is the loader's version folder and its libraries. Nothing there is
+//! written over: a file that is broken is put aside, and one that is as it should be
+//! stays. The version file goes last, so that a break leaves no half loader that
+//! looks whole.
+//!
+//! Fabric and Quilt hand out that file themselves, and the official launcher fetches
+//! what it names. NeoForge and Forge have an installer, which is run in a folder of
+//! its own, and what it leaves there is looked at before any of it is moved.
+
+use std::cmp::Reverse;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
+
+use async_trait::async_trait;
+use mcsm_core::http::{Artifact, Fetch, Http};
+use mcsm_core::install::{Progress, Step};
+use mcsm_core::java::{JavaNeed, JavaStore, resolve};
+use mcsm_core::model::{JavaChoice, JavaVendor, ServerKind};
+use mcsm_core::provider::{Build, Channel, provider, version_key};
+use mcsm_link::{Loader, LoaderKind, is_file_name, is_url_segment};
+use tokio::sync::mpsc::UnboundedSender;
+use tokio_util::sync::CancellationToken;
+
+use self::lay::{Made, lay};
+use self::whole::is_whole;
+use crate::{Error, Result};
+
+mod installer;
+mod lay;
+mod meta;
+#[cfg(test)]
+mod tests;
+mod version;
+mod whole;
+
+/// One at a time: they write into one folder, and clear the folders that installers
+/// left.
+static TURN: LazyLock<Arc<tokio::sync::Mutex<()>>> = LazyLock::new(Arc::default);
+/// How many of the newest versions of a loader are asked for their file.
+const TRIES: usize = 30;
+
+/// What making a loader ready works with.
+pub struct Job {
+    /// The folder of the official launcher, `.minecraft`.
+    pub minecraft: PathBuf,
+    /// A folder of the app's own, for what is only needed while a loader is made.
+    pub tmp: PathBuf,
+    /// A folder of the app's own, where is noted what a finished run has checked.
+    pub notes: PathBuf,
+    pub outside: Arc<dyn Outside>,
+    /// The steps, the bytes of each, and what an installer prints. It has to be read
+    /// while this works, as it holds what was not received. The lines an installer
+    /// prints hold paths with the user's name: for the screen, never for a log.
+    pub tx: UnboundedSender<Progress>,
+    pub cancel: CancellationToken,
+}
+
+/// A loader that is in the folder of the official launcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoaderVersion {
+    /// Its name among the versions of the launcher, for [`crate::start::Launch`].
+    pub id: String,
+    /// The version of the loader.
+    pub version: String,
+}
+
+/// How far a download is: the bytes so far and all of them, if known.
+pub type OnBytes<'a> = &'a (dyn Fn(u64, Option<u64>) + Send + Sync);
+
+/// Where the files of the loaders come from, so that tests can fake it.
+#[async_trait]
+pub trait Outside: Fetch {
+    /// Puts a file at `dest`, which is there only if it is the one that was promised.
+    async fn download(
+        &self,
+        file: &Artifact,
+        dest: &Path,
+        on: OnBytes<'_>,
+        cancel: &CancellationToken,
+    ) -> mcsm_core::Result<()>;
+
+    /// The `java.exe` of this major version, which is fetched if it is not there.
+    async fn java(
+        &self,
+        major: u32,
+        on: OnBytes<'_>,
+        cancel: &CancellationToken,
+    ) -> mcsm_core::Result<PathBuf>;
+}
+
+/// The publishers themselves, with the Java the app keeps.
+pub struct Web {
+    pub http: Arc<Http>,
+    pub java: Arc<JavaStore>,
+}
+
+/// Makes the loader of a version of the game ready, the newest there is if none is
+/// named. One that is whole already is not made again. Only one is made at a time.
+pub async fn ready(game: &str, loader: &Loader, job: &Job) -> Result<LoaderVersion> {
+    // Both come from the other side, and go into addresses and names of folders.
+    if !is_plain(game) {
+        return Err(mcsm_core::Error::UnknownVersion(game.to_owned()).into());
+    }
+    if let Some(version) = &loader.version
+        && !is_plain(version)
+    {
+        return Err(unknown(game, version));
+    }
+    if loader.kind == LoaderKind::Forge && too_old(game, loader.version.as_deref()) {
+        return Err(Error::LoaderTooOld);
+    }
+    let turn = job
+        .stoppable(async { Ok(TURN.clone().lock_owned().await) })
+        .await?;
+    match job.stoppable(find(game, loader, job)).await? {
+        Found::Whole(version) => Ok(version),
+        // Not by `stoppable`: it is left only between two files, and keeps its turn
+        // until then.
+        Found::Made(made, version) => {
+            let (minecraft, notes) = (job.minecraft.clone(), job.notes.clone());
+            let cancel = job.cancel.clone();
+            job.tell(Progress::Step(Step::Finish));
+            blocking(move || {
+                let _turn = turn;
+                lay(made, version, &minecraft, &notes, &cancel)
+            })
+            .await
+        }
+    }
+}
+
+/// What came of looking for a loader.
+enum Found {
+    /// It is in the folder of the launcher.
+    Whole(LoaderVersion),
+    /// It is made, and has to be laid there; with the version of the loader.
+    Made(Made, String),
+}
+
+async fn find(game: &str, loader: &Loader, job: &Job) -> Result<Found> {
+    let kind = loader.kind;
+    let versions = match &loader.version {
+        Some(version) => vec![version.clone()],
+        None => newest(kind, game, job).await?,
+    };
+    // Their libraries are the launcher's to fetch.
+    let meta = matches!(kind, LoaderKind::Fabric | LoaderKind::Quilt);
+    for version in versions {
+        let id = id_of(kind, game, &version);
+        let whole = {
+            let (minecraft, notes) = (job.minecraft.clone(), job.notes.clone());
+            let (id, game) = (id.clone(), game.to_owned());
+            blocking(move || is_whole(&minecraft, &notes, &id, &game, !meta)).await?
+        };
+        if whole {
+            return Ok(Found::Whole(LoaderVersion { id, version }));
+        }
+        if !meta {
+            let made = installer::make(kind, game, &version, &id, job).await?;
+            return Ok(Found::Made(made, version));
+        }
+        job.tell(Progress::Step(Step::Download));
+        if let Some(file) = meta::version_file(kind, game, &version, &id, &*job.outside).await? {
+            let made = Made {
+                id,
+                game: game.to_owned(),
+                version_file: file,
+                libraries: Vec::new(),
+                all: false,
+                _work: None,
+            };
+            return Ok(Found::Made(made, version));
+        }
+    }
+    Err(match &loader.version {
+        Some(version) => unknown(game, version),
+        None => mcsm_core::Error::NoBuild(game.to_owned()).into(),
+    })
+}
+
+/// The versions of a loader to try for `game`, the best first: of the newest, the
+/// finished ones, newest first, then the others.
+async fn newest(kind: LoaderKind, game: &str, job: &Job) -> Result<Vec<String>> {
+    let server = match kind {
+        LoaderKind::Fabric => ServerKind::Fabric,
+        LoaderKind::Quilt => ServerKind::Quilt,
+        LoaderKind::Forge => ServerKind::Forge,
+        LoaderKind::NeoForge => ServerKind::NeoForge,
+    };
+    let mut builds = provider(server, None).builds(&*job.outside, game).await?;
+    builds.retain(|build| is_plain(&build.id));
+    // Each of these is asked for its file. Sorted here, as Fabric's list is in the
+    // order its service gives it.
+    if matches!(kind, LoaderKind::Fabric | LoaderKind::Quilt) {
+        builds.sort_by_cached_key(|build| Reverse(version_key(&build.id)));
+        builds.truncate(TRIES);
+    }
+    let (finished, trials): (Vec<Build>, Vec<Build>) = builds
+        .into_iter()
+        .partition(|build| build.channel == Channel::Stable);
+    Ok(finished
+        .into_iter()
+        .chain(trials)
+        .map(|build| build.id)
+        .collect())
+}
+
+/// The name the publisher gives the version, which is the folder it is in.
+fn id_of(kind: LoaderKind, game: &str, version: &str) -> String {
+    match kind {
+        LoaderKind::Fabric => format!("fabric-loader-{version}-{game}"),
+        LoaderKind::Quilt => format!("quilt-loader-{version}-{game}"),
+        LoaderKind::Forge => format!("{game}-forge-{version}"),
+        LoaderKind::NeoForge => format!("neoforge-{version}"),
+    }
+}
+
+/// Whether Forge's installer for these has no way to install without its window:
+/// all of them before 1.12.2, and of 1.12.2 those up to this build. Of the builds
+/// after it the installer itself tells.
+fn too_old(game: &str, version: Option<&str>) -> bool {
+    const LAST: [u32; 4] = [14, 23, 5, 2815];
+    let numbers = |dotted: &str| {
+        let parts = dotted.split('.').map(|part| part.parse().ok());
+        parts.collect::<Option<Vec<u32>>>()
+    };
+    match numbers(game) {
+        Some(game) if game < vec![1, 12, 2] => true,
+        Some(game) if game == [1, 12, 2] => version
+            .and_then(numbers)
+            .is_some_and(|build| build[..] <= LAST[..]),
+        _ => false,
+    }
+}
+
+fn is_plain(name: &str) -> bool {
+    is_url_segment(name) && is_file_name(name)
+}
+
+fn unknown(game: &str, version: &str) -> Error {
+    mcsm_core::Error::UnknownBuild {
+        game: game.to_owned(),
+        build: version.to_owned(),
+    }
+    .into()
+}
+
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked.into_panic()))
+}
+
+/// What a file that could not be read or written is told as.
+fn failed(path: &Path) -> impl FnOnce(io::Error) -> mcsm_core::Error {
+    let path = path.to_path_buf();
+    |source| match source.kind() {
+        io::ErrorKind::StorageFull => mcsm_core::Error::DiskFull { need: None },
+        _ => mcsm_core::Error::Io { path, source },
+    }
+}
+
+impl Job {
+    fn tell(&self, progress: Progress) {
+        // No one may be listening any more.
+        let _ = self.tx.send(progress);
+    }
+
+    /// `work`, dropped when the user stops, which ends the programs it runs.
+    async fn stoppable<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        self.cancel
+            .run_until_cancelled(work)
+            .await
+            .unwrap_or_else(|| Err(mcsm_core::Error::Cancelled.into()))
+    }
+}
+
+#[async_trait]
+impl Fetch for Web {
+    async fn get(&self, url: &str) -> mcsm_core::Result<Vec<u8>> {
+        self.http.get(url).await
+    }
+
+    async fn post_json(&self, url: &str, body: &serde_json::Value) -> mcsm_core::Result<Vec<u8>> {
+        self.http.post_json(url, body).await
+    }
+}
+
+#[async_trait]
+impl Outside for Web {
+    async fn download(
+        &self,
+        file: &Artifact,
+        dest: &Path,
+        on: OnBytes<'_>,
+        cancel: &CancellationToken,
+    ) -> mcsm_core::Result<()> {
+        self.http.download(file, dest, on, cancel).await
+    }
+
+    async fn java(
+        &self,
+        major: u32,
+        on: OnBytes<'_>,
+        cancel: &CancellationToken,
+    ) -> mcsm_core::Result<PathBuf> {
+        let default = JavaVendor::default();
+        let vendor = resolve(&JavaChoice::Auto, default, major).unwrap_or(default);
+        let java = self
+            .java
+            .ensure(&self.http, vendor, major, JavaNeed::Run, on, cancel)
+            .await?;
+        Ok(java.exe)
+    }
+}

@@ -64,7 +64,7 @@ pub enum Hash {
 
 impl Hash {
     /// Whether what `from` gives has this checksum.
-    pub(crate) fn matches(&self, mut from: impl Read) -> io::Result<bool> {
+    pub fn matches(&self, mut from: impl Read) -> io::Result<bool> {
         let (mut digest, wanted) = self.digest();
         let mut buffer = vec![0u8; 64 * 1024];
         loop {
