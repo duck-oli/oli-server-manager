@@ -1124,8 +1124,8 @@ fn readings_of_a_run_go_when_it_ends_or_another_begins(cx: &mut TestAppContext) 
     );
     assert!(!run.has(cx, "23%") && !run.has(cx, "민들레"));
     assert!(run.has(cx, "—"));
-    // The ten minutes are of the server.
-    assert!(run.has(cx, "CPU 최근 10분, 지금 —, 최고 92%"));
+    // Nor is the curve of that run that of this one.
+    assert!(run.has(cx, "CPU 최근 10분, 지금 —, 기록 없음"));
     let net = cx.read(|cx| run.model.read(cx).current().unwrap().overview.net);
     assert_eq!(net, NetState::Waiting);
 
@@ -1207,14 +1207,59 @@ fn readings_that_come_before_the_state_of_their_run_wait_for_it(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn nothing_of_an_earlier_run_is_shown_for_a_newer_one(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    let has_curve = |cx: &mut TestAppContext| {
+        let overview = run.overview(cx, OAK);
+        let values = overview.history.iter().any(Option::is_some);
+        assert_eq!(values, !overview.marks.is_empty());
+        values
+    };
+    // After a stop the last curve stays.
+    run.set_state(cx, OAK, RunState::Stopped);
+    assert!(has_curve(cx));
+
+    // It is started while the page shows another server, and the readings of
+    // the new run do not come at once.
+    run.click(cx, "모드 실험실, 꺼짐");
+    run.backend.hold_overview();
+    run.set_state(cx, OAK, running());
+    assert!(!has_curve(cx), "from the first frame on");
+    run.click(cx, "참나무 마을, 켜짐");
+    assert!(!has_curve(cx));
+    // It does not come back when that run ends.
+    run.set_state(cx, OAK, RunState::Stopped);
+    assert!(!has_curve(cx));
+}
+
+#[gpui_kit::test]
+fn a_run_that_came_and_went_unseen_leaves_no_old_curve(cx: &mut TestAppContext) {
+    let run = mockup(cx);
+    run.set_state(cx, OAK, RunState::Stopped);
+    run.click(cx, "모드 실험실, 꺼짐");
+    // Both changes are taken in one, so the server is never seen to run.
+    run.backend.set_state(OAK, running());
+    run.backend.set_state(OAK, RunState::Stopped);
+    cx.run_until_parked();
+    let overview = run.overview(cx, OAK);
+    assert_eq!(overview.history, [None; 60]);
+    assert_eq!(overview.marks, []);
+}
+
+#[gpui_kit::test]
 fn a_new_state_waits_for_readings_from_its_own_run(cx: &mut TestAppContext) {
     let run = mockup(cx);
     let overview = run.overview(cx, OAK);
     run.backend.begin_run(OAK);
     run.set_state(cx, OAK, running());
     assert!(!run.has(cx, "23%") && !run.has(cx, "민들레"));
-    assert!(run.has(cx, "CPU 최근 10분, 지금 —, 최고 92%"));
+    assert!(run.has(cx, "CPU 최근 10분, 지금 —, 기록 없음"));
 
+    // What the backend then tells of the new run.
+    let overview = Overview {
+        history_run: 2,
+        ..overview
+    };
     run.set_overview(cx, OAK, overview);
     assert!(run.has(cx, "23%") && run.has(cx, "민들레"));
 }
