@@ -302,6 +302,14 @@ impl Meter {
         self.publish(&state);
     }
 
+    /// Those the log of the server has said to be there.
+    pub(super) fn heard_there(&self) -> Vec<String> {
+        let state = self.lock();
+        let run = state.run.as_ref();
+        run.map(|run| run.attendance.names.clone())
+            .unwrap_or_default()
+    }
+
     /// When someone was last on the server, which is now if someone is.
     pub(super) fn seen_online(&self) -> Option<SystemTime> {
         let state = self.lock();
@@ -660,7 +668,7 @@ pub(super) fn ask(runtime: &mut Option<Runtime>, address: SocketAddr) -> Option<
 }
 
 /// Where someone on this PC reaches a server that listens at `address`.
-fn reachable(mut address: SocketAddr) -> SocketAddr {
+pub(super) fn reachable(mut address: SocketAddr) -> SocketAddr {
     if address.ip().is_unspecified() {
         address.set_ip(match address {
             SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),

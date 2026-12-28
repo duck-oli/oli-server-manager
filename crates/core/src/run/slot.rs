@@ -34,6 +34,7 @@ use super::{FreeDisk, Options, PaceInterval, RunSnapshot, RunState, Step};
 use crate::model::Server;
 use crate::net_agent::{NetAgent, NoNet};
 use crate::output::Lines;
+use crate::people::live::Watched;
 use crate::store::{Pace, Reservation, Store};
 use crate::{Error, Result};
 
@@ -67,6 +68,7 @@ pub(super) struct Shared {
     pub(super) look_interval: Duration,
     pub(super) count_interval: Duration,
     pub(super) command_limit: Duration,
+    pub(super) late_limit: Duration,
     pub(super) free_disk: Arc<FreeDisk>,
     pub(super) program_data: Option<PathBuf>,
     pub(super) on_step: Arc<dyn Fn(Step) + Send + Sync>,
@@ -97,6 +99,7 @@ impl Shared {
             look_interval: options.look_interval,
             count_interval: options.count_interval,
             command_limit: options.command_limit,
+            late_limit: options.late_limit,
             free_disk: options.free_disk,
             program_data: options.program_data,
             on_step: options.on_step,
@@ -182,7 +185,7 @@ pub(super) struct Slot {
     pub(super) console: Console,
     pub(super) meter: Meter,
     /// Held by whoever changes its lists by commands, one at a time.
-    pub(super) telling: Arc<tokio::sync::Mutex<()>>,
+    pub(super) telling: Arc<tokio::sync::Mutex<Watched>>,
 }
 
 impl Slot {
@@ -294,8 +297,9 @@ impl Slot {
         Ok(())
     }
 
-    /// Passes on a line without line breaks, to the run `of` if one is named.
-    pub(super) fn send(&self, command: &str, of: Option<u64>) -> Result<()> {
+    /// Passes on a line without line breaks, to the run `of` if one is named, and
+    /// with `only_running` to none that is starting or stopping.
+    pub(super) fn send(&self, command: &str, of: Option<u64>, only_running: bool) -> Result<()> {
         let refused = |refused| match refused {
             Refused::Full => Error::CommandsWaiting(self.id.clone()),
             Refused::Closed => Error::ConsoleClosed(self.id.clone()),
@@ -304,7 +308,11 @@ impl Slot {
         let live = match &mut *phase {
             // What was meant for one run is nothing to the next.
             Phase::Live(live)
-                if !live.process.has_ended() && of.is_none_or(|of| of == live.run) =>
+                if !live.process.has_ended()
+                    && of.is_none_or(|of| of == live.run)
+                    // The state changes under the lock that is held here.
+                    && (!only_running
+                        || matches!(self.state.borrow().state, RunState::Running { .. })) =>
             {
                 live
             }

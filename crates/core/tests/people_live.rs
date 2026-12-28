@@ -63,6 +63,11 @@ impl World {
     /// A server that is listed and off, of this kind, with these arguments for
     /// the fake server.
     fn new(kind: ServerKind, args: &str, limit: Duration) -> World {
+        World::build(kind, args, limit, LONG)
+    }
+
+    /// `{port}` in the arguments stands for the port of the server.
+    fn build(kind: ServerKind, args: &str, limit: Duration, late: Duration) -> World {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
         let http = Arc::new(Http::new(&paths).unwrap());
@@ -86,14 +91,20 @@ impl World {
             free_memory_mb: Arc::new(|| Some(64_000)),
             program_data: None,
             command_limit: limit,
+            late_limit: late,
+            // Often enough for a test that waits for an answer to be heard.
+            look_interval: match args.contains("--answer-when") {
+                true => Duration::from_millis(100),
+                false => Options::default().look_interval,
+            },
             ..Options::default()
         };
         let supervisor = Supervisor::with_options(ctx.clone(), options);
         let folder = paths.servers.join("a");
-        let mut server = config("a", args);
+        let port = free_port();
+        let mut server = config("a", &args.replace("{port}", &port.to_string()));
         server.kind = kind;
         ctx.store.add(&folder, &server).unwrap();
-        let port = free_port();
         fs::write(folder.join("server.jar"), "").unwrap();
         // For the fake server, which is all that reads it.
         fs::write(folder.join("eula.txt"), "eula=true\n").unwrap();
@@ -108,12 +119,54 @@ impl World {
 
     /// A Paper server that runs, with all its lists empty.
     async fn running(limit: Duration) -> World {
-        let world = World::new(ServerKind::Paper, "", limit);
+        World::new(ServerKind::Paper, "", limit).with_lists().await
+    }
+
+    /// One that is watched this long for what comes late.
+    async fn late(limit: Duration, late: Duration) -> World {
+        let world = World::build(ServerKind::Paper, "", limit, late);
+        world.with_lists().await
+    }
+
+    /// One that says who is there when it is asked: what the file `answers`
+    /// holds, nobody if it is empty.
+    async fn answering(limit: Duration) -> World {
+        let args = "--port {port} --answer-when answers";
+        let world = World::new(ServerKind::Paper, args, limit);
+        world.with_lists().await
+    }
+
+    /// One that does not read its console until there is a file `go`.
+    async fn not_reading(limit: Duration) -> World {
+        let world = World::new(ServerKind::Paper, "--read-when go", limit);
+        world.with_lists().await
+    }
+
+    async fn with_lists(self) -> World {
         for file in [OPS, WHITELIST, BANNED, BANNED_IPS] {
-            world.write(file, "[]");
+            self.write(file, "[]");
         }
-        world.start().await;
-        world
+        self.start().await;
+        self
+    }
+
+    /// Lets so much wait for a server that does not read that of two commands
+    /// only one of `room` bytes finds place.
+    async fn fill(&self, room: usize) {
+        // Written at once, and never read: the writer hangs on it.
+        self.server(&format!("echo {}", "x".repeat(60_000)));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The most that waits is 64 KB.
+        self.server(&format!("echo {}", "y".repeat(65_536 - 5 - room)));
+    }
+
+    /// Waits until the file holds this.
+    async fn comes(&self, file: &str, text: &str) {
+        let start = Instant::now();
+        while self.text(file) != text {
+            assert!(start.elapsed() < PATIENCE, "{}", self.text(file));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     async fn start(&self) {
@@ -859,9 +912,6 @@ async fn a_kick_is_done_when_the_player_is_gone() {
     assert!(!asked.is_finished());
     world.log("Steve left the game");
     assert_eq!(answer(asked).await, Told::Done(None));
-    // Who is not there is not kicked.
-    assert_eq!(answer(world.kick("Steve", None)).await, Told::Done(None));
-    world.sent(1).await;
 }
 
 #[tokio::test]
@@ -882,7 +932,8 @@ async fn a_kick_takes_no_other_one_by_mistake() {
     world.log("Steve joined the game");
     world.there(&["Steve"]).await;
     // A command finds a name in any spelling: this one is not the one there.
-    assert_eq!(answer(world.kick("steve", None)).await, Told::Done(None));
+    let asked = world.kick("steve", None);
+    assert_eq!(answer(asked).await, Told::NotTaken { said: Vec::new() });
     // Nor is it their address that a ban of that name is to take.
     let asked = world.ban_with_ip(account("steve", STEVE), None);
     assert_eq!(answer(asked).await, Told::NotTaken { said: Vec::new() });
@@ -1034,4 +1085,336 @@ async fn what_is_said_of_an_undo_is_of_the_command_that_was_not_taken() {
             && !said.iter().any(|line| line.contains("first")),
         "{said:?}"
     );
+}
+
+/// Entries of one list, which are given as lists of one each.
+fn both(first: &str, second: &str) -> String {
+    let inner = |list: &str| list.trim_matches(['[', ']']).to_string();
+    format!("[{},{}]", inner(first), inner(second))
+}
+
+// An address is only this ban's where nothing else can have brought it.
+
+#[tokio::test]
+async fn of_two_new_addresses_none_is_taken_for_the_players() {
+    let world = World::running(SHORT).await;
+    let asked = world.ban_with_ip(steve(), None);
+    world.sent(2).await;
+    let two = both(&ip_ban("10.0.0.7", "a"), &ip_ban("10.0.0.8", "a"));
+    world.write(BANNED_IPS, &two);
+    world.write(BANNED, &ban(STEVE, "forever", "Banned by an operator."));
+    not_taken(asked).await;
+    assert_eq!(world.text(BANNED_IPS), two);
+    assert_eq!(world.typed().len(), 2);
+}
+
+#[tokio::test]
+async fn the_address_that_came_with_the_wrong_account_is_pardoned_with_it() {
+    let world = World::running(LONG).await;
+    let asked = world.ban_with_ip(steve(), None);
+    world.sent(2).await;
+    world.write(BANNED_IPS, &ip_ban("10.0.0.7", "a"));
+    world.write(BANNED, &ban(OTHER, "forever", "a"));
+    assert_eq!(world.sent(3).await[2], "minecraft:pardon Steve");
+    world.write(BANNED, "[]");
+    assert_eq!(world.sent(4).await[3], "minecraft:pardon-ip 10.0.0.7");
+    assert!(!asked.is_finished());
+    world.write(BANNED_IPS, "[]");
+    not_taken(asked).await;
+}
+
+#[tokio::test]
+async fn of_several_new_addresses_none_is_pardoned_with_the_wrong_account() {
+    let world = World::running(LONG).await;
+    let asked = world.ban_with_ip(steve(), None);
+    world.sent(2).await;
+    let two = both(&ip_ban("10.0.0.7", "a"), &ip_ban("10.0.0.8", "a"));
+    world.write(BANNED_IPS, &two);
+    world.write(BANNED, &ban(OTHER, "forever", "a"));
+    assert_eq!(world.sent(3).await[2], "minecraft:pardon Steve");
+    world.write(BANNED, "[]");
+    not_taken(asked).await;
+    assert_eq!(world.typed().len(), 3);
+    assert_eq!(world.text(BANNED_IPS), two);
+}
+
+// What was sent is looked at to the end, whatever comes of what follows it.
+
+#[tokio::test]
+async fn a_second_command_that_cannot_be_sent_leaves_the_files_to_tell() {
+    for both_there in [false, true] {
+        let world = World::not_reading(SHORT).await;
+        world.fill("minecraft:ban-ip Steve".len()).await;
+        let asked = world.ban_with_ip(steve(), None);
+        assert_eq!(world.sent(1).await, ["minecraft:ban-ip Steve"]);
+        world.write(BANNED_IPS, &ip_ban("10.0.0.7", "a"));
+        if both_there {
+            world.write(BANNED, &ban(STEVE, "forever", "a"));
+            done(asked).await;
+        } else {
+            not_taken(asked).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_undo_of_which_the_second_command_cannot_be_sent_is_not_taken() {
+    let world = World::not_reading(LONG).await;
+    let asked = world.ban_with_ip(steve(), None);
+    world.sent(2).await;
+    world.write(BANNED_IPS, &ip_ban("10.0.0.7", "a"));
+    world.write(BANNED, &ban(STEVE, "forever", "a"));
+    let undo = done(asked).await;
+    world.fill("minecraft:pardon-ip 10.0.0.7".len()).await;
+    let asked = world.tell_undo(&undo);
+    assert_eq!(world.sent(3).await[2], "minecraft:pardon-ip 10.0.0.7");
+    world.write(BANNED_IPS, "[]");
+    not_taken(asked).await;
+    assert_eq!(world.typed().len(), 3);
+}
+
+// A way back by command goes by the entry the server goes by.
+
+#[tokio::test]
+async fn what_had_several_entries_is_only_brought_back_in_the_files() {
+    let world = World::running(LONG).await;
+    // The later one is none the server reads.
+    let odd = r#"[{"uuid":"000000000000000000000000000000a1","name":"Steve","level":4}]"#;
+    let rows: [(Edit, &str, String); 2] = [
+        (Edit::Deop(steve()), OPS, both(&op(2, false), odd)),
+        (
+            Edit::Pardon(steve()),
+            BANNED,
+            both(
+                &ban(STEVE, "forever", "first"),
+                &ban(STEVE, "forever", "last"),
+            ),
+        ),
+    ];
+    for (row, (edit, file, before)) in rows.into_iter().enumerate() {
+        world.write(file, &before);
+        let asked = world.tell(edit);
+        world.sent(row + 1).await;
+        world.write(file, "[]");
+        let undo = done(asked).await;
+        assert!(!undo.can_be_told(), "{before}");
+        let asked = world.tell_undo(&undo);
+        assert_eq!(answer(asked).await, Told::NotTaken { said: Vec::new() });
+    }
+    assert_eq!(world.typed().len(), 2);
+}
+
+#[tokio::test]
+async fn an_entry_that_is_not_the_one_the_server_goes_by_now_is_not_undone() {
+    let world = World::running(SHORT).await;
+    let written = ban(STEVE, "forever", "Banned by an operator.");
+    let asked = world.tell(Edit::Ban {
+        who: steve(),
+        reason: None,
+    });
+    world.sent(1).await;
+    world.write(BANNED, &written);
+    let undo = done(asked).await;
+    // A newer one beside it, which the server takes.
+    let newer = both(&written, &ban(STEVE, "forever", "by somebody else"));
+    world.write(BANNED, &newer);
+    assert_eq!(answer(world.tell_undo(&undo)).await, Told::Done(None));
+    assert_eq!(world.typed(), ["minecraft:ban Steve"]);
+}
+
+// Only a server that is running is told anything.
+
+#[tokio::test]
+async fn nothing_is_sent_to_a_server_that_began_to_stop_meanwhile() {
+    let world = World::new(ServerKind::Paper, "--ignore-stop", LONG)
+        .with_lists()
+        .await;
+    world.write(OPS, "[{\"uu");
+    let asked = world.tell(Edit::Op(steve()));
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let supervisor = world.supervisor.clone();
+    let stop = tokio::spawn(async move { supervisor.stop("a").await });
+    world
+        .until(|state| matches!(state, RunState::Stopping { .. }))
+        .await;
+    world.write(OPS, "[]");
+    let refused = asked.await.unwrap();
+    assert!(matches!(refused, Err(Error::NotRunning(_))), "{refused:?}");
+    assert_eq!(world.typed(), Vec::<String>::new());
+    stop.abort();
+    world.supervisor.kill("a").unwrap();
+    world.off().await;
+}
+
+// What comes late to another number is taken back.
+
+#[tokio::test]
+async fn what_comes_late_to_another_number_is_taken_back() {
+    let rows = [
+        (Edit::Op(steve()), "op Steve", "deop Steve", OPS),
+        (
+            Edit::Allow(steve()),
+            "whitelist add Steve",
+            "whitelist remove Steve",
+            WHITELIST,
+        ),
+    ];
+    for (edit, command, back, file) in rows {
+        let world = World::late(SHORT, LONG).await;
+        let started = Instant::now();
+        not_taken(world.tell(edit)).await;
+        // The answer does not wait for what may still come.
+        assert!(started.elapsed() < LONG);
+        world.write(file, &listed(OTHER, ""));
+        assert_eq!(
+            world.sent(2).await,
+            [format!("minecraft:{command}"), format!("minecraft:{back}")]
+        );
+        world.write(file, "[]");
+    }
+}
+
+#[tokio::test]
+async fn what_came_late_is_taken_out_of_the_files_of_a_server_that_ended() {
+    let world = World::late(SHORT, LONG).await;
+    not_taken(world.tell(Edit::Op(steve()))).await;
+    world.write(OPS, &listed(OTHER, r#","level":4"#));
+    world.server("exit 0");
+    world.comes(OPS, "[]").await;
+}
+
+#[tokio::test]
+async fn what_comes_late_is_watched_for_a_while_only() {
+    let world = World::late(SHORT, Duration::from_millis(200)).await;
+    not_taken(world.tell(Edit::Op(steve()))).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    world.write(OPS, &listed(OTHER, r#","level":4"#));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(world.typed(), ["minecraft:op Steve"]);
+}
+
+#[tokio::test]
+async fn the_one_who_is_asked_for_next_is_not_taken_for_a_stranger() {
+    let world = World::late(SHORT, LONG).await;
+    not_taken(world.tell(Edit::Op(steve()))).await;
+    let asked = world.tell(Edit::Op(account("Steve", OTHER)));
+    world.sent(2).await;
+    world.write(OPS, &listed(OTHER, r#","level":4"#));
+    done(asked).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(world.typed().len(), 2);
+}
+
+// The game reads no names into a reason.
+
+#[tokio::test]
+async fn an_at_sign_is_typed_as_one_that_names_nobody() {
+    let world = World::running(LONG).await;
+    let asked = world.ban_with_ip(steve(), Some("mail a@b.c, @a"));
+    assert_eq!(
+        world.sent(2).await,
+        [
+            "minecraft:ban-ip Steve mail a\u{ff20}b.c, \u{ff20}a",
+            "minecraft:ban Steve mail a\u{ff20}b.c, \u{ff20}a"
+        ]
+    );
+    world.write(BANNED_IPS, &ip_ban("10.0.0.7", "a"));
+    world.write(BANNED, &ban(STEVE, "forever", "mail a\u{ff20}b.c"));
+    done(asked).await;
+    world.log("Steve joined the game");
+    world.there(&["Steve"]).await;
+    let asked = world.kick("Steve", Some("@p"));
+    assert_eq!(world.sent(3).await[2], "minecraft:kick Steve \u{ff20}p");
+    world.log("Steve left the game");
+    assert_eq!(answer(asked).await, Told::Done(None));
+}
+
+#[tokio::test]
+async fn separators_of_lines_of_every_kind_are_refused() {
+    let world = World::running(LONG).await;
+    for separator in ['\u{2028}', '\u{2029}', '\u{85}'] {
+        let reason = format!("a{separator}op Mallory");
+        for asked in [
+            world.tell(Edit::Ban {
+                who: steve(),
+                reason: Some(reason.clone()),
+            }),
+            world.kick("Steve", Some(&reason)),
+            world.ban_with_ip(steve(), Some(&reason)),
+        ] {
+            let refused = asked.await.unwrap();
+            assert!(
+                matches!(refused, Err(Error::BadValue { .. })),
+                "{refused:?}"
+            );
+        }
+    }
+    assert_eq!(world.typed(), Vec::<String>::new());
+}
+
+// Who is not there.
+
+#[tokio::test]
+async fn nobody_is_missing_where_the_server_says_who_is_there_now() {
+    let world = World::answering(LONG).await;
+    world.write("answers", "");
+    assert_eq!(answer(world.kick("Steve", None)).await, Told::Done(None));
+    let others = r#"{"players":{"max":20,"online":1,"sample":[{"name":"Alex"}]}}"#;
+    world.write("answers", others);
+    assert_eq!(answer(world.kick("Steve", None)).await, Told::Done(None));
+    assert_eq!(world.typed(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn without_a_whole_answer_the_kick_is_sent() {
+    // It gives no answer at all, one that names not all, and one that names
+    // other things than players.
+    let answers = [
+        None,
+        Some(r#"{"players":{"max":20,"online":2,"sample":[{"name":"Alex"}]}}"#),
+        Some(r#"{"players":{"max":20,"online":1,"sample":[{"name":"Welcome!"}]}}"#),
+    ];
+    for answers in answers {
+        let world = World::answering(SHORT).await;
+        if let Some(answers) = answers {
+            world.write("answers", answers);
+        }
+        not_taken(world.kick("Steve", None)).await;
+        assert_eq!(world.typed(), ["minecraft:kick Steve"], "{answers:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_kick_of_one_only_the_answer_names_is_done_by_the_answer() {
+    let world = World::answering(LONG).await;
+    let steve = r#"{"players":{"max":20,"online":1,"sample":[{"name":"Steve"}]}}"#;
+    world.write("answers", steve);
+    world.there(&["Steve"]).await;
+    let asked = world.kick("Steve", None);
+    world.sent(1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!asked.is_finished());
+    world.write("answers", "");
+    assert_eq!(answer(asked).await, Told::Done(None));
+}
+
+// What is nothing a command takes is not said to be done either.
+
+#[tokio::test]
+async fn what_is_no_name_or_address_is_never_so_already() {
+    let world = World::running(LONG).await;
+    let odd = |name: &str| account(name, STEVE);
+    for edit in [
+        Edit::Deop(odd("@a")),
+        Edit::Disallow(odd("a b")),
+        Edit::Pardon(odd("")),
+        Edit::PardonIp("example".into()),
+    ] {
+        let asked = world.tell(edit);
+        assert_eq!(answer(asked).await, Told::NotTaken { said: Vec::new() });
+    }
+    // An address no command takes is one all the same.
+    let asked = world.tell(Edit::PardonIp("::1".into()));
+    assert_eq!(answer(asked).await, Told::Done(None));
+    assert_eq!(world.typed(), Vec::<String>::new());
 }

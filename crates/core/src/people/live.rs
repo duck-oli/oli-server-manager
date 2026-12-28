@@ -4,9 +4,11 @@
 //! told by the files the server writes, never by what it prints: plugins and
 //! languages change that. The command goes by a name, so what came is also
 //! checked for whose number it is, and nothing is sent that the server would
-//! take for another one, for several or for none.
+//! take for another one, for several or for none. Where a server is too slow to
+//! tell, what it may give to another is watched for on.
 
-use std::net::Ipv4Addr;
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,6 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tokio::sync::broadcast::{self, error::TryRecvError};
 use tokio::sync::{OwnedMutexGuard, watch};
+use uuid::Uuid;
 
 use super::lists::{
     Back, Edit, List, Step, Undo, Whom, Written, check, given_reason, holds, op_level, player,
@@ -21,11 +24,14 @@ use super::lists::{
 };
 use super::{Account, has_control, is_player_name, reason_of};
 use crate::model::ServerKind;
+use crate::ping::Players;
 use crate::run::{ConsoleLine, Level, RunSnapshot, RunState, Supervisor};
 use crate::{Error, Result};
 
 /// How often the files are looked at while a command is waited for.
 const POLL: Duration = Duration::from_millis(100);
+/// How often a server is asked who is there while a kick is waited for.
+const ASK_EVERY: Duration = Duration::from_millis(500);
 /// How many lines of the console are told where a command was not taken.
 const MOST_SAID: usize = 5;
 /// The longest name `kick` looks for.
@@ -71,9 +77,10 @@ pub(crate) fn command_of(kind: ServerKind, edit: &Edit) -> String {
     as_typed(kind, command)
 }
 
-/// A command with the reason after it, if there is one.
+/// A command with the reason after it, if there is one. The game puts names in
+/// the place of an `@a` and its like: another sign is typed for it.
 fn because(command: String, reason: Option<&str>) -> String {
-    let reason = reason.map(str::trim);
+    let reason = reason.map(|reason| reason.trim().replace('@', "\u{ff20}"));
     match reason.filter(|reason| !reason.is_empty()) {
         Some(reason) => format!("{command} {reason}"),
         None => command,
@@ -112,6 +119,28 @@ fn is_sendable(edit: &Edit) -> bool {
     }
 }
 
+/// Whether this names no player and no address at all, so that nothing can be
+/// said of it.
+fn is_malformed(edit: &Edit) -> bool {
+    match edit {
+        Edit::Deop(who) | Edit::Disallow(who) | Edit::Pardon(who) => !is_player_name(&who.name),
+        Edit::PardonIp(ip) => ip.parse::<IpAddr>().is_err(),
+        _ => false,
+    }
+}
+
+/// Whether an answer names all that are there.
+fn is_whole(answer: &Players) -> bool {
+    let names = &answer.names;
+    // Some put lines of their own where the names are.
+    names.len() == answer.online as usize && names.iter().all(|name| is_player_name(name))
+}
+
+/// Whether a server says that this one is not there.
+fn is_missing(answer: &Players, name: &str) -> bool {
+    is_whole(answer) && !answer.names.iter().any(|there| there == name)
+}
+
 /// The change that takes them off the list.
 fn removal(whom: &Whom) -> Option<Edit> {
     Some(match whom {
@@ -123,11 +152,18 @@ fn removal(whom: &Whom) -> Option<Edit> {
     })
 }
 
-/// The change that puts them on the list as the entries that were taken out had
-/// them. `None` if a command would make something else of them.
+/// The change that puts them on the list as the entry that was taken out had
+/// them. `None` if a command would make something else of it, and where there
+/// were several.
 fn restoring(whom: &Whom, taken: &[String]) -> Option<Edit> {
-    // Of several the server takes the last.
-    let entry: Value = serde_json::from_str(taken.last()?).ok()?;
+    let [entry] = taken else {
+        return None;
+    };
+    let entry: Value = serde_json::from_str(entry).ok()?;
+    // One the server does not read gave nothing that a command should give.
+    if !whom.stands_for(&entry) {
+        return None;
+    }
     let field = |key| entry.get(key).and_then(Value::as_str);
     // The reason of a ban that a command can give again, if it can.
     let reason = || -> Option<Option<String>> {
@@ -137,7 +173,7 @@ fn restoring(whom: &Whom, taken: &[String]) -> Option<Edit> {
         }
         match given_reason(&entry) {
             None => Some(None),
-            // The game puts names in the place of an `@a`.
+            // Typed again it would be written with another sign.
             Some(reason) if reason.contains('@') => None,
             Some(reason) => {
                 let typed = reason_of(&reason).ok().flatten();
@@ -219,6 +255,24 @@ fn entry_of(entries: &[Written], whom: &Whom) -> Option<String> {
     Some(entry.text.clone())
 }
 
+/// The addresses that are banned now and were not before, each with its entry.
+fn new_addresses(now: &[Written], before: &[Written]) -> Vec<(Whom, String)> {
+    let mut new: Vec<(Whom, String)> = Vec::new();
+    for entry in now.iter().rev().filter(|entry| entry.stands) {
+        let Some(ip) = entry.value.get("ip").and_then(Value::as_str) else {
+            continue;
+        };
+        let address = Whom::Address(ip.to_string());
+        let mut old = before.iter().filter(|old| old.stands);
+        let is_known = old.any(|old| address.is(&old.value))
+            || new.iter().any(|(seen, _)| seen.is(&entry.value));
+        if !is_known {
+            new.push((address, entry.text.clone()));
+        }
+    }
+    new
+}
+
 /// What an addition came to.
 enum Came {
     /// The entry that was asked for.
@@ -231,8 +285,30 @@ enum Came {
 enum Both {
     /// The entries, by which they are taken back.
     Done(Vec<Back>),
-    /// Entries of that name with other numbers.
-    Others(Vec<Account>),
+    /// Entries of that name with other numbers, and the address that came with
+    /// them, if only one did.
+    Others(Vec<Account>, Option<Whom>),
+    /// The account, and several addresses: none of them is surely theirs.
+    Unsure,
+}
+
+/// The names that are watched for what may come late: the list, the name in
+/// small letters and the number that was meant.
+pub(crate) type Watched = HashSet<(List, String, Uuid)>;
+
+/// An operator or an entry of the whitelist that did not come in time.
+struct Late {
+    list: List,
+    who: Account,
+    /// Those of that name that were there before, with other numbers.
+    old: Vec<Account>,
+}
+
+impl Late {
+    fn key(&self) -> (List, String, Uuid) {
+        let name = self.who.name.to_ascii_lowercase();
+        (self.list, name, self.who.uuid)
+    }
 }
 
 /// One asking of a server, from its turn on.
@@ -247,7 +323,9 @@ struct Asking<'a> {
     /// The console from the first command on.
     lines: Option<broadcast::Receiver<ConsoleLine>>,
     said: Vec<String>,
-    _turn: OwnedMutexGuard<()>,
+    /// What is still to be watched when this is answered.
+    late: Option<Late>,
+    turn: OwnedMutexGuard<Watched>,
 }
 
 impl Asking<'_> {
@@ -259,7 +337,8 @@ impl Asking<'_> {
         if self.lines.is_none() {
             self.lines = Some(self.supervisor.console(self.id).1);
         }
-        self.supervisor.send_to(self.id, self.run, command)
+        self.supervisor
+            .send_while_running(self.id, self.run, command)
     }
 
     fn tell_command(&mut self, edit: &Edit) -> Result<()> {
@@ -317,12 +396,25 @@ impl Asking<'_> {
         }
     }
 
-    /// Has the server make one change and waits until its files show it.
-    async fn tell(&mut self, edit: &Edit) -> Result<Told> {
+    /// Has the server make one change and waits until its files show it. With
+    /// `written`, only while the entry the server goes by is that one.
+    async fn tell(&mut self, edit: &Edit, written_then: Option<&Value>) -> Result<Told> {
         // What the console says is told of this change alone.
         self.lines = None;
         self.said.clear();
+        if is_malformed(edit) {
+            return Ok(Told::not_sent());
+        }
         let whom = whom_of(edit);
+        // Who is asked for now is no stranger.
+        if let Edit::Op(who) | Edit::Allow(who) = edit
+            && let Some((whom, _)) = &whom
+        {
+            let list = whom.list();
+            self.turn.retain(|(watched, name, uuid)| {
+                *watched != list || !name.eq_ignore_ascii_case(&who.name) || *uuid == who.uuid
+            });
+        }
         let dir = self.dir.clone();
         let before = self.look_first(|| {
             let entries = match &whom {
@@ -334,6 +426,15 @@ impl Asking<'_> {
         let (is_so, before) = before.await?;
         if is_so {
             return Ok(Told::Done(None));
+        }
+        if let Some(then) = written_then
+            && let Some((whom, _)) = &whom
+        {
+            let now = entry_of(&before, whom);
+            let now: Option<Value> = now.and_then(|now| serde_json::from_str(&now).ok());
+            if now.as_ref() != Some(then) {
+                return Ok(Told::Done(None));
+            }
         }
         if !is_sendable(edit) {
             return Ok(Told::not_sent());
@@ -352,6 +453,33 @@ impl Asking<'_> {
                 })
             }
         }
+    }
+
+    /// Takes back a change, by one command after the other.
+    async fn undo(&mut self, undo: &Undo) -> Result<Told> {
+        let Some(commands) = commands(&undo.0) else {
+            return Ok(Told::not_sent());
+        };
+        let mut has_sent = false;
+        for (edit, added) in commands {
+            let added: Option<Value> = match added.map(serde_json::from_str).transpose() {
+                Ok(added) => added,
+                Err(_) => continue,
+            };
+            if matches!(edit, Edit::Op(_)) && op_level(&self.dir)? != USUAL_LEVEL {
+                return Ok(Told::not_sent());
+            }
+            let told = match self.tell(&edit, added.as_ref()).await {
+                // What was sent before stays sent: the files have what there is.
+                Err(_) if has_sent => return Ok(self.not_taken()),
+                told => told?,
+            };
+            if matches!(told, Told::NotTaken { .. }) {
+                return Ok(told);
+            }
+            has_sent |= told != Told::Done(None);
+        }
+        Ok(Told::Done(None))
     }
 
     async fn tell_addition(
@@ -377,17 +505,32 @@ impl Asking<'_> {
             let others = came(&entries, who, &old);
             (!others.is_empty()).then_some(Came::Others(others))
         };
-        Ok(match self.watch(look).await {
+        let came = self.watch(look).await;
+        // What it did not give in time, or could not be taken back.
+        let is_open = match came {
             Some(Came::Asked(entry)) => {
                 let step = Step::Unadd(whom.clone(), entry);
-                Told::Done(Some(Undo(Back::List(step))))
+                return Ok(Told::Done(Some(Undo(Back::List(step)))));
             }
             Some(Came::Others(others)) => {
-                self.take_back(whom.list(), others).await;
-                self.not_taken()
+                let list = whom.list();
+                let backs = others.into_iter();
+                let backs = backs.filter_map(|other| removal(&Whom::Player(list, other)));
+                !self.take_back(backs.collect()).await
             }
-            None => self.not_taken(),
-        })
+            None => true,
+        };
+        if is_open
+            && !self.is_over()
+            && let Whom::Player(list @ (List::Ops | List::Whitelist), who) = whom
+        {
+            self.late = Some(Late {
+                list: *list,
+                who: who.clone(),
+                old,
+            });
+        }
+        Ok(self.not_taken())
     }
 
     async fn tell_removal(&mut self, edit: &Edit, whom: &Whom, before: &[Written]) -> Result<Told> {
@@ -417,17 +560,15 @@ impl Asking<'_> {
         })
     }
 
-    /// Takes a list away again from whom a command gave it to by mistake: their
-    /// number is not the one that was meant, and whoever has it must not keep
-    /// what was meant for another.
-    async fn take_back(&mut self, list: List, others: Vec<Account>) {
-        for other in others {
-            let Some(back) = removal(&Whom::Player(list, other)) else {
-                continue;
-            };
+    /// Takes off a list again what a command gave by mistake: a number is not the
+    /// one that was meant, and whoever has it must not keep what was meant for
+    /// another. `false` if something of it is still there.
+    async fn take_back(&mut self, backs: Vec<Edit>) -> bool {
+        let mut all_gone = true;
+        for back in backs {
             let dir = self.dir.clone();
             let gone = || holds(&dir, &back).unwrap_or(false);
-            // It may have ended by now, which the look below finds out.
+            // It may stop or have ended by now, which the look below finds out.
             if is_sendable(&back) {
                 let _ = self.tell_command(&back);
                 self.watch(|_| gone().then_some(())).await;
@@ -437,13 +578,57 @@ impl Asking<'_> {
                 let _ = self.supervisor.edit_lists(self.id, &back);
             }
             if !gone() {
+                all_gone = false;
+                let list = whom_of(&back).map(|(whom, _)| whom.list());
                 tracing::warn!(
                     server = %self.id,
                     ?list,
-                    "a list keeps what a command gave to another number than was asked for"
+                    "a list keeps what a command gave to another one than was asked for"
                 );
             }
         }
+        all_gone
+    }
+}
+
+/// Goes on looking for what a command that was not taken in time may still give
+/// to another number, as long as its run lasts and no longer than for a while.
+async fn see_to_late(supervisor: Arc<Supervisor>, id: String, run: u64, late: Late) {
+    let end = Instant::now() + supervisor.late_limit();
+    let Ok((dir, _)) = supervisor.folder_and_kind(&id) else {
+        return;
+    };
+    let state = supervisor.state(&id);
+    let whom = Whom::Player(late.list, late.who.clone());
+    loop {
+        // Before the files are read: once the run is over they stay.
+        let over = state.borrow().run != Some(run);
+        if let Ok(entries) = written(&dir, late.list) {
+            if !came(&entries, &late.who, &late.old).is_empty() {
+                let turn = supervisor.turn(&id).await;
+                // Asked for since, under another number.
+                if !turn.contains(&late.key()) {
+                    return;
+                }
+                let Ok(mut asking) = supervisor.asking_in(&id, run, turn) else {
+                    return;
+                };
+                // Read anew: much can have happened while waiting.
+                if let Ok(entries) = written(&dir, late.list) {
+                    let others = came(&entries, &late.who, &late.old).into_iter();
+                    let backs = others.filter_map(|o| removal(&Whom::Player(late.list, o)));
+                    if asking.take_back(backs.collect()).await {
+                        return;
+                    }
+                }
+            } else if entry_of(&entries, &whom).is_some() {
+                return;
+            }
+        }
+        if over || Instant::now() >= end {
+            return;
+        }
+        tokio::time::sleep(POLL).await;
     }
 }
 
@@ -476,18 +661,37 @@ impl Supervisor {
         if online() != Some(run) {
             return Err(not_running());
         }
+        self.asking_in(id, run, turn)
+    }
+
+    fn asking_in<'a>(
+        &'a self,
+        id: &'a str,
+        run: u64,
+        turn: OwnedMutexGuard<Watched>,
+    ) -> Result<Asking<'a>> {
         let (dir, kind) = self.folder_and_kind(id)?;
         Ok(Asking {
             supervisor: self,
             id,
             run,
-            state,
+            state: self.state(id),
             dir,
             kind,
             lines: None,
             said: Vec::new(),
-            _turn: turn,
+            late: None,
+            turn,
         })
+    }
+
+    /// Has what did not come in time watched for, after the answer.
+    fn watch_late(self: &Arc<Self>, asking: &mut Asking<'_>) {
+        if let Some(late) = asking.late.take() {
+            asking.turn.insert(late.key());
+            let (id, run) = (asking.id.to_string(), asking.run);
+            tokio::spawn(see_to_late(self.clone(), id, run, late));
+        }
     }
 
     /// Changes a list of a server that is online, or its switch for the
@@ -498,54 +702,38 @@ impl Supervisor {
     ///
     /// Where the server gave a list to another number than the one of the
     /// change, as one without accounts behind a proxy can, that is taken back
-    /// and the change is not taken.
+    /// and the change is not taken. An operator or an entry of the whitelist
+    /// that does not come in time is watched for on, for that case.
     pub async fn tell_lists(self: &Arc<Self>, id: &str, edit: &Edit) -> Result<Told> {
         check(edit)?;
         let (supervisor, id, edit) = (self.clone(), id.to_string(), edit.clone());
-        to_the_end(async move { supervisor.asking(&id).await?.tell(&edit).await }).await
+        to_the_end(async move {
+            let mut asking = supervisor.asking(&id).await?;
+            let told = asking.tell(&edit, None).await;
+            supervisor.watch_late(&mut asking);
+            told
+        })
+        .await
     }
 
     /// Takes back a change that [`Self::tell_lists`] or [`Self::ban_with_ip`]
-    /// made, by commands. Nothing is sent for what is not there any more as it was
-    /// written, and not at all where [`Undo::can_be_told`] says no.
+    /// made, by commands. Nothing is sent for what the server does not go by any
+    /// more as it was written, and not at all where [`Undo::can_be_told`] says
+    /// no.
     pub async fn tell_undo(self: &Arc<Self>, id: &str, undo: &Undo) -> Result<Told> {
         let (supervisor, id, undo) = (self.clone(), id.to_string(), undo.clone());
-        to_the_end(async move { supervisor.undo_told(&id, &undo).await }).await
+        to_the_end(async move {
+            let mut asking = supervisor.asking(&id).await?;
+            let told = asking.undo(&undo).await;
+            supervisor.watch_late(&mut asking);
+            told
+        })
+        .await
     }
 
-    async fn undo_told(&self, id: &str, undo: &Undo) -> Result<Told> {
-        let mut asking = self.asking(id).await?;
-        let Some(commands) = commands(&undo.0) else {
-            return Ok(Told::not_sent());
-        };
-        for (edit, added) in commands {
-            if let Some(added) = added {
-                let Some((whom, _)) = whom_of(&edit) else {
-                    continue;
-                };
-                let dir = asking.dir.clone();
-                let entries = asking.look_first(|| written(&dir, whom.list())).await?;
-                let added: Option<Value> = serde_json::from_str(added).ok();
-                let is_there = entries
-                    .iter()
-                    .any(|entry| entry.stands && Some(&entry.value) == added.as_ref());
-                if !is_there {
-                    continue;
-                }
-            }
-            if matches!(edit, Edit::Op(_)) && op_level(&asking.dir)? != USUAL_LEVEL {
-                return Ok(Told::not_sent());
-            }
-            let told = asking.tell(&edit).await?;
-            if matches!(told, Told::NotTaken { .. }) {
-                return Ok(told);
-            }
-        }
-        Ok(Told::Done(None))
-    }
-
-    /// Sends away someone who is connected. It is done once they are not among
-    /// those who are there.
+    /// Sends away someone who is connected. It is done once the server says that
+    /// they are not there, in its log or when it is asked. Where it says so
+    /// already, nothing is sent.
     pub async fn kick(
         self: &Arc<Self>,
         id: &str,
@@ -568,35 +756,44 @@ impl Supervisor {
         if !is_player_name(name) || name.len() > LONGEST_KICKED {
             return Ok(Told::not_sent());
         }
-        let overview = self.overview(id);
-        let before = overview.borrow().players.clone();
+        let mut there = self.overview(id).borrow().players.names.clone();
+        if !there.iter().any(|other| other == name)
+            && let Some(answer) = self.answer_of(id).await
+        {
+            if is_missing(&answer, name) {
+                return Ok(Told::Done(None));
+            }
+            there.extend(answer.names);
+        }
         // The command finds a name in any spelling.
-        let alike = before.names.iter();
-        let alike = alike.filter(|there| there.eq_ignore_ascii_case(name));
-        if alike.count() > 1 {
+        let mut others = there.iter().filter(|other| *other != name);
+        if others.any(|other| other.eq_ignore_ascii_case(name)) {
             return Ok(Told::not_sent());
         }
-        if !before.names.iter().any(|there| there == name) {
-            // A server can name only some of those on it.
-            return Ok(match before.online as usize <= before.names.len() {
-                true => Told::Done(None),
-                false => Told::not_sent(),
-            });
-        }
+        // Who the log names it also says to have left.
+        let is_heard = |names: Vec<String>| names.iter().any(|other| other == name);
+        let was_heard = is_heard(self.heard_there(id));
         let kick = because(format!("kick {name}"), reason.as_deref());
         asking.send(&as_typed(asking.kind, kick))?;
-        let gone = |over| {
-            let now = overview.borrow();
-            let players = &now.players;
-            let is_listed = players.names.iter().any(|there| there == name);
-            let fewer =
-                players.online < before.online || players.online as usize <= players.names.len();
-            (over || !is_listed && fewer).then_some(())
-        };
-        Ok(match asking.watch(gone).await {
-            Some(()) => Told::Done(None),
-            None => asking.not_taken(),
-        })
+        let end = Instant::now() + self.command_limit();
+        let mut next_ask = Instant::now();
+        loop {
+            let over = asking.is_over();
+            let mut gone = over || was_heard && !is_heard(self.heard_there(id));
+            if !gone && Instant::now() >= next_ask {
+                next_ask = Instant::now() + ASK_EVERY;
+                let answer = self.answer_of(id).await;
+                gone = answer.is_some_and(|answer| is_missing(&answer, name));
+            }
+            asking.listen();
+            if gone {
+                return Ok(Told::Done(None));
+            }
+            if Instant::now() >= end {
+                return Ok(asking.not_taken());
+            }
+            tokio::time::sleep(POLL).await;
+        }
     }
 
     /// Bans a player and the address they are connected from. It is done once both
@@ -647,38 +844,43 @@ impl Supervisor {
         // The address first: a ban sends them away, and then nothing tells theirs.
         let address = because(format!("ban-ip {}", who.name), reason.as_deref());
         asking.send(&as_typed(asking.kind, address))?;
-        if !is_banned {
-            asking.tell_command(&ban)?;
-        }
+        // From here on both files are looked at to the end, whatever comes of
+        // the second command.
+        let is_sent = !is_banned && asking.tell_command(&ban).is_ok();
         let look = |_| {
             let banned = written(&dir, List::Banned).ok()?;
-            let others = came(&banned, who, &old);
+            let ips = written(&dir, List::BannedIps).ok()?;
+            let new = new_addresses(&ips, &ips_before);
+            // Without the command they are not of its doing.
+            let others = match is_sent {
+                true => came(&banned, who, &old),
+                false => Vec::new(),
+            };
             if !others.is_empty() {
-                return Some(Both::Others(others));
+                let only = <[_; 1]>::try_from(new).ok().map(|[(address, _)]| address);
+                return Some(Both::Others(others, only));
             }
             let entry = entry_of(&banned, &whom)?;
-            let ips = written(&dir, List::BannedIps).ok()?;
-            let new = ips.iter().rev().filter(|ip| ip.stands).find_map(|new| {
-                let ip = new.value.get("ip")?.as_str()?;
-                let address = Whom::Address(ip.to_string());
-                let was_there = ips_before
-                    .iter()
-                    .any(|old| old.stands && address.is(&old.value));
-                (!was_there).then(|| (address, new.text.clone()))
-            })?;
-            let mut backs = vec![Back::List(Step::Unadd(new.0, new.1))];
-            if !is_banned {
+            let (address, text) = match <[_; 1]>::try_from(new) {
+                Ok([only]) => only,
+                Err(new) => return (!new.is_empty()).then_some(Both::Unsure),
+            };
+            let mut backs = vec![Back::List(Step::Unadd(address, text))];
+            if is_sent {
                 backs.push(Back::List(Step::Unadd(whom.clone(), entry)));
             }
             Some(Both::Done(backs))
         };
         Ok(match asking.watch(look).await {
             Some(Both::Done(backs)) => Told::Done(Some(Undo(Back::Each(backs)))),
-            Some(Both::Others(others)) => {
-                asking.take_back(List::Banned, others).await;
+            Some(Both::Others(others, address)) => {
+                let players = others.into_iter();
+                let players = players.map(|other| Whom::Player(List::Banned, other));
+                let backs = players.chain(address).filter_map(|whom| removal(&whom));
+                asking.take_back(backs.collect()).await;
                 asking.not_taken()
             }
-            None => asking.not_taken(),
+            Some(Both::Unsure) | None => asking.not_taken(),
         })
     }
 }
@@ -722,6 +924,13 @@ mod tests {
             (Edit::Pardon(who), "pardon Steve"),
             (Edit::BanIp { ip, reason }, "ban-ip 1.2.3.4 spam it"),
             (Edit::PardonIp("1.2.3.4".to_string()), "pardon-ip 1.2.3.4"),
+            (
+                Edit::BanIp {
+                    ip,
+                    reason: Some("@a a@b".to_string()),
+                },
+                "ban-ip 1.2.3.4 \u{ff20}a a\u{ff20}b",
+            ),
         ];
         for (kinds, prefix) in [
             (&[Vanilla, Fabric, Forge, NeoForge, Quilt][..], ""),
