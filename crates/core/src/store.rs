@@ -1531,8 +1531,8 @@ pub(crate) fn persist(temp: NamedTempFile, path: &Path) -> std::io::Result<()> {
 
 /// `persist` that asks `check` before every try, such as whether it is still
 /// wanted. What is written between that and the replacing is lost: see
-/// `persist_unchanged`. The outer error is that of replacing, the inner one that of `check`,
-/// after which nothing is replaced.
+/// `persist_unchanged`. The outer error is that of replacing, the inner one that
+/// of `check`, after which nothing is replaced.
 pub(crate) fn persist_if(
     mut temp: NamedTempFile,
     path: &Path,

@@ -924,38 +924,11 @@ impl Record {
         if let Some(name) = self.unsound() {
             return Err(Error::BadName(name.to_string()));
         }
-        let bad = |name: &str| Err(Error::BadName(name.to_string()));
-        // Those of the server folder, and those of what is put beside it.
-        let (mut places, mut coming) = (Apart::default(), Apart::default());
         for unit in &self.units {
-            // What is in another goes aside with it, and is not found again.
-            if !places.add(&unit.at) {
-                return bad(&unit.at);
-            }
-            if let Some(from) = &unit.from_root {
-                // One thing comes to the place, and goes back from there.
-                if unit.comes.is_some() {
-                    return bad(&unit.at);
-                }
-                if !places.add(from) {
-                    return bad(from);
-                }
-                if !spot(root, from)?.is_there {
-                    return Err(Error::ChangedOnDisk(path_of(root, from)));
-                }
-            }
-            // One thing cannot come to two places, nor with another in it.
-            if let Some(comes) = &unit.comes
-                && !coming.add(comes)
+            if let Some(from) = &unit.from_root
+                && !spot(root, from)?.is_there
             {
-                return bad(comes);
-            }
-            // It lands under its own name: under another it would be beside
-            // the place, where nothing looks for it.
-            if let Some(source) = unit.source()
-                && last(source).to_lowercase() != last(&unit.at).to_lowercase()
-            {
-                return bad(source);
+                return Err(Error::ChangedOnDisk(path_of(root, from)));
             }
             // The folders on the way to it are held while it is moved.
             if let Some((folder, _)) = unit.at.rsplit_once('/')
@@ -971,10 +944,6 @@ impl Record {
             }
         }
         for file in &self.files {
-            // Written anew it is another file than the one that came.
-            if !places.add(&file.name) {
-                return bad(&file.name);
-            }
             // What is taken back to is what was there.
             let path = root.join(&file.name);
             if read_whole(&path, MAX_SETTINGS)? != file.before {
@@ -1005,8 +974,8 @@ impl Record {
     }
 
     /// What in it cannot be: a place that is not in the server folder or is the
-    /// app's own there, a file that is never written anew, or that it is not of
-    /// this version of the app.
+    /// app's own there, a file that is never written anew, units and files that
+    /// contradict each other, or that it is not of this version of the app.
     fn unsound(&self) -> Option<&str> {
         let is_place = |path: &str| path.split('/').all(is_stored_name);
         let is_ours = |path: &String| is_place(path) && !is_own(path);
@@ -1028,7 +997,45 @@ impl Record {
             return Some(made);
         }
         let mut names = self.files.iter().map(|file| file.name.as_str());
-        names.find(|name| ![SERVER_FILE, PROPERTIES_FILE].contains(name))
+        let never = names.find(|name| ![SERVER_FILE, PROPERTIES_FILE].contains(name));
+        never.or_else(|| self.contradicts())
+    }
+
+    /// Where its units and files contradict each other, whatever is on the disk.
+    fn contradicts(&self) -> Option<&str> {
+        // Those of the server folder, and those of what is put beside it.
+        let (mut places, mut coming) = (Apart::default(), Apart::default());
+        for unit in &self.units {
+            // What is in another goes aside with it, and is not found again.
+            if !places.add(&unit.at) {
+                return Some(&unit.at);
+            }
+            if let Some(from) = &unit.from_root {
+                // One thing comes to the place, and goes back from there.
+                if unit.comes.is_some() {
+                    return Some(&unit.at);
+                }
+                if !places.add(from) {
+                    return Some(from);
+                }
+            }
+            // One thing cannot come to two places, nor with another in it.
+            if let Some(comes) = &unit.comes
+                && !coming.add(comes)
+            {
+                return Some(comes);
+            }
+            // It lands under its own name: under another it would be beside
+            // the place, where nothing looks for it.
+            if let Some(source) = unit.source()
+                && last(source).to_lowercase() != last(&unit.at).to_lowercase()
+            {
+                return Some(source);
+            }
+        }
+        // Written anew it is another file than the one that came.
+        let mut names = self.files.iter().map(|file| file.name.as_str());
+        names.find(|name| !places.add(name))
     }
 
     /// The record that these bytes are, as far as it is taken: by this a record
@@ -3226,6 +3233,57 @@ mod tests {
         let refused = write_record(&file, &record("world", MAX_RECORD as usize / 4));
         assert!(matches!(refused, Err(Error::Io { .. })));
         assert_eq!(first(&file).as_deref(), Some("world"));
+    }
+
+    #[test]
+    fn by_a_record_that_could_not_have_been_made_nothing_is_moved_or_removed() {
+        type Damage = fn(&mut Record);
+        let damages: [Damage; 6] = [
+            // Two units of one place, and one in another.
+            |record| record.units[1].at = "A.txt".to_string(),
+            |record| record.units[1].at = "a.txt/b.txt".to_string(),
+            // One thing for two places.
+            |record| record.units[1].comes = Some("a.txt".to_string()),
+            // What comes would land beside its place.
+            |record| record.units[0].comes = Some("b.txt".to_string()),
+            // Two things for one place.
+            |record| record.units[0].from_root = Some("libs/a.txt".to_string()),
+            // A file that is written anew is a unit too.
+            |record| {
+                record.units[1].at = PROPERTIES_FILE.to_string();
+                record.units[1].comes = None;
+                record.files.push(Rewritten {
+                    name: PROPERTIES_FILE.to_string(),
+                    before: None,
+                    after: Vec::new(),
+                });
+            },
+        ];
+        for (nth, damage) in damages.into_iter().enumerate() {
+            let place = Place::new();
+            let before = place.holds();
+            broken_off(&place);
+            let file = place.state.join(RECORDS).join("a.json");
+            let sound = std::fs::read(&file).unwrap();
+            let mut record = Record::of(&sound).unwrap();
+            damage(&mut record);
+            let damaged = serde_json::to_vec(&record).unwrap();
+            std::fs::write(&file, &damaged).unwrap();
+            let there = all_in(&place.root);
+
+            let told = place.swap().recover(|| Ok(()), &|_| {});
+            let is_refused = matches!(&told, Err(Error::RestoreUnfinished(id)) if id == "a");
+            assert!(is_refused, "{nth}: {told:?}");
+            assert_eq!(all_in(&place.root), there, "{nth}");
+            assert_eq!(std::fs::read(&file).unwrap(), damaged, "{nth}");
+            assert!(place.is_unfinished(), "{nth}");
+
+            // As it was written it is still taken back.
+            std::fs::write(&file, &sound).unwrap();
+            let told = place.swap().recover(|| Ok(()), &|_| {}).unwrap();
+            assert_eq!(told, Recovered::TakenBack(Purpose::Core));
+            assert_eq!(place.holds(), before);
+        }
     }
 
     #[test]
