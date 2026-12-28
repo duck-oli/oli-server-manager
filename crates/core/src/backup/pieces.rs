@@ -103,10 +103,24 @@ pub(super) struct Found {
 /// Looks through the folder `dir` of the pieces. What is not the app's is not told,
 /// and no folder is looked into but those the app makes there.
 pub(super) fn look(dir: &Path) -> Result<Found> {
+    look_as(dir, false)
+}
+
+/// As [`look`], with the pieces in whatever letters too: Windows finds one by
+/// its name so, and so it is read. For moving them; nothing is deleted by this.
+pub(super) fn look_to_move(dir: &Path) -> Result<Found> {
+    look_as(dir, true)
+}
+
+fn look_as(dir: &Path, any_letters: bool) -> Result<Found> {
+    let lower = |name: &str| match any_letters {
+        true => name.to_ascii_lowercase(),
+        false => name.to_string(),
+    };
     let mut found = Found::default();
     for entry in listed(dir)? {
         let name = entry.file_name();
-        let shard = name.to_string_lossy();
+        let shard = lower(&name.to_string_lossy());
         let is_shard = shard.len() == 2
             && shard
                 .bytes()
@@ -118,9 +132,9 @@ pub(super) fn look(dir: &Path) -> Result<Found> {
         }
         for (path, bytes) in entries(&entry.path())? {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            match PieceId::parse(&name) {
+            match PieceId::parse(&lower(&name)) {
                 // Elsewhere it would never be looked for.
-                Some(id) if name.starts_with(shard.as_ref()) => {
+                Some(id) if id.to_string().starts_with(&shard) => {
                     found.pieces.push(PieceFile { id, path, bytes });
                 }
                 None if is_unfinished(&name) => found.unfinished.push((path, bytes)),

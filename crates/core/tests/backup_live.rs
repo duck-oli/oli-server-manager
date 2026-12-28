@@ -1626,3 +1626,55 @@ async fn only_a_listed_whole_backup_has_a_place_to_be_shown() {
         assert!(matches!(shown, Err(Error::UnknownBackup(_))), "{unlisted}");
     }
 }
+
+/// What an archive or a tool that syncs made of the names: Windows finds a file
+/// in whatever letters, and so the backups are read.
+#[tokio::test]
+async fn a_move_takes_along_what_is_named_in_other_letters() {
+    let world = World::new();
+    let dir = world.add_off("a");
+    let first = world.make("a", EVERY).await;
+    fs::write(dir.join("world/region"), noise(7, 700_000)).unwrap();
+    let second = world.make("a", EVERY).await;
+    world.backups.keep("a", &first.id, true).await.unwrap();
+    let old = world.plan("a").dir.unwrap();
+    let lists = old.join("auto/lists");
+    let upper = |path: PathBuf| {
+        let name = path.file_name().unwrap().to_str().unwrap().to_uppercase();
+        fs::rename(&path, path.with_file_name(name)).unwrap();
+    };
+    upper(lists.join(format!("{}.json", first.id)));
+    upper(lists.join(format!("{}.keep", first.id)));
+    for shard in fs::read_dir(old.join("auto/pieces")).unwrap() {
+        let shard = shard.unwrap().path();
+        for piece in fs::read_dir(&shard).unwrap() {
+            upper(piece.unwrap().path());
+        }
+        upper(shard);
+    }
+    let before = world.backups.overview("a").await.unwrap().auto;
+    assert_eq!(before.backups.len(), 2);
+    assert_eq!(before.unreadable, 0);
+
+    let new = world.dir.path().join("other");
+    let plan = BackupPlan {
+        dir: Some(new.clone()),
+        ..world.plan("a")
+    };
+    world.backups.set_plan("a", plan, true).await.unwrap();
+
+    let now = world.backups.overview("a").await.unwrap().auto;
+    assert_eq!(now.backups, before.backups);
+    assert_eq!(now.unreadable, 0);
+    assert!(now.backups.iter().any(|one| one.id == first.id && one.kept));
+    // Each can be read to its end there.
+    let home = Home::open(&new, "a").unwrap();
+    for id in [&first.id, &second.id] {
+        let mut contents = home.auto_contents(id).unwrap();
+        for entry in 0..contents.entries().len() {
+            contents.copy(entry, &mut std::io::sink()).unwrap();
+        }
+    }
+    // And nothing of them is left behind.
+    assert!(!old.join("auto").exists());
+}

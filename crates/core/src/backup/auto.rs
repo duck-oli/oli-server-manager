@@ -304,7 +304,47 @@ impl Named {
     }
 }
 
+/// A list, or the mark of one that is kept, to take along to another folder.
+pub(super) struct ToMove {
+    pub(super) source: PathBuf,
+    /// The name it has there, as the app writes it.
+    pub(super) name: String,
+    pub(super) bytes: u64,
+    pub(super) is_mark: bool,
+}
+
 impl Home {
+    /// The lists and the marks to take along to another folder: all that reading
+    /// finds here, in whatever letters its ending is. Fails rather than leave a
+    /// backup behind: if a list cannot be read, or two files would be one there.
+    pub(super) fn lists_to_move(&self) -> Result<Vec<ToMove>> {
+        let readable = self.scan(|_, _| {})?.readable;
+        let mut found = Vec::new();
+        let mut names = HashSet::new();
+        for (source, bytes) in pieces::entries(&self.lists_dir())? {
+            let file_name = source.file_name().unwrap_or_default();
+            let damaged = || Error::BackupDamaged(file_name.to_string_lossy().into_owned());
+            let (name, is_mark) = match Named::of(file_name) {
+                Named::List(id) if readable.iter().any(|head| head.id == id) => {
+                    (format!("{id}.json"), false)
+                }
+                Named::List(_) => return Err(damaged()),
+                Named::Mark(id) => (format!("{id}.keep"), true),
+                Named::Unfinished | Named::Unknown => continue,
+            };
+            if !names.insert(name.to_lowercase()) {
+                return Err(damaged());
+            }
+            found.push(ToMove {
+                source,
+                name,
+                bytes,
+                is_mark,
+            });
+        }
+        Ok(found)
+    }
+
     /// Makes an automatic backup of `worlds`, as `world::find` gives them.
     ///
     /// The caller has stopped the server from saving, or keeps it from starting.
