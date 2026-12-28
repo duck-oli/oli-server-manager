@@ -1368,6 +1368,14 @@ fn way(base: &Path, at: &str) -> Result<Vec<File>> {
     held.collect()
 }
 
+/// Whether a move to `to` that was told to have failed may have been done all the
+/// same, as on a drive of the network whose answer was lost: something lies
+/// there, or that cannot be told. Only what did nothing for sure is left out of
+/// what is taken back.
+fn may_be_at(to: &Path) -> bool {
+    is_there(to).unwrap_or(true)
+}
+
 /// Renames within the server folder, never over something.
 fn moved(from: &Path, to: &Path, limit: Duration) -> Result<()> {
     patiently(limit, || move_new(from, to)).map_err(|error| match error {
@@ -1381,7 +1389,7 @@ fn moved(from: &Path, to: &Path, limit: Duration) -> Result<()> {
 /// Moves what is there aside and what was unpacked into its place, name by name,
 /// and writes the files that are written anew. Nothing goes that is not as `held`
 /// has it. What it leaves when it fails is for `take_back`: `begun` tells of how
-/// many of the units something was moved.
+/// many of the units something was moved, or may have been.
 fn exchange(
     this: &Backups,
     root: &Path,
@@ -1406,8 +1414,11 @@ fn exchange(
             unchanged(root, root, &unit.at, held)?;
             (this.options.on_step)(Step::Moving);
             reached(Moment::Moving);
-            moved(&place, &aside, limit)?;
-            *begun = index + 1;
+            let went = moved(&place, &aside, limit);
+            if went.is_ok() || may_be_at(&aside) {
+                *begun = index + 1;
+            }
+            went?;
             reached(Moment::Moved);
             // And now that nothing finds it any more: what was written while it
             // went is not deleted with it.
@@ -1416,12 +1427,12 @@ fn exchange(
         if let Some(comes) = &unit.comes {
             let _way = (way(root, &unit.at)?, way(&new, comes)?);
             reached(Moment::Moving);
-            moved(
-                &path_of(&new, comes),
-                &place.with_file_name(last(comes)),
-                limit,
-            )?;
-            *begun = index + 1;
+            let to = place.with_file_name(last(comes));
+            let came = moved(&path_of(&new, comes), &to, limit);
+            if came.is_ok() || may_be_at(&to) {
+                *begun = index + 1;
+            }
+            came?;
             reached(Moment::Moved);
         }
     }
