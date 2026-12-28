@@ -24,6 +24,7 @@ use crate::http::{Artifact, Fetch, Http};
 use crate::model::{JavaChoice, JavaVendor};
 use crate::paths::{Paths, is_file_name};
 use crate::provider::https;
+use crate::backup::place::holds_backups;
 use crate::store::{holds_server, log_kept};
 use crate::{Error, Result};
 
@@ -664,11 +665,16 @@ fn remove(path: &Path) -> Result<()> {
     }
 }
 
-/// Fails if a server is in the folder at `dir`, which is to be removed.
+/// Fails if a server is in the folder at `dir`, which is to be removed, or the
+/// backups of one: as for every folder of the app that goes with all in it.
 fn refuse_server(state: &Path, dir: &Path) -> Result<()> {
     if holds_server(state, dir)? {
         log_kept();
         return Err(Error::HoldsServer(dir.to_path_buf()));
+    }
+    if holds_backups(dir)? {
+        tracing::warn!("a folder of a Java stays: the backups of a server are in it");
+        return Err(Error::HoldsBackups(dir.to_path_buf()));
     }
     Ok(())
 }
