@@ -9,7 +9,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
         mpsc,
     },
     time::Duration,
@@ -73,8 +73,8 @@ pub struct TestDoor {
     pub files: Mutex<HashMap<[u8; 64], PathBuf>>,
     pub reach: Mutex<HashMap<String, Reachable>>,
     pub kept: Mutex<HashMap<[u8; 32], Ipv4Addr>>,
-    /// A port is named once, and is gone when it is asked again.
-    pub once: AtomicBool,
+    /// How often a port is still named before the server is gone.
+    pub asks: AtomicUsize,
     /// Each look for a file waits for a word from here, if there is one.
     pub hold: Mutex<Option<Arc<Mutex<mpsc::Receiver<()>>>>>,
     /// How many look for a file, and how many did at most.
@@ -91,7 +91,7 @@ impl TestDoor {
             files: Mutex::default(),
             reach: Mutex::default(),
             kept: Mutex::default(),
-            once: AtomicBool::new(false),
+            asks: AtomicUsize::new(usize::MAX),
             hold: Mutex::default(),
             looking: AtomicUsize::new(0),
             most: AtomicUsize::new(0),
@@ -142,7 +142,7 @@ impl Door for TestDoor {
     fn ports(&self, id: &str) -> Option<Reachable> {
         let mut reach = self.reach.lock().unwrap();
         let reachable = reach.get(id).cloned();
-        if self.once.load(Ordering::SeqCst) {
+        if self.asks.fetch_sub(1, Ordering::SeqCst) == 1 {
             reach.remove(id);
         }
         reachable
@@ -250,6 +250,13 @@ impl Stranger {
         };
         format!("{reason:?}")
     }
+}
+
+/// All is right but the secret.
+pub fn wrong(door: &TestDoor) -> Vec<u8> {
+    let mut bytes = first(door);
+    bytes[31] ^= 1;
+    bytes
 }
 
 /// The secret, and the first thing that is asked.

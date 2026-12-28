@@ -61,6 +61,15 @@ fn pause(ended: Linked, refusals: u32) -> Duration {
     }
 }
 
+/// When the next attempt is, after a link that began then has just ended.
+fn after_a_link(began: Instant, ended: Linked) -> Instant {
+    match ended {
+        // It was told just now, however long the link had held.
+        Linked::Outdated { .. } => Instant::now() + pause(ended, 0),
+        _ => began + pause(ended, 0),
+    }
+}
+
 /// How it stands with the manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Linked {
@@ -258,7 +267,7 @@ impl Dialer {
                     refusals = 0;
                     let ended = self.stay(line, told).await;
                     // A line that is lost is looked for at once, if it has held.
-                    (ended, began + pause(ended, 0))
+                    (ended, after_a_link(began, ended))
                 }
                 Err(ended) => {
                     refusals = match ended {
@@ -423,6 +432,49 @@ mod tests {
         let who = Who::Manager;
         assert_eq!(pause(Linked::Outdated { who }, 0), ms(30_000));
         assert_eq!(VERSION, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_link_that_held_is_looked_for_at_once_unless_it_is_outdated() {
+        let began = Instant::now();
+        tokio::time::advance(Duration::from_secs(100)).await;
+        assert!(after_a_link(began, Linked::Away) <= Instant::now());
+        let who = Who::Launcher;
+        let next = after_a_link(began, Linked::Outdated { who });
+        assert_eq!(next - Instant::now(), Duration::from_secs(30));
+        // One that was lost as soon as it was there is not.
+        let next = after_a_link(Instant::now(), Linked::Away);
+        assert_eq!(next - Instant::now(), Duration::from_millis(2500));
+    }
+
+    /// It lets nobody open a second stream.
+    #[tokio::test]
+    async fn a_flow_that_does_not_open_is_given_up() {
+        let here = Net::Here { host: 0 };
+        let host = here.endpoint(&common::host_key(), Side::Host).await;
+        let host = host.ok().unwrap();
+        let port = host.bound_sockets()[0].port();
+        let free = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let voice = free.local_addr().unwrap().port();
+        drop(free);
+        let door = TestDoor::new();
+        let net = Net::Here { host: port };
+        let friend = Friend::dial(Key::new([2; 32]), common::invite(&door), net);
+        let connection = host.accept().await.unwrap().await.unwrap();
+        let (mut send, _recv) = connection.accept_bi().await.unwrap();
+        let card = common::card("one", vec![tcp(1), udp(voice)]);
+        let told = common::told(vec![card]).frame().unwrap();
+        send.write_all(&told).await.unwrap();
+        common::until(&friend, Linked::Direct).await;
+        let _carried = friend.carry("one").await.unwrap();
+        let program = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        program.send_to(b"x", ("127.0.0.1", voice)).await.unwrap();
+        let line = friend.line().ok().unwrap();
+        common::wait("no flow", || line.datagrams.count() == 1).await;
+        let began = Instant::now();
+        common::wait("it is still held", || line.datagrams.count() == 0).await;
+        let after = began.elapsed().as_secs();
+        assert!((9..12).contains(&after), "{after}");
     }
 
     /// It is there, as its signs of life say, and answers nothing.

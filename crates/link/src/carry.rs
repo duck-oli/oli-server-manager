@@ -45,8 +45,8 @@ const MAX_CONNECTIONS: usize = 32;
 const QUIET: Duration = Duration::from_secs(60);
 /// How long a flow that was refused is not asked for again.
 const REFUSED: Duration = Duration::from_secs(1);
-/// How long the manager may take to answer.
-const PATIENCE: Duration = Duration::from_secs(5);
+/// How long a flow may take to open, up to the manager's answer.
+const OPENING: Duration = Duration::from_secs(10);
 
 /// A port that another program of this PC has.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -371,15 +371,18 @@ async fn go(
         port,
     };
     let mut flow = line.datagrams.open_next();
-    let mut stream = line.ask(&ask).await?;
-    let number = flow.number.to_be_bytes();
-    let sent = stream.send.write_all(&number).await;
-    sent.map_err(|_| NetError::Away)?;
-    let mut open = [0; 1];
-    let answer = timeout(PATIENCE, stream.recv.read_exact(&mut open)).await;
-    answer
-        .map_err(|_| NetError::Away)?
-        .map_err(|_| NetError::NotThere)?;
+    let open = async {
+        let mut stream = line.ask(&ask).await?;
+        let number = flow.number.to_be_bytes();
+        let sent = stream.send.write_all(&number).await;
+        sent.map_err(|_| NetError::Away)?;
+        let answer = stream.recv.read_exact(&mut [0; 1]).await;
+        answer.map_err(|_| NetError::NotThere)?;
+        Ok::<_, NetError>(stream)
+    };
+    // The flow is free again if it does not open.
+    let mut stream = timeout(OPENING, open).await.map_err(|_| NetError::Away)??;
+    let mut more = [0; 1];
     let mut last = Instant::now();
     loop {
         tokio::select! {
@@ -391,7 +394,7 @@ async fn go(
                 socket.send_to(&datagram, program).await.ok();
             }
             () = sleep_until(last + way.quiet) => return Ok(()),
-            _ = stream.recv.read(&mut open) => return Err(NetError::NotThere),
+            _ = stream.recv.read(&mut more) => return Err(NetError::NotThere),
         }
     }
 }
