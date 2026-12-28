@@ -402,9 +402,19 @@ pub(crate) fn locate_directory(path: &Path) -> std::io::Result<(Identity, PathBu
 /// NTFS keeps the file number stable when the directory moves. Filesystems
 /// such as FAT can report a different number after a rename.
 pub(crate) fn keeps_id_on_rename(path: &Path) -> bool {
-    let Ok(file) = open_attributes(path) else {
-        return false;
-    };
+    open_attributes(path).is_ok_and(|file| keeps_id(&file).unwrap_or(false))
+}
+
+/// What is at `path` as it is now, and whether its number stays the same when
+/// it is moved, both asked of one handle. A volume that does not answer is an
+/// error, and not one that gives another number: whoever compares two answers
+/// has to get them the same way.
+pub(crate) fn stamp_for_rename(path: &Path) -> Result<(Stamp, bool)> {
+    let asked = open_attributes(path).and_then(|file| Ok((stamp_of(&file)?, keeps_id(&file)?)));
+    asked.map_err(|error| failed(path, error))
+}
+
+fn keeps_id(file: &File) -> std::io::Result<bool> {
     let mut name = [0u16; 32];
     // SAFETY: the handle and the writable name buffer outlive the call.
     let found = unsafe {
@@ -419,7 +429,10 @@ pub(crate) fn keeps_id_on_rename(path: &Path) -> bool {
             name.len() as u32,
         )
     };
-    found != 0 && name[..5] == [b'N' as u16, b'T' as u16, b'F' as u16, b'S' as u16, 0]
+    if found == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(name[..5] == [b'N' as u16, b'T' as u16, b'F' as u16, b'S' as u16, 0])
 }
 
 pub(crate) fn id_of(file: &File) -> std::io::Result<Identity> {
@@ -679,4 +692,19 @@ pub(crate) fn remove(file: File, path: &Path) -> Result<()> {
         handle::clear_readonly(&file, attributes).map_err(io)?;
     }
     handle::delete(&file).map_err(io)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_volume_that_does_not_answer_is_not_taken_for_one_that_gives_other_numbers() {
+        // No volume is behind it.
+        let nothing = File::open("NUL").unwrap();
+        assert!(keeps_id(&nothing).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        assert!(stamp_for_rename(dir.path()).is_ok());
+        assert!(stamp_for_rename(&dir.path().join("none")).is_err());
+    }
 }

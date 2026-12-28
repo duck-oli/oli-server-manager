@@ -29,8 +29,8 @@ use crate::backup::moment::{Moment, reached};
 use crate::backup::world::path_of;
 use crate::files::RESTORE_DIR;
 use crate::files::handles::{
-    Identity, Stamp, erase, failed, hold, is_link, keeps_id_on_rename, locate, long_name, move_new,
-    open_plain, stamp, stamp_of,
+    Identity, Stamp, erase, failed, hold, is_link, locate, long_name, move_new, open_plain,
+    stamp_for_rename, stamp_of,
 };
 use crate::http::long_path;
 use crate::paths::{is_file_name, is_stored_name};
@@ -886,11 +886,14 @@ pub(crate) fn spot(folder: &Path, at: &str) -> Result<Spot> {
 /// gets the time of that one with it. Elsewhere what is moved gets another
 /// number, so there a file is known by its size and when it was last written,
 /// and a folder by when it was made.
+///
+/// If the volume does not say which of the two it is, that is an error: taken
+/// for the other kind, the same thing would be another one the next time.
 fn thing_at(path: &Path) -> Result<Identity> {
-    let Stamp { id, file } = stamp(path)?;
+    let (Stamp { id, file }, keeps_id) = stamp_for_rename(path)?;
     let (volume, number, made) = id;
     Ok(match file {
-        _ if keeps_id_on_rename(path) => (volume, number, 0),
+        _ if keeps_id => (volume, number, 0),
         Some((size, written)) => (volume, size, written),
         None => (volume, 0, made),
     })
