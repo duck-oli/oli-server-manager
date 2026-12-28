@@ -53,6 +53,11 @@ pub struct Paths {
     pub(crate) chosen: Chosen,
     /// Folders of the user and of Windows that are never a server's.
     pub protected: Protected,
+    /// A folder that stands for a drive of a PC of its own where rights are
+    /// asked about: a temporary folder is never right on one. In the tests only,
+    /// so that no setting and no command line reaches it.
+    #[cfg(test)]
+    pub(crate) stand_in: Option<PathBuf>,
 }
 
 /// Trashing a server takes its whole folder along, so these cannot be one.
@@ -141,6 +146,8 @@ impl Paths {
                 trees: Vec::new(),
                 locked: Vec::new(),
             },
+            #[cfg(test)]
+            stand_in: None,
         }
     }
 }

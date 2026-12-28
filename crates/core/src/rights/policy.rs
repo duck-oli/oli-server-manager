@@ -130,6 +130,13 @@ pub(super) fn place(path: &str, pc: &Pc) -> Result<(), Never> {
     }
 }
 
+/// Whether `path`, written as for [`place`], is in one of the two folders of the
+/// programs.
+pub(super) fn is_among_programs(path: &str, pc: &Pc) -> bool {
+    let mut programs = pc.parents.iter().filter(|parent| pc.own.contains(parent));
+    programs.any(|parent| below(path, parent).is_some_and(|names| !names.is_empty()))
+}
+
 /// Whether a folder with this in it is given: only one with nothing in it, for
 /// whatever it is.
 pub(super) fn may_give(inside: Inside, what: Use) -> Result<(), Never> {

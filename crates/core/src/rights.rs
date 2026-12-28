@@ -13,6 +13,8 @@
 //! Windows says about this PC, to whom from who is logged on, and the folder
 //! itself has to be the one the app saw: see `policy` and `grant`. It reads no
 //! settings and writes no log.
+//!
+//! The work that needs a folder asks with [`check`] before it begins.
 
 mod grant;
 mod list;
@@ -31,7 +33,7 @@ use crate::elevated::{self, Ended};
 use crate::files::handles::{identity, is_link};
 use crate::install::private;
 use crate::paths::Paths;
-use crate::places::can_write;
+use crate::places::{can_write, try_write};
 use crate::{Error, Result};
 
 /// What the app is started with to give a folder: this, what the folder is for,
@@ -208,19 +210,20 @@ impl Spot {
         if self.is_there() {
             can_write(&self.full)
         } else {
-            can_make_folder(&self.above)
+            try_folder(&self.above).is_ok()
         }
     }
 }
 
 /// Makes a folder and removes it. The top of a drive takes folders from a user,
 /// but no files.
-fn can_make_folder(folder: &Path) -> bool {
+pub(crate) fn try_folder(folder: &Path) -> std::io::Result<()> {
     static TRIED: AtomicU64 = AtomicU64::new(0);
     let number = TRIED.fetch_add(1, Ordering::Relaxed);
     let name = format!(".mcsm-write-test-{}-{number}", std::process::id());
     let probe = folder.join(name);
-    std::fs::create_dir(&probe).is_ok() && std::fs::remove_dir(&probe).is_ok()
+    std::fs::create_dir(&probe)?;
+    std::fs::remove_dir(&probe)
 }
 
 /// What it takes to use `folder`, which need not be there. Only reads, and tries
@@ -231,10 +234,95 @@ fn can_make_folder(folder: &Path) -> bool {
 /// folder without rights, so that is `Nothing` too; who makes it there takes
 /// [`make_private`].
 ///
-/// `paths` is not looked at: no folder counts as the app's own for this, since the
-/// run with rights could not tell that by itself.
-pub fn need(_paths: &Paths, folder: &Path, what: Use) -> Need {
-    need_on(folder, what, grant::this_pc)
+/// No folder counts as the app's own for this, since the run with rights could
+/// not tell that by itself: `paths` says which PC is looked at, which only a
+/// test has another of.
+pub fn need(paths: &Paths, folder: &Path, what: Use) -> Need {
+    need_on(folder, what, |at| pc_of(paths, at))
+}
+
+/// Asks before work begins with `folder`, which need not be there, so that
+/// nothing is begun where it takes rights: `Error::NeedsRights` if an
+/// administrator has to give it, `Error::NoRights` if it is never given. Tries
+/// to write there: not for the thread that draws.
+///
+/// Only what Windows denies is a matter of rights. A folder that cannot be
+/// written to for another reason, such as a full drive or a share, passes, and
+/// the work tells what is wrong as it always did.
+pub fn check(paths: &Paths, folder: &Path, what: Use) -> Result<()> {
+    if !is_denied(folder, what) {
+        return Ok(());
+    }
+    match need(paths, folder, what) {
+        Need::Rights => Err(Error::NeedsRights {
+            folder: folder.to_path_buf(),
+            what,
+        }),
+        // A share the user may not write to is not one that could be given.
+        Need::Nothing | Need::Never(Never::NotThisPc) => Ok(()),
+        Need::Never(why) => Err(Error::NoRights(why)),
+    }
+}
+
+/// Whether Windows denies what the work makes first: folders in the one for new
+/// servers, Java and the cache, files where backups are kept or a server is
+/// brought in; and where the folder is not there, the folder itself.
+fn is_denied(folder: &Path, what: Use) -> bool {
+    let Ok(full) = std::path::absolute(folder) else {
+        return false;
+    };
+    let there = |path: &&Path| std::fs::symlink_metadata(path).is_ok();
+    let Some(above) = full.ancestors().find(there) else {
+        return false;
+    };
+    let tried = match what {
+        Use::Backups | Use::Import | Use::Program if above == full => try_write(above),
+        _ => try_folder(above),
+    };
+    tried.is_err_and(|error| error.kind() == ErrorKind::PermissionDenied)
+}
+
+/// What Windows says about the PC that `path` is on. A test can have a PC of its
+/// own, in a temporary folder.
+#[cfg_attr(not(test), allow(unused_variables))]
+fn pc_of(paths: &Paths, path: &Path) -> Option<Pc> {
+    #[cfg(test)]
+    if let Some(drive) = &paths.stand_in {
+        return Some(testing::pc(drive));
+    }
+    grant::this_pc(path)
+}
+
+/// Whether `folder` is a drive itself.
+#[cfg_attr(not(test), allow(unused_variables))]
+pub(crate) fn is_drive(paths: &Paths, folder: &Path) -> bool {
+    #[cfg(test)]
+    if let Some(drive) = &paths.stand_in {
+        return folder == drive;
+    }
+    folder.parent().is_none()
+}
+
+/// Whether `folder` is in one of the two folders of the programs, where a folder
+/// can be given although Windows uses these.
+pub(crate) fn is_among_programs(paths: &Paths, folder: &Path) -> bool {
+    Spot::of(folder).is_some_and(|spot| {
+        let there = pc_of(paths, &spot.target).zip(spot.target.to_str());
+        there.is_some_and(|(pc, target)| policy::is_among_programs(target, &pc))
+    })
+}
+
+/// Makes the folder `folder`, where none is. Right below a drive it is made as
+/// [`make_private`] makes one: every account of the PC could change it otherwise.
+pub(crate) fn make_folder(paths: &Paths, folder: &Path) -> std::io::Result<()> {
+    let right_on_a_drive = folder.parent().is_some_and(|above| is_drive(paths, above));
+    // Not on a share, which says for itself who gets in.
+    if right_on_a_drive && on_local_drive(folder) {
+        private::make_new(folder)?;
+        private::check_ours(folder).map_err(std::io::Error::other)
+    } else {
+        std::fs::create_dir(folder)
+    }
 }
 
 /// `pc` says what Windows has where: the tests have a PC of their own.
@@ -302,7 +390,7 @@ fn writable_elsewhere(folder: &Path) -> bool {
     };
     match full.ancestors().find(|path| path.is_dir()) {
         Some(above) if above == full => can_write(above),
-        Some(above) => can_make_folder(above),
+        Some(above) => try_folder(above).is_ok(),
         None => false,
     }
 }
@@ -449,8 +537,102 @@ fn came_to(ended: Ended) -> Result<()> {
     }
 }
 
+/// A PC that is none: a folder that stands for a drive, in a temporary folder,
+/// with what Windows has on one.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::path::{Path, PathBuf};
+
+    use super::policy::Pc;
+    use super::{grant, resolved};
+    use crate::paths::Paths;
+
+    /// Makes the drive in `temp` and gives it back.
+    pub(crate) fn drive(temp: &Path) -> PathBuf {
+        let drive = resolved(temp).unwrap().join("drive");
+        for folder in [
+            r"Windows\System32",
+            r"Program Files\Other",
+            r"Program Files\empty",
+            "Program Files (x86)",
+            "ProgramData",
+            r"Users\me",
+            "empty",
+            r"brought\world",
+        ] {
+            std::fs::create_dir_all(drive.join(folder)).unwrap();
+        }
+        std::fs::write(drive.join(r"Program Files\Other\theirs.dll"), "theirs").unwrap();
+        std::fs::write(drive.join(r"brought\server.properties"), "motd=a").unwrap();
+        drive
+    }
+
+    /// Makes the drive in `temp` and has what asks for rights take it for one.
+    pub(crate) fn stand_in(temp: &Path, paths: &mut Paths) -> PathBuf {
+        let drive = drive(temp);
+        paths.stand_in = Some(drive.clone());
+        drive
+    }
+
+    /// What Windows would say of the PC with that drive.
+    pub(super) fn pc(drive: &Path) -> Pc {
+        let text = |name: &str| drive.join(name).to_str().unwrap().to_string();
+        Pc {
+            windows: text("Windows"),
+            own: [
+                "Program Files",
+                "Program Files (x86)",
+                "ProgramData",
+                "Users",
+            ]
+            .map(text)
+            .to_vec(),
+            parents: vec![text(""), text("Program Files"), text("Program Files (x86)")],
+            profiles: Some(Vec::new()),
+            making: String::new(),
+        }
+    }
+
+    /// Lets this user do no more than `rights` in a folder, as `icacls` writes
+    /// them, until dropped; also if the test fails.
+    pub(crate) struct Locked(PathBuf);
+
+    impl Locked {
+        /// Only to read it and what is in it, as where rights are needed.
+        pub(crate) fn new(folder: &Path) -> Locked {
+            Locked::to(folder, "(OI)(CI)RX")
+        }
+
+        pub(crate) fn to(folder: &Path, rights: &str) -> Locked {
+            let me = grant::own_sid().unwrap();
+            let done = std::process::Command::new("icacls")
+                .arg(folder)
+                .args([
+                    "/inheritance:r",
+                    "/grant:r",
+                    &format!("*{me}:{rights}"),
+                    "/Q",
+                ])
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{done:?}");
+            Locked(folder.to_path_buf())
+        }
+    }
+
+    impl Drop for Locked {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("icacls")
+                .arg(&self.0)
+                .args(["/reset", "/T", "/Q"])
+                .output();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::testing::{Locked, pc as pc_of};
     use super::*;
     use crate::elevated::tests::taken_apart;
     use crate::files::handles::identity;
@@ -644,70 +826,6 @@ mod tests {
         assert!(used.join("theirs.txt").is_file());
     }
 
-    /// Gives the folders back to the temporary folder they are in, which removes
-    /// them.
-    struct Unlocked(PathBuf);
-
-    impl Drop for Unlocked {
-        fn drop(&mut self) {
-            let _ = std::process::Command::new("icacls")
-                .arg(&self.0)
-                .args(["/reset", "/T", "/Q"])
-                .output();
-        }
-    }
-
-    /// Lets the user only read `folder` and what is in it, as where rights are
-    /// needed.
-    fn lock(folder: &Path) {
-        let me = grant::own_sid().unwrap();
-        let done = std::process::Command::new("icacls")
-            .arg(folder)
-            .args([
-                "/inheritance:r",
-                "/grant:r",
-                &format!("*{me}:(OI)(CI)RX"),
-                "/Q",
-            ])
-            .output()
-            .unwrap();
-        assert!(done.status.success(), "{done:?}");
-    }
-
-    /// A PC that is none: a folder that stands for a drive, with what Windows has
-    /// on one, in a temporary folder.
-    fn made_up(drive: &Path) -> Pc {
-        for folder in [
-            r"Windows\System32",
-            r"Program Files\Other",
-            r"Program Files\empty",
-            "Program Files (x86)",
-            "ProgramData",
-            r"Users\me",
-            "empty",
-            r"brought\world",
-        ] {
-            std::fs::create_dir_all(drive.join(folder)).unwrap();
-        }
-        std::fs::write(drive.join(r"Program Files\Other\theirs.dll"), "theirs").unwrap();
-        std::fs::write(drive.join(r"brought\server.properties"), "motd=a").unwrap();
-        let text = |name: &str| drive.join(name).to_str().unwrap().to_string();
-        Pc {
-            windows: text("Windows"),
-            own: [
-                "Program Files",
-                "Program Files (x86)",
-                "ProgramData",
-                "Users",
-            ]
-            .map(text)
-            .to_vec(),
-            parents: vec![text(""), text("Program Files"), text("Program Files (x86)")],
-            profiles: Some(Vec::new()),
-            making: String::new(),
-        }
-    }
-
     /// The short name Windows has for a folder, if the drive keeps such names.
     fn short_name(folder: &Path) -> Option<PathBuf> {
         use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -725,9 +843,8 @@ mod tests {
     #[test]
     fn what_belongs_to_windows_or_to_somebody_else_is_never_given() {
         let temp = tempfile::tempdir().unwrap();
-        let drive = resolved(temp.path()).unwrap().join("drive");
-        let pc = made_up(&drive);
-        let _unlocked = Unlocked(drive.clone());
+        let drive = testing::drive(temp.path());
+        let pc = pc_of(&drive);
         let need = |folder: &Path, what| need_on(folder, what, |_| Some(pc.clone()));
         let at = |below: &str| drive.join(below);
         let text = |below: &str| at(below).to_str().unwrap().to_string();
@@ -773,7 +890,7 @@ mod tests {
         }
         // Where not, only a folder right on the drive or among the programs is to
         // be had, and only one with nothing in it.
-        lock(&drive);
+        let _locked = Locked::new(&drive);
         for (folder, told) in [
             ("oli", Need::Rights),
             (r"oli\servers\new", Need::Rights),
@@ -803,5 +920,55 @@ mod tests {
         }
         assert_eq!(need(&at("empty"), Use::Import), Need::Rights);
         assert!(!at("oli").exists() && !at(r"Program Files\oli").exists());
+    }
+
+    #[test]
+    fn only_what_windows_denies_is_a_matter_of_rights() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut paths = Paths::with_roots(&temp.path().join("home"), &temp.path().join("local"));
+        let drive = testing::stand_in(temp.path(), &mut paths);
+        let at = |below: &str| drive.join(below);
+
+        // What the user can write to goes on, also where nothing would be given.
+        for folder in [drive.clone(), at("Windows"), at(r"Users\me\new"), at("new")] {
+            for what in Use::ALL {
+                assert!(check(&paths, &folder, what).is_ok(), "{}", folder.display());
+            }
+        }
+        assert_eq!(
+            need(&paths, &at("Windows"), Use::Java),
+            Need::Never(Never::System)
+        );
+
+        let _locked = Locked::new(&drive);
+        for what in Use::ALL {
+            let folder = at(r"oli\below");
+            let told = check(&paths, &folder, what);
+            assert!(
+                matches!(
+                    &told,
+                    Err(Error::NeedsRights { folder: named, what: of })
+                        if *named == folder && *of == what
+                ),
+                "{told:?}"
+            );
+        }
+        for (folder, what, why) in [
+            (at(r"Windows\new"), Use::Servers, Never::System),
+            (at("brought"), Use::Backups, Never::OthersFiles),
+            (at("brought"), Use::Import, Never::Server),
+            (at(r"empty\new"), Use::Java, Never::Deeper),
+        ] {
+            let told = check(&paths, &folder, what);
+            assert!(
+                matches!(told, Err(Error::NoRights(told)) if told == why),
+                "{told:?}"
+            );
+        }
+        // A file in the way is no matter of rights.
+        let folder = at(r"brought\server.properties\below");
+        assert!(check(&paths, &folder, Use::Servers).is_ok());
+        // Asking left nothing there.
+        assert!(!at("oli").exists() && !at("new").exists());
     }
 }

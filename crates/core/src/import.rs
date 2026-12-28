@@ -20,6 +20,7 @@ use crate::install::{
 use crate::java::{JavaNeed, probe, resolve};
 use crate::model::{ArclightLoader, JavaChoice, LaunchSpec, Server, ServerConfig, ServerKind};
 use crate::paths::{BACKUPS_DIR, Paths, simplified};
+use crate::rights::{self, Use};
 use crate::run::can_start_in;
 use crate::store::{
     MAX_CONFIG, Relation, SERVER_FILE, Store, check_not_ours, config_bytes, find_related,
@@ -253,6 +254,8 @@ impl Import<'_> {
         if !Eula::of(&dir)?.accepted() && !self.req.eula_accepted {
             return Err(Error::EulaNotAccepted);
         }
+        // Before Java is downloaded for a folder nothing can be written into.
+        rights::check(&self.tools.paths, &dir, Use::Import)?;
         if may_have_log4j_hole(self.req.kind, &self.req.game) {
             self.send(Progress::Warning(InstallWarning::OldLog4j));
         }
@@ -1324,5 +1327,66 @@ mod tests {
 
         assert_eq!(std::fs::read(&made).unwrap(), b"theirs");
         assert_eq!(std::fs::read(&replaced).unwrap(), b"theirs");
+    }
+
+    /// Counts how often a publisher is asked.
+    fn counting(tools: &mut Tools) -> Arc<std::sync::atomic::AtomicUsize> {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        tools.providers = Arc::new(move |_, _| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::new(Unknown)
+        });
+        asked
+    }
+
+    #[tokio::test]
+    async fn a_server_in_a_folder_without_rights_is_refused_before_anything_is_fetched() {
+        let root = tempfile::tempdir().unwrap();
+        let mut tools = tools(root.path());
+        let drive = crate::rights::testing::stand_in(root.path(), &mut tools.paths);
+        let asked = counting(&mut tools);
+        let dir = drive.join("brought");
+        std::fs::write(dir.join("server.jar"), "").unwrap();
+        let req = request(&dir, "server.jar");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _locked = crate::rights::testing::Locked::new(&drive);
+
+        let told = import_from(&tools, req, tx, CancellationToken::new()).await;
+
+        assert!(
+            matches!(told, Err(Error::NoRights(crate::rights::Never::Server))),
+            "{told:?}"
+        );
+        assert_eq!(rx.try_recv().ok(), None);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(!dir.join(SERVER_FILE).exists());
+        assert!(tools.store.ids().is_empty());
+    }
+
+    #[test]
+    fn a_folder_without_rights_is_not_listed_again() {
+        let root = tempfile::tempdir().unwrap();
+        let mut paths = Paths::with_roots(&root.path().join("home"), &root.path().join("local"));
+        let drive = crate::rights::testing::stand_in(root.path(), &mut paths);
+        let store = Store::open(&paths).unwrap();
+        let dir = drive.join("brought");
+        let config = serde_json::json!({
+            "schema": 1, "id": "a", "name": "a", "kind": "paper", "loader": null,
+            "game": "26.4.1", "build": "1", "java": "auto", "java_major": 25,
+            "memory_mb": 1024, "jvm_args": "", "launch": { "jar": { "file": "s.jar" } },
+            "color": 0
+        });
+        std::fs::write(dir.join(SERVER_FILE), config.to_string()).unwrap();
+        let (seen, _) = inspect(&paths, &store, &dir).unwrap();
+        let _locked = crate::rights::testing::Locked::new(&drive);
+
+        let told = store.relist(&dir, &seen);
+
+        assert!(
+            matches!(told, Err(Error::NoRights(crate::rights::Never::Server))),
+            "{told:?}"
+        );
+        assert!(store.ids().is_empty());
     }
 }

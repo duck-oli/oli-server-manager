@@ -4,6 +4,8 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::install::private::tests::{folder_with, is_as_new, junction};
+use crate::rights::testing::{self, Locked};
+use crate::rights::{Never, Use};
 
 struct Home {
     root: TempDir,
@@ -1602,4 +1604,113 @@ fn the_records_stay_while_they_cannot_be_listed() {
     std::fs::remove_file(&folder).unwrap();
     assert!(remove(&home.base, records).unwrap());
     assert!(!home.base.state.exists());
+}
+
+#[test]
+fn java_and_the_cache_say_that_rights_are_needed_before_anything_is_moved() {
+    let mut home = Home::new();
+    let drive = testing::stand_in(home.root.path(), &mut home.base);
+    let programs = drive.join("Program Files");
+    home.base.protected.locked.push(programs.clone());
+    home.fill(&home.base.java);
+    let before = home.spots();
+    let wanting = |kind, parent: &Path| {
+        let mut wanted = before.clone();
+        match kind {
+            Kind::Java => wanted.java = parent.to_path_buf(),
+            Kind::Cache => wanted.cache = parent.to_path_buf(),
+        }
+        check(&home.base, &before, &wanted)
+    };
+    let _locked = Locked::new(&drive);
+
+    for parent in [drive.join("oli"), programs.join("oli"), drive.join("empty")] {
+        for (kind, what) in [(Kind::Java, Use::Java), (Kind::Cache, Use::Cache)] {
+            for told in [wanting(kind, &parent), change(&home.base, kind, &parent)] {
+                assert!(
+                    matches!(
+                        &told,
+                        Err(Error::NeedsRights { folder, what: of })
+                            if *folder == parent && *of == what
+                    ),
+                    "{told:?}"
+                );
+            }
+        }
+    }
+    for (parent, why) in [
+        (programs.join("Other"), Never::OthersFiles),
+        (drive.join(r"empty\deeper"), Never::Deeper),
+    ] {
+        for told in [
+            wanting(Kind::Java, &parent),
+            change(&home.base, Kind::Java, &parent),
+        ] {
+            assert!(
+                matches!(told, Err(Error::NoRights(told)) if told == why),
+                "{told:?}"
+            );
+        }
+    }
+    // The folder of the programs itself stays what it was.
+    assert_eq!(
+        refused(wanting(Kind::Java, &programs)),
+        Refused::Locked(Spot::Java)
+    );
+    // Nothing was moved and nothing made.
+    assert!(is_full(&home.base.java));
+    assert_eq!(home.spots(), before);
+    assert!(!drive.join("oli").exists() && !programs.join("oli").exists());
+}
+
+#[test]
+fn a_folder_among_the_programs_that_the_user_can_write_to_takes_java() {
+    let mut home = Home::new();
+    let drive = testing::stand_in(home.root.path(), &mut home.base);
+    let programs = drive.join("Program Files");
+    let data = drive.join("ProgramData");
+    home.base
+        .protected
+        .locked
+        .extend([programs.clone(), data.clone()]);
+    let before = home.spots();
+    let wanting = |parent: PathBuf| {
+        let wanted = Spots {
+            java: parent,
+            ..before.clone()
+        };
+        check(&home.base, &before, &wanted)
+    };
+    // As it is once the user has been given it.
+    wanting(programs.join("empty")).unwrap();
+    assert_eq!(
+        refused(wanting(data.join("x"))),
+        Refused::Locked(Spot::Java)
+    );
+}
+
+#[test]
+fn a_new_folder_right_below_a_drive_takes_java_and_is_for_this_user_alone() {
+    let mut home = Home::new();
+    let drive = testing::stand_in(home.root.path(), &mut home.base);
+    home.fill(&home.base.java);
+    let before = home.spots();
+    let wanting = |parent: PathBuf| {
+        let wanted = Spots {
+            java: parent,
+            ..before.clone()
+        };
+        check(&home.base, &before, &wanted)
+    };
+    // The top of a drive takes folders from a user, but no files.
+    let _locked = Locked::to(&drive, "(RX,AD)");
+    let parent = drive.join("oli");
+
+    wanting(parent.clone()).unwrap();
+    change(&home.base, Kind::Java, &parent).unwrap();
+
+    assert!(is_as_new(&parent));
+    assert!(is_full(&home.paths().java));
+    // The drive itself is refused as it was.
+    assert_eq!(refused(wanting(drive.clone())), Refused::Locked(Spot::Java));
 }

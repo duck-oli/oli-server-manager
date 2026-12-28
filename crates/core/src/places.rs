@@ -28,6 +28,7 @@ use crate::files::handles::{
 use crate::http::long_path;
 use crate::install::private;
 use crate::paths::{Paths, simplified};
+use crate::rights::{self, Use};
 use crate::run::Records;
 use crate::store::{
     AppSettings, Listed, NewFolders, RUN_FILE, Relation, SETTINGS_FILE, Store, find_related,
@@ -759,6 +760,10 @@ pub fn change(paths: &Paths, kind: Kind, parent: &Path) -> Result<()> {
     if let Some(server) = running(paths)? {
         return Err(Error::BadPlace(Refused::Runs(server)));
     }
+    // Before anything is moved or made.
+    if let Some(to) = &to {
+        rights::check(paths, to, kind.into())?;
+    }
     let source_roots = roots(app, kind, current.as_deref());
     let leaves = chosen.owned(kind).map_or_else(
         || -> Result<Vec<Owned>> {
@@ -833,7 +838,7 @@ pub fn change(paths: &Paths, kind: Kind, parent: &Path) -> Result<()> {
     let destination = &comes[0];
     let above = destination.parent().unwrap_or(app);
     let mut parents = NewFolders::default();
-    parents.make(above).map_err(io_error(above))?;
+    parents.make_chosen(paths, above).map_err(io_error(above))?;
     let _above = Owned::read(above)?.pin()?;
     clear_empty(destination, kind)?;
     if let Some(source) = source {
@@ -1041,6 +1046,15 @@ fn running(paths: &Paths) -> Result<Option<String>> {
     Ok(Some(name.unwrap_or(id)))
 }
 
+impl From<Kind> for Use {
+    fn from(kind: Kind) -> Use {
+        match kind {
+            Kind::Java => Use::Java,
+            Kind::Cache => Use::Cache,
+        }
+    }
+}
+
 impl From<Kind> for Spot {
     fn from(kind: Kind) -> Spot {
         match kind {
@@ -1110,8 +1124,10 @@ pub fn in_one_folder(folder: &Path, name: &str) -> Result<Spots> {
     })
 }
 
-/// Fails if the places in `wanted` cannot be taken: `BadPlace` says why. Only what
-/// differs from `present` is looked at, so that what the user has is never refused.
+/// Fails if the places in `wanted` cannot be taken: `BadPlace` says why, and
+/// `NeedsRights` or `NoRights` that it takes an administrator to write where Java
+/// or the cache is to go. Only what differs from `present` is looked at, so that
+/// what the user has is never refused.
 pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
     let refuse = |why| Err(Error::BadPlace(why));
     // Each with the folder that is really used, and whether it is another one.
@@ -1153,18 +1169,41 @@ pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
         }
     }
 
+    // Where Java or the cache is to go and Windows denies it.
+    let mut denied = Vec::new();
     for (spot, path, _) in spots.iter().filter(|(.., other)| *other) {
         if !path.is_absolute() {
             return refuse(Refused::NotFull(*spot));
         }
+        // For Java and the cache the app makes a folder of its own in the one the
+        // user chose, which is the one an administrator can give.
+        let given = match spot {
+            Spot::Java => path.parent().map(|parent| (parent, Use::Java)),
+            Spot::Cache => path.parent().map(|parent| (parent, Use::Cache)),
+            _ => None,
+        };
         let locked: Vec<&Path> = base.protected.locked.iter().map(PathBuf::as_path).collect();
         let inside = |_, relation| relation != Relation::Within;
-        if find_related(path, &locked, usize::MAX, inside).is_some() {
+        if find_related(path, &locked, usize::MAX, inside).is_some()
+            && !given.is_some_and(|(parent, _)| rights::is_among_programs(base, parent))
+        {
             return refuse(Refused::Locked(*spot));
         }
         match path.ancestors().find(|folder| folder.exists()) {
             None => return refuse(Refused::NoDrive(*spot)),
-            Some(there) if !can_write(there) => return refuse(Refused::Locked(*spot)),
+            Some(there) if !can_write(there) => {
+                let Some((parent, what)) = given else {
+                    return refuse(Refused::Locked(*spot));
+                };
+                match rights::try_folder(there) {
+                    // The top of a drive takes folders from a user, and no files.
+                    Ok(()) if rights::is_drive(base, there) && !same_name(there, parent) => {}
+                    Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                        denied.push((*spot, parent.to_path_buf(), what));
+                    }
+                    _ => return refuse(Refused::Locked(*spot)),
+                }
+            }
             Some(_) => {}
         }
         // The app would go to the Recycle Bin with the server.
@@ -1222,6 +1261,12 @@ pub fn check(base: &Paths, present: &Spots, wanted: &Spots) -> Result<()> {
         if !to_go && std::fs::symlink_metadata(&root).is_ok() {
             Owned::read(&root)?;
         }
+    }
+    // Last, so that Windows is not asked about a folder that is refused anyway.
+    if let Some((spot, folder, what)) = denied.first() {
+        rights::check(base, folder, *what)?;
+        // Not a matter of rights, such as on a share.
+        return refuse(Refused::Locked(*spot));
     }
     Ok(())
 }
@@ -1550,8 +1595,13 @@ fn program_link_target(path: &Path) -> Result<PathBuf> {
     Err(Error::UnsafeFolder(path))
 }
 
-/// Makes a file that Windows removes as soon as it is closed.
+/// Whether files can be made in `folder`.
 pub fn can_write(folder: &Path) -> bool {
+    try_write(folder).is_ok()
+}
+
+/// Makes a file that Windows removes as soon as it is closed.
+pub(crate) fn try_write(folder: &Path) -> io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt as _;
     // GENERIC_WRITE and DELETE, and FILE_FLAG_DELETE_ON_CLOSE.
     const ACCESS: u32 = 0x4000_0000 | 0x0001_0000;
@@ -1563,8 +1613,8 @@ pub fn can_write(folder: &Path) -> bool {
         .create_new(true)
         .access_mode(ACCESS)
         .custom_flags(DELETE_ON_CLOSE)
-        .open(folder.join(name))
-        .is_ok()
+        .open(folder.join(name))?;
+    Ok(())
 }
 
 #[cfg(test)]

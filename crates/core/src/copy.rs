@@ -989,4 +989,33 @@ mod tests {
         assert_eq!(ready.store.ids(), [] as [&str; 0]);
         assert!(!ready.has_plans());
     }
+
+    #[tokio::test]
+    async fn a_copy_says_that_rights_are_needed_before_anything_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let drive = crate::rights::testing::stand_in(dir.path(), &mut paths);
+        let backups = crate::backup::service::tests::one_server_with(paths);
+        let mut settings = backups.ctx.store.settings();
+        settings.servers_dir = drive.join("servers");
+        backups.ctx.store.save_settings(&settings).unwrap();
+        let tools = Tools::from(&backups.ctx);
+        let req = CopyRequest {
+            from: "a".to_string(),
+            name: "b".to_string(),
+            pick: CopyPick::default(),
+            eula_accepted: true,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _locked = crate::rights::testing::Locked::new(&drive);
+
+        let told = copy_from(&tools, &backups, req, tx, CancellationToken::new()).await;
+
+        assert!(
+            matches!(&told, Err(Error::NeedsRights { folder, .. }) if *folder == settings.servers_dir),
+            "{told:?}"
+        );
+        assert_eq!(rx.try_recv().ok(), None);
+        assert_eq!(backups.ctx.store.ids(), ["a"]);
+    }
 }
