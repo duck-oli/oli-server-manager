@@ -3110,3 +3110,20 @@ async fn a_change_is_not_noted_to_be_taken_back_without_a_folder_for_its_backup(
     assert_eq!(world.contents.waiting(ID), 0);
     assert!(dir.join("plugins/one.jar").is_file());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_leaves_nothing_waiting_is_not_asked_about() {
+    let world = World::new("http://127.0.0.1:1");
+    let dir = world.add(ID);
+    write(&dir, "plugins/beta.jar", b"beta");
+    write(&dir, "world/level.dat", b"level");
+    world.run(ID).await;
+    let beta = world.item(Kind::Plugin, "beta.jar").await;
+    world.change(vec![Edit::Off(beta.clone())]).await.unwrap();
+    let _locked = backs_up_nowhere(&world);
+
+    // Back to how it is: there is nothing to back up for.
+    world.change(vec![Edit::On(beta)]).await.unwrap();
+
+    assert_eq!(world.contents.waiting(ID), 0);
+}

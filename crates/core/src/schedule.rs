@@ -73,9 +73,10 @@ pub trait Hands: Send + Sync {
     /// server that was not started since stays off.
     fn restart_over(&self, id: &str);
     async fn backup(&self, id: &str, cause: Cause) -> Result<Auto>;
-    /// Before a server is stopped that the run backs up while it is off: fails
-    /// if that backup could not be made for lack of rights. Nothing is stopped
-    /// then, and it is told like a backup that failed.
+    /// Before a server is stopped that the run backs up while it is off and
+    /// then starts again: fails if that backup could not be made for lack of
+    /// rights. Nothing is stopped then, and it is told like a backup that
+    /// failed.
     async fn ask_before_stop(&self, id: &str) -> Result<()>;
 }
 

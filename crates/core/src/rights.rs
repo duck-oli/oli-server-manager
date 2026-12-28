@@ -332,10 +332,13 @@ pub(crate) fn is_among_programs(paths: &Paths, folder: &Path) -> bool {
 /// [`make_private`] makes one: every account of the PC could change it otherwise.
 pub(crate) fn make_folder(paths: &Paths, folder: &Path) -> std::io::Result<()> {
     // By where the folder above really is: a link can lead to the top of a drive.
-    // What cannot be told, as on a share, which says for itself who gets in, is
-    // made as any folder.
-    let above = folder.parent().and_then(resolved);
-    if above.is_some_and(|above| is_drive(paths, &above)) {
+    // Where Windows does not tell that, as of some drives of drivers, the path
+    // as it is written has to do.
+    let above = folder
+        .parent()
+        .map(|written| resolved(written).unwrap_or_else(|| written.to_path_buf()));
+    // Not on a share, which says for itself who gets in.
+    if above.is_some_and(|above| is_drive(paths, &above)) && on_local_drive(folder) {
         private::make_new(folder)?;
         private::check_ours(folder).map_err(|error| {
             // It would stay: only what comes back `Ok` is taken away again.
@@ -654,10 +657,11 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{Locked, pc as pc_of};
+    use super::testing::{self, Locked, pc as pc_of};
     use super::*;
     use crate::elevated::tests::taken_apart;
     use crate::files::handles::identity;
+    use crate::install::private::tests::{access_of, is_as_new};
 
     const ME: &str = "S-1-5-21-1-2-3-1001";
 
@@ -992,6 +996,23 @@ mod tests {
         assert!(check(&paths, &folder, Use::Servers).is_ok());
         // Asking left nothing there.
         assert!(!at("oli").exists() && !at("new").exists());
+    }
+
+    #[test]
+    fn a_new_folder_on_a_drive_whose_real_path_is_not_told_is_for_this_user_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let above = temp.path().join("above");
+        std::fs::create_dir(&above).unwrap();
+        let mut paths = Paths::with_roots(&temp.path().join("home"), &temp.path().join("local"));
+        let drive = testing::stand_in(&above, &mut paths);
+        // Neither what the drive is may be read nor what the folder above it
+        // has: Windows then tells no real path, as of some drives of drivers.
+        let _drive = Locked::to(&drive, "(X,WD,AD)");
+        let _above = Locked::to(&above, "(X)");
+        assert!(resolved(&drive).is_none());
+        make_folder(&paths, &drive.join("new")).unwrap();
+        let new = drive.join("new");
+        assert!(is_as_new(&new), "{}", access_of(&new));
     }
 
     #[test]

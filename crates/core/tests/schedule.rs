@@ -730,24 +730,47 @@ async fn a_server_is_not_stopped_for_a_backup_that_takes_rights() {
     );
 }
 
-/// Only a stop after which the server is backed up while it is off.
+/// Only a stop after which the server is backed up while it is off, and started
+/// again: one that stays off loses nothing by being stopped.
 #[tokio::test(start_paused = true)]
-async fn it_is_asked_only_before_a_stop_that_a_backup_follows() {
+async fn it_is_asked_only_before_a_stop_that_a_backup_and_a_start_follow() {
     let cases = [
-        (vec![power(Power::Stop), Step::Backup], true),
-        (vec![command("stop"), Step::Backup], true),
         (
-            vec![power(Power::Stop), Step::Wait { seconds: 1 }, Step::Backup],
+            vec![power(Power::Stop), Step::Backup, power(Power::Start)],
             true,
         ),
+        (
+            vec![command("stop"), Step::Backup, power(Power::Start)],
+            true,
+        ),
+        (
+            vec![
+                power(Power::Stop),
+                Step::Wait { seconds: 1 },
+                Step::Backup,
+                power(Power::Restart),
+            ],
+            true,
+        ),
+        (vec![power(Power::Stop), Step::Backup], false),
+        (vec![command("stop"), Step::Backup], false),
         (vec![power(Power::Stop)], false),
         (
             vec![power(Power::Stop), power(Power::Start), Step::Backup],
             false,
         ),
-        (vec![power(Power::Restart), Step::Backup], false),
-        (vec![command("list"), Step::Backup], false),
-        (vec![Step::Backup, power(Power::Stop)], false),
+        (
+            vec![power(Power::Restart), Step::Backup, power(Power::Start)],
+            false,
+        ),
+        (
+            vec![command("list"), Step::Backup, power(Power::Start)],
+            false,
+        ),
+        (
+            vec![Step::Backup, power(Power::Stop), power(Power::Start)],
+            false,
+        ),
     ];
     for (steps, asked) in cases {
         let w = World::new().await;

@@ -370,14 +370,17 @@ impl Backups {
     }
 
     /// [`Self::ask_for_backup_folder`] before a server is stopped that is to be
-    /// backed up while it is off. What fails is told as the backup it stands
-    /// for, and nothing is to be stopped then.
+    /// backed up while it is off. Fails only for lack of rights, which is told
+    /// as the backup it stands for, and nothing is to be stopped then. What
+    /// else is wrong the backup tells itself.
     pub async fn check_before_stop(self: &Arc<Self>, id: &str) -> Result<()> {
-        let asked = self.ask_ahead(id).await;
-        if let Err(error) = &asked {
-            Job::begin(&self.board, id, Work::Auto).end(Some(error));
+        match self.ask_ahead(id).await {
+            Err(error @ (Error::NeedsRights { .. } | Error::NoRights(_))) => {
+                Job::begin(&self.board, id, Work::Auto).end(Some(&error));
+                Err(error)
+            }
+            _ => Ok(()),
         }
-        asked
     }
 
     /// [`Self::ask_for_backup_folder`] for a task.
@@ -2545,5 +2548,32 @@ pub(crate) mod tests {
         backups.check_before_stop("a").await.unwrap();
         assert!(backups.take_failed().is_empty());
         assert_eq!(backups.ctx.plans.get("a").unwrap().backup.dir, None);
+    }
+
+    #[tokio::test]
+    async fn only_lack_of_rights_keeps_a_server_from_being_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let file = paths.servers.join(r"a\server.json");
+        let backups = one_server_with(paths);
+        let mut settings = backups.ctx.store.settings();
+        settings.servers_dir = dir.path().join("locked");
+        std::fs::create_dir(&settings.servers_dir).unwrap();
+        backups.ctx.store.save_settings(&settings).unwrap();
+        {
+            let _locked = Locked::new(&settings.servers_dir);
+
+            let told = backups.check_before_stop("a").await;
+
+            // One that is never given stops it as one that could be given does.
+            assert!(matches!(told, Err(Error::NoRights(_))), "{told:?}");
+            assert_eq!(backups.take_failed().len(), 1);
+        }
+        // The stop never needed this file, and the backup says what is wrong
+        // with it as it always did.
+        std::fs::write(file, "{").unwrap();
+        assert!(backups.ask_ahead("a").await.is_err());
+        backups.check_before_stop("a").await.unwrap();
+        assert!(backups.take_failed().is_empty());
     }
 }
