@@ -23,7 +23,7 @@ use windows_sys::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, RegCloseKey, RegOpenKeyExW, RegQueryInfoKeyW,
 };
 
-use super::admin::Site;
+use super::admin::{Site, our_name};
 use super::place::{Stop, hold, is_java};
 use super::policy::{App, Changes, Policy, Profile, Rule, Scope, ports_of};
 use super::{NotAllowed, wide};
@@ -202,6 +202,7 @@ unsafe fn rule_of(rule: &INetFwRule, java: &Java) -> windows::core::Result<Optio
         };
         Ok(Some(Rule {
             on,
+            ours: rule.Name()?.to_string().starts_with(&our_name("")),
             app: app_of(&name, java),
             blocks: rule.Action()? == NET_FW_ACTION_BLOCK,
             proto,

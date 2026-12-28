@@ -46,6 +46,8 @@ pub(super) enum Changes {
 pub(super) struct Rule {
     /// One that is off does nothing.
     pub(super) on: bool,
+    /// Whether the app put it in, as its name says.
+    pub(super) ours: bool,
     pub(super) app: App,
     pub(super) blocks: bool,
     /// `None` for both.
@@ -128,11 +130,12 @@ impl Rule {
         }
     }
 
-    /// Whether it is off and just what would be put in for this port: one that an
-    /// interrupted run left, or that the user switched off. One that lets in more
-    /// is not switched on for it.
+    /// Whether it is one of ours that is off and just what would be put in for this
+    /// port: an interrupted run left it, or the user switched it off. One that lets
+    /// in more is not switched on for it, nor one of somebody else.
     fn is_off_for(&self, port: PortKey, profiles: i32) -> bool {
         !self.on
+            && self.ours
             && !self.blocks
             && self.app == App::This
             && self.proto == Some(port.proto)
@@ -326,6 +329,7 @@ pub(super) mod tests {
     ) -> Rule {
         Rule {
             on: true,
+            ours: true,
             app,
             blocks,
             proto,
@@ -609,6 +613,20 @@ pub(super) mod tests {
             let policy = policy(vec![switched_off(on(other, PRIVATE))]);
             assert_eq!(plan(&policy, &[GAME], true), steps(&[GAME], &[]));
         }
+        // Somebody else's is left as it is, also where ours comes after it.
+        let foreign = || Rule {
+            ours: false,
+            ..own()
+        };
+        let alone = policy(vec![foreign()]);
+        assert_eq!(plan(&alone, &[GAME], true), steps(&[GAME], &[]));
+        let ours_on = Steps {
+            add: Vec::new(),
+            on: vec![1],
+            off: Vec::new(),
+        };
+        let before_ours = policy(vec![foreign(), own()]);
+        assert_eq!(plan(&before_ours, &[GAME], true), Ok(ours_on));
         let wider = policy(vec![switched_off(lets(App::This, "25565"))]);
         assert_eq!(plan(&wider, &[GAME], true), steps(&[GAME], &[]));
     }
