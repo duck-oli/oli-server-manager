@@ -174,9 +174,19 @@ impl World {
             &format!("{}/all.json", server.uri()),
             &format!("{}/adoptium", server.uri()),
         );
+        let store = Arc::new(Store::open(&paths).unwrap());
         let ctx = CoreCtx {
             paths: paths.clone(),
-            store: Arc::new(Store::open(&paths).unwrap()),
+            contents: mcsm_core::content::Contents::new(
+                &paths,
+                store.clone(),
+                http.clone(),
+                mcsm_core::content::modrinth::Modrinth::at(
+                    http.clone(),
+                    "http://127.0.0.1:1".into(),
+                ),
+            ),
+            store,
             java: Arc::new(java),
             catalog: Catalog::open(&paths, http.clone()),
             jobs: Arc::new(jobs),

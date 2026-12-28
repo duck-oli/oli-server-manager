@@ -7,6 +7,7 @@
 //! server: [`AppModel::answer`] does, when the user says so.
 
 mod backup;
+mod content;
 mod copy;
 use copy::Waited;
 mod core_change;
@@ -16,6 +17,7 @@ pub(crate) mod schedule;
 mod update;
 
 pub use backup::BackupDemo;
+pub use content::{ContentDemo, Instead};
 pub use core_change::{CoreDemo, CoreDone, CoreOp};
 pub use layout::HomeDemo;
 pub use schedule::ScheduleDemo;
@@ -78,6 +80,8 @@ pub enum Page {
     Overview,
     Performance,
     Files,
+    /// The mods, plugins and data packs of the server.
+    Content,
     Settings,
     Backup,
     Schedule,
@@ -165,6 +169,8 @@ pub enum Notification {
     NotRevived,
     /// A backup failed, or something else about the backups needs the user.
     BackupFailed,
+    /// A start left some of the contents as they were.
+    ContentLeft,
 }
 
 /// What the model needs of Windows.
@@ -188,16 +194,26 @@ pub struct ServerView {
     pub console: VecDeque<ConsoleLine>,
     /// The number of that run, as the backend gave it with the state.
     run: Option<u64>,
+    /// The number of the newest run there was, also once it has ended.
+    newest: Option<u64>,
     /// What was last told of it, which can be of another run.
     told: Overview,
 }
 
 impl ServerView {
-    /// Takes over what was told last, but nothing of another run than its own.
+    /// Takes over what was told last, but nothing of another run than its own,
+    /// and no curve of a run before the newest one.
     fn show_told(&mut self) {
         self.overview = self.told.clone();
         if self.told.run != self.run {
             forget_run_readings(&mut self.overview);
+        }
+        // Readings come later than states, and not at all while no page shows
+        // the server. What is of a later run than the state knows of stays.
+        let is_old = |newest| self.told.history_run < newest;
+        if self.newest.is_some_and(is_old) {
+            self.overview.history = Overview::default().history;
+            self.overview.marks.clear();
         }
     }
 }
@@ -241,8 +257,8 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
     }
 }
 
-/// Forgets what was read of a process. The history of the hour is of the server
-/// and stays.
+/// Forgets what was read of a process. The history stays, which is of the last
+/// run until the next one is told of.
 fn forget_run_readings(overview: &mut Overview) {
     overview.usage = None;
     overview.players = Players::default();
@@ -341,6 +357,14 @@ pub enum Question {
     Minimized,
     /// Something that did not work. There is nothing to say yes to.
     Failed { title: String, notices: Vec<Notice> },
+    /// A server did not start after its contents were to change. Yes does what
+    /// `way` says.
+    NotStarted {
+        id: String,
+        title: String,
+        notices: Vec<Notice>,
+        way: Instead,
+    },
 }
 
 /// What the app is up to beside running.
@@ -446,6 +470,7 @@ pub struct AppModel {
     backups: backup::BackupState,
     cores: core_change::CoreState,
     layout: layout::LayoutState,
+    content: content::ContentState,
     /// How many servers have ended and may still be backed up for that, as far
     /// as the backend has said.
     settling: usize,
@@ -525,6 +550,7 @@ impl AppModel {
                 backups: backup::BackupState::default(),
                 cores: core_change::CoreState::default(),
                 layout: layout::LayoutState::default(),
+                content: content::ContentState::default(),
                 settling: 0,
                 said_stays: false,
                 at_work: Rc::default(),
@@ -560,6 +586,7 @@ impl AppModel {
         self.follow_schedules(cx);
         self.follow_told(cx);
         self.follow_backups(cx);
+        self.follow_content(cx);
 
         let mut jobs = self.backend.jobs();
         let now = jobs.borrow_and_update().clone();
@@ -1214,6 +1241,14 @@ impl AppModel {
                 }
             }
             Question::Minimized | Question::Failed { .. } => {}
+            Question::NotStarted { id, way, .. } => {
+                if yes {
+                    match way {
+                        Instead::WithoutChanges => self.start_without_changes(&id, cx),
+                        Instead::TakeBack(change) => self.take_back_change(&id, change, cx),
+                    }
+                }
+            }
         }
         cx.notify();
     }
@@ -1687,6 +1722,7 @@ impl AppModel {
             }
         }
         self.loaded = true;
+        self.look_for_updates_from_now_on(cx);
         self.sync_layout();
         self.tell_recovered(Vec::new(), cx);
         self.tell_core_recovered(Vec::new(), cx);
@@ -1796,6 +1832,7 @@ impl AppModel {
                 overview: Overview::default(),
                 console: lines.into(),
                 run: snapshot.run,
+                newest: snapshot.last_run,
                 told: Overview::default(),
             })),
             icon,
@@ -1922,15 +1959,24 @@ impl AppModel {
     }
 
     fn apply_state(&mut self, id: &str, snapshot: RunSnapshot, cx: &mut Context<Self>) {
-        let RunSnapshot { state, run, .. } = snapshot;
+        let RunSnapshot {
+            state,
+            run,
+            last_run,
+            ..
+        } = snapshot;
         let Some(view) = self.view_of(id) else {
             return;
         };
         let other_run = view.run != run;
         view.state = state.clone();
-        if other_run {
+        // A whole run can have gone unseen, which leaves `run` as it was.
+        if other_run || view.newest != last_run {
             view.run = run;
+            view.newest = last_run;
             view.show_told();
+        }
+        if other_run {
             self.command_line_mut(id).forget_refusal();
         }
         // A start reads the settings of its server, port included, and after the
@@ -1945,6 +1991,7 @@ impl AppModel {
         if ended {
             self.settle(id, cx);
         }
+        self.contents_after(id, &state, cx);
         match state {
             RunState::Stopping {
                 since,
@@ -2121,10 +2168,17 @@ impl AppModel {
                     );
                 } else {
                     let title = format!("{} 켜지 않았습니다", self.quoted(id));
-                    self.fail(&title, explain_start(&error), cx);
+                    // Nothing about the contents mends a folder that a restore
+                    // left half done.
+                    if matches!(error, StartError::Other(Error::RestoreUnfinished(_))) {
+                        self.fail(&title, explain_start(&error), cx);
+                    } else {
+                        self.start_failed(id, title, explain_start(&error), cx);
+                    }
                 }
             }
         }
+        self.tell_what_starts_left(cx);
         if self.page == Page::Home {
             self.watch_overview(cx);
         }

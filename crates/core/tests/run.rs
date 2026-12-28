@@ -120,9 +120,19 @@ impl World {
             &format!("{}/all.json", server.uri()),
             &format!("{}/adoptium", server.uri()),
         );
+        let store = Arc::new(Store::open(&paths).unwrap());
         let ctx = CoreCtx {
             paths: paths.clone(),
-            store: Arc::new(Store::open(&paths).unwrap()),
+            contents: mcsm_core::content::Contents::new(
+                &paths,
+                store.clone(),
+                http.clone(),
+                mcsm_core::content::modrinth::Modrinth::at(
+                    http.clone(),
+                    "http://127.0.0.1:1".into(),
+                ),
+            ),
+            store,
             java: Arc::new(java),
             catalog: Catalog::open(&paths, http.clone()),
             jobs: Arc::new(Jobs::new()),
@@ -3014,7 +3024,10 @@ async fn usage_is_measured_while_it_runs() {
     world.add("a", "");
     // Also when no one looks.
     world.run("a").await;
-    let seen = world.seen("a", |now| now.usage.is_some()).await;
+    world.log("a", "x joined the game");
+    let seen = world
+        .seen("a", |now| now.usage.is_some() && !now.marks.is_empty())
+        .await;
     let usage = seen.usage.unwrap();
     assert!((0.0..=100.0).contains(&usage.cpu), "{usage:?}");
     assert!((1..1000).contains(&usage.memory_mb), "{usage:?}");
@@ -3027,10 +3040,15 @@ async fn usage_is_measured_while_it_runs() {
     let after = world.supervisor.overview("a").borrow().clone();
     assert_eq!(after.usage, None);
     assert!(after.history.iter().any(Option::is_some));
+    assert!(!after.marks.is_empty());
 
+    // The next run begins its curve anew: just started, it has its first step at
+    // most, and nothing is marked on it.
     world.start("a").await.unwrap();
     let again = world.supervisor.overview("a").borrow().clone();
-    assert!(again.history.iter().any(Option::is_some));
+    assert!(again.history[..58].iter().all(Option::is_none));
+    assert_eq!(again.marks, []);
+    assert!(again.history_run > after.history_run);
 }
 
 // How often processor, memory and network are read.

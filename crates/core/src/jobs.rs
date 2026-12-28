@@ -1,6 +1,7 @@
 //! Everything the app downloads for the user, as a list the screen can watch.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -13,8 +14,11 @@ use crate::config::InitLimits;
 use crate::copy::{CopyRequest, copy_from};
 use crate::import::{ImportRequest, import_from};
 use crate::install::{InstallRequest, InstallWarning, Progress, Step, Tools, install_from};
+use crate::metrics::drive_free;
 use crate::model::{ArclightLoader, Server, ServerKind};
+use crate::packs::{PackRequest, PackTools, make_from};
 use crate::provider::{Provider, provider};
+use crate::run::FreeDisk;
 use crate::{CoreCtx, Error, Result};
 
 #[derive(Debug, Clone)]
@@ -59,6 +63,8 @@ pub struct Jobs {
     stop: CancellationToken,
     providers: Providers,
     init_limits: InitLimits,
+    /// What a drive has left, for a job that asks before it begins.
+    free_disk: Arc<FreeDisk>,
 }
 
 #[derive(Default)]
@@ -75,6 +81,7 @@ enum Request {
     /// With the backups, which tell a running server not to save meanwhile. Not
     /// held: they hold the `Jobs` this is in, see `Job`.
     Copy(CopyRequest, Weak<Backups>),
+    Pack(PackRequest, PackTools),
 }
 
 impl Request {
@@ -84,6 +91,7 @@ impl Request {
             Request::Install(req) => &req.name,
             Request::Import(req) => &req.name,
             Request::Copy(req, _) => &req.name,
+            Request::Pack(req, _) => &req.name,
         }
     }
 }
@@ -111,6 +119,7 @@ impl Jobs {
             stop: CancellationToken::new(),
             providers: Arc::new(provider),
             init_limits: InitLimits::default(),
+            free_disk: Arc::new(drive_free),
         }
     }
 
@@ -130,6 +139,16 @@ impl Jobs {
     /// need not wait.
     pub fn with_init_limits(mut self, limits: InitLimits) -> Jobs {
         self.init_limits = limits;
+        self
+    }
+
+    /// Replaces what tells how much room a drive has, so that tests need no
+    /// full one.
+    pub fn with_free_disk(
+        mut self,
+        free: impl Fn(&Path) -> Option<u64> + Send + Sync + 'static,
+    ) -> Jobs {
+        self.free_disk = Arc::new(free);
         self
     }
 
@@ -174,6 +193,20 @@ impl Jobs {
     ) -> u64 {
         let request = Request::Copy(req, Arc::downgrade(&backups));
         self.start(self.tools(&ctx), request)
+    }
+
+    /// Starts making a server of a modpack, shown and stopped as an install
+    /// is, and returns the job's id.
+    ///
+    /// # Panics
+    ///
+    /// Outside of a tokio runtime.
+    pub fn start_pack(self: &Arc<Self>, ctx: CoreCtx, req: PackRequest) -> u64 {
+        let with = PackTools {
+            contents: ctx.contents.clone(),
+            free_disk: self.free_disk.clone(),
+        };
+        self.start(self.tools(&ctx), Request::Pack(req, with))
     }
 
     fn tools(&self, ctx: &CoreCtx) -> Tools {
@@ -313,6 +346,7 @@ async fn run(mut entry: Entry, tools: Tools, req: Request, cancel: CancellationT
                     // The app is ending.
                     None => Err(Error::Cancelled),
                 },
+                Request::Pack(req, with) => make_from(&tools, &with, req, tx, cancel).await,
             }
         });
         loop {

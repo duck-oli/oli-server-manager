@@ -37,6 +37,10 @@ use mcsm_core::{
     },
     catalog::{Cached, Catalog},
     config::{self, Change, ConfigFile, Document},
+    content::{
+        self, ChangeId, Contents, Done, Edit, Item, ItemId, Left, choose::Choice,
+        modrinth::Modrinth,
+    },
     copy::{CopyRequest, CopySizes, copy_sizes},
     core_change::{CanChange, CoreWish, Undo as CoreUndo, refused_kinds},
     cores::Cores,
@@ -67,6 +71,10 @@ use tokio_util::sync::CancellationToken;
 
 /// Already runs on tokio, so it is safe to await from GPUI.
 pub type Fut<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
+
+/// Where the settings of a plugin or mod are: a folder, and the file in it
+/// where they are a single one.
+pub type Settings = (RelPath, Option<String>);
 
 /// How often the lists of versions and builds are read again.
 const CATALOG_INTERVAL: Duration = Duration::from_secs(3600);
@@ -477,6 +485,42 @@ pub trait Backend: 'static {
     fn backup_jobs(&self) -> watch::Receiver<Vec<BackupJob>>;
     /// Those that failed since this was asked last, whatever is listed by now.
     fn take_failed_backups(&self) -> Vec<BackupJob>;
+    /// The mods, plugins and data packs that were to be changed before a
+    /// server was started and were left as they are, by the id of the server,
+    /// each with its name and the reason, since this was asked last.
+    fn take_content_left(&self) -> Vec<(String, Vec<Left>)>;
+    /// The mods, plugins or data packs of a server, from its folders and what
+    /// is noted of them: nothing waits for the internet.
+    fn contents(&self, id: &str, kind: content::Kind) -> Fut<Result<Vec<Item>>>;
+    /// Asks Modrinth what the files are and whether there is something newer.
+    fn look_for_content_updates(&self, id: &str) -> Fut<Result<()>>;
+    /// How many updates a server has, as of the last look. Reads nothing.
+    fn content_updates(&self, id: &str) -> usize;
+    /// Changes whenever `contents` or `content_updates` may give something else.
+    fn content_changed(&self) -> watch::Receiver<u64>;
+    /// How many changes wait for the next start of a server.
+    fn content_waiting(&self, id: &str) -> Fut<usize>;
+    /// What putting in a version of a project takes. Without a `version`, the
+    /// one that fits best.
+    fn choose_content(
+        &self,
+        id: &str,
+        kind: content::Kind,
+        project: String,
+        version: Option<String>,
+    ) -> Fut<Result<Choice>>;
+    /// What updating these takes. Those without an update are passed over.
+    fn choose_updates(&self, id: &str, items: Vec<ItemId>) -> Fut<Result<Choice>>;
+    /// Changes the contents of a server, all of it or nothing: at once while it
+    /// is off, and right before its next start while it is on.
+    fn change_content(&self, id: &str, edits: Vec<Edit>) -> Fut<Result<Done>>;
+    fn take_back_content(&self, id: &str, change: ChangeId) -> Fut<Result<content::Told>>;
+    /// The last change of a server, if it has not been on since.
+    fn content_failed_after(&self, id: &str) -> Fut<Option<ChangeId>>;
+    /// Gives up what waits for a server, so that it starts as it is.
+    fn drop_content_waiting(&self, id: &str) -> Fut<Result<()>>;
+    /// Where the settings of a plugin or mod are, if it has made any.
+    fn content_settings(&self, id: &str, item: ItemId) -> Fut<Result<Option<Settings>>>;
     /// Changes whenever `backups` or `maybe_not_saving` may give something else.
     fn backups_changed(&self) -> watch::Receiver<u64>;
     /// How much is done with the backups, or was asked for and has not begun:
@@ -676,8 +720,15 @@ fn listed_dir(store: &Store, id: &str) -> Option<PathBuf> {
 
 fn ctx_of(paths: &Paths) -> Result<CoreCtx> {
     let http = Arc::new(Http::new(paths)?);
+    let store = Arc::new(Store::open(paths)?);
     Ok(CoreCtx {
-        store: Arc::new(Store::open(paths)?),
+        contents: Contents::new(
+            paths,
+            store.clone(),
+            http.clone(),
+            Modrinth::new(http.clone()),
+        ),
+        store,
         java: Arc::new(JavaStore::new(paths)),
         catalog: Catalog::open(paths, http.clone()),
         jobs: Arc::new(Jobs::new()),
@@ -800,6 +851,8 @@ impl CoreBackend {
             ready: watch::Sender::new(false),
             recovered: Mutex::default(),
             core_recovered: Mutex::default(),
+            content_left: Mutex::default(),
+            content_last: Mutex::default(),
             restarted: Mutex::default(),
             restored: watch::Sender::default(),
             seen_to: Mutex::default(),
@@ -1378,10 +1431,12 @@ impl Backend for CoreBackend {
     fn forget(&self, id: &str) -> Fut<Result<()>> {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
         let (files, backups) = (self.files.clone(), self.joined.backups.clone());
+        let contents = self.ctx.contents.clone();
         result(&self.runtime, move || {
             left_by_backups(&backups, &id)?;
             store.forget(&id)?;
             open_anew(&files, &id);
+            contents.forget(&id);
             Ok(())
         })
     }
@@ -1389,10 +1444,12 @@ impl Backend for CoreBackend {
     fn trash(&self, id: &str) -> Fut<Result<()>> {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
         let (files, backups) = (self.files.clone(), self.joined.backups.clone());
+        let contents = self.ctx.contents.clone();
         result(&self.runtime, move || {
             left_by_backups(&backups, &id)?;
             store.trash(&id)?;
             open_anew(&files, &id);
+            contents.forget(&id);
             Ok(())
         })
     }
@@ -1492,10 +1549,12 @@ impl Backend for CoreBackend {
             },
         );
         let (cores, runtime) = (self.ctx.cores.clone(), self.runtime.clone());
+        let contents = self.ctx.contents.clone();
         Box::pin(async move {
             tidied.await;
             // After that, and waited for by nobody: it can be much to delete.
             expire_cores(&runtime, cores);
+            runtime.spawn_blocking(move || contents.expire());
         })
     }
 
@@ -1686,6 +1745,100 @@ impl Backend for CoreBackend {
 
     fn take_failed_backups(&self) -> Vec<BackupJob> {
         self.joined.backups.take_failed()
+    }
+
+    fn take_content_left(&self) -> Vec<(String, Vec<Left>)> {
+        std::mem::take(&mut *locked(&self.joined.content_left))
+    }
+
+    fn contents(&self, id: &str, kind: content::Kind) -> Fut<Result<Vec<Item>>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        task(&self.runtime, async move { contents.list(&id, kind).await })
+    }
+
+    fn look_for_content_updates(&self, id: &str) -> Fut<Result<()>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        task(&self.runtime, async move {
+            contents.look_for_updates(&id).await
+        })
+    }
+
+    fn content_updates(&self, id: &str) -> usize {
+        self.ctx.contents.updates(id)
+    }
+
+    fn content_changed(&self) -> watch::Receiver<u64> {
+        self.ctx.contents.changed()
+    }
+
+    fn content_waiting(&self, id: &str) -> Fut<usize> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        blocking(&self.runtime, || 0, move || contents.waiting(&id))
+    }
+
+    fn choose_content(
+        &self,
+        id: &str,
+        kind: content::Kind,
+        project: String,
+        version: Option<String>,
+    ) -> Fut<Result<Choice>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        task(&self.runtime, async move {
+            let version = version.as_deref();
+            contents.choose(&id, kind, &project, version).await
+        })
+    }
+
+    fn choose_updates(&self, id: &str, items: Vec<ItemId>) -> Fut<Result<Choice>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        task(&self.runtime, async move {
+            contents.choose_updates(&id, &items).await
+        })
+    }
+
+    fn change_content(&self, id: &str, edits: Vec<Edit>) -> Fut<Result<Done>> {
+        let (contents, joined) = (self.ctx.contents.clone(), self.joined.clone());
+        let id = id.to_string();
+        task(&self.runtime, async move {
+            // Not while a restore that was cut off is being put right.
+            joined.until_ready().await;
+            let on = Arc::new(|_, _| {});
+            let cancel = CancellationToken::new();
+            contents
+                .change(&joined.backups, &id, edits, on, cancel)
+                .await
+        })
+    }
+
+    fn take_back_content(&self, id: &str, change: ChangeId) -> Fut<Result<content::Told>> {
+        let (contents, joined) = (self.ctx.contents.clone(), self.joined.clone());
+        let id = id.to_string();
+        task(&self.runtime, async move {
+            joined.until_ready().await;
+            contents.take_back(&joined.backups, &id, change).await
+        })
+    }
+
+    fn content_failed_after(&self, id: &str) -> Fut<Option<ChangeId>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        blocking(&self.runtime, || None, move || contents.failed_after(&id))
+    }
+
+    fn drop_content_waiting(&self, id: &str) -> Fut<Result<()>> {
+        let (contents, joined) = (self.ctx.contents.clone(), self.joined.clone());
+        let id = id.to_string();
+        task(&self.runtime, async move {
+            joined.until_ready().await;
+            contents.drop_waiting(&joined.backups, &id).await
+        })
+    }
+
+    fn content_settings(&self, id: &str, item: ItemId) -> Fut<Result<Option<Settings>>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        task(&self.runtime, async move {
+            contents.settings_of(&id, &item).await
+        })
     }
 
     fn backups_changed(&self) -> watch::Receiver<u64> {
@@ -2130,6 +2283,13 @@ struct Joined {
     recovered: Mutex<Vec<(String, Result<Vec<String>>)>>,
     /// The same of the servers that were getting another core.
     core_recovered: Mutex<Vec<(String, Result<Vec<String>>)>>,
+    /// What was not changed of the contents of a server before a start of
+    /// it, until the window was told.
+    content_left: Mutex<Vec<(String, Vec<Left>)>>,
+    /// The change of contents that was the last of a server when it was
+    /// started, if it was not on since: a run that comes to be on says that
+    /// of this one, and of no later one.
+    content_last: Mutex<HashMap<String, ChangeId>>,
     /// The latest run of each server that was ended to start it again.
     restarted: Mutex<HashMap<String, Restarted>>,
     /// The restores of each server since its latest run began: once one is done, the
@@ -2372,6 +2532,41 @@ impl Joined {
                     let _ = restored.wait_for(over).await;
                     continue;
                 }
+            }
+            // What waits to become of its mods and plugins is done first, on
+            // every way to a start. Nothing but a look for one file if
+            // nothing waits, and never the internet.
+            match self.ctx.contents.apply(&self.backups, id).await {
+                Ok(applied) => {
+                    let did = applied.changed > 0 || !applied.left.is_empty();
+                    if !applied.left.is_empty() {
+                        locked(&self.content_left).push((id.to_string(), applied.left));
+                    }
+                    // That took a while: all is looked at once more.
+                    if did {
+                        continue;
+                    }
+                }
+                // A backup took the folder in between.
+                Err(Error::Changing(_)) if again.after_changing(self.backups.busy(id)) => {
+                    continue;
+                }
+                // It is not started as half of what it is to be.
+                Err(error) => return Err(error.into()),
+            }
+            // The change that this run is a trial of.
+            let contents = self.ctx.contents.clone();
+            let of = id.to_string();
+            let last = self
+                .runtime
+                .spawn_blocking(move || contents.failed_after(&of));
+            let last = last.await.ok().flatten();
+            {
+                let mut tried = locked(&self.content_last);
+                match last {
+                    Some(change) => tried.insert(id.to_string(), change),
+                    None => tried.remove(id),
+                };
             }
             match self.supervisor.start(id, ignore_low_memory).await {
                 // A backup took the folder in between.
@@ -2846,10 +3041,23 @@ async fn see_to_ends(
     seen: watch::Sender<Option<u64>>,
 ) {
     let mut last_seen = *seen.borrow();
+    let mut was_on = false;
     loop {
         let now = states.borrow_and_update().clone();
         if let Some(joined) = joined.upgrade() {
             joined.has_begun(&id, now.last_run).await;
+            // The last change of its contents did not keep it from starting.
+            let is_on = matches!(now.state, RunState::Running { .. });
+            if is_on && !was_on {
+                let tried = locked(&joined.content_last).remove(&id);
+                if let Some(change) = tried {
+                    let (contents, id) = (joined.ctx.contents.clone(), id.clone());
+                    joined
+                        .runtime
+                        .spawn_blocking(move || contents.ran(&id, &change));
+                }
+            }
+            was_on = is_on;
         }
         if now.state.is_off()
             && now.last_run > last_seen
@@ -4047,6 +4255,76 @@ mod tests {
             matches!(started, Err(StartError::Problems(_))),
             "{started:?}"
         );
+    }
+
+    #[test]
+    fn every_way_to_start_applies_what_waits() {
+        let (temp, runtime, backend) = core();
+        let dir = temp.path().join("a");
+        add(&backend, &dir, "a");
+        started(&backend);
+        let (on, off) = (
+            dir.join("world/datapacks/pack"),
+            dir.join("world/datapacks-disabled/pack"),
+        );
+        let waits = backend.ctx.paths.state.join("content/a.next.json");
+        // A data pack that is a folder waits to be turned off: that takes no
+        // internet and no Recycle Bin.
+        let wait = || {
+            std::fs::create_dir_all(&on).unwrap();
+            std::fs::write(on.join("pack.mcmeta"), "{}").unwrap();
+            // Which folder it is: one of that name is not enough.
+            let id = mcsm_core::content::folder_id(&on).unwrap();
+            let next = serde_json::json!({
+                "schema": 1, "change": "c", "steps": [{
+                    "kind": "datapack", "title": "pack",
+                    "was": { "path": "world/datapacks/pack", "sha512": null, "id": id },
+                    "then": {
+                        "path": "world/datapacks-disabled/pack", "sha512": null, "id": id,
+                    },
+                }],
+            });
+            std::fs::create_dir_all(waits.parent().unwrap()).unwrap();
+            std::fs::write(&waits, next.to_string()).unwrap();
+        };
+        let hands: &dyn Hands = &*backend.joined;
+        // By the user, by a restart, by a schedule and after a crash.
+        for way in 0..4 {
+            wait();
+            let started = match way {
+                0 => gpui_kit::block_on(backend.start("a", false)),
+                1 => gpui_kit::block_on(backend.restart("a")),
+                2 => runtime.block_on(hands.start("a", hands.stops("a"))),
+                _ => runtime.block_on(hands.start_after_crash("a", 1, hands.stops("a"))),
+            };
+            // It has nothing to be started with, which is found after that.
+            assert!(
+                matches!(started, Err(StartError::Problems(_))),
+                "{way}: {started:?}"
+            );
+            assert!(off.join("pack.mcmeta").exists(), "{way}");
+            assert!(!on.exists() && !waits.exists(), "{way}");
+            assert!(!dir.join(".mcsm-restore").exists(), "{way}");
+            std::fs::remove_dir_all(&off).unwrap();
+        }
+        assert_eq!(backend.take_content_left(), Vec::new());
+
+        // What cannot be done for what the user did meanwhile is told, and
+        // keeps the server from nothing.
+        wait();
+        std::fs::remove_dir_all(&on).unwrap();
+        let started = gpui_kit::block_on(backend.start("a", false));
+        assert!(
+            matches!(started, Err(StartError::Problems(_))),
+            "{started:?}"
+        );
+        let pack = Left {
+            title: "pack".to_string(),
+            why: mcsm_core::content::Why::Changed,
+        };
+        let left = vec![("a".to_string(), vec![pack])];
+        assert_eq!(backend.take_content_left(), left);
+        assert_eq!(backend.take_content_left(), Vec::new());
     }
 
     #[test]

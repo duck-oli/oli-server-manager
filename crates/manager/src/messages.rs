@@ -187,6 +187,11 @@ pub fn explain(e: &Error) -> Notice {
             format!("파일을 주는 곳이 요청을 거절했습니다(응답 {status})."),
             "잠시 뒤 다시 시도하세요.",
         ),
+        // Only Modrinth answers so, and it counts by the minute.
+        Error::TooManyRequests => n(
+            "Modrinth에 너무 자주 물었습니다.",
+            "1분쯤 뒤에 다시 시도하세요.",
+        ),
         Error::Request(_) => n(
             "다운로드 주소로 요청하지 못했습니다.",
             "잠시 뒤 다시 시도하고, 계속되면 다른 버전을 고르세요.",
@@ -234,6 +239,22 @@ pub fn explain(e: &Error) -> Notice {
         Error::NotJava(_) => n(
             "고른 파일은 쓸 수 있는 Java가 아닙니다.",
             "java.exe 파일을 다시 고르세요.",
+        ),
+        Error::BadPack => n(
+            "이 모드팩 파일은 쓸 수 없습니다.",
+            "파일을 다시 받거나 다른 모드팩을 고르세요.",
+        ),
+        Error::PackWithoutMods => n(
+            "이 파일에는 모드가 들어 있지 않습니다.",
+            "서버용 묶음(Server Pack)을 받아 주세요.",
+        ),
+        Error::PackKindUnknown => n(
+            "이 모드팩이 어떤 서버용인지 알 수 없습니다.",
+            "서버 종류와 버전을 고르세요.",
+        ),
+        Error::BuildGone => n(
+            "모드팩이 정한 빌드를 이제 받을 수 없습니다.",
+            "다른 모드팩 버전을 고르세요.",
         ),
         Error::BadName(_) => n(
             "Windows에서 쓸 수 없는 이름입니다.",
@@ -288,6 +309,10 @@ pub fn explain(e: &Error) -> Notice {
         Error::NoRecycleBin { name } => Notice::new(
             format!("{}은(는) 휴지통으로 보낼 수 없습니다.", file_name(name)),
             "완전히 지우려면 확인 창에서 다시 고르세요.",
+        ),
+        Error::NoSuchChange => n(
+            "이제 되돌릴 수 없습니다.",
+            "필요한 버전을 다시 넣어 주세요.",
         ),
         Error::RootChanged(_) => n(
             "서버 폴더가 다른 것으로 바뀌었습니다.",
@@ -370,6 +395,14 @@ pub fn explain(e: &Error) -> Notice {
         Error::NotAServer(_) => n(
             "이 폴더에서 서버를 찾지 못했습니다.",
             "server.properties나 서버 jar가 있는 폴더를 고르세요.",
+        ),
+        Error::NotContent => n(
+            "모드, 플러그인, 데이터팩이 아닙니다.",
+            "jar나 zip 파일, 데이터팩 폴더를 고르세요.",
+        ),
+        Error::BadAddress => n(
+            "받을 수 없는 주소입니다.",
+            "https로 시작하는 인터넷 주소를 넣으세요.",
         ),
         Error::UnsuitableFolder(_) => n(
             "이 폴더는 서버로 추가할 수 없습니다.",
@@ -521,6 +554,14 @@ pub fn explain(e: &Error) -> Notice {
         Error::ListUnreadable { file } => Notice::new(
             format!("{file} 명단을 읽을 수 없어 바꾸지 않았습니다."),
             "파일을 확인하세요. 옛 형식(.txt)의 명단이면 서버를 한 번 켰다 끄세요.",
+        ),
+        Error::WorldInUse => n(
+            "쓰는 중인 월드는 지울 수 없습니다.",
+            "서버를 끄거나 다른 월드로 바꾼 뒤 지우세요.",
+        ),
+        Error::BadArchive(name) => Notice::new(
+            format!("{}의 압축을 풀 수 없습니다.", file_name(name)),
+            "파일을 다시 받거나 다시 압축해 주세요.",
         ),
     }
 }

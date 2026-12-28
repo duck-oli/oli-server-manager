@@ -10,6 +10,7 @@ use gpui_kit::{
     Styled as _, Window, component::input::InputEvent, div, prelude::FluentBuilder as _,
 };
 use mcsm_core::{
+    content::ChangeId,
     metrics::{MarkKind, Overview, STEP, Usage},
     run::RunState,
 };
@@ -193,7 +194,13 @@ impl OverviewPage {
     }
 
     /// What can be opened after a server ended by itself.
-    fn crash_banner(&self, id: &str, code: Option<i32>, report: Option<PathBuf>) -> AnyElement {
+    fn crash_banner(
+        &self,
+        id: &str,
+        code: Option<i32>,
+        report: Option<PathBuf>,
+        change: Option<ChangeId>,
+    ) -> AnyElement {
         let open = |place: Place| {
             let (model, id) = (self.model.clone(), id.to_string());
             move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| {
@@ -235,6 +242,19 @@ impl OverviewPage {
                             .icon(IconName::FolderOpen)
                             .on_click(open(Place::Logs)),
                     )
+                    .when_some(change, |this, change| {
+                        let (model, id) = (self.model.clone(), id.to_string());
+                        this.child(
+                            button("crash-take-back", "바꾼 것 되돌리기", BtnStyle::Secondary)
+                                .icon(IconName::Undo2)
+                                .on_click(move |_, _, cx| {
+                                    let change = change.clone();
+                                    model.update(cx, |model, cx| {
+                                        model.take_back_change(&id, change, cx);
+                                    });
+                                }),
+                        )
+                    })
                     .when_some(report, |this, report| {
                         this.child(
                             button("crash-report", "오류 보고서 열기", BtnStyle::Secondary)
@@ -320,7 +340,11 @@ impl OverviewPage {
             Some(metric.limit()),
             marks,
         )
-        .hovered(self.step)
+        // Another metric and a new run are other curves, which are shown at once.
+        .moves(
+            format!("{}-{}", metric.name(), view.overview.history_run),
+            view.overview.history_step,
+        )
         .walk(name, say)
         .on_hover(move |step, _, cx| {
             let _ = page.update(cx, |page, cx| {
@@ -404,7 +428,8 @@ impl Render for OverviewPage {
         };
         let banner = match &view.state {
             RunState::Crashed { code, report } => {
-                Some(self.crash_banner(&id, *code, report.clone()))
+                let change = self.model.read(cx).failed_change(&id).cloned();
+                Some(self.crash_banner(&id, *code, report.clone(), change))
             }
             _ => None,
         };

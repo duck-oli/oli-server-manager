@@ -21,7 +21,7 @@ const LAST_OLD: &str = "1.21.11";
 /// What Paper keeps with the overworld since 26.1, and the five other kinds in the
 /// world itself. Of the clock Paper leaves one at 0 there as well, the only
 /// file that was found at both places with real servers.
-const DATA_FILES: [(&str, Lands); 6] = [
+pub(crate) const DATA_FILES: [(&str, Lands); 6] = [
     ("game_rules.dat", Lands::Free),
     ("scheduled_events.dat", Lands::Free),
     ("wandering_trader.dat", Lands::Free),
@@ -37,7 +37,7 @@ const DIMENSIONS: [(&str, &str); 2] = [("_nether", "DIM-1"), ("_the_end", "DIM1"
 
 /// What a file of the world meets where it is moved to.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Lands {
+pub(crate) enum Lands {
     /// Nothing: with something there the kind is not changed.
     Free,
     /// One that the other kind made anew, which goes aside with the old core.

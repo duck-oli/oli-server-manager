@@ -1,26 +1,26 @@
 //! The last ten minutes of CPU, memory or network use.
 
-use std::rc::Rc;
+use std::{rc::Rc, time::Instant};
 
 use gpui_kit::{
-    App, Background, BorderStyle, Bounds, ContentMask, DispatchPhase, ElementId, Entity, Hitbox,
-    HitboxBehavior, InteractiveElement as _, IntoElement, KeyDownEvent, LineJoin, MouseExitEvent,
-    MouseMoveEvent, ParentElement as _, Path, PathBuilder, PathStyle, Pixels, Point, RenderOnce,
-    Rgba, Role, ShapedLine, SharedString, StatefulInteractiveElement as _, StrokeOptions,
-    Styled as _, Subscription, TestSupportExt as _, TextAlign, TruncateFrom, Window, canvas, div,
-    linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px, quad, size,
-    transparent_black,
+    App, Background, BorderStyle, Bounds, ContentMask, DispatchPhase, ElementId, Entity, EntityId,
+    Hitbox, HitboxBehavior, InteractiveElement as _, IntoElement, KeyDownEvent, LineJoin,
+    MouseExitEvent, MouseMoveEvent, ParentElement as _, Path, PathBuilder, PathStyle, Pixels,
+    Point, RenderOnce, Rgba, Role, ShapedLine, SharedString, StatefulInteractiveElement as _,
+    StrokeOptions, Styled as _, Subscription, TestSupportExt as _, TextAlign, TruncateFrom,
+    WeakEntity, Window, canvas, div, linear_color_stop, linear_gradient, point,
+    prelude::FluentBuilder as _, px, quad, size, transparent_black,
 };
 
 use crate::{
     controls::{focus_mark, keyed_focus},
     curve::{
-        BLEND_STEPS, auto_top, blend, nearest, on_scale, over, place_labels, runs, slope_at,
-        strips, tangents, value_at,
+        BLEND_STEPS, Shape, auto_top, between, blend, ease_out, nearest, on_scale, over,
+        place_labels, runs, slope_at, strips, tangents, value_at,
     },
     tokens::{
-        CURVE_FILL_HIGH_OPACITY, CURVE_FILL_OPACITY, StyledText as _, color, radius, size as sizes,
-        text,
+        CURVE_FILL_HIGH_OPACITY, CURVE_FILL_OPACITY, StyledText as _, color, motion, radius,
+        size as sizes, text,
     },
 };
 
@@ -30,6 +30,9 @@ const LAST: usize = STEPS - 1;
 const STRIP_STEPS: f32 = 0.25;
 /// Ends a name that was cut.
 const ELLIPSIS: &str = "…";
+/// How many steps a curve glides at once. More have passed only where it was
+/// not looked at.
+const MOST_STEPS: u64 = 2;
 
 type Values = [Option<f32>; STEPS];
 type HoverHandler = Rc<dyn Fn(Option<usize>, &mut Window, &mut App)>;
@@ -39,8 +42,6 @@ type Say = Rc<dyn Fn(usize) -> SharedString>;
 #[derive(Default)]
 struct Pointed {
     step: Option<usize>,
-    /// The step the curve shows, which can have been chosen elsewhere.
-    shown: Option<usize>,
     by_keys: bool,
     /// What hears of it, as of the last frame.
     handler: Option<HoverHandler>,
@@ -48,9 +49,7 @@ struct Pointed {
     _blur: Option<Subscription>,
 }
 
-/// Points at `step` and tells whoever wants to know, if that is new: another
-/// step than the curve pointed at, or than the one it shows, which can have
-/// been chosen or left elsewhere.
+/// Points at `step` and tells whoever wants to know, if that is new.
 fn point_at(
     pointed: &Entity<Pointed>,
     step: Option<usize>,
@@ -64,19 +63,124 @@ fn point_at(
             return None;
         }
         pointed.by_keys = by_keys && step.is_some();
-        // Leaving is only told by a curve that pointed at something.
-        let is_new = pointed.step != step || (step.is_some() && pointed.shown != step);
-        if !is_new {
+        if pointed.step == step {
             return None;
         }
         pointed.step = step;
-        pointed.shown = step;
         cx.notify();
         pointed.handler.clone()
     });
     if let Some(handler) = handler {
         handler(step, window, cx);
     }
+}
+
+/// A curve on its way from what it showed to what it is told.
+#[derive(Default)]
+struct Motion {
+    /// What the values it has are of. `None` before it was told of any.
+    of: Option<SharedString>,
+    /// The step of the history that `to` is of.
+    step: u64,
+    from: Shape,
+    to: Shape,
+    /// How many steps of the history passed between the two.
+    steps: usize,
+    /// When it set off; `None` while it stands.
+    since: Option<Instant>,
+    /// When the curve was drawn last.
+    drawn_at: Option<Instant>,
+    /// Whether a refresh of the screen is waited for, to draw the next frame.
+    waiting: bool,
+    /// Whether the window was not seen at some time since the last frame.
+    was_hidden: bool,
+    _hidden: Option<Subscription>,
+}
+
+impl Motion {
+    /// How much of the time of the movement has passed, 1 while it stands.
+    fn part(&self, now: Instant) -> f32 {
+        self.since.map_or(1., |since| {
+            let passed = now.saturating_duration_since(since);
+            (passed.as_secs_f32() / motion::CURVE.as_secs_f32()).min(1.)
+        })
+    }
+
+    /// What is drawn at `now`.
+    fn at(&self, now: Instant) -> Shape {
+        between(&self.from, &self.to, self.steps, ease_out(self.part(now)))
+    }
+
+    /// Takes what the curve is told: it moves there from what it shows, unless
+    /// that is to be shown `at_once`. `marked` tells of names below the curve,
+    /// which move with its steps.
+    fn tell(
+        &mut self,
+        to: Shape,
+        of: SharedString,
+        step: u64,
+        at_once: bool,
+        marked: bool,
+        now: Instant,
+    ) {
+        let same = self.of.as_ref() == Some(&of);
+        let steps = step
+            .checked_sub(self.step)
+            .filter(|steps| same && !at_once && *steps <= MOST_STEPS);
+        match steps {
+            Some(0) if self.to == to => {}
+            Some(steps) => {
+                let steps = steps as usize;
+                let from = self.at(now);
+                // Frames are asked for only where something moves. A curve that
+                // looks the same a step later does not.
+                let still = if steps == 0 {
+                    between(&from, &to, 0, 0.) == between(&from, &to, 0, 1.)
+                } else {
+                    !marked && self.since.is_none() && self.to == to
+                };
+                self.from = from;
+                self.to = to;
+                self.steps = steps;
+                self.since = (!still).then_some(now);
+            }
+            None => {
+                self.from = to.clone();
+                self.to = to;
+                self.steps = 0;
+                self.since = None;
+            }
+        }
+        self.of = Some(of);
+        self.step = step;
+    }
+}
+
+/// Draws the next frame at the first refresh of the screen that comes
+/// `motion::CURVE_FRAME` or more after the last one: a fast screen refreshes more
+/// often than the movement needs.
+fn next_frame(state: WeakEntity<Motion>, view: EntityId, window: &Window) {
+    window.on_next_frame(move |window, cx| {
+        // A curve that is gone, such as that of a page that was left, is not
+        // waited for.
+        let Some(motion) = state.upgrade() else {
+            return;
+        };
+        let now = cx.background_executor().now();
+        let (moving, due) = {
+            let motion = motion.read(cx);
+            let since = |at| now.saturating_duration_since(at) >= motion::CURVE_FRAME;
+            (motion.since.is_some(), motion.drawn_at.is_none_or(since))
+        };
+        if moving && !due {
+            next_frame(state, view, window);
+            return;
+        }
+        motion.update(cx, |motion, _| motion.waiting = false);
+        if moving {
+            cx.notify(view);
+        }
+    });
 }
 
 /// Something that happened, written below the curve.
@@ -103,9 +207,9 @@ pub struct UsageCurve {
     scale: Scale,
     limit: Option<f32>,
     marks: Vec<CurveMark>,
-    hovered: Option<Option<usize>>,
     on_hover: Option<HoverHandler>,
     walk: Option<(SharedString, Say)>,
+    moves: Option<(SharedString, u64)>,
     fill: bool,
 }
 
@@ -125,9 +229,9 @@ pub fn usage_curve(
         scale: Scale::Percent,
         limit,
         marks,
-        hovered: None,
         on_hover: None,
         walk: None,
+        moves: None,
         fill: false,
     }
 }
@@ -151,16 +255,9 @@ impl UsageCurve {
         self
     }
 
-    /// Shows this step instead of the one under the mouse, so that several
-    /// curves can show the same one.
-    pub fn hovered(mut self, step: Option<usize>) -> Self {
-        self.hovered = Some(step);
-        self
-    }
-
     /// Lets the keyboard walk the curve: left and right from step to step,
     /// home and end to the ends, escape back to now, each from the step the
-    /// curve shows. It is then read as `name`, with what `say` tells of the
+    /// curve points at. It is then read as `name`, with what `say` tells of the
     /// step that is pointed at.
     pub fn walk(
         mut self,
@@ -168,6 +265,14 @@ impl UsageCurve {
         say: impl Fn(usize) -> SharedString + 'static,
     ) -> Self {
         self.walk = Some((name.into(), Rc::new(say)));
+        self
+    }
+
+    /// Lets the curve move to new values instead of jumping to them. `of` names
+    /// what the values are of: those of another are shown at once. `step` grows
+    /// by one with each step of ten seconds that is over.
+    pub fn moves(mut self, of: impl Into<SharedString>, step: u64) -> Self {
+        self.moves = Some((of.into(), step));
         self
     }
 
@@ -190,6 +295,59 @@ impl UsageCurve {
                 min_top,
             ),
         }
+    }
+
+    /// What the curve is told to show.
+    fn shape(&self, top: f32) -> Shape {
+        let line = |values: &Values| {
+            let finite = values.map(|value| value.filter(|value| value.is_finite()));
+            finite.to_vec()
+        };
+        let lines = [Some(&self.values), self.second.as_ref()];
+        Shape {
+            lines: lines.into_iter().flatten().map(line).collect(),
+            // One that is no number would never be the same as the last.
+            top: if top.is_finite() { top } else { 0. },
+            shift: 0.,
+        }
+    }
+
+    /// What is drawn this frame: on the way to the values, if the curve moves.
+    /// Asks for the next one as long as it does.
+    fn drawn(&self, to: Shape, window: &mut Window, cx: &mut App) -> Shape {
+        let Some((of, step)) = self.moves.clone() else {
+            return to;
+        };
+        let state = window.use_keyed_state((self.id.clone(), "motion"), cx, |window, cx| {
+            let _hidden =
+                cx.observe_window_visibility(window, |motion: &mut Motion, visibility, _, _| {
+                    motion.was_hidden |= !visibility.is_visible();
+                });
+            Motion {
+                _hidden: Some(_hidden),
+                ..Motion::default()
+            }
+        });
+        let now = cx.background_executor().now();
+        let seen = window.is_visible();
+        let still = cx.reduce_motion();
+        let marked = !self.marks.is_empty();
+        let (drawn, asks) = state.update(cx, |motion, _| {
+            let at_once = still || !seen || std::mem::take(&mut motion.was_hidden);
+            motion.tell(to, of, step, at_once, marked, now);
+            let drawn = motion.at(now);
+            if motion.part(now) >= 1. {
+                motion.since = None;
+            }
+            motion.drawn_at = Some(now);
+            let asks = motion.since.is_some() && !motion.waiting;
+            motion.waiting |= asks;
+            (drawn, asks)
+        });
+        if asks {
+            next_frame(state.downgrade(), window.current_view(), window);
+        }
+        drawn
     }
 
     fn spoken(&self) -> String {
@@ -242,25 +400,25 @@ impl RenderOnce for UsageCurve {
                 ..Pointed::default()
             }
         });
-        let shown = self.hovered.unwrap_or(pointed.read(cx).step);
-        let shown = shown.filter(|step| *step < STEPS);
-        // Whether others can have chosen what the curve shows.
-        let shared = self.hovered.is_some();
+        let shown = pointed.read(cx).step.filter(|step| *step < STEPS);
         let on_hover = self.on_hover.clone();
-        pointed.update(cx, |pointed, _| {
-            pointed.handler = on_hover;
-            pointed.shown = shown;
-        });
+        pointed.update(cx, |pointed, _| pointed.handler = on_hover);
         let name = match &self.walk {
             Some((name, _)) => name.clone(),
             None => self.spoken().into(),
         };
         let top = self.top();
+        let drawn = self.drawn(self.shape(top), window, cx);
         let said = self.walk.map(|(_, say)| say(shown.unwrap_or(LAST)));
-        let on_scale = |values: Values| values.map(|value| on_scale(value, top));
-        let curve = on_scale(self.values);
-        let second = self.second.map(on_scale);
+        let (shift, top) = (drawn.shift, drawn.top);
         let limit = self.limit.map(|limit| limit / top * 100.);
+        // Only the first line is colored by the limit.
+        let lines: Vec<Line> = drawn
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(ix, values)| Line::new(values, shift, top, limit.filter(|_| ix == 0)))
+            .collect();
         let mut marks = self.marks;
         marks.retain(|mark| mark.step < STEPS);
         marks.sort_by_key(|mark| mark.step);
@@ -272,12 +430,16 @@ impl RenderOnce for UsageCurve {
         let height = sizes::CURVE + below;
         let fill = self.fill;
 
+        let names = window.use_keyed_state((self.id.clone(), "names"), cx, |_, _| Names::default());
         let mouse = pointed.clone();
         let drawing = canvas(
             {
                 let marks = marks.clone();
-                move |bounds, window, _| {
-                    let labels = shape_labels(&marks, shown, bounds.size.width, window);
+                move |bounds, window, cx| {
+                    let width = bounds.size.width;
+                    let labels = names.update(cx, |names, _| {
+                        names.labels(&marks, shown, shift, width, window)
+                    });
                     (window.insert_hitbox(bounds, HitboxBehavior::Normal), labels)
                 }
             },
@@ -289,18 +451,24 @@ impl RenderOnce for UsageCurve {
                 if plot.0.size.width <= Pixels::ZERO {
                     return;
                 }
-                let own = Run::all(&curve, limit);
-                for run in &own {
-                    run.paint_fill(plot, window);
+                // What the fill and the line of the first one are painted in.
+                let own: Vec<(&Run, Vec<Strip>)> = lines[0]
+                    .runs
+                    .iter()
+                    .map(|run| (run, run.strips(plot, window)))
+                    .collect();
+                for (run, strips) in &own {
+                    run.paint_fill(plot, strips, window);
                 }
-                for run in second.iter().flat_map(|values| Run::all(values, None)) {
-                    run.paint_line(plot, |_| color::DIM, window);
+                for run in lines.iter().skip(1).flat_map(|line| &line.runs) {
+                    let strips = run.strips(plot, window);
+                    run.paint_line(plot, &strips, |_| color::DIM, window);
                 }
-                for run in &own {
-                    run.paint_line(plot, line_color, window);
+                for (run, strips) in &own {
+                    run.paint_line(plot, strips, line_color, window);
                 }
-                paint_step(plot, [second.as_ref(), Some(&curve)], shown, window);
-                paint_marks(plot, &marks, labels, window, cx);
+                paint_step(plot, &lines, shown, shift, window);
+                paint_marks(plot, &marks, shift, labels, window, cx);
 
                 let report = Rc::new(move |step, window: &mut Window, cx: &mut App| {
                     point_at(&mouse, step, false, window, cx);
@@ -356,10 +524,7 @@ impl RenderOnce for UsageCurve {
                         if event.keystroke.modifiers.modified() {
                             return;
                         }
-                        let (now, handler) = {
-                            let pointed = pointed.read(cx);
-                            (pointed.shown, pointed.handler.clone())
-                        };
+                        let now = pointed.read(cx).step;
                         let from = now.unwrap_or(LAST);
                         let to = match event.keystroke.key.as_str() {
                             "left" => Some(from.saturating_sub(1)),
@@ -372,17 +537,6 @@ impl RenderOnce for UsageCurve {
                             _ => return,
                         };
                         cx.stop_propagation();
-                        // The keys go on from what is shown.
-                        pointed.update(cx, |pointed, _| pointed.step = now);
-                        // A step chosen elsewhere is taken over before it is
-                        // left, so that whoever shares it hears of the leaving
-                        // from the curve that has it.
-                        if to.is_none()
-                            && shared
-                            && let (Some(step), Some(handler)) = (now, handler)
-                        {
-                            handler(Some(step), window, cx);
-                        }
                         point_at(&pointed, to, true, window, cx);
                     })
                     .children(focus_mark(&focus, radius::CONTROL, window))
@@ -429,6 +583,34 @@ fn fill_color(part: f32) -> Rgba {
     }
 }
 
+/// Where the value of a step is drawn, in steps from the left edge: that far
+/// right of its place on a curve that moves, but never past now.
+fn place(step: usize, shift: f32) -> f32 {
+    (step as f32 + shift).min(LAST as f32)
+}
+
+/// A line of the curve as it is drawn, in percent of the scale.
+struct Line {
+    values: Vec<Option<f32>>,
+    /// Its parts without a gap.
+    runs: Vec<Run>,
+}
+
+impl Line {
+    fn new(values: &[Option<f32>], shift: f32, top: f32, limit: Option<f32>) -> Self {
+        let at = shift - values.len().saturating_sub(STEPS) as f32;
+        let values: Vec<_> = values.iter().map(|value| on_scale(*value, top)).collect();
+        let runs = Run::all(&values, at, limit);
+        Self { values, runs }
+    }
+
+    /// The value of the step `step`.
+    fn value(&self, step: usize) -> Option<f32> {
+        let before = self.values.len().saturating_sub(STEPS);
+        self.values.get(before + step).copied().flatten()
+    }
+}
+
 /// A part of the curve without a gap. Steps in here count from its start.
 struct Run {
     start: f32,
@@ -445,11 +627,14 @@ struct Strip {
 }
 
 impl Run {
-    fn all(values: &Values, limit: Option<f32>) -> Vec<Self> {
+    /// Of values of which the first is `at` steps from the left edge.
+    fn all(values: &[Option<f32>], at: f32, limit: Option<f32>) -> Vec<Self> {
+        #[cfg(test)]
+        tests::record_made(0);
         runs(values)
             .into_iter()
             .map(|run| {
-                let start = run.start as f32;
+                let start = at + run.start as f32;
                 let values: Vec<f32> = values[run].iter().flatten().copied().collect();
                 let tangents = tangents(&values);
                 let over = limit.map_or(Vec::new(), |limit| over(&values, &tangents, limit));
@@ -471,10 +656,26 @@ impl Run {
         blend(step, &self.over, BLEND_STEPS)
     }
 
+    /// The height `at` steps from the left edge, if this part is there.
+    fn value(&self, at: f32) -> Option<f32> {
+        let step = at - self.start;
+        (0. ..=self.len())
+            .contains(&step)
+            .then(|| value_at(&self.values, &self.tangents, step))
+    }
+
     /// Edges are whole device pixels, so that no pixel belongs to two strips
     /// and the seam between them cannot be seen.
     fn strips(&self, plot: Plot, window: &Window) -> Vec<Strip> {
-        strips(0., self.len(), &self.over, BLEND_STEPS, STRIP_STEPS)
+        #[cfg(test)]
+        tests::record_made(1);
+        // Only what is within the curve: a moving one reaches past its edges.
+        let from = (-self.start).max(0.);
+        let to = (LAST as f32 - self.start).min(self.len());
+        if from >= to {
+            return Vec::new();
+        }
+        strips(from, to, &self.over, BLEND_STEPS, STRIP_STEPS)
             .into_iter()
             .filter_map(|(from, to)| {
                 let snap = |step| window.pixel_snap(plot.x(self.start + step));
@@ -525,8 +726,8 @@ impl Run {
         point(x, plot.y(value_at(&self.values, &self.tangents, step)))
     }
 
-    fn paint_fill(&self, plot: Plot, window: &mut Window) {
-        for Strip { x, part } in self.strips(plot, window) {
+    fn paint_fill(&self, plot: Plot, strips: &[Strip], window: &mut Window) {
+        for &Strip { x, part } in strips {
             let bottom = plot.0.bottom();
             let mut path = PathBuilder::fill();
             path.move_to(point(x.0, bottom));
@@ -540,15 +741,26 @@ impl Run {
         }
     }
 
-    fn paint_line(&self, plot: Plot, color: impl Fn(f32) -> Rgba + Copy, window: &mut Window) {
+    fn paint_line(
+        &self,
+        plot: Plot,
+        strips: &[Strip],
+        color: impl Fn(f32) -> Rgba + Copy,
+        window: &mut Window,
+    ) {
         if let [value] = self.values[..] {
-            let at = point(plot.x(self.start), plot.y(value));
-            paint_dot(at, sizes::CURVE_LONE_DOT, color(self.part(0.)), window);
+            if (0. ..=LAST as f32).contains(&self.start) {
+                let at = point(plot.x(self.start), plot.y(value));
+                paint_dot(at, sizes::CURVE_LONE_DOT, color(self.part(0.)), window);
+            }
             return;
         }
         let line = sizes::CURVE_LINE;
-        let ends = (plot.x(self.start), plot.x(self.start + self.len()));
-        for Strip { x, part } in self.strips(plot, window) {
+        let ends = (
+            plot.x(self.start.max(0.)),
+            plot.x((self.start + self.len()).min(LAST as f32)),
+        );
+        for &Strip { x, part } in strips {
             // A stroke ends at a right angle to itself, not at a column of
             // pixels. So each piece is longer than its strip and cut to it.
             let from = (x.0 - line).max(ends.0);
@@ -612,10 +824,12 @@ fn paint_dot(center: Point<Pixels>, diameter: Pixels, color: Rgba, window: &mut 
     ));
 }
 
-/// Dots on the values of one step: the one under the mouse, or now.
-fn paint_step(plot: Plot, curves: [Option<&Values>; 2], shown: Option<usize>, window: &mut Window) {
+/// Dots on the values of one step: the one under the mouse, or now. They sit on
+/// the curve as it is drawn.
+fn paint_step(plot: Plot, lines: &[Line], shown: Option<usize>, shift: f32, window: &mut Window) {
     let step = shown.unwrap_or(LAST);
-    let x = plot.x(step as f32);
+    let at = place(step, if step == LAST { 0. } else { shift });
+    let x = plot.x(at);
     if step != LAST {
         let line = Bounds::from_corners(
             point(x - sizes::CURVE_POINTER / 2., plot.0.top()),
@@ -623,9 +837,17 @@ fn paint_step(plot: Plot, curves: [Option<&Values>; 2], shown: Option<usize>, wi
         );
         window.paint_quad(gpui_kit::fill(line, color::OVER));
     }
-    for value in curves.into_iter().flatten().filter_map(|v| v[step]) {
+    // The first line lies on top, and its dot too.
+    for line in lines.iter().rev() {
+        // A step without a value has no dot, whatever is drawn where it would be.
+        let Some(own) = line.value(step) else {
+            continue;
+        };
+        // A value that is new after a gap has no curve to it yet, and is shown
+        // at its height at once.
+        let on_curve = line.runs.iter().find_map(|run| run.value(at));
         paint_dot(
-            point(x, plot.y(value)),
+            point(x, plot.y(on_curve.unwrap_or(own))),
             sizes::CURVE_DOT,
             color::TEXT,
             window,
@@ -639,20 +861,74 @@ struct Label {
     x: Pixels,
 }
 
-/// The names that fit, of `marks` in the order of time. The step under the
-/// mouse shows all of its names, or as many as fit and how many more there
-/// are. A name that does not fit is shortened. The count tells that more names
-/// stand there, so its room is reserved first, even if the name alone would
-/// have fit. If the shortened name with its count does not fit, try "…" with
-/// the count, then "…" alone. If none of those lines fit, show no name.
-fn shape_labels(
+/// The names below the curve as they were shaped last. Shaping costs more than
+/// the rest of a frame of a moving curve, and they stay as they are while it
+/// moves.
+#[derive(Default)]
+struct Names {
+    /// What they were shaped of: the marks, the step pointed at and the width.
+    of: Option<(Vec<CurveMark>, Option<usize>, Pixels)>,
+    /// With the step of each, the oldest first.
+    lines: Vec<(usize, ShapedLine)>,
+    /// The one of the step pointed at, which gets its place first.
+    first: Option<usize>,
+}
+
+impl Names {
+    /// Where the names go, of a curve whose steps are drawn `shift` right of
+    /// their places.
+    fn labels(
+        &mut self,
+        marks: &[CurveMark],
+        shown: Option<usize>,
+        shift: f32,
+        width: Pixels,
+        window: &Window,
+    ) -> Vec<Label> {
+        let is_shaped = self
+            .of
+            .as_ref()
+            .is_some_and(|of| of.0 == marks && of.1 == shown && of.2 == width);
+        if !is_shaped {
+            (self.lines, self.first) = shape_names(marks, shown, width, window);
+            self.of = Some((marks.to_vec(), shown, width));
+        }
+        let places: Vec<(f32, f32)> = self
+            .lines
+            .iter()
+            .map(|(step, line)| {
+                let x = width * (place(*step, shift) / LAST as f32) - sizes::CURVE_MARK_DOT / 2.;
+                (x.into(), line.width.into())
+            })
+            .collect();
+        let gap = sizes::CURVE_MARK_GAP.into();
+        place_labels(&places, self.first, width.into(), gap)
+            .into_iter()
+            .map(|(ix, x)| Label {
+                line: self.lines[ix].1.clone(),
+                x: px(x),
+            })
+            .collect()
+    }
+}
+
+/// The names that fit, of `marks` in the order of time, each with its step, and
+/// which of them is that of the step `shown`. The step under the mouse shows all
+/// of its names, or as many as fit and how many more there are. A name that does
+/// not fit is shortened. The count tells that more names stand there, so its
+/// room is reserved first, even if the name alone would have fit. If the
+/// shortened name with its count does not fit, try "…" with the count, then "…"
+/// alone. If none of those lines fit, show no name.
+fn shape_names(
     marks: &[CurveMark],
     shown: Option<usize>,
     width: Pixels,
     window: &Window,
-) -> Vec<Label> {
+) -> (Vec<(usize, ShapedLine)>, Option<usize>) {
     let style = window.text_style();
     let shape = |text: String| {
+        #[cfg(test)]
+        tests::record_made(2);
         let run = style.to_run(text.len());
         window
             .text_system()
@@ -716,25 +992,13 @@ fn shape_labels(
             lines.push((at, line));
         }
     }
-    let places: Vec<(f32, f32)> = lines
-        .iter()
-        .map(|(step, line)| {
-            let x = width * (*step as f32 / LAST as f32) - sizes::CURVE_MARK_DOT / 2.;
-            (x.into(), line.width.into())
-        })
-        .collect();
-    place_labels(&places, first, width.into(), sizes::CURVE_MARK_GAP.into())
-        .into_iter()
-        .map(|(ix, x)| Label {
-            line: lines[ix].1.clone(),
-            x: px(x),
-        })
-        .collect()
+    (lines, first)
 }
 
 fn paint_marks(
     plot: Plot,
     marks: &[CurveMark],
+    shift: f32,
     labels: Vec<Label>,
     window: &mut Window,
     cx: &mut App,
@@ -744,7 +1008,7 @@ fn paint_marks(
     // reach half over the edge, like the dot on the curve. Only names are cut.
     for step in marks.chunk_by(|a, b| a.step == b.step) {
         let center = point(
-            plot.x(step[0].step as f32),
+            plot.x(place(step[0].step, shift)),
             below.y + sizes::CURVE_MARK_DOT_TOP + sizes::CURVE_MARK_DOT / 2.,
         );
         paint_dot(center, sizes::CURVE_MARK_DOT, color::DIM, window);
@@ -774,7 +1038,8 @@ mod tests {
     use std::cell::RefCell;
 
     use gpui_kit::{
-        AppContext as _, Context, Primitive, Render, TestAppContext, test::TestWindowExt as _,
+        AppContext as _, Context, Modifiers, Primitive, Render, TestAppContext, VisualTestContext,
+        test::TestWindowExt as _,
     };
 
     use super::*;
@@ -789,6 +1054,12 @@ mod tests {
 
     thread_local! {
         static PAINTED: RefCell<Painted> = RefCell::default();
+        /// How often runs, strips and names were made.
+        static MADE: RefCell<[usize; 3]> = RefCell::default();
+    }
+
+    pub(super) fn record_made(what: usize) {
+        MADE.with_borrow_mut(|made| made[what] += 1);
     }
 
     pub(super) fn record_path(path: &Path, window: &Window) {
@@ -832,6 +1103,16 @@ mod tests {
         widths: impl IntoIterator<Item = f32>,
         curve: impl Fn() -> UsageCurve + 'static,
     ) -> Vec<Painted> {
+        paint_pointed(cx, widths, None, curve)
+    }
+
+    /// The same with the mouse on the step `pointed` of each of them.
+    fn paint_pointed(
+        cx: &mut TestAppContext,
+        widths: impl IntoIterator<Item = f32>,
+        pointed: Option<usize>,
+        curve: impl Fn() -> UsageCurve + 'static,
+    ) -> Vec<Painted> {
         cx.update(crate::init);
         let window = cx.open_window(size(px(800.), px(300.)), |_, _| Page(WIDTH, curve));
         widths
@@ -843,6 +1124,16 @@ mod tests {
                         cx.notify();
                     })
                     .unwrap();
+                if let Some(step) = pointed {
+                    cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+                        .unwrap();
+                    let at = point(px(width * step as f32 / LAST as f32), px(20.));
+                    VisualTestContext::from_window(window.into(), cx).simulate_mouse_move(
+                        at,
+                        None,
+                        Modifiers::default(),
+                    );
+                }
                 cx.update_window(window.into(), |_, window, cx| {
                     PAINTED.take();
                     window.refresh();
@@ -879,6 +1170,125 @@ mod tests {
         }
     }
 
+    /// Paths and names of each frame of a curve that goes from `from` to `to`, a
+    /// step later, at these times after it was told.
+    fn paint_way(cx: &mut TestAppContext, from: Values, to: Values, times: &[u64]) -> Vec<Painted> {
+        cx.update(crate::init);
+        let told = std::rc::Rc::new(std::cell::Cell::new((from, 1)));
+        let window = cx.open_window(size(px(800.), px(300.)), {
+            let told = told.clone();
+            move |_, _| {
+                Page(WIDTH, move || {
+                    let (values, step) = told.get();
+                    usage_curve("cpu", values, Some(75.), vec![])
+                        .second(values)
+                        .moves("a", step)
+                })
+            }
+        });
+        let frame = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                PAINTED.take();
+                window.render_frame(cx);
+                PAINTED.take()
+            })
+            .unwrap()
+        };
+        frame(cx);
+        told.set((to, 2));
+        frame(cx);
+        let mut passed = 0;
+        times
+            .iter()
+            .map(|&time| {
+                cx.executor()
+                    .advance_clock(std::time::Duration::from_millis(time - passed));
+                passed = time;
+                frame(cx)
+            })
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    fn a_curve_on_its_way_stays_in_its_box_and_out_of_gaps(cx: &mut TestAppContext) {
+        let mut from = [Some(90.); 60];
+        from[0] = Some(20.);
+        from[21..30].fill(None);
+        let mut to = from;
+        to.rotate_left(1);
+        to[59] = Some(30.);
+        let times = [0, 50, 150, 600];
+        for (time, painted) in times.iter().zip(paint_way(cx, from, to, &times)) {
+            assert!(!painted.paths.is_empty());
+            // The gap goes to the left with the curve. Edges of paths are soft,
+            // by one pixel.
+            let shift = if *time == 600 { 0. } else { 10. };
+            let (from, to) = (px(191. + shift), px(289.));
+            for area in &painted.paths {
+                assert!(
+                    area.left() >= px(-1.) && area.right() <= px(WIDTH + 1.),
+                    "at {time} ms: {area:?}"
+                );
+                assert!(
+                    area.right() <= from || area.left() >= to,
+                    "at {time} ms in the gap: {area:?}"
+                );
+            }
+        }
+    }
+
+    /// What was worked out in the frames of a curve with names that moves: in
+    /// each, how often its runs, their strips and the names were made.
+    #[gpui_kit::test]
+    fn a_frame_makes_each_thing_once(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let told = std::rc::Rc::new(std::cell::RefCell::new((20., "가", WIDTH)));
+        let window = cx.open_window(size(px(800.), px(300.)), {
+            let told = told.clone();
+            move |_, _| {
+                Page(WIDTH, move || {
+                    let (value, name, _) = *told.borrow();
+                    let mut values = [Some(50.); 60];
+                    values[59] = Some(value);
+                    let marks = vec![CurveMark {
+                        step: 30,
+                        label: name.into(),
+                    }];
+                    usage_curve("cpu", values, None, marks)
+                        .second(values)
+                        .moves("a", 1)
+                })
+            }
+        });
+        let frame = |cx: &mut TestAppContext| {
+            // Without a notice, so that the frame below is the only one.
+            window
+                .update(cx, |page, _, _| page.0 = told.borrow().2)
+                .unwrap();
+            cx.update_window(window.into(), |_, window, cx| {
+                MADE.take();
+                window.render_frame(cx);
+                MADE.take()
+            })
+            .unwrap()
+        };
+        frame(cx);
+        told.borrow_mut().0 = 80.;
+        for _ in 0..3 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(20));
+            // Runs and strips of the two lines, and no name shaped.
+            assert_eq!(frame(cx), [2, 2, 0]);
+        }
+        // Another name, and another width.
+        told.borrow_mut().1 = "나";
+        assert!(frame(cx)[2] > 0);
+        assert_eq!(frame(cx)[2], 0);
+        told.borrow_mut().2 = 400.;
+        assert!(frame(cx)[2] > 0);
+        assert_eq!(frame(cx)[2], 0);
+    }
+
     const LONG: &str = "아주아주 긴 이름을 가진 사람이 접속해서 이름이 그래프보다 훨씬 더 \
         길어졌습니다. 이 글은 한 줄에 다 들어가지 않으므로 뒤를 잘라서 보여줘야 합니다. \
         그러지 않으면 옆에 있는 다른 카드를 덮어 버리고, 그 카드의 숫자를 읽을 수 없게 됩니다.";
@@ -902,9 +1312,8 @@ mod tests {
                 "… 외 1개",
             ),
         ] {
-            let painted = paint(cx, move || {
-                usage_curve("cpu", [Some(50.); 60], None, marks.clone()).hovered(shown)
-            });
+            let curve = move || usage_curve("cpu", [Some(50.); 60], None, marks.clone());
+            let painted = paint_pointed(cx, [WIDTH], shown, curve).remove(0);
             let [(name, area, mask)] = &painted.names[..] else {
                 panic!("{:?}", painted.names);
             };
@@ -924,9 +1333,8 @@ mod tests {
     #[gpui_kit::test]
     fn a_name_that_fits_is_not_shortened(cx: &mut TestAppContext) {
         let marks = vec![mark(30, "민들레 접속"), mark(30, "도토리 접속")];
-        let painted = paint(cx, move || {
-            usage_curve("cpu", [Some(50.); 60], None, marks.clone()).hovered(Some(30))
-        });
+        let curve = move || usage_curve("cpu", [Some(50.); 60], None, marks.clone());
+        let painted = paint_pointed(cx, [WIDTH], Some(30), curve).remove(0);
         assert_eq!(painted.names[0].0, "도토리 접속, 민들레 접속");
     }
 
@@ -937,8 +1345,7 @@ mod tests {
         marks: &[CurveMark],
     ) -> Vec<Option<(String, f32)>> {
         let marks = marks.to_vec();
-        let curve =
-            move || usage_curve("cpu", [Some(50.); 60], None, marks.clone()).hovered(Some(30));
+        let curve = move || usage_curve("cpu", [Some(50.); 60], None, marks.clone());
         let check = |painted: Painted| {
             assert!(painted.names.len() <= 1, "{:?}", painted.names);
             let (name, area, mask) = painted.names.into_iter().next()?;
@@ -948,7 +1355,8 @@ mod tests {
             );
             Some((name, area.size.width.into()))
         };
-        paint_in(cx, widths, curve).into_iter().map(check).collect()
+        let painted = paint_pointed(cx, widths, Some(30), curve);
+        painted.into_iter().map(check).collect()
     }
 
     fn only_name(

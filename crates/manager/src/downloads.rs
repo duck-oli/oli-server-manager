@@ -81,6 +81,7 @@ pub(crate) fn doing(job: &JobView) -> String {
         Step::Setup => "설치하는 중",
         Step::Settings => "설정 목록을 만드는 중",
         Step::Copy => "복사하는 중",
+        Step::Pack => "모드팩 파일 받는 중",
         Step::Finish => "마무리하는 중",
     };
     match job.total {
@@ -98,6 +99,7 @@ pub(crate) fn backup_title(job: &BackupJob, server: &str) -> String {
         Work::Export => "백업 내보내기",
         Work::Move => "백업 옮기기",
         Work::Core => "코어 바꾸기",
+        Work::World => "월드 바꾸기",
     };
     format!("{server} {what}")
 }

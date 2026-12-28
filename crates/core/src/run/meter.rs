@@ -157,10 +157,8 @@ impl Meter {
     /// A process of the server has been started in `dir`. Gives the number of this
     /// run.
     ///
-    /// The history goes on: it is of the server, not of a process. The step in which
-    /// one ended and the next began has the average of both, of the network as of the
-    /// processor and the memory, and the end is marked if it was a crash. What is said
-    /// of the network now is of the new process alone.
+    /// The history begins anew with each run: nothing of the last is kept, neither a
+    /// value nor a mark. Until then the curve of the last goes on to the left.
     pub(super) fn begin(
         &self,
         process: &Arc<Process>,
@@ -169,6 +167,7 @@ impl Meter {
         net: Result<NetAgent, NoNet>,
     ) -> u64 {
         let mut state = self.lock();
+        state.history = History::since(Instant::now());
         state.usage = None;
         state.counted.get_or_insert_with(Instant::now);
         state.runs += 1;
@@ -437,6 +436,8 @@ impl Meter {
             space: state.space,
             history,
             marks: state.history.marks(now),
+            history_run: state.runs,
+            history_step: state.history.number(now),
             players: run.map_or_else(Players::default, |run| run.attendance.players()),
             net: run.map_or(NetState::Waiting, |run| match &run.net {
                 Ok(net) => *net.state().borrow(),
@@ -814,6 +815,7 @@ mod tests {
         {
             let mut state = meter.lock();
             let before = Instant::now() - Duration::from_secs(15);
+            state.history = History::since(before);
             state.history.push(
                 before,
                 Some(past),
@@ -834,6 +836,112 @@ mod tests {
         assert_eq!(after.history[59], None);
     }
 
+    #[test]
+    fn a_run_begins_the_history_anew() {
+        let process = Arc::new(Process::open(std::process::id(), false).unwrap().unwrap());
+        let meter = Meter::new();
+        let settings = || AtStart {
+            world: "world".into(),
+            port: 25565,
+            address: None,
+            max_players: 20,
+            answers: true,
+        };
+        let usage = |cpu| Usage {
+            cpu,
+            memory_mb: 256,
+            net: None,
+        };
+        let shown = || meter.overview.borrow().clone();
+        meter.begin(&process, Path::new("."), settings(), Err(NoNet::Failed));
+        {
+            let mut state = meter.lock();
+            let second = Duration::from_secs(1);
+            // Far enough back that there are steps before that of now.
+            let before = Instant::now() - Duration::from_secs(45);
+            state.history = History::since(before);
+            state
+                .history
+                .push(before, Some(usage(10.0)), second, second);
+            state
+                .history
+                .mark(before, MarkKind::Joined("a".to_string()));
+        }
+        meter.end(&process, true);
+        meter.backed_up(true);
+        // The curve of the last run stays, with what happened then and since.
+        let stopped = shown();
+        assert!(stopped.history.iter().any(Option::is_some));
+        assert_eq!(stopped.marks.len(), 3);
+
+        meter.begin(&process, Path::new("."), settings(), Err(NoNet::Failed));
+        let begun = shown();
+        assert_eq!(begun.history, [None; 60]);
+        assert_eq!(begun.marks, []);
+
+        // The steps are counted from this start, so the first reading is all
+        // that the first one holds.
+        let second = Duration::from_secs(1);
+        meter.used(&process, usage(90.0), (second, second), None);
+        let read = shown();
+        assert_eq!(read.history[59], Some(usage(90.0)));
+        assert_eq!(read.history[..59], [None; 59]);
+    }
+
+    #[test]
+    fn a_reading_of_an_earlier_process_comes_too_late() {
+        let open = || Arc::new(Process::open(std::process::id(), false).unwrap().unwrap());
+        let (first, second) = (open(), open());
+        let meter = Meter::new();
+        let settings = || AtStart {
+            world: "world".into(),
+            port: 25565,
+            address: None,
+            max_players: 20,
+            answers: true,
+        };
+        meter.begin(&first, Path::new("."), settings(), Err(NoNet::Failed));
+        meter.begin(&second, Path::new("."), settings(), Err(NoNet::Failed));
+        let usage = Usage {
+            cpu: 90.0,
+            memory_mb: 256,
+            net: None,
+        };
+        let second_long = Duration::from_secs(1);
+        meter.used(&first, usage, (second_long, second_long), None);
+        let overview = meter.overview.borrow().clone();
+        assert_eq!(overview.history, [None; 60]);
+        assert_eq!(overview.usage, None);
+    }
+
+    #[test]
+    fn the_overview_says_how_far_the_history_has_come() {
+        let process = Arc::new(Process::open(std::process::id(), false).unwrap().unwrap());
+        let meter = Meter::new();
+        let settings = || AtStart {
+            world: "world".into(),
+            port: 25565,
+            address: None,
+            max_players: 20,
+            answers: true,
+        };
+        let told = || {
+            let overview = meter.overview.borrow();
+            (overview.history_run, overview.history_step)
+        };
+        assert_eq!(told(), (0, 0));
+        meter.begin(&process, Path::new("."), settings(), Err(NoNet::Failed));
+        assert_eq!(told(), (1, 0));
+        meter.lock().history = History::since(Instant::now() - Duration::from_secs(25));
+        meter.has_room(Some(1024), None);
+        assert_eq!(told(), (1, 2));
+        // Also of one that has ended, whose curve goes on to the left.
+        meter.end(&process, false);
+        assert_eq!(told(), (1, 2));
+        meter.begin(&process, Path::new("."), settings(), Err(NoNet::Failed));
+        assert_eq!(told(), (2, 0));
+    }
+
     /// A meter whose process runs and was read at these times, in milliseconds since
     /// the first moment of the history, over so long, with something else published
     /// 20.05 s after that moment. The PC has been awake for `awake_since` ms of the
@@ -852,9 +960,7 @@ mod tests {
         {
             let mut state = meter.lock();
             let start = Instant::now() - Duration::from_millis(20_050);
-            state
-                .history
-                .push(start, None, Duration::ZERO, Duration::ZERO);
+            state.history = History::since(start);
             for &(at, over) in readings {
                 let usage = Usage {
                     cpu: 10.0,

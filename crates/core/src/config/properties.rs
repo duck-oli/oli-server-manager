@@ -134,6 +134,68 @@ impl Properties {
         }
     }
 
+    /// Sets every value of `over` that `takes` lets through, as `set` would one
+    /// after another, going through each of the two once: of a key that is
+    /// there twice the last line counts, in both. `false`, with some of them
+    /// set, once `goes_on` says no, which it is asked now and then.
+    pub(crate) fn lay_over(
+        &mut self,
+        over: &Properties,
+        takes: impl Fn(&str, &str) -> bool,
+        goes_on: impl Fn() -> bool,
+    ) -> bool {
+        /// How many entries are done between two questions.
+        const ASKED_EVERY: usize = 1024;
+        let mut places: HashMap<String, usize> = HashMap::new();
+        for (index, line) in self.lines.iter().enumerate() {
+            if let Some(entry) = &line.entry {
+                places.insert(entry.key.clone(), index);
+            }
+        }
+        // In the order they first come, each with the value that counts.
+        let mut keys = Vec::new();
+        let mut values: HashMap<&str, &str> = HashMap::new();
+        for entry in over.entries() {
+            if values.insert(&entry.key, &entry.value).is_none() {
+                keys.push(entry.key.as_str());
+            }
+        }
+        for (done, key) in keys.into_iter().enumerate() {
+            if done % ASKED_EVERY == 0 && !goes_on() {
+                return false;
+            }
+            let value = values[key];
+            if !takes(key, value) {
+                continue;
+            }
+            match places.get(key) {
+                Some(&index) => {
+                    let line = &mut self.lines[index];
+                    if line
+                        .entry
+                        .as_ref()
+                        .is_some_and(|entry| entry.value != value)
+                    {
+                        line.replace_value(value);
+                    }
+                }
+                None => {
+                    self.append(key, value);
+                    places.insert(key.to_string(), self.lines.len() - 1);
+                }
+            }
+        }
+        true
+    }
+
+    /// Takes out every entry that `keep` says no to, however it is written.
+    pub(crate) fn retain(&mut self, keep: impl Fn(&str, &str) -> bool) {
+        self.lines.retain(|line| {
+            let entry = line.entry.as_ref();
+            entry.is_none_or(|entry| keep(&entry.key, &entry.value))
+        });
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let bytes: Vec<u8> = self
             .lines

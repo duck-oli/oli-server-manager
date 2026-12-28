@@ -42,14 +42,19 @@ pub fn level_version(level_dat: &Path) -> Result<Option<LevelVersion>> {
         _ if level_dat.is_dir() => bad(),
         _ => failed(level_dat, error),
     })?;
+    version_of(&packed).ok_or_else(bad)
+}
+
+/// [`level_version`] of the bytes of a `level.dat`. `None` if they are not one.
+pub(crate) fn version_of(packed: &[u8]) -> Option<Option<LevelVersion>> {
     let mut bytes = Vec::new();
-    let unpacked = GzDecoder::new(packed.as_slice())
+    let unpacked = GzDecoder::new(packed)
         .take(MAX_SIZE + 1)
         .read_to_end(&mut bytes);
     if unpacked.is_err() || bytes.len() as u64 > MAX_SIZE {
-        return Err(bad());
+        return None;
     }
-    Nbt(&bytes).level().ok_or_else(bad)
+    Nbt(&bytes).level()
 }
 
 /// What is left to read of a document of NBT. It is read as it goes by and nothing
