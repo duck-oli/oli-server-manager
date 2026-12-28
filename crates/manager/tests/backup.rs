@@ -357,7 +357,8 @@ fn a_change_of_the_core_that_was_taken_back_is_told_as_one(cx: &mut TestAppConte
         run.told(cx).as_deref(),
         Some("'참나무 마을'의 코어를 바꾸다 멈췄습니다")
     );
-    assert!(run.has(cx, "코어 바꾸기를 끝내지 못해 처음 상태로 돌려놓았습니다."));
+    // True of a change and of one that was being taken back.
+    assert!(run.has(cx, "코어를 바꾸다 멈춰 하기 전으로 돌려놓았습니다."));
     // No backup is named, as none was being put back.
     assert!(!run.has(cx, "서버 폴더를 되살리기 전으로 돌려놓았습니다."));
     run.dismiss(cx);
@@ -423,9 +424,9 @@ fn what_was_kept_beside_a_core_that_was_taken_back_is_named(cx: &mut TestAppCont
     // With the words of the notice of a backup that was taken back.
     assert!(run.has(
         cx,
-        "코어 바꾸기를 끝내지 못해 처음 상태로 돌려놓았습니다. 그 뒤에 바뀐 것은 libraries.edited, server.jar.edited로 남겨 두었습니다."
+        "코어를 바꾸다 멈춰 하기 전으로 돌려놓았습니다. 그 뒤에 바뀐 것은 libraries.edited, server.jar.edited로 남겨 두었습니다."
     ));
-    assert!(run.has(cx, "서버 설정에서 다시 바꿀 수 있습니다."));
+    assert!(run.has(cx, "서버 설정에서 다시 할 수 있습니다."));
 }
 
 #[gpui_kit::test]

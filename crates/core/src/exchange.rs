@@ -777,8 +777,8 @@ pub(crate) struct Unit {
     pub(crate) comes: Option<String>,
     /// Where what takes its place is in the server folder itself, from where
     /// it is moved there and to where it goes back: a part of a world that
-    /// another kind of server looks for elsewhere. Nothing was at the place
-    /// then, and nothing comes from `new`.
+    /// another kind of server looks for elsewhere. Nothing comes from `new`
+    /// then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) from_root: Option<String>,
     /// Which file or folder that is, by what moving it leaves alone, see
@@ -823,6 +823,15 @@ impl Unit {
         }
     }
 
+    /// As `moved`, over what is at `at`, which is moved aside as what goes
+    /// for something from `new` is.
+    pub(crate) fn moved_over(from: &str, at: &str) -> Unit {
+        Unit {
+            was_there: true,
+            ..Unit::moved(from, at)
+        }
+    }
+
     /// Where that is which takes the place, beside or in the server folder.
     fn source(&self) -> Option<&String> {
         self.comes.as_ref().or(self.from_root.as_ref())
@@ -857,8 +866,8 @@ impl Record {
                 return bad(&unit.at);
             }
             if let Some(from) = &unit.from_root {
-                // It is moved to where nothing is, and back from there.
-                if unit.was_there || unit.comes.is_some() {
+                // One thing comes to the place, and goes back from there.
+                if unit.comes.is_some() {
                     return bad(&unit.at);
                 }
                 if !places.add(from) {
@@ -1511,11 +1520,16 @@ fn take_back(
     // Only one that is empty: what someone put there since is not the app's.
     for folder in made.iter().rev() {
         let path = path_of(root, folder);
-        match std::fs::remove_dir(&path) {
-            Ok(()) => reached(Moment::MovedBack),
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => {}
-            Err(error) => return Err(failed(&path, error)),
+        // As patiently as all else is moved: whoever looks into what has
+        // just appeared must not leave the server broken off.
+        let removed = patiently(limit, || match std::fs::remove_dir(&path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => Ok(false),
+            Err(error) => Err(failed(&path, error)),
+        })?;
+        if removed {
+            reached(Moment::MovedBack);
         }
     }
     Ok(back.kept)
@@ -1586,12 +1600,31 @@ impl Back<'_> {
         Ok(())
     }
 
-    /// Takes back a unit that was moved within the server folder from `from`:
-    /// what lies at its place goes back there if nothing is there, as when
-    /// its turn came and nothing was done since. Otherwise it is where it was
-    /// and what lies at the place is someone's own, which is kept beside.
-    /// Nothing of it is deleted, so nobody asks which thing it is.
+    /// Takes back a unit that was moved within the server folder from `from`,
+    /// and what was put aside for it.
     fn moved_within(&mut self, unit: &Unit, from: &str) -> Result<()> {
+        let aside = path_of(&self.old, &unit.at);
+        let is_aside = unit.was_there && is_there(&aside)?;
+        // As it was before: what lies at the place is what was there.
+        if unit.was_there && !is_aside {
+            return Ok(());
+        }
+        self.back_within(unit, from)?;
+        if is_aside {
+            let _way = (self.way_to(&unit.at, true)?, way(&self.old, &unit.at)?);
+            (self.on_step)(SwapStep::Moving);
+            moved(&aside, &path_of(self.root, &unit.at), self.limit)?;
+            reached(Moment::MovedBack);
+        }
+        Ok(())
+    }
+
+    /// What lies at the place of a unit that was moved within the server
+    /// folder goes back to `from` if nothing is there, as when its turn came
+    /// and nothing was done since. Otherwise it is where it was and what lies
+    /// at the place is someone's own, which is kept beside. Nothing of it is
+    /// deleted, so nobody asks which thing it is.
+    fn back_within(&mut self, unit: &Unit, from: &str) -> Result<()> {
         let at = unit.came_at().unwrap_or_else(|| unit.at.clone());
         let place = path_of(self.root, &at);
         let Some(_way) = self.way_to(&unit.at, false)? else {
@@ -2991,6 +3024,71 @@ mod tests {
         }
     }
 
+    /// As `moves`, with one of the files going over one that the server made
+    /// anew at its place.
+    fn moves_over<'a>(place: &Place, swap: &Swap<'a>) -> (Begun<'a>, Vec<Unit>) {
+        let anew = place.root.join("world/data/minecraft/rules.dat");
+        std::fs::create_dir_all(anew.parent().unwrap()).unwrap();
+        std::fs::write(anew, "made anew").unwrap();
+        let (begun, mut units) = moves(swap);
+        units[2] = Unit::moved_over(
+            "world/dimensions/overworld/data/rules.dat",
+            "world/data/minecraft/rules.dat",
+        );
+        (begun, units)
+    }
+
+    #[test]
+    fn what_is_moved_over_something_puts_that_aside_and_gives_it_back() {
+        let place = with_world();
+        let swap = place.swap();
+        let (begun, units) = moves_over(&place, &swap);
+        begun.run(units, Vec::new(), &free, &|_| {}).unwrap();
+        let now = server_of(&place);
+        assert!(now.contains(&pair("world/data/minecraft/rules.dat", "rules")));
+        assert!(now.contains(&pair("world/data/minecraft/weather.dat", "weather")));
+        // What was there went with all else that was put aside.
+        assert!(
+            !now.iter().any(|(_, holds)| holds == "made anew"),
+            "{now:?}"
+        );
+        assert!(!place.is_unfinished() && !place.has_rest());
+
+        // At every step of the exchange, and of taking it back.
+        for (ends_at, back_ends_at) in (1..=14).flat_map(|at| [(at, 0), (at, 1), (at, 2), (at, 3)])
+        {
+            let place = with_world();
+            let swap = place.swap();
+            let (begun, units) = moves_over(&place, &swap);
+            let before = server_of(&place);
+            let ending = |ends_at: usize| {
+                let steps = Cell::new(0);
+                move |_: SwapStep| {
+                    steps.set(steps.get() + 1);
+                    if steps.get() == ends_at {
+                        resume_unwind(Box::new(()));
+                    }
+                }
+            };
+            let on_step = ending(ends_at);
+            let ended = catch_unwind(AssertUnwindSafe(|| {
+                begun.run(units, Vec::new(), &free, &on_step)
+            }));
+            if matches!(ended, Ok(Ok(()))) {
+                continue;
+            }
+            let name = format!("ended at {ends_at}, then at {back_ends_at}");
+            assert!(ended.is_err(), "{name}");
+            if back_ends_at > 0 {
+                let on_step = ending(back_ends_at);
+                let _ = catch_unwind(AssertUnwindSafe(|| swap.recover(|| Ok(()), &on_step)));
+            }
+            swap.recover(|| Ok(()), &|_| {}).unwrap();
+            assert_eq!(server_of(&place), before, "{name}");
+            assert!(!place.is_unfinished() && !place.has_rest(), "{name}");
+        }
+    }
+
     #[test]
     fn a_move_that_fails_takes_the_others_and_the_folders_back() {
         let place = with_world();
@@ -3103,6 +3201,45 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_was_made_and_is_held_for_a_moment_is_waited_for() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let place = with_world();
+        let before = server_of(&place);
+        let swap = place.swap();
+        let (begun, units) = moves(&swap);
+        // It ends when the folders are made and nothing is moved yet.
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            begun.run(units, Vec::new(), &free, &|step| {
+                if step == SwapStep::Moving {
+                    resume_unwind(Box::new(()));
+                }
+            })
+        }));
+        assert!(ended.is_err());
+        // Another program looks into one of them, as a virus scanner does
+        // with what has just appeared, and lets nobody remove it meanwhile.
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let mut held = OpenOptions::new();
+        let held = held.read(true).share_mode(3).custom_flags(BACKUP_SEMANTICS);
+        let held = held.open(place.root.join("world/data/minecraft")).unwrap();
+        let looking = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+
+        let patient = Swap {
+            held_limit: Duration::from_secs(5),
+            ..place.swap()
+        };
+        let (told, kept) = patient.recover_naming(|| Ok(()), &|_| {}).unwrap();
+        looking.join().unwrap();
+        assert_eq!(told, Recovered::TakenBack(Purpose::Core));
+        assert_eq!(kept, Vec::<String>::new());
+        assert_eq!(server_of(&place), before);
+        assert!(!place.is_unfinished() && !place.has_rest());
+    }
+
+    #[test]
     fn moves_that_could_not_be_taken_back_are_not_written_down() {
         let refused = |units: Vec<Unit>| {
             let place = with_world();
@@ -3144,11 +3281,9 @@ mod tests {
         // It comes to where nothing is, and from where something is.
         let over = vec![Unit::moved("world_nether/DIM-1", "world/level.dat")];
         assert!(is_name(refused(over), "world_nether/DIM-1"));
-        let onto = Unit {
-            was_there: true,
-            ..Unit::moved("world/level.dat", "world_nether/level.dat")
-        };
-        assert!(is_name(refused(vec![onto]), "world_nether/level.dat"));
+        // Nor over something that is not there.
+        let onto = Unit::moved_over("world/level.dat", "world_nether/level.dat");
+        assert!(matches!(refused(vec![onto]), Error::ChangedOnDisk(_)));
         let gone = vec![Unit::moved("world_the_end/DIM1", "world/DIM1")];
         assert!(matches!(refused(gone), Error::ChangedOnDisk(_)));
         // The app's own is not moved either.

@@ -239,7 +239,17 @@ impl Backups {
     /// [`Error::Changing`]: it has another core or a world of another
     /// version, another change of it can be taken back, or there is something
     /// else to be said first.
-    pub async fn change_core(self: &Arc<Self>, id: &str, wish: CoreWish, seen: Seen) -> Result<()> {
+    ///
+    /// The server can be started while the core is made ready. Unless it
+    /// `may_stop` the server, one that is on when its turn comes is left on:
+    /// that is [`Error::AlreadyRunning`], and nothing is changed.
+    pub async fn change_core(
+        self: &Arc<Self>,
+        id: &str,
+        wish: CoreWish,
+        seen: Seen,
+        may_stop: bool,
+    ) -> Result<()> {
         let (this, server, wanted) = (self.clone(), id.to_string(), wish.clone());
         // Before anything is asked of the publisher.
         let looked = blocking(move || this.look_at_change(&server, &wanted));
@@ -260,7 +270,7 @@ impl Backups {
             id,
             Work::Core,
             |cancel| fetched(tools, [looked.beside, Some(looked.servers)], want, cancel),
-            move |this, job, had| changed(this, job, &server, had, &wish, &seen),
+            move |this, job, had| changed(this, job, &server, had, (&wish, &seen), may_stop),
         )
         .await
     }
@@ -332,13 +342,15 @@ impl Backups {
     /// backup has to be the very one that was made then. Nor is it waited
     /// for a copy that is being made of the server: that is
     /// [`Error::Changing`] too.
-    pub async fn undo_core(self: &Arc<Self>, id: &str, undo: &Undo) -> Result<()> {
+    /// Without `may_stop` a server that is on is not stopped for it, as with
+    /// a restore.
+    pub async fn undo_core(self: &Arc<Self>, id: &str, undo: &Undo, may_stop: bool) -> Result<()> {
         if self.is_copied(id) {
             return Err(Error::Changing(id.to_string()));
         }
         let (server, agreed) = (id.to_string(), undo.clone());
         self.run(id, Work::Restore, move |this, job| {
-            undone(this, job, &server, &agreed)
+            undone(this, job, &server, &agreed, may_stop)
         })
         .await
     }
@@ -595,8 +607,8 @@ fn changed(
     job: &Job,
     id: &str,
     had: Had,
-    wish: &CoreWish,
-    seen: &Seen,
+    (wish, seen): (&CoreWish, &Seen),
+    may_stop: bool,
 ) -> Result<()> {
     let Had { folder, ready } = had;
     let state = &this.ctx.paths.state;
@@ -617,7 +629,7 @@ fn changed(
         this.check_rooms(server, &ready)
     })?;
     job.check()?;
-    let _kept = stopped(this, job, id, true)?;
+    let _kept = stopped(this, job, id, may_stop)?;
     job.stage(Stage::Waiting);
     // From before it is looked at what goes until all is over nobody writes
     // into the folder for the user, as when a backup is put back.
@@ -655,7 +667,7 @@ fn changed(
 
 /// The rest of taking a change back: the caller has the turn of the server and
 /// that of copying.
-fn undone(this: &Backups, job: &Job, id: &str, agreed: &Undo) -> Result<()> {
+fn undone(this: &Backups, job: &Job, id: &str, agreed: &Undo, may_stop: bool) -> Result<()> {
     let state = &this.ctx.paths.state;
     // Not by a note that may be of the change before the last.
     settle(this, id)?;
@@ -691,7 +703,12 @@ fn undone(this: &Backups, job: &Job, id: &str, agreed: &Undo) -> Result<()> {
             begun: &begun,
         }),
     };
-    let done = restore(this, job, id, asked, true);
+    let done = restore(this, job, id, asked, may_stop);
+    if done.is_ok() {
+        // As after any whole backup that is put back: the world is the one
+        // of before the change, whatever became of a run since.
+        this.supervisor.has_other_world(id, false);
+    }
     let _ = settle(this, id);
     done
 }
@@ -1207,10 +1224,13 @@ fn planned(
     let mut units: Vec<Unit> = units.into_values().collect();
     for one in moves {
         // As the disk spells them, as far as they are there.
-        units.push(Unit::moved(
-            &spelled(root, &one.from)?,
-            &spelled(root, &one.to)?,
-        ));
+        let (from, to) = (spelled(root, &one.from)?, spelled(root, &one.to)?);
+        units.push(match one.over {
+            // What is there goes aside, and is deleted in the end as what
+            // goes of the old core is: only as the backup has it.
+            true => Unit::moved_over(&from, &to),
+            false => Unit::moved(&from, &to),
+        });
     }
     Ok(Plan { units, stays })
 }

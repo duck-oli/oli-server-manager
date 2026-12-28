@@ -280,13 +280,16 @@ impl Backups {
         dir.is_some_and(|dir| crate::exchange::is_unfinished(&self.ctx.paths.state, id, &dir))
     }
 
-    /// Returns once no job of this server goes on and it is not read for a copy.
-    /// If it is off it can be started then.
+    /// Returns once no job of this server goes on that holds it, and it is not
+    /// read for a copy. If it is off it can be started then. A change of the
+    /// core that is still getting the new core holds nothing of the server:
+    /// that can take long, and the server is played on meanwhile.
     pub async fn until_free(&self, id: &str) {
         let (mut jobs, mut read) = (self.jobs(), self.read.subscribe());
-        while self.busy(id) {
+        let is_held = || holds_starts(&self.board.views.borrow(), id) || self.is_copied(id);
+        while is_held() {
             // Both are ours, so they do not go away.
-            let _ = jobs.wait_for(|jobs| !is_busy(jobs, id)).await;
+            let _ = jobs.wait_for(|jobs| !holds_starts(jobs, id)).await;
             let _ = read.wait_for(|read| !read.contains(id)).await;
         }
     }
@@ -705,6 +708,11 @@ impl Backups {
         let (this, id) = (self.clone(), id.to_string());
         blocking(move || {
             let _turns = turns;
+            // What is noted of the core says which files are the app's: as
+            // the last change left it, not as it was before. If it cannot be
+            // settled now the older note is read, by which only files stay
+            // that could have gone.
+            let _ = crate::core_change::settle(&this, &id);
             let copying = Copying {
                 reads_back: false,
                 take: &|server, worlds, running, _, p| take(server, worlds, running, p),
@@ -1942,6 +1950,14 @@ struct Board {
     failed: Mutex<Vec<BackupJob>>,
 }
 
+/// Whether a job is in the way of starting the server, see
+/// [`Backups::until_free`].
+fn holds_starts(jobs: &[BackupJob], id: &str) -> bool {
+    let fetches = |job: &BackupJob| (job.work, job.stage) == (Work::Core, Stage::Fetching);
+    jobs.iter()
+        .any(|job| job.server_id == id && matches!(job.state, JobState::Active) && !fetches(job))
+}
+
 fn is_busy(jobs: &[BackupJob], id: &str) -> bool {
     jobs.iter()
         .any(|job| job.server_id == id && matches!(job.state, JobState::Active))
@@ -2172,6 +2188,7 @@ fn again(error: &Error) -> Error {
             reason,
         },
         Error::NoWorldInBackup => Error::NoWorldInBackup,
+        Error::WorldOfOtherKind => Error::WorldOfOtherKind,
         Error::RestoreUnfinished(id) => Error::RestoreUnfinished(id.clone()),
         Error::CommandsWaiting(id) => Error::CommandsWaiting(id.clone()),
         Error::ConsoleClosed(id) => Error::ConsoleClosed(id.clone()),

@@ -540,6 +540,52 @@ fn a_running_server_with_no_one_on_it_is_not_asked_about(cx: &mut TestAppContext
     assert_eq!(run.changes().len(), 1);
 }
 
+/// Whether each change and undo that was asked for may stop the server.
+fn may_stop(run: &Run) -> Vec<bool> {
+    let calls = run.backend.calls().into_iter();
+    let said = calls.filter_map(|call| match call {
+        Call::CoreMayStop(_, may_stop) => Some(may_stop),
+        _ => None,
+    });
+    said.collect()
+}
+
+#[gpui_kit::test]
+fn the_server_is_stopped_only_if_the_button_that_was_pressed_said_so(cx: &mut TestAppContext) {
+    // It is on, and both buttons say that it is stopped.
+    let demo = DemoBackend::changed_core_mockup();
+    demo.set_overview(OAK, Default::default());
+    let run = settings_of(cx, demo);
+    run.click(cx, CHANGE);
+    run.answer(cx, "끄고 바꾸기");
+    cx.run_until_parked();
+    assert_eq!(may_stop(&run), [true]);
+
+    let demo = DemoBackend::changed_core_mockup();
+    let run = settings_of(cx, demo);
+    run.click(cx, UNDO);
+    run.answer(cx, "끄고 되돌리기");
+    cx.run_until_parked();
+    assert_eq!(may_stop(&run), [true]);
+
+    // It is off: whoever starts it before its turn comes keeps it on.
+    let demo = DemoBackend::changed_core_mockup();
+    demo.set_state(OAK, RunState::Stopped);
+    let run = settings_of(cx, demo);
+    run.click(cx, CHANGE);
+    run.answer(cx, "바꾸기");
+    cx.run_until_parked();
+    assert_eq!(may_stop(&run), [false]);
+
+    let demo = DemoBackend::changed_core_mockup();
+    demo.set_state(OAK, RunState::Stopped);
+    let run = settings_of(cx, demo);
+    run.click(cx, UNDO);
+    run.answer(cx, "되돌리기");
+    cx.run_until_parked();
+    assert_eq!(may_stop(&run), [false]);
+}
+
 #[gpui_kit::test]
 fn undoing_asks_and_the_button_goes_after(cx: &mut TestAppContext) {
     let demo = DemoBackend::core_mockup();
@@ -703,6 +749,28 @@ fn a_server_that_is_another_by_now_is_asked_about_anew(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn a_change_that_gives_up_after_it_stopped_the_server_says_that_it_is_off(cx: &mut TestAppContext) {
+    let demo = DemoBackend::core_mockup();
+    demo.set_overview(OAK, Default::default());
+    let run = settings_of(cx, demo);
+    run.backend.hold_core_change();
+    run.click(cx, CHANGE);
+    // Someone goes on writing into the folder once the server is stopped.
+    run.backend
+        .fail_next_backup(Error::Changing(OAK.to_string()));
+    run.answer(cx, "끄고 바꾸기");
+    run.backend.set_state(OAK, RunState::Stopped);
+    run.backend.release_core_change();
+    cx.run_until_parked();
+    // Not asked anew without a word: the server is off by now.
+    assert!(!run.has(cx, "코어 바꾸기"), "{:?}", run.names(cx));
+    assert_eq!(
+        run.told(cx),
+        ["'참나무 마을'을 껐지만 코어를 바꾸지 못했습니다"]
+    );
+}
+
+#[gpui_kit::test]
 fn a_change_that_fails_is_told(cx: &mut TestAppContext) {
     let run = stopped(cx);
     run.click(cx, CHANGE);
@@ -735,6 +803,47 @@ fn the_end_of_the_app_says_that_it_waits_for_a_change_of_the_core(cx: &mut TestA
     cx.run_until_parked();
     assert!(run.has(cx, "코어를 바꾸는 중"), "{:?}", run.names(cx));
     assert!(!run.has(cx, "백업을 마치는 중"));
+}
+
+#[gpui_kit::test]
+fn the_end_of_the_app_says_that_it_waits_for_a_backup_that_is_put_back(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    // As an undo is: the backup of before the change goes back.
+    run.backend.set_backup_jobs(vec![BackupJob {
+        work: Work::Restore,
+        ..core_job(Stage::Swapping)
+    }]);
+    cx.run_until_parked();
+    run.model.update(cx, |model, cx| model.quit_from_tray(cx));
+    cx.run_until_parked();
+    // The download is asked about first, as before any backup.
+    run.answer(cx, "취소하고 끝내기");
+    cx.run_until_parked();
+    assert!(run.has(cx, "백업을 되살리는 중"), "{:?}", run.names(cx));
+    assert!(!run.has(cx, "백업을 마치는 중"));
+}
+
+#[gpui_kit::test]
+fn a_start_that_waits_for_another_core_says_so(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    run.backend.set_backup_jobs(vec![core_job(Stage::Swapping)]);
+    cx.run_until_parked();
+    run.model
+        .update(cx, |model, cx| model.start(OAK, false, cx));
+    cx.run_until_parked();
+    assert!(run.has(cx, "코어를 바꾼 뒤 켭니다"), "{:?}", run.names(cx));
+    assert!(!run.has(cx, "백업이 끝나면 켭니다"));
+}
+
+#[gpui_kit::test]
+fn a_server_that_gets_another_core_is_not_removed_and_says_why(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    run.backend.set_backup_jobs(vec![core_job(Stage::Swapping)]);
+    cx.run_until_parked();
+    assert_eq!(
+        run.description(cx, "휴지통으로 보내기"),
+        "코어를 바꾼 뒤에 삭제할 수 있습니다"
+    );
 }
 
 #[gpui_kit::test]

@@ -533,14 +533,27 @@ pub trait Backend: 'static {
     /// user agreed. If the server is another by now, or there is something
     /// else to say of the change, it is `Error::Changing` and nothing is
     /// done: it is asked and confirmed anew.
-    fn change_core(&self, id: &str, wish: CoreWish, seen: CoreSeen) -> Fut<Result<()>>;
+    ///
+    /// The server can be started while the new core is got. Without
+    /// `may_stop`, one that is on when the change comes to it is not stopped,
+    /// and [`Error::AlreadyRunning`] comes instead. Once the core is there, a
+    /// start that is owed for a crash waits, and is given up if the core is
+    /// changed: a changed server is not started by itself.
+    fn change_core(
+        &self,
+        id: &str,
+        wish: CoreWish,
+        seen: CoreSeen,
+        may_stop: bool,
+    ) -> Fut<Result<()>>;
     /// The core the server had before its last change, while that can be
     /// taken back.
     fn undo_of_core(&self, id: &str) -> Fut<Option<CoreUndo>>;
     /// Puts back the backup that was made before the core was changed last:
     /// `undo` is what `undo_of_core` told and the user agreed to. If that is
-    /// not what can be taken back any more it is `Error::Changing`.
-    fn undo_core(&self, id: &str, undo: CoreUndo) -> Fut<Result<()>>;
+    /// not what can be taken back any more it is `Error::Changing`. `may_stop`
+    /// and a start that is owed for a crash are as with `restore_backup`.
+    fn undo_core(&self, id: &str, undo: CoreUndo, may_stop: bool) -> Fut<Result<()>>;
     /// How many cores are kept, and what they take in bytes.
     fn kept_cores(&self) -> Fut<(usize, u64)>;
     /// Removes the cores that are kept, but those in use right now.
@@ -1447,7 +1460,7 @@ impl Backend for CoreBackend {
     fn clean_leftovers(&self) -> Fut<()> {
         let paths = self.ctx.paths.clone();
         self.runtime.spawn(clean_after_update());
-        blocking(
+        let tidied = blocking(
             &self.runtime,
             || (),
             move || {
@@ -1458,7 +1471,13 @@ impl Backend for CoreBackend {
                 clean_leftovers(&paths);
                 places::clean(&paths);
             },
-        )
+        );
+        let (cores, runtime) = (self.ctx.cores.clone(), self.runtime.clone());
+        Box::pin(async move {
+            tidied.await;
+            // After that, and waited for by nobody: it can be much to delete.
+            expire_cores(&runtime, cores);
+        })
     }
 
     fn orphans(&self) -> Fut<Vec<Orphan>> {
@@ -1821,9 +1840,22 @@ impl Backend for CoreBackend {
         })
     }
 
-    fn change_core(&self, id: &str, wish: CoreWish, seen: CoreSeen) -> Fut<Result<()>> {
+    fn change_core(
+        &self,
+        id: &str,
+        wish: CoreWish,
+        seen: CoreSeen,
+        may_stop: bool,
+    ) -> Fut<Result<()>> {
         let id = id.to_string();
-        self.with_backups(move |backups| async move { backups.change_core(&id, wish, seen).await })
+        let joined = self.joined.clone();
+        self.with_backups(move |backups| async move {
+            // Until the core is there nothing of the server is held, and a
+            // start that is owed goes on.
+            let held = past_fetching(&backups, &id);
+            let changing = backups.change_core(&id, wish, seen, may_stop);
+            joined.calling_off_start(&id, held, changing).await
+        })
     }
 
     fn undo_of_core(&self, id: &str) -> Fut<Option<CoreUndo>> {
@@ -1836,9 +1868,15 @@ impl Backend for CoreBackend {
         Box::pin(async move { asked.await.ok().flatten() })
     }
 
-    fn undo_core(&self, id: &str, undo: CoreUndo) -> Fut<Result<()>> {
+    fn undo_core(&self, id: &str, undo: CoreUndo, may_stop: bool) -> Fut<Result<()>> {
         let id = id.to_string();
-        self.with_backups(move |backups| async move { backups.undo_core(&id, &undo).await })
+        let joined = self.joined.clone();
+        self.with_backups(move |backups| async move {
+            let undoing = backups.undo_core(&id, &undo, may_stop);
+            joined
+                .calling_off_start(&id, std::future::ready(()), undoing)
+                .await
+        })
     }
 
     fn kept_cores(&self) -> Fut<(usize, u64)> {
@@ -2106,6 +2144,28 @@ struct Joined {
     stops_begun: AtomicU64,
 }
 
+/// Removes, in the background, the kept cores that nothing has used for 30
+/// days, those that are damaged, and what was left half made. One that is in
+/// use stays. Once at the start of the app: otherwise every core stays until
+/// the user empties the store.
+fn expire_cores(runtime: &Handle, cores: Arc<Cores>) {
+    runtime.spawn_blocking(move || cores.expire(SystemTime::now()));
+}
+
+/// Returns once a change of the core of this server has the new core and
+/// waits for the server, or goes on with it.
+async fn past_fetching(backups: &Backups, id: &str) {
+    let holds = |job: &BackupJob| {
+        job.server_id == id
+            && job.work == backup::Work::Core
+            && job.stage != backup::Stage::Fetching
+            && matches!(job.state, mcsm_core::jobs::JobState::Active)
+    };
+    let mut jobs = backups.jobs();
+    // The sender is of the backups, which whoever asks keeps.
+    let _ = jobs.wait_for(|jobs| jobs.iter().any(holds)).await;
+}
+
 /// A server that is not to be removed while something is done with its backups,
 /// or waits to be: that work would find its folder gone.
 fn left_by_backups(backups: &Backups, id: &str) -> Result<()> {
@@ -2116,6 +2176,29 @@ fn left_by_backups(backups: &Backups, id: &str) -> Result<()> {
 }
 
 impl Joined {
+    /// Has `work` call off the start that is owed for a crash of the server,
+    /// as putting a backup back does: from when `held` is over the start
+    /// waits, and it is given up if the work is done. Work that fails, or
+    /// that ends before `held` is over, has done nothing to the server, and
+    /// the start goes on as without it.
+    async fn calling_off_start<T>(
+        self: &Arc<Self>,
+        id: &str,
+        held: impl Future<Output = ()>,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let (mut held, mut work) = (std::pin::pin!(held), std::pin::pin!(work));
+        tokio::select! {
+            biased;
+            done = &mut work => return done,
+            () = &mut held => {}
+        }
+        let restoring = Restoring::new(self, id);
+        let done = work.await;
+        restoring.over(done.is_ok());
+        done
+    }
+
     fn stops(&self) -> MutexGuard<'_, HashMap<String, watch::Sender<u64>>> {
         locked(&self.stops)
     }
@@ -4362,6 +4445,121 @@ mod tests {
         gpui_kit::block_on(restore("none")).unwrap_err();
         states.send_replace(crashed(3));
         goes_on(runtime.block_on(start(3)).unwrap());
+    }
+
+    #[test]
+    fn the_kept_cores_are_looked_through_at_the_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let backend = CoreBackend::open(&paths_in(&temp), runtime.handle().clone()).unwrap();
+        let cores = backend.ctx.cores.clone();
+        // One that is good and was kept just now, and what an app that ended
+        // left half made beside it.
+        let from = temp.path().join("from");
+        std::fs::create_dir(&from).unwrap();
+        std::fs::write(from.join("server.jar"), "a jar").unwrap();
+        let key = mcsm_core::cores::CoreKey {
+            kind: ServerKind::Paper,
+            loader: None,
+            game: "26.4.1".to_string(),
+            build: "7".to_string(),
+        };
+        let launch = mcsm_core::model::LaunchSpec::Jar {
+            file: "server.jar".to_string(),
+        };
+        cores.keep(&from, &key, &launch, 25, None).unwrap();
+        let left = backend.ctx.paths.cores().join("tmp-left");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::write(left.join("server.jar"), "half").unwrap();
+
+        expire_cores(runtime.handle(), cores.clone());
+        until("what was left over is gone", || !left.exists());
+        assert_eq!(cores.totals().0, 1, "the one that is used stays");
+    }
+
+    #[test]
+    fn a_start_after_a_crash_is_given_up_for_a_change_of_the_core() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let backend = CoreBackend::open(&paths_in(&temp), runtime.handle().clone()).unwrap();
+        add_with_world(&backend, &temp.path().join("a"), "a", false);
+        started(&backend);
+        let crashed = |run| {
+            let (code, report) = (Some(1), None);
+            snapshot(RunState::Crashed { code, report }, run)
+        };
+        let states = watch::Sender::new(crashed(1));
+        backend.joined.stand_in("a", states.subscribe());
+        let seen = backend.joined.followed_by("a").unwrap();
+        seen.send_replace(Some(9));
+        let start = |run| {
+            let joined = backend.joined.clone();
+            runtime.spawn(async move { joined.start_after_crash("a", run, 0).await })
+        };
+        let given_up = |started: Result<(), StartError>| {
+            assert!(
+                matches!(started, Err(StartError::Other(Error::Cancelled))),
+                "{started:?}"
+            );
+        };
+        let goes_on = |started: Result<(), StartError>| {
+            assert!(
+                matches!(started, Err(StartError::Problems(_))),
+                "{started:?}"
+            );
+        };
+        // Work on the core of "a" that gets its core until it is told to go
+        // on, and then ends as it is told.
+        type Told<T> = tokio::sync::oneshot::Sender<T>;
+        let work = || {
+            let (fetched, is_fetched) = tokio::sync::oneshot::channel::<()>();
+            let (end, ended) = tokio::sync::oneshot::channel::<Result<()>>();
+            let joined = backend.joined.clone();
+            let working = runtime.spawn(async move {
+                let held = async { is_fetched.await.unwrap() };
+                let work = async { ended.await.unwrap() };
+                joined.calling_off_start("a", held, work).await
+            });
+            let told: (Told<()>, Told<Result<()>>) = (fetched, end);
+            (told, working)
+        };
+
+        // While the new core is got, a start that is owed goes on.
+        let ((fetched, end), working) = work();
+        goes_on(runtime.block_on(start(1)).unwrap());
+        // From then on it waits, and is given up once the core is changed.
+        fetched.send(()).unwrap();
+        until("the work holds the start", || {
+            let noted = backend.joined.restored.borrow().get("a").copied();
+            noted.is_some_and(|one| one.pending > 0)
+        });
+        let waiting = start(1);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished(), "it waits for the change");
+        end.send(Ok(())).unwrap();
+        runtime.block_on(working).unwrap().unwrap();
+        given_up(runtime.block_on(waiting).unwrap());
+        given_up(runtime.block_on(start(1)).unwrap());
+
+        // A change that fails has done nothing: the server is started as
+        // without it, also if it failed before it had its core.
+        states.send_replace(crashed(4));
+        let ((fetched, end), working) = work();
+        fetched.send(()).unwrap();
+        until("the work holds the start", || {
+            let noted = backend.joined.restored.borrow().get("a").copied();
+            noted.is_some_and(|one| one.run == 4 && one.pending > 0)
+        });
+        let waiting = start(4);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished(), "it waits for the change");
+        end.send(Err(Error::AlreadyRunning("a".into()))).unwrap();
+        runtime.block_on(working).unwrap().unwrap_err();
+        goes_on(runtime.block_on(waiting).unwrap());
+        let ((_fetched, end), working) = work();
+        end.send(Err(Error::Cancelled)).unwrap();
+        runtime.block_on(working).unwrap().unwrap_err();
+        goes_on(runtime.block_on(start(4)).unwrap());
     }
 
     /// Has the server "a" run and end like this, as whoever runs it would tell, and

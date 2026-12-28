@@ -19,14 +19,28 @@ const FIRST_NEW: &str = "26.1";
 /// changed it on the way, so a world of one of those is not guessed at.
 const LAST_OLD: &str = "1.21.11";
 /// What Paper keeps with the overworld since 26.1, and the five other kinds in the
-/// world itself.
-const DATA_FILES: [&str; 5] = [
-    "game_rules.dat",
-    "scheduled_events.dat",
-    "wandering_trader.dat",
-    "weather.dat",
-    "world_gen_settings.dat",
+/// world itself. Of the clock Paper leaves one at 0 there as well, the only
+/// file that was found at both places with real servers.
+const DATA_FILES: [(&str, Lands); 6] = [
+    ("game_rules.dat", Lands::Free),
+    ("scheduled_events.dat", Lands::Free),
+    ("wandering_trader.dat", Lands::Free),
+    ("weather.dat", Lands::Free),
+    ("world_gen_settings.dat", Lands::Free),
+    ("world_clocks.dat", Lands::Over),
 ];
+/// The folders beside the world that Paper and Spigot kept the Nether and the
+/// End in before 26.1, and what is in each as the others have it in the world.
+const DIMENSIONS: [(&str, &str); 2] = [("_nether", "DIM-1"), ("_the_end", "DIM1")];
+
+/// What a file of the world meets where it is moved to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lands {
+    /// Nothing: with something there the kind is not changed.
+    Free,
+    /// One that the other kind made anew, which goes aside with the old core.
+    Over,
+}
 
 /// Whether a server of another kind finds the world of this one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +58,9 @@ pub enum Verdict {
 pub struct Move {
     pub from: String,
     pub to: String,
+    /// Whether it goes over what is at `to`, which is put aside with the old
+    /// core. Any other is moved to where nothing is.
+    pub over: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +106,9 @@ enum Rule {
     Stays,
     /// Moves, which ones by the version of the world.
     FromPaper,
+    /// Moves if the folders are there that Paper keeps the Nether and the End
+    /// in: it takes them from the world itself only into ones it can make.
+    ToPaper,
     /// As Spigot left it, of which only a world from before 26.1 can be taken,
     /// and that only where `open`.
     FromSpigot {
@@ -103,7 +123,8 @@ fn rule(from: ServerKind, to: ServerKind) -> Rule {
     use Keeps::{Arclight, InWorld, Paper, Spigot};
     match (keeps(from), keeps(to)) {
         _ if from == to => Rule::Stays,
-        (InWorld, InWorld | Paper) | (Paper, Paper) => Rule::Stays,
+        (InWorld, InWorld) | (Paper, Paper) => Rule::Stays,
+        (InWorld, Paper) => Rule::ToPaper,
         (Paper, InWorld) => Rule::FromPaper,
         (Spigot, InWorld) => Rule::FromSpigot { open: true },
         (Spigot, Paper) => Rule::FromSpigot { open: false },
@@ -139,6 +160,10 @@ pub fn world_moves(
         return Err(Error::WorldLoadsPrograms(level_name.to_string()));
     }
     let root = resolved(root)?;
+    // Where nothing is to be moved the world is not asked what it is.
+    if matches!(rule, Rule::ToPaper) && back_to_paper(&root, &world)?.is_empty() {
+        return Ok(Verdict::Fine);
+    }
     let level = level_of(&root, &world)?;
     moves_of(&root, &world, rule, level.as_ref(), versions)
 }
@@ -190,7 +215,7 @@ fn whatever_the_world(rule: Rule) -> Option<Verdict> {
         // Also where no world is yet: what such a server makes of one was not
         // looked at either.
         Rule::NeverTried => Some(Verdict::Refused(Why::NotTried)),
-        Rule::FromPaper | Rule::FromSpigot { .. } => None,
+        Rule::FromPaper | Rule::ToPaper | Rule::FromSpigot { .. } => None,
     }
 }
 
@@ -215,22 +240,46 @@ fn moves_of(
             _ => Verdict::Fine,
         });
     };
+    // Paper takes a Nether and an End out of the world by itself, but not
+    // into a folder that is there already, as an earlier change away from it
+    // leaves one: it begins them anew then. Without such a folder nothing is
+    // asked of the world, whatever the list of versions tells.
+    let back = match rule {
+        Rule::ToPaper => Some(back_to_paper(root, world)?),
+        _ => None,
+    };
+    if back.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(Verdict::Fine);
+    }
     let Some(new_way) = since_26_1(version.as_ref(), versions) else {
         return Ok(Verdict::Refused(Why::UnknownVersion));
     };
-    let places = match (rule, new_way) {
-        (Rule::FromPaper, true) => data_files(world),
-        (Rule::FromPaper | Rule::FromSpigot { open: true }, false) => dimensions(world),
-        (Rule::FromSpigot { .. }, true) => return Ok(Verdict::Refused(Why::SpigotWorld)),
+    let places = match (rule, new_way, back) {
+        (Rule::FromPaper, true, _) => data_files(world),
+        (Rule::FromPaper | Rule::FromSpigot { open: true }, false, _) => dimensions(world),
+        (Rule::FromSpigot { .. }, true, _) => return Ok(Verdict::Refused(Why::SpigotWorld)),
+        (Rule::ToPaper, false, Some(back)) => back,
+        // Since 26.1 neither is kept in a folder of its own.
+        (Rule::ToPaper, true, _) => return Ok(Verdict::Fine),
         _ => return Ok(Verdict::Refused(Why::NotTried)),
     };
+    moves_among(root, places)
+}
+
+/// Of `places`, those that have something to move, or why they cannot be.
+fn moves_among(root: &Path, places: Vec<Move>) -> Result<Verdict> {
     let mut moves = Vec::new();
     for place in places {
         if !matches!(found(root, &place.from)?, Found::There) {
             continue;
         }
         match found(root, &place.to)? {
-            Found::Nothing => moves.push(place),
+            // Nothing is put aside where nothing is.
+            Found::Nothing => moves.push(Move {
+                over: false,
+                ..place
+            }),
+            Found::There if place.over => moves.push(place),
             Found::There => return Ok(Verdict::Refused(Why::InTheWay(place.to))),
             Found::FileAt(at) => return Ok(Verdict::Refused(Why::InTheWay(at))),
         }
@@ -289,19 +338,39 @@ fn since_26_1(world: Option<&LevelVersion>, versions: &[GameVersion]) -> Option<
 /// The Nether and End as Paper and Spigot kept them before 26.1, and where the
 /// others look for them.
 fn dimensions(world: &str) -> Vec<Move> {
-    [("_nether", "DIM-1"), ("_the_end", "DIM1")]
+    DIMENSIONS
         .map(|(suffix, dimension)| Move {
             from: format!("{world}{suffix}/{dimension}"),
             to: format!("{world}/{dimension}"),
+            over: false,
         })
         .into()
 }
 
+/// The way back of [`dimensions`], for each of the two whose folder beside the
+/// world is there. Where it is not, Paper makes it and moves by itself.
+fn back_to_paper(root: &Path, world: &str) -> Result<Vec<Move>> {
+    let mut back = Vec::new();
+    for Move { from, to, over } in dimensions(world) {
+        let (folder, _) = from.rsplit_once('/').unwrap_or_default();
+        let is_there = |at: &str| Ok::<_, Error>(matches!(found(root, at)?, Found::There));
+        if is_there(&to)? && is_there(folder)? {
+            back.push(Move {
+                from: to,
+                to: from,
+                over,
+            });
+        }
+    }
+    Ok(back)
+}
+
 fn data_files(world: &str) -> Vec<Move> {
     DATA_FILES
-        .map(|name| Move {
+        .map(|(name, lands)| Move {
             from: format!("{world}/dimensions/minecraft/overworld/data/minecraft/{name}"),
             to: format!("{world}/data/minecraft/{name}"),
+            over: lands == Lands::Over,
         })
         .into()
 }
@@ -430,6 +499,7 @@ mod tests {
         Move {
             from: from.to_string(),
             to: to.to_string(),
+            over: false,
         }
     }
 
@@ -663,6 +733,126 @@ mod tests {
         assert_eq!(
             folder.verdict("world", Paper, Vanilla),
             refused("world/data")
+        );
+    }
+
+    #[test]
+    fn a_nether_and_end_go_back_into_the_folders_that_paper_cannot_make() {
+        // As a change from Paper left it: the folders stay, without the two.
+        let left = || {
+            let folder = Folder::with_world("world", &fixtures::as_1_20_1());
+            folder.write("world/DIM-1/region/r.0.0.mca", b"nether");
+            folder.write("world/DIM1/region/r.0.0.mca", b"end");
+            folder.write("world_nether/uid.dat", b"uid");
+            folder.write("world_the_end/uid.dat", b"uid");
+            folder
+        };
+        let both = Verdict::Moves(vec![
+            moved("world/DIM-1", "world_nether/DIM-1"),
+            moved("world/DIM1", "world_the_end/DIM1"),
+        ]);
+        for from in FIVE {
+            for to in [Paper, Purpur] {
+                assert_eq!(left().verdict("world", from, to), both, "{from:?} {to:?}");
+            }
+        }
+
+        // Only into a folder that is there: any other the server makes itself.
+        let folder = left();
+        std::fs::remove_dir_all(folder.path("world_the_end")).unwrap();
+        let nether = Verdict::Moves(vec![moved("world/DIM-1", "world_nether/DIM-1")]);
+        assert_eq!(folder.verdict("world", Vanilla, Paper), nether);
+        std::fs::remove_dir_all(folder.path("world_nether")).unwrap();
+        assert_eq!(folder.verdict("world", Vanilla, Paper), Verdict::Fine);
+
+        // Both places hold one: nobody knows which is the world.
+        let folder = left();
+        folder.mkdir("world_nether/DIM-1");
+        assert_eq!(
+            folder.verdict("world", Vanilla, Paper),
+            Verdict::Refused(Why::InTheWay("world_nether/DIM-1".to_string()))
+        );
+
+        // Asked of the world only where something is to be moved.
+        let folder = left();
+        folder.write("world/level.dat", &fixtures::level_dat("99.9", 4700));
+        assert_eq!(
+            folder.verdict("world", Vanilla, Paper),
+            Verdict::Refused(Why::UnknownVersion)
+        );
+        // Since 26.1 neither kind keeps them so.
+        let folder = left();
+        folder.write("world/level.dat", &fixtures::as_26_4_1());
+        assert_eq!(folder.verdict("world", Vanilla, Paper), Verdict::Fine);
+    }
+
+    #[test]
+    fn the_clock_of_paper_goes_over_the_one_that_is_left_in_the_world() {
+        let of_paper = "world/dimensions/minecraft/overworld/data/minecraft/world_clocks.dat";
+        let of_world = "world/data/minecraft/world_clocks.dat";
+        let clock = |over| Move {
+            over,
+            ..moved(of_paper, of_world)
+        };
+        let folder = Folder::with_world("world", &fixtures::as_26_4_1());
+        folder.write(of_paper, b"day 12");
+        // Nothing is there to put aside.
+        let alone = Verdict::Moves(vec![clock(false)]);
+        assert_eq!(folder.verdict("world", Paper, Vanilla), alone);
+        // Paper leaves one at 0 where the others keep theirs.
+        folder.write(of_world, b"day 0");
+        let over = Verdict::Moves(vec![clock(true)]);
+        assert_eq!(folder.verdict("world", Purpur, Fabric), over);
+        // No other file may lie at both places.
+        let weather = "world/data/minecraft/weather.dat";
+        folder.write(
+            "world/dimensions/minecraft/overworld/data/minecraft/weather.dat",
+            b"x",
+        );
+        folder.write(weather, b"x");
+        assert_eq!(
+            folder.verdict("world", Paper, Vanilla),
+            Verdict::Refused(Why::InTheWay(weather.to_string()))
+        );
+        // The way back is Paper's own: it takes the clock over as the others.
+        let folder = Folder::with_world("world", &fixtures::as_26_4_1());
+        folder.write(of_world, b"day 12");
+        assert_eq!(folder.verdict("world", Vanilla, Paper), Verdict::Fine);
+    }
+
+    #[test]
+    fn a_file_that_is_marked_so_goes_over_the_one_that_is_there() {
+        let folder = Folder::with_world("world", &fixtures::as_26_4_1());
+        folder.write("world/a.dat", b"a");
+        folder.write("world/data/a.dat", b"made anew");
+        let place = |over| Move {
+            over,
+            ..moved("world/a.dat", "world/data/a.dat")
+        };
+        let root = folder.0.path().to_path_buf();
+        assert_eq!(
+            moves_among(&root, vec![place(false)]).unwrap(),
+            Verdict::Refused(Why::InTheWay("world/data/a.dat".to_string()))
+        );
+        assert_eq!(
+            moves_among(&root, vec![place(true)]).unwrap(),
+            Verdict::Moves(vec![place(true)])
+        );
+        std::fs::remove_file(folder.path("world/data/a.dat")).unwrap();
+        assert_eq!(
+            moves_among(&root, vec![place(true)]).unwrap(),
+            Verdict::Moves(vec![place(false)])
+        );
+        folder.write("world/data/a.dat", b"made anew");
+        // Never through a file where a folder has to be.
+        folder.write("world/b.dat", b"b");
+        let through = Move {
+            over: true,
+            ..moved("world/b.dat", "world/a.dat/b.dat")
+        };
+        assert_eq!(
+            moves_among(&root, vec![through]).unwrap(),
+            Verdict::Refused(Why::InTheWay("world/a.dat".to_string()))
         );
     }
 

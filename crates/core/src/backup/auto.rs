@@ -699,6 +699,7 @@ impl Home {
             dir: self.pieces_dir(),
             worlds: list.worlds,
             level_name: list.level_name,
+            kind: list.kind,
             entries,
             pieces,
         }))
@@ -1380,6 +1381,7 @@ struct AutoContents {
     dir: PathBuf,
     worlds: Vec<String>,
     level_name: String,
+    kind: ServerKind,
     entries: Vec<Entry>,
     /// The pieces of each entry.
     pieces: Vec<Vec<PieceId>>,
@@ -1388,6 +1390,10 @@ struct AutoContents {
 impl Contents for AutoContents {
     fn worlds(&self) -> &[String] {
         &self.worlds
+    }
+
+    fn kind(&self) -> Option<ServerKind> {
+        Some(self.kind)
     }
 
     fn level_name(&self) -> &str {

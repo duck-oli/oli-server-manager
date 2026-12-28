@@ -264,6 +264,7 @@ impl Home {
         }
         contents.worlds = about.worlds;
         contents.level_name = about.level_name;
+        contents.kind = Some(about.kind);
         Ok(Box::new(contents))
     }
 
@@ -888,6 +889,8 @@ struct ZipContents {
     zip: ZipArchive<BufReader<File>>,
     worlds: Vec<String>,
     level_name: String,
+    /// The kind of server it was made of, if whoever read it knows.
+    kind: Option<ServerKind>,
     entries: Vec<Entry>,
     /// Where each entry is in the zip.
     places: Vec<usize>,
@@ -956,6 +959,7 @@ impl ZipContents {
             zip,
             worlds: Vec::new(),
             level_name: String::new(),
+            kind: None,
             entries,
             places,
             left_out,
@@ -971,6 +975,10 @@ impl ZipContents {
 impl Contents for ZipContents {
     fn worlds(&self) -> &[String] {
         &self.worlds
+    }
+
+    fn kind(&self) -> Option<ServerKind> {
+        self.kind
     }
 
     fn level_name(&self) -> &str {

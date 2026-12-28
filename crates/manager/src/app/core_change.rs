@@ -86,19 +86,20 @@ impl AppModel {
     }
 
     /// Changes the core of a server as `wish`, which the user agreed to with
-    /// the answer that came with `seen`.
+    /// the answer that came with `seen`. It `may_stop` the server if the
+    /// button that was pressed said so.
     pub(crate) fn change_core(
         &mut self,
         id: &str,
-        wish: CoreWish,
-        seen: CoreSeen,
+        (wish, seen): (CoreWish, CoreSeen),
+        may_stop: bool,
         cx: &mut Context<Self>,
     ) -> Task<CoreDone> {
         if self.quitting() || self.cores.ops.contains_key(id) {
             return Task::ready(CoreDone::Failed);
         }
         tracing::info!(server = %id, kind = ?wish.kind, game = %wish.game, "a change of the core is asked");
-        let done = self.backend.change_core(id, wish, seen);
+        let done = self.backend.change_core(id, wish, seen, may_stop);
         self.cores.ops.insert(id.to_string(), CoreOp::Change);
         cx.notify();
         let id = id.to_string();
@@ -116,10 +117,16 @@ impl AppModel {
                 let in_front = model.window.is_some()
                     && model.page() == Page::Settings
                     && model.selected().is_some_and(|item| item.id == id);
+                // It was on when the button was pressed, which said that it
+                // is stopped, and is off now: whatever ended the change came
+                // after the stop, and that is told with it.
+                let stopped = may_stop && model.status_of(&id).is_some_and(|now| now.is_off());
                 match error {
                     Error::Cancelled => {}
-                    Error::Changing(_) if in_front => return (CoreDone::Stale, read),
-                    error => model.tell_not_changed(&id, &error, cx),
+                    Error::Changing(_) if in_front && !stopped => {
+                        return (CoreDone::Stale, read);
+                    }
+                    error => model.tell_not_changed(&id, &error, stopped, cx),
                 }
                 (CoreDone::Failed, read)
             });
@@ -135,18 +142,34 @@ impl AppModel {
         })
     }
 
-    /// Tells that the core of a server was not changed.
-    pub(crate) fn tell_not_changed(&mut self, id: &str, error: &Error, cx: &mut Context<Self>) {
-        let title = format!("'{}'의 코어를 바꾸지 못했습니다", self.name_of(id));
+    /// Tells that the core of a server was not changed, and that the server
+    /// is off if it was `stopped` for it.
+    pub(crate) fn tell_not_changed(
+        &mut self,
+        id: &str,
+        error: &Error,
+        stopped: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.name_of(id);
+        let title = match stopped {
+            true => {
+                let object = crate::pages::object(&name);
+                format!("'{name}'{object} 껐지만 코어를 바꾸지 못했습니다")
+            }
+            false => format!("'{name}'의 코어를 바꾸지 못했습니다"),
+        };
         let notices = vec![explain(error)];
         self.tell(Notification::BackupFailed, &title, notices, cx);
     }
 
     /// Changes the core of a server back, as the user agreed to with `undo`.
+    /// It `may_stop` the server if the button that was pressed said so.
     pub(crate) fn undo_core(
         &mut self,
         id: &str,
         undo: Undo,
+        may_stop: bool,
         cx: &mut Context<Self>,
     ) -> Task<CoreDone> {
         if self.quitting() || self.cores.ops.contains_key(id) {
@@ -156,7 +179,7 @@ impl AppModel {
         // Those that failed before are told of already.
         let jobs = self.backend.backup_jobs();
         let before: Vec<u64> = jobs.borrow().iter().map(|job| job.id).collect();
-        let done = self.backend.undo_core(id, undo);
+        let done = self.backend.undo_core(id, undo, may_stop);
         self.cores.ops.insert(id.to_string(), CoreOp::Undo);
         cx.notify();
         let id = id.to_string();

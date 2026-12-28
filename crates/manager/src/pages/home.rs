@@ -193,11 +193,9 @@ impl RowData {
         } else {
             let (word, dot) = state_word(state.as_ref());
             let (text, fail) = match state.as_ref() {
-                Some(RunState::Starting { .. }) if model.waits_for_backup(&item.id) => {
-                    ("백업이 끝나면 켭니다".to_string(), false)
-                }
-                Some(RunState::Starting { .. }) if model.waits_for_copy(&item.id) => {
-                    ("복사가 끝나면 켭니다".to_string(), false)
+                Some(RunState::Starting { .. }) if model.waits_as(&item.id).is_some() => {
+                    let waits = model.waits_as(&item.id).unwrap_or_default();
+                    (waits.to_string(), false)
                 }
                 Some(RunState::Running { since }) => {
                     (format!("{word}, {}", lasting(*since)), false)

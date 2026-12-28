@@ -22,7 +22,9 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use mcsm_core::backup::moment::{self, Moment};
 use mcsm_core::backup::service::{Options, Step};
-use mcsm_core::backup::{BackupInfo, Backups, Cause, EntryKind, Stage, Tab, TakenBack, Work};
+use mcsm_core::backup::{
+    Auto, BackupInfo, Backups, Cause, EntryKind, Stage, Tab, TakenBack, What, Work,
+};
 use mcsm_core::copy::{CopyPick, CopyRequest};
 use mcsm_core::core_change::{CanChange, Concern, CoreWish, Why};
 use mcsm_core::cores::{CoreFile, CoreKey, CoreList};
@@ -405,7 +407,7 @@ impl Drop for World {
 /// does who agrees at once.
 async fn change_of(backups: Arc<Backups>, id: &str, kind: ServerKind) -> Result<()> {
     match backups.can_change_core(id, &wish(kind)).await {
-        CanChange::Yes { seen, .. } => backups.change_core(id, wish(kind), seen).await,
+        CanChange::Yes { seen, .. } => backups.change_core(id, wish(kind), seen, true).await,
         CanChange::No(error) => Err(error),
     }
 }
@@ -860,6 +862,9 @@ async fn the_nether_of_paper_is_found_by_vanilla() {
         write(&new, &format!("{of_paper}/{name}"), name.as_bytes());
     }
     write(&new, &format!("{of_paper}/raids.dat"), b"stays");
+    // The clock lies at both places, the one Paper does not use at 0.
+    write(&new, &format!("{of_paper}/world_clocks.dat"), b"day 12");
+    write(&new, "world/data/minecraft/world_clocks.dat", b"day 0");
     world.change("new", ServerKind::Vanilla).await.unwrap();
     let now = all_in(&new);
     for name in ["game_rules.dat", "weather.dat", "world_gen_settings.dat"] {
@@ -868,6 +873,20 @@ async fn the_nether_of_paper_is_found_by_vanilla() {
         assert!(!now.contains_key(&format!("{of_paper}/{name}")), "{name}");
     }
     assert!(now.contains_key(&format!("{of_paper}/raids.dat")));
+    let clock = bytes_of(&now, "world/data/minecraft/world_clocks.dat");
+    assert_eq!(clock.as_deref(), Some(&b"day 12"[..]));
+    assert!(!now.contains_key(&format!("{of_paper}/world_clocks.dat")));
+    let is_old =
+        |held: &Option<(Vec<u8>, _)>| held.as_ref().is_some_and(|(held, _)| held == b"day 0");
+    assert!(!now.values().any(is_old));
+    // The one that went is in the backup of before, and comes back with it.
+    let undo = world.backups().undo_of_core("new").expect("there is one");
+    world.backups().undo_core("new", &undo, true).await.unwrap();
+    let now = all_in(&new);
+    let clock = bytes_of(&now, "world/data/minecraft/world_clocks.dat");
+    assert_eq!(clock.as_deref(), Some(&b"day 0"[..]));
+    let clock = bytes_of(&now, &format!("{of_paper}/world_clocks.dat"));
+    assert_eq!(clock.as_deref(), Some(&b"day 12"[..]));
 
     // Where the Nether is at both places nothing is changed, and it is said why
     // before anything is asked for.
@@ -902,6 +921,170 @@ async fn the_nether_of_paper_is_found_by_vanilla() {
         ),
         "{asked:?}"
     );
+}
+
+/// Makes an automatic backup of the worlds of a server and gives its name.
+async fn worlds_backed_up(world: &World, id: &str) -> String {
+    match world.backups().auto(id, Cause::Manual).await.unwrap() {
+        Auto::Made(made) => made.id,
+        Auto::Nobody => panic!("nothing was backed up"),
+    }
+}
+
+#[tokio::test]
+async fn worlds_from_before_a_change_go_back_to_where_the_core_of_now_looks() {
+    let world = World::new();
+    world.keep(ServerKind::Vanilla, &NEW);
+    let backups = world.backups();
+    let held = |now: &Snapshot, at: &str| bytes_of(now, at);
+
+    // A world from before 26.1, as Paper kept it then, in an automatic backup
+    // and in a whole one.
+    let old = world.add("old");
+    write(&old, "world/level.dat", &level(Some("1.20.1")));
+    write(&old, "world/region/r.0.0.mca", b"then");
+    write(&old, "world_nether/DIM-1/region/r.0.0.mca", b"the nether");
+    write(&old, "world_the_end/DIM1/region/r.0.0.mca", b"the end");
+    let auto = worlds_backed_up(&world, "old").await;
+    let whole = backups.manual("old", "").await.unwrap().info.id;
+    world.change("old", ServerKind::Vanilla).await.unwrap();
+    for (tab, backup) in [(Tab::Auto, &auto), (Tab::Manual, &whole)] {
+        // It is played on with the new core.
+        write(&old, "world/region/r.0.0.mca", b"since");
+        write(&old, "world/DIM-1/region/r.0.0.mca", b"since");
+        write(&old, "world/DIM-1/region/r.1.1.mca", b"since");
+        let put_back = backups.restore("old", tab, backup, What::World, true);
+        put_back.await.unwrap();
+        let now = all_in(&old);
+        let name = format!("{tab:?}: {:?}", now.keys().collect::<Vec<_>>());
+        assert_eq!(world.config("old").kind, ServerKind::Vanilla, "{name}");
+        assert_eq!(held(&now, "world/region/r.0.0.mca").unwrap(), b"then");
+        let nether = held(&now, "world/DIM-1/region/r.0.0.mca");
+        assert_eq!(nether.as_deref(), Some(&b"the nether"[..]), "{name}");
+        let end = held(&now, "world/DIM1/region/r.0.0.mca");
+        assert_eq!(end.as_deref(), Some(&b"the end"[..]), "{name}");
+        assert!(!now.contains_key("world/DIM-1/region/r.1.1.mca"), "{name}");
+        // Nothing of them is where only Paper looks, as after the change.
+        assert!(!now.contains_key("world_nether/DIM-1"), "{name}");
+        assert!(!now.contains_key("world_the_end/DIM1"), "{name}");
+        assert!(!old.join(SCRATCH).exists(), "{name}");
+    }
+
+    // One of 26.1 or later.
+    let new = world.add("new");
+    let of_paper = "world/dimensions/minecraft/overworld/data/minecraft";
+    for name in ["game_rules.dat", "weather.dat", "world_gen_settings.dat"] {
+        write(&new, &format!("{of_paper}/{name}"), name.as_bytes());
+    }
+    write(&new, &format!("{of_paper}/raids.dat"), b"stays");
+    write(&new, &format!("{of_paper}/world_clocks.dat"), b"day 12");
+    write(&new, "world/data/minecraft/world_clocks.dat", b"day 0");
+    let auto = worlds_backed_up(&world, "new").await;
+    world.change("new", ServerKind::Vanilla).await.unwrap();
+    write(&new, "world/data/minecraft/weather.dat", b"since");
+    write(&new, "world/data/minecraft/world_clocks.dat", b"day 40");
+    let put_back = backups.restore("new", Tab::Auto, &auto, What::World, true);
+    put_back.await.unwrap();
+    let now = all_in(&new);
+    // The clock of the backup, from where Paper kept it: one, and whole.
+    let clock = held(&now, "world/data/minecraft/world_clocks.dat");
+    assert_eq!(clock.as_deref(), Some(&b"day 12"[..]));
+    assert!(!now.contains_key(&format!("{of_paper}/world_clocks.dat")));
+    for name in ["game_rules.dat", "weather.dat", "world_gen_settings.dat"] {
+        let moved = held(&now, &format!("world/data/minecraft/{name}"));
+        assert_eq!(moved.as_deref(), Some(name.as_bytes()), "{name}");
+        assert!(!now.contains_key(&format!("{of_paper}/{name}")), "{name}");
+    }
+    assert!(now.contains_key(&format!("{of_paper}/raids.dat")));
+}
+
+#[tokio::test]
+async fn worlds_that_the_core_of_now_cannot_take_go_back_only_with_all_of_the_server() {
+    let world = World::new();
+    world.keep(ServerKind::Vanilla, &NEW);
+    let backups = world.backups();
+    let only_whole = |refused: &Result<()>| matches!(refused, Err(Error::WorldOfOtherKind));
+
+    // The backup has a Nether at both places, so one is in the way of the other.
+    let both = world.add("both");
+    write(&both, "world/level.dat", &level(Some("1.20.1")));
+    write(&both, "world_nether/DIM-1/region/r.0.0.mca", b"of Paper");
+    write(&both, "world/DIM-1/region/r.0.0.mca", b"of Vanilla");
+    let auto = worlds_backed_up(&world, "both").await;
+    let whole = backups.manual("both", "").await.unwrap().info.id;
+    fs::remove_dir_all(both.join("world/DIM-1")).unwrap();
+    world.change("both", ServerKind::Vanilla).await.unwrap();
+    let before = all_in(&both);
+    for (tab, backup) in [(Tab::Auto, &auto), (Tab::Manual, &whole)] {
+        let refused = backups
+            .restore("both", tab, backup, What::World, true)
+            .await;
+        assert!(only_whole(&refused), "{tab:?}: {refused:?}");
+        assert_eq!(differing(&all_in(&both), &before), Vec::<String>::new());
+        assert!(!both.join(SCRATCH).exists());
+        assert!(!world.place.record("both").exists());
+    }
+
+    // A pair of kinds that nobody has tried with a real server.
+    let untried = world.add("untried");
+    let auto = worlds_backed_up(&world, "untried").await;
+    let spigot = |config: &mut ServerConfig| config.kind = ServerKind::Spigot;
+    world.place.ctx.store.change("untried", spigot).unwrap();
+    let before = all_in(&untried);
+    let refused = backups.restore("untried", Tab::Auto, &auto, What::World, true);
+    let refused = refused.await;
+    assert!(only_whole(&refused), "{refused:?}");
+    assert_eq!(all_in(&untried), before);
+
+    // All of the server goes back, with the kind it had.
+    let put_back = backups.restore("both", Tab::Manual, &whole, What::Whole, true);
+    put_back.await.unwrap();
+    assert_eq!(world.config("both").kind, ServerKind::Paper);
+    let now = all_in(&both);
+    let nether = bytes_of(&now, "world_nether/DIM-1/region/r.0.0.mca");
+    assert_eq!(nether.as_deref(), Some(&b"of Paper"[..]));
+}
+
+#[tokio::test]
+async fn a_nether_goes_back_to_paper_by_a_second_change_and_with_worlds_from_between() {
+    let world = World::new();
+    world.keep(ServerKind::Vanilla, &NEW);
+    world.keep(ServerKind::Paper, &NEW);
+    let backups = world.backups();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", &level(Some("1.20.1")));
+    write(&dir, "world_nether/DIM-1/region/r.0.0.mca", b"the nether");
+    world.change("a", ServerKind::Vanilla).await.unwrap();
+    let auto = worlds_backed_up(&world, "a").await;
+
+    // Back to Paper by another change. Its folder for the Nether is still
+    // there, into which Paper takes none by itself: it would begin one anew.
+    world.change("a", ServerKind::Paper).await.unwrap();
+    let now = all_in(&dir);
+    let nether = bytes_of(&now, "world_nether/DIM-1/region/r.0.0.mca");
+    assert_eq!(nether.as_deref(), Some(&b"the nether"[..]));
+    assert!(!now.contains_key("world/DIM-1"), "{:?}", now.keys());
+    // What else Paper has in that folder stays.
+    assert_eq!(bytes_of(&now, "world_nether/level.dat").unwrap(), b"nether");
+    write(
+        &dir,
+        "world_nether/DIM-1/region/r.0.0.mca",
+        b"of Paper since",
+    );
+
+    // The worlds of the backup go where Paper looks, by the same rule, and
+    // the Nether that is there does not stay.
+    let put_back = backups.restore("a", Tab::Auto, &auto, What::World, true);
+    put_back.await.unwrap();
+    let now = all_in(&dir);
+    let nether = bytes_of(&now, "world_nether/DIM-1/region/r.0.0.mca");
+    assert_eq!(
+        nether.as_deref(),
+        Some(&b"the nether"[..]),
+        "{:?}",
+        now.keys()
+    );
+    assert!(!now.contains_key("world/DIM-1"), "{:?}", now.keys());
 }
 
 #[tokio::test]
@@ -997,7 +1180,7 @@ async fn undoing_brings_back_the_core_and_the_world() {
     assert!(undo.reachable);
     assert_eq!(undo.backup, world.listed("a").await[0].id);
 
-    world.backups().undo_core("a", &undo).await.unwrap();
+    world.backups().undo_core("a", &undo, true).await.unwrap();
 
     let now = all_in(&dir);
     // What the new core brought and the old one did not have stays behind, as
@@ -1028,6 +1211,33 @@ async fn undoing_brings_back_the_core_and_the_world() {
 }
 
 #[tokio::test]
+async fn a_world_that_an_undo_brought_back_is_in_order_again() {
+    let world = World::new();
+    let dir = world.add_fake("a");
+    write(&dir, "world/level.dat", &level(Some(GAME)));
+    world.change("a", ServerKind::Purpur).await.unwrap();
+    let undo = world.backups().undo_of_core("a").expect("there is one");
+    // Whether the list of an automatic backup says that the world may be
+    // half written.
+    let says = |id: &str| {
+        let dir = world.place.ctx.plans.get("a").unwrap().backup.dir.unwrap();
+        let list = dir.join("auto").join("lists").join(format!("{id}.json"));
+        fs::read_to_string(list)
+            .unwrap()
+            .contains(r#""unclean":true"#)
+    };
+    // The run with the new core does not end in order.
+    world.run("a").await;
+    world.place.supervisor.kill("a").unwrap();
+    world.until("a", |state| state.is_off()).await;
+    assert!(says(&worlds_backed_up(&world, "a").await));
+
+    // The world of before the change was backed up while the server was off.
+    world.backups().undo_core("a", &undo, true).await.unwrap();
+    assert!(!says(&worlds_backed_up(&world, "a").await));
+}
+
+#[tokio::test]
 async fn the_undo_is_gone_with_its_backup_and_waits_for_a_drive() {
     let world = World::new();
     world.add("a");
@@ -1046,7 +1256,7 @@ async fn the_undo_is_gone_with_its_backup_and_waits_for_a_drive() {
     let undo = world.backups().undo_of_core("a").expect("it stays");
     assert!(!undo.reachable);
     assert!(world.undo_file("a").exists());
-    assert!(world.backups().undo_core("a", &undo).await.is_err());
+    assert!(world.backups().undo_core("a", &undo, true).await.is_err());
     assert!(world.undo_file("a").exists());
     fs::rename(&away, &home).unwrap();
     assert!(world.backups().undo_of_core("a").unwrap().reachable);
@@ -1294,7 +1504,7 @@ async fn the_undo_takes_only_the_backup_that_was_made_for_it() {
     fs::rename(world.zip("a", &other.info.id), &zip).unwrap();
     let before = all_in(&dir);
 
-    let refused = world.backups().undo_core("a", &undo).await;
+    let refused = world.backups().undo_core("a", &undo, true).await;
 
     assert!(
         matches!(&refused, Err(Error::UnknownBackup(_))),
@@ -1332,7 +1542,7 @@ async fn an_undo_that_was_agreed_to_before_another_change_is_refused() {
     assert!(world.pending_file("a").exists());
     // What the user agreed to waits for its turn.
     let (backups, agreed) = (world.backups().clone(), first.clone());
-    let undoing = tokio::spawn(async move { backups.undo_core("a", &agreed).await });
+    let undoing = tokio::spawn(async move { backups.undo_core("a", &agreed, true).await });
     tokio::time::sleep(WHILE).await;
     assert!(!undoing.is_finished());
 
@@ -1350,7 +1560,7 @@ async fn an_undo_that_was_agreed_to_before_another_change_is_refused() {
     assert_eq!(second.kind, ServerKind::Purpur);
     assert_ne!(second.backup, first.backup);
     assert_eq!(world.listed("a").await.len(), 2);
-    world.backups().undo_core("a", &second).await.unwrap();
+    world.backups().undo_core("a", &second, true).await.unwrap();
     assert_eq!(world.config("a").kind, ServerKind::Purpur);
     assert!(world.backups().undo_of_core("a").is_none());
 }
@@ -1369,7 +1579,7 @@ async fn a_change_that_was_asked_of_a_server_that_is_another_by_now_is_refused()
     let changing = tokio::spawn(async move { change_of(backups, "a", ServerKind::Vanilla).await });
     world.until_stage(Stage::Fetching).await;
     // Meanwhile the change before it is taken back.
-    world.backups().undo_core("a", &undo).await.unwrap();
+    world.backups().undo_core("a", &undo, true).await.unwrap();
     assert_eq!(world.config("a").kind, ServerKind::Paper);
     let before = all_in(&dir);
     *world.offer.0.lock().unwrap() = Mode::Answers;
@@ -1533,7 +1743,7 @@ async fn a_server_that_is_copied_gets_no_other_core_and_not_its_old_one() {
     assert!(is_refused, "{asked:?}");
     let refused = world.change("a", ServerKind::Vanilla).await;
     assert!(matches!(&refused, Err(Error::Changing(_))), "{refused:?}");
-    let refused = world.backups().undo_core("a", &undo).await;
+    let refused = world.backups().undo_core("a", &undo, true).await;
     assert!(matches!(&refused, Err(Error::Changing(_))), "{refused:?}");
     assert_eq!(differing(&all_in(&dir), &before), Vec::<String>::new());
 
@@ -1543,8 +1753,34 @@ async fn a_server_that_is_copied_gets_no_other_core_and_not_its_old_one() {
     assert_eq!(world.config("a").kind, ServerKind::Purpur);
     // What could be taken back still can be.
     assert_eq!(world.backups().undo_of_core("a"), Some(undo.clone()));
-    world.backups().undo_core("a", &undo).await.unwrap();
+    world.backups().undo_core("a", &undo, true).await.unwrap();
     assert_eq!(world.config("a").kind, ServerKind::Paper);
+}
+
+#[tokio::test]
+async fn a_copy_settles_what_is_noted_of_the_core_before_it_reads_it() {
+    let world = World::new();
+    world.add("a");
+    world.note("a", &[("server.jar", b"the old jar")]);
+    world.change("a", ServerKind::Purpur).await.unwrap();
+    let undo = world.backups().undo_of_core("a").expect("there is one");
+    // The change is taken back while something keeps its notes from being
+    // settled.
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(world.undo_file("a"))
+        .unwrap();
+    world.backups().undo_core("a", &undo, true).await.unwrap();
+    assert!(world.pending_file("a").exists());
+    drop(held);
+
+    let job = begin_copy(&world, "a");
+    let ended = copied(&world, job).await;
+    assert!(matches!(ended, JobState::Done), "{ended:?}");
+    // Nothing is left to settle, so what it read is the note as it stays.
+    assert!(!world.pending_file("a").exists());
+    assert!(!world.undo_file("a").exists());
 }
 
 #[tokio::test]
@@ -1582,6 +1818,72 @@ async fn a_server_whose_core_is_changed_is_not_copied() {
     let ended = copied(&world, begin_copy(&world, "a")).await;
     assert!(matches!(ended, JobState::Done), "{ended:?}");
     assert_eq!(listed(), 2);
+}
+
+#[tokio::test]
+async fn a_server_is_started_while_the_core_is_fetched_and_stopped_only_if_that_was_said() {
+    let world = World::new();
+    let dir = world.add_fake("a");
+    let backups = world.backups().clone();
+    let asked = backups
+        .can_change_core("a", &wish(ServerKind::Purpur))
+        .await;
+    let CanChange::Yes { seen, .. } = asked else {
+        panic!("{asked:?}");
+    };
+    let before = all_in(&dir);
+
+    // It was off when the user agreed. While the core is got, which can take
+    // long, nothing of the server is held: whoever starts it does not wait.
+    *world.offer.0.lock().unwrap() = Mode::Hangs;
+    let (changes, agreed) = (backups.clone(), seen.clone());
+    let changing = tokio::spawn(async move {
+        let purpur = wish(ServerKind::Purpur);
+        changes.change_core("a", purpur, agreed, false).await
+    });
+    world.until_stage(Stage::Fetching).await;
+    let free = tokio::time::timeout(Duration::from_secs(2), backups.until_free("a"));
+    assert!(free.await.is_ok(), "a start waits for the fetch");
+    world.run("a").await;
+
+    // The button that was pressed did not say that it is stopped.
+    *world.offer.0.lock().unwrap() = Mode::Answers;
+    let refused = changing.await.unwrap();
+    assert!(
+        matches!(&refused, Err(Error::AlreadyRunning(id)) if id == "a"),
+        "{refused:?}"
+    );
+    assert!(matches!(world.state("a"), RunState::Running { .. }));
+    assert_eq!(world.config("a").kind, ServerKind::Paper);
+    let now = all_in(&dir);
+    let server_files = |all: &Snapshot| only(all, &["server.jar", "eula.txt"]);
+    assert_eq!(server_files(&now), server_files(&before));
+    assert!(backups.undo_of_core("a").is_none());
+
+    // One that did stops it, and it is not started afterwards.
+    let asked = backups
+        .can_change_core("a", &wish(ServerKind::Purpur))
+        .await;
+    let CanChange::Yes { seen, .. } = asked else {
+        panic!("{asked:?}");
+    };
+    let purpur = wish(ServerKind::Purpur);
+    backups.change_core("a", purpur, seen, true).await.unwrap();
+    assert_eq!(world.state("a"), RunState::Stopped);
+    assert_eq!(world.config("a").kind, ServerKind::Purpur);
+
+    // From the stop on it is held, as it was.
+    let undo = backups.undo_of_core("a").unwrap();
+    world.run("a").await;
+    let refused = backups.undo_core("a", &undo, false).await;
+    assert!(
+        matches!(&refused, Err(Error::AlreadyRunning(_))),
+        "{refused:?}"
+    );
+    assert_eq!(world.config("a").kind, ServerKind::Purpur);
+    backups.undo_core("a", &undo, true).await.unwrap();
+    assert_eq!(world.state("a"), RunState::Stopped);
+    assert_eq!(world.config("a").kind, ServerKind::Paper);
 }
 
 #[tokio::test]
@@ -1743,7 +2045,7 @@ async fn an_undo_that_cannot_be_struck_off_is_not_offered_again() {
         .unwrap();
 
     // The core is back all the same.
-    world.backups().undo_core("a", &undo).await.unwrap();
+    world.backups().undo_core("a", &undo, true).await.unwrap();
     assert_eq!(world.config("a").kind, ServerKind::Paper);
 
     // What is left says that it is not struck off yet: it is not offered,
@@ -1751,7 +2053,7 @@ async fn an_undo_that_cannot_be_struck_off_is_not_offered_again() {
     assert!(world.undo_file("a").exists());
     assert!(world.pending_file("a").exists());
     assert_eq!(world.backups().undo_of_core("a"), None);
-    let again = world.backups().undo_core("a", &undo).await;
+    let again = world.backups().undo_core("a", &undo, true).await;
     assert!(
         matches!(&again, Err(Error::CoreUnsettled(id)) if id == "a"),
         "{again:?}"
@@ -1892,7 +2194,7 @@ async fn what_the_user_agreed_to_is_the_change_that_is_made() {
     let backed_up = world.listed("a").await.len();
     refused(
         backups
-            .change_core("a", wish(ServerKind::Vanilla), of_paper)
+            .change_core("a", wish(ServerKind::Vanilla), of_paper, true)
             .await,
     );
 
@@ -1900,7 +2202,7 @@ async fn what_the_user_agreed_to_is_the_change_that_is_made() {
     let (to_vanilla, _) = asked(ServerKind::Vanilla).await;
     refused(
         backups
-            .change_core("a", wish(ServerKind::Fabric), to_vanilla)
+            .change_core("a", wish(ServerKind::Fabric), to_vanilla, true)
             .await,
     );
 
@@ -1911,7 +2213,7 @@ async fn what_the_user_agreed_to_is_the_change_that_is_made() {
     write(&dir, "world/level.dat", &level(Some("1.20.1")));
     refused(
         backups
-            .change_core("a", wish(ServerKind::Fabric), seen)
+            .change_core("a", wish(ServerKind::Fabric), seen, true)
             .await,
     );
     // The world was saved by another version of the game since.
@@ -1919,7 +2221,7 @@ async fn what_the_user_agreed_to_is_the_change_that_is_made() {
     write(&dir, "world/level.dat", &level(Some(GAME)));
     refused(
         backups
-            .change_core("a", wish(ServerKind::Vanilla), seen)
+            .change_core("a", wish(ServerKind::Vanilla), seen, true)
             .await,
     );
     let (seen, concerns) = asked(ServerKind::Vanilla).await;
@@ -1927,7 +2229,7 @@ async fn what_the_user_agreed_to_is_the_change_that_is_made() {
     fs::remove_file(dir.join("plugins/essentials.jar")).unwrap();
     refused(
         backups
-            .change_core("a", wish(ServerKind::Vanilla), seen)
+            .change_core("a", wish(ServerKind::Vanilla), seen, true)
             .await,
     );
 
@@ -1943,7 +2245,7 @@ async fn what_the_user_agreed_to_is_the_change_that_is_made() {
     // What is asked and agreed to as it is, is done.
     let (seen, _) = asked(ServerKind::Vanilla).await;
     backups
-        .change_core("a", wish(ServerKind::Vanilla), seen)
+        .change_core("a", wish(ServerKind::Vanilla), seen, true)
         .await
         .unwrap();
     assert_eq!(world.config("a").kind, ServerKind::Vanilla);
@@ -1988,6 +2290,8 @@ const ENDED: u32 = 77;
 const AMONG: &str = "MCSM_TEST_CORE_CRASH_AMONG";
 /// The file in which a child that ends so says at which of them.
 const ENDED_AT: &str = "ended-at";
+/// The file that names the backup a child puts back.
+const BACKUP: &str = "backup-id";
 
 /// Ends this process where it stands. Unlike `abort` it leaves no report of a
 /// crash with Windows, which would be in the profile of whoever runs the tests.
@@ -2045,9 +2349,16 @@ fn child() {
         "same" => runtime
             .block_on(world.change("a", ServerKind::Paper))
             .unwrap(),
+        "restore" => {
+            let backup = fs::read_to_string(Path::new(&root).join(BACKUP)).unwrap();
+            let restoring = world
+                .backups()
+                .restore("a", Tab::Auto, &backup, What::World, true);
+            runtime.block_on(restoring).unwrap();
+        }
         "undo" => {
             let undo = world.backups().undo_of_core("a").unwrap();
-            let undoing = world.backups().undo_core("a", &undo);
+            let undoing = world.backups().undo_core("a", &undo, true);
             runtime.block_on(undoing).unwrap();
         }
         _ => runtime
@@ -2076,6 +2387,10 @@ fn about_to_change(root: &Path) -> World {
     let of_paper = "world/dimensions/minecraft/overworld/data/minecraft";
     write(&dir, &format!("{of_paper}/game_rules.dat"), b"rules");
     write(&dir, &format!("{of_paper}/weather.dat"), b"weather");
+    // The clock is at both places: whenever it ends there is one whole
+    // clock where the core of then looks, the old two or the new one.
+    write(&dir, &format!("{of_paper}/world_clocks.dat"), b"day 12");
+    write(&dir, "world/data/minecraft/world_clocks.dat", b"day 0");
     world
 }
 
@@ -2272,8 +2587,10 @@ fn changed_since_and_taken_back(ending: bool) {
         // The jar, the folder that came, the rules and a copy of the `server.json`
         // are kept beside. What came and was changed goes to where it was put for
         // it first, the weather goes back, and so do the three files of the core.
+        // The clock goes back to where Paper keeps it, and the one that was
+        // put aside for it comes back.
         assert_eq!(times("KeptBeside"), 4, "{ends:?}");
-        assert_eq!(times("MovedBack"), 7, "{ends:?}");
+        assert_eq!(times("MovedBack"), 9, "{ends:?}");
         for moment in ["Noting", "Concluded", "Unmarked", "Marked", "Cleared"] {
             assert_eq!(times(moment), 1, "{moment}: {ends:?}");
         }
@@ -2326,6 +2643,145 @@ fn changed_since_and_taken_back(ending: bool) {
     ] {
         assert_eq!(now.get(at), Some(&Some(held.to_vec())), "{at}: {name}");
     }
+}
+
+/// A server that was Paper with a world from before 26.1 when its worlds were
+/// backed up, has the core of Vanilla since, and was played on with it.
+fn about_to_restore(root: &Path) -> World {
+    let world = World::open(root.to_path_buf());
+    let dir = world.add("a");
+    world.keep(ServerKind::Vanilla, &NEW);
+    write(&dir, "world/level.dat", &level(Some("1.20.1")));
+    write(&dir, "world_nether/DIM-1/region/r.0.0.mca", b"the nether");
+    write(&dir, "world_the_end/DIM1/region/r.0.0.mca", b"the end");
+    let runtime = Runtime::new().unwrap();
+    let backup = runtime.block_on(worlds_backed_up(&world, "a"));
+    fs::write(root.join(BACKUP), backup).unwrap();
+    runtime
+        .block_on(world.change("a", ServerKind::Vanilla))
+        .unwrap();
+    write(&dir, "world/region/r.0.0.mca", b"since");
+    write(&dir, "world/DIM-1/region/r.0.0.mca", b"since");
+    write(&dir, "world/DIM1/region/r.1.1.mca", b"since");
+    world
+}
+
+#[test]
+fn whenever_a_restore_of_worlds_of_another_kind_ends_the_folder_is_whole() {
+    // How the folder is once such a backup is put back.
+    let done = tempfile::tempdir().unwrap();
+    let world = about_to_restore(done.path());
+    let dir = world.place.dir("a");
+    let before = holds(&dir);
+    let backup = fs::read_to_string(done.path().join(BACKUP)).unwrap();
+    let restoring = world
+        .backups()
+        .restore("a", Tab::Auto, &backup, What::World, true);
+    Runtime::new().unwrap().block_on(restoring).unwrap();
+    let after = holds(&dir);
+    assert_ne!(before, after);
+    assert_eq!(
+        after["world/DIM-1/region/r.0.0.mca"].as_deref(),
+        Some(&b"the nether"[..])
+    );
+    drop(world);
+
+    // Every moment at which it matters what is on the disk, each as often as
+    // it comes: while it is unpacked, while what was unpacked is moved to
+    // where Vanilla looks, and while the worlds are exchanged.
+    let moments = [
+        Moment::Begun,
+        Moment::Noting,
+        Moment::Owned,
+        Moment::Unpacked,
+        Moment::Unrecorded,
+        Moment::Recorded,
+        Moment::Moving,
+        Moment::Moved,
+        Moment::Unmarked,
+        Moment::Marked,
+        Moment::PartCleared,
+        Moment::Cleared,
+    ];
+    let mut ends: Vec<(Moment, u32, Option<u32>)> = Vec::new();
+    for moment in moments {
+        // More often than any of them comes: those that never do are passed.
+        for count in 1..=9 {
+            ends.push((moment, count, None));
+            if moment == Moment::Moved {
+                ends.push((moment, count, Some(count.div_ceil(2))));
+            }
+        }
+    }
+    let next = AtomicU32::new(0);
+    let came = AtomicU32::new(0);
+    let unpacked = AtomicU32::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                loop {
+                    let at = next.fetch_add(1, Ordering::SeqCst) as usize;
+                    let Some((moment, count, back)) = ends.get(at) else {
+                        break;
+                    };
+                    if restore_ends_at(*moment, *count, *back, &before, &after) {
+                        came.fetch_add(1, Ordering::SeqCst);
+                        let is_unpacked = *moment == Moment::Unpacked;
+                        unpacked.fetch_add(u32::from(is_unpacked), Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+    });
+    assert!(came.load(Ordering::SeqCst) > 30, "{came:?}");
+    // The five files of the backup, and the Nether and the End that are moved.
+    assert_eq!(unpacked.load(Ordering::SeqCst), 7);
+}
+
+/// Tells whether the moment came. If it did, the folder is as it was or as it
+/// is once the backup is back, and nothing is left of the exchange.
+fn restore_ends_at(
+    moment: Moment,
+    count: u32,
+    back: Option<u32>,
+    before: &BTreeMap<String, Option<Vec<u8>>>,
+    after: &BTreeMap<String, Option<Vec<u8>>>,
+) -> bool {
+    let name = format!("{moment:?} {count}, taken back to {back:?}");
+    let root = tempfile::tempdir().unwrap();
+    drop(about_to_restore(root.path()));
+    if !ended(root.path(), "restore", moment, count) {
+        return false;
+    }
+    if let Some(back) = back {
+        ended(root.path(), "recover", Moment::MovedBack, back);
+    }
+    let world = World::open(root.path().to_path_buf());
+    let dir = world.place.dir("a");
+    let recovered = world.backups().recover_telling();
+    assert!(
+        recovered.iter().all(|(_, _, done)| done.is_ok()),
+        "{name}: {recovered:?}"
+    );
+    let now = holds(&dir);
+    let is_back = now["world/region/r.0.0.mca"].as_deref() != Some(&b"since"[..]);
+    assert_eq!(&now, if is_back { after } else { before }, "{name}");
+    for (id, told, _) in &recovered {
+        assert_eq!((id.as_str(), *told), ("a", TakenBack::Restore), "{name}");
+        assert!(!is_back, "{name}");
+    }
+    assert_eq!(world.config("a").kind, ServerKind::Vanilla, "{name}");
+    assert!(!dir.join(SCRATCH).exists(), "{name}");
+    assert!(!world.place.record("a").exists(), "{name}");
+
+    // And from there the backup goes back.
+    let backup = fs::read_to_string(root.path().join(BACKUP)).unwrap();
+    let restoring = world
+        .backups()
+        .restore("a", Tab::Auto, &backup, What::World, true);
+    Runtime::new().unwrap().block_on(restoring).unwrap();
+    assert_eq!(&holds(&dir), after, "{name}");
+    true
 }
 
 type Left = (BTreeMap<String, Option<Vec<u8>>>, ServerConfig);
@@ -2551,7 +3007,7 @@ fn what_came_of_a_change_that_cannot_be_read_is_not_guessed() {
     // nothing begins.
     assert!(world.pending_file("a").exists());
     assert_eq!(world.backups().undo_of_core("a"), None);
-    let undoing = runtime.block_on(world.backups().undo_core("a", &first));
+    let undoing = runtime.block_on(world.backups().undo_core("a", &first, true));
     assert!(
         matches!(&undoing, Err(Error::CoreUnsettled(_))),
         "{undoing:?}"
@@ -2624,7 +3080,7 @@ fn a_change_whose_folder_was_given_up_offers_its_own_backup() {
     assert_ne!(undo.backup, first.backup);
     assert!(!world.pending_file("a").exists());
     runtime
-        .block_on(world.backups().undo_core("a", &undo))
+        .block_on(world.backups().undo_core("a", &undo, true))
         .unwrap();
     assert_eq!(world.config("a").kind, ServerKind::Purpur);
     assert_eq!(world.backups().undo_of_core("a"), None);
