@@ -120,7 +120,7 @@ impl ContentPage {
         cx.notify();
     }
 
-    fn close_finding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_finding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.finding = None;
         self.tab_focus.focus(window, cx);
         cx.notify();
@@ -309,9 +309,9 @@ impl ContentPage {
                     let said = match changes {
                         true => Said::Changed(name.clone(), number.clone()),
                         false => Said::Added {
-                            project: project.clone(),
-                            name: name.clone(),
+                            names: vec![name.clone()],
                             along: choice.along.clone(),
+                            found: Some(project.clone()),
                         },
                     };
                     let puts = choice.puts.iter().cloned().map(Edit::Put);

@@ -1102,7 +1102,7 @@ impl FilesPage {
 /// While files are dragged in from another window, nothing tells this one that
 /// the pointer is what is used now: after a key it takes nothing as hovered,
 /// and would let the drop pass. A move of the pointer says it.
-fn pointer_is_back(window: &mut Window, cx: &mut App) {
+pub(super) fn pointer_is_back(window: &mut Window, cx: &mut App) {
     if !window.last_input_was_keyboard() {
         return;
     }

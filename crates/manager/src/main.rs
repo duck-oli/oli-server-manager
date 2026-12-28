@@ -141,6 +141,7 @@ impl Desktop for Windows {
             Notification::ContentLeft => {
                 "콘텐츠 일부를 바꾸지 않았습니다. 구동기를 열어 확인해 주세요."
             }
+            Notification::World => "월드에 알릴 것이 있습니다. 구동기를 열어 확인해 주세요.",
         };
         if let Some(tray) = &self.tray {
             tray.notify(text);
@@ -262,7 +263,8 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         | "core-changing"
         | "kept-cores" => DemoBackend::core_mockup(),
         "core" | "core-undo" | "core-left" => DemoBackend::changed_core_mockup(),
-        "content" | "content-waiting" | "content-need" | "content-find" | "content-versions" => {
+        "content" | "content-waiting" | "content-need" | "content-put" | "content-worlds"
+        | "content-world-use" | "content-find" | "content-versions" => {
             DemoBackend::content_mockup()
         }
         // More versions than the window shows at once.
@@ -326,6 +328,9 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "content-waiting" => Some(ContentDemo::Updated),
         "content-need" => Some(ContentDemo::Need),
         "content-menu" => Some(ContentDemo::Menu),
+        "content-put" => Some(ContentDemo::Put),
+        "content-worlds" => Some(ContentDemo::Worlds),
+        "content-world-use" => Some(ContentDemo::WorldUse),
         "content-find" | "content-find-offline" => Some(ContentDemo::Find),
         "content-versions" | "content-versions-many" => Some(ContentDemo::Versions),
         _ => None,

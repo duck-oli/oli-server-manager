@@ -115,9 +115,10 @@ fn waits_for(wanted: &[(Kind, Item)], item: &Item) -> Option<Waiting> {
     };
     if then.version != item.version || then.file != item.file {
         let version = then.version.clone();
-        return Some(Waiting::Becomes(
-            version.unwrap_or_else(|| then.file.clone()),
-        ));
+        return Some(Waiting::Becomes {
+            number: version.unwrap_or_else(|| then.file.clone()),
+            on: then.on,
+        });
     }
     match (item.on, then.on) {
         (false, true) => Some(Waiting::On),
@@ -170,8 +171,12 @@ impl Folder {
 
 fn carry_out(items: &mut Vec<(Kind, Item)>, edit: Edit) {
     let Some(at) = about(&edit).cloned() else {
-        if let Edit::Put(put) = edit {
-            items.push((put.kind, put_in(put)));
+        match edit {
+            Edit::Put(put) => items.push((put.kind, put_in(put))),
+            Edit::PutFile { name, kind, .. } => {
+                items.push((kind, own(dir_of(kind), &name, &name, None)));
+            }
+            _ => {}
         }
         return;
     };
@@ -193,17 +198,26 @@ fn carry_out(items: &mut Vec<(Kind, Item)>, edit: Edit) {
                 *version = put.version.id;
             }
         }
-        Edit::PutFile { .. } => {}
+        Edit::PutFile { name, .. } => {
+            item.version = None;
+            item.from = From::Own;
+            item.file = name;
+        }
+    }
+}
+
+/// The folder of the server that what is of this kind is put into.
+fn dir_of(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Mod => "mods",
+        Kind::Plugin => "plugins",
+        Kind::DataPack => "world/datapacks",
     }
 }
 
 /// What a put without anything there to take the place of adds to the list.
 fn put_in(put: Put) -> Item {
-    let dir = match put.kind {
-        Kind::Mod => "mods",
-        Kind::Plugin => "plugins",
-        Kind::DataPack => "world/datapacks",
-    };
+    let dir = dir_of(put.kind);
     let file = format!("{}.jar", put.slug);
     Item {
         at: ItemId::stand_in(&format!("{dir}/{file}")),
@@ -242,7 +256,12 @@ fn told_as(items: &[(Kind, Item)], edit: &Edit) -> String {
         Edit::Out(at) => format!("out {}", name(at)),
         Edit::Back(at) => format!("back {}", name(at)),
         Edit::Put(put) => format!("put {} {}", put.title, put.version.number),
-        Edit::PutFile { name, .. } => format!("put {name}"),
+        Edit::PutFile {
+            name: file, over, ..
+        } => match over {
+            Some(at) => format!("put {file} over {}", name(at)),
+            None => format!("put {file}"),
+        },
     }
 }
 
@@ -637,6 +656,7 @@ impl DemoBackend {
         let demo = DemoBackend::mockup();
         demo.set_content("oak", village());
         demo.set_content("lab", laboratory());
+        demo.add_mockup_worlds();
         demo.set_content_need("farmers-delight", "Cloth Config", "20.0");
         demo
     }

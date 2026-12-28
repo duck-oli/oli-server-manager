@@ -478,7 +478,7 @@ impl DemoBackend {
         later(None, move || Ok(all))
     }
 
-    pub(super) fn looked_at(&self, source: Source) -> Fut<Result<Read>> {
+    pub(super) fn pack_looked_at(&self, source: Source) -> Fut<Result<Read>> {
         let packs = &mut self.lock().packs;
         packs.looks.push(source.clone());
         let read = packs.read.take().unwrap_or_else(|| {

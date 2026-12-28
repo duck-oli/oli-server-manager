@@ -509,6 +509,16 @@ pub mod size {
     pub const CONTENT_TABS_BELOW: Pixels = px(14.);
     /// Between a button and the menu it opens.
     pub const CONTENT_MENU_GAP: Pixels = px(4.);
+    /// The columns of a line of a world: its size, and whether it is used.
+    pub const WORLD_SIZE: Pixels = px(100.);
+    pub const WORLD_USE: Pixels = px(150.);
+    // The window for the user's own files: where to let go of them, and the
+    // name of the address field.
+    pub const PUT_PAD_Y: Pixels = px(26.);
+    pub const PUT_PAD_X: Pixels = px(16.);
+    pub const PUT_GAP: Pixels = px(12.);
+    pub const PUT_LABEL_ABOVE: Pixels = px(18.);
+    pub const PUT_LABEL_BELOW: Pixels = px(8.);
     /// A button in a line of a list.
     pub const CONTROL_COMPACT: Pixels = px(32.);
 

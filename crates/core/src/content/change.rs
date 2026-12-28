@@ -371,7 +371,10 @@ impl Step {
             },
             Some(then) => {
                 let name = || last(&then.path).to_string();
-                Waiting::Becomes(then.number.clone().unwrap_or_else(name))
+                Waiting::Becomes {
+                    number: then.number.clone().unwrap_or_else(name),
+                    on: !is_off(&then.path),
+                }
             }
         }
     }

@@ -4,7 +4,7 @@
 use std::time::SystemTime;
 
 use mcsm_core::{
-    content::{From, Item, Kind, Waiting, choose::Choice},
+    content::{From, Item, Kind, Tab, Waiting, choose::Choice},
     schedule::{Clock as _, WindowsClock},
 };
 
@@ -16,6 +16,36 @@ pub(super) fn kind_name(kind: Kind) -> &'static str {
         Kind::Mod => "모드",
         Kind::Plugin => "플러그인",
         Kind::DataPack => "데이터팩",
+    }
+}
+
+pub(super) fn tab_name(tab: Tab) -> &'static str {
+    kind_of_tab(tab).map_or("월드", kind_name)
+}
+
+/// The kind that a tab lists. The worlds are none.
+pub(super) fn kind_of_tab(tab: Tab) -> Option<Kind> {
+    match tab {
+        Tab::Mods => Some(Kind::Mod),
+        Tab::Plugins => Some(Kind::Plugin),
+        Tab::DataPacks => Some(Kind::DataPack),
+        Tab::Worlds => None,
+    }
+}
+
+pub(super) fn tab_of(kind: Kind) -> Tab {
+    match kind {
+        Kind::Mod => Tab::Mods,
+        Kind::Plugin => Tab::Plugins,
+        Kind::DataPack => Tab::DataPacks,
+    }
+}
+
+/// What is said once these worlds were put in, each by its name.
+pub(super) fn worlds_put(names: &[String]) -> String {
+    match names {
+        [name] => format!("'{name}' 월드를 넣었습니다"),
+        many => format!("월드 {}개를 넣었습니다", many.len()),
     }
 }
 
@@ -58,7 +88,7 @@ pub(super) fn subtitle(item: &Item, receiving: bool) -> Subtitle {
         Subtitle::plain(format!("{version}{said}"))
     };
     match &item.waiting {
-        Some(Waiting::Becomes(new)) => return turns(new, ", 다음에 켤 때 바뀜"),
+        Some(Waiting::Becomes { number, .. }) => return turns(number, ", 다음에 켤 때 바뀜"),
         Some(Waiting::On) => return then("다음에 켤 때 켜짐"),
         Some(Waiting::Off) => return then("다음에 켤 때 꺼짐"),
         Some(Waiting::Out) => return then("다음에 켤 때 빠짐"),
@@ -226,15 +256,17 @@ pub(super) fn on_day(at: SystemTime, now: SystemTime) -> String {
     }
 }
 
-/// What is said once `name` was put in, and `along` what had to come with it.
-pub(super) fn added(name: &str, along: &[String]) -> String {
-    match along {
-        [] => format!("{name}{} 넣었습니다", object(name)),
-        along => format!(
+/// What is said once these were put in, by hand or found, and `along` what
+/// had to come with what was found.
+pub(super) fn added(names: &[String], along: &[String]) -> String {
+    match (names, along) {
+        ([name], []) => format!("{name}{} 넣었습니다", object(name)),
+        ([name], along) => format!(
             "{name}{} 함께 필요한 {}도 넣었습니다",
             with(name),
             once(along)
         ),
+        (many, _) => format!("{}개를 넣었습니다", many.len()),
     }
 }
 
@@ -306,10 +338,10 @@ mod tests {
     fn what_came_along_twice_is_named_once() {
         let along = ["Vault".to_string(), "Vault".to_string()];
         assert_eq!(
-            added("BlueMap", &along),
+            added(&["BlueMap".to_string()], &along),
             "BlueMap와 함께 필요한 Vault도 넣었습니다"
         );
-        assert_eq!(added("Chunky", &[]), "Chunky를 넣었습니다");
+        assert_eq!(added(&["Chunky".to_string()], &[]), "Chunky를 넣었습니다");
         assert_eq!(
             updated(&[("Vault".into(), "2".into())], &along),
             "Vault 2로 업데이트하고 함께 필요한 Vault도 넣었습니다"

@@ -38,9 +38,10 @@ use mcsm_core::{
     catalog::{Cached, Catalog},
     config::{self, Change, ConfigFile, Document},
     content::{
-        self, ChangeId, Contents, Done, Edit, Item, ItemId, Left,
+        self, ChangeId, Contents, Done, Edit, Item, ItemId, Left, Looked, OnBytes, Own,
         choose::Choice,
         modrinth::{self, Modrinth},
+        worlds::{self, FoundWorld, PutWorld, World},
     },
     copy::{CopyRequest, CopySizes, copy_sizes},
     core_change::{CanChange, CoreWish, Undo as CoreUndo, refused_kinds},
@@ -572,6 +573,40 @@ pub trait Backend: 'static {
     /// Sends them to the Recycle Bin.
     fn forget_kept_files(&self, id: &str) -> Fut<Result<()>>;
     fn read_kept(&self, id: &str, name: &str) -> Fut<Result<TextFile>>;
+    // What the user puts in by hand, and the worlds
+    /// Whether what was let go of is a folder.
+    fn is_folder(&self, path: PathBuf) -> Fut<bool>;
+    /// What a file, folder or address is, before anything of the server is
+    /// changed. See [`Contents::look_at`].
+    fn look_at(
+        &self,
+        id: &str,
+        own: Own,
+        on: OnBytes,
+        cancel: CancellationToken,
+    ) -> Fut<Result<Looked>>;
+    /// Whether the user is still to be told that a file of their own is a
+    /// program that the server runs.
+    fn must_warn(&self, id: &str) -> Fut<bool>;
+    /// Notes that the user was told.
+    fn warned(&self, id: &str) -> Fut<()>;
+    /// The worlds of a server, the one in use first.
+    fn worlds(&self, id: &str) -> Fut<Result<Vec<World>>>;
+    fn world_size(&self, id: &str, world: World, cancel: CancellationToken) -> Fut<Result<u64>>;
+    /// The worlds in a folder or a zip.
+    fn worlds_in(&self, source: PathBuf) -> Fut<Result<Vec<FoundWorld>>>;
+    fn put_world(
+        &self,
+        id: &str,
+        source: PathBuf,
+        at: String,
+        on: OnBytes,
+        cancel: CancellationToken,
+    ) -> Fut<Result<PutWorld>>;
+    /// `may_stop`: the server is stopped for it if it runs.
+    fn use_world(&self, id: &str, name: &str, may_stop: bool) -> Fut<Result<()>>;
+    /// To the Recycle Bin.
+    fn trash_world(&self, id: &str, name: &str) -> Fut<Result<()>>;
     /// Changes whenever `backups` or `maybe_not_saving` may give something else.
     fn backups_changed(&self) -> watch::Receiver<u64>;
     /// How much is done with the backups, or was asked for and has not begun:
@@ -2016,6 +2051,89 @@ impl Backend for CoreBackend {
         task(&self.runtime, async move {
             contents.settings_of(&id, &item).await
         })
+    }
+
+    fn is_folder(&self, path: PathBuf) -> Fut<bool> {
+        blocking(&self.runtime, || false, move || path.is_dir())
+    }
+
+    fn look_at(
+        &self,
+        id: &str,
+        own: Own,
+        on: OnBytes,
+        cancel: CancellationToken,
+    ) -> Fut<Result<Looked>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        task(&self.runtime, async move {
+            contents.look_at(&id, own, on, cancel).await
+        })
+    }
+
+    fn must_warn(&self, id: &str) -> Fut<bool> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        blocking(&self.runtime, || true, move || contents.must_warn(&id))
+    }
+
+    fn warned(&self, id: &str) -> Fut<()> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        blocking(&self.runtime, || (), move || contents.warned(&id))
+    }
+
+    fn worlds(&self, id: &str) -> Fut<Result<Vec<World>>> {
+        let (store, id) = (self.ctx.store.clone(), id.to_string());
+        result(&self.runtime, move || {
+            let server = store.with_server(&id, |server| Ok(server.clone()))?;
+            worlds::worlds(&server)
+        })
+    }
+
+    fn world_size(&self, id: &str, world: World, cancel: CancellationToken) -> Fut<Result<u64>> {
+        let (store, id) = (self.ctx.store.clone(), id.to_string());
+        result(&self.runtime, move || {
+            // Not under the store: a large world takes long to count.
+            let server = store.with_server(&id, |server| Ok(server.clone()))?;
+            worlds::world_size(&server, &world, &cancel)
+        })
+    }
+
+    fn worlds_in(&self, source: PathBuf) -> Fut<Result<Vec<FoundWorld>>> {
+        result(&self.runtime, move || worlds::worlds_in(&source))
+    }
+
+    fn put_world(
+        &self,
+        id: &str,
+        source: PathBuf,
+        at: String,
+        on: OnBytes,
+        cancel: CancellationToken,
+    ) -> Fut<Result<PutWorld>> {
+        // Not counted as work of the backups: the app waits for it by its own
+        // list, which says what it is.
+        let (id, joined) = (id.to_string(), self.joined.clone());
+        task(&self.runtime, async move {
+            joined.until_ready().await;
+            let backups = &joined.backups;
+            backups.put_world(&id, &source, &at, on, cancel).await
+        })
+    }
+
+    fn use_world(&self, id: &str, name: &str, may_stop: bool) -> Fut<Result<()>> {
+        let (id, name) = (id.to_string(), name.to_string());
+        let joined = self.joined.clone();
+        self.with_backups(move |backups| async move {
+            // A start that is owed for a crash is called off, as when a backup
+            // is put back: the world it would open is another by then.
+            let held = async {};
+            let changing = backups.use_world(&id, &name, may_stop);
+            joined.calling_off_start(&id, held, changing).await
+        })
+    }
+
+    fn trash_world(&self, id: &str, name: &str) -> Fut<Result<()>> {
+        let (id, name) = (id.to_string(), name.to_string());
+        self.with_backups(move |backups| async move { backups.trash_world(&id, &name).await })
     }
 
     fn backups_changed(&self) -> watch::Receiver<u64> {

@@ -18,6 +18,7 @@ pub(crate) mod schedule;
 mod update;
 
 pub use backup::BackupDemo;
+pub(crate) use content::WorldPut;
 pub use content::{ContentDemo, Instead};
 pub use core_change::{CoreDemo, CoreDone, CoreOp};
 pub use layout::HomeDemo;
@@ -174,6 +175,8 @@ pub enum Notification {
     BackupFailed,
     /// A start left some of the contents as they were.
     ContentLeft,
+    /// Something about a world.
+    World,
 }
 
 /// What the model needs of Windows.
@@ -2001,7 +2004,7 @@ impl AppModel {
         if ended {
             self.settle(id, cx);
         }
-        self.contents_after(id, &state, cx);
+        self.contents_after(id, &state, last_run, cx);
         match state {
             RunState::Stopping {
                 since,

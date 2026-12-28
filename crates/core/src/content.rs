@@ -260,8 +260,11 @@ pub enum Waiting {
     On,
     Off,
     Out,
-    /// The number of the version it becomes.
-    Becomes(String),
+    /// The number of the version it becomes, and whether it will be on.
+    Becomes {
+        number: String,
+        on: bool,
+    },
 }
 
 /// What the app noted of one server's content, in `state/content/<id>.json`. It

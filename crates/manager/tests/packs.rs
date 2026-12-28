@@ -6,12 +6,12 @@
 use std::{path::PathBuf, rc::Rc};
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, PathPromptOptions, TestAppContext,
-    VisualTestContext, Window, px, size,
+    AnyWindowHandle, App, AppContext as _, Entity, ExternalPaths, FileDropEvent, InputEvent as _,
+    PathPromptOptions, TestAppContext, VisualTestContext, Window, px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
-    content::modrinth::What,
+    content::{ItemId, Kind, Looked, modrinth::What},
     model::ServerKind,
     packs::{Inside, Pack, PackChanged, Read, Source},
     run::RunState,
@@ -659,4 +659,40 @@ fn a_pack_from_a_file_offers_no_menu_with_nothing_in_it(cx: &mut TestAppContext)
     assert!(run.has(cx, "모드팩에 든 모드"));
     assert!(!run.has(cx, "Cobblemon 업데이트"));
     assert!(!run.has(cx, "모드팩 메뉴"));
+}
+
+#[gpui_kit::test]
+fn a_file_the_pack_brought_already_is_asked_about_by_its_name(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_warned(COBBLE);
+    let brought = ItemId::stand_in("mods/fabric-api-0.140.2.jar");
+    backend.set_looked(
+        "api.jar",
+        Looked {
+            from: PathBuf::new(),
+            name: "api.jar".to_string(),
+            title: "api.jar".to_string(),
+            version: None,
+            kinds: vec![Kind::Mod],
+            known: None,
+            has: Some(brought),
+            fits: true,
+            page: None,
+        },
+    );
+    let run = contents(cx, backend);
+
+    let paths = ExternalPaths([PathBuf::from("D:\\packs\\api.jar")].into_iter().collect());
+    // Each is its own message of Windows, with frames in between.
+    let position = run.step(cx, |window, cx| {
+        let position = window.find_by_label("모드 목록").bounds().center();
+        let entered = FileDropEvent::Entered { position, paths };
+        window.dispatch_event(entered.to_platform_input(), cx);
+        position
+    });
+    run.step(cx, |window, cx| {
+        let submit = FileDropEvent::Submit { position };
+        window.dispatch_event(submit.to_platform_input(), cx);
+    });
+    assert!(run.shows(cx, "Fabric API를 바꿀까요?"));
 }

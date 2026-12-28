@@ -21,10 +21,11 @@ use mcsm_core::{
     catalog::Cached,
     config::{Change, ConfigFile, Document},
     content::{
-        ChangeId, Done, Edit, Item as ContentItem, ItemId, Kind as ContentKind, Left,
-        Told as ContentTold,
+        ChangeId, Done, Edit, Item as ContentItem, ItemId, Kind as ContentKind, Left, Looked,
+        OnBytes, Own, Told as ContentTold,
         choose::Choice,
         modrinth::{Page as SearchPage, Query, Version, What as SearchWhat},
+        worlds::{FoundWorld, PutWorld, World},
     },
     copy::{CopyRequest, CopySizes},
     core_change::{CanChange, CoreWish, Undo as CoreUndo, Why},
@@ -51,6 +52,7 @@ use mcsm_core::{
     update::Release,
 };
 use tokio::sync::{broadcast, oneshot, watch};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     backend::{
@@ -64,6 +66,7 @@ use crate::{
 mod config;
 mod content;
 mod files;
+mod own;
 mod packs;
 
 pub use config::ConfigCall;
@@ -82,6 +85,13 @@ pub enum Call {
     ForgetKept(String),
     TakeBackContent(String),
     DropContentWaiting(String),
+    /// The server, and the name or address that was looked at.
+    LookAt(String, String),
+    /// The owner of the server was told that a file of theirs is a program.
+    Warned(String),
+    PutWorld(String, String),
+    UseWorld(String, String, bool),
+    TrashWorld(String, String),
     CleanLeftovers,
     Orphans,
     RefreshCatalog,
@@ -242,6 +252,7 @@ struct Inner {
     cards: DemoCards,
     copying: DemoCopying,
     content: content::DemoContent,
+    own: own::DemoOwn,
     packs: packs::DemoPacks,
 }
 
@@ -3250,7 +3261,7 @@ impl Backend for DemoBackend {
     }
 
     fn look_at_pack(&self, source: Source) -> Fut<Result<PackRead>> {
-        self.looked_at(source)
+        self.pack_looked_at(source)
     }
 
     fn make_pack(&self, request: PackRequest) -> u64 {
@@ -3331,6 +3342,60 @@ impl Backend for DemoBackend {
 
     fn content_settings(&self, id: &str, item: ItemId) -> Fut<Result<Option<Settings>>> {
         self.settings_of(id, &item)
+    }
+
+    fn is_folder(&self, path: PathBuf) -> Fut<bool> {
+        ready(self.folder_at(&path))
+    }
+
+    fn look_at(
+        &self,
+        id: &str,
+        own: Own,
+        on: OnBytes,
+        cancel: CancellationToken,
+    ) -> Fut<Result<Looked>> {
+        self.looked_at(id, own, on, cancel)
+    }
+
+    fn must_warn(&self, id: &str) -> Fut<bool> {
+        ready(!self.warned_of(id))
+    }
+
+    fn warned(&self, id: &str) -> Fut<()> {
+        self.note_warned(id);
+        ready(())
+    }
+
+    fn worlds(&self, id: &str) -> Fut<Result<Vec<World>>> {
+        ready(Ok(self.worlds_of(id)))
+    }
+
+    fn world_size(&self, id: &str, world: World, _: CancellationToken) -> Fut<Result<u64>> {
+        self.size_of_world(id, &world.name)
+    }
+
+    fn worlds_in(&self, source: PathBuf) -> Fut<Result<Vec<FoundWorld>>> {
+        ready(self.found_in(&source))
+    }
+
+    fn put_world(
+        &self,
+        id: &str,
+        source: PathBuf,
+        at: String,
+        on: OnBytes,
+        cancel: CancellationToken,
+    ) -> Fut<Result<PutWorld>> {
+        self.world_put(id, &source, &at, on, cancel)
+    }
+
+    fn use_world(&self, id: &str, name: &str, may_stop: bool) -> Fut<Result<()>> {
+        self.world_used(id, name, may_stop)
+    }
+
+    fn trash_world(&self, id: &str, name: &str) -> Fut<Result<()>> {
+        self.world_trashed(id, name)
     }
 
     fn backups_changed(&self) -> watch::Receiver<u64> {
@@ -3492,8 +3557,8 @@ impl Backend for DemoBackend {
 
     fn newer_game(&self, backup: &str, now: &str) -> Fut<bool> {
         self.call(Call::NewerGame(backup.to_string(), now.to_string()));
-        let newer = &self.lock().backups.newer_games;
-        ready(newer.iter().any(|game| game == backup))
+        let games = self.lock().backups.newer_games.clone();
+        self.newer_answered(games.iter().any(|game| game == backup))
     }
 
     fn starts_with_windows(&self) -> Fut<Result<bool>> {

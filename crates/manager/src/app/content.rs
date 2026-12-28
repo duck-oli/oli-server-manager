@@ -1,19 +1,25 @@
 //! The contents of the listed servers, as far as the app looks after them
 //! itself: that updates are looked for, what a start could not do with them,
-//! and what is offered when a server does not start after a change. The page
-//! of contents reads and changes them itself.
+//! what is offered when a server does not start after a change, and what is
+//! done with worlds, which goes on whatever page is in front. The page of
+//! contents reads and changes them itself.
 
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 
-use gpui_kit::Context;
+use gpui_kit::{Context, Task};
 use mcsm_core::{
-    content::{ChangeId, Left, Why},
+    Error,
+    content::{ChangeId, Left, Why, worlds::PutWorld},
     files::RelPath,
     run::RunState,
 };
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use super::{AppModel, Notification, Page, Question};
 use crate::messages::{Notice, explain, kind_of};
@@ -32,6 +38,12 @@ pub enum ContentDemo {
     Need,
     /// The menu of the first line is open.
     Menu,
+    /// The window for own files is open.
+    Put,
+    /// The worlds tab is in front.
+    Worlds,
+    /// It is asked whether to change to another world.
+    WorldUse,
     /// Something is being found.
     Find,
     /// The versions of the first line are listed.
@@ -46,6 +58,16 @@ pub enum Instead {
     WithoutChanges,
     /// The changes are made: they are taken back.
     TakeBack(ChangeId),
+}
+
+/// A world that is being copied into a server, or waits for the one before it.
+#[derive(Clone)]
+pub(crate) struct WorldPut {
+    pub(crate) id: u64,
+    pub(crate) server: String,
+    pub(crate) done: u64,
+    pub(crate) total: Option<u64>,
+    cancel: CancellationToken,
 }
 
 /// A folder the files page is to show.
@@ -66,11 +88,19 @@ pub(super) struct ContentState {
     looking: bool,
     /// The last change of each server that ended before it was on since.
     failed: HashMap<String, ChangeId>,
+    /// The run of each server that ended in its last crash.
+    crashed: HashMap<String, Option<u64>>,
     /// The servers of which such a change is being taken back.
     taking: HashSet<String>,
     files_at: Option<FilesAt>,
     asked: u64,
     demo: Option<ContentDemo>,
+    /// The worlds that are being put in, in the order they were asked for.
+    puts: Vec<WorldPut>,
+    /// How many calls that put a world in are not back, cancelled ones too.
+    calls_putting: usize,
+    /// The servers that are being given another world.
+    switching: HashSet<String>,
 }
 
 impl AppModel {
@@ -162,6 +192,234 @@ impl AppModel {
 
     pub(crate) fn take_content_demo(&mut self) -> Option<ContentDemo> {
         self.content.demo.take()
+    }
+
+    pub(crate) fn world_puts(&self) -> &[WorldPut] {
+        &self.content.puts
+    }
+
+    /// Whether something of a world is still being copied, or taken away
+    /// again: a put that was cancelled is gone from the list before that.
+    pub(crate) fn putting_world(&self) -> bool {
+        self.content.calls_putting > 0 || !self.content.puts.is_empty()
+    }
+
+    pub(crate) fn cancel_world_put(&mut self, id: u64, cx: &mut Context<Self>) {
+        // Gone from the list at once; what was copied of it is taken away.
+        self.content.puts.retain(|put| {
+            if put.id == id {
+                put.cancel.cancel();
+            }
+            put.id != id
+        });
+        cx.notify();
+        self.check_quit(cx);
+    }
+
+    /// Whether the server is being given another world right now.
+    pub(crate) fn switching_world(&self, id: &str) -> bool {
+        self.content.switching.contains(id)
+    }
+
+    /// Copies worlds into a server, one after another: each is the folder or
+    /// zip and where the world is in it. What does not work is told here,
+    /// whatever is in front. Gives the names of those that are in.
+    pub(crate) fn put_worlds(
+        &mut self,
+        server: &str,
+        worlds: Vec<(PathBuf, String)>,
+        cx: &mut Context<Self>,
+    ) -> Task<Vec<String>> {
+        if self.quitting() {
+            return Task::ready(Vec::new());
+        }
+        let server = server.to_string();
+        // All are listed from the start, so that each can be given up.
+        let puts: Vec<_> = worlds
+            .into_iter()
+            .map(|(source, at)| {
+                self.content.asked += 1;
+                let id = self.content.asked;
+                let cancel = CancellationToken::new();
+                self.content.puts.push(WorldPut {
+                    id,
+                    server: server.clone(),
+                    done: 0,
+                    total: None,
+                    cancel: cancel.clone(),
+                });
+                (id, source, at, cancel)
+            })
+            .collect();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let mut names = Vec::new();
+            for (id, source, at, cancel) in puts {
+                if cancel.is_cancelled() {
+                    continue;
+                }
+                let (tell, mut told) = watch::channel((0, None));
+                let on = Arc::new(move |done, total| {
+                    let _ = tell.send((done, total));
+                });
+                let Ok(put) = this.update(cx, |model, _| {
+                    model.content.calls_putting += 1;
+                    model.backend.put_world(&server, source, at, on, cancel)
+                }) else {
+                    break;
+                };
+                let follow = this.clone();
+                cx.spawn(async move |cx| {
+                    while told.changed().await.is_ok() {
+                        let (done, total) = *told.borrow_and_update();
+                        let followed = follow.update(cx, |model, cx| {
+                            let put = model.content.puts.iter_mut().find(|put| put.id == id);
+                            if let Some(put) = put {
+                                (put.done, put.total) = (done, total);
+                                cx.notify();
+                            }
+                        });
+                        if followed.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                let put = put.await;
+                let ended = this.update(cx, |model, cx| {
+                    model.content.calls_putting -= 1;
+                    model.content.puts.retain(|put| put.id != id);
+                    cx.notify();
+                    // Told and logged before the app may end.
+                    let name = model.world_put(&server, put, cx);
+                    model.check_quit(cx);
+                    name
+                });
+                match ended {
+                    Ok(Some(name)) => names.push(name),
+                    Ok(None) => {}
+                    Err(_) => break,
+                }
+            }
+            names
+        })
+    }
+
+    /// Tells what came of putting a world in, and gives its name if it is in.
+    fn world_put(
+        &mut self,
+        server: &str,
+        put: mcsm_core::Result<PutWorld>,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        match put {
+            Ok(PutWorld { name, as_it_is }) => {
+                self.worlds_changed(cx);
+                if as_it_is.is_some() {
+                    let title = format!("'{name}' 월드를 있는 그대로 넣었습니다");
+                    let notice = Notice::new(
+                        "네더와 엔드를 옮기지 않았습니다.",
+                        "네더와 엔드를 찾지 못할 수 있습니다.",
+                    );
+                    self.tell(Notification::World, &title, vec![notice], cx);
+                }
+                Some(name)
+            }
+            Err(Error::Cancelled) => None,
+            Err(error) => {
+                tracing::warn!(server = %server, kind = kind_of(&error), "cannot put a world in");
+                self.tell_world(server, "월드를 넣지 못했습니다", explain(&error), cx);
+                None
+            }
+        }
+    }
+
+    /// Has the server open the world `name` from now on. Whether it does.
+    pub(crate) fn use_world(
+        &mut self,
+        server: &str,
+        name: &str,
+        may_stop: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
+        if self.quitting() || !self.content.switching.insert(server.to_string()) {
+            return Task::ready(false);
+        }
+        tracing::info!(server = %server, "another world is asked");
+        let used = self.backend.use_world(server, name, may_stop);
+        let server = server.to_string();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let used = used.await;
+            this.update(cx, |model, cx| {
+                model.content.switching.remove(&server);
+                // Also the folders of data packs follow the world.
+                model.worlds_changed(cx);
+                match used {
+                    Ok(()) => true,
+                    Err(Error::Cancelled) => false,
+                    Err(error) => {
+                        let kind = kind_of(&error);
+                        tracing::warn!(server = %server, kind, "cannot change the world");
+                        let title = "월드를 바꾸지 못했습니다";
+                        model.tell_world(&server, title, explain(&error), cx);
+                        false
+                    }
+                }
+            })
+            .unwrap_or(false)
+        })
+    }
+
+    /// Moves a world of a server to the Recycle Bin. Whether it is gone.
+    pub(crate) fn trash_world(
+        &mut self,
+        server: &str,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
+        if self.quitting() {
+            return Task::ready(false);
+        }
+        let trashed = self.backend.trash_world(server, name);
+        let server = server.to_string();
+        cx.spawn(async move |this, cx| {
+            let trashed = trashed.await;
+            this.update(cx, |model, cx| {
+                model.worlds_changed(cx);
+                let Err(error) = trashed else {
+                    return true;
+                };
+                tracing::warn!(server = %server, kind = kind_of(&error), "cannot delete a world");
+                // There is no deleting for good of a world here.
+                let notice = match error {
+                    Error::NoRecycleBin { .. } => Notice::new(
+                        "이 드라이브에는 휴지통이 없습니다.",
+                        "탐색기로 열어 직접 지우세요.",
+                    ),
+                    error => explain(&error),
+                };
+                model.tell_world(&server, "월드를 삭제하지 못했습니다", notice, cx);
+                false
+            })
+            .unwrap_or(false)
+        })
+    }
+
+    /// The page of contents reads anew.
+    fn worlds_changed(&mut self, cx: &mut Context<Self>) {
+        self.content.changes += 1;
+        cx.notify();
+    }
+
+    /// Tells what did not work with a world, by the name of its server if
+    /// another one is in front by now.
+    fn tell_world(&mut self, server: &str, title: &str, notice: Notice, cx: &mut Context<Self>) {
+        let title = match self.selected.as_deref() == Some(server) {
+            true => title.to_string(),
+            false => format!("'{}'에서 {title}", self.name_of(server)),
+        };
+        self.tell(Notification::World, &title, vec![notice], cx);
     }
 
     /// Shows `dir` of the server on the files page, with `choose` chosen.
@@ -297,7 +555,17 @@ impl AppModel {
                             kind = kind_of(&error),
                             "cannot take a change back"
                         );
-                        model.fail("되돌리지 못했습니다", vec![explain(&error)], cx);
+                        // What is not the last change any more stays so.
+                        if matches!(error, Error::NoSuchChange)
+                            && model.content.failed.get(&id) == Some(&change)
+                        {
+                            model.content.failed.remove(&id);
+                        }
+                        let mut title = "되돌리지 못했습니다".to_string();
+                        if model.selected.as_deref() != Some(id.as_str()) {
+                            title = format!("'{}'에서 {title}", model.name_of(&id));
+                        }
+                        model.fail(&title, vec![explain(&error)], cx);
                     }
                 }
             });
@@ -310,16 +578,22 @@ impl AppModel {
         self.content.failed.get(id)
     }
 
-    /// The number of the run of a server that ended in a crash, while that is
-    /// what it last did.
-    fn crashed_run(&self, id: &str) -> Option<Option<u64>> {
-        let item = self.servers.iter().find(|item| item.id == id)?;
-        let view = item.view()?;
-        matches!(view.state, RunState::Crashed { .. }).then_some(view.run)
+    /// Whether the last that this server did is to crash at the end of `run`.
+    fn crashed_at_the_end_of(&self, id: &str, run: Option<u64>) -> bool {
+        let item = self.servers.iter().find(|item| item.id == id);
+        let view = item.and_then(|item| item.view());
+        view.is_some_and(|view| matches!(view.state, RunState::Crashed { .. }))
+            && self.content.crashed.get(id) == Some(&run)
     }
 
     /// Follows what the run of a server means for its contents.
-    pub(super) fn contents_after(&mut self, id: &str, state: &RunState, cx: &mut Context<Self>) {
+    pub(super) fn contents_after(
+        &mut self,
+        id: &str,
+        state: &RunState,
+        last_run: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         match state {
             RunState::Starting { .. } | RunState::Running { .. } => {
                 self.content.failed.remove(id);
@@ -327,15 +601,15 @@ impl AppModel {
             }
             RunState::Crashed { .. } => {
                 let failed = self.backend.content_failed_after(id);
-                let run = self.crashed_run(id);
                 let id = id.to_string();
+                self.content.crashed.insert(id.clone(), last_run);
                 cx.spawn(async move |this, cx| {
                     let Some(change) = failed.await else {
                         return;
                     };
                     let _ = this.update(cx, |model, cx| {
                         // Not for a later run than the one that was asked about.
-                        if model.crashed_run(&id) == run {
+                        if model.crashed_at_the_end_of(&id, last_run) {
                             model.content.failed.insert(id, change);
                             cx.notify();
                         }
