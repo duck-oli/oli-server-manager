@@ -339,10 +339,17 @@ impl PlanStore {
         Ok(plans)
     }
 
-    /// Whether something is written down for the server, readable or not.
-    pub(crate) fn is_written(&self, id: &str) -> bool {
-        self.file(id)
-            .is_ok_and(|file| file.symlink_metadata().is_ok())
+    /// Removes what is written down under `id`, if anything: of a server that
+    /// was never listed.
+    pub(crate) fn forget(&self, id: &str) -> Result<()> {
+        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        let file = self.file(id)?;
+        match std::fs::remove_file(&file) {
+            Err(source) if source.kind() != ErrorKind::NotFound => {
+                Err(Error::Io { path: file, source })
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Changes the record of the server and gives what it is then. Nothing is

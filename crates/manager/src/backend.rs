@@ -1478,7 +1478,6 @@ impl Backend for CoreBackend {
 
     fn clean_leftovers(&self) -> Fut<()> {
         let paths = self.ctx.paths.clone();
-        let (store, plans) = (self.ctx.store.clone(), self.ctx.plans.clone());
         self.runtime.spawn(clean_after_update());
         let tidied = blocking(
             &self.runtime,
@@ -1490,8 +1489,6 @@ impl Backend for CoreBackend {
                 }
                 clean_leftovers(&paths);
                 places::clean(&paths);
-                // Of a copy that was listed right before the app ended.
-                mcsm_core::copy::take_up_plans(&store, &plans);
             },
         );
         let (cores, runtime) = (self.ctx.cores.clone(), self.runtime.clone());

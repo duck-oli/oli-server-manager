@@ -31,9 +31,9 @@ use crate::install::{
     note_core, noted_core, remove,
 };
 use crate::model::{Server, ServerConfig, ServerKind};
-use crate::plans::{AUTO_BACKUP, PlanStore, Plans, Schedule};
+use crate::plans::{AUTO_BACKUP, Plans, Schedule};
 use crate::run::{DEFAULT_PORT, arg_files, split_args};
-use crate::store::{PortGuard, Store, read_json, write_atomic, write_config, write_json};
+use crate::store::{PortGuard, Store, write_atomic, write_config};
 use crate::{CoreCtx, Error, Result};
 
 pub(crate) use pick::{Part, part_of};
@@ -197,7 +197,6 @@ impl Copy<'_> {
                 // listed.
                 drop(stage);
                 self.note(&server.config.id, taken.core.as_ref());
-                self.plan(&server);
                 Ok(server)
             }
             Err(error) => {
@@ -247,17 +246,33 @@ impl Copy<'_> {
         // Held to the end of this, by which the server is listed with it.
         let listed = Listening::of(store);
         let port = free_game_port(store, &listed.reached);
-        write_settings(stage.dir(), &taken.level_name, port.port(), listed)?;
+        // Without the world and its data packs nothing of the copy is tied
+        // to the world that was read: the name in its settings stays.
+        let read = (req.pick.world || req.pick.content).then_some(taken.level_name.as_str());
+        write_settings(stage.dir(), (&taken.level_name, read), port.port(), listed)?;
         self.send(Progress::Step(Step::Finish));
         // Only reached with the user's own yes.
         write_atomic(&stage.dir().join(EULA_FILE), b"eula=true\n")?;
         write_config(stage.dir(), &config)?;
-        // With the copy before it is listed: whenever the app ends, there is
-        // no copy, or one whose plans are in its folder or written down, and
-        // never plans of a server that is not there.
-        write_json(&stage.dir().join(PLANS_FILE), plans)?;
-        let server = stage.publish(store, &req.name, self.cancel).await?;
-        Ok((server, taken))
+        // Written down under the id the copy will have, before it is listed:
+        // whenever the app ends there is no copy, or one with its plans. A
+        // copy whose plans cannot be written is not listed. Plans are never
+        // read from the folder of a server, which can come from anyone.
+        tools.plans.change(&config.id, |new| {
+            *new = plans.clone();
+            Ok(())
+        })?;
+        match stage.publish(store, &req.name, self.cancel).await {
+            Ok(server) => Ok((server, taken)),
+            Err(error) => {
+                // No server has the id. If this fails too, what stays is a
+                // small record that nothing reads.
+                if tools.plans.forget(&config.id).is_err() {
+                    tracing::warn!("the plans of a copy that failed stay");
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Whether the copy can be started where it goes, has all it is started with,
@@ -334,15 +349,6 @@ impl Copy<'_> {
         Ok(plans)
     }
 
-    /// The server is listed by now, so a failure does not undo it: its plans
-    /// stay in its folder then, for the next start of the app.
-    fn plan(&self, server: &Server) {
-        if take_up(&server.dir, &server.config.id, &self.tools.plans).is_err() {
-            tracing::warn!(server = %server.config.id, "cannot write the plans of a copy");
-            self.send(Progress::Warning(InstallWarning::NoBackupPlan));
-        }
-    }
-
     /// Changing the core later takes away what the app put in, which is in the
     /// copy as it is in the server that was copied.
     fn note(&self, id: &str, core: Option<&CoreList>) {
@@ -357,39 +363,6 @@ impl Copy<'_> {
         // No one may be listening any more.
         let _ = self.tx.send(progress);
     }
-}
-
-/// Where the plans of a copy wait in its folder until they are written down.
-/// A copy never takes a file of this name along.
-const PLANS_FILE: &str = ".mcsm-plans.json";
-
-/// Writes down the plans that wait in the folder of every listed server: of a
-/// copy that was listed right before the app ended. For the start of the app.
-pub fn take_up_plans(store: &Store, plans: &PlanStore) {
-    for (id, dir) in store.folders() {
-        if take_up(&dir, &id, plans).is_err() {
-            tracing::warn!(server = %id, "cannot write the plans of a copy");
-        }
-    }
-}
-
-/// Writes down the plans that wait in the folder `dir` of the server `id`,
-/// if any, and removes them there. Never over plans that are written down:
-/// those are newer. What cannot be read there are no plans, and goes.
-fn take_up(dir: &Path, id: &str, plans: &PlanStore) -> Result<()> {
-    let file = dir.join(PLANS_FILE);
-    if !file.is_file() {
-        return Ok(());
-    }
-    if !plans.is_written(id)
-        && let Ok(Some(waiting)) = read_json::<Plans>(&file)
-    {
-        plans.change(id, |new| {
-            *new = waiting;
-            Ok(())
-        })?;
-    }
-    std::fs::remove_file(&file).map_err(|source| file_error(&file, source))
 }
 
 /// The worlds of a server as its settings name them now.
@@ -787,7 +760,16 @@ fn empty(dir: &Path) -> Result<()> {
 /// `port` is for the game. What else the copy listens at keeps its port unless
 /// one of the `listed` servers listens there too, and gets the next one that is
 /// free if so: the server that was copied is listed, so each of these is another.
-fn write_settings(dir: &Path, level_name: &str, port: u16, listed: Listening) -> Result<()> {
+///
+/// `level_name` is the world the server had when it was read, and `read` is
+/// that name if something of that world came along: then the copy opens it,
+/// whatever its settings say.
+fn write_settings(
+    dir: &Path,
+    (level_name, read): (&str, Option<&str>),
+    port: u16,
+    listed: Listening,
+) -> Result<()> {
     let file = dir.join(PROPERTIES_FILE);
     let mut settings = match std::fs::read(&file) {
         Ok(bytes) => Properties::parse(&bytes),
@@ -801,8 +783,8 @@ fn write_settings(dir: &Path, level_name: &str, port: u16, listed: Listening) ->
     // The world that was read is the one the copy opens: a server that runs
     // may have another name set for its next start, and would begin a new
     // world there with the one it had lying beside.
-    if crate::config::level_name(&settings) != level_name {
-        settings.set("level-name", level_name);
+    if let Some(read) = read.filter(|read| crate::config::level_name(&settings) != *read) {
+        settings.set("level-name", read);
     }
     settings.set("server-port", &port.to_string());
     let Listening {

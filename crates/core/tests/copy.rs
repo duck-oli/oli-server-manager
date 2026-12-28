@@ -1258,49 +1258,56 @@ async fn a_copy_opens_the_world_it_holds() {
     let (made, _) = world.copy("a", pick).await;
     assert!(made.dir.join("world/datapacks/pack.zip").is_file());
     assert_eq!(settings(&made.dir).get("level-name"), Some("world"));
+
+    // With neither, nothing of the copy is of that world: the name that is
+    // set stays as it is in the settings.
+    let pick = CopyPick {
+        settings: true,
+        ..NONE
+    };
+    let (made, _) = world.copy("a", pick).await;
+    assert_eq!(settings(&made.dir).get("level-name"), Some("next"));
     world.supervisor.stop("a").await.unwrap();
 }
 
 #[tokio::test]
-async fn the_plans_of_a_copy_are_in_its_folder_until_they_are_written_down() {
+async fn the_plans_of_a_copy_are_written_down_before_it_is_listed() {
     let world = World::new();
     world.add("a");
-    let waiting = |dir: &Path| dir.join(".mcsm-plans.json").is_file();
-    // Written down: nothing waits in the folder.
-    let (made, job) = world.copy("a", NONE).await;
-    assert!(!waiting(&made.dir));
-    assert_eq!(warnings(&job), []);
-    let plans = world.ctx.plans.get(&made.config.id).unwrap();
-    assert_eq!(plans, Plans::for_new_server());
-
-    // They cannot be written down, as when the app ends right after the copy
-    // is listed: they are with the copy, and are taken up at the next start.
     let record = world.paths.state.join("plans");
-    fs::rename(&record, record.with_extension("aside")).unwrap();
-    fs::write(&record, "").unwrap();
-    let (made, job) = world.copy("a", NONE).await;
-    assert_eq!(warnings(&job), [InstallWarning::NoBackupPlan]);
-    assert!(waiting(&made.dir));
-    fs::remove_file(&record).unwrap();
-    fs::rename(record.with_extension("aside"), &record).unwrap();
-    assert_eq!(
-        world.ctx.plans.get(&made.config.id).unwrap(),
-        Plans::default()
-    );
+    let written = || match fs::read_dir(&record) {
+        Ok(found) => found.count(),
+        Err(_) => 0,
+    };
+    assert_eq!(written(), 0);
 
-    mcsm_core::copy::take_up_plans(&world.ctx.store, &world.ctx.plans);
-    assert!(!waiting(&made.dir));
+    // They cannot be written down: there is no copy without its plans.
+    fs::write(&record, "").unwrap();
+    let error = world.fail(world.request("a", NONE)).await;
+    assert!(
+        matches!(&*error, Error::Io { .. } | Error::DiskFull { .. }),
+        "{error:?}"
+    );
+    world.assert_nothing_left(&["a"]);
+    fs::remove_file(&record).unwrap();
+
+    // The copy cannot be listed, as the list cannot be written: its plans,
+    // which were written down by then, go again.
+    let list = lock(&world.paths.state.join("servers.json"));
+    let error = world.fail(world.request("a", NONE)).await;
+    drop(list);
+    assert!(!matches!(&*error, Error::Cancelled), "{error:?}");
+    // What the locked list keeps from being tidied goes at the next start.
+    assert_eq!(world.ctx.store.ids(), ["a"]);
+    assert_eq!(written(), 0, "no plans of a server that is not there");
+
+    // Listed, it has them: an end of the app right after the listing, or
+    // right before it, leaves a copy with its plans or no copy.
+    let (made, job) = world.copy("a", NONE).await;
+    assert_eq!(warnings(&job), []);
+    assert!(record.join(format!("{}.json", made.config.id)).is_file());
     let plans = world.ctx.plans.get(&made.config.id).unwrap();
     assert_eq!(plans, Plans::for_new_server());
-    // Never over plans that are there: what waits in a folder is older.
-    let kept = world.ctx.plans.change("a", |plans| {
-        plans.backup.keep_days = Some(9);
-        Ok(())
-    });
-    let kept = kept.unwrap();
-    let a = world.server("a").dir;
-    fs::write(a.join(".mcsm-plans.json"), "{}").unwrap();
-    mcsm_core::copy::take_up_plans(&world.ctx.store, &world.ctx.plans);
-    assert_eq!(world.ctx.plans.get("a").unwrap(), kept);
-    assert!(!waiting(&a));
+    // Nothing of them is in its folder.
+    assert!(!names(&made.dir).iter().any(|name| name.contains("plans")));
 }
