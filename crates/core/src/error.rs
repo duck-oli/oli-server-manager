@@ -97,6 +97,9 @@ pub enum Error {
     /// The server answered with a status that is not a success.
     #[error("the server answered with status {0}")]
     HttpStatus(u16),
+    /// The service takes no more questions just now.
+    #[error("too many requests")]
+    TooManyRequests,
     /// The request could not be made at all, such as for a malformed URL.
     #[error("cannot make the request: {0}")]
     Request(String),
@@ -169,6 +172,11 @@ pub enum Error {
     /// The Recycle Bin cannot take it, and nothing is deleted for good.
     #[error("the Recycle Bin cannot take {name}")]
     NoRecycleBin { name: String },
+
+    /// A change of contents that is not the last one of its server any more,
+    /// or of which what went is not kept any more.
+    #[error("that change cannot be taken back any more")]
+    NoSuchChange,
     /// The server folder is no longer the one that was opened.
     #[error("{0} is not the folder that was opened")]
     RootChanged(PathBuf),
@@ -245,6 +253,14 @@ pub enum Error {
     /// `server.properties`.
     #[error("{0} holds no server")]
     NotAServer(PathBuf),
+    /// Neither a mod, a plugin nor a data pack: not a jar or zip that can be
+    /// read, or a folder that is no data pack.
+    #[error("this is no mod, plugin or data pack")]
+    NotContent,
+    /// An address that is not downloaded from: not https, or one into this
+    /// computer or the home network. It is not told, as it is someone else's text.
+    #[error("nothing is downloaded from this address")]
+    BadAddress,
     /// A drive, a folder of the user, of Windows or of the app, or one that
     /// holds such a one: trashing the server would take all of it.
     #[error("{0} cannot be a server folder")]
@@ -350,6 +366,33 @@ pub enum Error {
     /// A `level.dat` that cannot be read as one.
     #[error("{0} cannot be read as the file of a world")]
     BadLevelFile(PathBuf),
+    /// A list of players that cannot be read, which nothing is written to.
+    #[error("the list {file} cannot be read")]
+    ListUnreadable { file: &'static str },
+    /// A world the settings have the server open, or that is open now, so it is
+    /// not deleted.
+    #[error("the world is in use")]
+    WorldInUse,
+    /// A file that was to be unpacked is not a zip, is damaged or locked with a
+    /// password, or holds more than is taken.
+    #[error("{0} cannot be unpacked")]
+    BadArchive(String),
+    /// A modpack that is damaged, or that holds or asks for what must not come
+    /// into a server. All of it is refused.
+    #[error("the modpack cannot be used")]
+    BadPack,
+    /// A modpack of CurseForge that names its mods by numbers instead of holding
+    /// them: no server can be made of it.
+    #[error("the modpack holds no mods")]
+    PackWithoutMods,
+    /// A server pack that does not say what server it is for, made without the
+    /// user having said it.
+    #[error("the modpack does not say what server it is for")]
+    PackKindUnknown,
+    /// The publisher has no more the very build a modpack is made for. No other
+    /// is taken in its place.
+    #[error("the build the modpack is made for is gone")]
+    BuildGone,
     /// The firewall of Windows was not told to let friends in.
     #[error("the firewall was not changed: {0:?}")]
     Firewall(NotAllowed),
@@ -382,6 +425,7 @@ impl Error {
             Error::Trash { .. } => "recycle bin",
             Error::Offline => "offline",
             Error::HttpStatus(_) => "http status",
+            Error::TooManyRequests => "too many requests",
             Error::Request(_) => "request",
             Error::HashMismatch { .. } => "hash mismatch",
             Error::DiskFull { .. } => "disk full",
@@ -404,6 +448,7 @@ impl Error {
             Error::Locked { .. } => "locked",
             Error::Unconfirmed { .. } => "unconfirmed",
             Error::NoRecycleBin { .. } => "no recycle bin",
+            Error::NoSuchChange => "no such change",
             Error::RootChanged(_) => "root changed",
             Error::Changed { .. } => "changed",
             Error::OtherFolder => "other folder",
@@ -423,6 +468,8 @@ impl Error {
             Error::StillRunning => "still running",
             Error::NothingToStart => "nothing to start",
             Error::NotAServer(_) => "not a server",
+            Error::NotContent => "not content",
+            Error::BadAddress => "bad address",
             Error::UnsuitableFolder(_) => "unsuitable folder",
             Error::BackupFolder { .. } => "backup folder",
             Error::OwnFolder(_) => "own folder",
@@ -452,6 +499,13 @@ impl Error {
             Error::CoreUnsettled(_) => "core unsettled",
             Error::CoreDamaged => "core damaged",
             Error::BadLevelFile(_) => "bad level file",
+            Error::ListUnreadable { .. } => "list unreadable",
+            Error::WorldInUse => "world in use",
+            Error::BadArchive(_) => "bad archive",
+            Error::BadPack => "bad pack",
+            Error::PackWithoutMods => "pack without mods",
+            Error::PackKindUnknown => "pack kind unknown",
+            Error::BuildGone => "build gone",
             Error::Firewall(why) => match why {
                 NotAllowed::Managed => "firewall is managed",
                 NotAllowed::AllBlocked => "firewall blocks all",

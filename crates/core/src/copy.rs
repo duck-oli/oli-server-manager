@@ -23,6 +23,7 @@ use crate::backup::world::{
 };
 use crate::backup::{Backups, Progress as Reading};
 use crate::config::{Properties, level_name, load};
+use crate::content::{Copied, copy_notes, drop_notes};
 use crate::cores::{CoreList, is_core};
 use crate::files::handles::stamp_of;
 use crate::http::long_path;
@@ -262,9 +263,27 @@ impl Copy<'_> {
             *new = plans.clone();
             Ok(())
         })?;
+        // What is off went along as the files are. What is known of them,
+        // and what waits to be changed with the kept files it needs, goes by
+        // the new id, and as the plans before the copy is listed: a copy
+        // that lacks some of it is not listed.
+        let state = &tools.paths.state;
+        let from = store.dir(&req.from);
+        let from = from.ok_or_else(|| Error::UnknownServer(req.from.clone()))?;
+        let copied = |id, dir| Copied { id, dir };
+        let (from, to) = (copied(&req.from, &from), copied(&config.id, stage.dir()));
+        if req.pick.content
+            && let Err(error) = copy_notes(state, &from, &to)
+        {
+            drop_notes(state, &config.id);
+            return Err(error);
+        }
         let id = (&*tools.plans, config.id.as_str());
-        let server = list(stage, store, id, &req.name, self.cancel, |_| {}).await?;
-        Ok((server, taken))
+        let listed = list(stage, store, id, &req.name, self.cancel, |_| {}).await;
+        if listed.is_err() && req.pick.content {
+            drop_notes(state, &config.id);
+        }
+        Ok((listed?, taken))
     }
 
     /// Whether the copy can be started where it goes, has all it is started with,

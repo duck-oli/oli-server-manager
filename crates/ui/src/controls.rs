@@ -125,11 +125,13 @@ pub struct Btn {
     style: BtnStyle,
     icon: Option<IconName>,
     small: bool,
+    compact: bool,
     on_raised: bool,
     disabled: bool,
     selected: bool,
     expanded: Option<bool>,
     reason: Option<SharedString>,
+    tab_stop: bool,
     focus: Option<FocusHandle>,
     on_click: Option<ClickHandler>,
 }
@@ -142,11 +144,13 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, style: B
         style,
         icon: None,
         small: false,
+        compact: false,
         on_raised: false,
         disabled: false,
         selected: false,
         expanded: None,
         reason: None,
+        tab_stop: true,
         focus: None,
         on_click: None,
     }
@@ -168,6 +172,19 @@ impl Btn {
     /// For a button inside a notice.
     pub fn small(mut self) -> Self {
         self.small = true;
+        self
+    }
+
+    /// For a button in a line of a list or in a card of one line.
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
+    }
+
+    /// For one of the many buttons of a list, of which the keyboard stops only
+    /// at those of the chosen line.
+    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
+        self.tab_stop = tab_stop;
         self
     }
 
@@ -240,12 +257,19 @@ impl RenderOnce for Btn {
         };
         let (height, padding, corner) = if self.small {
             (size::CONTROL_SMALL, size::CONTROL_SMALL_PAD, radius::BADGE)
+        } else if self.compact {
+            (
+                size::CONTROL_COMPACT,
+                size::CONTROL_SMALL_PAD,
+                radius::CONTROL,
+            )
         } else {
             (size::CONTROL, size::CONTROL_PAD, radius::CONTROL)
         };
 
         Button::new(self.id)
             .track_focus(&focus)
+            .tab_stop(self.tab_stop)
             .accessibility_label(self.name.unwrap_or_else(|| self.label.clone()))
             .disabled(self.disabled)
             .when_some(self.expanded, |this, expanded| {
@@ -1168,6 +1192,7 @@ pub struct TabRow {
     selected: usize,
     none: bool,
     name: Option<SharedString>,
+    focus: Option<FocusHandle>,
     on_select: Option<SelectHandler>,
 }
 
@@ -1180,11 +1205,19 @@ pub fn tabs(id: impl Into<ElementId>, items: &[TabItem], selected: usize) -> Tab
         selected,
         none: false,
         name: None,
+        focus: None,
         on_select: None,
     }
 }
 
 impl TabRow {
+    /// Has the chosen tab take the focus of this handle, so that it can be
+    /// given to it.
+    pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
+        self
+    }
+
     /// What the tabs are of, for a screen reader.
     pub fn name(mut self, name: impl Into<SharedString>) -> Self {
         self.name = Some(name.into());
@@ -1221,6 +1254,9 @@ impl RenderOnce for TabRow {
         );
         if self.none {
             place = place.unset();
+        }
+        if let Some(focus) = self.focus {
+            place.focus = focus.tab_index(0).tab_stop(true);
         }
         let scroll: Entity<TabScroll> =
             window.use_keyed_state((self.id.clone(), "scroll"), cx, |_, _| TabScroll {
@@ -1779,6 +1815,7 @@ pub struct Toggle {
     name: SharedString,
     on: bool,
     disabled: bool,
+    tab_stop: bool,
     focus: Option<FocusHandle>,
     on_change: Option<SwitchHandler>,
 }
@@ -1790,6 +1827,7 @@ pub fn switch(id: impl Into<ElementId>, name: impl Into<SharedString>, on: bool)
         name: name.into(),
         on,
         disabled: false,
+        tab_stop: true,
         focus: None,
         on_change: None,
     }
@@ -1798,6 +1836,13 @@ pub fn switch(id: impl Into<ElementId>, name: impl Into<SharedString>, on: bool)
 impl Toggle {
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// For one of the many switches of a list, of which the keyboard stops only
+    /// at that of the chosen line.
+    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
+        self.tab_stop = tab_stop;
         self
     }
 
@@ -1839,6 +1884,7 @@ impl RenderOnce for Toggle {
             .disabled(self.disabled)
             .accessibility_label(self.name)
             .track_focus(&focus)
+            .tab_stop(self.tab_stop)
             .relative()
             .flex_none()
             .w(size::SWITCH_WIDTH)

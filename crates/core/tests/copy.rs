@@ -124,9 +124,16 @@ fn core(paths: &Paths) -> CoreCtx {
     let http = Arc::new(Http::new(paths).unwrap());
     // The Java is there, so nobody is asked for one.
     let nowhere = "http://127.0.0.1:1";
+    let store = Arc::new(Store::open(paths).unwrap());
     CoreCtx {
         paths: paths.clone(),
-        store: Arc::new(Store::open(paths).unwrap()),
+        contents: mcsm_core::content::Contents::new(
+            paths,
+            store.clone(),
+            http.clone(),
+            mcsm_core::content::modrinth::Modrinth::at(http.clone(), "http://127.0.0.1:1".into()),
+        ),
+        store,
         java: Arc::new(JavaStore::new(paths).with_sources(nowhere, nowhere)),
         catalog: Catalog::open(paths, http.clone()),
         jobs: Arc::new(Jobs::new()),

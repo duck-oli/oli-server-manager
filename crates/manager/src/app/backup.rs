@@ -255,7 +255,7 @@ impl AppModel {
                 // Told to whoever asked for it, with the rest of the settings.
                 Work::Move => continue,
                 // Told in the window in which it was asked for.
-                Work::Core => continue,
+                Work::Core | Work::World => continue,
             };
             self.tell(Notification::BackupFailed, &title, vec![explain(error)], cx);
         }
@@ -355,6 +355,7 @@ impl AppModel {
             let work = self.backup_job_of(id).map(|job| job.work);
             return Some(match work {
                 Some(Work::Core) => "코어를 바꾼 뒤 켭니다",
+                Some(Work::World) => "월드를 바꾼 뒤 켭니다",
                 _ => "백업이 끝나면 켭니다",
             });
         }

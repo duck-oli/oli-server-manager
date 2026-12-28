@@ -339,8 +339,15 @@ async fn the_app_that_ends_in_a_change() {
 /// Installs a server of the kind below `paths` and gives its id, folder and port.
 async fn made_of(paths: &Paths, kind: ServerKind) -> (String, PathBuf, u16) {
     let http = Arc::new(Http::new(paths).unwrap());
+    let store = Arc::new(Store::open(paths).unwrap());
     let ctx = CoreCtx {
-        store: Arc::new(Store::open(paths).unwrap()),
+        contents: mcsm_core::content::Contents::new(
+            paths,
+            store.clone(),
+            http.clone(),
+            mcsm_core::content::modrinth::Modrinth::at(http.clone(), "http://127.0.0.1:1".into()),
+        ),
+        store,
         java: Arc::new(JavaStore::new(paths)),
         catalog: Catalog::open(paths, http.clone()),
         jobs: Arc::new(Jobs::new()),

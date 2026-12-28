@@ -375,6 +375,10 @@ fn every_error() -> Vec<Error> {
             reason: "it is no number",
         },
         Error::UnknownServer(name()),
+        Error::BadPack,
+        Error::PackWithoutMods,
+        Error::PackKindUnknown,
+        Error::BuildGone,
         Error::OtherServer(path()),
         Error::AlreadyListed(name()),
         Error::Nested {
@@ -393,6 +397,7 @@ fn every_error() -> Vec<Error> {
         },
         Error::Offline,
         Error::HttpStatus(503),
+        Error::TooManyRequests,
         Error::Request(format!("bad URL {SECRET}")),
         Error::HashMismatch {
             file: "server.jar".into(),
@@ -440,6 +445,7 @@ fn every_error() -> Vec<Error> {
         },
         Error::Unconfirmed { name: name() },
         Error::NoRecycleBin { name: name() },
+        Error::NoSuchChange,
         Error::RootChanged(path()),
         Error::Changed { name: name() },
         Error::OtherFolder,
@@ -471,6 +477,8 @@ fn every_error() -> Vec<Error> {
         Error::StillRunning,
         Error::NothingToStart,
         Error::NotAServer(path()),
+        Error::NotContent,
+        Error::BadAddress,
         Error::UnsuitableFolder(path()),
         Error::OwnFolder(path()),
         Error::BackupFolder {
@@ -524,6 +532,9 @@ fn every_error() -> Vec<Error> {
         Error::CoreUnsettled("oak".into()),
         Error::CoreDamaged,
         Error::BadLevelFile(path()),
+        Error::ListUnreadable { file: "ops.json" },
+        Error::WorldInUse,
+        Error::BadArchive(name()),
         Error::Firewall(NotAllowed::Managed),
         Error::Firewall(NotAllowed::AllBlocked),
         Error::Firewall(NotAllowed::OtherRule),
@@ -594,6 +605,12 @@ fn a_folder_that_is_in_the_way_is_named() {
         let notice = explain(&Error::BadPlace(Refused::Taken(spot)));
         assert!(notice.what.contains(name), "{}", notice.what);
     }
+}
+
+#[test]
+fn a_file_that_is_no_content_says_what_to_choose() {
+    let notice = explain(&Error::NotContent);
+    assert_eq!(notice.fix, "jar나 zip 파일, 데이터팩 폴더를 고르세요.");
 }
 
 #[test]
@@ -697,10 +714,10 @@ fn nav_fold_is_remembered(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn later_pages_are_hidden(cx: &mut TestAppContext) {
     let run = launch(cx, three());
-    for name in ["현황", "성능", "파일", "설정", "백업", "예약"] {
+    for name in ["현황", "성능", "파일", "콘텐츠", "설정", "백업", "예약"] {
         assert!(run.has(cx, name), "{name}");
     }
-    for name in ["콘텐츠", "연결", "런처"] {
+    for name in ["연결", "런처"] {
         assert!(!run.has(cx, name), "{name}");
     }
 }

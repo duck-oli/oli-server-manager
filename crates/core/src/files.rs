@@ -21,14 +21,14 @@ use std::ffi::OsString;
 use std::fs::{File, Metadata};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use encoding_rs::EUC_KR;
 use tempfile::TempDir;
 use trash::TrashItem;
 
-use self::bin::{RecycleBin, Refused, WindowsBin, moved_item, now};
+use self::bin::{Instead, RecycleBin, Refused, WindowsBin, moved_item, now};
 use self::guard::{Guards, unlocked};
 use self::handles::{
     Copied, Identity, Place, Root, Stamp, copy, erase, failed, held_by_another, hold, identity,
@@ -40,7 +40,7 @@ use crate::config;
 use crate::http::handle;
 use crate::model::{LaunchSpec, Server};
 use crate::paths::is_file_name;
-use crate::store::{folder_key, may_remove, persist_if};
+use crate::store::{folder_key, holds_listed_server, may_remove, persist_if};
 use crate::{Error, Result};
 
 pub(crate) use self::guard::runs_elsewhere;
@@ -48,6 +48,10 @@ pub use self::guard::{Guard, LockReason};
 pub(crate) use self::handles::open_plain;
 pub use self::handles::pin;
 pub use self::text::{MAX_TEXT_BYTES, TextEncoding, TextFile, check_syntax};
+
+/// Takes what is trashed in the place of the Recycle Bin, see
+/// [`Options::bin`](crate::backup::service::Options::bin).
+pub type Recycle = dyn Fn(&Path) -> std::io::Result<()> + Send + Sync;
 
 /// The most entries one search looks at, so that a huge world does not hang it.
 const MAX_SEARCHED: usize = 100_000;
@@ -225,15 +229,41 @@ pub struct Import {
 
 /// The folder of the copies. Dropping it removes it with all that is in it, unless a
 /// server is.
-struct Staging {
+pub(crate) struct Staging {
     /// Only taken by the drop.
     dir: Option<TempDir>,
     /// Where the list of servers is, if there is one.
     state: Option<PathBuf>,
+    /// Only a listed server in it keeps it: see [`Staging::for_unpacked`].
+    only_listed: bool,
 }
 
 impl Staging {
-    fn path(&self) -> &Path {
+    /// For what is unpacked, where a file of any name is one of the things it
+    /// was unpacked from, also a `server.json`, and goes with the rest.
+    pub(crate) fn for_unpacked(mut self) -> Staging {
+        self.only_listed = true;
+        self
+    }
+
+    /// A new one in `folder`, under a name that says it is the app's.
+    pub(crate) fn new(folder: &Path, state: Option<PathBuf>) -> Result<Staging> {
+        let made = tempfile::Builder::new()
+            .prefix(STAGE_PREFIX)
+            .tempdir_in(folder)
+            // Not `failed`: a handle held on the folder would look like use.
+            .map_err(|source| Error::Io {
+                path: folder.to_path_buf(),
+                source,
+            })?;
+        Ok(Staging {
+            dir: Some(made),
+            state,
+            only_listed: false,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
         self.dir.as_ref().map_or(Path::new(""), TempDir::path)
     }
 }
@@ -245,7 +275,11 @@ impl Drop for Staging {
         };
         // Without a list, that of nowhere: there is none in the folder.
         let state = self.state.as_deref().unwrap_or(dir.path());
-        if !may_remove(state, dir.path()) {
+        let may_go = match self.only_listed {
+            true => matches!(holds_listed_server(state, dir.path()), Ok(false)),
+            false => may_remove(state, dir.path()),
+        };
+        if !may_go {
             let _ = dir.keep();
         }
     }
@@ -259,6 +293,8 @@ struct Entered<'a> {
 
 pub struct ServerFiles {
     dir: PathBuf,
+    /// The id of the server, by which the log names it.
+    id: String,
     /// What `dir` led to when this was opened.
     root: std::io::Result<Root>,
     running: bool,
@@ -300,6 +336,7 @@ impl ServerFiles {
             .collect();
         ServerFiles {
             dir: server.dir.clone(),
+            id: server.config.id.clone(),
             root: Root::find(&server.dir),
             running,
             launch,
@@ -316,6 +353,12 @@ impl ServerFiles {
     /// an import.
     pub(crate) fn with_list_in(mut self, state: &Path) -> ServerFiles {
         self.state = Some(state.to_path_buf());
+        self
+    }
+
+    /// Puts `bin` in the place of the Recycle Bin.
+    pub(crate) fn with_bin(mut self, bin: Arc<Recycle>) -> ServerFiles {
+        self.bin = Box::new(Instead(bin));
         self
     }
 
@@ -478,6 +521,29 @@ impl ServerFiles {
     pub fn trash(&self, paths: &[RelPath], confirmed: bool) -> Result<Undo> {
         let entered = self.enter()?;
         let chosen = self.removable(&entered, paths, confirmed)?;
+        self.move_to_bin(&entered, chosen)
+    }
+
+    /// [`ServerFiles::trash`] without its guards, for one who has seen to it
+    /// that the server uses none of these.
+    pub(crate) fn trash_checked(&self, paths: &[RelPath]) -> Result<()> {
+        let entered = self.enter()?;
+        let mut chosen = Vec::with_capacity(paths.len());
+        for at in paths {
+            let place = self.place(at)?;
+            place.existing()?;
+            let stamp = stamp(&place.path)?;
+            chosen.push(Chosen {
+                key: place.key,
+                at,
+                stamp,
+            });
+        }
+        self.move_to_bin(&entered, chosen).map(drop)
+    }
+
+    /// Moves what was checked, all of it or nothing.
+    fn move_to_bin(&self, entered: &Entered, chosen: Vec<Chosen>) -> Result<Undo> {
         let mut moved = Vec::with_capacity(chosen.len());
         let mut failure = None;
         for item in chosen {
@@ -723,18 +789,7 @@ impl ServerFiles {
         }
 
         // Dropping the stage removes whatever is left in it.
-        let made = tempfile::Builder::new()
-            .prefix(STAGE_PREFIX)
-            .tempdir_in(&place.path)
-            // Not `failed`: the handle held on the folder would look like use.
-            .map_err(|source| Error::Io {
-                path: place.path.clone(),
-                source,
-            })?;
-        let staging = Staging {
-            dir: Some(made),
-            state: self.state.clone(),
-        };
+        let staging = Staging::new(&place.path, self.state.clone())?;
         let mut skipped = Vec::new();
         let mut made = Vec::with_capacity(incoming.len());
         for (index, item) in incoming.iter().enumerate() {
@@ -1091,9 +1146,12 @@ impl ServerFiles {
     fn bring_back(&self, items: Vec<Trashed>) -> Vec<String> {
         let mut left = Vec::new();
         for trashed in items.into_iter().rev() {
-            if self.restore(&trashed).is_err() {
-                let name = trashed.at.name();
-                tracing::warn!(file = %name, "cannot bring back from the Recycle Bin");
+            if let Err(error) = self.restore(&trashed) {
+                let kind = match &error {
+                    Error::Io { source, .. } => source.kind().to_string(),
+                    _ => "not of the disk".to_string(),
+                };
+                tracing::warn!(server = %self.id, %kind, "cannot bring back from the Recycle Bin");
                 left.push(trashed.at.as_str().to_string());
             }
         }

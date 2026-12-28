@@ -25,6 +25,8 @@ const BODY: &[u8] = b"abc";
 const MD5: &str = "900150983cd24fb0d6963f7d28e17f72";
 const SHA1: &str = "a9993e364706816aba3e25717850c26c9cd0d89d";
 const SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+const SHA512: &str = "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a\
+                      2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f";
 
 /// An `Http` that does not wait between retries, and a folder to download into.
 fn setup() -> (Http, TempDir) {
@@ -252,6 +254,27 @@ async fn client_errors_are_not_retried() {
 
     assert!(matches!(failed, Err(Error::HttpStatus(404))), "{failed:?}");
     assert_eq!(request_count(&server).await, 1);
+    assert!(!dest.exists() && !part_of(&dest).exists());
+}
+
+#[tokio::test]
+async fn a_file_is_checked_by_sha512() {
+    let (http, dir) = setup();
+    let server = serve(ResponseTemplate::new(200).set_body_bytes(BODY)).await;
+    let dest = dir.path().join("mod.jar");
+
+    let right = artifact(server.uri(), Some(Hash::Sha512(SHA512.to_uppercase())));
+    fetch_to(&http, &right, &dest).await.unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), BODY);
+
+    std::fs::remove_file(&dest).unwrap();
+    let other = format!("0{}", &SHA512[1..]);
+    let wrong = artifact(server.uri(), Some(Hash::Sha512(other)));
+    let failed = fetch_to(&http, &wrong, &dest).await;
+    assert!(
+        matches!(&failed, Err(Error::HashMismatch { .. })),
+        "{failed:?}"
+    );
     assert!(!dest.exists() && !part_of(&dest).exists());
 }
 

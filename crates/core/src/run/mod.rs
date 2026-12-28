@@ -17,21 +17,23 @@ mod slot;
 
 use std::collections::HashMap;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use futures_util::future::join_all;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{OwnedMutexGuard, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::install::{Log4jFix, log4j_fix, write_log4j_file};
 use crate::java::{JavaNeed, own_environment, resolve};
 use crate::metrics::{self, Overview};
-use crate::model::{JAVA_OWN_MB, JavaChoice, Server};
+use crate::model::{JAVA_OWN_MB, JavaChoice, Server, ServerKind};
 use crate::net_agent::{NetAgent, NoNet};
+use crate::people::live::Watched;
+use crate::ping::{self, Players};
 use crate::store::{Listed, Pace};
 use crate::{CoreCtx, Error, Result};
 
@@ -55,6 +57,11 @@ const LOOK_INTERVAL: Duration = Duration::from_secs(10);
 /// How long after one look at what a server uses the next one comes.
 pub type PaceInterval = dyn Fn(Pace) -> Duration + Send + Sync;
 const COUNT_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// How long the files of a running server are given to show what a command did.
+const COMMAND_LIMIT: Duration = Duration::from_secs(5);
+/// How long one that gave nothing in that time is still watched for what it may
+/// give to the wrong one.
+const LATE_LIMIT: Duration = Duration::from_secs(60);
 /// How long a process that was ended from outside is waited for.
 const KILL_LIMIT: Duration = Duration::from_secs(5);
 /// How soon it is tried again to find out what an earlier run of the app left.
@@ -174,6 +181,12 @@ pub struct Options {
     pub look_interval: Duration,
     /// How often the folder of a server that runs is counted.
     pub count_interval: Duration,
+    /// How long the files of a running server are given to show what a command
+    /// that changes its lists did.
+    pub command_limit: Duration,
+    /// How long after that the files are still watched for an operator or an
+    /// entry of the whitelist that comes late with another number.
+    pub late_limit: Duration,
     pub free_disk: Arc<FreeDisk>,
     /// The folder all users of the PC share, if there is one.
     pub program_data: Option<PathBuf>,
@@ -206,6 +219,8 @@ impl Default for Options {
             pace_interval: Arc::new(|pace| Duration::from_secs(pace.seconds())),
             look_interval: LOOK_INTERVAL,
             count_interval: COUNT_INTERVAL,
+            command_limit: COMMAND_LIMIT,
+            late_limit: LATE_LIMIT,
             free_disk: Arc::new(metrics::drive_free),
             program_data: std::env::var_os("ProgramData").map(PathBuf::from),
             on_step: Arc::new(|_| {}),
@@ -415,23 +430,69 @@ impl Supervisor {
     /// its input, as far as that is known by now, or does not read it and too much
     /// waits already. A `stop` goes before what waits.
     pub fn send(&self, id: &str, command: &str) -> Result<()> {
-        self.type_into(id, command, None)
+        self.type_into(id, command, None, false)
     }
 
     /// `send` to one run of the server, as [`Self::state`] numbered it. Once that run is
     /// over this is refused as not running, and never reaches a later one.
     pub fn send_to(&self, id: &str, run: u64, command: &str) -> Result<()> {
-        self.type_into(id, command, Some(run))
+        self.type_into(id, command, Some(run), false)
     }
 
-    fn type_into(&self, id: &str, command: &str, run: Option<u64>) -> Result<()> {
+    /// `send_to` a run that is running: refused as not running also while it is
+    /// starting or stopping. `Ok` once the line is taken in, whether or not it
+    /// can then be written.
+    pub(crate) fn send_while_running(&self, id: &str, run: u64, command: &str) -> Result<()> {
+        self.type_into(id, command, Some(run), true)
+    }
+
+    fn type_into(
+        &self,
+        id: &str,
+        command: &str,
+        run: Option<u64>,
+        only_running: bool,
+    ) -> Result<()> {
         if command.chars().any(char::is_control) {
             return Err(Error::BadValue {
                 key: "command".to_string(),
                 reason: "it has a line break or a control character",
             });
         }
-        self.slot(id).send(command, run)
+        self.slot(id).send(command, run, only_running)
+    }
+
+    /// Waits until no one else is telling this server to change its lists, and
+    /// keeps the others waiting until what this gives is let go.
+    pub(crate) async fn turn(&self, id: &str) -> OwnedMutexGuard<Watched> {
+        self.slot(id).telling.clone().lock_owned().await
+    }
+
+    /// Where a listed server is and what it is.
+    pub(crate) fn folder_and_kind(&self, id: &str) -> Result<(PathBuf, ServerKind)> {
+        let of = |server: &Server| Ok((server.dir.clone(), server.config.kind));
+        self.ctx.store.with_server(id, of)
+    }
+
+    pub(crate) fn command_limit(&self) -> Duration {
+        self.shared.command_limit
+    }
+
+    pub(crate) fn late_limit(&self) -> Duration {
+        self.shared.late_limit
+    }
+
+    /// Those a running server has said in its log to be there.
+    pub(crate) fn heard_there(&self, id: &str) -> Vec<String> {
+        self.slot(id).meter.heard_there()
+    }
+
+    /// What a running server says of who is there, asked now. `None` if it does
+    /// not say.
+    pub(crate) async fn answer_of(&self, id: &str) -> Option<Players> {
+        let (port, address) = self.slot(id).meter.listening()?;
+        let address = meter::reachable(SocketAddr::new(address?, port));
+        ping::answer(address).await.ok().flatten()
     }
 
     /// How a server stands and which run it describes, now and from now on.
