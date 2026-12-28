@@ -235,6 +235,9 @@ struct Draft {
     over: bool,
     /// The project that the record knows what is there as.
     project: Option<String>,
+    /// It takes a change back: it brings what was, as it was, and not what
+    /// the user chooses now.
+    back: bool,
 }
 
 enum Op {
@@ -712,17 +715,30 @@ impl Contents {
                 if let Some(was) = &mut was {
                     was.known = None;
                 }
-                let op = match part.was.clone() {
-                    Some(then) => Op::Become(then),
-                    None => Op::Out,
+                // What was only turned off or on is turned back, whatever
+                // waits to become of it meanwhile.
+                let turn = part.was.as_ref().zip(part.then.as_ref());
+                let turn = turn.filter(|(was, then)| {
+                    let on = !is_off(&was.path);
+                    let back = turned(&then.path, then.sha512.is_none(), on);
+                    part.is_renamed() && key(&back) == key(&was.path)
+                });
+                let op = match (turn, part.was.clone()) {
+                    (Some((was, _)), _) if is_off(&was.path) => Op::Off,
+                    (Some(_), _) => Op::On,
+                    (None, Some(then)) => Op::Become(then),
+                    (None, None) => Op::Out,
                 };
+                // What comes back is of the kind in whose folder it was.
+                let kind = part.was.as_ref().and_then(kind_at);
                 drafts.push(Draft {
-                    kind: part.kind,
+                    kind: kind.unwrap_or(part.kind),
                     title: part.title.clone(),
                     was,
                     op,
                     over: false,
                     project: None,
+                    back: true,
                 });
             }
             Ok(drafts)
@@ -757,12 +773,17 @@ impl Contents {
         });
         (next.change, next.undo) = (change, undo);
         let root = self.store.with_server(id, |server| resolved(&server.dir))?;
+        // The bytes of the file that is at a place now.
+        let look = |at: &str| {
+            let found = spot(&root, at).ok().filter(|found| found.is_there)?;
+            sha512_of(&path_of(&root, &found.at)).ok()
+        };
         let mut touched = Vec::new();
         // The project of what is only turned on or off, which carries none.
         let mut named: HashMap<usize, String> = HashMap::new();
         for draft in drafts {
             let project = draft.project.clone();
-            let at = merge(&mut next.steps, draft)?;
+            let at = merge(&mut next.steps, draft, &look)?;
             if let Some(project) = project {
                 named.insert(at, project);
             }
@@ -798,6 +819,16 @@ impl Contents {
                 })
                 .collect();
             step.needs = needs;
+        }
+        // Nothing is written down that would not be read again: all that
+        // waits would be set aside with it.
+        for at in &touched {
+            let step = &next.steps[*at];
+            if !step.is_nothing() && !is_sound(step) {
+                let thing = step.then.as_ref().or(step.was.as_ref());
+                let name = thing.map_or(step.title.as_str(), |thing| last(&thing.path));
+                return Err(Error::BadName(name.to_string()));
+            }
         }
         // Nothing comes to a place that something has, or that two are to have.
         for at in &touched {
@@ -916,11 +947,47 @@ fn last_change(record: &Record) -> Option<LastChange> {
     last.filter(|last| last.parts.iter().all(is_sound))
 }
 
-/// Whether every place of a step is one that contents of its kind have: by
-/// what is written down nothing else of a server is ever moved or taken out.
+/// Whether every place of a step is one that contents have: by what is
+/// written down nothing else of a server is ever moved or taken out. What is
+/// to be is in the folder of the kind of the step. What was there may be in
+/// that of another kind whose files end the same: a jar can be a mod and a
+/// plugin, and one is put in over the other.
 fn is_sound(step: &Step) -> bool {
-    let mut things = step.was.iter().chain(&step.then);
-    things.all(|thing| is_content(step.kind, thing))
+    let was = step.was.as_ref().is_none_or(|was| {
+        let kinds = [Kind::Mod, Kind::Plugin, Kind::DataPack].into_iter();
+        let mut alike = kinds.filter(|kind| ending(*kind) == ending(step.kind));
+        alike.any(|kind| is_content(kind, was))
+    });
+    let then = step.then.as_ref();
+    was && then.is_none_or(|then| is_content(step.kind, then))
+}
+
+/// The kind in whose folder the thing is.
+fn kind_at(thing: &Thing) -> Option<Kind> {
+    let kinds = [Kind::Mod, Kind::Plugin, Kind::DataPack].into_iter();
+    kinds.into_iter().find(|kind| is_content(*kind, thing))
+}
+
+/// Has a step that waits go by the file as it is now: it may have been
+/// changed by hand since something was asked of it first. `look` gives the
+/// bytes of the file at a place.
+fn renew(step: &mut Step, look: &dyn Fn(&str) -> Option<Sha512>) {
+    let Some(had) = step.was.as_ref().and_then(|was| was.sha512) else {
+        return;
+    };
+    let now = step.was.as_ref().and_then(|was| look(&was.path));
+    let Some(now) = now.filter(|now| *now != had) else {
+        return;
+    };
+    // It is the file itself that waits to go to another name.
+    if step.is_renamed()
+        && let Some(then) = &mut step.then
+    {
+        then.sha512 = Some(now);
+    }
+    if let Some(was) = &mut step.was {
+        (was.sha512, was.known) = (Some(now), None);
+    }
 }
 
 /// The end of the name of a file of this kind.
@@ -1024,6 +1091,7 @@ impl FoundIn {
             op,
             over: false,
             project,
+            back: false,
         })
     }
 
@@ -1069,6 +1137,7 @@ impl FoundIn {
                 op: Op::Become(thing),
                 over: false,
                 project: None,
+                back: false,
             });
         };
         let mut draft = self.draft(contents, id, held, over, Op::Out)?;
@@ -1088,8 +1157,14 @@ impl FoundIn {
     }
 }
 
-/// Takes a draft into the steps, and tells where it is.
-fn merge(steps: &mut Vec<Step>, draft: Draft) -> Result<usize> {
+/// Takes a draft into the steps, and tells where it is. Wherever it meets a
+/// step that waits for a file, that step goes by the file as `look` finds it
+/// now.
+fn merge(
+    steps: &mut Vec<Step>,
+    draft: Draft,
+    look: &dyn Fn(&str) -> Option<Sha512>,
+) -> Result<usize> {
     let place = draft.was.as_ref().map(|was| key(&was.path));
     let coming = match &draft.op {
         Op::Become(thing) => Some(key(&thing.path)),
@@ -1111,12 +1186,14 @@ fn merge(steps: &mut Vec<Step>, draft: Draft) -> Result<usize> {
             steps[waiting].then = None;
         } else {
             let step = &mut steps[waiting];
+            renew(step, look);
             let mut thing = thing.clone();
-            // Off or on as the one that gives way was to be.
-            if let Some(then) = &step.then {
+            // What the user puts in is off or on as the one that gives way
+            // was to be.
+            if let Some(then) = step.then.as_ref().filter(|_| !draft.back) {
                 thing.path = turned(&thing.path, false, !is_off(&then.path));
             }
-            step.then = Some(thing);
+            (step.kind, step.then) = (draft.kind, Some(thing));
             step.title = draft.title;
             step.needs.clear();
             return Ok(waiting);
@@ -1131,6 +1208,7 @@ fn merge(steps: &mut Vec<Step>, draft: Draft) -> Result<usize> {
         };
         if let Some(at) = steps.iter().position(goes) {
             let step = &mut steps[at];
+            renew(step, look);
             (step.kind, step.then) = (draft.kind, Some(thing.clone()));
             step.title = draft.title;
             step.needs.clear();
@@ -1166,24 +1244,10 @@ fn merge(steps: &mut Vec<Step>, draft: Draft) -> Result<usize> {
         steps.len() - 1
     });
     let step = &mut steps[at];
-    // The file as it is now is what goes: it may have been changed by hand
-    // since something was asked of it first.
-    if let Some(was) = draft.was
-        && step
-            .was
-            .as_ref()
-            .is_some_and(|had| had.sha512 != was.sha512)
-    {
-        if step.is_renamed() {
-            // It is the file itself that waits to go to another name.
-            if let Some(then) = &mut step.then {
-                then.sha512 = was.sha512;
-            }
-        }
-        step.was = Some(was);
-    }
+    renew(step, look);
     // What it would be without this: what waits, or what is there.
     let now = step.then.clone().or_else(|| step.was.clone());
+    let comes = matches!(draft.op, Op::Become(_));
     step.then = match draft.op {
         Op::Out => None,
         // What takes the place of something is off or on as that is to be.
@@ -1203,6 +1267,10 @@ fn merge(steps: &mut Vec<Step>, draft: Draft) -> Result<usize> {
             Some(thing)
         }
     };
+    // A file that comes is of the kind it is put in as.
+    if comes {
+        step.kind = draft.kind;
+    }
     step.title = draft.title;
     step.needs.clear();
     Ok(at)

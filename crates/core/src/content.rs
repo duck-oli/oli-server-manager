@@ -361,9 +361,6 @@ struct Held {
 struct Memory {
     /// Read when first needed. It counts even where it cannot be written.
     record: Option<Record>,
-    /// The record could not be read and was begun anew: it does not say what
-    /// was noted before.
-    unread: bool,
     /// What the files say of themselves, by id, size and time of writing.
     facts: HashMap<String, (u64, i64, Facts)>,
     newer: HashMap<Sha512, Offer>,
@@ -451,7 +448,6 @@ impl Contents {
     /// The record of the server, read if it is not in memory yet. One that cannot
     /// be read is begun anew.
     fn record<'a>(&self, id: &str, memory: &'a mut Memory) -> &'a mut Record {
-        let unread = &mut memory.unread;
         memory.record.get_or_insert_with(|| {
             let read = self.record_file(id).map(|file| read_json(&file));
             match read {
@@ -463,7 +459,6 @@ impl Contents {
                         server = id,
                         "the record of content is begun anew, the old one is {why}"
                     );
-                    *unread = true;
                     Record::default()
                 }
             }

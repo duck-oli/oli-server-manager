@@ -18,8 +18,8 @@ use crate::backup::restore::{recover_one, refuse_running, swap_in, told};
 use crate::backup::world::{path_of, resolved};
 use crate::backup::{Backups, Cause};
 use crate::content::list::{seconds, sha512_of, without_off};
-use crate::content::{Contents, Held, Known, Sha512, lock};
-use crate::exchange::{Purpose, Unit, last, spot};
+use crate::content::{Contents, Held, Known, Record, Sha512, lock};
+use crate::exchange::{Purpose, Unit, last, purpose_of, spot};
 use crate::files::RelPath;
 use crate::files::handles::failed;
 use crate::model::Server;
@@ -27,8 +27,10 @@ use crate::plans::Step as PlanStep;
 use crate::{Error, Result};
 
 impl Contents {
-    /// Does what waits for the server, which is off. Nothing but a look for
-    /// one file if nothing waits. The internet is not asked.
+    /// Does what waits for the server, which is off. If nothing waits it is
+    /// one look at the disk: an exchange of contents that was left open is
+    /// taken back even then, or else no start would get past it once what
+    /// waited is given up. The internet is not asked.
     ///
     /// `Err` leaves what waits as it is, and the server as it was: it is not
     /// to be started then, and the next start tries again. So it is when the
@@ -41,10 +43,21 @@ impl Contents {
     /// nothing is done if that fails.
     pub async fn apply(self: &Arc<Self>, backups: &Arc<Backups>, id: &str) -> Result<Applied> {
         let waits = self.next_file(id).is_some_and(|file| file.exists());
-        if !waits {
+        if !waits && !self.is_left_open(backups, id).await {
             return Ok(Applied::default());
         }
         self.apply_what_waits(backups, id).await
+    }
+
+    /// Whether an exchange of the contents of the server was left open in
+    /// its folder. This reads the disk.
+    async fn is_left_open(self: &Arc<Self>, backups: &Arc<Backups>, id: &str) -> bool {
+        let (keeper, of) = (backups.clone(), id.to_string());
+        self.blocking(move |_| {
+            let state = &keeper.ctx.paths.state;
+            keeper.restore_unfinished(&of) && purpose_of(state, &of) == Purpose::Content
+        })
+        .await
     }
 
     pub(super) async fn apply_what_waits(
@@ -63,15 +76,19 @@ impl Contents {
         let next = self
             .blocking(move |contents| contents.read_next_anew(&of, &kept))
             .await?;
-        if next.is_none_or(|next| next.steps.is_empty()) {
+        let waits = next.is_some_and(|next| !next.steps.is_empty());
+        if !waits {
             let (of, kept) = (id.to_string(), held.clone());
             self.blocking(move |contents| contents.write_next(&of, &kept, None))
                 .await?;
-            return Ok(Applied::default());
+            // What was broken off is still taken back below.
+            if !self.is_left_open(backups, id).await {
+                return Ok(Applied::default());
+            }
         }
         // A new mod can change the world, which taking the mod back does not
         // take back.
-        if self.backs_up(backups, id).await {
+        if waits && self.backs_up(backups, id).await {
             match backups.auto(id, Cause::BeforeContent).await {
                 // A server that was never on has none to lose.
                 Ok(_) | Err(Error::NoWorld) => {}
@@ -269,6 +286,15 @@ impl Contents {
         if last_change(record).is_some_and(|last| last.id == next.change) {
             return;
         }
+        // The files that the record names as kept, up to now.
+        let named = |record: &Record| -> HashSet<String> {
+            let before = record.files.values();
+            let before = before.filter_map(|known| Some(known.before.as_ref()?.sha512));
+            let last = last_change(record).map_or_else(Vec::new, |last| last.parts);
+            let gone = last.iter().filter_map(|part| part.was.as_ref()?.sha512);
+            before.chain(gone).map(|sha| sha.hex()).collect()
+        };
+        let named_before = named(record);
         let mut parts = Vec::new();
         for step in done {
             let mut part = (*step).clone();
@@ -336,28 +362,21 @@ impl Contents {
             parts,
             later: Map::new(),
         };
-        // Only the one file before each, and what the last change took away.
-        let mut kept: HashSet<String> = record
-            .files
-            .values()
-            .filter_map(|known| Some(known.before.as_ref()?.sha512.hex()))
-            .collect();
-        let gone = last
-            .parts
-            .iter()
-            .filter_map(|part| part.was.as_ref()?.sha512);
-        kept.extend(gone.map(|sha| sha.hex()));
         record.last_change = serde_json::to_value(last).ok();
-        let whole = !memory.unread;
+        // Only the one file before each is kept, and what the last change
+        // took away.
+        let kept = named(record);
         drop(memory);
-        // Nothing that was kept goes before the record that names it is
-        // written, nor by a record that was begun anew: that one names none.
-        if !self.save(id, held) || !whole {
+        // Nothing that was kept goes before the record that names it no more
+        // is written.
+        if !self.save(id, held) {
             return;
         }
+        // Only what this record itself named until now goes. What no record
+        // names, as after one that could not be read, goes by its age alone.
         for file in files_in(old) {
             let name = file.file_name().unwrap_or_default().to_string_lossy();
-            if !kept.contains(&*name) {
+            if named_before.contains(&*name) && !kept.contains(&*name) {
                 let _ = std::fs::remove_file(&file);
             }
         }
