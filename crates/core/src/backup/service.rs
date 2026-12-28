@@ -32,6 +32,7 @@ use crate::jobs::JobState;
 use crate::model::Server;
 use crate::paths::{BACKUPS_DIR, simplified};
 use crate::plans::BackupPlan;
+use crate::rights::{self, Use};
 use crate::run::{FreeDisk, RunState, Supervisor};
 use crate::store::{Changing, NewFolders, persist, write_atomic};
 use crate::{CoreCtx, Error, Result, exchange, metrics};
@@ -67,6 +68,8 @@ pub enum Work {
     Core,
     /// The server is given another world to open.
     World,
+    /// The modpack of the server is updated.
+    Pack,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,6 +255,13 @@ impl Backups {
         std::mem::take(&mut *locked(&self.board.failed))
     }
 
+    /// Why the automatic backup was to be made that failed as the job `job`, so
+    /// that it can be made anew for the same: `None` if that job was none. It is
+    /// given once, to whoever tells of the failure.
+    pub fn take_cause(&self, job: u64) -> Option<Cause> {
+        locked(&self.board.causes).remove(&job)
+    }
+
     /// Asks a job to stop. It counts as active until it has cleaned up.
     pub fn cancel(&self, job: u64) {
         if let Some(cancel) = locked(&self.board.cancels).get(&job) {
@@ -276,7 +286,7 @@ impl Backups {
         let jobs = self.board.views.borrow();
         let is_active = |job: &&BackupJob| matches!(job.state, JobState::Active);
         let mut jobs = jobs.iter().filter(is_active);
-        jobs.any(|job| job.server_id == id && job.work == Work::Core)
+        jobs.any(|job| job.server_id == id && matches!(job.work, Work::Core | Work::Pack))
     }
 
     /// Whether a backup is being put back into the server or it is getting
@@ -287,7 +297,7 @@ impl Backups {
         let is_one = |job: &BackupJob| {
             job.server_id == id
                 && matches!(job.state, JobState::Active)
-                && matches!(job.work, Work::Restore | Work::Core)
+                && matches!(job.work, Work::Restore | Work::Core | Work::Pack)
         };
         jobs.iter().any(is_one) || self.is_copied(id)
     }
@@ -350,6 +360,7 @@ impl Backups {
         let tidies_all = cause != Cause::BeforeRestore;
         let made = self
             .run(id, Work::Auto, move |this, job| {
+                job.made_for(cause.clone());
                 let made = this.auto_now(job, &server, cause, clean)?;
                 if made == Auto::Nobody {
                     job.forget();
@@ -366,6 +377,29 @@ impl Backups {
     /// `auto` of a server that did not end in order, which its list then says.
     pub async fn auto_unclean(self: &Arc<Self>, id: &str, cause: Cause) -> Result<Auto> {
         self.auto_of(id, cause, false).await
+    }
+
+    /// [`Self::ask_for_backup_folder`] before a server is stopped that is to be
+    /// backed up while it is off. Fails only for lack of rights, which is told
+    /// as the backup it stands for, and nothing is to be stopped then. What
+    /// else is wrong the backup tells itself. `cause` is why it would be made.
+    pub async fn check_before_stop(self: &Arc<Self>, id: &str, cause: Cause) -> Result<()> {
+        match self.ask_ahead(id).await {
+            Err(error @ (Error::NeedsRights { .. } | Error::NoRights(_))) => {
+                let job = Job::begin(&self.board, id, Work::Auto);
+                job.made_for(cause);
+                job.end(Some(&error));
+                Err(error)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Self::ask_for_backup_folder`] for a task: what a screen asks before it
+    /// has a backup made.
+    pub async fn ask_ahead(self: &Arc<Self>, id: &str) -> Result<()> {
+        let (this, id) = (self.clone(), id.to_string());
+        blocking(move || this.ask_for_backup_folder(&id)).await
     }
 
     /// Makes a whole backup.
@@ -557,7 +591,12 @@ impl Backups {
             let now = this.ctx.plans.get(&server)?.backup.dir;
             let stays_in = |to: &Path| now.as_ref().is_some_and(|now| is_same_folder(to, now));
             match plan.dir.clone() {
-                Some(to) if is_moving || !stays_in(&to) => Ok(Some((plan, to))),
+                Some(to) if is_moving || !stays_in(&to) => {
+                    // Asked here too, so that no job is begun for a folder that
+                    // takes rights.
+                    this.check_new_folder(&to)?;
+                    Ok(Some((plan, to)))
+                }
                 _ => {
                     // This does not wait for a backup that is being made.
                     this.write_plan(&server, &plan, None)?;
@@ -598,6 +637,15 @@ impl Backups {
         what: What,
         may_stop: bool,
     ) -> Result<()> {
+        // The backup from before the last update of the modpack is the way
+        // back of that: what is noted of the contents goes back with it.
+        if (tab, what) == (Tab::Manual, What::Whole) {
+            let (this, server) = (self.clone(), id.to_string());
+            let undo = blocking(move || Ok(this.undo_of_pack(&server))).await?;
+            if let Some(undo) = undo.filter(|undo| undo.reachable && undo.backup == backup) {
+                return self.undo_pack(id, &undo, may_stop).await;
+            }
+        }
         let (server, backup) = (id.to_string(), backup.to_string());
         self.run(id, Work::Restore, move |this, job| {
             let is_bad = tab == Tab::Auto && !this.is_clean(&server, &backup);
@@ -690,6 +738,12 @@ impl Backups {
     /// the server was getting another core.
     pub fn recover_telling(&self) -> Vec<(String, TakenBack, Result<Vec<String>>)> {
         let recovered = restore::recover(self);
+        // What a whole backup that came brought of what is noted of the
+        // contents counts from the start. What cannot be looked at now is
+        // looked at before anything is done with the server.
+        for id in self.ctx.store.ids() {
+            let _ = self.ctx.contents.adopt_carried(&id);
+        }
         self.has_changed();
         recovered
     }
@@ -822,7 +876,7 @@ impl Backups {
         // Whatever it stopped the server for: it is backed up by this.
         if matches!(
             cause,
-            Cause::BeforeRestore | Cause::BeforeCoreChange | Cause::BeforeWorld
+            Cause::BeforeRestore | Cause::BeforeCoreChange | Cause::BeforeWorld | Cause::BeforePack
         ) {
             job.has_backup();
         }
@@ -847,6 +901,14 @@ impl Backups {
         let home = self.home(id)?;
         let bytes = self.ctx.store.with_server(id, whole_bytes)?;
         self.check_room(home.dir(), bytes)?;
+        // What is noted of the contents is of this moment too: it lies in
+        // the folder while the backup is made, and comes back with it.
+        let contents = &self.ctx.contents;
+        contents.adopt_carried(id)?;
+        let dir = self.ctx.store.dir(id);
+        if let Some(dir) = &dir {
+            contents.carry(id, dir);
+        }
         let made = self.copy(
             job,
             id,
@@ -858,9 +920,16 @@ impl Backups {
                 },
                 discard: &|made: &FullMade| home.delete_full(&made.info.id),
             },
-        )?;
+        );
+        if let Some(dir) = &dir {
+            contents.carried_enough(id, dir);
+        }
+        let made = made?;
         self.supervisor.mark_backup(id, true);
-        if matches!(cause, Cause::BeforeRestore | Cause::BeforeCoreChange) {
+        if matches!(
+            cause,
+            Cause::BeforeRestore | Cause::BeforeCoreChange | Cause::BeforePack
+        ) {
             job.has_backup();
         }
         Ok(made)
@@ -1167,6 +1236,30 @@ impl Backups {
         }
     }
 
+    /// Asks for the folder the next backup of a server is made in, so that
+    /// work which backs up on the way can say that it takes rights before it
+    /// stops or fetches anything. Nothing is made. Of a server that has its
+    /// folder nothing is asked: with backups in it that one is never given, and
+    /// the backup fails as it would.
+    pub(crate) fn ask_for_backup_folder(&self, id: &str) -> Result<()> {
+        if self.ctx.plans.get(id)?.backup.dir.is_some() {
+            return Ok(());
+        }
+        self.ctx.store.with_server(id, |server| {
+            let servers = self.ctx.store.settings().servers_dir;
+            self.check_new_folder(&place::default_dir(&servers, &server.config.name))
+        })
+    }
+
+    /// Whether a new backup folder at `dir` takes rights. One that is refused
+    /// anyway is refused, and not asked about.
+    fn check_new_folder(&self, dir: &Path) -> Result<()> {
+        rights::check(&self.ctx.paths, dir, Use::Backups).or_else(|why| {
+            place::check(&self.ctx.paths, &self.ctx.store.dirs(), dir)?;
+            Err(why)
+        })
+    }
+
     /// Makes the default folder and notes it in the plan.
     fn first_home(&self, id: &str) -> Result<Arc<Home>> {
         self.ctx.store.with_server(id, |server| {
@@ -1182,12 +1275,17 @@ impl Backups {
     /// Makes a backup folder, which goes again unless it is moved into.
     fn make_home(&self, server: &Server, dir: &Path) -> Result<NewHome> {
         place::check(&self.ctx.paths, &self.ctx.store.dirs(), dir)?;
+        // Before the folder is made, and before a server is told anything for a
+        // backup that could not be kept.
+        rights::check(&self.ctx.paths, dir, Use::Backups)?;
         let mut folders = NewFolders::default();
-        folders.make(dir).map_err(|error| match error.kind() {
-            ErrorKind::StorageFull => Error::DiskFull { need: None },
-            ErrorKind::NotFound => Error::BackupPlace(BadPlace::Missing),
-            _ => Error::BackupPlace(BadPlace::NotWritable),
-        })?;
+        folders
+            .make_chosen(&self.ctx.paths, dir)
+            .map_err(|error| match error.kind() {
+                ErrorKind::StorageFull => Error::DiskFull { need: None },
+                ErrorKind::NotFound => Error::BackupPlace(BadPlace::Missing),
+                _ => Error::BackupPlace(BadPlace::NotWritable),
+            })?;
         let had_record = std::fs::symlink_metadata(dir.join(RECORD)).is_ok();
         let home = Home::create(dir, server)?;
         Ok(NewHome {
@@ -1293,13 +1391,14 @@ impl Backups {
     }
 
     /// As `run`, with something that is had first, before it is the turn of
-    /// the server: `first` is given what stops the job, and is let go of when
-    /// that happens or when this is. What it gives is `todo`'s.
+    /// the server: `first` is given what stops the job and what shows how
+    /// far it is, and is let go of when the job is stopped or when this is.
+    /// What it gives is `todo`'s.
     pub(crate) async fn run_after<P, T, F>(
         self: &Arc<Self>,
         id: &str,
         work: Work,
-        first: impl FnOnce(CancellationToken) -> F,
+        first: impl FnOnce(CancellationToken, Shows) -> F,
         todo: impl FnOnce(&Backups, &Job, P) -> Result<T> + Send + 'static,
     ) -> Result<T>
     where
@@ -1310,7 +1409,9 @@ impl Backups {
         let job = Job::begin(&self.board, id, work);
         job.stage(Stage::Fetching);
         let cancel = job.cancel.clone();
-        let had = cancel.run_until_cancelled(first(cancel.clone())).await;
+        let had = cancel
+            .run_until_cancelled(first(cancel.clone(), job.shows()))
+            .await;
         let had = match had.unwrap_or(Err(Error::Cancelled)) {
             Ok(had) => had,
             Err(error) => {
@@ -1334,7 +1435,7 @@ impl Backups {
         let turn = self.desk(id).turn.clone();
         let copies = matches!(
             work,
-            Work::Auto | Work::Manual | Work::Restore | Work::Core | Work::World
+            Work::Auto | Work::Manual | Work::Restore | Work::Core | Work::World | Work::Pack
         );
         let copying = copies.then(|| self.copying.clone());
         let turns = async {
@@ -2023,12 +2124,17 @@ struct Board {
     last_id: AtomicU64,
     /// Those no one has asked for yet.
     failed: Mutex<Vec<BackupJob>>,
+    /// Why each automatic backup that failed was made, by its job, until it is
+    /// taken: see [`Backups::take_cause`].
+    causes: Mutex<HashMap<u64, Cause>>,
 }
 
 /// Whether a job is in the way of starting the server, see
 /// [`Backups::until_free`].
 fn holds_starts(jobs: &[BackupJob], id: &str) -> bool {
-    let fetches = |job: &BackupJob| (job.work, job.stage) == (Work::Core, Stage::Fetching);
+    let fetches = |job: &BackupJob| {
+        matches!(job.work, Work::Core | Work::Pack) && job.stage == Stage::Fetching
+    };
     jobs.iter()
         .any(|job| job.server_id == id && matches!(job.state, JobState::Active) && !fetches(job))
 }
@@ -2077,6 +2183,9 @@ impl Drop for OwnStop {
     }
 }
 
+/// Told the bytes that are had and all there are to have, from any thread.
+pub(crate) type Shows = Arc<dyn Fn(u64, u64) + Send + Sync>;
+
 /// A job that goes on. If it is dropped before its end it was given up or broke off.
 pub(crate) struct Job {
     board: Arc<Board>,
@@ -2085,6 +2194,8 @@ pub(crate) struct Job {
     /// When the watchers heard of it last.
     shown: Mutex<Option<Instant>>,
     own_stop: Mutex<Option<OwnStop>>,
+    /// Why, if it is an automatic backup.
+    cause: Mutex<Option<Cause>>,
     has_ended: bool,
 }
 
@@ -2112,8 +2223,13 @@ impl Job {
             cancel,
             shown: Mutex::default(),
             own_stop: Mutex::default(),
+            cause: Mutex::default(),
             has_ended: false,
         }
+    }
+
+    fn made_for(&self, cause: Cause) {
+        *locked(&self.cause) = Some(cause);
     }
 
     /// The run of the server that it stops for itself.
@@ -2137,8 +2253,34 @@ impl Job {
             cancel,
             shown: Mutex::default(),
             own_stop: Mutex::default(),
+            cause: Mutex::default(),
             has_ended: false,
         }
+    }
+
+    /// Shows how far the job is while something is had for it, as `show`
+    /// does, from wherever that is done.
+    fn shows(&self) -> Shows {
+        let (board, id) = (self.board.clone(), self.id);
+        let shown = Mutex::new(None::<Instant>);
+        Arc::new(move |done, total| {
+            let mut shown = locked(&shown);
+            let is_new = shown.is_none_or(|shown| shown.elapsed() >= SHOW);
+            if !is_new && done < total {
+                return;
+            }
+            *shown = Some(Instant::now());
+            board.views.send_if_modified(|jobs| {
+                let job = jobs.iter_mut().find(|job| job.id == id);
+                // Only while it is had: what comes after counts for itself.
+                let job = job.filter(|job| job.stage == Stage::Fetching);
+                let is_there = job.is_some();
+                if let Some(job) = job {
+                    (job.done, job.total) = (done, Some(total));
+                }
+                is_there
+            });
+        })
     }
 
     /// Fails once the user has stopped it.
@@ -2202,6 +2344,9 @@ impl Job {
             job.state = state;
             // Before anyone hears that it is over.
             if matches!(job.state, JobState::Failed(_)) {
+                if let Some(cause) = locked(&self.cause).clone() {
+                    locked(&self.board.causes).insert(job.id, cause);
+                }
                 locked(&self.board.failed).push(job.clone());
             }
         });
@@ -2271,6 +2416,12 @@ fn again(error: &Error) -> Error {
         Error::NotSaved(id) => Error::NotSaved(id.clone()),
         Error::SavingMayBeOff(id) => Error::SavingMayBeOff(id.clone()),
         Error::BackupPlace(why) => Error::BackupPlace(*why),
+        // With the folder, for whoever offers to have it given.
+        Error::NeedsRights { folder, what } => Error::NeedsRights {
+            folder: folder.clone(),
+            what: *what,
+        },
+        Error::NoRights(why) => Error::NoRights(*why),
         Error::NoWorld => Error::NoWorld,
         Error::WorldIsLink(name) => Error::WorldIsLink(name.clone()),
         Error::WorldChanging(name) => Error::WorldChanging(name.clone()),
@@ -2287,6 +2438,13 @@ fn again(error: &Error) -> Error {
         Error::Changed { name } => Error::Changed { name: name.clone() },
         Error::CoreChangeRefused(why) => Error::CoreChangeRefused(why.clone()),
         Error::CoreUnsettled(id) => Error::CoreUnsettled(id.clone()),
+        Error::ContentWaits(id) => Error::ContentWaits(id.clone()),
+        Error::PackUnsettled(id) => Error::PackUnsettled(id.clone()),
+        Error::BadPack => Error::BadPack,
+        Error::PackWithoutMods => Error::PackWithoutMods,
+        Error::BuildGone => Error::BuildGone,
+        Error::PackOfAnother => Error::PackOfAnother,
+        Error::HashMismatch { file } => Error::HashMismatch { file: file.clone() },
         Error::Offline => Error::Offline,
         Error::NothingToStart => Error::NothingToStart,
         // None of the others comes from the work on backups.
@@ -2298,7 +2456,7 @@ fn again(error: &Error) -> Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::mpsc;
 
     use super::*;
@@ -2309,10 +2467,15 @@ mod tests {
     use crate::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
     use crate::paths::Paths;
     use crate::plans::PlanStore;
+    use crate::rights::testing::{self, Locked};
     use crate::store::Store;
 
     fn one_server(root: &Path) -> Arc<Backups> {
-        let paths = Paths::with_roots(&root.join("home"), &root.join("local"));
+        one_server_with(Paths::with_roots(&root.join("home"), &root.join("local")))
+    }
+
+    /// An app with the server `a` in the folder for new servers.
+    pub(crate) fn one_server_with(paths: Paths) -> Arc<Backups> {
         let http = Arc::new(Http::new(&paths).unwrap());
         let store = Arc::new(Store::open(&paths).unwrap());
         let ctx = CoreCtx {
@@ -2393,5 +2556,130 @@ mod tests {
         }
         runtime.block_on(reading).unwrap().unwrap();
         assert!(!backups.busy("a"));
+    }
+
+    #[tokio::test]
+    async fn a_backup_folder_says_that_rights_are_needed_before_anything_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let drive = testing::stand_in(dir.path(), &mut paths);
+        let backups = one_server_with(paths);
+        let before = backups.ctx.plans.get("a").unwrap().backup;
+        let to = drive.join("backups");
+        let plan = BackupPlan {
+            dir: Some(to.clone()),
+            ..before.clone()
+        };
+        let _locked = Locked::new(&drive);
+
+        let told = backups.set_plan("a", plan, false).await;
+
+        assert!(
+            matches!(&told, Err(Error::NeedsRights { folder, what: Use::Backups }) if *folder == to),
+            "{told:?}"
+        );
+        // No job was begun for it, and the plan is as it was.
+        assert!(backups.jobs().borrow().is_empty());
+        assert_eq!(backups.ctx.plans.get("a").unwrap().backup, before);
+        assert!(!to.exists());
+    }
+
+    #[tokio::test]
+    async fn an_automatic_backup_keeps_that_rights_are_needed_with_what_it_tells() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let drive = testing::stand_in(dir.path(), &mut paths);
+        let backups = one_server_with(paths);
+        let mut settings = backups.ctx.store.settings();
+        settings.servers_dir = drive.join("servers");
+        backups.ctx.store.save_settings(&settings).unwrap();
+        // Where the backups go unless the user chooses.
+        let to = settings.servers_dir.join(r"_backups\a");
+        let _locked = Locked::new(&drive);
+
+        let told = backups.auto("a", Cause::OnStop).await;
+
+        let needs = |error: &Error| matches!(error, Error::NeedsRights { folder, what: Use::Backups } if *folder == to);
+        assert!(told.as_ref().is_err_and(needs), "{told:?}");
+        let failed = backups.take_failed();
+        let [job] = failed.as_slice() else {
+            panic!("{failed:?}");
+        };
+        assert!(
+            matches!(&job.state, JobState::Failed(error) if needs(error)),
+            "{:?}",
+            job.state
+        );
+        // It can be made anew for the cause it had, which goes with whoever
+        // takes it.
+        assert_eq!(backups.take_cause(job.id + 1), None);
+        assert_eq!(backups.take_cause(job.id), Some(Cause::OnStop));
+        assert_eq!(backups.take_cause(job.id), None);
+    }
+
+    #[tokio::test]
+    async fn before_a_stop_it_is_told_like_a_backup_that_takes_rights() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let drive = testing::stand_in(dir.path(), &mut paths);
+        let backups = one_server_with(paths);
+        let mut settings = backups.ctx.store.settings();
+        settings.servers_dir = drive.join("servers");
+        backups.ctx.store.save_settings(&settings).unwrap();
+        let to = settings.servers_dir.join(r"_backups\a");
+        {
+            let _locked = Locked::new(&drive);
+
+            let cause = Cause::Schedule {
+                name: "밤".to_string(),
+            };
+            let told = backups.check_before_stop("a", cause.clone()).await;
+
+            let needs = |error: &Error| matches!(error, Error::NeedsRights { folder, what: Use::Backups } if *folder == to);
+            assert!(told.as_ref().is_err_and(needs), "{told:?}");
+            let failed = backups.take_failed();
+            let [job] = failed.as_slice() else {
+                panic!("{failed:?}");
+            };
+            assert_eq!(job.work, Work::Auto);
+            assert_eq!(backups.take_cause(job.id), Some(cause));
+            assert!(
+                matches!(&job.state, JobState::Failed(error) if needs(error)),
+                "{:?}",
+                job.state
+            );
+        }
+        // Nothing was made, and nothing is said where it can be.
+        assert!(!settings.servers_dir.exists());
+        backups.check_before_stop("a", Cause::OnStop).await.unwrap();
+        assert!(backups.take_failed().is_empty());
+        assert_eq!(backups.ctx.plans.get("a").unwrap().backup.dir, None);
+    }
+
+    #[tokio::test]
+    async fn only_lack_of_rights_keeps_a_server_from_being_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let file = paths.servers.join(r"a\server.json");
+        let backups = one_server_with(paths);
+        let mut settings = backups.ctx.store.settings();
+        settings.servers_dir = dir.path().join("locked");
+        std::fs::create_dir(&settings.servers_dir).unwrap();
+        backups.ctx.store.save_settings(&settings).unwrap();
+        {
+            let _locked = Locked::new(&settings.servers_dir);
+
+            let told = backups.check_before_stop("a", Cause::OnStop).await;
+
+            // One that is never given stops it as one that could be given does.
+            assert!(matches!(told, Err(Error::NoRights(_))), "{told:?}");
+            assert_eq!(backups.take_failed().len(), 1);
+        }
+        // The stop never needed this file, and the backup says what is wrong
+        // with it as it always did.
+        std::fs::write(file, "{").unwrap();
+        assert!(backups.ask_ahead("a").await.is_err());
+        backups.check_before_stop("a", Cause::OnStop).await.unwrap();
+        assert!(backups.take_failed().is_empty());
     }
 }

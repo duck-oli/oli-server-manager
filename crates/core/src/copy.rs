@@ -94,6 +94,8 @@ pub struct CopyRequest {
     pub pick: CopyPick,
     /// Whether the user ticked the EULA themselves, for the new server.
     pub eula_accepted: bool,
+    /// Where the copy's folder is made. `None` is the one of the app settings.
+    pub parent_dir: Option<PathBuf>,
 }
 
 /// How much of a server there is to copy, in bytes.
@@ -187,7 +189,10 @@ impl Copy<'_> {
         // Before anything is made: plans that cannot be read are not taken for
         // none, when the user asked for them.
         let plans = self.plans()?;
-        let parent = tools.store.settings().servers_dir;
+        let parent = match &self.req.parent_dir {
+            Some(parent) => parent.clone(),
+            None => tools.store.settings().servers_dir,
+        };
         // Shared with the thread that reads the server, which goes on to its end
         // whatever becomes of this: the folder is there for as long.
         let stage = Arc::new(Stage::for_copy(&tools.paths, &tools.store, &parent)?);
@@ -268,15 +273,17 @@ impl Copy<'_> {
         // the new id, and as the plans before the copy is listed: a copy
         // that lacks some of it is not listed.
         let state = &tools.paths.state;
-        let from = store.dir(&req.from);
-        let from = from.ok_or_else(|| Error::UnknownServer(req.from.clone()))?;
-        let copied = |id, dir| Copied { id, dir };
-        let (from, to) = (copied(&req.from, &from), copied(&config.id, stage.dir()));
-        if req.pick.content
-            && let Err(error) = copy_notes(state, &from, &to)
-        {
-            drop_notes(state, &config.id);
-            return Err(error);
+        if req.pick.content {
+            // Asked for only here: without the contents the server it is of
+            // may be taken off the list by now.
+            let from = store.dir(&req.from);
+            let from = from.ok_or_else(|| Error::UnknownServer(req.from.clone()))?;
+            let copied = |id, dir| Copied { id, dir };
+            let (from, to) = (copied(&req.from, &from), copied(&config.id, stage.dir()));
+            if let Err(error) = copy_notes(state, &from, &to) {
+                drop_notes(state, &config.id);
+                return Err(error);
+            }
         }
         let id = (&*tools.plans, config.id.as_str());
         let listed = list(stage, store, id, &req.name, self.cancel, |_| {}).await;
@@ -988,5 +995,63 @@ mod tests {
         assert!(listed.is_err());
         assert_eq!(ready.store.ids(), [] as [&str; 0]);
         assert!(!ready.has_plans());
+    }
+
+    /// The folder that was asked about is the one the copy goes to, also when
+    /// the settings were changed since.
+    #[tokio::test]
+    async fn a_copy_goes_to_the_folder_of_the_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let drive = crate::rights::testing::stand_in(dir.path(), &mut paths);
+        let backups = crate::backup::service::tests::one_server_with(paths);
+        let chosen = drive.join("chosen");
+        let tools = Tools::from(&backups.ctx);
+        let req = CopyRequest {
+            from: "a".to_string(),
+            name: "b".to_string(),
+            pick: CopyPick::default(),
+            eula_accepted: true,
+            parent_dir: Some(chosen.clone()),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let _locked = crate::rights::testing::Locked::new(&drive);
+
+        let told = copy_from(&tools, &backups, req, tx, CancellationToken::new()).await;
+
+        assert!(
+            matches!(&told, Err(Error::NeedsRights { folder, .. }) if *folder == chosen),
+            "{told:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_copy_says_that_rights_are_needed_before_anything_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let drive = crate::rights::testing::stand_in(dir.path(), &mut paths);
+        let backups = crate::backup::service::tests::one_server_with(paths);
+        let mut settings = backups.ctx.store.settings();
+        settings.servers_dir = drive.join("servers");
+        backups.ctx.store.save_settings(&settings).unwrap();
+        let tools = Tools::from(&backups.ctx);
+        let req = CopyRequest {
+            from: "a".to_string(),
+            name: "b".to_string(),
+            pick: CopyPick::default(),
+            eula_accepted: true,
+            parent_dir: None,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _locked = crate::rights::testing::Locked::new(&drive);
+
+        let told = copy_from(&tools, &backups, req, tx, CancellationToken::new()).await;
+
+        assert!(
+            matches!(&told, Err(Error::NeedsRights { folder, .. }) if *folder == settings.servers_dir),
+            "{told:?}"
+        );
+        assert_eq!(rx.try_recv().ok(), None);
+        assert_eq!(backups.ctx.store.ids(), ["a"]);
     }
 }

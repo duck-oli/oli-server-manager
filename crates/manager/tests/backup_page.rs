@@ -1127,6 +1127,7 @@ fn a_folder_inside_one_drive_is_told(cx: &mut TestAppContext) {
             writable: true,
             one_drive: true,
             own: false,
+            rights: mcsm_core::rights::Need::Nothing,
         },
     );
     let run = launch(cx, backend);

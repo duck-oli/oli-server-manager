@@ -517,9 +517,12 @@ fn nothing_is_copied_without_the_eula(cx: &mut TestAppContext) {
         plans: true,
         ..CopyPick::default()
     };
+    // Where the settings said when it was asked for.
+    let parent_dir = Some(run.backend.settings_now().servers_dir);
     assert_eq!(
         run.copies(),
         [CopyRequest {
+            parent_dir,
             from: OAK.into(),
             name: "참나무 마을 (2)".into(),
             pick,

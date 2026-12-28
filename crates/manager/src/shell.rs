@@ -31,7 +31,10 @@ use mcsm_ui::{
 
 use crate::{
     address::CopyAddress,
-    app::{AppModel, Content, Instead, Page, Question, ServerItem, one_address},
+    app::{
+        AppModel, Content, Instead, PackChange, Page, Question, ServerItem, WAITS, Wanted,
+        one_address,
+    },
     downloads,
     eula::{self, eula_dialog},
     pages::{Pages, connection::words_of_astray, settings, subject},
@@ -368,6 +371,16 @@ impl Shell {
                 "닫기",
                 None,
             ),
+            Question::BackupNeedsRights { title, notices, .. } => (
+                title.clone(),
+                notices
+                    .iter()
+                    .flat_map(|n| [n.what.clone(), n.fix.clone()])
+                    .filter(|line| !line.is_empty())
+                    .collect(),
+                "닫기",
+                Some(("권한 허용", BtnStyle::Primary)),
+            ),
             Question::NotStarted {
                 title,
                 notices,
@@ -388,6 +401,26 @@ impl Shell {
                     BtnStyle::Primary,
                 )),
             ),
+            // What it gives up is lost: Enter alone does not say yes.
+            Question::PackWaits { count, change, .. } => {
+                let many = match count {
+                    0 => String::new(),
+                    count => format!(" {count}개"),
+                };
+                let label = match change {
+                    PackChange::Update(_) => "버리고 업데이트",
+                    PackChange::Undo(_) => "버리고 되돌리기",
+                };
+                let refused = answer.clone();
+                return dialog(format!("다음에 켤 때 바뀔 콘텐츠{many}가 있습니다."))
+                    .cancel_label("취소")
+                    .on_cancel(move |_, cx| refused(false, cx))
+                    .careful_action(label, BtnStyle::Primary, move |_, cx| {
+                        answer(true, cx);
+                        true
+                    })
+                    .open(window, cx);
+            }
             Question::PortsHeld { id, held } => (
                 format!("'{}' · 그래도 켤까요?", model.name_of(id)),
                 held.iter().map(said_of_held).collect(),
@@ -529,7 +562,9 @@ impl Shell {
         let items = MENU.into_iter().enumerate().map(|(ix, (to, icon))| {
             // What of the server's mods and plugins has something newer.
             let updates = match to {
-                Page::Content => model.backend().content_updates(&item.id),
+                Page::Content => {
+                    model.backend().content_updates(&item.id) + model.pack_updates(&item.id)
+                }
                 _ => 0,
             };
             let badge = (updates > 0).then_some(Badge::New(updates as u32));
@@ -675,10 +710,15 @@ impl Shell {
                 let idle = state.is_off() || state == RunState::Unknown;
                 let stopping = matches!(state, RunState::Stopping { .. });
                 let running = matches!(state, RunState::Running { .. });
+                let waits = self
+                    .model
+                    .read(cx)
+                    .asks_rights(&Wanted::Start(power_id.clone()));
                 let power_button = if idle {
                     button("power", "켜기", BtnStyle::Primary)
                         .icon(IconName::Power)
                         .disabled(state == RunState::Unknown)
+                        .turns(waits, WAITS)
                         .on_click(move |_, _, cx| {
                             power.update(cx, |model, cx| model.press_start(&power_id, cx));
                         })
@@ -697,6 +737,10 @@ impl Shell {
                             power.update(cx, |model, cx| model.stop(&power_id, cx));
                         })
                 };
+                let restart_waits = self
+                    .model
+                    .read(cx)
+                    .asks_rights(&Wanted::Restart(restart_id.clone()));
                 div()
                     .flex()
                     .flex_none()
@@ -706,6 +750,7 @@ impl Shell {
                             button("restart", "다시 시작", BtnStyle::Secondary)
                                 .icon(IconName::RotateCw)
                                 .disabled(!running || starting)
+                                .turns(restart_waits, WAITS)
                                 .on_click(move |_, _, cx| {
                                     restart.update(cx, |model, cx| model.restart(&restart_id, cx));
                                 }),

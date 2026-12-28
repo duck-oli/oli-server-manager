@@ -158,14 +158,17 @@ Windows 설정의 "설치된 앱"에서 "oli server manager"를 제거합니다.
 | Quilt (`meta.quiltmc.org`, `maven.quiltmc.org`) | Quilt |
 | Forge (`files.minecraftforge.net`, `maven.minecraftforge.net`) | Forge |
 | NeoForge (`maven.neoforged.net`) | NeoForge |
-| GitHub (`api.github.com`, `github.com`) | Arclight, 이 앱의 새 버전 |
-| Modrinth (`api.modrinth.com`) | 모드, 플러그인, 데이터팩. 찾는 말, 서버의 종류와 버전, 파일의 해시를 보내고 파일은 보내지 않습니다 |
+| GitHub (`api.github.com`, `github.com`) | Arclight, 이 앱의 새 버전, 모드팩이 이곳에 있다고 적은 파일 |
+| Modrinth (`api.modrinth.com`, `cdn.modrinth.com`) | 모드, 플러그인, 데이터팩, 모드팩. 찾는 말과 고른 분류, 서버의 종류와 버전, 프로젝트와 버전의 번호, 파일의 해시, 받을 파일과 그림의 주소를 보내고 파일은 보내지 않습니다 |
+| GitHub (`raw.githubusercontent.com`) | 모드팩이 이곳에 있다고 적은 파일. 그 파일의 주소를 보냅니다 |
+| GitLab (`gitlab.com`) | 모드팩이 이곳에 있다고 적은 파일. 그 파일의 주소를 보냅니다 |
 | Mojang (`api.minecraftservices.com`) | 유저의 계정 번호. 정품 인증이 켜진 서버에서, 서버의 파일로 번호를 알 수 없는 사람에게 OP, 화이트리스트, 밴을 줄 때 그 마인크래프트 이름만 보냅니다 |
 | ipify (`api.ipify.org`) | 이 PC의 인터넷 주소. "연결"에서 [확인]을 누를 때, 그리고 [확인]을 한 번이라도 누른 서버를 켤 때 묻습니다(함께 켜면 한 번). 따로 보내는 값은 없습니다. 켤 때 묻는 것은 구동기 설정의 "켤 때 접속 주소 확인"을 끄면 하지 않습니다 |
 | mcstatus.io (`api.mcstatus.io`) | 밖에서 접속되는지. [확인]을 누를 때만 묻고, 바깥 주소(도메인을 적었으면 도메인)와 포트를 보냅니다. 저장된 답이 오면 시간이 지난 뒤 한 번 더 묻습니다. 켤 때는 묻지 않습니다 |
 
 - 처음 [확인]을 누르면 ipify.org와 mcstatus.io에 무엇을 보내는지 알리고 묻습니다. 서버 이름과 유저 이름은 이 둘에 보내지 않습니다. 도메인을 적었으면 그 도메인이 가리키는 주소를 이 PC의 DNS로 찾습니다.
 - 요청에는 앱 이름과 버전(`mc-server-manager/0.2.0`)만 적습니다. 다른 인터넷 요청처럼 받는 쪽은 내 IP 주소를 볼 수 있습니다.
+- CurseForge에는 앱이 아무것도 묻지 않습니다. [CurseForge 열기]를 누르면 기본 브라우저로 그 페이지를 열고, 그 화면에 있는 30분 동안 다운로드 폴더에 새로 생기는 `.jar`, `.zip`, `.mrpack`의 이름, 크기, Windows가 파일 옆에 적어 둔 받은 주소를 봅니다. 눌러서 넣은 파일은 위의 Modrinth처럼 해시로 알아봅니다. 모드, 플러그인, 데이터팩 파일을 넣을 때(직접 고르거나 끌어다 놓은 것도) 그 주소로 CurseForge에서 받은 것을 알면 그 사실을, 파일의 페이지까지 적혀 있으면 그 주소도 서버의 기록에 남깁니다. 페이지를 모르면 [CurseForge에서 보기]는 목록의 이름을 CurseForge의 찾기에 넣어 엽니다.
 - 사용 기록을 모아 보내는 기능은 없습니다.
 - Fabric, Quilt, Forge, NeoForge의 설치 프로그램과 BuildTools, 그리고 켜진 서버는 각자 만든 곳의 프로그램입니다. 필요한 파일을 스스로 더 받거나 다른 곳에 연결할 수 있습니다.
 - Spigot을 만들 때 BuildTools는 `%USERPROFILE%\.m2`에 라이브러리를 약 170MB 받아 두고, `%USERPROFILE%\.config\jgit\config`에 설정 몇 줄을 적습니다. 앱은 이 둘을 지우지 않습니다. Maven이나 JGit을 쓰는 다른 프로그램이 없으면 지워도 됩니다. Spigot을 다시 만들면 또 생깁니다.

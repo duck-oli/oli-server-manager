@@ -3,6 +3,7 @@
 //! being made.
 
 mod form;
+mod packs;
 mod progress;
 
 use self::form::NewServerView;
@@ -23,7 +24,7 @@ use mcsm_core::{
 use mcsm_ui::{
     BtnStyle, Chip, InputState, Surface, button, card, choice_chips,
     fields::InputEvent,
-    keyboard_scroll, segmented, select, switch, text_input,
+    keyboard_scroll, link, segmented, select, switch, text_input,
     tokens::{StyledText as _, color, radius, size, text},
     with_scrollbar,
 };
@@ -31,10 +32,10 @@ use mcsm_ui::{
 use super::{
     OWN_FOLDER,
     memory::{MemoryField, gigabytes, memory_control},
-    subject, vendor_name,
+    said_of_locked, subject, vendor_name,
 };
 use crate::{
-    app::AppModel,
+    app::{AppModel, WAITS, Wanted},
     eula::eula_dialog,
     messages::{Notice, explain_warning},
     shell::{kind_name, line},
@@ -48,6 +49,9 @@ pub use form::{
 pub use progress::plain_line;
 
 pub const TITLE: &str = "서버 추가";
+
+/// Where the maker of Forge takes support.
+const FORGE_SUPPORT: &str = "https://www.patreon.com/LexManos/";
 
 const SPIGOT_TAKES_LONG: &str = "처음에는 오래 걸립니다";
 /// What the list of builds says while there is none, and why.
@@ -205,6 +209,8 @@ pub struct AddServerPage {
     /// One for each row of the form, to bring the focused one into view.
     rows: [FocusHandle; ROWS],
     focused_row: Option<usize>,
+    /// "모드팩", once it was in front.
+    packs: Option<packs::PackView>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -219,9 +225,17 @@ impl AddServerPage {
                 page.form.update(cx, |form, cx| form.set_name(&name, cx));
             }
         });
+        let pack_form = model.read(cx).pack_form().clone();
         let subscriptions = vec![
             typed,
-            cx.observe(&model, |_, _, cx| cx.notify()),
+            cx.observe(&pack_form, |page: &mut Self, _, cx| {
+                page.settle_pack_web(cx);
+                cx.notify();
+            }),
+            cx.observe(&model, |page: &mut Self, _, cx| {
+                page.settle_pack_web(cx);
+                cx.notify();
+            }),
             cx.observe(&form, |_, _, cx| cx.notify()),
         ];
         AddServerPage {
@@ -241,6 +255,7 @@ impl AddServerPage {
             output_focus: cx.focus_handle(),
             rows: std::array::from_fn(|_| cx.focus_handle()),
             focused_row: None,
+            packs: None,
             _subscriptions: subscriptions,
         }
     }
@@ -320,6 +335,9 @@ impl AddServerPage {
             };
             control =
                 control.children(mark.map(|mark| warning("kind-mark", mark).flex().justify_end()));
+        }
+        if kind == Some(ServerKind::Forge) {
+            control = control.child(forge_support("forge"));
         }
         row_of(wide_label("종류"), control)
     }
@@ -552,21 +570,28 @@ impl AddServerPage {
     }
 
     /// What is wrong with the folder new servers would be made in.
-    fn parent_note(&self, cx: &App) -> Option<&'static str> {
+    fn parent_note(&self, cx: &App) -> Option<SharedString> {
         let is = self.form.read(cx).parent_is()?;
-        if is.own {
-            Some(OWN_FOLDER)
-        } else if !is.writable {
-            Some("이 폴더에는 쓸 수 없습니다. 다른 폴더를 고르세요")
-        } else {
+        let one_drive = || {
             is.one_drive
-                .then_some("OneDrive 안의 폴더는 월드가 손상될 수 있어 다른 폴더를 권합니다")
+                .then_some("OneDrive 안의 폴더는 월드가 손상될 수 있어 다른 폴더를 권합니다".into())
+        };
+        if is.own {
+            Some(OWN_FOLDER.into())
+        } else if !is.writable {
+            said_of_locked(
+                is.rights,
+                "이 폴더에는 쓸 수 없습니다. 다른 폴더를 고르세요",
+            )
+            .or_else(one_drive)
+        } else {
+            one_drive()
         }
     }
 
     /// "더 보기" and, while it is closed, what is wrong with a folder behind it.
     /// It is below the form, so that it is never scrolled out of sight.
-    fn more_button(&self, cx: &mut Context<Self>) -> (Div, Option<&'static str>) {
+    fn more_button(&self, cx: &mut Context<Self>) -> (Div, Option<SharedString>) {
         let open = self.more;
         let page = cx.entity();
         let note = self
@@ -854,6 +879,15 @@ impl AddServerPage {
             notes.push(warning("folder-changed", FOLDER_CHANGED));
         }
         notes.extend(parent_note.flatten().map(|n| warning("parent-mark", n)));
+        // What kept the last press from doing anything, unless it is said of
+        // the chosen folder already.
+        let noted = (form.mode == Mode::New)
+            .then(|| self.parent_note(cx))
+            .flatten();
+        let refused = form.refused(form.mode);
+        let refused = refused.map(|why| format!("{} {}", why.what, why.fix));
+        let refused = refused.filter(|said| noted.as_deref() != Some(said.as_str()));
+        notes.extend(refused.map(|said| caption("rights-refused", said).text_color(color::FAIL)));
         // What is run is the folder's own, whoever made it.
         let added = match form.folder.as_ref().map(|chosen| &chosen.look) {
             _ if form.mode == Mode::New => None,
@@ -869,18 +903,20 @@ impl AddServerPage {
             notes.push(warning("trust", TRUST));
         }
         let button_ = match form.mode {
-            Mode::New => drawn.map(|drawn| self.make_button(drawn)),
+            Mode::New => drawn.map(|drawn| self.make_button(drawn, cx)),
             Mode::Existing => match form.folder.as_ref().map(|chosen| &chosen.look) {
                 Some(Look::Saved(_)) => {
                     notes.extend(form.relist_failed.as_ref().map(|why| {
                         let said = format!("{} {}", why.what, why.fix);
                         caption("action-failed", said).text_color(color::FAIL)
                     }));
-                    let to = self.form.clone();
+                    let model = self.model.clone();
+                    let waits = self.model.read(cx).asks_rights(&Wanted::Relist);
                     let again = button("relist", "다시 추가", BtnStyle::Primary)
                         .disabled(form.relisting())
+                        .turns(waits, WAITS)
                         .on_click(move |_, _, cx| {
-                            to.update(cx, |form, cx| form.relist(cx));
+                            model.update(cx, |model, cx| model.relist_folder(cx));
                         });
                     Some(again.into_any_element())
                 }
@@ -904,12 +940,14 @@ impl AddServerPage {
         )
     }
 
-    fn make_button(&self, drawn: NewServerView) -> AnyElement {
+    fn make_button(&self, drawn: NewServerView, cx: &App) -> AnyElement {
         let (to, model) = (self.form.clone(), self.model.clone());
         let name = self.name.clone();
         let request = drawn.request;
+        let waits = self.model.read(cx).asks_rights(&Wanted::NewServer);
         button("create", "서버 만들기", BtnStyle::Primary)
             .disabled(!drawn.can_make)
+            .turns(waits, WAITS)
             .on_click(move |_, window, cx| {
                 to.update(cx, |form, cx| {
                     form.tried = true;
@@ -926,7 +964,7 @@ impl AddServerPage {
                     return;
                 }
                 let asked = RefCell::new(Some((request, draft)));
-                let (to, model, cancelled) = (to.clone(), model.clone(), model.clone());
+                let (model, cancelled) = (model.clone(), model.clone());
                 eula_dialog()
                     .on_cancel(move |_, cx| dialog_gone(&cancelled, cx))
                     .consent("동의하고 만들기", move |_, cx| {
@@ -938,8 +976,7 @@ impl AddServerPage {
                             return;
                         };
                         request.eula_accepted = true;
-                        let job = to.update(cx, |form, cx| form.install(request, draft, cx));
-                        model.update(cx, |model, cx| model.watch_job(job, cx));
+                        model.update(cx, |model, cx| model.make_server(request, draft, cx));
                     })
                     .open(window, cx);
             })
@@ -953,9 +990,11 @@ impl AddServerPage {
             .is_some_and(|existing| existing.found.eula_accepted);
         let can = form.can_add();
         let (to, model) = (self.form.clone(), self.model.clone());
+        let waits = self.model.read(cx).asks_rights(&Wanted::Import);
         button("import", "서버 추가", BtnStyle::Primary)
             .name("이 폴더의 서버 추가")
             .disabled(!can)
+            .turns(waits, WAITS)
             .on_click(move |_, window, cx| {
                 let Some((request, draft)) = to.read(cx).import_request() else {
                     return;
@@ -964,7 +1003,7 @@ impl AddServerPage {
                     return;
                 }
                 let asked = RefCell::new(Some((request, draft)));
-                let (to, cancelled) = (to.clone(), model.clone());
+                let cancelled = model.clone();
                 let model = model.clone();
                 let start = move |eula_accepted, cx: &mut App| {
                     if model.read(cx).quitting() {
@@ -974,8 +1013,7 @@ impl AddServerPage {
                         return;
                     };
                     request.eula_accepted = eula_accepted;
-                    let job = to.update(cx, |form, cx| form.add(request, draft, cx));
-                    model.update(cx, |model, cx| model.watch_job(job, cx));
+                    model.update(cx, |model, cx| model.add_folder(request, draft, cx));
                 };
                 // The folder says yes already, or the user is asked.
                 if accepted {
@@ -999,7 +1037,6 @@ impl AddServerPage {
         self.follow_focus(window, cx);
         let form = self.form.read(cx);
         let mode = form.mode;
-        let to = self.form.clone();
         let rows = match &drawn {
             Some(drawn) => self.new_rows(drawn, cx),
             None => self.existing_rows(cx),
@@ -1044,27 +1081,52 @@ impl AddServerPage {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(
-                div().flex().flex_none().mb(size::CARD_GAP).child(
-                    segmented(
-                        "mode",
-                        &["새로 만들기", "서버 불러오기"],
-                        usize::from(mode == Mode::Existing),
-                    )
-                    .name("추가 방법")
-                    // It stands on the ground of the page.
-                    .on(Surface::Main)
-                    .on_select(move |ix, _, cx| {
-                        let mode = if ix == 0 { Mode::New } else { Mode::Existing };
-                        to.update(cx, |form, cx| form.set_mode(mode, cx));
-                    }),
-                ),
-            )
+            .child(mode_row(&self.model, &self.form, cx))
             .children(progress::failed_note(self, cx))
             .child(card)
             .children(self.actions(drawn, cx))
             .into_any_element()
     }
+}
+
+/// The ways of adding a server, with room for what belongs to the chosen one.
+fn mode_row(model: &Entity<AppModel>, form: &Entity<AddForm>, cx: &App) -> Div {
+    let pack_form = model.read(cx).pack_form().clone();
+    let at = match (pack_form.read(cx).is_front(), form.read(cx).mode) {
+        (true, _) => 1,
+        (false, Mode::New) => 0,
+        (false, Mode::Existing) => 2,
+    };
+    let form = form.clone();
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_between()
+        .mb(size::CARD_GAP)
+        .child(
+            segmented("mode", &["새로 만들기", "모드팩", "서버 불러오기"], at)
+                .name("추가 방법")
+                // It stands on the ground of the page.
+                .on(Surface::Main)
+                .on_select(move |ix, _, cx| {
+                    pack_form.update(cx, |packs, cx| packs.set_front(ix == 1, cx));
+                    let mode = match ix {
+                        0 => Mode::New,
+                        2 => Mode::Existing,
+                        _ => return,
+                    };
+                    form.update(cx, |form, cx| form.set_mode(mode, cx));
+                }),
+        )
+}
+
+/// A quiet way to the page of the one who makes Forge.
+pub(crate) fn forge_support(id: &'static str) -> Div {
+    div()
+        .flex()
+        .justify_end()
+        .child(link(id, "Forge 후원하기").on_click(|_, _, cx| cx.open_url(FORGE_SUPPORT)))
 }
 
 /// A line of the form.
@@ -1129,8 +1191,10 @@ impl Render for AddServerPage {
             .form
             .update(cx, |form, cx| form.sync(default.as_deref(), cx));
         self.fill(window, cx);
+        let pack_front = self.model.read(cx).pack_form().read(cx).is_front();
         match self.model.read(cx).watching().cloned() {
             Some(job) => progress::view(self, &job, window, cx),
+            None if pack_front => self.packs_view(window, cx),
             None => {
                 let form = self.form.read(cx);
                 let drawn = (form.mode == Mode::New).then(|| form.new_server_view(builds, default));

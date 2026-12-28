@@ -8,6 +8,7 @@ use crate::files::LockReason;
 use crate::places::{Kind, Refused};
 use crate::plans::BadSchedule;
 use crate::reach::NotAllowed;
+use crate::rights::{Never, Use};
 
 /// What helps where the worlds of a backup do not go back alone, see
 /// [`Error::WorldOfOtherKind`].
@@ -393,9 +394,42 @@ pub enum Error {
     /// is taken in its place.
     #[error("the build the modpack is made for is gone")]
     BuildGone,
+    /// The file of the modpack is of another project than was chosen, or for
+    /// another mod loader than was chosen or the server has, and the user did
+    /// not agree to just that. Nothing is downloaded, stopped or changed.
+    #[error("the modpack is of another project or mod loader than was chosen")]
+    PackOfAnother,
+    /// Something waits to be done with the mods, plugins or data packs of the
+    /// server at its next start. Its modpack is not updated over that: what
+    /// waits is given up first, which is the user's to say.
+    #[error("a change of the contents of server {0} waits")]
+    ContentWaits(String),
+    /// The modpack of the server was updated, or an update was taken back,
+    /// and the folder is whole, but what the app notes of it could not be
+    /// written yet. Nothing else is changed in the server before it is.
+    #[error("what is noted of the modpack of {0} is not settled")]
+    PackUnsettled(String),
     /// The firewall of Windows was not told to let friends in.
     #[error("the firewall was not changed: {0:?}")]
     Firewall(NotAllowed),
+    /// Only an administrator may write in the folder, and can give it to the
+    /// user: see [`crate::rights::allow`]. Nothing was begun.
+    #[error("a folder needs rights")]
+    NeedsRights { folder: PathBuf, what: Use },
+    /// The folder is one that is never given to a user.
+    #[error("a folder is never given: {0:?}")]
+    NoRights(Never),
+    /// The folder cannot be written to although an administrator agreed, as when
+    /// a virus scanner guards it.
+    #[error("the rights of a folder were not changed")]
+    RightsNotTaken,
+    /// As [`Error::RightsNotTaken`], and what was begun could not be taken back:
+    /// a new folder is left, or an entry in the list of one that was there.
+    #[error("the rights of a folder were not put back")]
+    RightsNotPutBack,
+    /// The user said no when Windows asked about a folder.
+    #[error("rights for a folder were not allowed")]
+    RightsDeclined,
 }
 
 impl Error {
@@ -506,6 +540,9 @@ impl Error {
             Error::PackWithoutMods => "pack without mods",
             Error::PackKindUnknown => "pack kind unknown",
             Error::BuildGone => "build gone",
+            Error::PackOfAnother => "pack of another",
+            Error::ContentWaits(_) => "content waits",
+            Error::PackUnsettled(_) => "pack unsettled",
             Error::Firewall(why) => match why {
                 NotAllowed::Managed => "firewall is managed",
                 NotAllowed::AllBlocked => "firewall blocks all",
@@ -514,6 +551,11 @@ impl Error {
                 NotAllowed::JavaPlace => "no firewall rule for this java",
                 NotAllowed::Failed => "firewall",
             },
+            Error::NeedsRights { .. } => "needs rights",
+            Error::NoRights(_) => "no rights",
+            Error::RightsNotTaken => "rights not taken",
+            Error::RightsNotPutBack => "rights not put back",
+            Error::RightsDeclined => "rights declined",
         }
     }
 }

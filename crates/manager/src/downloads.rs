@@ -24,7 +24,7 @@ use mcsm_ui::{
 };
 
 use crate::{
-    app::AppModel,
+    app::{AppModel, WAITS, Wanted, WorldPut},
     messages::{explain, explain_warning},
     shell::{Shell, line},
 };
@@ -36,6 +36,9 @@ fn ring(model: &AppModel) -> (RingState, String) {
     let jobs: Vec<JobView> = model.downloads().cloned().collect();
     match jobs::overall(&jobs) {
         Ring::Idle if model.backing_up() => (RingState::Unknown, "다운로드, 백업 중".to_string()),
+        Ring::Idle if !model.world_puts().is_empty() => {
+            (RingState::Unknown, "다운로드, 월드 넣는 중".to_string())
+        }
         Ring::Idle => (RingState::Idle, "다운로드".to_string()),
         Ring::Unknown => (RingState::Unknown, "다운로드, 받는 중".to_string()),
         Ring::Fraction(done) => {
@@ -72,6 +75,15 @@ fn amounts(done: u64, total: u64) -> String {
     }
 }
 
+/// What the button of a job that did not end well says: one that failed for
+/// lack of rights asks for them.
+pub(crate) fn retry_label(job: &JobView) -> &'static str {
+    match &job.state {
+        JobState::Failed(error) if matches!(**error, Error::NeedsRights { .. }) => "권한 허용",
+        _ => "다시 시도",
+    }
+}
+
 /// What a job that goes on does.
 pub(crate) fn doing(job: &JobView) -> String {
     let what = match job.step {
@@ -100,6 +112,7 @@ pub(crate) fn backup_title(job: &BackupJob, server: &str) -> String {
         Work::Move => "백업 옮기기",
         Work::Core => "코어 바꾸기",
         Work::World => "월드 바꾸기",
+        Work::Pack => "모드팩 업데이트",
     };
     format!("{server} {what}")
 }
@@ -111,10 +124,10 @@ pub(crate) trait Going {
 }
 
 impl Going for BackupJob {
-    /// A change of a core only can while the new core is got: what follows
-    /// goes to its end or back by itself.
+    /// A change of a core, or an update of a modpack, only can while what
+    /// comes is got: what follows goes to its end or back by itself.
     fn can_be_given_up(&self) -> bool {
-        self.work != Work::Core || self.stage == Stage::Fetching
+        !matches!(self.work, Work::Core | Work::Pack) || self.stage == Stage::Fetching
     }
 }
 
@@ -137,6 +150,7 @@ pub(crate) fn can_cancel(job: &impl Going) -> bool {
 pub(crate) fn backup_doing(job: &BackupJob) -> String {
     let what = match (job.stage, job.work) {
         (Stage::Waiting, _) => "기다리는 중",
+        (Stage::Fetching, Work::Pack) => "모드팩 파일 받는 중",
         (Stage::Fetching, _) => "새 코어를 준비하는 중",
         (Stage::Saving, _) => "서버가 월드를 저장하는 중",
         (Stage::Copying, Work::Restore) => "백업을 꺼내는 중",
@@ -147,6 +161,7 @@ pub(crate) fn backup_doing(job: &BackupJob) -> String {
         (Stage::Tidying, _) => "정리하는 중",
         (Stage::Stopping, _) => "서버를 끄는 중",
         (Stage::Swapping, Work::Core) => "코어를 바꾸는 중",
+        (Stage::Swapping, Work::Pack) => "모드팩을 바꾸는 중",
         (Stage::Swapping, _) => "서버 폴더에 넣는 중",
     };
     match job.total {
@@ -198,6 +213,51 @@ fn backup_entry(shell: &Shell, job: &BackupJob, cx: &mut Context<Shell>) -> AnyE
         }))
         .into_any_element()
         .pipe_bar(fraction.map(|f| (f, format!("{title} 진행"), u64::MAX - id)));
+    div().py(size::DOWNLOAD_PAD).child(row).into_any_element()
+}
+
+/// A world that is being put into a server.
+fn world_entry(shell: &Shell, put: &WorldPut, cx: &mut Context<Shell>) -> AnyElement {
+    let id = put.id;
+    let name = shell.model().read(cx).name_of(&put.server);
+    let title: SharedString = format!("{name} 월드 넣기").into();
+    let total = put.total.filter(|total| *total > 0);
+    let doing = match total {
+        Some(total) => format!("넣는 중, {}", amounts(put.done, total)),
+        None => "넣는 중".to_string(),
+    };
+    let fraction = total.map(|total| put.done as f32 / total as f32);
+    let text_block = div()
+        .flex_1()
+        .min_w_0()
+        .child(div().text(text::LABEL).truncate().child(title.clone()))
+        .child(
+            div()
+                .text(text::CAPTION)
+                .opacity(tokens::POPUP_CAPTION_OPACITY)
+                .child(line(SharedString::from(format!("world-{id}")), doing)),
+        );
+    let model = shell.model().clone();
+    let row = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(size::DOWNLOAD_GAP)
+        .child(text_block)
+        .child(
+            icon_button(
+                SharedString::from(format!("cancel-world-{id}")),
+                IconName::X,
+                &format!("{title} 취소"),
+            )
+            .tiny()
+            .on_raised()
+            .on_click(move |_, _, cx| {
+                model.update(cx, |model, cx| model.cancel_world_put(id, cx));
+            }),
+        )
+        .into_any_element()
+        .pipe_bar(fraction.map(|f| (f, format!("{title} 진행"), u64::MAX / 2 - id)));
     div().py(size::DOWNLOAD_PAD).child(row).into_any_element()
 }
 
@@ -256,6 +316,7 @@ fn entry(shell: &Shell, job: &JobView, window: &mut Window, cx: &mut Context<She
         .justify_between()
         .gap(size::DOWNLOAD_GAP);
     let model = shell.model().clone();
+    let waits = model.read(cx).asks_rights(&Wanted::Retry(id));
     let element = match &job.state {
         JobState::Active => {
             let fraction = job
@@ -318,12 +379,13 @@ fn entry(shell: &Shell, job: &JobView, window: &mut Window, cx: &mut Context<She
             .child(
                 ui_button(
                     SharedString::from(format!("retry-{id}")),
-                    "다시 시도",
+                    retry_label(job),
                     BtnStyle::Secondary,
                 )
                 .small()
                 .on_raised()
-                .name(format!("{title} 다시 시도"))
+                .name(format!("{title} {}", retry_label(job)))
+                .turns(waits, WAITS)
                 .on_click(move |_, _, cx| {
                     model.update(cx, |model, cx| model.retry_job(id, cx));
                 }),
@@ -360,10 +422,12 @@ pub(crate) fn list(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) 
     let jobs: Arc<[JobView]> = model.downloads().cloned().collect();
     let finished = jobs.iter().any(|j| !matches!(j.state, JobState::Active));
     let backups: Vec<BackupJob> = model.backup_jobs().to_vec();
+    let puts = model.world_puts().to_vec();
     let backups = backups
         .iter()
         .filter(|job| matches!(job.state, JobState::Active));
     let mut entries: Vec<_> = backups.map(|job| backup_entry(shell, job, cx)).collect();
+    entries.extend(puts.iter().map(|put| world_entry(shell, put, cx)));
     entries.extend(jobs.iter().map(|job| entry(shell, job, window, cx)));
     // A list that scrolls cuts at its edges, and the mark of the focus reaches
     // past a row: the list gets that much room and gives it back.

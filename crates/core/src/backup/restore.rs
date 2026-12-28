@@ -80,6 +80,9 @@ pub enum TakenBack {
     Restore,
     /// The server was getting another core.
     CoreChange,
+    /// The modpack of the server was being updated, or that was being taken
+    /// back.
+    PackChange,
 }
 
 /// Whether a backup of the game version `backup_game` is from a later one than
@@ -141,13 +144,20 @@ pub(crate) fn restore(
     drop(contents);
     // Before the server is stopped: a backup is put back whatever is noted
     // of the core, but not past a note that would offer an older way back.
-    crate::core_change::settle_or_drop(this, id);
+    crate::core_change::settle_or_drop(this, id)?;
     let _kept = stopped(this, job, id, may_stop)?;
     job.stage(Stage::Waiting);
     // From before it is looked at what goes until all is over nobody writes
     // into the folder for the user: what is written then would be in neither
     // backup, or would keep this from being taken back.
     let _alone = this.ctx.store.reserve_exchange(id, || job.check())?;
+    // Nor is anything done with its contents: what was asked of them before
+    // was asked of other files. Whoever takes an update of the modpack back
+    // has seen to that.
+    let _unchanged = match asked.of_core.as_ref().is_some_and(|of_core| of_core.pack) {
+        true => None,
+        false => Some(this.ctx.contents.alone_for_exchange(id)?),
+    };
     let unfinished = || Error::RestoreUnfinished(id.to_string());
     // Not over one that was broken off: what that put aside would be lost.
     let (_, kept) = recover_one(this, id).map_err(|error| {
@@ -161,8 +171,13 @@ pub(crate) fn restore(
     }
     // Once more for what was taken back just now: the next exchange takes
     // away what tells how that ended.
-    crate::core_change::settle_or_drop(this, id);
-    this.ctx.store.with_server(id, |server| {
+    crate::core_change::settle_or_drop(this, id)?;
+    // All of the folder is another's once this is done, and so is what is
+    // noted of its contents, which the backup carries. A change that is
+    // taken back sees to that itself.
+    let whole = (tab, what) == (Tab::Manual, What::Whole) && asked.of_core.is_none();
+    this.ctx.contents.adopt_carried(id)?;
+    let done = this.ctx.store.with_server(id, |server| {
         refuse_running(this, server)?;
         let root = resolved(&server.dir)?;
         let swap = swap_in(this, id, &root);
@@ -192,7 +207,15 @@ pub(crate) fn restore(
             step => told(this, step),
         };
         begun.run(units, files, &may_go, &on_step)
-    })
+    });
+    if whole
+        && done.is_ok()
+        && let Err(error) = this.ctx.contents.adopt_carried(id)
+    {
+        // Tried again before anything else is done with the contents.
+        tracing::warn!(server = %id, kind = error.kind(), "what is noted of the contents stays");
+    }
+    done
 }
 
 /// What is exchanged in the folder `root` of the server `id`.
@@ -240,6 +263,7 @@ pub(super) fn recover(this: &Backups) -> Vec<(String, TakenBack, Result<Vec<Stri
             // backup is: the folder is between two states in the same way.
             Purpose::Restore | Purpose::Content => TakenBack::Restore,
             Purpose::Core => TakenBack::CoreChange,
+            Purpose::Pack => TakenBack::PackChange,
         };
         match recover_one(this, &id) {
             // Also if only what was unpacked was left, as it was told before.
@@ -256,9 +280,13 @@ pub(super) fn recover(this: &Backups) -> Vec<(String, TakenBack, Result<Vec<Stri
                 tracing::info!(server = %id, kept_beside, "took back a change of the core that was not finished");
                 told.push((id, TakenBack::CoreChange, Ok(kept)));
             }
+            Ok((Recovered::TakenBack(Purpose::Pack), kept)) => {
+                tracing::info!(server = %id, "took back a change of the modpack that was not finished");
+                told.push((id, TakenBack::PackChange, Ok(kept)));
+            }
             // Nothing of the server had been touched for it, and the user was
             // told then that it failed, if the app lived to tell.
-            Ok((Recovered::Tidied(Purpose::Core), _)) => {
+            Ok((Recovered::Tidied(Purpose::Core | Purpose::Pack), _)) => {
                 tracing::info!(server = %id, "removed what was put together for another core");
             }
             // What was to change waits as it did, and is changed before the
@@ -376,12 +404,15 @@ pub(crate) struct OfCore<'a> {
     /// Told which exchange it is right before that begins, when nothing of
     /// the server is moved yet. If it fails nothing is.
     pub(crate) begun: &'a dyn Fn(&str) -> Result<()>,
+    /// The change that is taken back is an update of the modpack.
+    pub(crate) pack: bool,
 }
 
 impl Asked<'_> {
     /// What the exchange is for, which whoever finds it broken off is told.
     fn purpose(&self) -> Purpose {
-        match self.of_core {
+        match &self.of_core {
+            Some(of_core) if of_core.pack => Purpose::Pack,
             Some(_) => Purpose::Core,
             None => Purpose::Restore,
         }
@@ -565,6 +596,14 @@ fn prepared(
     };
     if let Some(config) = &coming.config {
         check_config(config, &server.dir, new)?;
+    }
+    // What is noted of the contents comes with all of a server: what the
+    // backup carries of it, or that it carries none. Whoever takes a change
+    // back notes it themselves.
+    match (asked.what, &asked.of_core) {
+        (What::Whole, None) => crate::content::Contents::check_carried(new, id)?,
+        (What::Whole, Some(_)) => crate::content::Contents::drop_carried(new)?,
+        (What::World, _) => {}
     }
 
     let whole = || {

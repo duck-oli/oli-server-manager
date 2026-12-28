@@ -23,6 +23,7 @@ pub use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use crate::{
     fields::Surface,
     icons::{IconName, icon},
+    ring::turning,
     tokens::{
         self, StyledText as _, TextStyle, color, motion, radius,
         size::{self, FOCUS_GAP, FOCUS_LINE},
@@ -63,6 +64,22 @@ pub fn focus_mark(focus: &FocusHandle, radius: Pixels, window: &Window) -> Optio
             .rounded(radius + outside)
             .border(FOCUS_LINE)
             .border_color(color::BAR)
+    })
+}
+
+/// [`focus_mark`] painted within the control instead of around it, for one
+/// that lies against another, or against the edge of what cuts it off.
+/// `radius` is that of the control.
+pub fn focus_mark_within(focus: &FocusHandle, radius: Pixels, window: &Window) -> Option<Div> {
+    let inside = FOCUS_LINE + FOCUS_GAP;
+    focus_mark(focus, radius - inside, window).map(|mark| {
+        div()
+            .absolute()
+            .top(inside)
+            .right(inside)
+            .bottom(inside)
+            .left(inside)
+            .child(mark)
     })
 }
 
@@ -132,6 +149,8 @@ pub struct Btn {
     expanded: Option<bool>,
     reason: Option<SharedString>,
     tab_stop: bool,
+    /// What goes on while the press of it is not done with.
+    turns: Option<SharedString>,
     focus: Option<FocusHandle>,
     on_click: Option<ClickHandler>,
 }
@@ -151,6 +170,7 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, style: B
         expanded: None,
         reason: None,
         tab_stop: true,
+        turns: None,
         focus: None,
         on_click: None,
     }
@@ -211,6 +231,13 @@ impl Btn {
         self
     }
 
+    /// While `turns`, a ring turns on it and it takes no press: what its last
+    /// press began is waited for. `name` says for what.
+    pub fn turns(mut self, turns: bool, name: impl Into<SharedString>) -> Self {
+        self.turns = turns.then(|| name.into());
+        self
+    }
+
     /// Lets the caller move the focus to the button.
     pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
         self.focus = Some(focus.clone());
@@ -267,13 +294,15 @@ impl RenderOnce for Btn {
             (size::CONTROL, size::CONTROL_PAD, radius::CONTROL)
         };
 
+        let disabled = self.disabled || self.turns.is_some();
+
         Button::new(self.id)
             .track_focus(&focus)
             .tab_stop(self.tab_stop)
             .accessibility_label(self.name.unwrap_or_else(|| self.label.clone()))
-            .disabled(self.disabled)
+            .disabled(disabled)
             .when_some(self.expanded, |this, expanded| {
-                match self.on_click.clone().filter(|_| !self.disabled) {
+                match self.on_click.clone().filter(|_| !disabled) {
                     Some(handler) => expandable(this, expanded, move |window, cx| {
                         handler(&ClickEvent::default(), window, cx);
                     }),
@@ -292,7 +321,7 @@ impl RenderOnce for Btn {
             .whitespace_nowrap()
             .hover(move |style| style.bg(hover))
             .map(|this| {
-                if self.disabled {
+                if disabled {
                     this.opacity(tokens::DISABLED_OPACITY)
                 } else {
                     this.cursor_pointer()
@@ -303,6 +332,7 @@ impl RenderOnce for Btn {
                 this.aria_description(reason)
                     .tooltip(move |window, cx| tip(shown.clone(), window, cx))
             })
+            .children(self.turns.map(|name| turning("turning", name)))
             .children(self.icon.map(|name| icon(name, size::ICON, front)))
             .child(self.label.clone().test_text(self.label))
             .children(focus_mark(&focus, corner, window))

@@ -19,8 +19,8 @@ use mcsm_ui::{
 
 use super::{AddServerPage, SPIGOT_TAKES_LONG, caption, value};
 use crate::{
-    app::Page,
-    downloads::{can_cancel, doing},
+    app::{Page, WAITS, Wanted},
+    downloads::{can_cancel, doing, retry_label},
     messages::{explain, explain_warning},
     pages::object,
     shell::line,
@@ -73,11 +73,13 @@ pub fn plain_line(line: &str) -> String {
 /// Above the form: the latest server that could not be made, to get back to.
 pub(super) fn failed_note(page: &AddServerPage, cx: &mut Context<AddServerPage>) -> Option<Div> {
     let form = page.form.read(cx);
+    let packs = page.model.read(cx).pack_form().read(cx);
+    let can_restore = |id| form.can_restore(id) || packs.can_restore(id);
     let job = page
         .model
         .read(cx)
         .downloads()
-        .filter(|job| matches!(job.state, JobState::Failed(_)) && form.can_restore(job.id))
+        .filter(|job| matches!(job.state, JobState::Failed(_)) && can_restore(job.id))
         .last()?;
     let did = if form.adds_folder(job.id) {
         "추가하지"
@@ -211,10 +213,13 @@ pub(super) fn view(
                     .child(value("job-fix", notice.fix).text_color(color::DIM));
             }
             let model = page.model.clone();
+            let waits = model.read(cx).asks_rights(&Wanted::Retry(id));
             actions = actions.child(
-                button("job-retry", "다시 시도", BtnStyle::Secondary).on_click(move |_, _, cx| {
-                    model.update(cx, |model, cx| model.retry_job(id, cx));
-                }),
+                button("job-retry", retry_label(job), BtnStyle::Secondary)
+                    .turns(waits, WAITS)
+                    .on_click(move |_, _, cx| {
+                        model.update(cx, |model, cx| model.retry_job(id, cx));
+                    }),
             );
             if can_restore {
                 let (form, model) = (page.form.clone(), page.model.clone());
@@ -227,6 +232,8 @@ pub(super) fn view(
                 actions = actions.child(button("job-change", label, BtnStyle::Primary).on_click(
                     move |_, _, cx| {
                         form.update(cx, |form, cx| form.restore(id, cx));
+                        let packs = model.read(cx).pack_form().clone();
+                        packs.update(cx, |packs, cx| packs.set_front(false, cx));
                         let chose_build = form.read(cx).new.build.is_some();
                         shown.update(cx, |page, cx| {
                             page.builds_open |= chose_build;
@@ -235,6 +242,18 @@ pub(super) fn view(
                         model.update(cx, |model, cx| model.open(Page::AddServer, cx));
                     },
                 ));
+            }
+            let model = page.model.clone();
+            if model.read(cx).pack_form().read(cx).can_restore(id) {
+                actions = actions.child(
+                    button("job-change", "고쳐서 다시 만들기", BtnStyle::Primary).on_click(
+                        move |_, _, cx| {
+                            let packs = model.read(cx).pack_form().clone();
+                            packs.update(cx, |packs, cx| packs.restore(id, cx));
+                            model.update(cx, |model, cx| model.open(Page::AddServer, cx));
+                        },
+                    ),
+                );
             }
         }
     }

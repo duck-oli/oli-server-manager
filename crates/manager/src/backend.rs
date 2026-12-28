@@ -8,7 +8,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    io::Read as _,
+    io::{ErrorKind, Read as _},
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     pin::Pin,
@@ -39,11 +39,13 @@ use mcsm_core::{
     catalog::{Cached, Catalog},
     config::{self, Change, ConfigFile, Document},
     content::{
-        self, ChangeId, Contents, Done, Edit, Item, ItemId, Left, choose::Choice,
-        modrinth::Modrinth,
+        self, ChangeId, Contents, Done, Edit, Item, ItemId, Left, Looked, OnBytes, Own,
+        choose::Choice,
+        modrinth::{self, Modrinth},
+        worlds::{self, FoundWorld, PutWorld, World},
     },
     copy::{CopyRequest, CopySizes, copy_sizes},
-    core_change::{CanChange, CoreWish, Undo as CoreUndo, refused_kinds},
+    core_change::{CanChange, Concern, CoreWish, Undo as CoreUndo, refused_kinds},
     cores::Cores,
     files::{CopiedIn, FileEntry, Imported, OnConflict, RelPath, ServerFiles, TextFile, Undo},
     http::Http,
@@ -54,6 +56,10 @@ use mcsm_core::{
     layout::{Layout, LayoutChange, LayoutStore},
     metrics::Overview,
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
+    packs::{
+        CanUpdate, PackAbout, PackChanged, PackRequest, PackUndo, Read as PackRead, Source,
+        forget_kept_settings, kept_settings, pack_about, read_kept,
+    },
     paths::Paths,
     people::{self, Account, Found, Names, People, lists, live},
     places::{self, Kind, Spots, can_write},
@@ -63,10 +69,12 @@ use mcsm_core::{
         self, Answer, Found as FoundOutside, Held, Kept, Lookout, News, NotAllowed, Outside,
         OwnPort, Port, PortKey, ServerSays, Started, Wall, firewall,
     },
+    rights::{self, Need, Use},
     run::{ConsoleLine, Orphan, RunSnapshot, RunState, StartError, Supervisor},
     schedule::{Hands, Running, Schedules, Told, WindowsClock},
     store::{AppSettings, Listed, Store, write_atomic},
     update::{Feed, Places, Release, Version},
+    web_files::{self, Watching, WebFile},
 };
 use tokio::{
     runtime::Handle,
@@ -74,6 +82,9 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
+
+/// How often the downloads folder is looked at while it is watched.
+const DOWNLOADS_LOOK: Duration = Duration::from_secs(1);
 
 /// Already runs on tokio, so it is safe to await from GPUI.
 pub type Fut<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
@@ -195,6 +206,9 @@ pub struct ParentFolder {
     pub one_drive: bool,
     /// It belongs to the app, which empties it without asking.
     pub own: bool,
+    /// What the core asks about before a server is made there, if it cannot
+    /// be written to: `Need::Nothing` for another reason than rights.
+    pub rights: Need,
 }
 
 /// Where the app keeps Java or the cache.
@@ -391,6 +405,18 @@ pub trait Backend: 'static {
     ) -> Fut<Result<()>>;
     /// What the starts of servers found of their addresses, from now on.
     fn address_news(&self) -> broadcast::Receiver<AddressNews>;
+    /// Whether `folder` can be used for `what`, as the core asks before a work
+    /// begins: `Error::NeedsRights` or `Error::NoRights` if not.
+    fn check_folder_rights(&self, folder: PathBuf, what: Use) -> Fut<Result<()>>;
+    /// Has an administrator give the user `folder`. Windows asks for it in
+    /// front of the window `owner`, and this takes until it is answered.
+    fn allow_folder(&self, folder: PathBuf, what: Use, owner: Option<isize>) -> Fut<Result<()>>;
+    /// [`Self::check_folder_rights`] for the folder that the next backup of a
+    /// server is made in, if there is none yet. Makes nothing.
+    fn check_backup_folder(&self, id: &str) -> Fut<Result<()>>;
+    /// Why the automatic backup was to be made that failed as the job `job`.
+    /// It is given once. Never waits.
+    fn take_backup_cause(&self, job: u64) -> Option<Cause>;
     /// The ports of a server that is off which something else has: asked before
     /// it is started by hand. Nothing where it cannot be told.
     fn ports_held(&self, id: &str) -> Fut<Vec<Held>>;
@@ -603,6 +629,16 @@ pub trait Backend: 'static {
     fn content_changed(&self) -> watch::Receiver<u64>;
     /// How many changes wait for the next start of a server.
     fn content_waiting(&self, id: &str) -> Fut<usize>;
+    /// One page of what Modrinth finds.
+    fn search_content(&self, query: modrinth::Query) -> Fut<Result<modrinth::Page>>;
+    /// The projects of which a server has something of this kind, or is to have
+    /// once what waits is done.
+    fn content_projects(&self, id: &str, kind: content::Kind) -> Fut<Result<HashSet<String>>>;
+    /// The versions that one from Modrinth can be changed to, the newest first.
+    fn content_versions(&self, id: &str, item: ItemId) -> Fut<Result<Vec<modrinth::Version>>>;
+    /// The picture at this address of Modrinth's, to be drawn. Fetching it is
+    /// given up once the answer is dropped.
+    fn content_icon(&self, url: String) -> Fut<Result<Vec<u8>>>;
     /// What putting in a version of a project takes. Without a `version`, the
     /// one that fits best.
     fn choose_content(
@@ -611,6 +647,14 @@ pub trait Backend: 'static {
         kind: content::Kind,
         project: String,
         version: Option<String>,
+    ) -> Fut<Result<Choice>>;
+    /// What changing this very file to another version takes.
+    fn choose_content_over(
+        &self,
+        id: &str,
+        kind: content::Kind,
+        item: ItemId,
+        version: String,
     ) -> Fut<Result<Choice>>;
     /// What updating these takes. Those without an update are passed over.
     fn choose_updates(&self, id: &str, items: Vec<ItemId>) -> Fut<Result<Choice>>;
@@ -624,6 +668,87 @@ pub trait Backend: 'static {
     fn drop_content_waiting(&self, id: &str) -> Fut<Result<()>>;
     /// Where the settings of a plugin or mod are, if it has made any.
     fn content_settings(&self, id: &str, item: ItemId) -> Fut<Result<Option<Settings>>>;
+
+    // Modpacks
+    /// The versions of a modpack of Modrinth's that a server can be made of,
+    /// newest first.
+    fn modpack_versions(&self, project: &str) -> Fut<Result<Vec<modrinth::Version>>>;
+    /// What a modpack is, before a server is made of it: Modrinth's is
+    /// downloaded into the cache first. Dropping the future gives it up.
+    fn look_at_pack(&self, source: Source) -> Fut<Result<PackRead>>;
+    /// Makes a server of a modpack, shown and stopped as an install is, and
+    /// gives the job's id.
+    fn make_pack(&self, request: PackRequest) -> u64;
+    /// The modpack that a server was made of, if it was made of one.
+    fn pack_about(&self, id: &str) -> Fut<Option<PackAbout>>;
+    /// A newer version of the modpack of a server, if Modrinth has one.
+    fn newer_pack(&self, id: &str) -> Fut<Result<Option<modrinth::Version>>>;
+    /// What is to be said before the modpack of a server is exchanged for
+    /// `to`, or why it cannot be.
+    fn can_update_pack(&self, id: &str, to: Source) -> Fut<CanUpdate>;
+    /// Exchanges the modpack of a server, with what the user `agreed` to of
+    /// what `can_update_pack` said. Without `may_stop`, a server that is on
+    /// is not stopped for it.
+    fn update_pack(
+        &self,
+        id: &str,
+        to: Source,
+        agreed: Vec<Concern>,
+        may_stop: bool,
+    ) -> Fut<Result<PackChanged>>;
+    /// The modpack the server had before its last update, if that can be
+    /// taken back.
+    fn pack_undo(&self, id: &str) -> Fut<Option<PackUndo>>;
+    fn undo_pack(&self, id: &str, undo: PackUndo, may_stop: bool) -> Fut<Result<()>>;
+    /// The files of the user's own that updates of the modpack took the place
+    /// of, by their places.
+    fn kept_files(&self, id: &str) -> Fut<Vec<String>>;
+    /// Sends them to the Recycle Bin.
+    fn forget_kept_files(&self, id: &str) -> Fut<Result<()>>;
+    fn read_kept(&self, id: &str, name: &str) -> Fut<Result<TextFile>>;
+
+    // What is downloaded in the browser
+    /// What has come into the user's downloads folder from now on and is whole,
+    /// the last one first: watched until the receiver is dropped. It is closed
+    /// if the folder cannot be watched.
+    fn watch_downloads(&self) -> watch::Receiver<Vec<WebFile>>;
+    /// Which of these files are not there any more.
+    fn gone_files(&self, files: Vec<PathBuf>) -> Fut<Vec<PathBuf>>;
+
+    // What the user puts in by hand, and the worlds
+    /// Whether what was let go of is a folder.
+    fn is_folder(&self, path: PathBuf) -> Fut<bool>;
+    /// What a file, folder or address is, before anything of the server is
+    /// changed. See [`Contents::look_at`].
+    fn look_at(
+        &self,
+        id: &str,
+        own: Own,
+        on: OnBytes,
+        cancel: CancellationToken,
+    ) -> Fut<Result<Looked>>;
+    /// Whether the user is still to be told that a file of their own is a
+    /// program that the server runs.
+    fn must_warn(&self, id: &str) -> Fut<bool>;
+    /// Notes that the user was told.
+    fn warned(&self, id: &str) -> Fut<()>;
+    /// The worlds of a server, the one in use first.
+    fn worlds(&self, id: &str) -> Fut<Result<Vec<World>>>;
+    fn world_size(&self, id: &str, world: World, cancel: CancellationToken) -> Fut<Result<u64>>;
+    /// The worlds in a folder or a zip.
+    fn worlds_in(&self, source: PathBuf) -> Fut<Result<Vec<FoundWorld>>>;
+    fn put_world(
+        &self,
+        id: &str,
+        source: PathBuf,
+        at: String,
+        on: OnBytes,
+        cancel: CancellationToken,
+    ) -> Fut<Result<PutWorld>>;
+    /// `may_stop`: the server is stopped for it if it runs.
+    fn use_world(&self, id: &str, name: &str, may_stop: bool) -> Fut<Result<()>>;
+    /// To the Recycle Bin.
+    fn trash_world(&self, id: &str, name: &str) -> Fut<Result<()>>;
     /// Changes whenever `backups` or `maybe_not_saving` may give something else.
     fn backups_changed(&self) -> watch::Receiver<u64>;
     /// How much is done with the backups, or was asked for and has not begun:
@@ -714,15 +839,6 @@ pub trait Backend: 'static {
     // Layout
     fn layout(&self) -> Fut<Layout>;
     fn change_layout(&self, change: LayoutChange) -> Fut<Result<Layout>>;
-}
-
-/// Ends a task whose answer nobody waits for any more.
-struct AbortOnDrop(tokio::task::AbortHandle);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
 }
 
 /// Whether only this PC can reach the server, which listens at `ip`. A name
@@ -938,6 +1054,15 @@ fn result<T: Send + 'static, E: From<Error> + Send + 'static>(
     Box::pin(async move { task.await.unwrap_or_else(|_| Err(broke_off().into())) })
 }
 
+/// Ends a task whose answer nobody waits for any more.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 fn task<T: Send + 'static, E: From<Error> + Send + 'static>(
     runtime: &Handle,
     work: impl Future<Output = std::result::Result<T, E>> + Send + 'static,
@@ -966,6 +1091,7 @@ fn look_at_parent(dir: &Path, one_drives: &[PathBuf]) -> ParentFolder {
         writable: dir.is_absolute() && there.is_some_and(can_write),
         one_drive,
         own: false,
+        rights: Need::Nothing,
     }
 }
 
@@ -984,6 +1110,53 @@ fn lies_in_one_drive(dir: &Path, roots: &[PathBuf]) -> bool {
         || parts
             .iter()
             .any(|part| part == "onedrive" || part.starts_with("onedrive - "))
+}
+
+/// Those of these that are not there. One that cannot be asked about is taken
+/// to be there.
+fn gone_of(files: Vec<PathBuf>) -> Vec<PathBuf> {
+    files
+        .into_iter()
+        .filter(|file| {
+            matches!(std::fs::symlink_metadata(file), Err(error) if error.kind() == ErrorKind::NotFound)
+        })
+        .collect()
+}
+
+/// Looks at the folder once a second and tells what has come into it, until
+/// nobody listens. Off the threads of the runtime: a drive can be slow or
+/// asleep. Ends at once if the folder cannot be read.
+async fn watch_folder(
+    folder: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+    tell: watch::Sender<Vec<WebFile>>,
+) {
+    let begun = tokio::task::spawn_blocking(|| Watching::begin(&folder()?).ok());
+    let Ok(Some(mut watching)) = begun.await else {
+        // Not the folder: its path has the user's name.
+        tracing::info!("the downloads folder cannot be watched");
+        return;
+    };
+    loop {
+        tokio::select! {
+            () = tell.closed() => return,
+            () = tokio::time::sleep(DOWNLOADS_LOOK) => {}
+        }
+        let looked = tokio::task::spawn_blocking(move || {
+            let found = watching.new_ones();
+            (watching, found)
+        });
+        let Ok((back, found)) = looked.await else {
+            return;
+        };
+        watching = back;
+        tell.send_if_modified(|told| {
+            let other = *told != found;
+            if other {
+                *told = found;
+            }
+            other
+        });
+    }
 }
 
 /// The folder of a listed server, also one that cannot be read.
@@ -1394,10 +1567,11 @@ impl Backend for CoreBackend {
             Ok(found)
         });
         // Nobody waits for the answer of one that is let go.
-        let ends = AbortOnDrop(task.abort_handle());
+        let task = AbortOnDrop(task);
         Box::pin(async move {
-            let _ends = ends;
-            task.await.unwrap_or_else(|_| Err(broke_off()))
+            let mut task = task;
+            let done = (&mut task.0).await;
+            done.unwrap_or_else(|_| Err(broke_off()))
         })
     }
 
@@ -1442,6 +1616,28 @@ impl Backend for CoreBackend {
             let ports = ports_of(&server, &kept, &supervisor);
             firewall::allow(&java, &ports, over_block, owner)
         })
+    }
+
+    fn check_folder_rights(&self, folder: PathBuf, what: Use) -> Fut<Result<()>> {
+        let paths = self.ctx.paths.clone();
+        result(&self.runtime, move || rights::check(&paths, &folder, what))
+    }
+
+    fn allow_folder(&self, folder: PathBuf, what: Use, owner: Option<isize>) -> Fut<Result<()>> {
+        let paths = self.ctx.paths.clone();
+        // It waits for the user, on a thread of its own.
+        result(&self.runtime, move || {
+            rights::allow(&paths, &folder, what, owner)
+        })
+    }
+
+    fn check_backup_folder(&self, id: &str) -> Fut<Result<()>> {
+        let id = id.to_string();
+        self.with_backups(move |backups| async move { backups.ask_ahead(&id).await })
+    }
+
+    fn take_backup_cause(&self, job: u64) -> Option<Cause> {
+        self.joined.backups.take_cause(job)
     }
 
     fn address_news(&self) -> broadcast::Receiver<AddressNews> {
@@ -1988,16 +2184,31 @@ impl Backend for CoreBackend {
             writable: false,
             one_drive: false,
             own: false,
+            rights: Need::Nothing,
         };
         let one_drives = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]
             .into_iter()
             .filter_map(std::env::var_os)
             .map(PathBuf::from)
             .collect::<Vec<_>>();
-        let store = self.ctx.store.clone();
-        blocking(&self.runtime, unknown, move || ParentFolder {
-            own: matches!(store.check_parent(&dir), Err(Error::OwnFolder(_))),
-            ..look_at_parent(&dir, &one_drives)
+        let (store, paths) = (self.ctx.store.clone(), self.ctx.paths.clone());
+        blocking(&self.runtime, unknown, move || {
+            let own = matches!(store.check_parent(&dir), Err(Error::OwnFolder(_)));
+            let looked = look_at_parent(&dir, &one_drives);
+            // Only what cannot be written to is asked about.
+            let rights = match own || looked.writable {
+                true => Need::Nothing,
+                false => match rights::check(&paths, &dir, Use::Servers) {
+                    Err(Error::NeedsRights { .. }) => Need::Rights,
+                    Err(Error::NoRights(why)) => Need::Never(why),
+                    _ => Need::Nothing,
+                },
+            };
+            ParentFolder {
+                own,
+                rights,
+                ..looked
+            }
         })
     }
 
@@ -2275,6 +2486,136 @@ impl Backend for CoreBackend {
         blocking(&self.runtime, || 0, move || contents.waiting(&id))
     }
 
+    fn search_content(&self, query: modrinth::Query) -> Fut<Result<modrinth::Page>> {
+        let contents = self.ctx.contents.clone();
+        task(&self.runtime, async move { contents.search(&query).await })
+    }
+
+    fn content_projects(&self, id: &str, kind: content::Kind) -> Fut<Result<HashSet<String>>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        task(
+            &self.runtime,
+            async move { contents.projects(&id, kind).await },
+        )
+    }
+
+    fn content_versions(&self, id: &str, item: ItemId) -> Fut<Result<Vec<modrinth::Version>>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        task(
+            &self.runtime,
+            async move { contents.versions(&id, &item).await },
+        )
+    }
+
+    fn modpack_versions(&self, project: &str) -> Fut<Result<Vec<modrinth::Version>>> {
+        let (contents, project) = (self.ctx.contents.clone(), project.to_string());
+        task(&self.runtime, async move {
+            contents.modpack_versions(&project).await
+        })
+    }
+
+    fn look_at_pack(&self, source: Source) -> Fut<Result<PackRead>> {
+        let contents = self.ctx.contents.clone();
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let looking = self
+            .runtime
+            .spawn(async move { contents.look_at_pack(&source, &stop).await });
+        // What it downloads goes on in another task, which the token ends.
+        let looking = (AbortOnDrop(looking), cancel.drop_guard());
+        Box::pin(async move {
+            let (mut looking, _stop) = looking;
+            let done = (&mut looking.0).await;
+            done.unwrap_or_else(|_| Err(broke_off()))
+        })
+    }
+
+    fn make_pack(&self, request: PackRequest) -> u64 {
+        let _runtime = self.runtime.enter();
+        self.ctx.jobs.start_pack(self.ctx.clone(), request)
+    }
+
+    fn pack_about(&self, id: &str) -> Fut<Option<PackAbout>> {
+        let (ctx, id) = (self.ctx.clone(), id.to_string());
+        blocking(&self.runtime, || None, move || pack_about(&ctx, &id))
+    }
+
+    fn newer_pack(&self, id: &str) -> Fut<Result<Option<modrinth::Version>>> {
+        let (backups, id) = (self.joined.backups.clone(), id.to_string());
+        task(&self.runtime, async move { backups.newer_pack(&id).await })
+    }
+
+    fn can_update_pack(&self, id: &str, to: Source) -> Fut<CanUpdate> {
+        let (backups, id) = (self.joined.backups.clone(), id.to_string());
+        let asked = self
+            .runtime
+            .spawn(async move { backups.can_update_pack(&id, &to).await });
+        // Given up with whoever waits for it: the pack's file is not had for
+        // nobody.
+        struct Asked(tokio::task::AbortHandle);
+        impl Drop for Asked {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let waited = Asked(asked.abort_handle());
+        Box::pin(async move {
+            let _waited = waited;
+            asked.await.unwrap_or_else(|_| CanUpdate::No(broke_off()))
+        })
+    }
+
+    fn update_pack(
+        &self,
+        id: &str,
+        to: Source,
+        agreed: Vec<Concern>,
+        may_stop: bool,
+    ) -> Fut<Result<PackChanged>> {
+        let (backups, id) = (self.joined.backups.clone(), id.to_string());
+        task(&self.runtime, async move {
+            backups.update_pack(&id, to, &agreed, may_stop).await
+        })
+    }
+
+    fn pack_undo(&self, id: &str) -> Fut<Option<PackUndo>> {
+        let (backups, id) = (self.joined.backups.clone(), id.to_string());
+        blocking(&self.runtime, || None, move || backups.undo_of_pack(&id))
+    }
+
+    fn undo_pack(&self, id: &str, undo: PackUndo, may_stop: bool) -> Fut<Result<()>> {
+        let (backups, id) = (self.joined.backups.clone(), id.to_string());
+        task(&self.runtime, async move {
+            backups.undo_pack(&id, &undo, may_stop).await
+        })
+    }
+
+    fn kept_files(&self, id: &str) -> Fut<Vec<String>> {
+        let (ctx, id) = (self.ctx.clone(), id.to_string());
+        blocking(&self.runtime, Vec::new, move || kept_settings(&ctx, &id))
+    }
+
+    fn forget_kept_files(&self, id: &str) -> Fut<Result<()>> {
+        let (ctx, id) = (self.ctx.clone(), id.to_string());
+        result(&self.runtime, move || forget_kept_settings(&ctx, &id))
+    }
+
+    fn read_kept(&self, id: &str, name: &str) -> Fut<Result<TextFile>> {
+        let (ctx, id, name) = (self.ctx.clone(), id.to_string(), name.to_string());
+        result(&self.runtime, move || read_kept(&ctx, &id, &name))
+    }
+
+    fn content_icon(&self, url: String) -> Fut<Result<Vec<u8>>> {
+        let contents = self.ctx.contents.clone();
+        let fetching = self.runtime.spawn(async move { contents.icon(&url).await });
+        let fetching = AbortOnDrop(fetching);
+        Box::pin(async move {
+            let mut fetching = fetching;
+            let done = (&mut fetching.0).await;
+            done.unwrap_or_else(|_| Err(broke_off()))
+        })
+    }
+
     fn choose_content(
         &self,
         id: &str,
@@ -2286,6 +2627,19 @@ impl Backend for CoreBackend {
         task(&self.runtime, async move {
             let version = version.as_deref();
             contents.choose(&id, kind, &project, version).await
+        })
+    }
+
+    fn choose_content_over(
+        &self,
+        id: &str,
+        kind: content::Kind,
+        item: ItemId,
+        version: String,
+    ) -> Fut<Result<Choice>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        task(&self.runtime, async move {
+            contents.choose_over(&id, kind, &item, &version).await
         })
     }
 
@@ -2338,6 +2692,100 @@ impl Backend for CoreBackend {
         task(&self.runtime, async move {
             contents.settings_of(&id, &item).await
         })
+    }
+
+    fn is_folder(&self, path: PathBuf) -> Fut<bool> {
+        blocking(&self.runtime, || false, move || path.is_dir())
+    }
+
+    fn look_at(
+        &self,
+        id: &str,
+        own: Own,
+        on: OnBytes,
+        cancel: CancellationToken,
+    ) -> Fut<Result<Looked>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        task(&self.runtime, async move {
+            contents.look_at(&id, own, on, cancel).await
+        })
+    }
+
+    fn watch_downloads(&self) -> watch::Receiver<Vec<WebFile>> {
+        let (tell, told) = watch::channel(Vec::new());
+        self.runtime
+            .spawn(watch_folder(web_files::downloads_folder, tell));
+        told
+    }
+
+    fn gone_files(&self, files: Vec<PathBuf>) -> Fut<Vec<PathBuf>> {
+        blocking(&self.runtime, Vec::new, move || gone_of(files))
+    }
+
+    fn must_warn(&self, id: &str) -> Fut<bool> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        blocking(&self.runtime, || true, move || contents.must_warn(&id))
+    }
+
+    fn warned(&self, id: &str) -> Fut<()> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        blocking(&self.runtime, || (), move || contents.warned(&id))
+    }
+
+    fn worlds(&self, id: &str) -> Fut<Result<Vec<World>>> {
+        let (store, id) = (self.ctx.store.clone(), id.to_string());
+        result(&self.runtime, move || {
+            let server = store.with_server(&id, |server| Ok(server.clone()))?;
+            worlds::worlds(&server)
+        })
+    }
+
+    fn world_size(&self, id: &str, world: World, cancel: CancellationToken) -> Fut<Result<u64>> {
+        let (store, id) = (self.ctx.store.clone(), id.to_string());
+        result(&self.runtime, move || {
+            // Not under the store: a large world takes long to count.
+            let server = store.with_server(&id, |server| Ok(server.clone()))?;
+            worlds::world_size(&server, &world, &cancel)
+        })
+    }
+
+    fn worlds_in(&self, source: PathBuf) -> Fut<Result<Vec<FoundWorld>>> {
+        result(&self.runtime, move || worlds::worlds_in(&source))
+    }
+
+    fn put_world(
+        &self,
+        id: &str,
+        source: PathBuf,
+        at: String,
+        on: OnBytes,
+        cancel: CancellationToken,
+    ) -> Fut<Result<PutWorld>> {
+        // Not counted as work of the backups: the app waits for it by its own
+        // list, which says what it is.
+        let (id, joined) = (id.to_string(), self.joined.clone());
+        task(&self.runtime, async move {
+            joined.until_ready().await;
+            let backups = &joined.backups;
+            backups.put_world(&id, &source, &at, on, cancel).await
+        })
+    }
+
+    fn use_world(&self, id: &str, name: &str, may_stop: bool) -> Fut<Result<()>> {
+        let (id, name) = (id.to_string(), name.to_string());
+        let joined = self.joined.clone();
+        self.with_backups(move |backups| async move {
+            // A start that is owed for a crash is called off, as when a backup
+            // is put back: the world it would open is another by then.
+            let held = async {};
+            let changing = backups.use_world(&id, &name, may_stop);
+            joined.calling_off_start(&id, held, changing).await
+        })
+    }
+
+    fn trash_world(&self, id: &str, name: &str) -> Fut<Result<()>> {
+        let (id, name) = (id.to_string(), name.to_string());
+        self.with_backups(move |backups| async move { backups.trash_world(&id, &name).await })
     }
 
     fn backups_changed(&self) -> watch::Receiver<u64> {
@@ -3087,6 +3535,11 @@ impl Joined {
     async fn restart(&self, id: &str) -> Result<(), StartError> {
         self.until_ready().await;
         self.takes_starts()?;
+        // Where what is done on the way takes rights, the server runs on.
+        self.ctx
+            .contents
+            .ask_before_start(&self.backups, id)
+            .await?;
         let ignore_low_memory = self.ends_to_start_again(id);
         let _restarting = Restarting(self, id);
         self.supervisor.stop(id).await?;
@@ -3703,6 +4156,12 @@ impl Hands for Joined {
 
     fn restart_over(&self, id: &str) {
         self.stays_off(id);
+    }
+
+    async fn ask_before_stop(&self, id: &str, cause: Cause) -> Result<()> {
+        let _in_hand = InHand::of(self);
+        self.until_ready().await;
+        self.backups.check_before_stop(id, cause).await
     }
 
     async fn backup(&self, id: &str, cause: Cause) -> Result<Auto> {
@@ -4669,6 +5128,87 @@ mod tests {
                 assert_eq!(shown, Err(OpenError::Gone), "{name}, {made}");
             }
         }
+    }
+
+    /// A folder in which nothing can be made, until dropped. It lies deeper than
+    /// a drive, so it is never given and no prompt of Windows can come of it.
+    struct Unwritable(PathBuf);
+
+    impl Unwritable {
+        fn new(folder: &Path) -> Unwritable {
+            std::fs::create_dir_all(folder).unwrap();
+            icacls(folder, &["/deny", "*S-1-1-0:(OI)(CI)(WD,AD)"]);
+            Unwritable(folder.to_path_buf())
+        }
+    }
+
+    impl Drop for Unwritable {
+        fn drop(&mut self) {
+            icacls(&self.0, &["/remove:d", "*S-1-1-0", "/T"]);
+        }
+    }
+
+    fn icacls(folder: &Path, told: &[&str]) {
+        let done = std::process::Command::new("icacls")
+            .arg(folder)
+            .args(told)
+            .arg("/Q")
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+    }
+
+    #[test]
+    fn a_folder_without_rights_is_told_to_the_screens_before_a_work() {
+        let (temp, _runtime, backend) = core();
+        let locked = temp.path().join("locked");
+        let _lock = Unwritable::new(&locked);
+        let open = temp.path().join("open");
+        let never = |told: &Result<()>| matches!(told, Err(Error::NoRights(_)));
+
+        let check = |folder: &Path| {
+            gpui_kit::block_on(backend.check_folder_rights(folder.to_path_buf(), Use::Servers))
+        };
+        assert!(never(&check(&locked)), "{:?}", check(&locked));
+        check(&open).unwrap();
+        // What needs nothing is not asked of Windows.
+        gpui_kit::block_on(backend.allow_folder(open.clone(), Use::Servers, None)).unwrap();
+
+        let parent = |folder: &Path| gpui_kit::block_on(backend.check_parent(folder.to_path_buf()));
+        let is = parent(&locked.join("new"));
+        assert!(!is.writable);
+        assert!(matches!(is.rights, Need::Never(_)), "{:?}", is.rights);
+        assert_eq!(parent(&open).rights, Need::Nothing);
+    }
+
+    #[test]
+    fn an_automatic_backup_that_failed_is_made_anew_for_what_it_was_made() {
+        let (temp, _runtime, backend) = core();
+        add_with_world(&backend, &temp.path().join("a"), "a", false);
+        let locked = temp.path().join("locked");
+        let lock = Unwritable::new(&locked);
+        let mut settings = backend.ctx.store.settings();
+        settings.servers_dir = locked.clone();
+        backend.ctx.store.save_settings(&settings).unwrap();
+        let told = gpui_kit::block_on(backend.check_backup_folder("a"));
+        assert!(matches!(told, Err(Error::NoRights(_))), "{told:?}");
+        let cause = Cause::Every { minutes: 180 };
+        assert!(gpui_kit::block_on(backend.back_up_auto("a", cause.clone())).is_err());
+        let failed = backend.take_failed_backups();
+        let [job] = failed.as_slice() else {
+            panic!("{failed:?}");
+        };
+
+        drop(lock);
+        gpui_kit::block_on(backend.check_backup_folder("a")).unwrap();
+        let taken = backend.take_backup_cause(job.id).unwrap();
+        assert_eq!(backend.take_backup_cause(job.id), None);
+        let made = gpui_kit::block_on(backend.back_up_auto("a", taken)).unwrap();
+
+        assert!(
+            matches!(&made, Auto::Made(info) if info.cause == cause),
+            "{made:?}"
+        );
     }
 
     #[test]
@@ -6159,6 +6699,7 @@ mod tests {
             name: "a (2)".into(),
             pick: Default::default(),
             eula_accepted: false,
+            parent_dir: None,
         });
         let mut jobs = backend.jobs();
         let ended = |jobs: &Vec<JobView>| {
@@ -6173,6 +6714,50 @@ mod tests {
             "{state:?}"
         );
         assert_eq!(backend.ctx.store.servers().len(), 1);
+    }
+
+    #[test]
+    fn a_file_is_gone_only_where_there_is_none() {
+        let folder = tempfile::tempdir().unwrap();
+        let there = folder.path().join("there.jar");
+        std::fs::write(&there, "four").unwrap();
+        let away = folder.path().join("away.jar");
+        assert_eq!(gone_of(vec![there, away.clone()]), [away]);
+    }
+
+    #[test]
+    fn a_watched_folder_tells_what_comes_until_nobody_listens() {
+        let folder = tempfile::tempdir().unwrap();
+        let downloads = folder.path().to_path_buf();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let patience = Duration::from_secs(30);
+            let (tell, mut told) = watch::channel(Vec::new());
+            let watching = tokio::spawn(watch_folder(move || Some(downloads), tell));
+            // Time enough to have begun: what is there by then has not come.
+            tokio::time::sleep(DOWNLOADS_LOOK).await;
+            std::fs::write(folder.path().join("new.jar"), "four").unwrap();
+            let came = tokio::time::timeout(patience, told.changed()).await;
+            came.expect("nothing is told").unwrap();
+            assert_eq!(told.borrow()[0].name, "new.jar");
+
+            drop(told);
+            tokio::time::timeout(patience, watching)
+                .await
+                .expect("it goes on looking")
+                .unwrap();
+
+            // A folder that cannot be read is closed at once.
+            let gone = folder.path().join("no-such-folder");
+            let (tell, mut told) = watch::channel(Vec::new());
+            tokio::spawn(watch_folder(move || Some(gone), tell));
+            let closed = tokio::time::timeout(patience, told.changed()).await;
+            assert!(closed.expect("it is not told").is_err());
+        });
     }
 
     /// What a check of the server `port` found, outside at a made-up home.

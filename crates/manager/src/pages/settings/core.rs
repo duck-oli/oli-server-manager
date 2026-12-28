@@ -31,14 +31,14 @@ use mcsm_ui::{
 
 use super::{SettingsPage, copy::COPYING, remove::once, run::note};
 use crate::{
-    app::{AppModel, CoreDemo, CoreDone, CoreOp},
+    app::{AppModel, CoreDemo, CoreDone, CoreOp, WAITS, Wanted},
     backend::CoreSeen,
     downloads::{backup_doing, can_cancel},
     messages::{Notice, explain},
     pages::{
         add_server::{
             AddForm, BUILDS_LOADING, KINDS, LOADERS, NO_BUILDS, NO_VERSIONS, build_name,
-            builds_unread, description, loader_name,
+            builds_unread, description, forge_support, loader_name,
         },
         backup::text::format_backup_time,
         subject, toward,
@@ -52,11 +52,13 @@ const CHANGE_NAME: &str = "서버의 코어 바꾸기";
 const BACKUP_FIRST: &str = "바꾸기 전에 서버 전체를 백업합니다.";
 const BACKUP_NOW: &str = "지금 상태는 먼저 백업합니다.";
 const EXCEEDS_TITLE: &str = "그래도 바꿀까요?";
-const WOULD_EXCEED: &str = "용량 제한을 넘을 수 있습니다.";
+pub(crate) const WOULD_EXCEED: &str = "용량 제한을 넘을 수 있습니다.";
 const PLAYERS_TITLE: &str = "서버를 끄고 바꿀까요?";
 const AWAY: &str = "백업이 있는 드라이브를 확인해 주세요";
-const OLDER: &str = "지금보다 낮은 버전이라 월드가 열리지 않을 수 있습니다.";
-const JAVA: &str = "고른 Java가 새 버전에 맞지 않습니다.";
+pub(crate) const OLDER: &str = "지금보다 낮은 버전이라 월드가 열리지 않을 수 있습니다.";
+pub(crate) const JAVA: &str = "고른 Java가 새 버전에 맞지 않습니다.";
+/// Said of a server that was made of a modpack.
+const PACK_MAY_NOT_FIT: &str = "모드팩과 맞지 않을 수 있습니다.";
 
 /// What the line knows beside what the model does.
 #[derive(Default)]
@@ -107,7 +109,7 @@ fn told_core(config: &ServerConfig) -> String {
 /// Why nothing can be done with the core of a server now: it is read for a
 /// copy, which the core of the app refuses a change beside, or this app
 /// cannot stop a server that is on, or may be.
-fn unheld(model: &AppModel, id: &str) -> Option<&'static str> {
+pub(crate) fn unheld(model: &AppModel, id: &str) -> Option<&'static str> {
     if model.is_copied(id) {
         return Some(COPYING);
     }
@@ -542,9 +544,12 @@ impl SettingsPage {
             notes.push(note("core-undo-away", AWAY).text_color(color::WAIT));
         }
         notes.extend(held.map(|why| note("core-unheld", why).text_color(color::WAIT)));
+        let asked = Wanted::Core(self.server.clone().unwrap_or_default());
+        let waits = self.model.read(cx).asks_rights(&asked);
         let change = button("change-core", "바꾸기", BtnStyle::Secondary)
             .name(CHANGE_NAME)
             .disabled(held.is_some())
+            .turns(waits, WAITS)
             .when_some(held, |this, why| this.reason(why))
             .on_click(cx.listener(|page, _, window, cx| page.ask_core(false, window, cx)));
         let control = div()
@@ -598,6 +603,8 @@ struct CoreWindow {
     /// The server as it is, as far as it was heard.
     now: ServerConfig,
     facts: Facts,
+    /// The server was made of a modpack.
+    of_pack: bool,
     form: Entity<AddForm>,
     /// The kinds that cannot be chosen at all, with why, and the number of
     /// the newest asking for them.
@@ -638,11 +645,21 @@ impl CoreWindow {
             cx.observe(&model, |window, _, cx| window.heed(cx)),
         ];
         let facts = facts(model.read(cx), &server);
+        let about = backend.pack_about(&server);
+        cx.spawn(async move |window, cx| {
+            let of_pack = about.await.is_some();
+            let _ = window.update(cx, |window: &mut CoreWindow, cx| {
+                window.of_pack = of_pack;
+                cx.notify();
+            });
+        })
+        .detach();
         let mut window = CoreWindow {
             model,
             server,
             now,
             facts,
+            of_pack: false,
             form,
             refused: Vec::new(),
             refused_asked: 0,
@@ -849,7 +866,17 @@ impl CoreWindow {
             .on_select(move |ix, _, cx| {
                 form.update(cx, |form, cx| form.set_kind(KINDS[ix], cx));
             });
-        field("종류", kinds)
+        let support =
+            (chosen == ServerKind::Forge).then(|| forge_support("core-forge").justify_start());
+        field(
+            "종류",
+            div()
+                .flex()
+                .flex_col()
+                .gap(size::FORM_GAP)
+                .child(kinds)
+                .children(support),
+        )
     }
 
     fn loaders(&self, cx: &App) -> Option<Div> {
@@ -976,7 +1003,8 @@ impl CoreWindow {
         if let Some(why) = unheld(self.model.read(cx), &self.server) {
             return vec![warning("core-unheld", why)];
         }
-        match &self.answer {
+        let pack = self.of_pack.then(|| warning("core-pack", PACK_MAY_NOT_FIT));
+        let of_the_wish = match &self.answer {
             Answer::Asking => Vec::new(),
             Answer::No(why) => vec![warning("core-refused", format!("{} {}", why.what, why.fix))],
             Answer::Yes { concerns, .. } => concerns
@@ -987,7 +1015,8 @@ impl CoreWindow {
                     Concern::JavaDoesNotFit => warning("core-java", JAVA),
                 })
                 .collect(),
-        }
+        };
+        pack.into_iter().chain(of_the_wish).collect()
     }
 
     /// Which of what the server has does not work with the chosen kind.
@@ -1077,7 +1106,7 @@ fn field(name: &'static str, control: impl IntoElement) -> Div {
 }
 
 /// Something to look at before going on.
-fn warning(id: &'static str, said: impl Into<SharedString>) -> Div {
+pub(crate) fn warning(id: &'static str, said: impl Into<SharedString>) -> Div {
     div()
         .text(text::BODY)
         .text_color(color::WAIT)

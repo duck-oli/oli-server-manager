@@ -2,6 +2,8 @@
 //! server as a list, and what waits for the next start. A wish does to the
 //! list what the real backend does to the folders, as far as the page shows it.
 
+mod find;
+
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, MutexGuard, PoisonError},
@@ -17,6 +19,7 @@ use mcsm_core::{
     },
     files::RelPath,
     model::{ArclightLoader, ServerKind},
+    web_files::WebFile,
 };
 use tokio::sync::watch;
 
@@ -49,6 +52,7 @@ pub(super) struct DemoContent {
     failed_after: HashSet<String>,
     changed: watch::Sender<u64>,
     changes: u64,
+    find: find::DemoFind,
 }
 
 type Items = Vec<(Kind, Item)>;
@@ -81,7 +85,7 @@ impl DemoContent {
         ChangeId::stand_in(&format!("change-{}", self.changes))
     }
 
-    fn tell(&self) {
+    pub(super) fn tell(&self) {
         self.changed.send_modify(|count| *count += 1);
     }
 }
@@ -112,9 +116,10 @@ fn waits_for(wanted: &[(Kind, Item)], item: &Item) -> Option<Waiting> {
     };
     if then.version != item.version || then.file != item.file {
         let version = then.version.clone();
-        return Some(Waiting::Becomes(
-            version.unwrap_or_else(|| then.file.clone()),
-        ));
+        return Some(Waiting::Becomes {
+            number: version.unwrap_or_else(|| then.file.clone()),
+            on: then.on,
+        });
     }
     match (item.on, then.on) {
         (false, true) => Some(Waiting::On),
@@ -167,8 +172,26 @@ impl Folder {
 
 fn carry_out(items: &mut Vec<(Kind, Item)>, edit: Edit) {
     let Some(at) = about(&edit).cloned() else {
-        if let Edit::Put(put) = edit {
-            items.push((put.kind, put_in(put)));
+        match edit {
+            Edit::Put(put) => items.push((put.kind, put_in(put))),
+            Edit::PutFile {
+                name,
+                kind,
+                page,
+                curseforge,
+                ..
+            } => {
+                let item = own(dir_of(kind), &name, &name, None);
+                items.push((
+                    kind,
+                    Item {
+                        page,
+                        curseforge,
+                        ..item
+                    },
+                ));
+            }
+            _ => {}
         }
         return;
     };
@@ -190,17 +213,33 @@ fn carry_out(items: &mut Vec<(Kind, Item)>, edit: Edit) {
                 *version = put.version.id;
             }
         }
-        Edit::PutFile { .. } => {}
+        Edit::PutFile {
+            name,
+            page,
+            curseforge,
+            ..
+        } => {
+            item.page = page;
+            item.curseforge = curseforge;
+            item.version = None;
+            item.from = From::Own;
+            item.file = name;
+        }
+    }
+}
+
+/// The folder of the server that what is of this kind is put into.
+fn dir_of(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Mod => "mods",
+        Kind::Plugin => "plugins",
+        Kind::DataPack => "world/datapacks",
     }
 }
 
 /// What a put without anything there to take the place of adds to the list.
 fn put_in(put: Put) -> Item {
-    let dir = match put.kind {
-        Kind::Mod => "mods",
-        Kind::Plugin => "plugins",
-        Kind::DataPack => "world/datapacks",
-    };
+    let dir = dir_of(put.kind);
     let file = format!("{}.jar", put.slug);
     Item {
         at: ItemId::stand_in(&format!("{dir}/{file}")),
@@ -220,6 +259,8 @@ fn put_in(put: Put) -> Item {
         waiting: None,
         before: None,
         in_pack: false,
+        page: None,
+        curseforge: false,
         makes_terrain: false,
         icon: put.icon,
         beta: put.version.channel != Channel::Release,
@@ -239,7 +280,12 @@ fn told_as(items: &[(Kind, Item)], edit: &Edit) -> String {
         Edit::Out(at) => format!("out {}", name(at)),
         Edit::Back(at) => format!("back {}", name(at)),
         Edit::Put(put) => format!("put {} {}", put.title, put.version.number),
-        Edit::PutFile { name, .. } => format!("put {name}"),
+        Edit::PutFile {
+            name: file, over, ..
+        } => match over {
+            Some(at) => format!("put {file} over {}", name(at)),
+            None => format!("put {file}"),
+        },
     }
 }
 
@@ -248,7 +294,7 @@ fn locked(inner: &Arc<std::sync::Mutex<Inner>>) -> MutexGuard<'_, Inner> {
 }
 
 /// `value`, once `gate` says `false` if there is one.
-fn later<T: Send + 'static>(
+pub(super) fn later<T: Send + 'static>(
     gate: Option<watch::Receiver<bool>>,
     value: impl FnOnce() -> T + Send + 'static,
 ) -> Fut<T> {
@@ -284,6 +330,16 @@ impl DemoBackend {
     pub fn set_content(&self, id: &str, items: Vec<(Kind, Item)>) {
         let content = &mut self.lock().content;
         content.folders.entry(id.to_string()).or_default().items = items;
+        content.tell();
+    }
+
+    /// What the server has, as if all of it had come with its pack.
+    pub fn set_in_pack(&self, id: &str) {
+        let content = &mut self.lock().content;
+        if let Some(folder) = content.folders.get_mut(id) {
+            let items = folder.items.iter_mut();
+            items.for_each(|(_, item)| item.in_pack = true);
+        }
         content.tell();
     }
 
@@ -484,6 +540,7 @@ impl DemoBackend {
                 title: item.name.clone(),
                 slug,
                 icon: item.icon.clone(),
+                terrain: Some(item.makes_terrain),
                 over: Some(at.clone()),
             })
         });
@@ -634,6 +691,8 @@ impl DemoBackend {
         let demo = DemoBackend::mockup();
         demo.set_content("oak", village());
         demo.set_content("lab", laboratory());
+        demo.add_mockup_worlds();
+        demo.set_content_need("farmers-delight", "Cloth Config", "20.0");
         demo
     }
 
@@ -641,6 +700,18 @@ impl DemoBackend {
     pub fn content_menu_mockup() -> DemoBackend {
         let demo = DemoBackend::content_mockup();
         demo.set_content_settings("LuckPerms", "plugins/LuckPerms", None);
+        demo
+    }
+
+    /// The mockup with a file that has just been downloaded from CurseForge.
+    pub fn content_web_mockup() -> DemoBackend {
+        let demo = DemoBackend::content_mockup();
+        demo.set_came(vec![WebFile {
+            path: "ShopKeeper-4.0.jar".into(),
+            name: "ShopKeeper-4.0.jar".to_string(),
+            size: 3 << 20,
+            page: None,
+        }]);
         demo
     }
 
@@ -677,7 +748,7 @@ fn newer_version(project: String, newer: &Newer) -> Version {
 
 /// One of the mockup's, of Modrinth with a version, and with a newer one if
 /// there is one.
-fn found(dir: &str, name: &str, version: &str, newer: Option<&str>) -> Item {
+pub(super) fn found(dir: &str, name: &str, version: &str, newer: Option<&str>) -> Item {
     let slug = name.to_lowercase().replace(' ', "-");
     let file = format!("{slug}-{version}.jar");
     Item {
@@ -702,6 +773,8 @@ fn found(dir: &str, name: &str, version: &str, newer: Option<&str>) -> Item {
         waiting: None,
         before: None,
         in_pack: false,
+        page: None,
+        curseforge: false,
         makes_terrain: false,
         icon: None,
         beta: false,
@@ -710,7 +783,7 @@ fn found(dir: &str, name: &str, version: &str, newer: Option<&str>) -> Item {
 }
 
 /// One the user put in by hand.
-fn own(dir: &str, file: &str, name: &str, version: Option<&str>) -> Item {
+pub(super) fn own(dir: &str, file: &str, name: &str, version: Option<&str>) -> Item {
     Item {
         at: ItemId::stand_in(&format!("{dir}/{file}")),
         file: file.to_string(),
@@ -725,6 +798,8 @@ fn own(dir: &str, file: &str, name: &str, version: Option<&str>) -> Item {
         waiting: None,
         before: None,
         in_pack: false,
+        page: None,
+        curseforge: false,
         makes_terrain: false,
         icon: None,
         beta: false,

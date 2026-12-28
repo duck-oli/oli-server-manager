@@ -5,7 +5,7 @@
 
 mod fake;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -32,15 +32,16 @@ use mcsm_core::plans::{PlanStore, When};
 use mcsm_core::run::{self, RunState, Supervisor};
 use mcsm_core::store::Store;
 use mcsm_core::{CoreCtx, Error};
+use serde_json::{Value, json};
 use sha2::Digest;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::matchers::{method, path, path_regex};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-use fake::{config, fake_server, free_port, java_exe};
+use fake::{Unwritable, config, fake_server, free_port, java_exe};
 
 const PATIENCE: Duration = Duration::from_secs(30);
 /// The one server of most tests.
@@ -361,6 +362,7 @@ fn put(kind: Kind, version: Version, over: Option<ItemId>) -> Edit {
         slug: version.project.clone(),
         version,
         icon: None,
+        terrain: None,
         over,
     })
 }
@@ -553,7 +555,13 @@ async fn a_running_server_changes_right_before_its_next_start() {
     let waiting: Vec<_> = listed.iter().map(|item| item.waiting.clone()).collect();
     assert_eq!(
         waiting,
-        [Some(Waiting::Becomes("2".to_string())), Some(Waiting::Off)]
+        [
+            Some(Waiting::Becomes {
+                number: "2".to_string(),
+                on: true
+            }),
+            Some(Waiting::Off)
+        ]
     );
     // Nor is it changed while it is on, whoever asks.
     let refused = world.contents.apply(&world.backups, ID).await;
@@ -574,6 +582,28 @@ async fn a_running_server_changes_right_before_its_next_start() {
     assert_eq!(world.apply().await, Applied::default());
     world.run(ID).await;
     world.stop(ID).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_projects_that_are_there_include_those_that_wait_to_be_put_in() {
+    let files = cdn(&[("new.jar", b"new")]).await;
+    let world = World::new(&files.uri());
+    let dir = world.add(ID);
+    write(&dir, "plugins/own.jar", b"own");
+    world.run(ID).await;
+    let projects = || world.contents.projects(ID, Kind::Plugin);
+    assert_eq!(projects().await.unwrap(), Default::default());
+
+    let edits = vec![plugin(&files.uri(), "new", "1", "new.jar", b"new")];
+    let done = world.change(edits).await.unwrap();
+    assert_eq!(done.told, Told::AtNextStart);
+    assert_eq!(projects().await.unwrap(), ["new".to_string()].into());
+    let other = world.contents.projects(ID, Kind::DataPack).await;
+    assert_eq!(other.unwrap(), Default::default());
+
+    world.stop(ID).await;
+    world.apply().await;
+    assert_eq!(projects().await.unwrap(), ["new".to_string()].into());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1011,6 +1041,42 @@ async fn a_change_that_still_waits_is_given_up_when_it_is_taken_back() {
     assert!(files_below(&dir.join("plugins")).is_empty());
 }
 
+/// A restart stops the server and then does what waits: where the backup that
+/// is made first takes rights, that is said before the server is stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_next_start_takes_rights_for_is_said_before_the_server_is_stopped() {
+    let files = cdn(&[("one.jar", b"one")]).await;
+    let world = World::new(&files.uri());
+    let dir = world.add(ID);
+    write(&dir, "world/level.dat", b"level");
+    world.run(ID).await;
+    let one = plugin(&files.uri(), "one", "1", "one.jar", b"one");
+    world.change(vec![one]).await.unwrap();
+    assert_eq!(world.contents.waiting(ID), 1);
+    let ask = async || world.contents.ask_before_start(&world.backups, ID).await;
+    // Nothing is in the way while nothing is backed up.
+    ask().await.unwrap();
+
+    let every = |plans: &mut mcsm_core::plans::Plans| {
+        plans.set_auto_backup(Some(When::Every { minutes: 180 }));
+        Ok(())
+    };
+    world.ctx.plans.change(ID, every).unwrap();
+    let locked = world.root.join("locked");
+    let lock = Unwritable::new(&locked);
+    let mut settings = world.ctx.store.settings();
+    settings.servers_dir = locked;
+    world.ctx.store.save_settings(&settings).unwrap();
+    let told = ask().await;
+    assert!(matches!(told, Err(Error::NoRights(_))), "{told:?}");
+    // Told, and not done: no backup failed, and what waits, waits.
+    assert!(world.backups.take_failed().is_empty());
+    assert_eq!(world.contents.waiting(ID), 1);
+    drop(lock);
+    ask().await.unwrap();
+    world.stop(ID).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_worlds_are_backed_up_first_if_the_server_has_automatic_backups() {
     let files = cdn(&[
@@ -1181,6 +1247,7 @@ async fn a_copy_takes_along_what_is_off_and_what_waits() {
         name: "the copy".to_string(),
         pick: CopyPick::default(),
         eula_accepted: true,
+        parent_dir: None,
     };
     let job = world
         .ctx
@@ -1324,6 +1391,7 @@ fn own_file(world: &World, name: &str, bytes: &[u8]) -> Edit {
         name: name.to_string(),
         kind: Kind::Plugin,
         page: None,
+        curseforge: false,
         over: None,
     }
 }
@@ -1912,6 +1980,7 @@ async fn nothing_is_written_down_that_would_not_be_read_again() {
         name: "pack.zip".to_string(),
         kind: Kind::DataPack,
         page: None,
+        curseforge: false,
         over: Some(a),
     };
     let refused = world.change(vec![pack]).await;
@@ -2146,6 +2215,7 @@ async fn copy_job(world: &World) -> JobView {
         name: "the copy".to_string(),
         pick: CopyPick::default(),
         eula_accepted: true,
+        parent_dir: None,
     };
     let job = world
         .ctx
@@ -2380,6 +2450,7 @@ async fn what_waits_for_a_place_that_the_server_has_no_more_is_left() {
         name: "pack.zip".to_string(),
         kind: Kind::DataPack,
         page: None,
+        curseforge: false,
         over: None,
     };
     let done = world.change(vec![pack]).await.unwrap();
@@ -2555,6 +2626,7 @@ async fn a_copy_takes_along_the_kept_files_that_wait_to_come_back() {
         name: "own.jar".to_string(),
         kind: Kind::Plugin,
         page: None,
+        curseforge: false,
         over: Some(own),
     };
     world.change(vec![newer]).await.unwrap();
@@ -2589,6 +2661,7 @@ async fn what_waits_is_never_written_larger_than_it_is_read() {
         // More than half of what the app reads of what waits: the forms
         // it takes later, while it is done, have to fit as well.
         page: Some("p".repeat(9 * 1024 * 1024)),
+        curseforge: false,
         over: None,
     };
     let refused = world.change(vec![big]).await;
@@ -2694,6 +2767,7 @@ async fn a_copy_that_cannot_take_a_kept_file_along_is_none() {
         name: "own.jar".to_string(),
         kind: Kind::Plugin,
         page: None,
+        curseforge: false,
         over: Some(own),
     };
     world.change(vec![newer]).await.unwrap();
@@ -2794,6 +2868,119 @@ fn taking_back_a_change_that_was_begun_does_not_do_the_rest_of_it() {
     assert!(world.bin().is_empty());
     assert_eq!(world.contents.waiting(ID), 0);
     assert!(!world.waits_file().exists());
+}
+
+/// A server whose plugins a child is about to change, with a record of its
+/// contents already: one of them was put in before.
+fn before_a_child(runtime: &Runtime, root: &Path, cdn: &str) -> PathBuf {
+    let world = World::open(root, cdn);
+    let dir = world.add(ID);
+    for (file, bytes) in before_the_change() {
+        write(&dir, &format!("plugins/{file}"), &bytes);
+    }
+    fs::remove_file(dir.join("plugins/beta.jar")).unwrap();
+    let beta = plugin(cdn, "beta", "1", "beta.jar", b"beta");
+    runtime.block_on(world.change(vec![beta])).unwrap();
+    dir.join("plugins")
+}
+
+/// Has a child change the plugins and end at `when`.
+fn child_ends_at(root: &Path, cdn: &str, when: &str) {
+    let ended = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child", "--ignored"])
+        .env(WHERE, root)
+        .env(CDN, cdn)
+        .env(WHEN, when)
+        .output()
+        .unwrap();
+    assert_eq!(ended.status.code(), Some(ENDED as i32), "{ended:?}");
+}
+
+/// The change that is written down as waiting.
+fn waiting_change(world: &World) -> (ChangeId, serde_json::Value) {
+    let waits: serde_json::Value =
+        serde_json::from_slice(&fs::read(world.waits_file()).unwrap()).unwrap();
+    let change = serde_json::from_value(waits["change"].clone()).unwrap();
+    (change, waits)
+}
+
+/// The app ends after the exchange of a change and before that is noted.
+/// While the record cannot be written, taking the change back is refused:
+/// nobody is told that it is taken back with nothing turned back.
+#[test]
+fn taking_back_what_was_begun_waits_for_a_record_that_can_be_written() {
+    let runtime = Runtime::new().unwrap();
+    let files = runtime.block_on(cdn(&[
+        ("alpha-2.jar", b"alpha two"),
+        ("beta.jar", b"beta"),
+        ("new.jar", b"new"),
+    ]));
+    let cdn = files.uri();
+    let root = tempfile::tempdir().unwrap();
+    let plugins = before_a_child(&runtime, root.path(), &cdn);
+    child_ends_at(root.path(), &cdn, "ContentSwapped 1");
+
+    let world = World::open(root.path(), NOWHERE);
+    for (id, taken_back) in world.backups.recover() {
+        taken_back.unwrap_or_else(|error| panic!("{id}: {error:?}"));
+    }
+    let (change, _) = waiting_change(&world);
+    let record = world.paths.state.join("content").join(format!("{ID}.json"));
+    let reading = held(&record);
+    let refused = world.contents.take_back(&world.backups, ID, change.clone());
+    let refused = runtime.block_on(refused);
+    assert!(refused.is_err(), "{refused:?}");
+    // What came is in, and what was not done yet is not done.
+    let mut exchanged = after_the_change();
+    exchanged.insert("gamma.jar".to_string(), b"gamma".to_vec());
+    assert_eq!(files_below(&plugins), exchanged);
+    assert!(world.bin().is_empty());
+
+    drop(reading);
+    let told = world.contents.take_back(&world.backups, ID, change);
+    assert_eq!(runtime.block_on(told).unwrap(), Told::Now);
+    assert_eq!(files_below(&plugins), before_the_change());
+    assert!(!world.waits_file().exists());
+}
+
+/// The app ends when a change is begun and nothing is moved. At the next
+/// start the exchange fails with the folder as it was: nothing of the change
+/// is begun then, so what the user does by hand is not the doing of the app.
+#[test]
+fn what_was_begun_before_a_break_is_not_begun_after_an_exchange_that_fails() {
+    let runtime = Runtime::new().unwrap();
+    let files = runtime.block_on(cdn(&[
+        ("alpha-2.jar", b"alpha two"),
+        ("beta.jar", b"beta"),
+        ("new.jar", b"new"),
+    ]));
+    let cdn = files.uri();
+    let root = tempfile::tempdir().unwrap();
+    let plugins = before_a_child(&runtime, root.path(), &cdn);
+    child_ends_at(root.path(), &cdn, "ContentBegun 1");
+
+    let world = World::open(root.path(), NOWHERE);
+    for (id, taken_back) in world.backups.recover() {
+        taken_back.unwrap_or_else(|error| panic!("{id}: {error:?}"));
+    }
+    let reading = held(&plugins.join("alpha-1.jar"));
+    let refused = runtime.block_on(world.contents.apply(&world.backups, ID));
+    assert!(matches!(refused, Err(Error::InUse { .. })), "{refused:?}");
+    drop(reading);
+    assert_eq!(files_below(&plugins), before_the_change());
+    let (_, waits) = waiting_change(&world);
+    let steps = waits["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 4);
+    assert!(
+        steps.iter().all(|step| step.get("begun").is_none()),
+        "{steps:?}"
+    );
+
+    fs::remove_file(plugins.join("gamma.jar")).unwrap();
+    let applied = runtime.block_on(world.apply());
+    assert_eq!((applied.changed, applied.left), (3, Vec::new()));
+    assert_eq!(files_below(&plugins), after_the_change());
+    assert!(world.bin().is_empty());
 }
 
 /// Where the mark of an exchange is changed, for the test below.
@@ -3049,4 +3236,421 @@ fn ends_at(runtime: &Runtime, cdn: &str, (moment, count): (Moment, u32)) {
     let back = runtime.block_on(world.change(vec![Edit::Back(alpha.at.clone())]));
     back.unwrap_or_else(|error| panic!("{name}: {error:?}"));
     assert_eq!(fs::read(plugins.join("alpha-1.jar")).unwrap(), b"alpha one");
+}
+
+#[tokio::test]
+async fn an_update_that_waits_and_is_turned_off_or_on_is_told_as_both() {
+    let files = cdn(&[("a-2.jar", b"a two")]).await;
+    let world = World::new(&files.uri());
+    let dir = world.add(ID);
+    write(&dir, "plugins/a-1.jar", b"a one");
+    world.run(ID).await;
+    let a = world.item(Kind::Plugin, "a-1.jar").await;
+    let edit = plugin_over(&files.uri(), "2", "a-2.jar", b"a two", a.clone());
+    world.change(vec![edit]).await.unwrap();
+
+    for (edit, on) in [(Edit::Off(a.clone()), false), (Edit::On(a), true)] {
+        world.change(vec![edit]).await.unwrap();
+        let listed = world.list(Kind::Plugin).await;
+        let number = "2".to_string();
+        assert_eq!(listed[0].waiting, Some(Waiting::Becomes { number, on }));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_other_version_is_chosen_for_a_file_that_waits_for_something() {
+    let files = cdn(&[("alpha-1.jar", b"alpha one")]).await;
+    let world = World::new(&files.uri());
+    world.add(ID);
+    let put = plugin(&files.uri(), "alpha", "1", "alpha-1.jar", b"alpha one");
+    world.change(vec![put]).await.unwrap();
+    world.run(ID).await;
+    let alpha = world.item(Kind::Plugin, "alpha-1.jar").await;
+    world.change(vec![Edit::Off(alpha.clone())]).await.unwrap();
+
+    let refused = world
+        .contents
+        .choose_over(ID, Kind::Plugin, &alpha, "alpha-2")
+        .await;
+    assert!(
+        matches!(&refused, Err(Error::Changed { name }) if name == "alpha-1.jar"),
+        "{refused:?}"
+    );
+    world.stop(ID).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_other_version_is_chosen_while_another_file_of_the_project_waits() {
+    let files = cdn(&[("alpha-1.jar", b"alpha one"), ("alpha-2.jar", b"alpha two")]).await;
+    let world = World::new(&files.uri());
+    world.add(ID);
+    for (number, name, bytes) in [
+        ("1", "alpha-1.jar", &b"alpha one"[..]),
+        ("2", "alpha-2.jar", &b"alpha two"[..]),
+    ] {
+        let put = plugin(&files.uri(), "alpha", number, name, bytes);
+        world.change(vec![put]).await.unwrap();
+    }
+    world.run(ID).await;
+    let first = world.item(Kind::Plugin, "alpha-1.jar").await;
+    let second = world.item(Kind::Plugin, "alpha-2.jar").await;
+    world.change(vec![Edit::Off(first)]).await.unwrap();
+
+    // What would be put in would be folded into what waits of the other one.
+    let refused = world
+        .contents
+        .choose_over(ID, Kind::Plugin, &second, "alpha-3")
+        .await;
+    assert!(
+        matches!(&refused, Err(Error::Changed { name }) if name == "alpha-2.jar"),
+        "{refused:?}"
+    );
+    world.stop(ID).await;
+}
+
+/// Has the server back up on its own, with no folder for that yet and none that
+/// could be made.
+fn backs_up_nowhere(world: &World) -> Unwritable {
+    let every = |plans: &mut mcsm_core::plans::Plans| {
+        plans.set_auto_backup(Some(When::Every { minutes: 180 }));
+        Ok(())
+    };
+    world.ctx.plans.change(ID, every).unwrap();
+    // Where the backups go unless the user chooses.
+    let servers = world.root.join("locked");
+    let locked = Unwritable::new(&servers);
+    let mut app = world.ctx.store.settings();
+    app.servers_dir = servers;
+    world.ctx.store.save_settings(&app).unwrap();
+    locked
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_fetched_for_a_change_without_a_folder_for_its_backup() {
+    let files = cdn(&[("one.jar", b"one")]).await;
+    let world = World::new(&files.uri());
+    let dir = world.add(ID);
+    write(&dir, "world/level.dat", b"level");
+    let _locked = backs_up_nowhere(&world);
+
+    // Of a server that is off, and of one whose change would wait.
+    for runs in [false, true] {
+        if runs {
+            world.run(ID).await;
+        }
+        let one = plugin(&files.uri(), "one", "1", "one.jar", b"one");
+
+        let refused = world.change(vec![one]).await;
+
+        assert!(matches!(refused, Err(Error::NoRights(_))), "{refused:?}");
+        assert!(files.received_requests().await.unwrap().is_empty());
+        assert_eq!(world.contents.waiting(ID), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_is_not_noted_to_be_taken_back_without_a_folder_for_its_backup() {
+    let files = cdn(&[("one.jar", b"one")]).await;
+    let world = World::new(&files.uri());
+    let dir = world.add(ID);
+    let one = plugin(&files.uri(), "one", "1", "one.jar", b"one");
+    let done = world.change(vec![one]).await.unwrap();
+    let _locked = backs_up_nowhere(&world);
+    world.run(ID).await;
+
+    let told = world
+        .contents
+        .take_back(&world.backups, ID, done.change)
+        .await;
+
+    assert!(matches!(told, Err(Error::NoRights(_))), "{told:?}");
+    assert_eq!(world.contents.waiting(ID), 0);
+    assert!(dir.join("plugins/one.jar").is_file());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_leaves_nothing_waiting_is_not_asked_about() {
+    let world = World::new("http://127.0.0.1:1");
+    let dir = world.add(ID);
+    write(&dir, "plugins/beta.jar", b"beta");
+    write(&dir, "world/level.dat", b"level");
+    world.run(ID).await;
+    let beta = world.item(Kind::Plugin, "beta.jar").await;
+    world.change(vec![Edit::Off(beta.clone())]).await.unwrap();
+    let _locked = backs_up_nowhere(&world);
+
+    // Back to how it is: there is nothing to back up for.
+    world.change(vec![Edit::On(beta)]).await.unwrap();
+
+    assert_eq!(world.contents.waiting(ID), 0);
+}
+
+// ---- Terrain, by Modrinth's categories
+
+/// The projects that a Modrinth of a test lists, each with whether it makes
+/// terrain.
+type Listed = Arc<Mutex<BTreeMap<&'static str, bool>>>;
+
+/// The version of a Fabric mod as Modrinth gives it, whose file at `cdn` holds
+/// its own name.
+fn fabric_version(cdn: &str, project: &str, number: u8, needs: &[&str]) -> Value {
+    let id = format!("{project}-{number}");
+    let needs: Vec<Value> = needs
+        .iter()
+        .map(|project| json!({ "project_id": project, "dependency_type": "required" }))
+        .collect();
+    json!({
+        "id": id,
+        "project_id": project,
+        "version_number": number.to_string(),
+        "version_type": "release",
+        "date_published": format!("2026-12-{number:02}T12:00:00Z"),
+        "game_versions": ["26.4.1"],
+        "loaders": ["fabric"],
+        "environment": "server_only",
+        "dependencies": needs,
+        "files": [{
+            "filename": format!("{id}.jar"),
+            "url": format!("{cdn}/files/{id}.jar"),
+            "hashes": { "sha512": sha512(id.as_bytes()).hex() },
+            "size": id.len(),
+            "primary": true
+        }]
+    })
+}
+
+/// A Modrinth beside the files, which knows these versions, by the number and
+/// what is needed of each. The newest of a project is the last of them.
+async fn modrinth_of(versions: &[(&str, u8, &[&str])], listed: &Listed) -> MockServer {
+    let server = MockServer::start().await;
+    let cdn = server.uri();
+    let all: Vec<Value> = versions
+        .iter()
+        .map(|(project, number, needs)| fabric_version(&cdn, project, *number, needs))
+        .collect();
+    let mut known = HashMap::new();
+    let mut newest = HashMap::new();
+    for version in &all {
+        let id = version["id"].as_str().unwrap();
+        Mock::given(method("GET"))
+            .and(path(format!("/files/{id}.jar")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(id.as_bytes().to_vec()))
+            .mount(&server)
+            .await;
+        let last = all
+            .iter()
+            .rfind(|other| other["project_id"] == version["project_id"]);
+        known.insert(sha512(id.as_bytes()).hex(), version.clone());
+        newest.insert(sha512(id.as_bytes()).hex(), last.unwrap().clone());
+    }
+    for (at, told) in [
+        ("/v2/version_files", known),
+        ("/v2/version_files/update", newest),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(at))
+            .respond_with(move |request: &Request| {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let asked = body["hashes"].as_array().unwrap().iter();
+                let found = asked.filter_map(|hash| {
+                    let hash = hash.as_str()?;
+                    Some((hash.to_string(), told.get(hash)?.clone()))
+                });
+                ResponseTemplate::new(200).set_body_json(Value::Object(found.collect()))
+            })
+            .mount(&server)
+            .await;
+    }
+    let listed = listed.clone();
+    Mock::given(method("GET"))
+        .and(path("/v2/projects"))
+        .respond_with(move |request: &Request| {
+            let listed = listed.lock().unwrap();
+            let projects: Vec<Value> = ids_asked(request)
+                .iter()
+                .filter_map(|asked| listed.get_key_value(asked.as_str()))
+                .map(|(id, terrain)| {
+                    let categories: &[&str] = if *terrain {
+                        &["worldgen"]
+                    } else {
+                        &["utility"]
+                    };
+                    json!({
+                        "id": id,
+                        "slug": id,
+                        "title": id,
+                        "categories": categories,
+                    })
+                })
+                .collect();
+            ResponseTemplate::new(200).set_body_json(projects)
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex("^/v2/project/[^/]+/version$"))
+        .respond_with(move |request: &Request| {
+            let project = request.url.path_segments().unwrap().nth(2).unwrap();
+            let of: Vec<&Value> = all
+                .iter()
+                .filter(|version| version["project_id"] == project)
+                .collect();
+            ResponseTemplate::new(200).set_body_json(of)
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+fn ids_asked(request: &Request) -> Vec<String> {
+    let mut pairs = request.url.query_pairs();
+    let (_, ids) = pairs.find(|(key, _)| key == "ids").unwrap();
+    serde_json::from_str(&ids).unwrap()
+}
+
+/// The projects each question about projects named, in order.
+async fn projects_asked(server: &MockServer) -> Vec<Vec<String>> {
+    let requests = server.received_requests().await.unwrap();
+    requests
+        .iter()
+        .filter(|request| request.url.path() == "/v2/projects")
+        .map(|request| {
+            let mut ids = ids_asked(request);
+            ids.sort();
+            ids
+        })
+        .collect()
+}
+
+/// The files of the mods that the list tells to make terrain.
+async fn making_terrain(world: &World) -> Vec<String> {
+    let listed = world.list(Kind::Mod).await.into_iter();
+    let mut files: Vec<String> = listed
+        .filter(|item| item.makes_terrain)
+        .map(|item| item.file)
+        .collect();
+    files.sort();
+    files
+}
+
+/// Puts in what is chosen for each of these versions, by project and number.
+async fn chosen_and_put(world: &World, wanted: &[(&str, u8)]) {
+    let mut edits = Vec::new();
+    for (project, number) in wanted {
+        let version = format!("{project}-{number}");
+        let chosen = world
+            .contents
+            .choose(ID, Kind::Mod, project, Some(&version))
+            .await
+            .unwrap();
+        edits.extend(chosen.puts.into_iter().map(Edit::Put));
+    }
+    world.change(edits).await.unwrap();
+}
+
+/// Updates the mod of this file and gives the change that did it.
+async fn updated(world: &World, file: &str) -> ChangeId {
+    let item = world.item(Kind::Mod, file).await;
+    let chosen = world.contents.choose_updates(ID, &[item]).await.unwrap();
+    let edits = chosen.puts.into_iter().map(Edit::Put).collect();
+    world.change(edits).await.unwrap().change
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_put_in_from_modrinth_is_told_to_make_terrain_by_its_categories() {
+    let listed: Listed = Arc::new(Mutex::new(BTreeMap::from([
+        ("terra", true),
+        ("lib", true),
+        ("plain", false),
+    ])));
+    let versions: [(&str, u8, &[&str]); 4] = [
+        ("terra", 1, &["lib"]),
+        ("terra", 2, &["lib"]),
+        ("lib", 1, &[]),
+        ("plain", 1, &[]),
+    ];
+    let shop = modrinth_of(&versions, &listed).await;
+    let world = World::new(&shop.uri());
+    world.add_as(ID, ServerKind::Fabric);
+
+    // Chosen, and brought along as needed.
+    chosen_and_put(&world, &[("terra", 1), ("plain", 1)]).await;
+    assert_eq!(making_terrain(&world).await, ["lib-1.jar", "terra-1.jar"]);
+
+    // Updated, and taken back.
+    world.contents.look_for_updates(ID).await.unwrap();
+    let asked = projects_asked(&shop).await.len();
+    let change = updated(&world, "terra-1.jar").await;
+    assert_eq!(making_terrain(&world).await, ["lib-1.jar", "terra-2.jar"]);
+    assert_eq!(
+        projects_asked(&shop).await.len(),
+        asked + 1,
+        "for its title"
+    );
+    world
+        .contents
+        .take_back(&world.backups, ID, change)
+        .await
+        .unwrap();
+    assert_eq!(making_terrain(&world).await, ["lib-1.jar", "terra-1.jar"]);
+
+    // Updated when Modrinth lists the project no more: what is known stays.
+    listed.lock().unwrap().remove("terra");
+    updated(&world, "terra-1.jar").await;
+    assert_eq!(making_terrain(&world).await, ["lib-1.jar", "terra-2.jar"]);
+}
+
+/// Makes the record of the server one that was written when the categories of
+/// what the app put in were not noted with its title.
+fn forget_categories(world: &World) {
+    let file = world.paths.state.join("content").join(format!("{ID}.json"));
+    let mut record: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    for known in record["files"].as_object_mut().unwrap().values_mut() {
+        let known = known.as_object_mut().unwrap();
+        known.insert("terrain".to_string(), false.into());
+        known.remove("terrain_told");
+    }
+    fs::write(&file, record.to_string()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_noted_without_its_categories_gets_them_when_modrinth_is_asked_anyway() {
+    let listed: Listed = Arc::new(Mutex::new(BTreeMap::from([
+        ("terra", true),
+        ("plain", false),
+        ("hand", true),
+    ])));
+    let versions: [(&str, u8, &[&str]); 3] =
+        [("terra", 1, &[]), ("plain", 1, &[]), ("hand", 1, &[])];
+    let shop = modrinth_of(&versions, &listed).await;
+    let world = World::new(&shop.uri());
+    let dir = world.add_as(ID, ServerKind::Fabric);
+    chosen_and_put(&world, &[("terra", 1), ("plain", 1)]).await;
+    forget_categories(&world);
+    let before = projects_asked(&shop).await.len();
+
+    // Nothing is asked for this alone.
+    let started = world.again();
+    started.contents.recognise(ID).await.unwrap();
+    assert_eq!(projects_asked(&shop).await.len(), before);
+
+    // A look for updates asks Modrinth anyway.
+    started.contents.look_for_updates(ID).await.unwrap();
+    assert_eq!(making_terrain(&started).await, ["terra-1.jar"]);
+    let asked = projects_asked(&shop).await;
+    assert_eq!(asked[before..], [["plain", "terra"]]);
+
+    // Once told, it is not asked again.
+    let started = world.again();
+    started.contents.look_for_updates(ID).await.unwrap();
+    assert_eq!(projects_asked(&shop).await.len(), before + 1);
+
+    // With a file that has no name yet, one question names all of them.
+    forget_categories(&world);
+    write(&dir, "mods/hand.jar", b"hand-1");
+    let started = world.again();
+    started.contents.recognise(ID).await.unwrap();
+    assert_eq!(making_terrain(&started).await, ["hand.jar", "terra-1.jar"]);
+    let asked = projects_asked(&shop).await;
+    assert_eq!(asked[before + 1..], [["hand", "plain", "terra"]]);
 }

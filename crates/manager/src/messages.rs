@@ -15,6 +15,7 @@ use mcsm_core::{
     places::{self, Kind, Refused, Spot},
     plans::BadSchedule,
     reach::NotAllowed,
+    rights::Never,
     run::{Problem, StartError},
 };
 use mcsm_ui::bar::format_size;
@@ -256,6 +257,19 @@ pub fn explain(e: &Error) -> Notice {
         Error::BuildGone => n(
             "모드팩이 정한 빌드를 이제 받을 수 없습니다.",
             "다른 모드팩 버전을 고르세요.",
+        ),
+        Error::PackOfAnother => n(
+            "고른 것과 다른 모드팩이거나 다른 모드 로더용입니다.",
+            "모드팩 버전을 다시 고르세요.",
+        ),
+        Error::PackUnsettled(_) => n(
+            "모드팩은 바뀌었지만 기록하지 못했습니다.",
+            "잠시 뒤 다시 하세요. 그때까지 서버를 켜거나 바꿀 수 없습니다.",
+        ),
+        // Where a button gives the changes up, it is asked there instead.
+        Error::ContentWaits(_) => n(
+            "다음에 켤 때 바뀔 콘텐츠가 있습니다.",
+            "서버를 한 번 켠 뒤 다시 하세요.",
         ),
         Error::BadName(_) => n(
             "Windows에서 쓸 수 없는 이름입니다.",
@@ -565,6 +579,20 @@ pub fn explain(e: &Error) -> Notice {
             "파일을 다시 받거나 다시 압축해 주세요.",
         ),
         Error::Firewall(why) => explain_firewall(*why),
+        // The three of the design, word for word.
+        Error::NeedsRights { .. } | Error::RightsDeclined => n(
+            "관리자 권한을 허용하지 않아 이 폴더를 쓸 수 없습니다.",
+            "다시 시도하거나 다른 폴더를 고르세요.",
+        ),
+        Error::NoRights(Never::Server) => n(
+            "이 폴더에는 쓸 수 없습니다.",
+            "서버를 다른 폴더로 옮긴 뒤 불러오세요.",
+        ),
+        Error::NoRights(_) => n("Windows가 쓰는 폴더입니다.", "다른 폴더를 고르세요."),
+        Error::RightsNotTaken | Error::RightsNotPutBack => n(
+            "이 폴더의 권한을 바꾸지 못했습니다.",
+            "다른 폴더를 고르세요.",
+        ),
     }
 }
 
@@ -1008,6 +1036,8 @@ pub fn explain_run_failure(kind: &str) -> &'static str {
         "WorldIsLink" => "월드가 바로가기임",
         "WorldChanging" => "월드가 계속 바뀜",
         "BackupPlace" => "백업 폴더 문제",
+        "NeedsRights" => "관리자 권한 필요",
+        "NoRights" => "쓸 수 없는 폴더",
         "BackupDamaged" => "백업 손상",
         "BackupUnsettled" => "백업 저장 확인 못 함",
         "NotSaved" => "월드 저장 확인 못 함",

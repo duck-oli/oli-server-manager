@@ -14,6 +14,7 @@ pub mod content;
 pub mod copy;
 pub mod core_change;
 pub mod cores;
+pub mod elevated;
 pub mod error;
 mod exchange;
 pub mod files;
@@ -37,10 +38,12 @@ pub mod places;
 pub mod plans;
 pub mod provider;
 pub mod reach;
+pub mod rights;
 pub mod run;
 pub mod schedule;
 pub mod store;
 pub mod update;
+pub mod web_files;
 
 pub use error::{Error, Instead, Result};
 

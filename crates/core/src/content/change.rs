@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -83,12 +84,14 @@ pub enum Edit {
     /// A version of Modrinth's is put in.
     Put(Put),
     /// A file of this PC is put in under `name`, in the place of `over` if
-    /// that names something. `page` is where it was downloaded from.
+    /// that names something. `page` and `curseforge` are what `look_at` told
+    /// of where it was downloaded from.
     PutFile {
         from: PathBuf,
         name: String,
         kind: Kind,
         page: Option<String>,
+        curseforge: bool,
         over: Option<ItemId>,
     },
     On(ItemId),
@@ -278,6 +281,7 @@ struct LastChange {
 }
 
 /// What one edit asks for, by what is on the disk.
+#[derive(Clone)]
 struct Draft {
     kind: Kind,
     title: String,
@@ -294,6 +298,7 @@ struct Draft {
     back: bool,
 }
 
+#[derive(Clone)]
 enum Op {
     On,
     Off,
@@ -371,7 +376,10 @@ impl Step {
             },
             Some(then) => {
                 let name = || last(&then.path).to_string();
-                Waiting::Becomes(then.number.clone().unwrap_or_else(name))
+                Waiting::Becomes {
+                    number: then.number.clone().unwrap_or_else(name),
+                    on: !is_off(&then.path),
+                }
             }
         }
     }
@@ -402,6 +410,13 @@ fn turned(path: &str, folder: bool, on: bool) -> String {
     }
 }
 
+/// How long an exchange of a whole folder waits for a change of the contents
+/// that is being written down.
+const EXCHANGE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Held by whoever exchanges the folder of a server as a whole.
+pub(crate) type Alone = tokio::sync::OwnedMutexGuard<()>;
+
 impl Contents {
     /// Fetches what `edits` ask for and writes all of it down, or nothing if
     /// one of them cannot be had. A server that is off is changed at once; one
@@ -424,12 +439,15 @@ impl Contents {
         cancel: CancellationToken,
     ) -> Result<Done> {
         self.refuse_exchanged(backups, id).await?;
+        // What is asked for is asked of the contents as they are now.
+        let since = self.held(id).exchanged.load(Ordering::SeqCst);
         let of = id.to_string();
         let (drafts, fetches) = self
             .blocking(move |contents| contents.drafts(&of, edits))
             .await?;
+        self.ask_for_backup(backups, id, &drafts).await?;
         self.fetch(fetches, &on, &cancel).await?;
-        self.note_and_do(backups, id, drafts, false).await
+        self.note_and_do(backups, id, drafts, since, false).await
     }
 
     /// Takes a change back: what it put in goes, and what it took away comes
@@ -448,6 +466,8 @@ impl Contents {
     ) -> Result<Told> {
         self.refuse_exchanged(backups, id).await?;
         let held = self.held(id);
+        // What is taken back is a change of the contents as they are now.
+        let since = held.exchanged.load(Ordering::SeqCst);
         // If it is this very change that was begun, the rest of it is not
         // done first: what the app did of it is noted, the rest is given
         // up, and only what was done is turned back.
@@ -459,6 +479,10 @@ impl Contents {
         });
         if begun.await? {
             self.apply_or_give_up(backups, id, true).await?;
+            // What was done of it is in the record before it is turned back.
+            // While the record cannot be written this is refused, to be
+            // tried again: nothing is told as taken back that is not.
+            self.settle(backups, id).await?;
             let (of, kept, asked) = (id.to_string(), held.clone(), change.clone());
             let done = self.blocking(move |contents| {
                 let mut memory = lock(&kept.memory);
@@ -505,7 +529,8 @@ impl Contents {
         let drafts = self
             .blocking(move |contents| contents.drafts_back(&of, &change))
             .await?;
-        let done = self.note_and_do(backups, id, drafts, true).await?;
+        self.ask_for_backup(backups, id, &drafts).await?;
+        let done = self.note_and_do(backups, id, drafts, since, true).await?;
         Ok(done.told)
     }
 
@@ -587,6 +612,50 @@ impl Contents {
         Ok(())
     }
 
+    /// Keeps the contents of the server from being changed until what this
+    /// gives is let go of, for whoever exchanges its folder as a whole, and
+    /// says that it is exchanged from now on: what was asked of its contents
+    /// before, and is still being fetched or waits for this, was asked of
+    /// other files and is not done. [`Error::Changing`] if they are still
+    /// being changed after a while.
+    pub(crate) fn alone_for_exchange(&self, id: &str) -> Result<Alone> {
+        let held = self.held(id);
+        let end = std::time::Instant::now() + EXCHANGE_WAIT;
+        let alone = loop {
+            match held.changing.clone().try_lock_owned() {
+                Ok(alone) => break alone,
+                Err(_) if std::time::Instant::now() < end => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => return Err(Error::Changing(id.to_string())),
+            }
+        };
+        held.exchanged.fetch_add(1, Ordering::SeqCst);
+        Ok(alone)
+    }
+
+    /// [`Self::alone_for_exchange`] for an exchange that is not done over
+    /// what waits for the next start: [`Error::ContentWaits`] if something
+    /// waits to be done with the contents or is not brought to its end.
+    /// What cannot be read says neither, and fails.
+    pub(crate) fn hold_for_exchange(&self, id: &str) -> Result<Alone> {
+        let alone = self.refuse_waiting(id)?;
+        self.held(id).exchanged.fetch_add(1, Ordering::SeqCst);
+        Ok(alone)
+    }
+
+    /// Fails as [`Self::hold_for_exchange`] does, and says nothing of an
+    /// exchange: for whoever only asks whether there could be one.
+    pub(crate) fn refuse_waiting(&self, id: &str) -> Result<Alone> {
+        let held = self.held(id);
+        let alone = held.changing.clone().try_lock_owned();
+        let alone = alone.map_err(|_| Error::Changing(id.to_string()))?;
+        match self.read_next_anew(id, &held)? {
+            Some(_) => Err(Error::ContentWaits(id.to_string())),
+            None => Ok(alone),
+        }
+    }
+
     /// Has `bin` take what is taken out, in place of the Recycle Bin.
     #[doc(hidden)]
     pub fn trash_with(&self, bin: Bin) {
@@ -608,8 +677,20 @@ impl Contents {
             .collect()
     }
 
-    /// Removes what waits for a server that is no longer listed, and what was
-    /// kept of it.
+    /// The projects of what waits to be put in of this kind.
+    pub(super) fn coming(&self, id: &str, kind: Kind) -> Vec<String> {
+        let held = self.held(id);
+        let next = self.read_next(id, &held);
+        let steps = next.filter(|next| next.noting.is_none());
+        let steps = steps.map(|next| next.steps).into_iter().flatten();
+        steps
+            .filter(|step| step.kind == kind)
+            .filter_map(|step| step.then?.known?.project)
+            .collect()
+    }
+
+    /// Removes what waits for a server that is no longer listed, and the
+    /// files that the app kept of it.
     pub(super) fn forget_changes(&self, id: &str) {
         if let Some(file) = self.next_file(id) {
             let _ = std::fs::remove_file(file);
@@ -622,13 +703,15 @@ impl Contents {
     /// Fails while something else is exchanged in the folder of the server,
     /// or was when the app ended.
     async fn refuse_exchanged(self: &Arc<Self>, backups: &Arc<Backups>, id: &str) -> Result<()> {
-        let (backups, of) = (backups.clone(), id.to_string());
+        let (keeper, of) = (backups.clone(), id.to_string());
         let unfinished =
-            self.blocking(move |_| backups.exchanges(&of) || backups.restore_unfinished(&of));
-        match unfinished.await {
-            true => Err(Error::Changing(id.to_string())),
-            false => Ok(()),
+            self.blocking(move |_| keeper.exchanges(&of) || keeper.restore_unfinished(&of));
+        if unfinished.await {
+            return Err(Error::Changing(id.to_string()));
         }
+        // Not by what is noted of another modpack than the folder has.
+        let (keeper, of) = (backups.clone(), id.to_string());
+        self.blocking(move |_| keeper.settle_pack(&of)).await
     }
 
     /// Brings to an end what was begun, or is done and only to be noted,
@@ -662,6 +745,7 @@ impl Contents {
         backups: &Arc<Backups>,
         id: &str,
         drafts: Vec<Draft>,
+        since: u64,
         undo: bool,
     ) -> Result<Done> {
         // What was begun before is brought to an end first.
@@ -670,6 +754,11 @@ impl Contents {
         let change = ChangeId::new();
         let noted = {
             let _changing = held.changing.lock().await;
+            // The folder was exchanged as a whole since this was begun, as
+            // by an update of its modpack: it was asked of other files.
+            if since != held.exchanged.load(Ordering::SeqCst) {
+                return Err(Error::Changing(id.to_string()));
+            }
             let (of, kept, change) = (id.to_string(), held.clone(), change.clone());
             self.blocking(move |contents| contents.note(&of, &kept, drafts, change, undo))
                 .await?
@@ -786,6 +875,9 @@ impl Contents {
                         known.slug = Some(put.slug.clone());
                         known.title = Some(put.title.clone());
                         known.icon = put.icon.clone();
+                        if let Some(terrain) = put.terrain {
+                            (known.terrain, known.terrain_told) = (terrain, true);
+                        }
                         let thing = Thing {
                             path: file.name.clone(),
                             sha512: Some(file.sha512),
@@ -818,11 +910,13 @@ impl Contents {
                         name,
                         kind,
                         page,
+                        curseforge,
                         over,
                     } => {
                         let sha512 = sha512_of(&from).map_err(|error| failed(&from, error))?;
                         let mut known = Known::new(0, 0, sha512);
                         known.page = page;
+                        known.curseforge = curseforge;
                         let thing = Thing {
                             path: name.clone(),
                             sha512: Some(sha512),
@@ -945,15 +1039,7 @@ impl Contents {
         });
         (next.change, next.undo) = (change, undo);
         let root = self.store.with_server(id, |server| resolved(&server.dir))?;
-        // The bytes of the file that is at a place now, `None` if there is
-        // none, and nothing if nobody can tell.
-        let look = |at: &str| {
-            let found = spot(&root, at).ok()?;
-            if !found.is_there {
-                return Some(None);
-            }
-            sha512_of(&path_of(&root, &found.at)).ok().map(Some)
-        };
+        let look = |at: &str| bytes_at(&root, at);
         let mut touched = Vec::new();
         // The steps that this very request makes.
         let mut made = Vec::new();
@@ -1008,6 +1094,29 @@ impl Contents {
         self.write_next(id, held, (waits > 0).then_some(&next))?;
         reached(Moment::ContentWaits);
         Ok(Noted { before, waits })
+    }
+
+    /// Whether anything would wait with the drafts written down as `note`
+    /// does it. Writes nothing. What cannot be told counts as waiting.
+    fn leaves_waiting(&self, id: &str, held: &Held, drafts: Vec<Draft>) -> bool {
+        let Ok(before) = self.read_next_anew(id, held) else {
+            return true;
+        };
+        if before.as_ref().is_some_and(|before| before.is_underway()) {
+            return true;
+        }
+        let Ok(root) = self.store.with_server(id, |server| resolved(&server.dir)) else {
+            return true;
+        };
+        let mut steps = before.map_or_else(Vec::new, |before| before.steps);
+        let look = |at: &str| bytes_at(&root, at);
+        let mut made = Vec::new();
+        for draft in drafts {
+            if merge(&mut steps, draft, &look, &mut made).is_err() {
+                return true;
+            }
+        }
+        steps.iter().any(|step| !step.is_nothing())
     }
 
     fn next_file(&self, id: &str) -> Option<PathBuf> {
@@ -1089,6 +1198,16 @@ impl Contents {
         *lock(&held.next) = Some(next.cloned());
         Ok(())
     }
+}
+
+/// The bytes of the file that is at a place of the server folder `root` now,
+/// `None` if there is none, and nothing if nobody can tell.
+fn bytes_at(root: &Path, at: &str) -> Option<Option<Sha512>> {
+    let found = spot(root, at).ok()?;
+    if !found.is_there {
+        return Some(None);
+    }
+    sha512_of(&path_of(root, &found.at)).ok().map(Some)
 }
 
 /// What writing a change down left.

@@ -7,9 +7,16 @@
 ; without windows, /DIR names that folder, and /SERVERS, /JAVA and /CACHE count before
 ; what comes of it.
 ;
+; Setup runs without an administrator. Where the one folder takes one, the exe has
+; Windows ask and gives the user that folder, and all goes on as before. Without
+; windows nothing is asked, and setup fails. Started as an administrator, a new
+; folder among the programs is given to the user the same way, with no question to
+; show: the app as it is started later could not write there otherwise.
+;
 ; What is asked of the exe here (which places are in use, which will do, what may be
 ; removed) is in `crates/manager/src/installer.rs`. To try it out beside the real one,
-; give another /DAppId, /DAppName and /DSetupName.
+; give another /DAppId, /DAppName and /DSetupName. Such a one leaves what starts the
+; app with Windows alone.
 
 #ifndef Version
   #error Give the version: /DVersion=0.1.0
@@ -18,6 +25,10 @@
   #error Give the exe: /DExe=C:\...\oli-server-manager.exe
 #endif
 #define ExeName "oli-server-manager.exe"
+#ifdef AppId
+  ; Another app beside the real one.
+  #define TryOut
+#endif
 #ifndef AppId
   ; Never another one: Windows would take the next version for another app.
   #define AppId "F08CF4CF-7E6E-41F4-9E2C-9CD939240867"
@@ -88,7 +99,15 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#ExeName}"; Tasks: desktop
 [Registry]
 ; `VALUE` in `autostart.rs`: starting with Windows, which the app switches on and off.
 ; Setup leaves it as it is, and it goes with the app.
+#ifndef TryOut
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "mc-server-manager"; Flags: uninsdeletevalue dontcreatekey
+#endif
+
+[UninstallDelete]
+; What an update of the app can leave beside the exe, see `update.rs` of the core.
+Type: files; Name: "{app}\{#ExeName}.update-new"
+Type: files; Name: "{app}\{#ExeName}.update-new.part"
+Type: files; Name: "{app}\{#ExeName}.update-old"
 
 [Run]
 Filename: "{app}\{#ExeName}"; Description: "구동기 켜기"; Flags: nowait postinstall skipifsilent
@@ -99,6 +118,8 @@ const
   ProgramIdValue = 'ProgramDirectoryId';
   { The one folder that was named, where the removal takes it too if it is empty. }
   OneFolderValue = 'OneFolder';
+  { `NEEDS` in `installer.rs`: an administrator has to give the one folder. }
+  NeedsRights = 3;
 
 var
   Folder: TInputDirWizardPage;
@@ -140,11 +161,12 @@ begin
     Result := '구동기 파일을 실행하지 못했습니다. 백신이 막고 있으면 허용한 뒤 다시 하세요.';
 end;
 
-function AskSetup(What, Args: String; var Said: TArrayOfString): Boolean;
+{ The exit code of the exe asked about setup. }
+function AskSetup(What, Args: String; var Said: TArrayOfString): Integer;
 begin
   if not FileExists(ExpandConstant('{tmp}\{#ExeName}')) then
     ExtractTemporaryFile('{#ExeName}');
-  Result := Ask(ExpandConstant('{tmp}\{#ExeName}'), '--setup ' + What, Args, Said) = 0;
+  Result := Ask(ExpandConstant('{tmp}\{#ExeName}'), '--setup ' + What, Args, Said);
 end;
 
 function ProgramId(Dir: String): String;
@@ -152,7 +174,7 @@ var
   Said: TArrayOfString;
 begin
   Result := '';
-  if (Dir <> '') and AskSetup('program-id', Quoted(Dir), Said)
+  if (Dir <> '') and (AskSetup('program-id', Quoted(Dir), Said) = 0)
     and (GetArrayLength(Said) = 1)
   then
     Result := Said[0];
@@ -240,7 +262,7 @@ begin
   Result := '';
   if ProgramBeforeId = '' then
   begin
-    if not AskSetup('folder', Quoted(Trim(Folder.Values[0])) + Quoted('{#AppName}'), Said)
+    if (AskSetup('folder', Quoted(Trim(Folder.Values[0])) + Quoted('{#AppName}'), Said) <> 0)
       or (GetArrayLength(Said) <> 4)
     then
     begin
@@ -273,18 +295,47 @@ begin
   Result := Quoted(ProgramDir) + Quoted(ServersDir) + Quoted(JavaDir) + Quoted(CacheDir);
 end;
 
+{ Has the exe do `What`, `check` or `write`, with `Args`, and gives why it did not, or
+  nothing. Where it takes an administrator for the one folder, the exe has Windows ask
+  for one and it is done again: so this is only for right after [다음] or [설치] was
+  pressed, and without windows nothing is asked. }
+function AskPlaces(What, Args: String): String;
+var
+  Said: TArrayOfString;
+  Code: Integer;
+begin
+  Code := AskSetup(What, Args, Said);
+  if (Code = NeedsRights) and not WizardSilent() then
+  begin
+    Code := AskSetup('allow', Quoted(ProgramBefore) + Chosen(), Said);
+    if Code = 0 then
+    begin
+      Code := AskSetup(What, Args, Said);
+      { Allowed, and still not to be written to: the words of the exe would be of a no.
+        These are the ones `messages.rs` has for it. }
+      if Code = NeedsRights then
+      begin
+        Result := '이 폴더의 권한을 바꾸지 못했습니다. 다른 폴더를 고르세요.';
+        exit;
+      end;
+    end;
+  end;
+  if Code = 0 then
+    Result := ''
+  else
+    Result := Joined(Said);
+end;
+
 { The page counts as done only if the exe takes the places. }
 function CheckFolder(Sender: TWizardPage): Boolean;
 var
-  Said: TArrayOfString;
   Problem: String;
 begin
   Problem := SetPlaces();
   if Problem = '' then
     Problem := CheckProgram(ProgramDir);
   if Problem = '' then
-    if not AskSetup('check', Quoted(ProgramBefore) + Chosen(), Said) then
-      Problem := Joined(Said);
+    Problem := AskPlaces('check', Quoted(ProgramBefore) + Chosen());
   Result := Problem = '';
   if not Result then
     SuppressibleMsgBox(Problem, mbError, MB_OK, IDOK);
@@ -360,15 +411,12 @@ end;
 
 { Before anything is installed: if the places cannot be taken, nothing is. }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
-var
-  Said: TArrayOfString;
 begin
   Result := SetPlaces();
   if Result = '' then
     Result := CheckProgram(ProgramDir);
   if Result = '' then
-    if not AskSetup('write', Chosen(), Said) then
-      Result := Joined(Said);
+    Result := AskPlaces('write', Chosen());
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -494,6 +542,29 @@ begin
   until False;
 end;
 
+{ Whether a link to another folder is at `Path`, such as a junction the user made. }
+function IsLink(Path: String): Boolean;
+var
+  Found: TFindRec;
+begin
+  Result := False;
+  if FindFirst(Path, Found) then
+  try
+    { FILE_ATTRIBUTE_REPARSE_POINT }
+    Result := (Found.Attributes and $400) <> 0;
+  finally
+    FindClose(Found);
+  end;
+end;
+
+{ Removes the folder if nothing is in it. A link is the user's and stays: RemoveDir
+  would take it also where what it leads to is full. }
+procedure RemoveEmpty(Path: String);
+begin
+  if not IsLink(Path) then
+    RemoveDir(Path);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Said: TArrayOfString;
@@ -502,13 +573,21 @@ begin
   if (CurUninstallStep = usUninstall) and (RemoveDownloads or RemoveRecords) then
     if AskRemoval('now', Said) <> 0 then
       MsgBox(Joined(Said), mbInformation, MB_OK);
-  { The one folder goes if nothing is left in it. Only an empty folder can be removed
-    so, and servers, worlds and the files of others stay. }
+  { The one folder goes if nothing is left in it, and before that the folders the app
+    made there. Only an empty folder is removed so, and servers, worlds, links and the
+    files of others stay; nothing is removed behind a link named `servers`. Among the
+    programs the folder above lets nothing be removed: what the user was given of the
+    one folder is enough for itself. }
   if (CurUninstallStep = usPostUninstall) and (OneFolder <> '')
     and (CompareText(ExtractFileDir(ExpandConstant('{app}')), OneFolder) = 0)
   then
   begin
-    RemoveDir(ExpandConstant('{app}'));
-    RemoveDir(OneFolder);
+    RemoveEmpty(ExpandConstant('{app}'));
+    if not IsLink(AddBackslash(OneFolder) + 'servers') then
+      RemoveEmpty(AddBackslash(OneFolder) + 'servers\_backups');
+    RemoveEmpty(AddBackslash(OneFolder) + 'servers');
+    RemoveEmpty(AddBackslash(OneFolder) + 'java');
+    RemoveEmpty(AddBackslash(OneFolder) + 'cache');
+    RemoveEmpty(OneFolder);
   end;
 end;

@@ -3,17 +3,14 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, VARIANT_FALSE};
+use windows::Win32::Foundation::VARIANT_FALSE;
 use windows::Win32::NetworkManagement::WindowsFirewall::{
     INetFwPolicy2, INetFwRule, INetFwRule3, INetFwRules, NET_FW_ACTION_ALLOW, NET_FW_ACTION_BLOCK,
     NET_FW_MODIFY_STATE_INBOUND_BLOCKED, NET_FW_MODIFY_STATE_OK, NET_FW_PROFILE_TYPE2,
     NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC, NET_FW_RULE_DIR_IN,
     NetFwPolicy2, NetFwRule,
 };
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
-    CoInitializeEx, CoUninitialize,
-};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Ole::IEnumVARIANT;
 use windows::Win32::System::Variant::{VARIANT, VT_DISPATCH};
 use windows::core::{BSTR, Interface};
@@ -23,10 +20,12 @@ use windows_sys::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, RegCloseKey, RegOpenKeyExW, RegQueryInfoKeyW,
 };
 
+use super::NotAllowed;
 use super::admin::{Site, our_name};
-use super::place::{Stop, hold, is_java};
+use super::place::is_java;
 use super::policy::{App, Changes, Policy, Profile, Rule, Scope, ports_of};
-use super::{NotAllowed, wide};
+use crate::elevated::place::{Stop, hold};
+use crate::elevated::{self, wide};
 use crate::files::handles::Identity;
 use crate::reach::{PortKey, Proto};
 
@@ -61,28 +60,9 @@ pub(super) struct Firewall {
     rules: Vec<INetFwRule>,
 }
 
-/// Runs `work` with COM, which is started and ended on this thread. What `work`
-/// takes from COM must not outlive it.
+/// Runs `work` with COM, see [`elevated::with_com`].
 pub(super) fn with_com<T>(work: impl FnOnce() -> Result<T, NotAllowed>) -> Result<T, NotAllowed> {
-    struct Com;
-    impl Drop for Com {
-        fn drop(&mut self) {
-            // SAFETY: ends the start below, on the same thread.
-            unsafe { CoUninitialize() };
-        }
-    }
-    // SAFETY: takes flags only.
-    let started =
-        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-    // A thread that has COM in another way keeps it: the firewall takes both.
-    let _com = if started.is_ok() {
-        Some(Com)
-    } else if started == RPC_E_CHANGED_MODE {
-        None
-    } else {
-        return Err(NotAllowed::Failed);
-    };
-    work()
+    elevated::with_com(work).unwrap_or(Err(NotAllowed::Failed))
 }
 
 /// # Safety
@@ -404,7 +384,7 @@ unsafe fn add(
 #[cfg(test)]
 mod tests {
     use windows::Win32::Foundation::{S_FALSE, VARIANT_TRUE};
-    use windows::Win32::System::Com::COINIT_MULTITHREADED;
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
     use super::super::Wall;
     use super::super::admin::{change, own_name};

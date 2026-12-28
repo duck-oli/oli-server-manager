@@ -23,7 +23,7 @@ use mcsm_core::{
 };
 use tokio::sync::broadcast::error::RecvError;
 
-use super::{AppModel, Notification};
+use super::{AppModel, Notification, Wanted, is_of_rights, rights::Press};
 use crate::{
     backend::{ScheduleChange, Template, apply_schedule_change},
     messages::{Notice, explain, explain_run_failure, kind_of},
@@ -171,7 +171,7 @@ pub(super) struct ScheduleState {
     draining: HashMap<String, Task<()>>,
     /// The plans of the backups that are not written yet, oldest first, per
     /// server, each with whether the backups there are go along.
-    plan_writes: HashMap<String, VecDeque<(BackupPlan, bool)>>,
+    plan_writes: HashMap<String, VecDeque<(BackupPlan, bool, Press)>>,
     /// Why a server's plans could not be read.
     errors: HashMap<String, Notice>,
     /// When each switched-on schedule is next due, per server.
@@ -431,12 +431,15 @@ impl AppModel {
         if self.quitting() {
             return;
         }
+        // Whether it may bring up a prompt goes by when it was pressed, not by
+        // when its turn comes.
+        let press = self.press();
         let queue = self
             .schedules
             .plan_writes
             .entry(id.to_string())
             .or_default();
-        queue.push_back((plan, take_along));
+        queue.push_back((plan, take_along, press));
         let is_first = queue.len() == 1;
         self.refresh_displayed_plans(id);
         cx.notify();
@@ -450,10 +453,18 @@ impl AppModel {
                     let queue = model.schedules.plan_writes.get(&of)?;
                     queue.front().cloned()
                 });
-                let Ok(Some((plan, take_along))) = next else {
+                let Ok(Some((plan, take_along, press))) = next else {
                     break;
                 };
-                let set = backend.set_backup_plan(&of, plan, take_along).await;
+                let Ok(set) = this.update(cx, |model, cx| {
+                    let (backend, id) = (backend.clone(), of.clone());
+                    let work = move || backend.set_backup_plan(&id, plan.clone(), take_along);
+                    let wanted = Wanted::BackupPlan(of.clone());
+                    model.with_rights_of(press, wanted, |_, _| true, work, cx)
+                }) else {
+                    break;
+                };
+                let set = set.await;
                 let stored = backend.plans(&of).await.ok();
                 let more = this.update(cx, |model, cx| {
                     model.backup_plan_written(&of, set, stored, cx)
@@ -478,13 +489,19 @@ impl AppModel {
         let Some(queue) = self.schedules.plan_writes.get_mut(of) else {
             return false;
         };
-        queue.pop_front();
+        let moved = queue
+            .pop_front()
+            .is_some_and(|(plan, ..)| plan.dir.is_some());
         if let Err(error) = set
             && !matches!(error, Error::Cancelled)
         {
             tracing::warn!(server = %of, kind = kind_of(&error), "cannot change the backup plan");
-            // Those that wait were made on top of it.
-            queue.clear();
+            // Those that wait were made on top of it. A folder that was not
+            // allowed is the exception: what was changed beside it while
+            // Windows was asked keeps the folder there is.
+            if !(moved && is_of_rights(&error)) {
+                queue.clear();
+            }
             self.fail("백업 설정을 바꾸지 못했습니다", vec![explain(&error)], cx);
         }
         let more = self
@@ -740,7 +757,7 @@ impl AppModel {
         // What is being written lies over it. The folder stays the one there is
         // until it has been changed.
         let writes = self.schedules.plan_writes.get(id);
-        if let Some((plan, _)) = writes.and_then(VecDeque::back) {
+        if let Some((plan, ..)) = writes.and_then(VecDeque::back) {
             let dir = shown.backup.dir.take();
             shown.backup = BackupPlan {
                 dir,

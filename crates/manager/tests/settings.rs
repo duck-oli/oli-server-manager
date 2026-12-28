@@ -1233,6 +1233,7 @@ fn the_folder_for_new_servers_is_checked(cx: &mut TestAppContext) {
             writable: false,
             one_drive: false,
             own: false,
+            rights: mcsm_core::rights::Need::Nothing,
         },
     );
     backend.set_folder_check(
@@ -1241,6 +1242,7 @@ fn the_folder_for_new_servers_is_checked(cx: &mut TestAppContext) {
             writable: true,
             one_drive: false,
             own: true,
+            rights: mcsm_core::rights::Need::Nothing,
         },
     );
     backend.set_folder_check(
@@ -1249,6 +1251,7 @@ fn the_folder_for_new_servers_is_checked(cx: &mut TestAppContext) {
             writable: true,
             one_drive: true,
             own: false,
+            rights: mcsm_core::rights::Need::Nothing,
         },
     );
     let run = launch(cx, backend);
@@ -2176,6 +2179,7 @@ fn the_last_folder_chosen_wins(cx: &mut TestAppContext) {
             writable: false,
             one_drive: false,
             own: false,
+            rights: mcsm_core::rights::Need::Nothing,
         },
     );
     let run = launch(cx, backend);
@@ -2593,6 +2597,7 @@ fn an_answer_counts_only_for_the_newest_check_of_a_folder(cx: &mut TestAppContex
             writable: false,
             one_drive: false,
             own: false,
+            rights: mcsm_core::rights::Need::Nothing,
         },
     );
     run.backend.hold_check(first.clone());

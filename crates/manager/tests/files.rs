@@ -1363,8 +1363,9 @@ fn reloading_keeps_the_text_until_the_new_one_is_there(cx: &mut TestAppContext) 
     run.backend.release_file_reads();
     cx.run_until_parked();
     assert_eq!(run.page(cx), Page::Overview);
+    // The file was clean by then, so it was left with the page.
     run.click(cx, "파일");
-    assert_eq!(run.editor(cx), "theirs=1\n");
+    assert_eq!(run.location(cx), "참나무 마을");
 }
 
 #[gpui_kit::test]
@@ -2143,4 +2144,95 @@ fn a_new_version_of_the_app_waits_for_a_change_of_files_on_any_page(cx: &mut Tes
     run.backend.release_file_changes();
     cx.run_until_parked();
     assert_eq!(holds(cx), None);
+}
+
+// Leaving the page
+
+#[gpui_kit::test]
+fn the_page_begins_at_the_server_folder_again_after_another_page(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.backend.put_file(OAK, "config/deeper/note.txt", "a");
+    for other in ["현황", "홈", "서버 추가", "구동기 설정"] {
+        run.later(cx, 2000);
+        run.click(cx, "config");
+        run.click(cx, "deeper");
+        assert_eq!(run.location(cx), "참나무 마을 / config / deeper");
+        run.click(cx, "note.txt");
+        run.click(cx, "파일 닫기");
+        run.click_with(cx, "note.txt", ctrl());
+
+        run.click(cx, other);
+        run.backend.hold_file_lists();
+        // Not every page has the server's menu.
+        if other != "현황" {
+            run.click(cx, "참나무 마을, 켜짐");
+        }
+        run.click(cx, "파일");
+        assert_eq!(run.location(cx), "참나무 마을", "after {other}");
+        assert_eq!(run.rows(cx), Vec::<String>::new(), "no old list");
+        run.backend.release_file_lists();
+        cx.run_until_parked();
+        assert!(!run.chosen(cx, "config"));
+    }
+}
+
+#[gpui_kit::test]
+fn a_file_and_a_search_are_left_with_the_page(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.click(cx, "config");
+    run.click(cx, "paper-global.yml");
+    run.click(cx, "현황");
+    run.click(cx, "파일");
+    assert!(!run.has(cx, "파일 닫기"));
+    assert_eq!(run.location(cx), "참나무 마을");
+
+    run.click(cx, "이름으로 찾기");
+    run.type_text(cx, "paper");
+    run.later(cx, 500);
+    run.click(cx, "현황");
+    run.click(cx, "파일");
+    assert!(!run.has(cx, "찾기 닫기"));
+    assert!(run.has(cx, "server.properties"));
+}
+
+#[gpui_kit::test]
+fn text_that_stayed_is_there_on_coming_back(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.click(cx, "config");
+    run.click(cx, "paper-global.yml");
+    run.edit(cx, "#kept\n");
+    // Past the question, as no way of the app's own does.
+    run.model.update(cx, |model, cx| {
+        model.set_edited(false);
+        model.open(Page::Overview, cx);
+    });
+    cx.run_until_parked();
+    run.click(cx, "파일");
+    assert!(run.editor(cx).starts_with("#kept\n"));
+    assert_eq!(run.location(cx), "참나무 마을 / config / paper-global.yml");
+}
+
+#[gpui_kit::test]
+fn a_window_that_is_not_seen_keeps_its_folder(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.click(cx, "config");
+    let window = run.open(cx);
+    cx.simulate_window_visibility_change(window, WindowVisibility::Hidden);
+    cx.run_until_parked();
+    run.set_state(cx, RunState::Stopped);
+    cx.simulate_window_visibility_change(window, WindowVisibility::Visible);
+    cx.run_until_parked();
+    assert_eq!(run.location(cx), "참나무 마을 / config");
+}
+
+#[gpui_kit::test]
+fn a_removal_is_undone_after_the_page_was_left(cx: &mut TestAppContext) {
+    let run = files(cx);
+    run.click(cx, "config");
+    run.click(cx, "휴지통으로 보내기, paper-global.yml");
+    run.click(cx, "현황");
+    run.click(cx, "파일");
+    assert_eq!(run.location(cx), "참나무 마을");
+    run.answer(cx, "되돌리기");
+    assert!(run.there("config/paper-global.yml"));
 }

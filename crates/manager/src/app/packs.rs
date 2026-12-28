@@ -1,0 +1,837 @@
+//! The modpacks of the listed servers, between the screens and the backend:
+//! what is known and done of the pack of each. It lives as long as the app, so
+//! that nothing is lost when a page is left. What is chosen for a server that
+//! is yet to be made is in [`super::pack_form`].
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    time::{Duration, Instant},
+};
+
+use gpui_kit::{Context, Task};
+use mcsm_core::{
+    Error,
+    backup::{BackupJob, Work},
+    content::modrinth::{Query, Sort, Version, What},
+    core_change::Concern,
+    jobs::JobState,
+    packs::{CanUpdate, PackAbout, PackChanged, PackUndo, Source},
+    run::RunState,
+};
+use tokio::sync::oneshot;
+
+use super::{AppModel, Narrow, Page, Question, Wanted, content::WHILE_STARTING};
+use crate::{
+    backend::Fut,
+    messages::{Notice, explain, kind_of},
+    pages::{object, settings::unheld},
+};
+
+/// A pack is asked about no more often than this, unless it became another.
+const ASK_NEWER_EVERY: Duration = Duration::from_secs(5 * 60);
+
+/// A server, the version it had when it was asked about, and the question.
+type AskedNewer = (
+    String,
+    Option<String>,
+    Fut<mcsm_core::Result<Option<Version>>>,
+);
+
+/// What the user asked to have done with the pack of a server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackChange {
+    /// It is exchanged for this version.
+    Update(Version),
+    /// The last update is taken back.
+    Undo(PackUndo),
+}
+
+impl PackChange {
+    fn failed(&self) -> &'static str {
+        match self {
+            PackChange::Update(_) => "업데이트하지 못했습니다",
+            PackChange::Undo(_) => "되돌리지 못했습니다",
+        }
+    }
+}
+
+/// What `--demo` shows of the modpacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackDemo {
+    /// "모드팩" of the page for adding a server.
+    Find,
+    /// The first pack that is found is chosen there.
+    Form,
+    /// CurseForge is waited at there for what is downloaded.
+    Web,
+    /// What is in the pack of a server is listed.
+    Open,
+    /// The question of its update is up.
+    Update,
+    /// It was updated, and the window of what was replaced is up.
+    Settings,
+    /// The window of all that updates kept is up.
+    Kept,
+}
+
+/// What is known of the pack of one server.
+#[derive(Default)]
+pub(crate) struct ServerPack {
+    /// `None` for a server that was made of no pack, and before it is read.
+    pub(crate) about: Option<PackAbout>,
+    /// The newer version Modrinth has.
+    pub(crate) newer: Option<Version>,
+    pub(crate) undo: Option<PackUndo>,
+    /// The files of the user's own that updates set aside: the pack that was
+    /// left, then the place.
+    pub(crate) kept: Vec<String>,
+    /// Those of them that the last update set aside.
+    pub(crate) kept_last: Vec<String>,
+    /// What is to be said before it is updated to the version of this id.
+    pub(crate) can: Option<(String, CanPack)>,
+    /// The look that tells it: given up when this is let go of.
+    looking: Option<gpui_kit::Task<()>>,
+    /// What the last update changed that the user has not looked at.
+    pub(crate) changed: Option<PackChanged>,
+    /// It is being updated or taken back.
+    pub(crate) busy: bool,
+    /// The number of the latest reading: an answer to an earlier one is dropped.
+    asked: u64,
+    /// When a newer version of it was last asked for.
+    asked_newer: Option<Instant>,
+}
+
+/// What a look at a version of a pack said, before the server is updated to it.
+pub(crate) enum CanPack {
+    Asking,
+    No(Notice),
+    Yes {
+        concerns: Vec<Concern>,
+        may_exceed: bool,
+    },
+}
+
+/// A kept file the files page is to show.
+pub(crate) struct KeptAt {
+    /// It is asked anew with each number.
+    pub(crate) number: u64,
+    pub(crate) server: String,
+    pub(crate) name: String,
+}
+
+#[derive(Default)]
+pub(super) struct PackState {
+    servers: HashMap<String, ServerPack>,
+    kept_at: Option<KeptAt>,
+    /// The server and the version of its pack that an update is to be asked
+    /// about.
+    update_wanted: Option<(String, Version)>,
+    asked: u64,
+    demo: Option<PackDemo>,
+    /// The servers whose packs are to be asked about, in that order.
+    newer_wanted: VecDeque<String>,
+    /// They are being asked about.
+    asking_newer: bool,
+    /// Failed restores that a question of a pack speaks for.
+    claimed: HashSet<u64>,
+}
+
+impl AppModel {
+    /// Opens what `demo` is of; the page does the rest once it has its lists.
+    pub fn show_pack_demo(&mut self, demo: PackDemo, cx: &mut Context<Self>) {
+        if demo == PackDemo::Web {
+            self.packs.demo = Some(demo);
+        } else if !matches!(demo, PackDemo::Find | PackDemo::Form) {
+            self.packs.demo = Some(demo);
+            self.open(Page::Content, cx);
+            return;
+        }
+        self.open(Page::AddServer, cx);
+        let form = self.pack_form.clone();
+        form.update(cx, |form, cx| form.set_front(true, cx));
+        if demo == PackDemo::Form {
+            let query = Query {
+                text: String::new(),
+                fit: None,
+                what: What::Pack {
+                    game: None,
+                    loaders: Vec::new(),
+                },
+                with: Vec::new(),
+                without: Vec::new(),
+                sort: Sort::Relevance,
+                offset: 0,
+            };
+            let found = self.backend.search_content(query);
+            cx.spawn(async move |_, cx| {
+                let found = found.await.ok();
+                if let Some(hit) = found.and_then(|page| page.hits.into_iter().next()) {
+                    form.update(cx, |form, cx| {
+                        form.choose_found(&hit, Narrow::default(), cx);
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    pub(crate) fn take_pack_demo(&mut self) -> Option<PackDemo> {
+        self.packs.demo.take()
+    }
+
+    /// Whether `--demo` asks for CurseForge on the page for adding a server.
+    pub(crate) fn take_pack_web_demo(&mut self) -> bool {
+        let asked = self.packs.demo == Some(PackDemo::Web);
+        if asked {
+            self.packs.demo = None;
+        }
+        asked
+    }
+
+    pub(crate) fn server_pack(&self, id: &str) -> Option<&ServerPack> {
+        self.packs
+            .servers
+            .get(id)
+            .filter(|pack| pack.about.is_some())
+    }
+
+    /// Whether the pack of a server has a newer version.
+    pub(crate) fn pack_updates(&self, id: &str) -> usize {
+        usize::from(
+            self.server_pack(id)
+                .is_some_and(|pack| pack.newer.is_some()),
+        )
+    }
+
+    /// Reads what there is to know of the pack of a server, and has a newer
+    /// version of it asked for.
+    pub(crate) fn read_pack(&mut self, id: &str, cx: &mut Context<Self>) {
+        let pack = self.packs.servers.entry(id.to_string()).or_default();
+        pack.asked += 1;
+        let asked = pack.asked;
+        let id = id.to_string();
+        let about = self.backend.pack_about(&id);
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let about = about.await;
+            let of_modrinth = about.as_ref().is_some_and(|about| about.project.is_some());
+            let was_made = about.is_some();
+            let current = this.update(cx, |model, cx| {
+                let pack = model.current_read(&id, asked)?;
+                if pack.about != about {
+                    // What was told of another version is not of this one.
+                    if pack.about.is_some() {
+                        pack.newer = None;
+                    }
+                    pack.asked_newer = None;
+                    pack.about = about;
+                    cx.notify();
+                }
+                Some(())
+            });
+            if !matches!(current, Ok(Some(()))) || !was_made {
+                return;
+            }
+            let (undo, kept) = (backend.pack_undo(&id), backend.kept_files(&id));
+            let (undo, kept) = (undo.await, kept.await);
+            let _ = this.update(cx, |model, cx| {
+                let Some(pack) = model.current_read(&id, asked) else {
+                    return;
+                };
+                pack.undo = undo;
+                pack.kept = kept;
+                cx.notify();
+                if of_modrinth {
+                    model.want_newer(&id, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn current_read(&mut self, id: &str, asked: u64) -> Option<&mut ServerPack> {
+        let pack = self.packs.servers.get_mut(id)?;
+        (pack.asked == asked).then_some(pack)
+    }
+
+    /// Has Modrinth asked for a newer version of the pack of a server, in its
+    /// turn: one server after the other, and none while a server starts.
+    fn want_newer(&mut self, id: &str, cx: &mut Context<Self>) {
+        let wanted = &mut self.packs.newer_wanted;
+        if !wanted.iter().any(|one| one == id) {
+            wanted.push_back(id.to_string());
+        }
+        if std::mem::replace(&mut self.packs.asking_newer, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(starting) = this.update(cx, |model, _| model.one_is_starting()) else {
+                    return;
+                };
+                if starting {
+                    cx.background_executor().timer(WHILE_STARTING).await;
+                    continue;
+                }
+                let Ok(Some((id, version, newer))) =
+                    this.update(cx, |model, cx| model.next_newer(cx))
+                else {
+                    return;
+                };
+                let newer = newer.await;
+                let told = this.update(cx, |model, cx| {
+                    model.took_newer(&id, version, newer, cx);
+                });
+                if told.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The next server to ask about, with the version it has and the question.
+    /// One that was asked about lately is left out.
+    fn next_newer(&mut self, cx: &Context<Self>) -> Option<AskedNewer> {
+        let now = cx.background_executor().now();
+        while let Some(id) = self.packs.newer_wanted.pop_front() {
+            let Some(pack) = self.packs.servers.get_mut(&id) else {
+                continue;
+            };
+            let lately = pack
+                .asked_newer
+                .is_some_and(|at| now.duration_since(at) < ASK_NEWER_EVERY);
+            let Some(about) = pack.about.as_ref().filter(|about| about.project.is_some()) else {
+                continue;
+            };
+            if lately {
+                continue;
+            }
+            let version = about.version.clone();
+            pack.asked_newer = Some(now);
+            let newer = self.backend.newer_pack(&id);
+            return Some((id, version, newer));
+        }
+        self.packs.asking_newer = false;
+        None
+    }
+
+    /// An answer about another version than the server has by now is dropped.
+    fn took_newer(
+        &mut self,
+        id: &str,
+        version: Option<String>,
+        newer: mcsm_core::Result<Option<Version>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pack) = self.packs.servers.get_mut(id) else {
+            return;
+        };
+        if pack
+            .about
+            .as_ref()
+            .is_none_or(|about| about.version != version)
+        {
+            return;
+        }
+        match newer {
+            Ok(newer) => {
+                pack.newer = newer;
+                cx.notify();
+            }
+            Err(error) => tracing::info!(
+                server = %id,
+                kind = kind_of(&error),
+                "cannot look for a newer pack"
+            ),
+        }
+    }
+
+    /// Asks what is to be said before the pack of a server is exchanged for
+    /// `to`: the question of the update shows it, and waits for it. What comes
+    /// back is heard from if the question is to go quietly: the look takes
+    /// rights, and Windows was asked about something else.
+    pub(crate) fn ask_can_update(
+        &mut self,
+        id: &str,
+        to: &Version,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<()> {
+        let (quiet, quieted) = oneshot::channel();
+        let press = self.press();
+        let Some(pack) = self.packs.servers.get_mut(id) else {
+            return quieted;
+        };
+        let Some(project) = pack.about.as_ref().and_then(|about| about.project.clone()) else {
+            return quieted;
+        };
+        pack.can = Some((to.id.clone(), CanPack::Asking));
+        let source = Source::Modrinth {
+            project,
+            version: to.clone(),
+        };
+        let asked = self.backend.can_update_pack(id, source.clone());
+        let (server, of) = (id.to_string(), to.id.clone());
+        let looking = cx.spawn(async move |this, cx| {
+            let id = server;
+            let mut can = asked.await;
+            if let CanUpdate::No(Error::NeedsRights { folder, what }) = &can {
+                let (folder, what) = (folder.clone(), *what);
+                let Ok(allowed) = this.update(cx, |model, cx| {
+                    if !model.may_ask(press) {
+                        return Task::ready(Err(Error::Cancelled));
+                    }
+                    let (backend, of) = (model.backend.clone(), id.clone());
+                    // Looked at once more, as the pack was.
+                    let work = move || {
+                        let asked = backend.can_update_pack(&of, source.clone());
+                        async move {
+                            match asked.await {
+                                CanUpdate::No(error @ Error::NeedsRights { .. }) => Err(error),
+                                can => Ok(can),
+                            }
+                        }
+                    };
+                    model.allowed_then(Wanted::Pack(id.clone()), folder, what, work, cx)
+                }) else {
+                    return;
+                };
+                can = match allowed.await {
+                    // Nothing is said of it, and it may be pressed again.
+                    Err(Error::Cancelled) => {
+                        let _ = this.update(cx, |model, cx| {
+                            if let Some(pack) = model.packs.servers.get_mut(&id) {
+                                pack.can = None;
+                                cx.notify();
+                            }
+                        });
+                        let _ = quiet.send(());
+                        return;
+                    }
+                    Err(error) => CanUpdate::No(error),
+                    Ok(can) => can,
+                };
+            }
+            let can = match can {
+                CanUpdate::No(error) => CanPack::No(explain(&error)),
+                CanUpdate::Yes {
+                    concerns,
+                    may_exceed,
+                } => CanPack::Yes {
+                    concerns,
+                    may_exceed,
+                },
+            };
+            let _ = this.update(cx, |model, cx| {
+                // Not for a version that was asked about since.
+                let pack = model.packs.servers.get_mut(&id);
+                if let Some((asked, answer)) = pack.and_then(|pack| pack.can.as_mut())
+                    && *asked == of
+                {
+                    *answer = can;
+                    cx.notify();
+                }
+            });
+        });
+        if let Some(pack) = self.packs.servers.get_mut(id) {
+            pack.looking = Some(looking);
+        }
+        quieted
+    }
+
+    /// The question of an update was closed without an answer: the look at
+    /// the pack is given up, and nothing of it is agreed to.
+    pub(crate) fn forget_can_update(&mut self, id: &str) {
+        if let Some(pack) = self.packs.servers.get_mut(id) {
+            pack.can = None;
+            pack.looking = None;
+        }
+    }
+
+    /// Asks whether what waits for the next start is given up for an update
+    /// to `to`, before the pack is looked at: the core looks at none while
+    /// something waits.
+    pub(crate) fn ask_update_waits(
+        &mut self,
+        id: &str,
+        count: usize,
+        to: Version,
+        cx: &mut Context<Self>,
+    ) {
+        let may_stop = self.is_on(id);
+        self.ask_waits(id.to_string(), count, PackChange::Update(to), may_stop, cx);
+    }
+
+    pub(crate) fn has_update_wanted(&self, id: &str) -> bool {
+        let wanted = self.packs.update_wanted.as_ref();
+        wanted.is_some_and(|(of, _)| of == id)
+    }
+
+    /// The version the question of an update is to be asked for, now that
+    /// what waited was given up.
+    pub(crate) fn take_update_wanted(&mut self, id: &str) -> Option<Version> {
+        let wanted = self.packs.update_wanted.take_if(|(of, _)| of == id)?;
+        Some(wanted.1)
+    }
+
+    /// Exchanges the pack of a server, or takes the last update back. What
+    /// waits to be done with its contents is asked about first; the answer
+    /// counts wherever the user is by then.
+    pub(crate) fn change_pack(
+        &mut self,
+        id: &str,
+        change: PackChange,
+        may_stop: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.do_change(id, change, may_stop, false, cx);
+    }
+
+    /// Gives up what waits, as the user said, and goes on. An update whose
+    /// pack was not looked at yet is asked about first: what is to be said of
+    /// that version comes before anything is agreed to.
+    pub(super) fn drop_and_change(
+        &mut self,
+        id: &str,
+        change: PackChange,
+        may_stop: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let pack = self.server_pack(id);
+        let told = |to: &Version| {
+            let can = pack.and_then(|pack| pack.can.as_ref());
+            can.is_some_and(|(of, can)| *of == to.id && matches!(can, CanPack::Yes { .. }))
+        };
+        let to = match &change {
+            PackChange::Update(to) if !told(to) => to.clone(),
+            _ => return self.do_change(id, change, may_stop, true, cx),
+        };
+        if self.quitting() || unheld(self, id).is_some() {
+            return;
+        }
+        self.set_pack_busy(id, true, cx);
+        let dropped = self.backend.drop_content_waiting(id);
+        let id = id.to_string();
+        cx.spawn(async move |this, cx| {
+            let dropped = dropped.await;
+            let _ = this.update(cx, |model, cx| {
+                model.set_pack_busy(&id, false, cx);
+                match dropped {
+                    Ok(()) => {
+                        model.packs.update_wanted = Some((id, to));
+                        cx.notify();
+                    }
+                    Err(error) => model.pack_failed(&id, change.failed(), &error, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn do_change(
+        &mut self,
+        id: &str,
+        change: PackChange,
+        may_stop: bool,
+        drop_first: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.quitting() || unheld(self, id).is_some() {
+            return;
+        }
+        let Some(pack) = self.server_pack(id).filter(|pack| !pack.busy) else {
+            return;
+        };
+        let project = pack.about.as_ref().and_then(|about| about.project.clone());
+        if matches!(change, PackChange::Update(_)) && project.is_none() {
+            return;
+        }
+        // What the user was told of this version is what they agreed to.
+        let agreed = match (&change, &pack.can) {
+            (PackChange::Update(to), Some((of, CanPack::Yes { concerns, .. }))) if *of == to.id => {
+                concerns.clone()
+            }
+            _ => Vec::new(),
+        };
+        self.set_pack_busy(id, true, cx);
+        let backend = self.backend.clone();
+        let id = id.to_string();
+        cx.spawn(async move |this, cx| {
+            if drop_first {
+                if let Err(error) = backend.drop_content_waiting(&id).await {
+                    let _ = this.update(cx, |model, cx| {
+                        model.set_pack_busy(&id, false, cx);
+                        model.pack_failed(&id, change.failed(), &error, cx);
+                    });
+                    return;
+                }
+            } else {
+                let count = backend.content_waiting(&id).await;
+                if count > 0 {
+                    let _ = this.update(cx, |model, cx| {
+                        model.ask_waits(id, count, change, may_stop, cx);
+                    });
+                    return;
+                }
+            }
+            // The app may have been told to end meanwhile. The jobs there are
+            // tell a failure of this one from those before it.
+            let Ok(Some(before)) = this.update(cx, |model, cx| {
+                if model.quitting() {
+                    model.set_pack_busy(&id, false, cx);
+                    return None;
+                }
+                let jobs = model.backend.backup_jobs();
+                let before = jobs.borrow().iter().map(|job| job.id).collect::<Vec<u64>>();
+                Some(before)
+            }) else {
+                return;
+            };
+            let done = match change.clone() {
+                PackChange::Update(to) => {
+                    let source = Source::Modrinth {
+                        project: project.unwrap_or_default(),
+                        version: to,
+                    };
+                    let Ok(done) = this.update(cx, |model, cx| {
+                        let (backend, of) = (backend.clone(), id.clone());
+                        let work = move || {
+                            backend.update_pack(&of, source.clone(), agreed.clone(), may_stop)
+                        };
+                        model.with_rights(Wanted::Pack(id.clone()), work, cx)
+                    }) else {
+                        return;
+                    };
+                    done.await.map(Some)
+                }
+                PackChange::Undo(undo) => {
+                    let done = backend.undo_pack(&id, undo, may_stop).await;
+                    done.map(|()| None)
+                }
+            };
+            if matches!(done, Err(Error::ContentWaits(_))) {
+                let count = backend.content_waiting(&id).await;
+                let _ = this.update(cx, |model, cx| {
+                    // What the list of backups has of it is said by this.
+                    model.claim_failed_restores(&id, &before);
+                    model.ask_waits(id, count, change, may_stop, cx);
+                });
+                return;
+            }
+            // With what it set aside, so that each file of the report can be
+            // opened as soon as the report is there.
+            let kept = backend.kept_files(&id).await;
+            let _ = this.update(cx, |model, cx| {
+                model.set_pack_busy(&id, false, cx);
+                model.changed_pack(&id, &change, done, kept, &before, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Asks whether what waits is to be given up; `count` is 0 where the core
+    /// alone knows of it.
+    fn ask_waits(
+        &mut self,
+        id: String,
+        count: usize,
+        change: PackChange,
+        may_stop: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_pack_busy(&id, false, cx);
+        self.ask(
+            Question::PackWaits {
+                id,
+                count,
+                change,
+                may_stop,
+            },
+            cx,
+        );
+    }
+
+    fn changed_pack(
+        &mut self,
+        id: &str,
+        change: &PackChange,
+        done: mcsm_core::Result<Option<PackChanged>>,
+        kept: Vec<String>,
+        before: &[u64],
+        cx: &mut Context<Self>,
+    ) {
+        match done {
+            Ok(changed) => {
+                if let Some(pack) = self.packs.servers.get_mut(id) {
+                    // What is noted of it is of another version now.
+                    pack.newer = None;
+                    pack.can = None;
+                    let is_new = |name: &&String| !pack.kept.contains(name);
+                    pack.kept_last = kept.iter().filter(is_new).cloned().collect();
+                    pack.kept = kept;
+                    pack.changed = changed.filter(|changed| {
+                        !changed.settings_kept.is_empty()
+                            || !changed.mods_kept.is_empty()
+                            || !changed.mods_off.is_empty()
+                    });
+                }
+                let said = match change {
+                    PackChange::Update(_) => "업데이트했습니다",
+                    PackChange::Undo(_) => "되돌렸습니다",
+                };
+                self.say_of_pack(id, said, cx);
+            }
+            // The user's own doing, in the downloads.
+            Err(Error::Cancelled) => {}
+            Err(error) => {
+                // The way back runs as a restore, whose failure the list of
+                // backups tells of already.
+                let told = matches!(change, PackChange::Undo(_))
+                    && !self.failed_restores(id, before).is_empty();
+                // The pack is there: only the noting is open.
+                let title = match error {
+                    Error::PackUnsettled(_) => "기록하지 못했습니다",
+                    _ => change.failed(),
+                };
+                if !told {
+                    self.pack_failed(id, title, &error, cx);
+                }
+            }
+        }
+        // The version, the game and the core may be others now.
+        if let Some(pack) = self.packs.servers.get_mut(id) {
+            pack.asked_newer = None;
+        }
+        self.reload(cx);
+        self.read_pack(id, cx);
+    }
+
+    /// The restores of the server that failed since `before`, of those that
+    /// are told of by the list of backups.
+    fn failed_restores(&self, id: &str, before: &[u64]) -> Vec<u64> {
+        let jobs = self.backend.backup_jobs();
+        let jobs = jobs.borrow();
+        jobs.iter()
+            .filter(|job| {
+                job.server_id == id
+                    && job.work == Work::Restore
+                    && matches!(&job.state, JobState::Failed(error)
+                        if !matches!(**error, Error::AlreadyRunning(_)))
+                    && !before.contains(&job.id)
+            })
+            .map(|job| job.id)
+            .collect()
+    }
+
+    fn claim_failed_restores(&mut self, id: &str, before: &[u64]) {
+        let claimed = self.failed_restores(id, before);
+        self.packs.claimed.extend(claimed);
+    }
+
+    /// Whether what a failed job says is left to the screens of the pack: a way
+    /// back that found something waiting asks about it instead.
+    pub(super) fn pack_answers(&mut self, job: &BackupJob, error: &Error) -> bool {
+        let waits = job.work == Work::Restore && matches!(error, Error::ContentWaits(_));
+        waits
+            && (self.packs.claimed.remove(&job.id)
+                || self
+                    .packs
+                    .servers
+                    .get(&job.server_id)
+                    .is_some_and(|pack| pack.busy))
+    }
+
+    fn set_pack_busy(&mut self, id: &str, busy: bool, cx: &mut Context<Self>) {
+        if let Some(pack) = self.packs.servers.get_mut(id) {
+            pack.busy = busy;
+            cx.notify();
+        }
+    }
+
+    fn pack_failed(&mut self, id: &str, title: &str, error: &Error, cx: &mut Context<Self>) {
+        tracing::warn!(server = %id, kind = kind_of(error), "cannot change the modpack");
+        let title = match self.selected.as_deref() == Some(id) {
+            true => title.to_string(),
+            false => {
+                let name = self.name_of(id);
+                format!("'{name}'{} {title}", object(&name))
+            }
+        };
+        self.fail(&title, vec![explain(error)], cx);
+    }
+
+    /// Says what was done, if the page of contents of that server is in front.
+    fn say_of_pack(&mut self, id: &str, said: &'static str, cx: &mut Context<Self>) {
+        if self.page != Page::Content || self.selected.as_deref() != Some(id) {
+            return;
+        }
+        if let Some(window) = self.window {
+            let _ = window.update(cx, |_, window, cx| {
+                mcsm_ui::toast(said).show(window, cx);
+            });
+        }
+    }
+
+    /// The window about what was set aside was answered: it is not shown of
+    /// itself again.
+    pub(crate) fn seen_pack_changes(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(pack) = self.packs.servers.get_mut(id) {
+            pack.changed = None;
+            cx.notify();
+        }
+    }
+
+    /// Sends the kept files of the user's own to the Recycle Bin.
+    pub(crate) fn forget_kept(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.quitting() {
+            return;
+        }
+        let done = self.backend.forget_kept_files(id);
+        let backend = self.backend.clone();
+        let id = id.to_string();
+        cx.spawn(async move |this, cx| {
+            let done = done.await;
+            // Only they can be others now.
+            let kept = backend.kept_files(&id).await;
+            let _ = this.update(cx, |model, cx| {
+                if let Some(pack) = model.packs.servers.get_mut(&id) {
+                    pack.kept = kept;
+                    cx.notify();
+                }
+                match done {
+                    Ok(()) => model.seen_pack_changes(&id, cx),
+                    Err(error) => {
+                        model.pack_failed(&id, "휴지통으로 보내지 못했습니다", &error, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Shows a kept file of the server on the files page, to be read only.
+    pub(crate) fn open_kept(&mut self, server: &str, name: String, cx: &mut Context<Self>) {
+        if self.selected.as_deref() != Some(server) {
+            return;
+        }
+        self.packs.asked += 1;
+        self.packs.kept_at = Some(KeptAt {
+            number: self.packs.asked,
+            server: server.to_string(),
+            name,
+        });
+        self.open(Page::Files, cx);
+    }
+
+    pub(crate) fn kept_at(&self) -> Option<&KeptAt> {
+        self.packs.kept_at.as_ref()
+    }
+
+    /// Whether a server of ours is on, so that changing its pack has to stop it.
+    pub(crate) fn is_on(&self, id: &str) -> bool {
+        matches!(
+            self.status_of(id),
+            Some(RunState::Starting { .. } | RunState::Running { .. } | RunState::Stopping { .. })
+        )
+    }
+}

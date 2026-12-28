@@ -283,10 +283,21 @@ impl Schedules {
             run.unless_stopped(until(&mut state, |now| *now != RunState::Unknown))
                 .await?;
             let now = self.look(run, index, &state, seen).await?;
+            // A backup that takes rights would end the run before the server
+            // is started again, so it is asked about while it is still on.
+            if stops(step)
+                && !now.state.is_off()
+                && backs_up_before_a_start(&run.schedule.steps[index + 1..])
+            {
+                let asked = self.hands.ask_before_stop(&run.server, run.cause());
+                if let Err(error) = run.unless_stopped(asked).await? {
+                    return Err(ended_by(index, &error));
+                }
+            }
             match step {
                 Step::Say { text } => self.send(run, index, &now, &format!("say {text}"))?,
                 Step::Command { text } => {
-                    let ends = matches!(text.trim(), "stop" | "/stop");
+                    let ends = stops(step);
                     if ends {
                         self.is_last_word(run, seen)?;
                     }
@@ -628,6 +639,31 @@ pub(super) fn kind_of(error: &impl Debug) -> String {
         .chars()
         .take_while(char::is_ascii_alphanumeric)
         .collect()
+}
+
+/// Whether the step tells the server to stop.
+fn stops(step: &Step) -> bool {
+    match step {
+        Step::Power { action } => *action == Power::Stop,
+        Step::Command { text } => matches!(text.trim(), "stop" | "/stop"),
+        _ => false,
+    }
+}
+
+/// Whether these steps back the server up and only then start it again.
+fn backs_up_before_a_start(rest: &[Step]) -> bool {
+    let starts = |step: &Step| {
+        matches!(
+            step,
+            Step::Power {
+                action: Power::Start | Power::Restart
+            }
+        )
+    };
+    let mut next = rest
+        .iter()
+        .skip_while(|step| !starts(step) && !matches!(step, Step::Backup));
+    matches!(next.next(), Some(Step::Backup)) && next.any(starts)
 }
 
 pub(super) fn start_kind(error: &StartError) -> String {

@@ -1670,4 +1670,55 @@ mod tests {
         stage.discard().await;
         Ok(())
     }
+
+    #[tokio::test]
+    async fn a_new_server_says_that_rights_are_needed_before_anything_is_fetched() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        let mut paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let drive = crate::rights::testing::stand_in(dir.path(), &mut paths);
+        let tools = Tools {
+            providers: Arc::new(crate::provider::provider),
+            init_limits: InitLimits::default(),
+            http: Arc::new(Http::new(&paths).unwrap()),
+            store: Arc::new(Store::open(&paths).unwrap()),
+            java: Arc::new(JavaStore::new(&paths)),
+            plans: Arc::new(PlanStore::open(&paths)),
+            cores: Cores::open(&paths),
+            paths: paths.clone(),
+        };
+        let provider = Planned(InstallPlan {
+            java_major: 8,
+            artifact: Artifact {
+                url: format!("{}/a.jar", server.uri()),
+                file_name: "server.jar".to_string(),
+                hash: None,
+                size: Some(1),
+            },
+            method: Method::RunJar,
+        });
+        let parent = drive.join("servers");
+        let req = InstallRequest {
+            name: "a".to_string(),
+            kind: ServerKind::Paper,
+            loader: None,
+            game: "1.20.1".to_string(),
+            build: Some("1".to_string()),
+            memory_mb: 1024,
+            java: JavaChoice::Vendor(JavaVendor::Adoptium),
+            parent_dir: Some(parent.clone()),
+            eula_accepted: true,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _locked = crate::rights::testing::Locked::new(&drive);
+
+        let told = install_from(&tools, &provider, req, tx, CancellationToken::new()).await;
+
+        assert!(
+            matches!(&told, Err(Error::NeedsRights { folder, .. }) if *folder == parent),
+            "{told:?}"
+        );
+        assert_eq!(rx.try_recv().ok(), None);
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
 }

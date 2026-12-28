@@ -20,7 +20,7 @@ use mcsm_ui::{
 };
 
 use crate::{
-    app::{AppModel, Content, HomeDemo, Page, ServerItem},
+    app::{AppModel, Content, HomeDemo, Page, ServerItem, WAITS, Wanted},
     pages::settings::AskFirst,
     server_menu::{
         Ended, MenuAt, NameField, Named, Open, Rename, Side, ask_delete, group_menu, menu_area,
@@ -675,6 +675,7 @@ impl HomePage {
         let action_server_id = id.clone();
         let is_start = matches!(row.action, RowAction::Start { .. });
         let is_force = matches!(row.action, RowAction::ForceStop);
+        let waits = is_start && self.model.read(cx).asks_rights(&Wanted::Start(id.clone()));
         // What it does is part of its key, so a press that began on [끄기] does
         // nothing once [켜기] is there. The keyboard stays on it all the same.
         let power_id = SharedString::from(format!("home-power-{id}"));
@@ -688,6 +689,7 @@ impl HomePage {
         .name(format!("{} {label}", row.name))
         .small()
         .disabled(disabled)
+        .turns(waits, WAITS)
         .when_some(reason, |btn, reason| btn.reason(reason))
         .on_click(move |_, _, cx| {
             cx.stop_propagation();

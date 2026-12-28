@@ -3,39 +3,53 @@
 //! it at once or before the next start. Every answer is of the server it was
 //! asked about, and one that comes late changes nothing that is shown.
 
+pub(crate) mod find;
+mod pack;
+mod put;
+mod put_window;
 mod text;
+mod versions;
+pub(crate) mod web;
+mod worlds;
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc};
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Entity, ExternalPaths,
+    FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     ParentElement as _, Pixels, Point, Render, Role, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, UniformListScrollHandle,
-    WeakEntity, Window, base::ElementExt as _, div, point, prelude::FluentBuilder as _, px,
-    uniform_list,
+    StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _,
+    UniformListScrollHandle, WeakEntity, Window,
+    base::ElementExt as _,
+    component::{WindowExt as _, dialog::DialogId},
+    div, point,
+    prelude::FluentBuilder as _,
+    px, uniform_list,
 };
 use mcsm_core::{
     content::{
         ChangeId, Done, Edit, From, Item, ItemId, Kind, Tab, Told, Waiting, choose::Choice, tabs,
     },
     run::RunState,
+    web_files,
 };
 use mcsm_ui::{
     BtnStyle, IconName, TabItem, ToastId, button, card, close_toast, context_menu, dialog,
-    focus_mark, icon_button, keyed_focus, menu_entry, switch, tabs as tab_row, toast,
+    focus_mark, icon_button, keyed_focus, layer_open, menu_entry, switch, tabs as tab_row, toast,
     tokens::StyledText as _,
     tokens::{self, color, motion, radius, size, text as style},
-    with_scrollbar,
+    turning, with_scrollbar,
 };
 
 use crate::{
-    app::{AppModel, ContentDemo, Page},
-    backend::Settings,
+    app::{AppModel, ContentDemo, Page, WAITS, Wanted},
+    backend::{Fut, Settings},
     messages::{Notice, explain, kind_of},
-    pages::{object, toward},
+    pages::{files::pointer_is_back, object, toward},
     shell::line,
 };
+
+use put::Source;
 
 pub const TITLE: &str = "콘텐츠";
 
@@ -43,6 +57,17 @@ pub const TITLE: &str = "콘텐츠";
 enum Said {
     Nothing,
     Updated(Vec<(String, String)>, Vec<String>),
+    /// What was put in, by hand or found.
+    Added {
+        /// Their titles.
+        names: Vec<String>,
+        /// What had to come along with what was found.
+        along: Vec<String>,
+        /// The project of what was found.
+        found: Option<String>,
+    },
+    /// Another version of this name, by its number.
+    Changed(String, String),
     TakenOut {
         name: String,
         /// A data pack that is a folder: it cannot be brought back from the bin.
@@ -50,12 +75,21 @@ enum Said {
     },
 }
 
+/// Which of the two lists of a tab a line is of.
+#[derive(Clone, Copy)]
+enum RowsOf {
+    /// What the user put in.
+    Own,
+    /// What came with the modpack.
+    Pack,
+}
+
 pub struct ContentPage {
     model: Entity<AppModel>,
     /// The chosen server, if it could be read.
     server: Option<String>,
     /// The tab that was chosen for each server.
-    chosen: HashMap<String, Kind>,
+    chosen: HashMap<String, Tab>,
     lists: HashMap<Kind, Vec<Item>>,
     /// Why a list could not be read.
     unreadable: HashMap<Kind, Notice>,
@@ -70,6 +104,8 @@ pub struct ContentPage {
     busy: HashMap<String, Vec<ItemId>>,
     /// The line the keyboard stands at.
     cursor: Option<ItemId>,
+    /// Around all of the page, to tell what is of it.
+    root: FocusHandle,
     focus: FocusHandle,
     /// Of the tab that is chosen.
     tab_focus: FocusHandle,
@@ -84,6 +120,19 @@ pub struct ContentPage {
     shown: bool,
     /// The number of the latest menu that was asked for.
     menu_asked: u64,
+    worlds: worlds::Worlds,
+    /// What is being put in by hand, if anything is.
+    putting: Option<put::Putting>,
+    /// The number of the latest putting.
+    puts: u64,
+    /// The window for own files, if it may be open.
+    put_window: Option<(DialogId, WeakEntity<put_window::PutWindow>)>,
+    /// The tabs of the server, when it was last looked.
+    tabs_seen: &'static [Tab],
+    /// While something is being found, in place of the lists.
+    finding: Option<find::Finding>,
+    /// The modpack of the server, if it has one.
+    pack: pack::PackPart,
 }
 
 /// What the switch of a line shows: how it is to be.
@@ -91,6 +140,7 @@ fn wished_on(item: &Item) -> bool {
     match item.waiting {
         Some(Waiting::On) => true,
         Some(Waiting::Off) => false,
+        Some(Waiting::Becomes { on, .. }) => on,
         _ => item.on,
     }
 }
@@ -98,6 +148,17 @@ fn wished_on(item: &Item) -> bool {
 /// Whether there is a newer one to put in its place, and nothing waits for it.
 fn can_update(item: &Item) -> bool {
     item.newer.is_some() && item.waiting.is_none()
+}
+
+/// The files that a change takes from where the user has them.
+fn taken_from(edits: &[Edit]) -> Vec<PathBuf> {
+    edits
+        .iter()
+        .filter_map(|edit| match edit {
+            Edit::PutFile { from, .. } => Some(from.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// What a change is about.
@@ -126,6 +187,7 @@ impl ContentPage {
         // A control of a line can go while it has the focus: its line goes, or
         // there is nothing left for it to do.
         cx.on_focus_lost(window, Self::focus_lost).detach();
+        cx.observe_self(Self::mark_finding).detach();
         let mut page = ContentPage {
             model,
             server: None,
@@ -138,6 +200,7 @@ impl ContentPage {
             again: false,
             busy: HashMap::new(),
             cursor: None,
+            root: cx.focus_handle(),
             focus: cx.focus_handle().tab_stop(true),
             tab_focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
@@ -146,20 +209,34 @@ impl ContentPage {
             seen_changes: 0,
             shown: false,
             menu_asked: 0,
+            worlds: worlds::Worlds::default(),
+            putting: None,
+            puts: 0,
+            put_window: None,
+            tabs_seen: &[],
+            finding: None,
+            pack: pack::PackPart::new(cx),
         };
         page.sync(window, cx);
         page
     }
 
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_wanted_update(window, cx);
         let model = self.model.read(cx);
         let front = model.page() == Page::Content;
         let selected = model.selected().filter(|item| item.view().is_some());
         let server = selected.map(|item| item.id.clone());
         let changes = model.content_changes();
         let other = server != self.server;
+        if other || !front {
+            self.abandon_putting(window, cx);
+            self.close_put_window(window, cx);
+            self.worlds.stop_counting();
+        }
         if other {
             self.server = server;
+            self.worlds = worlds::Worlds::default();
             self.lists.clear();
             self.unreadable.clear();
             self.waiting = 0;
@@ -169,6 +246,8 @@ impl ContentPage {
             self.cursor = None;
             self.scroll = UniformListScrollHandle::new();
             self.dots.borrow_mut().clear();
+            self.finding = None;
+            self.pack.forget();
             // A notice does not stay over another server.
             if let Some((of, shown)) = self.toast.take() {
                 if self.server.as_ref() == Some(&of) {
@@ -178,37 +257,70 @@ impl ContentPage {
                 }
             }
         }
+        if !front {
+            self.leave_web(cx);
+        }
         let opened = front && (other || !self.shown);
         self.shown = front;
         if opened {
             self.load(window, cx);
             self.look(cx);
+            if let Some(server) = self.server.clone() {
+                self.model
+                    .update(cx, |model, cx| model.read_pack(&server, cx));
+            }
         } else if front && changes != self.seen_changes {
             self.load(window, cx);
         }
         self.seen_changes = changes;
+        // The server's core can have changed meanwhile, and with it its tabs:
+        // what is looked at or found for what it was is given up.
+        let tabs = self.server_tabs(cx);
+        if std::mem::replace(&mut self.tabs_seen, tabs) != tabs && !other {
+            self.abandon_putting(window, cx);
+            self.close_put_window(window, cx);
+        }
+        let kinds = self.kinds(cx);
+        if self
+            .finding
+            .as_ref()
+            .is_some_and(|finding| !kinds.contains(&finding.kind))
+        {
+            self.finding = None;
+        }
+        if front {
+            self.search_anew(cx);
+        }
         cx.notify();
+    }
+
+    /// The tabs of the chosen server.
+    fn server_tabs(&self, cx: &App) -> &'static [Tab] {
+        let view = self.model.read(cx).current();
+        view.map_or(&[], |view| tabs(view.config.kind))
     }
 
     /// The kinds of the chosen server, in the order of their tabs.
     fn kinds(&self, cx: &App) -> Vec<Kind> {
-        let view = self.model.read(cx).current();
-        let of = view.map_or(&[][..], |view| tabs(view.config.kind));
-        of.iter()
-            .filter_map(|tab| match tab {
-                Tab::Mods => Some(Kind::Mod),
-                Tab::Plugins => Some(Kind::Plugin),
-                Tab::DataPacks => Some(Kind::DataPack),
-                Tab::Worlds => None,
-            })
-            .collect()
+        let of = self.server_tabs(cx).iter();
+        of.filter_map(|tab| text::kind_of_tab(*tab)).collect()
     }
 
-    fn kind(&self, cx: &App) -> Option<Kind> {
-        let kinds = self.kinds(cx);
+    /// The tab that is in front.
+    fn tab(&self, cx: &App) -> Option<Tab> {
+        let of = self.server_tabs(cx);
         let chosen = self.server.as_ref().and_then(|id| self.chosen.get(id));
-        let chosen = chosen.copied().filter(|kind| kinds.contains(kind));
-        chosen.or_else(|| kinds.first().copied())
+        let chosen = chosen.copied().filter(|tab| of.contains(tab));
+        chosen.or_else(|| of.first().copied())
+    }
+
+    /// Of what the tab in front lists, if it is not that of the worlds.
+    fn kind(&self, cx: &App) -> Option<Kind> {
+        self.tab(cx).and_then(text::kind_of_tab)
+    }
+
+    fn on_worlds(&self, cx: &App) -> bool {
+        self.shown && self.tab(cx) == Some(Tab::Worlds)
     }
 
     fn items(&self, cx: &App) -> &[Item] {
@@ -217,7 +329,9 @@ impl ContentPage {
     }
 
     fn item(&self, at: &ItemId, cx: &App) -> Option<&Item> {
-        self.items(cx).iter().find(|item| item.at == *at)
+        let packed = self.kind(cx).map_or(&[][..], |kind| self.pack.of(kind));
+        let mut items = self.items(cx).iter().chain(packed);
+        items.find(|item| item.at == *at)
     }
 
     fn busy(&self) -> Option<&Vec<ItemId>> {
@@ -243,12 +357,14 @@ impl ContentPage {
             .map(|kind| (kind, backend.contents(&server, kind)))
             .collect();
         let waiting = backend.content_waiting(&server);
+        let worlds = backend.worlds(&server);
         cx.spawn_in(window, async move |page, cx| {
             let mut read = Vec::new();
             for (kind, list) in lists {
                 read.push((kind, list.await));
             }
             let waiting = waiting.await;
+            let worlds = worlds.await;
             let _ = page.update_in(cx, |page, window, cx| {
                 if page.asked != asked {
                     return;
@@ -261,16 +377,24 @@ impl ContentPage {
                     match list {
                         Ok(items) => {
                             page.unreadable.remove(&kind);
-                            page.lists.insert(kind, items);
+                            let (packed, own) = items.into_iter().partition(|item| item.in_pack);
+                            page.lists.insert(kind, own);
+                            page.pack.items.insert(kind, packed);
                         }
                         Err(error) => {
                             tracing::warn!(kind = kind_of(&error), "cannot list the contents");
                             page.lists.remove(&kind);
+                            page.pack.items.remove(&kind);
                             page.unreadable.insert(kind, explain(&error));
                         }
                     }
                 }
                 page.keep_cursor_by(at_cursor, cx);
+                page.worlds.set(worlds);
+                if page.on_worlds(cx) {
+                    page.count_world_sizes(window, cx);
+                }
+                page.refresh_finding(window, cx);
                 if std::mem::take(&mut page.again) {
                     page.load(window, cx);
                 }
@@ -299,20 +423,36 @@ impl ContentPage {
         }
     }
 
-    /// Gives the focus that nothing has to the list, or to the tab if there is
-    /// no line in it.
+    /// Gives the focus that a control of the page had, and that nothing has
+    /// now, back: to what is being found while that is shown, and else to the
+    /// list, or to the tab if there is no line in it.
     fn focus_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(list) = self.kind(cx).and_then(|kind| self.lists.get(&kind)) else {
-            return;
-        };
-        if !self.shown {
+        let taken = window.focused(cx);
+        let covered = window.has_active_dialog(cx) || window.has_active_sheet(cx);
+        if !self.shown
+            || taken.is_some_and(|focus| focus.is_rendered(window))
+            || covered
+            || layer_open(window, cx)
+        {
             return;
         }
-        let to = if list.is_empty() {
-            &self.tab_focus
-        } else {
-            &self.focus
+        // Only what was inside the page: a dialog that closes, or what is
+        // around the page, gives its own focus where it belongs.
+        let near = window.focus_lost_restore_target(cx);
+        if !near.is_some_and(|near| self.root.contains(&near, window)) {
+            return;
+        }
+        if self.focus_finding(window, cx) {
+            return;
+        }
+        let empty = match self.kind(cx) {
+            Some(kind) => self.lists.get(&kind).map(Vec::is_empty),
+            None => self.worlds.list.as_ref().map(Vec::is_empty),
         };
+        let Some(empty) = empty else {
+            return;
+        };
+        let to = if empty { &self.tab_focus } else { &self.focus };
         to.focus(window, cx);
         cx.notify();
     }
@@ -338,13 +478,26 @@ impl ContentPage {
 
     // What the user does
 
-    fn choose_tab(&mut self, kind: Kind, cx: &mut Context<Self>) {
+    fn choose_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(server) = &self.server {
-            self.chosen.insert(server.clone(), kind);
+            self.chosen.insert(server.clone(), tab);
         }
         self.cursor = None;
         self.scroll = UniformListScrollHandle::new();
         self.dots.borrow_mut().clear();
+        self.pack.cursor = None;
+        self.pack.scroll = UniformListScrollHandle::new();
+        // Finding is of a kind: another tab, or one without any, ends it.
+        let kind = text::kind_of_tab(tab);
+        let finding = self.finding.as_ref();
+        if finding.is_some_and(|finding| kind != Some(finding.kind)) {
+            self.finding = None;
+        }
+        match tab {
+            // Their sizes are counted when they are looked at.
+            Tab::Worlds => self.count_world_sizes(window, cx),
+            _ => self.worlds.stop_counting(),
+        }
         cx.notify();
     }
 
@@ -457,16 +610,30 @@ impl ContentPage {
             close_toast(shown, window, cx);
         }
         self.busy.insert(server.clone(), about(&edits));
-        let backend = self.model.read(cx).backend().clone();
+        let from = taken_from(&edits);
+        self.working_on(match &said {
+            Said::Added { found, .. } => found.clone(),
+            _ => None,
+        });
+        let made = self.asking_rights(&server, cx, {
+            let (backend, of) = (self.model.read(cx).backend().clone(), server.clone());
+            move || backend.change_content(&of, edits.clone())
+        });
         cx.spawn_in(window, async move |page, cx| {
-            let made = backend.change_content(&server, edits).await;
+            let made = made.await;
             let _ = page.update_in(cx, |page, window, cx| {
                 page.busy.remove(&server);
                 match made {
-                    Ok(done) => page.done(server, done, said, window, cx),
+                    Ok(done) => {
+                        page.put_from_web(&from, cx);
+                        page.done(server, done, said, from, window, cx);
+                    }
+                    // Pressed while Windows was asked about something else.
+                    Err(mcsm_core::Error::Cancelled) => {}
                     Err(error) => {
                         let title = match said {
                             Said::Updated(..) => "업데이트하지 못했습니다",
+                            Said::Added { .. } => "넣지 못했습니다",
                             _ => "바꾸지 못했습니다",
                         };
                         page.fail(&server, title, &error, cx);
@@ -478,6 +645,19 @@ impl ContentPage {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Has `work` done on the contents of `server`, and Windows asked first
+    /// where it takes rights for a folder.
+    fn asking_rights<T: 'static>(
+        &self,
+        server: &str,
+        cx: &mut Context<Self>,
+        work: impl Fn() -> Fut<mcsm_core::Result<T>> + 'static,
+    ) -> Task<mcsm_core::Result<T>> {
+        let wanted = Wanted::Content(server.to_string());
+        self.model
+            .update(cx, |model, cx| model.with_rights(wanted, work, cx))
     }
 
     /// Tells what did not work, by the name of its server if another one is in
@@ -495,12 +675,14 @@ impl ContentPage {
         });
     }
 
-    /// Says what was done, with the way back.
+    /// Says what was done, with the way back. `from` are the files of the user
+    /// that the change took.
     fn done(
         &mut self,
         server: String,
         done: Done,
         said: Said,
+        from: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -517,6 +699,18 @@ impl ContentPage {
         let (message, gone_for_good) = match said {
             Said::Nothing => return,
             Said::Updated(updated, along) => (text::updated(&updated, &along), false),
+            Said::Added {
+                names,
+                along,
+                found,
+            } => {
+                // At once, before the server is asked again what it has.
+                if let Some((finding, project)) = self.finding.as_mut().zip(found) {
+                    finding.held.insert(project);
+                }
+                (text::added(&names, &along), false)
+            }
+            Said::Changed(name, number) => (text::changed(&name, &number), false),
             Said::TakenOut { name, folder } => {
                 (text::taken_out(&name, !at_once), folder && at_once)
             }
@@ -529,7 +723,7 @@ impl ContentPage {
                 let _ = page.update(cx, |page, cx| {
                     // The notice closes itself, and is being worked on now.
                     page.toast = None;
-                    page.take_back(&server, change.clone(), window, cx);
+                    page.take_back(&server, change.clone(), from.clone(), window, cx);
                 });
             });
         }
@@ -541,6 +735,7 @@ impl ContentPage {
         &mut self,
         server: &str,
         change: ChangeId,
+        from: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -549,14 +744,19 @@ impl ContentPage {
         }
         let server = server.to_string();
         self.busy.insert(server.clone(), Vec::new());
-        let backend = self.model.read(cx).backend().clone();
-        let taken = backend.take_back_content(&server, change);
+        self.working_on(None);
+        let taken = self.asking_rights(&server, cx, {
+            let (backend, of) = (self.model.read(cx).backend().clone(), server.clone());
+            move || backend.take_back_content(&of, change.clone())
+        });
         cx.spawn_in(window, async move |page, cx| {
             let taken = taken.await;
             let _ = page.update_in(cx, |page, window, cx| {
                 page.busy.remove(&server);
-                if let Err(error) = taken {
-                    page.fail(&server, "되돌리지 못했습니다", &error, cx);
+                match taken {
+                    Ok(_) => page.give_back_to_web(&from, cx),
+                    Err(mcsm_core::Error::Cancelled) => {}
+                    Err(error) => page.fail(&server, "되돌리지 못했습니다", &error, cx),
                 }
                 page.load(window, cx);
                 cx.notify();
@@ -680,9 +880,29 @@ impl ContentPage {
             return;
         };
         let page = cx.entity().downgrade();
-        let busy = self.busy().is_some().then_some("바꾸는 중입니다");
+        // What came with the pack is left alone while that is exchanged.
+        let exchanged = item.in_pack && self.pack_doing(cx).is_some();
+        let busy = (self.busy().is_some() || exchanged).then_some("바꾸는 중입니다");
         let mut menu = context_menu(item.name.clone());
-        if let (Some(before), None) = (&item.before, &item.waiting) {
+        // Not for one that already waits to be changed.
+        // What a pack brought changes its version with the pack.
+        let own = !item.in_pack;
+        if own && matches!(item.from, From::Modrinth { .. }) && item.waiting.is_none() {
+            let (page, at) = (page.clone(), at.clone());
+            menu = menu.entry(
+                menu_entry(
+                    "content-version",
+                    "버전 고르기",
+                    IconName::Package,
+                    move |window, cx| {
+                        let _ =
+                            page.update(cx, |page, cx| page.choose_version(at.clone(), window, cx));
+                    },
+                )
+                .reason(busy),
+            );
+        }
+        if own && let (Some(before), None) = (&item.before, &item.waiting) {
             let (page, at) = (page.clone(), at.clone());
             let label = format!("{before}{} 되돌리기", toward(before));
             menu = menu.entry(
@@ -714,6 +934,10 @@ impl ContentPage {
             )
             .reason(none),
         );
+        // The page it came from; where that was not told, only that it is from
+        // CurseForge, which is then searched for its name.
+        let downloaded = (item.page.is_some() || item.curseforge)
+            .then(|| (item.page.clone(), item.name.clone()));
         let web = match &item.from {
             From::Modrinth { slug, .. } => text::page_at(kind, slug),
             From::Own => None,
@@ -724,6 +948,17 @@ impl ContentPage {
                 "Modrinth에서 보기",
                 IconName::Globe,
                 move |_, cx| cx.open_url(&web),
+            ));
+        }
+        if let Some((page, name)) = downloaded {
+            menu = menu.entry(menu_entry(
+                "content-downloaded",
+                "CurseForge에서 보기",
+                IconName::Globe,
+                move |_, cx| match &page {
+                    Some(page) => cx.open_url(page),
+                    None => cx.open_url(&web_files::search_for(web::address(Some(kind)), &name)),
+                },
             ));
         }
         let at = at.clone();
@@ -748,6 +983,13 @@ impl ContentPage {
         let cursor = self.cursor.as_ref();
         let found = cursor.and_then(|cursor| items.iter().position(|item| item.at == *cursor));
         found.unwrap_or(0)
+    }
+
+    fn put_cursor(&mut self, at: ItemId, of: RowsOf) {
+        match of {
+            RowsOf::Own => self.cursor = Some(at),
+            RowsOf::Pack => self.pack.cursor = Some(at),
+        }
     }
 
     fn move_to(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -789,10 +1031,28 @@ impl ContentPage {
 
     /// Does what `--demo` asks for, once the lists are there.
     fn show_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_pack_demo(window, cx);
         let Some(demo) = self.model.update(cx, |model, _| model.take_content_demo()) else {
             return;
         };
         match demo {
+            ContentDemo::Find => {
+                if let Some(kind) = self.kind(cx) {
+                    self.open_finding(kind, window, cx);
+                }
+            }
+            ContentDemo::Web => {
+                if let Some(kind) = self.kind(cx) {
+                    self.open_finding(kind, window, cx);
+                    self.choose_source(true, window, cx);
+                    self.watch_web(cx);
+                }
+            }
+            ContentDemo::Versions => {
+                if let Some(at) = self.items(cx).first().map(|item| item.at.clone()) {
+                    self.choose_version(at, window, cx);
+                }
+            }
             ContentDemo::Updated => {
                 let items = self.updatable(cx);
                 self.update(items, window, cx);
@@ -804,6 +1064,21 @@ impl ContentPage {
                     .find(|item| !item.needed_by.is_empty());
                 if let Some(at) = needed.map(|item| item.at.clone()) {
                     self.toggle(at, window, cx);
+                }
+            }
+            ContentDemo::Put => self.open_put_window(window, cx),
+            ContentDemo::Worlds => self.choose_tab(Tab::Worlds, window, cx),
+            ContentDemo::WorldUse => {
+                self.choose_tab(Tab::Worlds, window, cx);
+                let other = self
+                    .worlds
+                    .list
+                    .iter()
+                    .flatten()
+                    .find(|world| !world.in_use)
+                    .map(|world| world.name.clone());
+                if let Some(name) = other {
+                    self.ask_use_world(name, window, cx);
                 }
             }
             ContentDemo::Menu => {
@@ -862,7 +1137,10 @@ impl ContentPage {
         let running = matches!(view.state, RunState::Running { .. });
         let restart = running.then(|| {
             let (model, server) = (self.model.clone(), self.server.clone());
+            let asked = Wanted::Restart(server.clone().unwrap_or_default());
+            let waits = self.model.read(cx).asks_rights(&asked);
             button("content-restart", "다시 시작", BtnStyle::Secondary)
+                .turns(waits, WAITS)
                 .name("다시 시작해 적용")
                 .icon(IconName::RotateCw)
                 .compact()
@@ -896,51 +1174,138 @@ impl ContentPage {
         Some(self.notice_card("content-updates", words, Some(all.into_any_element())))
     }
 
-    fn tab_bar(&self, kind: Kind, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let kinds = self.kinds(cx);
-        let items: Vec<TabItem> = kinds
+    fn tab_bar(&self, tab: Tab, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let of = self.server_tabs(cx);
+        let items: Vec<TabItem> = of
             .iter()
-            .map(|of| {
-                let mut item = TabItem::new(text::kind_name(*of));
-                item.count = self.lists.get(of).map(|list| list.len() as u32);
+            .map(|tab| {
+                let mut item = TabItem::new(text::tab_name(*tab));
+                let count = match text::kind_of_tab(*tab) {
+                    Some(kind) => {
+                        let packed = self.pack.of(kind).len();
+                        self.lists.get(&kind).map(|list| list.len() + packed)
+                    }
+                    None => self.worlds.list.as_ref().map(Vec::len),
+                };
+                item.count = count.map(|count| count as u32);
                 item
             })
             .collect();
-        let selected = kinds.iter().position(|of| *of == kind).unwrap_or_default();
+        let selected = of
+            .iter()
+            .position(|other| *other == tab)
+            .unwrap_or_default();
         let page = cx.entity().downgrade();
         let row = tab_row("content-tabs", &items, selected)
             .name("콘텐츠 종류")
             .track_focus(&self.tab_focus)
-            .on_select(move |ix, _, cx| {
-                if let Some(kind) = kinds.get(ix).copied() {
-                    let _ = page.update(cx, |page, cx| page.choose_tab(kind, cx));
+            .on_select(move |ix, window, cx| {
+                if let Some(tab) = of.get(ix).copied() {
+                    let _ = page.update(cx, |page, cx| {
+                        // Chosen by the user: what was being looked at is
+                        // given up, also if they come back.
+                        if page.tab(cx) != Some(tab) {
+                            page.abandon_putting(window, cx);
+                        }
+                        page.choose_tab(tab, window, cx);
+                    });
                 }
             });
-        // To the right of the tabs is where what adds to them will stand.
+        let put = match tab {
+            Tab::Worlds => "월드 넣기",
+            _ => "파일 넣기",
+        };
+        let asked = Wanted::Content(self.server.clone().unwrap_or_default());
+        let waits = self.model.read(cx).asks_rights(&asked);
+        let put = button("content-put", put, BtnStyle::Secondary)
+            .icon(IconName::Upload)
+            .disabled(self.busy().is_some())
+            .on_click(cx.listener(|page, _, window, cx| page.open_put_window(window, cx)));
+        // Finding is of a kind: the worlds have none.
+        let find = text::kind_of_tab(tab).map(|kind| {
+            let name = format!("{} 찾기", text::kind_name(kind));
+            let page = cx.entity().downgrade();
+            button("content-find", name, BtnStyle::Primary)
+                .icon(IconName::Search)
+                // The card of what is looked at is of the list.
+                .disabled(self.putting.is_some())
+                .on_click(move |_, window, cx| {
+                    let _ = page.update(cx, |page, cx| page.open_finding(kind, window, cx));
+                })
+        });
+        // To the right of the tabs is what adds to them.
         div()
             .flex()
             .flex_none()
             .items_center()
+            .gap(size::CONTROL_GAP)
             .min_h(size::CONTROL)
             .mb(size::CONTENT_TABS_BELOW)
             .child(div().flex_1().min_w_0().child(row))
+            // What was pressed for waits while Windows is asked.
+            .children(waits.then(|| turning("content-waits", WAITS)))
+            .child(put)
+            .children(find)
     }
 
-    /// The line at `ix` of the tab, with the cursor at `cursor_at`.
+    /// Says how far the look at what is being put in is, with the way out.
+    fn putting_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let putting = self.putting.as_ref()?;
+        let stop = button("content-stop", "취소", BtnStyle::Secondary)
+            .name("파일 확인 취소")
+            .compact()
+            .on_click(cx.listener(|page, _, window, cx| page.abandon_putting(window, cx)));
+        let stop = Some(stop.into_any_element());
+        Some(self.notice_card("content-looking", putting.words(), stop))
+    }
+
+    /// What is shown where a list could not be read.
+    fn unreadable_card(&self, notice: Notice, cx: &mut Context<Self>) -> AnyElement {
+        let page = cx.entity().downgrade();
+        card()
+            .flex()
+            .flex_col()
+            .gap(size::CONTENT_GAP)
+            .p(size::CONTENT_CARD_PAD_LEFT)
+            .items_start()
+            .child(line("content-unreadable", notice.what))
+            .child(
+                div()
+                    .text_color(color::DIM)
+                    .child(line("content-unreadable-fix", notice.fix)),
+            )
+            .child(
+                button("content-again", "다시 확인", BtnStyle::Secondary).on_click(
+                    move |_, window, cx| {
+                        let _ = page.update(cx, |page, cx| page.load(window, cx));
+                    },
+                ),
+            )
+            .into_any_element()
+    }
+
+    /// The line at `ix` of one of the lists of the tab, with the cursor at
+    /// `cursor_at`.
     fn row(
         &self,
         ix: usize,
         cursor_at: usize,
+        of: RowsOf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let items = self.items(cx);
+        let (items, list_focus, row_id) = match of {
+            RowsOf::Own => (self.items(cx), &self.focus, "content-row"),
+            RowsOf::Pack => (self.pack.of(self.kind(cx)?), &self.pack.focus, "packed-row"),
+        };
+        let list_focus = list_focus.clone();
         let count = items.len();
         let item = items.get(ix)?.clone();
         let cursor = cursor_at == ix;
         let busy = self.busy();
         let receiving = item.waiting.is_none() && busy.is_some_and(|ids| ids.contains(&item.at));
-        let busy = busy.is_some();
+        // Nothing of a pack is changed while the pack is.
+        let busy = busy.is_some() || (item.in_pack && self.pack_doing(cx).is_some());
         let page = cx.entity().downgrade();
         let at = item.at.clone();
         let on = wished_on(&item);
@@ -1026,19 +1391,29 @@ impl ContentPage {
                 )
         };
         let out = size::FOCUS_LINE + size::FOCUS_GAP;
-        let mark = (cursor && self.focus.is_focused(window)).then(|| {
+        let mark = (cursor && list_focus.is_focused(window)).then(|| {
             div()
                 .absolute()
                 .top(out)
                 .bottom(out)
                 .left(out)
                 .right(out)
-                .children(focus_mark(&self.focus, radius::CONTROL, window))
+                .children(focus_mark(&list_focus, radius::CONTROL, window))
         });
-        let is_on = if item.on { "켜짐" } else { "꺼짐" };
-        let described = format!("{}, {is_on}", said.whole());
+        // The line says "off" and "on" of what waits to be turned, but not of
+        // a new version that waits: there the switch is what is said.
+        let is_on = match item.waiting {
+            Some(Waiting::Becomes { on, .. }) => on,
+            _ => item.on,
+        };
+        let is_on = if is_on { "켜짐" } else { "꺼짐" };
+        let whole = said.whole();
+        let described = match whole.is_empty() {
+            true => is_on.to_string(),
+            false => format!("{whole}, {is_on}"),
+        };
         let row = div()
-            .id(("content-row", ix))
+            .id((row_id, ix))
             .test_support()
             .role(Role::ListBoxOption)
             .aria_label(SharedString::from(item.name.clone()))
@@ -1059,13 +1434,13 @@ impl ContentPage {
             .hover(|row| row.bg(color::RAIL))
             .on_mouse_down(MouseButton::Left, {
                 let (page, at) = (page.clone(), at.clone());
-                move |_, _, cx| point_at(&page, &at, cx)
+                move |_, _, cx| point_at(&page, &at, of, cx)
             })
             .on_mouse_down(MouseButton::Right, {
                 move |event: &MouseDownEvent, window, cx| {
                     let place = event.position;
                     let _ = page.update(cx, |page, cx| {
-                        page.cursor = Some(at.clone());
+                        page.put_cursor(at.clone(), of);
                         page.open_menu(at.clone(), Some(place), window, cx);
                     });
                 }
@@ -1124,33 +1499,18 @@ impl ContentPage {
 
     fn list(&self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if let Some(notice) = self.unreadable.get(&kind).cloned() {
-            let page = cx.entity().downgrade();
-            return card()
-                .flex()
-                .flex_col()
-                .gap(size::CONTENT_GAP)
-                .p(size::CONTENT_CARD_PAD_LEFT)
-                .items_start()
-                .child(line("content-unreadable", notice.what))
-                .child(
-                    div()
-                        .text_color(color::DIM)
-                        .child(line("content-unreadable-fix", notice.fix)),
-                )
-                .child(
-                    button("content-again", "다시 확인", BtnStyle::Secondary).on_click(
-                        move |_, window, cx| {
-                            let _ = page.update(cx, |page, cx| page.load(window, cx));
-                        },
-                    ),
-                )
-                .into_any_element();
+            return self.unreadable_card(notice, cx);
         }
         let Some(items) = self.lists.get(&kind) else {
             return div().into_any_element();
         };
         let count = items.len();
         if count == 0 {
+            // With a pack above, the empty list of the user's own says itself.
+            // What is in the pack says that there are some, before it is read.
+            if self.pack_on(kind, cx).is_some() || !self.pack.of(kind).is_empty() {
+                return div().into_any_element();
+            }
             let name = text::kind_name(kind);
             let none = format!("{name}{} 없습니다", crate::pages::subject(name));
             return div()
@@ -1168,7 +1528,7 @@ impl ContentPage {
             cx.processor(|page, range: std::ops::Range<usize>, window, cx| {
                 let cursor = page.cursor_at(page.items(cx));
                 range
-                    .filter_map(|ix| page.row(ix, cursor, window, cx))
+                    .filter_map(|ix| page.row(ix, cursor, RowsOf::Own, window, cx))
                     .collect::<Vec<_>>()
             }),
         )
@@ -1207,27 +1567,69 @@ impl ContentPage {
 }
 
 /// The keyboard goes on from the line the mouse was last on.
-fn point_at(page: &WeakEntity<ContentPage>, at: &ItemId, cx: &mut App) {
+fn point_at(page: &WeakEntity<ContentPage>, at: &ItemId, of: RowsOf, cx: &mut App) {
     let _ = page.update(cx, |page, cx| {
-        page.cursor = Some(at.clone());
+        page.put_cursor(at.clone(), of);
         cx.notify();
     });
 }
 
-impl Render for ContentPage {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(kind) = self.kind(cx) else {
-            return div().into_any_element();
+impl ContentPage {
+    /// What was let go of on the page.
+    fn dropped(&mut self, dropped: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        // What is being found gives way to the list, where what becomes of the
+        // files is seen. Not while something is under way, which is only said.
+        if self.finding.is_some() && self.busy().is_none() {
+            self.close_finding(window, cx);
+        }
+        let sources = dropped.paths().iter().cloned().map(Source::Path).collect();
+        self.put_own(sources, window, cx);
+    }
+
+    /// The tabs and the list of the one in front.
+    fn lists_view(&self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let kind = text::kind_of_tab(tab);
+        let updates = kind.and_then(|_| self.updates_card(cx));
+        let list = match kind {
+            Some(kind) => self.list(kind, window, cx),
+            None => self.world_list(window, cx),
         };
+        let pack = kind.map_or_else(Vec::new, |kind| self.pack_view(kind, window, cx));
         div()
             .size_full()
             .min_h_0()
             .flex()
             .flex_col()
-            .child(self.tab_bar(kind, cx))
+            .child(self.tab_bar(tab, cx))
+            .children(self.putting_card(cx))
             .children(self.waiting_card(cx))
-            .children(self.updates_card(cx))
-            .child(self.list(kind, window, cx))
+            .children(updates)
+            .children(pack)
+            .child(list)
+            .into_any_element()
+    }
+}
+
+impl Render for ContentPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(tab) = self.tab(cx) else {
+            return div().into_any_element();
+        };
+        let shown = match self.finding_view(window, cx) {
+            Some(finding) => finding,
+            None => self.lists_view(tab, window, cx),
+        };
+        div()
+            .track_focus(&self.root)
+            .size_full()
+            .min_h_0()
+            // A press beside everything leaves the focus where it is.
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
+            // Files can be let go of anywhere on the page.
+            .on_drag_move::<ExternalPaths>(|_, window, cx| pointer_is_back(window, cx))
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(color::RAIL))
+            .on_drop(cx.listener(Self::dropped))
+            .child(shown)
             .into_any_element()
     }
 }

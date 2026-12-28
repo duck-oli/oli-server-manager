@@ -12,20 +12,28 @@ mod copy;
 use copy::Waited;
 mod core_change;
 mod layout;
+mod pack_form;
+mod packs;
 mod people;
 mod places;
 mod reach;
+mod rights;
 pub(crate) mod schedule;
 mod update;
 
 pub use backup::BackupDemo;
+pub(crate) use content::WorldPut;
 pub use content::{ContentDemo, Instead};
 pub use core_change::{CoreDemo, CoreDone, CoreOp};
 pub use layout::HomeDemo;
+pub(crate) use pack_form::{Look, Narrow, PackForm, kinds_for, numbers};
+pub(crate) use packs::{CanPack, ServerPack};
+pub use packs::{PackChange, PackDemo};
 pub use people::PeopleDemo;
 pub(crate) use people::{Act, Doing, Held, Line, NO_SUCH_PLAYER, Said, no_number_fix};
 pub use reach::ReachDemo;
 pub(crate) use reach::Told;
+pub(crate) use rights::{WAITS, Wanted, is_of_rights};
 pub use schedule::ScheduleDemo;
 pub use update::Update;
 
@@ -44,12 +52,14 @@ use gpui_kit::{
 };
 use mcsm_core::{
     APP_NAME, Error,
+    backup::Cause,
     jobs::{JobState, JobView},
     metrics::Overview,
     model::ServerConfig,
     net_agent::NetState,
     ping::Players,
     reach::{Astray, Held as PortHeld},
+    rights::Use,
     run::{ConsoleLine, Orphan, Problem, RunSnapshot, RunState, StartError},
     store::{AppSettings, CloseBehavior},
 };
@@ -183,6 +193,8 @@ pub enum Notification {
     BackupFailed,
     /// A start left some of the contents as they were.
     ContentLeft,
+    /// Something about a world.
+    World,
     /// A start found that friends have an old address.
     AddressMoved,
     /// A start found that this PC has another address at home.
@@ -398,6 +410,14 @@ pub enum Question {
     Minimized,
     /// Something that did not work. There is nothing to say yes to.
     Failed { title: String, notices: Vec<Notice> },
+    /// An automatic backup, to be made for `cause`, takes rights for a folder.
+    /// Yes asks Windows for them and makes it.
+    BackupNeedsRights {
+        id: String,
+        cause: Cause,
+        title: String,
+        notices: Vec<Notice>,
+    },
     /// Others have ports that the server opens. Yes starts it all the same.
     PortsHeld { id: String, held: Vec<PortHeld> },
     /// A start found that friends have an address that is not `home`, the one
@@ -414,6 +434,15 @@ pub enum Question {
         title: String,
         notices: Vec<Notice>,
         way: Instead,
+    },
+    /// Changes of the contents wait, and the pack of the server is about to be
+    /// changed. Yes gives them up and goes on.
+    PackWaits {
+        id: String,
+        /// How many, or 0 where only the core knows of it.
+        count: usize,
+        change: PackChange,
+        may_stop: bool,
     },
 }
 
@@ -492,6 +521,9 @@ pub struct AppModel {
     saving: Option<Task<()>>,
     /// What was chosen on the page for adding a server.
     add: Entity<AddForm>,
+    /// What was chosen there for a server that is to be made of a modpack.
+    pack_form: Entity<PackForm>,
+    packs: packs::PackState,
     /// The job that page shows instead of its form.
     watching: Option<u64>,
     /// The finished jobs whose server a list read since has, or never will.
@@ -523,6 +555,10 @@ pub struct AppModel {
     content: content::ContentState,
     people: people::PeopleState,
     reach: reach::ReachState,
+    rights: rights::RightsState,
+    /// The downloads that failed for lack of rights and were tried again once
+    /// those were given: they are on no list.
+    mended: HashSet<u64>,
     /// How many servers have ended and may still be backed up for that, as far
     /// as the backend has said.
     settling: usize,
@@ -550,6 +586,7 @@ impl AppModel {
                 },
             )
             .detach();
+            let pack_form = Self::new_pack_form(backend.clone(), cx);
             let mut model = AppModel {
                 backend,
                 desktop,
@@ -586,6 +623,8 @@ impl AppModel {
                 minimized: false,
                 saving: None,
                 add,
+                pack_form,
+                packs: Default::default(),
                 watching: None,
                 arrived: HashSet::new(),
                 copies: HashMap::new(),
@@ -605,6 +644,8 @@ impl AppModel {
                 content: content::ContentState::default(),
                 people: people::PeopleState::default(),
                 reach: reach::ReachState::default(),
+                rights: rights::RightsState::default(),
+                mended: HashSet::new(),
                 settling: 0,
                 said_stays: false,
                 at_work: Rc::default(),
@@ -729,7 +770,10 @@ impl AppModel {
     /// as starting.
     pub fn status(&self, item: &ServerItem) -> Option<RunState> {
         let state = &item.view()?.state;
-        Some(if state.is_off() && self.starting.contains_key(&item.id) {
+        // While Windows is asked for a start nothing is being started: the
+        // button that was pressed stays where it is, and turns.
+        let starts = self.starting.contains_key(&item.id) && !self.asks_start(&item.id);
+        Some(if state.is_off() && starts {
             RunState::Starting {
                 since: SystemTime::now(),
             }
@@ -1178,8 +1222,10 @@ impl AppModel {
             return;
         }
         tracing::info!(server = %id, ignore_low_memory, "start asked");
-        let started = self.backend.start(id, ignore_low_memory);
-        self.follow_start(id, ignore_low_memory, started, cx);
+        let (backend, of) = (self.backend.clone(), id.to_string());
+        let start = move || backend.start(&of, ignore_low_memory);
+        let wanted = Wanted::Start(id.to_string());
+        self.follow_start(id, ignore_low_memory, wanted, start(), start, cx);
     }
 
     pub fn restart(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -1187,8 +1233,10 @@ impl AppModel {
             return;
         }
         tracing::info!(server = %id, "restart asked");
-        let started = self.backend.restart(id);
-        self.follow_start(id, false, started, cx);
+        let (backend, of) = (self.backend.clone(), id.to_string());
+        let restart = move || backend.restart(&of);
+        let wanted = Wanted::Restart(id.to_string());
+        self.follow_start(id, false, wanted, restart(), restart, cx);
     }
 
     pub fn stop(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -1224,16 +1272,60 @@ impl AppModel {
         if self.quitting() || self.retried.contains(&id) {
             return;
         }
+        match self.rights_of_job(id) {
+            Some((folder, what)) => self.retry_for_rights(id, folder, what, cx),
+            None => {
+                self.try_again(id, cx);
+            }
+        }
+    }
+
+    /// The folder for which a job failed, if it failed for lack of rights.
+    fn rights_of_job(&self, id: u64) -> Option<(PathBuf, Use)> {
+        let job = self.jobs.iter().find(|job| job.id == id)?;
+        match &job.state {
+            JobState::Failed(error) => match &**error {
+                Error::NeedsRights { folder, what } => Some((folder.clone(), *what)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Asks for the rights a job failed for, and tries it once more. The one
+    /// that failed for them goes from the list.
+    fn retry_for_rights(&mut self, id: u64, folder: PathBuf, what: Use, cx: &mut Context<Self>) {
+        let then = move |model: &mut AppModel, checked, _, cx: &mut Context<AppModel>| match checked
+        {
+            Ok(()) if model.try_again(id, cx) => {
+                model.mended.insert(id);
+                model.jobs.retain(|job| job.id != id);
+            }
+            Ok(()) => {}
+            Err(notice) => model.fail("다시 시도하지 못했습니다", vec![notice], cx),
+        };
+        let still = |_: &AppModel, _: &App| true;
+        let pressed = (Wanted::Retry(id), &id as &dyn std::fmt::Debug);
+        self.once_writable(pressed, Some(folder), what, still, then, cx);
+    }
+
+    /// Whether there is a new try of a failed job now.
+    fn try_again(&mut self, id: u64, cx: &mut Context<Self>) -> bool {
+        if self.retried.contains(&id) {
+            return false;
+        }
         let Some(again) = self.backend.retry_job(id) else {
-            return;
+            return false;
         };
         self.retried.insert(id);
         self.copy_tried_again(id, again);
         self.add.update(cx, |form, _| form.retried(id, again));
+        self.pack_form.update(cx, |form, _| form.retried(id, again));
         if self.watching == Some(id) {
             self.watching = Some(again);
         }
         cx.notify();
+        true
     }
 
     pub fn clear_finished_jobs(&mut self, _: &mut Context<Self>) {
@@ -1304,6 +1396,23 @@ impl AppModel {
                 }
             }
             Question::Minimized | Question::Failed { .. } => {}
+            Question::BackupNeedsRights {
+                id, cause, notices, ..
+            } => {
+                if yes {
+                    self.back_up_allowed(&id, cause, notices, cx);
+                }
+            }
+            Question::PackWaits {
+                id,
+                change,
+                may_stop,
+                ..
+            } => {
+                if yes {
+                    self.drop_and_change(&id, change, may_stop, cx);
+                }
+            }
             Question::PortsHeld { id, .. } => {
                 // A schedule can have started it while this was asked.
                 if yes && self.status_of(&id).is_some_and(|state| state.is_off()) {
@@ -1340,7 +1449,24 @@ impl AppModel {
         let running = self.live().len();
         let keeps = self.backend.schedules_keep_app();
         let downloads = self.active_downloads().count();
-        match on_close(behavior, running, downloads, told, keeps) {
+        let mut action = on_close(behavior, running, downloads, told, keeps);
+        // A work of the user that is on its way keeps the app as a download
+        // does, unless the app waits for it anyway: what the close does is done
+        // once it is through.
+        if self.rights_under_way() && !self.held_by_backups() && self.held_by_work().is_none() {
+            let ends = match action {
+                CloseAction::Quit | CloseAction::StopThenQuit => true,
+                CloseAction::AskCancelDownloads => downloads == 0,
+                CloseAction::HideToTray { .. } => false,
+            };
+            if ends {
+                action = CloseAction::HideToTray { notify: false };
+            }
+            if matches!(action, CloseAction::HideToTray { .. }) {
+                self.close_waits();
+            }
+        }
+        match action {
             CloseAction::HideToTray { notify } => {
                 self.intent = if running == 0 && !keeps {
                     self.awaited = self.active_downloads().map(|job| job.id).collect();
@@ -1380,6 +1506,42 @@ impl AppModel {
                 self.intent = Intent::Quit;
                 self.quit(cx);
             }
+        }
+        cx.notify();
+    }
+
+    /// What the close of the window does, once the works that it waited for
+    /// are through.
+    fn close_again(&mut self, cx: &mut Context<Self>) {
+        if self.quitting() {
+            return;
+        }
+        // Nothing is decided by what was awaited before the works were through.
+        self.intent = Intent::Run;
+        // A work may have become a job that the screen has not heard of yet.
+        let jobs = self.backend.jobs().borrow().clone();
+        self.apply_jobs(jobs, cx);
+        let settings = self.settings.as_ref();
+        let behavior = settings.map(|s| s.close).unwrap_or_default();
+        let running = self.live().len();
+        let keeps = self.backend.schedules_keep_app();
+        let awaited: Vec<u64> = self.active_downloads().map(|job| job.id).collect();
+        match on_close(behavior, running, awaited.len(), true, keeps) {
+            CloseAction::Quit => {
+                self.intent = Intent::Quit;
+                self.quit(cx);
+            }
+            CloseAction::StopThenQuit => self.begin_quit(false, cx),
+            CloseAction::AskCancelDownloads => {
+                self.show_window(cx);
+                self.ask(Question::CancelDownloads, cx);
+            }
+            CloseAction::HideToTray { .. } if running == 0 && !keeps => {
+                self.awaited = awaited;
+                self.intent = Intent::QuitAfterDownloads;
+                self.check_quit(cx);
+            }
+            CloseAction::HideToTray { .. } => self.intent = Intent::Run,
         }
         cx.notify();
     }
@@ -1428,6 +1590,7 @@ impl AppModel {
 
     /// The window is in front of the user again, so it is no longer closed.
     pub fn window_returned(&mut self, _: &mut Context<Self>) {
+        self.close_is_off();
         if self.intent == Intent::QuitAfterDownloads && !self.quit_asked {
             self.intent = Intent::Run;
         }
@@ -1441,6 +1604,7 @@ impl AppModel {
 
     /// Opens the window, or brings it forward.
     pub fn show_window(&mut self, cx: &mut Context<Self>) {
+        self.close_is_off();
         if self.intent == Intent::QuitAfterDownloads && !self.quit_asked {
             self.intent = Intent::Run;
         }
@@ -1596,7 +1760,8 @@ impl AppModel {
         match self.intent {
             Intent::Run => {}
             Intent::QuitAfterDownloads => {
-                if self.awaits_downloads() || !self.live().is_empty() {
+                let works = self.rights_under_way();
+                if works || self.awaits_downloads() || !self.live().is_empty() {
                     return;
                 }
                 // One that failed before the window was closed is not news.
@@ -2067,7 +2232,7 @@ impl AppModel {
         if ended {
             self.settle(id, cx);
         }
-        self.contents_after(id, &state, cx);
+        self.contents_after(id, &state, last_run, cx);
         match state {
             RunState::Stopping {
                 since,
@@ -2095,7 +2260,8 @@ impl AppModel {
         cx.notify();
     }
 
-    fn apply_jobs(&mut self, jobs: Vec<JobView>, cx: &mut Context<Self>) {
+    fn apply_jobs(&mut self, mut jobs: Vec<JobView>, cx: &mut Context<Self>) {
+        jobs.retain(|job| !self.mended.contains(&job.id));
         let made: Vec<u64> = jobs
             .iter()
             .filter(|job| {
@@ -2110,6 +2276,7 @@ impl AppModel {
             .collect();
         // What was kept about a job goes with it from the list.
         self.add.update(cx, |form, _| form.keep_only(&jobs));
+        self.pack_form.update(cx, |form, _| form.keep_only(&jobs));
         for gone in &self.jobs {
             if !jobs.iter().any(|job| job.id == gone.id) {
                 self.seen.remove(&gone.id);
@@ -2122,10 +2289,12 @@ impl AppModel {
         for job in &self.jobs {
             if !matches!(job.state, JobState::Active) {
                 self.add.update(cx, |form, _| form.ended(job.id));
+                self.pack_form.update(cx, |form, _| form.ended(job.id));
             }
         }
         for job in &made {
             self.add.update(cx, |form, cx| form.made(*job, cx));
+            self.pack_form.update(cx, |form, cx| form.made(*job, cx));
         }
         if !made.is_empty() {
             self.reload(cx);
@@ -2168,21 +2337,70 @@ impl AppModel {
             return;
         }
         tracing::info!(server = %id, "the user accepts the EULA and starts");
-        let started = self.backend.start_agreeing(id, ignore_low_memory);
-        self.follow_start(id, ignore_low_memory, started, cx);
+        let agreed = self.backend.start_agreeing(id, ignore_low_memory);
+        // The yes is written by now: what is asked for again is a start.
+        let (backend, of) = (self.backend.clone(), id.to_string());
+        let again = move || backend.start(&of, ignore_low_memory);
+        let wanted = Wanted::Start(id.to_string());
+        self.follow_start(id, ignore_low_memory, wanted, agreed, again, cx);
     }
 
+    /// Follows a start that the user pressed, which `first` asks for. One that
+    /// takes rights for a folder has Windows asked, and is asked for `again`:
+    /// for a restart only while the run that was pressed for goes on, for a
+    /// start only while the server is off.
     fn follow_start(
         &mut self,
         id: &str,
         ignore_low_memory: bool,
-        started: crate::backend::Fut<Result<(), StartError>>,
+        wanted: Wanted,
+        first: crate::backend::Fut<Result<(), StartError>>,
+        again: impl Fn() -> crate::backend::Fut<Result<(), StartError>> + 'static,
         cx: &mut Context<Self>,
     ) {
         let id = id.to_string();
+        let press = self.press();
+        let restarts = matches!(wanted, Wanted::Restart(_));
+        let run = self.backend.state(&id).borrow().run;
         self.count_start(&id, cx);
         cx.spawn(async move |this, cx| {
-            let result = started.await;
+            let mut result = first.await;
+            if let Err(StartError::Other(Error::NeedsRights { folder, what })) = &result {
+                let (folder, what) = (folder.clone(), *what);
+                let asked = this.update(cx, |model, cx| {
+                    if !model.may_ask(press) {
+                        return Task::ready(Err(Error::Cancelled));
+                    }
+                    let (backend, of) = (model.backend.clone(), id.clone());
+                    // The other ways a start can fail are not for the common way.
+                    let again = move || {
+                        let still = {
+                            let now = backend.state(&of);
+                            let now = now.borrow();
+                            match restarts {
+                                true => now.run == run,
+                                false => now.state.is_off(),
+                            }
+                        };
+                        let started = still.then(&again);
+                        async move {
+                            match started {
+                                Some(started) => match started.await {
+                                    Err(StartError::Other(error)) => Err(error),
+                                    other => Ok(other),
+                                },
+                                None => Err(Error::Cancelled),
+                            }
+                        }
+                    };
+                    model.allowed_then(wanted, folder, what, again, cx)
+                });
+                if let Ok(asked) = asked {
+                    result = asked
+                        .await
+                        .unwrap_or_else(|error| Err(StartError::Other(error)));
+                }
+            }
             let _ = this.update(cx, |model, cx| {
                 model.started(&id, ignore_low_memory, result, cx);
             });

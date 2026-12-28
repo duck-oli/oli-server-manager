@@ -48,6 +48,8 @@ pub enum Cause {
     BeforeContent,
     /// Before the server was given another world to open.
     BeforeWorld,
+    /// Before the modpack of the server was updated, of all of it.
+    BeforePack,
     /// Asked for by the user.
     Manual,
     /// One that a later version of the app has a name for, as that wrote it. Such

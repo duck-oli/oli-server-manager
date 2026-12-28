@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::keep::{copy_checked, keep};
-use super::{Applied, Found, FoundIn, Left, Noting, Standing, Step, Why, find, key, kind_at};
+use super::{
+    Applied, Draft, Found, FoundIn, Left, Noting, Standing, Step, Why, find, key, kind_at,
+};
 use crate::backup::moment::{Moment, reached};
 use crate::backup::restore::{recover_one, refuse_running, swap_in, told};
 use crate::backup::world::{path_of, resolved};
@@ -43,11 +45,45 @@ impl Contents {
     /// folder is whole: what was done stays written down, and is noted at
     /// the next start, change or look.
     pub async fn apply(self: &Arc<Self>, backups: &Arc<Backups>, id: &str) -> Result<Applied> {
+        // What an update of the modpack left to be noted is noted first: the
+        // server is not started with what is noted of another pack.
+        let (keeper, of) = (backups.clone(), id.to_string());
+        self.blocking(move |_| keeper.settle_pack(&of)).await?;
         let waits = self.next_file(id).is_some_and(|file| file.exists());
         if !waits && !self.is_left_open(backups, id).await {
             return Ok(Applied::default());
         }
         self.apply_what_waits(backups, id).await
+    }
+
+    /// What the next start takes rights for, asked before a server that is on
+    /// is stopped to be started again: the backup that is made before what
+    /// waits is done. Fails only for lack of rights, with nothing begun and
+    /// nothing written; what else is wrong the start tells.
+    pub async fn ask_before_start(
+        self: &Arc<Self>,
+        backups: &Arc<Backups>,
+        id: &str,
+    ) -> Result<()> {
+        let held = self.held(id);
+        let next = {
+            let _changing = held.changing.lock().await;
+            let (of, kept) = (id.to_string(), held.clone());
+            self.blocking(move |contents| contents.read_next_anew(&of, &kept))
+                .await
+        };
+        // Done, and only to be noted, or nothing at all: no backup for that.
+        let moves = next
+            .ok()
+            .flatten()
+            .is_some_and(|next| !next.steps.is_empty() && next.noting.is_none());
+        if !moves || !self.backs_up(backups, id).await.unwrap_or(false) {
+            return Ok(());
+        }
+        match backups.ask_ahead(id).await {
+            Err(error @ (Error::NeedsRights { .. } | Error::NoRights(_))) => Err(error),
+            _ => Ok(()),
+        }
     }
 
     /// Whether an exchange of the contents of the server was left open in
@@ -128,6 +164,29 @@ impl Contents {
             .await;
         self.tell();
         applied
+    }
+
+    /// A change is backed up for when it is done, now or before the next
+    /// start. Where the folder for that takes rights, this says so before
+    /// anything is fetched or noted, unless nothing would be left to do.
+    pub(super) async fn ask_for_backup(
+        self: &Arc<Self>,
+        backups: &Arc<Backups>,
+        id: &str,
+        drafts: &[Draft],
+    ) -> Result<()> {
+        // A plan that cannot be read is told when the change is done.
+        if drafts.is_empty() || !self.backs_up(backups, id).await.unwrap_or(false) {
+            return Ok(());
+        }
+        let Err(why) = backups.ask_ahead(id).await else {
+            return Ok(());
+        };
+        let held = self.held(id);
+        let _changing = held.changing.lock().await;
+        let (of, kept, drafts) = (id.to_string(), held.clone(), drafts.to_vec());
+        let waits = self.blocking(move |contents| contents.leaves_waiting(&of, &kept, drafts));
+        if waits.await { Err(why) } else { Ok(()) }
     }
 
     /// Whether the server makes automatic backups. A plan that is there and
@@ -260,7 +319,6 @@ impl Contents {
             // Written down before anything is moved: these are the steps
             // that the app does. After a break only they count as done by
             // it, where they are as they should be.
-            let had: Vec<bool> = next.steps.iter().map(|step| step.begun).collect();
             for at in &todo {
                 next.steps[*at].begun = true;
             }
@@ -282,9 +340,11 @@ impl Contents {
                 // that is left unfinished may have moved something.
                 let is_as_it_was = !matches!(error, Error::RestoreUnfinished(_));
                 if is_as_it_was {
-                    // So nothing of it was begun.
-                    for (step, had) in next.steps.iter_mut().zip(had) {
-                        step.begun = had;
+                    // So none of these is begun, also if it was marked at
+                    // an earlier try that broke off: each was still to do,
+                    // and is known not to be done.
+                    for at in &todo {
+                        next.steps[*at].begun = false;
                     }
                     if self.write_next(id, held, Some(&next)).is_err() {
                         tracing::warn!(server = %id, "cannot write down that nothing was begun");

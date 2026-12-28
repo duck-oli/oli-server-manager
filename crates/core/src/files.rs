@@ -1309,7 +1309,7 @@ fn describe(
 
 /// Whether the place `key`, in lowercase names, is one that is not shown.
 fn is_hidden(key: &[String]) -> bool {
-    key == [RESTORE_DIR]
+    key == [RESTORE_DIR] || key == [crate::content::CARRIED]
 }
 
 /// Whether what is at `path` is among the entries that were `shown`, as it was then.

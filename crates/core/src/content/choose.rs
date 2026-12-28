@@ -12,7 +12,7 @@ use tokio::time::Instant;
 
 use super::list::{Look, NEWEST_FOR, fit_of, known, takes, within};
 use super::modrinth::{Channel, How, Need, Project, Version};
-use super::{Contents, Fit, Held, Item, ItemId, Kind, Known, Wait, lock};
+use super::{Contents, Fit, Held, Item, ItemId, Kind, Known, Wait, Waiting, lock};
 use crate::model::Server;
 use crate::provider::bad_answer;
 use crate::{Error, Result};
@@ -50,6 +50,8 @@ pub struct Put {
     pub title: String,
     pub slug: String,
     pub icon: Option<String>,
+    /// Whether its project makes terrain. `None` where Modrinth does not say.
+    pub terrain: Option<bool>,
     /// What it takes the place of.
     pub over: Option<ItemId>,
 }
@@ -59,6 +61,13 @@ pub struct Put {
 pub struct Clash {
     pub new: String,
     pub has: String,
+}
+
+/// What a version is chosen for.
+enum Which<'a> {
+    Project(&'a str),
+    /// The very file whose place it takes.
+    File(&'a ItemId),
 }
 
 /// The newest release, a beta if there is none, and an alpha if there is neither.
@@ -174,6 +183,32 @@ impl Contents {
         project: &str,
         version: Option<&str>,
     ) -> Result<Choice> {
+        self.choose_for(id, kind, Which::Project(project), version)
+            .await
+    }
+
+    /// What putting another version in the place of this very file takes, on
+    /// or off, and what that version needs. Nothing if it is that version
+    /// already. [`Error::Changed`] if the file is gone or waits for something,
+    /// if another file of its project does, or if Modrinth does not know it.
+    pub async fn choose_over(
+        &self,
+        id: &str,
+        kind: Kind,
+        item: &ItemId,
+        version: &str,
+    ) -> Result<Choice> {
+        self.choose_for(id, kind, Which::File(item), Some(version))
+            .await
+    }
+
+    async fn choose_for(
+        &self,
+        id: &str,
+        kind: Kind,
+        which: Which<'_>,
+        version: Option<&str>,
+    ) -> Result<Choice> {
         in_time(async {
             let held = self.held(id);
             let _turn = held.asking.lock().await;
@@ -185,13 +220,42 @@ impl Contents {
                 self.list(id, kind).await?;
             }
 
-            let asked = [project.to_string()];
+            let (project, named) = match which {
+                Which::Project(project) => (project.to_string(), None),
+                Which::File(item) => {
+                    let at = here.iter().position(|here| {
+                        here.kind == kind && here.item.at == *item && here.item.waiting.is_none()
+                    });
+                    let project = at.and_then(|at| here[at].known.as_ref()?.project.clone());
+                    // Of two files of one project not both are put in: what
+                    // waits of the other one would be renewed in this one's
+                    // place.
+                    let free = |project: &String| {
+                        !here.iter().any(|other| {
+                            let of = other.known.as_ref();
+                            other.kind == kind
+                                && other.item.at != *item
+                                && of.and_then(|known| known.project.as_ref()) == Some(project)
+                                && !matches!(other.item.waiting, None | Some(Waiting::Out))
+                        })
+                    };
+                    let Some(project) = project.filter(free) else {
+                        let path = item.as_str();
+                        let name = path.rsplit('/').next().unwrap_or(path).to_string();
+                        return Err(Error::Changed { name });
+                    };
+                    (project, at)
+                }
+            };
+
+            let asked = [project.clone()];
             let listed = within(self.modrinth.projects(&asked)).await?;
             let listed = listed
                 .into_iter()
                 .find(|listed| listed.id == project || listed.slug == project)
                 .ok_or(Error::HttpStatus(404))?;
-            let there = of_project(&here, &[], &listed.id, &[kind]).map(|at| &here[at]);
+            let there = named.or_else(|| of_project(&here, &[], &listed.id, &[kind]));
+            let there = there.map(|at| &here[at]);
             let same = |there: &Here| {
                 let noted = there
                     .known
@@ -300,16 +364,26 @@ impl Contents {
             let puts = updates
                 .into_iter()
                 .map(|(here, version)| {
-                    // One Modrinth lists no more keeps the name it had.
-                    let listed = listed.get(&version.project).cloned();
-                    let listed = listed.unwrap_or_else(|| Project {
+                    let over = Some(here.item.at.clone());
+                    if let Some(listed) = listed.get(&version.project) {
+                        return Put::of(here.kind, version, listed.clone(), over);
+                    }
+                    // One Modrinth lists no more keeps what was noted of it.
+                    let before = Project {
                         id: version.project.clone(),
                         slug: version.project.clone(),
                         title: here.item.name.clone(),
                         icon: here.item.icon.clone(),
                         categories: Vec::new(),
-                    });
-                    Put::of(here.kind, version, listed, Some(here.item.at.clone()))
+                    };
+                    let noted = here.known.as_ref();
+                    let terrain = noted
+                        .filter(|known| known.terrain || known.terrain_told)
+                        .map(|known| known.terrain);
+                    Put {
+                        terrain,
+                        ..Put::of(here.kind, version, before, over)
+                    }
                 })
                 .collect();
             self.with_needs(&look.server, &here, puts, 0).await
@@ -634,12 +708,14 @@ impl Choice {
 
 impl Put {
     fn of(kind: Kind, version: Version, project: Project, over: Option<ItemId>) -> Put {
+        let terrain = Some(project.makes_terrain());
         Put {
             kind,
             version,
             title: project.title,
             slug: project.slug,
             icon: project.icon,
+            terrain,
             over,
         }
     }

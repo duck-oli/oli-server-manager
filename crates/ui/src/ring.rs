@@ -211,8 +211,33 @@ impl RenderOnce for ProgressRing {
     }
 }
 
-/// A small ring that turns: something goes on whose length nobody knows. It
-/// stands still for a user who turned animations off.
+/// A small ring that turns, for a button whose work is under way. Where
+/// animations are turned off it stands still.
+pub fn spinner() -> impl IntoElement {
+    Spinner
+}
+
+#[derive(IntoElement)]
+struct Spinner;
+
+impl RenderOnce for Spinner {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let arc = ring_arc(RingState::Unknown, window, cx);
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                if let Some(arc) = arc {
+                    paint(bounds, arc, size::SPINNER, size::SPINNER_LINE, window);
+                }
+            },
+        )
+        .flex_none()
+        .size(size::SPINNER)
+    }
+}
+
+/// The [`spinner`] where it stands for itself: something goes on whose length
+/// nobody knows.
 #[derive(IntoElement)]
 pub struct Turning {
     id: ElementId,
@@ -228,8 +253,7 @@ pub fn turning(id: impl Into<ElementId>, name: impl Into<SharedString>) -> Turni
 }
 
 impl RenderOnce for Turning {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let arc = ring_arc(RingState::Unknown, window, cx);
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         div()
             .id(self.id)
             .test_support()
@@ -237,17 +261,7 @@ impl RenderOnce for Turning {
             .aria_label(self.name)
             .flex_none()
             .size(size::SPINNER)
-            .when_some(arc, |this, arc| {
-                this.child(
-                    canvas(
-                        |_, _, _| {},
-                        move |bounds, _, window, _| {
-                            paint(bounds, arc, size::SPINNER, size::SPINNER_LINE, window);
-                        },
-                    )
-                    .size_full(),
-                )
-            })
+            .child(spinner())
     }
 }
 

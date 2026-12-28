@@ -69,6 +69,10 @@
 //! `core-undo` the question of the undo. `--demo kept-cores` shows the kept cores
 //! in the app's settings.
 //!
+//! These are about the rights for a folder, where only an administrator may
+//! write: `--demo rights-declined`, a new server after a no to Windows;
+//! `rights-turning`, while Windows is asked; `rights-never`, a folder that is
+//! never given; and `rights-notice`, an automatic backup that failed for them.
 //! `--demo total` shows the limit of all backups in the app's settings, and
 //! `--demo total-question` what is asked before a limit that deletes some.
 //! `--setup` and `--remove-data` are for the installer, see `installer.rs`.
@@ -96,18 +100,21 @@ use mcsm_core::{
     APP_ID, APP_NAME, Error,
     backup::{BackupJob, Stage, Work},
     core_change::{CanChange, Concern, Why},
+    elevated,
     jobs::JobState,
     model::ServerKind,
+    packs::PackChanged,
     paths::Paths,
     people::lists::List,
     places::{self, Kind},
-    reach::{Answer, Astray, Held, Holder, News, Proto, Wall, firewall},
+    reach::{Answer, Astray, Held, Holder, News, Proto, Wall},
+    rights::{Need, Never, Use},
     run::RunState,
 };
 use mcsm_manager::{
     AppModel, Backend, BackupDemo, ContentDemo, CoreBackend, CoreDemo, CoreSeen, Desktop, HomeDemo,
-    Notification, Page, PeopleDemo, ReachDemo, ScheduleDemo, autostart,
-    demo::{DEMO_FOLDER, DemoBackend},
+    Notification, PackDemo, Page, ParentFolder, PeopleDemo, ReachDemo, ScheduleDemo, autostart,
+    demo::{DEMO_FOLDER, DemoBackend, RightsAnswer},
     explain, installer,
     logfile::LogFile,
     messages::kind_of,
@@ -161,6 +168,7 @@ impl Desktop for Windows {
             Notification::ContentLeft => {
                 "콘텐츠 일부를 바꾸지 않았습니다. 구동기를 열어 확인해 주세요."
             }
+            Notification::World => "월드에 알릴 것이 있습니다. 구동기를 열어 확인해 주세요.",
             // No address: Windows keeps a notice after the app.
             Notification::AddressMoved => "접속 주소가 바뀌었습니다. 구동기를 열어 확인해 주세요.",
             Notification::HomeMoved => "이 PC의 주소가 바뀌었습니다. 구동기를 열어 확인해 주세요.",
@@ -188,14 +196,14 @@ impl Desktop for Windows {
 fn main() {
     // Before all else: should another file take the place of this one, that one is
     // never started with administrator rights.
-    firewall::note_app();
+    elevated::note_app();
     // Then: a DLL that is loaded by its name from here on comes from System32
     // and not from beside the exe. `build.rs` sees to those loaded before.
     // SAFETY: takes a flag only. It cannot fail on a Windows the app runs on.
     unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
-    // The app itself, started with administrator rights for its one use of them.
+    // The app itself, started with administrator rights for one of its uses of them.
     // Nothing else of the app may begin in there.
-    if let Some(code) = firewall::answer(std::env::args_os().skip(1)) {
+    if let Some(code) = elevated::answer(std::env::args_os().skip(1)) {
         std::process::exit(code);
     }
     // Asked by the installer, which waits for the exit code. No window is opened.
@@ -246,6 +254,9 @@ fn main() {
 
 fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedReceiver<TrayEvent>) {
     let backend = match variant {
+        "rights-declined" | "rights-turning" | "rights-never" | "rights-notice" => {
+            rights_demo(variant)
+        }
         "empty" => DemoBackend::empty_mockup(),
         "overdue" => DemoBackend::overdue_mockup(),
         "stopped" => DemoBackend::stopped_mockup(),
@@ -293,9 +304,69 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         | "core-changing"
         | "kept-cores" => DemoBackend::core_mockup(),
         "core" | "core-undo" | "core-left" => DemoBackend::changed_core_mockup(),
-        "content" | "content-waiting" | "content-need" => DemoBackend::content_mockup(),
+        "content"
+        | "content-waiting"
+        | "content-need"
+        | "content-put"
+        | "content-worlds"
+        | "content-world-use"
+        | "content-find"
+        | "content-versions"
+        | "content-web-waiting" => DemoBackend::content_mockup(),
+        "content-web" => DemoBackend::content_web_mockup(),
+        // More versions than the window shows at once.
+        "content-versions-many" => {
+            let demo = DemoBackend::content_mockup();
+            demo.set_content_older_versions(6);
+            demo
+        }
+        "content-find-offline" => {
+            let demo = DemoBackend::content_mockup();
+            demo.set_content_offline(true);
+            demo
+        }
         "content-menu" => DemoBackend::content_menu_mockup(),
         "content-empty" => DemoBackend::content_empty_mockup(),
+        "pack-find" | "pack-form" | "pack-update" | "pack-web-waiting" => {
+            DemoBackend::pack_mockup()
+        }
+        "pack-web" => DemoBackend::pack_web_mockup(),
+        // A newer version that is for another mod loader and another Java.
+        "pack-loader" => {
+            let demo = DemoBackend::pack_mockup();
+            demo.set_pack_concerns(Ok(vec![Concern::ContentStops, Concern::JavaDoesNotFit]));
+            demo
+        }
+        // What two updates kept of the user's files.
+        "pack-kept" => {
+            let demo = DemoBackend::pack_mockup();
+            demo.set_pack_kept(
+                "cobble",
+                &[
+                    "1.8.2/config/cobblemon/main.json",
+                    "1.8.3/config/cobblemon/main.json",
+                    "1.8.3/config/waystones-common.toml",
+                    "1.8.3/mods/waystones-mine.jar",
+                ],
+            );
+            demo
+        }
+        // As the mockup has it: the server of the pack is off.
+        "pack-row" | "pack-open" | "pack-settings" => {
+            let demo = DemoBackend::pack_mockup();
+            demo.set_state("cobble", RunState::Stopped);
+            if variant == "pack-settings" {
+                demo.set_pack_update(Ok(PackChanged {
+                    settings_kept: vec![
+                        "config/cobblemon/main.json".to_string(),
+                        "config/waystones-common.toml".to_string(),
+                    ],
+                    mods_kept: Vec::new(),
+                    mods_off: Vec::new(),
+                }));
+            }
+            demo
+        }
         players if players.starts_with("users") => players_demo(players),
         reach if reach.starts_with("reach") => reach_demo(reach),
         _ => DemoBackend::mockup(),
@@ -333,8 +404,25 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "content-waiting" => Some(ContentDemo::Updated),
         "content-need" => Some(ContentDemo::Need),
         "content-menu" => Some(ContentDemo::Menu),
+        "content-put" => Some(ContentDemo::Put),
+        "content-worlds" => Some(ContentDemo::Worlds),
+        "content-world-use" => Some(ContentDemo::WorldUse),
+        "content-find" | "content-find-offline" => Some(ContentDemo::Find),
+        "content-versions" | "content-versions-many" => Some(ContentDemo::Versions),
+        "content-web" | "content-web-waiting" => Some(ContentDemo::Web),
         _ => None,
     };
+    let pack_demo = match variant {
+        "pack-find" => Some(PackDemo::Find),
+        "pack-form" => Some(PackDemo::Form),
+        "pack-open" => Some(PackDemo::Open),
+        "pack-update" | "pack-loader" => Some(PackDemo::Update),
+        "pack-kept" => Some(PackDemo::Kept),
+        "pack-settings" => Some(PackDemo::Settings),
+        "pack-web" | "pack-web-waiting" => Some(PackDemo::Web),
+        _ => None,
+    };
+    let pack = variant.starts_with("pack");
     // Those of a start that are seen elsewhere than on that page.
     let taken = variant == "reach-taken";
     let look_switch = variant == "reach-switch";
@@ -385,6 +473,7 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     let backup =
         backup_demo.is_some() || matches!(variant, "backup" | "backup-running" | "backup-empty");
     let moving = variant == "moving";
+    let rights = variant.starts_with("rights-").then(|| variant.to_string());
     let copy = variant == "copy-refused";
     let copy_demo = match variant {
         "copy" => Some(CopyDemo::Open),
@@ -464,6 +553,20 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         if core {
             model.update(cx, |model, cx| model.open(Page::Settings, cx));
         }
+        if pack {
+            model.update(cx, |model, cx| {
+                if !matches!(
+                    pack_demo,
+                    Some(PackDemo::Find | PackDemo::Form | PackDemo::Web)
+                ) {
+                    model.select("cobble", cx);
+                }
+                match pack_demo {
+                    Some(demo) => model.show_pack_demo(demo, cx),
+                    None => model.open(Page::Content, cx),
+                }
+            });
+        }
         if content {
             model.update(cx, |model, cx| {
                 if let Some(demo) = content_demo {
@@ -537,6 +640,9 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
             })
             .detach();
         }
+        if let Some(variant) = rights {
+            show_rights_demo(variant, model, spoken.clone(), cx);
+        }
         if !adding {
             return;
         }
@@ -549,6 +655,86 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         });
     };
     run(backend, false, events, heard, || {}, first);
+}
+
+/// The folder of `--demo rights-never`.
+const NEVER_GIVEN: &str = r"C:\Windows\minecraft";
+
+/// The backups of the server of `--demo rights-notice`.
+const LOCKED_BACKUPS: &str = r"D:\backups";
+
+/// What the demo of a `--demo rights-*` variant makes of the rights.
+fn rights_demo(variant: &str) -> DemoBackend {
+    let demo = DemoBackend::mockup();
+    match variant {
+        "rights-never" => demo.set_parent(
+            NEVER_GIVEN,
+            ParentFolder {
+                writable: false,
+                one_drive: false,
+                own: false,
+                rights: Need::Never(Never::System),
+            },
+        ),
+        "rights-notice" => demo.need_rights(LOCKED_BACKUPS, Use::Backups),
+        _ => {
+            demo.need_rights(demo.settings_now().servers_dir, Use::Servers);
+            if variant == "rights-turning" {
+                demo.hold_rights();
+            } else {
+                demo.answer_rights(RightsAnswer::Declined);
+            }
+        }
+    }
+    demo
+}
+
+/// Does in the window what a `--demo rights-*` variant shows, once the lists
+/// are read.
+fn show_rights_demo(
+    variant: String,
+    model: &Entity<AppModel>,
+    demo: Rc<DemoBackend>,
+    cx: &mut App,
+) {
+    let model = model.clone();
+    cx.spawn(async move |cx| {
+        let short = Duration::from_millis(500);
+        cx.background_executor().timer(short).await;
+        if variant == "rights-notice" {
+            demo.set_backup_jobs(vec![BackupJob {
+                id: 1,
+                server_id: "oak".to_string(),
+                work: Work::Auto,
+                stage: Stage::Waiting,
+                done: 0,
+                total: None,
+                state: JobState::Failed(Arc::new(Error::NeedsRights {
+                    folder: LOCKED_BACKUPS.into(),
+                    what: Use::Backups,
+                })),
+            }]);
+            return;
+        }
+        cx.update(|cx| {
+            model.update(cx, |model, cx| {
+                model.open(Page::AddServer, cx);
+                let form = model.add_form().clone();
+                form.update(cx, |form, cx| {
+                    form.set_name("겨울 서버", cx);
+                    if variant == "rights-never" {
+                        form.set_parent(NEVER_GIVEN.into(), None, cx);
+                    }
+                });
+            });
+        });
+        if variant == "rights-never" {
+            return;
+        }
+        cx.background_executor().timer(short).await;
+        cx.update(|cx| model.update(cx, |model, cx| model.make_demo_server(cx)));
+    })
+    .detach();
 }
 
 /// Moves the pointer of the window, not that of the PC, onto the curve of the

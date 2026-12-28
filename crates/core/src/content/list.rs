@@ -15,7 +15,7 @@ use sha2::Digest;
 use tokio::time::Instant;
 
 use super::facts::{Facts, facts_of, facts_of_folder};
-use super::modrinth::{Channel, HASHES, How, IDS, Project, Version};
+use super::modrinth::{Channel, HASHES, How, IDS, Page, Project, Query, Version};
 use super::{
     Contents, Fit, From, Held, Item, ItemId, Kind, Known, Newer, Offer, Record, Sha512, Wait, fit,
     lock, tab, tabs,
@@ -25,6 +25,7 @@ use crate::files::RelPath;
 use crate::files::handles::{is_link, open_plain};
 use crate::model::{Server, ServerKind};
 use crate::packs::PackNote;
+use crate::web_files::curseforge_page;
 use crate::{Error, Result, exchange, files};
 
 /// How long a question to Modrinth may take as a whole: nothing else limits it.
@@ -87,6 +88,9 @@ impl Contents {
     pub async fn list(&self, id: &str, kind: Kind) -> Result<Vec<Item>> {
         let id = id.to_string();
         self.blocking(move |contents| {
+            // What a whole backup brought of what is noted counts first.
+            // What cannot be looked at now is left for the next time.
+            let _ = contents.adopt_carried(&id);
             let held = contents.held(&id);
             let (server, entries) = contents.store.with_server(&id, |server| {
                 let entries = match tabs(server.config.kind).contains(&tab(kind)) {
@@ -98,6 +102,29 @@ impl Contents {
             Ok(contents.items(&id, &held, &server, kind, &entries))
         })
         .await
+    }
+
+    /// The projects of which the server has something of this kind, or is to
+    /// have once what waits is done.
+    pub async fn projects(&self, id: &str, kind: Kind) -> Result<HashSet<String>> {
+        let listed = self.list(id, kind).await?;
+        let mut projects: HashSet<String> = listed
+            .into_iter()
+            .filter_map(|item| match item.from {
+                From::Modrinth { project, .. } => Some(project),
+                From::Own => None,
+            })
+            .collect();
+        let id = id.to_string();
+        let coming = self.blocking(move |contents| contents.coming(&id, kind));
+        projects.extend(coming.await);
+        Ok(projects)
+    }
+
+    /// One page of what Modrinth finds. It is sent what is searched for, what
+    /// is narrowed by and the order.
+    pub async fn search(&self, query: &Query) -> Result<Page> {
+        within(self.modrinth.search(query)).await
     }
 
     /// Where the settings of the plugin or mod at `at` are, if it has made any:
@@ -147,11 +174,18 @@ impl Contents {
         let _turn = held.asking.lock().await;
         let (look, mut unusable) = self.recognise_in_turn(id, &held).await?;
         let asked: Result<()> = async {
+            let mut sent = false;
             for (kind, entries) in &look.found {
                 if let Some(fit) = fit_of(&look.server, *kind) {
-                    self.ask_newest(id, &held, *kind, &fit, entries, &mut unusable)
+                    sent |= self
+                        .ask_newest(id, &held, *kind, &fit, entries, &mut unusable)
                         .await?;
                 }
+            }
+            // Modrinth is asked anyway, so what was not noted is made good now.
+            if sent {
+                self.ask_names(id, &held, &look, true, &mut unusable)
+                    .await?;
             }
             Ok(())
         }
@@ -309,8 +343,8 @@ impl Contents {
         }
 
         let mut unusable = None;
-        self.ask_what(id, held, &look, &mut unusable).await?;
-        self.ask_names(id, held, &look, &mut unusable).await?;
+        let sent = self.ask_what(id, held, &look, &mut unusable).await?;
+        self.ask_names(id, held, &look, sent, &mut unusable).await?;
         Ok((look, unusable))
     }
 
@@ -375,14 +409,14 @@ impl Contents {
     }
 
     /// Asks which versions the files are that are not known and were not asked
-    /// about lately.
+    /// about lately, and tells whether there was any to ask about.
     async fn ask_what(
         &self,
         id: &str,
         held: &Arc<Held>,
         look: &Look,
         unusable: &mut Option<Error>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let now = seconds(SystemTime::now());
         let unknown: HashSet<Sha512> = {
             let mut memory = lock(&held.memory);
@@ -424,29 +458,53 @@ impl Contents {
             }
             self.write(id, held).await;
         }
-        Ok(())
+        Ok(!unknown.is_empty())
     }
 
-    /// Asks for the titles and images of the projects that have none yet.
+    /// Asks for the titles and images of the projects that have none yet, and in
+    /// the same questions for those of mods and plugins of which it was never
+    /// noted whether they make terrain. For these alone it asks only where
+    /// Modrinth is asked `anyway`.
     async fn ask_names(
         &self,
         id: &str,
         held: &Arc<Held>,
         look: &Look,
+        anyway: bool,
         unusable: &mut Option<Error>,
     ) -> Result<()> {
-        let untitled: HashSet<String> = {
+        let asked: HashSet<String> = {
             let mut memory = lock(&held.memory);
             let record = self.record(id, &mut memory).clone();
-            look.entries()
+            let free = |known: &&Known| {
+                let project = known.project.clone();
+                project.is_some_and(|project| !memory.waits(&Wait::Project(project)))
+            };
+            let untitled: Vec<&Known> = look
+                .entries()
                 .filter_map(|entry| known(&record, entry))
                 .filter(|known| known.title.is_none())
+                .filter(free)
+                .collect();
+            if untitled.is_empty() && !anyway {
+                return Ok(());
+            }
+            let untold = look
+                .found
+                .iter()
+                .filter(|(kind, _)| *kind != Kind::DataPack)
+                .flat_map(|(_, entries)| entries)
+                .filter_map(|entry| known(&record, entry))
+                .filter(|known| !known.terrain_told)
+                .filter(free);
+            untitled
+                .into_iter()
+                .chain(untold)
                 .filter_map(|known| known.project.clone())
-                .filter(|project| !memory.waits(&Wait::Project(project.clone())))
                 .collect()
         };
-        let untitled: Vec<String> = untitled.into_iter().collect();
-        for part in untitled.chunks(IDS) {
+        let asked: Vec<String> = asked.into_iter().collect();
+        for part in asked.chunks(IDS) {
             let answer = within(self.modrinth.projects(part)).await;
             let Some(projects) = put_off(answer, unusable)? else {
                 let part = part.iter().cloned().map(Wait::Project);
@@ -487,7 +545,7 @@ impl Contents {
         fit: &Fit,
         entries: &[Entry],
         unusable: &mut Option<Error>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut releases = HashSet::new();
         let mut early = HashSet::new();
         let mut unfit = HashSet::new();
@@ -513,6 +571,8 @@ impl Contents {
             }
         }
 
+        // What asks about betas alone counts as well.
+        let sent = !releases.is_empty() || !early.is_empty();
         let releases: Vec<Sha512> = releases.into_iter().collect();
         let mut early: Vec<Sha512> = early.into_iter().collect();
         for part in releases.chunks(HASHES) {
@@ -534,7 +594,7 @@ impl Contents {
                 self.note_newest(held, kind, fit, part, &found);
             }
         }
-        Ok(())
+        Ok(sent)
     }
 
     /// One part of the question about the newest versions. `None` if the answer
@@ -607,12 +667,14 @@ impl Known {
             channel: None,
             environment: None,
             page: None,
+            curseforge: false,
             needs: Vec::new(),
             asked: None,
             games: Vec::new(),
             loaders: Vec::new(),
             published: None,
             terrain: false,
+            terrain_told: false,
             before: None,
             later: serde_json::Map::new(),
         }
@@ -635,7 +697,7 @@ impl Known {
         self.slug = Some(project.slug.clone());
         self.title = Some(project.title.clone());
         self.icon = project.icon.clone();
-        self.terrain = project.categories.iter().any(|name| name == "worldgen");
+        (self.terrain, self.terrain_told) = (project.makes_terrain(), true);
     }
 }
 
@@ -822,6 +884,11 @@ fn item(
             .and_then(|known| known.before.as_ref())
             .map(|before| before.number.clone().unwrap_or_else(|| before.file.clone())),
         in_pack,
+        // Looked at again: the record is a file that can say anything.
+        page: known
+            .and_then(|known| known.page.as_deref())
+            .and_then(curseforge_page),
+        curseforge: known.is_some_and(|known| known.curseforge),
         makes_terrain: match kind {
             Kind::DataPack => facts.makes_terrain,
             Kind::Mod | Kind::Plugin => known.is_some_and(|known| known.terrain),
@@ -1149,6 +1216,17 @@ mod tests {
     use crate::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
     use crate::paths::Paths;
     use crate::store::Store;
+
+    #[test]
+    fn a_record_of_before_curseforge_was_noted_reads_as_it_did() {
+        let page = "https://www.curseforge.com/minecraft/mc-mods/jei";
+        let mut written = serde_json::to_value(Known::new(1, 2, Sha512([0; 64]))).unwrap();
+        let fields = written.as_object_mut().unwrap();
+        fields.remove("curseforge");
+        fields.insert("page".into(), page.into());
+        let read: Known = serde_json::from_value(written).unwrap();
+        assert_eq!((read.curseforge, read.page.as_deref()), (false, Some(page)));
+    }
 
     /// A file that is written to while it is read.
     struct WrittenMeanwhile<'a>(&'a File, &'a Path);

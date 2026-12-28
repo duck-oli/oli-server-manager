@@ -20,6 +20,7 @@ use crate::config::remove_scratches;
 use crate::job::Stragglers;
 use crate::model::Server;
 use crate::paths::{Paths, dir_name, simplified};
+use crate::rights::{self, Use};
 use crate::store::{NewFolders, Store, check_not_ours};
 use crate::{Error, Result};
 
@@ -90,8 +91,10 @@ impl Stage {
         let full = std::path::absolute(parent).map_err(unusable)?;
         // Before anything is made. The name stands for the server's.
         check_not_ours(paths, &full.join(name))?;
+        // And before anything is downloaded, stopped or copied.
+        rights::check(paths, &full, Use::Servers)?;
         let mut made = NewFolders::default();
-        made.make(&full).map_err(unusable)?;
+        made.make_chosen(paths, &full).map_err(unusable)?;
         let parent = simplified(std::fs::canonicalize(&full).map_err(unusable)?);
         check_not_ours(paths, &parent.join(name))?;
         let holder = parent.join(HOLDER);
@@ -104,7 +107,7 @@ impl Stage {
         loop {
             // With the folders above: another install that ended may have taken
             // those it made away.
-            match made.make(&holder) {
+            match made.make_chosen(paths, &holder) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound && tries < 10 => {
                     tries += 1;
                     continue;
@@ -372,6 +375,9 @@ pub(super) mod tests {
     use serde_json::Value;
 
     use super::*;
+    use crate::install::private::tests::{access_of, is_as_new};
+    use crate::rights::Never;
+    use crate::rights::testing::{self, Locked};
 
     pub(in crate::install) struct Home {
         pub(in crate::install) root: tempfile::TempDir,
@@ -869,5 +875,74 @@ pub(super) mod tests {
         assert!(stage.dir().is_dir());
         drop(stage);
         assert!(!home.paths.servers.exists());
+    }
+
+    #[test]
+    fn a_new_server_says_that_rights_are_needed_before_anything_is_made() {
+        let mut home = Home::new();
+        let drive = testing::stand_in(home.root.path(), &mut home.paths);
+        let _locked = Locked::new(&drive);
+        for parent in [
+            drive.join("servers"),
+            drive.join(r"Program Files\oli\servers"),
+            drive.join("empty"),
+        ] {
+            for made in [
+                Stage::new(&home.paths, &home.store, &parent),
+                Stage::for_copy(&home.paths, &home.store, &parent),
+            ] {
+                let told = made.err();
+                assert!(
+                    matches!(
+                        &told,
+                        Some(Error::NeedsRights { folder, what: Use::Servers }) if *folder == parent
+                    ),
+                    "{told:?}"
+                );
+            }
+        }
+        let deeper = Stage::new(&home.paths, &home.store, &drive.join(r"empty\deeper"));
+        assert!(matches!(deeper.err(), Some(Error::NoRights(Never::Deeper))));
+        assert!(!drive.join("servers").exists());
+        assert!(!home.record().exists());
+    }
+
+    #[test]
+    fn a_new_folder_right_below_a_drive_is_for_this_user_and_administrators_alone() {
+        let mut home = Home::new();
+        let drive = testing::stand_in(home.root.path(), &mut home.paths);
+        let new = drive.join("new");
+        let stage = Stage::new(&home.paths, &home.store, &new.join("servers")).unwrap();
+        assert!(is_as_new(&new), "{}", access_of(&new));
+        drop(stage);
+        // What was made for it goes with it as before.
+        assert!(!new.exists());
+
+        // One that the user has stays as it is, and so is what is made deeper.
+        let theirs = drive.join("empty");
+        let before = access_of(&theirs);
+        let stage = Stage::new(&home.paths, &home.store, &theirs.join("servers")).unwrap();
+        assert_eq!(access_of(&theirs), before);
+        assert!(!is_as_new(&theirs.join("servers")));
+        drop(stage);
+
+        // Servers right on the drive: the folder each is made in, and keeps the
+        // rights of, is such a new one.
+        let stage = Stage::new(&home.paths, &home.store, &drive).unwrap();
+        let holder = drive.join(HOLDER);
+        assert!(is_as_new(&holder), "{}", access_of(&holder));
+        drop(stage);
+    }
+
+    #[test]
+    fn a_new_folder_reached_through_a_link_to_a_drive_is_for_this_user_alone() {
+        let mut home = Home::new();
+        let drive = testing::stand_in(home.root.path(), &mut home.paths);
+        let link = home.root.path().join("link");
+        junction(&link, &drive);
+        let stage = Stage::new(&home.paths, &home.store, &link.join("new")).unwrap();
+        let new = drive.join("new");
+        assert!(is_as_new(&new), "{}", access_of(&new));
+        drop(stage);
     }
 }

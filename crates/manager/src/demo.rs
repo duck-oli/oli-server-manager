@@ -21,11 +21,15 @@ use mcsm_core::{
     catalog::Cached,
     config::{Change, ConfigFile, Document},
     content::{
-        ChangeId, Done, Edit, Item as ContentItem, ItemId, Kind as ContentKind, Left,
-        Told as ContentTold, choose::Choice,
+        ChangeId, Done, Edit, Item as ContentItem, ItemId, Kind as ContentKind, Left, Looked,
+        OnBytes, Own, Told as ContentTold,
+        choose::Choice,
+        modrinth::{Page as SearchPage, Query, Version, What as SearchWhat},
+        worlds::{FoundWorld, PutWorld, World},
     },
     copy::{CopyRequest, CopySizes},
-    core_change::{CanChange, CoreWish, Undo as CoreUndo, Why},
+    core_change::{CanChange, Concern, CoreWish, Undo as CoreUndo, Why},
+    files::TextFile,
     import::{Folder, Found, ImportRequest, Seen},
     install::{InstallRequest, InstallWarning, Step},
     java::JavaHome,
@@ -34,6 +38,7 @@ use mcsm_core::{
     metrics::{FolderSize, Mark, MarkKind, Net, Overview, Space, Usage},
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
     net_agent::{NetState, NoNet},
+    packs::{CanUpdate, PackAbout, PackChanged, PackRequest, PackUndo, Read as PackRead, Source},
     people::{Account, Found as FoundPlayer, People, lists},
     ping::Players,
     places::Kind,
@@ -43,12 +48,15 @@ use mcsm_core::{
     },
     provider::{Build, Channel, GameVersion},
     reach::{Found as FoundOutside, Held},
+    rights::{Need, Use},
     run::{ConsoleLine, Level, Orphan, Problem, RunSnapshot, RunState, StartError},
     schedule::{Clock as _, Local, Running, Told, WindowsClock, next as next_schedule},
     store::{AppSettings, CloseBehavior},
     update::Release,
+    web_files::WebFile,
 };
 use tokio::sync::{broadcast, oneshot, watch};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     backend::{
@@ -63,9 +71,13 @@ use crate::{
 mod config;
 mod content;
 mod files;
+mod own;
+mod packs;
 mod people;
 mod reach;
+mod rights;
 pub use reach::DEMO_OUTSIDE;
+pub use rights::RightsAnswer;
 
 pub use config::ConfigCall;
 pub use files::FileCall;
@@ -79,12 +91,30 @@ pub enum Call {
     ChangeConnection(String, ConnectionChange),
     /// The last says whether rules that block the Java are switched off.
     Allow(String, bool),
+    /// Windows asks for a folder.
+    AllowFolder(PathBuf, Use),
+    /// The automatic backup that failed as this job is made anew.
     /// Who has the ports of the server is looked at, before it is started.
     PortsHeld(String),
     /// The server and what was asked to become of its contents.
     ChangeContent(String, Vec<String>),
+    /// A server of a modpack, by its name.
+    MakePack(String),
+    /// The server, and whether it may be stopped for it.
+    UpdatePack(String, bool),
+    UndoPack(String, bool),
+    ForgetKept(String),
+    /// The server, and the kept file that was read.
+    ReadKept(String, String),
     TakeBackContent(String),
     DropContentWaiting(String),
+    /// The server, and the name or address that was looked at.
+    LookAt(String, String),
+    /// The owner of the server was told that a file of theirs is a program.
+    Warned(String),
+    PutWorld(String, String),
+    UseWorld(String, String, bool),
+    TrashWorld(String, String),
     CleanLeftovers,
     Orphans,
     RefreshCatalog,
@@ -252,8 +282,11 @@ struct Inner {
     cards: DemoCards,
     copying: DemoCopying,
     content: content::DemoContent,
+    own: own::DemoOwn,
+    packs: packs::DemoPacks,
     people: people::DemoPeople,
     reach: reach::DemoReach,
+    rights: rights::DemoRights,
 }
 
 #[derive(Default)]
@@ -1334,6 +1367,16 @@ impl DemoBackend {
         self.update_job(id, |job| job.state = JobState::Failed(Arc::new(error)));
     }
 
+    /// The next install ends and is gone before the screens have seen its job.
+    pub fn end_next_job_unseen(&self) {
+        self.lock().adding.unseen = true;
+    }
+
+    /// The number of the job that was begun last.
+    pub fn last_job(&self) -> u64 {
+        self.lock().next_job + 100
+    }
+
     /// The lines the installer of a job printed.
     pub fn set_output(&self, id: u64, lines: Vec<String>) {
         self.lock().adding.output.insert(id, lines);
@@ -2225,6 +2268,8 @@ struct Adding {
     imports: Vec<ImportRequest>,
     output: HashMap<u64, Vec<String>>,
     script: Option<Script>,
+    /// The next install is gone before the screens see it.
+    unseen: bool,
 }
 
 /// The folder that `--demo folder` looks into.
@@ -2428,6 +2473,10 @@ impl Backend for DemoBackend {
 
     fn restart(&self, id: &str) -> Fut<Result<(), StartError>> {
         self.call(Call::Restart(id.to_string()));
+        // As the core: asked about before the server is stopped.
+        if let Some(refused) = self.refused_for_rights() {
+            return ready(Err(StartError::Other(refused)));
+        }
         self.start_with(id)
     }
 
@@ -2597,6 +2646,9 @@ impl Backend for DemoBackend {
 
     fn relist(&self, dir: PathBuf, seen: Seen) -> Fut<Result<Server>> {
         self.call(Call::Relist(dir.clone()));
+        if let Some(refused) = self.refused_for_rights() {
+            return ready(Err(refused));
+        }
         let (saved, held) = {
             let inner = self.lock();
             let held = inner
@@ -2636,6 +2688,10 @@ impl Backend for DemoBackend {
         let id = self.add_job(&request.name);
         self.lock().adding.installs.push(request);
         self.scripted(id);
+        if std::mem::take(&mut self.lock().adding.unseen) {
+            self.jobs
+                .send_modify(|jobs| jobs.retain(|job| job.id != id));
+        }
         id
     }
 
@@ -2818,6 +2874,7 @@ impl Backend for DemoBackend {
                 writable: true,
                 one_drive: false,
                 own: false,
+                rights: Need::Nothing,
             }),
         )
     }
@@ -2874,6 +2931,24 @@ impl Backend for DemoBackend {
         reach::allow(self, id, over_block)
     }
 
+    fn check_folder_rights(&self, folder: PathBuf, what: Use) -> Fut<Result<()>> {
+        let checked = self.checked_rights(&folder, what);
+        past(self.check_gate(), checked)
+    }
+
+    fn allow_folder(&self, folder: PathBuf, what: Use, _: Option<isize>) -> Fut<Result<()>> {
+        self.prompted(folder, what)
+    }
+
+    fn check_backup_folder(&self, _: &str) -> Fut<Result<()>> {
+        let checked = self.refused_for_rights().map_or(Ok(()), Err);
+        past(self.check_gate(), checked)
+    }
+
+    fn take_backup_cause(&self, job: u64) -> Option<Cause> {
+        self.lock().rights.causes.remove(&job)
+    }
+
     fn open(&self, id: &str, place: Place) -> Fut<std::result::Result<(), OpenError>> {
         self.call(Call::Open(id.to_string(), place));
         ready(self.lock().open_error.take().map_or(Ok(()), Err))
@@ -2922,6 +2997,9 @@ impl Backend for DemoBackend {
 
     fn move_place(&self, kind: Kind, to: PathBuf) -> Fut<Result<()>> {
         self.call(Call::MovePlace(kind, to));
+        if let Some(refused) = self.refused_for_rights() {
+            return ready(Err(refused));
+        }
         let mut inner = self.lock();
         let moved = inner.move_error.take().map_or(Ok(()), Err);
         past(
@@ -3166,6 +3244,9 @@ impl Backend for DemoBackend {
     ) -> Fut<Result<()>> {
         self.call(Call::ChangeCore(id.to_string(), wish.clone(), seen.clone()));
         self.call(Call::CoreMayStop(id.to_string(), may_stop));
+        if let Some(refused) = self.refused_for_rights() {
+            return ready(Err(refused));
+        }
         let mut inner = self.lock();
         let held = inner.backups.held_core_change.as_ref();
         let gate = held.map(watch::Sender::subscribe);
@@ -3297,15 +3378,103 @@ impl Backend for DemoBackend {
         ready(self.waiting_of(id))
     }
 
+    fn search_content(&self, query: Query) -> Fut<Result<SearchPage>> {
+        if matches!(query.what, SearchWhat::Pack { .. }) {
+            return self.packs_searched(query);
+        }
+        self.searched(query)
+    }
+
+    fn content_projects(&self, id: &str, kind: ContentKind) -> Fut<Result<HashSet<String>>> {
+        ready(Ok(self.projects_in(id, kind)))
+    }
+
+    fn content_versions(&self, id: &str, item: ItemId) -> Fut<Result<Vec<Version>>> {
+        self.versions_for(id, &item)
+    }
+
+    fn content_icon(&self, url: String) -> Fut<Result<Vec<u8>>> {
+        self.icon_of(url)
+    }
+
+    fn modpack_versions(&self, project: &str) -> Fut<Result<Vec<Version>>> {
+        self.versions_of_pack(project)
+    }
+
+    fn look_at_pack(&self, source: Source) -> Fut<Result<PackRead>> {
+        self.pack_looked_at(source)
+    }
+
+    fn make_pack(&self, request: PackRequest) -> u64 {
+        self.made_of_pack(request)
+    }
+
+    fn pack_about(&self, id: &str) -> Fut<Option<PackAbout>> {
+        self.about_of(id)
+    }
+
+    fn newer_pack(&self, id: &str) -> Fut<Result<Option<Version>>> {
+        self.newer_of(id)
+    }
+
+    fn can_update_pack(&self, id: &str, _: Source) -> Fut<CanUpdate> {
+        if let Some(refused) = self.refused_for_rights() {
+            return ready(CanUpdate::No(refused));
+        }
+        self.can_update(id)
+    }
+
+    fn update_pack(
+        &self,
+        id: &str,
+        to: Source,
+        agreed: Vec<Concern>,
+        may_stop: bool,
+    ) -> Fut<Result<PackChanged>> {
+        if let Some(refused) = self.refused_for_rights() {
+            return ready(Err(refused));
+        }
+        self.updated(id, to, agreed, may_stop)
+    }
+
+    fn pack_undo(&self, id: &str) -> Fut<Option<PackUndo>> {
+        ready(self.undo_of(id))
+    }
+
+    fn undo_pack(&self, id: &str, undo: PackUndo, may_stop: bool) -> Fut<Result<()>> {
+        ready(self.undone(id, undo, may_stop))
+    }
+
+    fn kept_files(&self, id: &str) -> Fut<Vec<String>> {
+        ready(self.kept_of(id))
+    }
+
+    fn forget_kept_files(&self, id: &str) -> Fut<Result<()>> {
+        ready(self.forgot_kept(id))
+    }
+
+    fn read_kept(&self, id: &str, name: &str) -> Fut<Result<TextFile>> {
+        self.kept_text(id, name)
+    }
+
     fn choose_content(
         &self,
-        _: &str,
-        _: ContentKind,
-        _: String,
-        _: Option<String>,
+        id: &str,
+        kind: ContentKind,
+        project: String,
+        version: Option<String>,
     ) -> Fut<Result<Choice>> {
-        // Nothing of the demo is chosen yet: the window for it is not made.
-        ready(Err(Error::Offline))
+        self.chosen_new(id, kind, project, version)
+    }
+
+    fn choose_content_over(
+        &self,
+        id: &str,
+        kind: ContentKind,
+        item: ItemId,
+        version: String,
+    ) -> Fut<Result<Choice>> {
+        self.chosen_over(id, kind, &item, &version)
     }
 
     fn choose_updates(&self, id: &str, items: Vec<ItemId>) -> Fut<Result<Choice>> {
@@ -3313,10 +3482,16 @@ impl Backend for DemoBackend {
     }
 
     fn change_content(&self, id: &str, edits: Vec<Edit>) -> Fut<Result<Done>> {
+        if let Some(refused) = self.refused_for_rights() {
+            return ready(Err(refused));
+        }
         self.changed_by(id, edits)
     }
 
     fn take_back_content(&self, id: &str, change: ChangeId) -> Fut<Result<ContentTold>> {
+        if let Some(refused) = self.refused_for_rights() {
+            return ready(Err(refused));
+        }
         self.taken_back(id, change)
     }
 
@@ -3332,6 +3507,71 @@ impl Backend for DemoBackend {
         self.settings_of(id, &item)
     }
 
+    fn is_folder(&self, path: PathBuf) -> Fut<bool> {
+        ready(self.folder_at(&path))
+    }
+
+    fn look_at(
+        &self,
+        id: &str,
+        own: Own,
+        on: OnBytes,
+        cancel: CancellationToken,
+    ) -> Fut<Result<Looked>> {
+        self.looked_at(id, own, on, cancel)
+    }
+
+    fn watch_downloads(&self) -> watch::Receiver<Vec<WebFile>> {
+        self.watch_came()
+    }
+
+    fn gone_files(&self, files: Vec<PathBuf>) -> Fut<Vec<PathBuf>> {
+        ready(self.gone_downloads(files))
+    }
+
+    fn must_warn(&self, id: &str) -> Fut<bool> {
+        ready(!self.warned_of(id))
+    }
+
+    fn warned(&self, id: &str) -> Fut<()> {
+        self.note_warned(id);
+        ready(())
+    }
+
+    fn worlds(&self, id: &str) -> Fut<Result<Vec<World>>> {
+        ready(Ok(self.worlds_of(id)))
+    }
+
+    fn world_size(&self, id: &str, world: World, _: CancellationToken) -> Fut<Result<u64>> {
+        self.size_of_world(id, &world.name)
+    }
+
+    fn worlds_in(&self, source: PathBuf) -> Fut<Result<Vec<FoundWorld>>> {
+        ready(self.found_in(&source))
+    }
+
+    fn put_world(
+        &self,
+        id: &str,
+        source: PathBuf,
+        at: String,
+        on: OnBytes,
+        cancel: CancellationToken,
+    ) -> Fut<Result<PutWorld>> {
+        self.world_put(id, &source, &at, on, cancel)
+    }
+
+    fn use_world(&self, id: &str, name: &str, may_stop: bool) -> Fut<Result<()>> {
+        if let Some(refused) = self.refused_for_rights() {
+            return ready(Err(refused));
+        }
+        self.world_used(id, name, may_stop)
+    }
+
+    fn trash_world(&self, id: &str, name: &str) -> Fut<Result<()>> {
+        self.world_trashed(id, name)
+    }
+
     fn backups_changed(&self) -> watch::Receiver<u64> {
         self.backups_changed.subscribe()
     }
@@ -3342,6 +3582,9 @@ impl Backend for DemoBackend {
 
     fn back_up(&self, id: &str, note: String) -> Fut<Result<FullMade>> {
         self.call(Call::BackUp(id.to_string(), note.clone()));
+        if let Some(refused) = self.refused_for_rights() {
+            return ready(Err(refused));
+        }
         let links = self.lock().backups.links_left_out;
         self.backed(id, |overview, number| {
             let info = made_up(number, Cause::Manual, note);
@@ -3356,6 +3599,9 @@ impl Backend for DemoBackend {
 
     fn back_up_auto(&self, id: &str, cause: Cause) -> Fut<Result<Auto>> {
         self.call(Call::BackUpAuto(id.to_string(), cause.clone()));
+        if let Some(refused) = self.refused_for_rights() {
+            return ready(Err(refused));
+        }
         self.backed(id, |overview, number| {
             let info = made_up(number, cause, String::new());
             overview.auto.backups.insert(0, info.clone());
@@ -3456,6 +3702,12 @@ impl Backend for DemoBackend {
             plan.clone(),
             take_along,
         ));
+        // As the core: only a folder that is chosen is asked about.
+        if plan.dir.is_some()
+            && let Some(refused) = self.refused_for_rights()
+        {
+            return self.held(ready(Err(refused)));
+        }
         let mut inner = self.lock();
         if let Some(error) = inner.backups.error.take() {
             drop(inner);
@@ -3491,8 +3743,8 @@ impl Backend for DemoBackend {
 
     fn newer_game(&self, backup: &str, now: &str) -> Fut<bool> {
         self.call(Call::NewerGame(backup.to_string(), now.to_string()));
-        let newer = &self.lock().backups.newer_games;
-        ready(newer.iter().any(|game| game == backup))
+        let games = self.lock().backups.newer_games.clone();
+        self.newer_answered(games.iter().any(|game| game == backup))
     }
 
     fn starts_with_windows(&self) -> Fut<Result<bool>> {

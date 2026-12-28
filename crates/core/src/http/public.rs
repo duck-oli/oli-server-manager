@@ -50,6 +50,32 @@ impl Http {
     }
 }
 
+impl Http {
+    /// The same small answers from these places only, each given as the
+    /// beginning of an address: what is asked for has to begin with one, and so
+    /// has whatever it is sent on to.
+    pub(crate) fn only_from<'a>(&self, places: impl Iterator<Item = &'a str>) -> Result<Http> {
+        let places: Vec<String> = places.map(str::to_string).collect();
+        let client = client()
+            .referer(false)
+            .redirect(Policy::custom(move |attempt| {
+                let url = attempt.url().as_str();
+                let followed = attempt.previous().len() <= MAX_REDIRECTS
+                    && places.iter().any(|place| url.starts_with(place));
+                match followed {
+                    true => attempt.follow(),
+                    false => attempt.error("an address that is not followed"),
+                }
+            }))
+            .build()
+            .map_err(request_error)?;
+        Ok(Http {
+            client,
+            ..self.clone()
+        })
+    }
+}
+
 /// Whether the address is one [`Http::for_public`] asks. What a name stands for
 /// is only seen when it is asked.
 pub(crate) fn may_ask(url: &Url, trusted: Option<&str>) -> bool {

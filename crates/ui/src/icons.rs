@@ -37,6 +37,7 @@ gpui_kit::assets::icon_assets!(
         Eye,
         EyeOff,
         ChevronDown,
+        ChevronUp,
         ChevronRight,
         Play,
         Ellipsis,
