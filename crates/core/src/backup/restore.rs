@@ -1380,7 +1380,7 @@ fn moved(from: &Path, to: &Path, limit: Duration) -> Result<()> {
 /// Moves what is there aside and what was unpacked into its place, name by name,
 /// and writes the files that are written anew. Nothing goes that is not as `held`
 /// has it. What it leaves when it fails is for `take_back`: `begun` tells of how
-/// many of the units something may have been moved.
+/// many of the units something was moved.
 fn exchange(
     this: &Backups,
     root: &Path,
@@ -1404,9 +1404,9 @@ fn exchange(
             // Once more, now that it goes: something may have been written since.
             unchanged(root, root, &unit.at, held)?;
             (this.options.on_step)(Step::Moving);
-            *begun = index + 1;
             reached(Moment::Moving);
             moved(&place, &aside, limit)?;
+            *begun = index + 1;
             reached(Moment::Moved);
             // And now that nothing finds it any more: what was written while it
             // went is not deleted with it.
@@ -1414,13 +1414,13 @@ fn exchange(
         }
         if let Some(comes) = &unit.comes {
             let _way = (way(root, &unit.at)?, way(&new, comes)?);
-            *begun = index + 1;
             reached(Moment::Moving);
             moved(
                 &path_of(&new, comes),
                 &place.with_file_name(last(comes)),
                 limit,
             )?;
+            *begun = index + 1;
             reached(Moment::Moved);
         }
     }

@@ -731,6 +731,34 @@ async fn a_world_that_vanished_before_its_turn_does_not_hold_up_the_others() {
 }
 
 #[tokio::test]
+async fn a_world_that_vanished_at_its_turn_does_not_hold_up_the_others() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "world_nether/level.dat", b"nether");
+    let backup = world.auto("a").await;
+    write(&dir, "world/level.dat", b"played on");
+    write(&dir, "world_nether/level.dat", b"played on there");
+
+    // After the last look at it, before it is moved: nothing of it was moved.
+    let (folder, mut seen) = (dir.clone(), 0);
+    world.on_step(move |step| {
+        seen += usize::from(step == Step::Moving);
+        if step == Step::Moving && seen == 2 {
+            fs::remove_dir_all(folder.join("world_nether")).unwrap();
+        }
+    });
+    let backups = world.backups();
+    let failed = backups.restore("a", Tab::Auto, &backup.id, What::World, true);
+    let failed = failed.await;
+    assert!(matches!(failed, Err(Error::Io { .. })), "{failed:?}");
+    assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"played on");
+    assert!(!dir.join(SCRATCH).exists());
+    assert!(!world.place.record("a").exists());
+    assert!(backups.recover().is_empty());
+}
+
+#[tokio::test]
 async fn a_lock_that_is_not_the_games_is_a_file_like_any_other() {
     let world = World::new();
     let dir = world.add("a");
