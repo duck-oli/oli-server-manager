@@ -68,6 +68,11 @@ struct List {
     schema: u32,
     /// In milliseconds since 1970.
     at: u64,
+    /// One more than the highest of the lists that were there when it was made:
+    /// which was made last, whatever the clock said. Those from before it was
+    /// written have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    number: Option<u64>,
     cause: Cause,
     kind: ServerKind,
     game: String,
@@ -296,6 +301,8 @@ impl Home {
             // What is there goes for a backup that is put back, so this one is the
             // only copy of it: all is read anew, and what is stored of it too.
             .filter(|_| cause != Cause::BeforeRestore);
+        let numbers = lists.iter().filter_map(|(_, list)| list.number);
+        let number = numbers.max().unwrap_or(0).saturating_add(1);
         let used = lists.iter().flat_map(|(_, list)| list.pieces()).collect();
         let writer = Writer::new(self.pieces_dir(), used, previous.is_none())?;
         let reader = Reader {
@@ -315,12 +322,19 @@ impl Home {
         let staged = reader
             .read_worlds(&worlds.folders)
             .and_then(|(dirs, files)| {
-                if !files.iter().any(|file| is_below(&file.path, &main)) {
+                // A lock alone is no world: the game makes it before all else.
+                let is_lock = |path: &str| {
+                    let name = path.rsplit('/').next().unwrap_or(path);
+                    name.eq_ignore_ascii_case(world::LOCK_FILE)
+                };
+                let of_world = |file: &Listed| is_below(&file.path, &main) && !is_lock(&file.path);
+                if !files.iter().any(of_world) {
                     return Err(Error::NoWorld);
                 }
                 let mut list = List {
                     schema: SCHEMA,
                     at,
+                    number: Some(number),
                     cause,
                     kind: server.config.kind,
                     game: server.config.game.clone(),
@@ -396,31 +410,49 @@ impl Home {
         Ok(self.weigh_with_newest_before_restore()?.map(|(all, _)| all))
     }
 
-    /// As `weigh`, for the limit of all servers: the newest of those that were made
+    /// Those whose list can be read, without their pieces: for what is decided by
+    /// their age alone.
+    pub fn weigh_readable(&self) -> Result<Vec<Weighed>> {
+        let lists = self.lists()?.readable.into_iter();
+        let weighed = lists.map(|(id, list)| Weighed {
+            at: from_millis(list.at),
+            number: list.number,
+            kept: self.is_kept(&id),
+            id,
+            pieces: Vec::new(),
+        });
+        Ok(weighed.collect())
+    }
+
+    /// As `weigh`, for the limit of all servers: the last of those that were made
     /// before a backup was put back counts as kept, which that limit leaves too.
     pub fn weigh_for_total(&self) -> Result<Option<Vec<Weighed>>> {
         let weighed = self.weigh_with_newest_before_restore()?;
-        Ok(weighed.map(|(mut all, newest)| {
+        Ok(weighed.map(|(mut all, last)| {
             for backup in &mut all {
-                backup.kept |= newest.as_ref() == Some(&backup.id);
+                backup.kept |= last.contains(&backup.id);
             }
             all
         }))
     }
 
-    /// What `weigh` gives, and the newest that was made before a backup was put
-    /// back.
-    fn weigh_with_newest_before_restore(&self) -> Result<Option<(Vec<Weighed>, Option<String>)>> {
+    /// What `weigh` gives, and the last that was made before a backup was put
+    /// back: the one with the highest number and the one with the latest time,
+    /// as either may be it.
+    fn weigh_with_newest_before_restore(&self) -> Result<Option<(Vec<Weighed>, Vec<String>)>> {
         let lists = self.lists()?;
         if lists.unreadable > 0 {
             return Ok(None);
         }
-        let before_restore = lists
-            .readable
-            .iter()
-            .filter(|(_, list)| list.cause == Cause::BeforeRestore)
-            .max_by_key(|(id, list)| (list.at, order(id)))
-            .map(|(id, _)| id.clone());
+        let before_restore = || {
+            let lists = lists.readable.iter();
+            lists.filter(|(_, list)| list.cause == Cause::BeforeRestore)
+        };
+        let last = [
+            before_restore().max_by_key(|(id, list)| (list.number, list.at, order(id))),
+            before_restore().max_by_key(|(id, list)| (list.at, order(id))),
+        ];
+        let last: Vec<String> = last.iter().flatten().map(|(id, _)| id.clone()).collect();
         let bytes: HashMap<PieceId, u64> = pieces::look(&self.pieces_dir())?
             .pieces
             .into_iter()
@@ -430,6 +462,7 @@ impl Home {
             let pieces: HashSet<PieceId> = list.pieces().collect();
             Weighed {
                 at: from_millis(list.at),
+                number: list.number,
                 kept: self.is_kept(&id),
                 id,
                 pieces: pieces
@@ -438,7 +471,7 @@ impl Home {
                     .collect(),
             }
         });
-        Ok(Some((weighed.collect(), before_restore)))
+        Ok(Some((weighed.collect(), last)))
     }
 
     /// What is in an automatic backup. This `Home` is to be kept while it is used,

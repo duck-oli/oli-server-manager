@@ -22,18 +22,20 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 
 use super::auto::from_ticks;
 use super::live::POLL;
 use super::moment::{Moment, reached};
 use super::place::Home;
 use super::service::{Backups, Job, Stage, Step, Tab};
-use super::world::{LOCK_FILE, Seen, Walked, is_below, path_of, resolved, walk};
+use super::world::{LEVEL_FILES, LOCK_FILE, Seen, Walked, is_below, path_of, resolved, walk};
 use super::{Auto, Cause, Contents, Entry, EntryKind};
 use crate::catalog::Catalog;
 use crate::config::{level_name, load, world_path};
 use crate::files::handles::{
-    erase, failed, hold, is_link, locate, long_name, move_new, open_plain, stamp_of,
+    Identity, Stamp, erase, failed, hold, is_link, keeps_id_on_rename, locate, long_name, move_new,
+    open_plain, stamp, stamp_of,
 };
 use crate::files::{RESTORE_DIR, runs_elsewhere};
 use crate::http::long_path;
@@ -133,6 +135,10 @@ struct Unit {
     /// Where what takes its place is in `new`, spelled as the backup has it. It
     /// gets the last of these names.
     comes: Option<String>,
+    /// Which file or folder that is, by what moving it leaves alone, see
+    /// `thing_at`: only that very one is moved out of the way again.
+    #[serde(default)]
+    came: Option<Identity>,
 }
 
 /// A file that is not exchanged but written anew: the `server.json` when the whole
@@ -236,13 +242,31 @@ pub(crate) fn is_unfinished(state: &Path, id: &str, dir: &Path) -> bool {
     let Some(file) = record_file(state, id) else {
         return false;
     };
-    // Of a folder that is away nothing is asked. The record stays for when it
-    // is back.
-    is_there(dir).unwrap_or(true)
-        && !matches!(
+    match is_there(dir) {
+        // Of a folder that is away nothing is asked. The record stays for when
+        // it is back.
+        Ok(false) => false,
+        Ok(true) => !matches!(
             standing(&file, id, dir),
             Standing::Clear | Standing::Whole(_)
-        )
+        ),
+        // Nothing is done in a folder that cannot be looked at, and whoever tries
+        // is told why. Only a record says that a restore is unfinished in it.
+        Err(_) => !matches!(read_record(&file, id), Ok(None)),
+    }
+}
+
+/// Whether a record says that a backup is being put back into the folder of the
+/// server `id`, or one that cannot be read may say so. What was there may be only
+/// in its backups then, wherever its folder is by now.
+pub(crate) fn is_open(state: &Path, id: &str) -> bool {
+    let Some(file) = record_file(state, id) else {
+        return false;
+    };
+    !matches!(
+        read_record(&file, id),
+        Ok(None) | Ok(Some(Record { done: true, .. }))
+    )
 }
 
 /// How far putting a backup back into the folder of a server is.
@@ -267,13 +291,14 @@ enum Standing {
 /// folder `root`, which is there.
 fn standing(file: &Path, id: &str, root: &Path) -> Standing {
     let scratch = root.join(RESTORE_DIR);
-    // If that cannot be told it may be there, and nothing is given up.
-    let is_scratch = is_there(&scratch).unwrap_or(true);
-    let is_aside = is_there(&scratch.join(OLD)).unwrap_or(false);
+    // What cannot be looked at may be there: nobody knows then.
+    let Ok((is_scratch, is_aside, mark)) = look(&scratch) else {
+        return Standing::Unknown;
+    };
     match read_record(file, id) {
         Ok(None) if !is_scratch => Standing::Clear,
         Ok(None) if !is_aside => Standing::Whole(None),
-        Ok(Some(record)) if agrees(&scratch, &record) => match record.done {
+        Ok(Some(record)) if mark.as_ref() == Some(&record.id) => match record.done {
             true => Standing::Whole(Some(record)),
             false => Standing::Open(record),
         },
@@ -284,10 +309,38 @@ fn standing(file: &Path, id: &str, root: &Path) -> Standing {
     }
 }
 
-/// Whether `.mcsm-restore` says that it is of the restore that `record` is of.
-fn agrees(scratch: &Path, record: &Record) -> bool {
-    let mark = read_whole(&scratch.join(MARK), MAX_MARK);
-    mark.is_ok_and(|mark| mark.as_deref() == Some(record.id.as_bytes()))
+/// Whether something is at `scratch`, whether something is put aside in it, and
+/// which restore it says it is of. Only "not found" says that something is
+/// absent: any other failure is one.
+fn look(scratch: &Path) -> Result<(bool, bool, Option<String>)> {
+    let found = match std::fs::symlink_metadata(scratch) {
+        Ok(found) => found,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok((false, false, None)),
+        Err(error) => return Err(failed(scratch, error)),
+    };
+    // In a file of that name there is nothing.
+    if found.file_attributes() & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Ok((true, false, None));
+    }
+    Ok((true, is_there(&scratch.join(OLD))?, mark_in(scratch)?))
+}
+
+/// The id of the restore that `.mcsm-restore` says it is of. `None` if nothing
+/// there says so as the app writes it: then nothing in it is the app's, whatever
+/// it is called.
+fn mark_in(scratch: &Path) -> Result<Option<String>> {
+    let path = scratch.join(MARK);
+    let found = match std::fs::symlink_metadata(&path) {
+        Ok(found) => found,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(failed(&path, error)),
+    };
+    if !found.is_file() || is_link(&found) || found.len() > MAX_MARK {
+        return Ok(None);
+    }
+    let mark = read_up_to(&path, MAX_MARK).map_err(|error| failed(&path, error))?;
+    let mark = String::from_utf8(mark).ok();
+    Ok(mark.filter(|mark| Uuid::parse_str(mark).is_ok()))
 }
 
 /// Holds `.mcsm-restore` and the folders in it of what was put aside and what was
@@ -302,7 +355,7 @@ fn hold_scratch(scratch: &Path, record: &Record) -> Result<Vec<File>> {
             held.push(hold(&folder)?);
         }
     }
-    if !agrees(scratch, record) {
+    if mark_in(scratch)?.as_ref() != Some(&record.id) {
         return Err(Error::Changed {
             name: RESTORE_DIR.to_string(),
         });
@@ -310,13 +363,17 @@ fn hold_scratch(scratch: &Path, record: &Record) -> Result<Vec<File>> {
     Ok(held)
 }
 
-/// Makes a small file of the app's own in `.mcsm-restore`, never through
-/// something that is there. It is on the disk when this returns.
+/// Makes a small file, never through something that is there: one of the app's
+/// own in `.mcsm-restore`, or a copy of settings that someone wrote. It is on the
+/// disk when this returns.
 fn note(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut options = OpenOptions::new();
     let made = options.write(true).create_new(true).open(path);
-    made.and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
-        .map_err(|error| unwritten(path, error))
+    let written = made.and_then(|mut file| {
+        reached(Moment::Noting);
+        file.write_all(bytes).and_then(|()| file.sync_all())
+    });
+    written.map_err(|error| unwritten(path, error))
 }
 
 /// Puts a backup back, see [`Backups::restore`]. The caller has the turn of the
@@ -388,14 +445,16 @@ pub(super) fn restore(
 
         // From here on it goes to its end or back, whoever asks for it to stop.
         job.stage(Stage::Swapping);
-        let Err(error) = exchange(this, &root, &record, &held) else {
+        let mut begun = 0;
+        let Err(error) = exchange(this, &root, &record, &held, &mut begun) else {
             job.stage(Stage::Tidying);
             return finish(&root, &file, record, limit).map_err(|error| {
                 tracing::warn!(server = %id, kind = error.kind(), "cannot note that all is put back");
                 unfinished()
             });
         };
-        let back = take_back(&root, &record, limit, id).and_then(|()| {
+        // Only what was begun: what vanished before its turn holds up nothing.
+        let back = take_back(this, &root, &record, begun, id).and_then(|()| {
             job.stage(Stage::Tidying);
             finish(&root, &file, record, limit)
         });
@@ -493,7 +552,8 @@ fn recover_one(this: &Backups, id: &str) -> Result<Recovered> {
                     return Err(Error::AlreadyRunning(id.to_string()));
                 }
                 refuse_running(this, server)?;
-                take_back(&root, &record, limit, id)?;
+                // Nobody knows how far it got: all of it.
+                take_back(this, &root, &record, record.units.len(), id)?;
                 finish(&root, &file, record, limit)?;
                 Ok(Recovered::PutBack)
             }
@@ -588,15 +648,21 @@ fn held_in(contents: &dyn Contents) -> Held {
 
 /// Fails unless all that is at the place `at`, which is about to go, is what the
 /// backup holds of it: nothing new, nothing gone, and every file of the size and
-/// the time it has there. Only the lock of the game, which says nothing, may go
-/// without being in it.
-fn unchanged(root: &Path, at: &str, held: &Held) -> Result<()> {
+/// the time it has there. Only the lock of the game, which says nothing and is
+/// right beside the `level.dat` of a world, may go without being in it. It is
+/// looked at in `from`: the folder of the server `root`, or where it was put
+/// aside.
+fn unchanged(from: &Path, root: &Path, at: &str, held: &Held) -> Result<()> {
     let changed = |at: &str| Error::ChangedOnDisk(path_of(root, at));
-    let place = path_of(root, at);
-    let found = std::fs::symlink_metadata(&place).map_err(|error| failed(&place, error))?;
+    let (root, place) = (from, path_of(from, at));
+    let found = match std::fs::symlink_metadata(&place) {
+        Ok(found) => found,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Err(changed(at)),
+        Err(error) => return Err(failed(&place, error)),
+    };
     let walked = if found.is_dir() && !is_link(&found) {
         walk(root, &[at.to_string()])?
-    } else if last(at).eq_ignore_ascii_case(LOCK_FILE) {
+    } else if is_game_lock(at, held) {
         return Ok(());
     } else {
         let seen = Seen {
@@ -629,6 +695,21 @@ fn unchanged(root: &Path, at: &str, held: &Held) -> Result<()> {
         return Err(changed(at));
     }
     Ok(())
+}
+
+/// Whether the file at the place `at` is the lock of the game, which the backup
+/// passed over: one that it does not hold, right beside a `level.dat` or
+/// `level.dat_old` that it holds.
+fn is_game_lock(at: &str, held: &Held) -> bool {
+    let (folder, name) = at.rsplit_once('/').unwrap_or(("", at));
+    let is_level = |path: &String| {
+        let (of, name) = path.rsplit_once('/').unwrap_or(("", path));
+        of == folder
+            && LEVEL_FILES
+                .iter()
+                .any(|level| name.eq_ignore_ascii_case(level))
+    };
+    name.eq_ignore_ascii_case(LOCK_FILE) && !held.contains_key(at) && held.keys().any(is_level)
 }
 
 /// Unpacks the backup into `.mcsm-restore`, which was just made, backs up what is
@@ -699,7 +780,7 @@ fn prepared(
     let units = plan(root, &new, asked.what, &coming, &going, &kept)?;
     // What goes is deleted in the end: all of it has to be in that backup as it is.
     for unit in units.iter().filter(|unit| unit.was_there) {
-        unchanged(root, &unit.at, &held)?;
+        unchanged(root, root, &unit.at, &held)?;
     }
     let files = match asked.what {
         What::World => level_named(server, root, &coming.level_name)?,
@@ -1138,6 +1219,7 @@ fn plan(
             at: place.at,
             was_there: place.is_there,
             comes: comes.is_there.then_some(comes.at),
+            came: None,
         };
         exchanged(root, new, unit, &stays, &mut units)?;
     }
@@ -1152,7 +1234,36 @@ fn plan(
             name: last(&unit.at).to_string(),
         });
     }
+    for unit in &mut units {
+        let comes = unit.comes.as_ref().map(|comes| path_of(new, comes));
+        unit.came = comes.map(|comes| thing_at(&comes)).transpose()?;
+    }
     Ok(units)
+}
+
+/// Which file or folder is at `path`, by what moving it within its drive leaves
+/// alone. On NTFS that is its number, which is not given again as it was. When it
+/// was made is not: a file that gets a name which another gave up just before
+/// gets the time of that one with it. Elsewhere what is moved gets another
+/// number, so there a file is known by its size and when it was last written,
+/// and a folder by when it was made.
+fn thing_at(path: &Path) -> Result<Identity> {
+    let Stamp { id, file } = stamp(path)?;
+    let (volume, number, made) = id;
+    Ok(match file {
+        _ if keeps_id_on_rename(path) => (volume, number, 0),
+        Some((size, written)) => (volume, size, written),
+        None => (volume, 0, made),
+    })
+}
+
+/// Whether what is in the place of `unit` is the very thing that came there.
+fn is_what_came(root: &Path, unit: &Unit) -> Result<bool> {
+    let Some(comes) = &unit.comes else {
+        return Ok(false);
+    };
+    let came = path_of(root, &unit.at).with_file_name(last(comes));
+    Ok(unit.came == Some(thing_at(&came)?))
 }
 
 /// Adds `unit` to `units` if nothing in it has to stay. Otherwise it stays itself,
@@ -1193,6 +1304,7 @@ fn exchanged(
             at: format!("{}/{name}", unit.at),
             was_there: true,
             comes: comes.filter(|comes| comes.is_there).map(|comes| comes.at),
+            came: None,
         });
     }
     if let Some(comes) = &unit.comes {
@@ -1208,6 +1320,7 @@ fn exchanged(
                     at: there.at,
                     was_there: false,
                     comes: Some(format!("{comes}/{name}")),
+                    came: None,
                 });
             }
         }
@@ -1242,6 +1355,19 @@ fn patiently<T>(limit: Duration, mut work: impl FnMut() -> Result<T>) -> Result<
     }
 }
 
+/// Holds the folders on the way from `base` to the place `at` in it, none of
+/// which is a link: while it is moved none of them becomes one, or gives way to
+/// one.
+fn way(base: &Path, at: &str) -> Result<Vec<File>> {
+    let mut path = base.to_path_buf();
+    let folders = at.rsplit_once('/').map(|(folders, _)| folders.split('/'));
+    let held = folders.into_iter().flatten().map(|folder| {
+        path.push(folder);
+        hold(&path)
+    });
+    held.collect()
+}
+
 /// Renames within the server folder, never over something.
 fn moved(from: &Path, to: &Path, limit: Duration) -> Result<()> {
     patiently(limit, || move_new(from, to)).map_err(|error| match error {
@@ -1254,33 +1380,48 @@ fn moved(from: &Path, to: &Path, limit: Duration) -> Result<()> {
 
 /// Moves what is there aside and what was unpacked into its place, name by name,
 /// and writes the files that are written anew. Nothing goes that is not as `held`
-/// has it. What it leaves when it fails is for `take_back`.
-fn exchange(this: &Backups, root: &Path, record: &Record, held: &Held) -> Result<()> {
+/// has it. What it leaves when it fails is for `take_back`: `begun` tells of how
+/// many of the units something was moved.
+fn exchange(
+    this: &Backups,
+    root: &Path,
+    record: &Record,
+    held: &Held,
+    begun: &mut usize,
+) -> Result<()> {
     let limit = this.options.held_limit;
     let scratch = root.join(RESTORE_DIR);
     let (old, new) = (scratch.join(OLD), scratch.join(NEW));
     make_folder(&old)?;
     let _held = hold_scratch(&scratch, record)?;
-    for unit in &record.units {
+    for (index, unit) in record.units.iter().enumerate() {
         (this.options.on_step)(Step::Swapping);
         let place = path_of(root, &unit.at);
         if unit.was_there {
             let aside = path_of(&old, &unit.at);
             let folder = aside.parent().unwrap_or(&old);
             std::fs::create_dir_all(folder).map_err(|error| unwritten(folder, error))?;
+            let _way = (way(root, &unit.at)?, way(&old, &unit.at)?);
             // Once more, now that it goes: something may have been written since.
-            unchanged(root, &unit.at, held)?;
+            unchanged(root, root, &unit.at, held)?;
+            (this.options.on_step)(Step::Moving);
             reached(Moment::Moving);
             moved(&place, &aside, limit)?;
+            *begun = index + 1;
             reached(Moment::Moved);
+            // And now that nothing finds it any more: what was written while it
+            // went is not deleted with it.
+            unchanged(&old, root, &unit.at, held)?;
         }
         if let Some(comes) = &unit.comes {
+            let _way = (way(root, &unit.at)?, way(&new, comes)?);
             reached(Moment::Moving);
             moved(
                 &path_of(&new, comes),
                 &place.with_file_name(last(comes)),
                 limit,
             )?;
+            *begun = index + 1;
             reached(Moment::Moved);
         }
     }
@@ -1298,16 +1439,22 @@ fn exchange(this: &Backups, root: &Path, record: &Record, held: &Held) -> Result
 
 /// Makes the folder what it was before `exchange`, however far that got, by the
 /// record and by what is in `old`. It can be done again after it was broken off.
+/// Only the first `begun` units are looked at: the others were not touched.
 ///
 /// What was there is either put aside, or in its place with what was to come
 /// still where it was unpacked. If it is neither, which no step of this leaves,
 /// nobody knows what the folder holds: nothing is moved then, and it is
-/// [`Error::RestoreUnfinished`]. So is nothing through a link on the way.
-fn take_back(root: &Path, record: &Record, limit: Duration, id: &str) -> Result<()> {
+/// [`Error::RestoreUnfinished`]. So is nothing through a link on the way. And so
+/// it is if something else is where what came was moved to: that is someone's
+/// own, and is neither moved out of the way nor deleted.
+fn take_back(this: &Backups, root: &Path, record: &Record, begun: usize, id: &str) -> Result<()> {
+    let units = &record.units[..begun];
+    let limit = this.options.held_limit;
     let scratch = root.join(RESTORE_DIR);
     let (old, new) = (scratch.join(OLD), scratch.join(NEW));
     let _held = hold_scratch(&scratch, record)?;
-    for unit in &record.units {
+    let unfinished = || Error::RestoreUnfinished(id.to_string());
+    for unit in units {
         let is_aside = spot(&old, &unit.at)?.is_there;
         let in_place = spot(root, &unit.at)?.is_there;
         let unpacked = match &unit.comes {
@@ -1315,21 +1462,35 @@ fn take_back(root: &Path, record: &Record, limit: Duration, id: &str) -> Result<
             None => true,
         };
         if unit.was_there && !is_aside && !(in_place && unpacked) {
-            return Err(Error::RestoreUnfinished(id.to_string()));
+            return Err(unfinished());
+        }
+        // In the place of what is aside, and of what came where nothing was, only
+        // that which came is expected.
+        let came = unit.comes.is_some() && !unpacked;
+        if in_place && (is_aside || came) && !(came && is_what_came(root, unit)?) {
+            return Err(unfinished());
         }
     }
     for file in record.files.iter().rev() {
         let path = root.join(&file.name);
-        // Only what was written here: it is still as it was, or someone's own.
-        if read_whole(&path, MAX_SETTINGS)?.as_ref() != Some(&file.after) {
+        let now = read_whole(&path, MAX_SETTINGS)?;
+        if now == file.before {
             continue;
+        }
+        // Neither as it was nor as it was written here: someone's own, of which
+        // a copy is kept beside. Only then the one from before takes its place,
+        // in one step: at no moment is there none, without which the server could
+        // not even be read. With the one from before the folder is whole.
+        if let Some(now) = now.as_ref().filter(|now| **now != file.after) {
+            keep_beside(&path, now)?;
+            reached(Moment::KeptBeside);
         }
         match &file.before {
             Some(before) => write_atomic(&path, before)?,
-            None => std::fs::remove_file(&path).map_err(|error| failed(&path, error))?,
+            None => remove_file(&path)?,
         }
     }
-    for unit in record.units.iter().rev() {
+    for unit in units.iter().rev() {
         let place = path_of(root, &unit.at);
         let aside = path_of(&old, &unit.at);
         let is_aside = is_there(&aside)?;
@@ -1341,11 +1502,18 @@ fn take_back(root: &Path, record: &Record, limit: Duration, id: &str) -> Result<
             let came = place.with_file_name(last(comes));
             let back = path_of(&new, comes);
             if is_there(&came)? && !is_there(&back)? {
+                let _way = (way(root, &unit.at)?, way(&new, comes)?);
+                if !is_what_came(root, unit)? {
+                    return Err(unfinished());
+                }
+                (this.options.on_step)(Step::Moving);
                 moved(&came, &back, limit)?;
                 reached(Moment::MovedBack);
             }
         }
         if is_aside {
+            let _way = (way(root, &unit.at)?, way(&old, &unit.at)?);
+            (this.options.on_step)(Step::Moving);
             moved(&aside, &place, limit)?;
             reached(Moment::MovedBack);
         }
@@ -1353,9 +1521,38 @@ fn take_back(root: &Path, record: &Record, limit: Duration, id: &str) -> Result<
     Ok(())
 }
 
+/// Keeps `bytes`, which someone wrote to the file at `path`, in a file beside it
+/// under a name that nothing has. One that an earlier try kept is not kept again.
+fn keep_beside(path: &Path, bytes: &[u8]) -> Result<()> {
+    let name = name_of(path);
+    let is_kept = |beside: &Path| {
+        let found = std::fs::metadata(beside);
+        found.is_ok_and(|found| found.len() == bytes.len() as u64)
+            && std::fs::read(beside).is_ok_and(|kept| kept == bytes)
+    };
+    let mut free = path.with_file_name(format!("{name}.edited"));
+    let mut nth = 1;
+    while is_there(&free)? {
+        if is_kept(&free) {
+            return Ok(());
+        }
+        nth += 1;
+        free = path.with_file_name(format!("{name}.edited-{nth}"));
+    }
+    note(&free, bytes)
+}
+
+/// Removes a file, if it is there.
+fn remove_file(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(failed(path, error)),
+        _ => Ok(()),
+    }
+}
+
 /// Notes that the folder is whole, removes what is left in it and then the record.
-/// `Ok` also if something of `.mcsm-restore` could not be removed yet: the record
-/// stays then, so that it goes at the next start of the app.
+/// `Ok` also if something of `.mcsm-restore` could not be removed or looked at
+/// yet: the record stays then, so that it goes at the next start of the app.
 fn finish(root: &Path, file: &Path, mut record: Record, limit: Duration) -> Result<()> {
     if !record.done {
         settle(root)?;
@@ -1405,19 +1602,27 @@ fn remove(path: &Path) -> Result<()> {
 
 /// Removes from `.mcsm-restore` what the app puts there, each by its name, and
 /// then the folder itself if nothing else is in it. What else is there is not the
-/// app's and stays, as does a file or a link of that name. What was put aside
-/// goes only for the restore `of` which the folder says it is, and without a
+/// app's and stays, as does a file or a link of that name. Without the app's
+/// mark nothing in it is the app's, whatever it is called. What was put aside
+/// goes only for the restore `of` which the mark says it is, and without a
 /// record never. Tells whether anything was removed.
 fn clear(root: &Path, of: Option<&Record>, limit: Duration) -> Result<bool> {
     let scratch = root.join(RESTORE_DIR);
-    let Ok(held) = hold(&scratch) else {
-        return Ok(false);
-    };
-    let parts: &[&str] = match of {
+    // Only what is not there, or no folder of the app's, has nothing to remove.
+    // Any other failure leaves all as it is, and the record with it.
+    match std::fs::symlink_metadata(&scratch) {
+        Ok(found) if found.is_dir() && !is_link(&found) => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(failed(&scratch, error)),
+    }
+    let held = hold(&scratch)?;
+    let mark = mark_in(&scratch)?;
+    let parts: &[&str] = match (of, &mark) {
         // The mark last: until then it says whose the rest is.
-        Some(record) if agrees(&scratch, record) => &[OLD, NEW, SETTLED, MARK],
-        Some(_) => &[],
-        None => &[NEW, SETTLED, MARK],
+        (Some(record), Some(mark)) if *mark == record.id => &[OLD, NEW, SETTLED, MARK],
+        (None, Some(_)) => &[NEW, SETTLED, MARK],
+        _ => &[],
     };
     let mut cleared = false;
     for part in parts {
@@ -1439,6 +1644,15 @@ fn clear(root: &Path, of: Option<&Record>, limit: Duration) -> Result<bool> {
         patiently(limit, || remove(&path))?;
         reached(Moment::PartCleared);
         cleared = true;
+    }
+    // A mark that was made and never written, alone there, is nobody's.
+    let names: Vec<OsString> = std::fs::read_dir(&scratch)
+        .and_then(|entries| entries.map(|entry| Ok(entry?.file_name())).collect())
+        .map_err(|error| failed(&scratch, error))?;
+    let mark = scratch.join(MARK);
+    let is_empty = || std::fs::symlink_metadata(&mark).is_ok_and(|mark| mark.len() == 0);
+    if names == [MARK] && is_empty() {
+        std::fs::remove_file(&mark).map_err(|error| failed(&mark, error))?;
     }
     drop(held);
     match std::fs::remove_dir(&scratch) {
@@ -1475,6 +1689,7 @@ mod tests {
                 at: at.to_string(),
                 was_there: true,
                 comes: None,
+                came: None,
             }],
             files: vec![Rewritten {
                 name: PROPERTIES_FILE.to_string(),
@@ -1496,5 +1711,37 @@ mod tests {
         let refused = write_record(&file, &record("world", MAX_RECORD as usize / 4));
         assert!(matches!(refused, Err(Error::Io { .. })));
         assert_eq!(first(&file).as_deref(), Some("world"));
+    }
+
+    #[test]
+    fn what_cannot_be_looked_at_is_not_taken_for_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.json");
+        // No folder has such a name: Windows says that, and not that nothing is
+        // there.
+        let unseen = dir.path().join("no|such");
+        let absent = dir.path().join("none");
+        assert!(matches!(standing(&file, "a", &unseen), Standing::Unknown));
+        assert!(matches!(standing(&file, "a", &absent), Standing::Clear));
+
+        let record = Record {
+            schema: SCHEMA,
+            id: Uuid::new_v4().to_string(),
+            done: true,
+            units: Vec::new(),
+            files: Vec::new(),
+        };
+        write_record(&file, &record).unwrap();
+        assert!(matches!(standing(&file, "a", &unseen), Standing::Unknown));
+        assert!(matches!(
+            standing(&file, "a", &absent),
+            Standing::Whole(Some(_))
+        ));
+        // Nor is it taken for cleared: the record stays for it.
+        assert!(clear(&unseen, Some(&record), Duration::ZERO).is_err());
+        assert!(matches!(
+            clear(&absent, Some(&record), Duration::ZERO),
+            Ok(false)
+        ));
     }
 }
