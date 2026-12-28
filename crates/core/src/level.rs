@@ -414,6 +414,15 @@ mod tests {
     }
 
     #[test]
+    fn the_level_files_of_real_servers_are_read() {
+        // As Vanilla wrote them for new worlds, in which no player ever was.
+        let of_1_20_1 = include_bytes!("../tests/fixtures/level_1.20.1.dat");
+        let of_26_4_1 = include_bytes!("../tests/fixtures/level_26.4.1.dat");
+        assert_eq!(read(of_1_20_1).unwrap(), found("1.20.1", 3465));
+        assert_eq!(read(of_26_4_1).unwrap(), found("26.4.1", 5141));
+    }
+
+    #[test]
     fn a_world_from_before_1_9_names_no_version() {
         assert_eq!(read(&fixtures::from_before_1_9()).unwrap(), None);
     }
