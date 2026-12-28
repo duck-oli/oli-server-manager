@@ -418,8 +418,8 @@ async fn what_a_server_sends_is_shown_while_it_runs() {
     assert!((1000..=13_000).contains(&net.up), "{net:?}");
     assert!((10..=130).contains(&net.down), "{net:?}");
 
-    // Nothing of it is there for the next run, whoever still sends. The history is
-    // the server's, and goes on.
+    // Nothing of it is there for the next run, whoever still sends: its history
+    // begins anew too.
     let sent = |now: &mcsm_core::metrics::Overview| {
         let mut steps = now.history.iter().flatten();
         steps.any(|usage| usage.net.is_some_and(|net| net.up > 0))
@@ -434,7 +434,7 @@ async fn what_a_server_sends_is_shown_while_it_runs() {
     assert_ne!(port, next_port);
     assert_eq!(again.net, NetState::Waiting);
     assert_eq!(again.usage.unwrap().net, None);
-    assert!(sent(&again));
+    assert!(!sent(&again));
     feeding.abort();
 }
 

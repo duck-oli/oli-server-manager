@@ -2,6 +2,8 @@
 //! server as a list, and what waits for the next start. A wish does to the
 //! list what the real backend does to the folders, as far as the page shows it.
 
+mod find;
+
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, MutexGuard, PoisonError},
@@ -49,6 +51,7 @@ pub(super) struct DemoContent {
     failed_after: HashSet<String>,
     changed: watch::Sender<u64>,
     changes: u64,
+    find: find::DemoFind,
 }
 
 type Items = Vec<(Kind, Item)>;
@@ -654,6 +657,7 @@ impl DemoBackend {
         demo.set_content("oak", village());
         demo.set_content("lab", laboratory());
         demo.add_mockup_worlds();
+        demo.set_content_need("farmers-delight", "Cloth Config", "20.0");
         demo
     }
 

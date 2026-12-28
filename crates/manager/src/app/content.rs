@@ -44,6 +44,10 @@ pub enum ContentDemo {
     Worlds,
     /// It is asked whether to change to another world.
     WorldUse,
+    /// Something is being found.
+    Find,
+    /// The versions of the first line are listed.
+    Versions,
 }
 
 /// What can be done about a server that did not start after its contents were

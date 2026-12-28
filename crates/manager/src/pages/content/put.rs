@@ -132,7 +132,7 @@ fn name_of(path: &std::path::Path) -> String {
 
 impl ContentPage {
     /// Puts in all of these, which were let go of or chosen together.
-    pub(super) fn put_in(
+    pub(super) fn put_own(
         &mut self,
         sources: Vec<Source>,
         window: &mut Window,
@@ -575,7 +575,12 @@ impl ContentPage {
                 self.choose_tab(text::tab_of(kind), window, cx);
             }
             let titles = added.into_iter().map(|(title, _)| title).collect();
-            self.change(edits, Said::Added(titles), window, cx);
+            let said = Said::Added {
+                names: titles,
+                along: Vec::new(),
+                found: None,
+            };
+            self.change(edits, said, window, cx);
         } else if !worlds.is_empty() {
             self.choose_tab(Tab::Worlds, window, cx);
         }

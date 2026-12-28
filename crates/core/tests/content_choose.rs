@@ -1330,3 +1330,69 @@ async fn what_is_put_in_stands_in_before_what_is_only_there_and_off() {
     assert!(choice.on.is_empty(), "{choice:?}");
     assert!(choice.missing.is_empty());
 }
+
+#[tokio::test]
+async fn another_version_is_chosen_for_the_very_file_that_was_named() {
+    let shop = modrinth(Shop {
+        versions: vec![
+            version("a", "a1", "release", 1),
+            version("a", "a2", "release", 2),
+            version("a", "a3", "release", 3),
+        ],
+        ..Shop::default()
+    })
+    .await;
+    let world = World::new(ServerKind::Paper, &shop);
+    world.put("plugins/a.jar", &jar("a1"));
+    world.put("plugins/old.jar.disabled", &jar("a2"));
+    let old = item(&world, Kind::Plugin, "plugins/old.jar").await;
+    let chosen = |version: &'static str| {
+        let (world, old) = (&world, &old);
+        async move {
+            let chosen = world
+                .contents
+                .choose_over(ID, Kind::Plugin, old, version)
+                .await;
+            chosen.unwrap()
+        }
+    };
+
+    // Also the version that the other file of the project is.
+    for version in ["a3", "a1"] {
+        let choice = chosen(version).await;
+        assert_eq!(ids(&choice), [version]);
+        assert_eq!(choice.puts[0].over.as_ref(), Some(&old));
+        assert!(choice.on.is_empty(), "what is off stays off");
+    }
+    let same = chosen("a2").await;
+    assert!(same.puts.is_empty() && same.missing.is_empty());
+}
+
+#[tokio::test]
+async fn no_other_version_is_chosen_for_a_file_that_is_gone_or_of_nothing_known() {
+    let shop = modrinth(Shop {
+        versions: vec![
+            version("a", "a1", "release", 1),
+            version("a", "a2", "release", 2),
+        ],
+        ..Shop::default()
+    })
+    .await;
+    let world = World::new(ServerKind::Paper, &shop);
+    world.put("plugins/a.jar", &jar("a1"));
+    world.put("plugins/own.jar", &jar("own"));
+    let a = item(&world, Kind::Plugin, "plugins/a.jar").await;
+    let own = item(&world, Kind::Plugin, "plugins/own.jar").await;
+    fs::remove_file(world.server.join("plugins/a.jar")).unwrap();
+
+    for (at, name) in [(a, "a.jar"), (own, "own.jar")] {
+        let refused = world
+            .contents
+            .choose_over(ID, Kind::Plugin, &at, "a2")
+            .await;
+        assert!(
+            matches!(&refused, Err(Error::Changed { name: told }) if told == name),
+            "{refused:?}"
+        );
+    }
+}

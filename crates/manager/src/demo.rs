@@ -24,6 +24,7 @@ use mcsm_core::{
         ChangeId, Done, Edit, Item as ContentItem, ItemId, Kind as ContentKind, Left, Looked,
         OnBytes, Own, Told as ContentTold,
         choose::Choice,
+        modrinth::{Page as SearchPage, Query, Version},
         worlds::{FoundWorld, PutWorld, World},
     },
     copy::{CopyRequest, CopySizes},
@@ -1738,6 +1739,56 @@ impl DemoBackend {
         demo
     }
 
+    /// The mockup with its first server started half a minute ago: its curves
+    /// have the few steps there have been since.
+    pub fn started_mockup() -> DemoBackend {
+        let demo = DemoBackend::mockup();
+        let since = SystemTime::now() - Duration::from_secs(30);
+        demo.set_state("oak", RunState::Running { since });
+        let mut overview = mockup_overview();
+        overview.history[..56].fill(None);
+        overview.history_run = 2;
+        overview.history_step = 3;
+        overview.marks = vec![Mark {
+            steps_ago: 2,
+            kind: MarkKind::Joined("민들레".to_string()),
+        }];
+        demo.set_overview("oak", overview);
+        demo
+    }
+
+    /// The server is read once more, as for the `reading`th time, and with
+    /// `step_over` a step of ten seconds has passed since the last one.
+    pub fn read_again(&self, id: &str, reading: u32, step_over: bool) {
+        let told = self.with_server_mut(id, |server| server.overview.borrow().clone());
+        let Some(mut overview) = told else { return };
+        // Some value that goes up and down from reading to reading.
+        let wave = |by: u32| reading.wrapping_mul(by) % 17;
+        let net = Net {
+            up: 300_000 + u64::from(wave(7)) * 40_000,
+            down: 50_000 + u64::from(wave(11)) * 8_000,
+        };
+        let usage = Usage {
+            cpu: (14 + 3 * wave(5)) as f32,
+            memory_mb: 3900 + 40 * wave(3),
+            net: Some(net),
+        };
+        if step_over {
+            overview.history.rotate_left(1);
+            overview.history_step += 1;
+            for mark in &mut overview.marks {
+                mark.steps_ago += 1;
+            }
+            overview.marks.retain(|mark| mark.steps_ago < 60);
+        }
+        overview.history[59] = Some(usage);
+        overview.usage = Some(usage);
+        if let NetState::Measuring { rate, .. } = &mut overview.net {
+            *rate = Some(net);
+        }
+        self.set_overview(id, overview);
+    }
+
     /// The mockup with its first server turned off a quarter of an hour ago.
     pub fn stopped_mockup() -> DemoBackend {
         let demo = DemoBackend::mockup();
@@ -2063,6 +2114,8 @@ fn mockup_overview() -> Overview {
             pc_memory_free_mb: 5325,
         },
         history,
+        history_run: 1,
+        history_step: 60,
         marks: vec![
             joined(51, "민들레"),
             joined(39, "도토리"),
@@ -3174,15 +3227,40 @@ impl Backend for DemoBackend {
         ready(self.waiting_of(id))
     }
 
+    fn search_content(&self, query: Query) -> Fut<Result<SearchPage>> {
+        self.searched(query)
+    }
+
+    fn content_projects(&self, id: &str, kind: ContentKind) -> Fut<Result<HashSet<String>>> {
+        ready(Ok(self.projects_in(id, kind)))
+    }
+
+    fn content_versions(&self, id: &str, item: ItemId) -> Fut<Result<Vec<Version>>> {
+        self.versions_for(id, &item)
+    }
+
+    fn content_icon(&self, url: String) -> Fut<Result<Vec<u8>>> {
+        self.icon_of(url)
+    }
+
     fn choose_content(
         &self,
-        _: &str,
-        _: ContentKind,
-        _: String,
-        _: Option<String>,
+        id: &str,
+        kind: ContentKind,
+        project: String,
+        version: Option<String>,
     ) -> Fut<Result<Choice>> {
-        // Nothing of the demo is chosen yet: the window for it is not made.
-        ready(Err(Error::Offline))
+        self.chosen_new(id, kind, project, version)
+    }
+
+    fn choose_content_over(
+        &self,
+        id: &str,
+        kind: ContentKind,
+        item: ItemId,
+        version: String,
+    ) -> Fut<Result<Choice>> {
+        self.chosen_over(id, kind, &item, &version)
     }
 
     fn choose_updates(&self, id: &str, items: Vec<ItemId>) -> Fut<Result<Choice>> {

@@ -66,6 +66,22 @@ pub fn focus_mark(focus: &FocusHandle, radius: Pixels, window: &Window) -> Optio
     })
 }
 
+/// [`focus_mark`] painted within the control instead of around it, for one
+/// that lies against another, or against the edge of what cuts it off.
+/// `radius` is that of the control.
+pub fn focus_mark_within(focus: &FocusHandle, radius: Pixels, window: &Window) -> Option<Div> {
+    let inside = FOCUS_LINE + FOCUS_GAP;
+    focus_mark(focus, radius - inside, window).map(|mark| {
+        div()
+            .absolute()
+            .top(inside)
+            .right(inside)
+            .bottom(inside)
+            .left(inside)
+            .child(mark)
+    })
+}
+
 /// What a tooltip looks like, for a text that may be cut off.
 pub fn tip(name: SharedString, window: &mut Window, cx: &mut App) -> AnyView {
     Tooltip::new(name)

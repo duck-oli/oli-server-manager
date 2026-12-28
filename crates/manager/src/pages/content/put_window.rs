@@ -231,7 +231,7 @@ impl PutWindow {
                 page.put_window = None;
                 // Never into another server than the window was opened for.
                 if page.server.as_ref() == Some(&server) && page.shown {
-                    page.put_in(sources, window, cx);
+                    page.put_own(sources, window, cx);
                 }
             });
         });

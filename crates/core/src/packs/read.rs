@@ -72,13 +72,17 @@ pub fn read(file: &Path) -> Result<Read> {
 /// it is called without its ending, and `mrpack` whether it has to be an
 /// `.mrpack`.
 pub(super) fn read_as(file: &Path, stem: &str, mrpack: bool) -> Result<Read> {
-    let mut zip = open(file)?;
-    let listed = list(&mut zip)?;
+    read_zip(&mut open(file)?, stem, mrpack)
+}
+
+/// `read_as` of a file that is open.
+pub(super) fn read_zip(zip: &mut Zip, stem: &str, mrpack: bool) -> Result<Read> {
+    let listed = list(zip)?;
     let stem = shown(stem).unwrap_or_default();
     match listed.iter().find(|one| !one.folder && one.name == INDEX) {
-        Some(index) => of_modrinth(&mut zip, &listed, index, stem).map(Read::Pack),
+        Some(index) => of_modrinth(zip, &listed, index, stem).map(Read::Pack),
         None if mrpack => Err(Error::BadPack),
-        None => of_server(&mut zip, &listed, stem),
+        None => of_server(zip, &listed, stem),
     }
 }
 
@@ -86,14 +90,13 @@ pub(super) fn read_as(file: &Path, stem: &str, mrpack: bool) -> Result<Read> {
 /// there, so that is a folder of the app's own making and no server in use.
 /// `server.properties` is written without what would let the maker of the pack in.
 /// A call that does not succeed leaves what it has written.
-pub(crate) fn unpack(
-    file: &Path,
+pub(super) fn unpack_from(
+    zip: &mut Zip,
     pack: &Pack,
     into: &Path,
     on: OnBytes,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let mut zip = open(file)?;
     let total = pack
         .inside
         .iter()
@@ -122,13 +125,13 @@ pub(crate) fn unpack(
 
         let to = into.join(&one.at);
         let written = if is_settings(&one.at) {
-            let bytes = read_entry(&mut zip, one.entry, one.size, MAX_SETTINGS)?;
+            let bytes = read_entry(zip, one.entry, one.size, MAX_SETTINGS)?;
             put(&to, &made_safe(&bytes, &files)).map(|()| {
                 done += one.size;
                 on(done, Some(total));
             })
         } else {
-            extract(&mut zip, one.entry, one.size, &to, &mut |length| {
+            extract(zip, one.entry, one.size, &to, &mut |length| {
                 done += length;
                 on(done, Some(total));
                 match cancel.is_cancelled() {
@@ -181,11 +184,15 @@ pub(crate) fn is_refused(at: &str) -> bool {
     };
     let ending = |name: &str| name.rsplit_once('.').map(|(_, ending)| ending.to_string());
     let last = upper.rsplit('/').next().unwrap_or_default();
+    // What the app writes itself beside the files of a server: what a settings
+    // file was before it was changed, and what is being written.
+    let apps = |name: &str| name.starts_with(".MCSM-");
     // Such as `OPS~1.JSO`, by which Windows may know `ops.json` once it is there.
     let short = |pair: &[u8]| pair[0] == b'~' && pair[1].is_ascii_digit();
     ROOT.contains(&first)
         || first.starts_with("BANNED-")
-        || first.starts_with(".MCSM-")
+        || upper.split('/').any(apps)
+        || ending(last).is_some_and(|ending| ending == "BAK")
         // A server cannot start with a folder in the place of its settings.
         || (below.is_some() && first == "SERVER.PROPERTIES")
         // Also a folder of such a name, which is where a jar would go.
@@ -620,7 +627,8 @@ mod tests {
             let said = said.clone();
             Arc::new(move |done, total| said.lock().unwrap().push((done, total)))
         };
-        let result = unpack(path, pack, into, on, &CancellationToken::new());
+        let cancel = CancellationToken::new();
+        let result = open(path).and_then(|mut zip| unpack_from(&mut zip, pack, into, on, &cancel));
         let said = said.lock().unwrap().clone();
         (result, said)
     }
@@ -801,7 +809,8 @@ mod tests {
         let stop = cancel.clone();
         let on: OnBytes = Arc::new(move |_, _| stop.cancel());
 
-        let result = unpack(&path, &pack, &into, on, &cancel);
+        let result =
+            open(&path).and_then(|mut zip| unpack_from(&mut zip, &pack, &into, on, &cancel));
 
         assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
         assert!(into.join("a").exists() && !into.join("b").exists());

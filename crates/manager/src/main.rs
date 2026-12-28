@@ -8,6 +8,11 @@
 //! cannot measure the network. `--demo settings` has the settings files of the
 //! first server, and in `--demo settings-stopped` that server is off.
 //!
+//! These are on the page of performance: `--demo started`, whose server was
+//! started half a minute ago; `--demo pointed`, where the mouse is on the curve of
+//! the CPU; and `--demo live-1s` and `--demo live-5s`, whose server is read anew
+//! each second or each five seconds.
+//!
 //! `--demo many` has thirty servers in folders, and `--demo many-menu`,
 //! `many-rail-menu`, `many-rename`, `many-rail-rename` and `many-delete` show
 //! the menu of one of them, its name being changed and the window for deleting.
@@ -65,7 +70,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui_kit::{App, Entity, QuitMode, Window};
+use gpui_kit::{
+    App, Entity, Modifiers, MouseMoveEvent, PlatformInput, QuitMode, Window, point, px,
+};
 use mcsm_core::{
     APP_ID, APP_NAME, Error,
     backup::{BackupJob, Stage, Work},
@@ -210,6 +217,7 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "empty" => DemoBackend::empty_mockup(),
         "overdue" => DemoBackend::overdue_mockup(),
         "stopped" => DemoBackend::stopped_mockup(),
+        "started" => DemoBackend::started_mockup(),
         "crashed" => DemoBackend::crashed_mockup(),
         "left" => DemoBackend::left_mockup(),
         "unsupported" => DemoBackend::unsupported_mockup(),
@@ -254,7 +262,20 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         | "kept-cores" => DemoBackend::core_mockup(),
         "core" | "core-undo" | "core-left" => DemoBackend::changed_core_mockup(),
         "content" | "content-waiting" | "content-need" | "content-put" | "content-worlds"
-        | "content-world-use" => DemoBackend::content_mockup(),
+        | "content-world-use" | "content-find" | "content-versions" => {
+            DemoBackend::content_mockup()
+        }
+        // More versions than the window shows at once.
+        "content-versions-many" => {
+            let demo = DemoBackend::content_mockup();
+            demo.set_content_older_versions(6);
+            demo
+        }
+        "content-find-offline" => {
+            let demo = DemoBackend::content_mockup();
+            demo.set_content_offline(true);
+            demo
+        }
         "content-menu" => DemoBackend::content_menu_mockup(),
         "content-empty" => DemoBackend::content_empty_mockup(),
         _ => DemoBackend::mockup(),
@@ -291,6 +312,8 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "content-put" => Some(ContentDemo::Put),
         "content-worlds" => Some(ContentDemo::Worlds),
         "content-world-use" => Some(ContentDemo::WorldUse),
+        "content-find" | "content-find-offline" => Some(ContentDemo::Find),
+        "content-versions" | "content-versions-many" => Some(ContentDemo::Versions),
         _ => None,
     };
     let schedule_demo = match variant {
@@ -319,7 +342,36 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "copy-running" | "copy-done" => Some(CopyDemo::Downloads),
         _ => None,
     };
+    let backend = Rc::new(backend);
+    // How long there is between two readings of a server that is read anew.
+    let pace = match variant {
+        "live-1s" => Some(1),
+        "live-5s" => Some(5),
+        _ => None,
+    };
+    let pointed = variant == "pointed";
+    let performance = pace.is_some() || pointed || variant == "started";
+    let read = backend.clone();
     let first = move |model: &Entity<AppModel>, cx: &mut App| {
+        if performance {
+            model.update(cx, |model, cx| model.open(Page::Performance, cx));
+        }
+        if let Some(pace) = pace {
+            cx.spawn(async move |cx| {
+                let mut reading = 0u32;
+                loop {
+                    let wait = Duration::from_secs(pace.into());
+                    cx.background_executor().timer(wait).await;
+                    reading = reading.wrapping_add(1);
+                    // A step of the history is ten seconds.
+                    read.read_again("oak", reading, reading.is_multiple_of(10 / pace));
+                }
+            })
+            .detach();
+        }
+        if pointed {
+            point_at_the_cpu_curve(model, cx);
+        }
         if copy || copy_demo.is_some() {
             model.update(cx, |model, cx| model.open(Page::Settings, cx));
         }
@@ -409,7 +461,32 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
             }
         });
     };
-    run(Rc::new(backend), false, events, heard, || {}, first);
+    run(backend, false, events, heard, || {}, first);
+}
+
+/// Moves the pointer of the window, not that of the PC, onto the curve of the
+/// CPU some three minutes back, once the page is drawn. For a window of the size
+/// the app opens with.
+fn point_at_the_cpu_curve(model: &Entity<AppModel>, cx: &mut App) {
+    let model = model.clone();
+    cx.spawn(async move |cx| {
+        let short = Duration::from_millis(1500);
+        cx.background_executor().timer(short).await;
+        cx.update(|cx| {
+            let Some(window) = model.read(cx).window() else {
+                return;
+            };
+            let moved = MouseMoveEvent {
+                position: point(px(552.), px(230.)),
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            };
+            let _ = window.update(cx, |_, window, cx| {
+                window.dispatch_event(PlatformInput::MouseMove(moved), cx);
+            });
+        });
+    })
+    .detach();
 }
 
 /// What a `--demo core*` or `kept-cores` variant shows on top of the page, with

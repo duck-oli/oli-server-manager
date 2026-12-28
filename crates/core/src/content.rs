@@ -3,9 +3,11 @@
 mod change;
 pub mod choose;
 pub mod facts;
+mod icons;
 mod list;
 pub mod modrinth;
 mod own;
+mod picture;
 pub mod worlds;
 
 use std::collections::{BTreeMap, HashMap};
@@ -299,20 +301,58 @@ impl Default for Record {
 
 impl Record {
     /// What is noted of a server that was made of a modpack just now, in `dir`:
-    /// the pack, and its mods and plugins as the files they are, so that they
-    /// are known before any of them is read again.
+    /// the pack, and its mods, plugins and data packs as the files they are,
+    /// by the ids the list gives them, so that they are known before any of
+    /// them is read again.
     pub(crate) fn of_pack(dir: &Path, pack: &PackNote) -> Record {
         let mut record = Record::default();
-        for (at, sha512) in &pack.files {
-            if let Some(id) = list::id_of_jar(at)
-                && let Some(known) = list::known_as(&dir.join(at), *sha512)
-            {
-                record.files.insert(id, known);
-            }
-        }
+        let known = list::known_in(dir, &list::by_place(pack));
+        record.files.extend(known);
         // Names and hashes: nothing of it fails to be written.
         record.pack = serde_json::to_value(pack).ok();
         record
+    }
+
+    /// Notes the mod or plugin that the list names `at`, which is its place
+    /// while it is on or, beside one of that name that is on, its own, as
+    /// the file at `file`, which has this hash. Nothing of what is no such
+    /// jar.
+    pub(crate) fn know_jar(&mut self, at: &str, file: &Path, sha512: Sha512) {
+        let id = at.split_once('/').and_then(|(folder, name)| {
+            let folder = ["mods", "plugins"]
+                .into_iter()
+                .find(|known| folder.eq_ignore_ascii_case(known))?;
+            let on = name.strip_suffix(list::OFF).unwrap_or(name);
+            let is_jar = !name.contains('/') && list::ends_in(on, ".jar");
+            is_jar.then(|| format!("{folder}/{name}"))
+        });
+        let meta = std::fs::symlink_metadata(file).ok();
+        let meta = meta.filter(|meta| meta.is_file() && !crate::files::handles::is_link(meta));
+        if let (Some(id), Some(meta)) = (id, meta) {
+            let known = Known::new(meta.len(), list::written(&meta), sha512);
+            self.files.insert(id, known);
+        }
+    }
+
+    /// Drops what is noted of the file with this hash whose place is `at`
+    /// while it is on: it is in the folder no more.
+    pub(crate) fn forget_jar(&mut self, at: &str, sha512: &Sha512) {
+        let off = format!("{at}{}", list::OFF);
+        self.files.retain(|id, known| {
+            let is_it = id.eq_ignore_ascii_case(at) || id.eq_ignore_ascii_case(&off);
+            !(is_it && known.sha512 == *sha512)
+        });
+    }
+
+    /// The project of Modrinth's that the file with this hash at `at` is
+    /// known as.
+    pub(crate) fn project_of(&self, at: &str, sha512: &Sha512) -> Option<&str> {
+        let off = format!("{at}{}", list::OFF);
+        let mut found = self.files.iter().filter(|(id, known)| {
+            let is_it = id.eq_ignore_ascii_case(at) || id.eq_ignore_ascii_case(&off);
+            is_it && known.sha512 == *sha512
+        });
+        found.find_map(|(_, known)| known.project.as_deref())
     }
 }
 
@@ -379,6 +419,7 @@ pub struct Contents {
     /// In place of the Recycle Bin, for tests.
     bin: Mutex<Option<Bin>>,
     modrinth: Modrinth,
+    icons: icons::Icons,
     servers: Mutex<HashMap<String, Arc<Held>>>,
     /// Held while a record is written or removed, so that a late write does not
     /// put an older one in the place of a newer.
@@ -391,8 +432,9 @@ pub struct Contents {
 struct Held {
     /// Held by whoever asks Modrinth about it, so that nothing is asked twice.
     asking: tokio::sync::Mutex<()>,
-    /// Held by whoever writes down what waits, or does it.
-    changing: tokio::sync::Mutex<()>,
+    /// Held by whoever writes down what waits, or does it, or exchanges the
+    /// folder of the server as a whole.
+    changing: Arc<tokio::sync::Mutex<()>>,
     /// What waits for the next start, once it was read: `Some(None)` is
     /// nothing.
     next: Mutex<Option<Option<Next>>>,
@@ -461,6 +503,7 @@ impl Contents {
             http,
             bin: Mutex::default(),
             modrinth,
+            icons: icons::Icons::default(),
             servers: Mutex::default(),
             writing: Mutex::default(),
             changed: watch::Sender::new(0),
@@ -516,6 +559,46 @@ impl Contents {
             source,
         })?;
         write_json(&file, record)
+    }
+
+    /// What is noted of the contents of a server, as it is now.
+    pub(crate) fn record_now(&self, id: &str) -> Record {
+        let held = self.held(id);
+        let mut memory = lock(&held.memory);
+        self.record(id, &mut memory).clone()
+    }
+
+    /// Puts `record` in the place of what is noted of a server whose folder
+    /// was exchanged as a whole: what was noted before is of other files.
+    /// Fails if it cannot be written. It counts in memory all the same, and
+    /// can be put there again.
+    pub(crate) fn replace_record(&self, id: &str, record: Record) -> crate::Result<()> {
+        let held = self.held(id);
+        lock(&held.memory).record = Some(record);
+        lock(&held.updates).clear();
+        let written = self.try_save(id, &held).map(drop);
+        self.tell();
+        written
+    }
+
+    /// The versions of a modpack of Modrinth's for these loaders, whatever
+    /// game they are for, newest first.
+    pub(crate) async fn pack_versions(
+        &self,
+        project: &str,
+        loaders: Vec<&'static str>,
+    ) -> crate::Result<Vec<Version>> {
+        let fit = Fit {
+            kind: Kind::Mod,
+            loaders,
+            game: String::new(),
+        };
+        self.modrinth.versions_of_any_game(project, &fit).await
+    }
+
+    /// These versions of Modrinth's, as far as it has them.
+    pub(crate) async fn versions_by_id(&self, ids: &[String]) -> crate::Result<Vec<Version>> {
+        self.modrinth.by_ids(ids).await
     }
 
     /// Whether a file of Modrinth's may be taken from this address.
