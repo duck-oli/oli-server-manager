@@ -168,9 +168,12 @@ pub(super) fn lay(
     let mut record = Note {
         game: made.game.clone(),
         whole: false,
-        // Only what is there now: what comes there before the app lays its own is not
-        // the app's.
-        ours: own.map(|text| sha1_of(text)),
+        // Nothing else that may come there before the run is through is the app's.
+        ours: own
+            .map(|text| sha1_of(text))
+            .into_iter()
+            .chain((step != Step::Keep).then(|| sha1_of(&made.version_file)))
+            .collect(),
         version: sha1_of(match (&theirs, &there) {
             (Some(_), Some(text)) => text,
             _ => &made.version_file,
@@ -208,11 +211,8 @@ pub(super) fn lay(
         };
         if settle(minecraft, &version_file, &write, &judge)? {
             let stays = text_at(&minecraft.join(&version_file))?.unwrap_or_default();
-            record.ours = None;
+            record.ours.clear();
             record.version = sha1_of(&stays);
-        } else {
-            // Laid, and written below right after.
-            record.ours = Some(record.version.clone());
         }
     }
     record.whole = true;

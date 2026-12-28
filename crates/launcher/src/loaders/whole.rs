@@ -23,9 +23,10 @@ pub(super) struct Note {
     pub game: String,
     /// Set when the run is through: until then it is gone through again.
     pub whole: bool,
-    /// The SHA-1 of a version file of the app's that was there when this was written,
-    /// see [`Note::claims`].
-    pub ours: Option<String>,
+    /// The SHA-1 of each version file that is the app's: the one of its own that was
+    /// there when this was written, and the one it is about to lay. See
+    /// [`Note::claims`].
+    pub ours: Vec<String>,
     /// The SHA-1 of the version file the note is of.
     pub version: String,
     pub files: Vec<Noted>,
@@ -52,10 +53,11 @@ impl Note {
 
     /// Whether `text` is a version file of the app's. After a run that is through, what
     /// is there is, also once it is changed. A run that is not through claims only the
-    /// very file that was there: none that someone else has put there since.
+    /// very files it names, also after a break: none of other bytes that someone else
+    /// has put there since.
     pub fn claims(&self, text: &[u8]) -> bool {
-        let same = |sha1: &String| self.whole || *sha1 == sha1_of(text);
-        self.ours.as_ref().is_some_and(same)
+        let sha1 = sha1_of(text);
+        self.ours.iter().any(|ours| self.whole || *ours == sha1)
     }
 
     /// Every file that the note of a finished run names.

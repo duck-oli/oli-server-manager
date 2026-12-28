@@ -672,7 +672,7 @@ async fn what_fits_its_own_version_file_is_not_broken() {
     assert_eq!(pc.read(LIB), "their lib");
     assert_eq!(pc.read(CLIENT), "patched");
     assert_eq!(pc.read(&version_path()), theirs.to_string());
-    assert_eq!(note(&pc)["ours"], Value::Null);
+    assert_eq!(note(&pc)["ours"], json!([]));
 }
 
 #[tokio::test]
@@ -999,7 +999,7 @@ async fn what_the_user_installed_after_a_run_broke_off_is_theirs() {
             .join(format!("{}.oli-aside", version_path()))
             .exists()
     );
-    assert_eq!(note(&pc)["ours"], Value::Null);
+    assert_eq!(note(&pc)["ours"], json!([]));
 
     // One that cannot be used, and one whose library nobody can give.
     let mut other: Value = serde_json::from_str(&version_file()).unwrap();
@@ -1026,7 +1026,10 @@ async fn a_changed_version_file_of_ours_stays_ours_when_its_repair_breaks_off() 
     pc.put(&version_path(), &changed);
     std::fs::remove_dir_all(pc.minecraft().join("libraries/net")).unwrap();
     broken_off(&mut pc).await;
-    assert_eq!(note(&pc)["ours"], sha1(&changed));
+    assert_eq!(
+        note(&pc)["ours"],
+        json!([sha1(&changed), sha1(&version_file())])
+    );
 
     forge_ready(&mut pc).await.unwrap();
 
@@ -1109,15 +1112,15 @@ async fn a_run_is_noted_before_its_first_file_and_one_that_broke_off_is_gone_thr
 
     let begun = note(&pc);
     assert_eq!(begun["whole"], false);
-    // No version file was there, so it claims none.
-    assert_eq!(begun["ours"], Value::Null);
+    // No version file was there, so it claims only the one it is about to lay.
+    assert_eq!(begun["ours"], json!([sha1(&version_file())]));
     assert_eq!(begun["version"], sha1(&version_file()));
     assert_eq!(begun["files"].as_array().unwrap().len(), 4);
 
     std::fs::remove_file(pc.minecraft().join("libraries/net")).unwrap();
     forge_ready(&mut pc).await.unwrap();
     assert_eq!(note(&pc)["whole"], true);
-    assert_eq!(note(&pc)["ours"], sha1(&version_file()));
+    assert_eq!(note(&pc)["ours"], json!([sha1(&version_file())]));
 
     // All is there, but the run was not through.
     let mut begun = note(&pc);
@@ -1193,6 +1196,30 @@ fn nothing_is_moved_before_the_new_file_is_ready() {
 
     assert!(laid.is_err());
     assert_eq!(files(root.path()), ["a.jar"]);
+}
+
+#[tokio::test]
+async fn the_version_file_the_app_was_about_to_lay_is_ours_after_a_break() {
+    // A first run, and a repair of a changed version file.
+    for repair in [false, true] {
+        let mut pc = Pc::with_java();
+        forge(&pc, &profile(), &work());
+        if repair {
+            forge_ready(&mut pc).await.unwrap();
+            pc.put(&version_path(), "changed");
+            std::fs::remove_dir_all(pc.minecraft().join("libraries/net")).unwrap();
+        }
+        broken_off(&mut pc).await;
+        // As if the app had ended right after laying it, before the last note.
+        pc.put(&version_path(), &version_file());
+
+        forge_ready(&mut pc).await.unwrap();
+
+        assert_eq!(note(&pc)["whole"], true);
+        pc.put(&version_path(), "cut of");
+        forge_ready(&mut pc).await.unwrap();
+        assert_eq!(pc.read(&version_path()), version_file(), "{repair}");
+    }
 }
 
 /// What the name of the folder of a run of this process begins with.
