@@ -23,7 +23,7 @@ use crate::backup::world::{
 };
 use crate::backup::{Backups, Progress as Reading};
 use crate::config::{Properties, level_name, load};
-use crate::content::{copy_notes, drop_notes};
+use crate::content::{Copied, copy_notes, drop_notes};
 use crate::cores::{CoreList, is_core};
 use crate::files::handles::stamp_of;
 use crate::http::long_path;
@@ -268,8 +268,12 @@ impl Copy<'_> {
         // the new id, and as the plans before the copy is listed: a copy
         // that lacks some of it is not listed.
         let state = &tools.paths.state;
+        let from = store.dir(&req.from);
+        let from = from.ok_or_else(|| Error::UnknownServer(req.from.clone()))?;
+        let copied = |id, dir| Copied { id, dir };
+        let (from, to) = (copied(&req.from, &from), copied(&config.id, stage.dir()));
         if req.pick.content
-            && let Err(error) = copy_notes(state, &req.from, &config.id)
+            && let Err(error) = copy_notes(state, &from, &to)
         {
             drop_notes(state, &config.id);
             return Err(error);

@@ -441,8 +441,31 @@ impl Contents {
         change: ChangeId,
     ) -> Result<Told> {
         self.refuse_exchanged(backups, id).await?;
-        self.settle(backups, id).await?;
         let held = self.held(id);
+        // If it is this very change that was begun, the rest of it is not
+        // done first: what the app did of it is noted, the rest is given
+        // up, and only what was done is turned back.
+        let (of, kept, asked) = (id.to_string(), held.clone(), change.clone());
+        let begun = self.blocking(move |contents| {
+            let next = contents.read_next_anew(&of, &kept)?;
+            let next = next.filter(|next| next.change == asked);
+            Ok::<bool, Error>(next.is_some_and(|next| next.is_underway() && next.noting.is_none()))
+        });
+        if begun.await? {
+            self.apply_or_give_up(backups, id, true).await?;
+            let (of, kept, asked) = (id.to_string(), held.clone(), change.clone());
+            let done = self.blocking(move |contents| {
+                let mut memory = lock(&kept.memory);
+                last_change(contents.record(&of, &mut memory)).is_some_and(|last| last.id == asked)
+            });
+            // Nothing of it was done, so nothing is to turn back.
+            if !done.await {
+                self.tell();
+                return Ok(Told::Now);
+            }
+        } else {
+            self.settle(backups, id).await?;
+        }
         let (of, kept, asked) = (id.to_string(), held.clone(), change.clone());
         let waits = async {
             let _changing = held.changing.lock().await;
@@ -926,8 +949,10 @@ impl Contents {
             sha512_of(&path_of(&root, &found.at)).ok().map(Some)
         };
         let mut touched = Vec::new();
+        // The steps that this very request makes.
+        let mut made = Vec::new();
         for draft in drafts {
-            touched.push(merge(&mut next.steps, draft, &look)?);
+            touched.push(merge(&mut next.steps, draft, &look, &mut made)?);
         }
         // Nothing is written down that would not be read again: all that
         // waits would be set aside with it.
@@ -965,6 +990,15 @@ impl Contents {
         }
         next.steps.retain(|step| !step.is_nothing());
         let waits = next.steps.len();
+        // At most half of what is read again: it grows while it is done,
+        // by what was begun, what was done and what was left, and has to be
+        // written then.
+        let size = serde_json::to_vec_pretty(&next).map_or(u64::MAX, |bytes| bytes.len() as u64);
+        if waits > 0 && size > MAX_NEXT / 2 {
+            let file = self.next_file(id);
+            let file = file.ok_or_else(|| Error::BadName(id.to_string()))?;
+            return Err(failed(&file, ErrorKind::FileTooLarge.into()));
+        }
         self.write_next(id, held, (waits > 0).then_some(&next))?;
         reached(Moment::ContentWaits);
         Ok(Noted { before, waits })
@@ -1308,6 +1342,7 @@ fn merge(
     steps: &mut Vec<Step>,
     draft: Draft,
     look: &dyn Fn(&str) -> Option<Option<Sha512>>,
+    made: &mut Vec<usize>,
 ) -> Result<usize> {
     let place = draft.was.as_ref().map(|was| key(&was.path));
     let coming = match &draft.op {
@@ -1330,11 +1365,13 @@ fn merge(
             steps[waiting].then = None;
         } else {
             let step = &mut steps[waiting];
-            renew(
-                step,
-                draft.was.as_ref().filter(|_| own == Some(waiting)),
-                look,
-            );
+            if !made.contains(&waiting) {
+                renew(
+                    step,
+                    draft.was.as_ref().filter(|_| own == Some(waiting)),
+                    look,
+                );
+            }
             let mut thing = thing.clone();
             // What the user puts in is off or on as the one that gives way
             // was to be.
@@ -1355,7 +1392,11 @@ fn merge(
         };
         if let Some(at) = steps.iter().position(goes) {
             let step = &mut steps[at];
-            renew(step, None, look);
+            // One that this request made itself keeps the file of the
+            // moment of the choice.
+            if !made.contains(&at) {
+                renew(step, None, look);
+            }
             (step.kind, step.then) = (draft.kind, Some(thing.clone()));
             step.title = draft.title;
             return Ok(at);
@@ -1393,8 +1434,11 @@ fn merge(
         steps.len() - 1
     });
     let step = &mut steps[at];
-    // One that was made just now keeps the file as the user chose it.
-    if waited {
+    // One that was made just now, by this draft or an earlier one of the
+    // same request, keeps the file as the user chose it.
+    if !waited {
+        made.push(at);
+    } else if !made.contains(&at) {
         renew(step, draft.was.as_ref(), look);
     }
     // What it would be without this: what waits, or what is there.
@@ -1467,19 +1511,25 @@ fn find(root: &Path, thing: &Thing) -> Found {
     }
 }
 
-/// Takes along to the copy `to` of the server `from` what is noted of its
-/// contents and what waits for it, with the kept files that what waits is to
-/// bring back. Nothing else that was kept is copied, so nothing else of the
-/// copy goes back to a file of before. What cannot be copied is an error, as
-/// with any other file of the server. A change that is begun or only to be
-/// noted is the doing of the server it was begun in, and is not taken along.
-pub(crate) fn copy_notes(state: &Path, from: &str, to: &str) -> Result<()> {
+/// Takes along to the copy of a server what is noted of its contents and
+/// what waits for it, with the kept files that what waits is to bring back.
+/// Nothing else that was kept is copied, so nothing else of the copy goes
+/// back to a file of before.
+///
+/// A kept file that cannot be looked at or copied is an error, as with any
+/// other file of the server; what is to come from the cache may be missing.
+/// What waits for a folder is the copy's only as of its own folder: it is
+/// taken along if the folder of the server is still the one that was chosen,
+/// and names the folder of the copy then. A change that is begun or only to
+/// be noted is the doing of the server it was begun in, and is not taken
+/// along.
+pub(crate) fn copy_notes(state: &Path, from: &Copied, to: &Copied) -> Result<()> {
     let content = state.join("content");
     let file = |id: &str, ending: &str| {
         let name = format!("{id}{ending}");
         is_file_name(&name).then(|| content.join(name))
     };
-    let record = file(from, ".json").zip(file(to, ".json"));
+    let record = file(from.id, ".json").zip(file(to.id, ".json"));
     if let Some((had, new)) = record {
         match crate::store::read_json::<Record>(&had) {
             Ok(Some(mut record)) => {
@@ -1495,7 +1545,8 @@ pub(crate) fn copy_notes(state: &Path, from: &str, to: &str) -> Result<()> {
             Err(error) => return Err(error),
         }
     }
-    let Some((had, new)) = file(from, ".next.json").zip(file(to, ".next.json")) else {
+    let files = file(from.id, ".next.json").zip(file(to.id, ".next.json"));
+    let Some((had, new)) = files else {
         return Ok(());
     };
     let bytes = match read_up_to(&had, MAX_NEXT) {
@@ -1506,24 +1557,77 @@ pub(crate) fn copy_notes(state: &Path, from: &str, to: &str) -> Result<()> {
         Err(error) => return Err(failed(&had, error)),
     };
     let next: Option<Next> = serde_json::from_slice(&bytes).ok();
-    let Some(next) = next.filter(|next| next.schema == SCHEMA && !next.is_underway()) else {
+    let next = next.filter(|next| next.schema == SCHEMA && !next.is_underway());
+    let Some(mut next) = next else {
         return Ok(());
     };
+    // A folder is known by which folder it is, and the copy has its own.
+    let own_folder = |step: &mut Step| {
+        let Some(was) = step.was.as_ref().filter(|was| was.sha512.is_none()) else {
+            return true;
+        };
+        let at = |dir: &Path| locate_directory(&path_of(dir, &was.path)).ok();
+        let (theirs, ours) = (at(from.dir), at(to.dir));
+        let (Some(chosen), Some(theirs), Some(ours)) = (was.id, theirs, ours) else {
+            return false;
+        };
+        if chosen != theirs.0 {
+            return false;
+        }
+        let things = step.was.iter_mut().chain(step.then.iter_mut());
+        for thing in things.filter(|thing| thing.sha512.is_none()) {
+            thing.id = Some(ours.0);
+        }
+        true
+    };
+    next.steps.retain_mut(own_folder);
+    if let Some(earlier) = &mut next.earlier {
+        earlier.steps.retain_mut(own_folder);
+    }
+    if next.steps.is_empty() {
+        return Ok(());
+    }
     let earlier = next.earlier.iter().flat_map(|earlier| &earlier.steps);
     let comes = next.steps.iter().chain(earlier);
     let comes = comes.filter_map(|step| step.then.as_ref()?.sha512);
+    let comes: std::collections::HashSet<Sha512> = comes.collect();
     let old = |id: &str| is_file_name(id).then(|| content.join(id).join("old"));
-    if let Some((kept, takes)) = old(from).zip(old(to)) {
-        for sha512 in comes.collect::<std::collections::HashSet<_>>() {
+    if let Some((kept, takes)) = old(from.id).zip(old(to.id))
+        && !comes.is_empty()
+    {
+        let link = |at: &Path| Error::Link {
+            name: crate::exchange::name_of(at),
+        };
+        // Where nothing was ever kept, all of it comes from the cache.
+        let is_there = match std::fs::symlink_metadata(&kept) {
+            Ok(_) => true,
+            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            Err(error) => return Err(failed(&kept, error)),
+        };
+        if is_there && !keep::is_plain(&kept, keep::OLD_DEPTH) {
+            return Err(link(&kept));
+        }
+        for sha512 in comes.iter().filter(|_| is_there) {
             let had = kept.join(sha512.hex());
-            let is_kept = std::fs::symlink_metadata(&had).is_ok_and(|meta| meta.is_file());
-            if is_kept && keep::is_plain(&kept, keep::OLD_DEPTH) {
-                std::fs::create_dir_all(&takes).map_err(|error| failed(&takes, error))?;
-                keep::copy_checked(&had, &takes.join(sha512.hex()), &sha512, None)?;
+            match std::fs::symlink_metadata(&had) {
+                Ok(meta) if meta.is_file() && !is_link(&meta) => {}
+                Ok(_) => return Err(link(&had)),
+                // Not kept: it is in the cache, or nowhere.
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(failed(&had, error)),
             }
+            std::fs::create_dir_all(&takes).map_err(|error| failed(&takes, error))?;
+            keep::copy_checked(&had, &takes.join(sha512.hex()), sha512, None)?;
         }
     }
-    write_atomic(&new, &bytes)
+    write_json(&new, &next)
+}
+
+/// A server that is copied, or the copy of it before it is listed.
+pub(crate) struct Copied<'a> {
+    pub(crate) id: &'a str,
+    /// Its folder, where it is now.
+    pub(crate) dir: &'a Path,
 }
 
 /// Which folder is at `folder`, as it is written down for a data pack that

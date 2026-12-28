@@ -205,8 +205,12 @@ impl Contents {
                 .find(|file| sha512_of(file).is_ok_and(|found| found == *sha))
         };
 
-        // The folders that the server has for contents now.
-        let world = config::world(&server.dir);
+        // The folders that the server has for contents now. Settings that
+        // are not there mean the world that the game takes; where they
+        // cannot be read nobody can tell its world, and nothing of data
+        // packs is touched.
+        let settings = config::load(&server.dir).ok();
+        let world = settings.and_then(|settings| config::world_path(config::level_name(&settings)));
         let mut standing: Vec<Standing> = Vec::new();
         for step in &next.steps {
             standing.push(match is_elsewhere(server, world.as_deref(), step) {
@@ -273,8 +277,10 @@ impl Contents {
             // user is told why.
             if let Err(error) = swapped {
                 tracing::warn!(server = %id, kind = error.kind(), "the contents were not changed");
-                let is_as_it_was =
-                    !matches!(error, Error::RestoreUnfinished(_) | Error::Changed { .. });
+                // Also where it ended before its first move, as with a
+                // folder for it that is not this one's by then: only one
+                // that is left unfinished may have moved something.
+                let is_as_it_was = !matches!(error, Error::RestoreUnfinished(_));
                 if is_as_it_was {
                     // So nothing of it was begun.
                     for (step, had) in next.steps.iter_mut().zip(had) {

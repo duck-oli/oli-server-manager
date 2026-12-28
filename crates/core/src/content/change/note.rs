@@ -10,7 +10,7 @@ use std::time::SystemTime;
 use serde_json::Map;
 
 use super::apply::ids_and_stamps;
-use super::keep::{OLD_DEPTH, is_plain, own_files};
+use super::keep::{OLD_DEPTH, Place, is_plain, own_files};
 use super::{Applied, Before, LastChange, Next, key, last_change, turned};
 use crate::backup::moment::{Moment, reached};
 use crate::backup::world::path_of;
@@ -154,7 +154,7 @@ impl Contents {
         // the app keeps files. What no record names, as after one that could
         // not be read, goes by its age alone.
         if is_new && is_plain(&old, OLD_DEPTH) {
-            for file in own_files(&old) {
+            for file in own_files(&old, Place::Kept) {
                 let name = file.file_name().unwrap_or_default().to_string_lossy();
                 if named_before.contains(&*name) && !kept.contains(&*name) {
                     let _ = std::fs::remove_file(&file);

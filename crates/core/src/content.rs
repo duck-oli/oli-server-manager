@@ -27,7 +27,7 @@ use crate::store::{Store, read_json, write_json};
 #[doc(hidden)]
 pub use change::folder_id;
 pub use change::{Applied, Bin, ChangeId, Done, Edit, Left, Told, Why};
-pub(crate) use change::{copy_notes, drop_notes};
+pub(crate) use change::{Copied, copy_notes, drop_notes};
 
 use change::{Before, Next};
 use facts::Facts;

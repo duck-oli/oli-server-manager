@@ -2,9 +2,11 @@
 //! those that others took the place of.
 //!
 //! Nothing is deleted here but what the app put there itself, by the names
-//! it gives: a file named by its hash, and `own-<uuid>` with its `.part` for
-//! one that is being written. A folder that is a link, or is reached through
-//! one, is not looked through and not written into.
+//! it gives. Where the files of a server are kept that is a file named by
+//! its hash, and `own-<uuid>.part` for one that is being written. In the
+//! cache it is a file named by its hash, and `own-<uuid>` with or without
+//! `.part` for one that is fetched. A folder that is a link, or is reached
+//! through one, is not looked through and not written into.
 
 use std::collections::HashSet;
 use std::fs::OpenOptions;
@@ -47,8 +49,8 @@ impl Contents {
             let things = steps.filter_map(|step| step.then.as_ref());
             needed.extend(things.filter_map(|then| then.sha512).map(|sha| sha.hex()));
         }
-        let expire = |folder: &Path| {
-            for file in own_files(folder) {
+        let expire = |folder: &Path, at: Place| {
+            for file in own_files(folder, at) {
                 let name = file.file_name().unwrap_or_default().to_string_lossy();
                 if is_old(&file) && !needed.contains(&*name) {
                     let _ = std::fs::remove_file(&file);
@@ -60,7 +62,7 @@ impl Contents {
                 continue;
             };
             if is_plain(&old, OLD_DEPTH) {
-                expire(&old);
+                expire(&old, Place::Kept);
             }
             self.forget_gone(&id, &old, now);
         }
@@ -68,7 +70,7 @@ impl Contents {
         if let Ok(cache) = self.cache_dir()
             && is_plain(&cache, 1)
         {
-            expire(&cache);
+            expire(&cache, Place::Cache);
         }
     }
 
@@ -216,15 +218,29 @@ pub(super) fn is_plain(folder: &Path, depth: usize) -> bool {
     })
 }
 
-/// Whether a file of this name is one the app puts where it keeps files: one
-/// named by its hash, or one that is being written.
-fn is_own_name(name: &str) -> bool {
+/// Where the app keeps files of contents. Each has its own names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Place {
+    /// `old` of a server: the files that others took the place of.
+    Kept,
+    /// What was fetched, for all servers.
+    Cache,
+}
+
+/// Whether a file of this name is one the app puts there: one named by its
+/// hash, or one that is being written. Only in the cache a whole file has a
+/// name of the second sort, while it is fetched from an address.
+fn is_own_name(name: &str, at: Place) -> bool {
     let is_hash = name.len() == 128
         && name
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
     let own = name.strip_prefix("own-");
-    let own = own.map(|own| own.strip_suffix(".part").unwrap_or(own));
+    let own = own.and_then(|own| match (own.strip_suffix(".part"), at) {
+        (Some(part), _) => Some(part),
+        (None, Place::Cache) => Some(own),
+        (None, Place::Kept) => None,
+    });
     is_hash || own.is_some_and(|own| own.len() == 36 && Uuid::parse_str(own).is_ok())
 }
 
@@ -299,13 +315,16 @@ pub(super) fn publish(own: &Path, to: &Path, sha512: &Sha512) -> Result<()> {
     }
 }
 
-/// The files in a folder that the app put there, by their names. None if the
-/// folder cannot be read.
-pub(super) fn own_files(folder: &Path) -> Vec<PathBuf> {
+/// The files in a folder that the app put there, by the names it gives at
+/// such a place. None if the folder cannot be read.
+pub(super) fn own_files(folder: &Path, at: Place) -> Vec<PathBuf> {
     let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
     entries
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-        .filter(|entry| entry.file_name().to_str().is_some_and(is_own_name))
+        .filter(|entry| {
+            let name = entry.file_name();
+            name.to_str().is_some_and(|name| is_own_name(name, at))
+        })
         .map(|entry| entry.path())
         .collect()
 }
