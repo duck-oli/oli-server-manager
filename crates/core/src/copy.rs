@@ -23,6 +23,7 @@ use crate::backup::world::{
 };
 use crate::backup::{Backups, Progress as Reading};
 use crate::config::{Properties, level_name, load};
+use crate::content::copy_notes;
 use crate::cores::{CoreList, is_core};
 use crate::files::handles::stamp_of;
 use crate::http::long_path;
@@ -197,6 +198,12 @@ impl Copy<'_> {
                 // listed.
                 drop(stage);
                 self.note(&server.config.id, taken.core.as_ref());
+                // What is off went along as the files are. What is known of
+                // them, and what waits to be changed, goes by the new id.
+                if self.req.pick.content {
+                    let state = &self.tools.paths.state;
+                    copy_notes(state, &self.req.from, &server.config.id);
+                }
                 Ok(server)
             }
             Err(error) => {

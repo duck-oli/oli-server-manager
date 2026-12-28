@@ -143,6 +143,8 @@ pub struct FilesPage {
     notice: Option<(String, ToastId)>,
     /// The server that is chosen, as of the last look.
     chosen_server: Option<String>,
+    /// The number of the latest folder that was asked for from elsewhere.
+    asked_for: u64,
     _tick: Task<()>,
 }
 
@@ -187,6 +189,7 @@ impl FilesPage {
             undos: HashMap::new(),
             notice: None,
             chosen_server: None,
+            asked_for: 0,
             _tick: tick,
             model,
         };
@@ -259,7 +262,31 @@ impl FilesPage {
         if appeared || other || changed {
             self.refresh(window, cx);
         }
+        self.go_where_asked(window, cx);
         cx.notify();
+    }
+
+    /// Shows the folder another page asked for, once it is in front.
+    fn go_where_asked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.seen {
+            return;
+        }
+        let asked = self.model.read(cx).files_at();
+        let Some(at) = asked.filter(|at| at.number != self.asked_for) else {
+            return;
+        };
+        if self.server.as_deref() != Some(&at.server) {
+            return;
+        }
+        let (number, dir, choose) = (at.number, at.dir.clone(), at.choose.clone());
+        self.asked_for = number;
+        // Text that is not saved stays in front.
+        if self.open.as_ref().is_some_and(|open| !open.clean()) {
+            return;
+        }
+        self.open = None;
+        self.tell_edited(cx);
+        self.go(dir, choose, window, cx);
     }
 
     /// Everything that belongs to the folder of one server.

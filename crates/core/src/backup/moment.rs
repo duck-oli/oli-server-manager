@@ -54,6 +54,15 @@ pub enum Moment {
     /// Of one that was broken off, something that someone made or wrote since
     /// is kept beside, and what was there before is not back yet.
     KeptBeside,
+    /// It is written down what is to become of contents of a server, and
+    /// nothing of it is done yet.
+    ContentWaits,
+    /// The files of a change of contents are exchanged, and what is taken out
+    /// is not in the Recycle Bin yet.
+    ContentSwapped,
+    /// A change of contents is done and noted, and still written down as
+    /// waiting.
+    ContentNoted,
 }
 
 static WATCHER: OnceLock<fn(Moment)> = OnceLock::new();

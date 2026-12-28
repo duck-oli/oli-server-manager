@@ -64,6 +64,9 @@ const MARK: &str = "id";
 /// `.mcsm-restore` is made until a record says it or all of it is gone.
 /// Without it, what is found there was for a backup.
 const FOR_CORE: &str = ".core";
+/// The same for what is put together to change the contents of a server. It
+/// says nothing else, ever.
+const FOR_CONTENT: &str = ".content";
 const MAX_MARK: u64 = 64;
 const EULA_FILE: &str = "eula.txt";
 pub(crate) const PROPERTIES_FILE: &str = "server.properties";
@@ -87,6 +90,8 @@ pub(crate) enum Purpose {
     Restore,
     /// The server gets another core.
     Core,
+    /// Mods, plugins or data packs of the server are changed.
+    Content,
 }
 
 impl Purpose {
@@ -476,23 +481,45 @@ fn intend(state: &Path, id: &str, purpose: Purpose) -> Result<()> {
     let Some(file) = intent_file(state, id) else {
         return Ok(());
     };
+    let content = content_note(state, id);
+    let noted = |file: &Path| {
+        let folder = state.join(RECORDS);
+        std::fs::create_dir_all(&folder).map_err(|error| failed(&folder, error))?;
+        std::fs::write(file, b"").map_err(|error| failed(file, error))
+    };
     match purpose {
-        Purpose::Restore => remove_file(&file),
+        Purpose::Restore => {
+            content.as_deref().map_or(Ok(()), remove_file)?;
+            remove_file(&file)
+        }
         Purpose::Core => {
-            let folder = state.join(RECORDS);
-            std::fs::create_dir_all(&folder).map_err(|error| failed(&folder, error))?;
-            std::fs::write(&file, b"").map_err(|error| failed(&file, error))
+            content.as_deref().map_or(Ok(()), remove_file)?;
+            noted(&file)
+        }
+        Purpose::Content => {
+            remove_file(&file)?;
+            content.as_deref().map_or(Ok(()), noted)
         }
     }
+}
+
+/// Where it is noted that what is put together for the server `id` is to
+/// change its contents.
+fn content_note(state: &Path, id: &str) -> Option<PathBuf> {
+    is_file_name(id).then(|| state.join(RECORDS).join(format!("{id}{FOR_CONTENT}")))
 }
 
 /// What the folder that was put together in the server `id` was for, of
 /// which no record tells.
 fn intended(state: &Path, id: &str) -> Purpose {
-    let noted = intent_file(state, id).is_some_and(|file| is_there(&file).unwrap_or(false));
-    match noted {
-        true => Purpose::Core,
-        false => Purpose::Restore,
+    let noted = |file: Option<PathBuf>| file.is_some_and(|file| is_there(&file).unwrap_or(false));
+    match (
+        noted(intent_file(state, id)),
+        noted(content_note(state, id)),
+    ) {
+        (true, _) => Purpose::Core,
+        (false, true) => Purpose::Content,
+        (false, false) => Purpose::Restore,
     }
 }
 
@@ -513,6 +540,9 @@ fn forget_intent(state: &Path, id: &str) {
     if let Some(file) = intent_file(state, id)
         && std::fs::metadata(&file).is_ok_and(|note| note.len() == 0)
     {
+        let _ = std::fs::remove_file(file);
+    }
+    if let Some(file) = content_note(state, id) {
         let _ = std::fs::remove_file(file);
     }
 }

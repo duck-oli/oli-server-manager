@@ -236,7 +236,9 @@ pub(super) fn recover(this: &Backups) -> Vec<(String, TakenBack, Result<Vec<Stri
         }
         // Asked first: what tells it may be gone once it is taken back.
         let what = match purpose_of(&this.ctx.paths.state, &id) {
-            Purpose::Restore => TakenBack::Restore,
+            // A change of contents that cannot be taken back is told as a
+            // backup is: the folder is between two states in the same way.
+            Purpose::Restore | Purpose::Content => TakenBack::Restore,
             Purpose::Core => TakenBack::CoreChange,
         };
         match recover_one(this, &id) {
@@ -258,6 +260,14 @@ pub(super) fn recover(this: &Backups) -> Vec<(String, TakenBack, Result<Vec<Stri
             // told then that it failed, if the app lived to tell.
             Ok((Recovered::Tidied(Purpose::Core), _)) => {
                 tracing::info!(server = %id, "removed what was put together for another core");
+            }
+            // What was to change waits as it did, and is changed before the
+            // next start of the server: nobody need be told.
+            Ok((
+                Recovered::Tidied(Purpose::Content) | Recovered::TakenBack(Purpose::Content),
+                _,
+            )) => {
+                tracing::info!(server = %id, "took back a change of contents that was not finished");
             }
             Ok((Recovered::Nothing, _)) => {}
             Err(error) => {

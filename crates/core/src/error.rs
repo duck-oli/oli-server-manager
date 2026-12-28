@@ -171,6 +171,11 @@ pub enum Error {
     /// The Recycle Bin cannot take it, and nothing is deleted for good.
     #[error("the Recycle Bin cannot take {name}")]
     NoRecycleBin { name: String },
+
+    /// A change of contents that is not the last one of its server any more,
+    /// or of which what went is not kept any more.
+    #[error("that change cannot be taken back any more")]
+    NoSuchChange,
     /// The server folder is no longer the one that was opened.
     #[error("{0} is not the folder that was opened")]
     RootChanged(PathBuf),
@@ -424,6 +429,7 @@ impl Error {
             Error::Locked { .. } => "locked",
             Error::Unconfirmed { .. } => "unconfirmed",
             Error::NoRecycleBin { .. } => "no recycle bin",
+            Error::NoSuchChange => "no such change",
             Error::RootChanged(_) => "root changed",
             Error::Changed { .. } => "changed",
             Error::OtherFolder => "other folder",

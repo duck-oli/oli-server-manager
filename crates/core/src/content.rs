@@ -1,5 +1,6 @@
 //! What is put into a server from outside: mods, plugins, data packs and worlds.
 
+mod change;
 pub mod choose;
 pub mod facts;
 mod list;
@@ -26,6 +27,10 @@ use crate::model::{ArclightLoader, ServerKind};
 use crate::paths::{Paths, is_file_name};
 use crate::store::{Store, read_json, write_json};
 
+pub(crate) use change::copy_notes;
+pub use change::{Applied, Bin, ChangeId, Done, Edit, Left, Told, Why};
+
+use change::{Before, Next};
 pub use own::{Looked, Own};
 
 use facts::Facts;
@@ -184,6 +189,12 @@ impl ItemId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// For a backend that only shows what the app looks like.
+    #[doc(hidden)]
+    pub fn stand_in(path: &str) -> ItemId {
+        ItemId(path.to_string())
+    }
 }
 
 /// A mod, plugin or data pack that is in a server's folder.
@@ -209,6 +220,11 @@ pub struct Item {
     pub makes_terrain: bool,
     /// The address of its image.
     pub icon: Option<String>,
+    /// The version that is there is no release.
+    pub beta: bool,
+    /// The game version it is made for, if that is told and the server's is
+    /// not among it.
+    pub made_for: Option<String>,
 }
 
 /// Where a file is from, as far as it is known.
@@ -251,6 +267,8 @@ pub(crate) struct Record {
     pub(crate) files: BTreeMap<String, Known>,
     /// The user was told once that a file of their own is a program.
     pub(crate) warned_of_own: bool,
+    /// What was changed last, for taking it back: a `LastChange`, as this
+    /// version of the app writes it. What a later one wrote stays as it is.
     pub(crate) last_change: Option<Value>,
     pub(crate) pack: Option<Value>,
     #[serde(flatten)]
@@ -301,6 +319,9 @@ pub(crate) struct Known {
     /// Modrinth says that its project makes terrain.
     #[serde(default)]
     pub(crate) terrain: bool,
+    /// The file that was in its place before, which is kept for a while.
+    #[serde(default, deserialize_with = "if_understood")]
+    pub(crate) before: Option<Before>,
     #[serde(flatten)]
     pub(crate) later: Map<String, Value>,
 }
@@ -323,10 +344,12 @@ pub struct Contents {
     me: Weak<Contents>,
     /// Where the records of the app are.
     state: PathBuf,
+    /// For where the cache is, which the user can move.
+    paths: Paths,
     store: Arc<Store>,
     http: Arc<Http>,
-    /// Where downloads are kept until they are put in.
-    cache: PathBuf,
+    /// In place of the Recycle Bin, for tests.
+    bin: Mutex<Option<Bin>>,
     modrinth: Modrinth,
     servers: Mutex<HashMap<String, Arc<Held>>>,
     /// Held while a record is written or removed, so that a late write does not
@@ -340,6 +363,11 @@ pub struct Contents {
 struct Held {
     /// Held by whoever asks Modrinth about it, so that nothing is asked twice.
     asking: tokio::sync::Mutex<()>,
+    /// Held by whoever writes down what waits, or does it.
+    changing: tokio::sync::Mutex<()>,
+    /// What waits for the next start, once it was read: `Some(None)` is
+    /// nothing.
+    next: Mutex<Option<Option<Next>>>,
     memory: Mutex<Memory>,
     /// How many updates the last look found, apart so that it is told at once.
     updates: Mutex<HashMap<Kind, usize>>,
@@ -400,9 +428,10 @@ impl Contents {
         Arc::new_cyclic(|me| Contents {
             me: me.clone(),
             state: paths.state.clone(),
+            paths: paths.clone(),
             store,
             http,
-            cache: paths.cache.clone(),
+            bin: Mutex::default(),
             modrinth,
             servers: Mutex::default(),
             writing: Mutex::default(),
@@ -436,6 +465,7 @@ impl Contents {
                 error.kind()
             );
         }
+        self.forget_changes(id);
         self.tell();
     }
 
@@ -476,17 +506,17 @@ impl Contents {
         })
     }
 
-    /// Writes the record as it is in memory now. A failure is only logged: the
-    /// list goes by what is in memory.
-    fn save(&self, id: &str, held: &Held) {
+    /// Writes the record as it is in memory now, and tells whether it is
+    /// written. A failure is only logged: the list goes by what is in memory.
+    fn save(&self, id: &str, held: &Held) -> bool {
         let _writing = lock(&self.writing);
         // Not for a server that was taken off the list meanwhile.
         if !self.store.ids().iter().any(|listed| listed == id) {
-            return;
+            return false;
         }
         let record = lock(&held.memory).record.clone();
         let (Some(record), Some(file)) = (record, self.record_file(id)) else {
-            return;
+            return false;
         };
         let made = file.parent().map_or(Ok(()), std::fs::create_dir_all);
         let written = made
@@ -495,10 +525,11 @@ impl Contents {
                 source,
             })
             .and_then(|()| write_json(&file, &record));
-        if let Err(error) = written {
-            let why = kind_of(&error);
+        if let Err(error) = &written {
+            let why = kind_of(error);
             tracing::warn!(server = id, "the record of content was not written: {why}");
         }
+        written.is_ok()
     }
 }
 

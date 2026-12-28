@@ -1403,3 +1403,45 @@ async fn the_updates_of_a_kind_the_server_has_no_more_are_gone() {
         assert_eq!(world.contents.updates(ID), 0, "after {look}");
     }
 }
+
+#[tokio::test]
+async fn the_settings_of_a_plugin_and_of_a_mod_are_found() {
+    let world = World::new(ServerKind::Arclight, NOWHERE);
+    world.put("plugins/essentials-2.jar", &plugin("Essentials", "2.21.0"));
+    world.put("plugins/Essentials/config.yml", b"a: 1");
+    world.put("plugins/vault.jar", &plugin("Vault", "1.7"));
+    world.put("plugins/sly.jar", &plugin("..", "1"));
+    world.put("mods/lithium.jar", &fabric_mod("Lithium", "1"));
+    world.put("config/lithium.properties", b"a=1");
+    world.put("mods/create.jar", &fabric_mod("Create", "1"));
+    world.put("config/create-client.toml", b"a=1");
+    world.put("config/create/common.toml", b"a=1");
+    world.put("mods/iris.jar", &fabric_mod("Iris", "1"));
+    world.put("config/iris-excluded.json", b"{}");
+    world.put("mods/bare.jar", &fabric_mod("Bare", "1"));
+    world.put("config/barely.toml", b"a=1");
+    world.put("world/datapacks/a.zip", &data_pack("x"));
+
+    let mut found = HashMap::new();
+    for kind in [Kind::Plugin, Kind::Mod, Kind::DataPack] {
+        for item in world.list(kind).await {
+            let settings = world.contents.settings_of(ID, &item.at).await.unwrap();
+            let shown = settings.map(|(dir, name)| (dir.as_str().to_string(), name));
+            found.insert(item.file, shown);
+        }
+    }
+    let at = |dir: &str, name: Option<&str>| Some((dir.to_string(), name.map(str::to_string)));
+    assert_eq!(found["essentials-2.jar"], at("plugins/Essentials", None));
+    assert_eq!(found["vault.jar"], None);
+    // A name a file gives itself leads nowhere else.
+    assert_eq!(found["sly.jar"], None);
+    assert_eq!(
+        found["lithium.jar"],
+        at("config", Some("lithium.properties"))
+    );
+    // The folder of its name before a file that only begins with it.
+    assert_eq!(found["create.jar"], at("config/create", None));
+    assert_eq!(found["iris.jar"], at("config", Some("iris-excluded.json")));
+    assert_eq!(found["bare.jar"], None);
+    assert_eq!(found["a.zip"], None);
+}

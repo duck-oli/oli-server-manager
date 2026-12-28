@@ -21,6 +21,7 @@ use super::{
     lock, tab, tabs,
 };
 use crate::config::world;
+use crate::files::RelPath;
 use crate::files::handles::{is_link, open_plain};
 use crate::model::{Server, ServerKind};
 use crate::{Error, Result, exchange, files};
@@ -37,7 +38,7 @@ const UNUSABLE_FOR: Duration = Duration::from_secs(5 * 60);
 /// How long an answer about the newest version of a file is taken as it is.
 pub(super) const NEWEST_FOR: Duration = Duration::from_secs(5 * 60);
 /// The end of the name of a file that is off.
-const OFF: &str = ".disabled";
+pub(super) const OFF: &str = ".disabled";
 
 /// A file or folder of a server that is content.
 #[derive(Clone)]
@@ -57,7 +58,7 @@ pub(crate) struct Entry {
 
 impl Entry {
     /// What it is called while it is on.
-    fn name_on(&self) -> &str {
+    pub(super) fn name_on(&self) -> &str {
         match self.folder {
             true => &self.file,
             false => without_off(&self.file).unwrap_or(&self.file),
@@ -98,6 +99,36 @@ impl Contents {
         .await
     }
 
+    /// Where the settings of the plugin or mod at `at` are, if it has made any:
+    /// the folder, and the file in it where they are a single one.
+    pub async fn settings_of(
+        &self,
+        id: &str,
+        at: &ItemId,
+    ) -> Result<Option<(RelPath, Option<String>)>> {
+        let (id, at) = (id.to_string(), at.clone());
+        self.blocking(move |contents| {
+            let held = contents.held(&id);
+            contents.store.with_server(&id, |server| {
+                for kind in [Kind::Mod, Kind::Plugin] {
+                    if !tabs(server.config.kind).contains(&tab(kind)) {
+                        continue;
+                    }
+                    // What a link leads to is left alone.
+                    let Ok(entries) = scan(&server.dir, kind) else {
+                        continue;
+                    };
+                    if let Some(entry) = entries.iter().find(|entry| entry.at == at.0) {
+                        let facts = facts_for(&held, &server.dir, entry);
+                        return Ok(settings_at(&server.dir, kind, &facts));
+                    }
+                }
+                Ok(None)
+            })
+        })
+        .await
+    }
+
     /// Hashes the files that are new or changed, asks Modrinth what they are and
     /// notes it.
     pub async fn recognise(&self, id: &str) -> Result<()> {
@@ -131,7 +162,9 @@ impl Contents {
     }
 
     /// Counts the updates there are, from what was found and what was answered.
+    /// What waits for the next start is chosen already, and not counted.
     fn count(&self, id: &str, held: &Held, look: &Look) {
+        let waiting = self.waiting_at(id);
         let mut memory = lock(&held.memory);
         let record = self.record(id, &mut memory).clone();
         let counts: HashMap<Kind, usize> = look
@@ -139,7 +172,10 @@ impl Contents {
             .iter()
             .filter_map(|(kind, entries)| {
                 let fit = fit_of(&look.server, *kind)?;
-                let offered = entries.iter().filter(|entry| {
+                let left = entries
+                    .iter()
+                    .filter(|entry| !waiting.contains_key(&super::change::key(&entry.path)));
+                let offered = left.filter(|entry| {
                     let known = known(&record, entry);
                     known.is_some_and(|known| {
                         let offer = memory.newer.get(&(*kind, known.sha512));
@@ -214,11 +250,16 @@ impl Contents {
             })
             .collect();
         drop(memory);
+        let waiting = self.waiting_at(id);
+        for (item, entry) in items.iter_mut().zip(entries) {
+            item.waiting = waiting.get(&super::change::key(&entry.path)).cloned();
+        }
         name_needs(&mut items, entries, &record);
         items.sort_by_cached_key(|item| (item.name.to_lowercase(), item.at.clone()));
 
         self.keep_counts(held, server.config.kind);
-        let offered = items.iter().filter(|item| item.newer.is_some()).count();
+        let left = items.iter().filter(|item| item.waiting.is_none());
+        let offered = left.filter(|item| item.newer.is_some()).count();
         let before = lock(&held.updates).insert(kind, offered);
         if before.unwrap_or(0) != offered {
             self.tell();
@@ -244,7 +285,7 @@ impl Contents {
                 let file = dir.join(&entry.path);
                 tokio::task::spawn_blocking(move || {
                     // One that cannot be read now is tried again at the next look.
-                    let sha512 = sha512_of(&file, entry.size, entry.modified).ok()?;
+                    let sha512 = sha512_if(&file, entry.size, entry.modified).ok()?;
                     Some((entry.at, Known::new(entry.size, entry.modified, sha512)))
                 })
             })
@@ -546,7 +587,7 @@ impl Contents {
 }
 
 impl Known {
-    fn new(size: u64, modified: i64, sha512: Sha512) -> Known {
+    pub(super) fn new(size: u64, modified: i64, sha512: Sha512) -> Known {
         Known {
             size,
             modified,
@@ -566,12 +607,13 @@ impl Known {
             loaders: Vec::new(),
             published: None,
             terrain: false,
+            before: None,
             later: serde_json::Map::new(),
         }
     }
 
     /// Notes which version of Modrinth's the file is.
-    fn take(&mut self, version: &Version) {
+    pub(super) fn take(&mut self, version: &Version) {
         self.project = Some(version.project.clone());
         self.version = Some(version.id.clone());
         self.number = Some(version.number.clone());
@@ -715,14 +757,25 @@ fn item(
         newer: offered.filter(|_| !in_pack),
         fits,
         needed_by: Vec::new(),
+        // Filled in by whoever knows what waits.
         waiting: None,
-        before: None,
+        before: known
+            .and_then(|known| known.before.as_ref())
+            .map(|before| before.number.clone().unwrap_or_else(|| before.file.clone())),
         in_pack,
         makes_terrain: match kind {
             Kind::DataPack => facts.makes_terrain,
             Kind::Mod | Kind::Plugin => known.is_some_and(|known| known.terrain),
         },
         icon: known.and_then(|known| known.icon.clone()),
+        beta: of_modrinth
+            .and_then(|known| known.channel)
+            .is_some_and(|channel| channel != Channel::Release),
+        // Modrinth names them from the oldest to the newest.
+        made_for: of_modrinth
+            .zip(fit)
+            .filter(|(known, fit)| !known.games.contains(&fit.game))
+            .and_then(|(known, _)| known.games.last().cloned()),
     }
 }
 
@@ -779,6 +832,51 @@ pub(super) fn facts_for(held: &Held, server_dir: &Path, entry: &Entry) -> Facts 
     let read = (entry.size, entry.modified, facts.clone());
     lock(&held.memory).facts.insert(entry.at.clone(), read);
     facts
+}
+
+/// What a plugin or mod with these facts has made for its settings. A file names
+/// itself, so only a name that stays in its folder is looked for.
+fn settings_at(server_dir: &Path, kind: Kind, facts: &Facts) -> Option<(RelPath, Option<String>)> {
+    let (top, own) = match kind {
+        Kind::Plugin => ("plugins", facts.name.as_deref()?),
+        Kind::Mod => ("config", facts.id.as_deref()?),
+        Kind::DataPack => return None,
+    };
+    let top = RelPath::parse(top).ok()?;
+    let folder = top.join(own).ok()?;
+    let there = |at: &RelPath| folder_at(server_dir, at.as_str()).ok().flatten();
+    if there(&folder).is_some() {
+        return Some((folder, None));
+    }
+    if kind == Kind::Plugin {
+        return None;
+    }
+    // A mod calls a single file after itself, or several things that begin so.
+    let found = std::fs::read_dir(there(&top)?).ok()?.flatten();
+    let mut found: Vec<(String, bool)> = found
+        .filter_map(|found| {
+            let meta = std::fs::symlink_metadata(found.path()).ok()?;
+            let name = found.file_name().into_string().ok()?;
+            (!is_link(&meta)).then(|| (name, meta.is_dir()))
+        })
+        .collect();
+    found.sort();
+    let begins = |name: &str, after: char| {
+        let start = format!("{own}{after}").to_lowercase();
+        name.to_lowercase().starts_with(&start)
+    };
+    let (name, is_dir) = found
+        .iter()
+        .find(|(name, is_dir)| !is_dir && begins(name, '.'))
+        .or_else(|| {
+            found
+                .iter()
+                .find(|(name, _)| begins(name, '-') || begins(name, '_'))
+        })?;
+    match is_dir {
+        true => Some((top.join(name).ok()?, None)),
+        false => Some((top, Some(name.clone()))),
+    }
 }
 
 /// The content of this kind that is in the server folder now. [`Error::Link`] if
@@ -891,14 +989,14 @@ fn holds_pack(dir: &Path) -> bool {
     meta.is_ok_and(|meta| meta.is_file() && !is_link(&meta))
 }
 
-fn ends_in(name: &str, ending: &str) -> bool {
+pub(super) fn ends_in(name: &str, ending: &str) -> bool {
     let end = name.len().checked_sub(ending.len());
     let end = end.and_then(|at| name.get(at..));
     end.is_some_and(|end| end.eq_ignore_ascii_case(ending))
 }
 
 /// The name without the ending of a file that is off, if it has it.
-fn without_off(name: &str) -> Option<&str> {
+pub(super) fn without_off(name: &str) -> Option<&str> {
     ends_in(name, OFF).then(|| &name[..name.len() - OFF.len()])
 }
 
@@ -908,13 +1006,20 @@ pub(super) fn written(meta: &std::fs::Metadata) -> i64 {
     meta.last_write_time().try_into().unwrap_or(i64::MAX)
 }
 
-fn seconds(time: SystemTime) -> i64 {
+pub(super) fn seconds(time: SystemTime) -> i64 {
     let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
     since.as_secs().try_into().unwrap_or(i64::MAX)
 }
 
-/// The SHA-512 of a file that is no link.
-fn sha512_of(file: &Path, size: u64, modified: i64) -> io::Result<Sha512> {
+/// The SHA-512 of a file that is no link, as long as nobody writes to it.
+pub(super) fn sha512_of(file: &Path) -> io::Result<Sha512> {
+    let opened = open_plain(file)?;
+    let meta = opened.metadata()?;
+    sha512_as(&opened, &opened, meta.len(), written(&meta))
+}
+
+/// The SHA-512 of a file that is no link, if it is of this size and time.
+fn sha512_if(file: &Path, size: u64, modified: i64) -> io::Result<Sha512> {
     let opened = open_plain(file)?;
     sha512_as(&opened, &opened, size, modified)
 }
@@ -1008,10 +1113,10 @@ mod tests {
         fs::write(&file, b"twelve bytes").unwrap();
         let meta = fs::metadata(&file).unwrap();
         let (size, modified) = (meta.len(), written(&meta));
-        assert!(sha512_of(&file, size, modified).is_ok());
+        assert!(sha512_if(&file, size, modified).is_ok());
 
-        assert!(sha512_of(&file, size + 1, modified).is_err());
-        assert!(sha512_of(&file, size, modified - 1).is_err());
+        assert!(sha512_if(&file, size + 1, modified).is_err());
+        assert!(sha512_if(&file, size, modified - 1).is_err());
         let opened = open_plain(&file).unwrap();
         let short = (&opened).take(size - 1);
         assert!(sha512_as(&opened, short, size, modified).is_err());

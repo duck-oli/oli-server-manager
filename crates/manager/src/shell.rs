@@ -25,7 +25,7 @@ use mcsm_ui::{
 
 use crate::{
     address::CopyAddress,
-    app::{AppModel, Content, Page, Question, ServerItem},
+    app::{AppModel, Content, Instead, Page, Question, ServerItem},
     downloads,
     eula::{self, eula_dialog},
     pages::{Pages, settings, subject},
@@ -34,10 +34,11 @@ use crate::{
 };
 
 /// The pages of the menu, in order.
-const MENU: [(Page, IconName); 4] = [
+const MENU: [(Page, IconName); 5] = [
     (Page::Overview, IconName::LayoutDashboard),
     (Page::Performance, IconName::Activity),
     (Page::Files, IconName::Folder),
+    (Page::Content, IconName::Package),
     (Page::Settings, IconName::SlidersHorizontal),
 ];
 
@@ -357,6 +358,26 @@ impl Shell {
                 "닫기",
                 None,
             ),
+            Question::NotStarted {
+                title,
+                notices,
+                way,
+                ..
+            } => (
+                title.clone(),
+                notices
+                    .iter()
+                    .flat_map(|n| [n.what.clone(), n.fix.clone()])
+                    .collect(),
+                "닫기",
+                Some((
+                    match way {
+                        Instead::WithoutChanges => "바꾸지 않고 켜기",
+                        Instead::TakeBack(_) => "바꾼 것 되돌리기",
+                    },
+                    BtnStyle::Primary,
+                )),
+            ),
             // With the dialog of its own, whose yes only a press gives.
             Question::Eula { id, .. } => {
                 let refused = answer.clone();
@@ -470,13 +491,19 @@ impl Shell {
             );
 
         let items = MENU.into_iter().enumerate().map(|(ix, (to, icon))| {
+            // What of the server's mods and plugins has something newer.
+            let updates = match to {
+                Page::Content => model.backend().content_updates(&item.id),
+                _ => 0,
+            };
+            let badge = (updates > 0).then_some(Badge::New(updates as u32));
             let model = self.model.clone();
             nav_item(
                 ("nav", ix),
                 icon,
                 Pages::title(to),
                 page == to,
-                None,
+                badge,
                 folded,
             )
             .on_click(move |_, _, cx| {

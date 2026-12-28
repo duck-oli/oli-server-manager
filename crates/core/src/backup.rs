@@ -43,6 +43,9 @@ pub enum Cause {
     BeforeRestore,
     /// Before the server got another core, of all of it.
     BeforeCoreChange,
+    /// Before mods, plugins or data packs of the server were changed, of its
+    /// worlds.
+    BeforeContent,
     /// Before the server was given another world to open.
     BeforeWorld,
     /// Asked for by the user.

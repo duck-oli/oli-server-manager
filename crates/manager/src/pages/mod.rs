@@ -13,6 +13,7 @@ pub type Left = Box<dyn FnOnce(bool, &mut Window, &mut App)>;
 pub mod add_server;
 pub mod app_settings;
 pub mod backup;
+pub mod content;
 pub mod files;
 pub mod home;
 pub mod memory;
@@ -52,6 +53,16 @@ pub(crate) fn object(word: impl ToString) -> &'static str {
     particle(&word.to_string(), ["을", "를", "을(를)"])
 }
 
+/// What stands between two that are named together: "마을과", "서버와".
+pub(crate) fn with(word: impl ToString) -> &'static str {
+    particle(&word.to_string(), ["과", "와", "과(와)"])
+}
+
+/// What something that is spoken of has after it: "마을은", "서버는".
+pub(crate) fn topic(word: impl ToString) -> &'static str {
+    particle(&word.to_string(), ["은", "는", "은(는)"])
+}
+
 /// The first of `forms` after a consonant, the second after a vowel, and the last
 /// if it cannot be told. Quotes and other signs at the end are not read.
 fn particle(word: &str, forms: [&'static str; 3]) -> &'static str {
@@ -75,6 +86,7 @@ pub struct Pages {
     overview: Entity<overview::OverviewPage>,
     performance: Entity<performance::PerformancePage>,
     files: Entity<files::FilesPage>,
+    content: Entity<content::ContentPage>,
     settings: Entity<settings::SettingsPage>,
     backup: Entity<backup::BackupPage>,
     schedule: Entity<schedule::SchedulePage>,
@@ -89,6 +101,7 @@ impl Pages {
             overview: cx.new(|cx| overview::OverviewPage::new(model.clone(), window, cx)),
             performance: cx.new(|cx| performance::PerformancePage::new(model.clone(), window, cx)),
             files: cx.new(|cx| files::FilesPage::new(model.clone(), window, cx)),
+            content: cx.new(|cx| content::ContentPage::new(model.clone(), window, cx)),
             settings: cx.new(|cx| settings::SettingsPage::new(model.clone(), window, cx)),
             backup: cx.new(|cx| backup::BackupPage::new(model.clone(), window, cx)),
             schedule: cx.new(|cx| schedule::SchedulePage::new(model.clone(), window, cx)),
@@ -104,6 +117,7 @@ impl Pages {
             Page::Overview => overview::TITLE,
             Page::Performance => performance::TITLE,
             Page::Files => files::TITLE,
+            Page::Content => content::TITLE,
             Page::Settings => settings::TITLE,
             Page::Backup => backup::TITLE,
             Page::Schedule => schedule::TITLE,
@@ -132,6 +146,7 @@ impl Pages {
             Page::Overview => self.overview.clone().into_any_element(),
             Page::Performance => self.performance.clone().into_any_element(),
             Page::Files => self.files.clone().into_any_element(),
+            Page::Content => self.content.clone().into_any_element(),
             Page::Settings => self.settings.clone().into_any_element(),
             Page::Backup => self.backup.clone().into_any_element(),
             Page::Schedule => self.schedule.clone().into_any_element(),

@@ -11,7 +11,7 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, Modifiers, MouseButton, MouseDownEvent,
     MouseUpEvent, Pixels, PlatformInput, Point, TestAppContext, VisualTestContext, Window, px,
     size,
-    test::{TestQueryExt as _, TestWindowExt as _},
+    test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
     Error,
@@ -69,6 +69,22 @@ impl Desktop for FakeDesktop {
     }
 
     fn minimize(&self, _: &mut Window) {}
+}
+
+/// What is called `name`, in the window that asks if it has one: the menu
+/// behind it can call something the same.
+fn named(window: &Window, name: &str) -> Option<ElementSnapshot> {
+    let mut found = window.find_all_by_label(name);
+    let asked = found
+        .iter()
+        .position(|found| format!("{:?}", found.path()).contains("dialog-"));
+    match asked {
+        Some(at) => Some(found.swap_remove(at)),
+        None => {
+            assert!(found.len() <= 1, "more than one is called {name}");
+            found.pop()
+        }
+    }
 }
 
 struct Run {
@@ -139,9 +155,7 @@ impl Run {
 
     fn click(&self, cx: &mut TestAppContext, name: &str) {
         self.step(cx, |window, cx| {
-            let found = window
-                .try_find_by_label(name)
-                .unwrap_or_else(|| panic!("nothing is called {name}"));
+            let found = named(window, name).unwrap_or_else(|| panic!("nothing is called {name}"));
             let bounds = found.bounds();
             click_at(window, bounds.center(), cx);
         });
@@ -230,13 +244,13 @@ impl Run {
 
     fn checked(&self, cx: &mut TestAppContext, name: &str) -> bool {
         self.step(cx, |window, _| {
-            window.find_by_label(name).checked() == Some(true)
+            named(window, name).and_then(|found| found.checked()) == Some(true)
         })
     }
 
     fn description(&self, cx: &mut TestAppContext, name: &str) -> String {
         self.step(cx, |window, _| {
-            let found = window.find_by_label(name);
+            let found = named(window, name).unwrap_or_else(|| panic!("nothing is called {name}"));
             found.description().unwrap_or_default().to_string()
         })
     }
