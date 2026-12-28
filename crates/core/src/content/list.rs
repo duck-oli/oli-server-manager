@@ -24,6 +24,7 @@ use crate::config::world;
 use crate::files::RelPath;
 use crate::files::handles::{is_link, open_plain};
 use crate::model::{Server, ServerKind};
+use crate::packs::PackNote;
 use crate::{Error, Result, exchange, files};
 
 /// How long a question to Modrinth may take as a whole: nothing else limits it.
@@ -167,6 +168,7 @@ impl Contents {
         let waiting = self.waiting_at(id);
         let mut memory = lock(&held.memory);
         let record = self.record(id, &mut memory).clone();
+        let of_pack = of_pack(&record);
         let counts: HashMap<Kind, usize> = look
             .found
             .iter()
@@ -177,7 +179,9 @@ impl Contents {
                     .filter(|entry| !waiting.contains_key(&super::change::key(&entry.path)));
                 let offered = left.filter(|entry| {
                     let known = known(&record, entry);
-                    known.is_some_and(|known| {
+                    // What is of a pack is not updated on its own.
+                    let own = !is_of_pack(&of_pack, entry, known);
+                    known.filter(|_| own).is_some_and(|known| {
                         let offer = memory.newer.get(&(*kind, known.sha512));
                         newer(known, &fit, offer).is_some()
                     })
@@ -237,6 +241,7 @@ impl Contents {
             })
             .collect();
         let fit = fit_of(server, kind);
+        let of_pack = of_pack(&record);
         let memory = lock(&held.memory);
         let mut items: Vec<Item> = entries
             .iter()
@@ -246,7 +251,8 @@ impl Contents {
                 let offered = known.zip(fit.as_ref()).and_then(|(known, fit)| {
                     newer(known, fit, memory.newer.get(&(kind, known.sha512)))
                 });
-                item(entry, kind, facts, known, fit.as_ref(), offered)
+                let in_pack = is_of_pack(&of_pack, entry, known);
+                item(entry, kind, facts, known, fit.as_ref(), offered, in_pack)
             })
             .collect();
         drop(memory);
@@ -633,6 +639,39 @@ impl Known {
     }
 }
 
+/// What is noted of the file at `file` that has this hash, as it is on the disk
+/// now. `None` unless it is a file and no link.
+pub(super) fn known_as(file: &Path, sha512: Sha512) -> Option<Known> {
+    let meta = std::fs::symlink_metadata(file).ok()?;
+    (meta.is_file() && !is_link(&meta)).then(|| Known::new(meta.len(), written(&meta), sha512))
+}
+
+/// The id of the mod or plugin whose file is at `at` below the server folder,
+/// if a file there is one that is on.
+pub(super) fn id_of_jar(at: &str) -> Option<String> {
+    let (folder, name) = at.split_once('/')?;
+    let folder = ["mods", "plugins"]
+        .into_iter()
+        .find(|known| folder.eq_ignore_ascii_case(known))?;
+    (!name.contains('/') && ends_in(name, ".jar")).then(|| format!("{folder}/{name}"))
+}
+
+/// The files of the modpack the server was made of, by their places in lower
+/// case, as far as the record tells.
+fn of_pack(record: &Record) -> HashMap<String, Sha512> {
+    let pack = record.pack.clone();
+    let pack: Option<PackNote> = pack.and_then(|pack| serde_json::from_value(pack).ok());
+    let files = pack.into_iter().flat_map(|pack| pack.files);
+    files
+        .map(|(at, sha512)| (at.to_lowercase(), sha512))
+        .collect()
+}
+
+/// Whether the file is still the one that came with the modpack.
+fn is_of_pack(of_pack: &HashMap<String, Sha512>, entry: &Entry, known: Option<&Known>) -> bool {
+    known.is_some_and(|known| of_pack.get(&entry.at.to_lowercase()) == Some(&known.sha512))
+}
+
 /// What is noted of the file as it is now.
 pub(super) fn known<'a>(record: &'a Record, entry: &Entry) -> Option<&'a Known> {
     let known = record.files.get(&entry.at)?;
@@ -722,6 +761,7 @@ fn item(
     known: Option<&Known>,
     fit: Option<&Fit>,
     offered: Option<Newer>,
+    in_pack: bool,
 ) -> Item {
     let of_modrinth = known.filter(|known| known.version.is_some());
     let from = of_modrinth
@@ -743,8 +783,6 @@ fn item(
         .map(str::to_string)
         .or_else(|| facts.name.clone())
         .unwrap_or_else(|| entry.name_on().to_string());
-    // A pack keeps its versions together, so none of it is updated on its own.
-    let in_pack = false;
     Item {
         at: ItemId(entry.at.clone()),
         file: entry.file.clone(),
@@ -755,6 +793,7 @@ fn item(
         on: entry.on,
         folder: entry.folder,
         from,
+        // A pack keeps its versions together, so none of it is updated on its own.
         newer: offered.filter(|_| !in_pack),
         fits,
         needed_by: Vec::new(),

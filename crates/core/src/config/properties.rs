@@ -134,6 +134,14 @@ impl Properties {
         }
     }
 
+    /// Takes out every entry that `keep` says no to, however it is written.
+    pub(crate) fn retain(&mut self, keep: impl Fn(&str, &str) -> bool) {
+        self.lines.retain(|line| {
+            let entry = line.entry.as_ref();
+            entry.is_none_or(|entry| keep(&entry.key, &entry.value))
+        });
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let bytes: Vec<u8> = self
             .lines

@@ -15,6 +15,7 @@
 
 mod apply;
 mod keep;
+mod note;
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -36,13 +37,13 @@ use crate::backup::Backups;
 use crate::backup::moment::{Moment, reached};
 use crate::backup::world::{path_of, resolved};
 use crate::exchange::{last, spot};
-use crate::files::handles::{failed, is_link};
+use crate::files::handles::{Identity, failed, is_link, locate_directory};
 use crate::files::{RelPath, runs_elsewhere};
 use crate::http::{Artifact, Hash};
 use crate::java::windows_name;
 use crate::model::Server;
 use crate::paths::is_file_name;
-use crate::store::{read_up_to, write_json};
+use crate::store::{read_up_to, write_atomic, write_json};
 use crate::{Error, Result, config};
 
 const SCHEMA: u32 = 1;
@@ -123,14 +124,15 @@ pub struct Applied {
 }
 
 /// One thing that was not done, by the name the user knows it by.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Left {
     pub title: String,
     pub why: Why,
 }
 
 /// Why something was not done.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Why {
     /// The file is not as it was when this was asked for, or something is in
     /// the place it was to have.
@@ -143,12 +145,20 @@ pub enum Why {
     NoRecycleBin,
     /// It could not be taken out.
     NotTakenOut,
+    /// Its place is none of the server's any more: the server has another
+    /// world by now, or takes nothing of that kind since it got another core.
+    Elsewhere,
 }
 
 /// Sends what is at this place of a server folder to the Recycle Bin.
 pub type Bin = Arc<dyn Fn(&Server, &str) -> Result<()> + Send + Sync>;
 
-/// What waits to be done with the contents of one server.
+/// What waits to be done with the contents of one server, and how far it is.
+/// It waits; or it is begun, which is written before anything is moved, with
+/// the steps that were to do then; or it is done and still to be noted in the
+/// record. So the app knows what it did itself, and does not conclude it from
+/// what lies in the folder: only a step that was to do when it was begun, and
+/// is as it should be after a break, was done by the app.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Next {
     schema: u32,
@@ -163,8 +173,31 @@ pub(crate) struct Next {
     /// leaves. `None` if nobody knows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     earlier: Option<Earlier>,
+    /// All of it is done as far as it is, and what was done is in the steps
+    /// that say so: only the record is still to be written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    noting: Option<Noting>,
     #[serde(flatten)]
     later: Map<String, Value>,
+}
+
+/// What is known of a change that is done and not in the record yet.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Noting {
+    /// What was not done, for whoever was not told yet.
+    #[serde(default)]
+    left: Vec<Left>,
+    /// The server was on since.
+    #[serde(default)]
+    ran: bool,
+}
+
+impl Next {
+    /// Whether it is begun, or done and to be noted: nothing else is asked
+    /// of the contents before that is brought to an end.
+    fn is_underway(&self) -> bool {
+        self.noting.is_some() || self.steps.iter().any(|step| step.begun)
+    }
 }
 
 /// What waited before the last change was asked for.
@@ -186,9 +219,20 @@ pub(crate) struct Step {
     /// What was there when this was asked for.
     was: Option<Thing>,
     then: Option<Thing>,
-    /// The places of what it does not work without, of this very list.
-    #[serde(default)]
-    needs: Vec<String>,
+    /// The project that what is only turned off or on is known as. What
+    /// comes carries its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
+    /// It was to do when the change was begun.
+    #[serde(default, skip_serializing_if = "is_false")]
+    begun: bool,
+    /// The app did it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    done: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// A file or folder at a place below the server folder.
@@ -197,6 +241,10 @@ pub(crate) struct Thing {
     path: String,
     /// `None` of a folder.
     sha512: Option<Sha512>,
+    /// Which folder it is: a folder is known by itself, as a file is by its
+    /// bytes. It stays the same where the folder is moved to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<Identity>,
     /// What is noted of the file.
     #[serde(default)]
     known: Option<Box<Known>>,
@@ -263,7 +311,12 @@ enum Fetch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Standing {
     Todo,
+    /// By the app, before a break.
     Done,
+    /// It is as it should be, and the app did not do it.
+    Already,
+    /// It is not done, and nobody is told: what waits is given up.
+    GivenUp,
     Left(Why),
 }
 
@@ -398,6 +451,30 @@ impl Contents {
     ) -> Result<Told> {
         self.refuse_exchanged(backups, id).await?;
         let held = self.held(id);
+        // If it is this very change that was begun, the rest of it is not
+        // done first: what the app did of it is noted, the rest is given
+        // up, and only what was done is turned back.
+        let (of, kept, asked) = (id.to_string(), held.clone(), change.clone());
+        let begun = self.blocking(move |contents| {
+            let next = contents.read_next_anew(&of, &kept)?;
+            let next = next.filter(|next| next.change == asked);
+            Ok::<bool, Error>(next.is_some_and(|next| next.is_underway() && next.noting.is_none()))
+        });
+        if begun.await? {
+            self.apply_or_give_up(backups, id, true).await?;
+            let (of, kept, asked) = (id.to_string(), held.clone(), change.clone());
+            let done = self.blocking(move |contents| {
+                let mut memory = lock(&kept.memory);
+                last_change(contents.record(&of, &mut memory)).is_some_and(|last| last.id == asked)
+            });
+            // Nothing of it was done, so nothing is to turn back.
+            if !done.await {
+                self.tell();
+                return Ok(Told::Now);
+            }
+        } else {
+            self.settle(backups, id).await?;
+        }
         let (of, kept, asked) = (id.to_string(), held.clone(), change.clone());
         let waits = async {
             let _changing = held.changing.lock().await;
@@ -414,6 +491,7 @@ impl Contents {
                     undo: earlier.undo,
                     steps: earlier.steps,
                     earlier: None,
+                    noting: None,
                     later: next.later,
                 });
                 let before = before.filter(|before| !before.steps.is_empty());
@@ -437,37 +515,77 @@ impl Contents {
     /// How many things wait for the next start of the server.
     pub fn waiting(&self, id: &str) -> usize {
         let held = self.held(id);
-        self.read_next(id, &held).map_or(0, |next| next.steps.len())
+        let next = self.read_next(id, &held);
+        // What is done and only to be noted waits no more.
+        let next = next.filter(|next| next.noting.is_none());
+        next.map_or(0, |next| next.steps.len())
     }
 
     /// The last change of the server, if it was not on since: asked when a
     /// run of it ends without having come to be on.
     pub fn failed_after(&self, id: &str) -> Option<ChangeId> {
         let held = self.held(id);
+        // Also one that is done and could not be written into the record.
+        self.note_if_free(id, &held);
         let mut memory = lock(&held.memory);
         let last = last_change(self.record(id, &mut memory))?;
         (!last.ran).then_some(last.id)
     }
 
-    /// The server is on: its last change did not keep it from that.
-    pub fn ran(&self, id: &str) {
+    /// The server is on, in a run that began when `change` was its last
+    /// change: that one did not keep it from starting. Of another change by
+    /// now, this says nothing.
+    pub fn ran(&self, id: &str, change: &ChangeId) {
         let held = self.held(id);
+        self.note_if_free(id, &held);
         {
             let mut memory = lock(&held.memory);
             let record = self.record(id, &mut memory);
-            let Some(mut last) = last_change(record).filter(|last| !last.ran) else {
+            let last = last_change(record).filter(|last| last.id == *change && !last.ran);
+            let Some(mut last) = last else {
                 return;
             };
             last.ran = true;
             record.last_change = serde_json::to_value(last).ok();
         }
-        self.save(id, &held);
+        if self.save(id, &held) {
+            return;
+        }
+        // The record cannot be written: it is said where the change is kept
+        // until then.
+        let Ok(_changing) = held.changing.try_lock() else {
+            return;
+        };
+        let next = self.read_next_anew(id, &held).ok().flatten();
+        if let Some(mut next) = next.filter(|next| next.change == *change)
+            && let Some(noting) = &mut next.noting
+        {
+            noting.ran = true;
+            let _ = self.write_next(id, &held, Some(&next));
+        }
     }
 
-    /// Gives up what waits for the server, so that it starts as it is.
-    pub fn drop_waiting(&self, id: &str) -> Result<()> {
+    /// Gives up what waits for the server, so that it starts as it is. Of a
+    /// change that was begun, what is done of it is noted first, and only
+    /// the rest is given up: for that the server has to be off.
+    pub async fn drop_waiting(self: &Arc<Self>, backups: &Arc<Backups>, id: &str) -> Result<()> {
         let held = self.held(id);
-        self.write_next(id, &held, None)?;
+        let (of, kept) = (id.to_string(), held.clone());
+        let underway = {
+            let _changing = held.changing.lock().await;
+            self.blocking(move |contents| {
+                let next = contents.read_next_anew(&of, &kept)?;
+                let underway = next.is_some_and(|next| next.is_underway());
+                if !underway {
+                    contents.write_next(&of, &kept, None)?;
+                }
+                Ok::<bool, Error>(underway)
+            })
+            .await?
+        };
+        if underway {
+            self.apply_or_give_up(backups, id, true).await?;
+        }
         self.tell();
         Ok(())
     }
@@ -482,7 +600,11 @@ impl Contents {
     /// compares it.
     pub(super) fn waiting_at(&self, id: &str) -> HashMap<String, Waiting> {
         let held = self.held(id);
-        let steps = self.read_next(id, &held).map(|next| next.steps);
+        // A look is a time to try again to note what is done.
+        self.note_if_free(id, &held);
+        let next = self.read_next(id, &held);
+        let steps = next.filter(|next| next.noting.is_none());
+        let steps = steps.map(|next| next.steps);
         let steps = steps.iter().flatten();
         steps
             .filter_map(|step| Some((key(&step.was.as_ref()?.path), step.waiting())))
@@ -512,6 +634,30 @@ impl Contents {
         }
     }
 
+    /// Brings to an end what was begun, or is done and only to be noted,
+    /// before anything else is asked of the contents, and tells what was
+    /// left of it. What only waits is not touched. A record that cannot be
+    /// written is an error here, and so is a server that is on while a
+    /// change of it was begun.
+    async fn settle(self: &Arc<Self>, backups: &Arc<Backups>, id: &str) -> Result<Vec<Left>> {
+        let held = self.held(id);
+        let (of, kept) = (id.to_string(), held.clone());
+        let next = self.blocking(move |contents| contents.read_next_anew(&of, &kept));
+        let Some(next) = next.await?.filter(|next| next.is_underway()) else {
+            return Ok(Vec::new());
+        };
+        if next.noting.is_some() {
+            let _changing = held.changing.lock().await;
+            let (of, kept) = (id.to_string(), held.clone());
+            self.blocking(move |contents| contents.note_what_waits(&of, &kept))
+                .await?;
+            self.tell();
+            return Ok(Vec::new());
+        }
+        let applied = self.apply_what_waits(backups, id).await?;
+        Ok(applied.left)
+    }
+
     /// Writes the drafts down with what waits, and does it if the server is
     /// off.
     async fn note_and_do(
@@ -521,6 +667,8 @@ impl Contents {
         drafts: Vec<Draft>,
         undo: bool,
     ) -> Result<Done> {
+        // What was begun before is brought to an end first.
+        let mut left = self.settle(backups, id).await?;
         let held = self.held(id);
         let change = ChangeId::new();
         let noted = {
@@ -530,10 +678,13 @@ impl Contents {
                 .await?
         };
         self.tell();
-        let done = |told, left| Done {
-            change: change.clone(),
-            told,
-            left,
+        let mut done = |told, more: Vec<Left>| {
+            left.extend(more);
+            Done {
+                change: change.clone(),
+                told,
+                left: std::mem::take(&mut left),
+            }
         };
         if noted.waits == 0 {
             return Ok(done(Told::Now, Vec::new()));
@@ -560,8 +711,15 @@ impl Contents {
                 let _changing = held.changing.lock().await;
                 let (of, kept) = (id.to_string(), held.clone());
                 let before = noted.before;
-                let put_back =
-                    self.blocking(move |contents| contents.write_next(&of, &kept, before.as_ref()));
+                let put_back = self.blocking(move |contents| {
+                    // Not where something of it is done by now: that is
+                    // known by what is written down, and stays.
+                    let now = contents.read_next_anew(&of, &kept)?;
+                    if now.is_some_and(|now| now.is_underway()) {
+                        return Ok(());
+                    }
+                    contents.write_next(&of, &kept, before.as_ref())
+                });
                 if put_back.await.is_err() {
                     tracing::warn!(
                         server = id,
@@ -610,6 +768,7 @@ impl Contents {
                         let then = Thing {
                             path: format!("{folder}/{}{off}", before.file),
                             sha512: Some(before.sha512),
+                            id: None,
                             number: before.number.clone(),
                             known: before.known.clone(),
                         };
@@ -633,6 +792,7 @@ impl Contents {
                         let thing = Thing {
                             path: file.name.clone(),
                             sha512: Some(file.sha512),
+                            id: None,
                             number: Some(put.version.number.clone()),
                             known: Some(Box::new(known)),
                         };
@@ -669,6 +829,7 @@ impl Contents {
                         let thing = Thing {
                             path: name.clone(),
                             sha512: Some(sha512),
+                            id: None,
                             number: None,
                             known: Some(Box::new(known)),
                         };
@@ -764,12 +925,17 @@ impl Contents {
         undo: bool,
     ) -> Result<Noted> {
         let before = self.read_next_anew(id, held)?;
+        // Nothing is added to what is begun or done.
+        if before.as_ref().is_some_and(|before| before.is_underway()) {
+            return Err(Error::Changing(id.to_string()));
+        }
         let mut next = before.clone().unwrap_or_else(|| Next {
             schema: SCHEMA,
             change: change.clone(),
             undo,
             steps: Vec::new(),
             earlier: None,
+            noting: None,
             later: Map::new(),
         });
         // As it waited, for when this change is taken back.
@@ -782,52 +948,20 @@ impl Contents {
         });
         (next.change, next.undo) = (change, undo);
         let root = self.store.with_server(id, |server| resolved(&server.dir))?;
-        // The bytes of the file that is at a place now.
+        // The bytes of the file that is at a place now, `None` if there is
+        // none, and nothing if nobody can tell.
         let look = |at: &str| {
-            let found = spot(&root, at).ok().filter(|found| found.is_there)?;
-            sha512_of(&path_of(&root, &found.at)).ok()
+            let found = spot(&root, at).ok()?;
+            if !found.is_there {
+                return Some(None);
+            }
+            sha512_of(&path_of(&root, &found.at)).ok().map(Some)
         };
         let mut touched = Vec::new();
-        // The project of what is only turned on or off, which carries none.
-        let mut named: HashMap<usize, String> = HashMap::new();
+        // The steps that this very request makes.
+        let mut made = Vec::new();
         for draft in drafts {
-            let project = draft.project.clone();
-            let at = merge(&mut next.steps, draft, &look)?;
-            if let Some(project) = project {
-                named.insert(at, project);
-            }
-            touched.push(at);
-        }
-        // What one of them does not work without, of this change.
-        let projects: Vec<(Option<String>, String)> = touched
-            .iter()
-            .filter_map(|at| Some((at, next.steps[*at].then.as_ref()?)))
-            .map(|(at, then)| {
-                let project = then.known.as_ref().and_then(|known| known.project.clone());
-                (project.or_else(|| named.get(at).cloned()), key(&then.path))
-            })
-            .collect();
-        for at in &touched {
-            let step = &mut next.steps[*at];
-            let Some(known) = step.then.as_ref().and_then(|then| then.known.as_ref()) else {
-                continue;
-            };
-            let own = known.project.clone();
-            let needed = known
-                .needs
-                .iter()
-                .filter(|need| need.how == super::modrinth::How::Required);
-            let needs: Vec<String> = needed
-                .filter_map(|need| need.project.as_ref())
-                .filter(|project| Some(*project) != own.as_ref())
-                .flat_map(|project| {
-                    let of = projects
-                        .iter()
-                        .filter(move |(other, _)| other.as_ref() == Some(project));
-                    of.map(|(_, place)| place.clone())
-                })
-                .collect();
-            step.needs = needs;
+            touched.push(merge(&mut next.steps, draft, &look, &mut made)?);
         }
         // Nothing is written down that would not be read again: all that
         // waits would be set aside with it.
@@ -865,6 +999,15 @@ impl Contents {
         }
         next.steps.retain(|step| !step.is_nothing());
         let waits = next.steps.len();
+        // At most half of what is read again: it grows while it is done,
+        // by what was begun, what was done and what was left, and has to be
+        // written then.
+        let size = serde_json::to_vec_pretty(&next).map_or(u64::MAX, |bytes| bytes.len() as u64);
+        if waits > 0 && size > MAX_NEXT / 2 {
+            let file = self.next_file(id);
+            let file = file.ok_or_else(|| Error::BadName(id.to_string()))?;
+            return Err(failed(&file, ErrorKind::FileTooLarge.into()));
+        }
         self.write_next(id, held, (waits > 0).then_some(&next))?;
         reached(Moment::ContentWaits);
         Ok(Noted { before, waits })
@@ -928,7 +1071,16 @@ impl Contents {
             Some(next) => {
                 let folder = file.parent().unwrap_or(&file);
                 std::fs::create_dir_all(folder).map_err(|error| failed(folder, error))?;
-                write_json(&file, next)?;
+                let bytes = serde_json::to_vec_pretty(next).map_err(|source| Error::Json {
+                    path: file.clone(),
+                    source,
+                })?;
+                // Never more than is read again: all that waits would be
+                // set aside with it.
+                if bytes.len() as u64 > MAX_NEXT {
+                    return Err(failed(&file, ErrorKind::FileTooLarge.into()));
+                }
+                write_atomic(&file, &bytes)?;
             }
             None => match std::fs::remove_file(&file) {
                 Err(error) if error.kind() != ErrorKind::NotFound => {
@@ -977,25 +1129,41 @@ fn kind_at(thing: &Thing) -> Option<Kind> {
     kinds.into_iter().find(|kind| is_content(*kind, thing))
 }
 
-/// Has a step that waits go by the file as it is now: it may have been
-/// changed by hand since something was asked of it first. `look` gives the
-/// bytes of the file at a place.
-fn renew(step: &mut Step, look: &dyn Fn(&str) -> Option<Sha512>) {
+/// Has a step that waited already go by the file as it is by now: it may
+/// have been changed by hand since something was asked of it first. That is
+/// the file as the user chose it now, `chosen`, where the new choice names
+/// it. Where it names none, `look` gives the bytes of the file at a place,
+/// `None` if it is gone, and nothing if nobody can tell. A file that is gone
+/// makes `was` nothing.
+///
+/// Never for a step that was made just now: that one keeps what the user
+/// chose, whatever lies there since.
+fn renew(step: &mut Step, chosen: Option<&Thing>, look: &dyn Fn(&str) -> Option<Option<Sha512>>) {
     let Some(had) = step.was.as_ref().and_then(|was| was.sha512) else {
         return;
     };
-    let now = step.was.as_ref().and_then(|was| look(&was.path));
-    let Some(now) = now.filter(|now| *now != had) else {
-        return;
+    let now = match chosen {
+        Some(chosen) => Some(chosen.sha512),
+        None => step.was.as_ref().and_then(|was| look(&was.path)),
     };
-    // It is the file itself that waits to go to another name.
-    if step.is_renamed()
-        && let Some(then) = &mut step.then
-    {
-        then.sha512 = Some(now);
-    }
-    if let Some(was) = &mut step.was {
-        (was.sha512, was.known) = (Some(now), None);
+    let was_renamed = step.is_renamed();
+    match now {
+        Some(Some(now)) if now != had => {
+            // It is the file itself that waits to go to another name.
+            if was_renamed && let Some(then) = &mut step.then {
+                then.sha512 = Some(now);
+            }
+            if let Some(was) = &mut step.was {
+                (was.sha512, was.known) = (Some(now), None);
+            }
+        }
+        Some(None) => {
+            step.was = None;
+            if was_renamed {
+                step.then = None;
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1069,9 +1237,19 @@ impl FoundIn {
                 Some(sha512_of(&file).map_err(|error| failed(&file, error))?)
             }
         };
+        // A folder is known by which folder it is.
+        let id = match entry.folder {
+            true => {
+                let folder = path_of(&self.root, &entry.path);
+                let found = locate_directory(&folder).map_err(|error| failed(&folder, error))?;
+                Some(found.0)
+            }
+            false => None,
+        };
         Ok(Thing {
             path: entry.path.clone(),
             sha512,
+            id,
             known: None,
             number: None,
         })
@@ -1172,7 +1350,8 @@ impl FoundIn {
 fn merge(
     steps: &mut Vec<Step>,
     draft: Draft,
-    look: &dyn Fn(&str) -> Option<Sha512>,
+    look: &dyn Fn(&str) -> Option<Option<Sha512>>,
+    made: &mut Vec<usize>,
 ) -> Result<usize> {
     let place = draft.was.as_ref().map(|was| key(&was.path));
     let coming = match &draft.op {
@@ -1195,7 +1374,13 @@ fn merge(
             steps[waiting].then = None;
         } else {
             let step = &mut steps[waiting];
-            renew(step, look);
+            if !made.contains(&waiting) {
+                renew(
+                    step,
+                    draft.was.as_ref().filter(|_| own == Some(waiting)),
+                    look,
+                );
+            }
             let mut thing = thing.clone();
             // What the user puts in is off or on as the one that gives way
             // was to be.
@@ -1204,7 +1389,6 @@ fn merge(
             }
             (step.kind, step.then) = (draft.kind, Some(thing));
             step.title = draft.title;
-            step.needs.clear();
             return Ok(waiting);
         }
     }
@@ -1217,10 +1401,13 @@ fn merge(
         };
         if let Some(at) = steps.iter().position(goes) {
             let step = &mut steps[at];
-            renew(step, look);
+            // One that this request made itself keeps the file of the
+            // moment of the choice.
+            if !made.contains(&at) {
+                renew(step, None, look);
+            }
             (step.kind, step.then) = (draft.kind, Some(thing.clone()));
             step.title = draft.title;
-            step.needs.clear();
             return Ok(at);
         }
     }
@@ -1241,6 +1428,7 @@ fn merge(
             });
         }
     }
+    let waited = at.is_some();
     let at = at.unwrap_or_else(|| {
         steps.push(Step {
             kind: draft.kind,
@@ -1248,12 +1436,20 @@ fn merge(
             was: draft.was.clone(),
             // As it is.
             then: draft.was.clone(),
-            needs: Vec::new(),
+            project: None,
+            begun: false,
+            done: false,
         });
         steps.len() - 1
     });
     let step = &mut steps[at];
-    renew(step, look);
+    // One that was made just now, by this draft or an earlier one of the
+    // same request, keeps the file as the user chose it.
+    if !waited {
+        made.push(at);
+    } else if !made.contains(&at) {
+        renew(step, draft.was.as_ref(), look);
+    }
     // What it would be without this: what waits, or what is there.
     let now = step.then.clone().or_else(|| step.was.clone());
     let comes = matches!(draft.op, Op::Become(_));
@@ -1280,8 +1476,10 @@ fn merge(
     if comes {
         step.kind = draft.kind;
     }
+    if draft.project.is_some() {
+        step.project = draft.project;
+    }
     step.title = draft.title;
-    step.needs.clear();
     Ok(at)
 }
 
@@ -1309,7 +1507,11 @@ fn find(root: &Path, thing: &Thing) -> Found {
         return Found::Other;
     };
     let is_it = match thing.sha512 {
-        None => meta.is_dir() && !is_link(&meta),
+        // The very folder, and not another of its name.
+        None => thing.id.is_some_and(|id| {
+            let found = locate_directory(&path);
+            meta.is_dir() && !is_link(&meta) && found.is_ok_and(|found| found.0 == id)
+        }),
         Some(sha512) => meta.is_file() && sha512_of(&path).is_ok_and(|found| found == sha512),
     };
     match is_it {
@@ -1318,34 +1520,140 @@ fn find(root: &Path, thing: &Thing) -> Found {
     }
 }
 
-/// Takes along to the copy `to` of the server `from` what is noted of its
-/// contents and what waits for it. What was kept of files that went is not
-/// copied, so nothing of the copy goes back to one.
-pub(crate) fn copy_notes(state: &Path, from: &str, to: &str) {
+/// Takes along to the copy of a server what is noted of its contents and
+/// what waits for it, with the kept files that what waits is to bring back.
+/// Nothing else that was kept is copied, so nothing else of the copy goes
+/// back to a file of before.
+///
+/// A kept file that cannot be looked at or copied is an error, as with any
+/// other file of the server; what is to come from the cache may be missing.
+/// What waits for a folder is the copy's only as of its own folder: it is
+/// taken along if the folder of the server is still the one that was chosen,
+/// and names the folder of the copy then. A change that is begun or only to
+/// be noted is the doing of the server it was begun in, and is not taken
+/// along.
+pub(crate) fn copy_notes(state: &Path, from: &Copied, to: &Copied) -> Result<()> {
+    let content = state.join("content");
     let file = |id: &str, ending: &str| {
         let name = format!("{id}{ending}");
-        is_file_name(&name).then(|| state.join("content").join(name))
+        is_file_name(&name).then(|| content.join(name))
     };
-    let record = file(from, ".json").zip(file(to, ".json"));
-    if let Some((had, new)) = record
-        && let Ok(Some(mut record)) = crate::store::read_json::<Record>(&had)
-    {
-        record.last_change = None;
-        for known in record.files.values_mut() {
-            known.before = None;
-        }
-        if write_json(&new, &record).is_err() {
-            tracing::warn!(server = to, "cannot note the contents of a copy");
+    let record = file(from.id, ".json").zip(file(to.id, ".json"));
+    if let Some((had, new)) = record {
+        match crate::store::read_json::<Record>(&had) {
+            Ok(Some(mut record)) => {
+                record.last_change = None;
+                for known in record.files.values_mut() {
+                    known.before = None;
+                }
+                write_json(&new, &record)?;
+            }
+            Ok(None) => {}
+            // What the server itself begins anew is nothing to take along.
+            Err(Error::Json { .. }) => {}
+            Err(error) => return Err(error),
         }
     }
-    let next = file(from, ".next.json").zip(file(to, ".next.json"));
-    if let Some((had, new)) = next
-        && had.exists()
-        && std::fs::copy(&had, &new).is_err()
-    {
-        tracing::warn!(
-            server = to,
-            "cannot note what waits for the contents of a copy"
-        );
+    let files = file(from.id, ".next.json").zip(file(to.id, ".next.json"));
+    let Some((had, new)) = files else {
+        return Ok(());
+    };
+    let bytes = match read_up_to(&had, MAX_NEXT) {
+        Ok(bytes) => bytes,
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::FileTooLarge) => {
+            return Ok(());
+        }
+        Err(error) => return Err(failed(&had, error)),
+    };
+    let next: Option<Next> = serde_json::from_slice(&bytes).ok();
+    let next = next.filter(|next| next.schema == SCHEMA && !next.is_underway());
+    let Some(mut next) = next else {
+        return Ok(());
+    };
+    // A folder is known by which folder it is, and the copy has its own.
+    let own_folder = |step: &mut Step| {
+        let Some(was) = step.was.as_ref().filter(|was| was.sha512.is_none()) else {
+            return true;
+        };
+        let at = |dir: &Path| locate_directory(&path_of(dir, &was.path)).ok();
+        let (theirs, ours) = (at(from.dir), at(to.dir));
+        let (Some(chosen), Some(theirs), Some(ours)) = (was.id, theirs, ours) else {
+            return false;
+        };
+        if chosen != theirs.0 {
+            return false;
+        }
+        let things = step.was.iter_mut().chain(step.then.iter_mut());
+        for thing in things.filter(|thing| thing.sha512.is_none()) {
+            thing.id = Some(ours.0);
+        }
+        true
+    };
+    next.steps.retain_mut(own_folder);
+    if let Some(earlier) = &mut next.earlier {
+        earlier.steps.retain_mut(own_folder);
     }
+    if next.steps.is_empty() {
+        return Ok(());
+    }
+    let earlier = next.earlier.iter().flat_map(|earlier| &earlier.steps);
+    let comes = next.steps.iter().chain(earlier);
+    let comes = comes.filter_map(|step| step.then.as_ref()?.sha512);
+    let comes: std::collections::HashSet<Sha512> = comes.collect();
+    let old = |id: &str| is_file_name(id).then(|| content.join(id).join("old"));
+    if let Some((kept, takes)) = old(from.id).zip(old(to.id))
+        && !comes.is_empty()
+    {
+        let link = |at: &Path| Error::Link {
+            name: crate::exchange::name_of(at),
+        };
+        // Where nothing was ever kept, all of it comes from the cache.
+        let is_there = match std::fs::symlink_metadata(&kept) {
+            Ok(_) => true,
+            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            Err(error) => return Err(failed(&kept, error)),
+        };
+        if is_there && !keep::is_plain(&kept, keep::OLD_DEPTH) {
+            return Err(link(&kept));
+        }
+        for sha512 in comes.iter().filter(|_| is_there) {
+            let had = kept.join(sha512.hex());
+            match std::fs::symlink_metadata(&had) {
+                Ok(meta) if meta.is_file() && !is_link(&meta) => {}
+                Ok(_) => return Err(link(&had)),
+                // Not kept: it is in the cache, or nowhere.
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(failed(&had, error)),
+            }
+            std::fs::create_dir_all(&takes).map_err(|error| failed(&takes, error))?;
+            keep::copy_checked(&had, &takes.join(sha512.hex()), sha512, None)?;
+        }
+    }
+    write_json(&new, &next)
+}
+
+/// A server that is copied, or the copy of it before it is listed.
+pub(crate) struct Copied<'a> {
+    pub(crate) id: &'a str,
+    /// Its folder, where it is now.
+    pub(crate) dir: &'a Path,
+}
+
+/// Which folder is at `folder`, as it is written down for a data pack that
+/// is one. For tests that write down what waits by hand.
+#[doc(hidden)]
+pub fn folder_id(folder: &Path) -> Option<(u32, u64, u64)> {
+    locate_directory(folder).ok().map(|found| found.0)
+}
+
+/// Removes what was taken along for a copy that did not come to be.
+pub(crate) fn drop_notes(state: &Path, of: &str) {
+    if !is_file_name(of) {
+        return;
+    }
+    let content = state.join("content");
+    for ending in [".json", ".next.json"] {
+        let _ = std::fs::remove_file(content.join(format!("{of}{ending}")));
+    }
+    let _ = std::fs::remove_dir_all(content.join(of));
 }
