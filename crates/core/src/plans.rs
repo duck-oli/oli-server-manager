@@ -339,6 +339,12 @@ impl PlanStore {
         Ok(plans)
     }
 
+    /// Whether something is written down for the server, readable or not.
+    pub(crate) fn is_written(&self, id: &str) -> bool {
+        self.file(id)
+            .is_ok_and(|file| file.symlink_metadata().is_ok())
+    }
+
     /// Changes the record of the server and gives what it is then. Nothing is
     /// written if `change` fails or leaves what cannot pass the check. `change`
     /// must not change a record itself: it would wait for itself.
