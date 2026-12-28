@@ -13,6 +13,7 @@ use tempfile::TempDir;
 
 const OLD: &str = "launcher_profiles.json";
 const STORE: &str = "launcher_profiles_microsoft_store.json";
+const VERSION: &str = "versions/oli-launcher/oli-launcher.json";
 const OLD_PROGRAM: &str = r"C:\Program Files (x86)\Minecraft Launcher\MinecraftLauncher.exe";
 
 /// Numbers no program keeps, escapes, spaces and fields nobody knows.
@@ -28,6 +29,7 @@ struct FakePc {
     refuses: bool,
     /// Is run each time someone looks at what runs.
     on_look: Mutex<Option<Hook>>,
+    on_open: Mutex<Option<Hook>>,
 }
 
 impl Pc for FakePc {
@@ -42,7 +44,14 @@ impl Pc for FakePc {
         Ok(self.running.lock().unwrap().clone())
     }
 
+    fn memory_mb(&self) -> Option<u32> {
+        Some(16 * 1024)
+    }
+
     fn open(&self, launcher: &Installed) -> bool {
+        if let Some(hook) = self.on_open.lock().unwrap().as_mut() {
+            hook();
+        }
         self.opened.lock().unwrap().push(launcher.clone());
         !self.refuses
     }
@@ -124,6 +133,16 @@ impl Home {
         self.pc.running.lock().unwrap().push(Running {
             name: name.into(),
             program: program.map(Path::to_path_buf),
+            folder: None,
+        });
+    }
+
+    /// Java that works in a folder.
+    fn java_in(&self, program: Option<&str>, folder: &Path) {
+        self.pc.running.lock().unwrap().push(Running {
+            name: "javaw.exe".into(),
+            program: program.map(PathBuf::from),
+            folder: Some(folder.into()),
         });
     }
 
@@ -204,7 +223,7 @@ async fn a_second_start_changes_only_our_entry_and_leaves_what_the_user_set_in_i
     assert_eq!(home.entry(OLD)["javaArgs"], "-Xmx2048M");
     assert_eq!(after.matches("\"oli-launcher\"").count(), 2, "{after}");
 
-    home.official().remove().unwrap();
+    home.official().remove().await.unwrap();
     assert_eq!(home.text(OLD), LIST);
 }
 
@@ -223,11 +242,11 @@ async fn removing_takes_away_only_what_is_ours() {
         home.start("26.4.1").await.unwrap();
         assert_ne!(home.all(), before);
         home.put("versions/oli-launcher/oli-launcher.jar", "a jar");
-        home.official().remove().unwrap();
+        home.official().remove().await.unwrap();
         assert_eq!(home.all(), before);
         assert!(!home.minecraft().join("versions/oli-launcher").exists());
         // Once more there is nothing to do.
-        home.official().remove().unwrap();
+        home.official().remove().await.unwrap();
         assert_eq!(home.all(), before);
     }
 }
@@ -237,7 +256,7 @@ async fn our_entry_goes_from_wherever_the_launcher_has_put_it() {
     for (list, left) in [
         (
             r#"{"profiles":{"a":{} , "oli-launcher":{"x":1}, "b":{}}}"#,
-            r#"{"profiles":{"a":{}, "b":{}}}"#,
+            r#"{"profiles":{"a":{} , "b":{}}}"#,
         ),
         (
             r#"{"profiles":{"a":{}, "oli\u002dlauncher" : {} }}"#,
@@ -250,7 +269,7 @@ async fn our_entry_goes_from_wherever_the_launcher_has_put_it() {
     ] {
         let home = Home::new();
         home.put(OLD, list);
-        home.official().remove().unwrap();
+        home.official().remove().await.unwrap();
         assert_eq!(home.text(OLD), left);
     }
 }
@@ -277,7 +296,7 @@ async fn a_list_that_is_not_understood_is_not_touched() {
         let before = home.all();
         let failed = home.start("26.4.1").await.unwrap_err();
         assert!(matches!(failed, Error::StrangeProfiles(OLD)), "{failed:?}");
-        assert!(home.official().remove().is_err());
+        assert!(home.official().remove().await.is_err());
         assert_eq!(home.all(), before);
         assert!(!home.backup(OLD).exists());
         assert!(home.pc.opened.lock().unwrap().is_empty());
@@ -344,22 +363,20 @@ async fn the_list_is_kept_once_before_the_first_change() {
 async fn what_is_written_into_the_list_meanwhile_is_not_lost() {
     let home = Home::new();
     let path = home.minecraft().join(OLD);
-    let mut looks = 0;
+    let version = home.minecraft().join(VERSION);
+    let mut done = false;
     home.on_look(move || {
-        looks += 1;
-        // The second look is the last before the list is exchanged.
-        if looks == 2 {
+        // The version is there: the next is the list, which was read already.
+        if version.exists() && !done {
+            done = true;
             fs::write(&path, "{\"profiles\":{\"new\":{\"n\":1.0}}}").unwrap();
         }
     });
     home.start("26.4.1").await.unwrap();
-    let after = home.text(OLD);
-    put_in("{\"profiles\":{\"new\":{\"n\":1.0}}}", &after);
+    let new = "{\"profiles\":{\"new\":{\"n\":1.0}}}";
+    put_in(new, &home.text(OLD));
     assert_eq!(home.entry(OLD)["name"], "oli launcher");
-    assert_eq!(
-        fs::read_to_string(home.backup(OLD)).unwrap(),
-        "{\"profiles\":{\"new\":{\"n\":1.0}}}"
-    );
+    assert_eq!(fs::read_to_string(home.backup(OLD)).unwrap(), new);
 }
 
 #[tokio::test]
@@ -377,97 +394,435 @@ async fn a_list_that_never_rests_is_given_up_and_stays() {
         Error::Core(mcsm_core::Error::ChangedOnDisk(_))
     ));
     assert!(!home.text(OLD).contains("oli-launcher"));
+    assert!(
+        !home
+            .minecraft()
+            .join("versions")
+            .join("oli-launcher")
+            .exists()
+    );
+    assert!(!home.backup(OLD).exists());
     assert!(home.pc.opened.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn a_launcher_that_opens_meanwhile_keeps_its_list() {
-    let home = Home::new();
-    let pc = Arc::downgrade(&home.pc);
-    let mut looks = 0;
-    home.on_look(move || {
-        looks += 1;
-        if looks == 2 {
-            pc.upgrade().unwrap().running.lock().unwrap().push(Running {
-                name: "MinecraftLauncher.exe".into(),
-                program: Some(OLD_PROGRAM.into()),
-            });
-        }
-    });
-    let failed = home.start("26.4.1").await.unwrap_err();
-    assert!(matches!(failed, Error::NotReady(Ready::LauncherOpen)));
-    assert_eq!(home.text(OLD), LIST);
-}
-
-#[tokio::test]
-async fn an_open_launcher_or_game_is_seen_by_name_and_place() {
-    let store = r"C:\Program Files\WindowsApps\Microsoft.4297127D64EC6_2.1.3.0_x64__8wekyb3d8bbwe";
-    let packages = r"C:\Users\someone\AppData\Local\Packages\Microsoft.4297127D64EC6_8wekyb3d8bbwe";
-    let java = r"runtime\java-runtime-epsilon\windows-x64\java-runtime-epsilon\bin\javaw.exe";
-    let of_store = format!(r"{store}\Minecraft.exe");
-    let of_game = format!(r"{packages}\LocalCache\Local\{java}");
-    let old_game = format!(r"C:\Program Files (x86)\Minecraft Launcher\{java}");
-    let cases = [
-        (
-            "MinecraftLauncher.exe",
-            Some(OLD_PROGRAM),
-            Ready::LauncherOpen,
-        ),
+async fn an_open_launcher_is_seen_by_its_name_wherever_it_lies() {
+    for (name, program) in [
+        ("MinecraftLauncher.exe", Some(OLD_PROGRAM)),
         (
             "minecraftlauncher.EXE",
-            Some(OLD_PROGRAM),
-            Ready::LauncherOpen,
+            Some(r"D:\mc\minecraftlauncher.EXE"),
         ),
-        ("Minecraft.exe", Some(&*of_store), Ready::LauncherOpen),
         (
             "Minecraft.exe",
             Some(r"C:\XboxGames\Minecraft Launcher\Content\Minecraft.exe"),
-            Ready::LauncherOpen,
         ),
-        // Windows does not say where it is: rather asked once too often.
-        ("MinecraftLauncher.exe", None, Ready::LauncherOpen),
-        ("Minecraft.exe", Some(r"D:\other\Minecraft.exe"), Ready::Yes),
-        (
-            "MinecraftLauncher.exe",
-            Some(r"D:\other\MinecraftLauncher.exe"),
-            Ready::Yes,
-        ),
-        ("javaw.exe", Some(&*of_game), Ready::GameOpen),
-        ("java.exe", Some(&*old_game), Ready::GameOpen),
-        (
-            "javaw.exe",
-            Some(r"D:\Prism\java\bin\javaw.exe"),
-            Ready::Yes,
-        ),
-        ("javaw.exe", None, Ready::Yes),
-        ("other.exe", Some(&*of_store), Ready::Yes),
-    ];
-    for (name, program, expected) in cases {
+        ("MinecraftLauncher.exe", None),
+    ] {
         let home = Home::new();
         home.runs(name, program.map(Path::new));
-        assert_eq!(home.official().ready(), expected, "{name} {program:?}");
-        if expected != Ready::Yes {
-            let before = home.all();
-            let failed = home.start("26.4.1").await.unwrap_err();
-            assert!(matches!(failed, Error::NotReady(why) if why == expected));
-            assert!(matches!(home.official().remove(), Err(Error::NotReady(_))));
-            assert_eq!(home.all(), before);
-            assert!(home.pc.opened.lock().unwrap().is_empty());
-        }
+        refuses(&home, Ready::LauncherOpen).await;
     }
+    let home = Home::new();
+    home.runs("Minecraft.Windows.exe", None);
+    assert_eq!(home.official().ready(), Ready::Yes);
+}
 
-    // An old launcher that was installed elsewhere, and the runtime in the folder.
+/// Nothing is written or taken away.
+async fn refuses(home: &Home, why: Ready) {
+    let before = home.all();
+    assert_eq!(home.official().ready(), why);
+    let failed = home.start("26.4.1").await.unwrap_err();
+    assert!(matches!(failed, Error::NotReady(it) if it == why));
+    assert!(matches!(home.official().remove().await, Err(Error::NotReady(it)) if it == why));
+    assert_eq!(home.all(), before);
+    assert!(home.pc.opened.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_game_is_ours_by_the_folder_it_works_in() {
+    let packages = r"C:\Users\someone\AppData\Local\Packages\Microsoft.4297127D64EC6_8wekyb3d8bbwe";
+    let java = r"runtime\java-runtime-epsilon\windows-x64\java-runtime-epsilon\bin\javaw.exe";
+    let of_store = format!(r"{packages}\LocalCache\Local\{java}");
+
+    // A Java of the user's own, in the folder our entry names.
     let home = Home::new();
-    *home.pc.installed.lock().unwrap() =
-        vec![Installed::Old(r"D:\mc\MinecraftLauncher.exe".into())];
-    home.runs(
-        "MinecraftLauncher.exe",
-        Some(Path::new(r"d:\MC\MinecraftLauncher.exe")),
+    home.start("26.4.1").await.unwrap();
+    home.pc.opened.lock().unwrap().clear();
+    let ours = home.launch("").game_dir;
+    let shouted = format!(r"{}\", ours.to_str().unwrap().to_uppercase());
+    home.java_in(Some(r"D:\java\bin\javaw.exe"), Path::new(&shouted));
+    refuses(&home, Ready::GameOpen).await;
+
+    // In the folder that is about to be used, which nobody has told `ready` of.
+    let home = Home::new();
+    home.java_in(None, &ours_of(&home));
+    assert_eq!(home.official().ready(), Ready::Yes);
+    let failed = home.start("26.4.1").await.unwrap_err();
+    assert!(matches!(failed, Error::NotReady(Ready::GameOpen)));
+
+    // Another launcher's game, with the Java of the official one.
+    let home = Home::new();
+    home.java_in(
+        Some(&of_store),
+        Path::new(r"D:\Prism\instances\a\.minecraft"),
     );
-    assert_eq!(home.official().ready(), Ready::LauncherOpen);
+    assert_eq!(home.official().ready(), Ready::Yes);
+
+    // Windows does not tell the folder: the place of the program has to do.
+    for (program, expected) in [
+        (Some(Path::new(&of_store)), Ready::GameOpen),
+        (Some(&*home.minecraft().join(java)), Ready::GameOpen),
+        (Some(Path::new(r"D:\Prism\java\bin\javaw.exe")), Ready::Yes),
+        (None, Ready::Yes),
+    ] {
+        home.pc.running.lock().unwrap().clear();
+        home.runs("javaw.exe", program);
+        assert_eq!(home.official().ready(), expected, "{program:?}");
+    }
+}
+
+fn ours_of(home: &Home) -> PathBuf {
+    home.launch("").game_dir
+}
+
+#[tokio::test]
+async fn a_launcher_that_was_seen_running_is_known_once_it_is_closed() {
     let home = Home::new();
-    home.runs("javaw.exe", Some(&home.minecraft().join(java)));
-    assert_eq!(home.official().ready(), Ready::GameOpen);
+    home.pc.installed.lock().unwrap().clear();
+    let official = home.official();
+    assert_eq!(official.ready(), Ready::NoLauncher);
+    let program = r"D:\mc\MinecraftLauncher.exe";
+    home.runs("MinecraftLauncher.exe", Some(Path::new(program)));
+    assert_eq!(official.ready(), Ready::LauncherOpen);
+    home.pc.running.lock().unwrap().clear();
+    assert_eq!(official.ready(), Ready::Yes);
+    official.start(&home.launch("26.4.1")).await.unwrap();
+    assert_eq!(
+        *home.pc.opened.lock().unwrap(),
+        [Installed::Old(program.into())]
+    );
+}
+
+/// Has the launcher open once `when` says so.
+fn opens_when(home: &Home, mut when: impl FnMut() -> bool + Send + 'static) {
+    let pc = Arc::downgrade(&home.pc);
+    let mut open = false;
+    home.on_look(move || {
+        if !open && when() {
+            open = true;
+            pc.upgrade().unwrap().running.lock().unwrap().push(Running {
+                name: "MinecraftLauncher.exe".into(),
+                program: Some(OLD_PROGRAM.into()),
+                folder: None,
+            });
+        }
+    });
+}
+
+#[tokio::test]
+async fn a_launcher_that_opens_before_any_write_keeps_everything_as_it_was() {
+    // At the second look, before the version.
+    let home = Home::new();
+    let before = home.all();
+    let mut looks = 0;
+    opens_when(&home, move || {
+        looks += 1;
+        looks == 2
+    });
+    let failed = home.start("26.4.1").await.unwrap_err();
+    assert!(matches!(failed, Error::NotReady(Ready::LauncherOpen)));
+    assert_eq!(home.all(), before);
+
+    // Once the version is there: that is taken back, also to what it was before.
+    let home = Home::new();
+    let version = home.minecraft().join(VERSION);
+    opens_when(&home, move || version.exists());
+    assert!(home.start("26.4.1").await.is_err());
+    assert_eq!(
+        home.all(),
+        before
+            .iter()
+            .map(|(at, text)| { (home.minecraft().join(at.file_name().unwrap()), text.clone()) })
+            .collect::<Vec<_>>()
+    );
+    assert!(!home.minecraft().join("versions/oli-launcher").exists());
+
+    let home = Home::new();
+    home.start("1.20.1").await.unwrap();
+    let before = home.all();
+    let version = home.minecraft().join(VERSION);
+    opens_when(&home, move || {
+        fs::read_to_string(&version).unwrap().contains("26.4.1")
+    });
+    assert!(home.start("26.4.1").await.is_err());
+    assert_eq!(home.all(), before);
+}
+
+#[tokio::test]
+async fn a_launcher_that_opens_while_we_remove_keeps_the_version() {
+    let home = Home::new();
+    home.start("26.4.1").await.unwrap();
+    let list = home.minecraft().join(OLD);
+    opens_when(&home, move || {
+        !fs::read_to_string(&list).unwrap().contains("oli-launcher")
+    });
+    let failed = home.official().remove().await.unwrap_err();
+    assert!(matches!(failed, Error::NotReady(Ready::LauncherOpen)));
+    assert!(home.minecraft().join(VERSION).exists());
+}
+
+/// Breaks the list of the Store once the other one was changed.
+fn breaks_the_second(home: &Home, changed: impl Fn(&str) -> bool + Send + 'static) {
+    let (old, store) = (home.minecraft().join(OLD), home.minecraft().join(STORE));
+    home.on_look(move || {
+        if changed(&fs::read_to_string(&old).unwrap()) {
+            fs::write(&store, "broken").unwrap();
+        }
+    });
+}
+
+#[tokio::test]
+async fn when_the_second_list_fails_the_first_and_the_version_are_taken_back() {
+    let home = Home::new();
+    home.put(STORE, "{\"profiles\":{}}");
+    home.start("1.20.1").await.unwrap();
+    home.put("versions/oli-launcher/oli-launcher.jar", "of 1.20.1");
+    let (list, version) = (home.text(OLD), home.text(VERSION));
+    let mut launch = home.launch("26.4.1");
+    launch.memory_mb = 1111;
+    breaks_the_second(&home, |text| text.contains("1111"));
+    let failed = home.official().start(&launch).await.unwrap_err();
+    assert!(
+        matches!(failed, Error::StrangeProfiles(STORE)),
+        "{failed:?}"
+    );
+    assert_eq!(home.text(OLD), list);
+    assert_eq!(home.text(VERSION), version);
+    assert_eq!(
+        home.text("versions/oli-launcher/oli-launcher.jar"),
+        "of 1.20.1"
+    );
+    assert_eq!(home.text(STORE), "broken");
+
+    // Removing: the entry comes back too, and the version was never gone.
+    let home = Home::new();
+    home.put(STORE, "{\"profiles\":{}}");
+    home.start("1.20.1").await.unwrap();
+    let list = home.text(OLD);
+    breaks_the_second(&home, |text| !text.contains("oli-launcher"));
+    assert!(home.official().remove().await.is_err());
+    assert_eq!(home.text(OLD), list);
+    assert!(home.minecraft().join(VERSION).exists());
+}
+
+#[tokio::test]
+async fn what_someone_wrote_after_us_is_not_taken_back() {
+    let home = Home::new();
+    home.put(STORE, "{\"profiles\":{}}");
+    let (old, store) = (home.minecraft().join(OLD), home.minecraft().join(STORE));
+    let mut done = false;
+    home.on_look(move || {
+        let text = fs::read_to_string(&old).unwrap();
+        if text.contains("oli-launcher") && !done {
+            done = true;
+            fs::write(&store, "broken").unwrap();
+            fs::write(&old, text + " ").unwrap();
+        }
+    });
+    assert!(home.start("26.4.1").await.is_err());
+    assert!(home.text(OLD).ends_with(' '));
+    // Its entry still names the version, so that stays too.
+    assert!(home.minecraft().join(VERSION).exists());
+}
+
+#[tokio::test]
+async fn a_jar_that_cannot_go_takes_all_back() {
+    let home = Home::new();
+    home.start("1.20.1").await.unwrap();
+    let jar = "versions/oli-launcher/oli-launcher.jar";
+    home.put(jar, "of 1.20.1");
+    let before = home.all();
+    use std::os::windows::fs::OpenOptionsExt;
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(home.minecraft().join(jar))
+        .unwrap();
+    assert!(home.start("26.4.1").await.is_err());
+    drop(held);
+    assert_eq!(home.all(), before);
+    home.start("26.4.1").await.unwrap();
+    assert!(!home.minecraft().join(jar).exists());
+}
+
+#[tokio::test]
+async fn the_first_backup_is_what_the_first_change_that_worked_replaced() {
+    let home = Home::new();
+    let version = home.minecraft().join(VERSION);
+    opens_when(&home, move || version.exists());
+    assert!(home.start("26.4.1").await.is_err());
+    assert!(!home.backup(OLD).exists());
+
+    *home.pc.on_look.lock().unwrap() = None;
+    home.pc.running.lock().unwrap().clear();
+    let newer = r#"{"profiles":{"newer":{}}}"#;
+    home.put(OLD, newer);
+    home.start("26.4.1").await.unwrap();
+    assert_eq!(fs::read_to_string(home.backup(OLD)).unwrap(), newer);
+
+    // The other one is always of the last change.
+    let last = home.text(OLD).replace("newer", "newest");
+    home.put(OLD, &last);
+    home.start("26.4.1").await.unwrap();
+    assert_eq!(fs::read_to_string(home.backup(OLD)).unwrap(), newer);
+    let kept = fs::read_to_string(home.backup(&format!("{OLD}.last"))).unwrap();
+    assert_eq!(kept, last);
+}
+
+#[tokio::test]
+async fn a_first_backup_that_a_crash_kept_from_being_made_is_made_later() {
+    let home = Home::new();
+    home.start("26.4.1").await.unwrap();
+    fs::remove_file(home.backup(OLD)).unwrap();
+    home.start("26.4.1").await.unwrap();
+    assert_eq!(fs::read_to_string(home.backup(OLD)).unwrap(), LIST);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_start_or_removal_has_its_turn_at_a_time_also_when_nobody_waits_for_it() {
+    let home = Home::new();
+    let official = home.official();
+    let (inside, entered) = std::sync::mpsc::channel();
+    let (go, may_go) = std::sync::mpsc::channel::<()>();
+    let mut first = true;
+    *home.pc.on_open.lock().unwrap() = Some(Box::new(move || {
+        if first {
+            first = false;
+            inside.send(()).unwrap();
+            may_go.recv().unwrap();
+        }
+    }));
+    let start = tokio::spawn({
+        let (official, launch) = (official.clone(), home.launch("1.20.1"));
+        async move { official.start(&launch).await }
+    });
+    tokio::task::spawn_blocking(move || entered.recv().unwrap())
+        .await
+        .unwrap();
+    // Nobody waits for the first one any more, but it is not done.
+    start.abort();
+    let _ = start.await;
+
+    let dropped = {
+        let (official, launch) = (official.clone(), home.launch("1.16.5"));
+        tokio::spawn(async move { official.start(&launch).await })
+    };
+    let removing = tokio::spawn({
+        let official = official.clone();
+        async move { official.remove().await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!removing.is_finished());
+    assert_eq!(home.version()["inheritsFrom"], "1.20.1");
+    // One that is given up before its turn never comes.
+    dropped.abort();
+    let _ = dropped.await;
+    go.send(()).unwrap();
+    removing.await.unwrap().unwrap();
+    assert_eq!(home.text(OLD), LIST);
+    assert_eq!(home.pc.opened.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_link_where_we_write_is_refused() {
+    fn junction(at: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([at, to])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+    }
+    for (place, name) in [
+        (OLD, OLD),
+        (STORE, STORE),
+        ("versions", "versions"),
+        (r"versions\oli-launcher", r"versions\oli-launcher"),
+    ] {
+        let home = Home::new();
+        let elsewhere = home.dir.path().join("elsewhere");
+        let at = home.minecraft().join(place);
+        if place == OLD {
+            fs::remove_file(&at).unwrap();
+            home.put(STORE, LIST);
+            *home.pc.installed.lock().unwrap() = vec![Installed::Store];
+        }
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        junction(&at, &elsewhere);
+        fs::write(elsewhere.join("own"), "").unwrap();
+        let failed = home.start("26.4.1").await.unwrap_err();
+        assert!(
+            matches!(failed, Error::Linked(it) if it == name),
+            "{failed:?}"
+        );
+        let failed = home.official().remove().await.unwrap_err();
+        assert!(
+            matches!(failed, Error::Linked(it) if it == name),
+            "{failed:?}"
+        );
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 1);
+        for list in [OLD, STORE] {
+            assert!(
+                list == place || !home.minecraft().join(list).exists() || home.text(list) == LIST
+            );
+        }
+        fs::remove_dir(&at).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn the_memory_is_what_the_user_chose_and_no_more_than_there_is() {
+    let home = Home::new();
+    let mut launch = home.launch("1.12.2");
+    let heap = [
+        "-Xmx8G",
+        "-Xms8G",
+        "-Xmn1G",
+        "-mx8G",
+        "-ms8G",
+        "-XX:MaxHeapSize=8G",
+        "-XX:InitialHeapSize=8G",
+        "-XX:MinHeapSize=8G",
+        "-XX:SoftMaxHeapSize=8G",
+        "-XX:MaxRAMPercentage=90",
+        "-XX:InitialRAMPercentage=9",
+        "-XX:MinRAMPercentage=9",
+        "-XX:MaxRAMFraction=1",
+        "-XX:MaxRAM=64G",
+        "-XX:+AggressiveHeap",
+        "-XX:NewSize=1G",
+        "-XX:MaxNewSize=1G",
+    ];
+    let good = [
+        "-Xss2M",
+        "-XX:G1NewSizePercent=30",
+        "-XX:G1HeapRegionSize=8M",
+        "-XX:+UseG1GC",
+    ];
+    launch.jvm = heap.iter().chain(&good).map(|it| it.to_string()).collect();
+    let started = home.official().start(&launch).await.unwrap();
+    assert_eq!(started.left_out, heap);
+    let args = home.entry(OLD)["javaArgs"].as_str().unwrap().to_owned();
+    assert_eq!(args, format!("-Xmx4096M {}", good.join(" ")));
+
+    launch.version = "26.4.1".into();
+    launch.memory_mb = 1_000_000;
+    let started = home.official().start(&launch).await.unwrap();
+    assert_eq!(started.left_out, heap);
+    assert_eq!(home.version()["arguments"]["jvm"], json!(good));
+    assert_eq!(home.entry(OLD)["javaArgs"], "-Xmx16384M");
 }
 
 #[tokio::test]
@@ -480,7 +835,7 @@ async fn without_a_launcher_nothing_is_written() {
     assert!(matches!(failed, Error::NotReady(Ready::NoLauncher)));
     assert_eq!(home.all(), before);
     // What was ours can still go.
-    home.official().remove().unwrap();
+    home.official().remove().await.unwrap();
 }
 
 #[tokio::test]
@@ -501,6 +856,7 @@ async fn each_version_is_told_the_server_in_its_own_way() {
         ("1.20.1", &quick),
         ("1.20-pre1", &quick),
         ("26.5-snapshot-2", &quick),
+        ("26.5-rc-1", &quick),
         ("23w14a", &quick),
         ("23w13a", &server),
         ("1.19.4", &server),
@@ -612,6 +968,15 @@ async fn a_loader_that_is_not_there_or_a_name_that_leads_elsewhere_is_refused() 
         "..",
         "",
         "1.20.1 ",
+        "99999999w14a",
+        "4294967295w99z",
+        "023w14a",
+        "23w14",
+        "23w1a4",
+        "23w14ab",
+        "1.+20",
+        "1.20-snapshot-",
+        "1.99999999999",
     ] {
         let failed = home.start(version).await.unwrap_err();
         assert!(matches!(failed, Error::NoVersion), "{version}: {failed:?}");
@@ -689,6 +1054,14 @@ async fn the_folder_of_the_game_tells_how_it_ended() {
     let mut log = String::from("[1] [Render thread/INFO]: Setting user\n");
     log.push_str("[2] [Render thread/INFO]: [CHAT] <a> [x]: Stopping!\n");
     fs::write(logs.join("latest.log"), &log).unwrap();
+    // Nobody has seen it run.
+    assert_eq!(started.game(), Game::Waiting);
+    home.java_in(None, &game);
+    assert_eq!(started.game(), Game::Running);
+    home.pc.running.lock().unwrap().clear();
+    // Gone without a word.
+    assert_eq!(started.game(), Game::Ended);
+    home.java_in(None, &game);
     assert_eq!(started.game(), Game::Running);
     log.push_str("[3] [Render thread/INFO]: Stopping!\r\n");
     fs::write(logs.join("latest.log"), &log).unwrap();

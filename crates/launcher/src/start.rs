@@ -3,10 +3,13 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -55,7 +58,7 @@ pub trait Start: Send + Sync {
 /// How far the game is, as the files in its folder tell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Game {
-    /// It has written nothing yet.
+    /// Nobody has seen it run yet: the user has not pressed play, or it takes its time.
     Waiting,
     Running,
     Ended,
@@ -64,7 +67,6 @@ pub enum Game {
 }
 
 /// A game that is about to begin.
-#[derive(Debug)]
 pub struct Started {
     /// Options for Java that could not be passed on whole, so not at all.
     pub left_out: Vec<String>,
@@ -73,21 +75,34 @@ pub struct Started {
     reports: HashSet<OsString>,
     /// The log from before.
     log: Option<(SystemTime, u64)>,
+    pc: Arc<dyn Pc>,
+    /// Whether its process was seen.
+    seen: AtomicBool,
+}
+
+impl fmt::Debug for Started {
+    fn fmt(&self, to: &mut fmt::Formatter) -> fmt::Result {
+        to.debug_struct("Started")
+            .field("left_out", &self.left_out)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Started {
     /// To be made before the game can begin.
-    fn new(game_dir: &Path, left_out: Vec<String>) -> Started {
+    fn new(pc: Arc<dyn Pc>, game_dir: &Path, left_out: Vec<String>) -> Started {
         Started {
             left_out,
             game_dir: game_dir.to_path_buf(),
             reports: reports(game_dir).into_iter().collect(),
             log: open_log(game_dir).map(|(_, state)| state),
+            pc,
+            seen: AtomicBool::new(false),
         }
     }
 
-    /// Looks into the folder of the game. A game that was ended from outside leaves
-    /// no sign there and stays `Running`: [`Start::ready`] tells of that.
+    /// Looks into the folder of the game, and whether it runs: one that was ended from
+    /// outside leaves no word there.
     pub fn game(&self) -> Game {
         let mut new = reports(&self.game_dir);
         new.retain(|name| !self.reports.contains(name));
@@ -95,15 +110,27 @@ impl Started {
         if let Some(name) = new.into_iter().max() {
             return Game::Crashed(self.game_dir.join("crash-reports").join(name));
         }
-        match open_log(&self.game_dir) {
-            Some((file, state)) if Some(state) != self.log => {
-                if says_the_end(file, state.1) {
-                    Game::Ended
-                } else {
-                    Game::Running
-                }
-            }
-            _ => Game::Waiting,
+        if let Some((file, state)) = open_log(&self.game_dir)
+            && Some(state) != self.log
+            && says_the_end(file, state.1)
+        {
+            return Game::Ended;
+        }
+        let folders = [official::plain(&self.game_dir)];
+        // Not being able to look says nothing about the game.
+        let runs = self.pc.running().ok().map(|running| {
+            let places = official::places(&self.pc.installed());
+            running
+                .iter()
+                .any(|it| official::is_game(it, &folders, &places))
+        });
+        if runs == Some(true) {
+            self.seen.store(true, Ordering::Relaxed);
+        }
+        match (self.seen.load(Ordering::Relaxed), runs) {
+            (false, _) => Game::Waiting,
+            (true, Some(false)) => Game::Ended,
+            (true, _) => Game::Running,
         }
     }
 }

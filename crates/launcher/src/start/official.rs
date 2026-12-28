@@ -9,14 +9,15 @@
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use mcsm_core::store::{read_up_to, write_atomic, write_atomic_if};
 use serde_json::{Map, Value, json};
 use windows_sys::Win32::System::SystemInformation::GetSystemTime;
 
-use super::profiles::{Entry, ID, with_entry, without_entry};
+use super::pc::{LAUNCHER, is_java};
+use super::profiles::{Entry, ID, game_dir, with_entry, without_entry};
 use super::{Installed, Launch, Pc, Ready, Running, Start, Started, ThisPc};
 use crate::{Error, Result};
 
@@ -39,16 +40,34 @@ const LINE: &str = "--username ${auth_player_name} --version ${version_name} --g
 const LINE_FROM_1_9: &str = "--userType ${user_type} --versionType ${version_type}";
 const LINE_BEFORE_1_9: &str = "--userProperties ${user_properties} --userType ${user_type}";
 
+/// The names of the programs of both launchers.
+const PROGRAMS: [&str; 2] = [LAUNCHER, "Minecraft.exe"];
+/// The file among the backups that says which version the game beside ours is of.
+const JAR_OF: &str = "jar-of";
+
+/// Clones of one share its turn: only one of them starts or removes at a time.
 #[derive(Clone)]
 pub struct Official {
     minecraft: PathBuf,
     backups: PathBuf,
     pc: Arc<dyn Pc>,
+    turn: Arc<tokio::sync::Mutex<()>>,
+    /// Where the old launcher was seen running, as it can lie anywhere.
+    seen: Arc<Mutex<Option<PathBuf>>>,
+}
+
+/// A file that was changed, to be taken back if what follows fails.
+struct Done {
+    path: PathBuf,
+    /// `None` if there was none.
+    before: Option<Vec<u8>>,
+    after: Vec<u8>,
 }
 
 impl Official {
-    /// `minecraft` is the folder of the official launcher, `.minecraft`. Its lists of
-    /// installations are kept in `backups` as they were before the first change.
+    /// `minecraft` is the folder of the official launcher, `.minecraft`. In `backups`
+    /// its lists of installations are kept as they were before the first change, and
+    /// beside them as they were before the last one.
     pub fn new(minecraft: PathBuf, backups: PathBuf) -> Official {
         Official::on(Arc::new(ThisPc), minecraft, backups)
     }
@@ -59,28 +78,61 @@ impl Official {
             minecraft,
             backups,
             pc,
+            turn: Arc::default(),
+            seen: Arc::default(),
         }
     }
 
     /// Takes our entry and our version away again. Everything else stays.
-    pub fn remove(&self) -> Result<()> {
-        if let Some(open) = self.open_now() {
-            return Err(Error::NotReady(open));
+    pub async fn remove(&self) -> Result<()> {
+        self.in_turn(Official::remove_now).await
+    }
+
+    /// Does `work` once nobody else is at it. It waits for files that others have open,
+    /// so it has a thread of its own, and goes on to its end there with its turn even
+    /// if nobody waits for it any more.
+    async fn in_turn<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Official) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let turn = self.turn.clone().lock_owned().await;
+        let official = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            work(&official)
+        })
+        .await
+        .unwrap_or_else(|failed| std::panic::resume_unwind(failed.into_panic()))
+    }
+
+    fn remove_now(&self) -> Result<()> {
+        let folders = self.game_folders();
+        self.may_write(&folders)?;
+        let lists = self.lists(&without_entry)?;
+        let mut done = Vec::new();
+        for name in lists {
+            if let Err(error) = self.edit_list(name, &without_entry, &folders, &mut done) {
+                self.take_back(done, &folders);
+                return Err(error);
+            }
         }
-        self.edit_lists(without_entry, || Ok(()))?;
+        // Only now that nothing names it any more.
+        self.forget_jar()?;
+        self.may_write(&folders)?;
         let folder = self.version_folder();
         gone(&folder, std::fs::remove_dir_all(&folder))
     }
 
     fn start_now(&self, launch: &Launch) -> Result<Started> {
-        match self.ready() {
-            Ready::Yes => {}
-            not => return Err(Error::NotReady(not)),
+        let mut folders = self.game_folders();
+        folders.push(plain(&launch.game_dir));
+        self.may_write(&folders)?;
+        let installed = self.installed();
+        if installed.is_empty() {
+            return Err(Error::NotReady(Ready::NoLauncher));
         }
         // The one that has been used, if there are both.
-        let launcher = self
-            .pc
-            .installed()
+        let launcher = installed
             .into_iter()
             .find(|it| self.minecraft.join(list_of(it)).is_file())
             .ok_or(Error::NeverOpened)?;
@@ -89,15 +141,16 @@ impl Official {
             name: "oli launcher",
             kind: "custom",
             game_dir: launch.game_dir.to_str().ok_or(Error::BadFolder)?.to_owned(),
-            java_args: version.java_args,
+            java_args: version.java_args.clone(),
             last_version_id: ID,
             last_used: now(),
         };
-        self.edit_lists(
-            |text| with_entry(text, &entry),
-            || self.write_version(&version.file),
-        )?;
-        let started = Started::new(&launch.game_dir, version.left_out);
+        let mut done = Vec::new();
+        if let Err(error) = self.write(&version.file, &entry, &folders, &mut done) {
+            self.take_back(done, &folders);
+            return Err(error);
+        }
+        let started = Started::new(self.pc.clone(), &launch.game_dir, version.left_out);
         if self.pc.open(&launcher) {
             Ok(started)
         } else {
@@ -105,8 +158,203 @@ impl Official {
         }
     }
 
-    /// What must be closed first.
-    fn open_now(&self) -> Option<Ready> {
+    /// Writes our version and then our entry into each list, which is all understood
+    /// before the first is changed.
+    fn write(
+        &self,
+        version: &Map<String, Value>,
+        entry: &Entry,
+        folders: &[String],
+        done: &mut Vec<Done>,
+    ) -> Result<()> {
+        let edit = |text: &[u8]| with_entry(text, entry);
+        let lists = self.lists(&edit)?;
+        std::fs::create_dir_all(&self.backups).map_err(io(&self.backups))?;
+        for name in &lists {
+            self.find_first_backup(name)?;
+        }
+
+        let folder = self.version_folder();
+        let path = folder.join(format!("{ID}.json"));
+        let before = read(&path, MAX_VERSION)?;
+        let after = Value::Object(version.clone()).to_string().into_bytes();
+        self.may_write(folders)?;
+        std::fs::create_dir_all(&folder).map_err(io(&folder))?;
+        // Told of before it is there, so that also the folder goes again.
+        done.push(Done {
+            path: path.clone(),
+            before: before.clone(),
+            after: after.clone(),
+        });
+        if !self.exchange(&path, before.as_deref(), &after, folders)? {
+            return Err(mcsm_core::Error::ChangedOnDisk(path).into());
+        }
+
+        for name in &lists {
+            self.edit_list(name, &edit, folders, done)?;
+        }
+        self.remove_other_jar(version, folders)?;
+        // What the first change that has worked replaced. Until it is written, the one
+        // of the last change is the same.
+        for name in &lists {
+            let first = self.backups.join(name);
+            let list = self.minecraft.join(name);
+            if let Some(Done {
+                before: Some(text), ..
+            }) = done.iter().find(|it| it.path == list)
+                && !first.exists()
+            {
+                write_atomic(&first, text)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether nothing is in the way of writing: no link, and neither the launcher nor
+    /// the game is open. Asked again before each thing that is written or removed.
+    fn may_write(&self, folders: &[String]) -> Result<()> {
+        let version = self.version_folder();
+        let versions = self.minecraft.join("versions");
+        for (name, path) in [
+            (OLD_LIST, self.minecraft.join(OLD_LIST)),
+            (STORE_LIST, self.minecraft.join(STORE_LIST)),
+            ("versions", versions),
+            (r"versions\oli-launcher", version),
+        ] {
+            if std::fs::symlink_metadata(path).is_ok_and(|it| it.file_type().is_symlink()) {
+                return Err(Error::Linked(name));
+            }
+        }
+        match self.open_now(folders) {
+            Some(open) => Err(Error::NotReady(open)),
+            None => Ok(()),
+        }
+    }
+
+    /// Puts `after` in the place of a file that is still as it was `before`. `false` if
+    /// it is not.
+    ///
+    /// A launcher that opens, or writes, in the moment between the last look and the
+    /// exchange is not noticed: Windows cannot do both in one step. Such a launcher has
+    /// read one of the two lists whole, and what was replaced as we saw it is among the
+    /// backups.
+    fn exchange(
+        &self,
+        path: &Path,
+        before: Option<&[u8]>,
+        after: &[u8],
+        folders: &[String],
+    ) -> Result<bool> {
+        let mut refused = None;
+        let saved = write_atomic_if(path, after, || {
+            refused = self.may_write(folders).err();
+            if refused.is_none() && read(path, MAX_LIST)?.as_deref() == before {
+                Ok(())
+            } else {
+                Err(mcsm_core::Error::ChangedOnDisk(path.to_path_buf()))
+            }
+        });
+        if let Some(error) = refused {
+            return Err(error);
+        }
+        match saved {
+            Err(mcsm_core::Error::ChangedOnDisk(_)) => Ok(false),
+            saved => Ok(saved.map(|()| true)?),
+        }
+    }
+
+    /// The lists there are, if `edit` understands each of them.
+    fn lists(&self, edit: &dyn Fn(&[u8]) -> Option<Vec<u8>>) -> Result<Vec<&'static str>> {
+        let mut lists = Vec::new();
+        for name in [OLD_LIST, STORE_LIST] {
+            if let Some(text) = read(&self.minecraft.join(name), MAX_LIST)? {
+                edit(&text).ok_or(Error::StrangeProfiles(name))?;
+                lists.push(name);
+            }
+        }
+        Ok(lists)
+    }
+
+    fn edit_list(
+        &self,
+        name: &'static str,
+        edit: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
+        folders: &[String],
+        done: &mut Vec<Done>,
+    ) -> Result<()> {
+        let path = self.minecraft.join(name);
+        let changed = || mcsm_core::Error::ChangedOnDisk(path.clone());
+        for _ in 0..TRIES {
+            let before = read(&path, MAX_LIST)?.ok_or_else(changed)?;
+            let after = edit(&before).ok_or(Error::StrangeProfiles(name))?;
+            if after == before {
+                return Ok(());
+            }
+            std::fs::create_dir_all(&self.backups).map_err(io(&self.backups))?;
+            write_atomic(&self.last_backup(name), &before)?;
+            if self.exchange(&path, Some(&before), &after, folders)? {
+                done.push(Done {
+                    path,
+                    before: Some(before),
+                    after,
+                });
+                return Ok(());
+            }
+        }
+        Err(changed().into())
+    }
+
+    /// Takes back what was done, the last first, where it is still as we left it. Once
+    /// something stays, what was done before it does too, as they belong together.
+    fn take_back(&self, done: Vec<Done>, folders: &[String]) {
+        let version = self.version_folder();
+        for Done {
+            path,
+            before,
+            after,
+        } in done.into_iter().rev()
+        {
+            let ours = path.starts_with(&version);
+            let taken = if !ours {
+                let before = before.unwrap_or_default();
+                self.exchange(&path, Some(&after), &before, folders)
+            } else {
+                // Only we write this file, so it goes back also under a launcher that
+                // has opened meanwhile: its lists name the version from before.
+                take_back_version(&path, before.as_deref(), &after)
+            };
+            if !matches!(taken, Ok(true)) {
+                tracing::warn!("a change for the official launcher could not be taken back");
+                return;
+            }
+        }
+    }
+
+    fn last_backup(&self, name: &str) -> PathBuf {
+        self.backups.join(format!("{name}.last"))
+    }
+
+    /// Makes up for a first backup that a crash right after the first change kept from
+    /// being made: what that change replaced is still there as the last one.
+    fn find_first_backup(&self, name: &str) -> Result<()> {
+        let first = self.backups.join(name);
+        if first.exists() {
+            return Ok(());
+        }
+        let has_ours = |text: &[u8]| without_entry(text).is_some_and(|without| without != text);
+        let list = read(&self.minecraft.join(name), MAX_LIST)?;
+        let last = read(&self.last_backup(name), MAX_LIST)?;
+        if let (Some(list), Some(last)) = (list, last)
+            && has_ours(&list)
+            && !has_ours(&last)
+        {
+            write_atomic(&first, &last)?;
+        }
+        Ok(())
+    }
+
+    /// What must be closed first. `folders` are those a game of ours works in.
+    fn open_now(&self, folders: &[String]) -> Option<Ready> {
         let running = match self.pc.running() {
             Ok(running) => running,
             Err(error) => {
@@ -115,91 +363,82 @@ impl Official {
                 return Some(Ready::LauncherOpen);
             }
         };
+        let old = running
+            .iter()
+            .filter(|it| it.name.eq_ignore_ascii_case(LAUNCHER))
+            .find_map(|it| it.program.clone());
+        if old.is_some() {
+            *self.seen.lock().unwrap_or_else(PoisonError::into_inner) = old;
+        }
         let places = self.places();
-        let is = |it: &Running, names: [&str; 2], unknown: bool| {
-            names.iter().any(|name| it.name.eq_ignore_ascii_case(name))
-                && it
-                    .program
-                    .as_deref()
-                    .map_or(unknown, |program| is_official(program, &places))
+        let is_launcher = |it: &Running| {
+            PROGRAMS
+                .iter()
+                .any(|name| it.name.eq_ignore_ascii_case(name))
         };
-        let game = |it| is(it, ["javaw.exe", "java.exe"], false);
-        let launcher = |it| is(it, ["MinecraftLauncher.exe", "Minecraft.exe"], true);
-        if running.iter().any(game) {
+        if running.iter().any(|it| is_game(it, folders, &places)) {
             Some(Ready::GameOpen)
-        } else if running.iter().any(launcher) {
+        } else if running.iter().any(is_launcher) {
             Some(Ready::LauncherOpen)
         } else {
             None
         }
     }
 
-    /// Folders the programs of the official launcher and its Java are in, besides
-    /// those that are known by their name.
+    /// The launchers there are, also one that only was seen running.
+    fn installed(&self) -> Vec<Installed> {
+        let mut installed = self.pc.installed();
+        let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(program) = seen.clone()
+            && !installed.iter().any(|it| matches!(it, Installed::Old(_)))
+        {
+            installed.push(Installed::Old(program));
+        }
+        installed
+    }
+
     fn places(&self) -> Vec<String> {
-        let old = self.pc.installed().into_iter().filter_map(|it| match it {
-            Installed::Old(program) => program.parent().map(Path::to_path_buf),
-            Installed::Store => None,
-        });
-        old.chain([self.minecraft.join("runtime")])
-            .map(|folder| lower(&folder) + r"\")
+        let mut places = places(&self.installed());
+        places.push(plain(&self.minecraft.join("runtime")) + r"\");
+        places
+    }
+
+    /// The folders our entries have the game in.
+    fn game_folders(&self) -> Vec<String> {
+        [OLD_LIST, STORE_LIST]
+            .iter()
+            .filter_map(|name| read(&self.minecraft.join(name), MAX_LIST).ok()?)
+            .filter_map(|text| game_dir(&text))
+            .map(|folder| plain(Path::new(&folder)))
             .collect()
     }
 
-    /// Changes each list there is. All are understood before `between` is done and
-    /// the first is changed.
-    fn edit_lists(
-        &self,
-        edit: impl Fn(&[u8]) -> Option<Vec<u8>>,
-        between: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
-        let mut lists = Vec::new();
-        for name in [OLD_LIST, STORE_LIST] {
-            if let Some(text) = read(&self.minecraft.join(name), MAX_LIST)? {
-                edit(&text).ok_or(Error::StrangeProfiles(name))?;
-                lists.push(name);
-            }
+    /// Removes the game the launcher has put beside our version if it is of another one,
+    /// so that it is not taken for this one's. That is written down apart from the
+    /// version: a crash on the way must not make an old game look like the new one.
+    fn remove_other_jar(&self, version: &Map<String, Value>, folders: &[String]) -> Result<()> {
+        let game = version
+            .get("inheritsFrom")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let note = self.backups.join(JAR_OF);
+        if read(&note, MAX_VERSION)?.as_deref() == Some(game.as_bytes()) {
+            return Ok(());
         }
-        between()?;
-        lists
-            .into_iter()
-            .try_for_each(|name| self.edit_list(name, &edit))
+        self.forget_jar()?;
+        self.may_write(folders)?;
+        let jar = self.version_folder().join(format!("{ID}.jar"));
+        gone(&jar, std::fs::remove_file(&jar))?;
+        // Without it the game is only fetched once more.
+        if write_atomic(&note, game.as_bytes()).is_err() {
+            tracing::warn!("cannot note which version the game is of");
+        }
+        Ok(())
     }
 
-    fn edit_list(&self, name: &'static str, edit: impl Fn(&[u8]) -> Option<Vec<u8>>) -> Result<()> {
-        let path = self.minecraft.join(name);
-        let backup = self.backups.join(name);
-        let first = !backup.exists();
-        let changed = || mcsm_core::Error::ChangedOnDisk(path.clone());
-        for _ in 0..TRIES {
-            let before = read(&path, MAX_LIST)?.ok_or_else(changed)?;
-            let after = edit(&before).ok_or(Error::StrangeProfiles(name))?;
-            if after == before {
-                return Ok(());
-            }
-            if first {
-                std::fs::create_dir_all(&self.backups).map_err(io(&self.backups))?;
-                write_atomic(&backup, &before)?;
-            }
-            let mut opened = None;
-            let saved = write_atomic_if(&path, &after, || {
-                opened = self.open_now();
-                let now = read(&path, MAX_LIST)?;
-                if opened.is_none() && now.as_ref() == Some(&before) {
-                    Ok(())
-                } else {
-                    Err(changed())
-                }
-            });
-            if let Some(open) = opened {
-                return Err(Error::NotReady(open));
-            }
-            match saved {
-                Err(mcsm_core::Error::ChangedOnDisk(_)) => {}
-                saved => return Ok(saved?),
-            }
-        }
-        Err(changed().into())
+    fn forget_jar(&self) -> Result<()> {
+        let note = self.backups.join(JAR_OF);
+        gone(&note, std::fs::remove_file(&note))
     }
 
     fn version_folder(&self) -> PathBuf {
@@ -236,15 +475,14 @@ impl Official {
         file.insert("id".into(), ID.into());
 
         let server = join(&game, launch.address);
-        let mut java_args: Vec<String> = vec![format!("-Xmx{}M", launch.memory_mb)];
+        let most = self.pc.memory_mb().unwrap_or(u32::MAX);
+        let mut java_args = vec![format!("-Xmx{}M", launch.memory_mb.min(most))];
         // The file of an old version has no place for options, and the launcher parts
         // the text in the entry at each space.
         let old = game[..] < [1, 13][..];
-        let (options, left_out) = launch
-            .jvm
-            .iter()
-            .cloned()
-            .partition(|it| can_be_passed(it) && !(old && it.contains(char::is_whitespace)));
+        let (options, left_out) = launch.jvm.iter().cloned().partition(|it| {
+            can_be_passed(it) && !sets_memory(it) && !(old && it.contains(char::is_whitespace))
+        });
         if old {
             let line = match file.get("minecraftArguments").and_then(Value::as_str) {
                 Some(line) => line.to_owned(),
@@ -293,33 +531,14 @@ impl Official {
         };
         Ok(format!("{LINE} {rest}"))
     }
-
-    fn write_version(&self, file: &Map<String, Value>) -> Result<()> {
-        let folder = self.version_folder();
-        std::fs::create_dir_all(&folder).map_err(io(&folder))?;
-        // The launcher puts the game beside the file. That of another version must
-        // not be taken for this one's.
-        let same = self
-            .version_file(ID)
-            .is_ok_and(|old| old.is_some_and(|old| old["inheritsFrom"] == file["inheritsFrom"]));
-        if !same {
-            let jar = folder.join(format!("{ID}.jar"));
-            gone(&jar, std::fs::remove_file(&jar))?;
-        }
-        let text = Value::Object(file.clone()).to_string();
-        Ok(write_atomic(
-            &folder.join(format!("{ID}.json")),
-            text.as_bytes(),
-        )?)
-    }
 }
 
 #[async_trait]
 impl Start for Official {
     fn ready(&self) -> Ready {
-        if let Some(open) = self.open_now() {
+        if let Some(open) = self.open_now(&self.game_folders()) {
             open
-        } else if self.pc.installed().is_empty() {
+        } else if self.installed().is_empty() {
             Ready::NoLauncher
         } else {
             Ready::Yes
@@ -327,12 +546,32 @@ impl Start for Official {
     }
 
     async fn start(&self, launch: &Launch) -> Result<Started> {
-        let (official, launch) = (self.clone(), launch.clone());
-        // It waits for files that another program has open.
-        tokio::task::spawn_blocking(move || official.start_now(&launch))
+        let launch = launch.clone();
+        self.in_turn(move |official| official.start_now(&launch))
             .await
-            .unwrap_or_else(|failed| std::panic::resume_unwind(failed.into_panic()))
     }
+}
+
+/// Puts our version back as it was before, or away if there was none. `false` if it is
+/// not what we have written.
+fn take_back_version(path: &Path, before: Option<&[u8]>, after: &[u8]) -> Result<bool> {
+    let now = read(path, MAX_VERSION)?;
+    if now.as_deref() == before {
+        // It never came to be written.
+    } else if now.as_deref() != Some(after) {
+        return Ok(false);
+    } else if let Some(before) = before {
+        write_atomic(path, before)?;
+    } else {
+        gone(path, std::fs::remove_file(path))?;
+    }
+    if before.is_none()
+        && let Some(folder) = path.parent()
+    {
+        // Only if nothing else is in it.
+        let _ = std::fs::remove_dir(folder);
+    }
+    Ok(true)
 }
 
 /// What is written for one start.
@@ -374,6 +613,33 @@ fn can_be_passed(option: &str) -> bool {
         && !(option.ends_with('\\') && option.contains(char::is_whitespace))
 }
 
+/// Whether an option says how much memory Java takes. That is for the user to choose:
+/// one of these could undo it, or keep Java from starting beside it.
+fn sets_memory(option: &str) -> bool {
+    const SHORT: [&str; 5] = ["-Xmx", "-Xms", "-Xmn", "-mx", "-ms"];
+    const LONG: [&str; 13] = [
+        "MaxHeapSize",
+        "InitialHeapSize",
+        "MinHeapSize",
+        "SoftMaxHeapSize",
+        "NewSize",
+        "MaxNewSize",
+        "MaxRAM",
+        "MaxRAMPercentage",
+        "InitialRAMPercentage",
+        "MinRAMPercentage",
+        "MaxRAMFraction",
+        "InitialRAMFraction",
+        "MinRAMFraction",
+    ];
+    SHORT.iter().any(|it| option.starts_with(it))
+        || option == "-XX:+AggressiveHeap"
+        || option
+            .strip_prefix("-XX:")
+            .and_then(|it| it.split_once('='))
+            .is_some_and(|(name, _)| LONG.contains(&name))
+}
+
 /// Whether it can be the name of a version, and not our own: one folder, never a way
 /// to another.
 fn is_version_id(id: &str) -> bool {
@@ -389,34 +655,67 @@ fn is_version_id(id: &str) -> bool {
 /// The number of a version of the game, such as `1.20.1`, `1.20-pre1` or `23w14a`,
 /// to be compared with others. `None` for anything else, such as a loader's.
 fn game_number(id: &str) -> Option<Vec<u32>> {
-    if let Some((year, week)) = id.split_once('w') {
-        let week = week.get(..2).filter(|_| week.len() == 3)?;
-        let at = year.parse::<u32>().ok()? * 100 + week.parse::<u32>().ok()?;
-        // The weeks in which the arguments became other ones.
-        return Some(match at {
-            2314.. => vec![1, 20],
-            1743.. => vec![1, 13],
+    if let [y1, y2, b'w', w1, w2, b'a'..=b'z'] = id.as_bytes()
+        && [y1, y2, w1, w2].iter().all(|it| it.is_ascii_digit())
+    {
+        // The weeks in which the arguments became other ones. Texts of one length are
+        // in the order of their numbers.
+        return Some(match &id[..5] {
+            week if week >= "23w14" => vec![1, 20],
+            week if week >= "17w43" => vec![1, 13],
             _ => vec![0],
         });
     }
-    let (number, stage) = id.split_once('-').unwrap_or((id, "rc"));
-    if !["pre", "rc", "snapshot"]
-        .iter()
-        .any(|it| stage.starts_with(it))
-    {
-        return None;
+    let short = |text: &str, most: usize| {
+        let digits = (1..=most).contains(&text.len()) && text.bytes().all(|it| it.is_ascii_digit());
+        digits.then(|| text.parse().ok()).flatten()
+    };
+    let (number, stage) = id.split_once('-').map_or((id, None), |(a, b)| (a, Some(b)));
+    if let Some(stage) = stage {
+        let of = ["pre", "rc", "snapshot"]
+            .iter()
+            .find_map(|it| stage.strip_prefix(it))?;
+        let _: u32 = short(of.strip_prefix('-').unwrap_or(of), 2)?;
     }
-    let number: Option<Vec<u32>> = number.split('.').map(|part| part.parse().ok()).collect();
-    number.filter(|number| number.len() > 1)
+    let number: Option<Vec<u32>> = number.split('.').map(|part| short(part, 3)).collect();
+    number.filter(|number| (2..=3).contains(&number.len()))
 }
 
-fn lower(path: &Path) -> String {
-    path.to_string_lossy().to_lowercase()
+/// Whether a process is a game that works in one of `folders`. If Windows does not tell
+/// where it works, one with the Java of the official launcher is taken for it.
+pub(super) fn is_game(it: &Running, folders: &[String], places: &[String]) -> bool {
+    is_java(&it.name)
+        && match (&it.folder, &it.program) {
+            (Some(folder), _) => folders.contains(&plain(folder)),
+            (None, Some(program)) => is_official(program, places),
+            (None, None) => false,
+        }
+}
+
+/// The folders the Java of these launchers can be in, besides those that are known by
+/// their name.
+pub(super) fn places(installed: &[Installed]) -> Vec<String> {
+    installed
+        .iter()
+        .filter_map(|it| match it {
+            Installed::Old(program) => Some(plain(program.parent()?) + r"\"),
+            Installed::Store => None,
+        })
+        .collect()
+}
+
+/// A path to be compared with others: where it leads, if it is there, without what
+/// Windows takes for the same.
+pub(super) fn plain(path: &Path) -> String {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = path.to_string_lossy().to_lowercase().replace('/', r"\");
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    text.trim_end_matches('\\').to_owned()
 }
 
 /// Whether a program is in one of the folders of the official launcher.
 fn is_official(program: &Path, places: &[String]) -> bool {
-    let program = lower(program);
+    let program = plain(program);
     places.iter().any(|place| program.starts_with(place))
         || program
             .split('\\')

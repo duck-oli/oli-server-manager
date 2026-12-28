@@ -121,13 +121,25 @@ pub fn without_entry(text: &[u8]) -> Option<Vec<u8>> {
         return Some(text.to_vec());
     };
     let end = places.ends[at];
-    // One comma goes with it: the one before, or that behind the first.
+    // One comma goes with it: the one before, or that behind the first. The spaces
+    // around the value before it stay.
     let (from, to) = match at.checked_sub(1) {
-        Some(before) => (places.ends[before], end),
+        Some(before) => {
+            let before = places.ends[before];
+            (before + places.text[before..].find(',')?, end)
+        }
         None if places.ends.len() > 1 => (places.open, end + places.text[end..].find(',')? + 1),
         None => (places.open, end),
     };
     Some(places.with(from, to, ""))
+}
+
+/// The folder our entry has the game in. `None` also if there is no entry.
+pub fn game_dir(text: &[u8]) -> Option<String> {
+    let (_, value) = Places::of(text)?.ours?;
+    let Members(fields) = serde_json::from_str(value.get()).ok()?;
+    let (_, folder) = only(&fields, "gameDir")??;
+    serde_json::from_str(folder.get()).ok()
 }
 
 /// Our entry as it is written, with what else was in it `before`.

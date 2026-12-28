@@ -18,6 +18,10 @@ pub enum Error {
     /// is left alone.
     #[error("{0} is not a list of installations that can be changed")]
     StrangeProfiles(&'static str),
+    /// A list of installations, or a folder on the way to our version, is a link:
+    /// what is written there would go elsewhere, or take its place.
+    #[error("{0} is a link")]
+    Linked(&'static str),
     /// Neither a version of the game nor a loader that was made ready, or the file
     /// of the loader is not what it should be.
     #[error("there is no such version to start")]

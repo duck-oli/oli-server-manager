@@ -1405,6 +1405,12 @@ const WRITERS_LIMIT: Duration = if cfg!(test) {
 
 /// `write_atomic` that asks `check` before every try, and replaces nothing once it
 /// fails.
+///
+/// The file is replaced a moment after `check` has said yes, not together with it:
+/// what someone else writes in between is lost. While the file is held by another
+/// program, or `check` fails with [`Error::InUse`] or with the error Windows gives for
+/// such a file, all of it is tried again for a while. So `check` can run many times,
+/// and an error of it does not always come back.
 pub fn write_atomic_if(path: &Path, bytes: &[u8], check: impl FnMut() -> Result<()>) -> Result<()> {
     persist_if(stage(path, bytes)?, path, check).map_err(io_error(path))?
 }
@@ -1469,7 +1475,9 @@ pub(crate) fn stage(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
 /// All of a file that is no longer than `limit`.
 pub fn read_up_to(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    File::open(path)?
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
         return Err(ErrorKind::FileTooLarge.into());
     }
