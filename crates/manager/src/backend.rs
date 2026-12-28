@@ -6,7 +6,7 @@
 //! their time. Such a call gives a [`Fut`] whose work runs on tokio.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     io::Read as _,
     path::{Path, PathBuf},
@@ -725,6 +725,7 @@ impl CoreBackend {
             session: Mutex::new(false),
             turns: Mutex::default(),
             noting: Mutex::default(),
+            unmet: Mutex::default(),
             in_hand: watch::Sender::new(0),
             #[cfg(test)]
             stand_ins: Mutex::default(),
@@ -1545,8 +1546,8 @@ impl Backend for CoreBackend {
     }
 
     fn back_up_auto(&self, id: &str, cause: Cause) -> Fut<Result<Auto>> {
-        let id = id.to_string();
-        self.with_backups(move |backups| async move { backups.auto(&id, cause).await })
+        let (id, joined) = (id.to_string(), self.joined.clone());
+        self.with_backups(move |_| async move { joined.auto(&id, cause).await })
     }
 
     fn cancel_backup(&self, job: u64) {
@@ -1830,6 +1831,9 @@ struct Joined {
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Held by whoever reads and writes the note of the servers to back up.
     noting: Mutex<()>,
+    /// Those the note names whose backup failed since the app was started: the next
+    /// start tries again, or any automatic backup that succeeds makes up for it.
+    unmet: Mutex<HashSet<String>>,
     /// How much is done with the backups or was asked for and has not begun.
     in_hand: watch::Sender<usize>,
     /// What a test says of the state of a server, in place of what runs it.
@@ -2153,17 +2157,31 @@ impl Joined {
         self.back_up_stopped(id, clean).await;
     }
 
-    /// Backs up a server that the note names, and takes it off the note.
+    /// Backs up a server that the note names, and takes it off the note. If that
+    /// fails it stays, but not if the user stopped it.
     async fn back_up_stopped(&self, id: &str, clean: bool) {
         let made = match clean {
             true => self.backups.auto(id, Cause::OnStop).await,
             false => self.backups.auto_keeping(id, Cause::OnStop).await,
         };
-        // How it fails is on the list of what is done with the backups.
-        if let Err(error) = made {
-            tracing::warn!(server = %id, kind = error.kind(), "not backed up after its stop");
+        match made {
+            Ok(_) | Err(Error::Cancelled) => self.note(id, None).await,
+            // How it fails is on the list of what is done with the backups.
+            Err(error) => {
+                tracing::warn!(server = %id, kind = error.kind(), "not backed up after its stop");
+                locked(&self.unmet).insert(id.to_string());
+            }
         }
-        self.note(id, None).await;
+    }
+
+    /// Makes an automatic backup, which also makes up for one that is noted and
+    /// failed.
+    async fn auto(&self, id: &str, cause: Cause) -> Result<Auto> {
+        let made = self.backups.auto(id, cause).await?;
+        if matches!(made, Auto::Made(_)) && locked(&self.unmet).contains(id) {
+            self.note(id, None).await;
+        }
+        Ok(made)
     }
 
     /// Notes that a server is still to be backed up for its stop, which was `clean`
@@ -2174,6 +2192,7 @@ impl Joined {
         };
         let noted = tokio::task::spawn_blocking(move || {
             joined.change_note(|noted| {
+                locked(&joined.unmet).remove(&id);
                 noted.retain(|other| other.id != id);
                 noted.extend(clean.map(|clean| Owed { id, clean }));
             });
@@ -2232,18 +2251,23 @@ impl Joined {
         let on_stop = |id: &String| plans.get(id).map_or(true, |plans| plans.backup.on_stop);
         let owed: Vec<String> = running.into_iter().filter(on_stop).collect();
         self.change_note(|noted| {
+            locked(&self.unmet).retain(|id| !owed.contains(id));
             noted.retain(|one| !owed.contains(&one.id));
             noted.extend(owed.into_iter().map(|id| Owed { id, clean: false }));
         });
     }
 
-    /// Backs up, once each, the servers that the note names.
+    /// Backs up, once each, the servers that the note names and that were not tried
+    /// since the app was started.
     async fn back_up_noted(&self) {
         let Some(joined) = self.me.upgrade() else {
             return;
         };
         let noted = tokio::task::spawn_blocking(move || joined.change_note(|noted| noted.clone()));
         for Owed { id, clean } in noted.await.unwrap_or_default() {
+            if locked(&self.unmet).contains(&id) {
+                continue;
+            }
             // One that is not listed or not backed up like this any more.
             if self.backs_up_on_stop(&id).await == Some(false) {
                 self.note(&id, None).await;
@@ -2326,7 +2350,7 @@ impl Hands for Joined {
     async fn backup(&self, id: &str, cause: Cause) -> Result<Auto> {
         let _in_hand = InHand::of(self);
         self.until_ready().await;
-        self.backups.auto(id, cause).await
+        self.auto(id, cause).await
     }
 }
 
@@ -3787,6 +3811,98 @@ mod tests {
         // Windows ends: whether it is wanted is looked at by the next start.
         backend.joined.leave_note(vec!["a".to_string()]);
         assert_eq!(read_note(&backend.ctx.paths.state.join(NOTE_FILE)), ["a"]);
+    }
+
+    #[test]
+    fn a_noted_backup_that_fails_stays_noted_until_one_succeeds() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = paths_in(&temp);
+        let note = paths.state.join(NOTE_FILE);
+        let away = temp.path().join("away");
+        let failed = |backend: &CoreBackend| {
+            let jobs = backend.backup_jobs().borrow().clone();
+            let failed = jobs
+                .iter()
+                .filter(|job| matches!(job.state, JobState::Failed(_)));
+            failed.map(|job| job.id).collect::<Vec<_>>()
+        };
+        let dir = {
+            let runtime = runtime();
+            let backend = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
+            add_with_world(&backend, &temp.path().join("a"), "a", true);
+            started(&backend);
+            let states = watch::Sender::new(RunSnapshot::STOPPED);
+            backend.joined.stand_in("a", states.subscribe());
+            backend.joined.follow("a");
+            ends(&backend, &states, 1, 0, (true, false));
+            assert!(!note.exists());
+            // The drive with the backups is not there.
+            let dir = backend.ctx.plans.get("a").unwrap().backup.dir.unwrap();
+            std::fs::rename(&dir, &away).unwrap();
+            ends(&backend, &states, 2, 1, (true, false));
+            assert_eq!(failed(&backend).len(), 1);
+            assert_eq!(std::fs::read_to_string(&note).unwrap(), "a\tunclean");
+            dir
+        };
+        let runtime = runtime();
+        let backend = CoreBackend::open(&paths, runtime.handle().clone()).unwrap();
+        started(&backend);
+        let told = failed(&backend);
+        assert_eq!(told.len(), 1, "the next start tries it again");
+        // Windows began to end, and goes on.
+        *locked(&backend.joined.session) = true;
+        backend.session_goes_on();
+        let work = backend.backup_work();
+        until("nothing is in hand", || *work.borrow() == 0);
+        assert_eq!(failed(&backend), told, "and that once");
+        assert_eq!(read_note(&note), ["a"]);
+
+        std::fs::rename(&away, &dir).unwrap();
+        let cause = Cause::Every { minutes: 180 };
+        let hands: &dyn Hands = &*backend.joined;
+        let made = runtime.block_on(hands.backup("a", cause)).unwrap();
+        assert!(matches!(made, Auto::Made(_)), "{made:?}");
+        assert!(!note.exists(), "the next one that succeeds makes up for it");
+    }
+
+    #[test]
+    fn a_backup_that_is_not_seen_to_yet_stays_noted_whatever_else_is_made() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let backend = CoreBackend::open(&paths_in(&temp), runtime.handle().clone()).unwrap();
+        add_with_world(&backend, &temp.path().join("a"), "a", true);
+        started(&backend);
+        // One of the running server is made while Windows begins to end.
+        backend.joined.leave_note(vec!["a".to_string()]);
+        let cause = Cause::Every { minutes: 180 };
+        let hands: &dyn Hands = &*backend.joined;
+        runtime.block_on(hands.backup("a", cause)).unwrap();
+        let note = backend.ctx.paths.state.join(NOTE_FILE);
+        assert_eq!(read_note(&note), ["a"], "how it is after its stop");
+    }
+
+    #[test]
+    fn a_noted_backup_that_the_user_stops_is_not_owed_any_more() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let (backend, is_reached, go_on) = holding_copies(&temp, &runtime);
+        started(&backend);
+        let set = backend.ctx.plans.change("a", |plans| {
+            plans.backup.on_stop = true;
+            Ok(())
+        });
+        set.unwrap();
+        let joined = backend.joined.clone();
+        let stopping = runtime.spawn(async move { joined.after_stop("a", 1, true).await });
+        is_reached.recv_timeout(PATIENCE).unwrap();
+        let note = backend.ctx.paths.state.join(NOTE_FILE);
+        assert_eq!(read_note(&note), ["a"]);
+        let job = backend.backup_jobs().borrow()[0].id;
+        backend.cancel_backup(job);
+        go_on.send(()).unwrap();
+        runtime.block_on(stopping).unwrap();
+        assert!(automatic(&backend, "a").is_empty());
+        assert!(!note.exists());
     }
 
     #[test]
