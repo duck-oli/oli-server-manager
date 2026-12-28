@@ -61,9 +61,9 @@ impl Entry {
 }
 
 /// What a look into the folders of a server found.
-struct Look {
-    server: Server,
-    found: Vec<(Kind, Vec<Entry>)>,
+pub(super) struct Look {
+    pub(super) server: Server,
+    pub(super) found: Vec<(Kind, Vec<Entry>)>,
     /// Every folder was looked into, so what was not found is not there.
     whole: bool,
 }
@@ -142,7 +142,7 @@ impl Contents {
         unusable.map_or(Ok(()), Err)
     }
 
-    async fn blocking<T: Send + 'static>(
+    pub(super) async fn blocking<T: Send + 'static>(
         &self,
         work: impl FnOnce(&Contents) -> T + Send + 'static,
     ) -> T {
@@ -155,7 +155,7 @@ impl Contents {
     }
 
     /// The list of one kind, from what was found and what is noted.
-    fn items(
+    pub(super) fn items(
         &self,
         id: &str,
         held: &Held,
@@ -195,7 +195,11 @@ impl Contents {
 
     /// `recognise`, for whoever holds the server's turn to ask. With what was
     /// found comes an answer that could not be used, if there was one.
-    async fn recognise_in_turn(&self, id: &str, held: &Arc<Held>) -> Result<(Look, Option<Error>)> {
+    pub(super) async fn recognise_in_turn(
+        &self,
+        id: &str,
+        held: &Arc<Held>,
+    ) -> Result<(Look, Option<Error>)> {
         let (of, kept) = (id.to_string(), held.clone());
         let (look, unhashed) = self
             .blocking(move |contents| contents.take_stock(&of, &kept))
@@ -366,7 +370,13 @@ impl Contents {
     /// Asks for the newest versions that fit of the files of one kind: releases,
     /// and betas for those that are betas. Where no release fits and what is there
     /// does not either, a beta is the newest there is.
-    async fn ask_newest(&self, id: &str, held: &Held, fit: &Fit, entries: &[Entry]) -> Result<()> {
+    pub(super) async fn ask_newest(
+        &self,
+        id: &str,
+        held: &Held,
+        fit: &Fit,
+        entries: &[Entry],
+    ) -> Result<()> {
         let mut releases = HashSet::new();
         let mut early = HashSet::new();
         let mut unfit = HashSet::new();
@@ -492,13 +502,13 @@ impl Known {
 }
 
 /// What is noted of the file as it is now.
-fn known<'a>(record: &'a Record, entry: &Entry) -> Option<&'a Known> {
+pub(super) fn known<'a>(record: &'a Record, entry: &Entry) -> Option<&'a Known> {
     let known = record.files.get(&entry.at)?;
     let same = !entry.folder && known.size == entry.size && known.modified == entry.modified;
     same.then_some(known)
 }
 
-fn fit_of(server: &Server, kind: Kind) -> Option<Fit> {
+pub(super) fn fit_of(server: &Server, kind: Kind) -> Option<Fit> {
     let config = &server.config;
     fit(config.kind, config.loader, &config.game, kind)
 }
@@ -515,9 +525,22 @@ fn version_fits(known: &Known, fit: &Fit) -> bool {
     game && any_fits(&known.loaders, fit)
 }
 
+/// Whether a version can be put into the server: it is made for it, is not for
+/// players alone, and has a file.
+pub(super) fn takes(version: &Version, fit: &Fit) -> bool {
+    let game = version.games.is_empty() || version.games.contains(&fit.game);
+    game && any_fits(&version.loaders, fit)
+        && version.environment.as_deref() != Some("client_only")
+        && version.main_file().is_some()
+}
+
 /// The newer version that was offered for the file, if it is one.
 fn newer(known: &Known, fit: &Fit, offer: Option<&Offer>) -> Option<Newer> {
     let version = offer.filter(|offer| offer.fit == *fit)?.version.as_ref()?;
+    // The answer is from outside: it could name anything.
+    if Some(&version.project) != known.project.as_ref() || !takes(version, fit) {
+        return None;
+    }
     // What fits takes the place of what does not, whenever it was published.
     let later = known
         .published
@@ -781,7 +804,7 @@ fn sha512_of(file: &Path) -> io::Result<Sha512> {
 /// An answer of Modrinth's that cannot be used says nothing of what it was asked
 /// about, and the other questions are still asked: it is kept in `unusable` for
 /// the end, and `None` is given. Any other error ends the asking at once.
-fn put_off<T>(answer: Result<T>, unusable: &mut Option<Error>) -> Result<Option<T>> {
+pub(super) fn put_off<T>(answer: Result<T>, unusable: &mut Option<Error>) -> Result<Option<T>> {
     match answer {
         Ok(answer) => Ok(Some(answer)),
         Err(error @ Error::BadAnswer { .. }) => {
@@ -793,7 +816,7 @@ fn put_off<T>(answer: Result<T>, unusable: &mut Option<Error>) -> Result<Option<
 }
 
 /// A question to Modrinth that is not waited for without end.
-async fn within<T>(question: impl Future<Output = Result<T>>) -> Result<T> {
+pub(super) async fn within<T>(question: impl Future<Output = Result<T>>) -> Result<T> {
     let answered = tokio::time::timeout(QUESTION, question).await;
     answered.unwrap_or(Err(Error::Offline))
 }
