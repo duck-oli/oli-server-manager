@@ -25,6 +25,7 @@ use mcsm_core::run::{Level, Options, RunState, Supervisor};
 use mcsm_core::store::Store;
 use mcsm_core::{CoreCtx, Error, Result};
 use tempfile::TempDir;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -49,6 +50,7 @@ const SHORT: Duration = Duration::from_secs(1);
 struct World {
     supervisor: Arc<Supervisor>,
     folder: PathBuf,
+    port: u16,
     _dir: TempDir,
 }
 
@@ -112,6 +114,7 @@ impl World {
         fs::write(folder.join(PROPERTIES), settings).unwrap();
         World {
             supervisor,
+            port,
             folder,
             _dir: dir,
         }
@@ -158,6 +161,43 @@ impl World {
         tokio::time::sleep(Duration::from_millis(300)).await;
         // The most that waits is 64 KB.
         self.server(&format!("echo {}", "y".repeat(65_536 - 5 - room)));
+    }
+
+    /// Waits until the server has printed a line that ends like this.
+    async fn log_line_seen(&self, end: &str) {
+        let start = Instant::now();
+        while !self
+            .supervisor
+            .console("a")
+            .0
+            .iter()
+            .any(|line| line.text.ends_with(end))
+        {
+            assert!(start.elapsed() < PATIENCE);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Has a kick hold the turn of this server, which does not listen itself,
+    /// for as long as a server is given to answer: what it asks there is this
+    /// test, which never does. The kick is "Nobody"'s.
+    async fn hold_the_turn(&self) -> (JoinHandle<Result<Told>>, Vec<TcpStream>) {
+        let listener = TcpListener::bind(("127.0.0.1", self.port)).await.unwrap();
+        let kick = self.kick("Nobody", None);
+        let mut held = Vec::new();
+        let quiet = Duration::from_millis(100);
+        while let Ok(Ok((stream, _))) = tokio::time::timeout(quiet, listener.accept()).await {
+            held.push(stream);
+        }
+        assert!(!held.is_empty());
+        (kick, held)
+    }
+
+    /// What was typed besides the kicks that only hold the turn.
+    fn typed_for_lists(&self) -> Vec<String> {
+        let mut typed = self.typed();
+        typed.retain(|command| command != "minecraft:kick Nobody");
+        typed
     }
 
     /// Waits until the file holds this.
@@ -1417,4 +1457,160 @@ async fn what_is_no_name_or_address_is_never_so_already() {
     let asked = world.tell(Edit::PardonIp("::1".into()));
     assert_eq!(answer(asked).await, Told::Done(None));
     assert_eq!(world.typed(), Vec::<String>::new());
+}
+
+// A command that was taken in was sent, whatever became of writing it.
+
+#[tokio::test]
+async fn what_was_taken_in_by_a_console_that_closed_is_told_by_the_files() {
+    for both in [false, true] {
+        let world = World::new(ServerKind::Paper, "--close-input", LONG)
+            .with_lists()
+            .await;
+        world.log_line_seen("closed").await;
+        let asked = if both {
+            world.ban_with_ip(steve(), None)
+        } else {
+            world.tell(Edit::Op(steve()))
+        };
+        // Whether a second one is still taken in is a matter of time.
+        while world.typed().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if both {
+            world.write(BANNED_IPS, &ip_ban("10.0.0.7", "a"));
+            world.write(BANNED, &ban(STEVE, "forever", "a"));
+        } else {
+            world.write(OPS, &op(4, false));
+        }
+        done(asked).await;
+        // What comes now is not even taken in.
+        let refused = world.tell(Edit::Allow(steve())).await.unwrap();
+        assert!(
+            matches!(refused, Err(Error::ConsoleClosed(_))),
+            "{refused:?}"
+        );
+    }
+}
+
+// The watch for what comes late.
+
+#[tokio::test]
+async fn nothing_is_taken_back_once_the_time_of_the_watch_is_up() {
+    let late = Duration::from_millis(500);
+    let world = World::late(SHORT, late).await;
+    not_taken(world.tell(Edit::Op(steve()))).await;
+    world.write(OPS, &listed(OTHER, r#","level":4"#));
+    // Nothing runs meanwhile: the next look is after the end.
+    std::thread::sleep(late * 2);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(world.typed(), ["minecraft:op Steve"]);
+}
+
+#[tokio::test]
+async fn a_watch_does_not_act_after_waiting_past_its_end_for_the_turn() {
+    let world = World::late(SHORT, Duration::from_secs(1)).await;
+    not_taken(world.tell(Edit::Op(steve()))).await;
+    let (kick, _held) = world.hold_the_turn().await;
+    world.write(OPS, &listed(OTHER, r#","level":4"#));
+    let _ = kick.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(world.typed_for_lists(), ["minecraft:op Steve"]);
+}
+
+#[tokio::test]
+async fn a_watch_leaves_the_files_of_a_later_run_alone() {
+    let world = World::late(SHORT, LONG).await;
+    not_taken(world.tell(Edit::Op(steve()))).await;
+    let (kick, _held) = world.hold_the_turn().await;
+    let theirs = listed(OTHER, r#","level":4"#);
+    world.write(OPS, &theirs);
+    // The watch waits for the turn while the server is run once more.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    world.supervisor.stop("a").await.unwrap();
+    let port = free_port();
+    let settings = format!("server-ip=127.0.0.1\nserver-port={port}\n");
+    world.write(PROPERTIES, &settings);
+    world.start().await;
+    world.supervisor.stop("a").await.unwrap();
+    let _ = kick.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(world.text(OPS), theirs);
+}
+
+#[tokio::test]
+async fn a_watch_sends_no_name_where_the_one_who_was_meant_has_it_too() {
+    let world = World::late(SHORT, LONG).await;
+    not_taken(world.tell(Edit::Op(steve()))).await;
+    let both = both(
+        &listed(STEVE, r#","level":4"#),
+        &listed(OTHER, r#","level":4"#),
+    );
+    world.write(OPS, &both);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(world.typed(), ["minecraft:op Steve"]);
+    assert_eq!(world.text(OPS), both);
+}
+
+#[tokio::test]
+async fn asking_for_another_number_leaves_the_rest_watched() {
+    let world = World::late(SHORT, LONG).await;
+    not_taken(world.tell(Edit::Op(steve()))).await;
+    // A third one comes late, and another is asked for before the watch saw it.
+    let third = "00000000-0000-0000-0000-0000000000c3";
+    world.write(OPS, &listed(third, r#","level":4"#));
+    let asked = world.tell(Edit::Op(account("Steve", OTHER)));
+    world.sent(2).await;
+    not_taken(asked).await;
+    assert_eq!(world.sent(3).await[2], "minecraft:deop Steve");
+    world.write(OPS, "[]");
+}
+
+// An address that was replaced is not the one that came.
+
+#[tokio::test]
+async fn an_address_is_only_pardoned_while_its_entry_is_the_one_that_came() {
+    let world = World::running(LONG).await;
+    let asked = world.ban_with_ip(steve(), None);
+    world.sent(2).await;
+    world.write(BANNED_IPS, &ip_ban("10.0.0.7", "a"));
+    world.write(BANNED, &ban(OTHER, "forever", "a"));
+    world.sent(3).await;
+    // Somebody bans it anew while the account is pardoned.
+    let theirs = ip_ban("10.0.0.7", "theirs");
+    world.write(BANNED_IPS, &theirs);
+    world.write(BANNED, "[]");
+    not_taken(asked).await;
+    assert_eq!(world.typed().len(), 3);
+    assert_eq!(world.text(BANNED_IPS), theirs);
+}
+
+#[tokio::test]
+async fn nor_is_it_taken_out_of_the_files_of_a_server_that_ended() {
+    let world = World::running(LONG).await;
+    let asked = world.ban_with_ip(steve(), None);
+    world.sent(2).await;
+    world.write(BANNED_IPS, &ip_ban("10.0.0.7", "a"));
+    world.write(BANNED, &ban(OTHER, "forever", "a"));
+    world.sent(3).await;
+    let theirs = ip_ban("10.0.0.7", "theirs");
+    world.write(BANNED_IPS, &theirs);
+    world.server("exit 0");
+    not_taken(asked).await;
+    assert_eq!(world.text(BANNED), "[]");
+    assert_eq!(world.text(BANNED_IPS), theirs);
+}
+
+#[tokio::test]
+async fn one_who_was_listed_before_does_not_keep_a_late_stranger() {
+    let world = World::late(SHORT, LONG).await;
+    let third = "00000000-0000-0000-0000-0000000000c3";
+    let theirs = listed(third, r#","level":4"#);
+    world.write(OPS, &theirs);
+    // Not asked for, then or since.
+    not_taken(world.tell(Edit::Op(steve()))).await;
+    let came = both(&theirs, &listed(OTHER, r#","level":4"#));
+    world.write(OPS, &came);
+    assert_eq!(world.sent(2).await[1], "minecraft:deop Steve");
+    world.write(OPS, &theirs);
 }

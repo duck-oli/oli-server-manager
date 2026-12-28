@@ -440,7 +440,8 @@ impl Supervisor {
     }
 
     /// `send_to` a run that is running: refused as not running also while it is
-    /// starting or stopping.
+    /// starting or stopping. `Ok` once the line is taken in, whether or not it
+    /// can then be written.
     pub(crate) fn send_while_running(&self, id: &str, run: u64, command: &str) -> Result<()> {
         self.type_into(id, command, Some(run), true)
     }

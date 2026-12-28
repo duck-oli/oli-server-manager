@@ -329,6 +329,11 @@ impl Slot {
             commands.push(command.to_string()).map_err(refused)?;
         }
         drop(phase);
+        // Who goes by what the files show is only told whether it was taken in:
+        // a write that fails after that may have reached the server.
+        if only_running {
+            return Ok(());
+        }
         commands.settle(WRITE_WAIT).map_err(refused)
     }
 

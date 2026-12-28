@@ -326,11 +326,20 @@ pub fn holds(server_dir: &Path, edit: &Edit) -> Result<bool> {
     let (_, body) = body_of(list, &bytes)?;
     let entries = entries_of(list, body)?;
     let entries = list.standing(&entries, SystemTime::now());
-    Ok(if adds {
-        entries.iter().any(|entry| whom.stands_for(entry))
-    } else {
-        !entries.iter().any(|entry| whom.is(entry))
-    })
+    Ok(is_so(entries, &whom, adds))
+}
+
+/// Whether the entries of a list that stand are as a change asks.
+pub(super) fn is_so<'a>(
+    standing: impl IntoIterator<Item = &'a Value>,
+    whom: &Whom,
+    adds: bool,
+) -> bool {
+    let mut standing = standing.into_iter();
+    match adds {
+        true => standing.any(|entry| whom.stands_for(entry)),
+        false => !standing.any(|entry| whom.is(entry)),
+    }
 }
 
 /// Whom a change of a list is about, and whether it puts them on it. `None` for
