@@ -423,7 +423,8 @@ fn unturned(text: &str) -> String {
     text.chars().filter(|&c| !turns(c)).collect()
 }
 
-/// A name as Windows compares it: each character by itself in upper case.
+/// A name as Windows compares it: each character by itself in upper case, and
+/// then in lower case, which brings together two that are upper case alike.
 fn folded(name: &str) -> String {
     let upper = |c: char| {
         let mut upper = c.to_uppercase();
@@ -433,7 +434,10 @@ fn folded(name: &str) -> String {
             _ => c,
         }
     };
-    name.chars().map(upper).collect()
+    name.chars()
+        .map(upper)
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 fn all_apart<T: Eq + std::hash::Hash>(mut items: impl Iterator<Item = T>) -> bool {

@@ -522,6 +522,8 @@ fn names_that_windows_takes_for_one_are_refused() {
         ("a.jar", "a.jar"),
         ("a.jar", "A.JAR"),
         ("모드ä.jar", "모드Ä.jar"),
+        // One letter in upper case is written with two.
+        ("\u{1f80}.jar", "\u{1f88}.jar"),
     ] {
         let (sent, read) = twice((Place::Mod, one), (Place::Mod, two));
         assert!(matches!(sent, Err(Error::Bad(_))), "{one} {two}");
@@ -625,7 +627,7 @@ fn a_frame_of_tiny_entries_stops_at_the_limit() {
 
     let body = full_of(r#"{"version":1,"servers":["#, &card, "]}");
     assert_eq!(Told::read(&body), Err(too_many));
-    let start = r#"{"version":1,"servers":[{"ports":["#;
+    let start = r#"{"version":1,"servers":[{"kind":"paper","ports":["#;
     let body = full_of(start, port, "]}]}");
     assert_eq!(Told::read(&body), Err(too_many));
     let start = r#"{"list":1,"memory_mb":1,"jvm":[],"files":["#;
@@ -796,4 +798,112 @@ fn what_turns_the_direction_of_writing_is_not_shown() {
         let read = told_with("/servers/0/id", json!(name));
         assert!(matches!(read, Err(Error::Bad(_))), "{name:?}: {read:?}");
     }
+}
+
+#[test]
+fn what_is_under_a_new_tag_may_have_any_shape() {
+    // Ports.
+    let mut json = json_of(told().frame());
+    json["servers"][0]["ports"][0] = json!({"proto": "new", "number": {"a": 1}});
+    let read = read_told(&json).unwrap();
+    assert_eq!(read.left_out, 1);
+    assert_eq!(
+        read.servers[0].ports.len(),
+        told().servers[0].ports.len() - 1
+    );
+
+    // Servers, by their own kind and by that of their loader.
+    for new in [
+        json!({"kind": "new", "id": 3, "loader": [1], "ports": {}, "state": 4}),
+        json!({"kind": "paper", "loader": {"kind": "new", "version": 3}, "ports": 1}),
+    ] {
+        let mut json = json_of(told().frame());
+        json["servers"][0] = new.clone();
+        let read = read_told(&json).unwrap_or_else(|error| panic!("{new}: {error}"));
+        assert_eq!((read.servers.len(), read.left_out), (0, 1), "{new}");
+    }
+
+    // Files and the modpack. Without a `must` that can be read, one is needed.
+    for (new, needed) in [
+        (json!({"place": "new", "from": [1], "must": false}), false),
+        (json!({"place": "new", "from": [1], "must": true}), true),
+        (json!({"place": "new", "name": 3}), true),
+        (json!({"place": "new", "must": "no"}), true),
+        (
+            json!({"place": "mod", "from": {"at": "new"}, "must": false, "size": "big"}),
+            false,
+        ),
+    ] {
+        let mut json = json_of(pack().frame());
+        json["files"][0] = new.clone();
+        let read = read_pack(&json).unwrap_or_else(|error| panic!("{new}: {error}"));
+        assert_eq!((read.left_out, read.left_out_needed), (1, needed), "{new}");
+    }
+    let mut json = json_of(pack().frame());
+    json["modpack"] = json!({"from": {"at": "new"}, "title": 3, "sha512": []});
+    let read = read_pack(&json).unwrap();
+    assert_eq!((read.modpack, read.left_out_needed), (None, true));
+
+    // Under a tag that is known, a wrong shape is still refused, and so is a
+    // list in the place of an entry.
+    for (at, wrong) in [
+        ("/files/0/from", json!(["host"])),
+        ("/files/0/from", json!({"at": "web", "page": [1]})),
+        ("/files/0", json!(["mod"])),
+        ("/files/0/size", json!({})),
+    ] {
+        let read = pack_with(at, wrong.clone());
+        assert!(matches!(read, Err(Error::Bad(_))), "{at} {wrong}: {read:?}");
+    }
+}
+
+#[test]
+fn a_question_is_read_by_the_parts_of_its_own_kind() {
+    for body in [
+        r#"{"ask":"watch","from":"a cursor"}"#,
+        r#"{"ask":"watch","id":3,"port":"a","sha512":[]}"#,
+    ] {
+        assert_eq!(Ask::read(body.as_bytes()), Ok(Ask::Watch), "{body}");
+    }
+    let body = r#"{"ask":"pack","id":"a","from":"x","port":-1}"#;
+    let pack = Ask::Pack {
+        id: "a".to_string(),
+    };
+    assert_eq!(Ask::read(body.as_bytes()), Ok(pack));
+    // A list is not taken for the parts in their order.
+    for body in [r#"["watch"]"#, r#"["pack"]"#] {
+        let read = Ask::read(body.as_bytes());
+        assert!(matches!(read, Err(Error::Bad(_))), "{body}: {read:?}");
+    }
+}
+
+#[test]
+fn what_is_past_the_limit_is_counted_and_not_looked_into() {
+    let too_many = Error::Bad("too many");
+    let mut json = json_of(told().frame());
+    let mut servers = vec![json["servers"][0].clone(); MAX_SERVERS];
+    servers.push(json!(1));
+    json["servers"] = json!(servers);
+    assert_eq!(read_told(&json), Err(too_many));
+
+    let mut json = json_of(pack().frame());
+    let mut options = vec![json!("-server"); MAX_OPTIONS];
+    options.push(json!(1));
+    json["jvm"] = json!(options);
+    assert_eq!(read_pack(&json), Err(too_many));
+}
+
+#[test]
+fn a_frame_that_is_not_utf8_is_not_read() {
+    // Also where nothing would look: in a part that is passed over.
+    let spoilt = |frame: Result<Vec<u8>>| {
+        let mut body = body_with(frame, "{", r#"{"new":["@"],"#);
+        let at = body.iter().position(|&b| b == b'@').unwrap();
+        body[at] = 0xff;
+        body
+    };
+    let refused = Error::Bad("not the words");
+    assert_eq!(Told::read(&spoilt(told().frame())), Err(refused));
+    assert_eq!(Pack::read(&spoilt(pack().frame())), Err(refused));
+    assert_eq!(Ask::read(&spoilt(Ask::Servers.frame())), Err(refused));
 }
