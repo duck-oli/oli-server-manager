@@ -786,7 +786,10 @@ fn a_server_pack_that_brings_plugins_too_is_offered_the_loader_of_its_mods(
 #[gpui_kit::test]
 fn kept_files_go_to_the_bin_only_after_a_question_that_counts_them(cx: &mut TestAppContext) {
     let backend = DemoBackend::pack_mockup();
-    backend.set_pack_kept(COBBLE, &["config/old.toml", "mods/mine.jar.disabled"]);
+    backend.set_pack_kept(
+        COBBLE,
+        &["1.8.3/config/old.toml", "1.8.3/mods/mine.jar.disabled"],
+    );
     let run = contents(cx, backend);
 
     run.open_kept(cx);
@@ -819,26 +822,49 @@ fn kept_files_go_to_the_bin_only_after_a_question_that_counts_them(cx: &mut Test
 #[gpui_kit::test]
 fn the_menu_lists_every_kept_file_and_the_card_those_of_the_update(cx: &mut TestAppContext) {
     let backend = DemoBackend::pack_mockup();
-    backend.set_pack_kept(COBBLE, &["config/old.toml"]);
+    backend.set_pack_kept(
+        COBBLE,
+        &["1.8.3/config/old.toml", "1.8.3/config/other.toml"],
+    );
     let run = contents(cx, backend);
     run.update(cx, "끄고 업데이트");
+    // The pack that was left is said once, above its files.
+    let said = |run: &Run, cx: &mut TestAppContext, text: &str| {
+        let names = run.names(cx);
+        names.iter().filter(|name| *name == text).count()
+    };
 
     run.click(cx, "바뀐 설정 파일 보기");
     assert!(run.has(cx, "config/cobblemon/main.json 내 파일 보기"));
     assert!(!run.has(cx, "config/old.toml 내 파일 보기"));
+    assert_eq!(said(&run, cx, "1.8.4"), 1);
+    assert_eq!(said(&run, cx, "1.8.3"), 0);
     run.press(cx, "escape");
 
     run.open_kept(cx);
     assert!(run.has(cx, "config/cobblemon/main.json 내 파일 보기"));
     assert!(run.has(cx, "config/old.toml 내 파일 보기"));
+    assert!(run.has(cx, "config/other.toml 내 파일 보기"));
+    assert_eq!(said(&run, cx, "1.8.4"), 1);
+    assert_eq!(said(&run, cx, "1.8.3"), 1);
+    assert!(!run.shows(cx, "1.8.3/config"), "not before each file");
     run.answer(cx, "휴지통으로 보내기");
-    assert!(run.shows(cx, "보관한 내 파일 2개를 휴지통으로 보낼까요?"));
+    assert!(run.shows(cx, "보관한 내 파일 3개를 휴지통으로 보낼까요?"));
+    run.answer(cx, "취소");
+    // The file that is opened is the one of that pack.
+    run.open_kept(cx);
+    run.click(cx, "config/old.toml 내 파일 보기");
+    let read = run.backend.calls();
+    let is_it =
+        |call: &Call| matches!(call, Call::ReadKept(_, name) if name == "1.8.3/config/old.toml");
+    assert!(read.iter().any(is_it), "{read:?}");
 }
 
 #[gpui_kit::test]
 fn a_long_list_of_kept_files_leaves_the_buttons_on_the_screen(cx: &mut TestAppContext) {
     let backend = DemoBackend::pack_mockup();
-    let places: Vec<String> = (0..60).map(|at| format!("config/{at:02}.toml")).collect();
+    let places = (0..60).map(|at| format!("1.8.3/config/{at:02}.toml"));
+    let places: Vec<String> = places.collect();
     let places: Vec<&str> = places.iter().map(String::as_str).collect();
     backend.set_pack_kept(COBBLE, &places);
     let run = contents(cx, backend);
@@ -1450,4 +1476,68 @@ fn a_pack_from_curseforge_is_chosen_with_the_keyboard_alone(cx: &mut TestAppCont
     run.tab_to(cx, "SkyVillage-Server-1.12.zip 고르기");
     run.press(cx, "enter");
     assert!(run.focused(cx, "목록으로"));
+}
+
+#[gpui_kit::test]
+fn an_update_for_another_loader_is_asked_as_a_change_of_the_core_is(cx: &mut TestAppContext) {
+    use mcsm_core::core_change::Concern;
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_concerns(Ok(vec![
+        Concern::ContentStops,
+        Concern::OlderVersion,
+        Concern::JavaDoesNotFit,
+    ]));
+    let run = contents(cx, backend);
+
+    run.click(cx, "Cobblemon 업데이트");
+    assert!(run.shows(cx, "다른 모드 로더용입니다. 내 모드는 꺼집니다."));
+    assert!(run.shows(cx, "지금보다 낮은 버전이라 월드가 열리지 않을 수 있습니다."));
+    assert!(run.shows(cx, "고른 Java가 새 버전에 맞지 않습니다."));
+    run.answer(cx, "끄고 업데이트");
+    // What was said is what was agreed to.
+    assert_eq!(
+        run.backend.pack_agreed(),
+        [vec![
+            Concern::ContentStops,
+            Concern::OlderVersion,
+            Concern::JavaDoesNotFit
+        ]]
+    );
+}
+
+#[gpui_kit::test]
+fn a_pack_that_is_not_what_was_chosen_is_not_updated_to(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_concerns(Err(Error::PackOfAnother));
+    let run = contents(cx, backend);
+
+    run.click(cx, "Cobblemon 업데이트");
+    assert!(run.shows(cx, "고른 것과 다른 모드팩이거나 다른 모드 로더용입니다."));
+    assert!(run.disabled(cx, "끄고 업데이트"));
+    run.answer(cx, "끄고 업데이트");
+    assert!(run.backend.pack_updates().is_empty());
+}
+
+#[gpui_kit::test]
+fn nothing_is_agreed_to_before_the_pack_was_looked_at(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.hold_pack_asks();
+    let run = contents(cx, backend);
+
+    run.click(cx, "Cobblemon 업데이트");
+    assert!(run.disabled(cx, "끄고 업데이트"));
+    run.backend.release_pack_asks();
+    cx.run_until_parked();
+    assert!(!run.disabled(cx, "끄고 업데이트"));
+}
+
+#[gpui_kit::test]
+fn a_pack_that_came_and_is_not_noted_is_said_as_that(cx: &mut TestAppContext) {
+    let backend = DemoBackend::pack_mockup();
+    backend.set_pack_update(Err(Error::PackUnsettled(COBBLE.to_string())));
+    let run = contents(cx, backend);
+
+    run.update(cx, "끄고 업데이트");
+    assert!(run.shows(cx, "모드팩은 바뀌었지만 기록하지 못했습니다."));
+    assert!(!run.shows(cx, "업데이트하지 못했습니다"));
 }

@@ -43,6 +43,10 @@ impl Contents {
     /// folder is whole: what was done stays written down, and is noted at
     /// the next start, change or look.
     pub async fn apply(self: &Arc<Self>, backups: &Arc<Backups>, id: &str) -> Result<Applied> {
+        // What an update of the modpack left to be noted is noted first: the
+        // server is not started with what is noted of another pack.
+        let (keeper, of) = (backups.clone(), id.to_string());
+        self.blocking(move |_| keeper.settle_pack(&of)).await?;
         let waits = self.next_file(id).is_some_and(|file| file.exists());
         if !waits && !self.is_left_open(backups, id).await {
             return Ok(Applied::default());

@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -407,6 +408,13 @@ fn turned(path: &str, folder: bool, on: bool) -> String {
     }
 }
 
+/// How long an exchange of a whole folder waits for a change of the contents
+/// that is being written down.
+const EXCHANGE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Held by whoever exchanges the folder of a server as a whole.
+pub(crate) type Alone = tokio::sync::OwnedMutexGuard<()>;
+
 impl Contents {
     /// Fetches what `edits` ask for and writes all of it down, or nothing if
     /// one of them cannot be had. A server that is off is changed at once; one
@@ -429,12 +437,14 @@ impl Contents {
         cancel: CancellationToken,
     ) -> Result<Done> {
         self.refuse_exchanged(backups, id).await?;
+        // What is asked for is asked of the contents as they are now.
+        let since = self.held(id).exchanged.load(Ordering::SeqCst);
         let of = id.to_string();
         let (drafts, fetches) = self
             .blocking(move |contents| contents.drafts(&of, edits))
             .await?;
         self.fetch(fetches, &on, &cancel).await?;
-        self.note_and_do(backups, id, drafts, false).await
+        self.note_and_do(backups, id, drafts, since, false).await
     }
 
     /// Takes a change back: what it put in goes, and what it took away comes
@@ -453,6 +463,8 @@ impl Contents {
     ) -> Result<Told> {
         self.refuse_exchanged(backups, id).await?;
         let held = self.held(id);
+        // What is taken back is a change of the contents as they are now.
+        let since = held.exchanged.load(Ordering::SeqCst);
         // If it is this very change that was begun, the rest of it is not
         // done first: what the app did of it is noted, the rest is given
         // up, and only what was done is turned back.
@@ -514,7 +526,7 @@ impl Contents {
         let drafts = self
             .blocking(move |contents| contents.drafts_back(&of, &change))
             .await?;
-        let done = self.note_and_do(backups, id, drafts, true).await?;
+        let done = self.note_and_do(backups, id, drafts, since, true).await?;
         Ok(done.told)
     }
 
@@ -597,11 +609,40 @@ impl Contents {
     }
 
     /// Keeps the contents of the server from being changed until what this
-    /// gives is let go of, for whoever exchanges its folder as a whole:
-    /// [`Error::Changing`] if they are being changed just now, and
-    /// [`Error::ContentWaits`] if something waits to be done with them or is
-    /// not brought to its end. What cannot be read says neither, and fails.
-    pub(crate) fn hold_for_exchange(&self, id: &str) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+    /// gives is let go of, for whoever exchanges its folder as a whole, and
+    /// says that it is exchanged from now on: what was asked of its contents
+    /// before, and is still being fetched or waits for this, was asked of
+    /// other files and is not done. [`Error::Changing`] if they are still
+    /// being changed after a while.
+    pub(crate) fn alone_for_exchange(&self, id: &str) -> Result<Alone> {
+        let held = self.held(id);
+        let end = std::time::Instant::now() + EXCHANGE_WAIT;
+        let alone = loop {
+            match held.changing.clone().try_lock_owned() {
+                Ok(alone) => break alone,
+                Err(_) if std::time::Instant::now() < end => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => return Err(Error::Changing(id.to_string())),
+            }
+        };
+        held.exchanged.fetch_add(1, Ordering::SeqCst);
+        Ok(alone)
+    }
+
+    /// [`Self::alone_for_exchange`] for an exchange that is not done over
+    /// what waits for the next start: [`Error::ContentWaits`] if something
+    /// waits to be done with the contents or is not brought to its end.
+    /// What cannot be read says neither, and fails.
+    pub(crate) fn hold_for_exchange(&self, id: &str) -> Result<Alone> {
+        let alone = self.refuse_waiting(id)?;
+        self.held(id).exchanged.fetch_add(1, Ordering::SeqCst);
+        Ok(alone)
+    }
+
+    /// Fails as [`Self::hold_for_exchange`] does, and says nothing of an
+    /// exchange: for whoever only asks whether there could be one.
+    pub(crate) fn refuse_waiting(&self, id: &str) -> Result<Alone> {
         let held = self.held(id);
         let alone = held.changing.clone().try_lock_owned();
         let alone = alone.map_err(|_| Error::Changing(id.to_string()))?;
@@ -644,8 +685,8 @@ impl Contents {
             .collect()
     }
 
-    /// Removes what waits for a server that is no longer listed, and what was
-    /// kept of it.
+    /// Removes what waits for a server that is no longer listed, and the
+    /// files that the app kept of it.
     pub(super) fn forget_changes(&self, id: &str) {
         if let Some(file) = self.next_file(id) {
             let _ = std::fs::remove_file(file);
@@ -658,13 +699,15 @@ impl Contents {
     /// Fails while something else is exchanged in the folder of the server,
     /// or was when the app ended.
     async fn refuse_exchanged(self: &Arc<Self>, backups: &Arc<Backups>, id: &str) -> Result<()> {
-        let (backups, of) = (backups.clone(), id.to_string());
+        let (keeper, of) = (backups.clone(), id.to_string());
         let unfinished =
-            self.blocking(move |_| backups.exchanges(&of) || backups.restore_unfinished(&of));
-        match unfinished.await {
-            true => Err(Error::Changing(id.to_string())),
-            false => Ok(()),
+            self.blocking(move |_| keeper.exchanges(&of) || keeper.restore_unfinished(&of));
+        if unfinished.await {
+            return Err(Error::Changing(id.to_string()));
         }
+        // Not by what is noted of another modpack than the folder has.
+        let (keeper, of) = (backups.clone(), id.to_string());
+        self.blocking(move |_| keeper.settle_pack(&of)).await
     }
 
     /// Brings to an end what was begun, or is done and only to be noted,
@@ -698,6 +741,7 @@ impl Contents {
         backups: &Arc<Backups>,
         id: &str,
         drafts: Vec<Draft>,
+        since: u64,
         undo: bool,
     ) -> Result<Done> {
         // What was begun before is brought to an end first.
@@ -706,6 +750,11 @@ impl Contents {
         let change = ChangeId::new();
         let noted = {
             let _changing = held.changing.lock().await;
+            // The folder was exchanged as a whole since this was begun, as
+            // by an update of its modpack: it was asked of other files.
+            if since != held.exchanged.load(Ordering::SeqCst) {
+                return Err(Error::Changing(id.to_string()));
+            }
             let (of, kept, change) = (id.to_string(), held.clone(), change.clone());
             self.blocking(move |contents| contents.note(&of, &kept, drafts, change, undo))
                 .await?

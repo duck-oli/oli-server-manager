@@ -13,7 +13,8 @@ use gpui_kit::{
 };
 use mcsm_core::{
     content::{Item, ItemId, Kind, modrinth::Version},
-    packs::{PackChanged, PackUndo, kept_name},
+    core_change::Concern,
+    packs::{PackChanged, PackUndo},
 };
 use mcsm_ui::{
     BtnStyle, IconName, button, card, context_menu, dialog, icon_button, keyboard_scroll,
@@ -24,10 +25,13 @@ use mcsm_ui::{
 
 use super::{ContentPage, RowsOf, text, versions::VersionList};
 use crate::{
-    app::{PackChange, PackDemo, ServerPack, numbers},
+    app::{CanPack, PackChange, PackDemo, ServerPack, numbers},
     downloads::backup_doing,
     messages::{explain, kind_of},
-    pages::{settings::unheld, toward},
+    pages::{
+        settings::{JAVA, OLDER, WOULD_EXCEED, unheld, warning},
+        toward,
+    },
     shell::line,
 };
 
@@ -70,6 +74,9 @@ impl PackPart {
     }
 }
 
+/// Said of a pack that is for another mod loader than the server has.
+const OTHER_LOADER: &str = "다른 모드 로더용입니다. 내 모드는 꺼집니다.";
+
 /// What the files that were set aside are called, by their places.
 fn file_names(places: &[String]) -> String {
     let names: Vec<&str> = places
@@ -105,9 +112,15 @@ fn changed_lines(changed: &PackChanged) -> Vec<(&'static str, String)> {
 
 /// The window of what was set aside: the settings files, and by name what else.
 struct Kept {
-    /// Each by its place, with the name under which the user's own is kept.
-    files: Vec<(String, String)>,
+    /// By the pack that was left: each file by the place it had, with the
+    /// name under which it is kept.
+    packs: Vec<(String, Vec<(String, String)>)>,
     others: Vec<(&'static str, String)>,
+}
+
+/// The pack that was left and the place the kept file `name` had.
+fn kept_place(name: &str) -> (&str, &str) {
+    name.split_once('/').unwrap_or(("", name))
 }
 
 /// What the last update set aside, or with `all` everything that was kept and
@@ -118,34 +131,30 @@ fn kept_window(pack: &ServerPack, all: bool) -> Kept {
         let place = place.to_ascii_lowercase();
         place.ends_with(".jar") || place.ends_with(".jar.disabled")
     };
-    match &pack.changed {
+    let (names, others) = match &pack.changed {
         Some(changed) if !all => {
-            let files = changed
-                .settings_kept
-                .iter()
-                .filter_map(|place| Some((place.clone(), kept_name(&pack.kept, place)?)))
-                .collect();
             let mut others = changed_lines(changed);
             others.retain(|(id, _)| *id != "pack-settings");
-            Kept { files, others }
+            (&pack.kept_last, others)
         }
         _ => {
-            let settings = pack.kept.iter().filter(|name| !is_jar(name));
-            let files = settings.map(|name| (name.clone(), name.clone())).collect();
-            let jars: Vec<String> = pack.kept.iter().filter(|n| is_jar(n)).cloned().collect();
-            let others = (!jars.is_empty())
-                .then(|| {
-                    let names = file_names(&jars);
-                    (
-                        "pack-mine",
-                        format!("모드팩에도 있어 치운 내 파일: {names}"),
-                    )
-                })
-                .into_iter()
-                .collect();
-            Kept { files, others }
+            let jars = pack.kept.iter().filter(|name| is_jar(name));
+            let jars: Vec<String> = jars.cloned().collect();
+            let said = format!("모드팩에도 있어 치운 내 파일: {}", file_names(&jars));
+            let others = (!jars.is_empty()).then_some(("pack-mine", said));
+            (&pack.kept, others.into_iter().collect())
+        }
+    };
+    let mut packs: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    for name in names.iter().filter(|name| !is_jar(name)) {
+        let (left, place) = kept_place(name);
+        let file = (place.to_string(), name.clone());
+        match packs.last_mut().filter(|(pack, _)| pack == left) {
+            Some((_, files)) => files.push(file),
+            None => packs.push((left.to_string(), vec![file])),
         }
     }
+    Kept { packs, others }
 }
 
 impl ContentPage {
@@ -166,6 +175,7 @@ impl ContentPage {
                 match (demo, newer) {
                     (PackDemo::Open, _) => page.pack.open = true,
                     (PackDemo::Update, Some(to)) => page.ask_update(to, window, cx),
+                    (PackDemo::Kept, _) => page.show_kept(true, window, cx),
                     (PackDemo::Settings, Some(to)) => {
                         page.model.update(cx, |model, cx| {
                             model.change_pack(&server, PackChange::Update(to), false, cx);
@@ -628,20 +638,60 @@ impl ContentPage {
             return;
         };
         let title = format!("{name} {}{} 업데이트할까요?", to.number, toward(&to.number));
-        let (model, of) = (self.model.clone(), server.clone());
+        let (model, of, told) = (self.model.clone(), server.clone(), to.id.clone());
         let label = move |cx: &App| {
             let label = match model.read(cx).is_on(&of) {
                 true => "끄고 업데이트",
                 false => "업데이트",
             };
-            (label.into(), unheld(model.read(cx), &of).is_none())
+            // Not before it is known what is to be said of it.
+            let pack = model.read(cx).server_pack(&of);
+            let can = pack.and_then(|pack| pack.can.as_ref());
+            let is_told = can
+                .is_some_and(|(asked, can)| *asked == told && matches!(can, CanPack::Yes { .. }));
+            (
+                label.into(),
+                is_told && unheld(model.read(cx), &of).is_none(),
+            )
         };
         let model = self.model.clone();
+        // What is to be said of it first, as before a change of the core.
+        self.model
+            .update(cx, |model, cx| model.ask_can_update(&server, &to, cx));
+        let (said, of, version) = (self.model.clone(), server.clone(), to.id.clone());
         dialog(title)
-            .body(move |_, _| {
+            .body(move |_, cx| {
+                let pack = said.read(cx).server_pack(&of);
+                let can = pack.and_then(|pack| pack.can.as_ref());
+                let can = can.filter(|(asked, _)| *asked == version);
+                let warnings = match can.map(|(_, can)| can) {
+                    None | Some(CanPack::Asking) => Vec::new(),
+                    Some(CanPack::No(why)) => {
+                        vec![warning("pack-refused", format!("{} {}", why.what, why.fix))]
+                    }
+                    Some(CanPack::Yes {
+                        concerns,
+                        may_exceed,
+                    }) => {
+                        let concerns = concerns.iter().map(|concern| match concern {
+                            Concern::ContentStops => warning("pack-loader", OTHER_LOADER),
+                            Concern::OlderVersion => warning("pack-older", OLDER),
+                            Concern::JavaDoesNotFit => warning("pack-java", JAVA),
+                        });
+                        let exceeds = may_exceed.then(|| warning("pack-exceeds", WOULD_EXCEED));
+                        concerns.chain(exceeds).collect()
+                    }
+                };
                 div()
-                    .text_color(color::DIM)
-                    .child(line("pack-backup", "서버 전체를 먼저 백업합니다."))
+                    .flex()
+                    .flex_col()
+                    .gap(size::PACK_PAD_Y)
+                    .child(
+                        div()
+                            .text_color(color::DIM)
+                            .child(line("pack-backup", "서버 전체를 먼저 백업합니다.")),
+                    )
+                    .children(warnings)
             })
             .live_action(label, BtnStyle::Primary, move |_, cx| {
                 model.update(cx, |model, cx| {
@@ -786,14 +836,15 @@ impl ContentPage {
                 model.update(cx, |model, cx| model.seen_pack_changes(&of, cx));
             }
         };
-        let files = Rc::new(kept.files);
+        let packs = Rc::new(kept.packs);
         let others = Rc::new(kept.others);
         let body_model = self.model.clone();
         let of = server.clone();
         let (scroll, focus) = (ScrollHandle::new(), cx.focus_handle());
         let mut asked = dialog(title)
             .body(move |window, _| {
-                let rows = files.iter().enumerate().map(|(ix, (place, name))| {
+                let files = packs.iter().flat_map(|(_, files)| files).enumerate();
+                let mut rows = files.map(|(ix, (place, name))| {
                     let (model, of, name) = (body_model.clone(), of.clone(), name.clone());
                     let open = button(
                         SharedString::from(format!("pack-mine-{ix}")),
@@ -830,7 +881,16 @@ impl ContentPage {
                     .track_scroll(&scroll)
                     .flex()
                     .flex_col()
-                    .children(rows)
+                    .children(packs.iter().enumerate().flat_map(|(ix, (left, files))| {
+                        // The pack that was left, once above its files.
+                        let above = div()
+                            .flex_none()
+                            .pt(size::PACK_PAD_Y)
+                            .text_color(color::DIM)
+                            .child(line(("pack-left", ix), left.clone()));
+                        let rows: Vec<_> = rows.by_ref().take(files.len()).collect();
+                        std::iter::once(above).chain(rows)
+                    }))
                     .children(others.iter().map(|(id, said)| {
                         div()
                             .flex_none()

@@ -256,6 +256,14 @@ pub fn explain(e: &Error) -> Notice {
             "모드팩이 정한 빌드를 이제 받을 수 없습니다.",
             "다른 모드팩 버전을 고르세요.",
         ),
+        Error::PackOfAnother => n(
+            "고른 것과 다른 모드팩이거나 다른 모드 로더용입니다.",
+            "모드팩 버전을 다시 고르세요.",
+        ),
+        Error::PackUnsettled(_) => n(
+            "모드팩은 바뀌었지만 기록하지 못했습니다.",
+            "잠시 뒤 다시 하세요. 그때까지 서버를 켜거나 바꿀 수 없습니다.",
+        ),
         // Where a button gives the changes up, it is asked there instead.
         Error::ContentWaits(_) => n(
             "다음에 켤 때 바뀔 콘텐츠가 있습니다.",

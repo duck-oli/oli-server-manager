@@ -88,6 +88,9 @@ impl Contents {
     pub async fn list(&self, id: &str, kind: Kind) -> Result<Vec<Item>> {
         let id = id.to_string();
         self.blocking(move |contents| {
+            // What a whole backup brought of what is noted counts first.
+            // What cannot be looked at now is left for the next time.
+            let _ = contents.adopt_carried(&id);
             let held = contents.held(&id);
             let (server, entries) = contents.store.with_server(&id, |server| {
                 let entries = match tabs(server.config.kind).contains(&tab(kind)) {

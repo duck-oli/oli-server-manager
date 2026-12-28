@@ -44,7 +44,7 @@ use mcsm_core::{
         worlds::{self, FoundWorld, PutWorld, World},
     },
     copy::{CopyRequest, CopySizes, copy_sizes},
-    core_change::{CanChange, CoreWish, Undo as CoreUndo, refused_kinds},
+    core_change::{CanChange, Concern, CoreWish, Undo as CoreUndo, refused_kinds},
     cores::Cores,
     files::{CopiedIn, FileEntry, Imported, OnConflict, RelPath, ServerFiles, TextFile, Undo},
     http::Http,
@@ -56,7 +56,7 @@ use mcsm_core::{
     metrics::Overview,
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
     packs::{
-        PackAbout, PackChanged, PackRequest, PackUndo, Read as PackRead, Source,
+        CanUpdate, PackAbout, PackChanged, PackRequest, PackUndo, Read as PackRead, Source,
         forget_kept_settings, kept_settings, pack_about, read_kept,
     },
     paths::Paths,
@@ -564,9 +564,19 @@ pub trait Backend: 'static {
     fn pack_about(&self, id: &str) -> Fut<Option<PackAbout>>;
     /// A newer version of the modpack of a server, if Modrinth has one.
     fn newer_pack(&self, id: &str) -> Fut<Result<Option<modrinth::Version>>>;
-    /// Exchanges the modpack of a server. Without `may_stop`, a server that
-    /// is on is not stopped for it.
-    fn update_pack(&self, id: &str, to: Source, may_stop: bool) -> Fut<Result<PackChanged>>;
+    /// What is to be said before the modpack of a server is exchanged for
+    /// `to`, or why it cannot be.
+    fn can_update_pack(&self, id: &str, to: Source) -> Fut<CanUpdate>;
+    /// Exchanges the modpack of a server, with what the user `agreed` to of
+    /// what `can_update_pack` said. Without `may_stop`, a server that is on
+    /// is not stopped for it.
+    fn update_pack(
+        &self,
+        id: &str,
+        to: Source,
+        agreed: Vec<Concern>,
+        may_stop: bool,
+    ) -> Fut<Result<PackChanged>>;
     /// The modpack the server had before its last update, if that can be
     /// taken back.
     fn pack_undo(&self, id: &str) -> Fut<Option<PackUndo>>;
@@ -1990,10 +2000,24 @@ impl Backend for CoreBackend {
         task(&self.runtime, async move { backups.newer_pack(&id).await })
     }
 
-    fn update_pack(&self, id: &str, to: Source, may_stop: bool) -> Fut<Result<PackChanged>> {
+    fn can_update_pack(&self, id: &str, to: Source) -> Fut<CanUpdate> {
+        let (backups, id) = (self.joined.backups.clone(), id.to_string());
+        let asked = task(&self.runtime, async move {
+            Ok(backups.can_update_pack(&id, &to).await)
+        });
+        Box::pin(async move { asked.await.unwrap_or_else(CanUpdate::No) })
+    }
+
+    fn update_pack(
+        &self,
+        id: &str,
+        to: Source,
+        agreed: Vec<Concern>,
+        may_stop: bool,
+    ) -> Fut<Result<PackChanged>> {
         let (backups, id) = (self.joined.backups.clone(), id.to_string());
         task(&self.runtime, async move {
-            backups.update_pack(&id, to, may_stop).await
+            backups.update_pack(&id, to, &agreed, may_stop).await
         })
     }
 

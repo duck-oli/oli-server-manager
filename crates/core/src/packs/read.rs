@@ -153,7 +153,7 @@ pub(super) fn unpack_from(
 /// what the server is started from.
 pub(crate) fn is_refused(at: &str) -> bool {
     /// Right in the server folder, with all that is in it.
-    const ROOT: [&str; 16] = [
+    const ROOT: [&str; 18] = [
         "EULA.TXT",
         "OPS.JSON",
         "OPS.TXT",
@@ -172,6 +172,10 @@ pub(crate) fn is_refused(at: &str) -> bool {
         "VERSIONS",
         ".FABRIC",
         ".QUILT",
+        // Where the files of the user's are kept that a pack took the place
+        // of, and what a whole backup carries of what is noted.
+        "KEPT-FILES",
+        ".OLI-CONTENTS.JSON",
     ];
     const ENDINGS: [&str; 11] = [
         "BAT", "CMD", "PS1", "SH", "EXE", "DLL", "MSI", "LNK", "VBS", "COM", "SCR",

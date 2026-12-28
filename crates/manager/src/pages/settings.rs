@@ -40,7 +40,7 @@ mod run;
 mod save;
 mod search;
 
-pub(crate) use self::core::unheld;
+pub(crate) use self::core::{JAVA, OLDER, WOULD_EXCEED, unheld, warning};
 pub use copy::{CopyDemo, show_copy_demo};
 pub(crate) use copy::{not_copyable, open_copy};
 pub use remove::{AskFirst, broken_buttons};

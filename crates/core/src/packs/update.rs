@@ -10,8 +10,12 @@
 //! of its contents is of that one. Taking it back is putting that backup back.
 //!
 //! What the user changed, put in or took out themselves is theirs. A file of
-//! theirs that a file of the pack takes the place of is kept among the records
-//! of the app, in `content\<id>\mine`, and named. In doubt a file is the user's.
+//! theirs that a file of the pack takes the place of is kept in the folder of
+//! the server, in `kept-files`, and named: it comes there with the same
+//! exchange. In doubt a file is the user's.
+
+mod jars;
+mod kept;
 
 use sha2::Digest as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -25,7 +29,7 @@ use std::time::SystemTime;
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
-use super::archive::{check_place, hold, open_file};
+use super::archive::{Zip, check_place, hold, open_file};
 use super::make::{
     AT_ONCE, CORE, PACK_NAME, check_free, copy_in, drive_of, said_in, sha512_of as sha512_in,
 };
@@ -43,9 +47,9 @@ use crate::content::facts::facts_of;
 use crate::content::modrinth::{Channel, Version};
 use crate::content::{Kind, Record, Sha512, fit};
 use crate::core_change::{
-    Had, PackPending, PackSide, can_start, copy_core, fetched, forget_pending, is_whole,
-    note_pack_pending, pack_undone, planned, refuse_folders, rewritten, same_drive, settle,
-    way_back,
+    Concern, CoreWish, Had, PackPending, PackSide, can_start, copy_core, fetched, forget_pending,
+    is_whole, note_pack_pending, pack_undone, planned, refuse_folders, rewritten, same_drive,
+    settle, way_back,
 };
 use crate::cores::{CoreList, is_core};
 use crate::exchange::{
@@ -55,19 +59,14 @@ use crate::exchange::{
 use crate::files::handles::{failed, is_link, open_plain};
 use crate::install::{CoreWant, Stage as Folder, Tools, launch_files, noted_core};
 use crate::java::windows_name;
-use crate::model::{ArclightLoader, Server, ServerConfig, ServerKind};
-use crate::paths::is_file_name;
+use crate::model::{ArclightLoader, JavaChoice, Server, ServerConfig, ServerKind};
+use crate::paths::dir_name;
 use crate::{CoreCtx, Error, Result};
 
-/// Where the files of the user's own are kept that a pack took the place of,
-/// among what is noted of the contents of a server.
-pub(super) const MINE: &str = "mine";
-/// Where they are put together until the pack has come.
-const MINE_NEXT: &str = "mine-next";
-/// How a mod or plugin is named that is off.
-const OFF: &str = ".disabled";
-/// The folders a server loads jars from.
-const JARS: [&str; 2] = ["mods", "plugins"];
+use jars::{JARS, Jar, jar_slot, jars_in};
+pub use kept::{KEPT_DIR, forget_kept_settings, kept_dir, kept_settings};
+use kept::{copy_checked, numbered, sha512_of};
+
 /// The setting that names the world, which an update never changes.
 const LEVEL_NAME: &str = "level-name";
 
@@ -84,6 +83,21 @@ pub struct PackChanged {
     /// Mods of the user's own that are for another loader than the server has
     /// now, and are turned off so that it starts.
     pub mods_off: Vec<String>,
+}
+
+/// Whether the modpack of a server can be updated as it is wished.
+#[derive(Debug)]
+pub enum CanUpdate {
+    Yes {
+        /// What the user should know first, as with a change of the core:
+        /// the version is older than the one there is, or the Java that
+        /// the user chose is not the one the core of the new pack runs with.
+        concerns: Vec<Concern>,
+        /// The backup that is made first is likely to take more than the
+        /// backups may.
+        may_exceed: bool,
+    },
+    No(Error),
 }
 
 /// The modpack a server had before its last update, which it can go back to.
@@ -139,97 +153,6 @@ pub(crate) fn decide(noted: Option<Sha512>, has: Option<Sha512>, new: Option<Sha
     }
 }
 
-/// The files of the user's own that updates of the modpack took the place of,
-/// by their places in `state\content\<id>\mine`, sorted.
-pub fn kept_settings(ctx: &CoreCtx, id: &str) -> Vec<String> {
-    let Some(mine) = side_dir(&ctx.paths.state, id, MINE) else {
-        return Vec::new();
-    };
-    let mut found = Vec::new();
-    let mut left = vec![(mine, String::new())];
-    while let Some((folder, at)) = left.pop() {
-        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            match kind.is_dir() {
-                true => left.push((entry.path(), format!("{at}{name}/"))),
-                false => found.push(format!("{at}{name}")),
-            }
-        }
-    }
-    found.sort();
-    found
-}
-
-/// Sends the kept files of the user's own to the Recycle Bin, once the user
-/// has looked at them.
-pub fn forget_kept_settings(ctx: &CoreCtx, id: &str) -> Result<()> {
-    forget_kept_with(&ctx.paths.state, id, &|folder| {
-        trash::delete(folder).map_err(|error| io::Error::other(error.to_string()))
-    })
-}
-
-fn forget_kept_with(
-    state: &Path,
-    id: &str,
-    recycle: &dyn Fn(&Path) -> io::Result<()>,
-) -> Result<()> {
-    let Some(mine) = side_dir(state, id, MINE) else {
-        return Ok(());
-    };
-    match std::fs::symlink_metadata(&mine) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(failed(&mine, error)),
-        Ok(_) => {}
-    }
-    recycle(&mine).map_err(|error| Error::Trash {
-        path: mine.clone(),
-        reason: error.kind().to_string(),
-    })
-}
-
-/// A folder beside what is noted of the contents of the server `id`.
-pub(super) fn side_dir(state: &Path, id: &str, name: &str) -> Option<PathBuf> {
-    is_file_name(id).then(|| state.join("content").join(id).join(name))
-}
-
-/// Makes the files that were set aside for an update the kept ones, now that
-/// the pack has come: each goes under the name it was given. Done again it
-/// does the rest.
-pub(crate) fn keep_mine(state: &Path, id: &str, kept: &[String]) -> Result<()> {
-    let (Some(mine), Some(next)) = (side_dir(state, id, MINE), side_dir(state, id, MINE_NEXT))
-    else {
-        return Ok(());
-    };
-    for name in kept {
-        let (from, to) = (path_of(&next, name), path_of(&mine, name));
-        if std::fs::symlink_metadata(&from).is_err() {
-            // It is there already, from a try that broke off.
-            continue;
-        }
-        let folder = to.parent().unwrap_or(&mine);
-        std::fs::create_dir_all(folder).map_err(|error| unwritten(folder, error))?;
-        std::fs::rename(&from, &to).map_err(|error| unwritten(&to, error))?;
-    }
-    unkeep(state, id);
-    Ok(())
-}
-
-/// Removes what was set aside for an update that did not come: the files of
-/// the user are where they were.
-pub(crate) fn unkeep(state: &Path, id: &str) {
-    if let Some(next) = side_dir(state, id, MINE_NEXT)
-        && let Err(error) = std::fs::remove_dir_all(&next)
-        && error.kind() != ErrorKind::NotFound
-    {
-        tracing::warn!(server = id, kind = %error.kind(), "what was set aside for a modpack stays");
-    }
-}
-
 impl Backups {
     /// The newest version of the modpack of the server that is newer than the
     /// one it has, for the mod loader it has and no older game: `None` if there
@@ -252,21 +175,36 @@ impl Backups {
             return Ok(None);
         };
         let contents = &self.ctx.contents;
+        // The loader of the server itself, and no other whose mods it also
+        // loads: a pack for another one would give the server another core.
         let loaders = fit(config.kind, config.loader, &config.game, Kind::Mod);
-        let loaders = loaders.map_or_else(Vec::new, |fit| fit.loaders);
-        let all = contents.pack_versions(&project, loaders).await?;
+        let Some(own) = loaders.and_then(|fit| fit.loaders.first().copied()) else {
+            return Ok(None);
+        };
+        // What the answer holds is not taken for what was asked for.
+        let is_ours = |version: &Version| version.project == project;
+        let all = contents.pack_versions(&project, vec![own]).await?;
+        let all: Vec<Version> = all.into_iter().filter(is_ours).collect();
         let now = match all.iter().find(|version| version.id == has) {
             Some(now) => Some(now.clone()),
             // It is for other loaders than the server has by now, or gone.
-            None => contents.versions_by_id(&[has]).await?.into_iter().next(),
+            None => {
+                let found = contents.versions_by_id(std::slice::from_ref(&has)).await?;
+                let mut found = found.into_iter();
+                found.find(|version| version.id == has && is_ours(version))
+            }
         };
         let Some(now) = now else {
             return Ok(None);
         };
-        let catalog = &self.ctx.catalog;
-        let is_older = |game: &String| crate::backup::is_newer(&config.game, game, catalog);
+        // The newest first, read once.
+        let games = self.ctx.catalog.versions(ServerKind::Vanilla, None).items;
+        let place = |game: &str| games.iter().position(|version| version.id == game);
+        let has_game = place(&config.game);
+        let is_older = |game: &String| matches!((has_game, place(game)), (Some(has), Some(game)) if has < game);
         let newer = all.into_iter().find(|version| {
             version.published > now.published
+                && version.loaders.iter().any(|loader| loader == own)
                 && (version.channel == Channel::Release || now.channel != Channel::Release)
                 && version.environment.as_deref() != Some("client_only")
                 && version.main_file().is_some()
@@ -274,6 +212,32 @@ impl Backups {
                 && !(!version.games.is_empty() && version.games.iter().all(is_older))
         });
         Ok(newer)
+    }
+
+    /// Whether the modpack of a server can be updated to the version `to` of
+    /// it, and what is to be said first. The file of the pack is had for
+    /// it, which tells the core it is for; nothing else is downloaded, and
+    /// nothing is changed or stopped.
+    pub async fn can_update_pack(self: &Arc<Self>, id: &str, to: &Source) -> CanUpdate {
+        let (this, server) = (self.clone(), id.to_string());
+        let looked = match blocking(move || this.look_at_pack(&server)).await {
+            Ok(looked) => looked,
+            Err(error) => return CanUpdate::No(error),
+        };
+        let cancel = CancellationToken::new();
+        let opened = match opened(self, &looked, to, &cancel).await {
+            Ok(opened) => opened,
+            Err(error) => return CanUpdate::No(error),
+        };
+        let (config, wish) = (&looked.config, &opened.wish);
+        let build = opened.pack.build.as_ref();
+        let concerns = concerns_of(self, config, wish, build, opened.names_other).await;
+        // What cannot be told is not warned of.
+        let may_exceed = self.manual_would_exceed(id).await.unwrap_or(false);
+        CanUpdate::Yes {
+            concerns,
+            may_exceed,
+        }
     }
 
     /// Exchanges the modpack of a server for the version `to` of it: the mods
@@ -297,12 +261,24 @@ impl Backups {
     /// that is [`Error::AlreadyRunning`], and nothing is changed.
     /// [`Error::Changing`] if the server has another pack or core by the time
     /// its turn comes.
+    ///
+    /// `agreed` is what [`Self::can_update_pack`] told as its concerns and
+    /// the user agreed to. If there is another to be said of the pack once it
+    /// is read, nothing is downloaded, stopped or changed, and it is
+    /// [`Error::Changing`]. A pack for another mod loader than the server
+    /// has is told as [`Concern::ContentStops`]; unless that was agreed to,
+    /// and for a file of another project or mod loader than the version of
+    /// Modrinth's that was chosen, it is [`Error::PackOfAnother`]. [`Error::PackUnsettled`] if the pack is there and
+    /// what is noted of it could not be written: that is done before anything
+    /// else is changed in the server, and nothing was lost.
     pub async fn update_pack(
         self: &Arc<Self>,
         id: &str,
         to: Source,
+        agreed: &[Concern],
         may_stop: bool,
     ) -> Result<PackChanged> {
+        let agreed = agreed.to_vec();
         let (this, server) = (self.clone(), id.to_string());
         // Before anything is asked of anyone.
         let looked = blocking(move || this.look_at_pack(&server)).await?;
@@ -310,7 +286,7 @@ impl Backups {
         self.run_after(
             id,
             Work::Pack,
-            |cancel, shows| fetch(this, looked, to, cancel, shows),
+            |cancel, shows| fetch(this, looked, to, agreed, cancel, shows),
             move |this, job, had| updated(this, job, &server, had, may_stop),
         )
         .await
@@ -339,6 +315,9 @@ impl Backups {
     /// `undo` is what [`Self::undo_of_pack`] told and the user agreed to. If
     /// that is not what can be taken back when its turn comes, nothing is
     /// done and it is [`Error::Changing`], as while the server is copied.
+    /// [`Error::ContentWaits`], before anything is stopped, if something
+    /// waits to be done with the contents at the next start: that is of the
+    /// new pack. [`Error::PackUnsettled`] as with [`Self::update_pack`].
     pub async fn undo_pack(
         self: &Arc<Self>,
         id: &str,
@@ -348,6 +327,9 @@ impl Backups {
         if self.is_copied(id) {
             return Err(Error::Changing(id.to_string()));
         }
+        // Not over what waits for the next start, which is of the new pack.
+        let (this, server) = (self.clone(), id.to_string());
+        blocking(move || this.ctx.contents.refuse_waiting(&server).map(drop)).await?;
         let (server, backup, at) = (id.to_string(), undo.backup.clone(), undo.at);
         self.run(id, Work::Restore, move |this, job| {
             pack_undone(this, job, &server, (&backup, at), may_stop)
@@ -366,11 +348,13 @@ impl Backups {
         let turn = self.turn_now(id);
         let turn = turn.ok_or_else(|| Error::Changing(id.to_string()))?;
         settle(self, id)?;
+        // Nor by what a whole backup brought of what is noted.
+        self.ctx.contents.adopt_carried(id)?;
         drop(turn);
         let state = &self.ctx.paths.state;
         let contents = &self.ctx.contents;
         // Not over what waits for the next start.
-        drop(contents.hold_for_exchange(id)?);
+        drop(contents.refuse_waiting(id)?);
         self.ctx.store.with_server(id, |server| {
             if is_unfinished(state, id, &server.dir) {
                 return Err(Error::RestoreUnfinished(id.to_string()));
@@ -388,6 +372,31 @@ impl Backups {
             })
         })
     }
+}
+
+/// The record without what its modpack no longer has in the folder `dir` as
+/// the pack brought it, on or off: after a whole backup that carried nothing
+/// of what was noted, what is on the disk is the user's in doubt.
+pub(crate) fn claiming_what_is_there(mut record: Record, dir: &Path) -> Record {
+    let Some(mut note) = pack_of(&record) else {
+        return record;
+    };
+    let is_there = |at: &str, sha512: &Sha512| {
+        let turned = jar_slot(at).map(|(folder, name, on)| match on {
+            true => format!("{folder}/{name}{}", jars::OFF),
+            false => format!("{folder}/{name}"),
+        });
+        let places = [Some(at.to_string()), turned];
+        check_place(at).is_ok()
+            && places
+                .iter()
+                .flatten()
+                .any(|place| sha512_of(&path_of(dir, place)).is_ok_and(|has| has == *sha512))
+    };
+    note.files.retain(|at, sha512| is_there(at, sha512));
+    note.projects.retain(|at, _| note.files.contains_key(at));
+    record.pack = serde_json::to_value(&note).ok();
+    record
 }
 
 /// The modpack that is noted of a server.
@@ -458,20 +467,29 @@ impl Count {
     }
 }
 
-/// Has the new pack, all of it, and the core it names if that is another.
-/// Nothing of the server is touched.
-async fn fetch(
-    this: Arc<Backups>,
-    looked: Looked,
-    to: Source,
-    cancel: CancellationToken,
-    shows: Shows,
-) -> Result<Fetched> {
-    let tools = Tools::from(&this.ctx);
-    tools.paths.present()?;
+/// A new pack that is read: its file is held open, and it is known which
+/// core it is for.
+struct Opened {
+    pack: Pack,
+    zip: Zip,
+    wish: Wish,
+    /// Whether that is another core than the server has.
+    names_other: bool,
+}
+
+/// Has the file of the new pack and reads it. Nothing else is downloaded, and
+/// nothing of the server is touched. A server that could not be started with
+/// the core it names, or whose world cannot go along, is refused.
+async fn opened(
+    this: &Arc<Backups>,
+    looked: &Looked,
+    to: &Source,
+    cancel: &CancellationToken,
+) -> Result<Opened> {
     let contents = this.ctx.contents.clone();
     let free = this.options.free_disk.clone();
     let id = looked.config.id.clone();
+    let cancel = cancel.clone();
 
     // The file of the pack: the user's, or Modrinth's in the cache.
     let (file, cached) = match &to {
@@ -533,7 +551,7 @@ async fn fetch(
             Ok((found, zip))
         }
     });
-    let (found, mut zip) = read.await?;
+    let (found, zip) = read.await?;
     let config = &looked.config;
     let pack = match found {
         Read::Pack(pack) => pack,
@@ -551,6 +569,19 @@ async fn fetch(
         loader: config.loader.filter(|_| pack.kind == config.kind),
         game: pack.game.clone(),
     };
+    // The file is what was chosen: of that project, and for a mod loader
+    // that the version is listed for.
+    if let Source::Modrinth { project, version } = to {
+        let loaders = fit(wish.kind, wish.loader, &wish.game, Kind::Mod);
+        let is_listed = version.loaders.is_empty()
+            || loaders.is_none_or(|fit| {
+                let mut listed = version.loaders.iter();
+                listed.any(|loader| fit.loaders.contains(&loader.as_str()))
+            });
+        if version.project != *project || !is_listed {
+            return Err(Error::PackOfAnother);
+        }
+    }
     // Which mods Arclight loads is the user's to say, and was said for the
     // server: no pack tells it.
     if wish.kind == ServerKind::Arclight && wish.loader.is_none() {
@@ -572,6 +603,85 @@ async fn fetch(
             })
         })
         .await?;
+    }
+    Ok(Opened {
+        pack,
+        zip,
+        wish,
+        names_other,
+    })
+}
+
+/// What the user should know before the modpack of a server is updated to
+/// one for the core that is wished, as before a change of the core: the
+/// version is older than the one there is, or the Java that the user chose
+/// is not the one the new core runs with. What cannot be told is not warned
+/// of.
+async fn concerns_of(
+    this: &Arc<Backups>,
+    config: &ServerConfig,
+    wish: &Wish,
+    build: Option<&String>,
+    names_other: bool,
+) -> Vec<Concern> {
+    let mut concerns = Vec::new();
+    if !names_other {
+        return concerns;
+    }
+    // For another mod loader: the mods of the user's own stop, and it is
+    // another pack than a look at the list may have told.
+    if wish.kind != config.kind {
+        concerns.push(Concern::ContentStops);
+    }
+    if crate::backup::is_newer(&config.game, &wish.game, &this.ctx.catalog) {
+        concerns.push(Concern::OlderVersion);
+    }
+    let core = CoreWish {
+        kind: wish.kind,
+        loader: wish.loader,
+        game: wish.game.clone(),
+        build: build.cloned(),
+    };
+    if let JavaChoice::Custom { path } = &config.java
+        && !this.java_fits(path, &core).await
+    {
+        concerns.push(Concern::JavaDoesNotFit);
+    }
+    concerns
+}
+
+/// Has the new pack, all of it, and the core it names if that is another.
+/// Nothing of the server is touched.
+async fn fetch(
+    this: Arc<Backups>,
+    looked: Looked,
+    to: Source,
+    agreed: Vec<Concern>,
+    cancel: CancellationToken,
+    shows: Shows,
+) -> Result<Fetched> {
+    let tools = Tools::from(&this.ctx);
+    tools.paths.present()?;
+    let contents = this.ctx.contents.clone();
+    let id = looked.config.id.clone();
+
+    let opened = opened(&this, &looked, &to, &cancel).await?;
+    let Opened {
+        pack,
+        mut zip,
+        wish,
+        names_other,
+    } = opened;
+    let config = &looked.config;
+    // What is to be said of it first was said, or nothing is done: before
+    // anything is downloaded, and long before the server is stopped.
+    let concerns = concerns_of(&this, config, &wish, pack.build.as_ref(), names_other).await;
+    let is_agreed = |concern: &Concern| agreed.contains(concern);
+    if concerns.contains(&Concern::ContentStops) && !is_agreed(&Concern::ContentStops) {
+        return Err(Error::PackOfAnother);
+    }
+    if !concerns.iter().all(is_agreed) {
+        return Err(Error::Changing(id.clone()));
     }
 
     let places = [looked.beside.clone(), Some(looked.servers.clone())];
@@ -856,7 +966,8 @@ fn updated(
         // It has another core or pack by now than the one this was had for.
         let core = |config: &ServerConfig| {
             let core = (config.kind, config.loader, config.game.clone());
-            (core, config.build.clone(), config.launch.clone())
+            let java = config.java.clone();
+            (core, config.build.clone(), config.launch.clone(), java)
         };
         let record = contents.record_now(id);
         if core(&server.config) != core(&had.looked.config)
@@ -869,9 +980,9 @@ fn updated(
             refuse_folders(&resolved(&server.dir)?, &ready.list)?;
             can_start(server, &ready.launch)?;
         }
-        check_rooms(this, server, &had)
+        check_rooms(this, server, &had, kept_room(server, &had))
     })?;
-    drop(contents.hold_for_exchange(id)?);
+    drop(contents.refuse_waiting(id)?);
     job.check()?;
     let _kept = stopped(this, job, id, may_stop)?;
     job.stage(Stage::Waiting);
@@ -886,8 +997,7 @@ fn updated(
         Error::RestoreUnfinished(id.to_string())
     })?;
     if !kept.is_empty() {
-        let kept_beside = kept.len();
-        tracing::info!(server = %id, kept_beside, "took back what was broken off before the modpack is updated");
+        tracing::info!(server = %id, "took back what was broken off before the modpack is updated");
     }
     settle(this, id)?;
     let noted = noted_core(state, id);
@@ -900,23 +1010,89 @@ fn updated(
     drop(had);
     // Whatever came of it: the notes say so before the turn is given up. If
     // they cannot, that is seen to before anything else of the kind begins.
-    let _ = settle(this, id);
+    let settled = settle(this, id);
     let changed = done?;
-    tracing::info!(
-        server = %id,
-        settings_kept = changed.settings_kept.len(),
-        mods_kept = changed.mods_kept.len(),
-        mods_off = changed.mods_off.len(),
-        "the modpack is updated"
-    );
+    // The pack is there, and what is noted of the contents is still of the
+    // old one: that is told, and seen to before anything else is done.
+    if settled.is_err() {
+        return Err(Error::PackUnsettled(id.to_string()));
+    }
+    tracing::info!(server = %id, "the modpack is updated");
     Ok(changed)
 }
 
-/// Fails unless there is room for the backup, and for the new pack and core in
-/// the folder of the server. What is put aside takes none: it is only renamed.
-fn check_rooms(this: &Backups, server: &Server, had: &Fetched) -> Result<()> {
+/// How much the files of the user's own take at most that the new pack may
+/// take the place of, which are kept in the folder of the server: every file
+/// that is kept by the table of [`decide`] as it is now, and every mod and
+/// plugin that is not as the old pack brought it. Those are counted once
+/// more where the pack comes with another core: they may be copied to be
+/// turned off.
+fn kept_room(server: &Server, had: &Fetched) -> u64 {
+    let root = &server.dir;
+    let size_at = |file: &Path| {
+        let found = std::fs::symlink_metadata(file).ok();
+        found
+            .filter(|found| found.is_file())
+            .map_or(0, |found| found.len())
+    };
+    let old = &had.looked.note.files;
+    let noted: HashMap<String, Sha512> = old
+        .iter()
+        .map(|(at, sha512)| (at.to_lowercase(), *sha512))
+        .collect();
+    let mut files = 0u64;
+    for (at, new) in had.files.iter().filter(|(at, _)| jar_slot(at).is_none()) {
+        let file = path_of(root, at);
+        // What cannot be read here is looked at again once it is stopped.
+        let Ok(has) = sha512_of(&file) else {
+            continue;
+        };
+        let was = noted.get(&at.to_lowercase()).copied();
+        if decide(was, Some(has), Some(*new)) == Decision::TakeAndKeepMine {
+            files = files.saturating_add(size_at(&file));
+        }
+    }
+    // The pack's own by what it holds, on or off: a jar that the user put in
+    // the place of one is theirs.
+    let key = |folder: &str, name: &str| format!("{folder}/{name}").to_lowercase();
+    let mut of_pack: HashMap<String, Vec<Sha512>> = HashMap::new();
+    for (at, sha512) in old {
+        if let Some((folder, name, _)) = jar_slot(at) {
+            of_pack.entry(key(folder, name)).or_default().push(*sha512);
+        }
+    }
+    let mut own = 0u64;
+    for folder in JARS {
+        for entry in std::fs::read_dir(root.join(folder))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let at = format!("{folder}/{name}");
+            let Some((folder, name, _)) = jar_slot(&at) else {
+                continue;
+            };
+            let noted = of_pack.get(&key(folder, name));
+            let is_packs = noted.is_some_and(|noted| {
+                sha512_of(&entry.path()).is_ok_and(|has| noted.contains(&has))
+            });
+            if !is_packs {
+                own = own.saturating_add(size_at(&entry.path()));
+            }
+        }
+    }
+    let copies = if had.core.is_some() { own } else { 0 };
+    files.saturating_add(own).saturating_add(copies)
+}
+
+/// Fails unless there is room for the backup, and for the new pack and core
+/// and what is `kept` of the user's files in the folder of the server: one
+/// sum for each drive. What is put aside takes none: it is only renamed.
+fn check_rooms(this: &Backups, server: &Server, had: &Fetched, kept: u64) -> Result<()> {
     let core = had.core.iter().flat_map(|had| &had.ready.list.files);
     let comes = core.fold(had.bytes, |sum, file| sum.saturating_add(file.size));
+    let comes = comes.saturating_add(kept);
     let whole = whole_bytes(server)?;
     let home = this.home(&server.config.id)?;
     let root = resolved(&server.dir)?;
@@ -957,8 +1133,6 @@ fn exchanged(
     way_back(server, Some(&held))?;
     job.check()?;
 
-    // What an earlier try set aside is of no update any more.
-    unkeep(state, id);
     let begun = swap_in(this, id, &root).new_folder(Purpose::Pack)?;
     let prepared = || {
         job.stage(Stage::Copying);
@@ -1007,7 +1181,6 @@ fn exchanged(
                 number: had.looked.note.number.clone(),
                 before: laid.before,
                 after: laid.after,
-                kept: laid.kept,
             },
         };
         note_pack_pending(state, server, pending)?;
@@ -1021,7 +1194,6 @@ fn exchanged(
             // Nothing of the server was touched.
             begun.discard();
             forget_pending(state, id);
-            unkeep(state, id);
             return Err(error);
         }
     };
@@ -1059,77 +1231,7 @@ struct Laid {
     /// What is noted of the contents now, and once the pack is there.
     before: Record,
     after: Record,
-    /// The files of the user's own that are set aside, as they are named
-    /// there.
-    kept: Vec<String>,
     changed: PackChanged,
-}
-
-/// A mod or plugin: a jar right in one of the folders a server loads them
-/// from, on or off.
-#[derive(Debug, Clone)]
-struct Jar {
-    /// `mods` or `plugins`.
-    folder: &'static str,
-    /// The name of its file while it is on.
-    name: String,
-    on: bool,
-    sha512: Sha512,
-    /// What it calls itself, and which loaders it is for, as far as it says.
-    id: Option<String>,
-    loaders: Vec<&'static str>,
-    /// The project of Modrinth's it is known as.
-    project: Option<String>,
-}
-
-impl Jar {
-    /// Its place while it is on, in small letters: by that it is noted.
-    fn key(&self) -> String {
-        format!("{}/{}", self.folder, self.name).to_lowercase()
-    }
-
-    /// Where its file is, or goes.
-    fn place(&self, on: bool) -> String {
-        match on {
-            true => format!("{}/{}", self.folder, self.name),
-            false => format!("{}/{}{OFF}", self.folder, self.name),
-        }
-    }
-
-    /// Whether the two are the same mod or plugin: of one name, of one name of
-    /// their own, or of one project.
-    fn is_same(&self, other: &Jar) -> bool {
-        let same = |a: &Option<String>, b: &Option<String>| a.is_some() && a == b;
-        self.folder == other.folder
-            && (self.name.eq_ignore_ascii_case(&other.name)
-                || same(&self.id, &other.id)
-                || same(&self.project, &other.project))
-    }
-}
-
-/// The folder and the name of the jar at `at`, if a file there is a mod or a
-/// plugin that is on.
-fn jar_at(at: &str) -> Option<(&'static str, &str)> {
-    let (folder, name) = at.split_once('/')?;
-    let folder = JARS
-        .into_iter()
-        .find(|known| folder.eq_ignore_ascii_case(known))?;
-    let is_jar = !name.contains('/')
-        && name.len() > 4
-        && name.is_char_boundary(name.len() - 4)
-        && name[name.len() - 4..].eq_ignore_ascii_case(".jar");
-    is_jar.then_some((folder, name))
-}
-
-/// The folder, the name while it is on and whether it is on, of the jar at
-/// `at`, if a file there is a mod or a plugin.
-fn jar_slot(at: &str) -> Option<(&'static str, &str, bool)> {
-    let from = at.len().checked_sub(OFF.len());
-    let on = from.and_then(|from| at.get(from..).filter(|end| end.eq_ignore_ascii_case(OFF)));
-    match (on, from) {
-        (Some(_), Some(from)) => jar_at(&at[..from]).map(|(folder, name)| (folder, name, false)),
-        _ => jar_at(at).map(|(folder, name)| (folder, name, true)),
-    }
 }
 
 /// What a place of the server folder is exchanged for, by the place in small
@@ -1177,7 +1279,6 @@ impl Laying<'_> {
     fn lay(&self) -> Result<Laid> {
         let (root, had) = (self.root, self.had);
         let id = &self.server.config.id;
-        let state = &self.this.ctx.paths.state;
         let before = self.this.ctx.contents.record_now(id);
         let mut after = before.clone();
         let old = &had.looked.note;
@@ -1203,13 +1304,17 @@ impl Laying<'_> {
         let is_left = |at: &str| in_world(at) || in_core(at) || is_settings(at) || is_refused(at);
 
         let mut places = Places::default();
-        let mut mine = Mine::new(state, id)?;
         let mut changed = PackChanged::default();
         let mut came = Vec::new();
+        // The files of the new pack, by their places there, that the user has
+        // of their own with the very bytes: they are not noted as the pack's.
+        let mut users: HashSet<String> = HashSet::new();
 
         // Mods and plugins: those of the pack are exchanged for those of the
         // new one, and what is the user's own stays unless the pack brings it.
-        let mut disk = self.jars(&before)?;
+        let mut disk = jars_in(self.root, &before, self.job)?;
+        // What is in a world or a place of the core is left, as what comes.
+        disk.retain(|jar| !is_left(&jar.place(true)));
         // By the place while it is on and whether the pack had it on: a pack
         // can bring a jar off, and one of a name both on and off.
         let slot = |jar: &Jar, on: bool| (jar.key(), on);
@@ -1282,9 +1387,13 @@ impl Laying<'_> {
                 let is_it = jar.key() == new.key() && jar.sha512 == new.sha512;
                 is_it && !gone.contains(at) && !taken.contains(at)
             });
-            if let Some((at, _)) = there {
-                // The very file under its name, the pack's or the user's, on
-                // or off as it is.
+            if let Some((at, jar)) = there {
+                // The very file under its name, on or off as it is. One that
+                // the user put there stays theirs: it is not the pack's
+                // because the pack has the same.
+                if !is_packs(jar) {
+                    users.insert(from.clone());
+                }
                 taken.insert(at);
                 continue;
             }
@@ -1303,12 +1412,14 @@ impl Laying<'_> {
                 None => new.on,
             };
             for (at, jar) in disk.iter().enumerate() {
-                if is_packs(jar) || gone.contains(&at) || !jar.is_same(new) {
+                // Not the one that is the file of another of the new pack.
+                let is_left = is_packs(jar) || gone.contains(&at) || taken.contains(&at);
+                if is_left || !jar.is_same(new) {
                     continue;
                 }
                 // The user's own, which the pack brings itself by now.
                 let place = self.spelled(&jar.place(jar.on))?;
-                mine.keep(self.root, &place)?;
+                self.keep(&mut places, &mut came, &place)?;
                 changed.mods_kept.push(place.clone());
                 places.goes(&place);
                 after.forget_jar(&jar.place(true), &jar.sha512);
@@ -1423,11 +1534,16 @@ impl Laying<'_> {
                 new.map(|(_, sha512)| *sha512),
             );
             match decide(was, has, new) {
+                // A file of the user's that is as the pack brings it stays
+                // theirs.
+                Decision::Nothing if was.is_none() && has.is_some() && new.is_some() => {
+                    users.insert(at.clone());
+                }
                 Decision::Keep | Decision::Nothing => {}
                 Decision::Remove => places.goes(&found.at),
                 decision => {
                     if decision == Decision::TakeAndKeepMine {
-                        mine.keep(root, &found.at)?;
+                        self.keep(&mut places, &mut came, &found.at)?;
                         changed.settings_kept.push(found.at.clone());
                     }
                     if found.is_there {
@@ -1448,7 +1564,7 @@ impl Laying<'_> {
         note.files = had
             .files
             .iter()
-            .filter(|(at, _)| !in_core(at))
+            .filter(|(at, _)| !in_core(at) && !users.contains(*at))
             .map(|(at, sha512)| (at.clone(), *sha512))
             .collect();
         let in_cores = had.files.keys().filter(|at| in_core(at)).cloned();
@@ -1471,7 +1587,6 @@ impl Laying<'_> {
             came,
             before,
             after,
-            kept: mine.kept,
             changed,
         })
     }
@@ -1489,6 +1604,32 @@ impl Laying<'_> {
         let from = path_of(self.had.stage.dir(), from);
         copy_checked(&from, &path_of(self.new, to), sha512)?;
         came.push((to.to_string(), *sha512));
+        Ok(())
+    }
+
+    /// Copies the file of the user's own at `at` of the server folder to
+    /// where it is kept, in the folder of what comes: under the pack that is
+    /// left, at the place it has, by a name that nothing has there. It comes
+    /// with the pack, by the same exchange.
+    fn keep(&self, places: &mut Places, came: &mut Vec<(String, Sha512)>, at: &str) -> Result<()> {
+        self.job.check()?;
+        let from = path_of(self.root, at);
+        let sha512 = sha512_of(&from).map_err(|error| failed(&from, error))?;
+        let left = &self.had.looked.note;
+        let pack = dir_name(left.number.as_deref().unwrap_or(&left.name), &|_| false);
+        let mut nth = 1;
+        let (to, found) = loop {
+            let to = format!("{KEPT_DIR}/{pack}/{}", numbered(at, nth));
+            let found = spot(self.root, &to)?;
+            let comes = std::fs::symlink_metadata(path_of(self.new, &to)).is_ok();
+            if !found.is_there && !comes {
+                break (to, found);
+            }
+            nth += 1;
+        };
+        copy_checked(&from, &path_of(self.new, &to), &sha512)?;
+        came.push((to.clone(), sha512));
+        places.comes(&found.at, &to);
         Ok(())
     }
 
@@ -1522,7 +1663,14 @@ impl Laying<'_> {
         let unread = |error| failed(self.root, error);
         for entry in std::fs::read_dir(self.root).map_err(unread)? {
             let entry = entry.map_err(unread)?;
-            let holds_world = entry.path().join("level.dat").exists();
+            let marker = entry.path().join("level.dat");
+            let holds_world = match std::fs::symlink_metadata(&marker) {
+                Ok(_) => true,
+                Err(error) if error.kind() == ErrorKind::NotFound => false,
+                // Nobody knows whether it is one: nothing is done over that.
+                Err(error) if error.kind() == ErrorKind::NotADirectory => false,
+                Err(error) => return Err(failed(&marker, error)),
+            };
             if let Ok(name) = entry.file_name().into_string()
                 && holds_world
             {
@@ -1530,54 +1678,6 @@ impl Laying<'_> {
             }
         }
         Ok(worlds)
-    }
-
-    /// The mods and plugins in the folder of the server, with what is known
-    /// of each.
-    fn jars(&self, record: &Record) -> Result<Vec<Jar>> {
-        let mut jars = Vec::new();
-        for folder in JARS {
-            let found = spot(self.root, folder)?;
-            let dir = path_of(self.root, &found.at);
-            let is_folder = found.is_there
-                && std::fs::symlink_metadata(&dir)
-                    .is_ok_and(|found| found.is_dir() && !is_link(&found));
-            if !is_folder {
-                continue;
-            }
-            let unread = |error| failed(&dir, error);
-            for entry in std::fs::read_dir(&dir).map_err(unread)? {
-                let entry = entry.map_err(unread)?;
-                let Ok(file) = entry.file_name().into_string() else {
-                    continue;
-                };
-                let on = !file.to_lowercase().ends_with(OFF);
-                let name = match on {
-                    true => file.as_str(),
-                    false => &file[..file.len() - OFF.len()],
-                };
-                let at = format!("{folder}/{name}");
-                let plain = std::fs::symlink_metadata(entry.path())
-                    .is_ok_and(|found| found.is_file() && !is_link(&found));
-                if jar_at(&at).is_none() || !plain {
-                    continue;
-                }
-                self.job.check()?;
-                let sha512 =
-                    sha512_of(&entry.path()).map_err(|error| failed(&entry.path(), error))?;
-                let said = facts_of(&entry.path()).unwrap_or_default();
-                jars.push(Jar {
-                    folder,
-                    name: name.to_string(),
-                    on,
-                    sha512,
-                    id: said.id,
-                    loaders: said.loaders,
-                    project: record.project_of(&at, &sha512).map(String::from),
-                });
-            }
-        }
-        Ok(jars)
     }
 
     /// The settings of the server with what the new pack says of them, as far
@@ -1622,97 +1722,6 @@ fn lay_changed(
     });
     let laid = settings.lay_over(&Properties::of(&over), |_, _| true, goes_on);
     laid.then_some(!over.is_empty())
-}
-
-/// The files of the user's own that are set aside for an update.
-struct Mine {
-    mine: PathBuf,
-    next: PathBuf,
-    /// As they are named there.
-    kept: Vec<String>,
-}
-
-impl Mine {
-    fn new(state: &Path, id: &str) -> Result<Mine> {
-        let dirs = side_dir(state, id, MINE).zip(side_dir(state, id, MINE_NEXT));
-        let (mine, next) = dirs.ok_or_else(|| Error::BadName(id.to_string()))?;
-        Ok(Mine {
-            mine,
-            next,
-            kept: Vec::new(),
-        })
-    }
-
-    /// Copies the file at `at` of the server folder `root` to where it is
-    /// set aside, under a name that no kept file has.
-    fn keep(&mut self, root: &Path, at: &str) -> Result<()> {
-        let from = path_of(root, at);
-        let sha512 = sha512_of(&from).map_err(|error| failed(&from, error))?;
-        let is_taken = |name: &String| {
-            let is_kept = self.kept.iter().any(|kept| kept.eq_ignore_ascii_case(name));
-            is_kept || std::fs::symlink_metadata(path_of(&self.mine, name)).is_ok()
-        };
-        // The number goes before the ending of the name, as with a world.
-        let name_from = at.rfind('/').map_or(0, |slash| slash + 1);
-        let dot = at[name_from..].rfind('.').filter(|dot| *dot > 0);
-        let (stem, ending) = at.split_at(dot.map_or(at.len(), |dot| name_from + dot));
-        let mut name = at.to_string();
-        let mut nth = 2;
-        while is_taken(&name) {
-            name = format!("{stem} ({nth}){ending}");
-            nth += 1;
-        }
-        copy_checked(&from, &path_of(&self.next, &name), &sha512)?;
-        self.kept.push(name);
-        Ok(())
-    }
-}
-
-/// Copies a file that is no link to `to`, where nothing is, and reads the copy
-/// once more: it has this hash, and is on the disk, when this returns.
-fn copy_checked(from: &Path, to: &Path, sha512: &Sha512) -> Result<()> {
-    let unread = |error| failed(from, error);
-    let unmade = |error| unwritten(to, error);
-    let mut source = open_plain(from).map_err(unread)?;
-    let found = source.metadata().map_err(unread)?;
-    if !found.is_file() || is_link(&found) {
-        return Err(Error::Link {
-            name: crate::exchange::name_of(from),
-        });
-    }
-    if let Some(folder) = to.parent() {
-        std::fs::create_dir_all(folder).map_err(|error| unwritten(folder, error))?;
-    }
-    let mut copy = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(to)
-        .map_err(unmade)?;
-    io::copy(&mut source, &mut copy).map_err(unmade)?;
-    copy.sync_all().map_err(unmade)?;
-    drop(copy);
-    match sha512_of(to) {
-        Ok(found) if found == *sha512 => Ok(()),
-        Ok(_) => Err(Error::HashMismatch {
-            file: crate::exchange::name_of(from),
-        }),
-        Err(error) => Err(failed(to, error)),
-    }
-}
-
-/// The SHA-512 of the file at `file`.
-fn sha512_of(file: &Path) -> io::Result<Sha512> {
-    let mut source = open_plain(file)?;
-    let mut digest = sha2::Sha512::new();
-    let mut buffer = vec![0; 64 * 1024];
-    loop {
-        match io::Read::read(&mut source, &mut buffer) {
-            Ok(0) => return Ok(Sha512(digest.finalize().into())),
-            Ok(read) => digest.update(&buffer[..read]),
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1760,22 +1769,6 @@ mod tests {
     }
 
     #[test]
-    fn a_jar_is_one_right_in_the_folders_a_server_loads_from() {
-        assert_eq!(jar_at("mods/a.jar"), Some(("mods", "a.jar")));
-        assert_eq!(jar_at("Plugins/B.JAR"), Some(("plugins", "B.JAR")));
-        for none in [
-            "mods/a.jar.disabled",
-            "mods/sub/a.jar",
-            "config/a.jar",
-            "a.jar",
-            "mods/.jar",
-            "mods/a.zip",
-        ] {
-            assert_eq!(jar_at(none), None, "{none}");
-        }
-    }
-
-    #[test]
     fn the_project_of_a_file_is_read_where_modrinth_has_its_files() {
         let of = |url: &str| project_in(url);
         assert_eq!(
@@ -1784,16 +1777,6 @@ mod tests {
         );
         assert_eq!(of("https://github.com/data/a/versions/x/a.jar"), None);
         assert_eq!(of("https://cdn.modrinth.com/data/a/a.jar"), None);
-    }
-
-    #[test]
-    fn a_jar_that_is_off_is_told_with_its_name_while_it_is_on() {
-        assert_eq!(jar_slot("mods/a.jar"), Some(("mods", "a.jar", true)));
-        let off = Some(("mods", "a.jar", false));
-        assert_eq!(jar_slot("Mods/a.jar.DISABLED"), off);
-        assert_eq!(jar_slot("mods/a.toml.disabled"), None);
-        assert_eq!(jar_slot("mods/.disabled"), None);
-        assert_eq!(jar_slot("config/a.jar.disabled"), None);
     }
 
     #[test]
@@ -1825,50 +1808,5 @@ mod tests {
             Some(false)
         );
         assert_eq!(settings.said(), says);
-    }
-
-    #[test]
-    fn what_is_set_aside_is_kept_under_a_name_of_its_own_and_goes_to_the_recycle_bin() {
-        let dir = tempfile::tempdir().unwrap();
-        let (state, root) = (dir.path().join("state"), dir.path().join("server"));
-        let side = state.join("content/a");
-        std::fs::create_dir_all(root.join("config")).unwrap();
-        let write = |text: &str| std::fs::write(root.join("config/a.toml"), text).unwrap();
-
-        // Two updates, each of which takes the place of the same file.
-        for text in ["mine", "mine too"] {
-            write(text);
-            let mut mine = Mine::new(&state, "a").unwrap();
-            mine.keep(&root, "config/a.toml").unwrap();
-            // Until the pack has come nothing is kept.
-            assert!(!side.join(MINE).join(&mine.kept[0]).exists());
-            keep_mine(&state, "a", &mine.kept).unwrap();
-            // Done again, as after a break, it changes nothing.
-            keep_mine(&state, "a", &mine.kept).unwrap();
-        }
-        assert!(!side.join(MINE_NEXT).exists());
-        let read = |name: &str| std::fs::read_to_string(side.join(MINE).join(name)).unwrap();
-        assert_eq!(read("config/a.toml"), "mine");
-        assert_eq!(read("config/a (2).toml"), "mine too");
-
-        // An update that did not come leaves nothing.
-        let mut mine = Mine::new(&state, "a").unwrap();
-        mine.keep(&root, "config/a.toml").unwrap();
-        assert_eq!(mine.kept, ["config/a (3).toml"]);
-        unkeep(&state, "a");
-        assert!(!side.join(MINE_NEXT).exists());
-        assert!(!side.join(MINE).join("config/a (3).toml").exists());
-
-        // The Recycle Bin gets the folder, and what it refuses stays.
-        let asked = std::cell::RefCell::new(Vec::new());
-        let refuses = |folder: &Path| {
-            asked.borrow_mut().push(folder.to_path_buf());
-            Err(io::ErrorKind::PermissionDenied.into())
-        };
-        let refused = forget_kept_with(&state, "a", &refuses);
-        assert!(matches!(refused, Err(Error::Trash { .. })), "{refused:?}");
-        assert_eq!(*asked.borrow(), [side.join(MINE)]);
-        forget_kept_with(&state, "b", &refuses).unwrap();
-        assert_eq!(asked.borrow().len(), 1);
     }
 }

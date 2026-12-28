@@ -48,7 +48,7 @@ use crate::java::probe;
 use crate::model::{ArclightLoader, JavaChoice, LaunchSpec, Server, ServerConfig, ServerKind};
 use crate::paths::is_file_name;
 use crate::run::{RunState, can_start_in};
-use crate::store::{MAX_CONFIG, SERVER_FILE, config_bytes, read_up_to, write_json};
+use crate::store::{MAX_CONFIG, SERVER_FILE, config_bytes, read_up_to, write_atomic};
 use crate::{Error, Result};
 
 use worlds::saved_by;
@@ -63,8 +63,12 @@ const SCHEMA: u32 = 1;
 /// before there were such notes does not read it, and so offers no way back
 /// by it: it would bring the core back and not what is noted of the contents.
 const SCHEMA_PACK: u32 = 2;
-/// More than such a record takes, with the list of a core in it.
-const MAX_UNDO: u64 = 16 << 20;
+/// More than such a record takes, with the list of a core in it and, for a
+/// modpack, what is noted of the contents before and after: the largest pack
+/// there may be has 100,000 files, each with a place of up to 200 characters
+/// and a hash, in both. What is larger is not written, so that all that is
+/// written is read back.
+const MAX_UNDO: u64 = 256 << 20;
 const CHUNK: usize = 256 * 1024;
 /// What of a `server.json` says which core the server has. The rest of it is
 /// what the user chose, and stays.
@@ -167,9 +171,6 @@ pub(crate) struct PackSide {
     /// is there.
     pub(crate) before: Record,
     pub(crate) after: Record,
-    /// The files of the user's own that the new pack takes the place of, as
-    /// they are named where they are kept.
-    pub(crate) kept: Vec<String>,
 }
 
 /// What is written down of an update of a modpack right before its first
@@ -536,9 +537,31 @@ impl Backups {
         }
     }
 
+    /// Notes what a change of the modpack of a server left to be noted, and
+    /// brings what is noted of its contents up to a whole backup that was put
+    /// back: before the server is started, or its contents are changed.
+    /// [`Error::PackUnsettled`] if that cannot be done now, and
+    /// [`Error::Changing`] while a job of the server has its turn: until that
+    /// has noted it, nothing goes by what is noted.
+    pub(crate) fn settle_pack(&self, id: &str) -> Result<()> {
+        let state = &self.ctx.paths.state;
+        if pending_file(state, id).is_some_and(|file| may_be_there(&file)) {
+            let turn = self.turn_now(id);
+            let _turn = turn.ok_or_else(|| Error::Changing(id.to_string()))?;
+            if let Err(error @ Error::PackUnsettled(_)) = settle(self, id) {
+                return Err(error);
+            }
+        }
+        let adopted = self.ctx.contents.adopt_carried(id);
+        adopted.map_err(|error| {
+            tracing::warn!(server = %id, kind = error.kind(), "what is noted of the contents stays");
+            Error::PackUnsettled(id.to_string())
+        })
+    }
+
     /// Whether the Java of the user's own at `own` is the one that the core
     /// that is wished runs with. What cannot be told is not warned of.
-    async fn java_fits(&self, own: &Path, wish: &CoreWish) -> bool {
+    pub(crate) async fn java_fits(&self, own: &Path, wish: &CoreWish) -> bool {
         let tools = Tools::from(&self.ctx);
         let provider = (tools.providers)(wish.kind, wish.loader);
         let want = CoreWant {
@@ -732,6 +755,9 @@ fn changed(
         let kept_beside = kept.len();
         tracing::info!(server = %id, kept_beside, "took back what was broken off before the core is changed");
     }
+    // Nothing is done with the contents meanwhile, as with any exchange of
+    // the whole folder.
+    let _unchanged = this.ctx.contents.alone_for_exchange(id)?;
     settle(this, id)?;
     let noted = noted_core(state, id);
     let done = this.ctx.store.with_server(id, |server| {
@@ -801,7 +827,12 @@ fn undone(
         // of before the change, whatever became of a run since.
         this.supervisor.has_other_world(id, false);
     }
-    let _ = settle(this, id);
+    let settled = settle(this, id);
+    // The folder has the old pack, and what is noted of its contents is
+    // still of the new one: that is told, and seen to before anything else.
+    if let (Ok(()), Err(error @ Error::PackUnsettled(_))) = (&done, settled) {
+        return Err(error);
+    }
     done
 }
 
@@ -818,6 +849,9 @@ pub(crate) fn pack_undone(
     let is_it = |note: &UndoNote| {
         note.pack.is_some() && (note.backup.as_str(), note.at) == (backup, millis(at))
     };
+    // Not over what waits for the next start, which is of the new pack:
+    // before anything is stopped, and until all is noted.
+    let _unchanged = this.ctx.contents.hold_for_exchange(id)?;
     undone(this, job, id, &is_it, may_stop)
 }
 
@@ -882,9 +916,12 @@ pub(crate) fn settle(this: &Backups, id: &str) -> Result<()> {
         return Ok(());
     };
     let limit = this.options.held_limit.min(HELD_LIMIT);
-    let unsettled = |error: Error| {
+    let told = |error: Error, of_pack: bool| {
         tracing::warn!(server = %id, kind = error.kind(), "what is noted of a core is not settled");
-        Error::CoreUnsettled(id.to_string())
+        match of_pack {
+            true => Error::PackUnsettled(id.to_string()),
+            false => Error::CoreUnsettled(id.to_string()),
+        }
     };
     let note = match read_note(&pending) {
         Ok(None) => return Ok(()),
@@ -892,10 +929,19 @@ pub(crate) fn settle(this: &Backups, id: &str) -> Result<()> {
         // No later try reads it: nobody will know what it was of, so no way
         // back is offered by what is there.
         Err(error) if is_damaged(&error) => {
-            return drop_both(state, id, limit).map_err(unsettled);
+            return drop_both(state, id, limit).map_err(|error| told(error, false));
         }
-        Err(error) => return Err(unsettled(error)),
+        // Nobody knows what it is of: with a modpack it may say whose the
+        // files are, and all waits for it.
+        Err(error) => {
+            let of_pack = this.ctx.contents.record_now(id).pack.is_some();
+            return Err(told(error, of_pack));
+        }
     };
+    // A modpack whose notes are not settled is told as such: what is noted
+    // of the contents is of the other pack until then.
+    let of_pack = note.pack.is_some();
+    let unsettled = |error: Error| told(error, of_pack);
     // While the folder is between the two, nothing tells which it will be.
     if is_open(state, id) {
         return Err(Error::RestoreUnfinished(id.to_string()));
@@ -922,13 +968,7 @@ pub(crate) fn settle(this: &Backups, id: &str) -> Result<()> {
     let pack = note.pack.as_ref();
     let done = match (said.as_ref().map(|(_, outcome)| *outcome), takes_back) {
         // One of which nothing is said never got to its first file.
-        (None | Some(Outcome::TakenBack), _) => {
-            // What was set aside of the user's files is still where it was.
-            if pack.is_some() && !takes_back {
-                crate::packs::unkeep(state, id);
-            }
-            Ok(())
-        }
+        (None | Some(Outcome::TakenBack), _) => Ok(()),
         // The way back of the change that came is the one to offer.
         (Some(Outcome::Came), false) => {
             let noted = match &note.comes {
@@ -936,8 +976,7 @@ pub(crate) fn settle(this: &Backups, id: &str) -> Result<()> {
                 None => Ok(()),
             };
             let noted = noted.and_then(|()| match pack {
-                Some(pack) => crate::packs::keep_mine(state, id, &pack.kept)
-                    .and_then(|()| contents.replace_record(id, pack.after.clone())),
+                Some(pack) => contents.replace_record(id, pack.after.clone()),
                 None => Ok(()),
             });
             noted.and_then(|()| {
@@ -985,20 +1024,36 @@ pub(crate) fn settle(this: &Backups, id: &str) -> Result<()> {
 /// the last change ended, and the next `settle` would offer the way back of
 /// the change before it. A folder that is still between two is left to
 /// whoever takes that back.
-pub(crate) fn settle_or_drop(this: &Backups, id: &str) {
+///
+/// Not so with what an update of a modpack left to be noted: that says whose
+/// the files are, and where those of the user's are kept. A backup is not put
+/// back over it: [`Error::PackUnsettled`].
+pub(crate) fn settle_or_drop(this: &Backups, id: &str) -> Result<()> {
     let state = &this.ctx.paths.state;
-    if !matches!(settle(this, id), Err(Error::CoreUnsettled(_))) {
-        return;
+    match settle(this, id) {
+        Err(error @ Error::PackUnsettled(_)) => return Err(error),
+        Err(Error::CoreUnsettled(_)) => {}
+        _ => return Ok(()),
     }
     let limit = this.options.held_limit.min(HELD_LIMIT);
     if drop_both(state, id, limit).is_ok() {
-        return;
+        return Ok(());
     }
     // The way back could not go: what is pending is made one that nothing
     // reads, by which both go the next time.
     tracing::warn!(server = %id, "the way back of a core stays to be removed");
     if let Some(pending) = pending_file(state, id) {
         let _ = std::fs::write(pending, b"");
+    }
+    Ok(())
+}
+
+/// Removes the way back of the last update of the modpack of a server, if
+/// that is the one there is: the folder is of another moment by now.
+pub(crate) fn forget_pack_undo(state: &Path, id: &str) -> Result<()> {
+    match undo_file(state, id) {
+        Some(file) if read_undo(&file).is_some_and(|note| note.pack.is_some()) => removed(&file),
+        _ => Ok(()),
     }
 }
 
@@ -1536,7 +1591,12 @@ fn pending_file(state: &Path, id: &str) -> Option<PathBuf> {
 /// is not one of this version of the app, is an error: it is not for this to
 /// say that nothing is there.
 fn read_note(file: &Path) -> Result<Option<UndoNote>> {
-    let bytes = match read_up_to(file, MAX_UNDO) {
+    read_note_up_to(file, MAX_UNDO)
+}
+
+/// [`read_note`] of a note of at most `limit` bytes.
+fn read_note_up_to(file: &Path, limit: u64) -> Result<Option<UndoNote>> {
+    let bytes = match read_up_to(file, limit) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(failed(file, error)),
@@ -1561,7 +1621,26 @@ fn write_pending(state: &Path, id: &str, note: &UndoNote) -> Result<()> {
     let file = pending_file(state, id).ok_or_else(|| Error::BadName(id.to_string()))?;
     let folder = state.join(UNDOS);
     std::fs::create_dir_all(&folder).map_err(|error| failed(&folder, error))?;
-    write_json(&file, note)
+    write_note(&file, note, MAX_UNDO)
+}
+
+/// The note as it is written. Fails for one of more than `limit` bytes,
+/// which would not be read back.
+fn note_bytes(file: &Path, note: &UndoNote, limit: u64) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(note).map_err(|source| Error::Json {
+        path: file.to_path_buf(),
+        source,
+    })?;
+    if bytes.len() as u64 > limit {
+        return Err(failed(file, ErrorKind::FileTooLarge.into()));
+    }
+    Ok(bytes)
+}
+
+/// Writes the note to `file`, unless it is of more than `limit` bytes: then
+/// nothing is written.
+fn write_note(file: &Path, note: &UndoNote, limit: u64) -> Result<()> {
+    write_atomic(file, &note_bytes(file, note, limit)?)
 }
 
 pub(crate) fn forget_pending(state: &Path, id: &str) {
@@ -1581,5 +1660,91 @@ pub(crate) fn forget_undo(state: &Path, id: &str) {
         && error.kind() != ErrorKind::NotFound
     {
         tracing::warn!(server = id, kind = %error.kind(), "the note of a changed core stays");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::content::{Record, Sha512};
+    use crate::packs::PackNote;
+
+    /// What is noted of contents of a pack with `count` files.
+    fn record_of(count: usize) -> Record {
+        let files = (0..count).map(|number| (format!("config/{number}.toml"), Sha512([7; 64])));
+        let note = PackNote {
+            project: None,
+            slug: None,
+            name: "Cobble".to_string(),
+            version: None,
+            number: None,
+            files: files.collect(),
+            of_core: Vec::new(),
+            settings: None,
+            projects: BTreeMap::new(),
+        };
+        Record {
+            pack: serde_json::to_value(note).ok(),
+            ..Record::default()
+        }
+    }
+
+    fn note_of(count: usize) -> UndoNote {
+        UndoNote {
+            schema: SCHEMA_PACK,
+            kind: ServerKind::Fabric,
+            loader: None,
+            game: "1.21.1".to_string(),
+            backup: "a.zip".to_string(),
+            mark: String::new(),
+            at: 0,
+            core: None,
+            comes: None,
+            doing: Some(Doing {
+                undo: false,
+                exchange: "x".to_string(),
+            }),
+            pack: Some(PackSide {
+                name: "Cobble".to_string(),
+                number: None,
+                before: record_of(count),
+                after: record_of(count),
+            }),
+        }
+    }
+
+    #[test]
+    fn the_note_of_two_large_packs_is_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        // 140,000 hashes are more than 16 MiB of text.
+        write_pending(dir.path(), "a", &note_of(70_000)).unwrap();
+        let file = pending_file(dir.path(), "a").unwrap();
+        assert!(std::fs::metadata(&file).unwrap().len() > 16 << 20);
+
+        let read = read_note(&file).unwrap().expect("it is there");
+        let pack = read.pack.unwrap();
+        let noted: PackNote = serde_json::from_value(pack.after.pack.unwrap()).unwrap();
+        assert_eq!(noted.files.len(), 70_000);
+    }
+
+    #[test]
+    fn a_note_that_would_not_be_read_back_is_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = pending_file(dir.path(), "a").unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let note = note_of(100);
+        let bytes = note_bytes(&file, &note, u64::MAX).unwrap().len() as u64;
+
+        // Just what fits is written and read.
+        write_note(&file, &note, bytes).unwrap();
+        assert!(read_note_up_to(&file, bytes).unwrap().is_some());
+        std::fs::remove_file(&file).unwrap();
+
+        // One byte less, and nothing is written.
+        let refused = write_note(&file, &note, bytes - 1);
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(!file.exists());
     }
 }

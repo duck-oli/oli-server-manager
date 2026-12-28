@@ -16,12 +16,14 @@ use crate::content::Sha512;
 use crate::content::modrinth::Version;
 use crate::model::ServerKind;
 
-pub use about::{PackAbout, kept_name, pack_about, read_kept};
+pub use about::{PackAbout, pack_about, read_kept};
 pub use make::{PackRequest, memory_for};
 pub(crate) use make::{PackTools, make_from};
 pub use read::read;
-pub use update::{PackChanged, PackUndo, forget_kept_settings, kept_settings};
-pub(crate) use update::{keep_mine, unkeep};
+pub(crate) use update::claiming_what_is_there;
+pub use update::{
+    CanUpdate, KEPT_DIR, PackChanged, PackUndo, forget_kept_settings, kept_dir, kept_settings,
+};
 
 /// Where a modpack is had from.
 #[derive(Debug, Clone, PartialEq, Eq)]

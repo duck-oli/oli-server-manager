@@ -24,7 +24,7 @@ pub use content::{ContentDemo, Instead};
 pub use core_change::{CoreDemo, CoreDone, CoreOp};
 pub use layout::HomeDemo;
 pub(crate) use pack_form::{Look, Narrow, PackForm, kinds_for, numbers};
-pub(crate) use packs::ServerPack;
+pub(crate) use packs::{CanPack, ServerPack};
 pub use packs::{PackChange, PackDemo};
 pub use schedule::ScheduleDemo;
 pub use update::Update;

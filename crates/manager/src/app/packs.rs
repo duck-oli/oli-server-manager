@@ -13,15 +13,16 @@ use mcsm_core::{
     Error,
     backup::{BackupJob, Work},
     content::modrinth::{Query, Sort, Version, What},
+    core_change::Concern,
     jobs::JobState,
-    packs::{PackAbout, PackChanged, PackUndo, Source},
+    packs::{CanUpdate, PackAbout, PackChanged, PackUndo, Source},
     run::RunState,
 };
 
 use super::{AppModel, Narrow, Page, Question, content::WHILE_STARTING};
 use crate::{
     backend::Fut,
-    messages::{explain, kind_of},
+    messages::{Notice, explain, kind_of},
     pages::{object, settings::unheld},
 };
 
@@ -68,6 +69,8 @@ pub enum PackDemo {
     Update,
     /// It was updated, and the window of what was replaced is up.
     Settings,
+    /// The window of all that updates kept is up.
+    Kept,
 }
 
 /// What is known of the pack of one server.
@@ -78,8 +81,13 @@ pub(crate) struct ServerPack {
     /// The newer version Modrinth has.
     pub(crate) newer: Option<Version>,
     pub(crate) undo: Option<PackUndo>,
-    /// The places of the user's own files that updates set aside.
+    /// The files of the user's own that updates set aside: the pack that was
+    /// left, then the place.
     pub(crate) kept: Vec<String>,
+    /// Those of them that the last update set aside.
+    pub(crate) kept_last: Vec<String>,
+    /// What is to be said before it is updated to the version of this id.
+    pub(crate) can: Option<(String, CanPack)>,
     /// What the last update changed that the user has not looked at.
     pub(crate) changed: Option<PackChanged>,
     /// It is being updated or taken back.
@@ -88,6 +96,16 @@ pub(crate) struct ServerPack {
     asked: u64,
     /// When a newer version of it was last asked for.
     asked_newer: Option<Instant>,
+}
+
+/// What a look at a version of a pack said, before the server is updated to it.
+pub(crate) enum CanPack {
+    Asking,
+    No(Notice),
+    Yes {
+        concerns: Vec<Concern>,
+        may_exceed: bool,
+    },
 }
 
 /// A kept file the files page is to show.
@@ -323,6 +341,47 @@ impl AppModel {
         }
     }
 
+    /// Asks what is to be said before the pack of a server is exchanged for
+    /// `to`: the question of the update shows it, and waits for it.
+    pub(crate) fn ask_can_update(&mut self, id: &str, to: &Version, cx: &mut Context<Self>) {
+        let Some(pack) = self.packs.servers.get_mut(id) else {
+            return;
+        };
+        let Some(project) = pack.about.as_ref().and_then(|about| about.project.clone()) else {
+            return;
+        };
+        pack.can = Some((to.id.clone(), CanPack::Asking));
+        let source = Source::Modrinth {
+            project,
+            version: to.clone(),
+        };
+        let asked = self.backend.can_update_pack(id, source);
+        let (id, of) = (id.to_string(), to.id.clone());
+        cx.spawn(async move |this, cx| {
+            let can = match asked.await {
+                CanUpdate::No(error) => CanPack::No(explain(&error)),
+                CanUpdate::Yes {
+                    concerns,
+                    may_exceed,
+                } => CanPack::Yes {
+                    concerns,
+                    may_exceed,
+                },
+            };
+            let _ = this.update(cx, |model, cx| {
+                // Not for a version that was asked about since.
+                let pack = model.packs.servers.get_mut(&id);
+                if let Some((asked, answer)) = pack.and_then(|pack| pack.can.as_mut())
+                    && *asked == of
+                {
+                    *answer = can;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Exchanges the pack of a server, or takes the last update back. What
     /// waits to be done with its contents is asked about first; the answer
     /// counts wherever the user is by then.
@@ -365,6 +424,13 @@ impl AppModel {
         if matches!(change, PackChange::Update(_)) && project.is_none() {
             return;
         }
+        // What the user was told of this version is what they agreed to.
+        let agreed = match (&change, &pack.can) {
+            (PackChange::Update(to), Some((of, CanPack::Yes { concerns, .. }))) if *of == to.id => {
+                concerns.clone()
+            }
+            _ => Vec::new(),
+        };
         self.set_pack_busy(id, true, cx);
         let backend = self.backend.clone();
         let id = id.to_string();
@@ -405,7 +471,7 @@ impl AppModel {
                         project: project.unwrap_or_default(),
                         version: to,
                     };
-                    let done = backend.update_pack(&id, source, may_stop).await;
+                    let done = backend.update_pack(&id, source, agreed, may_stop).await;
                     done.map(Some)
                 }
                 PackChange::Undo(undo) => {
@@ -469,6 +535,9 @@ impl AppModel {
                 if let Some(pack) = self.packs.servers.get_mut(id) {
                     // What is noted of it is of another version now.
                     pack.newer = None;
+                    pack.can = None;
+                    let is_new = |name: &&String| !pack.kept.contains(name);
+                    pack.kept_last = kept.iter().filter(is_new).cloned().collect();
                     pack.kept = kept;
                     pack.changed = changed.filter(|changed| {
                         !changed.settings_kept.is_empty()
@@ -489,8 +558,13 @@ impl AppModel {
                 // backups tells of already.
                 let told = matches!(change, PackChange::Undo(_))
                     && !self.failed_restores(id, before).is_empty();
+                // The pack is there: only the noting is open.
+                let title = match error {
+                    Error::PackUnsettled(_) => "기록하지 못했습니다",
+                    _ => change.failed(),
+                };
                 if !told {
-                    self.pack_failed(id, change.failed(), &error, cx);
+                    self.pack_failed(id, title, &error, cx);
                 }
             }
         }

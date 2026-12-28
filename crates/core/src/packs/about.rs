@@ -8,8 +8,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use super::read::read_as;
-use super::update::{MINE, side_dir};
-use super::{PackNote, Read, Source, kept_settings, read};
+use super::{PackNote, Read, Source, kept_dir, kept_settings, read};
 use crate::content::Contents;
 use crate::content::modrinth::Version;
 use crate::files::{RelPath, ServerFiles, TextFile};
@@ -44,34 +43,12 @@ pub fn pack_about(ctx: &CoreCtx, id: &str) -> Option<PackAbout> {
     })
 }
 
-/// The newest of the kept files of `kept_settings` that holds what stood at
-/// `place` before an update: one that was kept while another of that place was
-/// there has a number before its ending.
-pub fn kept_name(kept: &[String], place: &str) -> Option<String> {
-    let name_from = place.rfind('/').map_or(0, |slash| slash + 1);
-    let dot = place[name_from..].rfind('.').filter(|dot| *dot > 0);
-    let (stem, ending) = place.split_at(dot.map_or(place.len(), |dot| name_from + dot));
-    let number = |name: &str| {
-        if name == place {
-            return Some(1);
-        }
-        let between = name.strip_prefix(stem)?.strip_suffix(ending)?;
-        let number = between.strip_prefix(" (")?.strip_suffix(')')?;
-        number.parse::<u32>().ok()
-    };
-    let numbered = kept.iter().filter_map(|name| Some((number(name)?, name)));
-    numbered
-        .max_by_key(|(number, _)| *number)
-        .map(|(_, name)| name.clone())
-}
-
 /// Reads a file that `kept_settings` names. Nothing else is read by this.
 pub fn read_kept(ctx: &CoreCtx, id: &str, name: &str) -> Result<TextFile> {
     if !kept_settings(ctx, id).iter().any(|kept| kept == name) {
         return Err(Error::BadName(name.to_string()));
     }
-    let mine =
-        side_dir(&ctx.paths.state, id, MINE).ok_or_else(|| Error::BadName(id.to_string()))?;
+    let mine = kept_dir(ctx, id).ok_or_else(|| Error::BadName(id.to_string()))?;
     let kept = ctx.store.with_server(id, |server| {
         Ok(Server {
             dir: mine.clone(),
@@ -139,34 +116,5 @@ async fn blocking<T: Send + 'static>(
     match tokio::task::spawn_blocking(work).await {
         Ok(done) => done,
         Err(broke) => std::panic::resume_unwind(broke.into_panic()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::kept_name;
-
-    #[test]
-    fn the_newest_of_the_kept_files_of_a_place_is_taken() {
-        let kept: Vec<String> = [
-            "a.d/notes",
-            "a.d/notes (2)",
-            "c/.hidden",
-            "c/.hidden (3)",
-            "x (10).toml",
-            "x (9).toml",
-            "x.toml",
-            "x (old).toml",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
-        let newest = |place| kept_name(&kept, place);
-        // A point of a folder or before a name is no ending.
-        assert_eq!(newest("a.d/notes").as_deref(), Some("a.d/notes (2)"));
-        assert_eq!(newest("c/.hidden").as_deref(), Some("c/.hidden (3)"));
-        // By the number and not by the name.
-        assert_eq!(newest("x.toml").as_deref(), Some("x (10).toml"));
-        assert_eq!(newest("y.toml"), None);
     }
 }
