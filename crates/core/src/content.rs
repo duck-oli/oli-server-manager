@@ -1,5 +1,6 @@
 //! What is put into a server from outside: mods, plugins, data packs and worlds.
 
+pub mod facts;
 pub mod modrinth;
 
 use std::fmt;
