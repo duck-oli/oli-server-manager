@@ -1245,6 +1245,26 @@ async fn a_crash_is_answered_after_ten_seconds_and_three_times_at_most() {
     assert_eq!(w.calls(), ["start a"]);
 }
 
+/// It ended with another code before anyone saw it stopping.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_was_told_to_stop_is_not_started_again() {
+    let w = World::new().await;
+    w.settings.lock().unwrap().restart_after_crash = true;
+    w.hands.turn_on("a");
+    settle().await;
+    w.hands.states.lock().unwrap()["a"].send_modify(|now| {
+        now.state = RunState::Crashed {
+            code: Some(1),
+            report: None,
+        };
+        now.run = None;
+        now.asked = true;
+    });
+    settle().await;
+    w.pass(11 * 60).await;
+    assert_eq!(w.calls(), [""; 0]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_crash_is_not_answered_against_the_user() {
     let w = World::new().await;
@@ -1274,19 +1294,6 @@ async fn a_crash_is_not_answered_against_the_user() {
     );
     settle().await;
     w.hands.crash("a");
-    settle().await;
-    w.pass(11 * 60).await;
-    // The same, so fast that no one saw it stopping.
-    w.hands.turn_on("a");
-    settle().await;
-    w.hands.states.lock().unwrap()["a"].send_modify(|now| {
-        now.state = RunState::Crashed {
-            code: Some(1),
-            report: None,
-        };
-        now.run = None;
-        now.asked = true;
-    });
     settle().await;
     w.pass(11 * 60).await;
     // The user was faster, and then stopped it.
