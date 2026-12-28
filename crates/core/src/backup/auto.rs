@@ -272,6 +272,11 @@ struct Lists {
     bytes: u64,
 }
 
+/// How far above the highest number that can be read a list is numbered while
+/// another cannot be read: more than the backups a server gets between two
+/// moments at which all of them can be read.
+const NUMBER_LEAP: u64 = 1_000_000;
+
 /// What a file among the lists is, by its name.
 enum Named {
     List(String),
@@ -347,6 +352,7 @@ impl Home {
         let Lists {
             readable: heads,
             ids,
+            unreadable,
             ..
         } = self.scan(|_, list| used.extend(list.pieces()))?;
         let id = free_id(at, &ids)?;
@@ -369,7 +375,11 @@ impl Home {
             .and_then(|head| self.read(&head.id).ok());
         let previous = previous.as_ref();
         let numbers = heads.iter().filter_map(|head| head.number);
-        let number = numbers.max().unwrap_or(0).saturating_add(1);
+        // A list that cannot be read now may have a number that none of the
+        // others has. This one is made after it all the same, and has to be
+        // above it once it can be read again.
+        let step = if unreadable > 0 { NUMBER_LEAP } else { 1 };
+        let number = numbers.max().unwrap_or(0).saturating_add(step);
         let writer = Writer::new(self.pieces_dir(), used, previous.is_none())?;
         let reader = Reader {
             root: &root,
