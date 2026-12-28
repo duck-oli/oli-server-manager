@@ -126,6 +126,9 @@ pub(crate) fn restore(
         tracing::warn!(server = %id, kind = error.kind(), "cannot take back what was broken off");
         unfinished()
     })?;
+    // Nor over what the last change of the core left to be noted: the next
+    // exchange takes away what tells how that ended.
+    crate::core_change::settle(this, id)?;
     this.ctx.store.with_server(id, |server| {
         refuse_running(this, server)?;
         let root = resolved(&server.dir)?;

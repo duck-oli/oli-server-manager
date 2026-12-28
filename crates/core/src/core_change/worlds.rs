@@ -172,6 +172,16 @@ pub fn world_moves(
     })
 }
 
+/// The version of the game that saved the world `level_name` in the server
+/// folder `root` last. `None` if there is no world, or it names no version.
+pub(super) fn saved_by(root: &Path, level_name: &str) -> Result<Option<String>> {
+    let world = world_path(level_name).ok_or_else(|| Error::BadName(level_name.to_string()))?;
+    let Some(level) = level_file(&resolved(root)?, &world)? else {
+        return Ok(None);
+    };
+    Ok(level_version(&level)?.map(|version| version.name))
+}
+
 /// The file that says what the world `world` is, if there is a world. The game
 /// takes the older one where a save broke off and left no newer one.
 fn level_file(root: &Path, world: &str) -> Result<Option<PathBuf>> {

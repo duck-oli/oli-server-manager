@@ -525,16 +525,31 @@ fn conclude(state: &Path, id: &str, record: &Record, outcome: Outcome) -> Result
 /// server `id`, with the mark of that exchange, see [`Begun::mark`]. `None`
 /// if none got that far, or what it left was taken away. While a record of
 /// the server is open this does not hold yet.
-pub(crate) fn concluded(state: &Path, id: &str) -> Option<(String, Outcome)> {
-    let said = read_up_to(&intent_file(state, id)?, 2 * MAX_MARK).ok()?;
-    let said = String::from_utf8(said).ok()?;
-    let (mark, word) = said.split_once(' ')?;
+///
+/// A note that cannot be read, or says what nothing writes, is an error: it
+/// may say what nobody may guess.
+pub(crate) fn concluded(state: &Path, id: &str) -> Result<Option<(String, Outcome)>> {
+    let Some(file) = intent_file(state, id) else {
+        return Ok(None);
+    };
+    let said = match read_up_to(&file, 2 * MAX_MARK) {
+        Ok(said) => said,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(failed(&file, error)),
+    };
+    // What only says what the folder is for.
+    if said.is_empty() {
+        return Ok(None);
+    }
+    let unsound = || failed(&file, ErrorKind::InvalidData.into());
+    let said = String::from_utf8(said).map_err(|_| unsound())?;
+    let (mark, word) = said.split_once(' ').ok_or_else(unsound)?;
     let outcome = match word {
         CAME => Outcome::Came,
         BACK => Outcome::TakenBack,
-        _ => return None,
+        _ => return Err(unsound()),
     };
-    Some((mark.to_string(), outcome))
+    Ok(Some((mark.to_string(), outcome)))
 }
 
 /// Takes away what [`concluded`] tells, once it is of no use any more.
@@ -2395,7 +2410,7 @@ mod tests {
     fn what_came_of_an_exchange_for_another_core_is_written_down() {
         let place = Place::new();
         let swap = place.swap();
-        let said = || concluded(&place.state, "a");
+        let said = || concluded(&place.state, "a").unwrap();
         let unit = || vec![Unit::new("a.txt", true, Some("a.txt"))];
 
         // One that gets to its end.
@@ -2445,6 +2460,15 @@ mod tests {
         assert_eq!(told, Recovered::TakenBack(Purpose::Core));
         assert_eq!(place.holds(), before);
         assert_eq!(said(), Some((mark, Outcome::TakenBack)));
+        // What cannot be read, or says what nothing writes, is not "nothing".
+        let file = place.state.join(RECORDS).join("a.core");
+        let held = OpenOptions::new().read(true).share_mode(0).open(&file);
+        assert!(concluded(&place.state, "a").is_err());
+        drop(held);
+        let written = std::fs::read(&file).unwrap();
+        std::fs::write(&file, "half").unwrap();
+        assert!(concluded(&place.state, "a").is_err());
+        std::fs::write(&file, written).unwrap();
         // Until whoever asked for it has taken it away.
         forget_outcome(&place.state, "a");
         assert_eq!(said(), None);
@@ -2473,7 +2497,7 @@ mod tests {
         assert_eq!(keys, ["done", "files", "id", "purpose", "schema", "units"]);
         // And nothing is left among the records, as nothing was added.
         assert!(names_of(&place.state.join(RECORDS)).is_empty());
-        assert_eq!(concluded(&place.state, "a"), None);
+        assert_eq!(concluded(&place.state, "a").unwrap(), None);
     }
 
     #[test]

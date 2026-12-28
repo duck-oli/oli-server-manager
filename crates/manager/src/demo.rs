@@ -17,7 +17,7 @@ use mcsm_core::{
     backup::{self, Auto, BackupInfo, BackupJob, Cause, Tab, What, full::FullMade},
     catalog::Cached,
     config::{Change, ConfigFile, Document},
-    core_change::{CanChange, CoreWish, Undo as CoreUndo},
+    core_change::{CanChange, CoreWish, Seen as CoreSeen, Undo as CoreUndo},
     import::{Folder, Found, ImportRequest, Seen},
     install::{InstallRequest, InstallWarning, Step},
     java::JavaHome,
@@ -235,6 +235,9 @@ struct DemoBackups {
     core_recovered: Vec<(String, Result<()>)>,
     /// What each server can be changed back to.
     undos: HashMap<String, CoreUndo>,
+    /// How often a core was changed or changed back: what was asked before
+    /// the last time is not what is there.
+    core_changes: u64,
     /// How many cores are kept, and what they take.
     kept_cores: (usize, u64),
     not_saving: Vec<String>,
@@ -2686,22 +2689,29 @@ impl Backend for DemoBackend {
     }
 
     fn can_change_core(&self, _id: &str, _wish: CoreWish) -> Fut<CanChange> {
-        let refused = self.lock().backups.error.take();
+        let mut inner = self.lock();
+        let refused = inner.backups.error.take();
         ready(match refused {
             Some(error) => CanChange::No(error),
             None => CanChange::Yes {
                 concerns: Vec::new(),
                 may_exceed: false,
+                seen: CoreSeen::stand_in(inner.backups.core_changes),
             },
         })
     }
 
-    fn change_core(&self, id: &str, wish: CoreWish) -> Fut<Result<()>> {
+    fn change_core(&self, id: &str, wish: CoreWish, seen: CoreSeen) -> Fut<Result<()>> {
         self.call(Call::ChangeCore(id.to_string(), wish.clone()));
         let mut inner = self.lock();
         if let Some(error) = inner.backups.error.take() {
             return ready(Err(error));
         }
+        // Only the server that the user was told of.
+        if seen != CoreSeen::stand_in(inner.backups.core_changes) {
+            return ready(Err(Error::Changing(id.to_string())));
+        }
+        inner.backups.core_changes += 1;
         let Some(server) = inner.servers.iter_mut().find(|one| one.config.id == id) else {
             return ready(Err(Error::UnknownServer(id.to_string())));
         };
@@ -2740,6 +2750,7 @@ impl Backend for DemoBackend {
         let Some(undo) = inner.backups.undos.remove(id) else {
             return ready(Err(Error::Changing(id.to_string())));
         };
+        inner.backups.core_changes += 1;
         if let Some(server) = inner.servers.iter_mut().find(|one| one.config.id == id) {
             server.config.kind = undo.kind;
             server.config.loader = undo.loader;

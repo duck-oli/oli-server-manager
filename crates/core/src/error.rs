@@ -297,6 +297,12 @@ pub enum Error {
     /// its world could not be taken along, or nobody has tried it.
     #[error("the core is not changed: {0:?}")]
     CoreChangeRefused(crate::core_change::Why),
+    /// What the app wrote down of the last change of the core of this server,
+    /// or of taking one back, cannot be read or brought to its end just now.
+    /// Until it can, which is tried at each start of the app and before each
+    /// job of the server, its core is not changed and no change is taken back.
+    #[error("what is noted of the core of server {0} is not settled")]
+    CoreUnsettled(String),
     /// What is kept of a core is not what was stored, or is not there. Whoever
     /// wanted it downloads it anew, so this is not shown.
     #[error("the kept core is damaged")]
@@ -394,6 +400,7 @@ impl Error {
             Error::NoWorldInBackup => "no world in the backup",
             Error::RestoreUnfinished(_) => "restore unfinished",
             Error::CoreChangeRefused(_) => "core change refused",
+            Error::CoreUnsettled(_) => "core unsettled",
             Error::CoreDamaged => "core damaged",
             Error::BadLevelFile(_) => "bad level file",
         }

@@ -879,6 +879,13 @@ impl Backups {
         stopped.filter(|(of, _)| *of == run).map(|(_, made)| made)
     }
 
+    /// Says that a job stopped this run, and whether it backed the server up
+    /// since: for tests of what follows a stop, where no server runs.
+    #[doc(hidden)]
+    pub fn say_stopped_by_job(&self, id: &str, run: u64, backed_up: bool) {
+        locked(&self.stopped).insert(id.to_string(), (run, backed_up));
+    }
+
     /// A backup of a server was made. One that a job stopped for it is
     /// backed up by that.
     fn backed_up(&self, id: &str) {
@@ -1109,7 +1116,9 @@ impl Backups {
         blocking(move || {
             // What an earlier run of the app left of a change of the core is
             // noted before anything else is done with the server.
-            crate::core_change::settle(&this, &id);
+            // Whoever exchanges something in its folder asks for itself, and
+            // does not begin while this fails.
+            let _ = crate::core_change::settle(&this, &id);
             let result = todo(&this, &job);
             this.has_changed();
             // Whoever sees that it has ended can go on at once.
@@ -1882,6 +1891,7 @@ fn again(error: &Error) -> Error {
         Error::Link { name } => Error::Link { name: name.clone() },
         Error::Changed { name } => Error::Changed { name: name.clone() },
         Error::CoreChangeRefused(why) => Error::CoreChangeRefused(why.clone()),
+        Error::CoreUnsettled(id) => Error::CoreUnsettled(id.clone()),
         Error::Offline => Error::Offline,
         Error::NothingToStart => Error::NothingToStart,
         // None of the others comes from the work on backups.
