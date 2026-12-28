@@ -4,31 +4,36 @@
 //! Modrinth is sent the SHA-512 of files, never a file or its name.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use sha2::Digest;
+use tokio::time::Instant;
 
 use super::facts::{Facts, facts_of, facts_of_folder};
-use super::modrinth::{Channel, How, Project, Version};
+use super::modrinth::{Channel, HASHES, How, IDS, Project, Version};
 use super::{
-    Contents, Fit, From, Held, Item, ItemId, Kind, Known, Newer, Offer, Record, Sha512, fit, lock,
-    tab, tabs,
+    Contents, Fit, From, Held, Item, ItemId, Kind, Known, Newer, Offer, Record, Sha512, Wait, fit,
+    lock, tab, tabs,
 };
 use crate::config::world;
 use crate::files::handles::{is_link, open_plain};
-use crate::model::Server;
+use crate::model::{Server, ServerKind};
 use crate::{Error, Result, exchange, files};
 
 /// How long a question to Modrinth may take as a whole: nothing else limits it.
 const QUESTION: Duration = Duration::from_secs(15);
 /// How many files are hashed at once.
 const AT_ONCE: usize = 4;
-/// After how many seconds a file Modrinth did not know is asked about again.
-const UNKNOWN_FOR: i64 = 24 * 60 * 60;
+/// After how long a file Modrinth did not know, or a project it did not name,
+/// is asked about again.
+const UNKNOWN_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long nothing is asked again of what got an answer that cannot be used.
+const UNUSABLE_FOR: Duration = Duration::from_secs(5 * 60);
 /// How long an answer about the newest version of a file is taken as it is.
 const NEWEST_FOR: Duration = Duration::from_secs(5 * 60);
 /// The end of the name of a file that is off.
@@ -109,14 +114,24 @@ impl Contents {
         let held = self.held(id);
         let _turn = held.asking.lock().await;
         let (look, mut unusable) = self.recognise_in_turn(id, &held).await?;
-        for (kind, entries) in &look.found {
-            let Some(fit) = fit_of(&look.server, *kind) else {
-                continue;
-            };
-            let asked = self.ask_newest(id, &held, &fit, entries).await;
-            put_off(asked, &mut unusable)?;
+        let asked: Result<()> = async {
+            for (kind, entries) in &look.found {
+                if let Some(fit) = fit_of(&look.server, *kind) {
+                    self.ask_newest(id, &held, *kind, &fit, entries, &mut unusable)
+                        .await?;
+                }
+            }
+            Ok(())
         }
+        .await;
+        // What was answered counts, whether or not all of it was.
+        self.count(id, &held, &look);
+        asked?;
+        unusable.map_or(Ok(()), Err)
+    }
 
+    /// Counts the updates there are, from what was found and what was answered.
+    fn count(&self, id: &str, held: &Held, look: &Look) {
         let mut memory = lock(&held.memory);
         let record = self.record(id, &mut memory).clone();
         let counts: HashMap<Kind, usize> = look
@@ -127,7 +142,8 @@ impl Contents {
                 let offered = entries.iter().filter(|entry| {
                     let known = known(&record, entry);
                     known.is_some_and(|known| {
-                        newer(known, &fit, memory.newer.get(&known.sha512)).is_some()
+                        let offer = memory.newer.get(&(*kind, known.sha512));
+                        newer(known, &fit, offer).is_some()
                     })
                 });
                 Some((*kind, offered.count()))
@@ -139,7 +155,16 @@ impl Contents {
             *updates = counts;
             self.tell();
         }
-        unusable.map_or(Ok(()), Err)
+    }
+
+    /// Drops the counts of the kinds the server has no more.
+    fn keep_counts(&self, held: &Held, server: ServerKind) {
+        let mut updates = lock(&held.updates);
+        let before: usize = updates.values().sum();
+        updates.retain(|kind, _| tabs(server).contains(&tab(*kind)));
+        if before != updates.values().sum::<usize>() {
+            self.tell();
+        }
     }
 
     pub(super) async fn blocking<T: Send + 'static>(
@@ -163,21 +188,28 @@ impl Contents {
         kind: Kind,
         entries: &[Entry],
     ) -> Vec<Item> {
+        let record = self.record(id, &mut lock(&held.memory)).clone();
         let facts: Vec<Facts> = entries
             .iter()
-            .map(|entry| facts_for(held, &server.dir, entry))
+            .map(|entry| {
+                // Nothing of what the file says of itself would be shown then.
+                let told = kind != Kind::DataPack && known(&record, entry).is_some_and(tells_all);
+                match told {
+                    true => Facts::default(),
+                    false => facts_for(held, &server.dir, entry),
+                }
+            })
             .collect();
         let fit = fit_of(server, kind);
-        let mut memory = lock(&held.memory);
-        let record = self.record(id, &mut memory).clone();
+        let memory = lock(&held.memory);
         let mut items: Vec<Item> = entries
             .iter()
             .zip(&facts)
             .map(|(entry, facts)| {
                 let known = known(&record, entry);
-                let offered = known
-                    .zip(fit.as_ref())
-                    .and_then(|(known, fit)| newer(known, fit, memory.newer.get(&known.sha512)));
+                let offered = known.zip(fit.as_ref()).and_then(|(known, fit)| {
+                    newer(known, fit, memory.newer.get(&(kind, known.sha512)))
+                });
                 item(entry, kind, facts, known, fit.as_ref(), offered)
             })
             .collect();
@@ -185,6 +217,7 @@ impl Contents {
         name_needs(&mut items, entries, &record);
         items.sort_by_cached_key(|item| (item.name.to_lowercase(), item.at.clone()));
 
+        self.keep_counts(held, server.config.kind);
         let offered = items.iter().filter(|item| item.newer.is_some()).count();
         let before = lock(&held.updates).insert(kind, offered);
         if before.unwrap_or(0) != offered {
@@ -211,7 +244,7 @@ impl Contents {
                 let file = dir.join(&entry.path);
                 tokio::task::spawn_blocking(move || {
                     // One that cannot be read now is tried again at the next look.
-                    let sha512 = sha512_of(&file).ok()?;
+                    let sha512 = sha512_of(&file, entry.size, entry.modified).ok()?;
                     Some((entry.at, Known::new(entry.size, entry.modified, sha512)))
                 })
             })
@@ -229,8 +262,8 @@ impl Contents {
         }
 
         let mut unusable = None;
-        put_off(self.ask_what(id, held, &look).await, &mut unusable)?;
-        put_off(self.ask_names(id, held, &look).await, &mut unusable)?;
+        self.ask_what(id, held, &look, &mut unusable).await?;
+        self.ask_names(id, held, &look, &mut unusable).await?;
         Ok((look, unusable))
     }
 
@@ -257,6 +290,7 @@ impl Contents {
                 whole,
             })
         })?;
+        self.keep_counts(held, look.server.config.kind);
 
         let mut memory = lock(&held.memory);
         let record = self.record(id, &mut memory);
@@ -295,75 +329,103 @@ impl Contents {
 
     /// Asks which versions the files are that are not known and were not asked
     /// about lately.
-    async fn ask_what(&self, id: &str, held: &Arc<Held>, look: &Look) -> Result<()> {
+    async fn ask_what(
+        &self,
+        id: &str,
+        held: &Arc<Held>,
+        look: &Look,
+        unusable: &mut Option<Error>,
+    ) -> Result<()> {
         let now = seconds(SystemTime::now());
         let unknown: HashSet<Sha512> = {
             let mut memory = lock(&held.memory);
-            let record = self.record(id, &mut memory);
+            let record = self.record(id, &mut memory).clone();
             look.entries()
-                .filter_map(|entry| known(record, entry))
+                .filter_map(|entry| known(&record, entry))
                 .filter(|known| known.version.is_none())
                 // One asked about "later than now" is asked again as well: the
                 // clock of the PC was set back.
                 .filter(|known| {
                     let since = known.asked.map(|asked| now - asked);
-                    since.is_none_or(|since| !(0..UNKNOWN_FOR).contains(&since))
+                    let lately = 0..UNKNOWN_FOR.as_secs() as i64;
+                    since.is_none_or(|since| !lately.contains(&since))
                 })
+                .filter(|known| !memory.waits(&Wait::Version(known.sha512)))
                 .map(|known| known.sha512)
                 .collect()
         };
-        if unknown.is_empty() {
-            return Ok(());
-        }
-        let hashes: Vec<Sha512> = unknown.iter().copied().collect();
-        let found = within(self.modrinth.by_hashes(&hashes)).await?;
-        {
-            let mut memory = lock(&held.memory);
-            for known in self.record(id, &mut memory).files.values_mut() {
-                if !unknown.contains(&known.sha512) {
-                    continue;
-                }
-                known.asked = Some(now);
-                if let Some(version) = found.get(&known.sha512) {
-                    known.take(version);
+        let unknown: Vec<Sha512> = unknown.into_iter().collect();
+        for part in unknown.chunks(HASHES) {
+            let answer = within(self.modrinth.by_hashes(part)).await;
+            let Some(found) = put_off(answer, unusable)? else {
+                let part = part.iter().map(|hash| Wait::Version(*hash));
+                lock(&held.memory).hold_off(part, UNUSABLE_FOR);
+                continue;
+            };
+            {
+                let part: HashSet<&Sha512> = part.iter().collect();
+                let mut memory = lock(&held.memory);
+                for known in self.record(id, &mut memory).files.values_mut() {
+                    if !part.contains(&known.sha512) {
+                        continue;
+                    }
+                    known.asked = Some(now);
+                    if let Some(version) = found.get(&known.sha512) {
+                        known.take(version);
+                    }
                 }
             }
+            self.write(id, held).await;
         }
-        self.write(id, held).await;
         Ok(())
     }
 
     /// Asks for the titles and images of the projects that have none yet.
-    async fn ask_names(&self, id: &str, held: &Arc<Held>, look: &Look) -> Result<()> {
+    async fn ask_names(
+        &self,
+        id: &str,
+        held: &Arc<Held>,
+        look: &Look,
+        unusable: &mut Option<Error>,
+    ) -> Result<()> {
         let untitled: HashSet<String> = {
             let mut memory = lock(&held.memory);
-            let record = self.record(id, &mut memory);
+            let record = self.record(id, &mut memory).clone();
             look.entries()
-                .filter_map(|entry| known(record, entry))
+                .filter_map(|entry| known(&record, entry))
                 .filter(|known| known.title.is_none())
                 .filter_map(|known| known.project.clone())
+                .filter(|project| !memory.waits(&Wait::Project(project.clone())))
                 .collect()
         };
-        if untitled.is_empty() {
-            return Ok(());
-        }
-        let ids: Vec<String> = untitled.into_iter().collect();
-        let projects = within(self.modrinth.projects(&ids)).await?;
-        if projects.is_empty() {
-            return Ok(());
-        }
-        {
-            let mut memory = lock(&held.memory);
-            for known in self.record(id, &mut memory).files.values_mut() {
-                let project = projects
+        let untitled: Vec<String> = untitled.into_iter().collect();
+        for part in untitled.chunks(IDS) {
+            let answer = within(self.modrinth.projects(part)).await;
+            let Some(projects) = put_off(answer, unusable)? else {
+                let part = part.iter().cloned().map(Wait::Project);
+                lock(&held.memory).hold_off(part, UNUSABLE_FOR);
+                continue;
+            };
+            {
+                let mut memory = lock(&held.memory);
+                // One that a right answer does not name is not listed there.
+                let unnamed = part
                     .iter()
-                    .find(|project| Some(&project.id) == known.project.as_ref());
-                if let Some(project) = project {
-                    known.name(project);
+                    .filter(|asked| !projects.iter().any(|project| project.id == **asked));
+                memory.hold_off(unnamed.cloned().map(Wait::Project), UNKNOWN_FOR);
+                for known in self.record(id, &mut memory).files.values_mut() {
+                    let project = projects
+                        .iter()
+                        .find(|project| Some(&project.id) == known.project.as_ref());
+                    if let Some(project) = project {
+                        known.name(project);
+                    }
                 }
             }
+            if !projects.is_empty() {
+                self.write(id, held).await;
+            }
         }
-        self.write(id, held).await;
         Ok(())
     }
 
@@ -374,8 +436,10 @@ impl Contents {
         &self,
         id: &str,
         held: &Held,
+        kind: Kind,
         fit: &Fit,
         entries: &[Entry],
+        unusable: &mut Option<Error>,
     ) -> Result<()> {
         let mut releases = HashSet::new();
         let mut early = HashSet::new();
@@ -386,9 +450,10 @@ impl Contents {
             for known in entries.iter().filter_map(|entry| known(&record, entry)) {
                 let fresh = memory
                     .newer
-                    .get(&known.sha512)
+                    .get(&(kind, known.sha512))
                     .is_some_and(|offer| offer.fit == *fit && offer.at.elapsed() < NEWEST_FOR);
-                if fresh || known.version.is_none() {
+                let waits = memory.waits(&Wait::Newest(kind, known.sha512));
+                if fresh || waits || known.version.is_none() {
                     continue;
                 }
                 match known.channel {
@@ -401,47 +466,73 @@ impl Contents {
             }
         }
 
-        // What an unusable answer was about stays unasked, and the rest is noted.
-        let mut unusable = None;
-        let mut newest = HashMap::new();
-        if !releases.is_empty() {
-            let asked: Vec<Sha512> = releases.iter().copied().collect();
-            let answer = within(self.modrinth.newest(&asked, fit, false)).await;
-            match put_off(answer, &mut unusable)? {
-                Some(found) => newest = found,
-                None => releases.clear(),
+        let releases: Vec<Sha512> = releases.into_iter().collect();
+        let mut early: Vec<Sha512> = early.into_iter().collect();
+        for part in releases.chunks(HASHES) {
+            let found = self.newest_of(held, kind, fit, false, part, unusable);
+            let Some(found) = found.await? else {
+                continue;
+            };
+            // One that does not fit and has no release is asked about among the
+            // betas, and noted then.
+            let (without, told): (Vec<Sha512>, Vec<Sha512>) = part
+                .iter()
+                .partition(|hash| unfit.contains(*hash) && !found.contains_key(*hash));
+            early.extend(without);
+            self.note_newest(held, kind, fit, &told, &found);
+        }
+        for part in early.chunks(HASHES) {
+            let found = self.newest_of(held, kind, fit, true, part, unusable);
+            if let Some(found) = found.await? {
+                self.note_newest(held, kind, fit, part, &found);
             }
         }
-        let without = releases
-            .iter()
-            .filter(|hash| unfit.contains(hash) && !newest.contains_key(hash));
-        let asked: Vec<Sha512> = early.iter().chain(without).copied().collect();
-        if !asked.is_empty() {
-            let answer = within(self.modrinth.newest(&asked, fit, true)).await;
-            match put_off(answer, &mut unusable)? {
-                Some(found) => newest.extend(found),
-                None => {
-                    for hash in &asked {
-                        releases.remove(hash);
-                        early.remove(hash);
-                    }
-                }
-            }
-        }
+        Ok(())
+    }
 
+    /// One part of the question about the newest versions. `None` if the answer
+    /// cannot be used: what it was about waits then.
+    async fn newest_of(
+        &self,
+        held: &Held,
+        kind: Kind,
+        fit: &Fit,
+        betas: bool,
+        part: &[Sha512],
+        unusable: &mut Option<Error>,
+    ) -> Result<Option<HashMap<Sha512, Version>>> {
+        let answer = within(self.modrinth.newest(part, fit, betas)).await;
+        let found = put_off(answer, unusable)?;
+        if found.is_none() {
+            let part = part.iter().map(|hash| Wait::Newest(kind, *hash));
+            lock(&held.memory).hold_off(part, UNUSABLE_FOR);
+        }
+        Ok(found)
+    }
+
+    /// Keeps what was answered about these files, and tells if it is another
+    /// version than before.
+    fn note_newest(
+        &self,
+        held: &Held,
+        kind: Kind,
+        fit: &Fit,
+        asked: &[Sha512],
+        found: &HashMap<Sha512, Version>,
+    ) {
         let mut told = false;
         {
             let mut memory = lock(&held.memory);
             let at = Instant::now();
-            for hash in releases.into_iter().chain(early) {
-                let version = newest.get(&hash).cloned();
+            for hash in asked {
+                let version = found.get(hash).cloned();
                 let offer = Offer {
                     at,
                     fit: fit.clone(),
                     version,
                 };
                 let now = offer.version.as_ref().map(|version| version.id.clone());
-                let before = memory.newer.insert(hash, offer);
+                let before = memory.newer.insert((kind, *hash), offer);
                 told |= before
                     .and_then(|offer| offer.version)
                     .map(|version| version.id)
@@ -451,7 +542,6 @@ impl Contents {
         if told {
             self.tell();
         }
-        unusable.map_or(Ok(()), Err)
     }
 }
 
@@ -508,6 +598,16 @@ pub(super) fn known<'a>(record: &'a Record, entry: &Entry) -> Option<&'a Known> 
     same.then_some(known)
 }
 
+/// The title that is noted, if it says something.
+fn title(known: &Known) -> Option<&str> {
+    known.title.as_deref().filter(|title| !title.is_empty())
+}
+
+/// Whether the record tells all that is shown of a mod or plugin.
+fn tells_all(known: &Known) -> bool {
+    title(known).is_some() && known.number.is_some() && known.version.is_some()
+}
+
 pub(super) fn fit_of(server: &Server, kind: Kind) -> Option<Fit> {
     let config = &server.config;
     fit(config.kind, config.loader, &config.game, kind)
@@ -534,19 +634,36 @@ pub(super) fn takes(version: &Version, fit: &Fit) -> bool {
         && version.main_file().is_some()
 }
 
+/// Whether the server can take `version` in the place of the file. What Modrinth
+/// answers as the newest is not taken at its word.
+fn takes_place(version: &Version, known: &Known, fit: &Fit) -> bool {
+    let loader = |loader: &String| fit.loaders.contains(&loader.as_str());
+    let made_for_it = version.games.contains(&fit.game) && version.loaders.iter().any(loader);
+    // A beta for one that is early itself, or where what is there does not fit.
+    let early = matches!(known.channel, Some(Channel::Beta | Channel::Alpha));
+    let channel = match version.channel {
+        Channel::Release => true,
+        Channel::Beta => early || !version_fits(known, fit),
+        Channel::Alpha => false,
+    };
+    Some(&version.project) == known.project.as_ref()
+        && made_for_it
+        && channel
+        && version.environment.as_deref() != Some("client_only")
+        && version.main_file().is_some()
+}
+
 /// The newer version that was offered for the file, if it is one.
 fn newer(known: &Known, fit: &Fit, offer: Option<&Offer>) -> Option<Newer> {
     let version = offer.filter(|offer| offer.fit == *fit)?.version.as_ref()?;
-    // The answer is from outside: it could name anything.
-    if Some(&version.project) != known.project.as_ref() || !takes(version, fit) {
-        return None;
-    }
-    // What fits takes the place of what does not, whenever it was published.
+    // What fits takes the place of what does not, whenever it was published. With
+    // no date of what is there, none is told to be later than it.
     let later = known
         .published
-        .is_none_or(|published| seconds(version.published) > published);
-    let is_newer =
-        Some(&version.id) != known.version.as_ref() && (later || !version_fits(known, fit));
+        .is_some_and(|published| seconds(version.published) > published);
+    let is_newer = Some(&version.id) != known.version.as_ref()
+        && (later || !version_fits(known, fit))
+        && takes_place(version, known, fit);
     is_newer.then(|| Newer {
         version: version.id.clone(),
         number: version.number.clone(),
@@ -578,7 +695,8 @@ fn item(
         None => any_fits(&facts.loaders, fit),
     });
     let name = known
-        .and_then(|known| known.title.clone())
+        .and_then(title)
+        .map(str::to_string)
         .or_else(|| facts.name.clone())
         .unwrap_or_else(|| entry.name_on().to_string());
     // A pack keeps its versions together, so none of it is updated on its own.
@@ -733,10 +851,19 @@ pub(crate) fn scan(server_dir: &Path, kind: Kind) -> Result<Vec<Entry>> {
 
     on.sort_by(|a, b| a.1.path.cmp(&b.1.path));
     off.sort_by(|a, b| a.1.path.cmp(&b.1.path));
-    // Windows takes a name in any case, so no two ids differ in that alone.
+    // Windows takes a name in any case, so no two ids differ in that alone. A
+    // place that is where another one is, or that another has, is not taken: where
+    // a file is, no other is.
+    let paths: HashSet<String> = on
+        .iter()
+        .chain(&off)
+        .map(|(_, entry)| entry.path.to_lowercase())
+        .collect();
     let mut taken = HashSet::new();
     let entries = on.into_iter().chain(off).map(|(place, mut entry)| {
-        entry.at = match taken.insert(place.to_lowercase()) {
+        let lower = place.to_lowercase();
+        let of_another = lower != entry.path.to_lowercase() && paths.contains(&lower);
+        entry.at = match !of_another && taken.insert(lower) {
             true => place,
             false => entry.path.clone(),
         };
@@ -785,19 +912,39 @@ fn seconds(time: SystemTime) -> i64 {
 }
 
 /// The SHA-512 of a file that is no link.
-fn sha512_of(file: &Path) -> io::Result<Sha512> {
-    let mut opened = open_plain(file)?;
-    let meta = opened.metadata()?;
-    if is_link(&meta) || !meta.is_file() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
+fn sha512_of(file: &Path, size: u64, modified: i64) -> io::Result<Sha512> {
+    let opened = open_plain(file)?;
+    sha512_as(&opened, &opened, size, modified)
+}
+
+/// The SHA-512 of what `from` reads of the opened file, if that is all of the
+/// file of this size and time, and it stays so while it is read.
+fn sha512_as(opened: &File, mut from: impl Read, size: u64, modified: i64) -> io::Result<Sha512> {
+    let check = || {
+        let meta = opened.metadata()?;
+        let plain = !is_link(&meta) && meta.is_file();
+        match plain && meta.len() == size && written(&meta) == modified {
+            true => Ok(()),
+            false => Err(io::Error::from(io::ErrorKind::InvalidData)),
+        }
+    };
+    check()?;
     let mut digest = sha2::Sha512::new();
     let mut buffer = vec![0; 64 * 1024];
+    let mut all = 0;
     loop {
-        match opened.read(&mut buffer)? {
-            0 => return Ok(Sha512(digest.finalize().into())),
-            read => digest.update(&buffer[..read]),
+        match from.read(&mut buffer)? {
+            0 => break,
+            read => {
+                digest.update(&buffer[..read]);
+                all += read as u64;
+            }
         }
+    }
+    check()?;
+    match all == size {
+        true => Ok(Sha512(digest.finalize().into())),
+        false => Err(io::ErrorKind::UnexpectedEof.into()),
     }
 }
 
@@ -819,4 +966,107 @@ pub(super) fn put_off<T>(answer: Result<T>, unusable: &mut Option<Error>) -> Res
 pub(super) async fn within<T>(question: impl Future<Output = Result<T>>) -> Result<T> {
     let answered = tokio::time::timeout(QUESTION, question).await;
     answered.unwrap_or(Err(Error::Offline))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::content::modrinth::Modrinth;
+    use crate::http::Http;
+    use crate::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
+    use crate::paths::Paths;
+    use crate::store::Store;
+
+    /// A file that is written to while it is read.
+    struct WrittenMeanwhile<'a>(&'a File, &'a Path);
+
+    impl Read for WrittenMeanwhile<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let read = self.0.read(buffer)?;
+            let later = SystemTime::now() + Duration::from_secs(60);
+            File::options()
+                .write(true)
+                .open(self.1)?
+                .set_modified(later)?;
+            Ok(read)
+        }
+    }
+
+    #[test]
+    fn a_hash_is_taken_only_of_the_file_that_was_looked_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.jar");
+        fs::write(&file, b"twelve bytes").unwrap();
+        let meta = fs::metadata(&file).unwrap();
+        let (size, modified) = (meta.len(), written(&meta));
+        assert!(sha512_of(&file, size, modified).is_ok());
+
+        assert!(sha512_of(&file, size + 1, modified).is_err());
+        assert!(sha512_of(&file, size, modified - 1).is_err());
+        let opened = open_plain(&file).unwrap();
+        let short = (&opened).take(size - 1);
+        assert!(sha512_as(&opened, short, size, modified).is_err());
+        let opened = open_plain(&file).unwrap();
+        let meanwhile = WrittenMeanwhile(&opened, &file);
+        assert!(sha512_as(&opened, meanwhile, size, modified).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_file_the_record_tells_all_about_is_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(&dir.path().join("home"), &dir.path().join("local"));
+        let store = Arc::new(Store::open(&paths).unwrap());
+        let server = dir.path().join("server");
+        let config = ServerConfig {
+            schema: 1,
+            id: "a".to_string(),
+            name: "서버".to_string(),
+            kind: ServerKind::Paper,
+            loader: None,
+            game: "1.21.1".to_string(),
+            build: "7".to_string(),
+            java: JavaChoice::Auto,
+            java_major: 21,
+            memory_mb: 2048,
+            jvm_args: String::new(),
+            launch: LaunchSpec::Jar {
+                file: "server.jar".to_string(),
+            },
+            color: 0,
+            settings_ready: false,
+        };
+        store.add(&server, &config).unwrap();
+        fs::create_dir_all(server.join("plugins")).unwrap();
+        let mut record = Record::default();
+        for (name, title, number) in [
+            ("told", "Told", Some("1")),
+            ("blank", "", Some("1")),
+            ("unnumbered", "Unnumbered", None),
+        ] {
+            let file = server.join(format!("plugins/{name}.jar"));
+            fs::write(&file, b"not a zip").unwrap();
+            let meta = fs::metadata(&file).unwrap();
+            let mut known = Known::new(meta.len(), written(&meta), Sha512([0; 64]));
+            known.version = Some("v1".to_string());
+            known.title = Some(title.to_string());
+            known.number = number.map(str::to_string);
+            record.files.insert(format!("plugins/{name}.jar"), known);
+        }
+        let http = Arc::new(Http::new(&paths).unwrap());
+        // The list asks nobody.
+        let modrinth = Modrinth::at(http.clone(), "http://127.0.0.1:1".to_string());
+        let contents = Contents::new(&paths, store, http, modrinth);
+        let held = contents.held("a");
+        lock(&held.memory).record = Some(record);
+
+        let items = contents.list("a", Kind::Plugin).await.unwrap();
+        let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
+        // An empty title is none.
+        assert_eq!(names, ["blank.jar", "Told", "Unnumbered"]);
+        let mut opened: Vec<String> = lock(&held.memory).facts.keys().cloned().collect();
+        opened.sort();
+        assert_eq!(opened, ["plugins/blank.jar", "plugins/unnumbered.jar"]);
+    }
 }

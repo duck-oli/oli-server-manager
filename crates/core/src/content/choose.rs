@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 
-use super::list::{Look, fit_of, known, put_off, takes, within};
+use super::list::{Look, fit_of, known, takes, within};
 use super::modrinth::{Channel, How, Need, Project, Version};
 use super::{Contents, Held, Item, ItemId, Kind, Known, lock};
 use crate::model::Server;
@@ -180,8 +180,8 @@ impl Contents {
                     .iter()
                     .any(|entry| items.iter().any(|item| item.as_str() == entry.at));
                 if let Some(fit) = fit_of(&look.server, *kind).filter(|_| wanted) {
-                    let asked = self.ask_newest(id, &held, &fit, entries).await;
-                    put_off(asked, &mut unusable)?;
+                    self.ask_newest(id, &held, *kind, &fit, entries, &mut unusable)
+                        .await?;
                 }
             }
             let (look, here) = self.here(id, &held, look).await;
@@ -200,7 +200,7 @@ impl Contents {
                 for here in picked {
                     let Some(known) = &here.known else { continue };
                     let fit = fit_of(&look.server, here.kind);
-                    let offer = memory.newer.get(&known.sha512);
+                    let offer = memory.newer.get(&(here.kind, known.sha512));
                     let offer = offer.filter(|offer| Some(&offer.fit) == fit.as_ref());
                     // Not answered about: that is not the same as up to date.
                     if offer.is_none()
