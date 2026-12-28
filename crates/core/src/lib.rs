@@ -53,4 +53,5 @@ pub struct CoreCtx {
     pub layout: Arc<layout::LayoutStore>,
     pub plans: Arc<plans::PlanStore>,
     pub cores: Arc<cores::Cores>,
+    pub contents: Arc<content::Contents>,
 }

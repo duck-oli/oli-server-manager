@@ -1,15 +1,29 @@
 //! What is put into a server from outside: mods, plugins, data packs and worlds.
 
 pub mod facts;
+mod list;
 pub mod modrinth;
 
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::Arc;
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Instant;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use serde_json::{Map, Value};
+use tokio::sync::watch;
 
-use crate::http::hex;
+use crate::Error;
+use crate::http::{Http, hex};
 use crate::model::{ArclightLoader, ServerKind};
+use crate::paths::{Paths, is_file_name};
+use crate::store::{Store, read_json, write_json};
+
+use facts::Facts;
+use modrinth::{Channel, Modrinth, Need, Version};
 
 /// What a file that is put into a server is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -44,6 +58,15 @@ pub fn tabs(kind: ServerKind) -> &'static [Tab] {
     }
 }
 
+/// The tab that shows what is of this kind.
+fn tab(kind: Kind) -> Tab {
+    match kind {
+        Kind::Mod => Tab::Mods,
+        Kind::Plugin => Tab::Plugins,
+        Kind::DataPack => Tab::DataPacks,
+    }
+}
+
 /// What a version has to be made for, to run in one server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fit {
@@ -61,12 +84,7 @@ pub fn fit(
     game: &str,
     kind: Kind,
 ) -> Option<Fit> {
-    let tab = match kind {
-        Kind::Mod => Tab::Mods,
-        Kind::Plugin => Tab::Plugins,
-        Kind::DataPack => Tab::DataPacks,
-    };
-    if !tabs(server).contains(&tab) {
+    if !tabs(server).contains(&tab(kind)) {
         return None;
     }
     let loaders = match kind {
@@ -148,3 +166,314 @@ impl<'de> Deserialize<'de> for Sha512 {
 
 /// Told how far a transfer is: the bytes done, and all of them if known.
 pub type OnBytes = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
+
+/// Names one mod, plugin or data pack of a server: where its file is below the
+/// server's folder while it is on, such as `mods/a.jar`, so that it keeps the
+/// name while it is off. An off one whose place another file has is named by
+/// where it is, such as `mods/a.jar.disabled` beside an `a.jar`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ItemId(String);
+
+impl ItemId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A mod, plugin or data pack that is in a server's folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub at: ItemId,
+    /// The name of the file or folder as it is now.
+    pub file: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub on: bool,
+    pub from: From,
+    pub newer: Option<Newer>,
+    /// False only when it is told that it does not run in this server.
+    pub fits: bool,
+    /// The names of those that are on and do not work without it.
+    pub needed_by: Vec<String>,
+    /// What is to become of it at the next start.
+    pub waiting: Option<Waiting>,
+    /// The version it can go back to.
+    pub before: Option<String>,
+    pub in_pack: bool,
+    pub makes_terrain: bool,
+    /// The address of its image.
+    pub icon: Option<String>,
+}
+
+/// Where a file is from, as far as it is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum From {
+    Modrinth {
+        project: String,
+        slug: String,
+        version: String,
+    },
+    /// Put in by hand, or not yet asked about.
+    Own,
+}
+
+/// A version that can take the place of the one that is there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Newer {
+    pub version: String,
+    pub number: String,
+    pub beta: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Waiting {
+    On,
+    Off,
+    Out,
+    /// The number of the version it becomes.
+    Becomes(String),
+}
+
+/// What the app noted of one server's content, in `state/content/<id>.json`. It
+/// only helps: what there is, the folders say. What a later version of the app
+/// noted beside this is kept as it is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Record {
+    pub(crate) schema: u32,
+    /// By the id of each file.
+    pub(crate) files: BTreeMap<String, Known>,
+    /// The user was told once that a file of their own is a program.
+    pub(crate) warned_of_own: bool,
+    pub(crate) last_change: Option<Value>,
+    pub(crate) pack: Option<Value>,
+    #[serde(flatten)]
+    pub(crate) later: Map<String, Value>,
+}
+
+impl Default for Record {
+    fn default() -> Record {
+        Record {
+            schema: 1,
+            files: BTreeMap::new(),
+            warned_of_own: false,
+            last_change: None,
+            pack: None,
+            later: Map::new(),
+        }
+    }
+}
+
+/// What is known of one file, while it has this size and was written then.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Known {
+    pub(crate) size: u64,
+    /// When it was last written, as Windows counts it.
+    pub(crate) modified: i64,
+    pub(crate) sha512: Sha512,
+    pub(crate) project: Option<String>,
+    pub(crate) slug: Option<String>,
+    pub(crate) version: Option<String>,
+    pub(crate) number: Option<String>,
+    pub(crate) title: Option<String>,
+    pub(crate) icon: Option<String>,
+    #[serde(default, deserialize_with = "if_understood")]
+    pub(crate) channel: Option<Channel>,
+    pub(crate) environment: Option<String>,
+    /// The page it was downloaded from, where that is not Modrinth.
+    pub(crate) page: Option<String>,
+    #[serde(default, deserialize_with = "if_understood")]
+    pub(crate) needs: Vec<Need>,
+    /// When Modrinth was last asked what file this is, in seconds since 1970.
+    pub(crate) asked: Option<i64>,
+    /// The game versions and loaders of the version, and when it was published.
+    #[serde(default)]
+    pub(crate) games: Vec<String>,
+    #[serde(default)]
+    pub(crate) loaders: Vec<String>,
+    pub(crate) published: Option<i64>,
+    /// Modrinth says that its project makes terrain.
+    #[serde(default)]
+    pub(crate) terrain: bool,
+    #[serde(flatten)]
+    pub(crate) later: Map<String, Value>,
+}
+
+/// What a later version wrote that this one cannot read is taken for not noted,
+/// so that the record is not lost over it.
+fn if_understood<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+/// The content of the listed servers. One for the whole app: it keeps in memory
+/// what it read and was told.
+pub struct Contents {
+    /// For the methods that move work to another thread.
+    me: Weak<Contents>,
+    /// Where the records of the app are.
+    state: PathBuf,
+    store: Arc<Store>,
+    #[expect(dead_code, reason = "files are downloaded with it once they can be")]
+    http: Arc<Http>,
+    modrinth: Modrinth,
+    servers: Mutex<HashMap<String, Arc<Held>>>,
+    /// Held while a record is written or removed, so that a late write does not
+    /// put an older one in the place of a newer.
+    writing: Mutex<()>,
+    changed: watch::Sender<u64>,
+}
+
+/// What is kept of one server while the app runs.
+#[derive(Default)]
+struct Held {
+    /// Held by whoever asks Modrinth about it, so that nothing is asked twice.
+    asking: tokio::sync::Mutex<()>,
+    memory: Mutex<Memory>,
+    /// How many updates the last look found, apart so that it is told at once.
+    updates: Mutex<HashMap<Kind, usize>>,
+}
+
+#[derive(Default)]
+struct Memory {
+    /// Read when first needed. It counts even where it cannot be written.
+    record: Option<Record>,
+    /// What the files say of themselves, by id, size and time of writing.
+    facts: HashMap<String, (u64, i64, Facts)>,
+    newer: HashMap<Sha512, Offer>,
+}
+
+/// What Modrinth answered about the newest version of one file.
+struct Offer {
+    at: Instant,
+    fit: Fit,
+    version: Option<Version>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Contents {
+    pub fn new(
+        paths: &Paths,
+        store: Arc<Store>,
+        http: Arc<Http>,
+        modrinth: Modrinth,
+    ) -> Arc<Contents> {
+        Arc::new_cyclic(|me| Contents {
+            me: me.clone(),
+            state: paths.state.clone(),
+            store,
+            http,
+            modrinth,
+            servers: Mutex::default(),
+            writing: Mutex::default(),
+            changed: watch::Sender::new(0),
+        })
+    }
+
+    /// How many updates the last look at this server found. Reads nothing.
+    pub fn updates(&self, id: &str) -> usize {
+        let held = lock(&self.servers).get(id).cloned();
+        held.map_or(0, |held| lock(&held.updates).values().sum())
+    }
+
+    /// Changes when what `list` or `updates` tells may have changed, other than
+    /// by what is done in the folders.
+    pub fn changed(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    /// Drops what is noted of a server that is no longer listed.
+    pub fn forget(&self, id: &str) {
+        let _writing = lock(&self.writing);
+        lock(&self.servers).remove(id);
+        if let Some(file) = self.record_file(id)
+            && let Err(error) = std::fs::remove_file(file)
+            && error.kind() != ErrorKind::NotFound
+        {
+            tracing::warn!(
+                server = id,
+                "the record of content could not be removed: {:?}",
+                error.kind()
+            );
+        }
+        self.tell();
+    }
+
+    fn tell(&self) {
+        self.changed
+            .send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    fn held(&self, id: &str) -> Arc<Held> {
+        lock(&self.servers)
+            .entry(id.to_string())
+            .or_default()
+            .clone()
+    }
+
+    fn record_file(&self, id: &str) -> Option<PathBuf> {
+        let name = format!("{id}.json");
+        is_file_name(&name).then(|| self.state.join("content").join(name))
+    }
+
+    /// The record of the server, read if it is not in memory yet. One that cannot
+    /// be read is begun anew.
+    fn record<'a>(&self, id: &str, memory: &'a mut Memory) -> &'a mut Record {
+        memory.record.get_or_insert_with(|| {
+            let read = self.record_file(id).map(|file| read_json(&file));
+            match read {
+                Some(Ok(Some(record))) => record,
+                None | Some(Ok(None)) => Record::default(),
+                Some(Err(error)) => {
+                    let why = kind_of(&error);
+                    tracing::warn!(
+                        server = id,
+                        "the record of content is begun anew, the old one is {why}"
+                    );
+                    Record::default()
+                }
+            }
+        })
+    }
+
+    /// Writes the record as it is in memory now. A failure is only logged: the
+    /// list goes by what is in memory.
+    fn save(&self, id: &str, held: &Held) {
+        let _writing = lock(&self.writing);
+        // Not for a server that was taken off the list meanwhile.
+        if !self.store.ids().iter().any(|listed| listed == id) {
+            return;
+        }
+        let record = lock(&held.memory).record.clone();
+        let (Some(record), Some(file)) = (record, self.record_file(id)) else {
+            return;
+        };
+        let made = file.parent().map_or(Ok(()), std::fs::create_dir_all);
+        let written = made
+            .map_err(|source| Error::Io {
+                path: file.clone(),
+                source,
+            })
+            .and_then(|()| write_json(&file, &record));
+        if let Err(error) = written {
+            let why = kind_of(&error);
+            tracing::warn!(server = id, "the record of content was not written: {why}");
+        }
+    }
+}
+
+/// The sort of an error, without the path it names: logs hold none.
+fn kind_of(error: &Error) -> String {
+    match error {
+        Error::Io { source, .. } => format!("{:?}", source.kind()),
+        Error::Json { .. } => "not a record".to_string(),
+        _ => "unusable".to_string(),
+    }
+}

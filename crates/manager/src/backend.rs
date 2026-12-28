@@ -37,6 +37,7 @@ use mcsm_core::{
     },
     catalog::{Cached, Catalog},
     config::{self, Change, ConfigFile, Document},
+    content::{Contents, modrinth::Modrinth},
     copy::{CopyRequest, CopySizes, copy_sizes},
     core_change::{CanChange, CoreWish, Undo as CoreUndo, refused_kinds},
     cores::Cores,
@@ -671,8 +672,15 @@ fn listed_dir(store: &Store, id: &str) -> Option<PathBuf> {
 
 fn ctx_of(paths: &Paths) -> Result<CoreCtx> {
     let http = Arc::new(Http::new(paths)?);
+    let store = Arc::new(Store::open(paths)?);
     Ok(CoreCtx {
-        store: Arc::new(Store::open(paths)?),
+        contents: Contents::new(
+            paths,
+            store.clone(),
+            http.clone(),
+            Modrinth::new(http.clone()),
+        ),
+        store,
         java: Arc::new(JavaStore::new(paths)),
         catalog: Catalog::open(paths, http.clone()),
         jobs: Arc::new(Jobs::new()),
@@ -1359,10 +1367,12 @@ impl Backend for CoreBackend {
     fn forget(&self, id: &str) -> Fut<Result<()>> {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
         let (files, backups) = (self.files.clone(), self.joined.backups.clone());
+        let contents = self.ctx.contents.clone();
         result(&self.runtime, move || {
             left_by_backups(&backups, &id)?;
             store.forget(&id)?;
             open_anew(&files, &id);
+            contents.forget(&id);
             Ok(())
         })
     }
@@ -1370,10 +1380,12 @@ impl Backend for CoreBackend {
     fn trash(&self, id: &str) -> Fut<Result<()>> {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
         let (files, backups) = (self.files.clone(), self.joined.backups.clone());
+        let contents = self.ctx.contents.clone();
         result(&self.runtime, move || {
             left_by_backups(&backups, &id)?;
             store.trash(&id)?;
             open_anew(&files, &id);
+            contents.forget(&id);
             Ok(())
         })
     }
