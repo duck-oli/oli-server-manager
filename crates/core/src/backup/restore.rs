@@ -23,7 +23,7 @@ use super::service::{Backups, Job, Stage, Step, Tab};
 use super::world::{LEVEL_FILES, LOCK_FILE, Seen, Walked, is_below, path_of, resolved, walk};
 use super::{Auto, Cause, Contents, Entry, EntryKind};
 use crate::catalog::Catalog;
-use crate::config::{level_name, load, world_path};
+use crate::config::{Properties, level_name, world_path};
 use crate::exchange::{
     MAX_SETTINGS, PROPERTIES_FILE, Purpose, Recovered, Rewritten, Spot, Swap, SwapStep, Unit,
     in_place, is_own, is_there, last, name_of, read_whole, recorded, spot, unwritten,
@@ -107,6 +107,10 @@ pub(super) fn restore(
     }
     let _kept = stopped(this, job, id, may_stop)?;
     job.stage(Stage::Waiting);
+    // From before it is looked at what goes until all is over nobody writes
+    // into the folder for the user: what is written then would be in neither
+    // backup, or would keep this from being taken back.
+    let _alone = this.ctx.store.reserve_exchange(id, || job.check())?;
     let unfinished = || Error::RestoreUnfinished(id.to_string());
     // Not over one that was broken off: what that put aside would be lost.
     recover_one(this, id).map_err(|error| {
@@ -440,7 +444,7 @@ fn prepared(
         unchanged(root, root, &unit.at, &held)?;
     }
     let files = match asked.what {
-        What::World => level_named(server, root, &coming.level_name)?,
+        What::World => level_named(root, &coming.level_name)?,
         What::Whole => merged(server, root, coming.config.as_ref())?,
     };
     Ok((units, files.into_iter().collect(), held))
@@ -640,12 +644,14 @@ fn merged(
 
 /// The settings with the world of the backup as the one to open, unless they
 /// name it already.
-fn level_named(server: &Server, root: &Path, level: &str) -> Result<Option<Rewritten>> {
-    let mut settings = load(&server.dir)?;
+fn level_named(root: &Path, level: &str) -> Result<Option<Rewritten>> {
+    // Both from one reading: what is written anew is what was there but for
+    // the name of the world.
+    let before = read_whole(&root.join(PROPERTIES_FILE), MAX_SETTINGS)?;
+    let mut settings = Properties::of_file(before.as_deref());
     if world_path(level_name(&settings)).as_deref() == Some(level) {
         return Ok(None);
     }
-    let before = read_whole(&root.join(PROPERTIES_FILE), MAX_SETTINGS)?;
     settings.set(LEVEL_NAME, level);
     Ok(Some(Rewritten {
         name: PROPERTIES_FILE.to_string(),

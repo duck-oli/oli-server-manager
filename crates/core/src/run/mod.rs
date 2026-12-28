@@ -331,10 +331,11 @@ impl Supervisor {
         seen: Option<(bool, Option<u64>)>,
         work: impl FnOnce(&Server, bool) -> Result<T>,
     ) -> Result<T> {
-        let kept = self.ctx.store.reserve_change(id)?;
+        // Not while something is exchanged in the folder, which waits for this.
+        let kept = self.ctx.store.reserve_write(id)?;
         self.ctx.store.with_server(id, |server| {
             // One that is being prepared is kept for its run before it is `Starting`.
-            let running = kept.running || self.in_use(server);
+            let running = kept.running() || self.in_use(server);
             let last_run = self.state(id).borrow().last_run;
             if seen.is_some_and(|seen| seen != (!running, last_run)) {
                 return Err(Error::RunSince(id.to_string()));

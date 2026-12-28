@@ -152,6 +152,13 @@ struct State {
     /// The servers whose files are being changed now, by id, and by how many. They
     /// may run, but are neither started nor removed meanwhile.
     changing: HashMap<String, usize>,
+    /// Of those, the servers into whose folder something is written for the
+    /// user now, by how many.
+    writing: HashMap<String, usize>,
+    /// The servers in whose folder something is exchanged for something else.
+    /// Nothing is written into them for the user from when it is looked at
+    /// what goes until that is over.
+    exchanging: HashSet<String>,
     /// The ports that installs hold for the servers they are making.
     ports: HashSet<u16>,
 }
@@ -176,6 +183,16 @@ impl State {
             .ok_or_else(|| Error::UnknownServer(id.to_string()))?;
         if self.busy.get(id) == Some(&Use::Recycling) {
             return Err(Error::Busy(id.to_string()));
+        }
+        Ok(index)
+    }
+
+    /// Where a server is in the list, if its settings may be written now: not
+    /// while something in its folder is exchanged, as after that was broken off.
+    fn writable(&self, id: &str) -> Result<usize> {
+        let index = self.changeable(id)?;
+        if self.exchanging.contains(id) {
+            return Err(Error::RestoreUnfinished(id.to_string()));
         }
         Ok(index)
     }
@@ -222,6 +239,44 @@ impl Drop for Changing<'_> {
                 state.changing.remove(&self.id);
             }
         }
+    }
+}
+
+/// Keeps a listed server for whoever writes into its folder for the user,
+/// until dropped: an exchange in that folder waits for it.
+pub(crate) struct Writing<'a> {
+    kept: Changing<'a>,
+}
+
+impl Writing<'_> {
+    /// It ran, or was about to, when this was made.
+    pub(crate) fn running(&self) -> bool {
+        self.kept.running
+    }
+}
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        let mut state = self.kept.store.lock();
+        if let Some(count) = state.writing.get_mut(&self.kept.id) {
+            *count -= 1;
+            if *count == 0 {
+                state.writing.remove(&self.kept.id);
+            }
+        }
+    }
+}
+
+/// Keeps everyone from writing into the folder of a listed server for the user,
+/// until dropped.
+pub(crate) struct Exchanging<'a> {
+    store: &'a Store,
+    id: String,
+}
+
+impl Drop for Exchanging<'_> {
+    fn drop(&mut self) {
+        self.store.lock().exchanging.remove(&self.id);
     }
 }
 
@@ -336,6 +391,8 @@ impl Store {
                 settings,
                 busy: HashMap::new(),
                 changing: HashMap::new(),
+                writing: HashMap::new(),
+                exchanging: HashSet::new(),
                 ports: HashSet::new(),
             }),
             listing: Mutex::new(()),
@@ -610,7 +667,7 @@ impl Store {
     /// this version does not know of stay too.
     pub fn update(&self, config: &ServerConfig) -> Result<()> {
         let state = self.lock();
-        let index = state.changeable(&config.id)?;
+        let index = state.writable(&config.id)?;
         self.refuse_unfinished(&config.id, &state.entries[index].dir)?;
         let (_held, dir) = hold_dir(&state.entries[index].dir)?;
         let file = dir.join(SERVER_FILE);
@@ -633,7 +690,7 @@ impl Store {
     /// wrote meanwhile stays. `change` may be asked more than once.
     pub fn change(&self, id: &str, change: impl Fn(&mut ServerConfig)) -> Result<()> {
         let state = self.lock();
-        let index = state.changeable(id)?;
+        let index = state.writable(id)?;
         self.refuse_unfinished(id, &state.entries[index].dir)?;
         let (_held, dir) = hold_dir(&state.entries[index].dir)?;
         let file = dir.join(SERVER_FILE);
@@ -666,7 +723,7 @@ impl Store {
     /// now. Nothing else of it is changed.
     pub(crate) fn mark_settings_ready(&self, id: &str) -> Result<()> {
         let state = self.lock();
-        let index = state.changeable(id)?;
+        let index = state.writable(id)?;
         self.refuse_unfinished(id, &state.entries[index].dir)?;
         let (_held, dir) = hold_dir(&state.entries[index].dir)?;
         let file = dir.join(SERVER_FILE);
@@ -764,6 +821,50 @@ impl Store {
         Ok(kept)
     }
 
+    /// `reserve_change` for whoever writes into the folder for the user. Not
+    /// while something is exchanged there, from before it is told what: what is
+    /// written then would be in no backup, or would keep the exchange from
+    /// being taken back.
+    pub(crate) fn reserve_write(&self, id: &str) -> Result<Writing<'_>> {
+        let kept = self.reserve_change(id)?;
+        let mut state = self.lock();
+        state.writable(id)?;
+        *state.writing.entry(id.to_string()).or_default() += 1;
+        drop(state);
+        Ok(Writing { kept })
+    }
+
+    /// Keeps everyone from writing into the folder of a server for the user
+    /// while something in it is exchanged. Whoever came later than this is
+    /// refused at once, as with an exchange that was broken off. Whoever is
+    /// writing already is waited for, but not for ever: after a while, or when
+    /// `check` fails, this fails and all write again.
+    pub(crate) fn reserve_exchange(
+        &self,
+        id: &str,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<Exchanging<'_>> {
+        let mut state = self.lock();
+        state.changeable(id)?;
+        if !state.exchanging.insert(id.to_string()) {
+            return Err(Error::Changing(id.to_string()));
+        }
+        drop(state);
+        let kept = Exchanging {
+            store: self,
+            id: id.to_string(),
+        };
+        let end = Instant::now() + WRITERS_LIMIT;
+        while self.lock().writing.contains_key(id) {
+            check()?;
+            if Instant::now() >= end {
+                return Err(Error::Changing(id.to_string()));
+            }
+            std::thread::sleep(PERSIST_POLL);
+        }
+        Ok(kept)
+    }
+
     /// As `reserve_change`, for whoever makes whole again a folder that a backup was
     /// being put back into.
     pub(crate) fn reserve_mending(&self, id: &str) -> Result<Changing<'_>> {
@@ -812,6 +913,8 @@ impl Store {
         id: &str,
         work: impl FnOnce(&Server) -> Result<T>,
     ) -> Result<T> {
+        // An exchange that begins meanwhile waits for this.
+        let _kept = self.reserve_write(id)?;
         self.with_server(id, |server| {
             self.refuse_unfinished(id, &server.dir)?;
             work(server)
@@ -1257,6 +1360,13 @@ const PERSIST_LIMIT: Duration = if cfg!(test) {
     Duration::from_secs(2)
 };
 const PERSIST_POLL: Duration = Duration::from_millis(20);
+/// How long an exchange in the folder of a server waits for those who are
+/// writing into it for the user.
+const WRITERS_LIMIT: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(30)
+};
 
 /// `write_atomic` that asks `check` before every try, see `persist_if`.
 pub(crate) fn write_atomic_if(
@@ -2249,6 +2359,43 @@ mod tests {
         assert!(store.servers().is_empty());
         assert!(Store::open(&paths).unwrap().servers().is_empty());
         assert!(matches!(store.forget("a"), Err(Error::UnknownServer(_))));
+    }
+
+    #[test]
+    fn nothing_is_written_for_the_user_while_something_is_exchanged() {
+        let (tmp, paths) = sandbox();
+        let store = Store::open(&paths).unwrap();
+        store.add(&resolved(&tmp).join("a"), &config("a")).unwrap();
+        let refused =
+            |result: Result<()>| matches!(result, Err(Error::RestoreUnfinished(id)) if id == "a");
+
+        // Whoever is writing already is waited for, but not for ever.
+        let writing = store.reserve_write("a").unwrap();
+        let waited = store.reserve_exchange("a", || Ok(())).map(drop);
+        assert!(matches!(waited, Err(Error::Changing(id)) if id == "a"));
+        let stopped = store.reserve_exchange("a", || Err(Error::Cancelled));
+        assert!(matches!(stopped.map(drop), Err(Error::Cancelled)));
+        std::thread::scope(|scope| {
+            let exchanging = scope.spawn(|| store.reserve_exchange("a", || Ok(())).map(drop));
+            std::thread::sleep(Duration::from_millis(50));
+            // And whoever comes meanwhile is refused at once.
+            assert!(refused(store.reserve_write("a").map(drop)));
+            drop(writing);
+            exchanging.join().unwrap().unwrap();
+        });
+
+        let exchanging = store.reserve_exchange("a", || Ok(())).unwrap();
+        assert!(refused(store.reserve_write("a").map(drop)));
+        assert!(refused(store.with_server_to_write("a", |_| Ok(()))));
+        assert!(refused(store.update(&config("a"))));
+        assert!(refused(store.change("a", |config| config.memory_mb = 1)));
+        assert!(refused(store.mark_settings_ready("a")));
+        // Reading it, and a backup of it, are not held up.
+        store.with_server("a", |_| Ok(())).unwrap();
+        store.reserve_change("a").unwrap();
+        drop(exchanging);
+        store.with_server_to_write("a", |_| Ok(())).unwrap();
+        store.change("a", |config| config.memory_mb = 1).unwrap();
     }
 
     #[test]

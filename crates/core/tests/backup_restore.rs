@@ -1722,6 +1722,40 @@ async fn nothing_else_is_done_with_a_server_whose_restore_is_unfinished() {
 }
 
 #[tokio::test]
+async fn nothing_is_written_for_the_user_from_before_it_is_told_what_is_exchanged() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    let backup = world.auto("a").await;
+    write(&dir, "world/level.dat", b"played on");
+
+    // While what is there is backed up, which is before anything is written
+    // down: what is written now would be in neither.
+    let ctx = world.place.ctx.clone();
+    let supervisor = world.place.supervisor.clone();
+    let refused = Arc::new(Mutex::new(Vec::new()));
+    let told = refused.clone();
+    world.on_step(move |step| {
+        if step == Step::Copying {
+            let to_write = ctx.store.with_server_to_write("a", |_| Ok(()));
+            let changed = ctx.store.change("a", |config| config.memory_mb += 1);
+            let files = supervisor.change_files("a", None, |_, _| Ok(()));
+            let all = [to_write, changed, files]
+                .map(|one| matches!(one, Err(Error::RestoreUnfinished(id)) if id == "a"));
+            told.lock().unwrap().push(all);
+        }
+    });
+    let backups = world.backups();
+    let restored = backups.restore("a", Tab::Auto, &backup.id, What::World, true);
+    restored.await.unwrap();
+    assert_eq!(*refused.lock().unwrap(), [[true; 3]]);
+    // And once it is over all of them write again.
+    let store = &world.place.ctx.store;
+    store.with_server_to_write("a", |_| Ok(())).unwrap();
+    store.change("a", |config| config.memory_mb += 1).unwrap();
+}
+
+#[tokio::test]
 async fn a_world_with_a_name_of_the_apps_own_is_not_exchanged() {
     let world = World::new();
     let dir = world.add("a");
