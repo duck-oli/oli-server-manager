@@ -21,6 +21,7 @@ use super::{
     lock, tab, tabs,
 };
 use crate::config::world;
+use crate::files::RelPath;
 use crate::files::handles::{is_link, open_plain};
 use crate::model::{Server, ServerKind};
 use crate::{Error, Result, exchange, files};
@@ -98,6 +99,36 @@ impl Contents {
         .await
     }
 
+    /// Where the settings of the plugin or mod at `at` are, if it has made any:
+    /// the folder, and the file in it where they are a single one.
+    pub async fn settings_of(
+        &self,
+        id: &str,
+        at: &ItemId,
+    ) -> Result<Option<(RelPath, Option<String>)>> {
+        let (id, at) = (id.to_string(), at.clone());
+        self.blocking(move |contents| {
+            let held = contents.held(&id);
+            contents.store.with_server(&id, |server| {
+                for kind in [Kind::Mod, Kind::Plugin] {
+                    if !tabs(server.config.kind).contains(&tab(kind)) {
+                        continue;
+                    }
+                    // What a link leads to is left alone.
+                    let Ok(entries) = scan(&server.dir, kind) else {
+                        continue;
+                    };
+                    if let Some(entry) = entries.iter().find(|entry| entry.at == at.0) {
+                        let facts = facts_for(&held, &server.dir, entry);
+                        return Ok(settings_at(&server.dir, kind, &facts));
+                    }
+                }
+                Ok(None)
+            })
+        })
+        .await
+    }
+
     /// Hashes the files that are new or changed, asks Modrinth what they are and
     /// notes it.
     pub async fn recognise(&self, id: &str) -> Result<()> {
@@ -131,7 +162,9 @@ impl Contents {
     }
 
     /// Counts the updates there are, from what was found and what was answered.
+    /// What waits for the next start is chosen already, and not counted.
     fn count(&self, id: &str, held: &Held, look: &Look) {
+        let waiting = self.waiting_at(id);
         let mut memory = lock(&held.memory);
         let record = self.record(id, &mut memory).clone();
         let counts: HashMap<Kind, usize> = look
@@ -139,7 +172,10 @@ impl Contents {
             .iter()
             .filter_map(|(kind, entries)| {
                 let fit = fit_of(&look.server, *kind)?;
-                let offered = entries.iter().filter(|entry| {
+                let left = entries
+                    .iter()
+                    .filter(|entry| !waiting.contains_key(&super::change::key(&entry.path)));
+                let offered = left.filter(|entry| {
                     let known = known(&record, entry);
                     known.is_some_and(|known| {
                         let offer = memory.newer.get(&(*kind, known.sha512));
@@ -222,7 +258,8 @@ impl Contents {
         items.sort_by_cached_key(|item| (item.name.to_lowercase(), item.at.clone()));
 
         self.keep_counts(held, server.config.kind);
-        let offered = items.iter().filter(|item| item.newer.is_some()).count();
+        let left = items.iter().filter(|item| item.waiting.is_none());
+        let offered = left.filter(|item| item.newer.is_some()).count();
         let before = lock(&held.updates).insert(kind, offered);
         if before.unwrap_or(0) != offered {
             self.tell();
@@ -731,6 +768,14 @@ fn item(
             Kind::Mod | Kind::Plugin => known.is_some_and(|known| known.terrain),
         },
         icon: known.and_then(|known| known.icon.clone()),
+        beta: of_modrinth
+            .and_then(|known| known.channel)
+            .is_some_and(|channel| channel != Channel::Release),
+        // Modrinth names them from the oldest to the newest.
+        made_for: of_modrinth
+            .zip(fit)
+            .filter(|(known, fit)| !known.games.contains(&fit.game))
+            .and_then(|(known, _)| known.games.last().cloned()),
     }
 }
 
@@ -787,6 +832,51 @@ fn facts_for(held: &Held, server_dir: &Path, entry: &Entry) -> Facts {
     let read = (entry.size, entry.modified, facts.clone());
     lock(&held.memory).facts.insert(entry.at.clone(), read);
     facts
+}
+
+/// What a plugin or mod with these facts has made for its settings. A file names
+/// itself, so only a name that stays in its folder is looked for.
+fn settings_at(server_dir: &Path, kind: Kind, facts: &Facts) -> Option<(RelPath, Option<String>)> {
+    let (top, own) = match kind {
+        Kind::Plugin => ("plugins", facts.name.as_deref()?),
+        Kind::Mod => ("config", facts.id.as_deref()?),
+        Kind::DataPack => return None,
+    };
+    let top = RelPath::parse(top).ok()?;
+    let folder = top.join(own).ok()?;
+    let there = |at: &RelPath| folder_at(server_dir, at.as_str()).ok().flatten();
+    if there(&folder).is_some() {
+        return Some((folder, None));
+    }
+    if kind == Kind::Plugin {
+        return None;
+    }
+    // A mod calls a single file after itself, or several things that begin so.
+    let found = std::fs::read_dir(there(&top)?).ok()?.flatten();
+    let mut found: Vec<(String, bool)> = found
+        .filter_map(|found| {
+            let meta = std::fs::symlink_metadata(found.path()).ok()?;
+            let name = found.file_name().into_string().ok()?;
+            (!is_link(&meta)).then(|| (name, meta.is_dir()))
+        })
+        .collect();
+    found.sort();
+    let begins = |name: &str, after: char| {
+        let start = format!("{own}{after}").to_lowercase();
+        name.to_lowercase().starts_with(&start)
+    };
+    let (name, is_dir) = found
+        .iter()
+        .find(|(name, is_dir)| !is_dir && begins(name, '.'))
+        .or_else(|| {
+            found
+                .iter()
+                .find(|(name, _)| begins(name, '-') || begins(name, '_'))
+        })?;
+    match is_dir {
+        true => Some((top.join(name).ok()?, None)),
+        false => Some((top, Some(name.clone()))),
+    }
 }
 
 /// The content of this kind that is in the server folder now. [`Error::Link`] if

@@ -61,6 +61,12 @@ impl ChangeId {
         ChangeId(Uuid::new_v4().to_string())
     }
 
+    /// One with a name of one's own, for what stands in for the contents.
+    #[doc(hidden)]
+    pub fn stand_in(name: &str) -> ChangeId {
+        ChangeId(name.to_string())
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }

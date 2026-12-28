@@ -20,6 +20,10 @@ use mcsm_core::{
     backup::{self, Auto, BackupInfo, BackupJob, Cause, Tab, What, full::FullMade},
     catalog::Cached,
     config::{Change, ConfigFile, Document},
+    content::{
+        ChangeId, Done, Edit, Item as ContentItem, ItemId, Kind as ContentKind,
+        Told as ContentTold, choose::Choice,
+    },
     copy::{CopyRequest, CopySizes},
     core_change::{CanChange, CoreWish, Undo as CoreUndo, Why},
     import::{Folder, Found, ImportRequest, Seen},
@@ -47,13 +51,14 @@ use tokio::sync::{broadcast, oneshot, watch};
 use crate::{
     backend::{
         Backend, BrokenWhy, CoreSeen, FilesApi, Fut, KeptIn, NoAddress, ParentFolder,
-        ScheduleChange, ServerChanges, ServerEntry, apply_schedule_change,
+        ScheduleChange, ServerChanges, ServerEntry, Settings, apply_schedule_change,
     },
     messages::explain,
     open::{OpenError, Place},
 };
 
 mod config;
+mod content;
 mod files;
 
 pub use config::ConfigCall;
@@ -62,6 +67,10 @@ pub use files::FileCall;
 /// What the backend was asked to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Call {
+    /// The server and what was asked to become of its contents.
+    ChangeContent(String, Vec<String>),
+    TakeBackContent(String),
+    DropContentWaiting(String),
     CleanLeftovers,
     Orphans,
     RefreshCatalog,
@@ -221,6 +230,7 @@ struct Inner {
     overview_calls: Vec<String>,
     cards: DemoCards,
     copying: DemoCopying,
+    content: content::DemoContent,
 }
 
 #[derive(Default)]
@@ -531,6 +541,10 @@ fn start_in(inner: &Mutex<Inner>, id: &str) -> Result<(), StartError> {
     if let Some(error) = error {
         return Err(error);
     }
+    content::apply(
+        &mut inner.lock().unwrap_or_else(PoisonError::into_inner),
+        id,
+    );
     if auto {
         let since = SystemTime::now();
         set_state_in(inner, id, RunState::Running { since });
@@ -3126,6 +3140,61 @@ impl Backend for DemoBackend {
 
     fn take_content_left(&self) -> Vec<(String, Vec<String>)> {
         std::mem::take(&mut self.lock().backups.content_left)
+    }
+
+    fn contents(&self, id: &str, kind: ContentKind) -> Fut<Result<Vec<ContentItem>>> {
+        self.listed(id, kind)
+    }
+
+    fn look_for_content_updates(&self, id: &str) -> Fut<Result<()>> {
+        ready(self.looked(id))
+    }
+
+    fn content_updates(&self, id: &str) -> usize {
+        self.updates_of(id)
+    }
+
+    fn content_changed(&self) -> watch::Receiver<u64> {
+        self.content_watch()
+    }
+
+    fn content_waiting(&self, id: &str) -> Fut<usize> {
+        ready(self.waiting_of(id))
+    }
+
+    fn choose_content(
+        &self,
+        _: &str,
+        _: ContentKind,
+        _: String,
+        _: Option<String>,
+    ) -> Fut<Result<Choice>> {
+        // Nothing of the demo is chosen yet: the window for it is not made.
+        ready(Err(Error::Offline))
+    }
+
+    fn choose_updates(&self, id: &str, items: Vec<ItemId>) -> Fut<Result<Choice>> {
+        ready(self.chosen(id, &items))
+    }
+
+    fn change_content(&self, id: &str, edits: Vec<Edit>) -> Fut<Result<Done>> {
+        self.changed_by(id, edits)
+    }
+
+    fn take_back_content(&self, id: &str, change: ChangeId) -> Fut<Result<ContentTold>> {
+        ready(self.taken_back(id, &change))
+    }
+
+    fn content_failed_after(&self, id: &str) -> Fut<Option<ChangeId>> {
+        ready(self.failed_change(id))
+    }
+
+    fn drop_content_waiting(&self, id: &str) -> Fut<Result<()>> {
+        ready(self.dropped_waiting(id))
+    }
+
+    fn content_settings(&self, id: &str, item: ItemId) -> Fut<Result<Option<Settings>>> {
+        ready(self.settings_of(id, &item))
     }
 
     fn backups_changed(&self) -> watch::Receiver<u64> {

@@ -449,6 +449,71 @@ async fn a_name_that_leaves_the_folder_or_an_address_of_another_host_is_refused(
     assert_eq!(world.contents.waiting(ID), 0);
 }
 
+/// What waits for the next start is not offered as an update a second time: the
+/// number beside the menu counts what is left to do.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_that_waits_for_the_next_start_is_not_counted() {
+    let files = cdn(&[("alpha-2.jar", b"alpha two")]).await;
+    let hash: String = sha512(b"alpha one")
+        .0
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let known = |id: &str, number: &str, day: u8| {
+        serde_json::json!({
+            "id": id,
+            "project_id": "alpha",
+            "version_number": number,
+            "version_type": "release",
+            "date_published": format!("2026-12-{day:02}T12:00:00Z"),
+            "game_versions": ["26.4.1"],
+            "loaders": ["paper"],
+            "dependencies": [],
+            "files": [{
+                "filename": format!("alpha-{number}.jar"),
+                "url": format!("{}/files/alpha-{number}.jar", files.uri()),
+                "hashes": { "sha512": "0".repeat(128) },
+                "size": 1,
+                "primary": true
+            }]
+        })
+    };
+    let answers = [
+        ("/v2/version_files", known("alpha-1", "1", 1)),
+        ("/v2/version_files/update", known("alpha-2", "2", 5)),
+    ];
+    for (at, version) in answers {
+        let by_hash = serde_json::json!({ hash.clone(): version });
+        Mock::given(method("POST"))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_json(by_hash))
+            .mount(&files)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/v2/projects"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&files)
+        .await;
+    let world = World::new(&files.uri());
+    let dir = world.add(ID);
+    write(&dir, "plugins/alpha-1.jar", b"alpha one");
+    world.run(ID).await;
+    world.contents.look_for_updates(ID).await.unwrap();
+    assert_eq!(world.contents.updates(ID), 1);
+
+    let alpha = world.item(Kind::Plugin, "alpha-1.jar").await;
+    let edit = plugin_over(&files.uri(), "2", "alpha-2.jar", b"alpha two", alpha);
+    world.change(vec![edit]).await.unwrap();
+    let listed = world.list(Kind::Plugin).await;
+    assert!(listed[0].waiting.is_some() && listed[0].newer.is_some());
+    assert_eq!(world.contents.updates(ID), 0);
+    // Nor does another look bring it back.
+    world.contents.look_for_updates(ID).await.unwrap();
+    assert_eq!(world.contents.updates(ID), 0);
+    world.stop(ID).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_running_server_changes_right_before_its_next_start() {
     let files = cdn(&[("alpha-2.jar", b"alpha two"), ("new.jar", b"new")]).await;

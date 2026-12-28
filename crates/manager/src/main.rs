@@ -76,7 +76,7 @@ use mcsm_core::{
     places::{self, Kind},
 };
 use mcsm_manager::{
-    AppModel, Backend, BackupDemo, CoreBackend, CoreDemo, CoreSeen, Desktop, HomeDemo,
+    AppModel, Backend, BackupDemo, ContentDemo, CoreBackend, CoreDemo, CoreSeen, Desktop, HomeDemo,
     Notification, Page, ScheduleDemo, autostart,
     demo::{DEMO_FOLDER, DemoBackend},
     explain, installer,
@@ -129,6 +129,9 @@ impl Desktop for Windows {
                 "꺼진 서버를 다시 켜지 못했습니다. 구동기를 열어 확인해 주세요."
             }
             Notification::BackupFailed => "백업에 문제가 생겼습니다. 구동기를 열어 확인해 주세요.",
+            Notification::ContentLeft => {
+                "콘텐츠 일부를 바꾸지 않았습니다. 구동기를 열어 확인해 주세요."
+            }
         };
         if let Some(tray) = &self.tray {
             tray.notify(text);
@@ -249,6 +252,9 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         | "core-changing"
         | "kept-cores" => DemoBackend::core_mockup(),
         "core" | "core-undo" | "core-left" => DemoBackend::changed_core_mockup(),
+        "content" | "content-waiting" | "content-need" => DemoBackend::content_mockup(),
+        "content-menu" => DemoBackend::content_menu_mockup(),
+        "content-empty" => DemoBackend::content_empty_mockup(),
         _ => DemoBackend::mockup(),
     };
     let core_demo = core_demo(variant, &backend);
@@ -275,6 +281,13 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     let total = matches!(variant, "total" | "total-question");
     let settings = total || matches!(variant, "update" | "places" | "moving" | "kept-cores");
     let core = variant.starts_with("core");
+    let content = variant.starts_with("content");
+    let content_demo = match variant {
+        "content-waiting" => Some(ContentDemo::Updated),
+        "content-need" => Some(ContentDemo::Need),
+        "content-menu" => Some(ContentDemo::Menu),
+        _ => None,
+    };
     let schedule_demo = match variant {
         "schedule-open" => Some(ScheduleDemo::Open),
         "schedule-add" => Some(ScheduleDemo::Add),
@@ -341,6 +354,14 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         }
         if core {
             model.update(cx, |model, cx| model.open(Page::Settings, cx));
+        }
+        if content {
+            model.update(cx, |model, cx| {
+                if let Some(demo) = content_demo {
+                    model.set_content_demo(demo);
+                }
+                model.open(Page::Content, cx);
+            });
         }
         if schedule {
             model.update(cx, |model, cx| {

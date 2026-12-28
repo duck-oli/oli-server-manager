@@ -37,7 +37,9 @@ use mcsm_core::{
     },
     catalog::{Cached, Catalog},
     config::{self, Change, ConfigFile, Document},
-    content::{Contents, modrinth::Modrinth},
+    content::{
+        self, ChangeId, Contents, Done, Edit, Item, ItemId, choose::Choice, modrinth::Modrinth,
+    },
     copy::{CopyRequest, CopySizes, copy_sizes},
     core_change::{CanChange, CoreWish, Undo as CoreUndo, refused_kinds},
     cores::Cores,
@@ -68,6 +70,10 @@ use tokio_util::sync::CancellationToken;
 
 /// Already runs on tokio, so it is safe to await from GPUI.
 pub type Fut<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
+
+/// Where the settings of a plugin or mod are: a folder, and the file in it
+/// where they are a single one.
+pub type Settings = (RelPath, Option<String>);
 
 /// How often the lists of versions and builds are read again.
 const CATALOG_INTERVAL: Duration = Duration::from_secs(3600);
@@ -482,6 +488,38 @@ pub trait Backend: 'static {
     /// server was started and were left as they are, by the id of the server
     /// and their names, since this was asked last.
     fn take_content_left(&self) -> Vec<(String, Vec<String>)>;
+    /// The mods, plugins or data packs of a server, from its folders and what
+    /// is noted of them: nothing waits for the internet.
+    fn contents(&self, id: &str, kind: content::Kind) -> Fut<Result<Vec<Item>>>;
+    /// Asks Modrinth what the files are and whether there is something newer.
+    fn look_for_content_updates(&self, id: &str) -> Fut<Result<()>>;
+    /// How many updates a server has, as of the last look. Reads nothing.
+    fn content_updates(&self, id: &str) -> usize;
+    /// Changes whenever `contents` or `content_updates` may give something else.
+    fn content_changed(&self) -> watch::Receiver<u64>;
+    /// How many changes wait for the next start of a server.
+    fn content_waiting(&self, id: &str) -> Fut<usize>;
+    /// What putting in a version of a project takes. Without a `version`, the
+    /// one that fits best.
+    fn choose_content(
+        &self,
+        id: &str,
+        kind: content::Kind,
+        project: String,
+        version: Option<String>,
+    ) -> Fut<Result<Choice>>;
+    /// What updating these takes. Those without an update are passed over.
+    fn choose_updates(&self, id: &str, items: Vec<ItemId>) -> Fut<Result<Choice>>;
+    /// Changes the contents of a server, all of it or nothing: at once while it
+    /// is off, and right before its next start while it is on.
+    fn change_content(&self, id: &str, edits: Vec<Edit>) -> Fut<Result<Done>>;
+    fn take_back_content(&self, id: &str, change: ChangeId) -> Fut<Result<content::Told>>;
+    /// The last change of a server, if it has not been on since.
+    fn content_failed_after(&self, id: &str) -> Fut<Option<ChangeId>>;
+    /// Gives up what waits for a server, so that it starts as it is.
+    fn drop_content_waiting(&self, id: &str) -> Fut<Result<()>>;
+    /// Where the settings of a plugin or mod are, if it has made any.
+    fn content_settings(&self, id: &str, item: ItemId) -> Fut<Result<Option<Settings>>>;
     /// Changes whenever `backups` or `maybe_not_saving` may give something else.
     fn backups_changed(&self) -> watch::Receiver<u64>;
     /// How much is done with the backups, or was asked for and has not begun:
@@ -1709,6 +1747,92 @@ impl Backend for CoreBackend {
 
     fn take_content_left(&self) -> Vec<(String, Vec<String>)> {
         std::mem::take(&mut *locked(&self.joined.content_left))
+    }
+
+    fn contents(&self, id: &str, kind: content::Kind) -> Fut<Result<Vec<Item>>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        task(&self.runtime, async move { contents.list(&id, kind).await })
+    }
+
+    fn look_for_content_updates(&self, id: &str) -> Fut<Result<()>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        task(&self.runtime, async move {
+            contents.look_for_updates(&id).await
+        })
+    }
+
+    fn content_updates(&self, id: &str) -> usize {
+        self.ctx.contents.updates(id)
+    }
+
+    fn content_changed(&self) -> watch::Receiver<u64> {
+        self.ctx.contents.changed()
+    }
+
+    fn content_waiting(&self, id: &str) -> Fut<usize> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        blocking(&self.runtime, || 0, move || contents.waiting(&id))
+    }
+
+    fn choose_content(
+        &self,
+        id: &str,
+        kind: content::Kind,
+        project: String,
+        version: Option<String>,
+    ) -> Fut<Result<Choice>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        task(&self.runtime, async move {
+            let version = version.as_deref();
+            contents.choose(&id, kind, &project, version).await
+        })
+    }
+
+    fn choose_updates(&self, id: &str, items: Vec<ItemId>) -> Fut<Result<Choice>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        task(&self.runtime, async move {
+            contents.choose_updates(&id, &items).await
+        })
+    }
+
+    fn change_content(&self, id: &str, edits: Vec<Edit>) -> Fut<Result<Done>> {
+        let (contents, joined) = (self.ctx.contents.clone(), self.joined.clone());
+        let id = id.to_string();
+        task(&self.runtime, async move {
+            // Not while a restore that was cut off is being put right.
+            joined.until_ready().await;
+            let on = Arc::new(|_, _| {});
+            let cancel = CancellationToken::new();
+            contents
+                .change(&joined.backups, &id, edits, on, cancel)
+                .await
+        })
+    }
+
+    fn take_back_content(&self, id: &str, change: ChangeId) -> Fut<Result<content::Told>> {
+        let (contents, joined) = (self.ctx.contents.clone(), self.joined.clone());
+        let id = id.to_string();
+        task(&self.runtime, async move {
+            joined.until_ready().await;
+            contents.take_back(&joined.backups, &id, change).await
+        })
+    }
+
+    fn content_failed_after(&self, id: &str) -> Fut<Option<ChangeId>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        blocking(&self.runtime, || None, move || contents.failed_after(&id))
+    }
+
+    fn drop_content_waiting(&self, id: &str) -> Fut<Result<()>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        result(&self.runtime, move || contents.drop_waiting(&id))
+    }
+
+    fn content_settings(&self, id: &str, item: ItemId) -> Fut<Result<Option<Settings>>> {
+        let (contents, id) = (self.ctx.contents.clone(), id.to_string());
+        task(&self.runtime, async move {
+            contents.settings_of(&id, &item).await
+        })
     }
 
     fn backups_changed(&self) -> watch::Receiver<u64> {

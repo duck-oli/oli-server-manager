@@ -185,6 +185,12 @@ impl ItemId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// For a backend that only shows what the app looks like.
+    #[doc(hidden)]
+    pub fn stand_in(path: &str) -> ItemId {
+        ItemId(path.to_string())
+    }
 }
 
 /// A mod, plugin or data pack that is in a server's folder.
@@ -210,6 +216,11 @@ pub struct Item {
     pub makes_terrain: bool,
     /// The address of its image.
     pub icon: Option<String>,
+    /// The version that is there is no release.
+    pub beta: bool,
+    /// The game version it is made for, if that is told and the server's is
+    /// not among it.
+    pub made_for: Option<String>,
 }
 
 /// Where a file is from, as far as it is known.

@@ -1,0 +1,1175 @@
+//! The mods, plugins and data packs of the chosen server: a tab for each kind,
+//! and in it a line for each. What changes them goes to the backend, which does
+//! it at once or before the next start. Every answer is of the server it was
+//! asked about, and one that comes late changes nothing that is shown.
+
+mod text;
+
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement as _, Pixels, Point, Render, Role, ScrollStrategy, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, UniformListScrollHandle,
+    WeakEntity, Window, base::ElementExt as _, div, point, uniform_list,
+};
+use mcsm_core::{
+    content::{
+        ChangeId, Done, Edit, From, Item, ItemId, Kind, Tab, Told, Waiting, choose::Choice, tabs,
+    },
+    run::RunState,
+};
+use mcsm_ui::{
+    BtnStyle, IconName, TabItem, ToastId, button, card, close_toast, context_menu, dialog,
+    focus_mark, icon_button, keyed_focus, menu_entry, switch, tabs as tab_row, toast,
+    tokens::StyledText as _,
+    tokens::{self, color, motion, radius, size, text as style},
+    with_scrollbar,
+};
+
+use crate::{
+    app::{AppModel, ContentDemo, Page},
+    backend::Settings,
+    messages::{Notice, explain, kind_of},
+    pages::{object, toward},
+    shell::line,
+};
+
+pub const TITLE: &str = "콘텐츠";
+
+/// How a change that was made can be undone.
+#[derive(Clone)]
+enum WayBack {
+    /// The change as a whole.
+    TakeBack(ChangeId),
+    /// Only what it did: taking it back would give up what waited before it.
+    Edits(Vec<Edit>),
+}
+
+/// What is said of a change once it is made.
+enum Said {
+    Nothing,
+    Updated(Vec<(String, String)>, Vec<String>),
+    TakenOut {
+        name: String,
+        /// A data pack that is a folder: it cannot be brought back from the bin.
+        folder: bool,
+    },
+}
+
+pub struct ContentPage {
+    model: Entity<AppModel>,
+    /// The chosen server, if it could be read.
+    server: Option<String>,
+    /// The tab that was chosen for each server.
+    chosen: HashMap<String, Kind>,
+    lists: HashMap<Kind, Vec<Item>>,
+    /// Why a list could not be read.
+    unreadable: HashMap<Kind, Notice>,
+    /// How much waits for the next start of the server.
+    waiting: usize,
+    /// The number of the latest reading: an answer to an earlier one is dropped.
+    asked: u64,
+    reading: bool,
+    /// Something changed while a reading was under way.
+    again: bool,
+    /// The servers that are being changed, and what of each.
+    busy: HashMap<String, Vec<ItemId>>,
+    /// The line the keyboard stands at.
+    cursor: Option<ItemId>,
+    focus: FocusHandle,
+    scroll: UniformListScrollHandle,
+    /// Where the ⋯ of each line that was drawn is.
+    dots: Rc<RefCell<HashMap<ItemId, Bounds<Pixels>>>>,
+    /// The notice of what was done last, and its server.
+    toast: Option<(String, ToastId)>,
+    /// What the model last counted of changes.
+    seen_changes: u64,
+    /// Whether the page was in front at the last look.
+    shown: bool,
+}
+
+/// What the switch of a line shows: how it is to be.
+fn wished_on(item: &Item) -> bool {
+    match item.waiting {
+        Some(Waiting::On) => true,
+        Some(Waiting::Off) => false,
+        _ => item.on,
+    }
+}
+
+/// What a change is about.
+fn about(edits: &[Edit]) -> Vec<ItemId> {
+    edits
+        .iter()
+        .filter_map(|edit| match edit {
+            Edit::On(at) | Edit::Off(at) | Edit::Out(at) | Edit::Back(at) => Some(at.clone()),
+            Edit::Put(put) => put.over.clone(),
+            Edit::PutFile { over, .. } => over.clone(),
+        })
+        .collect()
+}
+
+impl ContentPage {
+    pub fn new(model: Entity<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe_in(&model, window, |page, _, window, cx| page.sync(window, cx))
+            .detach();
+        // Files can be changed in Explorer meanwhile.
+        cx.observe_window_activation(window, |page, window, cx| {
+            if page.shown && window.is_window_active() {
+                page.load(window, cx);
+            }
+        })
+        .detach();
+        let mut page = ContentPage {
+            model,
+            server: None,
+            chosen: HashMap::new(),
+            lists: HashMap::new(),
+            unreadable: HashMap::new(),
+            waiting: 0,
+            asked: 0,
+            reading: false,
+            again: false,
+            busy: HashMap::new(),
+            cursor: None,
+            focus: cx.focus_handle().tab_stop(true),
+            scroll: UniformListScrollHandle::new(),
+            dots: Rc::default(),
+            toast: None,
+            seen_changes: 0,
+            shown: false,
+        };
+        page.sync(window, cx);
+        page
+    }
+
+    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        let front = model.page() == Page::Content;
+        let selected = model.selected().filter(|item| item.view().is_some());
+        let server = selected.map(|item| item.id.clone());
+        let changes = model.content_changes();
+        let other = server != self.server;
+        if other {
+            self.server = server;
+            self.lists.clear();
+            self.unreadable.clear();
+            self.waiting = 0;
+            self.asked += 1;
+            self.reading = false;
+            self.again = false;
+            self.cursor = None;
+            self.scroll = UniformListScrollHandle::new();
+            // A notice does not stay over another server.
+            if let Some((of, shown)) = self.toast.take() {
+                if self.server.as_ref() == Some(&of) {
+                    self.toast = Some((of, shown));
+                } else {
+                    close_toast(shown, window, cx);
+                }
+            }
+        }
+        let opened = front && (other || !self.shown);
+        self.shown = front;
+        if opened {
+            self.load(window, cx);
+            self.look(cx);
+        } else if front && changes != self.seen_changes {
+            self.load(window, cx);
+        }
+        self.seen_changes = changes;
+        cx.notify();
+    }
+
+    /// The kinds of the chosen server, in the order of their tabs.
+    fn kinds(&self, cx: &App) -> Vec<Kind> {
+        let view = self.model.read(cx).current();
+        let of = view.map_or(&[][..], |view| tabs(view.config.kind));
+        of.iter()
+            .filter_map(|tab| match tab {
+                Tab::Mods => Some(Kind::Mod),
+                Tab::Plugins => Some(Kind::Plugin),
+                Tab::DataPacks => Some(Kind::DataPack),
+                Tab::Worlds => None,
+            })
+            .collect()
+    }
+
+    fn kind(&self, cx: &App) -> Option<Kind> {
+        let kinds = self.kinds(cx);
+        let chosen = self.server.as_ref().and_then(|id| self.chosen.get(id));
+        let chosen = chosen.copied().filter(|kind| kinds.contains(kind));
+        chosen.or_else(|| kinds.first().copied())
+    }
+
+    fn items(&self, cx: &App) -> &[Item] {
+        let list = self.kind(cx).and_then(|kind| self.lists.get(&kind));
+        list.map_or(&[], Vec::as_slice)
+    }
+
+    fn item(&self, at: &ItemId, cx: &App) -> Option<&Item> {
+        self.items(cx).iter().find(|item| item.at == *at)
+    }
+
+    fn busy(&self) -> Option<&Vec<ItemId>> {
+        self.server.as_ref().and_then(|id| self.busy.get(id))
+    }
+
+    /// Reads all the lists of the server anew.
+    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        if self.reading {
+            self.again = true;
+            return;
+        }
+        self.reading = true;
+        self.asked += 1;
+        let asked = self.asked;
+        let backend = self.model.read(cx).backend().clone();
+        let lists: Vec<_> = self
+            .kinds(cx)
+            .into_iter()
+            .map(|kind| (kind, backend.contents(&server, kind)))
+            .collect();
+        let waiting = backend.content_waiting(&server);
+        cx.spawn_in(window, async move |page, cx| {
+            let mut read = Vec::new();
+            for (kind, list) in lists {
+                read.push((kind, list.await));
+            }
+            let waiting = waiting.await;
+            let _ = page.update_in(cx, |page, window, cx| {
+                if page.asked != asked {
+                    return;
+                }
+                page.reading = false;
+                page.waiting = waiting;
+                for (kind, list) in read {
+                    match list {
+                        Ok(items) => {
+                            page.unreadable.remove(&kind);
+                            page.lists.insert(kind, items);
+                        }
+                        Err(error) => {
+                            tracing::warn!(kind = kind_of(&error), "cannot list the contents");
+                            page.lists.remove(&kind);
+                            page.unreadable.insert(kind, explain(&error));
+                        }
+                    }
+                }
+                if std::mem::take(&mut page.again) {
+                    page.load(window, cx);
+                }
+                page.show_demo(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Asks Modrinth, which the list never waits for. What comes of it is told
+    /// by the backend as a change.
+    fn look(&self, cx: &mut Context<Self>) {
+        let Some(server) = &self.server else {
+            return;
+        };
+        let looked = self
+            .model
+            .read(cx)
+            .backend()
+            .look_for_content_updates(server);
+        cx.background_spawn(async move {
+            if let Err(error) = looked.await {
+                tracing::info!(kind = kind_of(&error), "cannot look for updates");
+            }
+        })
+        .detach();
+    }
+
+    // What the user does
+
+    fn choose_tab(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        if let Some(server) = &self.server {
+            self.chosen.insert(server.clone(), kind);
+        }
+        self.cursor = None;
+        self.scroll = UniformListScrollHandle::new();
+        cx.notify();
+    }
+
+    /// The switch of a line, or Space on it.
+    fn toggle(&mut self, at: ItemId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.item(&at, cx) else {
+            return;
+        };
+        if !wished_on(item) {
+            self.change(vec![Edit::On(at)], Said::Nothing, window, cx);
+            return;
+        }
+        // What is off and only waits to be turned on loses nothing by this.
+        let reasons = match item.on {
+            true => text::reasons(item),
+            false => Vec::new(),
+        };
+        let title = format!("{}{} 끌까요?", item.name, object(&item.name));
+        self.ask(
+            title,
+            reasons,
+            "끄기",
+            window,
+            cx,
+            move |page, window, cx| {
+                page.change(vec![Edit::Off(at.clone())], Said::Nothing, window, cx);
+            },
+        );
+    }
+
+    fn take_out(&mut self, at: ItemId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.item(&at, cx) else {
+            return;
+        };
+        let reasons = match item.on {
+            true => text::reasons(item),
+            false => Vec::new(),
+        };
+        let title = format!("{}{} 뺄까요?", item.name, object(&item.name));
+        let name = item.name.clone();
+        let zip = item.file.to_lowercase().ends_with(".zip");
+        let folder = self.kind(cx) == Some(Kind::DataPack) && !zip;
+        self.ask(
+            title,
+            reasons,
+            "빼기",
+            window,
+            cx,
+            move |page, window, cx| {
+                let said = Said::TakenOut {
+                    name: name.clone(),
+                    folder,
+                };
+                page.change(vec![Edit::Out(at.clone())], said, window, cx);
+            },
+        );
+    }
+
+    /// Does `done` once the user has said `yes` to what speaks against it, or
+    /// right away if nothing does.
+    fn ask(
+        &mut self,
+        title: String,
+        reasons: Vec<String>,
+        yes: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        done: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if reasons.is_empty() {
+            done(self, window, cx);
+            return;
+        }
+        let (page, server) = (cx.entity().downgrade(), self.server.clone());
+        dialog(title)
+            .body(move |_, _| {
+                div().text_color(color::DIM).children(
+                    reasons
+                        .iter()
+                        .enumerate()
+                        .map(|(ix, reason)| line(("content-line", ix), reason.clone())),
+                )
+            })
+            .action(yes, BtnStyle::Primary, move |window, cx| {
+                let _ = page.update(cx, |page, cx| {
+                    // Not over another server than the one that was asked about.
+                    if page.server == server {
+                        done(page, window, cx);
+                    }
+                });
+                true
+            })
+            .open(window, cx);
+    }
+
+    /// How what `edits` do can be undone without giving up what waited before
+    /// them, if it can.
+    fn undoing(&self, edits: &[Edit], cx: &App) -> Option<Vec<Edit>> {
+        let items = self.items(cx);
+        edits
+            .iter()
+            .map(|edit| {
+                let at = match edit {
+                    Edit::On(at) | Edit::Off(at) | Edit::Out(at) | Edit::Back(at) => at,
+                    Edit::Put(put) => put.over.as_ref()?,
+                    Edit::PutFile { .. } => return None,
+                };
+                let item = items.iter().find(|item| item.at == *at)?;
+                let at = at.clone();
+                match item.waiting {
+                    Some(Waiting::On) => Some(Edit::On(at)),
+                    Some(Waiting::Off) => Some(Edit::Off(at)),
+                    Some(Waiting::Out) => Some(Edit::Out(at)),
+                    Some(Waiting::Becomes(_)) => None,
+                    // A wish back to how it is: nothing waits for it then.
+                    None if item.on => Some(Edit::On(at)),
+                    None => Some(Edit::Off(at)),
+                }
+            })
+            .collect()
+    }
+
+    fn change(
+        &mut self,
+        edits: Vec<Edit>,
+        said: Said,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        if self.busy.contains_key(&server) {
+            return;
+        }
+        let undoing = self.undoing(&edits, cx);
+        // What was said before is of a change that is not the last any more.
+        if let Some((_, shown)) = self.toast.take() {
+            close_toast(shown, window, cx);
+        }
+        self.busy.insert(server.clone(), about(&edits));
+        let backend = self.model.read(cx).backend().clone();
+        let waiting = backend.content_waiting(&server);
+        cx.spawn_in(window, async move |page, cx| {
+            // How much waited before says how this can be taken back. It is
+            // asked now: the count on the page can be of a moment ago.
+            let waited = waiting.await;
+            let made = backend.change_content(&server, edits).await;
+            let _ = page.update_in(cx, |page, window, cx| {
+                page.busy.remove(&server);
+                match made {
+                    Ok(done) => page.done(server, done, said, waited, undoing, window, cx),
+                    Err(error) => {
+                        let title = match said {
+                            Said::Updated(..) => "업데이트하지 못했습니다",
+                            _ => "바꾸지 못했습니다",
+                        };
+                        page.fail(title, &error, cx);
+                    }
+                }
+                page.load(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn fail(&self, title: &str, error: &mcsm_core::Error, cx: &mut Context<Self>) {
+        tracing::warn!(kind = kind_of(error), "cannot change the contents");
+        let notice = explain(error);
+        self.model
+            .update(cx, |model, cx| model.fail(title, vec![notice], cx));
+    }
+
+    /// Says what was done, with the way back.
+    #[allow(clippy::too_many_arguments)]
+    fn done(
+        &mut self,
+        server: String,
+        done: Done,
+        said: Said,
+        waited: usize,
+        undoing: Option<Vec<Edit>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !done.left.is_empty() {
+            let left = done.left.clone();
+            self.model.update(cx, |model, cx| {
+                model.tell_content_left(&server, left, cx);
+            });
+        }
+        if self.server.as_ref() != Some(&server) || !self.shown {
+            return;
+        }
+        let at_once = done.told == Told::Now;
+        let (message, gone_for_good) = match said {
+            Said::Nothing => return,
+            Said::Updated(updated, along) => (text::updated(&updated, &along), false),
+            Said::TakenOut { name, folder } => {
+                (text::taken_out(&name, !at_once), folder && at_once)
+            }
+        };
+        let way = match at_once || waited == 0 {
+            true => Some(WayBack::TakeBack(done.change)),
+            false => undoing.map(WayBack::Edits),
+        };
+        let mut shown = toast(message);
+        if let Some(way) = way.filter(|_| !gone_for_good) {
+            let page = cx.entity().downgrade();
+            let server = server.clone();
+            shown = shown.action("되돌리기", move |window, cx| {
+                let _ = page.update(cx, |page, cx| {
+                    // The notice closes itself, and is being worked on now.
+                    page.toast = None;
+                    page.undo(&server, way.clone(), window, cx);
+                });
+            });
+        }
+        let number = shown.show_numbered(window, cx);
+        self.toast = number.map(|number| (server, number));
+    }
+
+    fn undo(&mut self, server: &str, way: WayBack, window: &mut Window, cx: &mut Context<Self>) {
+        if self.server.as_deref() != Some(server) || self.busy.contains_key(server) {
+            return;
+        }
+        match way {
+            WayBack::Edits(edits) => self.change(edits, Said::Nothing, window, cx),
+            WayBack::TakeBack(change) => {
+                let server = server.to_string();
+                self.busy.insert(server.clone(), Vec::new());
+                let taken = self
+                    .model
+                    .read(cx)
+                    .backend()
+                    .take_back_content(&server, change);
+                cx.spawn_in(window, async move |page, cx| {
+                    let taken = taken.await;
+                    let _ = page.update_in(cx, |page, window, cx| {
+                        page.busy.remove(&server);
+                        if let Err(error) = taken {
+                            page.fail("되돌리지 못했습니다", &error, cx);
+                        }
+                        page.load(window, cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Asks what updating these takes, and puts them in.
+    fn update(&mut self, items: Vec<ItemId>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        if items.is_empty() || self.busy.contains_key(&server) {
+            return;
+        }
+        self.busy.insert(server.clone(), items.clone());
+        let chosen = self.model.read(cx).backend().choose_updates(&server, items);
+        cx.spawn_in(window, async move |page, cx| {
+            let chosen = chosen.await;
+            let _ = page.update_in(cx, |page, window, cx| {
+                page.busy.remove(&server);
+                cx.notify();
+                match chosen {
+                    Err(error) => page.fail("업데이트하지 못했습니다", &error, cx),
+                    // Another server is in front: nothing is put in unseen.
+                    Ok(_) if page.server.as_ref() != Some(&server) => {}
+                    Ok(choice) if choice.puts.is_empty() => page.load(window, cx),
+                    Ok(choice) => page.put(choice, window, cx),
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Puts in what was chosen, after asking if something speaks against it.
+    fn put(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
+        let reasons = text::before_putting(&choice);
+        let title = "업데이트할까요?".to_string();
+        self.ask(
+            title,
+            reasons,
+            "업데이트",
+            window,
+            cx,
+            move |page, window, cx| {
+                let updated = choice
+                    .puts
+                    .iter()
+                    .filter(|put| put.over.is_some())
+                    .map(|put| (put.title.clone(), put.version.number.clone()))
+                    .collect();
+                let said = Said::Updated(updated, choice.along.clone());
+                let puts = choice.puts.iter().cloned().map(Edit::Put);
+                let on = choice.on.iter().cloned().map(Edit::On);
+                page.change(puts.chain(on).collect(), said, window, cx);
+            },
+        );
+    }
+
+    /// Those of the tab that are shown that can be updated.
+    fn updatable(&self, cx: &App) -> Vec<ItemId> {
+        let items = self.items(cx).iter();
+        items
+            .filter(|item| item.newer.is_some() && item.waiting.is_none())
+            .map(|item| item.at.clone())
+            .collect()
+    }
+
+    /// Opens the menu of a line at `place`, or below its ⋯.
+    fn open_menu(
+        &mut self,
+        at: ItemId,
+        place: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        let settings = self
+            .model
+            .read(cx)
+            .backend()
+            .content_settings(&server, at.clone());
+        cx.spawn_in(window, async move |page, cx| {
+            let settings = settings.await.ok().flatten();
+            let _ = page.update_in(cx, |page, window, cx| {
+                if page.server.as_ref() == Some(&server) && page.shown {
+                    page.show_menu(&at, place, settings, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn show_menu(
+        &mut self,
+        at: &ItemId,
+        place: Option<Point<Pixels>>,
+        settings: Option<Settings>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let below = self.dots.borrow().get(at).map(|dots| {
+            let left = dots.right() - size::CONTEXT_MENU;
+            point(left, dots.bottom() + size::CONTENT_MENU_GAP)
+        });
+        let (Some(place), Some(kind), Some(item)) =
+            (place.or(below), self.kind(cx), self.item(at, cx))
+        else {
+            return;
+        };
+        let page = cx.entity().downgrade();
+        let mut menu = context_menu(item.name.clone());
+        if let (Some(before), None) = (&item.before, &item.waiting) {
+            let (page, at) = (page.clone(), at.clone());
+            let label = format!("{before}{} 되돌리기", toward(before));
+            menu = menu.entry(menu_entry(
+                "content-back",
+                label,
+                IconName::Undo2,
+                move |window, cx| {
+                    let _ = page.update(cx, |page, cx| {
+                        let edits = vec![Edit::Back(at.clone())];
+                        page.change(edits, Said::Nothing, window, cx);
+                    });
+                },
+            ));
+        }
+        let none = settings.is_none().then_some("아직 설정 파일이 없습니다");
+        let server = self.server.clone();
+        let model = self.model.clone();
+        menu = menu.entry(
+            menu_entry(
+                "content-settings",
+                "설정 파일 열기",
+                IconName::SlidersHorizontal,
+                move |_, cx| {
+                    let (Some(server), Some((dir, choose))) = (&server, settings.clone()) else {
+                        return;
+                    };
+                    model.update(cx, |model, cx| {
+                        model.open_files_at(server, dir, choose, cx);
+                    });
+                },
+            )
+            .reason(none),
+        );
+        let web = match &item.from {
+            From::Modrinth { slug, .. } => text::page_at(kind, slug),
+            From::Own => None,
+        };
+        if let Some(web) = web {
+            menu = menu.entry(menu_entry(
+                "content-web",
+                "Modrinth에서 보기",
+                IconName::Globe,
+                move |_, cx| cx.open_url(&web),
+            ));
+        }
+        let at = at.clone();
+        let busy = self.busy().is_some().then_some("바꾸는 중입니다");
+        menu.split()
+            .entry(
+                menu_entry(
+                    "content-out",
+                    "빼기",
+                    IconName::Trash,
+                    move |window, cx| {
+                        let _ = page.update(cx, |page, cx| page.take_out(at.clone(), window, cx));
+                    },
+                )
+                .danger()
+                .reason(busy),
+            )
+            .open(place, window, cx);
+    }
+
+    /// The line the keyboard stands at: the first until another is chosen.
+    fn cursor_at(&self, items: &[Item]) -> usize {
+        let cursor = self.cursor.as_ref();
+        let found = cursor.and_then(|cursor| items.iter().position(|item| item.at == *cursor));
+        found.unwrap_or(0)
+    }
+
+    fn move_to(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(item) = self.items(cx).get(ix) {
+            self.cursor = Some(item.at.clone());
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+            cx.notify();
+        }
+    }
+
+    fn on_list_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A control of a line takes its own keys.
+        if !self.focus.is_focused(window) {
+            return;
+        }
+        let (key, held) = (event.keystroke.key.as_str(), event.keystroke.modifiers);
+        let items = self.items(cx);
+        let Some(last) = items.len().checked_sub(1) else {
+            return;
+        };
+        let at = self.cursor_at(items);
+        let item = items[at].at.clone();
+        let menu = key == "menu" || (key == "f10" && held.shift);
+        if held.modified() && !menu {
+            return;
+        }
+        match key {
+            "up" => self.move_to(at.saturating_sub(1), cx),
+            "down" => self.move_to((at + 1).min(last), cx),
+            "home" => self.move_to(0, cx),
+            "end" => self.move_to(last, cx),
+            "space" if self.busy().is_none() => self.toggle(item, window, cx),
+            "enter" => self.open_menu(item, None, window, cx),
+            _ if menu => self.open_menu(item, None, window, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    /// Does what `--demo` asks for, once the lists are there.
+    fn show_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(demo) = self.model.update(cx, |model, _| model.take_content_demo()) else {
+            return;
+        };
+        match demo {
+            ContentDemo::Updated => {
+                let items = self.updatable(cx);
+                self.update(items, window, cx);
+            }
+            ContentDemo::Need => {
+                let needed = self
+                    .items(cx)
+                    .iter()
+                    .find(|item| !item.needed_by.is_empty());
+                if let Some(at) = needed.map(|item| item.at.clone()) {
+                    self.toggle(at, window, cx);
+                }
+            }
+            ContentDemo::Menu => {
+                let Some(at) = self.items(cx).first().map(|item| item.at.clone()) else {
+                    return;
+                };
+                // Once the lines are drawn and the window has its size, so that
+                // the menu has its place.
+                cx.spawn_in(window, async move |page, cx| {
+                    cx.background_executor().timer(motion::TOAST / 4).await;
+                    let _ = page.update_in(cx, |page, window, cx| {
+                        page.open_menu(at, None, window, cx);
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    // What is drawn
+
+    /// A card with a few words and what can be done about them.
+    fn notice_card(
+        &self,
+        id: &'static str,
+        words: String,
+        action: Option<AnyElement>,
+    ) -> AnyElement {
+        card()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(size::CONTENT_GAP)
+            .py(size::CONTENT_CARD_PAD)
+            .pr(size::CONTENT_CARD_PAD)
+            .pl(size::CONTENT_CARD_PAD_LEFT)
+            .mb(size::CONTENT_GAP)
+            .min_h(size::CONTROL_COMPACT + size::CONTENT_CARD_PAD * 2.)
+            .child(div().text(style::HEADING).child(line(id, words)))
+            .children(action)
+            .into_any_element()
+    }
+
+    fn waiting_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let count = self.waiting;
+        let view = self.model.read(cx).current()?;
+        if count == 0 {
+            return None;
+        }
+        let off = view.state.is_off();
+        let words = match off {
+            true => format!("바뀐 것 {count}개는 켜면 적용됩니다"),
+            false => format!("바뀐 것 {count}개는 다시 시작하면 적용됩니다"),
+        };
+        let running = matches!(view.state, RunState::Running { .. });
+        let restart = running.then(|| {
+            let (model, server) = (self.model.clone(), self.server.clone());
+            button("content-restart", "다시 시작", BtnStyle::Secondary)
+                .name("다시 시작해 적용")
+                .icon(IconName::RotateCw)
+                .compact()
+                .on_click(move |_, _, cx| {
+                    if let Some(server) = &server {
+                        model.update(cx, |model, cx| model.restart(server, cx));
+                    }
+                })
+                .into_any_element()
+        });
+        Some(self.notice_card("content-waiting", words, restart))
+    }
+
+    fn updates_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let items = self.updatable(cx);
+        if items.is_empty() {
+            return None;
+        }
+        let words = format!("업데이트 {}개", items.len());
+        let page = cx.entity().downgrade();
+        let all = button("content-update-all", "모두 업데이트", BtnStyle::Secondary)
+            .compact()
+            .disabled(self.busy().is_some())
+            .on_click(move |_, window, cx| {
+                let _ = page.update(cx, |page, cx| page.update(items.clone(), window, cx));
+            });
+        Some(self.notice_card("content-updates", words, Some(all.into_any_element())))
+    }
+
+    fn tab_bar(&self, kind: Kind, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let kinds = self.kinds(cx);
+        let items: Vec<TabItem> = kinds
+            .iter()
+            .map(|of| {
+                let mut item = TabItem::new(text::kind_name(*of));
+                item.count = self.lists.get(of).map(|list| list.len() as u32);
+                item
+            })
+            .collect();
+        let selected = kinds.iter().position(|of| *of == kind).unwrap_or_default();
+        let page = cx.entity().downgrade();
+        let row = tab_row("content-tabs", &items, selected)
+            .name("콘텐츠 종류")
+            .on_select(move |ix, _, cx| {
+                if let Some(kind) = kinds.get(ix).copied() {
+                    let _ = page.update(cx, |page, cx| page.choose_tab(kind, cx));
+                }
+            });
+        // To the right of the tabs is where what adds to them will stand.
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .min_h(size::CONTROL)
+            .mb(size::CONTENT_TABS_BELOW)
+            .child(div().flex_1().min_w_0().child(row))
+    }
+
+    fn row(&self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let items = self.items(cx);
+        let item = items.get(ix)?.clone();
+        let cursor = self.cursor_at(items) == ix;
+        let busy = self.busy();
+        let receiving = item.waiting.is_none() && busy.is_some_and(|ids| ids.contains(&item.at));
+        let busy = busy.is_some();
+        let page = cx.entity().downgrade();
+        let at = item.at.clone();
+        let on = wished_on(&item);
+        let said = text::subtitle(&item, receiving);
+        let dimmed = if item.on { 1. } else { tokens::OFF_OPACITY };
+        let tile = color::SERVER_TILES[ix % color::SERVER_TILES.len()];
+        let letter: SharedString = item
+            .name
+            .chars()
+            .next()
+            .map_or_else(String::new, |first| first.to_uppercase().collect())
+            .into();
+
+        let subtitle = div()
+            .id(SharedString::from(format!("content-said-{}", at.as_str())))
+            .test_support()
+            .role(Role::Label)
+            .aria_label(SharedString::from(said.whole()))
+            .flex()
+            .min_w_0()
+            .whitespace_nowrap()
+            .text(style::CAPTION)
+            .text_color(if said.warns { color::WAIT } else { color::DIM })
+            .child(div().flex_none().child(said.before.clone()))
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(color::TEXT)
+                    .child(said.new.clone()),
+            )
+            .child(div().min_w_0().truncate().child(said.after.clone()));
+        let update = (item.newer.is_some() && item.waiting.is_none()).then(|| {
+            let (page, at) = (page.clone(), at.clone());
+            button(
+                SharedString::from(format!("content-update-{}", at.as_str())),
+                "업데이트",
+                BtnStyle::Secondary,
+            )
+            .name(format!("{} 업데이트", item.name))
+            .compact()
+            .disabled(busy)
+            .tab_stop(cursor)
+            .on_click(move |_: &ClickEvent, window, cx| {
+                let _ = page.update(cx, |page, cx| page.update(vec![at.clone()], window, cx));
+            })
+        });
+        let toggle = {
+            let (page, at) = (page.clone(), at.clone());
+            switch(
+                SharedString::from(format!("content-on-{}", at.as_str())),
+                format!("{} 켜기", item.name),
+                on,
+            )
+            .disabled(busy)
+            .tab_stop(cursor)
+            .on_change(move |_, window, cx| {
+                let _ = page.update(cx, |page, cx| page.toggle(at.clone(), window, cx));
+            })
+        };
+        let dots_id = SharedString::from(format!("content-menu-{}", at.as_str()));
+        let dots = {
+            let (page, at) = (page.clone(), at.clone());
+            let drawn = self.dots.clone();
+            let of = at.clone();
+            div()
+                .on_prepaint(move |bounds, _, _| {
+                    drawn.borrow_mut().insert(of.clone(), bounds);
+                })
+                .child(
+                    icon_button(
+                        dots_id.clone(),
+                        IconName::Ellipsis,
+                        &format!("{} 메뉴", item.name),
+                    )
+                    .small()
+                    .tab_stop(cursor)
+                    .track_focus(&keyed_focus(&dots_id.into(), window, cx))
+                    .on_click(move |_, window, cx| {
+                        let _ = page.update(cx, |page, cx| {
+                            page.open_menu(at.clone(), None, window, cx);
+                        });
+                    }),
+                )
+        };
+        let out = size::FOCUS_LINE + size::FOCUS_GAP;
+        let mark = (cursor && self.focus.is_focused(window)).then(|| {
+            div()
+                .absolute()
+                .top(out)
+                .bottom(out)
+                .left(out)
+                .right(out)
+                .children(focus_mark(&self.focus, radius::CONTROL, window))
+        });
+        let row = div()
+            .id(("content-row", ix))
+            .relative()
+            .h(size::CONTENT_ROW)
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(size::CONTENT_ROW_GAP)
+            .px(size::CONTENT_ROW_PAD_X)
+            .rounded(radius::CONTROL)
+            .hover(|row| row.bg(color::RAIL))
+            .on_mouse_down(MouseButton::Left, {
+                let (page, at) = (page.clone(), at.clone());
+                move |_, _, cx| point_at(&page, &at, cx)
+            })
+            .on_mouse_down(MouseButton::Right, {
+                move |event: &MouseDownEvent, window, cx| {
+                    let place = event.position;
+                    let _ = page.update(cx, |page, cx| {
+                        page.cursor = Some(at.clone());
+                        page.open_menu(at.clone(), Some(place), window, cx);
+                    });
+                }
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(size::CONTENT_TILE)
+                    .rounded(radius::CONTROL)
+                    .bg(tile)
+                    .opacity(dimmed)
+                    .text(style::HEADING)
+                    .text_color(color::NAV)
+                    .child(letter),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text(style::LABEL)
+                            .truncate()
+                            .opacity(dimmed)
+                            .child(item.name.clone()),
+                    )
+                    .child(subtitle),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .justify_end()
+                    .w(size::CONTENT_ACT)
+                    .children(update),
+            )
+            .child(toggle)
+            .child(dots)
+            .children(mark);
+        Some(row.into_any_element())
+    }
+
+    fn list(&self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(notice) = self.unreadable.get(&kind).cloned() {
+            let page = cx.entity().downgrade();
+            return card()
+                .flex()
+                .flex_col()
+                .gap(size::CONTENT_GAP)
+                .p(size::CONTENT_CARD_PAD_LEFT)
+                .items_start()
+                .child(line("content-unreadable", notice.what))
+                .child(
+                    div()
+                        .text_color(color::DIM)
+                        .child(line("content-unreadable-fix", notice.fix)),
+                )
+                .child(
+                    button("content-again", "다시 확인", BtnStyle::Secondary).on_click(
+                        move |_, window, cx| {
+                            let _ = page.update(cx, |page, cx| page.load(window, cx));
+                        },
+                    ),
+                )
+                .into_any_element();
+        }
+        let Some(items) = self.lists.get(&kind) else {
+            return div().into_any_element();
+        };
+        let count = items.len();
+        if count == 0 {
+            let name = text::kind_name(kind);
+            let none = format!("{name}{} 없습니다", crate::pages::subject(name));
+            return div()
+                .flex()
+                .flex_none()
+                .justify_center()
+                .py(size::CONTENT_CARD_PAD_LEFT)
+                .text_color(color::DIM)
+                .child(line("content-none", none))
+                .into_any_element();
+        }
+        let rows = uniform_list(
+            "content-rows",
+            count,
+            cx.processor(|page, range: std::ops::Range<usize>, window, cx| {
+                range
+                    .filter_map(|ix| page.row(ix, window, cx))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .size_full()
+        .track_scroll(&self.scroll);
+        let label = format!("{} 목록", text::kind_name(kind));
+        let list = div()
+            .id("content-list")
+            .test_support()
+            .role(Role::ListBox)
+            .aria_label(SharedString::from(label))
+            .track_focus(&self.focus)
+            .size_full()
+            .min_h_0()
+            .on_key_down(cx.listener(Self::on_list_key))
+            .child(rows);
+        // As high as its lines, and no higher than there is room for.
+        let height = size::CONTENT_ROW * count as f32 + size::FILE_LIST_PAD * 2.;
+        let area = card()
+            .size_full()
+            .min_h_0()
+            .p(size::FILE_LIST_PAD)
+            .child(list);
+        let _ = window;
+        with_scrollbar(area, "content-bar", &self.scroll, size::FILE_LIST_PAD)
+            .h(height)
+            .flex_shrink(1.0)
+            .into_any_element()
+    }
+}
+
+/// The keyboard goes on from the line the mouse was last on.
+fn point_at(page: &WeakEntity<ContentPage>, at: &ItemId, cx: &mut App) {
+    let _ = page.update(cx, |page, cx| {
+        page.cursor = Some(at.clone());
+        cx.notify();
+    });
+}
+
+impl Render for ContentPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(kind) = self.kind(cx) else {
+            return div().into_any_element();
+        };
+        div()
+            .size_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(self.tab_bar(kind, cx))
+            .children(self.waiting_card(cx))
+            .children(self.updates_card(cx))
+            .child(self.list(kind, window, cx))
+            .into_any_element()
+    }
+}

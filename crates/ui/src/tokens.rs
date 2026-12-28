@@ -492,6 +492,22 @@ pub mod size {
     pub const HOME_ROW_PAD_X: Pixels = px(10.);
     pub const HOME_ROW_GAP: Pixels = px(14.);
     pub const HOME_TILE: Pixels = px(36.);
+    // The page of contents.
+    pub const CONTENT_ROW: Pixels = px(56.);
+    pub const CONTENT_ROW_PAD_X: Pixels = px(10.);
+    pub const CONTENT_ROW_GAP: Pixels = px(14.);
+    pub const CONTENT_TILE: Pixels = px(36.);
+    /// The column of the button of a line.
+    pub const CONTENT_ACT: Pixels = px(100.);
+    /// A card with a few words and one button.
+    pub const CONTENT_CARD_PAD: Pixels = px(10.);
+    pub const CONTENT_CARD_PAD_LEFT: Pixels = px(18.);
+    pub const CONTENT_GAP: Pixels = px(12.);
+    pub const CONTENT_TABS_BELOW: Pixels = px(14.);
+    /// Between a button and the menu it opens.
+    pub const CONTENT_MENU_GAP: Pixels = px(4.);
+    /// A button in a line of a list.
+    pub const CONTROL_COMPACT: Pixels = px(32.);
     pub const HOME_STATE: Pixels = px(156.);
     pub const HOME_PLAYERS: Pixels = px(74.);
     pub const HOME_MEMORY: Pixels = px(84.);
@@ -543,6 +559,8 @@ pub const POPUP_CAPTION_OPACITY: f32 = 0.75;
 
 /// A disabled control.
 pub const DISABLED_OPACITY: f32 = 0.45;
+/// The name and picture of what is turned off.
+pub const OFF_OPACITY: f32 = 0.5;
 
 /// A tile of the rail while it is dragged, and the copy that follows the mouse.
 pub const DRAGGED_OPACITY: f32 = 0.35;

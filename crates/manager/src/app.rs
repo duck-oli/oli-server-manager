@@ -7,6 +7,7 @@
 //! server: [`AppModel::answer`] does, when the user says so.
 
 mod backup;
+mod content;
 mod copy;
 use copy::Waited;
 mod core_change;
@@ -16,6 +17,7 @@ pub(crate) mod schedule;
 mod update;
 
 pub use backup::BackupDemo;
+pub use content::{ContentDemo, Instead};
 pub use core_change::{CoreDemo, CoreDone, CoreOp};
 pub use layout::HomeDemo;
 pub use schedule::ScheduleDemo;
@@ -78,6 +80,8 @@ pub enum Page {
     Overview,
     Performance,
     Files,
+    /// The mods, plugins and data packs of the server.
+    Content,
     Settings,
     Backup,
     Schedule,
@@ -165,6 +169,8 @@ pub enum Notification {
     NotRevived,
     /// A backup failed, or something else about the backups needs the user.
     BackupFailed,
+    /// A start left some of the contents as they were.
+    ContentLeft,
 }
 
 /// What the model needs of Windows.
@@ -341,6 +347,14 @@ pub enum Question {
     Minimized,
     /// Something that did not work. There is nothing to say yes to.
     Failed { title: String, notices: Vec<Notice> },
+    /// A server did not start after its contents were to change. Yes does what
+    /// `way` says.
+    NotStarted {
+        id: String,
+        title: String,
+        notices: Vec<Notice>,
+        way: Instead,
+    },
 }
 
 /// What the app is up to beside running.
@@ -446,6 +460,7 @@ pub struct AppModel {
     backups: backup::BackupState,
     cores: core_change::CoreState,
     layout: layout::LayoutState,
+    content: content::ContentState,
     /// How many servers have ended and may still be backed up for that, as far
     /// as the backend has said.
     settling: usize,
@@ -525,6 +540,7 @@ impl AppModel {
                 backups: backup::BackupState::default(),
                 cores: core_change::CoreState::default(),
                 layout: layout::LayoutState::default(),
+                content: content::ContentState::default(),
                 settling: 0,
                 said_stays: false,
                 at_work: Rc::default(),
@@ -560,6 +576,7 @@ impl AppModel {
         self.follow_schedules(cx);
         self.follow_told(cx);
         self.follow_backups(cx);
+        self.follow_content(cx);
 
         let mut jobs = self.backend.jobs();
         let now = jobs.borrow_and_update().clone();
@@ -1214,6 +1231,14 @@ impl AppModel {
                 }
             }
             Question::Minimized | Question::Failed { .. } => {}
+            Question::NotStarted { id, way, .. } => {
+                if yes {
+                    match way {
+                        Instead::WithoutChanges => self.start_without_changes(&id, cx),
+                        Instead::TakeBack(change) => self.take_back_change(&id, change, cx),
+                    }
+                }
+            }
         }
         cx.notify();
     }
@@ -1687,6 +1712,7 @@ impl AppModel {
             }
         }
         self.loaded = true;
+        self.look_for_updates_from_now_on(cx);
         self.sync_layout();
         self.tell_recovered(Vec::new(), cx);
         self.tell_core_recovered(Vec::new(), cx);
@@ -1945,6 +1971,7 @@ impl AppModel {
         if ended {
             self.settle(id, cx);
         }
+        self.contents_after(id, &state, cx);
         match state {
             RunState::Stopping {
                 since,
@@ -2121,10 +2148,17 @@ impl AppModel {
                     );
                 } else {
                     let title = format!("{} 켜지 않았습니다", self.quoted(id));
-                    self.fail(&title, explain_start(&error), cx);
+                    // Nothing about the contents mends a folder that a restore
+                    // left half done.
+                    if matches!(error, StartError::Other(Error::RestoreUnfinished(_))) {
+                        self.fail(&title, explain_start(&error), cx);
+                    } else {
+                        self.start_failed(id, title, explain_start(&error), cx);
+                    }
                 }
             }
         }
+        self.tell_what_starts_left(cx);
         if self.page == Page::Home {
             self.watch_overview(cx);
         }
