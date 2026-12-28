@@ -294,17 +294,13 @@ impl Default for Record {
 
 impl Record {
     /// What is noted of a server that was made of a modpack just now, in `dir`:
-    /// the pack, and its mods and plugins as the files they are, so that they
-    /// are known before any of them is read again.
+    /// the pack, and its mods, plugins and data packs as the files they are,
+    /// by the ids the list gives them, so that they are known before any of
+    /// them is read again.
     pub(crate) fn of_pack(dir: &Path, pack: &PackNote) -> Record {
         let mut record = Record::default();
-        for (at, sha512) in &pack.files {
-            if let Some(id) = list::id_of_jar(at)
-                && let Some(known) = list::known_as(&dir.join(at), *sha512)
-            {
-                record.files.insert(id, known);
-            }
-        }
+        let known = list::known_in(dir, &list::by_place(pack));
+        record.files.extend(known);
         // Names and hashes: nothing of it fails to be written.
         record.pack = serde_json::to_value(pack).ok();
         record

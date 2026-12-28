@@ -639,21 +639,22 @@ impl Known {
     }
 }
 
-/// What is noted of the file at `file` that has this hash, as it is on the disk
-/// now. `None` unless it is a file and no link.
-pub(super) fn known_as(file: &Path, sha512: Sha512) -> Option<Known> {
-    let meta = std::fs::symlink_metadata(file).ok()?;
-    (meta.is_file() && !is_link(&meta)).then(|| Known::new(meta.len(), written(&meta), sha512))
-}
-
-/// The id of the mod or plugin whose file is at `at` below the server folder,
-/// if a file there is one that is on.
-pub(super) fn id_of_jar(at: &str) -> Option<String> {
-    let (folder, name) = at.split_once('/')?;
-    let folder = ["mods", "plugins"]
-        .into_iter()
-        .find(|known| folder.eq_ignore_ascii_case(known))?;
-    (!name.contains('/') && ends_in(name, ".jar")).then(|| format!("{folder}/{name}"))
+/// What is known at once of the content in the folder `dir` of a server that
+/// was made just now, by its ids: every file that is at a place of `files`,
+/// which are in lower case, with the hash that is told there.
+pub(super) fn known_in(dir: &Path, files: &HashMap<String, Sha512>) -> Vec<(String, Known)> {
+    let mut known = Vec::new();
+    for kind in [Kind::Mod, Kind::Plugin, Kind::DataPack] {
+        // It only helps: what is not found here is read at the first look.
+        let entries = scan(dir, kind).unwrap_or_default();
+        for entry in entries.into_iter().filter(|entry| !entry.folder) {
+            if let Some(sha512) = files.get(&entry.path.to_lowercase()) {
+                let noted = Known::new(entry.size, entry.modified, *sha512);
+                known.push((entry.at, noted));
+            }
+        }
+    }
+    known
 }
 
 /// The files of the modpack the server was made of, by their places in lower
@@ -661,15 +662,33 @@ pub(super) fn id_of_jar(at: &str) -> Option<String> {
 fn of_pack(record: &Record) -> HashMap<String, Sha512> {
     let pack = record.pack.clone();
     let pack: Option<PackNote> = pack.and_then(|pack| serde_json::from_value(pack).ok());
-    let files = pack.into_iter().flat_map(|pack| pack.files);
+    pack.map_or_else(HashMap::new, |pack| by_place(&pack))
+}
+
+/// The files of a modpack by their places in lower case.
+pub(super) fn by_place(pack: &PackNote) -> HashMap<String, Sha512> {
+    let files = pack.files.iter();
     files
-        .map(|(at, sha512)| (at.to_lowercase(), sha512))
+        .map(|(at, sha512)| (at.to_lowercase(), *sha512))
         .collect()
 }
 
-/// Whether the file is still the one that came with the modpack.
+/// Whether the file is still the one that came with the modpack: it has the
+/// hash of the pack's file at its place, or at the place it has while it is on
+/// or off, as a pack can bring a file either way and the user turn it.
 fn is_of_pack(of_pack: &HashMap<String, Sha512>, entry: &Entry, known: Option<&Known>) -> bool {
-    known.is_some_and(|known| of_pack.get(&entry.at.to_lowercase()) == Some(&known.sha512))
+    let Some(known) = known else {
+        return false;
+    };
+    let turned = |place: &str| match without_off(place) {
+        Some(on) => on.to_string(),
+        None => format!("{place}{OFF}"),
+    };
+    let (path, at) = (entry.path.to_lowercase(), entry.at.to_lowercase());
+    let places = [turned(&path), turned(&at), path, at];
+    places
+        .iter()
+        .any(|place| of_pack.get(place) == Some(&known.sha512))
 }
 
 /// What is noted of the file as it is now.

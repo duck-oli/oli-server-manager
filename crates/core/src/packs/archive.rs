@@ -3,10 +3,12 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufReader, ErrorKind, Read as _, Seek, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use zip::{CompressionMethod, ZipArchive};
 
 use crate::files::RelPath;
@@ -30,11 +32,32 @@ const CHUNK: usize = 64 * 1024;
 pub(super) type Zip = ZipArchive<BufReader<File>>;
 
 pub(super) fn open(path: &Path) -> Result<Zip> {
+    let file = File::open(path).map_err(|source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    open_file(file, path)
+}
+
+/// Opens the file at `path` so that, for as long as it is open, nobody writes
+/// to it, puts another in its place or deletes it.
+pub(super) fn hold(path: &Path) -> Result<File> {
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path);
+    held.map_err(|source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// The zip in a file that is open, which is at `path`.
+pub(super) fn open_file(mut file: File, path: &Path) -> Result<Zip> {
     let unreadable = |source| Error::Io {
         path: path.to_path_buf(),
         source,
     };
-    let mut file = File::open(path).map_err(unreadable)?;
     let length = file.metadata().map_err(unreadable)?.len();
     // The room for the entries a zip claims would be made before they are read.
     if claims_too_many(&file, length).map_err(unreadable)? {
