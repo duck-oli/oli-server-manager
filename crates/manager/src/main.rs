@@ -155,7 +155,10 @@ impl Desktop for Windows {
 }
 
 fn main() {
-    // First of all: a DLL that is loaded by its name from here on comes from System32
+    // Before all else: should another file take the place of this one, that one is
+    // never started with administrator rights.
+    firewall::note_app();
+    // Then: a DLL that is loaded by its name from here on comes from System32
     // and not from beside the exe. `build.rs` sees to those loaded before.
     // SAFETY: takes a flag only. It cannot fail on a Windows the app runs on.
     unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };

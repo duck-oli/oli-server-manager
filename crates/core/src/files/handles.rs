@@ -222,9 +222,18 @@ pub(super) fn has_link(path: &Path) -> std::io::Result<bool> {
 /// Opens what is at `path`, which must be no link, so that nobody can rename or
 /// delete it until the handle is closed.
 pub(crate) fn open_held(path: &Path) -> Result<(File, Metadata)> {
+    open_shared(path, FILE_SHARE_READ | FILE_SHARE_WRITE)
+}
+
+/// As [`open_held`], and nobody can write to it either.
+pub(crate) fn open_still(path: &Path) -> Result<(File, Metadata)> {
+    open_shared(path, FILE_SHARE_READ)
+}
+
+fn open_shared(path: &Path, share: u32) -> Result<(File, Metadata)> {
     let file = OpenOptions::new()
         .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .share_mode(share)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
         .map_err(|error| failed(path, error))?;
