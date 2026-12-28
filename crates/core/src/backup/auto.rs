@@ -20,7 +20,7 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
 
-use super::keep::Weighed;
+use super::keep::{MayGo, Weighed, Weight, removable};
 use super::moment::{Moment, reached};
 use super::pieces::{
     self, PIECE, Packer, Writer, is_unfinished, make_folder, refuse_link, unwritten,
@@ -153,18 +153,17 @@ impl List {
             .flat_map(|file| file.pieces.iter().copied())
     }
 
-    fn info(&self, id: String, kept: bool) -> BackupInfo {
-        BackupInfo {
+    fn head(&self, id: String) -> Head {
+        Head {
             id,
-            at: from_millis(self.at),
+            at: self.at,
+            number: self.number,
             cause: self.cause.clone(),
-            note: String::new(),
             kind: self.kind,
             game: self.game.clone(),
+            all_read: self.all_read,
             new_bytes: self.new_bytes,
             whole_bytes: self.whole_bytes(),
-            left_out: 0,
-            kept,
         }
     }
 
@@ -190,6 +189,47 @@ impl List {
     }
 }
 
+/// What is kept of a list that was read: all but its files, which can be very
+/// many.
+struct Head {
+    id: String,
+    at: u64,
+    number: Option<u64>,
+    cause: Cause,
+    kind: ServerKind,
+    game: String,
+    all_read: u64,
+    new_bytes: u64,
+    whole_bytes: u64,
+}
+
+impl Head {
+    fn info(&self, kept: bool) -> BackupInfo {
+        BackupInfo {
+            id: self.id.clone(),
+            at: from_millis(self.at),
+            cause: self.cause.clone(),
+            note: String::new(),
+            kind: self.kind,
+            game: self.game.clone(),
+            new_bytes: self.new_bytes,
+            whole_bytes: self.whole_bytes,
+            left_out: 0,
+            kept,
+        }
+    }
+
+    fn weighed(&self, kept: bool) -> Weighed {
+        Weighed {
+            id: self.id.clone(),
+            at: from_millis(self.at),
+            number: self.number,
+            kept,
+            pieces: Vec::new(),
+        }
+    }
+}
+
 /// What came of a backup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Made {
@@ -202,7 +242,7 @@ pub struct Made {
 /// What is in the folder of the lists.
 #[derive(Default)]
 struct Lists {
-    readable: Vec<(String, List)>,
+    readable: Vec<Head>,
     /// Lists that cannot be read, and all that is not known here: it may be a list
     /// that something renamed, whose pieces are still wanted.
     unreadable: usize,
@@ -280,30 +320,33 @@ impl Home {
         let root = world::resolved(&server.dir)?;
         let main = world::folder_at(&root, &worlds.level_name)?.ok_or(Error::NoWorld)?;
         let at = to_millis(at);
+        let mut used = HashSet::new();
         let Lists {
-            readable: lists,
+            readable: heads,
             ids,
             ..
-        } = self.lists()?;
+        } = self.scan(|_, list| used.extend(list.pieces()))?;
         let id = free_id(at, &ids)?;
         let path = self.list_path(&id);
-        let previous = lists
+        let previous = heads
             .iter()
             // One from later than now, by a clock that was wrong, would stay the
             // previous one for good.
-            .filter(|(_, list)| list.at <= at)
-            .max_by_key(|(id, list)| (list.at, order(id)))
-            .map(|(_, list)| list)
-            .filter(|list| {
-                let passed = at.checked_sub(list.all_read).map(Duration::from_millis);
+            .filter(|head| head.at <= at)
+            .max_by_key(|head| (head.at, order(&head.id)))
+            .filter(|head| {
+                let passed = at.checked_sub(head.all_read).map(Duration::from_millis);
                 passed.is_some_and(|passed| passed < LOOK_AGAIN)
             })
             // What is there goes for a backup that is put back, so this one is the
             // only copy of it: all is read anew, and what is stored of it too.
-            .filter(|_| cause != Cause::BeforeRestore);
-        let numbers = lists.iter().filter_map(|(_, list)| list.number);
+            .filter(|_| cause != Cause::BeforeRestore)
+            // Only this one is held with its files. If it cannot be read a second
+            // time, all is read anew.
+            .and_then(|head| self.read(&head.id).ok());
+        let previous = previous.as_ref();
+        let numbers = heads.iter().filter_map(|head| head.number);
         let number = numbers.max().unwrap_or(0).saturating_add(1);
-        let used = lists.iter().flat_map(|(_, list)| list.pieces()).collect();
         let writer = Writer::new(self.pieces_dir(), used, previous.is_none())?;
         let reader = Reader {
             root: &root,
@@ -376,7 +419,7 @@ impl Home {
         // the disk too.
         settle(&written).map_err(Error::BackupUnsettled)?;
         Ok(Made {
-            info: list.info(id, false),
+            info: list.head(id).info(false),
             changed_while_read: changed.into_iter().collect(),
         })
     }
@@ -384,14 +427,11 @@ impl Home {
     /// The automatic backups, and what they take with what is left of unfinished
     /// ones.
     pub fn auto_listing(&self) -> Result<Listing> {
-        let lists = self.lists()?;
+        let lists = self.scan(|_, _| {})?;
         let mut backups: Vec<BackupInfo> = lists
             .readable
-            .into_iter()
-            .map(|(id, list)| {
-                let kept = self.is_kept(&id);
-                list.info(id, kept)
-            })
+            .iter()
+            .map(|head| head.info(self.is_kept(&head.id)))
             .collect();
         backups.sort_by(|a, b| (b.at, order(&b.id)).cmp(&(a.at, order(&a.id))));
         let found = pieces::look(&self.pieces_dir())?;
@@ -404,81 +444,141 @@ impl Home {
         })
     }
 
-    /// What `keep` decides by. `None` while a list cannot be read: deleting would
-    /// free nothing then, as `sweep` says, so backups would be lost for nothing.
+    /// Every backup with all its pieces, which is much of a large world: for
+    /// those who look at few. `None` while a list cannot be read.
     pub fn weigh(&self) -> Result<Option<Vec<Weighed>>> {
-        Ok(self.weigh_with_newest_before_restore()?.map(|(all, _)| all))
-    }
-
-    /// Those whose list can be read, without their pieces: for what is decided by
-    /// their age alone.
-    pub fn weigh_readable(&self) -> Result<Vec<Weighed>> {
-        let lists = self.lists()?.readable.into_iter();
-        let weighed = lists.map(|(id, list)| Weighed {
-            at: from_millis(list.at),
-            number: list.number,
-            kept: self.is_kept(&id),
-            id,
-            pieces: Vec::new(),
-        });
-        Ok(weighed.collect())
-    }
-
-    /// The last that was made before a backup was put back, as
-    /// `weigh_for_total` has it kept. None while a list cannot be read.
-    pub fn newest_before_restore(&self) -> Result<Vec<String>> {
-        let weighed = self.weigh_with_newest_before_restore()?;
-        Ok(weighed.map(|(_, last)| last).unwrap_or_default())
-    }
-
-    /// As `weigh`, for the limits of the room: the last of those that were made
-    /// before a backup was put back counts as kept, which those limits leave too.
-    pub fn weigh_for_total(&self) -> Result<Option<Vec<Weighed>>> {
-        let weighed = self.weigh_with_newest_before_restore()?;
-        Ok(weighed.map(|(mut all, last)| {
-            for backup in &mut all {
-                backup.kept |= last.contains(&backup.id);
-            }
-            all
-        }))
-    }
-
-    /// What `weigh` gives, and the last that was made before a backup was put
-    /// back: the one with the highest number and the one with the latest time,
-    /// as either may be it.
-    fn weigh_with_newest_before_restore(&self) -> Result<Option<(Vec<Weighed>, Vec<String>)>> {
-        let lists = self.lists()?;
-        if lists.unreadable > 0 {
-            return Ok(None);
-        }
-        let before_restore = || {
-            let lists = lists.readable.iter();
-            lists.filter(|(_, list)| list.cause == Cause::BeforeRestore)
-        };
-        let last = [
-            before_restore().max_by_key(|(id, list)| (list.number, list.at, order(id))),
-            before_restore().max_by_key(|(id, list)| (list.at, order(id))),
-        ];
-        let last: Vec<String> = last.iter().flatten().map(|(id, _)| id.clone()).collect();
         let bytes: HashMap<PieceId, u64> = pieces::look(&self.pieces_dir())?
             .pieces
             .into_iter()
             .map(|piece| (piece.id, piece.bytes))
             .collect();
-        let weighed = lists.readable.into_iter().map(|(id, list)| {
+        let mut all = Vec::new();
+        let lists = self.scan(|head, list| {
             let pieces: HashSet<PieceId> = list.pieces().collect();
-            Weighed {
-                at: from_millis(list.at),
-                number: list.number,
-                kept: self.is_kept(&id),
-                id,
+            all.push(Weighed {
                 pieces: pieces
                     .into_iter()
                     .map(|piece| (piece, bytes.get(&piece).copied().unwrap_or(0)))
                     .collect(),
+                ..head.weighed(self.is_kept(&head.id))
+            });
+        })?;
+        Ok((lists.unreadable == 0).then_some(all))
+    }
+
+    /// Those whose list can be read, without their pieces: for what is decided by
+    /// their age alone.
+    pub fn weigh_readable(&self) -> Result<Vec<Weighed>> {
+        let heads = self.scan(|_, _| {})?.readable;
+        let weighed = heads.iter().map(|head| head.weighed(self.is_kept(&head.id)));
+        Ok(weighed.collect())
+    }
+
+    /// What a limit of the room decides by. `None` while a list cannot be read:
+    /// deleting would free nothing then, as `sweep` says, so backups would be lost
+    /// for nothing.
+    ///
+    /// The last of those that were made before a backup was put back counts as
+    /// kept: the one with the highest number and the one with the latest time, as
+    /// either may be it. Those `without` count as gone. With `next`, one more is
+    /// counted that is made then and has nothing new.
+    ///
+    /// The lists are read one at a time, and of each piece only who uses it last
+    /// is kept: a large world has very many in each of its lists.
+    pub fn weight(
+        &self,
+        without: &HashSet<String>,
+        next: Option<SystemTime>,
+    ) -> Result<Option<Weight>> {
+        let found = pieces::look(&self.pieces_dir())?.pieces.into_iter();
+        let mut uses: HashMap<PieceId, Use> = found
+            .map(|piece| (piece.id, Use::of(piece.bytes)))
+            .collect();
+        let mut all: Vec<Weighed> = Vec::new();
+        let (mut marked, mut before_restore) = (Vec::new(), Vec::new());
+        let lists = self.scan(|head, list| {
+            if without.contains(&head.id) {
+                return;
             }
-        });
-        Ok(Some((weighed.collect(), last)))
+            let (kept, at) = (self.is_kept(&head.id), all.len());
+            all.push(head.weighed(kept));
+            marked.push(kept);
+            if head.cause == Cause::BeforeRestore {
+                before_restore.push(at);
+            }
+            for piece in list.pieces() {
+                let piece = uses.entry(piece).or_insert(Use::of(0));
+                piece.stays |= kept;
+                let is_later = |last: usize| later(&all[at]) > later(&all[last]);
+                if piece.last.is_none_or(is_later) {
+                    piece.last = Some(at);
+                }
+            }
+        })?;
+        if lists.unreadable > 0 {
+            return Ok(None);
+        }
+        let spared = [
+            before_restore
+                .iter()
+                .max_by_key(|at| (all[**at].number, later(&all[**at]))),
+            before_restore.iter().max_by_key(|at| later(&all[**at])),
+        ];
+        for at in spared.into_iter().flatten() {
+            all[*at].kept = true;
+        }
+        // The pieces of those that stay for another reason than their mark are
+        // not known to stay yet: these few are read once more. The one that is
+        // made next has the pieces of the last.
+        let last_made = (0..all.len()).max_by_key(|at| super::keep::made(&all[*at]));
+        let lists = all.len();
+        if let (Some(now), Some(last)) = (next, last_made) {
+            all.push(Weighed {
+                id: String::new(),
+                at: now,
+                number: Some(all[last].number.map_or(1, |number| number.saturating_add(1))),
+                kept: false,
+                pieces: Vec::new(),
+            });
+        }
+        let may_go = removable(&all);
+        let place_of = |id: &str| may_go.iter().position(|backup| backup.id == id);
+        let places: Vec<Option<usize>> = all.iter().map(|backup| place_of(&backup.id)).collect();
+        for at in 0..lists {
+            let is_copied = next.is_some() && last_made == Some(at);
+            if (places[at].is_some() || marked[at]) && !is_copied {
+                continue;
+            }
+            for piece in self.read(&all[at].id)?.pieces() {
+                if let Some(piece) = uses.get_mut(&piece) {
+                    piece.stays = true;
+                }
+            }
+        }
+        let mut frees = vec![0; may_go.len()];
+        let mut bytes = 0;
+        for piece in uses.values() {
+            let Some(last) = piece.last else {
+                continue;
+            };
+            bytes += piece.bytes;
+            if let (false, Some(place)) = (piece.stays, places[last]) {
+                frees[place] += piece.bytes;
+            }
+        }
+        Ok(Some(Weight {
+            bytes,
+            latest: all[..lists].iter().map(|backup| backup.at).max(),
+            may_go: may_go
+                .into_iter()
+                .zip(frees)
+                .map(|(backup, frees)| MayGo {
+                    id: backup.id.clone(),
+                    at: backup.at,
+                    frees,
+                })
+                .collect(),
+        }))
     }
 
     /// What is in an automatic backup. This `Home` is to be kept while it is used,
@@ -554,15 +654,11 @@ impl Home {
             tracing::warn!("cannot tidy the folder of the whole backups");
             0
         });
-        let lists = self.lists()?;
+        let mut used: HashSet<PieceId> = HashSet::new();
+        let lists = self.scan(|_, list| used.extend(list.pieces()))?;
         if lists.unreadable > 0 || !self.lists_dir().is_dir() {
             return Ok(freed);
         }
-        let used: HashSet<PieceId> = lists
-            .readable
-            .iter()
-            .flat_map(|(_, list)| list.pieces())
-            .collect();
         let found = pieces::look(&self.pieces_dir())?;
         let unused = found
             .pieces
@@ -645,7 +741,14 @@ impl Home {
         folders.iter().try_for_each(|folder| refuse_link(folder))
     }
 
-    fn lists(&self) -> Result<Lists> {
+    /// The list with this id, which is one of those that are there.
+    fn read(&self, id: &str) -> Result<List> {
+        read_list(&self.existing(id)?, id)
+    }
+
+    /// Looks at all lists, one at a time: `each` is given every one that can be
+    /// read, and only its head stays.
+    fn scan(&self, mut each: impl FnMut(&Head, &List)) -> Result<Lists> {
         self.refuse_links()?;
         let mut lists = Lists::default();
         let mut paths = HashMap::<String, Vec<PathBuf>>::new();
@@ -675,12 +778,42 @@ impl Home {
                 continue;
             };
             match read_list(path, &id) {
-                Ok(list) => lists.readable.push((id, list)),
+                Ok(list) => {
+                    let head = list.head(id);
+                    each(&head, &list);
+                    lists.readable.push(head);
+                }
                 Err(_) => lists.unreadable += 1,
             }
         }
         Ok(lists)
     }
+}
+
+/// Who uses a piece.
+struct Use {
+    /// What it takes on the disk.
+    bytes: u64,
+    /// The latest of the backups that use it, by its place among those that
+    /// were looked at.
+    last: Option<usize>,
+    /// Whether a backup uses it that stays.
+    stays: bool,
+}
+
+impl Use {
+    fn of(bytes: u64) -> Use {
+        Use {
+            bytes,
+            last: None,
+            stays: false,
+        }
+    }
+}
+
+/// What backups are sorted by, the oldest first, as `keep` does.
+fn later(backup: &Weighed) -> (SystemTime, (usize, &str)) {
+    (backup.at, order(&backup.id))
 }
 
 /// An id for a backup of this moment, with a number above those of the others, so
@@ -1128,6 +1261,58 @@ impl Contents for AutoContents {
             left -= content.len() as u64;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Home {
+    /// Writes the list of a backup that was never made, of files of this many
+    /// whole pieces each, and returns its id. For measuring only.
+    pub(super) fn make_up(
+        &self,
+        at: SystemTime,
+        number: u64,
+        files: Vec<(String, Vec<PieceId>)>,
+    ) -> String {
+        for folder in [self.auto(), self.lists_dir(), self.pieces_dir()] {
+            make_folder(&folder).unwrap();
+        }
+        let at = to_millis(at);
+        let id = format!("{at:013}-1");
+        let list = List {
+            schema: SCHEMA,
+            at,
+            number: Some(number),
+            cause: Cause::Every { minutes: 180 },
+            kind: ServerKind::Paper,
+            game: "26.4.1".to_string(),
+            level_name: "world".to_string(),
+            worlds: vec!["world".to_string()],
+            all_read: at,
+            new_bytes: 0,
+            dirs: vec!["world".to_string(), "world/region".to_string()],
+            files: files
+                .into_iter()
+                .map(|(path, pieces)| Listed {
+                    path,
+                    size: (pieces.len() * PIECE) as u64,
+                    modified: 1,
+                    recent: false,
+                    pieces,
+                })
+                .collect(),
+        };
+        let path = self.list_path(&id);
+        std::fs::write(&path, list.to_bytes(&path).unwrap()).unwrap();
+        id
+    }
+
+    /// Puts a file of two bytes where the piece `id` would be.
+    pub(super) fn make_up_piece(&self, id: PieceId) {
+        let name = id.to_string();
+        let folder = self.pieces_dir().join(&name[..2]);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(name), [0, 0]).unwrap();
     }
 }
 

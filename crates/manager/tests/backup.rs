@@ -18,7 +18,7 @@ use mcsm_core::{
     run::RunState,
 };
 use mcsm_manager::{
-    AppModel, Desktop, Notification,
+    AppModel, Desktop, Notification, Page,
     demo::{Call, DemoBackend},
     open_main_window,
 };
@@ -358,6 +358,39 @@ fn what_is_done_with_the_backups_is_in_the_list_of_downloads(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn a_change_reads_only_the_backups_on_the_screen_again(cx: &mut TestAppContext) {
+    const BIRCH: &str = "birch";
+    let run = launch(cx, one_server().with_server(BIRCH, "자작나무 숲"), true);
+    let read = |id: &str| run.backend.backups_read(id);
+    let has = |cx: &mut TestAppContext, id: &str| {
+        cx.read(|cx| run.model.read(cx).backups_of(id).is_some())
+    };
+    // The backups of both were looked at, those of the first one last.
+    run.model(cx, |model, cx| {
+        model.select(BIRCH, cx);
+        model.open(Page::Backup, cx);
+    });
+    run.model(cx, |model, cx| model.select(OAK, cx));
+    assert_eq!((read(OAK), read(BIRCH)), (1, 1));
+
+    run.backend.set_total_backup_bytes(1);
+    cx.run_until_parked();
+    assert_eq!((read(OAK), read(BIRCH)), (2, 1));
+    // What is not shown is not kept either: it is read when it is looked at.
+    assert!(has(cx, OAK) && !has(cx, BIRCH));
+    run.model(cx, |model, cx| model.select(BIRCH, cx));
+    assert_eq!((read(OAK), read(BIRCH)), (2, 2));
+
+    // Nothing is read for a page that does not show them.
+    run.model(cx, |model, cx| model.open(Page::Overview, cx));
+    run.backend.set_total_backup_bytes(2);
+    cx.run_until_parked();
+    assert_eq!((read(OAK), read(BIRCH)), (2, 2));
+    run.model(cx, |model, cx| model.open(Page::Backup, cx));
+    assert_eq!((read(OAK), read(BIRCH)), (2, 3));
+}
+
+#[gpui_kit::test]
 fn the_backups_of_a_server_are_read_and_changed(cx: &mut TestAppContext) {
     let run = launch(cx, one_server(), true);
     let listed = |cx: &mut TestAppContext, tab: Tab| {
@@ -371,7 +404,7 @@ fn the_backups_of_a_server_are_read_and_changed(cx: &mut TestAppContext) {
             listing.backups
         })
     };
-    run.model(cx, |model, cx| model.load_backups(OAK, cx));
+    run.model(cx, |model, cx| model.open(Page::Backup, cx));
     assert!(listed(cx, Tab::Manual).is_empty());
 
     // What changes is read again by itself.

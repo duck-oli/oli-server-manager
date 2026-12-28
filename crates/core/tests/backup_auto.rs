@@ -1191,6 +1191,122 @@ fn what_is_weighed_is_what_the_pieces_take() {
     assert_eq!(bytes, 2 * (PIECE as u64 + 1));
 }
 
+/// Some backups of a server whose files come, change and go, so that their
+/// pieces are shared by some of them. One is kept, two were made before a
+/// restore. Returns their ids, the oldest first.
+fn shared_pieces(world: &World, home: &Home, seed: u64) -> Vec<String> {
+    world.write("world/level.dat", b"level");
+    let cancel = CancellationToken::new();
+    let progress = Progress {
+        on: &|_, _| {},
+        cancel: &cancel,
+    };
+    let mut ids = Vec::new();
+    for number in 0..8u64 {
+        let file = format!("world/r{}", number % 3);
+        world.write(&file, &noise(seed + number, PIECE / 8 + 1000 * number as usize));
+        if number == 5 {
+            fs::remove_file(world.path("world/r0")).unwrap();
+        }
+        let cause = match number {
+            1 | 4 => Cause::BeforeRestore,
+            _ => Cause::Manual,
+        };
+        let worlds = world::find(&world.server.dir, "world").unwrap();
+        let made = home.back_up(&world.server, &worlds, cause, day(number), &progress);
+        ids.push(made.unwrap().info.id);
+    }
+    home.keep_auto(&ids[3], true).unwrap();
+    ids
+}
+
+/// All of them with their pieces, as a limit of the room has them: the last
+/// from before a restore is kept.
+fn reference(home: &Home, spared: &str) -> Vec<Weighed> {
+    let mut all = home.weigh().unwrap().unwrap();
+    for backup in &mut all {
+        backup.kept |= backup.id == spared;
+    }
+    all
+}
+
+#[test]
+fn a_limit_takes_the_same_however_the_pieces_are_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    let home = world.home();
+    let ids = shared_pieces(&world, &home, 500);
+    let nothing = std::collections::HashSet::new();
+
+    let all = reference(&home, &ids[4]);
+    let weight = home.weight(&nothing, None).unwrap().unwrap();
+    assert_eq!(weight.latest, Some(day(7)));
+    let step = PIECE as u64 / 16;
+    let mut most = 0;
+    for limit in (0..40).map(|number| number * step) {
+        for other in [0, 5000] {
+            let gone = weight.over(other, limit);
+            assert_eq!(gone, over_limit(&all, other, limit), "{limit}");
+            most = most.max(gone.len());
+        }
+    }
+    // The kept one, the last from before a restore and the newest stay.
+    assert_eq!(most, 5);
+    let of = |places: &[usize]| -> Vec<String> { places.iter().map(|at| ids[*at].clone()).collect() };
+    assert_eq!(weight.over(0, 0), of(&[0, 1, 2, 5, 6]));
+
+    // With some of them gone, and one more that is made then and has nothing new.
+    let without: std::collections::HashSet<String> = [&ids[0], &ids[2]].map(String::clone).into();
+    let mut rest = reference(&home, &ids[4]);
+    rest.retain(|backup| !without.contains(&backup.id));
+    let newest = rest.iter().find(|backup| backup.id == ids[7]).unwrap();
+    rest.push(Weighed {
+        id: String::new(),
+        at: day(30),
+        number: Some(newest.number.unwrap() + 1),
+        kept: false,
+        pieces: newest.pieces.clone(),
+    });
+    let weight = home.weight(&without, Some(day(30))).unwrap().unwrap();
+    for limit in (0..40).map(|number| number * step) {
+        assert_eq!(weight.over(0, limit), over_limit(&rest, 0, limit), "{limit}");
+    }
+    assert_eq!(weight.over(0, 0), of(&[1, 5, 6, 7]));
+
+    // And of two servers together.
+    let other_dir = tempfile::tempdir().unwrap();
+    let other_world = World::at(other_dir.path());
+    let other_home = other_world.home();
+    let other_ids = shared_pieces(&other_world, &other_home, 503);
+    let both = [
+        ("a".to_string(), reference(&home, &ids[4])),
+        ("b".to_string(), reference(&other_home, &other_ids[4])),
+    ];
+    let weights = [&home, &other_home].map(|home| home.weight(&nothing, None).unwrap().unwrap());
+    let weighed = [
+        ("a".to_string(), weights[0].clone()),
+        ("b".to_string(), weights[1].clone()),
+    ];
+    for limit in (0..80).map(|number| number * step) {
+        let gone = mcsm_core::backup::keep::over_all(&weighed, 700, limit);
+        let expected = mcsm_core::backup::keep::over_total(&both, 700, limit);
+        assert_eq!(gone, expected, "{limit}");
+    }
+}
+
+#[test]
+fn nothing_is_weighed_while_a_list_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    let home = world.home();
+    shared_pieces(&world, &home, 600);
+    let nothing = std::collections::HashSet::new();
+    assert!(home.weight(&nothing, None).unwrap().is_some());
+    fs::write(dir.path().join("backups/auto/lists/other.json"), "{}").unwrap();
+    assert!(home.weight(&nothing, None).unwrap().is_none());
+    assert_eq!(home.weigh_readable().unwrap().len(), 8);
+}
+
 /// Prints how long a world of 2 GB takes.
 ///
 ///     cargo test -p mcsm-core --release --test backup_auto -- --ignored --nocapture
