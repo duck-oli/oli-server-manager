@@ -6,17 +6,18 @@
 use std::{cell::Cell, rc::Rc, time::Duration, time::SystemTime};
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, VisualTestContext, Window,
+    AnyWindowHandle, App, AppContext as _, Entity, ScrollDelta, TestAppContext, VisualTestContext,
+    Window, point, px,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_core::{
     Error,
-    content::{From, Item, ItemId, Kind, Left, Why},
+    content::{Edit, From, Item, ItemId, Kind, Left, Told, Why},
     model::ServerKind,
     run::{RunState, StartError},
 };
 use mcsm_manager::{
-    AppModel, Desktop, Notification, Page,
+    AppModel, Backend as _, Desktop, Notification, Page,
     demo::{Call, DemoBackend},
     open_main_window,
 };
@@ -216,6 +217,7 @@ fn own(path: &str, name: &str) -> Item {
         name: name.to_string(),
         version: None,
         on: true,
+        folder: false,
         from: From::Own,
         newer: None,
         fits: true,
@@ -336,12 +338,49 @@ fn undoing_one_change_leaves_what_waited_before_it(cx: &mut TestAppContext) {
     run.click(cx, "CoreProtect 업데이트");
 
     run.click(cx, "되돌리기");
-    // Taking the change back as a whole would give up that of LuckPerms too.
-    assert_eq!(run.count(&Call::TakeBackContent(OAK.into())), 0);
-    assert_eq!(run.changes().last().unwrap(), &["on CoreProtect"]);
+    assert_eq!(run.count(&Call::TakeBackContent(OAK.into())), 1);
+    assert_eq!(run.changes().len(), 2, "nothing is asked for anew");
     assert!(run.shows(cx, "5.5.2 → 5.5.4, 다음에 켤 때 바뀜"));
     assert!(run.has(cx, "CoreProtect 업데이트"));
     assert!(run.shows(cx, "바뀐 것 1개는 다시 시작하면 적용됩니다"));
+}
+
+#[gpui_kit::test]
+fn what_is_turned_off_after_an_update_goes_for_the_new_version(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.click(cx, "LuckPerms 업데이트");
+    run.click(cx, "LuckPerms 켜기");
+    assert_eq!(run.changes().last().unwrap(), &["off LuckPerms"]);
+    assert!(
+        run.shows(cx, "5.5.2 → 5.5.4, 다음에 켤 때 바뀜"),
+        "the update stays"
+    );
+
+    run.click(cx, "다시 시작해 적용");
+    assert!(!run.checked(cx, "LuckPerms 켜기"));
+    assert!(run.shows(cx, "5.5.4"));
+}
+
+#[gpui_kit::test]
+fn a_change_that_waits_can_be_taken_back_once(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    let backend = run.backend.clone();
+    let off = |path: &str| {
+        let edits = vec![Edit::Off(ItemId::stand_in(path))];
+        gpui_kit::block_on(backend.change_content(OAK, edits)).unwrap()
+    };
+    let first = off("plugins/luckperms-5.5.2.jar");
+    let second = off("plugins/vault-1.7.3.jar");
+    let waiting = || gpui_kit::block_on(backend.content_waiting(OAK));
+    let back = |change| gpui_kit::block_on(backend.take_back_content(OAK, change));
+
+    assert_eq!(back(second.change.clone()).unwrap(), Told::Now);
+    assert_eq!(waiting(), 1, "the one before waits again");
+    for change in [second.change, first.change] {
+        let again = back(change);
+        assert!(matches!(again, Err(Error::NoSuchChange)), "{again:?}");
+    }
+    assert_eq!(waiting(), 1);
 }
 
 #[gpui_kit::test]
@@ -684,4 +723,310 @@ fn a_server_of_another_kind_has_its_own_tab(cx: &mut TestAppContext) {
     assert!(run.has(cx, "플러그인"));
     assert!(run.has(cx, "데이터팩"));
     assert!(run.shows(cx, "모드가 없습니다"));
+}
+
+/// A server that is off has `items`, and its page of contents is in front.
+fn off_with(cx: &mut TestAppContext, items: Vec<(Kind, Item)>) -> Run {
+    let backend = DemoBackend::content_mockup();
+    backend.set_state(OAK, RunState::Stopped);
+    backend.set_content(OAK, items);
+    shown(cx, backend)
+}
+
+#[gpui_kit::test]
+fn a_pack_that_is_off_is_a_zip_still_and_can_be_brought_back(cx: &mut TestAppContext) {
+    let mut zip = own("world/datapacks/sleep.zip", "한잠");
+    zip.file = "sleep.zip.disabled".to_string();
+    zip.on = false;
+    let run = off_with(cx, vec![(Kind::DataPack, zip)]);
+    run.click(cx, "데이터팩");
+
+    run.click(cx, "한잠 메뉴");
+    run.click(cx, "빼기");
+    assert!(run.has(cx, "되돌리기"));
+}
+
+#[gpui_kit::test]
+fn a_folder_is_not_offered_back_whatever_it_is_called(cx: &mut TestAppContext) {
+    let mut folder = own("world/datapacks/maps.zip", "지도 모음");
+    folder.folder = true;
+    let run = off_with(cx, vec![(Kind::DataPack, folder)]);
+    run.click(cx, "데이터팩");
+
+    run.click(cx, "지도 모음 메뉴");
+    run.click(cx, "빼기");
+    assert_eq!(run.changes(), [["out 지도 모음"]]);
+    assert!(!run.has(cx, "되돌리기"), "a folder went to the Recycle Bin");
+}
+
+#[gpui_kit::test]
+fn the_cursor_goes_to_the_neighbour_of_what_was_taken_out(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.click(cx, "끄기");
+    run.tab_to(cx, "플러그인 목록");
+    for _ in 0..4 {
+        run.press(cx, "down");
+    }
+    run.press(cx, "enter");
+    // From "Modrinth에서 보기", the first that can be used, to "빼기".
+    run.press(cx, "down");
+    run.press(cx, "enter");
+    assert_eq!(run.changes(), [["out WorldEdit"]]);
+
+    assert!(run.focused(cx, "플러그인 목록"));
+    run.press(cx, "space");
+    assert_eq!(run.changes().last().unwrap(), &["off WorldGuard"]);
+}
+
+#[gpui_kit::test]
+fn the_focus_of_a_button_that_goes_stays_in_the_list(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.tab_to(cx, "플러그인 목록");
+    run.tab_to(cx, "LuckPerms 업데이트");
+    run.press(cx, "enter");
+    assert_eq!(run.changes(), [["put LuckPerms 5.5.4"]]);
+    assert!(run.focused(cx, "플러그인 목록"));
+
+    run.tab_to(cx, "모두 업데이트");
+    run.press(cx, "enter");
+    assert!(!run.has(cx, "모두 업데이트"));
+    assert!(run.focused(cx, "플러그인 목록"));
+}
+
+#[gpui_kit::test]
+fn the_focus_goes_to_the_tab_of_a_list_that_emptied(cx: &mut TestAppContext) {
+    let run = off_with(cx, vec![(Kind::Plugin, own("plugins/a.jar", "a"))]);
+    run.tab_to(cx, "플러그인 목록");
+    run.press(cx, "enter");
+    run.press(cx, "enter");
+    assert_eq!(run.changes(), [["out a"]]);
+    assert!(run.focused(cx, "플러그인"));
+}
+
+#[gpui_kit::test]
+fn a_screen_reader_is_told_each_line_and_the_one_it_is_at(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    assert_eq!(run.description(cx, "LuckPerms"), "5.5.2 → 5.5.4, 켜짐");
+    assert_eq!(run.description(cx, "Chunky"), "1.4.40, 꺼짐");
+    let selected = |run: &Run, cx: &mut TestAppContext, name: &str| {
+        run.step(cx, |window, _| window.find_by_label(name).selected())
+    };
+    assert_eq!(selected(&run, cx, "LuckPerms"), Some(true));
+    assert_eq!(selected(&run, cx, "EssentialsX"), Some(false));
+    run.tab_to(cx, "플러그인 목록");
+    run.press(cx, "down");
+    assert_eq!(selected(&run, cx, "EssentialsX"), Some(true));
+}
+
+#[gpui_kit::test]
+fn what_is_chosen_is_not_asked_about_once_its_tab_or_page_was_left(cx: &mut TestAppContext) {
+    let backend = DemoBackend::content_mockup();
+    let clash = vec![("LuckPerms".to_string(), "마을상점".to_string())];
+    backend.set_content_choice(Vec::new(), clash, Vec::new());
+    let run = shown(cx, backend);
+
+    for (away, back) in [("데이터팩", "플러그인"), ("파일", "콘텐츠")] {
+        run.backend.hold_content_choices();
+        run.click(cx, "LuckPerms 업데이트");
+        run.click(cx, away);
+        run.backend.release_content_choices();
+        cx.run_until_parked();
+        assert!(!run.shows(cx, "업데이트할까요?"), "{away}");
+        run.click(cx, back);
+        assert!(!run.disabled(cx, "LuckPerms 업데이트"), "{away}");
+    }
+
+    // Nor is what did not work told over another tab.
+    run.backend.set_content_offline(true);
+    run.backend.hold_content_choices();
+    run.click(cx, "LuckPerms 업데이트");
+    run.click(cx, "데이터팩");
+    run.backend.release_content_choices();
+    cx.run_until_parked();
+    assert!(cx.read(|cx| run.model.read(cx).question().is_none()));
+}
+
+#[gpui_kit::test]
+fn an_error_that_comes_over_another_server_names_its_own(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.backend.hold_content_changes();
+    run.backend.fail_content_change(Error::Offline);
+    run.click(cx, "Chunky 켜기");
+    run.select(cx, "lab");
+    run.backend.release_content_changes();
+    cx.run_until_parked();
+    assert!(run.shows(cx, "'참나무 마을'에서 바꾸지 못했습니다"));
+    run.answer(cx, "닫기");
+
+    run.select(cx, OAK);
+    run.click(cx, "LuckPerms 업데이트");
+    run.backend.hold_content_changes();
+    run.backend.fail_content_take_back(Error::Offline);
+    run.click(cx, "되돌리기");
+    run.select(cx, "lab");
+    run.backend.release_content_changes();
+    cx.run_until_parked();
+    assert!(run.shows(cx, "'참나무 마을'에서 되돌리지 못했습니다"));
+}
+
+#[gpui_kit::test]
+fn what_was_left_is_told_by_why_it_was(cx: &mut TestAppContext) {
+    let backend = DemoBackend::content_mockup();
+    backend.set_state(OAK, RunState::Stopped);
+    let left = |title: &str, why| Left {
+        title: title.to_string(),
+        why,
+    };
+    let all = vec![
+        left("Vault", Why::NoRecycleBin),
+        left("LuckPerms", Why::Changed),
+        left("Chunky", Why::Changed),
+    ];
+    backend.set_content_left(vec![(OAK.to_string(), all)]);
+    let run = launch(cx, backend);
+
+    run.click(cx, "켜기");
+    for line in [
+        "LuckPerms, Chunky",
+        "파일이 바뀌었는지 확인하세요.",
+        "Vault",
+        "이 드라이브에는 휴지통이 없습니다.",
+    ] {
+        assert!(run.shows(cx, line), "{line}");
+    }
+}
+
+#[gpui_kit::test]
+fn the_menu_that_was_asked_for_last_is_the_one_that_opens(cx: &mut TestAppContext) {
+    let backend = DemoBackend::content_mockup();
+    backend.set_content_settings("LuckPerms", "plugins", Some("LuckPerms"));
+    let run = shown(cx, backend);
+    run.backend.hold_content_settings();
+    run.click(cx, "LuckPerms 메뉴");
+    run.click(cx, "Vault 메뉴");
+    run.backend.release_content_settings(1);
+    cx.run_until_parked();
+    run.backend.release_content_settings(0);
+    cx.run_until_parked();
+    // Vault has no settings.
+    assert!(run.disabled(cx, "설정 파일 열기"));
+}
+
+#[gpui_kit::test]
+fn going_back_waits_while_the_server_is_being_changed(cx: &mut TestAppContext) {
+    let mut had = own("plugins/a.jar", "a");
+    had.before = Some("1.0".to_string());
+    let other = own("plugins/b.jar", "b");
+    let backend = DemoBackend::content_mockup();
+    backend.set_content(OAK, vec![(Kind::Plugin, had), (Kind::Plugin, other)]);
+    let run = shown(cx, backend);
+
+    run.backend.hold_content_changes();
+    run.click(cx, "b 켜기");
+    run.click(cx, "a 메뉴");
+    assert!(run.disabled(cx, "1.0으로 되돌리기"));
+}
+
+#[gpui_kit::test]
+fn a_crash_that_is_answered_late_offers_nothing_for_a_later_run(cx: &mut TestAppContext) {
+    let backend = DemoBackend::content_mockup();
+    backend.set_state(OAK, RunState::Stopped);
+    backend.set_content_failed_after(OAK, true);
+    let run = launch(cx, backend);
+    let crashed = || RunState::Crashed {
+        code: Some(1),
+        report: None,
+    };
+
+    run.backend.hold_content_failed_after();
+    run.backend.set_state(OAK, crashed());
+    cx.run_until_parked();
+    let since = SystemTime::now();
+    run.backend.set_state(OAK, RunState::Running { since });
+    cx.run_until_parked();
+    run.backend.release_content_failed_after(0);
+    cx.run_until_parked();
+
+    run.backend.set_content_failed_after(OAK, false);
+    run.backend.set_state(OAK, crashed());
+    cx.run_until_parked();
+    run.backend.release_content_failed_after(1);
+    cx.run_until_parked();
+    assert!(!run.has(cx, "바꾼 것 되돌리기"));
+}
+
+#[gpui_kit::test]
+fn a_change_that_could_not_be_taken_back_is_offered_again(cx: &mut TestAppContext) {
+    let backend = DemoBackend::content_mockup();
+    backend.set_state(OAK, RunState::Stopped);
+    backend.set_content_failed_after(OAK, true);
+    let run = launch(cx, backend);
+    run.backend.set_state(
+        OAK,
+        RunState::Crashed {
+            code: Some(1),
+            report: None,
+        },
+    );
+    cx.run_until_parked();
+
+    run.backend
+        .fail_content_take_back(Error::Changing(OAK.into()));
+    run.click(cx, "바꾼 것 되돌리기");
+    run.answer(cx, "닫기");
+    run.click(cx, "바꾼 것 되돌리기");
+    assert_eq!(run.count(&Call::TakeBackContent(OAK.into())), 2);
+    assert!(!run.has(cx, "바꾼 것 되돌리기"));
+}
+
+#[gpui_kit::test]
+fn the_list_marks_the_focus_when_its_line_is_out_of_sight(cx: &mut TestAppContext) {
+    let backend = DemoBackend::content_mockup();
+    let mods = (0..150)
+        .map(|n| {
+            let name = format!("mod{n:03}");
+            (Kind::Mod, own(&format!("mods/{name}.jar"), &name))
+        })
+        .collect();
+    backend.set_content("lab", mods);
+    let run = launch(cx, backend);
+    run.select(cx, "lab");
+    run.click(cx, "콘텐츠");
+    let marked = |run: &Run, cx: &mut TestAppContext| {
+        run.step(cx, |window, _| window.try_find("list-mark").is_some())
+    };
+
+    run.tab_to(cx, "모드 목록");
+    run.press(cx, "down");
+    assert!(!marked(&run, cx), "the line shows it");
+    run.step(cx, |window, cx| {
+        let delta = ScrollDelta::Pixels(point(px(0.), px(-800.)));
+        window.scroll("content-list", delta, cx);
+    });
+    // A key that moves nothing.
+    run.press(cx, "x");
+    assert!(marked(&run, cx));
+}
+
+#[gpui_kit::test]
+fn only_the_button_itself_turns_off_what_another_needs(cx: &mut TestAppContext) {
+    let run = contents(cx);
+
+    // A click that was on its way when the question came.
+    run.click(cx, "Vault 켜기");
+    run.step(cx, |window, cx| window.click(("dialog-action", 0usize), cx));
+    assert!(run.changes().is_empty());
+    run.press(cx, "escape");
+
+    // Enter is on 취소, which the question starts at.
+    run.click(cx, "Vault 켜기");
+    cx.executor().advance_clock(motion::ARM);
+    cx.run_until_parked();
+    run.press(cx, "enter");
+    assert!(run.changes().is_empty());
+    assert!(!run.shows(cx, "Vault를 끌까요?"));
+
+    run.click(cx, "Vault 켜기");
+    run.answer(cx, "끄기");
+    assert_eq!(run.changes(), [["off Vault"]]);
 }

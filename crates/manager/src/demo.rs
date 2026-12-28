@@ -3174,7 +3174,7 @@ impl Backend for DemoBackend {
     }
 
     fn choose_updates(&self, id: &str, items: Vec<ItemId>) -> Fut<Result<Choice>> {
-        ready(self.chosen(id, &items))
+        self.chosen(id, &items)
     }
 
     fn change_content(&self, id: &str, edits: Vec<Edit>) -> Fut<Result<Done>> {
@@ -3182,11 +3182,11 @@ impl Backend for DemoBackend {
     }
 
     fn take_back_content(&self, id: &str, change: ChangeId) -> Fut<Result<ContentTold>> {
-        ready(self.taken_back(id, &change))
+        self.taken_back(id, change)
     }
 
     fn content_failed_after(&self, id: &str) -> Fut<Option<ChangeId>> {
-        ready(self.failed_change(id))
+        self.failed_change(id)
     }
 
     fn drop_content_waiting(&self, id: &str) -> Fut<Result<()>> {
@@ -3194,7 +3194,7 @@ impl Backend for DemoBackend {
     }
 
     fn content_settings(&self, id: &str, item: ItemId) -> Fut<Result<Option<Settings>>> {
-        ready(self.settings_of(id, &item))
+        self.settings_of(id, &item)
     }
 
     fn backups_changed(&self) -> watch::Receiver<u64> {

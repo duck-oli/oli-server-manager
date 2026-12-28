@@ -1474,6 +1474,40 @@ async fn taking_back_the_change_that_waits_leaves_the_ones_before_it() {
     assert_eq!(names(&now), ["a.jar.disabled", "b.jar", "c.jar"]);
 }
 
+#[tokio::test]
+async fn of_two_updates_that_wait_the_second_is_taken_back_and_the_first_is_done() {
+    let files = cdn(&[("a-2.jar", b"a two"), ("c-2.jar", b"c two")]).await;
+    let world = World::new(&files.uri());
+    let dir = world.add(ID);
+    write(&dir, "plugins/a-1.jar", b"a one");
+    write(&dir, "plugins/c-1.jar", b"c one");
+    world.run(ID).await;
+    let update = |project: &str, name: &str, bytes: &[u8], over: ItemId| {
+        let version = version(&files.uri(), project, "2", name, bytes);
+        put(Kind::Plugin, version, Some(over))
+    };
+    let a = world.item(Kind::Plugin, "a-1.jar").await;
+    let c = world.item(Kind::Plugin, "c-1.jar").await;
+    let edit = update("a", "a-2.jar", b"a two", a);
+    let first = world.change(vec![edit]).await.unwrap();
+    let edit = update("c", "c-2.jar", b"c two", c);
+    let second = world.change(vec![edit]).await.unwrap();
+    assert_eq!(world.contents.waiting(ID), 2);
+
+    let told = world.contents.take_back(&world.backups, ID, second.change);
+    assert_eq!(told.await.unwrap(), Told::Now);
+    assert_eq!(world.contents.waiting(ID), 1);
+    // One level: what was before that one cannot be taken back after it.
+    let again = world.contents.take_back(&world.backups, ID, first.change);
+    assert!(matches!(again.await, Err(Error::NoSuchChange)));
+    assert_eq!(world.contents.waiting(ID), 1);
+
+    world.stop(ID).await;
+    assert_eq!(world.apply().await.changed, 1);
+    let now = files_below(&dir.join("plugins"));
+    assert_eq!(names(&now), ["a-2.jar", "c-1.jar"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn what_an_earlier_version_wrote_down_as_waiting_is_done() {
     let world = World::new(NOWHERE);

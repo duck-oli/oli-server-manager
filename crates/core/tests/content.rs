@@ -545,6 +545,14 @@ async fn data_packs_follow_the_name_of_the_world_and_can_be_folders() {
     assert!(named(&items, "terra.zip").makes_terrain);
     assert!(!named(&items, "folded").makes_terrain);
     assert_eq!(named(&items, "folded").name, "folded");
+    // Which are folders is told, not read off the name: also of one that is off.
+    let mut folders: Vec<&str> = items
+        .iter()
+        .filter(|item| item.folder)
+        .map(|item| item.file.as_str())
+        .collect();
+    folders.sort_unstable();
+    assert_eq!(folders, ["aside", "folded", "old.disabled"]);
     // A folder is none of Modrinth's files, and nothing is asked of it.
     assert_eq!(named(&items, "folded").from, From::Own);
 
