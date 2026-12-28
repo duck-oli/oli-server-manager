@@ -42,12 +42,13 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
-    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, REG_EXPAND_SZ, RRF_NOEXPAND,
+    RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
 };
 use windows_sys::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTSDomainName, WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName,
 };
+use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_UserProfiles,
@@ -95,9 +96,10 @@ pub(super) enum Stop {
     /// It cannot be told what is there, something changed meanwhile, or Windows
     /// refused. Nothing is changed.
     Failed,
-    /// As `Failed`, but what was begun could not be taken back: a folder that
-    /// was made is still there, without the user in it, or a folder that was
-    /// there has the entry.
+    /// As `Failed`, but what was begun could not be taken back, so that
+    /// something may be left: a folder that was made is still there, with the
+    /// user in its list if not even that could be taken out, or a folder that
+    /// was there has the entry.
     NotPutBack,
 }
 
@@ -220,11 +222,10 @@ pub(super) fn this_pc(path: &Path) -> Option<Pc> {
     })
 }
 
-/// The folder of every user of this PC, as Windows keeps them, with the names it
-/// writes into them filled in by Windows. `None` if they cannot be read. One
-/// that Windows could not fill in is in the list as it is kept: no folder is
-/// there by that name.
+/// The folder of every user of this PC, as Windows keeps them. `None` if they
+/// cannot be read. One whose place cannot be told is left out: see [`filled`].
 fn profiles() -> Option<Vec<String>> {
+    let windows = windows_folder()?;
     struct Key(HKEY);
     impl Drop for Key {
         fn drop(&mut self) {
@@ -273,6 +274,7 @@ fn profiles() -> Option<Vec<String>> {
         }
         let mut path = [0u16; 2048];
         let mut bytes = size_of_val(&path) as u32;
+        let mut kind = 0;
         // SAFETY: `user` ends in a zero, as does the name of the value, and the
         // buffer has the size that is given.
         let read = unsafe {
@@ -280,8 +282,9 @@ fn profiles() -> Option<Vec<String>> {
                 key.0,
                 user.as_ptr(),
                 value.as_ptr(),
-                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
-                null_mut(),
+                // As it is kept: what the run would fill in is its starter's.
+                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+                &mut kind,
                 path.as_mut_ptr().cast(),
                 &mut bytes,
             )
@@ -293,9 +296,54 @@ fn profiles() -> Option<Vec<String>> {
             _ => return None,
         }
         let end = path.iter().position(|unit| *unit == 0)?;
-        found.push(String::from_utf16(&path[..end]).ok()?);
+        let kept = String::from_utf16(&path[..end]).ok()?;
+        if kind != REG_EXPAND_SZ {
+            found.push(kept);
+        } else if let Some(place) = filled(&kept, &windows) {
+            found.push(place);
+        }
     }
     Some(found)
+}
+
+/// What is kept as the place of a profile, with the folder of Windows and its
+/// drive filled in.
+///
+/// Only these two, and from what Windows says: the environment of the run is of
+/// who started it. With any other name in it the place is not known, `None`.
+fn filled(kept: &str, windows: &str) -> Option<String> {
+    let mut parts = kept.split('%');
+    let mut place = parts.next()?.to_string();
+    while let Some(name) = parts.next() {
+        if name.eq_ignore_ascii_case("SystemRoot") {
+            place.push_str(windows);
+        } else if name.eq_ignore_ascii_case("SystemDrive") {
+            place.push_str(windows.get(..2)?);
+        } else {
+            return None;
+        }
+        // What follows the sign that closes the name.
+        place.push_str(parts.next()?);
+    }
+    Some(place)
+}
+
+/// Whether a folder that can be given can be at this place of a profile: the
+/// folder that is asked for has to be written so itself. Opens nothing.
+fn on_this_pc(profile: &str) -> bool {
+    let profile = Path::new(profile);
+    is_plain_path(profile) && on_local_drive(profile)
+}
+
+/// The folder of Windows, as Windows says and not the environment.
+fn windows_folder() -> Option<String> {
+    let mut folder = [0u16; 260];
+    // SAFETY: the buffer has the length that is given.
+    let length = unsafe { GetSystemWindowsDirectoryW(folder.as_mut_ptr(), folder.len() as u32) };
+    let folder = folder
+        .get(..length as usize)
+        .filter(|folder| !folder.is_empty())?;
+    String::from_utf16(folder).ok()
 }
 
 /// Whether `folder` is the place of a user's folder, by the folder itself and not
@@ -303,7 +351,9 @@ fn profiles() -> Option<Vec<String>> {
 /// although nothing is in it yet.
 fn is_profile(folder: &File, profiles: &[String]) -> io::Result<bool> {
     let id = id_of(folder)?;
-    for profile in profiles {
+    // Only where a folder that can be given can be: not a share, which would
+    // be asked with the rights of the run.
+    for profile in profiles.iter().filter(|profile| on_this_pc(profile)) {
         // Access to nothing: only to ask which folder it is, wherever it leads.
         let there = std::fs::OpenOptions::new()
             .access_mode(0)
@@ -633,11 +683,13 @@ fn make(
     };
     given().map_err(|stop| match handle::delete(&made) {
         Ok(()) => stop,
-        // Something is in it by now, so it stays: without the user in its list.
+        // Something is in it by now, so it stays: without the user in its
+        // list, if that is kept as it was made. Told the same either way: that
+        // something may be left.
         Err(_) => {
-            if written {
-                let _ = write(&made, made_with, made_marks);
-            }
+            let _taken_out = !written
+                || (write(&made, made_with, made_marks).is_ok()
+                    && kept_as(&made, made_with, made_marks));
             Stop::NotPutBack
         }
     })

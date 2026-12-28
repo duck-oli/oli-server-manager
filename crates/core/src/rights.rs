@@ -47,7 +47,7 @@ const WAIT: Duration = Duration::from_secs(60);
 /// Apart from 1 and 101, with which a program ends that broke, and from the codes
 /// of the firewall.
 const FAILED: i32 = 26;
-/// And if it could not take back what it had begun.
+/// And if it could not take back what it had begun: something may be left.
 const NOT_PUT_BACK: i32 = 29;
 
 /// What a folder is for.

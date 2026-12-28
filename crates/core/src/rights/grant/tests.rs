@@ -668,3 +668,54 @@ fn the_marks_of_the_list_are_looked_at_once_it_is_written() {
         assert!(kept_as(&file, list, control | SE_DACL_DEFAULTED));
     }
 }
+
+#[test]
+fn the_place_of_a_profile_is_opened_only_on_a_drive_of_this_pc() {
+    let pc = made_up();
+    let home = pc.drive.join("home");
+    std::fs::create_dir(&home).unwrap();
+    let home = home.to_str().unwrap();
+    assert!(on_this_pc(home));
+    // A share, another spelling, a device, half a path: no folder that can be
+    // given is written so.
+    let spelled = format!(r"\\?\{home}");
+    for other in [
+        r"\\server\share\Users\a",
+        r"\\?\UNC\server\share\Users\a",
+        r"\\.\C:\Users\a",
+        r"C:Users\a",
+        r"Users\a",
+        r"C:\Users\nul",
+        "",
+        &spelled,
+    ] {
+        assert!(!on_this_pc(other), "{other}");
+    }
+    // And it is not opened to see.
+    let folder = open_as_itself(Path::new(home), LOOK).unwrap();
+    assert!(!is_profile(&folder, std::slice::from_ref(&spelled)).unwrap());
+    assert!(is_profile(&folder, &[spelled, home.to_uppercase()]).unwrap());
+}
+
+#[test]
+fn only_what_windows_says_is_filled_into_the_place_of_a_profile() {
+    // Not the folder of Windows on this PC, nor what the environment says.
+    let windows = r"D:\Win";
+    let to = |kept| filled(kept, windows);
+    assert_eq!(
+        to(r"%SystemRoot%\ServiceProfiles\a").as_deref(),
+        Some(r"D:\Win\ServiceProfiles\a")
+    );
+    assert_eq!(to(r"%systemdrive%\Users\a").as_deref(), Some(r"D:\Users\a"));
+    assert_eq!(to(r"C:\Users\a").as_deref(), Some(r"C:\Users\a"));
+    // Any other name could be set by who starts the run.
+    for other in [
+        r"%USERPROFILE%\a",
+        r"%TEMP%",
+        r"%SystemRoot%\%USERNAME%",
+        r"%SystemRoot\a",
+        r"%%\a",
+    ] {
+        assert_eq!(to(other), None, "{other}");
+    }
+}
