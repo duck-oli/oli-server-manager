@@ -21,7 +21,7 @@ use super::moment::{Moment, reached};
 use super::place::Home;
 use super::service::{Backups, Job, Stage, Step, Tab};
 use super::world::{
-    LEVEL_FILES, LOCK_FILE, Programs, Seen, Walked, is_below, path_of, resolved, walk,
+    LEVEL_FILES, LOCK_FILE, Seen, Walked, is_below, loads_programs, path_of, resolved, walk,
 };
 use super::{Auto, Cause, Contents, Entry, EntryKind};
 use crate::catalog::Catalog;
@@ -409,8 +409,6 @@ fn prepared(
     let id = &server.config.id;
     let scratch = root.join(RESTORE_DIR);
     job.stage(Stage::Copying);
-    // Of the server as it is: its worlds go back, and what starts it stays.
-    let programs = Programs::of(server);
     let coming = {
         // So that they stay the folders that were made.
         let _held = (hold(&scratch)?, hold(new)?);
@@ -418,7 +416,7 @@ fn prepared(
             Tab::Auto => home.auto_contents(asked.backup)?,
             Tab::Manual => home.full_contents(asked.backup)?,
         };
-        unpack(&mut *contents, asked.what, &programs, new, job)?
+        unpack(&mut *contents, asked.what, new, job)?
     };
     if let Some(config) = &coming.config {
         check_config(config, &server.dir, new)?;
@@ -456,7 +454,7 @@ fn prepared(
             (kept, held, now)
         }
     };
-    let units = plan(root, new, asked.what, &programs, &coming, &going, &kept)?;
+    let units = plan(root, new, asked.what, &coming, &going, &kept)?;
     // What goes is deleted in the end: all of it has to be in that backup as it is.
     for unit in units.iter().filter(|unit| unit.was_there) {
         unchanged(root, root, &unit.at, &held)?;
@@ -471,20 +469,14 @@ fn prepared(
 /// Unpacks into `new` what is to be put back, each file read to its end, which
 /// tells whether it is what was stored. Every file is on the disk when this
 /// returns.
-fn unpack(
-    contents: &mut dyn Contents,
-    what: What,
-    programs: &Programs,
-    new: &Path,
-    job: &Job,
-) -> Result<Coming> {
+fn unpack(contents: &mut dyn Contents, what: What, new: &Path, job: &Job) -> Result<Coming> {
     let entries = contents.entries().to_vec();
     // A backup can come from anyone. A folder the server loads programs from is
     // left out: the worlds go back without it. Not so the world the server is to
     // open, without which there would be none.
-    let is_world = |world: &&String| !programs.loads(world);
+    let is_world = |world: &&String| !loads_programs(world);
     let worlds: Vec<String> = contents.worlds().iter().filter(is_world).cloned().collect();
-    if what == What::World && programs.loads(contents.level_name()) {
+    if what == What::World && loads_programs(contents.level_name()) {
         return Err(Error::WorldLoadsPrograms(contents.level_name().to_string()));
     }
     let is_wanted = |path: &str| match what {
@@ -713,7 +705,6 @@ fn plan(
     root: &Path,
     new: &Path,
     what: What,
-    programs: &Programs,
     coming: &Coming,
     going: &[String],
     kept: &Kept,
@@ -728,7 +719,7 @@ fn plan(
             for world in coming.worlds.iter().chain(going) {
                 let place = spot(root, world).map_err(world_link)?;
                 // By the name the folder has on the disk.
-                if programs.loads(&place.at) {
+                if loads_programs(&place.at) {
                     return Err(Error::WorldLoadsPrograms(place.at));
                 }
                 places.push(place);
