@@ -433,7 +433,7 @@ impl Cores {
         if std::fs::symlink_metadata(&at).is_err_and(|error| error.kind() == ErrorKind::NotFound) {
             return Ok(None);
         }
-        if !may_remove(&self.paths.state, &at, false) {
+        if !may_remove(&self.paths.state, &at) {
             return Err(Error::HoldsServer(at));
         }
         let aside = if name.starts_with(TEMP_PREFIX) {
