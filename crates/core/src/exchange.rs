@@ -979,7 +979,14 @@ fn may_be_at(to: &Path) -> bool {
 
 /// Renames within the server folder, never over something.
 fn moved(from: &Path, to: &Path, limit: Duration) -> Result<()> {
-    patiently(limit, || move_new(from, to)).map_err(|error| match error {
+    moved_if(from, to, limit, || Ok(()))
+}
+
+/// `moved` that asks `check` before every try: while it waits for whatever
+/// holds the thing, another one can get its name.
+fn moved_if(from: &Path, to: &Path, limit: Duration, check: impl Fn() -> Result<()>) -> Result<()> {
+    let work = || check().and_then(|()| move_new(from, to));
+    patiently(limit, work).map_err(|error| match error {
         error if is_held(&error) => Error::InUse {
             name: name_of(from),
         },
@@ -1088,6 +1095,15 @@ fn take_back(
         if in_place && (is_aside || came) && !(came && is_what_came(root, unit)?) {
             return Err(unfinished());
         }
+        // And where it was put for a place that it may have been in, only that
+        // which came is removed in the end.
+        if let Some(comes) = unit.comes.as_ref().filter(|_| unpacked)
+            && (is_aside || !unit.was_there)
+            && let Some(came) = unit.came
+            && came != thing_at(&path_of(&new, comes))?
+        {
+            return Err(unfinished());
+        }
     }
     for file in record.files.iter().rev() {
         let path = root.join(&file.name);
@@ -1140,7 +1156,18 @@ fn take_back(
                     return Err(unfinished());
                 }
                 on_step(SwapStep::Moving);
-                moved(&came, &back, limit)?;
+                // Once more before each try, and where it landed: what is there
+                // is deleted with the rest.
+                let is_it = || match is_what_came(root, unit)? {
+                    true => Ok(()),
+                    false => Err(unfinished()),
+                };
+                moved_if(&came, &back, limit, is_it)?;
+                if unit.came != Some(thing_at(&back)?) {
+                    // Someone's own. Where it was, if that can be done.
+                    let _ = move_new(&back, &came);
+                    return Err(unfinished());
+                }
                 reached(Moment::MovedBack);
             }
         }
@@ -1745,6 +1772,35 @@ mod tests {
         // What cannot be read may be it.
         std::fs::write(&file, "{").unwrap();
         assert!(may_be_recorded(&file, "a", &ours.id));
+    }
+
+    #[test]
+    fn what_takes_the_place_of_what_came_is_not_moved_away_for_it() {
+        let place = Place::new();
+        let swap = place.swap();
+        broken_off(&place);
+        let scratch = place.root.join(RESTORE_DIR);
+        // Something else gets the name between the last look and the move.
+        let moves = Cell::new(0);
+        let refused = swap.recover(|| Ok(()), &|step| {
+            moves.set(moves.get() + usize::from(step == SwapStep::Moving));
+            if moves.get() == 1 {
+                std::fs::remove_file(place.root.join("a.txt")).unwrap();
+                std::fs::write(place.root.join("a.txt"), "theirs").unwrap();
+            }
+        });
+        assert!(matches!(refused, Err(Error::RestoreUnfinished(_))));
+        assert_eq!(place.holds()[0], pair("a.txt", "theirs"));
+        assert!(all_in(&scratch).contains(&pair("old/a.txt", "old a")));
+
+        // And if it did land where what came was put for it, it is not removed
+        // from there as if it were that.
+        std::fs::rename(place.root.join("a.txt"), scratch.join(NEW).join("a.txt")).unwrap();
+        let left = all_in(&scratch);
+        let refused = swap.recover(|| Ok(()), &|_| {});
+        assert!(matches!(refused, Err(Error::RestoreUnfinished(_))));
+        assert_eq!(all_in(&scratch), left);
+        assert!(left.contains(&pair("new/a.txt", "theirs")));
     }
 
     /// Exchanges `server.properties.edited`, which goes, and writes the settings
