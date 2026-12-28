@@ -4,6 +4,7 @@
 //! asked about, and one that comes late changes nothing that is shown.
 
 mod put;
+mod put_window;
 mod text;
 mod worlds;
 
@@ -102,7 +103,7 @@ pub struct ContentPage {
     /// The number of the latest putting.
     puts: u64,
     /// The window for own files, if it may be open.
-    put_window: Option<(DialogId, WeakEntity<put::PutWindow>)>,
+    put_window: Option<(DialogId, WeakEntity<put_window::PutWindow>)>,
 }
 
 /// What the switch of a line shows: how it is to be.
