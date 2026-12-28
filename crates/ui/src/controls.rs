@@ -10,7 +10,7 @@ use gpui_kit::{
         TestTextExt as _, Transition, transition,
     },
     component::{
-        scroll::{Scrollbar, ScrollbarHandle},
+        scroll::{Scrollbar, ScrollbarAxis, ScrollbarHandle},
         tooltip::Tooltip,
     },
     div, point,
@@ -851,6 +851,7 @@ pub struct Segmented {
     of: Option<SharedString>,
     name: Option<SharedString>,
     surface: Surface,
+    none_chosen: bool,
     on_select: Option<SelectHandler>,
 }
 
@@ -864,11 +865,19 @@ pub fn segmented(id: impl Into<ElementId>, options: &[&str], selected: usize) ->
         of: None,
         name: None,
         surface: Surface::Card,
+        none_chosen: false,
         on_select: None,
     }
 }
 
 impl Segmented {
+    /// The value is none of the choices: none is marked, and the first can
+    /// have the focus.
+    pub fn none_chosen(mut self, none: bool) -> Self {
+        self.none_chosen = none;
+        self
+    }
+
     /// What the choices are of, where several such stand together: a screen
     /// reader says it with each.
     pub fn of(mut self, name: impl Into<SharedString>) -> Self {
@@ -904,6 +913,11 @@ impl RenderOnce for Segmented {
             window,
             cx,
         );
+        let place = if self.none_chosen {
+            place.unset()
+        } else {
+            place
+        };
         let of = self.of.clone();
         let options: Vec<_> = self
             .options
@@ -1579,7 +1593,10 @@ pub fn with_scrollbar<H: ScrollbarHandle + Clone>(
     handle: &H,
     inset: Pixels,
 ) -> Div {
-    div()
+    // Tab brings what it reaches into view: gpui asks the parent of the region.
+    let revealing =
+        Scrollbar::bind_scroll_parent(div(), Rc::new(handle.clone()), ScrollbarAxis::Vertical);
+    revealing
         .relative()
         .min_h_0()
         .flex()

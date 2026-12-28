@@ -7,10 +7,7 @@ use gpui_kit::{
     AppContext as _, Context, Entity, ParentElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _,
 };
-use mcsm_core::{
-    backup::{BackupInfo, Tab, What},
-    model::ServerKind,
-};
+use mcsm_core::backup::{BackupInfo, Tab, What};
 use mcsm_ui::{
     BtnStyle, InputState, Surface, dialog, radio_rows, text_input,
     tokens::{color, size},
@@ -18,22 +15,54 @@ use mcsm_ui::{
 
 use crate::shell::line;
 
-use super::{
-    BackupPage,
-    text::{format_backup_time, is_newer_version},
-};
+use super::{BackupPage, text::format_backup_time};
 
 /// Matches `MAX_NOTE` in `mcsm_core::backup::full`.
 const MAX_NOTE: usize = 200;
+const WOULD_EXCEED: &str = "용량 제한을 넘을 수 있습니다.";
 
 fn check_note(note: &str) -> Option<&'static str> {
     (note.chars().count() > MAX_NOTE).then_some("메모는 200자까지 적을 수 있습니다")
 }
 
+/// What a restore is asked about.
+pub(super) struct Restore {
+    pub(super) server: String,
+    pub(super) tab: Tab,
+    pub(super) backup: BackupInfo,
+    /// What is chosen when the dialog opens.
+    pub(super) what: What,
+    /// The server is known to be on, also where the screen has not heard of it
+    /// yet.
+    pub(super) is_on: bool,
+}
+
 impl BackupPage {
+    /// Asks the core whether a whole backup is likely to go over the limit,
+    /// and then opens the dialog for one, which says so.
+    pub(super) fn ask_manual_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        let over = self.model.read(cx).backend().manual_would_exceed(&server);
+        let asked = self.next_question();
+        cx.spawn_in(window, async move |page, cx| {
+            // What keeps this from being told keeps the backup from being made,
+            // which is told then.
+            let over = over.await.unwrap_or(false);
+            let _ = page.update_in(cx, |page, window, cx| {
+                if page.asked == asked && page.server.as_deref() == Some(server.as_str()) {
+                    page.open_manual_backup_dialog(over, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Opens the dialog for creating a manual backup with an optional note.
-    pub(super) fn open_manual_backup_dialog(
+    fn open_manual_backup_dialog(
         &mut self,
+        over: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -46,13 +75,25 @@ impl BackupPage {
         let action_input = input.clone();
         let body_error = error.clone();
         let model = self.model.clone();
-        dialog("지금 백업")
+        let of = server.clone();
+        let asked = dialog("지금 백업")
             .body(move |_, cx| {
                 let err = *body_error.read(cx);
-                div().child(
-                    text_input(&body_input, "메모 입력", Surface::Card)
-                        .when_some(err, |field, reason| field.invalid(reason)),
-                )
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(size::DIALOG_GAP)
+                    .when(over, |this| {
+                        this.child(
+                            div()
+                                .text_color(color::WAIT)
+                                .child(line("backup-would-exceed", WOULD_EXCEED)),
+                        )
+                    })
+                    .child(
+                        text_input(&body_input, "메모 입력", Surface::Card)
+                            .when_some(err, |field, reason| field.invalid(reason)),
+                    )
             })
             .action("백업하기", BtnStyle::Primary, move |window, cx| {
                 let note = action_input.read(cx).value().trim().to_string();
@@ -68,6 +109,7 @@ impl BackupPage {
                 true
             })
             .open(window, cx);
+        self.asks(asked, &of, None);
         input.update(cx, |input, cx| input.focus(window, cx));
     }
 
@@ -93,7 +135,9 @@ impl BackupPage {
         let action_input = input.clone();
         let body_error = error.clone();
         let model = self.model.clone();
-        dialog("메모")
+        let of = server.clone();
+        let of_backup = backup.id.clone();
+        let asked = dialog("메모")
             .body(move |_, cx| {
                 let err = *body_error.read(cx);
                 div().child(
@@ -117,6 +161,7 @@ impl BackupPage {
                 true
             })
             .open(window, cx);
+        self.asks(asked, &of, Some((Tab::Manual, &of_backup)));
         input.update(cx, |input, cx| input.focus(window, cx));
     }
 
@@ -137,14 +182,53 @@ impl BackupPage {
         let at = format_backup_time(backup.at, SystemTime::now());
         let backup_id = backup.id.clone();
         let model = self.model.clone();
-        dialog(format!("{at} 백업을 지울까요?"))
-            .action("지우기", BtnStyle::Danger, move |_, cx| {
+        let (of, of_backup) = (server.clone(), backup_id.clone());
+        let asked = dialog(format!("{at} 백업을 지울까요?"))
+            .careful_action("지우기", BtnStyle::Danger, move |_, cx| {
                 model.update(cx, |model, cx| {
                     model.delete_backup(&server, tab, &backup_id, cx);
                 });
                 true
             })
             .open(window, cx);
+        self.asks(asked, &of, Some((tab, &of_backup)));
+    }
+
+    /// Asks the core whether the world of the backup may not open, and then
+    /// opens the restore dialog.
+    pub(super) fn ask_restore(
+        &mut self,
+        asked_for: Restore,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let server = asked_for.server.clone();
+        if self.server.as_deref() != Some(server.as_str()) {
+            return;
+        }
+        let newer = {
+            let model = self.model.read(cx);
+            let now_game = model
+                .servers()
+                .iter()
+                .find(|item| item.id == server)
+                .and_then(|item| item.view())
+                .map(|view| view.config.game.clone());
+            now_game.map(|now| model.backend().newer_game(&asked_for.backup.game, &now))
+        };
+        let asked = self.next_question();
+        cx.spawn_in(window, async move |page, cx| {
+            let newer = match newer {
+                Some(newer) => newer.await,
+                None => false,
+            };
+            let _ = page.update_in(cx, |page, window, cx| {
+                if page.asked == asked && page.server.as_deref() == Some(server.as_str()) {
+                    page.open_restore_dialog(asked_for, newer, window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Opens the restore confirmation dialog (`#res` for auto, `#resm` for manual).
@@ -155,32 +239,33 @@ impl BackupPage {
     /// - When the restore button is pressed, the server's live run state is
     ///   checked again: if it started after the dialog opened, the dialog
     ///   reopens with [끄고 되살리기] instead of stopping silently.
-    pub(super) fn open_restore_dialog(
+    ///
+    /// `false` if there is nothing to ask about any more.
+    fn open_restore_dialog(
         &mut self,
-        tab: Tab,
-        backup: BackupInfo,
-        initial_what: What,
+        asked_for: Restore,
+        newer: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let Some(server) = self.server.clone() else {
-            return;
-        };
-        let (was_running, newer) = {
-            let model = self.model.read(cx);
-            let running = model
+    ) -> bool {
+        let Restore {
+            server,
+            tab,
+            backup,
+            what: initial_what,
+            is_on,
+        } = asked_for;
+        if self.server.as_deref() != Some(server.as_str())
+            || !self.is_listed(&server, tab, &backup.id, cx)
+        {
+            return false;
+        }
+        let was_running = is_on
+            || self
+                .model
+                .read(cx)
                 .status_of(&server)
                 .is_some_and(|state| !state.is_off());
-            let now_game = model
-                .servers()
-                .iter()
-                .find(|item| item.id == server)
-                .and_then(|item| item.view())
-                .map(|view| view.config.game.as_str());
-            let versions = model.backend().versions(ServerKind::Vanilla, None).items;
-            let newer = now_game.is_some_and(|now| is_newer_version(&backup.game, now, &versions));
-            (running, newer)
-        };
         let at = format_backup_time(backup.at, SystemTime::now());
         let title = format!("{at} 백업으로 되살릴까요?");
         let action_label = if was_running {
@@ -199,7 +284,8 @@ impl BackupPage {
         let backup_for_reopen = backup.clone();
         let backup_id = backup.id.clone();
 
-        dialog(title)
+        let (of, of_backup) = (server.clone(), backup_id.clone());
+        let asked = dialog(title)
             .body(move |_, cx| {
                 let selected = *body_choice.read(cx);
                 let choice = body_choice.clone();
@@ -252,7 +338,10 @@ impl BackupPage {
                         .is_some_and(|state| !state.is_off());
                     (gone, running)
                 };
-                if gone {
+                let listed = page
+                    .upgrade()
+                    .is_some_and(|page| page.read(cx).is_listed(&server, tab, &backup_id, cx));
+                if gone || !listed {
                     return true;
                 }
                 // Server started after the dialog opened: re-ask so the user
@@ -260,18 +349,52 @@ impl BackupPage {
                 if !was_running && now_running {
                     let page = page.clone();
                     let backup = backup_for_reopen.clone();
+                    let server = server.clone();
                     window.defer(cx, move |window, cx| {
                         let _ = page.update(cx, |page, cx| {
-                            page.open_restore_dialog(tab, backup, what, window, cx);
+                            let again = Restore {
+                                server,
+                                tab,
+                                backup,
+                                what,
+                                is_on: true,
+                            };
+                            page.ask_restore(again, window, cx);
                         });
                     });
                     return true;
                 }
-                model.update(cx, |model, cx| {
-                    model.restore_backup(&server, tab, &backup_id, what, cx);
+                // The button that was pressed says whether it may be stopped.
+                let done = model.update(cx, |model, cx| {
+                    model.restore_backup(&server, tab, &backup_id, what, was_running, cx)
                 });
+                let again = Restore {
+                    server: server.clone(),
+                    tab,
+                    backup: backup_for_reopen.clone(),
+                    what,
+                    is_on: true,
+                };
+                let (page, model) = (page.clone(), model.clone());
+                window
+                    .spawn(cx, async move |cx| {
+                        if !done.await {
+                            return;
+                        }
+                        let server = again.server.clone();
+                        // What the dialog said of the game version still holds.
+                        let asked = page.update_in(cx, |page, window, cx| {
+                            page.open_restore_dialog(again, newer, window, cx)
+                        });
+                        if !matches!(asked, Ok(true)) {
+                            model.update(cx, |model, cx| model.tell_restore_refused(&server, cx));
+                        }
+                    })
+                    .detach();
                 true
             })
             .open(window, cx);
+        self.asks(asked, &of, Some((tab, &of_backup)));
+        true
     }
 }

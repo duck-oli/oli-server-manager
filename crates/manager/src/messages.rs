@@ -11,7 +11,7 @@ use mcsm_core::{
     files::LockReason,
     install::InstallWarning,
     model::JavaVendor,
-    places::{Kind, Refused, Spot},
+    places::{self, Kind, Refused, Spot},
     plans::BadSchedule,
     run::{Problem, StartError},
 };
@@ -104,6 +104,10 @@ pub fn explain(e: &Error) -> Notice {
             ),
             "그 줄을 고친 뒤 다시 시도하세요.",
         ),
+        Error::BadValue { key, .. } if key == "group_name" => n(
+            "폴더 이름으로 쓸 수 없습니다.",
+            "줄 바꿈 없이 64자까지 적어 주세요.",
+        ),
         Error::BadValue { key, .. } => Notice::new(
             format!("{key} 값을 바꿀 수 없습니다."),
             "다른 값을 넣어 주세요.",
@@ -123,7 +127,7 @@ pub fn explain(e: &Error) -> Notice {
         ),
         Error::ConfigExists(_) => n(
             "이 폴더에는 이미 구동기의 서버 정보가 있습니다.",
-            "\"있는 폴더 추가\"로 다시 추가하세요.",
+            "\"서버 불러오기\"로 다시 넣으세요.",
         ),
         Error::Busy(_) => n(
             "서버를 휴지통으로 보내는 중입니다.",
@@ -417,7 +421,7 @@ pub fn explain(e: &Error) -> Notice {
         Error::NoWorldInBackup => n("이 백업에는 월드가 없습니다.", "다른 백업을 고르세요."),
         Error::RestoreUnfinished(_) => n(
             "되살리기가 중간에 멈춰 서버 폴더를 처음 상태로 돌려놓지 못했습니다.",
-            "서버 폴더를 쓰는 프로그램을 닫고 구동기를 다시 켜세요.",
+            "서버 폴더를 쓰는 프로그램을 닫고 구동기를 다시 켜세요. 그래도 같으면 서버 폴더의 .mcsm-restore 폴더를 다른 곳으로 옮기세요.",
         ),
         // The core is downloaded anew instead, so this is not seen.
         Error::CoreDamaged => n("보관한 코어가 손상되었습니다.", "다시 시도하세요."),
@@ -539,11 +543,17 @@ fn explain_place(why: &Refused) -> Notice {
             format!("{} 위치가 {} 위치와 겹칩니다.", spot(*inner), spot(*outer)),
             "서로의 안에 들어가지 않는 폴더를 고르세요.",
         ),
-        Refused::Taken(what) => of(
-            *what,
-            "위치에 구동기가 만든 폴더가 이미 있습니다.",
-            "다른 폴더를 고르세요.",
-        ),
+        Refused::Taken(what) => {
+            let name = match what {
+                Spot::Java => places::JAVA_FOLDER,
+                _ => places::CACHE_FOLDER,
+            };
+            of(
+                *what,
+                &format!("위치에 {name} 폴더가 이미 있습니다."),
+                "다른 폴더를 고르세요.",
+            )
+        }
         Refused::Runs(server) => Notice::new(
             format!("'{server}' 서버가 켜져 있습니다."),
             "서버를 끈 뒤 다시 하세요.",

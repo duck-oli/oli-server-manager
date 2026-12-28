@@ -8,6 +8,7 @@ use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
+use uuid::Uuid;
 
 use crate::paths::{Paths, is_file_name};
 use crate::store::{read_json, write_json};
@@ -130,6 +131,12 @@ pub struct Schedule {
 }
 
 impl Schedule {
+    /// An id for a new schedule, which none ever had: a run of one that was
+    /// deleted may still go on under its id.
+    pub fn new_id() -> String {
+        Uuid::new_v4().to_string()
+    }
+
     pub fn check(&self) -> Result<()> {
         let refused = |why| Err(Error::BadSchedule(why));
         // It is written to the log as it is.

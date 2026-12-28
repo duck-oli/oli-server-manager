@@ -557,6 +557,14 @@ fn every_problem() -> Vec<Problem> {
 }
 
 #[test]
+fn a_folder_that_is_in_the_way_is_named() {
+    for (spot, name) in [(Spot::Java, " java 폴더"), (Spot::Cache, " cache 폴더")] {
+        let notice = explain(&Error::BadPlace(Refused::Taken(spot)));
+        assert!(notice.what.contains(name), "{}", notice.what);
+    }
+}
+
+#[test]
 fn every_error_has_what_and_fix() {
     let mut notices: Vec<_> = every_error().iter().map(explain).collect();
     notices.extend(every_problem().iter().map(explain_problem));
@@ -1777,7 +1785,7 @@ fn a_save_that_hangs_holds_the_end_up_for_two_seconds_at_most(cx: &mut TestAppCo
 /// of it is cut off.
 fn assert_focus_shows(run: &Run, cx: &mut TestAppContext, name: &str) {
     let mut found = false;
-    for _ in 0..24 {
+    for _ in 0..40 {
         run.step(cx, |window, cx| window.press("tab", cx));
         found = run.step(cx, |window, _| {
             window.find_by_label(name).focused() == Some(true)

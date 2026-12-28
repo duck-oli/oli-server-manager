@@ -1,5 +1,5 @@
 //! What the chosen server uses of processor, memory, disk and network, now and
-//! in the last hour: four cards of one size.
+//! in the last ten minutes: four cards of one size.
 //!
 //! The page only reads [`AppModel`]. Sizes of files, folders and drives are
 //! counted in 1024, as Explorer does, and memory too, as it is set; rates and
@@ -11,7 +11,7 @@ use gpui_kit::{
     Window, div, prelude::FluentBuilder as _,
 };
 use mcsm_core::{
-    metrics::{FolderSize, Net, Overview, Usage},
+    metrics::{FolderSize, Net, Overview, STEP, Usage},
     model::ServerKind,
     net_agent::{NetState, NoNet},
 };
@@ -30,9 +30,9 @@ use crate::{
 
 pub const TITLE: &str = "성능";
 
-/// Minutes of a curve, the last one is now.
-const MINUTES: usize = 60;
-const LAST: usize = MINUTES - 1;
+/// Steps of a curve, the last one is now.
+const STEPS: usize = 60;
+const LAST: usize = STEPS - 1;
 /// Stands where nothing was measured: no zero.
 const NOTHING: &str = "—";
 /// Stands where the value of a server that does not run would be.
@@ -40,7 +40,7 @@ const OFF: &str = "꺼짐";
 /// The network's curve reaches no less far than this many bytes a second.
 const MIN_NET_TOP: f32 = 1_000_000.;
 
-type History = [Option<Usage>; MINUTES];
+type History = [Option<Usage>; STEPS];
 
 /// A rate of the network, such as "640 KB/s" or "1.8 MB/s". Counted in
 /// thousands, and short however fast: it says no more than "999 GB/s".
@@ -117,21 +117,21 @@ fn at_least(bytes: u64) -> String {
     }
 }
 
-/// The highest value of `v` and how many minutes ago it was, the latest of
+/// The highest value of `v` and how many steps ago it was, the latest of
 /// those that are as high.
 pub fn peak(v: &[Option<f32>; 60]) -> Option<(f32, u32)> {
     v.iter()
         .enumerate()
-        .filter_map(|(minute, value)| {
+        .filter_map(|(step, value)| {
             let value = value.filter(|value| value.is_finite())?;
-            Some((value, (LAST - minute) as u32))
+            Some((value, (LAST - step) as u32))
         })
         .max_by(|a, b| a.0.total_cmp(&b.0))
 }
 
 /// The top of the network's curve: 1, 2 or 5 times a power of ten that holds the
-/// highest rate of the hour, and at least 1 MB/s. So a new value moves the scale
-/// only when it passes such a step.
+/// highest rate of the ten minutes, and at least 1 MB/s. So a new value moves the
+/// scale only when it passes such a step.
 pub fn net_top(history: &History) -> f32 {
     let highest = history
         .iter()
@@ -155,24 +155,24 @@ fn gigabytes(mb: u32) -> f32 {
     mb as f32 / 1024.
 }
 
-/// When a minute of the history was. The last one is the one that goes on.
-fn when(minute: usize) -> String {
-    if minute < LAST {
-        format!("{}분 전", LAST - minute)
+/// When a step of the history was. The last one is the one that goes on.
+fn when(step: usize) -> String {
+    if step < LAST {
+        super::time_ago((LAST - step) as u32 * STEP.as_secs() as u32)
     } else {
-        "최근 1분 평균".into()
+        "최근 10초 평균".into()
     }
 }
 
-/// What is read of a minute of a curve. The last one stands for the reading of
+/// What is read of a step of a curve. The last one stands for the reading of
 /// `now` until it is pointed at (`chosen`), and then, like the others, for its
 /// `value` of the history.
-fn say_minute(minute: usize, chosen: bool, now: &str, value: Option<String>) -> SharedString {
-    if minute >= LAST && !chosen {
+fn say_step(step: usize, chosen: bool, now: &str, value: Option<String>) -> SharedString {
+    if step >= LAST && !chosen {
         return format!("지금, {now}").into();
     }
     let value = value.unwrap_or_else(|| "값 없음".into());
-    format!("{}, {value}", when(minute)).into()
+    format!("{}, {value}", when(step)).into()
 }
 
 /// What a curve is of.
@@ -240,9 +240,9 @@ impl Reading {
         }
     }
 
-    /// What `say` tells of the minute, or that there is nothing of it.
-    fn then(&self, minute: usize, say: impl Fn(Usage) -> Option<String>) -> String {
-        self.overview.history[minute]
+    /// What `say` tells of the step, or that there is nothing of it.
+    fn then(&self, step: usize, say: impl Fn(Usage) -> Option<String>) -> String {
+        self.overview.history[step]
             .and_then(say)
             .unwrap_or_else(|| NOTHING.into())
     }
@@ -252,7 +252,7 @@ pub struct PerformancePage {
     model: Entity<AppModel>,
     /// The server the page shows.
     server: Option<String>,
-    /// The curve that is pointed at, and the minute, which all curves show.
+    /// The curve that is pointed at, and the step, which all curves show.
     pointed: Option<(Metric, usize)>,
 }
 
@@ -272,7 +272,7 @@ impl PerformancePage {
         page
     }
 
-    /// Lets go of the minute pointed at when the curves are others, or are seen
+    /// Lets go of the step pointed at when the curves are others, or are seen
     /// again.
     fn sync(&mut self, cx: &mut Context<Self>) {
         let model = self.model.read(cx);
@@ -289,10 +289,10 @@ impl PerformancePage {
         self.server = id;
     }
 
-    /// A curve says which minute it points at, or that it points at none.
-    fn point(&mut self, metric: Metric, minute: Option<usize>, cx: &mut Context<Self>) {
-        match minute {
-            Some(minute) => self.pointed = Some((metric, minute)),
+    /// A curve says which step it points at, or that it points at none.
+    fn point(&mut self, metric: Metric, step: Option<usize>, cx: &mut Context<Self>) {
+        match step {
+            Some(step) => self.pointed = Some((metric, step)),
             // The one that was left may say so after the next one was entered.
             None if self.pointed.is_some_and(|(of, _)| of == metric) => self.pointed = None,
             None => return,
@@ -300,20 +300,20 @@ impl PerformancePage {
         cx.notify();
     }
 
-    /// The minute of the history that the cards tell of, instead of now.
-    fn minute(&self) -> Option<usize> {
-        self.pointed.map(|(_, minute)| minute)
+    /// The step of the history that the cards tell of, instead of now.
+    fn step(&self) -> Option<usize> {
+        self.pointed.map(|(_, step)| step)
     }
 
-    /// Makes a curve show the pointed minute with the others, and tell of its
+    /// Makes a curve show the pointed step with the others, and tell of its
     /// own.
     fn shared(&self, metric: Metric, curve: UsageCurve, cx: &mut Context<Self>) -> UsageCurve {
         let page = cx.entity().downgrade();
         curve
             .fill()
-            .hovered(self.minute())
-            .on_hover(move |minute, _, cx| {
-                let _ = page.update(cx, |page, cx| page.point(metric, minute, cx));
+            .hovered(self.step())
+            .on_hover(move |step, _, cx| {
+                let _ = page.update(cx, |page, cx| page.point(metric, step, cx));
             })
     }
 
@@ -339,11 +339,11 @@ impl PerformancePage {
         let history = reading.overview.history;
         let values = history.map(|usage| usage.map(height));
         let now = reading.now(say);
-        let value = match self.minute() {
-            Some(minute) => reading.then(minute, |usage| Some(say(usage))),
+        let value = match self.step() {
+            Some(step) => reading.then(step, |usage| Some(say(usage))),
             None => now.clone(),
         };
-        let note = self.minute().map_or_else(|| "최근 1시간".into(), when);
+        let note = self.step().map_or_else(|| "최근 10분".into(), when);
 
         let highest = history
             .iter()
@@ -353,11 +353,11 @@ impl PerformancePage {
                 || "기록 없음".into(),
                 |usage| format!("최고 {}", say(*usage)),
             );
-        let name = format!("{} 최근 1시간, 지금 {now}, {highest}", metric.title());
-        let chosen = self.minute() == Some(LAST);
-        let spoken = move |minute: usize| {
-            let value = history[minute].map(say);
-            say_minute(minute, chosen, &now, value)
+        let name = format!("{} 최근 10분, 지금 {now}, {highest}", metric.title());
+        let chosen = self.step() == Some(LAST);
+        let spoken = move |step: usize| {
+            let value = history[step].map(say);
+            say_step(step, chosen, &now, value)
         };
         let warn = match metric {
             Metric::Cpu => WARN_AT,
@@ -416,9 +416,9 @@ impl PerformancePage {
     ) -> impl IntoElement + use<> {
         let why = reading.unsupported();
         // Why there are no numbers is said of now, whatever the others show.
-        let past = self.minute().filter(|_| why.is_none());
+        let past = self.step().filter(|_| why.is_none());
         let note = match past {
-            Some(minute) => format!("이 서버, {}", when(minute)),
+            Some(step) => format!("이 서버, {}", when(step)),
             None => "이 서버".into(),
         };
         let card = frame("net-card", short).child(head("net-title", "네트워크", "net-note", note));
@@ -434,9 +434,9 @@ impl PerformancePage {
             _ => None,
         };
         let value = match (past, rates) {
-            (Some(minute), _) => {
+            (Some(step), _) => {
                 let then = |pick: fn(Net) -> u64| {
-                    reading.then(minute, |usage| usage.net.map(|net| rate(pick(net))))
+                    reading.then(step, |usage| usage.net.map(|net| rate(pick(net))))
                 };
                 two_values(then(|net| net.up), then(|net| net.down), narrow)
             }
@@ -479,11 +479,11 @@ impl PerformancePage {
                 down: a.down.max(b.down),
             })
             .map_or_else(|| "기록 없음".into(), |net| format!("최고 {}", both(net)));
-        let name = format!("네트워크 최근 1시간, 지금 {now}, {highest}");
+        let name = format!("네트워크 최근 10분, 지금 {now}, {highest}");
         let chosen = past == Some(LAST);
-        let spoken = move |minute: usize| {
-            let value = history[minute].and_then(|usage| usage.net).map(both);
-            say_minute(minute, chosen, &now, value)
+        let spoken = move |step: usize| {
+            let value = history[step].and_then(|usage| usage.net).map(both);
+            say_step(step, chosen, &now, value)
         };
         let scale = Scale::Auto {
             min_top: net_top(&history),
@@ -564,7 +564,10 @@ fn highest_line(history: &History) -> String {
     match peak(&history.map(|usage| usage.map(|usage| usage.cpu))) {
         None => "아직 기록이 없습니다".into(),
         Some((value, 0)) => format!("가장 높았을 때 {value:.0}%, 방금"),
-        Some((value, minutes)) => format!("가장 높았을 때 {value:.0}%, {minutes}분 전"),
+        Some((value, steps)) => format!(
+            "가장 높았을 때 {value:.0}%, {}",
+            super::time_ago(steps * STEP.as_secs() as u32)
+        ),
     }
 }
 

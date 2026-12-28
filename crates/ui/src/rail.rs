@@ -1,27 +1,33 @@
-//! A server in the rail at the left of the window.
+//! A server or a folder of servers in the rail at the left of the window.
 
 use std::{rc::Rc, sync::Arc};
 
 use gpui_kit::{
-    App, ClickEvent, ElementId, Image, IntoElement, ParentElement as _, RenderOnce, Rgba,
-    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
-    base::Button, div, img, prelude::FluentBuilder as _,
+    App, ClickEvent, Div, ElementId, FocusHandle, Image, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, RenderOnce, Rgba, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, TestSupportExt as _, Window, base::Button, div, img,
+    prelude::FluentBuilder as _,
 };
 
 use crate::{
-    controls::{ClickHandler, Dot, focus_mark, keyed_focus, status_dot_sized, tip},
-    tokens::{StyledText as _, color, radius, size, text},
+    controls::{ClickHandler, Dot, expandable, focus_mark, keyed_focus, status_dot_sized, tip},
+    icons::{IconName, icon},
+    tokens::{self, StyledText as _, color, radius, size, text},
 };
 
 #[derive(IntoElement)]
 pub struct ServerTile {
-    id: ElementId,
+    id: SharedString,
     letter: SharedString,
     color: Rgba,
     dot: Dot,
     selected: bool,
     name: SharedString,
     image: Option<Arc<Image>>,
+    in_folder: bool,
+    dragged: bool,
+    quiet: bool,
+    focus: Option<FocusHandle>,
     on_click: Option<ClickHandler>,
 }
 
@@ -29,7 +35,7 @@ pub struct ServerTile {
 /// or its own picture, the dot of its state, and a mark at the window's edge
 /// if it is the chosen one. `name` says the server and its state.
 pub fn server_tile(
-    id: impl Into<ElementId>,
+    id: impl Into<SharedString>,
     letter: impl Into<SharedString>,
     color: Rgba,
     dot: Dot,
@@ -44,6 +50,10 @@ pub fn server_tile(
         selected,
         name: name.into(),
         image: None,
+        in_folder: false,
+        dragged: false,
+        quiet: false,
+        focus: None,
         on_click: None,
     }
 }
@@ -52,6 +62,30 @@ impl ServerTile {
     /// The `server-icon.png` of the server, in place of the letter.
     pub fn image(mut self, image: Option<Arc<Image>>) -> Self {
         self.image = image;
+        self
+    }
+
+    /// In an open folder, on whose color the dot has its ring.
+    pub fn in_folder(mut self, in_folder: bool) -> Self {
+        self.in_folder = in_folder;
+        self
+    }
+
+    /// Faded while a copy of it follows the mouse.
+    pub fn dragged(mut self, dragged: bool) -> Self {
+        self.dragged = dragged;
+        self
+    }
+
+    /// Without the name under the mouse, while something is dragged over it.
+    pub fn quiet(mut self, quiet: bool) -> Self {
+        self.quiet = quiet;
+        self
+    }
+
+    /// Lets the caller keep the focus on it when it moves.
+    pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
         self
     }
 
@@ -64,18 +98,103 @@ impl ServerTile {
     }
 }
 
+/// The square of a server, without anything to press.
+pub fn server_face(
+    letter: impl Into<SharedString>,
+    color: Rgba,
+    image: Option<Arc<Image>>,
+    dot: Dot,
+) -> Div {
+    div()
+        .relative()
+        .size(size::SERVER_TILE)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(radius::SERVER)
+        .bg(color)
+        .text(text::SERVER_LETTER)
+        .text_color(color::NAV)
+        .child(letter_or_picture(letter.into(), image))
+        .child(dot_on_ring(dot, color::RAIL))
+}
+
+fn letter_or_picture(letter: SharedString, image: Option<Arc<Image>>) -> gpui_kit::AnyElement {
+    match image {
+        Some(image) => img(image)
+            .size(size::SERVER_TILE)
+            .rounded(radius::SERVER)
+            .with_fallback(|| div().into_any_element())
+            .into_any_element(),
+        None => letter.into_any_element(),
+    }
+}
+
+/// The dot of a state, past the lower right corner of a tile, on a ring of the
+/// color behind it.
+fn dot_on_ring(dot: Dot, behind: Rgba) -> Div {
+    let ring = size::SERVER_DOT + size::SERVER_DOT_RING * 2.;
+    let past = -(size::SERVER_DOT_PAST + size::SERVER_DOT_RING);
+    div()
+        .absolute()
+        .right(past)
+        .bottom(past)
+        .size(ring)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(radius::ROUND)
+        .bg(behind)
+        .child(status_dot_sized(dot, size::SERVER_DOT))
+}
+
+/// A row of the rail: as wide as the rail, with the mark of the chosen one at
+/// the window's edge. `id` is that of the tile in it.
+fn row(id: &SharedString, height: Pixels, chosen: bool) -> Div {
+    div()
+        .relative()
+        .w(size::RAIL)
+        .h(height)
+        .flex_none()
+        .flex()
+        .justify_center()
+        .when(chosen, |this| {
+            this.child(
+                div()
+                    .id(SharedString::from(format!("{id}-mark")))
+                    .test_support()
+                    .absolute()
+                    .left_0()
+                    .top((height - size::RAIL_MARK.1) / 2.)
+                    .w(size::RAIL_MARK.0)
+                    .h(size::RAIL_MARK.1)
+                    .rounded_r(radius::RAIL_MARK)
+                    .bg(color::TEXT),
+            )
+        })
+}
+
 impl RenderOnce for ServerTile {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let focus = keyed_focus(&self.id, window, cx);
+        let element = ElementId::from(self.id.clone());
+        let focus = self
+            .focus
+            .unwrap_or_else(|| keyed_focus(&element, window, cx));
         let name = self.name.clone();
-        let ring = size::SERVER_DOT + size::SERVER_DOT_RING * 2.;
-        let past = -(size::SERVER_DOT_PAST + size::SERVER_DOT_RING);
-        let button = Button::new(self.id)
+        let quiet = self.quiet;
+        let behind = if self.in_folder {
+            color::RAISED
+        } else {
+            color::RAIL
+        };
+        let button = Button::new(element)
             .track_focus(&focus)
             .accessibility_label(self.name)
             // Windows offers no press of a button that is called selected.
             .when(self.selected, |this| this.aria_description("고른 서버"))
-            .tooltip(move |window, cx| tip(name.clone(), window, cx))
+            .when(!quiet, |this| {
+                this.tooltip(move |window, cx| tip(name.clone(), window, cx))
+            })
             .relative()
             .flex_none()
             .size(size::SERVER_TILE)
@@ -84,57 +203,228 @@ impl RenderOnce for ServerTile {
             .cursor_pointer()
             .text(text::SERVER_LETTER)
             .text_color(color::NAV)
-            .map(|this| match self.image {
-                Some(image) => this.child(
-                    img(image)
-                        .size(size::SERVER_TILE)
-                        .rounded(radius::SERVER)
-                        .with_fallback(|| div().into_any_element()),
-                ),
-                None => this.child(self.letter),
-            })
+            .child(letter_or_picture(self.letter, self.image))
             .children(focus_mark(&focus, radius::SERVER, window))
             .when_some(self.on_click, |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
             });
 
-        div()
-            .relative()
-            .w(size::RAIL)
-            .h(size::SERVER_TILE)
-            .flex_none()
-            .flex()
-            .justify_center()
-            .when(self.selected, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top((size::SERVER_TILE - size::RAIL_MARK.1) / 2.)
-                        .w(size::RAIL_MARK.0)
-                        .h(size::RAIL_MARK.1)
-                        .rounded_r(radius::RAIL_MARK)
-                        .bg(color::TEXT),
-                )
-            })
+        row(&self.id, size::SERVER_TILE, self.selected)
+            .when(self.dragged, |this| this.opacity(tokens::DRAGGED_OPACITY))
             .child(
                 div()
                     .relative()
                     .size(size::SERVER_TILE)
                     .child(button)
-                    .child(
-                        div()
-                            .absolute()
-                            .right(past)
-                            .bottom(past)
-                            .size(ring)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(radius::ROUND)
-                            .bg(color::RAIL)
-                            .child(status_dot_sized(self.dot, size::SERVER_DOT)),
-                    ),
+                    .child(dot_on_ring(self.dot, behind)),
+            )
+    }
+}
+
+// Folders
+
+/// A server on the tile of a closed folder.
+pub struct Mini {
+    pub letter: SharedString,
+    pub color: Rgba,
+    pub image: Option<Arc<Image>>,
+}
+
+#[derive(IntoElement)]
+pub struct FolderTile {
+    id: SharedString,
+    name: SharedString,
+    tip: SharedString,
+    open: bool,
+    minis: Vec<Mini>,
+    dot: Option<Dot>,
+    chosen: bool,
+    dragged: bool,
+    quiet: bool,
+    focus: Option<FocusHandle>,
+    on_click: Option<ClickHandler>,
+}
+
+/// A folder of the row of servers. `name` is read aloud and says what is in it,
+/// `tip` is what shows under the mouse. Closed, it shows the first four of
+/// `minis`; open, the icon of a folder, and its servers are drawn after it.
+pub fn folder_tile(
+    id: impl Into<SharedString>,
+    name: impl Into<SharedString>,
+    tip: impl Into<SharedString>,
+    open: bool,
+    minis: Vec<Mini>,
+) -> FolderTile {
+    FolderTile {
+        id: id.into(),
+        name: name.into(),
+        tip: tip.into(),
+        open,
+        minis,
+        dot: None,
+        chosen: false,
+        dragged: false,
+        quiet: false,
+        focus: None,
+        on_click: None,
+    }
+}
+
+impl FolderTile {
+    /// The most urgent state of what is in it, unless all of them are off.
+    pub fn dot(mut self, dot: Option<Dot>) -> Self {
+        self.dot = dot;
+        self
+    }
+
+    /// It hides the chosen server.
+    pub fn chosen(mut self, chosen: bool) -> Self {
+        self.chosen = chosen;
+        self
+    }
+
+    pub fn dragged(mut self, dragged: bool) -> Self {
+        self.dragged = dragged;
+        self
+    }
+
+    pub fn quiet(mut self, quiet: bool) -> Self {
+        self.quiet = quiet;
+        self
+    }
+
+    pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Rc::new(handler));
+        self
+    }
+}
+
+fn minis_of(minis: Vec<Mini>) -> Div {
+    let side = size::FOLDER_MINI * 2. + size::FOLDER_MINI_GAP;
+    div()
+        .w(side)
+        .h(side)
+        .flex()
+        .flex_wrap()
+        .content_start()
+        .gap(size::FOLDER_MINI_GAP)
+        .children(minis.into_iter().take(4).map(|mini| {
+            div()
+                .size(size::FOLDER_MINI)
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(radius::FOLDER_MINI)
+                .bg(mini.color)
+                .text(text::FOLDER_LETTER)
+                .text_color(color::NAV)
+                .child(match mini.image {
+                    Some(image) => img(image)
+                        .size(size::FOLDER_MINI)
+                        .rounded(radius::FOLDER_MINI)
+                        .with_fallback(|| div().into_any_element())
+                        .into_any_element(),
+                    None => mini.letter.into_any_element(),
+                })
+        }))
+}
+
+fn head_height(open: bool) -> Pixels {
+    if open {
+        size::FOLDER_HEAD
+    } else {
+        size::SERVER_TILE
+    }
+}
+
+/// The square of a folder, without anything to press.
+pub fn folder_face(open: bool, minis: Vec<Mini>, dot: Option<Dot>) -> Div {
+    div()
+        .relative()
+        .w(size::SERVER_TILE)
+        .h(head_height(open))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(radius::SERVER)
+        .bg(color::RAISED)
+        .map(|this| match open {
+            true => this.child(icon(IconName::FolderOpen, size::NAV_ICON, color::DIM)),
+            false => this
+                .child(minis_of(minis))
+                .children(dot.map(|dot| dot_on_ring(dot, color::RAIL))),
+        })
+}
+
+impl RenderOnce for FolderTile {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let element = ElementId::from(self.id.clone());
+        let focus = self
+            .focus
+            .unwrap_or_else(|| keyed_focus(&element, window, cx));
+        let (open, height) = (self.open, head_height(self.open));
+        let tipped = self.tip.clone();
+        let handler = self.on_click;
+        let button = Button::new(element)
+            .track_focus(&focus)
+            .accessibility_label(self.name)
+            .when(self.chosen, |this| this.aria_description("고른 서버"))
+            .when(!self.quiet, |this| {
+                this.tooltip(move |window, cx| tip(tipped.clone(), window, cx))
+            })
+            .map(|this| match handler.clone() {
+                Some(handler) => expandable(this, open, move |window, cx| {
+                    handler(&ClickEvent::default(), window, cx);
+                }),
+                None => this.aria_expanded(open),
+            })
+            .relative()
+            .flex_none()
+            .w(size::SERVER_TILE)
+            .h(height)
+            .rounded(radius::SERVER)
+            .bg(color::RAISED)
+            .hover(|style| style.bg(color::OVER))
+            .cursor_pointer()
+            .map(|this| match open {
+                true => this.child(icon(IconName::FolderOpen, size::NAV_ICON, color::DIM)),
+                false => this.child(minis_of(self.minis)),
+            })
+            .children(focus_mark(&focus, radius::SERVER, window))
+            .when_some(handler, |this, handler| {
+                this.on_click(move |event, window, cx| handler(event, window, cx))
+            });
+        let dot = self.dot.filter(|_| !open);
+
+        row(&self.id, height, self.chosen)
+            .when(self.dragged, |this| this.opacity(tokens::DRAGGED_OPACITY))
+            .child(
+                div()
+                    .relative()
+                    .w(size::SERVER_TILE)
+                    .h(height)
+                    .child(button)
+                    .children(dot.map(|dot| {
+                        let kind = match dot {
+                            Dot::Run => "run",
+                            Dot::Wait => "wait",
+                            Dot::Fail => "fail",
+                            Dot::Off => "off",
+                            Dot::New => "new",
+                        };
+                        dot_on_ring(dot, color::RAIL)
+                            .id(SharedString::from(format!("{}-dot-{kind}", self.id)))
+                            .test_support()
+                    })),
             )
     }
 }

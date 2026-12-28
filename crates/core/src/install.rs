@@ -8,6 +8,7 @@ mod stage;
 pub(crate) mod tool;
 mod workshop;
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read};
@@ -20,7 +21,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::config::{InitLimits, Lister, SettingsSource};
+use crate::config::{InitLimits, Lister, SettingsSource, save_changes};
 use crate::http::Http;
 use crate::java::{JavaNeed, JavaStore, Prepared, probe, resolve};
 use crate::jobs::Providers;
@@ -32,6 +33,7 @@ use crate::plans::{PlanStore, Plans};
 use crate::provider::{
     InstallPlan, LaunchDetect, Method, Provider, bad_answer, default_build, provider,
 };
+use crate::run::listed_port;
 use crate::store::{Store, write_atomic, write_config};
 use crate::{CoreCtx, Error, Result};
 
@@ -271,6 +273,9 @@ impl Install<'_> {
         // Before the EULA is written: no server may get so far as to make a world.
         let source = self.list_settings(&config, &java.server, stage).await?;
         config.settings_ready = source != SettingsSource::NotYet;
+        // Held to the end of this, by which the server is listed with it.
+        let port = self.tools.store.free_port();
+        write_port(stage.dir(), &config.id, port.port());
         self.step(Step::Finish);
 
         let eula = stage.dir().join("eula.txt");
@@ -566,6 +571,24 @@ impl Install<'_> {
     }
 }
 
+/// Puts the port into the settings of a new server, unless they name it
+/// already: the usual one is what a server takes without being told. A server
+/// whose settings cannot be written keeps what they name, and is installed all
+/// the same.
+fn write_port(dir: &Path, id: &str, port: u16) {
+    if listed_port(dir) == port {
+        return;
+    }
+    let change = BTreeMap::from([("server-port".to_string(), port.to_string())]);
+    if let Err(error) = save_changes(dir, &change) {
+        let kind = match &error {
+            Error::Io { source, .. } => Some(source.kind()),
+            _ => None,
+        };
+        tracing::warn!(server = id, ?kind, "cannot write the port of a new server");
+    }
+}
+
 /// Copies a file to where nothing is.
 fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
     let mut source = File::open(from)?;
@@ -852,6 +875,25 @@ mod tests {
     use crate::cores::is_core;
     use crate::http::{Artifact, Fetch};
     use crate::provider::{Build, GameVersion};
+    use crate::run::DEFAULT_PORT;
+
+    #[test]
+    fn the_port_is_written_unless_the_settings_name_it_already() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("server.properties");
+        // The usual one is what a server takes without being told.
+        write_port(dir.path(), "a", DEFAULT_PORT);
+        assert!(!file.exists());
+
+        let theirs = "# as it came\nserver-port=25570\n";
+        std::fs::write(&file, theirs).unwrap();
+        write_port(dir.path(), "a", 25570);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs);
+        // Settings that name another port do not keep it because the usual one
+        // was chosen.
+        write_port(dir.path(), "a", DEFAULT_PORT);
+        assert_eq!(listed_port(dir.path()), DEFAULT_PORT);
+    }
 
     /// Offers this one plan.
     struct Planned(InstallPlan);

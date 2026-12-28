@@ -11,21 +11,24 @@
 //! Nothing but renaming happens between the two, so each thing is either where it
 //! was or where it is to be, and never half of it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use uuid::Uuid;
 
+use super::auto::from_ticks;
 use super::live::POLL;
 use super::moment::{Moment, reached};
 use super::place::Home;
 use super::service::{Backups, Job, Stage, Step, Tab};
-use super::world::{is_below, path_of, resolved, walk};
+use super::world::{LOCK_FILE, Seen, Walked, is_below, path_of, resolved, walk};
 use super::{Auto, Cause, Contents, Entry, EntryKind};
 use crate::catalog::Catalog;
 use crate::config::{level_name, load, world_path};
@@ -56,6 +59,10 @@ const NEW: &str = "new";
 const OLD: &str = "old";
 /// A file that is written there to have all that was moved on the disk.
 const SETTLED: &str = "settled";
+/// A file there that says which restore the folder is of, and the most of it
+/// that is read.
+const MARK: &str = "id";
+const MAX_MARK: u64 = 64;
 const EULA_FILE: &str = "eula.txt";
 const PROPERTIES_FILE: &str = "server.properties";
 const LEVEL_NAME: &str = "level-name";
@@ -104,6 +111,9 @@ pub fn is_newer(backup_game: &str, now_game: &str, catalog: &Catalog) -> bool {
 #[derive(Serialize, Deserialize)]
 struct Record {
     schema: u32,
+    /// Which restore this is. `.mcsm-restore` says the same of itself, or what is
+    /// in it is not what this record is about.
+    id: String,
     /// The folder is whole, as the backup has it or as it was, and all there is
     /// left to do is to remove `.mcsm-restore`.
     done: bool,
@@ -136,18 +146,51 @@ struct Rewritten {
 }
 
 impl Record {
-    /// `None` if it names anything that is not in the server folder, or is not of
+    /// What in it cannot be: a place that is not in the server folder or is the
+    /// app's own there, a file that is never written anew, or that it is not of
     /// this version of the app.
-    fn sound(self) -> Option<Record> {
-        let is_place = |path: &String| path.split('/').all(is_file_name);
-        let units = self.units.iter().all(|unit| {
-            is_place(&unit.at) && unit.comes.as_ref().is_none_or(is_place) && !is_own(&unit.at)
-        });
-        let files = self
-            .files
-            .iter()
-            .all(|file| [SERVER_FILE, PROPERTIES_FILE].contains(&file.name.as_str()));
-        (self.schema == SCHEMA && units && files).then_some(self)
+    fn unsound(&self) -> Option<&str> {
+        let is_place = |path: &str| path.split('/').all(is_file_name);
+        if self.schema != SCHEMA || Uuid::parse_str(&self.id).is_err() {
+            return Some(&self.id);
+        }
+        for unit in &self.units {
+            if !is_place(&unit.at) || is_own(&unit.at) {
+                return Some(&unit.at);
+            }
+            if let Some(comes) = unit.comes.as_ref().filter(|comes| !is_place(comes)) {
+                return Some(comes);
+            }
+        }
+        let mut names = self.files.iter().map(|file| file.name.as_str());
+        names.find(|name| ![SERVER_FILE, PROPERTIES_FILE].contains(name))
+    }
+
+    /// The record that these bytes are, as far as it is taken: by this a record
+    /// is read, and nothing else is ever written.
+    fn of(bytes: &[u8]) -> Option<Record> {
+        if bytes.len() as u64 > MAX_RECORD {
+            return None;
+        }
+        let record: Record = serde_json::from_slice(bytes).ok()?;
+        record.unsound().is_none().then_some(record)
+    }
+
+    /// As it is written, which is refused if it would not be read again: by such
+    /// a record nothing could be taken back.
+    fn to_bytes(&self, file: &Path) -> Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(self).map_err(|source| Error::Json {
+            path: file.to_path_buf(),
+            source,
+        })?;
+        match (Record::of(&bytes), self.unsound()) {
+            (Some(_), _) => Ok(bytes),
+            (None, Some(name)) => Err(Error::BadName(name.to_string())),
+            (None, None) => Err(Error::Io {
+                path: file.to_path_buf(),
+                source: ErrorKind::FileTooLarge.into(),
+            }),
+        }
     }
 }
 
@@ -166,11 +209,7 @@ fn read_record(file: &Path, id: &str) -> Result<Option<Record>> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(unfinished()),
     };
-    let record: Option<Record> = serde_json::from_slice(&bytes).ok();
-    record
-        .and_then(Record::sound)
-        .map(Some)
-        .ok_or_else(unfinished)
+    Record::of(&bytes).map(Some).ok_or_else(unfinished)
 }
 
 /// Puts the record where the next start of the app finds it, whatever happens.
@@ -179,12 +218,9 @@ fn write_record(file: &Path, record: &Record) -> Result<()> {
         path: file.to_path_buf(),
         source,
     };
+    let bytes = record.to_bytes(file)?;
     let folder = file.parent().unwrap_or(file);
     std::fs::create_dir_all(folder).map_err(io)?;
-    let bytes = serde_json::to_vec(record).map_err(|source| Error::Json {
-        path: file.to_path_buf(),
-        source,
-    })?;
     let staged = stage(file, &bytes)?;
     let written = staged.as_file().try_clone().map_err(io)?;
     persist(staged, file).map_err(io)?;
@@ -193,16 +229,94 @@ fn write_record(file: &Path, record: &Record) -> Result<()> {
     written.sync_all().map_err(io)
 }
 
-/// Whether the folder of the server `id` is between how it was and a backup, or may
-/// be for all that can be read: it is not started then.
-pub(crate) fn is_unfinished(state: &Path, id: &str) -> bool {
+/// Whether the folder `dir` of the server `id` is between how it was and a backup,
+/// or may be for all that can be read: it is not started then. Whoever starts a
+/// server, takes a restore back or begins one is told by `standing`.
+pub(crate) fn is_unfinished(state: &Path, id: &str, dir: &Path) -> bool {
     let Some(file) = record_file(state, id) else {
         return false;
     };
-    match read_record(&file, id) {
-        Ok(record) => record.is_some_and(|record| !record.done),
-        Err(_) => true,
+    // Of a folder that is away nothing is asked. The record stays for when it
+    // is back.
+    is_there(dir).unwrap_or(true)
+        && !matches!(
+            standing(&file, id, dir),
+            Standing::Clear | Standing::Whole(_)
+        )
+}
+
+/// How far putting a backup back into the folder of a server is.
+enum Standing {
+    /// Nothing is left of any.
+    Clear,
+    /// The folder is whole, as it was or as a backup has it, and what is left is
+    /// only in the way: a record that says so, or without one what was unpacked
+    /// before anything was moved.
+    Whole(Option<Record>),
+    /// It is to be made what it was, by this record.
+    Open(Record),
+    /// It was not finished, and `.mcsm-restore` is gone: nothing can be put back
+    /// any more.
+    Lost,
+    /// Nobody knows: the record cannot be read or is not about what is in the
+    /// folder, or something is put aside there without one.
+    Unknown,
+}
+
+/// Tells that of the server `id` by the record at `file` and by what is in its
+/// folder `root`, which is there.
+fn standing(file: &Path, id: &str, root: &Path) -> Standing {
+    let scratch = root.join(RESTORE_DIR);
+    // If that cannot be told it may be there, and nothing is given up.
+    let is_scratch = is_there(&scratch).unwrap_or(true);
+    let is_aside = is_there(&scratch.join(OLD)).unwrap_or(false);
+    match read_record(file, id) {
+        Ok(None) if !is_scratch => Standing::Clear,
+        Ok(None) if !is_aside => Standing::Whole(None),
+        Ok(Some(record)) if agrees(&scratch, &record) => match record.done {
+            true => Standing::Whole(Some(record)),
+            false => Standing::Open(record),
+        },
+        // Nothing of it is left but the record.
+        Ok(Some(record)) if record.done && !is_aside => Standing::Whole(Some(record)),
+        Ok(Some(_)) | Err(_) if !is_scratch => Standing::Lost,
+        _ => Standing::Unknown,
     }
+}
+
+/// Whether `.mcsm-restore` says that it is of the restore that `record` is of.
+fn agrees(scratch: &Path, record: &Record) -> bool {
+    let mark = read_whole(&scratch.join(MARK), MAX_MARK);
+    mark.is_ok_and(|mark| mark.as_deref() == Some(record.id.as_bytes()))
+}
+
+/// Holds `.mcsm-restore` and the folders in it of what was put aside and what was
+/// unpacked, so that they stay the folders they are while things are moved: none
+/// of them is a link, and none can become one. Fails unless it is of the restore
+/// that `record` is of.
+fn hold_scratch(scratch: &Path, record: &Record) -> Result<Vec<File>> {
+    let mut held = vec![hold(scratch)?];
+    for part in [OLD, NEW] {
+        let folder = scratch.join(part);
+        if is_there(&folder)? {
+            held.push(hold(&folder)?);
+        }
+    }
+    if !agrees(scratch, record) {
+        return Err(Error::Changed {
+            name: RESTORE_DIR.to_string(),
+        });
+    }
+    Ok(held)
+}
+
+/// Makes a small file of the app's own in `.mcsm-restore`, never through
+/// something that is there. It is on the disk when this returns.
+fn note(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut options = OpenOptions::new();
+    let made = options.write(true).create_new(true).open(path);
+    made.and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
+        .map_err(|error| unwritten(path, error))
 }
 
 /// Puts a backup back, see [`Backups::restore`]. The caller has the turn of the
@@ -211,10 +325,10 @@ pub(super) fn restore(
     this: &Backups,
     job: &Job,
     id: &str,
-    tab: Tab,
-    backup: &str,
-    what: What,
+    asked: Asked,
+    may_stop: bool,
 ) -> Result<()> {
+    let Asked { tab, backup, what } = asked;
     if (tab, what) == (Tab::Auto, What::Whole) {
         return Err(Error::BadValue {
             key: "what".to_string(),
@@ -228,7 +342,14 @@ pub(super) fn restore(
     if this.ctx.plans.get(id)?.backup.dir.is_none() {
         return Err(Error::UnknownBackup(backup.to_string()));
     }
-    let _kept = stopped(this, job, id)?;
+    // Before the server is stopped for it: for one that is not there none is.
+    // What it holds is read when it is unpacked.
+    let home = this.home(id)?;
+    match tab {
+        Tab::Auto => home.auto_contents(backup).map(drop)?,
+        Tab::Manual => home.full_contents(backup).map(drop)?,
+    }
+    let _kept = stopped(this, job, id, may_stop)?;
     job.stage(Stage::Waiting);
     let unfinished = || Error::RestoreUnfinished(id.to_string());
     // Not over one that was broken off: what that put aside would be lost.
@@ -236,20 +357,27 @@ pub(super) fn restore(
         tracing::warn!(server = %id, kind = error.kind(), "cannot take back what was broken off");
         unfinished()
     })?;
-    let home = this.home(id)?;
     let limit = this.options.held_limit;
     this.ctx.store.with_server(id, |server| {
         refuse_running(this, server)?;
         let root = resolved(&server.dir)?;
-        let asked = Asked { tab, backup, what };
-        let record = prepared(this, job, &home, server, &root, &asked).and_then(|record| {
+        // Before anything is there that would be removed if this fails. What is
+        // there under that name is not the app's, and stays.
+        make_folder(&root.join(RESTORE_DIR))?;
+        reached(Moment::Begun);
+        let prepared = prepared(this, job, &home, server, &root, &asked);
+        let record = prepared.and_then(|(mut record, held)| {
             reached(Moment::Unrecorded);
             job.check()?;
+            // Also as it is once all is moved: it is read again then as well.
+            record.done = true;
+            record.to_bytes(&file)?;
+            record.done = false;
             write_record(&file, &record)?;
-            Ok(record)
+            Ok((record, held))
         });
-        let record = match record {
-            Ok(record) => record,
+        let (record, held) = match record {
+            Ok(prepared) => prepared,
             Err(error) => {
                 // Nothing of the server was touched.
                 discard(&root, limit);
@@ -260,14 +388,14 @@ pub(super) fn restore(
 
         // From here on it goes to its end or back, whoever asks for it to stop.
         job.stage(Stage::Swapping);
-        let Err(error) = exchange(this, &root, &record) else {
+        let Err(error) = exchange(this, &root, &record, &held) else {
             job.stage(Stage::Tidying);
             return finish(&root, &file, record, limit).map_err(|error| {
                 tracing::warn!(server = %id, kind = error.kind(), "cannot note that all is put back");
                 unfinished()
             });
         };
-        let back = take_back(&root, &record, limit).and_then(|()| {
+        let back = take_back(&root, &record, limit, id).and_then(|()| {
             job.stage(Stage::Tidying);
             finish(&root, &file, record, limit)
         });
@@ -330,35 +458,42 @@ enum Recovered {
     PutBack,
 }
 
-/// Makes the folder of a server whole again, by the record alone.
+/// Makes the folder of a server whole again, by the record and by what
+/// `.mcsm-restore` says of itself.
 fn recover_one(this: &Backups, id: &str) -> Result<Recovered> {
     let state = &this.ctx.paths.state;
     let Some(file) = record_file(state, id) else {
         return Ok(Recovered::Nothing);
     };
-    let record = read_record(&file, id)?;
     let limit = this.options.held_limit;
+    let unfinished = || Error::RestoreUnfinished(id.to_string());
     this.ctx.store.with_server(id, |server| {
         let root = resolved(&server.dir)?;
-        match record {
-            None if !is_there(&root.join(RESTORE_DIR))? => Ok(Recovered::Nothing),
-            None => {
-                // It ended before anything was moved.
-                leftover(&root, limit, id)?;
-                Ok(Recovered::PutBack)
+        match standing(&file, id, &root) {
+            Standing::Clear => Ok(Recovered::Nothing),
+            // Nothing is moved or removed.
+            Standing::Unknown => Err(unfinished()),
+            // Told this once. Keeping the server from starting would gain nothing.
+            Standing::Lost => {
+                std::fs::remove_file(&file).map_err(|error| failed(&file, error))?;
+                Err(unfinished())
             }
-            Some(record) if record.done => {
+            Standing::Whole(None) => Ok(match clear(&root, None, limit)? {
+                true => Recovered::PutBack,
+                false => Recovered::Nothing,
+            }),
+            Standing::Whole(Some(record)) => {
                 finish(&root, &file, record, limit)?;
                 Ok(Recovered::Nothing)
             }
-            Some(record) => {
+            Standing::Open(record) => {
                 // Neither started nor removed while its folder is put together.
-                let kept = this.ctx.store.reserve_change(id)?;
+                let kept = this.ctx.store.reserve_mending(id)?;
                 if kept.running {
                     return Err(Error::AlreadyRunning(id.to_string()));
                 }
                 refuse_running(this, server)?;
-                take_back(&root, &record, limit)?;
+                take_back(&root, &record, limit, id)?;
                 finish(&root, &file, record, limit)?;
                 Ok(Recovered::PutBack)
             }
@@ -378,8 +513,9 @@ fn refuse_running(this: &Backups, server: &Server) -> Result<()> {
     Ok(())
 }
 
-/// Stops the server if it runs, and keeps it from being started.
-fn stopped<'a>(this: &'a Backups, job: &Job, id: &str) -> Result<Changing<'a>> {
+/// Stops the server if it runs and `may_stop` says that it may be, and keeps it
+/// from being started.
+fn stopped<'a>(this: &'a Backups, job: &Job, id: &str, may_stop: bool) -> Result<Changing<'a>> {
     for _ in 0..STOPS {
         job.check()?;
         let now = this.supervisor.state(id).borrow().state.clone();
@@ -387,13 +523,16 @@ fn stopped<'a>(this: &'a Backups, job: &Job, id: &str) -> Result<Changing<'a>> {
             // Nothing can be typed to it.
             RunState::Left { .. } | RunState::Unknown => break,
             RunState::Stopped | RunState::Crashed { .. } => {
-                let kept = this.ctx.store.reserve_change(id)?;
+                let kept = this.ctx.store.reserve_mending(id)?;
                 // Otherwise it is about to be started.
                 if !kept.running {
                     return Ok(kept);
                 }
             }
             _ => {}
+        }
+        if !may_stop {
+            break;
         }
         job.stage(Stage::Stopping);
         let stop = job.cancel.run_until_cancelled(this.supervisor.stop(id));
@@ -405,10 +544,10 @@ fn stopped<'a>(this: &'a Backups, job: &Job, id: &str) -> Result<Changing<'a>> {
 }
 
 /// Which backup is asked for, and how much of it.
-struct Asked<'a> {
-    tab: Tab,
-    backup: &'a str,
-    what: What,
+pub(super) struct Asked<'a> {
+    pub(super) tab: Tab,
+    pub(super) backup: &'a str,
+    pub(super) what: What,
 }
 
 /// What of a backup was unpacked.
@@ -432,9 +571,69 @@ enum Kept {
     All,
 }
 
-/// Unpacks the backup, backs up what is there and tells what is to be exchanged.
-/// Nothing of the server is changed, but `.mcsm-restore`, which was not there, is
-/// there then, also when this fails.
+/// What the backup that was just made holds of the folder, by its place: of a file
+/// its size and when it was written, of a folder nothing.
+type Held = HashMap<String, Option<(u64, SystemTime)>>;
+
+fn held_in(contents: &dyn Contents) -> Held {
+    let held = contents.entries().iter().map(|entry| {
+        let file = match entry.kind {
+            EntryKind::File { size, modified } => Some((size, modified)),
+            EntryKind::Dir => None,
+        };
+        (entry.path.clone(), file)
+    });
+    held.collect()
+}
+
+/// Fails unless all that is at the place `at`, which is about to go, is what the
+/// backup holds of it: nothing new, nothing gone, and every file of the size and
+/// the time it has there. Only the lock of the game, which says nothing, may go
+/// without being in it.
+fn unchanged(root: &Path, at: &str, held: &Held) -> Result<()> {
+    let changed = |at: &str| Error::ChangedOnDisk(path_of(root, at));
+    let place = path_of(root, at);
+    let found = std::fs::symlink_metadata(&place).map_err(|error| failed(&place, error))?;
+    let walked = if found.is_dir() && !is_link(&found) {
+        walk(root, &[at.to_string()])?
+    } else if last(at).eq_ignore_ascii_case(LOCK_FILE) {
+        return Ok(());
+    } else {
+        let seen = Seen {
+            size: found.len(),
+            modified: found.last_write_time(),
+        };
+        Walked {
+            files: vec![(at.to_string(), seen)],
+            ..Walked::default()
+        }
+    };
+    // A link was not there when it was told what is exchanged.
+    if let Some(other) = walked.links.first().or(walked.gone.first()) {
+        return Err(changed(other));
+    }
+    for (path, seen) in &walked.files {
+        let kept = held.get(path).copied().flatten();
+        // A folder can have a file as it was before: then the file itself is asked.
+        let asked = || std::fs::metadata(path_of(root, path)).ok();
+        let asked = || asked().and_then(|now| Some((now.len(), now.modified().ok()?)));
+        if kept != Some((seen.size, from_ticks(seen.modified))) && kept != asked() {
+            return Err(changed(path));
+        }
+    }
+    if let Some(folder) = walked.dirs.iter().find(|dir| held.get(*dir) != Some(&None)) {
+        return Err(changed(folder));
+    }
+    let kept = held.keys().filter(|path| is_below(path, at)).count();
+    if kept != walked.files.len() + walked.dirs.len() {
+        return Err(changed(at));
+    }
+    Ok(())
+}
+
+/// Unpacks the backup into `.mcsm-restore`, which was just made, backs up what is
+/// there and tells what is to be exchanged, and what the backup of what is there
+/// holds. Nothing of the server is changed.
 fn prepared(
     this: &Backups,
     job: &Job,
@@ -442,11 +641,14 @@ fn prepared(
     server: &Server,
     root: &Path,
     asked: &Asked,
-) -> Result<Record> {
+) -> Result<(Record, Held)> {
     let id = &server.config.id;
     let scratch = root.join(RESTORE_DIR);
     let new = scratch.join(NEW);
-    make_folder(&scratch)?;
+    // Before anything is unpacked, and long before anything is moved.
+    let mark = Uuid::new_v4().to_string();
+    note(&scratch.join(MARK), mark.as_bytes())?;
+    reached(Moment::Owned);
     make_folder(&new)?;
     job.stage(Stage::Copying);
     let coming = {
@@ -462,44 +664,55 @@ fn prepared(
         check_config(config, &server.dir, &new)?;
     }
 
-    let (kept, going) = match asked.what {
+    let whole = || {
+        let made = this.whole_now(job, id, Cause::BeforeRestore, "")?;
+        Ok((Kept::All, held_in(&*home.full_contents(&made.info.id)?)))
+    };
+    let (kept, held, going) = match asked.what {
         What::Whole => {
-            this.whole_now(job, id, Cause::BeforeRestore, "")?;
-            (Kept::All, Vec::new())
+            let (kept, held) = whole()?;
+            (kept, held, Vec::new())
         }
         What::World => {
             let now = this.worlds_of(server)?.folders;
-            let kept = if now.is_empty() {
-                Kept::Nothing
+            let (kept, held) = if now.is_empty() {
+                (Kept::Nothing, Held::new())
             } else {
                 match this.auto_now(job, id, Cause::BeforeRestore) {
                     Ok(Auto::Made(made)) => {
-                        Kept::Worlds(home.auto_contents(&made.id)?.worlds().to_vec())
+                        let contents = home.auto_contents(&made.id)?;
+                        (
+                            Kept::Worlds(contents.worlds().to_vec()),
+                            held_in(&*contents),
+                        )
                     }
                     Ok(Auto::Nobody) => return Err(Error::NoWorld),
                     // The world that the settings name is gone or empty, and the
                     // others are still not to be lost.
-                    Err(Error::NoWorld) => {
-                        this.whole_now(job, id, Cause::BeforeRestore, "")?;
-                        Kept::All
-                    }
+                    Err(Error::NoWorld) => whole()?,
                     Err(error) => return Err(error),
                 }
             };
-            (kept, now)
+            (kept, held, now)
         }
     };
     let units = plan(root, &new, asked.what, &coming, &going, &kept)?;
+    // What goes is deleted in the end: all of it has to be in that backup as it is.
+    for unit in units.iter().filter(|unit| unit.was_there) {
+        unchanged(root, &unit.at, &held)?;
+    }
     let files = match asked.what {
         What::World => level_named(server, root, &coming.level_name)?,
         What::Whole => merged(server, root, coming.config.as_ref())?,
     };
-    Ok(Record {
+    let record = Record {
         schema: SCHEMA,
+        id: mark,
         done: false,
         units,
         files: files.into_iter().collect(),
-    })
+    };
+    Ok((record, held))
 }
 
 /// Makes a folder that is not there yet.
@@ -1040,13 +1253,14 @@ fn moved(from: &Path, to: &Path, limit: Duration) -> Result<()> {
 }
 
 /// Moves what is there aside and what was unpacked into its place, name by name,
-/// and writes the files that are written anew. What it leaves when it fails is for
-/// `take_back`.
-fn exchange(this: &Backups, root: &Path, record: &Record) -> Result<()> {
+/// and writes the files that are written anew. Nothing goes that is not as `held`
+/// has it. What it leaves when it fails is for `take_back`.
+fn exchange(this: &Backups, root: &Path, record: &Record, held: &Held) -> Result<()> {
     let limit = this.options.held_limit;
     let scratch = root.join(RESTORE_DIR);
     let (old, new) = (scratch.join(OLD), scratch.join(NEW));
     make_folder(&old)?;
+    let _held = hold_scratch(&scratch, record)?;
     for unit in &record.units {
         (this.options.on_step)(Step::Swapping);
         let place = path_of(root, &unit.at);
@@ -1054,6 +1268,8 @@ fn exchange(this: &Backups, root: &Path, record: &Record) -> Result<()> {
             let aside = path_of(&old, &unit.at);
             let folder = aside.parent().unwrap_or(&old);
             std::fs::create_dir_all(folder).map_err(|error| unwritten(folder, error))?;
+            // Once more, now that it goes: something may have been written since.
+            unchanged(root, &unit.at, held)?;
             reached(Moment::Moving);
             moved(&place, &aside, limit)?;
             reached(Moment::Moved);
@@ -1082,9 +1298,26 @@ fn exchange(this: &Backups, root: &Path, record: &Record) -> Result<()> {
 
 /// Makes the folder what it was before `exchange`, however far that got, by the
 /// record and by what is in `old`. It can be done again after it was broken off.
-fn take_back(root: &Path, record: &Record, limit: Duration) -> Result<()> {
+///
+/// What was there is either put aside, or in its place with what was to come
+/// still where it was unpacked. If it is neither, which no step of this leaves,
+/// nobody knows what the folder holds: nothing is moved then, and it is
+/// [`Error::RestoreUnfinished`]. So is nothing through a link on the way.
+fn take_back(root: &Path, record: &Record, limit: Duration, id: &str) -> Result<()> {
     let scratch = root.join(RESTORE_DIR);
     let (old, new) = (scratch.join(OLD), scratch.join(NEW));
+    let _held = hold_scratch(&scratch, record)?;
+    for unit in &record.units {
+        let is_aside = spot(&old, &unit.at)?.is_there;
+        let in_place = spot(root, &unit.at)?.is_there;
+        let unpacked = match &unit.comes {
+            Some(comes) => spot(&new, comes)?.is_there,
+            None => true,
+        };
+        if unit.was_there && !is_aside && !(in_place && unpacked) {
+            return Err(Error::RestoreUnfinished(id.to_string()));
+        }
+    }
     for file in record.files.iter().rev() {
         let path = root.join(&file.name);
         // Only what was written here: it is still as it was, or someone's own.
@@ -1131,13 +1364,14 @@ fn finish(root: &Path, file: &Path, mut record: Record, limit: Duration) -> Resu
         write_record(file, &record)?;
         reached(Moment::Marked);
     }
-    if let Err(error) = clear(root, limit) {
+    if let Err(error) = clear(root, Some(&record), limit) {
         tracing::warn!(
             kind = error.kind(),
             "cannot remove what putting a backup back left"
         );
         return Ok(());
     }
+    reached(Moment::Cleared);
     if let Err(error) = std::fs::remove_file(file) {
         tracing::warn!(kind = %error.kind(), "cannot remove the record of a backup put back");
     }
@@ -1152,10 +1386,11 @@ fn settle(root: &Path) -> Result<()> {
     if !is_there(&scratch)? {
         return Ok(());
     }
+    // Made anew: what is there under its name is not written through.
     let path = scratch.join(SETTLED);
-    let written = File::create(&path)
-        .and_then(|mut file| file.write_all(b"\n").and_then(|()| file.sync_all()));
-    written.map_err(|error| unwritten(&path, error))
+    let _held = hold(&scratch)?;
+    remove(&path)?;
+    note(&path, b"\n")
 }
 
 /// Removes a file, a link or a folder with all in it. No link is followed.
@@ -1168,45 +1403,98 @@ fn remove(path: &Path) -> Result<()> {
     erase(path, stamp, true)
 }
 
-/// Removes `.mcsm-restore`, part by part.
-fn clear(root: &Path, limit: Duration) -> Result<()> {
+/// Removes from `.mcsm-restore` what the app puts there, each by its name, and
+/// then the folder itself if nothing else is in it. What else is there is not the
+/// app's and stays, as does a file or a link of that name. What was put aside
+/// goes only for the restore `of` which the folder says it is, and without a
+/// record never. Tells whether anything was removed.
+fn clear(root: &Path, of: Option<&Record>, limit: Duration) -> Result<bool> {
     let scratch = root.join(RESTORE_DIR);
-    for part in [OLD, NEW] {
-        let folder = scratch.join(part);
-        // Held, so that they stay the folders they are while what is in them goes.
-        // What is no folder goes as it is.
-        let Ok(_held) = hold(&scratch).and_then(|held| Ok((held, hold(&folder)?))) else {
+    let Ok(held) = hold(&scratch) else {
+        return Ok(false);
+    };
+    let parts: &[&str] = match of {
+        // The mark last: until then it says whose the rest is.
+        Some(record) if agrees(&scratch, record) => &[OLD, NEW, SETTLED, MARK],
+        Some(_) => &[],
+        None => &[NEW, SETTLED, MARK],
+    };
+    let mut cleared = false;
+    for part in parts {
+        let path = scratch.join(part);
+        if !is_there(&path)? {
             continue;
-        };
-        let names: Vec<OsString> = std::fs::read_dir(&folder)
-            .and_then(|entries| entries.map(|entry| Ok(entry?.file_name())).collect())
-            .map_err(|error| failed(&folder, error))?;
-        for name in names {
-            patiently(limit, || remove(&folder.join(&name)))?;
-            reached(Moment::PartCleared);
         }
+        // Held, so that it stays the folder it is while what is in it goes. What
+        // is no folder goes as it is.
+        if let Ok(_folder) = hold(&path) {
+            let names: Vec<OsString> = std::fs::read_dir(&path)
+                .and_then(|entries| entries.map(|entry| Ok(entry?.file_name())).collect())
+                .map_err(|error| failed(&path, error))?;
+            for name in names {
+                patiently(limit, || remove(&path.join(&name)))?;
+                reached(Moment::PartCleared);
+            }
+        }
+        patiently(limit, || remove(&path))?;
+        reached(Moment::PartCleared);
+        cleared = true;
     }
-    patiently(limit, || remove(&scratch))
-}
-
-/// Removes what a run that ended before anything was moved left in the folder.
-/// With something put aside and no record of it nobody knows what it is, so it
-/// stays, and nothing is unpacked over it.
-fn leftover(root: &Path, limit: Duration, id: &str) -> Result<()> {
-    let scratch = root.join(RESTORE_DIR);
-    if is_there(&scratch.join(OLD))? {
-        return Err(Error::RestoreUnfinished(id.to_string()));
+    drop(held);
+    match std::fs::remove_dir(&scratch) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => Ok(cleared),
+        Err(error) => Err(failed(&scratch, error)),
     }
-    clear(root, limit)
 }
 
 /// Removes what was unpacked for one that is given up. If that fails it goes the
 /// next time.
 fn discard(root: &Path, limit: Duration) {
-    if let Err(error) = clear(root, limit) {
+    if let Err(error) = clear(root, None, limit) {
         tracing::warn!(
             kind = error.kind(),
             "cannot remove what was unpacked of a backup"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_record_that_would_not_be_read_again_is_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.json");
+        let record = |at: &str, before: usize| Record {
+            schema: SCHEMA,
+            id: Uuid::new_v4().to_string(),
+            done: false,
+            units: vec![Unit {
+                at: at.to_string(),
+                was_there: true,
+                comes: None,
+            }],
+            files: vec![Rewritten {
+                name: PROPERTIES_FILE.to_string(),
+                before: Some(vec![255; before]),
+                after: Vec::new(),
+            }],
+        };
+        let first = |file: &Path| {
+            let read = read_record(file, "a").ok().flatten();
+            read.map(|record| record.units[0].at.clone())
+        };
+        write_record(&file, &record("world", 9)).unwrap();
+        assert_eq!(first(&file).as_deref(), Some("world"));
+
+        // What the app itself puts into a server folder is no world.
+        let refused = write_record(&file, &record(".MCSM-world", 9));
+        assert!(matches!(&refused, Err(Error::BadName(name)) if name == ".MCSM-world"));
+        // Each byte takes four as it is written: more than is read.
+        let refused = write_record(&file, &record("world", MAX_RECORD as usize / 4));
+        assert!(matches!(refused, Err(Error::Io { .. })));
+        assert_eq!(first(&file).as_deref(), Some("world"));
     }
 }

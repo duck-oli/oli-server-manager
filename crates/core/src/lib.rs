@@ -19,6 +19,7 @@ pub mod install;
 pub mod java;
 pub mod job;
 pub mod jobs;
+pub mod layout;
 pub mod metrics;
 pub mod model;
 pub mod net_agent;
@@ -44,5 +45,6 @@ pub struct CoreCtx {
     pub java: Arc<java::JavaStore>,
     pub catalog: Arc<catalog::Catalog>,
     pub jobs: Arc<jobs::Jobs>,
+    pub layout: Arc<layout::LayoutStore>,
     pub plans: Arc<plans::PlanStore>,
 }

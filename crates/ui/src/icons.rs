@@ -45,6 +45,8 @@ gpui_kit::assets::icon_assets!(
         Clock,
         Equal,
         X,
+        House,
+        Users,
     ]
 );
 

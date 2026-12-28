@@ -292,7 +292,10 @@ impl Home {
             .filter(|list| {
                 let passed = at.checked_sub(list.all_read).map(Duration::from_millis);
                 passed.is_some_and(|passed| passed < LOOK_AGAIN)
-            });
+            })
+            // What is there goes for a backup that is put back, so this one is the
+            // only copy of it: all is read anew, and what is stored of it too.
+            .filter(|_| cause != Cause::BeforeRestore);
         let used = lists.iter().flat_map(|(_, list)| list.pieces()).collect();
         let writer = Writer::new(self.pieces_dir(), used, previous.is_none())?;
         let reader = Reader {
@@ -390,10 +393,34 @@ impl Home {
     /// What `keep` decides by. `None` while a list cannot be read: deleting would
     /// free nothing then, as `sweep` says, so backups would be lost for nothing.
     pub fn weigh(&self) -> Result<Option<Vec<Weighed>>> {
+        Ok(self.weigh_with_newest_before_restore()?.map(|(all, _)| all))
+    }
+
+    /// As `weigh`, for the limit of all servers: the newest of those that were made
+    /// before a backup was put back counts as kept, which that limit leaves too.
+    pub fn weigh_for_total(&self) -> Result<Option<Vec<Weighed>>> {
+        let weighed = self.weigh_with_newest_before_restore()?;
+        Ok(weighed.map(|(mut all, newest)| {
+            for backup in &mut all {
+                backup.kept |= newest.as_ref() == Some(&backup.id);
+            }
+            all
+        }))
+    }
+
+    /// What `weigh` gives, and the newest that was made before a backup was put
+    /// back.
+    fn weigh_with_newest_before_restore(&self) -> Result<Option<(Vec<Weighed>, Option<String>)>> {
         let lists = self.lists()?;
         if lists.unreadable > 0 {
             return Ok(None);
         }
+        let before_restore = lists
+            .readable
+            .iter()
+            .filter(|(_, list)| list.cause == Cause::BeforeRestore)
+            .max_by_key(|(id, list)| (list.at, order(id)))
+            .map(|(id, _)| id.clone());
         let bytes: HashMap<PieceId, u64> = pieces::look(&self.pieces_dir())?
             .pieces
             .into_iter()
@@ -411,7 +438,7 @@ impl Home {
                     .collect(),
             }
         });
-        Ok(Some(weighed.collect()))
+        Ok(Some((weighed.collect(), before_restore)))
     }
 
     /// What is in an automatic backup. This `Home` is to be kept while it is used,

@@ -202,6 +202,10 @@ struct FakeHands {
     /// What does not come to its end for now, by its name in `calls`.
     held: Mutex<HashSet<String>>,
     failing: Mutex<HashSet<String>>,
+    panicking: Mutex<HashSet<String>>,
+    /// Starts that show the server as starting before they are over, as the
+    /// real one does. It stays so if no one waits for them any more.
+    launching: Mutex<HashSet<String>>,
     /// Done once, just before a stop is over or just after.
     before_off: Mutex<Option<Hook>>,
     after_off: Mutex<Option<Hook>>,
@@ -218,6 +222,7 @@ impl FakeHands {
         while self.held.lock().unwrap().contains(call) {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
+        assert!(!self.panicking.lock().unwrap().contains(call), "{call}");
         !self.failing.lock().unwrap().contains(call)
     }
 
@@ -233,6 +238,7 @@ impl FakeHands {
                 state,
                 run,
                 last_run: run.or(now.last_run),
+                killed: false,
             };
         });
     }
@@ -279,10 +285,18 @@ impl Hands for FakeHands {
     async fn start(&self, id: &str) -> Result<(), StartError> {
         let call = format!("start {id}");
         self.call(call.clone());
+        let since = self.clock.now();
+        let is_launched = self.launching.lock().unwrap().contains(&call);
+        if is_launched {
+            self.set(id, RunState::Starting { since });
+        }
         if !self.finish(&call).await {
             return Err(StartError::Problems(vec![Problem::EulaNotAccepted]));
         }
-        self.turn_on(id);
+        match is_launched {
+            true => self.set(id, RunState::Running { since }),
+            false => self.turn_on(id),
+        }
         Ok(())
     }
 
@@ -357,6 +371,8 @@ impl World {
             calls: Mutex::default(),
             held: Mutex::default(),
             failing: Mutex::default(),
+            panicking: Mutex::default(),
+            launching: Mutex::default(),
             before_off: Mutex::default(),
             after_off: Mutex::default(),
         });
@@ -382,6 +398,24 @@ impl World {
         };
         settle().await;
         world
+    }
+
+    /// Lists more servers, which are off.
+    fn add(&self, ids: &[&str]) {
+        for id in ids {
+            let off = watch::Sender::new(RunSnapshot::STOPPED);
+            self.hands
+                .states
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), off);
+            self.hands.servers.lock().unwrap().push(id.to_string());
+        }
+    }
+
+    fn is_running(&self, server: &str) -> bool {
+        let state = self.hands.state(server).borrow().state.clone();
+        matches!(state, RunState::Running { .. })
     }
 
     fn put(&self, server: &str, one: Schedule) {
@@ -529,9 +563,15 @@ async fn steps_go_one_after_the_other() {
             server_id: "a".to_string(),
             schedule_id: "r".to_string(),
             step: 1,
+            doing: Step::Wait { seconds: 300 },
             until: Some(until),
         }]
     );
+    // What is edited meanwhile is not what the run does.
+    w.put("a", at_six("r", vec![power(Power::Restart)]));
+    settle().await;
+    assert_eq!(w.running()[0].doing, Step::Wait { seconds: 300 });
+    w.put("a", restart_in_five());
     w.go_to(6, 4, 59).await;
     w.hold("stop a");
     w.go_to(6, 5, 0).await;
@@ -1230,4 +1270,497 @@ async fn a_crash_is_not_answered_against_the_user() {
     w.pass(11 * 60).await;
     assert_eq!(w.calls(), [""; 0]);
     assert_eq!(w.told(), []);
+}
+
+/// Starts the server at six, also if it is off.
+fn start_at_six() -> Schedule {
+    Schedule {
+        only_running: false,
+        ..at_six("s", vec![power(Power::Start)])
+    }
+}
+
+fn restart_at_six() -> Schedule {
+    at_six("r", vec![power(Power::Restart)])
+}
+
+#[tokio::test(start_paused = true)]
+async fn restarts_of_many_servers_go_one_after_the_other() {
+    let w = World::new().await;
+    w.add(&["c", "d", "e"]);
+    let servers = ["a", "b", "c", "d", "e"];
+    for id in servers {
+        w.hands.turn_on(id);
+        w.put(id, restart_at_six());
+        w.hold(&format!("start {id}"));
+    }
+    w.go_to(6, 0, 0).await;
+    for (place, id) in servers.into_iter().enumerate() {
+        // The others are still on, and none of them is being switched.
+        assert_eq!(
+            w.calls(),
+            [format!("stop {id} to restart"), format!("start {id}")]
+        );
+        for later in &servers[place + 1..] {
+            assert!(w.is_running(later), "{later}");
+        }
+        w.let_go(&format!("start {id}")).await;
+        assert_eq!(w.result(id, "r"), Some(RunResult::Done));
+    }
+    assert_eq!(w.calls(), [""; 0]);
+    assert_eq!(w.running(), []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_stays_on_until_its_turn_comes() {
+    let w = World::new().await;
+    w.put("a", start_at_six());
+    w.hands.turn_on("b");
+    w.put("b", restart_at_six());
+    let mut says = at_six("says", vec![say("아직 켜져 있음")]);
+    says.when = daily(6, 1);
+    w.put("b", says);
+    w.hold("start a");
+    w.go_to(6, 0, 0).await;
+    assert_eq!(w.calls(), ["start a"]);
+    assert!(w.is_running("b"));
+    assert_eq!(w.running().len(), 2);
+    // A message does not wait for the restart that waits.
+    w.go_to(6, 1, 0).await;
+    assert_eq!(w.calls(), ["b: say 아직 켜져 있음"]);
+    assert_eq!(w.result("b", "says"), Some(RunResult::Done));
+    w.let_go("start a").await;
+    assert_eq!(w.calls(), ["stop b to restart", "start b"]);
+    assert_eq!(w.result("b", "r"), Some(RunResult::Done));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_never_gets_ready_holds_the_others_up_for_three_minutes_only() {
+    let w = World::new().await;
+    w.add(&["c"]);
+    for id in ["a", "b", "c"] {
+        w.hands.turn_on(id);
+        w.put(id, restart_at_six());
+    }
+    w.hold("start a");
+    w.go_to(6, 0, 0).await;
+    assert_eq!(w.calls(), ["stop a to restart", "start a"]);
+    w.pass(179).await;
+    assert_eq!(w.calls(), [""; 0]);
+    w.pass(1).await;
+    let others = [
+        "stop b to restart",
+        "start b",
+        "stop c to restart",
+        "start c",
+    ];
+    assert_eq!(w.calls(), others);
+    // It goes on starting all the same.
+    assert_eq!(w.result("a", "r"), None);
+    assert_eq!(w.running().len(), 1);
+    w.let_go("start a").await;
+    assert!(w.is_running("a"));
+    assert_eq!(w.result("a", "r"), Some(RunResult::Done));
+    assert_eq!(w.calls(), [""; 0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_start_lets_the_next_one_go_at_once() {
+    let w = World::new().await;
+    w.add(&["c"]);
+    for id in ["a", "b", "c"] {
+        w.put(id, start_at_six());
+    }
+    w.hold("start a");
+    w.hold("start b");
+    let failing = &w.hands.failing;
+    failing.lock().unwrap().insert("start a".to_string());
+    let panicking = &w.hands.panicking;
+    panicking.lock().unwrap().insert("start b".to_string());
+    w.go_to(6, 0, 0).await;
+    assert_eq!(w.calls(), ["start a"]);
+    w.let_go("start a").await;
+    assert_eq!(w.calls(), ["start b"]);
+    assert!(matches!(
+        w.result("a", "s"),
+        Some(RunResult::Failed { step: 0, .. })
+    ));
+    // Nor is the turn lost with one that panics.
+    w.let_go("start b").await;
+    assert_eq!(w.calls(), ["start c"]);
+    assert_eq!(w.result("c", "s"), Some(RunResult::Done));
+    assert_eq!(w.running(), []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_schedule_stopped_while_it_waits_touches_nothing() {
+    type End = fn(&World);
+    let ends: [End; 4] = [
+        |w| w.schedules.stop("b", "r"),
+        |w| w.edit("b", "r", |one| one.on = false),
+        |w| w.delete("b", "r"),
+        |w| w.hands.servers.lock().unwrap().retain(|id| id != "b"),
+    ];
+    for (which, end) in ends.into_iter().enumerate() {
+        let results = [Some(RunResult::Stopped), Some(RunResult::Stopped), None];
+        let w = World::new().await;
+        w.add(&["c"]);
+        w.put("a", start_at_six());
+        for id in ["b", "c"] {
+            w.hands.turn_on(id);
+            w.put(id, restart_at_six());
+        }
+        w.hold("start a");
+        w.go_to(6, 0, 0).await;
+        assert_eq!(w.calls(), ["start a"]);
+        end(&w);
+        settle().await;
+        assert_eq!(w.running().len(), 2, "{which}");
+        w.let_go("start a").await;
+        // The next one goes, and this one is as it was.
+        assert_eq!(w.calls(), ["stop c to restart", "start c"], "{which}");
+        assert!(w.is_running("b"));
+        if let Some(result) = results.get(which) {
+            assert_eq!(w.result("b", "r"), *result);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_for_the_turn_is_not_late() {
+    let w = World::new().await;
+    w.add(&["c"]);
+    for id in ["a", "b"] {
+        w.put(id, start_at_six());
+        w.hold(&format!("start {id}"));
+    }
+    w.hands.turn_on("c");
+    w.put("c", restart_at_six());
+    w.go_to(6, 0, 0).await;
+    w.pass(180).await;
+    assert_eq!(w.calls(), ["start a", "start b"]);
+    w.pass(179).await;
+    assert_eq!(w.calls(), [""; 0]);
+    // Six minutes after it was due.
+    w.pass(1).await;
+    assert_eq!(w.calls(), ["stop c to restart", "start c"]);
+    assert_eq!(w.result("c", "r"), Some(RunResult::Done));
+}
+
+#[tokio::test(start_paused = true)]
+async fn servers_that_crashed_together_start_one_after_the_other() {
+    let w = World::new().await;
+    w.settings.lock().unwrap().restart_after_crash = true;
+    for id in ["a", "b"] {
+        w.hands.turn_on(id);
+        w.hold(&format!("start {id}"));
+    }
+    settle().await;
+    w.hands.crash("a");
+    w.hands.crash("b");
+    settle().await;
+    w.pass(10).await;
+    let first = w.calls();
+    assert_eq!(first.len(), 1, "{first:?}");
+    let second = match first[0].as_str() {
+        "start a" => "start b",
+        _ => "start a",
+    };
+    w.let_go(&first[0]).await;
+    assert_eq!(w.calls(), [second]);
+    w.let_go(second).await;
+    assert!(w.is_running("a") && w.is_running("b"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_backup_and_a_stop_do_not_wait_for_a_start() {
+    let w = World::new().await;
+    w.put("a", start_at_six());
+    w.hands.turn_on("b");
+    w.put("b", at_six("x", vec![Step::Backup, power(Power::Stop)]));
+    w.hold("start a");
+    w.go_to(6, 0, 0).await;
+    let mut calls = w.calls();
+    calls.sort();
+    let done = ["backed up b", "backup b (이름 x)", "start a", "stop b"];
+    assert_eq!(calls, done);
+    assert_eq!(w.result("b", "x"), Some(RunResult::Done));
+    assert_eq!(w.result("a", "s"), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_was_launched_keeps_the_turn_when_its_schedule_is_stopped() {
+    // Until it is ready, until three minutes are over, and not at all if it
+    // was not launched.
+    for which in 0..3 {
+        let w = World::new().await;
+        w.put("a", start_at_six());
+        w.put("b", start_at_six());
+        w.hold("start a");
+        if which < 2 {
+            let launching = &w.hands.launching;
+            launching.lock().unwrap().insert("start a".to_string());
+        }
+        w.go_to(6, 0, 0).await;
+        assert_eq!(w.calls(), ["start a"]);
+        w.schedules.stop("a", "s");
+        settle().await;
+        assert_eq!(w.result("a", "s"), Some(RunResult::Stopped));
+        match which {
+            0 => {
+                assert_eq!(w.calls(), [""; 0]);
+                let since = w.clock.now();
+                w.hands.set("a", RunState::Running { since });
+                settle().await;
+            }
+            1 => {
+                w.pass(179).await;
+                assert_eq!(w.calls(), [""; 0]);
+                w.pass(1).await;
+            }
+            _ => {}
+        }
+        assert_eq!(w.calls(), ["start b"], "{which}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_that_stopped_for_too_long_waits_for_the_turn_again() {
+    let w = World::new().await;
+    for id in ["a", "b"] {
+        w.hands.turn_on(id);
+        w.put(id, restart_at_six());
+    }
+    w.hold("stop a");
+    w.hold("start b");
+    w.go_to(6, 0, 0).await;
+    assert_eq!(w.calls(), ["stop a to restart"]);
+    w.pass(180).await;
+    assert_eq!(w.calls(), ["stop b to restart", "start b"]);
+    w.let_go("stop a").await;
+    assert_eq!(w.calls(), [""; 0]);
+    // Switched off meanwhile it would not be started at all.
+    w.let_go("start b").await;
+    assert_eq!(w.calls(), ["start a"]);
+    assert_eq!(w.result("a", "r"), Some(RunResult::Done));
+
+    let w = World::new().await;
+    for id in ["a", "b"] {
+        w.hands.turn_on(id);
+        w.put(id, restart_at_six());
+    }
+    w.hold("stop a");
+    w.hold("start b");
+    w.go_to(6, 0, 0).await;
+    w.pass(180).await;
+    w.let_go("stop a").await;
+    w.edit("a", "r", |one| one.on = false);
+    w.let_go("start b").await;
+    assert_eq!(
+        w.calls(),
+        ["stop a to restart", "stop b to restart", "start b"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_that_waits_is_done_once_the_server_is_on_by_other_hands() {
+    let w = World::new().await;
+    w.put("a", start_at_six());
+    w.put("b", start_at_six());
+    let mut stops = at_six("stops", vec![power(Power::Stop)]);
+    stops.when = daily(6, 1);
+    w.put("b", stops);
+    w.hold("start a");
+    w.go_to(6, 0, 0).await;
+    w.hands.turn_on("b");
+    settle().await;
+    assert_eq!(w.result("b", "s"), Some(RunResult::Done));
+    // It holds up nothing more of that server.
+    w.go_to(6, 1, 0).await;
+    assert_eq!(w.calls(), ["start a", "stop b"]);
+    w.let_go("start a").await;
+    assert_eq!(w.calls(), [""; 0]);
+
+    // Nor is a server started that the user had on and stopped, however fast:
+    // the run ends, and holds up nothing more of that server either.
+    let w = World::new().await;
+    w.put("a", start_at_six());
+    w.put("b", start_at_six());
+    let mut backs_up = at_six("x", vec![Step::Backup]);
+    backs_up.when = daily(6, 1);
+    backs_up.only_running = false;
+    w.put("b", backs_up);
+    w.hold("start a");
+    w.go_to(6, 0, 0).await;
+    w.hands.turn_on("b");
+    w.hands.set("b", RunState::Stopped);
+    settle().await;
+    assert_eq!(w.result("b", "s"), Some(RunResult::Stopped));
+    w.go_to(6, 1, 0).await;
+    assert_eq!(w.calls(), ["start a", "backup b (이름 x)", "backed up b"]);
+    w.let_go("start a").await;
+    assert_eq!(w.calls(), [""; 0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_revival_that_waits_gives_way_to_the_user() {
+    let w = World::new().await;
+    w.settings.lock().unwrap().restart_after_crash = true;
+    w.put("a", start_at_six());
+    w.hands.turn_on("b");
+    let mut stops = at_six("stops", vec![power(Power::Stop)]);
+    stops.when = daily(6, 1);
+    w.put("b", stops);
+    w.hold("start a");
+    w.go_to(6, 0, 0).await;
+    w.hands.crash("b");
+    settle().await;
+    w.pass(10).await;
+    assert_eq!(w.calls(), ["start a"]);
+    w.hands.turn_on("b");
+    w.go_to(6, 1, 0).await;
+    assert_eq!(w.calls(), ["stop b"]);
+    w.let_go("start a").await;
+    assert_eq!(w.calls(), [""; 0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_was_launched_keeps_the_turn_while_it_stops() {
+    let w = World::new().await;
+    w.put("a", start_at_six());
+    w.put("b", start_at_six());
+    w.hold("start a");
+    let launching = &w.hands.launching;
+    launching.lock().unwrap().insert("start a".to_string());
+    w.go_to(6, 0, 0).await;
+    // The user stops the server, and the schedule with it.
+    let since = w.clock.now();
+    let overdue = false;
+    w.hands.set("a", RunState::Stopping { since, overdue });
+    w.schedules.stop("a", "s");
+    settle().await;
+    assert_eq!(w.calls(), ["start a"]);
+    w.hands.set("a", RunState::Stopped);
+    settle().await;
+    assert_eq!(w.calls(), ["start b"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_turn_that_launched_nothing_goes_on_though_the_server_starts_by_other_hands() {
+    let w = World::new().await;
+    w.add(&["c"]);
+    w.put("a", start_at_six());
+    w.hold("start a");
+    let since = w.clock.now();
+    w.hands.set("b", RunState::Starting { since });
+    w.put("b", restart_at_six());
+    let mut later = start_at_six();
+    later.when = daily(6, 10);
+    w.put("c", later);
+    w.go_to(6, 0, 0).await;
+    assert_eq!(w.calls(), ["start a"]);
+    // The PC slept: the restart is missed when its turn has come.
+    w.go_to(6, 10, 0).await;
+    assert_eq!(w.result("b", "r"), Some(RunResult::Missed));
+    assert_eq!(w.calls(), ["start c"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_does_not_miss_the_end_of_a_stop() {
+    // The server is started again before anyone saw it off.
+    let w = World::new().await;
+    let since = w.clock.now();
+    let overdue = false;
+    w.hands.turn_on("b");
+    w.hands.set("b", RunState::Stopping { since, overdue });
+    w.put("b", start_at_six());
+    w.go_to(6, 0, 0).await;
+    w.hands.set("b", RunState::Stopped);
+    w.hands.turn_on("b");
+    settle().await;
+    assert_eq!(w.result("b", "s"), Some(RunResult::Done));
+    assert_eq!(w.calls(), [""; 0]);
+
+    // One that waits for its turn does not wait for a server that others
+    // started and stop already.
+    let w = World::new().await;
+    w.put("a", start_at_six());
+    w.put("b", start_at_six());
+    w.hold("start a");
+    w.go_to(6, 0, 0).await;
+    w.hands.turn_on("b");
+    w.hands.set("b", RunState::Stopping { since, overdue });
+    settle().await;
+    assert_eq!(w.result("b", "s"), Some(RunResult::Stopped));
+    assert_eq!(w.calls(), ["start a"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_that_waits_again_leaves_a_server_alone_that_ran_meanwhile() {
+    for stays_on in [false, true] {
+        let w = World::new().await;
+        for id in ["a", "b"] {
+            w.hands.turn_on(id);
+            w.put(id, restart_at_six());
+        }
+        w.hold("stop a");
+        w.hold("start b");
+        w.go_to(6, 0, 0).await;
+        w.pass(180).await;
+        w.let_go("stop a").await;
+        w.calls();
+        w.hands.turn_on("a");
+        let result = match stays_on {
+            true => RunResult::Done,
+            false => {
+                w.hands.set("a", RunState::Stopped);
+                RunResult::Stopped
+            }
+        };
+        settle().await;
+        assert_eq!(w.result("a", "r"), Some(result), "{stays_on}");
+        w.let_go("start b").await;
+        assert_eq!(w.calls(), [""; 0], "{stays_on}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_looks_anew_at_a_run_that_began_while_it_waited_for_a_stop() {
+    let stopping = |w: &World| {
+        let since = w.clock.now();
+        let overdue = false;
+        w.hands.set("b", RunState::Stopping { since, overdue });
+    };
+    // Someone else starts it: that is waited for.
+    let w = World::new().await;
+    w.hands.turn_on("b");
+    stopping(&w);
+    w.put("b", start_at_six());
+    w.go_to(6, 0, 0).await;
+    let since = w.clock.now();
+    w.hands.set("b", RunState::Stopped);
+    w.hands.set("b", RunState::Starting { since });
+    settle().await;
+    assert_eq!(w.result("b", "s"), None);
+    w.hands.set("b", RunState::Running { since });
+    settle().await;
+    assert_eq!(w.result("b", "s"), Some(RunResult::Done));
+    assert_eq!(w.calls(), [""; 0]);
+
+    // It is on and being stopped again: it is started once it is off.
+    let w = World::new().await;
+    w.hands.turn_on("b");
+    stopping(&w);
+    w.put("b", start_at_six());
+    w.go_to(6, 0, 0).await;
+    w.hands.set("b", RunState::Stopped);
+    w.hands.turn_on("b");
+    stopping(&w);
+    settle().await;
+    assert_eq!(w.result("b", "s"), None);
+    assert_eq!(w.calls(), [""; 0]);
+    w.hands.set("b", RunState::Stopped);
+    settle().await;
+    assert_eq!(w.calls(), ["start b"]);
+    assert_eq!(w.result("b", "s"), Some(RunResult::Done));
 }

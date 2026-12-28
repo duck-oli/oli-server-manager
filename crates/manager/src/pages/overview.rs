@@ -1,4 +1,4 @@
-//! The overview of a server: the curve of the last hour, the console with its
+//! The overview of a server: the curve of the last ten minutes, the console with its
 //! command line, who is on the server, and what to open after a crash.
 //!
 //! The page only reads [`AppModel`] and asks its backend.
@@ -10,7 +10,7 @@ use gpui_kit::{
     Styled as _, Window, component::input::InputEvent, div, prelude::FluentBuilder as _,
 };
 use mcsm_core::{
-    metrics::{MarkKind, Overview, Usage},
+    metrics::{MarkKind, Overview, STEP, Usage},
     run::RunState,
 };
 use mcsm_ui::{
@@ -41,9 +41,9 @@ use players::Roster;
 
 pub const TITLE: &str = "현황";
 
-/// Minutes of the curve, the last one is now.
-const MINUTES: usize = 60;
-const LAST: usize = MINUTES - 1;
+/// Steps of the curve, the last one is now.
+const STEPS: usize = 60;
+const LAST: usize = STEPS - 1;
 /// Stands where nothing was measured: no zero.
 const NOTHING: &str = "—";
 /// Stands where the value of a server that does not run would be.
@@ -90,12 +90,22 @@ impl Metric {
     }
 }
 
+/// What a mark under the curve is called.
+fn mark_label(kind: &MarkKind) -> String {
+    match kind {
+        MarkKind::Joined(name) => format!("{} 접속", plain(name)),
+        MarkKind::Crashed => "비정상 종료".to_string(),
+        MarkKind::Backup { manual: false } => "자동 백업".to_string(),
+        MarkKind::Backup { manual: true } => "수동 백업".to_string(),
+    }
+}
+
 fn gigabytes(mb: u32) -> f32 {
     mb as f32 / 1024.
 }
 
-fn ago(minute: usize) -> String {
-    format!("{}분 전", LAST - minute)
+fn ago(step: usize) -> String {
+    super::time_ago((LAST - step) as u32 * STEP.as_secs() as u32)
 }
 
 pub struct OverviewPage {
@@ -103,8 +113,8 @@ pub struct OverviewPage {
     /// The server the page shows.
     server: Option<String>,
     metric: Metric,
-    /// The minute pointed at on the curve.
-    minute: Option<usize>,
+    /// The step pointed at on the curve.
+    step: Option<usize>,
     log: Log,
     command: Command,
     roster: Roster,
@@ -120,7 +130,7 @@ impl OverviewPage {
         let mut page = OverviewPage {
             server: None,
             metric: Metric::Cpu,
-            minute: None,
+            step: None,
             log: Log::new(cx),
             command: Command::new(window, cx),
             roster: Roster::new(cx),
@@ -147,7 +157,7 @@ impl OverviewPage {
         }
         // The curve is new when it is seen again, and nothing points at it.
         if other || !shown {
-            self.minute = None;
+            self.step = None;
         }
         let model = self.model.read(cx);
         let Some((item, view)) = model.selected().and_then(|item| Some((item, item.view()?)))
@@ -241,7 +251,7 @@ impl OverviewPage {
             .into_any_element()
     }
 
-    /// The value now, or that of the minute pointed at, and the curve.
+    /// The value now, or that of the step pointed at, and the curve.
     fn curve_card(
         &self,
         id: &str,
@@ -258,13 +268,13 @@ impl OverviewPage {
         };
         let history = view.overview.history;
         let past = history.map(|usage| usage.map(|usage| metric.say(usage)));
-        let pointed = self.minute.filter(|minute| *minute < LAST);
+        let pointed = self.step.filter(|step| *step < LAST);
         let (value, note) = match pointed {
-            Some(minute) => (
-                past[minute].clone().unwrap_or_else(|| NOTHING.to_string()),
-                ago(minute),
+            Some(step) => (
+                past[step].clone().unwrap_or_else(|| NOTHING.to_string()),
+                ago(step),
             ),
-            None => (now.clone(), "최근 1시간".to_string()),
+            None => (now.clone(), "최근 10분".to_string()),
         };
 
         let values = history.map(|usage| usage.map(|usage| metric.height(usage, given)));
@@ -279,27 +289,23 @@ impl OverviewPage {
                 || "기록 없음".to_string(),
                 |usage| format!("최고 {}", metric.say(*usage)),
             );
-        let name = format!("{} 최근 1시간, 지금 {now}, {highest}", metric.name());
-        let say = move |minute: usize| -> SharedString {
-            if minute >= LAST {
+        let name = format!("{} 최근 10분, 지금 {now}, {highest}", metric.name());
+        let say = move |step: usize| -> SharedString {
+            if step >= LAST {
                 return format!("지금, {now}").into();
             }
-            let value = past[minute].as_deref().unwrap_or("값 없음");
-            format!("{}, {value}", ago(minute)).into()
+            let value = past[step].as_deref().unwrap_or("값 없음");
+            format!("{}, {value}", ago(step)).into()
         };
         let marks: Vec<CurveMark> = view
             .overview
             .marks
             .iter()
             .filter_map(|mark| {
-                let minute = LAST.checked_sub(mark.minutes_ago as usize)?;
-                let label = match &mark.kind {
-                    MarkKind::Joined(name) => format!("{} 접속", plain(name)),
-                    MarkKind::Crashed => "비정상 종료".to_string(),
-                };
+                let step = LAST.checked_sub(mark.steps_ago as usize)?;
                 Some(CurveMark {
-                    minute,
-                    label: label.into(),
+                    step,
+                    label: mark_label(&mark.kind).into(),
                 })
             })
             .collect();
@@ -314,11 +320,11 @@ impl OverviewPage {
             Some(metric.limit()),
             marks,
         )
-        .hovered(self.minute)
+        .hovered(self.step)
         .walk(name, say)
-        .on_hover(move |minute, _, cx| {
+        .on_hover(move |step, _, cx| {
             let _ = page.update(cx, |page, cx| {
-                page.minute = minute;
+                page.step = step;
                 cx.notify();
             });
         });
@@ -407,7 +413,7 @@ impl Render for OverviewPage {
         let crowded = banner.is_some() && window.viewport_size().height < size::SHORT_BELOW;
         let curve = if crowded {
             // One that is not there cannot say that it was left.
-            self.minute = None;
+            self.step = None;
             None
         } else {
             Some(self.curve_card(&id, &view, cx))
@@ -460,5 +466,17 @@ impl Render for OverviewPage {
                     .child(players),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_backup_is_named_under_the_curve_by_its_kind() {
+        let named = |manual| mark_label(&MarkKind::Backup { manual });
+        assert_eq!(named(false), "자동 백업");
+        assert_eq!(named(true), "수동 백업");
     }
 }

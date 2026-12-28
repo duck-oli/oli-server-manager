@@ -264,10 +264,10 @@ impl Run {
     }
 
     /// Where the curve of the chosen server is, in the window.
-    fn curve_at(&self, cx: &mut TestAppContext, minute: usize) -> Point<Pixels> {
+    fn curve_at(&self, cx: &mut TestAppContext, step: usize) -> Point<Pixels> {
         let bounds = self.step(cx, |window, _| window.find("usage-oak").bounds());
         point(
-            bounds.left() + bounds.size.width * (minute as f32 / 59.),
+            bounds.left() + bounds.size.width * (step as f32 / 59.),
             bounds.top() + px(48.),
         )
     }
@@ -348,18 +348,18 @@ fn lines(run: &Run, cx: &mut TestAppContext) -> Vec<String> {
 fn hover_shows_past_value(cx: &mut TestAppContext) {
     let run = mockup(cx);
     assert!(run.shows(cx, "23%"));
-    assert!(run.shows(cx, "최근 1시간"));
+    assert!(run.shows(cx, "최근 10분"));
 
     let at = run.curve_at(cx, 40);
     run.move_to(cx, at);
     assert!(run.shows(cx, "92%"));
-    assert!(run.shows(cx, "19분 전"));
+    assert!(run.shows(cx, "3분 10초 전"));
 
     run.move_to(cx, point(px(0.), px(0.)));
     let names = run.names(cx);
     assert!(names.iter().any(|name| name == "23%"), "{names:?}");
-    assert!(names.iter().any(|name| name == "최근 1시간"), "{names:?}");
-    assert!(!run.shows(cx, "19분 전"));
+    assert!(names.iter().any(|name| name == "최근 10분"), "{names:?}");
+    assert!(!run.shows(cx, "3분 10초 전"));
 }
 
 #[gpui_kit::test]
@@ -369,11 +369,11 @@ fn memory_tab(cx: &mut TestAppContext) {
     run.click(cx, "메모리");
     assert!(run.shows(cx, "4.1 GB"));
 
-    // A minute of the past is told in the same way.
+    // A step of the past is told in the same way.
     let at = run.curve_at(cx, 40);
     run.move_to(cx, at);
     assert!(run.shows(cx, "3.8 GB"));
-    assert!(run.shows(cx, "19분 전"));
+    assert!(run.shows(cx, "3분 10초 전"));
 }
 
 #[gpui_kit::test]
@@ -648,35 +648,38 @@ fn a_server_that_is_prepared_says_why_no_command_goes(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn keyboard_walks_the_curve(cx: &mut TestAppContext) {
     let run = mockup(cx);
-    let curve = "CPU 최근 1시간, 지금 23%, 최고 92%";
+    let curve = "CPU 최근 10분, 지금 23%, 최고 92%";
     run.tab_to(cx, curve);
-    assert!(run.shows(cx, "최근 1시간"));
+    assert!(run.shows(cx, "최근 10분"));
     assert_eq!(run.node(cx, curve)["value"], "지금, 23%");
 
     run.press(cx, "left");
-    assert!(run.shows(cx, "1분 전"));
+    assert!(run.shows(cx, "10초 전"));
     for _ in 0..18 {
         run.press(cx, "left");
     }
-    assert!(run.shows(cx, "19분 전"));
-    assert_eq!(run.node(cx, curve)["value"], "19분 전, 92%");
+    assert!(run.shows(cx, "3분 10초 전"));
+    assert_eq!(run.node(cx, curve)["value"], "3분 10초 전, 92%");
     run.press(cx, "home");
-    assert!(run.shows(cx, "59분 전"));
+    assert!(run.shows(cx, "9분 50초 전"));
     run.press(cx, "left");
-    assert!(run.shows(cx, "59분 전"), "there is nothing older");
+    assert!(run.shows(cx, "9분 50초 전"), "there is nothing older");
     run.press(cx, "end");
+    assert!(!run.shows(cx, "초 전"));
     assert!(!run.shows(cx, "분 전"));
     run.press(cx, "right");
+    assert!(!run.shows(cx, "초 전"));
     assert!(!run.shows(cx, "분 전"));
     run.press(cx, "left");
     run.press(cx, "escape");
+    assert!(!run.shows(cx, "초 전"));
     assert!(!run.shows(cx, "분 전"));
 
     // It goes with the focus.
     run.press(cx, "left");
-    assert!(run.shows(cx, "1분 전"));
+    assert!(run.shows(cx, "10초 전"));
     run.press(cx, "tab");
-    assert!(!run.shows(cx, "1분 전"));
+    assert!(!run.shows(cx, "10초 전"));
 }
 
 #[gpui_kit::test]
@@ -698,12 +701,12 @@ fn no_zero_before_the_first_measurement(cx: &mut TestAppContext) {
     assert!(!run.shows(cx, "0.0 GB"));
     run.click(cx, "CPU");
 
-    // A minute without a value.
+    // A step without a value.
     let at = run.curve_at(cx, 10);
     run.move_to(cx, at);
     let names = run.names(cx);
     assert!(names.iter().any(|name| name == "—"), "{names:?}");
-    assert!(names.iter().any(|name| name == "49분 전"), "{names:?}");
+    assert!(names.iter().any(|name| name == "8분 10초 전"), "{names:?}");
     let at = run.curve_at(cx, 30);
     run.move_to(cx, at);
     assert!(run.shows(cx, "40%"));
@@ -849,7 +852,7 @@ fn the_keyboard_reaches_every_part_of_the_overview(cx: &mut TestAppContext) {
     for name in [
         "주소 복사",
         "CPU",
-        "CPU 최근 1시간, 지금 꺼짐, 최고 92%",
+        "CPU 최근 10분, 지금 꺼짐, 최고 92%",
         "콘솔",
     ] {
         run.tab_to(cx, name);
@@ -1098,8 +1101,8 @@ fn readings_of_a_run_go_when_it_ends_or_another_begins(cx: &mut TestAppContext) 
     );
     assert!(!run.has(cx, "23%") && !run.has(cx, "민들레"));
     assert!(run.has(cx, "—"));
-    // The hour is of the server.
-    assert!(run.has(cx, "CPU 최근 1시간, 지금 —, 최고 92%"));
+    // The ten minutes are of the server.
+    assert!(run.has(cx, "CPU 최근 10분, 지금 —, 최고 92%"));
     let net = cx.read(|cx| run.model.read(cx).current().unwrap().overview.net);
     assert_eq!(net, NetState::Waiting);
 
@@ -1127,7 +1130,7 @@ fn readings_from_before_another_server_was_chosen_are_not_shown(cx: &mut TestApp
     run.backend.hold_overview();
     run.click(cx, "참나무 마을, 켜짐");
     assert!(!run.has(cx, "23%") && !run.has(cx, "민들레"));
-    assert!(run.has(cx, "CPU 최근 1시간, 지금 —, 최고 92%"));
+    assert!(run.has(cx, "CPU 최근 10분, 지금 —, 최고 92%"));
     run.backend.release_overview();
     cx.run_until_parked();
     assert!(run.has(cx, "23%") && run.has(cx, "민들레"));
@@ -1187,7 +1190,7 @@ fn a_new_state_waits_for_readings_from_its_own_run(cx: &mut TestAppContext) {
     run.backend.begin_run(OAK);
     run.set_state(cx, OAK, running());
     assert!(!run.has(cx, "23%") && !run.has(cx, "민들레"));
-    assert!(run.has(cx, "CPU 최근 1시간, 지금 —, 최고 92%"));
+    assert!(run.has(cx, "CPU 최근 10분, 지금 —, 최고 92%"));
 
     run.set_overview(cx, OAK, overview);
     assert!(run.has(cx, "23%") && run.has(cx, "민들레"));
@@ -1401,7 +1404,7 @@ fn a_server_that_is_off_is_said_to_be_off(cx: &mut TestAppContext) {
     };
     run.set_state(cx, OAK, RunState::Stopped);
     assert_eq!(readout(cx).as_deref(), Some("꺼짐"));
-    assert!(run.has(cx, "CPU 최근 1시간, 지금 꺼짐, 최고 92%"));
+    assert!(run.has(cx, "CPU 최근 10분, 지금 꺼짐, 최고 92%"));
     run.click(cx, "메모리");
     assert_eq!(readout(cx).as_deref(), Some("꺼짐"));
     run.set_state(cx, OAK, crashed(None));

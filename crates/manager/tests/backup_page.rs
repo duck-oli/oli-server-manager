@@ -6,6 +6,7 @@
 use std::{
     cell::Cell,
     collections::HashMap,
+    path::PathBuf,
     rc::Rc,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -24,15 +25,17 @@ use mcsm_core::{
     },
     jobs::JobState,
     model::ServerKind,
-    plans::{AUTO_BACKUP, Plans, When},
+    plans::{AUTO_BACKUP, BackupPlan, Plans, TimeOfDay, When},
     run::RunState,
     schedule::{Clock as _, Local, WindowsClock},
 };
 use mcsm_manager::{
-    AppModel, Desktop, Notification, Page,
+    AppModel, Desktop, Notification, OpenError, Page,
+    backend::{ParentFolder, ScheduleChange},
     demo::{Call, DemoBackend},
     open_main_window,
 };
+use mcsm_ui::tokens::motion;
 
 const OAK: &str = "oak";
 const NAME: &str = "참나무 마을";
@@ -182,6 +185,88 @@ impl Run {
             .filter(|other| *other == call)
             .count()
     }
+
+    /// Presses the button of this name of the dialog in front, once that has
+    /// been there long enough to have been seen.
+    fn answer(&self, cx: &mut TestAppContext, label: &str) {
+        seen(cx);
+        self.answer_at_once(cx, label);
+    }
+
+    /// The same, as a press that was on its way when the dialog came.
+    fn answer_at_once(&self, cx: &mut TestAppContext, label: &str) {
+        self.step(cx, |window, cx| {
+            let found = window
+                .find_all_by_label(label)
+                .into_iter()
+                .find(|found| format!("{:?}", found.path()).contains("dialog-"))
+                .unwrap_or_else(|| panic!("no answer is called {label}"));
+            let id = found.path().last().unwrap().clone();
+            window.click(id, cx);
+        });
+    }
+
+    fn checked(&self, cx: &mut TestAppContext, name: &str) -> bool {
+        self.step(cx, |window, _| {
+            window.find_by_label(name).checked() == Some(true)
+        })
+    }
+
+    fn value(&self, cx: &mut TestAppContext, name: &str) -> String {
+        self.step(cx, |window, _| {
+            window
+                .find_by_label(name)
+                .value()
+                .unwrap_or_default()
+                .to_string()
+        })
+    }
+
+    fn open_settings(&self, cx: &mut TestAppContext) {
+        self.open_backups(cx);
+        self.click(cx, "백업 설정");
+    }
+
+    /// Picks `dir` in the dialog of Windows that [바꾸기] opens.
+    fn choose_folder(&self, cx: &mut TestAppContext, dir: &str) {
+        self.click(cx, "백업 폴더 바꾸기");
+        let dir = PathBuf::from(dir);
+        cx.simulate_path_prompt_response(move |options| {
+            assert!(options.directories && !options.files && !options.multiple);
+            Some(vec![dir])
+        });
+        cx.run_until_parked();
+    }
+
+    /// Every plan that was asked to be saved, with what was said about the
+    /// backups there are.
+    fn saved_plans(&self) -> Vec<(BackupPlan, bool)> {
+        self.backend
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::SetBackupPlan(_, plan, take_along) => Some((plan, take_along)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn intervals(&self) -> Vec<Option<When>> {
+        self.backend
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::ChangeSchedules(_, ScheduleChange::SetInterval(when)) => Some(when),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// Lets a dialog be there long enough to have been seen.
+fn seen(cx: &mut TestAppContext) {
+    cx.executor()
+        .advance_clock(motion::ARM + Duration::from_millis(1));
 }
 
 fn a11y_tree(window: &Window) -> serde_json::Value {
@@ -448,7 +533,8 @@ fn restoring_asks_and_names_the_backup(cx: &mut TestAppContext) {
             OAK.into(),
             Tab::Auto,
             "a1".into(),
-            What::World
+            What::World,
+            true
         )),
         0
     );
@@ -474,19 +560,21 @@ fn restoring_asks_and_names_the_backup(cx: &mut TestAppContext) {
             OAK.into(),
             Tab::Auto,
             "a1".into(),
-            What::World
+            What::World,
+            true
         )),
         0
     );
 
     // Clicking the button itself restores.
-    run.click(cx, "끄고 되살리기");
+    run.answer(cx, "끄고 되살리기");
     assert_eq!(
         run.count(&Call::RestoreBackup(
             OAK.into(),
             Tab::Auto,
             "a1".into(),
-            What::World
+            What::World,
+            true
         )),
         1
     );
@@ -510,7 +598,8 @@ fn restoring_asks_and_names_the_backup(cx: &mut TestAppContext) {
             OAK.into(),
             Tab::Manual,
             "m1".into(),
-            What::Whole
+            What::Whole,
+            false
         )),
         0
     );
@@ -520,44 +609,32 @@ fn restoring_asks_and_names_the_backup(cx: &mut TestAppContext) {
     run.backend
         .set_state(OAK, RunState::Running { since: started });
     cx.run_until_parked();
-    run.click(cx, "되살리기");
+    run.answer(cx, "되살리기");
     assert_eq!(
         run.count(&Call::RestoreBackup(
             OAK.into(),
             Tab::Manual,
             "m1".into(),
-            What::Whole
+            What::Whole,
+            false
         )),
         0
     );
     assert!(run.has(cx, "끄고 되살리기"));
-    run.click(cx, "끄고 되살리기");
+    run.answer(cx, "끄고 되살리기");
     assert_eq!(
         run.count(&Call::RestoreBackup(
             OAK.into(),
             Tab::Manual,
             "m1".into(),
-            What::Whole
+            What::Whole,
+            true
         )),
         1
     );
 
     // 3. A backup from a newer game version warns that the world may not open.
-    run.backend.set_versions(
-        ServerKind::Vanilla,
-        None,
-        vec![
-            mcsm_core::provider::GameVersion {
-                id: "26.5".into(),
-                stable: true,
-            },
-            mcsm_core::provider::GameVersion {
-                id: "26.4.1".into(),
-                stable: true,
-            },
-        ],
-        SystemTime::now(),
-    );
+    run.backend.set_newer_games(&["26.5"]);
     let mut newer = sample_overview();
     newer.manual.backups[0].game = "26.5".into();
     run.backend.set_backups(OAK, newer);
@@ -600,7 +677,7 @@ fn a_kept_backup_cannot_be_deleted(cx: &mut TestAppContext) {
 
     // Confirming deletes it.
     run.click(cx, "오늘 18:00, 지우기");
-    run.click(cx, "지우기");
+    run.answer(cx, "지우기");
     assert_eq!(
         run.count(&Call::DeleteBackup(OAK.into(), Tab::Auto, "a1".into())),
         1
@@ -683,7 +760,8 @@ fn everything_works_with_the_keyboard(cx: &mut TestAppContext) {
             OAK.into(),
             Tab::Auto,
             "a1".into(),
-            What::World
+            What::World,
+            false
         )),
         0
     );
@@ -694,13 +772,15 @@ fn everything_works_with_the_keyboard(cx: &mut TestAppContext) {
     assert!(run.focused(cx, "취소"));
     run.press(cx, "tab");
     assert!(run.focused(cx, "되살리기"));
+    seen(cx);
     run.press(cx, "enter");
     assert_eq!(
         run.count(&Call::RestoreBackup(
             OAK.into(),
             Tab::Auto,
             "a1".into(),
-            What::World
+            What::World,
+            false
         )),
         1
     );
@@ -720,4 +800,968 @@ fn everything_works_with_the_keyboard(cx: &mut TestAppContext) {
             .count(),
         0
     );
+}
+
+/// The plans of [`backend_with_backups`] with the backups in this folder.
+fn plans_in(dir: &str) -> Plans {
+    let mut plans = Plans::default();
+    plans.set_auto_backup(Some(When::Every { minutes: 180 }));
+    plans.backup.dir = Some(dir.into());
+    plans
+}
+
+const ONE_DRIVE: &str = "OneDrive 안의 폴더는 월드가 손상될 수 있어 다른 폴더를 권합니다";
+
+#[gpui_kit::test]
+fn the_folder_of_the_backups_is_opened_from_its_settings(cx: &mut TestAppContext) {
+    let backend = backend_with_backups();
+    backend.set_plans(OAK, plans_in(r"D:\old"));
+    let run = launch(cx, backend);
+    run.open_settings(cx);
+
+    run.click(cx, "백업 폴더 열기");
+    assert_eq!(run.count(&Call::OpenBackupFolder(OAK.into())), 1);
+    run.tab_to(cx, "백업 폴더 열기");
+    run.press(cx, "enter");
+    assert_eq!(run.count(&Call::OpenBackupFolder(OAK.into())), 2);
+
+    for (error, said) in [
+        (OpenError::Gone, "파일을 찾을 수 없습니다."),
+        (OpenError::Link, "바로가기라서 열지 않았습니다."),
+    ] {
+        run.backend.fail_next_open(error);
+        run.click(cx, "백업 폴더 열기");
+        assert!(run.shows(cx, said), "{:?}", run.names(cx));
+        run.answer(cx, "닫기");
+    }
+}
+
+#[gpui_kit::test]
+fn there_is_no_folder_to_open_before_there_is_one(cx: &mut TestAppContext) {
+    let backend = backend_with_backups();
+    let mut plans = plans_in(r"D:\old");
+    plans.backup.dir = None;
+    backend.set_plans(OAK, plans);
+    let run = launch(cx, backend);
+    run.open_settings(cx);
+    assert!(run.has(cx, "백업 폴더 바꾸기"));
+    assert!(!run.has(cx, "백업 폴더 열기"));
+}
+
+#[gpui_kit::test]
+fn the_settings_save_each_change_at_once(cx: &mut TestAppContext) {
+    let backend = backend_with_backups();
+    backend.set_plans(OAK, plans_in(r"D:\minecraft-backup\참나무 마을"));
+    let run = launch(cx, backend);
+    run.open_settings(cx);
+
+    assert!(run.shows(cx, "자동 백업 간격"));
+    assert!(run.shows(cx, r"D:\minecraft-backup\참나무 마을"));
+    assert!(run.checked(cx, "3시간, 자동 백업 간격"));
+    assert!(!run.shows(cx, "예약에서 정함"));
+    assert!(!run.checked(cx, "서버를 끌 때 백업"));
+    assert!(run.checked(cx, "14일, 오래된 자동 백업 지우기"));
+    assert_eq!(run.value(cx, "전체 용량 제한, GB"), "20");
+    assert!(run.checked(cx, "전체 용량 제한 켜기"));
+
+    // The folder is not sent along: it stays as it is, also while it is moved.
+    run.click(cx, "서버를 끌 때 백업");
+    let on_stop = BackupPlan {
+        on_stop: true,
+        ..BackupPlan::default()
+    };
+    assert_eq!(run.saved_plans(), [(on_stop.clone(), false)]);
+    assert!(run.checked(cx, "서버를 끌 때 백업"));
+
+    // Keeping longer deletes nothing, so nothing is asked.
+    run.click(cx, "안 지움, 오래된 자동 백업 지우기");
+    let kept = BackupPlan {
+        keep_days: None,
+        ..on_stop.clone()
+    };
+    assert_eq!(run.saved_plans().last(), Some(&(kept.clone(), false)));
+    assert!(run.checked(cx, "안 지움, 오래된 자동 백업 지우기"));
+
+    run.click(cx, "전체 용량 제한 켜기");
+    assert_eq!(run.saved_plans().last().unwrap().0.limit_gb, None);
+    assert!(!run.checked(cx, "전체 용량 제한 켜기"));
+
+    run.click(cx, "백업 설정 닫기");
+    assert!(run.shows(cx, "마지막 백업 오늘 18:00"));
+    assert!(!run.shows(cx, "자동 백업 간격"));
+}
+
+#[gpui_kit::test]
+fn the_settings_work_with_the_keyboard(cx: &mut TestAppContext) {
+    let run = launch(cx, backend_with_backups());
+    run.open_backups(cx);
+    run.tab_to(cx, "백업 설정");
+    run.press(cx, "enter");
+    assert!(run.focused(cx, "백업 설정 닫기"));
+
+    run.press(cx, "tab");
+    assert!(run.focused(cx, "3시간, 자동 백업 간격"));
+    run.press(cx, "right");
+    assert_eq!(run.intervals(), [Some(When::Every { minutes: 360 })]);
+    run.tab_to(cx, "서버를 끌 때 백업");
+    run.press(cx, "space");
+    assert_eq!(run.saved_plans().len(), 1);
+    run.tab_to(cx, "14일, 오래된 자동 백업 지우기");
+    run.tab_to(cx, "전체 용량 제한, GB");
+    run.tab_to(cx, "전체 용량 제한 켜기");
+    run.tab_to(cx, "백업 폴더 바꾸기");
+
+    run.tab_to(cx, "백업 설정 닫기");
+    run.press(cx, "enter");
+    assert!(run.focused(cx, "백업 설정"));
+    assert!(run.shows(cx, "마지막 백업 오늘 18:00"));
+}
+
+#[gpui_kit::test]
+fn a_setting_that_cannot_be_saved_goes_back_and_is_told_once(cx: &mut TestAppContext) {
+    let run = launch(cx, backend_with_backups());
+    run.open_settings(cx);
+    run.backend
+        .fail_next_backup(Error::BackupPlace(BadPlace::NotWritable));
+    run.click(cx, "서버를 끌 때 백업");
+
+    let title = "백업 설정을 바꾸지 못했습니다";
+    let told = |names: Vec<String>| names.iter().filter(|name| *name == title).count();
+    assert_eq!(told(run.names(cx)), 1);
+    run.press(cx, "escape");
+    assert_eq!(told(run.names(cx)), 0);
+    assert!(!run.checked(cx, "서버를 끌 때 백업"));
+}
+
+#[gpui_kit::test]
+fn lowering_the_limit_asks_how_many_go(cx: &mut TestAppContext) {
+    let backend = backend_with_backups();
+    backend.set_plan_deletes(3);
+    let run = launch(cx, backend);
+    run.open_settings(cx);
+    let question = "자동 백업 3개가 지워집니다. 바꿀까요?";
+
+    // Fewer days: how many go is asked of the plan as it is about to be.
+    run.click(cx, "7일, 오래된 자동 백업 지우기");
+    assert!(run.shows(cx, question));
+    let week = BackupPlan {
+        keep_days: Some(7),
+        ..BackupPlan::default()
+    };
+    assert_eq!(
+        run.count(&Call::BackupPlanDeletes(OAK.into(), week.clone())),
+        1
+    );
+    assert_eq!(run.saved_plans(), []);
+    run.answer(cx, "취소");
+    assert!(run.checked(cx, "14일, 오래된 자동 백업 지우기"));
+    assert_eq!(run.saved_plans(), []);
+    run.click(cx, "7일, 오래된 자동 백업 지우기");
+    run.answer(cx, "바꾸기");
+    assert_eq!(run.saved_plans(), [(week.clone(), false)]);
+    assert!(run.checked(cx, "7일, 오래된 자동 백업 지우기"));
+
+    // A lower limit, typed. One that is given up goes back.
+    run.type_in(cx, "전체 용량 제한, GB", "5");
+    run.press(cx, "enter");
+    assert!(run.shows(cx, question));
+    run.answer(cx, "취소");
+    assert_eq!(run.value(cx, "전체 용량 제한, GB"), "20");
+    assert_eq!(run.saved_plans().len(), 1);
+    run.type_in(cx, "전체 용량 제한, GB", "5");
+    run.press(cx, "enter");
+    // A stray Enter does not delete.
+    run.press(cx, "enter");
+    assert_eq!(run.saved_plans().len(), 1);
+    run.type_in(cx, "전체 용량 제한, GB", "5");
+    run.press(cx, "enter");
+    run.answer(cx, "바꾸기");
+    let lower = BackupPlan {
+        limit_gb: Some(5),
+        ..week
+    };
+    assert_eq!(run.saved_plans().last(), Some(&(lower, false)));
+    assert_eq!(run.value(cx, "전체 용량 제한, GB"), "5");
+
+    // A higher one deletes nothing more.
+    run.type_in(cx, "전체 용량 제한, GB", "40");
+    run.press(cx, "enter");
+    assert!(!run.shows(cx, question));
+    assert_eq!(run.saved_plans().last().unwrap().0.limit_gb, Some(40));
+
+    // Switching the limit off asks nothing, and on again it does.
+    run.click(cx, "전체 용량 제한 켜기");
+    assert_eq!(run.saved_plans().last().unwrap().0.limit_gb, None);
+    run.click(cx, "전체 용량 제한 켜기");
+    assert!(run.shows(cx, question));
+    run.answer(cx, "바꾸기");
+    assert_eq!(run.saved_plans().last().unwrap().0.limit_gb, Some(40));
+
+    // Where nothing would go, a lower limit is just saved.
+    run.backend.set_plan_deletes(0);
+    run.type_in(cx, "전체 용량 제한, GB", "30");
+    run.press(cx, "enter");
+    assert!(!run.shows(cx, "지워집니다"));
+    assert_eq!(run.saved_plans().last().unwrap().0.limit_gb, Some(30));
+
+    // What is no number of GB is not saved.
+    let before = run.saved_plans().len();
+    run.type_in(cx, "전체 용량 제한, GB", "0");
+    run.press(cx, "enter");
+    assert!(run.shows(cx, "1 이상의 숫자로 적어 주세요"));
+    assert_eq!(run.saved_plans().len(), before);
+}
+
+#[gpui_kit::test]
+fn a_manual_backup_over_the_limit_asks_first(cx: &mut TestAppContext) {
+    let mut over = sample_overview();
+    over.limit = Some(5 * GIB);
+    let backend = backend_with_backups();
+    backend.set_backups(OAK, over);
+    let run = launch(cx, backend);
+    run.open_backups(cx);
+    run.click(cx, "수동 백업");
+    let warning = "용량 제한을 넘을 수 있습니다.";
+    let backed_up = |run: &Run| {
+        let calls = run.backend.calls();
+        calls
+            .iter()
+            .filter(|call| matches!(call, Call::BackUp(..)))
+            .count()
+    };
+
+    run.click(cx, "지금 백업");
+    assert!(run.shows(cx, warning));
+    assert_eq!(backed_up(&run), 0);
+    run.answer(cx, "취소");
+    assert_eq!(backed_up(&run), 0);
+    run.click(cx, "지금 백업");
+    run.answer(cx, "백업하기");
+    assert_eq!(backed_up(&run), 1);
+
+    run.backend.set_backups(OAK, sample_overview());
+    cx.run_until_parked();
+    run.click(cx, "지금 백업");
+    assert!(!run.shows(cx, warning));
+}
+
+#[gpui_kit::test]
+fn the_interval_and_the_schedule_show_the_same(cx: &mut TestAppContext) {
+    let run = launch(cx, backend_with_backups());
+    run.open_settings(cx);
+    let option = |label: &str| format!("{label}, 자동 백업 간격");
+
+    run.click(cx, &option("1시간"));
+    assert_eq!(run.intervals(), [Some(When::Every { minutes: 60 })]);
+    assert!(run.checked(cx, &option("1시간")));
+    run.click(cx, "예약");
+    assert!(run.shows(cx, "1시간마다"));
+
+    // A time that is none of the choices is said to be set with the schedules.
+    let daily = When::Daily {
+        at: TimeOfDay { hour: 4, minute: 0 },
+    };
+    let mut plans = run.backend.plans_now(OAK);
+    plans.set_auto_backup(Some(daily));
+    run.backend.set_plans(OAK, plans);
+    run.click(cx, "백업");
+    assert!(run.shows(cx, "예약에서 정함"));
+    for label in ["1시간", "3시간", "6시간", "안 함"] {
+        assert!(!run.checked(cx, &option(label)), "{label}");
+    }
+
+    run.click(cx, &option("안 함"));
+    assert_eq!(run.intervals().last(), Some(&None));
+    assert!(run.checked(cx, &option("안 함")));
+    assert!(!run.shows(cx, "예약에서 정함"));
+    run.click(cx, "예약");
+    assert!(!run.shows(cx, "매일 4:00"));
+}
+
+#[gpui_kit::test]
+fn a_new_folder_asks_whether_the_backups_move(cx: &mut TestAppContext) {
+    let backend = backend_with_backups();
+    backend.set_plans(OAK, plans_in(r"D:\old"));
+    let run = launch(cx, backend);
+    run.open_settings(cx);
+    let question = "이미 있는 백업도 옮길까요?";
+    let to = |run: &Run| {
+        let (plan, take_along) = run.saved_plans().pop().unwrap();
+        (plan.dir.unwrap(), take_along)
+    };
+
+    run.choose_folder(cx, r"E:\new");
+    assert!(run.shows(cx, question));
+    assert_eq!(run.saved_plans(), []);
+    run.answer(cx, "취소");
+    assert_eq!(run.saved_plans(), []);
+    run.choose_folder(cx, r"E:\new");
+    run.answer(cx, "옮기기");
+    assert_eq!(to(&run), (PathBuf::from(r"E:\new"), true));
+    assert!(run.shows(cx, r"E:\new"));
+    run.choose_folder(cx, r"E:\other");
+    run.answer(cx, "그대로 두기");
+    assert_eq!(to(&run), (PathBuf::from(r"E:\other"), false));
+
+    // The folder that is in use already changes nothing.
+    run.choose_folder(cx, r"E:\other");
+    assert!(!run.shows(cx, question));
+    assert_eq!(run.saved_plans().len(), 2);
+
+    // Without a backup there is nothing to ask about.
+    run.backend.set_backups(OAK, BackupOverview::default());
+    cx.run_until_parked();
+    run.choose_folder(cx, r"E:\empty");
+    assert!(!run.shows(cx, question));
+    assert_eq!(to(&run), (PathBuf::from(r"E:\empty"), false));
+}
+
+#[gpui_kit::test]
+fn a_folder_inside_one_drive_is_told(cx: &mut TestAppContext) {
+    let inside = r"C:\Users\me\OneDrive\백업";
+    let backend = backend_with_backups();
+    backend.set_plans(OAK, plans_in(r"D:\old"));
+    backend.set_parent(
+        inside,
+        ParentFolder {
+            writable: true,
+            one_drive: true,
+            own: false,
+        },
+    );
+    let run = launch(cx, backend);
+    run.open_settings(cx);
+    assert!(!run.shows(cx, ONE_DRIVE));
+
+    run.choose_folder(cx, inside);
+    assert!(run.shows(cx, ONE_DRIVE));
+    run.answer(cx, "그대로 두기");
+    // It stays said beside the folder.
+    assert!(run.shows(cx, ONE_DRIVE));
+}
+
+#[gpui_kit::test]
+fn links_a_manual_backup_could_not_hold_are_told(cx: &mut TestAppContext) {
+    let backend = backend_with_backups();
+    backend.set_links_left_out(2);
+    let run = launch(cx, backend);
+    run.open_backups(cx);
+    run.click(cx, "수동 백업");
+    run.click(cx, "지금 백업");
+    run.answer(cx, "백업하기");
+    assert!(run.shows(cx, "바로가기 2개는 담지 않았습니다."));
+}
+
+#[gpui_kit::test]
+fn where_the_backups_are_is_told_after_a_server_is_removed(cx: &mut TestAppContext) {
+    let dir = r"D:\minecraft-backup\참나무 마을";
+    let title = "'참나무 마을'의 백업은 남아 있습니다";
+    for (button, call) in [
+        ("목록에서 빼기", Call::Forget(OAK.into())),
+        ("휴지통으로 보내기", Call::Trash(OAK.into())),
+    ] {
+        let backend = backend_with_backups();
+        backend.set_plans(OAK, plans_in(dir));
+        let run = launch(cx, backend);
+        run.click(cx, "설정");
+        run.click(cx, "서버 실행");
+        run.click(cx, button);
+        assert!(!run.shows(cx, title));
+        run.answer(cx, button);
+        assert_eq!(run.count(&call), 1);
+        assert!(run.shows(cx, title), "{button}");
+        assert!(run.shows(cx, dir), "{button}");
+    }
+
+    // A server without backups has none to tell of.
+    let backend = backend_with_backups();
+    backend.set_backups(OAK, BackupOverview::default());
+    let run = launch(cx, backend);
+    run.click(cx, "설정");
+    run.click(cx, "서버 실행");
+    run.click(cx, "목록에서 빼기");
+    run.answer(cx, "목록에서 빼기");
+    assert!(!run.shows(cx, "백업은 남아 있습니다"));
+}
+
+#[gpui_kit::test]
+fn automatic_backups_are_turned_on_from_the_empty_page(cx: &mut TestAppContext) {
+    let backend = DemoBackend::empty_mockup().with_server(OAK, NAME);
+    let run = launch(cx, backend);
+    run.open_backups(cx);
+    assert!(run.has(cx, "지금 백업"));
+
+    run.click(cx, "자동 백업 켜기");
+    // As a server that is made here starts.
+    assert_eq!(run.intervals(), [Some(When::Every { minutes: 180 })]);
+    let on = BackupPlan {
+        on_stop: true,
+        ..BackupPlan::default()
+    };
+    assert_eq!(run.saved_plans(), [(on, false)]);
+    assert!(!run.has(cx, "자동 백업 켜기"));
+    assert!(run.has(cx, "지금 백업"));
+
+    // The settings are there also before the first backup.
+    run.click(cx, "백업 설정");
+    assert!(run.checked(cx, "서버를 끌 때 백업"));
+}
+
+#[gpui_kit::test]
+fn a_manual_backup_is_shown_in_explorer(cx: &mut TestAppContext) {
+    let run = launch(cx, backend_with_backups());
+    run.open_backups(cx);
+    assert!(!run.has(cx, "오늘 18:00, 탐색기에서 보기"));
+    run.click(cx, "수동 백업");
+    assert!(run.has(cx, "오늘 13:20, 메모"));
+    run.click(cx, "오늘 13:20, 탐색기에서 보기");
+    assert_eq!(run.count(&Call::ShowBackup(OAK.into(), "m1".into())), 1);
+
+    run.backend.fail_next_open(OpenError::Gone);
+    run.click(cx, "오늘 13:20, 탐색기에서 보기");
+    assert!(run.shows(cx, "파일을 찾을 수 없습니다."));
+}
+
+#[gpui_kit::test]
+fn whether_a_backup_is_newer_is_asked_of_the_core(cx: &mut TestAppContext) {
+    let mut overview = sample_overview();
+    overview.manual.backups[0].game = "99.1".into();
+    let backend = backend_with_backups();
+    backend.set_backups(OAK, overview);
+    backend.set_newer_games(&["99.1"]);
+    let run = launch(cx, backend);
+    run.open_backups(cx);
+    run.click(cx, "수동 백업");
+    let warning = "월드가 열리지 않을 수 있습니다.";
+
+    run.click(cx, "오늘 13:20, 되살리기");
+    assert!(run.shows(cx, warning));
+    let now = "26.4.1".to_string();
+    assert_eq!(run.count(&Call::NewerGame("99.1".into(), now)), 1);
+    run.answer(cx, "취소");
+
+    let other = run.names(cx);
+    let other = other.iter().find(|name| name.ends_with("20:00, 되살리기"));
+    run.click(cx, other.expect("the second manual backup"));
+    assert!(run.shows(cx, "백업으로 되살릴까요?"));
+    assert!(!run.shows(cx, warning));
+}
+
+#[gpui_kit::test]
+fn backups_that_cannot_be_read_are_told_in_the_summary(cx: &mut TestAppContext) {
+    let run = launch(cx, backend_with_backups());
+    run.open_backups(cx);
+    assert!(!run.shows(cx, "읽을 수 없는 백업"));
+
+    let mut unreadable = sample_overview();
+    unreadable.auto.unreadable = 1;
+    unreadable.manual.unreadable = 1;
+    run.backend.set_backups(OAK, unreadable);
+    cx.run_until_parked();
+    assert!(run.shows(cx, "읽을 수 없는 백업 2개"));
+    run.click(cx, "수동 백업");
+    assert!(run.shows(cx, "읽을 수 없는 백업 2개"));
+
+    // Also where none can be read: the page is not the empty one.
+    let mut none = BackupOverview::default();
+    none.manual.unreadable = 1;
+    run.backend.set_backups(OAK, none);
+    cx.run_until_parked();
+    assert!(run.shows(cx, "읽을 수 없는 백업 1개"));
+}
+
+/// The bar is there while the scrolled part is longer than what the bar lies
+/// over, which stops short of the list's place by the padding around it.
+#[gpui_kit::test]
+fn no_scroll_bar_is_seen_where_nothing_scrolls(cx: &mut TestAppContext) {
+    let run = launch(cx, backend_with_backups());
+    run.open_backups(cx);
+    let (place, list) = run.step(cx, |window, _| {
+        (
+            window.find("backup-list-place").bounds().size.height,
+            window.find("backup-list").bounds().size.height,
+        )
+    });
+    let around = gpui_kit::px(2. * 8.);
+    assert!(list <= place - around, "{list:?} in {place:?}");
+}
+
+fn restores(run: &Run) -> Vec<(String, bool)> {
+    let calls = run.backend.calls().into_iter();
+    calls
+        .filter_map(|call| match call {
+            Call::RestoreBackup(_, _, backup, _, may_stop) => Some((backup, may_stop)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The server can be on before the screen has heard of it: the backend says
+/// so, and then stopping it is asked about.
+#[gpui_kit::test]
+fn a_server_that_is_on_by_then_is_asked_about_again(cx: &mut TestAppContext) {
+    let run = launch(cx, backend_with_backups());
+    run.open_backups(cx);
+    run.click(cx, "오늘 18:00, 되살리기");
+    run.backend
+        .fail_next_backup(Error::AlreadyRunning(OAK.into()));
+    run.answer(cx, "되살리기");
+    assert_eq!(restores(&run), [("a1".to_string(), false)]);
+    assert!(run.shows(cx, "오늘 18:00 백업으로 되살릴까요?"));
+    assert!(run.has(cx, "끄고 되살리기"));
+    run.answer(cx, "끄고 되살리기");
+    assert_eq!(restores(&run).last(), Some(&("a1".to_string(), true)));
+    assert!(!run.shows(cx, "백업으로 되살릴까요?"));
+
+    // Where the core says it as a job that failed, it is not told beside that.
+    run.backend.set_backup_jobs(vec![BackupJob {
+        id: 31,
+        server_id: OAK.into(),
+        work: Work::Restore,
+        stage: Stage::Waiting,
+        done: 0,
+        total: None,
+        state: JobState::Failed(Arc::new(Error::AlreadyRunning(OAK.into()))),
+    }]);
+    cx.run_until_parked();
+    assert!(!run.shows(cx, "되살리지 못했습니다"));
+}
+
+#[gpui_kit::test]
+fn a_question_closes_with_its_server_or_its_backup(cx: &mut TestAppContext) {
+    let backend = backend_with_backups().with_server("lab", "모드 실험실");
+    backend.set_backups("lab", sample_overview());
+    let run = launch(cx, backend);
+    run.open_backups(cx);
+    let without_the_first = || {
+        let mut overview = sample_overview();
+        overview.auto.backups.remove(0);
+        overview.manual.backups.remove(0);
+        overview
+    };
+    let select = |cx: &mut TestAppContext, id: &str| {
+        cx.update(|cx| run.model.update(cx, |model, cx| model.select(id, cx)));
+        cx.run_until_parked();
+    };
+
+    for (button, question) in [
+        ("오늘 18:00, 되살리기", "오늘 18:00 백업으로 되살릴까요?"),
+        ("오늘 18:00, 지우기", "오늘 18:00 백업을 지울까요?"),
+    ] {
+        // Another server is in front.
+        run.click(cx, button);
+        assert!(run.shows(cx, question));
+        select(cx, "lab");
+        assert!(!run.shows(cx, question), "{question}");
+        select(cx, OAK);
+        assert!(!run.shows(cx, question), "{question}");
+
+        // The backup is gone.
+        run.click(cx, button);
+        assert!(run.shows(cx, question));
+        run.backend.set_backups(OAK, without_the_first());
+        cx.run_until_parked();
+        assert!(!run.shows(cx, question), "{question}");
+        run.backend.set_backups(OAK, sample_overview());
+        cx.run_until_parked();
+    }
+
+    // The note of one, and a question about no one backup.
+    run.click(cx, "수동 백업");
+    run.click(cx, "오늘 13:20, 메모");
+    run.backend.set_backups(OAK, without_the_first());
+    cx.run_until_parked();
+    assert!(!run.has(cx, "메모 입력"));
+    run.backend.set_backups(OAK, sample_overview());
+    cx.run_until_parked();
+    run.click(cx, "지금 백업");
+    assert!(run.has(cx, "메모 입력"));
+    select(cx, "lab");
+    assert!(!run.has(cx, "메모 입력"));
+    let calls = run.backend.calls();
+    assert!(restores(&run).is_empty(), "{calls:?}");
+    assert!(
+        !calls
+            .iter()
+            .any(|call| matches!(call, Call::DeleteBackup(..)))
+    );
+}
+
+/// A backup that comes in above does not take over the focus, or a press that
+/// is under way, of the one that was there.
+#[gpui_kit::test]
+fn the_controls_of_a_row_stay_with_its_backup(cx: &mut TestAppContext) {
+    let run = launch(cx, backend_with_backups());
+    run.open_backups(cx);
+    let mut newer = sample_overview();
+    newer.auto.backups.insert(
+        0,
+        auto_info("a0", local_at(0, 19, 0), Cause::OnStop, MIB, false),
+    );
+
+    run.tab_to(cx, "오늘 18:00, 지우기");
+    run.backend.set_backups(OAK, newer.clone());
+    cx.run_until_parked();
+    assert!(run.focused(cx, "오늘 18:00, 지우기"));
+
+    run.backend.set_backups(OAK, sample_overview());
+    cx.run_until_parked();
+    let at = run.step(cx, |window, _| {
+        window.find_by_label("오늘 18:00, 지우기").bounds().center()
+    });
+    let window = run.open(cx);
+    let mut visual = VisualTestContext::from_window(window, cx);
+    visual.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    run.backend.set_backups(OAK, newer);
+    cx.run_until_parked();
+    run.step(cx, |_, _| ());
+    visual.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert!(!run.shows(cx, "오늘 19:00 백업을 지울까요?"));
+}
+
+#[gpui_kit::test]
+fn a_press_on_its_way_does_not_restore_or_delete(cx: &mut TestAppContext) {
+    let run = launch(cx, backend_with_backups());
+    run.open_backups(cx);
+    let started = SystemTime::now() - Duration::from_secs(3600);
+
+    run.click(cx, "오늘 18:00, 지우기");
+    run.answer_at_once(cx, "지우기");
+    assert!(run.shows(cx, "오늘 18:00 백업을 지울까요?"));
+    run.press(cx, "escape");
+
+    // The question that comes in the place of another: the second of a double
+    // click is not its answer.
+    run.click(cx, "오늘 18:00, 되살리기");
+    run.backend
+        .set_state(OAK, RunState::Running { since: started });
+    cx.run_until_parked();
+    run.answer(cx, "되살리기");
+    assert!(run.has(cx, "끄고 되살리기"));
+    run.answer_at_once(cx, "끄고 되살리기");
+    assert!(restores(&run).is_empty());
+    run.answer(cx, "끄고 되살리기");
+    assert_eq!(restores(&run), [("a1".to_string(), true)]);
+}
+
+#[gpui_kit::test]
+fn what_goes_on_is_shown_also_without_the_list(cx: &mut TestAppContext) {
+    let saving = BackupJob {
+        id: 41,
+        server_id: OAK.into(),
+        work: Work::Auto,
+        stage: Stage::Saving,
+        done: 0,
+        total: None,
+        state: JobState::Active,
+    };
+    let shown = |run: &Run, cx: &mut TestAppContext| {
+        assert!(run.shows(cx, "서버가 월드를 저장하는 중"));
+        assert!(run.has(cx, "취소"));
+        // A bar that says no part of the whole.
+        let part = run.step(cx, |window, _| {
+            window.find_by_label("자동 백업 진행").numeric_value()
+        });
+        assert_eq!(part, None);
+    };
+
+    // The list is being read.
+    let backend = backend_with_backups();
+    backend.hold_backup_listing();
+    backend.set_backup_jobs(vec![saving.clone()]);
+    let run = launch(cx, backend);
+    run.open_backups(cx);
+    shown(&run, cx);
+    run.backend.release_backup_listing();
+    cx.run_until_parked();
+    assert!(run.shows(cx, "3시간마다"));
+
+    // It cannot be read.
+    let backend = backend_with_backups();
+    backend.fail_next_backup(Error::BackupPlace(BadPlace::Missing));
+    backend.set_backup_jobs(vec![saving]);
+    let run = launch(cx, backend);
+    run.open_backups(cx);
+    assert!(run.shows(cx, "백업 폴더를 찾을 수 없습니다."));
+    shown(&run, cx);
+    run.click(cx, "취소");
+    assert_eq!(run.count(&Call::CancelBackup(41)), 1);
+}
+
+const REFUSED: &str = "'참나무 마을'을 되살리지 못했습니다";
+
+fn without_a1() -> BackupOverview {
+    let mut overview = sample_overview();
+    overview.auto.backups.remove(0);
+    overview
+}
+
+/// The user agreed to stop the server, and it is on all the same: one that
+/// nothing can be typed to, say.
+#[gpui_kit::test]
+fn a_restore_that_may_stop_the_server_and_is_refused_is_told(cx: &mut TestAppContext) {
+    let backend = backend_with_backups();
+    let since = SystemTime::now();
+    backend.set_state(OAK, RunState::Running { since });
+    let run = launch(cx, backend);
+    run.open_backups(cx);
+    run.click(cx, "오늘 18:00, 되살리기");
+    run.backend
+        .fail_next_backup(Error::AlreadyRunning(OAK.into()));
+    run.answer(cx, "끄고 되살리기");
+    assert_eq!(restores(&run), [("a1".to_string(), true)]);
+    assert!(run.shows(cx, REFUSED), "{:?}", run.names(cx));
+    assert!(!run.shows(cx, "백업으로 되살릴까요?"));
+}
+
+/// Without the server being allowed to stop, the page of its backups asks
+/// again. Where that cannot be, the restore fails as any other does.
+#[gpui_kit::test]
+fn a_refused_restore_that_cannot_be_asked_anew_is_told(cx: &mut TestAppContext) {
+    let run = launch(cx, backend_with_backups());
+    run.open_backups(cx);
+    let refused = |run: &Run, cx: &mut TestAppContext| {
+        run.click(cx, "오늘 18:00, 되살리기");
+        run.backend.hold_backup_answers();
+        run.backend
+            .fail_next_backup(Error::AlreadyRunning(OAK.into()));
+        run.answer(cx, "되살리기");
+    };
+
+    // Another page is in front.
+    refused(&run, cx);
+    run.click(cx, "현황");
+    run.backend.release_backup_answers();
+    cx.run_until_parked();
+    assert!(
+        !run.shows(cx, "백업으로 되살릴까요?"),
+        "{:?}",
+        run.names(cx)
+    );
+    assert!(run.shows(cx, REFUSED), "{:?}", run.names(cx));
+    run.answer(cx, "닫기");
+
+    // The backup is gone.
+    run.open_backups(cx);
+    refused(&run, cx);
+    run.backend.set_backups(OAK, without_a1());
+    cx.run_until_parked();
+    run.backend.release_backup_answers();
+    cx.run_until_parked();
+    assert!(
+        !run.shows(cx, "백업으로 되살릴까요?"),
+        "{:?}",
+        run.names(cx)
+    );
+    assert!(run.shows(cx, REFUSED), "{:?}", run.names(cx));
+}
+
+/// The server started while the question was open, and another one is in front
+/// by the time it is asked anew.
+#[gpui_kit::test]
+fn a_restore_is_not_asked_about_for_another_server(cx: &mut TestAppContext) {
+    let backend = backend_with_backups().with_server("lab", "모드 실험실");
+    backend.set_backups("lab", sample_overview());
+    let run = launch(cx, backend);
+    run.open_backups(cx);
+    run.click(cx, "오늘 18:00, 되살리기");
+    let since = SystemTime::now();
+    run.backend.set_state(OAK, RunState::Running { since });
+    cx.run_until_parked();
+
+    seen(cx);
+    let model = run.model.clone();
+    run.step(cx, |window, cx| {
+        model.update(cx, |model, cx| model.select("lab", cx));
+        let found = window
+            .find_all_by_label("되살리기")
+            .into_iter()
+            .find(|found| format!("{:?}", found.path()).contains("dialog-"))
+            .expect("the question is open");
+        window.click(found.path().last().unwrap().clone(), cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        !run.shows(cx, "백업으로 되살릴까요?"),
+        "{:?}",
+        run.names(cx)
+    );
+    assert!(restores(&run).is_empty());
+}
+
+#[gpui_kit::test]
+fn switching_the_limit_on_takes_what_is_in_the_field(cx: &mut TestAppContext) {
+    let backend = backend_with_backups();
+    let mut plans = plans_in(r"D:\old");
+    plans.backup.limit_gb = None;
+    backend.set_plans(OAK, plans);
+    let run = launch(cx, backend);
+    run.open_settings(cx);
+
+    // Typed, and switched on without Enter.
+    run.type_in(cx, "전체 용량 제한, GB", "50");
+    run.click(cx, "전체 용량 제한 켜기");
+    assert_eq!(run.saved_plans().last().unwrap().0.limit_gb, Some(50));
+    assert_eq!(run.value(cx, "전체 용량 제한, GB"), "50");
+
+    // What is no limit is refused, not replaced by an older number.
+    run.click(cx, "전체 용량 제한 켜기");
+    let saved = run.saved_plans().len();
+    run.type_in(cx, "전체 용량 제한, GB", "0");
+    run.click(cx, "전체 용량 제한 켜기");
+    assert_eq!(run.saved_plans().len(), saved);
+    assert!(run.shows(cx, "1 이상의 숫자로 적어 주세요"));
+    assert!(!run.checked(cx, "전체 용량 제한 켜기"));
+}
+
+#[gpui_kit::test]
+fn a_limit_that_was_not_saved_is_not_left_in_the_field(cx: &mut TestAppContext) {
+    let backend = backend_with_backups();
+    backend.set_plans(OAK, plans_in(r"D:\old"));
+    backend.set_plan_deletes(3);
+    let run = launch(cx, backend);
+    run.open_settings(cx);
+
+    // Another question overtakes the count of what would go.
+    run.backend.hold_backup_answers();
+    run.type_in(cx, "전체 용량 제한, GB", "5");
+    run.press(cx, "enter");
+    run.choose_folder(cx, r"D:\old");
+    run.backend.release_backup_answers();
+    cx.run_until_parked();
+    assert_eq!(run.value(cx, "전체 용량 제한, GB"), "20");
+    assert!(run.saved_plans().is_empty());
+
+    // Opening the settings sets the field and its fault anew.
+    run.type_in(cx, "전체 용량 제한, GB", "0");
+    run.press(cx, "enter");
+    assert!(run.shows(cx, "1 이상의 숫자로 적어 주세요"));
+    run.click(cx, "백업 설정 닫기");
+    run.click(cx, "백업 설정");
+    assert_eq!(run.value(cx, "전체 용량 제한, GB"), "20");
+    assert!(!run.shows(cx, "1 이상의 숫자로 적어 주세요"));
+}
+
+#[gpui_kit::test]
+fn leaving_the_field_after_the_server_changed_does_nothing(cx: &mut TestAppContext) {
+    let backend = backend_with_backups().with_server("lab", "모드 실험실");
+    backend.set_backups("lab", sample_overview());
+    let mut off = plans_in(r"D:\lab");
+    off.backup.limit_gb = None;
+    backend.set_plans("lab", off);
+    let run = launch(cx, backend);
+    run.open_settings(cx);
+    run.type_in(cx, "전체 용량 제한, GB", "50");
+
+    // The plans of the other server are not read yet when the field is left.
+    run.backend.fail_next_plans(Error::Cancelled);
+    cx.update(|cx| run.model.update(cx, |model, cx| model.select("lab", cx)));
+    cx.run_until_parked();
+    run.click(cx, "백업 설정");
+    cx.update(|cx| {
+        run.model
+            .update(cx, |model, cx| model.load_schedules("lab", cx))
+    });
+    cx.run_until_parked();
+    assert_eq!(run.value(cx, "전체 용량 제한, GB"), "20");
+    assert!(run.saved_plans().is_empty());
+}
+
+/// A schedule is being saved meanwhile, and the plans are not read until that
+/// is over.
+#[gpui_kit::test]
+fn a_plan_that_cannot_be_saved_goes_back_while_a_schedule_is_saved(cx: &mut TestAppContext) {
+    let run = launch(cx, backend_with_backups());
+    run.open_settings(cx);
+    run.backend.hold_schedule_saves();
+    run.click(cx, "1시간, 자동 백업 간격");
+    run.backend
+        .fail_next_backup(Error::BackupPlace(BadPlace::NotWritable));
+    run.click(cx, "서버를 끌 때 백업");
+    run.press(cx, "escape");
+    assert!(!run.checked(cx, "서버를 끌 때 백업"));
+    assert!(run.checked(cx, "1시간, 자동 백업 간격"));
+    run.backend.release_next_schedule_save();
+    cx.run_until_parked();
+    assert!(!run.checked(cx, "서버를 끌 때 백업"));
+}
+
+#[gpui_kit::test]
+fn the_plans_of_a_server_are_written_one_after_the_other(cx: &mut TestAppContext) {
+    let run = launch(cx, backend_with_backups());
+    run.open_settings(cx);
+    let days = "안 지움, 오래된 자동 백업 지우기";
+
+    run.backend.hold_backup_answers();
+    run.click(cx, "서버를 끌 때 백업");
+    run.click(cx, days);
+    assert_eq!(run.saved_plans().len(), 1);
+    assert!(run.checked(cx, "서버를 끌 때 백업"));
+    assert!(run.checked(cx, days));
+    run.backend.release_backup_answers();
+    cx.run_until_parked();
+    let last = run.saved_plans().pop().unwrap().0;
+    assert_eq!(run.saved_plans().len(), 2);
+    assert_eq!((last.on_stop, last.keep_days), (true, None));
+
+    // One that was made on top of one that failed is not written.
+    run.backend.hold_backup_answers();
+    run.backend
+        .fail_next_backup(Error::BackupPlace(BadPlace::NotWritable));
+    run.click(cx, "서버를 끌 때 백업");
+    run.click(cx, "전체 용량 제한 켜기");
+    run.backend.release_backup_answers();
+    cx.run_until_parked();
+    assert_eq!(run.saved_plans().len(), 3);
+    run.press(cx, "escape");
+    assert!(run.checked(cx, "서버를 끌 때 백업"));
+    assert!(run.checked(cx, "전체 용량 제한 켜기"));
+}
+
+#[gpui_kit::test]
+fn settings_that_could_not_be_read_are_asked_for_again(cx: &mut TestAppContext) {
+    let backend = backend_with_backups();
+    backend.fail_next_plans(Error::Cancelled);
+    let run = launch(cx, backend);
+    // The page reads them once more when it is opened.
+    run.backend.fail_next_plans(Error::Cancelled);
+    run.open_settings(cx);
+    assert!(!run.shows(cx, "서버를 끌 때 백업"), "{:?}", run.names(cx));
+    run.click(cx, "다시 확인");
+    assert!(run.shows(cx, "서버를 끌 때 백업"));
+}
+
+#[gpui_kit::test]
+fn the_app_does_not_end_while_a_plan_waits_to_be_written(cx: &mut TestAppContext) {
+    cx.update(mcsm_ui::init);
+    let backend = Rc::new(backend_with_backups());
+    let desktop = Rc::new(FakeDesktop::default());
+    let model = cx.update(|cx| AppModel::launch(backend.clone(), desktop.clone(), cx));
+    cx.run_until_parked();
+
+    backend.hold_backup_answers();
+    cx.update(|cx| {
+        model.update(cx, |model, cx| {
+            for on_stop in [true, false] {
+                let plan = BackupPlan {
+                    on_stop,
+                    ..BackupPlan::default()
+                };
+                model.set_backup_plan(OAK, plan, false, cx);
+            }
+            model.quit_from_tray(cx);
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(desktop.quits.get(), 0);
+    backend.release_backup_answers();
+    cx.run_until_parked();
+    assert_eq!(desktop.quits.get(), 1);
+    let calls = backend.calls();
+    let written = calls
+        .iter()
+        .filter(|call| matches!(call, Call::SetBackupPlan(..)))
+        .count();
+    assert_eq!(written, 2);
 }

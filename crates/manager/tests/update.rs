@@ -272,6 +272,7 @@ fn an_update_waits_for_backups_and_schedules(cx: &mut TestAppContext) {
         server_id: OAK.into(),
         schedule_id: "daily".into(),
         step: 1,
+        doing: mcsm_core::plans::Step::Wait { seconds: 300 },
         until: Some(SystemTime::now() + Duration::from_secs(300)),
     }]);
     run.click(cx, DOT);
