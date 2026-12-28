@@ -428,27 +428,31 @@ impl Home {
     /// before a backup was put back counts as kept, which that limit leaves too.
     pub fn weigh_for_total(&self) -> Result<Option<Vec<Weighed>>> {
         let weighed = self.weigh_with_newest_before_restore()?;
-        Ok(weighed.map(|(mut all, newest)| {
+        Ok(weighed.map(|(mut all, last)| {
             for backup in &mut all {
-                backup.kept |= newest.as_ref() == Some(&backup.id);
+                backup.kept |= last.contains(&backup.id);
             }
             all
         }))
     }
 
     /// What `weigh` gives, and the last that was made before a backup was put
-    /// back: by the number of its list, not by the clock.
-    fn weigh_with_newest_before_restore(&self) -> Result<Option<(Vec<Weighed>, Option<String>)>> {
+    /// back: the one with the highest number and the one with the latest time,
+    /// as either may be it.
+    fn weigh_with_newest_before_restore(&self) -> Result<Option<(Vec<Weighed>, Vec<String>)>> {
         let lists = self.lists()?;
         if lists.unreadable > 0 {
             return Ok(None);
         }
-        let before_restore = lists
-            .readable
-            .iter()
-            .filter(|(_, list)| list.cause == Cause::BeforeRestore)
-            .max_by_key(|(id, list)| (list.number, list.at, order(id)))
-            .map(|(id, _)| id.clone());
+        let before_restore = || {
+            let lists = lists.readable.iter();
+            lists.filter(|(_, list)| list.cause == Cause::BeforeRestore)
+        };
+        let last = [
+            before_restore().max_by_key(|(id, list)| (list.number, list.at, order(id))),
+            before_restore().max_by_key(|(id, list)| (list.at, order(id))),
+        ];
+        let last: Vec<String> = last.iter().flatten().map(|(id, _)| id.clone()).collect();
         let bytes: HashMap<PieceId, u64> = pieces::look(&self.pieces_dir())?
             .pieces
             .into_iter()
@@ -467,7 +471,7 @@ impl Home {
                     .collect(),
             }
         });
-        Ok(Some((weighed.collect(), before_restore)))
+        Ok(Some((weighed.collect(), last)))
     }
 
     /// What is in an automatic backup. This `Home` is to be kept while it is used,

@@ -152,16 +152,38 @@ fn the_one_made_last_stays_whatever_the_clock_said() {
         ..weighed(id, at, false, &[(id, 100)])
     };
     // The clock was set back before the last one was made. One is from before
-    // they were counted: it was made before all that are.
+    // they were counted: it was made before all that are. Which of the two that
+    // may be the last one is, nobody knows: both stay.
     let all = [(
         "a".to_string(),
         vec![
             numbered("a1", hour(12), 1),
             numbered("a2", hour(10), 2),
             weighed("a0", hour(11), false, &[("a0", 100)]),
+            numbered("a3", hour(9), 1),
         ],
     )];
-    assert_eq!(gone(&all, 5000, 0), ["a/a0", "a/a1"]);
+    assert_eq!(gone(&all, 5000, 0), ["a/a3", "a/a0"]);
+}
+
+#[test]
+fn numbers_that_were_counted_elsewhere_do_not_take_the_latest_away() {
+    let numbered = |id: &str, at: SystemTime, number: u64| Weighed {
+        number: Some(number),
+        ..weighed(id, at, false, &[(id, 100)])
+    };
+    // Backups of another folder, which had counted further, were taken along
+    // into the one of the last two. The clock was always right.
+    let all = [(
+        "a".to_string(),
+        vec![
+            numbered("x49", hour(1), 49),
+            numbered("x50", hour(2), 50),
+            numbered("y4", hour(8), 4),
+            numbered("y5", hour(9), 5),
+        ],
+    )];
+    assert_eq!(gone(&all, 5000, 0), ["a/x49", "a/y4"]);
 }
 
 /// Servers that are off, and the backups of all of them.
@@ -593,7 +615,7 @@ async fn nothing_goes_of_a_server_with_a_backup_from_later_than_now() {
 async fn the_last_made_stay_after_the_clock_was_set_back() {
     let world = World::new();
     // One of today, which is later than all that follow say they are.
-    world.fill("a", 1).await;
+    let today = world.fill("a", 1).await.remove(0);
     let dir = world.paths.servers.join("a");
     let mut seed = 100;
     let mut make = |cause: Cause, at: SystemTime| {
@@ -602,18 +624,21 @@ async fn the_last_made_stay_after_the_clock_was_set_back() {
         world.make_at("a", cause, at)
     };
     // What was there before a restore, then the clock is set back, and what was
-    // there before the next restore, which is the only copy of it. And one more.
+    // there before the next restore, which is the only copy of it. And two more.
     let first = make(Cause::BeforeRestore, hour(12));
+    let between = make(EVERY, hour(8));
     let second = make(Cause::BeforeRestore, hour(10));
     let last = make(EVERY, hour(9));
 
+    // Of each kind the one with the highest number stays and the one with the
+    // latest time: which of them was made last, nobody knows for sure.
     world.limit(Some(1));
     world.trigger("new").await;
     let mut left = world.ids("a").await;
     left.sort();
-    let mut expected = [second, last];
+    let mut expected = [today, first, second, last];
     expected.sort();
-    assert_eq!(left, expected, "{first} was made first");
+    assert_eq!(left, expected, "{between} may go");
 }
 
 #[tokio::test]
