@@ -8,10 +8,10 @@ use std::{
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, ElementId, IntoElement,
     KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
-    ParentElement as _, Pixels, Point, Render, Rgba, Role, Styled as _, TestAppContext,
-    VisualTestContext, Window, WindowVisibility,
+    ParentElement as _, Pixels, Point, Render, Rgba, Role, ScrollDelta, Styled as _,
+    TestAppContext, VisualTestContext, Window, WindowVisibility,
     base::Root,
-    div, px, size,
+    div, point, px, size,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use mcsm_ui::{
@@ -2675,7 +2675,9 @@ fn a_click_in_the_side_list_tells_the_place_without_the_headings(cx: &mut TestAp
         assert_eq!(chosen.selected(), Some(true));
         assert_eq!(chosen.description(), Some("bukkit.yml"));
         assert_eq!(window.find_by_label("월드").selected(), Some(false));
-        assert!(window.try_find_by_label("서버 파일").is_none());
+        let heading = window.find_by_label("서버 파일");
+        assert_eq!(heading.role(), Some(Role::Heading));
+        assert_eq!(heading.selected(), None);
     });
 }
 
@@ -2805,6 +2807,85 @@ fn a_long_side_list_scrolls_to_the_chosen_one(cx: &mut TestAppContext) {
     }
 }
 
+/// Draws whatever the test gives it over all of the window, which can then be
+/// made lower or narrower.
+fn resized(cx: &mut TestAppContext, window: AnyWindowHandle, width: f32, height: f32) {
+    VisualTestContext::from_window(window, cx).simulate_resize(size(px(width), px(height)));
+    cx.run_until_parked();
+    // What one frame finds out is shown by the next.
+    step(cx, window, |_, _| ());
+}
+
+#[gpui_kit::test]
+fn a_side_list_that_gets_lower_keeps_the_chosen_one_in_view(cx: &mut TestAppContext) {
+    let selected = Rc::new(Cell::new(11));
+    let window = open(cx, {
+        let selected = selected.clone();
+        move |_, _| {
+            let mut rows: Vec<_> = (0..12)
+                .map(|ix| SideRow::Item(SideItem::new(format!("설정 파일 {ix}"))))
+                .collect();
+            rows.insert(7, SideRow::Heading("서버 파일".into()));
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(side_list("side", &rows, selected.get()))
+        }
+    });
+    let seen = |window: &Window, name: &str, height: f32| {
+        let item = window.find_by_label(name);
+        item.visible() && item.bounds().bottom() <= px(height) + px(0.5)
+    };
+    step(cx, window, |window, _| {
+        assert!(seen(window, "설정 파일 11", 720.));
+    });
+
+    resized(cx, window, 1100., 200.);
+    step(cx, window, |window, _| {
+        assert!(seen(window, "설정 파일 11", 200.), "it was in view before");
+        assert!(!window.find_by_label("설정 파일 0").visible());
+    });
+
+    // The user scrolls it away, and it stays so.
+    step(cx, window, |window, cx| {
+        window.scroll("side", ScrollDelta::Pixels(point(px(0.), px(1000.))), cx);
+    });
+    step(cx, window, |window, _| {
+        assert!(!seen(window, "설정 파일 11", 200.), "scrolled away");
+    });
+    resized(cx, window, 1100., 240.);
+    step(cx, window, |window, _| {
+        assert!(!seen(window, "설정 파일 11", 240.), "left where it is");
+        assert!(window.find_by_label("설정 파일 0").visible());
+    });
+}
+
+#[gpui_kit::test]
+fn tabs_that_get_narrower_keep_the_chosen_one_in_view(cx: &mut TestAppContext) {
+    let selected = Rc::new(Cell::new(7));
+    let window = open(cx, {
+        let selected = selected.clone();
+        move |_, _| {
+            let items: Vec<_> = (0..8)
+                .map(|ix| TabItem::new(format!("설정 파일 {ix}")))
+                .collect();
+            div().w_full().child(tabs("files", &items, selected.get()))
+        }
+    });
+    let seen = |window: &Window, name: &str, width: f32| {
+        let tab = window.find_by_label(name);
+        tab.visible() && tab.bounds().right() <= px(width) + px(0.5)
+    };
+    step(cx, window, |window, _| {
+        assert!(seen(window, "설정 파일 7", 1100.));
+    });
+    resized(cx, window, 400., 720.);
+    step(cx, window, |window, _| {
+        assert!(seen(window, "설정 파일 7", 400.), "it was in view before");
+    });
+}
+
 #[gpui_kit::test]
 fn a_screen_reader_reads_the_side_list_as_tabs_one_above_the_other(cx: &mut TestAppContext) {
     let window = open(cx, |_, _| {
@@ -2831,6 +2912,24 @@ fn a_screen_reader_reads_the_side_list_as_tabs_one_above_the_other(cx: &mut Test
         for name in ["월드, 확인 필요", "성능", "정보, 새 소식"] {
             assert_eq!(window.find_by_label(name).role(), Some(Role::Tab), "{name}");
         }
+    });
+}
+
+#[gpui_kit::test]
+fn a_screen_reader_is_told_the_headings_of_the_side_list(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| {
+        side_list("side", &side_rows(), 0).name("설정 분류")
+    });
+    listen(cx, window);
+    step(cx, window, |window, _| {
+        let heading = window.find_by_label("서버 파일");
+        assert_eq!(heading.role(), Some(Role::Heading));
+        let tree = a11y_tree(window);
+        let node = a11y_node(&tree, "서버 파일").expect("the heading is read");
+        // It takes no place among the items, as an item does.
+        let item = a11y_node(&tree, "월드").expect("an item");
+        assert!(find_value(&item, "position_in_set").is_some(), "{item}");
+        assert_eq!(find_value(&node, "position_in_set"), None, "{node}");
     });
 }
 
