@@ -252,7 +252,14 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         | "core-changing"
         | "kept-cores" => DemoBackend::core_mockup(),
         "core" | "core-undo" | "core-left" => DemoBackend::changed_core_mockup(),
-        "content" | "content-waiting" | "content-need" => DemoBackend::content_mockup(),
+        "content" | "content-waiting" | "content-need" | "content-find" | "content-versions" => {
+            DemoBackend::content_mockup()
+        }
+        "content-find-offline" => {
+            let demo = DemoBackend::content_mockup();
+            demo.set_content_offline(true);
+            demo
+        }
         "content-menu" => DemoBackend::content_menu_mockup(),
         "content-empty" => DemoBackend::content_empty_mockup(),
         _ => DemoBackend::mockup(),
@@ -286,6 +293,8 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "content-waiting" => Some(ContentDemo::Updated),
         "content-need" => Some(ContentDemo::Need),
         "content-menu" => Some(ContentDemo::Menu),
+        "content-find" | "content-find-offline" => Some(ContentDemo::Find),
+        "content-versions" => Some(ContentDemo::Versions),
         _ => None,
     };
     let schedule_demo = match variant {

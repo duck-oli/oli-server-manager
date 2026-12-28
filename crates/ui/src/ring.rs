@@ -203,28 +203,63 @@ impl RenderOnce for ProgressRing {
     }
 }
 
+/// A small ring that turns, for a button whose work is under way. Where
+/// animations are turned off it stands still.
+pub fn spinner() -> impl IntoElement {
+    Spinner
+}
+
+#[derive(IntoElement)]
+struct Spinner;
+
+impl RenderOnce for Spinner {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let arc = ring_arc(RingState::Unknown, window, cx);
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                if let Some(arc) = arc {
+                    paint_ring(bounds, arc, size::SPINNER, size::SPINNER_LINE, window);
+                }
+            },
+        )
+        .flex_none()
+        .size(size::SPINNER)
+    }
+}
+
 fn paint(bounds: Bounds<Pixels>, arc: RingArc, window: &mut Window) {
+    paint_ring(bounds, arc, size::RING, size::RING_LINE, window);
+}
+
+fn paint_ring(
+    bounds: Bounds<Pixels>,
+    arc: RingArc,
+    across: Pixels,
+    line: Pixels,
+    window: &mut Window,
+) {
     let full = RingArc {
         start: 0.,
         sweep: 1.,
     };
     for (arc, color) in [(full, color::OVER), (arc, color::BAR)] {
-        if let Some(path) = arc_path(bounds.center(), arc) {
+        if let Some(path) = arc_path(bounds.center(), arc, across, line) {
             window.paint_path(path, color);
         }
     }
 }
 
-fn arc_path(center: Point<Pixels>, arc: RingArc) -> Option<Path> {
+fn arc_path(center: Point<Pixels>, arc: RingArc, across: Pixels, width: Pixels) -> Option<Path> {
     if arc.sweep <= 0. {
         return None;
     }
-    let radius = size::RING / 2.;
+    let radius = across / 2.;
     let at = |turn: f32| {
         let (sin, cos) = (turn * TAU).sin_cos();
         point(center.x + radius * sin, center.y - radius * cos)
     };
-    let mut line = PathBuilder::stroke(size::RING_LINE);
+    let mut line = PathBuilder::stroke(width);
     line.move_to(at(arc.start));
     // An arc cannot end where it starts, so a full ring needs two.
     for part in [0.5, 1.] {

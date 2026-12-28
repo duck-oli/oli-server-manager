@@ -48,6 +48,7 @@ gpui_kit::assets::icon_assets!(
         House,
         Users,
         Undo2,
+        Ban,
     ]
 );
 

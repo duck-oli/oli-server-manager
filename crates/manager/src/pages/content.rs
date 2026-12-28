@@ -3,7 +3,9 @@
 //! it at once or before the next start. Every answer is of the server it was
 //! asked about, and one that comes late changes nothing that is shown.
 
+pub(crate) mod find;
 mod text;
+mod versions;
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
@@ -43,6 +45,14 @@ pub const TITLE: &str = "콘텐츠";
 enum Said {
     Nothing,
     Updated(Vec<(String, String)>, Vec<String>),
+    /// What was found and put in, with what had to come along.
+    Added {
+        project: String,
+        name: String,
+        along: Vec<String>,
+    },
+    /// Another version of this name, by its number.
+    Changed(String, String),
     TakenOut {
         name: String,
         /// A data pack that is a folder: it cannot be brought back from the bin.
@@ -84,6 +94,8 @@ pub struct ContentPage {
     shown: bool,
     /// The number of the latest menu that was asked for.
     menu_asked: u64,
+    /// While something is being found, in place of the lists.
+    finding: Option<find::Finding>,
 }
 
 /// What the switch of a line shows: how it is to be.
@@ -126,6 +138,7 @@ impl ContentPage {
         // A control of a line can go while it has the focus: its line goes, or
         // there is nothing left for it to do.
         cx.on_focus_lost(window, Self::focus_lost).detach();
+        cx.observe_self(Self::mark_finding).detach();
         let mut page = ContentPage {
             model,
             server: None,
@@ -146,6 +159,7 @@ impl ContentPage {
             seen_changes: 0,
             shown: false,
             menu_asked: 0,
+            finding: None,
         };
         page.sync(window, cx);
         page
@@ -169,6 +183,7 @@ impl ContentPage {
             self.cursor = None;
             self.scroll = UniformListScrollHandle::new();
             self.dots.borrow_mut().clear();
+            self.finding = None;
             // A notice does not stay over another server.
             if let Some((of, shown)) = self.toast.take() {
                 if self.server.as_ref() == Some(&of) {
@@ -187,6 +202,10 @@ impl ContentPage {
             self.load(window, cx);
         }
         self.seen_changes = changes;
+        // The server's core can have changed meanwhile.
+        if front {
+            self.search_anew(cx);
+        }
         cx.notify();
     }
 
@@ -271,6 +290,7 @@ impl ContentPage {
                     }
                 }
                 page.keep_cursor_by(at_cursor, cx);
+                page.refresh_finding(window, cx);
                 if std::mem::take(&mut page.again) {
                     page.load(window, cx);
                 }
@@ -302,6 +322,9 @@ impl ContentPage {
     /// Gives the focus that nothing has to the list, or to the tab if there is
     /// no line in it.
     fn focus_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shown && self.focus_finding(window, cx) {
+            return;
+        }
         let Some(list) = self.kind(cx).and_then(|kind| self.lists.get(&kind)) else {
             return;
         };
@@ -457,6 +480,10 @@ impl ContentPage {
             close_toast(shown, window, cx);
         }
         self.busy.insert(server.clone(), about(&edits));
+        self.working_on(match &said {
+            Said::Added { project, .. } => Some(project.clone()),
+            _ => None,
+        });
         let backend = self.model.read(cx).backend().clone();
         cx.spawn_in(window, async move |page, cx| {
             let made = backend.change_content(&server, edits).await;
@@ -467,6 +494,7 @@ impl ContentPage {
                     Err(error) => {
                         let title = match said {
                             Said::Updated(..) => "업데이트하지 못했습니다",
+                            Said::Added { .. } => "넣지 못했습니다",
                             _ => "바꾸지 못했습니다",
                         };
                         page.fail(&server, title, &error, cx);
@@ -517,6 +545,18 @@ impl ContentPage {
         let (message, gone_for_good) = match said {
             Said::Nothing => return,
             Said::Updated(updated, along) => (text::updated(&updated, &along), false),
+            Said::Added {
+                project,
+                name,
+                along,
+            } => {
+                // At once, before the server is asked again what it has.
+                if let Some(finding) = &mut self.finding {
+                    finding.held.insert(project);
+                }
+                (text::added(&name, &along), false)
+            }
+            Said::Changed(name, number) => (text::changed(&name, &number), false),
             Said::TakenOut { name, folder } => {
                 (text::taken_out(&name, !at_once), folder && at_once)
             }
@@ -549,6 +589,7 @@ impl ContentPage {
         }
         let server = server.to_string();
         self.busy.insert(server.clone(), Vec::new());
+        self.working_on(None);
         let backend = self.model.read(cx).backend().clone();
         let taken = backend.take_back_content(&server, change);
         cx.spawn_in(window, async move |page, cx| {
@@ -682,6 +723,22 @@ impl ContentPage {
         let page = cx.entity().downgrade();
         let busy = self.busy().is_some().then_some("바꾸는 중입니다");
         let mut menu = context_menu(item.name.clone());
+        // Not for one that already waits to be changed.
+        if matches!(item.from, From::Modrinth { .. }) && item.waiting.is_none() {
+            let (page, at) = (page.clone(), at.clone());
+            menu = menu.entry(
+                menu_entry(
+                    "content-version",
+                    "버전 고르기",
+                    IconName::Package,
+                    move |window, cx| {
+                        let _ =
+                            page.update(cx, |page, cx| page.choose_version(at.clone(), window, cx));
+                    },
+                )
+                .reason(busy),
+            );
+        }
         if let (Some(before), None) = (&item.before, &item.waiting) {
             let (page, at) = (page.clone(), at.clone());
             let label = format!("{before}{} 되돌리기", toward(before));
@@ -793,6 +850,16 @@ impl ContentPage {
             return;
         };
         match demo {
+            ContentDemo::Find => {
+                if let Some(kind) = self.kind(cx) {
+                    self.open_finding(kind, window, cx);
+                }
+            }
+            ContentDemo::Versions => {
+                if let Some(at) = self.items(cx).first().map(|item| item.at.clone()) {
+                    self.choose_version(at, window, cx);
+                }
+            }
             ContentDemo::Updated => {
                 let items = self.updatable(cx);
                 self.update(items, window, cx);
@@ -916,14 +983,23 @@ impl ContentPage {
                     let _ = page.update(cx, |page, cx| page.choose_tab(kind, cx));
                 }
             });
-        // To the right of the tabs is where what adds to them will stand.
+        let name = format!("{} 찾기", text::kind_name(kind));
+        let page = cx.entity().downgrade();
+        let find = button("content-find", name, BtnStyle::Primary)
+            .icon(IconName::Search)
+            .on_click(move |_, window, cx| {
+                let _ = page.update(cx, |page, cx| page.open_finding(kind, window, cx));
+            });
+        // To the right of the tabs is what adds to them.
         div()
             .flex()
             .flex_none()
             .items_center()
             .min_h(size::CONTROL)
             .mb(size::CONTENT_TABS_BELOW)
+            .gap(size::CONTENT_GAP)
             .child(div().flex_1().min_w_0().child(row))
+            .child(find)
     }
 
     /// The line at `ix` of the tab, with the cursor at `cursor_at`.
@@ -1219,6 +1295,9 @@ impl Render for ContentPage {
         let Some(kind) = self.kind(cx) else {
             return div().into_any_element();
         };
+        if let Some(finding) = self.finding_view(window, cx) {
+            return finding;
+        }
         div()
             .size_full()
             .min_h_0()

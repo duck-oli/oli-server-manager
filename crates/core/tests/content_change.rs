@@ -575,6 +575,28 @@ async fn a_running_server_changes_right_before_its_next_start() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_projects_that_are_there_include_those_that_wait_to_be_put_in() {
+    let files = cdn(&[("new.jar", b"new")]).await;
+    let world = World::new(&files.uri());
+    let dir = world.add(ID);
+    write(&dir, "plugins/own.jar", b"own");
+    world.run(ID).await;
+    let projects = || world.contents.projects(ID, Kind::Plugin);
+    assert_eq!(projects().await.unwrap(), Default::default());
+
+    let edits = vec![plugin(&files.uri(), "new", "1", "new.jar", b"new")];
+    let done = world.change(edits).await.unwrap();
+    assert_eq!(done.told, Told::AtNextStart);
+    assert_eq!(projects().await.unwrap(), ["new".to_string()].into());
+    let other = world.contents.projects(ID, Kind::DataPack).await;
+    assert_eq!(other.unwrap(), Default::default());
+
+    world.stop(ID).await;
+    world.apply().await;
+    assert_eq!(projects().await.unwrap(), ["new".to_string()].into());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn what_is_asked_back_to_how_it_is_waits_no_more_and_the_last_wish_counts() {
     let files = cdn(&[("alpha-2.jar", b"two"), ("alpha-3.jar", b"three")]).await;
     let world = World::new(&files.uri());

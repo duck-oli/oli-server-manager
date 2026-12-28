@@ -34,7 +34,7 @@ pub use overlay::{
     menu_entry, open_panel, popover, toast,
 };
 pub use rail::{Mini, folder_face, folder_tile, server_face, server_tile};
-pub use ring::{RingArc, RingState, progress_ring, ring_arc};
+pub use ring::{RingArc, RingState, progress_ring, ring_arc, spinner};
 pub use title_bar::{
     WindowButtons, WindowState, title_bar, title_bar_in, title_bar_with_actions, window_options,
 };

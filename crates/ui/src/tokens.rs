@@ -287,6 +287,9 @@ pub mod size {
     pub const RING: Pixels = px(34.);
     pub const RING_LINE: Pixels = px(2.5);
     pub const RING_DOT_INSET: Pixels = px(4.);
+    /// The one in a button, in place of its icon.
+    pub const SPINNER: Pixels = px(16.);
+    pub const SPINNER_LINE: Pixels = px(2.);
 
     /// A line in the list of files, and the room in it: at its ends, between
     /// its columns, and between a name and what is said next to it.
@@ -508,6 +511,29 @@ pub mod size {
     pub const CONTENT_MENU_GAP: Pixels = px(4.);
     /// A button in a line of a list.
     pub const CONTROL_COMPACT: Pixels = px(32.);
+
+    /// Finding: the card of what narrows a search, the order beside the box, a
+    /// card of a result with its picture, and the room between two of them.
+    pub const FOUND_FILTERS: Pixels = px(216.);
+    pub const FOUND_SORT: Pixels = px(124.);
+    pub const FOUND_GAP: Pixels = px(14.);
+    pub const FOUND_PAD: Pixels = px(14.);
+    pub const FOUND_PICTURE: Pixels = px(56.);
+    /// The padding, the name, two lines of what it does and its categories.
+    pub const FOUND_CARD: Pixels = px(112.);
+    pub const FOUND_DESCRIPTION_BELOW: Pixels = px(8.);
+    pub const FOUND_BETWEEN: Pixels = px(10.);
+    pub const FOUND_BAR_ROOM: Pixels = px(12.);
+    pub const FOUND_HEADING_ABOVE: Pixels = px(16.);
+    pub const FOUND_TAG_GAP: Pixels = px(6.);
+    pub const FOUND_TAG_PAD: Pixels = px(9.);
+    pub const FOUND_TAG_PAD_NO: Pixels = px(5.);
+    pub const FOUND_TAG_ICON: Pixels = px(14.);
+    /// A line of the window of versions, the room between two, and how high the
+    /// five that are seen at once are.
+    pub const VERSION_ROW: Pixels = px(40.);
+    pub const VERSION_GAP: Pixels = px(4.);
+    pub const VERSIONS_SEEN: Pixels = px(216.);
     pub const HOME_STATE: Pixels = px(156.);
     pub const HOME_PLAYERS: Pixels = px(74.);
     pub const HOME_MEMORY: Pixels = px(84.);

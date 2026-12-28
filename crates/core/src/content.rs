@@ -3,9 +3,11 @@
 mod change;
 pub mod choose;
 pub mod facts;
+mod icons;
 mod list;
 pub mod modrinth;
 mod own;
+mod picture;
 pub mod worlds;
 
 use std::collections::{BTreeMap, HashMap};
@@ -355,6 +357,7 @@ pub struct Contents {
     /// In place of the Recycle Bin, for tests.
     bin: Mutex<Option<Bin>>,
     modrinth: Modrinth,
+    icons: icons::Icons,
     servers: Mutex<HashMap<String, Arc<Held>>>,
     /// Held while a record is written or removed, so that a late write does not
     /// put an older one in the place of a newer.
@@ -437,6 +440,7 @@ impl Contents {
             http,
             bin: Mutex::default(),
             modrinth,
+            icons: icons::Icons::default(),
             servers: Mutex::default(),
             writing: Mutex::default(),
             changed: watch::Sender::new(0),

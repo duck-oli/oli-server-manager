@@ -12,7 +12,10 @@ use gpui_kit::{
 };
 use mcsm_core::{
     Error,
-    content::{Edit, From, Item, ItemId, Kind, Left, Told, Why},
+    content::{
+        Edit, From, Item, ItemId, Kind, Left, Told, Why,
+        modrinth::{Found, Query, Sort},
+    },
     model::ServerKind,
     run::{RunState, StartError},
 };
@@ -768,7 +771,10 @@ fn the_cursor_goes_to_the_neighbour_of_what_was_taken_out(cx: &mut TestAppContex
         run.press(cx, "down");
     }
     run.press(cx, "enter");
-    // From "Modrinth에서 보기", the first that can be used, to "빼기".
+    // From "버전 고르기", the first that can be used, over "Modrinth에서 보기"
+    // to "빼기".
+    run.press(cx, "down");
+    run.press(cx, "down");
     run.press(cx, "down");
     run.press(cx, "enter");
     assert_eq!(run.changes(), [["out WorldEdit"]]);
@@ -1029,4 +1035,361 @@ fn only_the_button_itself_turns_off_what_another_needs(cx: &mut TestAppContext) 
     run.click(cx, "Vault 켜기");
     run.answer(cx, "끄기");
     assert_eq!(run.changes(), [["off Vault"]]);
+}
+
+// Finding on Modrinth
+
+/// The mockup with the finding of plugins in front.
+fn finding(cx: &mut TestAppContext) -> Run {
+    finding_with(cx, DemoBackend::content_mockup())
+}
+
+fn finding_with(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
+    let run = shown(cx, backend);
+    run.click(cx, "플러그인 찾기");
+    run
+}
+
+/// One result of a search, with nothing but what tells it from the others.
+fn hit(title: &str, icon: Option<&str>) -> Found {
+    Found {
+        project: title.to_lowercase(),
+        slug: title.to_lowercase(),
+        title: title.to_string(),
+        author: "someone".to_string(),
+        description: "하는 일".to_string(),
+        categories: Vec::new(),
+        loaders: Vec::new(),
+        downloads: 12,
+        modified: SystemTime::now(),
+        icon: icon.map(str::to_string),
+    }
+}
+
+impl Run {
+    fn type_text(&self, cx: &mut TestAppContext, text: &str) {
+        self.step(cx, |window, cx| window.input(text, cx));
+    }
+
+    fn wait(&self, cx: &mut TestAppContext, time: Duration) {
+        cx.executor().advance_clock(time);
+        cx.run_until_parked();
+    }
+
+    fn searches(&self) -> Vec<Query> {
+        self.backend.content_searches()
+    }
+
+    fn searched(&self) -> Query {
+        self.searches().pop().expect("nothing was searched")
+    }
+}
+
+#[gpui_kit::test]
+fn what_is_typed_is_searched_once_after_a_moment(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    assert_eq!(run.searches().len(), 1, "what there is, right away");
+    assert_eq!(run.searched().text, "");
+    assert_eq!(run.searched().sort, Sort::Relevance);
+    assert!(run.shows(cx, "4개"));
+    assert!(run.has(cx, "BlueMap"));
+
+    let moment = Duration::from_millis(200);
+    run.type_text(cx, "chu");
+    run.wait(cx, moment);
+    run.type_text(cx, "nky");
+    run.wait(cx, moment);
+    assert_eq!(run.searches().len(), 1, "still typing");
+    run.wait(cx, Duration::from_millis(100));
+    assert_eq!(run.searches().len(), 2);
+    assert_eq!(run.searched().text, "chunky");
+    assert!(run.shows(cx, "1개"));
+    assert!(!run.has(cx, "BlueMap"));
+
+    run.type_text(cx, "없는 것");
+    run.wait(cx, Duration::from_millis(300));
+    assert!(run.shows(
+        cx,
+        "맞는 것이 없습니다. 필터를 줄이거나 다른 이름으로 찾아보세요."
+    ));
+}
+
+#[gpui_kit::test]
+fn a_filter_takes_in_or_leaves_out(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    let fit = run.searched().fit.expect("only what fits");
+    assert_eq!((fit.kind, fit.game.as_str()), (Kind::Plugin, "26.4.1"));
+    assert!(fit.loaders.contains(&"paper"));
+    assert_eq!(run.description(cx, "맞는 것만 보기"), "26.4.1, Paper");
+    assert!(!run.has(cx, "cursed"));
+
+    run.click(cx, "월드 생성");
+    assert_eq!(run.searched().with, ["worldgen"]);
+    assert!(run.checked(cx, "월드 생성"));
+    assert!(run.shows(cx, "1개"));
+
+    run.click(cx, "월드 생성 빼고 보기");
+    let query = run.searched();
+    assert!(query.with.is_empty(), "one or the other");
+    assert_eq!(query.without, ["worldgen"]);
+    assert!(!run.checked(cx, "월드 생성"));
+    assert!(run.shows(cx, "3개"));
+
+    run.click(cx, "월드 생성 빼고 보기");
+    assert!(run.searched().without.is_empty());
+
+    run.click(cx, "맞는 것만 보기");
+    assert_eq!(run.searched().fit, None);
+}
+
+#[gpui_kit::test]
+fn what_is_there_already_is_not_offered(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    assert!(run.disabled(cx, "Chunky 넣음"));
+    assert!(!run.has(cx, "Chunky 넣기"));
+    assert!(run.has(cx, "BlueMap 넣기"));
+}
+
+#[gpui_kit::test]
+fn putting_in_says_what_came_along(cx: &mut TestAppContext) {
+    let backend = DemoBackend::content_mockup();
+    let run = shown(cx, backend);
+    run.select(cx, "lab");
+    run.click(cx, "모드 찾기");
+
+    run.backend.hold_content_changes();
+    run.click(cx, "Farmer’s Delight 넣기");
+    assert!(
+        run.disabled(cx, "Farmer’s Delight 넣는 중"),
+        "it turns there"
+    );
+    assert!(run.disabled(cx, "Terralith 넣기"), "one change at a time");
+    run.backend.release_content_changes();
+    cx.run_until_parked();
+
+    assert_eq!(
+        run.changes(),
+        [["put Farmer’s Delight 최신 버전", "put Cloth Config 20.0"]]
+    );
+    assert!(run.has(
+        cx,
+        "Farmer’s Delight와 함께 필요한 Cloth Config도 넣었습니다"
+    ));
+    assert!(run.disabled(cx, "Farmer’s Delight 넣음"));
+
+    run.click(cx, "되돌리기");
+    assert_eq!(run.count(&Call::TakeBackContent("lab".into())), 1);
+    assert!(run.has(cx, "Farmer’s Delight 넣기"));
+}
+
+#[gpui_kit::test]
+fn a_title_that_came_along_twice_is_named_once(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    let twice = vec!["Vault".to_string(), "Vault".to_string()];
+    run.backend
+        .set_content_choice(twice, Vec::new(), Vec::new());
+
+    run.click(cx, "BlueMap 넣기");
+    assert!(run.has(cx, "BlueMap와 함께 필요한 Vault도 넣었습니다"));
+}
+
+#[gpui_kit::test]
+fn what_is_put_in_while_the_server_runs_is_there_already(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    run.click(cx, "BlueMap 넣기");
+    assert!(run.has(cx, "BlueMap를 넣었습니다"));
+    assert!(run.disabled(cx, "BlueMap 넣음"));
+
+    run.click(cx, "목록으로");
+    assert!(run.shows(cx, "바뀐 것 1개는 다시 시작하면 적용됩니다"));
+    run.click(cx, "플러그인 찾기");
+    assert!(
+        run.disabled(cx, "BlueMap 넣음"),
+        "it waits, and is not offered"
+    );
+}
+
+#[gpui_kit::test]
+fn what_is_taken_back_does_not_look_like_being_put_in(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    run.click(cx, "BlueMap 넣기");
+
+    run.backend.hold_content_changes();
+    run.click(cx, "되돌리기");
+    assert!(!run.has(cx, "BlueMap 넣는 중"));
+    assert!(run.disabled(cx, "ViaVersion 넣기"), "one change at a time");
+    run.backend.release_content_changes();
+    cx.run_until_parked();
+    assert!(run.has(cx, "BlueMap 넣기"));
+}
+
+#[gpui_kit::test]
+fn what_clashes_is_asked_about_first(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    run.backend.set_content_choice(
+        Vec::new(),
+        vec![("BlueMap".to_string(), "WorldEdit".to_string())],
+        vec![String::new(), String::new()],
+    );
+
+    run.click(cx, "BlueMap 넣기");
+    assert!(run.changes().is_empty());
+    assert!(run.shows(cx, "BlueMap를 넣을까요?"));
+    assert!(run.shows(cx, "BlueMap와 WorldEdit는 함께 쓸 수 없습니다."));
+    assert!(run.shows(cx, "이 서버에 맞는 것이 없습니다: 2개"));
+    run.press(cx, "escape");
+    assert!(run.changes().is_empty());
+    assert!(run.has(cx, "BlueMap 넣기"));
+
+    run.click(cx, "BlueMap 넣기");
+    run.answer(cx, "넣기");
+    assert_eq!(run.changes(), [["put BlueMap 최신 버전"]]);
+}
+
+#[gpui_kit::test]
+fn what_nothing_fits_of_is_told_why(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    run.backend.set_content_unfit("bluemap");
+
+    run.click(cx, "BlueMap 넣기");
+    assert!(run.changes().is_empty());
+    assert!(run.shows(cx, "넣지 못했습니다"));
+    assert!(run.shows(cx, "이 서버에 맞는 것이 없습니다"));
+}
+
+#[gpui_kit::test]
+fn a_choice_that_comes_late_is_not_put_into_another_server(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    run.backend.hold_content_choices();
+    run.click(cx, "BlueMap 넣기");
+    assert!(run.disabled(cx, "BlueMap 넣는 중"));
+
+    run.select(cx, "lab");
+    run.backend.release_content_choices();
+    cx.run_until_parked();
+    assert!(run.changes().is_empty());
+    assert!(run.has(cx, "Lithium 켜기"), "the list of the other server");
+
+    run.select(cx, OAK);
+    assert!(run.has(cx, "LuckPerms 켜기"), "the finding is left");
+}
+
+#[gpui_kit::test]
+fn more_is_fetched_at_the_end_of_the_list(cx: &mut TestAppContext) {
+    let backend = DemoBackend::content_mockup();
+    let many = (0..45).map(|n| hit(&format!("P{n:02}"), None)).collect();
+    backend.set_content_results(Kind::Plugin, many);
+    let run = finding_with(cx, backend);
+    assert!(run.shows(cx, "45개"));
+    assert_eq!(run.searched().offset, 0);
+
+    run.tab_to(cx, "찾은 것");
+    run.press(cx, "end");
+    assert_eq!(run.searched().offset, 20);
+    run.press(cx, "end");
+    assert_eq!(run.searched().offset, 40);
+    run.press(cx, "end");
+    assert_eq!(run.searches().len(), 3, "there is no more");
+    assert!(run.has(cx, "P44"));
+}
+
+#[gpui_kit::test]
+fn the_results_can_be_used_with_the_keyboard_alone(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    assert!(run.focused(cx, "플러그인 이름으로 찾기"));
+
+    run.tab_to(cx, "찾은 것");
+    run.press(cx, "down");
+    run.press(cx, "enter");
+    assert_eq!(run.changes(), [["put BlueMap 최신 버전"]]);
+}
+
+#[gpui_kit::test]
+fn the_page_says_when_modrinth_cannot_be_reached_and_tries_again(cx: &mut TestAppContext) {
+    let backend = DemoBackend::content_mockup();
+    backend.set_content_offline(true);
+    let run = finding_with(cx, backend);
+    assert!(run.shows(cx, "Modrinth에 연결할 수 없습니다"));
+    assert!(!run.has(cx, "BlueMap"));
+
+    run.backend.set_content_offline(false);
+    run.click(cx, "다시 시도");
+    assert!(run.has(cx, "BlueMap"));
+    assert!(!run.shows(cx, "Modrinth에 연결할 수 없습니다"));
+}
+
+#[gpui_kit::test]
+fn a_question_too_many_is_asked_once_more_by_itself(cx: &mut TestAppContext) {
+    let backend = DemoBackend::content_mockup();
+    backend.set_content_too_many(1);
+    let run = finding_with(cx, backend);
+    run.wait(cx, Duration::from_secs(5));
+    assert_eq!(run.searches().len(), 2);
+    assert!(run.has(cx, "BlueMap"));
+
+    run.backend.set_content_too_many(2);
+    run.click(cx, "모험");
+    run.wait(cx, Duration::from_secs(5));
+    assert_eq!(run.searches().len(), 4, "once more, and no more");
+    assert!(run.shows(cx, "Modrinth에 연결할 수 없습니다"));
+    assert!(run.has(cx, "다시 시도"));
+}
+
+#[gpui_kit::test]
+fn four_pictures_are_fetched_at_a_time_and_none_of_passed_results(cx: &mut TestAppContext) {
+    let backend = DemoBackend::content_mockup();
+    let with_icons: Vec<Found> = (0..6)
+        .map(|n| {
+            let url = format!("https://cdn.modrinth.com/data/p{n}/icon.png");
+            hit(&format!("P{n}"), Some(&url))
+        })
+        .chain([hit("Plain", None)])
+        .collect();
+    backend.set_content_results(Kind::Plugin, with_icons);
+    backend.hold_content_icons();
+    let run = finding_with(cx, backend);
+    assert_eq!(run.backend.content_icons().len(), 4);
+
+    run.type_text(cx, "plain");
+    run.wait(cx, Duration::from_millis(300));
+    run.backend.release_content_icons();
+    cx.run_until_parked();
+    assert_eq!(
+        run.backend.content_icons().len(),
+        4,
+        "the rest is passed by"
+    );
+}
+
+#[gpui_kit::test]
+fn another_version_can_be_chosen(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.click(cx, "LuckPerms 메뉴");
+    run.click(cx, "버전 고르기");
+
+    assert!(run.shows(cx, "LuckPerms 버전"));
+    assert_eq!(run.description(cx, "5.5.4"), "12월 24일");
+    assert_eq!(run.description(cx, "5.5.2"), "지금 버전");
+    assert!(run.checked(cx, "5.5.2"));
+    assert!(run.disabled(cx, "바꾸기"));
+
+    run.click(cx, "5.5.1");
+    assert!(run.checked(cx, "5.5.1"));
+    assert!(!run.disabled(cx, "바꾸기"));
+    run.answer(cx, "바꾸기");
+    assert_eq!(run.changes(), [["put LuckPerms 5.5.1"]]);
+    assert!(run.has(cx, "LuckPerms 5.5.1로 바꿨습니다"));
+    assert!(run.shows(cx, "5.5.2 → 5.5.1, 다음에 켤 때 바뀜"));
+}
+
+#[gpui_kit::test]
+fn what_is_not_from_modrinth_or_waits_has_no_versions_to_choose(cx: &mut TestAppContext) {
+    let run = contents(cx);
+    run.click(cx, "마을상점.jar 메뉴");
+    assert!(!run.has(cx, "버전 고르기"));
+    run.press(cx, "escape");
+
+    run.click(cx, "LuckPerms 업데이트");
+    run.click(cx, "LuckPerms 메뉴");
+    assert!(!run.has(cx, "버전 고르기"));
 }
