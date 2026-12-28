@@ -119,6 +119,9 @@ pub struct RunSnapshot {
     /// Whether that run was ended by force, with `kill` or `kill_stopping`: it
     /// is `Stopped` like one that ended by itself, but did not save its world.
     pub killed: bool,
+    /// Whether that run had been told to stop before it ended: it can be `Crashed`
+    /// all the same, by the code it ended with.
+    pub asked: bool,
 }
 
 impl RunSnapshot {
@@ -127,6 +130,7 @@ impl RunSnapshot {
         run: None,
         last_run: None,
         killed: false,
+        asked: false,
     };
 }
 

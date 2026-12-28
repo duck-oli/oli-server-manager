@@ -398,17 +398,19 @@ impl Slot {
 
     /// The lock on the phase has to be held.
     fn set(&self, state: RunState, run: Option<u64>) {
-        self.publish(state, run, false);
+        self.publish(state, run, false, false);
     }
 
-    /// `killed`: the run that has ended was ended by force.
-    fn publish(&self, state: RunState, run: Option<u64>, killed: bool) {
+    /// `killed`: the run that has ended was ended by force. `asked`: it had been told
+    /// to stop.
+    fn publish(&self, state: RunState, run: Option<u64>, killed: bool, asked: bool) {
         self.state.send_modify(|snapshot| {
             *snapshot = RunSnapshot {
                 state,
                 run,
                 last_run: run.or(snapshot.last_run),
                 killed,
+                asked,
             };
         });
         self.changed.notify_all();
@@ -622,6 +624,7 @@ impl Slot {
             RunState::Running { .. } => code == Some(0) && report.is_none(),
             _ => false,
         };
+        let asked = matches!(self.state.borrow().state, RunState::Stopping { .. });
         tracing::info!(server = %self.id, code, killed = live.killed, "server ended");
         let (ended, killed) = (live.ended.clone(), live.killed);
         // First of all, so that whoever sees the new state can start it again.
@@ -635,7 +638,7 @@ impl Slot {
         } else {
             RunState::Crashed { code, report }
         };
-        self.publish(state, None, killed);
+        self.publish(state, None, killed, asked);
         drop(phase);
         ended.cancel();
     }

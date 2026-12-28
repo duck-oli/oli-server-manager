@@ -241,6 +241,7 @@ impl FakeHands {
                 run,
                 last_run: run.or(now.last_run),
                 killed: false,
+                asked: false,
             };
         });
     }

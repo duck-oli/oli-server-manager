@@ -931,6 +931,27 @@ async fn a_server_without_a_world_has_nothing_to_back_up() {
 }
 
 #[tokio::test]
+async fn one_that_may_be_half_written_pushes_no_other_out() {
+    let world = World::with(|options| options.gigabyte = 1000);
+    let dir = world.add_off("a");
+    let change = |seed| fs::write(dir.join("world/region"), noise(seed, 20_000)).unwrap();
+    world.change_plan("a", |plan| plan.limit_gb = Some(55));
+    for seed in [1, 2] {
+        change(seed);
+        world.make("a", EVERY).await;
+    }
+    assert_eq!(world.listing("a").await.backups.len(), 2);
+    change(3);
+    let made = world.backups.auto_keeping("a", Cause::OnStop).await;
+    assert!(matches!(made, Ok(Auto::Made(_))), "{made:?}");
+    assert_eq!(world.listing("a").await.backups.len(), 3);
+    // The next one tidies as ever.
+    change(4);
+    world.make("a", EVERY).await;
+    assert_eq!(world.listing("a").await.backups.len(), 2);
+}
+
+#[tokio::test]
 async fn the_limit_takes_old_automatic_ones_only() {
     let world = World::with(|options| options.gigabyte = 1000);
     let dir = world.add_off("a");

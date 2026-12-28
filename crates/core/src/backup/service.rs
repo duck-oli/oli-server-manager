@@ -252,22 +252,32 @@ impl Backups {
     /// After one that was made, what the backups of all servers take over their
     /// limit goes too, if there is one.
     pub async fn auto(self: &Arc<Self>, id: &str, cause: Cause) -> Result<Auto> {
-        let server = id.to_string();
         // Otherwise the one that is put back could be among those that go.
-        let tidies_all = cause != Cause::BeforeRestore;
+        let tidies = cause != Cause::BeforeRestore;
+        self.auto_with(id, cause, tidies).await
+    }
+
+    async fn auto_with(self: &Arc<Self>, id: &str, cause: Cause, tidies: bool) -> Result<Auto> {
+        let server = id.to_string();
         let made = self
             .run(id, Work::Auto, move |this, job| {
-                let made = this.auto_now(job, &server, cause)?;
+                let made = this.auto_now(job, &server, cause, tidies)?;
                 if made == Auto::Nobody {
                     job.forget();
                 }
                 Ok(made)
             })
             .await?;
-        if tidies_all && matches!(made, Auto::Made(_)) {
+        if tidies && matches!(made, Auto::Made(_)) {
             self.tidy_all().await;
         }
         Ok(made)
+    }
+
+    /// `auto`, after which none of the others is deleted: for a world that may be half
+    /// written.
+    pub async fn auto_keeping(self: &Arc<Self>, id: &str, cause: Cause) -> Result<Auto> {
+        self.auto_with(id, cause, false).await
     }
 
     /// Makes a whole backup.
@@ -534,8 +544,8 @@ impl Backups {
     }
 
     /// Makes an automatic backup now. The caller has the turn of the server and that
-    /// of copying.
-    pub(super) fn auto_now(&self, job: &Job, id: &str, cause: Cause) -> Result<Auto> {
+    /// of copying. What is too old or too much goes then, if it `tidies`.
+    pub(super) fn auto_now(&self, job: &Job, id: &str, cause: Cause, tidies: bool) -> Result<Auto> {
         let home = self.home(id)?;
         if matches!(cause, Cause::Every { .. }) && self.is_nobody_new(id, &home)? {
             return Ok(Auto::Nobody);
@@ -566,8 +576,7 @@ impl Backups {
             },
         )?;
         self.supervisor.mark_backup(id, false);
-        // Otherwise the one that is put back could be among those that go.
-        if cause != Cause::BeforeRestore {
+        if tidies {
             job.stage(Stage::Tidying);
             if let Err(error) = self.tidy(id, &home) {
                 tracing::warn!(server = %id, kind = kind(&error), "cannot tidy the backups");

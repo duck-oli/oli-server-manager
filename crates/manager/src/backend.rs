@@ -74,6 +74,8 @@ const OUTLOOK_INTERVAL: Duration = Duration::from_secs(1);
 /// Names the servers that stopped and are still to be backed up for that, one a
 /// line.
 const NOTE_FILE: &str = "backup-on-start.txt";
+/// Follows the name of one that did not end in order, or of which that is not known.
+const UNCLEAN: &str = "\tunclean";
 
 /// The fields of a server's `server.json` that the settings page changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1756,14 +1758,34 @@ impl Again {
     }
 }
 
+/// A server that stopped and is still to be backed up for that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Owed {
+    id: String,
+    /// It ended in order. Otherwise its world may be half written, and no other
+    /// backup is deleted for this one.
+    clean: bool,
+}
+
 /// The servers a note names, none if there is no note.
-fn read_note(file: &Path) -> Vec<String> {
+fn read_owed(file: &Path) -> Vec<Owed> {
     let noted = std::fs::read_to_string(file).unwrap_or_default();
     let lines = noted.lines().map(str::trim);
     lines
-        .filter(|id| !id.is_empty())
-        .map(String::from)
+        .filter(|line| !line.is_empty())
+        .map(|line| Owed {
+            id: line.strip_suffix(UNCLEAN).unwrap_or(line).to_string(),
+            clean: !line.ends_with(UNCLEAN),
+        })
         .collect()
+}
+
+fn note_of(owed: &[Owed]) -> String {
+    let line = |one: &Owed| match one.clean {
+        true => one.id.clone(),
+        false => format!("{}{UNCLEAN}", one.id),
+    };
+    owed.iter().map(line).collect::<Vec<_>>().join("\n")
 }
 
 /// A run that was ended to start its server again.
@@ -2038,9 +2060,9 @@ impl Joined {
                 now.last_run > before && !matches!(now.state, RunState::Starting { .. })
             })
             .await;
-        match settled.map(|now| now.state.clone()) {
-            Ok(RunState::Running { .. }) => Ok(()),
-            Ok(RunState::Crashed { .. }) => Err(Error::NotRunning(id.to_string()).into()),
+        match settled.map(|now| (now.state.clone(), now.asked)) {
+            Ok((RunState::Running { .. }, _)) => Ok(()),
+            Ok((RunState::Crashed { .. }, false)) => Err(Error::NotRunning(id.to_string()).into()),
             // Someone told it to stop.
             _ => Err(Error::Cancelled.into()),
         }
@@ -2106,7 +2128,9 @@ impl Joined {
     /// A run of a server has ended as it was told to. It is backed up if that is
     /// what the user wants of a server that stops: not one that is started again
     /// at once or into which a backup is put back, for which it was stopped.
-    async fn after_stop(&self, id: &str, run: u64) {
+    ///
+    /// `clean`: it ended with 0.
+    async fn after_stop(&self, id: &str, run: u64, clean: bool) {
         let starts_again = locked(&self.restarted)
             .get(id)
             .is_some_and(|ended| ended.run == run);
@@ -2115,51 +2139,53 @@ impl Joined {
                 && job.work == Work::Restore
                 && matches!(job.state, JobState::Active)
         });
-        if starts_again || is_restored || !self.backs_up_on_stop(id).await {
+        if starts_again || is_restored || self.backs_up_on_stop(id).await == Some(false) {
             return;
         }
         tracing::info!(server = %id, "a server that stopped is backed up");
         // Written down until it is done: if the app does not get that far, as
         // when Windows ends, its next start makes up for it.
-        self.note(id, true).await;
+        self.note(id, Some(clean)).await;
         if *locked(&self.session) {
             // Windows ends, which leaves no time for more than the note.
             return;
         }
-        self.back_up_stopped(id).await;
+        self.back_up_stopped(id, clean).await;
     }
 
     /// Backs up a server that the note names, and takes it off the note.
-    async fn back_up_stopped(&self, id: &str) {
+    async fn back_up_stopped(&self, id: &str, clean: bool) {
+        let made = match clean {
+            true => self.backups.auto(id, Cause::OnStop).await,
+            false => self.backups.auto_keeping(id, Cause::OnStop).await,
+        };
         // How it fails is on the list of what is done with the backups.
-        if let Err(error) = self.backups.auto(id, Cause::OnStop).await {
+        if let Err(error) = made {
             tracing::warn!(server = %id, kind = error.kind(), "not backed up after its stop");
         }
-        self.note(id, false).await;
+        self.note(id, None).await;
     }
 
-    /// Notes that a server is still to be backed up for its stop, or not any
-    /// more.
-    async fn note(&self, id: &str, owed: bool) {
+    /// Notes that a server is still to be backed up for its stop, which was `clean`
+    /// or not, or that it is not any more.
+    async fn note(&self, id: &str, clean: Option<bool>) {
         let (Some(joined), id) = (self.me.upgrade(), id.to_string()) else {
             return;
         };
         let noted = tokio::task::spawn_blocking(move || {
             joined.change_note(|noted| {
-                noted.retain(|other| *other != id);
-                if owed {
-                    noted.push(id);
-                }
+                noted.retain(|other| other.id != id);
+                noted.extend(clean.map(|clean| Owed { id, clean }));
             });
         });
         let _ = noted.await;
     }
 
     /// Changes which servers the note names. Without any there is no note.
-    fn change_note<T>(&self, change: impl FnOnce(&mut Vec<String>) -> T) -> T {
+    fn change_note<T>(&self, change: impl FnOnce(&mut Vec<Owed>) -> T) -> T {
         let _noting = locked(&self.noting);
         let file = self.ctx.paths.state.join(NOTE_FILE);
-        let before = read_note(&file);
+        let before = read_owed(&file);
         let mut noted = before.clone();
         let changed = change(&mut noted);
         let written = if noted == before {
@@ -2167,7 +2193,7 @@ impl Joined {
         } else if noted.is_empty() {
             std::fs::remove_file(&file).map_err(of_windows)
         } else {
-            write_atomic(&file, noted.join("\n").as_bytes())
+            write_atomic(&file, note_of(&noted).as_bytes())
         };
         if written.is_err() {
             tracing::warn!("cannot note which servers are still to be backed up");
@@ -2175,36 +2201,39 @@ impl Joined {
         changed
     }
 
-    /// Whether a server is listed and to be backed up when it stops.
-    async fn backs_up_on_stop(&self, id: &str) -> bool {
+    /// Whether a server is listed and to be backed up when it stops. `None` if that
+    /// cannot be read: the backup is asked for all the same, fails for the same
+    /// reason, and is told as any that fails.
+    async fn backs_up_on_stop(&self, id: &str) -> Option<bool> {
         let (ctx, of) = (self.ctx.clone(), id.to_string());
         let read = tokio::task::spawn_blocking(move || {
-            let on_stop = ctx.plans.get(&of).map(|plans| plans.backup.on_stop);
-            on_stop.map(|on_stop| on_stop && ctx.store.ids().contains(&of))
+            if !ctx.store.ids().contains(&of) {
+                return Ok(false);
+            }
+            ctx.plans.get(&of).map(|plans| plans.backup.on_stop)
         });
         match read.await {
-            Ok(Ok(on_stop)) => on_stop,
+            Ok(Ok(on_stop)) => Some(on_stop),
             Ok(Err(error)) => {
                 let kind = error.kind();
                 tracing::warn!(server = %id, kind, "cannot read how a server is backed up");
-                false
+                None
             }
-            Err(_) => false,
+            Err(_) => Some(false),
         }
     }
 
     /// Writes down which of these servers are backed up when they stop, for the
-    /// next start of the app: Windows ends, and there is no time for it now.
+    /// next start of the app: Windows ends, and there is no time for it now. How they
+    /// end is not known yet.
     fn leave_note(&self, running: Vec<String>) {
         let plans = &self.ctx.plans;
-        let on_stop = |id: &String| plans.get(id).is_ok_and(|plans| plans.backup.on_stop);
+        // If that cannot be read now, the next start looks again.
+        let on_stop = |id: &String| plans.get(id).map_or(true, |plans| plans.backup.on_stop);
         let owed: Vec<String> = running.into_iter().filter(on_stop).collect();
         self.change_note(|noted| {
-            for id in owed {
-                if !noted.contains(&id) {
-                    noted.push(id);
-                }
-            }
+            noted.retain(|one| !owed.contains(&one.id));
+            noted.extend(owed.into_iter().map(|id| Owed { id, clean: false }));
         });
     }
 
@@ -2214,14 +2243,14 @@ impl Joined {
             return;
         };
         let noted = tokio::task::spawn_blocking(move || joined.change_note(|noted| noted.clone()));
-        for id in noted.await.unwrap_or_default() {
+        for Owed { id, clean } in noted.await.unwrap_or_default() {
             // One that is not listed or not backed up like this any more.
-            if !self.backs_up_on_stop(&id).await {
-                self.note(&id, false).await;
+            if self.backs_up_on_stop(&id).await == Some(false) {
+                self.note(&id, None).await;
                 continue;
             }
             tracing::info!(server = %id, "a server that stopped earlier is backed up");
-            self.back_up_stopped(&id).await;
+            self.back_up_stopped(&id, clean).await;
         }
     }
 }
@@ -2244,10 +2273,12 @@ async fn see_to_ends(
                 return;
             };
             // Not after a crash, and not if the user ended it by force: the
-            // world may be half written.
-            if now.state == RunState::Stopped && !now.killed {
+            // world may be half written. Some servers end with 1 each time they
+            // are told to stop.
+            let clean = now.state == RunState::Stopped;
+            if (clean || now.asked) && !now.killed {
                 let in_hand = InHand::of(&joined);
-                joined.after_stop(&id, run).await;
+                joined.after_stop(&id, run, clean).await;
                 drop(in_hand);
             }
             last_seen = Some(run);
@@ -3102,6 +3133,10 @@ mod tests {
         set.unwrap();
     }
 
+    fn read_note(file: &Path) -> Vec<String> {
+        read_owed(file).into_iter().map(|owed| owed.id).collect()
+    }
+
     fn automatic(backend: &CoreBackend, id: &str) -> Vec<backup::BackupInfo> {
         gpui_kit::block_on(backend.backups(id))
             .unwrap()
@@ -3198,12 +3233,14 @@ mod tests {
                 run: Some(number),
                 last_run: Some(number),
                 killed: false,
+                asked: false,
             });
             states.send_replace(RunSnapshot {
                 state: end,
                 run: None,
                 last_run: Some(number),
                 killed,
+                asked: false,
             });
             until("its end is seen to", || *seen.borrow() == Some(number));
         };
@@ -3369,6 +3406,7 @@ mod tests {
             run: None,
             last_run: Some(run),
             killed: false,
+            asked: false,
         }
     }
 
@@ -3494,6 +3532,7 @@ mod tests {
             state,
             last_run: Some(run),
             killed: false,
+            asked: false,
         }
     }
 
@@ -3659,6 +3698,118 @@ mod tests {
         gpui_kit::block_on(restore("none")).unwrap_err();
         states.send_replace(crashed(3));
         goes_on(runtime.block_on(start(3)).unwrap());
+    }
+
+    /// Has the server "a" run and end like this, as whoever runs it would tell, and
+    /// waits until that is seen to.
+    fn ends(
+        backend: &CoreBackend,
+        states: &watch::Sender<RunSnapshot>,
+        run: u64,
+        code: i32,
+        (asked, killed): (bool, bool),
+    ) {
+        let since = SystemTime::now();
+        states.send_replace(snapshot(RunState::Running { since }, run));
+        let state = match code {
+            0 => RunState::Stopped,
+            code => RunState::Crashed {
+                code: Some(code),
+                report: None,
+            },
+        };
+        states.send_replace(RunSnapshot {
+            asked,
+            killed,
+            ..snapshot(state, run)
+        });
+        until("its end is seen to", || {
+            *locked(&backend.joined.seen_to)["a"].borrow() == Some(run)
+        });
+    }
+
+    #[test]
+    fn a_stop_that_was_asked_for_is_backed_up_whatever_the_code() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let options = backup::service::Options {
+            gigabyte: 1,
+            ..Default::default()
+        };
+        let ctx = ctx_of(&paths_in(&temp)).unwrap();
+        let backend = CoreBackend::with(ctx, runtime.handle().clone(), options);
+        add_with_world(&backend, &temp.path().join("a"), "a", true);
+        started(&backend);
+        // No more than the last one has room.
+        let set = backend.ctx.plans.change("a", |plans| {
+            plans.backup.limit_gb = Some(1);
+            Ok(())
+        });
+        set.unwrap();
+        let states = watch::Sender::new(RunSnapshot::STOPPED);
+        backend.joined.stand_in("a", states.subscribe());
+        backend.joined.follow("a");
+        let count = || automatic(&backend, "a").len();
+        let end = |run, code, how| ends(&backend, &states, run, code, how);
+
+        end(1, 0, (true, false));
+        assert_eq!(count(), 1);
+        end(2, 1, (true, false));
+        assert_eq!(count(), 2, "and the good one before is not pushed out");
+        end(3, 1, (false, false));
+        assert_eq!(count(), 2, "it crashed");
+        end(4, 1, (true, true));
+        assert_eq!(count(), 2, "it was ended by force");
+        end(5, 0, (true, false));
+        assert_eq!(count(), 1, "tidied as ever");
+    }
+
+    #[test]
+    fn a_stop_with_plans_that_cannot_be_read_is_told_as_a_failed_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let backend = CoreBackend::open(&paths_in(&temp), runtime.handle().clone()).unwrap();
+        add_with_world(&backend, &temp.path().join("a"), "a", true);
+        started(&backend);
+        let plans = backend.ctx.paths.state.join("plans").join("a.json");
+        std::fs::write(&plans, "{").unwrap();
+        let states = watch::Sender::new(RunSnapshot::STOPPED);
+        backend.joined.stand_in("a", states.subscribe());
+        backend.joined.follow("a");
+        ends(&backend, &states, 1, 0, (true, false));
+        let jobs = backend.backup_jobs().borrow().clone();
+        assert!(
+            matches!(&jobs[..], [job] if job.work == Work::Auto
+                && matches!(&job.state, JobState::Failed(error)
+                    if matches!(**error, Error::Json { .. }))),
+            "{jobs:?}"
+        );
+        // Windows ends: whether it is wanted is looked at by the next start.
+        backend.joined.leave_note(vec!["a".to_string()]);
+        assert_eq!(read_note(&backend.ctx.paths.state.join(NOTE_FILE)), ["a"]);
+    }
+
+    #[test]
+    fn a_note_tells_whether_the_server_ended_in_order() {
+        let (_temp, runtime, backend) = core();
+        let note = backend.ctx.paths.state.join(NOTE_FILE);
+        let owed = || std::fs::read_to_string(&note).unwrap_or_default();
+        started(&backend);
+        // Not known when Windows begins to end.
+        add(&backend, &_temp.path().join("a"), "a");
+        let set = backend.ctx.plans.change("a", |plans| {
+            plans.backup.on_stop = true;
+            Ok(())
+        });
+        set.unwrap();
+        *locked(&backend.joined.session) = true;
+        backend.joined.leave_note(vec!["a".to_string()]);
+        assert_eq!(owed(), "a\tunclean");
+        runtime.block_on(backend.joined.after_stop("a", 1, true));
+        assert_eq!(owed(), "a");
+        runtime.block_on(backend.joined.after_stop("a", 2, false));
+        assert_eq!(owed(), "a\tunclean");
+        assert_eq!(read_note(&note), ["a"]);
     }
 
     #[test]

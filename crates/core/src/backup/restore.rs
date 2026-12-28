@@ -759,7 +759,7 @@ fn prepared(
             let (kept, held) = if now.is_empty() {
                 (Kept::Nothing, Held::new())
             } else {
-                match this.auto_now(job, id, Cause::BeforeRestore) {
+                match this.auto_now(job, id, Cause::BeforeRestore, false) {
                     Ok(Auto::Made(made)) => {
                         let contents = home.auto_contents(&made.id)?;
                         (
