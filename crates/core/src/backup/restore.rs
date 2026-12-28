@@ -426,6 +426,13 @@ pub(super) fn restore(
         let record = prepared.and_then(|(mut record, held)| {
             reached(Moment::Unrecorded);
             job.check()?;
+            // Which thing each of them is that comes, now that nothing is written
+            // to it any more.
+            let new = root.join(RESTORE_DIR).join(NEW);
+            for unit in &mut record.units {
+                let comes = unit.comes.as_ref().map(|comes| path_of(&new, comes));
+                unit.came = comes.map(|comes| thing_at(&comes)).transpose()?;
+            }
             // Also as it is once all is moved: it is read again then as well.
             record.done = true;
             record.to_bytes(&file)?;
@@ -1233,10 +1240,6 @@ fn plan(
         return Err(Error::Exists {
             name: last(&unit.at).to_string(),
         });
-    }
-    for unit in &mut units {
-        let comes = unit.comes.as_ref().map(|comes| path_of(new, comes));
-        unit.came = comes.map(|comes| thing_at(&comes)).transpose()?;
     }
     Ok(units)
 }
