@@ -1,13 +1,14 @@
 //! Which mods, plugins and data packs a server has, in folders made for a test,
 //! and what is made of them with a Modrinth that runs on this computer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use mcsm_core::Error;
@@ -762,8 +763,8 @@ async fn an_answer_that_cannot_be_used_does_not_keep_the_others_from_being_asked
     assert_eq!(world.contents.updates(ID), 1);
     let odd = named(&items, "odd.jar");
     assert_eq!((odd.name.as_str(), &odd.from), ("Odd", &From::Own));
-    // It is not noted as unknown: the next look asks again.
-    let again = world.contents.recognise(ID).await;
+    // It is not noted as unknown: after a new start it is asked about again.
+    let again = world.again(&address).recognise(ID).await;
     assert!(matches!(again, Err(Error::BadAnswer { .. })), "{again:?}");
     assert_eq!(asked(&server, "/v2/version_files").await.len(), 3);
 }
@@ -972,4 +973,433 @@ async fn an_id_is_the_place_of_the_file_while_it_is_on() {
         world.list(Kind::Plugin).await[0].at.as_str(),
         "plugins/b.jar"
     );
+}
+
+#[tokio::test]
+async fn only_a_version_that_fits_by_the_rules_is_offered() {
+    let release = |project: &str| version(project, &format!("{project}new"), "2", "release", 5);
+    let changed = |project: &str, field: &str, value: Value| {
+        let mut newer = release(project);
+        newer[field] = value;
+        newer
+    };
+    // The channel of the file that is there, and what is answered as its newest.
+    let cases = [
+        ("good", "release", release("good")),
+        ("other", "release", release("another")),
+        (
+            "game",
+            "release",
+            changed("game", "game_versions", json!(["1.20.1"])),
+        ),
+        (
+            "loader",
+            "release",
+            changed("loader", "loaders", json!(["velocity"])),
+        ),
+        (
+            "client",
+            "release",
+            changed("client", "environment", json!("client_only")),
+        ),
+        ("empty", "release", changed("empty", "files", json!([]))),
+        (
+            "alpha",
+            "release",
+            changed("alpha", "version_type", json!("alpha")),
+        ),
+        (
+            "beta",
+            "release",
+            changed("beta", "version_type", json!("beta")),
+        ),
+        (
+            "tester",
+            "beta",
+            changed("tester", "version_type", json!("alpha")),
+        ),
+    ];
+    let mut known = Known::default();
+    for (name, channel, newer) in &cases {
+        let bytes = plugin(name, "1");
+        let there = version(name, &format!("{name}old"), "1", channel, 1);
+        known.files.insert(hex(&bytes), there);
+        known.releases.insert(hex(&bytes), newer.clone());
+        known.projects.push(project(name, name, name, &[]));
+    }
+    let (_server, address) = modrinth(known).await;
+    let world = World::new(ServerKind::Paper, &address);
+    for (name, ..) in &cases {
+        world.put(&format!("plugins/{name}.jar"), &plugin(name, "1"));
+    }
+    world.contents.look_for_updates(ID).await.unwrap();
+
+    let items = world.list(Kind::Plugin).await;
+    let offered: Vec<&str> = items
+        .iter()
+        .filter(|item| item.newer.is_some())
+        .map(|item| item.name.as_str())
+        .collect();
+    assert_eq!(offered, ["good"]);
+    assert_eq!(world.contents.updates(ID), 1);
+}
+
+#[tokio::test]
+async fn with_no_date_of_the_file_only_one_that_does_not_fit_gets_another() {
+    let (fits, unfit) = (plugin("Fits", "1"), plugin("Unfit", "1"));
+    let mut old_game = version("proj2", "u1", "1", "release", 1);
+    old_game["game_versions"] = json!(["1.20.1"]);
+    let known = Known {
+        files: [
+            (hex(&fits), version("proj1", "f1", "1", "release", 1)),
+            (hex(&unfit), old_game),
+        ]
+        .into(),
+        projects: vec![
+            project("proj1", "fits", "Fits", &[]),
+            project("proj2", "unfit", "Unfit", &[]),
+        ],
+        releases: [
+            (hex(&fits), version("proj1", "f2", "2", "release", 5)),
+            (hex(&unfit), version("proj2", "u2", "2", "release", 5)),
+        ]
+        .into(),
+        ..Known::default()
+    };
+    let (_server, address) = modrinth(known).await;
+    let world = World::new(ServerKind::Paper, &address);
+    world.put("plugins/fits.jar", &fits);
+    world.put("plugins/unfit.jar", &unfit);
+    world.contents.recognise(ID).await.unwrap();
+    let mut record: Value = serde_json::from_slice(&fs::read(world.record()).unwrap()).unwrap();
+    for file in ["plugins/fits.jar", "plugins/unfit.jar"] {
+        record["files"][file]["published"] = Value::Null;
+    }
+    fs::write(world.record(), record.to_string()).unwrap();
+
+    let again = world.again(&address);
+    again.look_for_updates(ID).await.unwrap();
+    let items = again.list(ID, Kind::Plugin).await.unwrap();
+    assert_eq!(named(&items, "fits.jar").newer, None);
+    assert_eq!(
+        named(&items, "unfit.jar").newer.as_ref().unwrap().number,
+        "2"
+    );
+}
+
+/// Lets so much time pass for the contents, without waiting for it.
+async fn later(by: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(by).await;
+    tokio::time::resume();
+}
+
+const FIVE_MINUTES: Duration = Duration::from_secs(5 * 60 + 1);
+
+#[tokio::test]
+async fn a_project_modrinth_does_not_name_is_asked_about_once_a_day() {
+    let bytes = plugin("Gone", "1");
+    let known = Known {
+        files: [(hex(&bytes), version("proj1", "v1", "1", "release", 1))].into(),
+        ..Known::default()
+    };
+    let (server, address) = modrinth(known).await;
+    let world = World::new(ServerKind::Paper, &address);
+    world.put("plugins/gone.jar", &bytes);
+    world.contents.recognise(ID).await.unwrap();
+    world.contents.look_for_updates(ID).await.unwrap();
+    later(FIVE_MINUTES).await;
+    world.contents.recognise(ID).await.unwrap();
+    assert_eq!(asked(&server, "/v2/projects").await.len(), 1);
+
+    later(Duration::from_secs(24 * 3600)).await;
+    world.contents.recognise(ID).await.unwrap();
+    assert_eq!(asked(&server, "/v2/projects").await.len(), 2);
+}
+
+/// Asks with `ask` three times: at once again, and after five minutes. What gave
+/// an unusable answer is asked about the first and the last time only.
+async fn waits_five_minutes(known: Known, bytes: &[u8], at: &str) {
+    let (server, address) = modrinth(known).await;
+    let world = World::new(ServerKind::Paper, &address);
+    world.put("plugins/odd.jar", bytes);
+
+    let first = world.contents.look_for_updates(ID).await;
+    assert!(matches!(first, Err(Error::BadAnswer { .. })), "{first:?}");
+    world.contents.look_for_updates(ID).await.unwrap();
+    assert_eq!(asked(&server, at).await.len(), 1);
+
+    later(FIVE_MINUTES).await;
+    let after = world.contents.look_for_updates(ID).await;
+    assert!(matches!(after, Err(Error::BadAnswer { .. })), "{after:?}");
+    assert_eq!(asked(&server, at).await.len(), 2);
+}
+
+#[tokio::test]
+async fn hashes_that_got_an_unusable_answer_wait_five_minutes() {
+    let bytes = plugin("Odd", "1");
+    let known = Known {
+        files: [(hex(&bytes), json!({ "nothing": "a version has" }))].into(),
+        ..Known::default()
+    };
+    waits_five_minutes(known, &bytes, "/v2/version_files").await;
+}
+
+#[tokio::test]
+async fn projects_that_got_an_unusable_answer_wait_five_minutes() {
+    let bytes = plugin("Odd", "1");
+    let known = Known {
+        files: [(hex(&bytes), version("proj1", "v1", "1", "release", 1))].into(),
+        projects: vec![json!({ "nothing": "a project has" })],
+        ..Known::default()
+    };
+    waits_five_minutes(known, &bytes, "/v2/projects").await;
+}
+
+#[tokio::test]
+async fn newest_versions_that_got_an_unusable_answer_wait_five_minutes() {
+    let bytes = plugin("Odd", "1");
+    let known = Known {
+        files: [(hex(&bytes), version("proj1", "v1", "1", "release", 1))].into(),
+        projects: vec![project("proj1", "odd", "Odd", &[])],
+        releases: [(hex(&bytes), json!({ "nothing": "a version has" }))].into(),
+        ..Known::default()
+    };
+    waits_five_minutes(known, &bytes, "/v2/version_files/update").await;
+}
+
+/// So many plugins of their own, and what Modrinth knows each as.
+fn many(count: usize, project_of: impl Fn(usize) -> String) -> (Vec<Vec<u8>>, Known) {
+    let files: Vec<Vec<u8>> = (0..count)
+        .map(|at| plugin(&format!("P{at}"), "1"))
+        .collect();
+    let mut known = Known::default();
+    for (at, bytes) in files.iter().enumerate() {
+        let project = project_of(at);
+        let there = version(&project, &format!("v{at}"), "1", "release", 1);
+        let newer = version(&project, &format!("n{at}"), "2", "release", 5);
+        known.files.insert(hex(bytes), there);
+        known.releases.insert(hex(bytes), newer);
+    }
+    (files, known)
+}
+
+/// The projects that were asked for.
+fn ids(request: &Request) -> Vec<String> {
+    let ids = request.url.query_pairs().find(|(key, _)| key == "ids");
+    serde_json::from_str(&ids.unwrap().1).unwrap()
+}
+
+fn projects_of(request: &Request) -> ResponseTemplate {
+    let projects: Vec<Value> = ids(request)
+        .iter()
+        .map(|id| project(id, id, &format!("Title of {id}"), &[]))
+        .collect();
+    ResponseTemplate::new(200).set_body_json(projects)
+}
+
+/// How many files of the record have this field.
+fn noted(record: &Path, field: &str) -> usize {
+    let record: Value = serde_json::from_slice(&fs::read(record).unwrap()).unwrap();
+    let files = record["files"].as_object().unwrap();
+    files.values().filter(|file| !file[field].is_null()).count()
+}
+
+/// Answers at `at` with `answer`, but the second time with an error.
+async fn failing_the_second_time(
+    server: &MockServer,
+    at: &str,
+    answer: impl Fn(&Request) -> ResponseTemplate + Send + Sync + 'static,
+) {
+    let calls = AtomicUsize::new(0);
+    Mock::given(path(at))
+        .respond_with(
+            move |request: &Request| match calls.fetch_add(1, Ordering::SeqCst) {
+                1 => ResponseTemplate::new(500),
+                _ => answer(request),
+            },
+        )
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn projects_are_asked_in_parts_and_each_is_noted_before_the_next() {
+    let (files, known) = many(101, |at| format!("proj{at}"));
+    let server = MockServer::start().await;
+    let world = World::new(ServerKind::Paper, &format!("{}/v2", server.uri()));
+    for (at, bytes) in files.iter().enumerate() {
+        world.put(&format!("plugins/{at}.jar"), bytes);
+    }
+    let versions = known.files;
+    Mock::given(path("/v2/version_files"))
+        .respond_with(move |request: &Request| {
+            ResponseTemplate::new(200).set_body_json(of(&versions, &hashes(request)))
+        })
+        .mount(&server)
+        .await;
+    // How many titles the record had as each question came.
+    let had = Arc::new(Mutex::new(Vec::new()));
+    let (seen, record) = (had.clone(), world.record());
+    failing_the_second_time(&server, "/v2/projects", move |request| {
+        seen.lock()
+            .unwrap()
+            .push((ids(request).len(), noted(&record, "title")));
+        projects_of(request)
+    })
+    .await;
+
+    let refused = world.contents.recognise(ID).await;
+    assert!(
+        matches!(refused, Err(Error::HttpStatus(500))),
+        "{refused:?}"
+    );
+    assert_eq!(noted(&world.record(), "title"), 100);
+    world.contents.recognise(ID).await.unwrap();
+    assert_eq!(noted(&world.record(), "title"), 101);
+    assert_eq!(*had.lock().unwrap(), [(100, 0), (1, 100)]);
+}
+
+#[tokio::test]
+async fn each_part_of_a_long_question_has_its_own_time() {
+    let (files, known) = many(101, |at| format!("proj{at}"));
+    let server = MockServer::start().await;
+    let world = World::new(ServerKind::Paper, &format!("{}/v2", server.uri()));
+    for (at, bytes) in files.iter().enumerate() {
+        world.put(&format!("plugins/{at}.jar"), bytes);
+    }
+    let versions = known.files;
+    Mock::given(path("/v2/version_files"))
+        .respond_with(move |request: &Request| {
+            ResponseTemplate::new(200).set_body_json(of(&versions, &hashes(request)))
+        })
+        .mount(&server)
+        .await;
+    // Together they take longer than one question may.
+    Mock::given(path("/v2/projects"))
+        .respond_with(|request: &Request| projects_of(request).set_delay(Duration::from_secs(8)))
+        .mount(&server)
+        .await;
+
+    world.contents.recognise(ID).await.unwrap();
+    assert_eq!(noted(&world.record(), "title"), 101);
+}
+
+#[tokio::test]
+async fn hashes_are_asked_in_parts_and_what_a_part_gave_is_kept() {
+    let (files, known) = many(501, |_| "proj".to_string());
+    let server = MockServer::start().await;
+    let world = World::new(ServerKind::Paper, &format!("{}/v2", server.uri()));
+    for (at, bytes) in files.iter().enumerate() {
+        world.put(&format!("plugins/{at}.jar"), bytes);
+    }
+    let (versions, releases) = (known.files, known.releases);
+    failing_the_second_time(&server, "/v2/version_files", move |request| {
+        ResponseTemplate::new(200).set_body_json(of(&versions, &hashes(request)))
+    })
+    .await;
+    failing_the_second_time(&server, "/v2/version_files/update", move |request| {
+        ResponseTemplate::new(200).set_body_json(of(&releases, &hashes(request)))
+    })
+    .await;
+    Mock::given(path("/v2/projects"))
+        .respond_with(projects_of)
+        .mount(&server)
+        .await;
+
+    let refused = world.contents.recognise(ID).await;
+    assert!(
+        matches!(refused, Err(Error::HttpStatus(500))),
+        "{refused:?}"
+    );
+    assert_eq!(noted(&world.record(), "version"), 500);
+
+    // The one that was left is asked about, and the newest of 500 are kept.
+    let refused = world.contents.look_for_updates(ID).await;
+    assert!(
+        matches!(refused, Err(Error::HttpStatus(500))),
+        "{refused:?}"
+    );
+    assert_eq!(noted(&world.record(), "version"), 501);
+    assert_eq!(world.contents.updates(ID), 500);
+}
+
+#[tokio::test]
+async fn no_two_have_the_same_id() {
+    let world = World::new(ServerKind::Vanilla, NOWHERE);
+    let pack = data_pack("data/a/b.json");
+    world.put("world/datapacks/foo.zip", &pack);
+    world.put("world/datapacks/foo.zip.disabled", &pack);
+    world.put(
+        "world/datapacks-disabled/foo.zip.disabled/pack.mcmeta",
+        PACK.as_bytes(),
+    );
+
+    let items = world.list(Kind::DataPack).await;
+    let ids: HashSet<String> = items
+        .iter()
+        .map(|item| item.at.as_str().to_lowercase())
+        .collect();
+    assert_eq!((items.len(), ids.len()), (3, 3), "{items:?}");
+}
+
+#[tokio::test]
+async fn one_file_in_two_folders_keeps_what_is_newer_for_each() {
+    let bytes = plugin("Both", "1");
+    let both = |id: &str, number: &str, day: u8| {
+        let mut both = version("proj1", id, number, "release", day);
+        both["loaders"] = json!(["forge", "spigot"]);
+        both
+    };
+    let known = Known {
+        files: [(hex(&bytes), both("v1", "1", 1))].into(),
+        projects: vec![project("proj1", "both", "Both", &[])],
+        releases: [(hex(&bytes), both("v2", "2", 5))].into(),
+        ..Known::default()
+    };
+    let (server, address) = modrinth(known).await;
+    let world = World::new(ServerKind::Arclight, &address);
+    world.put("mods/both.jar", &bytes);
+    world.put("plugins/both.jar", &bytes);
+    world.contents.look_for_updates(ID).await.unwrap();
+    world.contents.look_for_updates(ID).await.unwrap();
+
+    for kind in [Kind::Mod, Kind::Plugin] {
+        assert!(world.list(kind).await[0].newer.is_some(), "{kind:?}");
+    }
+    assert_eq!(world.contents.updates(ID), 2);
+    assert_eq!(asked(&server, "/v2/version_files/update").await.len(), 2);
+}
+
+#[tokio::test]
+async fn the_updates_of_a_kind_the_server_has_no_more_are_gone() {
+    let bytes = plugin("One", "1");
+    let known = Known {
+        files: [(hex(&bytes), version("proj1", "v1", "1", "release", 1))].into(),
+        projects: vec![project("proj1", "one", "One", &[])],
+        releases: [(hex(&bytes), version("proj1", "v2", "2", "release", 5))].into(),
+        ..Known::default()
+    };
+    let (_server, address) = modrinth(known).await;
+    let world = World::new(ServerKind::Paper, &address);
+    world.put("plugins/one.jar", &bytes);
+    for look in ["list", "recognise"] {
+        world
+            .store
+            .change(ID, |config| config.kind = ServerKind::Paper)
+            .unwrap();
+        world.contents.look_for_updates(ID).await.unwrap();
+        world.list(Kind::Plugin).await;
+        assert_eq!(world.contents.updates(ID), 1);
+
+        world
+            .store
+            .change(ID, |config| config.kind = ServerKind::Fabric)
+            .unwrap();
+        match look {
+            "list" => drop(world.list(Kind::Mod).await),
+            _ => world.contents.recognise(ID).await.unwrap(),
+        }
+        assert_eq!(world.contents.updates(ID), 0, "after {look}");
+    }
 }
