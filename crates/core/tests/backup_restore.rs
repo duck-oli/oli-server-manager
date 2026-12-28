@@ -1175,6 +1175,8 @@ async fn with_a_link_in_the_world(world: &World) -> (PathBuf, BackupInfo, Snapsh
     write(&dir, "world/level.dat", b"played on");
     write(&dir, "world/region/r.0.0.mca", b"played on there");
     write(&dir, "world/uid.dat", b"another");
+    // The lock of the game is in no backup, and goes like the others.
+    write(&dir, "world/session.lock", b"");
     let before = all_in(&dir);
     (dir, backup, before)
 }
@@ -1240,7 +1242,7 @@ async fn a_world_with_a_link_in_it_is_taken_back_file_by_file() {
         assert_same(&all_in(&dir), &before);
         assert!(!world.place.record("a").exists(), "{nth}");
     }
-    assert_eq!(ends, 2);
+    assert_eq!(ends, 3);
 }
 
 #[tokio::test]
