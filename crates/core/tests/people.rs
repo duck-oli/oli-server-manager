@@ -1795,3 +1795,26 @@ fn a_broken_cache_does_not_hide_the_lists() {
         assert!(found.unread.is_empty());
     }
 }
+
+#[test]
+fn the_time_of_a_ban_is_told_as_the_file_writes_it() {
+    let dir = server(&[
+        (
+            BANNED,
+            &format!(
+                r#"[{{"uuid":"{NOTCH}","name":"Notch","created":"2026-12-18 09:30:00 +0900"}},
+            {{"uuid":"{JEB}","name":"jeb_","created":"the other day"}}]"#
+            ),
+        ),
+        (
+            BANNED_IPS,
+            r#"[{"ip":"203.0.113.50","created":"2026-12-18 00:30:00 +0000"}]"#,
+        ),
+    ]);
+    let lists = read(dir.path()).unwrap();
+    // The same moment, written in two zones.
+    let moment = UNIX_EPOCH + Duration::from_secs(1_797_553_800);
+    assert_eq!(lists.banned[0].created_at(), Some(moment));
+    assert_eq!(lists.banned[1].created_at(), None);
+    assert_eq!(lists.banned_ips[0].created_at(), Some(moment));
+}

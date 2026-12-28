@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::ops::Range;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -101,6 +101,25 @@ pub struct IpBan {
     pub ip: String,
     pub reason: Option<String>,
     pub created: Option<String>,
+}
+
+impl Ban {
+    /// When they were banned, where the file says it in a way the game reads.
+    pub fn created_at(&self) -> Option<SystemTime> {
+        moment(self.created.as_deref()?)
+    }
+}
+
+impl IpBan {
+    /// [`Ban::created_at`] of an address.
+    pub fn created_at(&self) -> Option<SystemTime> {
+        moment(self.created.as_deref()?)
+    }
+}
+
+fn moment(written: &str) -> Option<SystemTime> {
+    let after = u64::try_from(time_of(written)?).ok()?;
+    UNIX_EPOCH.checked_add(Duration::from_secs(after))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
