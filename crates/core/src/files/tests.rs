@@ -16,6 +16,7 @@ use super::*;
 use crate::Error;
 use crate::http::handle;
 use crate::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
+use crate::store::at_save::{At, PLAIN_DRIVE, once};
 
 /// A Recycle Bin that keeps things in a folder of the test.
 #[derive(Clone)]
@@ -1531,7 +1532,10 @@ fn a_file_system_that_cannot_replace_an_open_file_is_still_saved_to() {
     let mut files = sandbox.files(false);
     files.swap = |_, _| Err(ErrorKind::Unsupported.into());
     let read = files.read_text(&rel("a.txt")).unwrap();
-    files.write_text(&rel("a.txt"), &read, "mine").unwrap();
+    PLAIN_DRIVE.set(true);
+    let saved = files.write_text(&rel("a.txt"), &read, "mine");
+    PLAIN_DRIVE.set(false);
+    saved.unwrap();
     assert_eq!(sandbox.read("server/a.txt").as_deref(), Some("mine"));
     assert_eq!(sandbox.names("server"), ["a.txt"]);
     let attributes = path.metadata().unwrap().file_attributes();
@@ -1572,27 +1576,21 @@ fn a_save_that_waits_does_not_overwrite_what_is_newer() {
     let mut files = sandbox.files(false);
     files.swap = |_, _| Err(ErrorKind::Unsupported.into());
     let read = files.read_text(&rel("a.txt")).unwrap();
-    let mut other = None;
-
-    let saved = files.write_text_with(&rel("a.txt"), &read, "mine", || {
-        let held = std::fs::OpenOptions::new()
-            .read(true)
-            // Read and write, but no delete.
-            .share_mode(3)
-            .open(&path)
-            .unwrap();
-        let path = path.clone();
-        other = Some(std::thread::spawn(move || {
-            let pause = std::time::Duration::from_millis(100);
-            std::thread::sleep(pause);
-            std::fs::write(&path, "theirs").unwrap();
-            // Still held: the save asks again before it can get through.
-            std::thread::sleep(pause);
-            drop(held);
-        }));
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        // Read and write, but no delete.
+        .share_mode(3)
+        .open(&path)
+        .unwrap();
+    let place = files.place(&rel("a.txt")).unwrap().path;
+    let (_doing, done) = once(At::Blocked, &place, move || {
+        std::fs::write(&path, "theirs").unwrap();
+        drop(held);
     });
 
-    other.unwrap().join().unwrap();
+    let saved = files.write_text(&rel("a.txt"), &read, "mine");
+
+    assert!(done.get());
     assert!(matches!(saved, Err(Error::ChangedOnDisk(_))), "{saved:?}");
     assert_eq!(sandbox.read("server/a.txt").as_deref(), Some("theirs"));
     assert_eq!(sandbox.names("server"), ["a.txt"]);

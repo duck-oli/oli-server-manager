@@ -687,9 +687,9 @@ enum Change {
 /// What was done to the folder, which dropping takes back, the last first. What
 /// is no longer as it was written is left, and a take-back that fails is logged.
 ///
-/// Another program can still write between the look at a file and what is done
-/// with it. That instant is accepted everywhere in the app, and a file with the
-/// same bytes is no loss. A file that is put back has a new time.
+/// Another program can still write between the look at a file and its removal or
+/// renaming, and a file with the same bytes is no loss. A file that is put back
+/// has a new time.
 #[derive(Default)]
 struct Changes(Vec<Change>);
 

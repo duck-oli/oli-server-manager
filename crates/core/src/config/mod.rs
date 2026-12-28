@@ -21,7 +21,7 @@ use std::sync::{Mutex, PoisonError};
 use crate::files::{handles::is_link, open_plain, reach};
 use crate::model::ServerKind;
 use crate::paths::is_file_name;
-use crate::store::{persist, persist_if, stage};
+use crate::store::{persist, persist_unchanged, stage};
 use crate::{Error, Result};
 
 use properties::basic_of;
@@ -1076,8 +1076,7 @@ pub(crate) fn rewrite_or_leave<T>(
         let previous = before.as_ref().map(|bytes| stage(&backup, bytes));
         before_replace();
         // Read again before every try, also while the save waits for a program
-        // that has the file open. One that writes in the instant between this
-        // read and the replacement is still overwritten: microseconds.
+        // that has the file open.
         let unchanged = || {
             if read_own(dir, relative)? == before {
                 Ok(())
@@ -1085,10 +1084,11 @@ pub(crate) fn rewrite_or_leave<T>(
                 Err(Error::ChangedOnDisk(file.to_path_buf()))
             }
         };
-        let saved = persist_if(replacement, file, unchanged).map_err(|source| Error::Io {
-            path: file.to_path_buf(),
-            source,
-        })?;
+        let saved =
+            persist_unchanged(replacement, file, unchanged).map_err(|source| Error::Io {
+                path: file.to_path_buf(),
+                source,
+            })?;
         match saved {
             Ok(()) => {}
             Err(Error::ChangedOnDisk(_)) => continue,
@@ -1155,44 +1155,57 @@ mod tests {
     fn a_save_that_waits_does_not_overwrite_what_is_newer() {
         use std::os::windows::fs::OpenOptionsExt;
 
+        use crate::store::at_save::{At, once};
+
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("spigot.yml");
         std::fs::write(&file, "a: 1\n").unwrap();
-        let mut other = None;
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            // Read and write, but no delete.
+            .share_mode(3)
+            .open(&file)
+            .unwrap();
+        let theirs = file.clone();
+        let (_doing, done) = once(At::Blocked, &file, move || {
+            std::fs::write(&theirs, "theirs: 1\n").unwrap();
+            drop(held);
+        });
 
         rewrite(
             dir.path(),
             "spigot.yml",
             |before| Ok(((), [before.unwrap_or_default(), b"mine: 1\n"].concat())),
-            || {
-                if other.is_some() {
-                    return;
-                }
-                let held = std::fs::OpenOptions::new()
-                    .read(true)
-                    // Read and write, but no delete.
-                    .share_mode(3)
-                    .open(&file)
-                    .unwrap();
-                let file = file.clone();
-                other = Some(std::thread::spawn(move || {
-                    let pause = std::time::Duration::from_millis(100);
-                    std::thread::sleep(pause);
-                    // In one piece over the shorter text, so no one reads half.
-                    let mut writer = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
-                    std::io::Write::write_all(&mut writer, b"theirs: 1\n").unwrap();
-                    // Still held: the save asks again before it can get through.
-                    std::thread::sleep(pause);
-                    drop(held);
-                }));
-            },
+            || {},
         )
         .unwrap();
 
-        other.unwrap().join().unwrap();
+        assert!(done.get());
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             "theirs: 1\nmine: 1\n"
         );
+        let backup = std::fs::read_to_string(dir.path().join("spigot.yml.bak"));
+        assert_eq!(backup.unwrap(), "theirs: 1\n");
+    }
+
+    #[test]
+    fn nobody_writes_between_the_last_look_at_the_settings_and_their_replacing() {
+        use crate::store::at_save::{At, once};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("spigot.yml");
+        std::fs::write(&file, "a: 1\n").unwrap();
+        let theirs = file.clone();
+        let (_doing, done) = once(At::Compared, &file, move || {
+            let written = std::fs::write(&theirs, "theirs: 1\n");
+            assert!(written.is_err(), "it was written and is lost");
+        });
+
+        let make = |_: Option<&[u8]>| Ok(((), b"mine: 1\n".to_vec()));
+        rewrite(dir.path(), "spigot.yml", make, || {}).unwrap();
+
+        assert!(done.get());
+        assert_eq!(std::fs::read(&file).unwrap(), b"mine: 1\n");
     }
 }

@@ -32,7 +32,7 @@ use crate::backup::world::path_of;
 use crate::files::RESTORE_DIR;
 use crate::files::handles::{
     Identity, Stamp, erase, failed, hold, is_link, locate, long_name, move_new, open_plain,
-    stamp_for_rename, stamp_of,
+    open_to_delete, remove as remove_held, stamp_for_rename, stamp_of,
 };
 use crate::http::long_path;
 use crate::paths::{MAX_FILE_NAME, is_file_name, is_stored_name};
@@ -1744,7 +1744,7 @@ impl Back<'_> {
             };
             let put_back = match &file.before {
                 Some(before) => write_atomic_if(&path, before, is_same),
-                None => is_same().and_then(|()| remove_file(&path)),
+                None => patiently(self.limit, || remove_unchanged(&path, is_same)),
             };
             tries += 1;
             match put_back {
@@ -1929,6 +1929,27 @@ fn keep_beside(root: &Path, at: &str, bytes: &[u8], record: &Record) -> Result<(
     }
 }
 
+/// Removes a file that `check` still finds as it was. Nobody can write to it
+/// between that look and its going.
+fn remove_unchanged(path: &Path, check: impl Fn() -> Result<()>) -> Result<()> {
+    #[cfg(test)]
+    use crate::store::at_save::{At, tell};
+    let held = match open_to_delete(path) {
+        // It went meanwhile, or is held by another: `check` may know more.
+        Err(error) => {
+            check()?;
+            #[cfg(test)]
+            tell(At::Blocked, path);
+            return Err(error);
+        }
+        Ok(held) => held,
+    };
+    check()?;
+    #[cfg(test)]
+    tell(At::Compared, path);
+    remove_held(held, path)
+}
+
 /// Removes a file, if it is there.
 fn remove_file(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
@@ -2096,6 +2117,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::store::at_save::{self, At};
 
     /// The folder of a server `a` with two files in it, and where the app keeps
     /// its records.
@@ -2782,9 +2804,26 @@ mod tests {
         assert!(kept.is_empty());
     }
 
+    /// Has `editor`, which has the settings open so that nothing takes their
+    /// place, save `text` and let go the first time that they cannot be replaced.
+    /// Before that it does `first`.
+    fn saves_when_blocked(
+        settings: &Path,
+        mut editor: File,
+        text: &'static str,
+        first: impl FnOnce() + 'static,
+    ) -> (at_save::Doing, std::rc::Rc<Cell<bool>>) {
+        use std::io::{Seek, SeekFrom, Write};
+        at_save::once(At::Blocked, settings, move || {
+            first();
+            editor.set_len(0).unwrap();
+            editor.seek(SeekFrom::Start(0)).unwrap();
+            editor.write_all(text.as_bytes()).unwrap();
+        })
+    }
+
     #[test]
     fn what_is_saved_while_a_file_waits_to_be_written_anew_is_not_written_over() {
-        use std::io::{Seek, SeekFrom, Write};
         let place = Place::new();
         let path = place.root.join(PROPERTIES_FILE);
         std::fs::write(&path, "a=b").unwrap();
@@ -2799,24 +2838,92 @@ mod tests {
         // saves while the exchange waits for it to let go.
         let mut editor = OpenOptions::new();
         let editor = editor.read(true).write(true).share_mode(3);
-        let mut editor = editor.open(&path).unwrap();
-        let saving = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
-            editor.set_len(0).unwrap();
-            editor.seek(SeekFrom::Start(0)).unwrap();
-            editor.write_all(b"mine").unwrap();
-            // It lets go only later. Between the look at the file and its
-            // replacing a save can still slip through, in a few microseconds
-            // that a busy PC stretches: that is not what is tried here.
-            std::thread::sleep(Duration::from_millis(200));
-        });
+        let editor = editor.open(&path).unwrap();
+        let (_doing, done) = saves_when_blocked(&path, editor, "mine", || {});
         let failed = begun.run(units, files, &free, &|_| {});
-        saving.join().unwrap();
+        assert!(done.get());
         assert!(matches!(failed, Err(Error::ChangedOnDisk(_))), "{failed:?}");
-        let now = all_in(&place.root);
-        assert!(now.iter().any(|(_, holds)| holds == "mine"), "{now:?}");
-        assert!(!now.iter().any(|(_, holds)| holds == "c=d"), "{now:?}");
+        let expected = [
+            pair("a.txt", "old a"),
+            pair("b.txt", "old b"),
+            pair(PROPERTIES_FILE, "a=b"),
+            pair("server.properties.edited", "mine"),
+        ];
+        assert_eq!(all_in(&place.root), expected);
         assert!(!place.is_unfinished() && !place.has_rest());
+    }
+
+    /// Has someone try to write the settings right after each last look at them,
+    /// and tells how often that was so. It must never work.
+    fn never_written_after_the_look(settings: &Path) -> (at_save::Doing, std::rc::Rc<Cell<u32>>) {
+        let tried = std::rc::Rc::new(Cell::new(0));
+        let (settings, count) = (settings.to_path_buf(), tried.clone());
+        let doing = at_save::act(move |at, path| {
+            if at == At::Compared && path == settings {
+                let written = std::fs::write(path, "theirs");
+                assert!(written.is_err(), "it was written and is lost");
+                count.set(count.get() + 1);
+            }
+        });
+        (doing, tried)
+    }
+
+    #[test]
+    fn nobody_writes_between_the_last_look_and_what_is_written_anew_or_put_back() {
+        let place = Place::new();
+        let settings = place.root.join(PROPERTIES_FILE);
+        let (_doing, tried) = never_written_after_the_look(&settings);
+        settings_edited_after(&place, "mine");
+        assert_eq!(tried.get(), 1);
+        let told = place.swap().recover(|| Ok(()), &|_| {}).unwrap();
+        assert_eq!(told, Recovered::TakenBack(Purpose::Core));
+        assert_eq!(tried.get(), 2);
+        assert!(place.holds().contains(&pair(PROPERTIES_FILE, "a=b")));
+    }
+
+    #[test]
+    fn settings_that_were_not_there_go_again_and_never_with_a_later_edit() {
+        // Someone writes after the last look, or has them open and writes before
+        // letting go.
+        for at in [At::Compared, At::Blocked] {
+            let place = Place::new();
+            let settings = place.root.join(PROPERTIES_FILE);
+            let begun = place.swap().new_folder(Purpose::Core).unwrap();
+            let files = vec![Rewritten {
+                name: PROPERTIES_FILE.to_string(),
+                before: None,
+                after: b"c=d".to_vec(),
+            }];
+            let ended = catch_unwind(AssertUnwindSafe(|| {
+                begun.run(Vec::new(), files, &free, &|step| {
+                    if step == SwapStep::Tidying {
+                        resume_unwind(Box::new(()));
+                    }
+                })
+            }));
+            assert!(ended.is_err());
+            assert_eq!(std::fs::read(&settings).unwrap(), b"c=d");
+
+            let swap = Swap {
+                held_limit: Duration::from_secs(5),
+                ..place.swap()
+            };
+            let mut expected = vec![pair("a.txt", "old a"), pair("b.txt", "old b")];
+            if at == At::Compared {
+                let (_doing, tried) = never_written_after_the_look(&settings);
+                swap.recover(|| Ok(()), &|_| {}).unwrap();
+                assert_eq!(tried.get(), 1);
+            } else {
+                let mut editor = OpenOptions::new();
+                let editor = editor.write(true).share_mode(3).open(&settings).unwrap();
+                let (_doing, done) = saves_when_blocked(&settings, editor, "mine", || {});
+                swap.recover(|| Ok(()), &|_| {}).unwrap();
+                assert!(done.get());
+                expected.push(pair("server.properties.edited", "mine"));
+            }
+            assert_eq!(all_in(&place.root), expected);
+            assert!(!place.is_unfinished() && !place.has_rest());
+        }
     }
 
     #[test]
@@ -3068,15 +3175,15 @@ mod tests {
         settings_edited_after(&place, "mine");
         // An editor has them open, so that they cannot be replaced, and writes
         // once more before it lets go.
+        let settings = place.root.join(PROPERTIES_FILE);
         let mut editor = OpenOptions::new();
-        let editor = editor.write(true).share_mode(3);
-        let mut editor = editor.open(place.root.join(PROPERTIES_FILE)).unwrap();
-        let writing = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            editor.write_all(b"mine too").unwrap();
+        let editor = editor.write(true).share_mode(3).open(&settings).unwrap();
+        let kept = place.root.join("server.properties.edited-2");
+        let (_doing, done) = saves_when_blocked(&settings, editor, "mine too", move || {
+            assert_eq!(std::fs::read(kept).unwrap(), b"mine");
         });
         let told = place.swap().recover(|| Ok(()), &|_| {}).unwrap();
-        writing.join().unwrap();
+        assert!(done.get());
         assert_eq!(told, Recovered::TakenBack(Purpose::Core));
         let expected = [
             pair(PROPERTIES_FILE, "a=b"),

@@ -4,14 +4,13 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{File, Metadata, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 
-use tempfile::NamedTempFile;
-use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -139,33 +138,12 @@ pub(super) fn read_start(file: &File, path: &Path) -> Result<Vec<u8>> {
 
 /// Opens a file so that nobody can write to it until the handle is closed. It
 /// can still be replaced by renaming over it.
-pub(super) fn open_unwritable(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_unwritable(path: &Path) -> std::io::Result<File> {
     OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
-}
-
-/// Like `store::stage`, with a handle that can also rename the temporary file.
-pub(super) fn stage_movable(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
-    let failed = |source| Error::Io {
-        path: path.to_path_buf(),
-        source,
-    };
-    let folder = long_path(path.parent().unwrap_or(path)).map_err(failed)?;
-    let mut temp = tempfile::Builder::new()
-        .make_in(folder, |temp| {
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .access_mode(GENERIC_WRITE | DELETE)
-                .open(temp)
-        })
-        .map_err(failed)?;
-    temp.as_file_mut().write_all(bytes).map_err(failed)?;
-    temp.as_file().sync_all().map_err(failed)?;
-    Ok(temp)
 }
 
 /// Opens a file for reading, a link itself rather than what it points at.
