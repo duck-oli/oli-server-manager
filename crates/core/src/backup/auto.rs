@@ -33,7 +33,7 @@ use crate::files::handles::{failed, is_link, open_plain, stamp_of};
 use crate::http::{hex, write_error_to_error};
 use crate::java::Places;
 use crate::model::{Server, ServerKind};
-use crate::paths::is_file_name;
+use crate::paths::{is_file_name, is_stored_name};
 use crate::store::{persist, stage, write_atomic};
 use crate::{Error, Result};
 
@@ -112,7 +112,7 @@ impl List {
     /// What in it cannot be true, or would lead out of the worlds when it is put
     /// back. The hash tells only that nothing broke.
     fn unsound(&self) -> Option<&str> {
-        let is_place = |path: &str| path.split('/').all(is_file_name);
+        let is_place = |path: &str| path.split('/').all(is_stored_name);
         if world_path(&self.level_name).as_ref() != Some(&self.level_name) {
             return Some(&self.level_name);
         }
@@ -389,8 +389,11 @@ impl Home {
                     files,
                 };
                 // Such a list would be refused when it is read, the whole backup with it.
-                if let Some(name) = list.unsound().or_else(|| list.clashing()) {
-                    return Err(Error::BadName(name.to_string()));
+                if let Some(name) = list.unsound() {
+                    return Err(Error::NameUnkept(name.to_string()));
+                }
+                if let Some(name) = list.clashing() {
+                    return Err(Error::NamesAlike(name.to_string()));
                 }
                 list.new_bytes = writer.new_bytes(&list.pieces().collect());
                 reached(Moment::ListUnwritten);

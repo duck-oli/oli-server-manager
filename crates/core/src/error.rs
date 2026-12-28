@@ -125,6 +125,14 @@ pub enum Error {
     /// Not a path inside a server's folder, or a name Windows would not keep.
     #[error("not a usable name: {0:?}")]
     BadName(String),
+    /// A file or folder of a server whose name no backup can keep: Windows would
+    /// not make it again as it is.
+    #[error("no backup can keep the name of {0:?}")]
+    NameUnkept(String),
+    /// One of two names of a server that the disk keeps apart and the app takes
+    /// for one, so that a backup could not put both back.
+    #[error("{0:?} and another name are one to the app")]
+    NamesAlike(String),
     /// The server folder itself can be neither renamed nor trashed.
     #[error("the server folder itself cannot be changed")]
     RootFolder,
@@ -339,6 +347,8 @@ impl Error {
             Error::NoJava { .. } => "no java",
             Error::NotJava(_) => "not java",
             Error::BadName(_) => "bad name",
+            Error::NameUnkept(_) => "name unkept",
+            Error::NamesAlike(_) => "names alike",
             Error::RootFolder => "root folder",
             Error::Link { .. } => "link",
             Error::Exists { .. } => "exists",

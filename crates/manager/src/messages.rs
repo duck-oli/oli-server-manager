@@ -213,6 +213,14 @@ pub fn explain(e: &Error) -> Notice {
             "Windows에서 쓸 수 없는 이름입니다.",
             "다른 이름을 적으세요.",
         ),
+        Error::NameUnkept(name) => Notice::new(
+            format!("{name}은(는) 백업할 수 없는 이름입니다."),
+            "이름을 바꾸거나 지운 뒤 다시 백업하세요.",
+        ),
+        Error::NamesAlike(name) => Notice::new(
+            format!("{name}과(와) 같은 이름으로 다뤄지는 파일이 있습니다."),
+            "둘 중 하나의 이름을 바꾼 뒤 다시 백업하세요.",
+        ),
         Error::RootFolder => n(
             "서버 폴더 자체는 바꿀 수 없습니다.",
             "폴더 안의 파일을 고르세요.",

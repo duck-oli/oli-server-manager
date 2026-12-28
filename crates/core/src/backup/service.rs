@@ -1789,6 +1789,8 @@ fn again(error: &Error) -> Error {
         Error::BackupKept => Error::BackupKept,
         Error::UnknownBackup(id) => Error::UnknownBackup(id.clone()),
         Error::BadName(name) => Error::BadName(name.clone()),
+        Error::NameUnkept(name) => Error::NameUnkept(name.clone()),
+        Error::NamesAlike(name) => Error::NamesAlike(name.clone()),
         Error::InUse { name } => Error::InUse { name: name.clone() },
         Error::Exists { name } => Error::Exists { name: name.clone() },
         Error::Link { name } => Error::Link { name: name.clone() },

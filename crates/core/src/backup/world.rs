@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::world_path;
 use crate::files::handles::{failed, long_name};
-use crate::paths::is_file_name;
+use crate::paths::is_stored_name;
 use crate::{Error, Result};
 
 /// The game holds a lock on this file in a world, so it can be neither read nor
@@ -158,8 +158,8 @@ pub(super) struct Walked {
 /// the `session.lock` of the game, which is right beside a `level.dat` or
 /// `level.dat_old`, and what the app itself is putting together right in the
 /// server folder: anywhere else such a name is the user's, a file like any other.
-/// A name that Windows would not make again is [`Error::BadName`]: the whole
-/// backup could not be put back for it.
+/// A name that Windows would not make again is [`Error::NameUnkept`]: the whole
+/// backup could not be put back for it. The name of a device is none such.
 pub(super) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
     let mut walked = Walked::default();
     for folder in folders {
@@ -210,8 +210,8 @@ pub(super) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
                 walked.links.push(place);
                 continue;
             }
-            if !name.to_str().is_some_and(is_file_name) {
-                return Err(Error::BadName(place));
+            if !name.to_str().is_some_and(is_stored_name) {
+                return Err(Error::NameUnkept(place));
             }
             if kind.is_dir() {
                 left.push(place);

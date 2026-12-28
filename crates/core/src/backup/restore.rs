@@ -41,7 +41,7 @@ use crate::files::{RESTORE_DIR, runs_elsewhere};
 use crate::http::long_path;
 use crate::install::launch_files;
 use crate::model::{Server, ServerConfig, ServerKind};
-use crate::paths::is_file_name;
+use crate::paths::{is_file_name, is_stored_name};
 use crate::run::{RunState, can_start_in};
 use crate::store::{
     Changing, MAX_CONFIG, SERVER_FILE, config_bytes, persist, read_up_to, stage, write_atomic,
@@ -156,7 +156,7 @@ impl Record {
     /// app's own there, a file that is never written anew, or that it is not of
     /// this version of the app.
     fn unsound(&self) -> Option<&str> {
-        let is_place = |path: &str| path.split('/').all(is_file_name);
+        let is_place = |path: &str| path.split('/').all(is_stored_name);
         if self.schema != SCHEMA || Uuid::parse_str(&self.id).is_err() {
             return Some(&self.id);
         }
@@ -1140,8 +1140,8 @@ fn names_in(folder: &Path) -> Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in std::fs::read_dir(folder).map_err(unread)? {
         let name = entry.map_err(unread)?.file_name();
-        let name = name.into_string().ok().filter(|name| is_file_name(name));
-        names.push(name.ok_or_else(|| Error::BadName(name_of(folder)))?);
+        let name = name.into_string().ok().filter(|name| is_stored_name(name));
+        names.push(name.ok_or_else(|| Error::NameUnkept(name_of(folder)))?);
     }
     names.sort();
     Ok(names)

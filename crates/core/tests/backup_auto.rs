@@ -182,7 +182,7 @@ fn a_name_that_could_not_be_put_back_is_refused() {
     let refused = world.try_back_up(&world.home(), day(0));
     fs::remove_file(folder.join("ends in a dot.")).unwrap();
     assert!(
-        matches!(&refused, Err(Error::BadName(name)) if name == "world/ends in a dot."),
+        matches!(&refused, Err(Error::NameUnkept(name)) if name == "world/ends in a dot."),
         "{:?}",
         refused.err()
     );
@@ -698,7 +698,6 @@ fn a_list_that_points_outside_is_refused() {
         "C:/x",
         "/x",
         "a/con",
-        "world/con",
         "world/x:y",
         "world//x",
         "world/x\\\\y",
@@ -708,6 +707,10 @@ fn a_list_that_points_outside_is_refused() {
     ] {
         refused("world/target", path);
     }
+    // The name of a device is an ordinary one in a list.
+    fs::write(&list, &whole).unwrap();
+    forge(&list, "world/target", "world/con");
+    home.auto_contents(&id).unwrap();
     for (from, to) in [
         (r#""level_name":"world""#, r#""level_name":"../world""#),
         (r#""worlds":["world"]"#, r#""worlds":["world",".."]"#),
