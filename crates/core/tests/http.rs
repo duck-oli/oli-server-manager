@@ -1063,3 +1063,33 @@ async fn the_size_is_learned_without_a_download() {
     assert_eq!(http.size(&given).await, Some(5));
     assert_eq!(request_count(&server).await, asked);
 }
+
+/// The address before a redirect can hold what only its host is to know.
+#[tokio::test]
+async fn no_referer_goes_along_where_a_request_is_sent_on() {
+    let (http, dir) = setup();
+    let server = MockServer::start().await;
+    Mock::given(path("/private/list"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", "/elsewhere"))
+        .mount(&server)
+        .await;
+    Mock::given(path("/elsewhere"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(BODY))
+        .mount(&server)
+        .await;
+    let url = format!("{}/private/list?key=secret", server.uri());
+
+    let answer = http.get(&url).await.unwrap();
+    assert_eq!(answer, BODY);
+    let dest = dir.path().join("server.jar");
+    let cancel = CancellationToken::new();
+    let artifact = artifact(url, None);
+    let download = http.download(&artifact, &dest, &|_, _| {}, &cancel);
+    download.await.unwrap();
+
+    let asked = server.received_requests().await.unwrap();
+    assert_eq!(asked.len(), 4);
+    for request in asked {
+        assert_eq!(request.headers.get("referer"), None, "{}", request.url);
+    }
+}

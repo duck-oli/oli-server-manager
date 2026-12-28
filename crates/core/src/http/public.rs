@@ -3,7 +3,7 @@
 //! or the home network. That holds for every address it is sent on to, and for
 //! what a name stands for.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -29,8 +29,6 @@ impl Http {
         let trusted = trusted.map(str::to_string);
         let client = client()
             .no_proxy()
-            // The address is not told to where it sends on.
-            .referer(false)
             .dns_resolver(names)
             .redirect(Policy::custom(move |attempt| {
                 let followed = attempt.previous().len() <= MAX_REDIRECTS
@@ -57,7 +55,6 @@ impl Http {
     pub(crate) fn only_from<'a>(&self, places: impl Iterator<Item = &'a str>) -> Result<Http> {
         let places: Vec<String> = places.map(str::to_string).collect();
         let client = client()
-            .referer(false)
             .redirect(Policy::custom(move |attempt| {
                 let url = attempt.url().as_str();
                 let followed = attempt.previous().len() <= MAX_REDIRECTS
@@ -79,6 +76,11 @@ impl Http {
 /// Whether the address is one [`Http::for_public`] asks. What a name stands for
 /// is only seen when it is asked.
 pub(crate) fn may_ask(url: &Url, trusted: Option<&str>) -> bool {
+    // A name and a password would be told to the host, and whoever pasted the
+    // address may not know that they are in it.
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
     if trusted.is_some_and(|trusted| url.as_str().starts_with(trusted)) {
         return true;
     }
@@ -95,21 +97,47 @@ pub(crate) fn may_ask(url: &Url, trusted: Option<&str>) -> bool {
 fn is_public(address: IpAddr) -> bool {
     // An IPv4 address written as one of IPv6 is that address.
     match address.to_canonical() {
-        IpAddr::V4(v4) => {
-            !(v4.octets()[0] == 0
-                || v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_multicast())
-        }
+        IpAddr::V4(v4) => is_public_v4(v4),
         IpAddr::V6(v6) => {
             !(v6.is_unspecified()
                 || v6.is_loopback()
                 || v6.is_unique_local()
                 || v6.is_unicast_link_local()
-                || v6.is_multicast())
+                || v6.is_multicast()
+                || carried(v6).is_some_and(|v4| !is_public_v4(v4)))
         }
+    }
+}
+
+fn is_public_v4(v4: Ipv4Addr) -> bool {
+    let [first, second, third, _] = v4.octets();
+    !(first == 0
+        || v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        // What a provider shares among homes (100.64/10), also Tailscale's.
+        || (first == 100 && (64..128).contains(&second))
+        // For measurements (198.18/15) and for protocols (192.0.0/24).
+        || (first == 198 && (18..20).contains(&second))
+        || (first, second, third) == (192, 0, 0)
+        // Kept for later (240/4).
+        || first >= 240)
+}
+
+/// The IPv4 address that one of IPv6 is taken on to by a translator: after
+/// 64:ff9b::/96, or right after 2002::/16.
+fn carried(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    let octets = v6.octets();
+    let at = |from: usize| {
+        let four: [u8; 4] = octets[from..from + 4].try_into().ok()?;
+        Some(Ipv4Addr::from(four))
+    };
+    match v6.segments() {
+        [0x64, 0xff9b, 0, 0, 0, 0, ..] => at(12),
+        [0x2002, ..] => at(2),
+        _ => None,
     }
 }
 
@@ -159,6 +187,15 @@ mod tests {
             "192.169.0.1",
             "2606:4700::1111",
             "::ffff:8.8.8.8",
+            // Just beside what is not.
+            "100.63.255.255",
+            "100.128.0.1",
+            "198.17.255.255",
+            "198.20.0.1",
+            "192.0.1.1",
+            "223.255.255.255",
+            "64:ff9b::808:808",
+            "2002:808:808::1",
         ] {
             assert!(is_public(address.parse().unwrap()), "{address}");
         }
@@ -181,6 +218,21 @@ mod tests {
             "ff02::1",
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.1",
+            // What a provider shares among homes, also Tailscale.
+            "100.64.0.1",
+            "100.127.255.255",
+            // For measurements, and for the protocols.
+            "198.18.0.1",
+            "198.19.255.255",
+            "192.0.0.1",
+            // Kept for no one yet.
+            "240.0.0.1",
+            "254.255.255.255",
+            // An IPv4 address of the home in one of IPv6, as translators take it.
+            "64:ff9b::7f00:1",
+            "64:ff9b::a00:1",
+            "2002:c0a8:101::1",
+            "2002:7f00:1::",
         ] {
             assert!(!is_public(address.parse().unwrap()), "{address}");
         }
@@ -198,6 +250,21 @@ mod tests {
         assert_eq!(asked(&["127.0.0.1:0", "[::1]:0"]), (0, true));
         // A name with no address at all is one that cannot be reached.
         assert_eq!(asked(&[]), (0, false));
+    }
+
+    /// What it holds would be told to the host, and by a redirect to another.
+    #[test]
+    fn an_address_with_a_name_or_a_password_is_not_asked() {
+        let may = |url: &str| may_ask(&url.parse().unwrap(), None);
+        assert!(may("https://files.invalid/a.jar"));
+        assert!(may("https://files.invalid/a@b.jar"));
+        for address in [
+            "https://name@files.invalid/a.jar",
+            "https://name:word@files.invalid/a.jar",
+            "https://:word@files.invalid/a.jar",
+        ] {
+            assert!(!may(address), "{address}");
+        }
     }
 
     #[test]

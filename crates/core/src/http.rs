@@ -317,6 +317,9 @@ impl Fetch for Http {
 fn client() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(format!("{APP_ID}/{}", env!("CARGO_PKG_VERSION")))
+        // An address is not told to where it sends on: its path or what it asks
+        // with may be for its host alone.
+        .referer(false)
         .connect_timeout(TIMEOUT)
         .read_timeout(TIMEOUT)
 }
