@@ -1726,3 +1726,152 @@ async fn an_undo_that_stops_at_its_second_command_has_sent_the_first() {
     );
     assert_eq!(world.typed().len(), 3);
 }
+
+/// What the game answers when it is asked who is there.
+const NOBODY_THERE: &str = "There are 0 of a max of 20 players online: ";
+
+/// An Arclight that runs, with all its lists empty. Which commands it takes is
+/// what the test has it answer.
+async fn arclight() -> World {
+    let world = World::new(ServerKind::Arclight, "", LONG);
+    world.with_lists().await
+}
+
+/// An operator's entry, as the server writes it for Steve.
+fn steve_is_op(world: &World) {
+    world.write(OPS, &listed(STEVE, r#","level":4"#));
+}
+
+#[tokio::test]
+async fn an_arclight_that_answers_after_the_prefix_is_told_with_it_and_asked_once() {
+    let world = arclight().await;
+    let op = world.tell(Edit::Op(steve()));
+    assert_eq!(world.sent(1).await, ["minecraft:list"]);
+    world.log(NOBODY_THERE);
+    assert_eq!(world.sent(2).await[1], "minecraft:op Steve");
+    steve_is_op(&world);
+    done(op).await;
+
+    let allow = world.tell(Edit::Allow(steve()));
+    assert_eq!(world.sent(3).await[2], "minecraft:whitelist add Steve");
+    world.write(WHITELIST, &listed(STEVE, ""));
+    done(allow).await;
+}
+
+#[tokio::test]
+async fn an_arclight_that_is_silent_to_the_prefix_is_told_without_it_in_every_way() {
+    let world = arclight().await;
+    let op = world.tell(Edit::Op(steve()));
+    assert_eq!(world.sent(1).await, ["minecraft:list"]);
+    let asked = Instant::now();
+    assert_eq!(world.sent(2).await[1], "list");
+    assert!(
+        asked.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        asked.elapsed()
+    );
+    world.log(NOBODY_THERE);
+    assert_eq!(world.sent(3).await[2], "op Steve");
+    steve_is_op(&world);
+    let back = done(op).await;
+
+    let undone = world.tell_undo(&back);
+    assert_eq!(world.sent(4).await[3], "deop Steve");
+    world.write(OPS, "[]");
+    answer(undone).await;
+
+    // Given to another number, which is taken back.
+    let op = world.tell(Edit::Op(steve()));
+    assert_eq!(world.sent(5).await[4], "op Steve");
+    world.write(OPS, &listed(OTHER, r#","level":4"#));
+    assert_eq!(world.sent(6).await[5], "deop Steve");
+    world.write(OPS, "[]");
+    answer(op).await;
+
+    world.log("Steve joined the game");
+    world.there(&["Steve"]).await;
+    let gone = world.kick("Steve", None);
+    assert_eq!(world.sent(7).await[6], "kick Steve");
+    world.log("Steve left the game");
+    assert_eq!(answer(gone).await, Told::Done(None));
+
+    let banned = world.ban_with_ip(steve(), None);
+    assert_eq!(world.sent(9).await[7..], ["ban-ip Steve", "ban Steve"]);
+    world.write(BANNED, &listed(STEVE, ""));
+    world.write(BANNED_IPS, r#"[{"ip": "10.0.0.7"}]"#);
+    done(banned).await;
+}
+
+#[tokio::test]
+async fn an_arclight_that_hangs_is_not_taken_for_one_that_drops_the_prefix() {
+    let world = arclight().await;
+    let op = world.tell(Edit::Op(steve()));
+    assert_eq!(world.sent(2).await, ["minecraft:list", "list"]);
+    // It answers both at once, now that it goes on.
+    world.log(NOBODY_THERE);
+    world.log(NOBODY_THERE);
+    assert_eq!(world.sent(3).await[2], "minecraft:op Steve");
+    steve_is_op(&world);
+    done(op).await;
+}
+
+#[tokio::test]
+async fn an_arclight_that_answers_neither_is_told_as_before_and_asked_again_later() {
+    let world = arclight().await;
+    let op = world.tell(Edit::Op(steve()));
+    assert_eq!(world.sent(1).await, ["minecraft:list"]);
+    // What someone writes in the chat is no answer.
+    world.log("<Steve> There are 0 of a max of 20 players online: ");
+    let typed = world.sent(3).await;
+    assert_eq!(typed, ["minecraft:list", "list", "minecraft:op Steve"]);
+    steve_is_op(&world);
+    done(op).await;
+
+    let allow = world.tell(Edit::Allow(steve()));
+    assert_eq!(world.sent(4).await[3], "minecraft:list");
+    world.log(NOBODY_THERE);
+    assert_eq!(world.sent(5).await[4], "minecraft:whitelist add Steve");
+    world.write(WHITELIST, &listed(STEVE, ""));
+    done(allow).await;
+}
+
+#[tokio::test]
+async fn two_changes_at_once_ask_an_arclight_once() {
+    let world = arclight().await;
+    let op = world.tell(Edit::Op(steve()));
+    let allow = world.tell(Edit::Allow(steve()));
+    assert_eq!(world.sent(1).await, ["minecraft:list"]);
+    world.log(NOBODY_THERE);
+    world.sent(2).await;
+    steve_is_op(&world);
+    world.write(WHITELIST, &listed(STEVE, ""));
+    answer(op).await;
+    answer(allow).await;
+    let typed = world.typed();
+    let asked = typed.iter().filter(|command| command.ends_with("list"));
+    assert_eq!(asked.count(), 1, "{typed:?}");
+}
+
+#[tokio::test]
+async fn a_new_run_of_an_arclight_is_asked_again() {
+    let world = arclight().await;
+    let op = world.tell(Edit::Op(steve()));
+    world.sent(1).await;
+    world.log(NOBODY_THERE);
+    world.sent(2).await;
+    steve_is_op(&world);
+    done(op).await;
+
+    world.supervisor.stop("a").await.unwrap();
+    world.off().await;
+    world.start().await;
+    let allow = world.tell(Edit::Allow(steve()));
+    let start = Instant::now();
+    while world.typed().last().map(String::as_str) != Some("minecraft:list") {
+        assert!(start.elapsed() < PATIENCE, "{:?}", world.typed());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    world.log(NOBODY_THERE);
+    world.write(WHITELIST, &listed(STEVE, ""));
+    answer(allow).await;
+}
