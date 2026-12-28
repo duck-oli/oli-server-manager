@@ -78,7 +78,7 @@
 //! `--setup` and `--remove-data` are for the installer, see `installer.rs`.
 //!
 //! `--allow-in-firewall` is for the app itself, see `reach/firewall.rs` of the
-//! core.
+//! core, and so is `--gave-up-rights`, see `elevated/desktop.rs` there.
 //!
 //! `--tray` is how Windows starts the app if the user wants that: without a window,
 //! in the notification area.
@@ -87,6 +87,7 @@
 
 use std::{
     cell::Cell,
+    ffi::OsString,
     rc::Rc,
     sync::{Arc, PoisonError},
     time::SystemTime,
@@ -100,7 +101,7 @@ use mcsm_core::{
     APP_ID, APP_NAME, Error,
     backup::{BackupJob, Stage, Work},
     core_change::{CanChange, Concern, Why},
-    elevated,
+    elevated::{self, Begun},
     jobs::JobState,
     model::ServerKind,
     packs::PackChanged,
@@ -210,10 +211,21 @@ fn main() {
     if let Some(code) = installer::answer(std::env::args_os().skip(1)) {
         std::process::exit(code);
     }
-    let mut args = std::env::args().skip(1);
-    let demo = (args.next().as_deref() == Some("--demo")).then(|| args.next().unwrap_or_default());
-    let origin = Origin::of(std::env::args().skip(1));
-    let in_tray = autostart::in_tray(std::env::args().skip(1));
+    // Started as an administrator, it starts again as the user, so that no server
+    // has those rights. Nothing was opened by now. A new version is watched by the
+    // one before, which would take its end for a failure: it goes on, and the next
+    // start is as the user.
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let watched = matches!(Origin::of(texts(&args)), Origin::Updated(_));
+    let (args, with_rights) = match elevated::begin(args, watched) {
+        Begun::Elsewhere => return,
+        Begun::Here { args, with_rights } => (args, with_rights),
+    };
+    let mut first = texts(&args);
+    let demo =
+        (first.next().as_deref() == Some("--demo")).then(|| first.next().unwrap_or_default());
+    let origin = Origin::of(texts(&args));
+    let in_tray = autostart::in_tray(texts(&args));
     let (events, heard) = unbounded_channel();
 
     // The demo has no servers to guard.
@@ -245,11 +257,17 @@ fn main() {
     match demo.as_deref() {
         Some(variant) => try_out(variant, events, heard),
         None => {
-            if let (Some(after), Some(guard)) = (real(origin, in_tray, events, heard), instance) {
+            let after = real(origin, in_tray, with_rights, events, heard);
+            if let (Some(after), Some(guard)) = (after, instance) {
                 after.go(guard);
             }
         }
     }
+}
+
+/// The arguments as text: those of the app are nothing else.
+fn texts(args: &[OsString]) -> impl Iterator<Item = String> {
+    args.iter().map(|arg| arg.to_string_lossy().into_owned())
 }
 
 fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedReceiver<TrayEvent>) {
@@ -946,6 +964,8 @@ fn core_demo(variant: &str, backend: &DemoBackend) -> Option<CoreDemo> {
 fn real(
     origin: Origin,
     in_tray: bool,
+    // As an administrator, which could not be given up.
+    with_rights: bool,
     events: UnboundedSender<TrayEvent>,
     heard: UnboundedReceiver<TrayEvent>,
 ) -> Option<After> {
@@ -975,6 +995,9 @@ fn real(
     let mut log = None;
     let backend = Paths::detect().and_then(|paths| {
         log = log_to(&paths);
+        if with_rights {
+            tracing::warn!("the app goes on with administrator rights, and its servers too");
+        }
         let paths = places::open(&paths)?;
         CoreBackend::open(&paths, runtime.handle().clone())
     });

@@ -2,8 +2,10 @@
 //! once more for it, and which of its uses it was started for.
 //!
 //! What each use is given, does and ends with is its own: see `reach::firewall`
-//! and `rights`.
+//! and `rights`. Started with such rights for none of them, the app gives them up,
+//! see `desktop`.
 
+mod desktop;
 pub(crate) mod place;
 
 use std::ffi::{OsStr, OsString};
@@ -25,6 +27,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
+pub use self::desktop::{Begun, begin};
 use self::place::{Held, hold, resolved};
 use crate::files::handles::{Identity, identity};
 use crate::reach::firewall;
