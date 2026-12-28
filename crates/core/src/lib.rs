@@ -14,6 +14,7 @@ pub mod content;
 pub mod copy;
 pub mod core_change;
 pub mod cores;
+pub mod elevated;
 pub mod error;
 mod exchange;
 pub mod files;

@@ -2,27 +2,26 @@
 //! that let them.
 //!
 //! Anyone can read the rules, but only an administrator can change them. For
-//! that the app starts itself once more, Windows asks the user, and [`answer`]
-//! does the one thing and ends: see `admin`. `rules` reads and writes through COM,
-//! and `policy` says what the rules come to.
+//! that the app starts itself once more, see [`crate::elevated`], Windows asks the
+//! user, and `admin` does the one thing and ends. `rules` reads and writes through
+//! COM, and `policy` says what the rules come to.
 
 mod admin;
 mod place;
 mod policy;
 mod rules;
 
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
-use self::place::{hold_java, resolved};
+use self::place::hold_java;
 use self::policy::{plan, reckon};
 use self::rules::{Java, read, with_com};
+use crate::elevated::place::resolved;
 use crate::files::handles::identity;
 use crate::reach::{Port, PortKey};
 use crate::{Error, Result};
 
-pub use self::admin::{answer, note_app};
+pub(crate) use self::admin::answer;
 
 /// What the firewall of Windows does with friends who want in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,11 +113,11 @@ pub fn look(java: &Path, ports: &[Port]) -> Wall {
 /// [`NotAllowed::ThisJava`]. No rule that was there is deleted.
 /// `Error::Cancelled` if the user said no to Windows.
 ///
-/// What Windows starts is the file this app itself runs from, as [`note_app`] saw it
-/// first. Without that, or with another file in its place, nothing is asked and it
-/// is [`NotAllowed::Failed`]. What remains is that a program of the user can have
-/// exchanged the file before the app was started, as with every app that is
-/// installed for one user.
+/// What Windows starts is the file this app itself runs from, as
+/// [`note_app`](crate::elevated::note_app) saw it first. Without that, or with
+/// another file in its place, nothing is asked and it is [`NotAllowed::Failed`].
+/// What remains is that a program of the user can have exchanged the file before
+/// the app was started, as with every app that is installed for one user.
 pub fn allow(java: &Path, ports: &[Port], over_block: bool) -> Result<()> {
     let ports = keys(ports);
     if ports.is_empty() {
@@ -157,10 +156,6 @@ fn keys(ports: &[Port]) -> Vec<PortKey> {
         }
     }
     keys
-}
-
-fn wide(text: &OsStr) -> Vec<u16> {
-    text.encode_wide().chain([0]).collect()
 }
 
 #[cfg(test)]

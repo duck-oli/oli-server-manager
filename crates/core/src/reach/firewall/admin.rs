@@ -1,5 +1,5 @@
-//! The run with administrator rights: how the app starts itself for it, and what it
-//! does there.
+//! The run with administrator rights that puts rules in: what the app is started
+//! with for it, see `elevated`, and what it does there.
 //!
 //! Any program of the user can start it too, with the same question of Windows.
 //! What it is given is therefore checked here as if it came from a stranger, and
@@ -8,27 +8,16 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, GetLastError, HANDLE, WAIT_OBJECT_0,
-};
-use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetExitCodeProcess, WaitForSingleObject,
-};
-use windows_sys::Win32::UI::Shell::{
-    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
-    ShellExecuteExW,
-};
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows_sys::Win32::System::Threading::CreateMutexW;
 
-use super::place::{Held, hold, hold_java, is_java_path, resolved};
+use super::place::{hold_java, is_java_path};
 use super::policy::{Policy, plan, reckon};
 use super::rules::{Java, OfThisPc, with_com};
-use super::{NotAllowed, Wall, wide};
-use crate::files::handles::{Identity, identity};
+use super::{NotAllowed, Wall};
+use crate::elevated::{self, Ended, wide};
 use crate::reach::{PortKey, Proto};
 use crate::{Error, Result};
 
@@ -44,38 +33,19 @@ pub(super) const MAX_PORTS: usize = 100;
 /// begun is taken back after that.
 const DEADLINE: Duration = Duration::from_secs(45);
 /// How long the app waits for its end: longer, so that it hears how it went.
-const WAIT_MS: u32 = 75_000;
+const WAIT: Duration = Duration::from_secs(75);
 /// Held by the one such run there can be, for all users of the PC.
 const ALONE: &str = r"Global\mc-server-manager-firewall";
 
-/// Which file the app was started from.
-static APP: OnceLock<Option<Identity>> = OnceLock::new();
-
-/// Notes which file the app runs from. To be called before anything else, so that
-/// [`super::allow`] can tell whether another one has taken its place since.
-pub fn note_app() {
-    APP.get_or_init(|| {
-        let app = resolved(&std::env::current_exe().ok()?)?;
-        identity(&app).ok()
-    });
-}
-
-/// Holds the file at `path` if it is still the one that was noted.
-fn hold_app(path: &Path, noted: Identity) -> Option<Held> {
-    hold(path).ok().filter(|held| held.id == noted)
-}
-
-/// The exit code, if the app was started to put rules in. Asked before anything
-/// else of the app begins: it opens no window, no settings and no log.
-pub fn answer(args: impl Iterator<Item = OsString>) -> Option<i32> {
+/// The exit code, if the app was started to put rules in.
+pub(crate) fn answer(args: &[OsString]) -> Option<i32> {
     answer_with(args, put_in)
 }
 
 fn answer_with(
-    args: impl Iterator<Item = OsString>,
+    args: &[OsString],
     work: impl FnOnce(&Path, &[PortKey], bool) -> Result<(), NotAllowed>,
 ) -> Option<i32> {
-    let args: Vec<OsString> = args.collect();
     let (first, rest) = args.split_first()?;
     let over_block = match first.to_str() {
         Some(ALLOW) => false,
@@ -321,63 +291,17 @@ impl Drop for Alone {
     }
 }
 
-/// Starts the app once more as an administrator, which Windows asks the user
-/// about, and waits for its end.
-///
-/// What is started is the very file this app runs from: it is held from before the
-/// question until the new process is there, and compared with what
-/// [`note_app`] saw. A program of the user that exchanged it before the app was
-/// started is not found out, as with every app that is installed for one user.
+/// Has the app put the rules in with administrator rights, and waits for its end.
 pub(super) fn run(java: &str, ports: &[PortKey], over_block: bool) -> Result<()> {
-    let failed = || Error::Firewall(NotAllowed::Failed);
-    let noted = APP.get().copied().flatten().ok_or_else(failed)?;
-    let app = std::env::current_exe().ok().and_then(|app| resolved(&app));
-    let app = app.ok_or_else(failed)?;
-    let held = hold_app(&app, noted).ok_or_else(failed)?;
-    let app = wide(app.as_os_str());
-    let verb = wide(OsStr::new("runas"));
-    let line = wide(OsStr::new(&command_line(java, ports, over_block)));
-    // Not where the app happens to stand.
-    let mut folder = [0u16; 260];
-    // SAFETY: the text has the length that is given.
-    let length = unsafe { GetSystemDirectoryW(folder.as_mut_ptr(), folder.len() as u32) };
-    if length == 0 || length as usize >= folder.len() {
-        return Err(failed());
-    }
-    let mut start = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-        lpVerb: verb.as_ptr(),
-        lpFile: app.as_ptr(),
-        lpParameters: line.as_ptr(),
-        lpDirectory: folder.as_ptr(),
-        nShow: SW_HIDE,
-        ..Default::default()
-    };
-    // SAFETY: `start` says its own size, and its strings end in a zero and outlive
-    // the call.
-    let refused = with_com(|| unsafe {
-        let started = ShellExecuteExW(&mut start) != 0;
-        Ok((!started).then(|| GetLastError()))
-    });
-    drop(held);
-    match refused.map_err(Error::Firewall)? {
-        Some(ERROR_CANCELLED) => return Err(Error::Cancelled),
-        Some(_) => return Err(failed()),
-        None if start.hProcess.is_null() => return Err(failed()),
-        None => {}
-    }
-    let mut code = 0;
-    // SAFETY: the handle is this function's own and closed once.
-    let ended = unsafe {
-        let ended = WaitForSingleObject(start.hProcess, WAIT_MS) == WAIT_OBJECT_0
-            && GetExitCodeProcess(start.hProcess, &mut code) != 0;
-        CloseHandle(start.hProcess);
-        ended
-    };
-    match code.cast_signed() {
-        0 if ended => Ok(()),
-        code => Err(Error::Firewall(NotAllowed::of_code(code))),
+    came_to(elevated::run(&command_line(java, ports, over_block), WAIT))
+}
+
+fn came_to(ended: Ended) -> Result<()> {
+    match ended {
+        Ended::Code(0) => Ok(()),
+        Ended::Code(code) => Err(Error::Firewall(NotAllowed::of_code(code))),
+        Ended::Cancelled => Err(Error::Cancelled),
+        Ended::NotStarted | Ended::NoAnswer => Err(Error::Firewall(NotAllowed::Failed)),
     }
 }
 
@@ -422,7 +346,7 @@ mod tests {
             for over_block in [false, true] {
                 let args = taken_apart(&command_line(java, &[GAME, VOICE], over_block));
                 let mut got = None;
-                let code = answer_with(args.into_iter(), |java, ports, over_block| {
+                let code = answer_with(&args, |java, ports, over_block| {
                     got = Some((java.to_path_buf(), ports.to_vec(), over_block));
                     Ok(())
                 });
@@ -436,8 +360,8 @@ mod tests {
     fn nothing_is_done_if_one_part_is_not_as_it_should_be() {
         const JAVA: &str = r"C:\Java\bin\java.exe";
         let refused = |args: &[&str]| {
-            let given = [ALLOW].iter().chain(args).map(OsString::from);
-            let code = answer_with(given, |_, _, _| panic!("{args:?} was taken"));
+            let given: Vec<_> = [ALLOW].iter().chain(args).map(OsString::from).collect();
+            let code = answer_with(&given, |_, _, _| panic!("{args:?} was taken"));
             assert_eq!(code, Some(NotAllowed::Failed.code()));
         };
         refused(&[]);
@@ -466,6 +390,11 @@ mod tests {
             refused(&[JAVA, "tcp:25565", port]);
         }
         refused(&[JAVA, "tcp:80", "tcp:80"]);
+        // Asked for twice, also in both ways.
+        for word in [ALLOW, ALLOW_OVER_BLOCK] {
+            refused(&[JAVA, "tcp:80", word]);
+            refused(&[JAVA, "tcp:80", word, JAVA, "tcp:81"]);
+        }
         let many: Vec<String> = (1..=MAX_PORTS + 1).map(|at| format!("udp:{at}")).collect();
         let many = [JAVA].into_iter().chain(many.iter().map(String::as_str));
         refused(&many.collect::<Vec<_>>());
@@ -498,8 +427,8 @@ mod tests {
     #[test]
     fn any_other_start_of_the_app_is_left_alone() {
         for args in [&[][..], &["--demo"], &["--tray", ALLOW], &["--allow"]] {
-            let args = args.iter().map(OsString::from);
-            assert_eq!(answer_with(args, |_, _, _| panic!("this was taken")), None);
+            let args: Vec<_> = args.iter().map(OsString::from).collect();
+            assert_eq!(answer_with(&args, |_, _, _| panic!("this was taken")), None);
         }
     }
 
@@ -507,7 +436,7 @@ mod tests {
     fn why_it_failed_comes_back_through_the_exit_code() {
         for why in NotAllowed::ALL {
             let args = [ALLOW, r"C:\java.exe", "tcp:1"].map(OsString::from);
-            let code = answer_with(args.into_iter(), |_, _, _| Err(why)).unwrap();
+            let code = answer_with(&args, |_, _, _| Err(why)).unwrap();
             assert_eq!(NotAllowed::of_code(code), why);
         }
         for code in [1, 101, -1_073_741_819] {
@@ -516,24 +445,18 @@ mod tests {
     }
 
     #[test]
-    fn only_the_very_file_the_app_runs_from_is_started() {
-        let temp = tempfile::tempdir().unwrap();
-        let app = resolved(temp.path()).unwrap().join("app.exe");
-        std::fs::write(&app, "app").unwrap();
-        let noted = hold(&app).unwrap().id;
-
-        let held = hold_app(&app, noted).unwrap();
-        let other = app.with_file_name("other.exe");
-        std::fs::write(&other, "app").unwrap();
-        assert!(std::fs::rename(&other, &app).is_err());
-        assert!(std::fs::write(&app, "other").is_err());
-        assert!(std::fs::remove_file(&app).is_err());
-        drop(held);
-
-        // With the same bytes, but another file.
-        std::fs::rename(&app, app.with_file_name("before.exe")).unwrap();
-        std::fs::rename(&other, &app).unwrap();
-        assert!(hold_app(&app, noted).is_none());
+    fn only_a_run_that_ended_well_let_the_ports_in() {
+        assert!(came_to(Ended::Code(0)).is_ok());
+        assert!(matches!(came_to(Ended::Cancelled), Err(Error::Cancelled)));
+        for (ended, why) in [
+            (Ended::Code(12), NotAllowed::OtherRule),
+            (Ended::Code(101), NotAllowed::Failed),
+            (Ended::NotStarted, NotAllowed::Failed),
+            (Ended::NoAnswer, NotAllowed::Failed),
+        ] {
+            let told = came_to(ended);
+            assert!(matches!(told, Err(Error::Firewall(told)) if told == why));
+        }
     }
 
     #[test]

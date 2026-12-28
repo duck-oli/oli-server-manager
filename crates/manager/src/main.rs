@@ -80,11 +80,11 @@ use mcsm_core::{
     APP_ID, APP_NAME, Error,
     backup::{BackupJob, Stage, Work},
     core_change::{CanChange, Concern, Why},
+    elevated,
     jobs::JobState,
     model::ServerKind,
     paths::Paths,
     places::{self, Kind},
-    reach::firewall,
 };
 use mcsm_manager::{
     AppModel, Backend, BackupDemo, ContentDemo, CoreBackend, CoreDemo, CoreSeen, Desktop, HomeDemo,
@@ -167,14 +167,14 @@ impl Desktop for Windows {
 fn main() {
     // Before all else: should another file take the place of this one, that one is
     // never started with administrator rights.
-    firewall::note_app();
+    elevated::note_app();
     // Then: a DLL that is loaded by its name from here on comes from System32
     // and not from beside the exe. `build.rs` sees to those loaded before.
     // SAFETY: takes a flag only. It cannot fail on a Windows the app runs on.
     unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
-    // The app itself, started with administrator rights for its one use of them.
+    // The app itself, started with administrator rights for one of its uses of them.
     // Nothing else of the app may begin in there.
-    if let Some(code) = firewall::answer(std::env::args_os().skip(1)) {
+    if let Some(code) = elevated::answer(std::env::args_os().skip(1)) {
         std::process::exit(code);
     }
     // Asked by the installer, which waits for the exit code. No window is opened.
