@@ -8,7 +8,9 @@
 
 use super::*;
 
-use mcsm_core::backup::Backups;
+use std::sync::atomic::AtomicU32;
+
+use mcsm_core::backup::{Auto, Backups, Cause, Tab, What};
 use mcsm_core::copy::{CopyPick, CopyRequest};
 use mcsm_core::core_change::{CanChange, CoreWish};
 use mcsm_core::install::{InstallWarning, Step as InstallStep, install_with};
@@ -72,6 +74,10 @@ struct Rig {
     starts: AtomicU16,
     /// Whether a thunder was set, which only some versions can be asked about.
     thunder: AtomicBool,
+    /// What the clock of the overworld is to show.
+    time: AtomicU32,
+    /// What the clock of the End is to show, 0 where none was set.
+    end_time: AtomicU32,
 }
 
 /// The cache that all these trials share: what is kept of a core in one of them
@@ -125,6 +131,8 @@ impl Rig {
             seed: Mutex::default(),
             starts: AtomicU16::new(0),
             thunder: AtomicBool::new(false),
+            time: AtomicU32::new(TIME_THEN),
+            end_time: AtomicU32::new(0),
         }
     }
 
@@ -140,6 +148,8 @@ impl Rig {
             seed: Mutex::default(),
             starts: AtomicU16::new(0),
             thunder: AtomicBool::new(false),
+            time: AtomicU32::new(TIME_THEN),
+            end_time: AtomicU32::new(0),
         }
     }
 
@@ -294,8 +304,10 @@ impl Rig {
         let name = read
             .as_ref()
             .map(|version| version.as_ref().map(|v| v.name.clone()));
+        // Spigot writes this behind the name since 1.21.11, as its own.
+        let plain = |name: &str| name.trim_end_matches(" Unobfuscated") == config.game;
         self.check(
-            matches!(&name, Ok(Some(name)) if *name == config.game),
+            matches!(&name, Ok(Some(name)) if plain(name)),
             format!(
                 "the level file says {name:?}, the server is {}",
                 config.game
@@ -491,11 +503,22 @@ impl Rig {
             told.ends_with("true"),
             format!("after {after_what} the game rule is kept: {told:?}"),
         );
+        let expected = self.time.load(Ordering::SeqCst);
         let time = self.time().await;
         self.check(
-            time.contains(&format!(" {TIME_THEN}")),
-            format!("after {after_what} the time is {TIME_THEN}: {time:?}"),
+            time.contains(&format!(" {expected}")),
+            format!("after {after_what} the time is {expected}: {time:?}"),
         );
+        let end = self.end_time.load(Ordering::SeqCst);
+        if end != 0 {
+            let told = self
+                .answer("time of minecraft:the_end query time", &["is at"])
+                .await;
+            self.check(
+                told.contains(&format!(" {end}")),
+                format!("after {after_what} the clock of the End is at {end}: {told:?}"),
+            );
+        }
         let seed = self.seed().await;
         let was = self.seed.lock().unwrap().clone().unwrap();
         self.check(
@@ -569,7 +592,7 @@ impl Rig {
             "can change to {kind:?} {game}: concerns {concerns:?}, may exceed {may_exceed}"
         ));
         let start = Instant::now();
-        let done = self.backups.change_core(&self.id, wish, seen).await;
+        let done = self.backups.change_core(&self.id, wish, seen, true).await;
         let took = seconds(start.elapsed());
         match done {
             Ok(()) => {
@@ -609,7 +632,7 @@ impl Rig {
             undo.kind, undo.game, undo.backup, undo.reachable
         ));
         let start = Instant::now();
-        match self.backups.undo_core(&self.id, &undo).await {
+        match self.backups.undo_core(&self.id, &undo, true).await {
             Ok(()) => {
                 let config = self.config();
                 self.note(format!(
@@ -722,11 +745,20 @@ async fn probe() {
 
 // ---- There and back by two changes
 
-/// Paper → Vanilla → Paper: what a core finds that left its own folders behind.
+/// Paper → Vanilla → Paper: what a core finds that left its own folders behind,
+/// and the undo of the last change. The clocks of the overworld and the End are
+/// followed where a version has them apart.
 async fn there_and_back(name: &'static str, game: &'static str) {
     live25(name, false, async move |world| {
         let rig = Rig::new(world, ServerKind::Paper, game).await;
         rig.mark_first().await;
+        let clocks = !game.starts_with("1.");
+        if clocks {
+            rig.start().await;
+            rig.set_clocks(37_000, 5_000).await;
+            rig.read_state("setting the clocks").await;
+            rig.stop().await;
+        }
 
         assert!(rig.change(ServerKind::Vanilla, None, game).await);
         rig.layout();
@@ -735,6 +767,9 @@ async fn there_and_back(name: &'static str, game: &'static str) {
         rig.read_state("Paper to Vanilla").await;
         // What is built while it is Vanilla.
         rig.set_marks(LATER).await;
+        if clocks {
+            rig.set_clocks(61_000, 9_000).await;
+        }
         rig.stop().await;
 
         assert!(rig.change(ServerKind::Paper, None, game).await);
@@ -746,6 +781,17 @@ async fn there_and_back(name: &'static str, game: &'static str) {
         rig.start().await;
         rig.read_marks("Vanilla back to Paper", Some(true)).await;
         rig.read_state("Vanilla back to Paper").await;
+        rig.stop().await;
+
+        assert!(rig.undo().await);
+        rig.check(
+            rig.config().kind == ServerKind::Vanilla,
+            "it is Vanilla again",
+        );
+        rig.start().await;
+        rig.read_marks("the undo of the change back", Some(true))
+            .await;
+        rig.read_state("the undo of the change back").await;
         rig.stop().await;
         rig.end();
     })
@@ -882,7 +928,10 @@ pair!(pair_vanilla_quilt_26_4_1, "s25-va-qu-26.4.1", Vanilla "26.4.1", Quilt "26
 pair!(pair_forge_vanilla_1_20_1, "s25-fo-va-1.20.1", Forge "1.20.1", Vanilla "1.20.1");
 pair!(pair_neoforge_paper_26_4_1, "s25-ne-pa-26.4.1", NeoForge "26.4.1", Paper "26.4.1");
 pair!(pair_purpur_fabric_26_4_1, "s25-pu-fa-26.4.1", Purpur "26.4.1", Fabric "26.4.1");
+pair!(pair_paper_vanilla_1_21_11, "s25-pa-va-1.21.11", Paper "1.21.11", Vanilla "1.21.11");
 pair!(pair_spigot_vanilla_1_21_11, "s25-sp-va-1.21.11", Spigot "1.21.11", Vanilla "1.21.11");
+pair!(pair_spigot_vanilla_1_20_1, "s25-sp-va-1.20.1", Spigot "1.20.1", Vanilla "1.20.1");
+pair!(pair_spigot_paper_1_20_1, "s25-sp-pa-1.20.1", Spigot "1.20.1", Paper "1.20.1");
 
 // ---- The copy of a server
 
@@ -1065,6 +1114,8 @@ async fn copy_of_running(name: &'static str, kind: ServerKind, game: Option<&'st
             typed.len() == 3 && typed[0] == "save-off" && typed[2] == "save-on",
             format!("a running server is told {typed:?}"),
         );
+        // The answer to the app's own `save-on` may still be on its way.
+        tokio::time::sleep(Duration::from_secs(1)).await;
         let told = rig
             .answer("save-on", &["already turned on", "enabled", "Turned on"])
             .await;
@@ -1299,8 +1350,10 @@ async fn copy_each_item_alone() {
                 datapack == (*part == "content"),
                 format!("{part}: the data pack is there: {datapack}"),
             );
+            // A Paper of 26.4.1 has no `bukkit.yml`.
             rig.check(
-                has("bukkit.yml") == (*part == "settings"),
+                has("commands.yml") == (*part == "settings")
+                    && has("config/paper-global.yml") == (*part == "settings"),
                 format!("{part}: the settings"),
             );
             // The game makes these anew where it is empty.
@@ -1981,6 +2034,25 @@ async fn refused_spigot_1_21_11() {
             (ServerKind::Paper, "1.21.11", Moving::Nothing),
             (ServerKind::Paper, "26.4.1", Moving::Nothing),
             (ServerKind::Purpur, "1.21.11", Moving::Nothing),
+            (ServerKind::Vanilla, "1.21.11", Moving::Dimensions),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads, builds and runs real servers"]
+async fn refused_spigot_1_20_1() {
+    refused_of(
+        "s25-ref-sp-1.20.1",
+        ServerKind::Spigot,
+        None,
+        "1.20.1",
+        &[
+            (ServerKind::Paper, "1.20.1", Moving::Nothing),
+            (ServerKind::Paper, "26.4.1", Moving::Nothing),
+            (ServerKind::Purpur, "1.20.1", Moving::Nothing),
+            (ServerKind::Vanilla, "1.20.1", Moving::Dimensions),
         ],
     )
     .await;
@@ -2467,6 +2539,216 @@ async fn times_of_2gb() {
         rig.start().await;
         rig.read_marks("the change of a server of 2 GB", None).await;
         rig.stop().await;
+        rig.end();
+    })
+    .await;
+}
+
+// ---- A backup of the worlds from before a change of kind
+
+impl Rig {
+    async fn set_clocks(&self, overworld: u32, end: u32) {
+        for (clock, time) in [("overworld", overworld), ("the_end", end)] {
+            self.answer(
+                &format!("time of minecraft:{clock} set {time}"),
+                &["Set minecraft:"],
+            )
+            .await;
+        }
+        self.time.store(overworld, Ordering::SeqCst);
+        self.end_time.store(end, Ordering::SeqCst);
+    }
+
+    async fn auto_backup(&self) -> String {
+        match self.backups.auto(&self.id, Cause::Manual).await {
+            Ok(Auto::Made(info)) => {
+                self.note(format!(
+                    "automatic backup {} of {:?}",
+                    info.id,
+                    self.config().kind
+                ));
+                info.id
+            }
+            other => panic!("no automatic backup: {other:?}"),
+        }
+    }
+
+    /// Puts the worlds of an automatic backup back, which leaves the core.
+    async fn worlds_back(&self, backup: &str) -> bool {
+        let kind = self.config().kind;
+        let start = Instant::now();
+        let done = self
+            .backups
+            .restore(&self.id, Tab::Auto, backup, What::World, true)
+            .await;
+        let took = seconds(start.elapsed());
+        self.note(format!(
+            "worlds of {backup} put back into {kind:?} in {took}: {done:?}"
+        ));
+        self.layout();
+        self.check(done.is_ok(), format!("the worlds are put back: {done:?}"))
+            && self.check(self.config().kind == kind, "the kind stays")
+    }
+}
+
+/// An automatic backup of one kind put back into another, both ways: its marks
+/// are there, and what was built after it is gone, also in the Nether and the
+/// End.
+async fn restores_across(name: &'static str, game: &'static str) {
+    live25(name, false, async move |world| {
+        let rig = Rig::new(world, ServerKind::Paper, game).await;
+        rig.mark_first().await;
+        let clocks = !game.starts_with("1.");
+        if clocks {
+            rig.start().await;
+            rig.set_clocks(37_000, 5_000).await;
+            rig.stop().await;
+        }
+        let of_paper = rig.auto_backup().await;
+
+        assert!(rig.change(ServerKind::Vanilla, None, game).await);
+        rig.start().await;
+        rig.read_marks("Paper to Vanilla", None).await;
+        rig.set_marks(LATER).await;
+        if clocks {
+            rig.set_clocks(61_000, 9_000).await;
+        }
+        rig.stop().await;
+        rig.time
+            .store(if clocks { 37_000 } else { TIME_THEN }, Ordering::SeqCst);
+        rig.end_time
+            .store(if clocks { 5_000 } else { 0 }, Ordering::SeqCst);
+        if rig.worlds_back(&of_paper).await {
+            rig.start().await;
+            let what = "a backup of Paper put back into Vanilla";
+            rig.read_marks(what, Some(false)).await;
+            rig.read_state(what).await;
+            rig.stop().await;
+        }
+
+        let of_vanilla = rig.auto_backup().await;
+        assert!(rig.change(ServerKind::Paper, None, game).await);
+        rig.start().await;
+        rig.read_marks("Vanilla to Paper after the restore", Some(false))
+            .await;
+        rig.set_marks(LATER).await;
+        if clocks {
+            rig.set_clocks(61_000, 9_000).await;
+        }
+        rig.stop().await;
+        rig.time
+            .store(if clocks { 37_000 } else { TIME_THEN }, Ordering::SeqCst);
+        rig.end_time
+            .store(if clocks { 5_000 } else { 0 }, Ordering::SeqCst);
+        if rig.worlds_back(&of_vanilla).await {
+            rig.start().await;
+            let what = "a backup of Vanilla put back into Paper";
+            rig.read_marks(what, Some(false)).await;
+            rig.read_state(what).await;
+            rig.stop().await;
+        }
+        rig.end();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads and runs a real server"]
+async fn restore_across_kinds_1_20_1() {
+    restores_across("s25-across-1.20.1", "1.20.1").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads and runs a real server"]
+async fn restore_across_kinds_26_4_1() {
+    restores_across("s25-across-26.4.1", "26.4.1").await;
+}
+
+/// Paper → Vanilla → Paper before 26.1, with rules that were set otherwise in
+/// Vanilla than on Paper: what each dimension of Paper goes by afterwards.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads and runs a real server"]
+async fn back_rules_1_20_1() {
+    live25("s25-back-rules", false, async |world| {
+        let rig = Rig::new(world, ServerKind::Paper, "1.20.1").await;
+        rig.mark_first().await;
+        rig.start().await;
+        // Paper keeps rules for each dimension, so all three are told.
+        for (name, dim, _, _) in DIMS {
+            for rule in ["keepInventory true", "doDaylightCycle false"] {
+                rig.answer(
+                    &format!("execute in {dim} run gamerule {rule}"),
+                    &["now set to"],
+                )
+                .await;
+            }
+            rig.note(format!("on Paper the {name} is told the rules"));
+        }
+        rig.stop().await;
+        assert!(rig.change(ServerKind::Vanilla, None, "1.20.1").await);
+        rig.start().await;
+        for rule in [
+            "keepInventory false",
+            "doDaylightCycle true",
+            "maxEntityCramming 7",
+        ] {
+            rig.answer(&format!("gamerule {rule}"), &["now set to"])
+                .await;
+        }
+        rig.stop().await;
+        assert!(rig.change(ServerKind::Paper, None, "1.20.1").await);
+        rig.start().await;
+        for (name, dim, _, _) in DIMS {
+            for (rule, set) in [
+                ("keepInventory", "false"),
+                ("doDaylightCycle", "true"),
+                ("maxEntityCramming", "7"),
+            ] {
+                let told = rig
+                    .answer(
+                        &format!("execute in {dim} run gamerule {rule}"),
+                        &["currently set to"],
+                    )
+                    .await;
+                rig.check(
+                    told.ends_with(set),
+                    format!("the {name} goes by {rule} {set} as set in Vanilla: {told:?}"),
+                );
+            }
+        }
+        rig.read_marks("Vanilla back to Paper", None).await;
+        rig.stop().await;
+        rig.end();
+    })
+    .await;
+}
+
+/// Paper → Vanilla → Paper → Vanilla since 26.1.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads and runs a real server"]
+async fn third_change_26_4_1() {
+    live25("s25-third", false, async |world| {
+        let rig = Rig::new(world, ServerKind::Paper, "26.4.1").await;
+        rig.mark_first().await;
+        rig.start().await;
+        rig.set_clocks(37_000, 5_000).await;
+        rig.stop().await;
+        for (count, kind) in [
+            (1, ServerKind::Vanilla),
+            (2, ServerKind::Paper),
+            (3, ServerKind::Vanilla),
+        ] {
+            if !rig.change(kind, None, "26.4.1").await {
+                rig.check(false, format!("change {count}, to {kind:?}, is made"));
+                break;
+            }
+            rig.layout();
+            rig.start().await;
+            let what = format!("change {count}, to {kind:?}");
+            rig.read_marks(&what, None).await;
+            rig.read_state(&what).await;
+            rig.stop().await;
+        }
         rig.end();
     })
     .await;

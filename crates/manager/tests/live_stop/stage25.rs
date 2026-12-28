@@ -249,7 +249,7 @@ impl Change {
             CanChange::Yes { seen, .. } => seen,
             CanChange::No(error) => panic!("refused: {error:?}"),
         };
-        app.change_core(&self.id, self.wish(), seen).await
+        app.change_core(&self.id, self.wish(), seen, true).await
     }
 
     async fn undo(&self) {
@@ -258,7 +258,7 @@ impl Change {
             .undo_of_core(&self.id)
             .await
             .expect("nothing to take back");
-        app.undo_core(&self.id, undo).await.unwrap();
+        app.undo_core(&self.id, undo, true).await.unwrap();
     }
 
     /// Runs this test program again as an app that ends itself at the moment.
@@ -312,7 +312,7 @@ async fn the_app_that_ends_in_a_change() {
         CanChange::No(error) => panic!("refused: {error:?}"),
     };
     moment::watch(at_moment);
-    let changed = app.change_core(id, wish, seen).await;
+    let changed = app.change_core(id, wish, seen, true).await;
     println!("the change came to its end: {changed:?}");
 }
 
