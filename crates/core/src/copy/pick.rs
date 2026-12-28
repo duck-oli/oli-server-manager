@@ -55,10 +55,11 @@ const BANS: [&str; 4] = [
 /// of what it is started from. What is of nothing else is content.
 pub(crate) fn part_of(path: &str, worlds: &[String], core: &dyn Fn(&str) -> bool) -> Part {
     // What is kept of a file as it was before a change is of what that file is of:
-    // old settings hold what the settings hold.
+    // old settings hold what the settings hold. Not of the core: nothing is started
+    // from an old one.
     if let Some(kept) = strip_end(path, BACKUP_END) {
         let part = part_of(kept, worlds, core);
-        if part != Part::Never {
+        if !matches!(part, Part::Never | Part::Core) {
             return part;
         }
     }
@@ -170,6 +171,11 @@ mod tests {
                     "maps/Lobby/datapacks/a.zip",
                     "usercache.json",
                     "server.json.bak",
+                    // What is kept of an old core is not started from.
+                    "server.jar.bak",
+                    "paper-26.4.1-6.JAR.BAK",
+                    "run.bat.bak",
+                    "user_jvm_args.txt.bak",
                     "a folder never seen/deep/file",
                     "maps/other/level.dat",
                     "world_nether/DIM-1/region/r.0.0.mca",

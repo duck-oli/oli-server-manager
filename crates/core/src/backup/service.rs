@@ -245,6 +245,13 @@ impl Backups {
         is_busy(&self.board.views.borrow(), id) || self.read.borrow().contains(id)
     }
 
+    /// Whether a restore has left the folder of this server between how it was
+    /// and a backup, as it is now. This reads the disk.
+    pub fn restore_unfinished(&self, id: &str) -> bool {
+        let dir = self.ctx.store.dir(id);
+        dir.is_some_and(|dir| restore::is_unfinished(&self.ctx.paths.state, id, &dir))
+    }
+
     /// Returns once no job of this server goes on and it is not read for a copy.
     /// If it is off it can be started then.
     pub async fn until_free(&self, id: &str) {
@@ -571,7 +578,9 @@ impl Backups {
             // From before it waits for the others: who starts it now would have it
             // taken from under the copy.
             let read = Reading::begin(&self.read, id);
-            Ok((turn, read, self.copying.clone().lock_owned().await))
+            // Let go in this order: whoever has the turn next may say the same of
+            // the server, and is not to have that taken away.
+            Ok((read, turn, self.copying.clone().lock_owned().await))
         };
         let turns = cancel.run_until_cancelled(turns).await;
         let turns = turns.unwrap_or(Err(Error::Cancelled))?;
@@ -1888,5 +1897,96 @@ fn again(error: &Error) -> Error {
             path: PathBuf::new(),
             source: io::Error::other(other.to_string()),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+    use crate::catalog::Catalog;
+    use crate::http::Http;
+    use crate::java::JavaStore;
+    use crate::jobs::Jobs;
+    use crate::model::{JavaChoice, LaunchSpec, ServerConfig, ServerKind};
+    use crate::paths::Paths;
+    use crate::plans::PlanStore;
+    use crate::store::Store;
+
+    fn one_server(root: &Path) -> Arc<Backups> {
+        let paths = Paths::with_roots(&root.join("home"), &root.join("local"));
+        let http = Arc::new(Http::new(&paths).unwrap());
+        let ctx = CoreCtx {
+            paths: paths.clone(),
+            store: Arc::new(Store::open(&paths).unwrap()),
+            java: Arc::new(JavaStore::new(&paths)),
+            catalog: Catalog::open(&paths, http.clone()),
+            jobs: Arc::new(Jobs::new()),
+            layout: Arc::new(crate::layout::LayoutStore::open(&paths)),
+            plans: Arc::new(PlanStore::open(&paths)),
+            cores: crate::cores::Cores::open(&paths),
+            http,
+        };
+        let config = ServerConfig {
+            schema: 1,
+            id: "a".into(),
+            name: "a".into(),
+            kind: ServerKind::Paper,
+            loader: None,
+            game: "26.4.1".into(),
+            build: "7".into(),
+            java: JavaChoice::Auto,
+            java_major: 25,
+            memory_mb: 1024,
+            jvm_args: String::new(),
+            launch: LaunchSpec::Jar {
+                file: "server.jar".into(),
+            },
+            color: 0,
+            settings_ready: false,
+        };
+        ctx.store.add(&paths.servers.join("a"), &config).unwrap();
+        let supervisor = Supervisor::new(ctx.clone());
+        Backups::new(ctx, supervisor)
+    }
+
+    /// Whoever has the turn next may be another copy of the same server, which
+    /// puts its own word in: that of the one before is not to take it away.
+    #[test]
+    fn what_says_a_server_is_read_goes_before_its_turn_is_let_go() {
+        const PATIENCE: Duration = Duration::from_secs(30);
+        let dir = tempfile::tempdir().unwrap();
+        let backups = one_server(dir.path());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (reached, is_reached) = mpsc::channel();
+        let (go, may_go) = mpsc::channel();
+        let may_go = Mutex::new(may_go);
+        let reading = {
+            let backups = backups.clone();
+            runtime.spawn(async move {
+                let cancel = CancellationToken::new();
+                backups
+                    .read_for_copy("a", &cancel, move |_, _, _, _| {
+                        reached.send(()).unwrap();
+                        locked(&may_go).recv_timeout(PATIENCE).unwrap();
+                        Ok(())
+                    })
+                    .await
+            })
+        };
+        is_reached.recv_timeout(PATIENCE).unwrap();
+        let turn = backups.desk("a").turn.clone();
+        {
+            // While this looks, nothing can be taken out of what says so.
+            let read = backups.read.borrow();
+            go.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(read.contains("a"));
+            let free = turn.try_lock().is_ok();
+            assert!(!free, "the turn is free while the server counts as read");
+        }
+        runtime.block_on(reading).unwrap().unwrap();
+        assert!(!backups.busy("a"));
     }
 }

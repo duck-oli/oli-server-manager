@@ -943,6 +943,7 @@ async fn a_server_with_an_unfinished_restore_does_not_start() {
         }
     });
     let backups = world.backups();
+    assert!(!backups.restore_unfinished("a"));
     let failed = backups
         .restore("a", Tab::Auto, &backup.id, What::World, true)
         .await;
@@ -950,6 +951,7 @@ async fn a_server_with_an_unfinished_restore_does_not_start() {
         matches!(&failed, Err(Error::RestoreUnfinished(id)) if id == "a"),
         "{failed:?}"
     );
+    assert!(backups.restore_unfinished("a"));
     assert_eq!(holding.lock().unwrap().len(), 2);
     assert!(world.place.record("a").exists());
     // The world that was there is kept.
@@ -980,6 +982,7 @@ async fn a_server_with_an_unfinished_restore_does_not_start() {
     );
     assert_same(&all_in(&dir), &before);
     assert!(!world.place.record("a").exists());
+    assert!(!backups.restore_unfinished("a"));
     // There is nothing more to put back.
     assert!(backups.recover().is_empty());
 
@@ -1308,8 +1311,11 @@ async fn what_no_step_of_a_restore_leaves_is_not_taken_back() {
     // is told once, and then the server is one like any other.
     fs::remove_dir_all(dir.join(SCRATCH)).unwrap();
     let left = all_in(&dir);
+    assert!(backups.restore_unfinished("a"));
     assert_unfinished(&backups.recover());
     assert!(!world.place.record("a").exists());
+    // Told of, and then so no more.
+    assert!(!backups.restore_unfinished("a"));
     assert!(backups.recover().is_empty());
     assert_same(&all_in(&dir), &left);
     backups
