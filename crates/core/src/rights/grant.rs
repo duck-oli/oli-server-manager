@@ -9,25 +9,41 @@
 //! change that one folder: Windows hands nothing down into it, and there is
 //! nothing in it.
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 use std::ptr::null_mut;
 
-use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, LocalFree};
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT,
+    FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+};
+use windows_sys::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, LocalFree,
+    OBJ_CASE_INSENSITIVE, UNICODE_STRING,
+};
 use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
 use windows_sys::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, EqualSid, GetSecurityDescriptorOwner, IsWellKnownSid,
-    LookupAccountNameW, PSID, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SidTypeUser,
-    WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    ACL, EqualSid, GetSecurityDescriptorOwner, IsWellKnownSid, LookupAccountNameW, PSID,
+    SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SidTypeUser, WinBuiltinAdministratorsSid,
+    WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO,
-    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, GetFileInformationByHandleEx,
-    READ_CONTROL, WRITE_DAC,
+    DELETE, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
+    GetFileInformationByHandleEx, GetVolumeInformationByHandleW, READ_CONTROL, SYNCHRONIZE,
+    WRITE_DAC,
+};
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
 };
 use windows_sys::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTSDomainName, WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName,
@@ -38,24 +54,23 @@ use windows_sys::Win32::UI::Shell::{
     FOLDERID_Windows,
 };
 
-use super::list::{Kept, MODIFY, list_of, same_list, text_of, with_entry, write};
-use super::policy::{self, Inside, Pc, Seen};
+use super::list::{Kept, MODIFY, list_of, same_list, with_entry, write};
+use super::policy::{self, Inside, MAKING, Pc, Seen};
 use super::{Never, Use};
 use crate::Error;
 use crate::elevated::place::{is_plain_path, on_local_drive};
 use crate::elevated::wide;
 use crate::files::handles::{id_of, is_at, is_link, open_held};
 use crate::http::handle;
-use crate::install::private::{Descriptor, User, check, create, taken_text};
+use crate::install::private::{Descriptor, User, check, taken_text};
 use crate::paths::known_folder;
 
 /// Who installs Windows itself, and owns most of what is among the programs.
 const INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
-/// What a new folder is made with: for SYSTEM and administrators, and for the
-/// account that makes it, which is one of them. The user who asked is not in it
-/// yet, and nothing is taken over from the folder above, which others may be able
-/// to write to.
-const MADE_WITH: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;OW)";
+/// Where Windows keeps which folder is whose.
+const PROFILES: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
+/// What a volume says that keeps rights.
+const FILE_PERSISTENT_ACLS: u32 = 0x8;
 /// What is needed of a folder to look at it, to give it, and to remove one that
 /// was made.
 const LOOK: u32 = READ_CONTROL | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
@@ -200,7 +215,113 @@ pub(super) fn this_pc(path: &Path) -> Option<Pc> {
             folder(&FOLDERID_UserProfiles)?,
         ],
         parents: [drive.to_string()].into_iter().chain(programs).collect(),
+        profiles: profiles(),
+        making: MAKING.to_string(),
     })
+}
+
+/// The folder of every user of this PC, as Windows keeps them, with the names it
+/// writes into them filled in by Windows. `None` if they cannot be read. One
+/// that Windows could not fill in is in the list as it is kept: no folder is
+/// there by that name.
+fn profiles() -> Option<Vec<String>> {
+    struct Key(HKEY);
+    impl Drop for Key {
+        fn drop(&mut self) {
+            // SAFETY: the key is open and closed once.
+            unsafe { RegCloseKey(self.0) };
+        }
+    }
+    let mut key = null_mut();
+    // SAFETY: the name ends in a zero and `key` outlives the call.
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            wide(PROFILES.as_ref()).as_ptr(),
+            0,
+            KEY_READ | KEY_WOW64_64KEY,
+            &mut key,
+        )
+    };
+    if opened != ERROR_SUCCESS {
+        return None;
+    }
+    let key = Key(key);
+    let value = wide("ProfileImagePath".as_ref());
+    let mut found = Vec::new();
+    for index in 0.. {
+        let mut user = [0u16; 256];
+        let mut length = user.len() as u32;
+        // SAFETY: the buffer has the length that is given, and nothing else is
+        // asked for.
+        let next = unsafe {
+            RegEnumKeyExW(
+                key.0,
+                index,
+                user.as_mut_ptr(),
+                &mut length,
+                std::ptr::null(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        match next {
+            ERROR_SUCCESS => {}
+            ERROR_NO_MORE_ITEMS => break,
+            _ => return None,
+        }
+        let mut path = [0u16; 2048];
+        let mut bytes = size_of_val(&path) as u32;
+        // SAFETY: `user` ends in a zero, as does the name of the value, and the
+        // buffer has the size that is given.
+        let read = unsafe {
+            RegGetValueW(
+                key.0,
+                user.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+                null_mut(),
+                path.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        match read {
+            ERROR_SUCCESS => {}
+            // An account without a folder.
+            ERROR_FILE_NOT_FOUND => continue,
+            _ => return None,
+        }
+        let end = path.iter().position(|unit| *unit == 0)?;
+        found.push(String::from_utf16(&path[..end]).ok()?);
+    }
+    Some(found)
+}
+
+/// Whether `folder` is the place of a user's folder, by the folder itself and not
+/// by how its path is written. Such a place is that user's, whoever owns it and
+/// although nothing is in it yet.
+fn is_profile(folder: &File, profiles: &[String]) -> io::Result<bool> {
+    let id = id_of(folder)?;
+    for profile in profiles {
+        // Access to nothing: only to ask which folder it is, wherever it leads.
+        let there = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(profile);
+        match there {
+            Ok(there) if id_of(&there)? == id => return Ok(true),
+            Ok(_) => {}
+            // No folder is there, so it is none that could be given.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidFilename
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a folder there can be given at all, told from its path alone.
@@ -220,7 +341,9 @@ pub(super) fn place(ask: &Ask, pc: &Pc) -> Result<(), Stop> {
 struct Found {
     /// The folder, if it is there: no link, at its path, with nothing in it.
     folder: Option<File>,
-    /// Every folder above it, the drive itself first.
+    /// The folder it is in.
+    parent: File,
+    /// Every folder above that, the drive itself first.
     _above: Vec<File>,
 }
 
@@ -249,6 +372,11 @@ fn find(ask: &Ask, pc: &Pc, access: u32) -> Result<Found, Stop> {
     {
         return Err(Stop::Never(Never::Link));
     }
+    let parent = above.pop().ok_or(Stop::Failed)?;
+    // Where no rights are kept there is none to give, and none is missing.
+    if !keeps_rights(&parent).map_err(|_| Stop::Failed)? {
+        return Err(Stop::Never(Never::NotThisPc));
+    }
     let folder = match open_as_itself(ask.path, access) {
         Ok(folder) => Some(folder),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -261,6 +389,7 @@ fn find(ask: &Ask, pc: &Pc, access: u32) -> Result<Found, Stop> {
     policy::may_give(inside, ask.what).map_err(Stop::Never)?;
     Ok(Found {
         folder,
+        parent,
         _above: above,
     })
 }
@@ -346,11 +475,32 @@ fn is_empty(folder: &File) -> io::Result<bool> {
     }
 }
 
+/// Whether the drive `file` is on keeps rights at all. Many USB sticks do not.
+fn keeps_rights(file: &File) -> io::Result<bool> {
+    let mut flags = 0;
+    // SAFETY: the handle is open, `flags` outlives the call, and nothing else is
+    // asked for.
+    check(unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            &mut flags,
+            null_mut(),
+            0,
+        )
+    })?;
+    Ok(flags & FILE_PERSISTENT_ACLS != 0)
+}
+
 /// Looks at the folder that is asked for, as the app does before it asks the
 /// user: whether it may be given, and what there is of it. Changes nothing.
 ///
 /// Who owns a folder that is there is not looked at: the account that will agree
-/// is not known yet, and its own folder is one it may give.
+/// is not known yet, and its own folder is one it may give. A folder the app
+/// cannot look into is refused by it, and another one is to be chosen.
 pub(super) fn look(ask: &Ask, pc: &Pc) -> Result<Seen, Stop> {
     let found = find(ask, pc, LOOK)?;
     seen_of(found.folder.as_ref())
@@ -375,10 +525,13 @@ pub(super) fn give(
     late: &dyn Fn() -> bool,
     step: &mut dyn FnMut(Step, &Path) -> bool,
 ) -> Result<(), Stop> {
-    // Only to who sits at the app: anyone can start this run with any SID.
+    // Only to who sits at the app: anyone can start this run with any SID. Who
+    // that is, Windows says by a name; a name it cannot resolve is refused.
     if !policy::is_user_sid(ask.sid) || session_user().as_deref() != Some(ask.sid) {
         return Err(Stop::Failed);
     }
+    // Whose folders are whose has to be known.
+    let profiles = pc.profiles.as_ref().ok_or(Stop::Failed)?;
     let asker = Sid::parse(ask.sid).ok_or(Stop::Failed)?;
     let agreed = User::current().map_err(|_| Stop::Failed)?;
     let saw = ask.seen.ok_or(Stop::Failed)?;
@@ -388,16 +541,17 @@ pub(super) fn give(
         return Err(Stop::Failed);
     }
     if let Some(folder) = &found.folder
-        && !has_trusted_owner(folder, &asker, &agreed).map_err(|_| Stop::Failed)?
+        && (is_profile(folder, profiles).map_err(|_| Stop::Failed)?
+            || !has_trusted_owner(folder, &asker, &agreed).map_err(|_| Stop::Failed)?)
     {
         return Err(Stop::Never(Never::OtherUser));
     }
-    if !step(Step::Held, ask.path) || late() {
+    if !step(Step::Held, ask.path) {
         return Err(Stop::Failed);
     }
     match &found.folder {
-        Some(folder) => add(folder, ask, &asker, step),
-        None => make(ask, &asker, &agreed, late, step),
+        Some(folder) => add(folder, ask, &asker, late, step),
+        None => make(&found.parent, ask, pc, &asker, &agreed, late, step),
     }
 }
 
@@ -429,35 +583,38 @@ fn is_trusted(owner: PSID, asker: &Sid, agreed: PSID) -> bool {
         || Sid::parse(INSTALLER).is_some_and(|installer| same(installer.0))
 }
 
-/// Makes the folder and then lets the user in. It is made without the user, so
-/// that nothing is given before the folder is known to be the one that was made:
-/// no link, at its path, with nothing in it. If anything fails it is removed
-/// through the handle it was looked at with, never by its name.
+/// Makes the folder and then lets the user in. It is made in the folder that is
+/// held, by the one call that also hands back the handle on it: nothing is opened
+/// by a name a second time, and all that follows goes through that handle. It is
+/// made without the user, who is let in once it is known to be a folder at its
+/// path with nothing in it. If anything fails it is removed through the handle.
 fn make(
+    parent: &File,
     ask: &Ask,
+    pc: &Pc,
     asker: &Sid,
     agreed: &User,
     late: &dyn Fn() -> bool,
     step: &mut dyn FnMut(Step, &Path) -> bool,
 ) -> Result<(), Stop> {
     let parsed = |rights: &str| Descriptor::parse(rights).map_err(|_| Stop::Failed);
-    let first = parsed(MADE_WITH)?;
+    let first = parsed(&pc.making)?;
     let last = parsed(&format!(
         "D:P(A;OICI;{MODIFY:#x};;;{})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
         ask.sid
     ))?;
-    // Fails if something is there by now: that is not taken for the new one.
-    create(ask.path, &first).map_err(|_| Stop::Failed)?;
-    // From here on a folder is there that was not. Whatever is at its name now
-    // and has not the rights it was made with is another one, and left alone.
-    let made = open_as_itself(ask.path, UNMAKE).map_err(|_| Stop::NotPutBack)?;
-    let ours = Kept::of(&made).is_ok_and(|kept| {
-        let made_with = text_of(first.0, DACL_SECURITY_INFORMATION);
-        made_with.is_some() && text_of(kept.get(), DACL_SECURITY_INFORMATION) == made_with
-    });
-    if !ours {
-        return Err(Stop::NotPutBack);
+    let (made_with, made_marks) = list_of(first.0).map_err(|_| Stop::Failed)?;
+    let (list, marks) = list_of(last.0).map_err(|_| Stop::Failed)?;
+    // What is made in it later carries its entries as taken over from it, as in
+    // any folder Windows makes: only a folder marked so does that.
+    let marks = marks | SE_DACL_AUTO_INHERITED;
+    let name = ask.path.file_name().ok_or(Stop::Failed)?;
+    if late() {
+        return Err(Stop::Failed);
     }
+    // Fails if something is there by now: that is not taken for the new one.
+    let made = make_in(parent, name, &first).map_err(|_| Stop::Failed)?;
+    let mut written = false;
     let mut given = || -> Result<(), Stop> {
         if what_is(&made, ask.path)? != Inside::Empty
             || !has_trusted_owner(&made, asker, agreed).map_err(|_| Stop::Failed)?
@@ -466,13 +623,9 @@ fn make(
         {
             return Err(Stop::Failed);
         }
-        // What is made in it from now on carries its entries as taken over from
-        // it, as in any folder Windows makes: only a folder marked so does that.
-        let (list, control) = list_of(last.0).map_err(|_| Stop::Failed)?;
-        write(&made, list, control | SE_DACL_AUTO_INHERITED).map_err(|_| Stop::Failed)?;
-        let kept = Kept::of(&made).map_err(|_| Stop::Failed)?;
-        let written = same_list(kept.get(), list).map_err(|_| Stop::Failed)?;
-        if written && step(Step::Written, ask.path) {
+        written = true;
+        write(&made, list, marks).map_err(|_| Stop::Failed)?;
+        if kept_as(&made, list, marks) && step(Step::Written, ask.path) {
             Ok(())
         } else {
             Err(Stop::Failed)
@@ -480,18 +633,88 @@ fn make(
     };
     given().map_err(|stop| match handle::delete(&made) {
         Ok(()) => stop,
-        // Something is in it by now.
-        Err(_) => Stop::NotPutBack,
+        // Something is in it by now, so it stays: without the user in its list.
+        Err(_) => {
+            if written {
+                let _ = write(&made, made_with, made_marks);
+            }
+            Stop::NotPutBack
+        }
+    })
+}
+
+/// Makes a folder of this name in `parent` and opens it, in one: it is the one
+/// that was made, or the call fails. A link is not followed, and a name that is
+/// there in other case is the same name, as everywhere in Windows.
+fn make_in(parent: &File, name: &OsStr, rights: &Descriptor) -> io::Result<File> {
+    let name: Vec<u16> = name.encode_wide().collect();
+    let bytes = u16::try_from(size_of_val(name.as_slice())).map_err(io::Error::other)?;
+    let name = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: name.as_ptr().cast_mut(),
+    };
+    let named = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: rights.0.cast(),
+        SecurityQualityOfService: std::ptr::null(),
+    };
+    let mut made = null_mut();
+    // SAFETY: a structure of numbers and pointers, for which zeroes are values.
+    let mut done: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    // SAFETY: the name, the descriptor and the handle of the parent outlive the
+    // call, and `named` says its own size. Nothing more is handed in.
+    let status = unsafe {
+        NtCreateFile(
+            &mut made,
+            UNMAKE | SYNCHRONIZE,
+            &named,
+            &mut done,
+            std::ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE
+                | FILE_OPEN_REPARSE_POINT
+                | FILE_SYNCHRONOUS_IO_NONALERT
+                | FILE_OPEN_FOR_BACKUP_INTENT,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if status < 0 {
+        return Err(io::Error::other("not made"));
+    }
+    // SAFETY: the handle is new and belongs to no one else.
+    Ok(unsafe { File::from_raw_handle(made) })
+}
+
+/// Whether the folder keeps `list` with the marks of `control`: the two that say
+/// what it takes over from the folder above. Windows keeps no other mark of a
+/// list that is written through a handle.
+fn kept_as(folder: &File, list: *const ACL, control: u16) -> bool {
+    Kept::of(folder).is_ok_and(|kept| {
+        let marks = SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED;
+        list_of(kept.get()).is_ok_and(|(_, now)| now & marks == control & marks)
+            && same_list(kept.get(), list).unwrap_or(false)
     })
 }
 
 /// Adds the entry for the user to a folder that is there, through the handle it
 /// was looked at with. Its list is put back the same way if it is not kept as it
 /// was written.
+///
+/// The handle keeps the folder where it is, not what is in it or in its list:
+/// who may write there can put something in meanwhile, which gets nothing of the
+/// entry, and who may change the list is an administrator.
 fn add(
     folder: &File,
     ask: &Ask,
     asker: &Sid,
+    late: &dyn Fn() -> bool,
     step: &mut dyn FnMut(Step, &Path) -> bool,
 ) -> Result<(), Stop> {
     let was = Kept::of(folder).map_err(|_| Stop::Failed)?;
@@ -502,18 +725,15 @@ fn add(
         return Ok(());
     };
     let new = new.as_ptr().cast::<ACL>();
-    let kept_as = |list: *const ACL| {
-        Kept::of(folder).is_ok_and(|kept| {
-            let marks = SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED;
-            list_of(kept.get()).is_ok_and(|(_, now)| now & marks == control & marks)
-                && same_list(kept.get(), list).unwrap_or(false)
-        })
-    };
-    let written = write(folder, new, control).is_ok() && kept_as(new);
+    // Right before the write: reading the list can have taken long.
+    if late() {
+        return Err(Stop::Failed);
+    }
+    let written = write(folder, new, control).is_ok() && kept_as(folder, new, control);
     if written && step(Step::Written, ask.path) {
         return Ok(());
     }
-    if write(folder, old, control).is_ok() && kept_as(old) {
+    if write(folder, old, control).is_ok() && kept_as(folder, old, control) {
         Err(Stop::Failed)
     } else {
         Err(Stop::NotPutBack)

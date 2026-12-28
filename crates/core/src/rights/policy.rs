@@ -18,9 +18,23 @@ pub(super) struct Pc {
     pub(super) own: Vec<String>,
     /// The folders a folder has to be right in to be given: a drive of this PC
     /// and the two folders of the programs. Nothing deeper is: there it could be
-    /// a place that a program of another account loads from.
+    /// a place that a program of another account loads from. What a service may
+    /// look for in an empty folder right there cannot be known: the user has
+    /// chosen the folder and agreed.
     pub(super) parents: Vec<String>,
+    /// The folder of every user of this PC, as Windows keeps them for all to read
+    /// and for administrators to write. `None` if they are not to be had.
+    pub(super) profiles: Option<Vec<String>>,
+    /// The owner and the list a new folder is made with, before the user is let
+    /// in. Of Windows it is [`MAKING`]; only a test, which has no rights to make a
+    /// folder of the administrators, hands in another.
+    pub(super) making: String,
 }
+
+/// What a new folder is made with: it is the administrators', and for SYSTEM and
+/// them alone. Nothing is taken over from the folder above, which others may be
+/// able to write to.
+pub(super) const MAKING: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
 /// What is in the folder that is asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +184,7 @@ mod tests {
             ]
             .map(String::from)
             .to_vec(),
+            ..Pc::default()
         }
     }
 

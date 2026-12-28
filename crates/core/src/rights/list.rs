@@ -7,9 +7,6 @@ use std::io;
 use std::os::windows::io::AsRawHandle;
 use std::ptr::null_mut;
 
-use windows_sys::Win32::Security::Authorization::{
-    ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
-};
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, AclSizeInformation,
     AddAccessAllowedAceEx, AddAce, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
@@ -20,7 +17,7 @@ use windows_sys::Win32::Security::{
     SetSecurityDescriptorDacl,
 };
 
-use crate::install::private::{check, taken_text};
+use crate::install::private::check;
 
 /// Reading, writing and deleting, and nothing about the rights themselves: what
 /// Windows calls "Modify".
@@ -63,24 +60,6 @@ impl Kept {
 
     pub(super) fn get(&self) -> PSECURITY_DESCRIPTOR {
         self.0.as_ptr().cast_mut().cast()
-    }
-}
-
-/// How Windows writes these parts of a descriptor.
-pub(super) fn text_of(access: PSECURITY_DESCRIPTOR, parts: u32) -> Option<String> {
-    let mut text = null_mut();
-    // SAFETY: the descriptor is valid. Windows makes the text, which ends in a
-    // zero and is freed by `taken_text`.
-    unsafe {
-        check(ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            access,
-            SDDL_REVISION_1,
-            parts,
-            &mut text,
-            null_mut(),
-        ))
-        .ok()?;
-        Some(taken_text(text))
     }
 }
 

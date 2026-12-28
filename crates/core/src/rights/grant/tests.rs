@@ -1,10 +1,16 @@
 use std::path::PathBuf;
 
-use windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION;
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{
+    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_DEFAULTED,
+};
 
 use super::*;
 use crate::elevated::place::resolved;
 use crate::files::handles::identity;
+use crate::install::private::create;
 use crate::install::private::tests::junction;
 
 fn me() -> String {
@@ -47,6 +53,13 @@ fn made_up() -> MadeUp {
         .map(text)
         .to_vec(),
         parents: vec![text(""), text("Program Files"), text("Program Files (x86)")],
+        profiles: Some(Vec::new()),
+        // The tests have no rights: the folder is theirs, and they are in it, so
+        // that they can put something into it where a test needs that.
+        making: format!(
+            "O:{0}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{0})",
+            me()
+        ),
     };
     MadeUp {
         programs: drive.join("Program Files"),
@@ -54,6 +67,24 @@ fn made_up() -> MadeUp {
         root,
         drive,
         pc,
+    }
+}
+
+/// How Windows writes these parts of a descriptor.
+fn text_of(access: PSECURITY_DESCRIPTOR, parts: u32) -> Option<String> {
+    let mut text = null_mut();
+    // SAFETY: the descriptor is valid. Windows makes the text, which ends in a
+    // zero and is freed by `taken_text`.
+    unsafe {
+        check(ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            access,
+            SDDL_REVISION_1,
+            parts,
+            &mut text,
+            null_mut(),
+        ))
+        .ok()?;
+        Some(taken_text(text))
     }
 }
 
@@ -370,8 +401,8 @@ fn a_failure_gives_back_the_rights_and_takes_a_new_folder_away() {
     }
     assert_eq!(on_drive(), entries);
 
-    // A new folder that cannot be removed again is told apart: it is left for
-    // SYSTEM and administrators alone.
+    // A new folder that cannot be removed again is told apart: it is left as it
+    // was made, without the entry for the user.
     let mut step = |step: Step, at: &Path| {
         if step == Step::Made {
             std::fs::write(at.join("theirs.txt"), "theirs").unwrap();
@@ -477,22 +508,163 @@ fn who_will_agree_is_not_known_before_windows_asks() {
 
 #[test]
 fn windows_says_which_folders_are_its_own() {
-    let var = |name: &str| std::env::var(name).unwrap().to_lowercase();
-    let pc = this_pc(Path::new(r"D:\new")).unwrap();
-    assert_eq!(pc.windows.to_lowercase(), var("SystemRoot"));
-    assert_eq!(pc.own.len(), 4);
-    assert!(
-        pc.own
-            .iter()
-            .any(|folder| folder.to_lowercase() == var("ProgramData"))
-    );
+    // Asked about a folder on the drive the temporary folders are on.
+    let pc = made_up();
+    let drive = &pc.root.to_str().unwrap()[..3];
+    let told = this_pc(&Path::new(drive).join("new")).unwrap();
+    assert_eq!(told.own.len(), 4);
     // The drive of the folder that is asked about, and the two of the programs.
-    assert_eq!(pc.parents.len(), 3);
-    assert_eq!(pc.parents[0], r"D:\");
-    assert!(
-        pc.parents
-            .iter()
-            .any(|folder| folder.to_lowercase() == var("ProgramFiles"))
-    );
+    assert_eq!(told.parents.len(), 3);
+    assert_eq!(told.parents[0], drive);
+    assert_eq!(told.parents[1..], told.own[..2]);
+    // Whose folders are whose: the one of who runs this is among them.
+    let profiles = told.profiles.unwrap();
+    assert!(profiles.len() > 1, "{}", profiles.len());
+    assert!(profiles.iter().all(|folder| !folder.contains('%')));
+    // What it makes is the administrators', for SYSTEM and them alone.
+    assert_eq!(told.making, "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
     assert!(this_pc(Path::new(r"\\pc\share\new")).is_none());
+}
+
+#[test]
+fn an_empty_folder_that_is_the_place_of_a_profile_is_not_given() {
+    let mut pc = made_up();
+    let text = |path: PathBuf| path.to_str().unwrap().to_string();
+    let home = pc.drive.join("home");
+    let other = pc.drive.join("other");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let before = access_of(&home);
+    // By the folder itself, however its path is written, and whoever owns it:
+    // here the asking user. One whose folder is not there is passed over.
+    pc.pc.profiles = Some(vec![
+        text(pc.drive.join("gone")),
+        text(pc.drive.join("HOME")).to_uppercase(),
+        r"Z:\no such drive\user".to_string(),
+    ]);
+    for what in Use::ALL {
+        let told = run(&pc.pc, &home, what);
+        assert_eq!(told, Err(Stop::Never(Never::OtherUser)), "{what:?}");
+    }
+    assert_eq!(access_of(&home), before);
+    assert_eq!(run(&pc.pc, &other, Use::Servers), Ok(()));
+    // If it cannot be told whose folders are whose, nothing is given.
+    pc.pc.profiles = None;
+    let new = pc.drive.join("new");
+    let empty = pc.drive.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let rights = access_of(&empty);
+    for folder in [&new, &empty] {
+        assert_eq!(run(&pc.pc, folder, Use::Servers), Err(Stop::Failed));
+    }
+    assert!(!new.exists());
+    assert_eq!(access_of(&empty), rights);
+}
+
+#[test]
+fn a_new_folder_is_made_without_the_user_through_the_one_handle_that_made_it() {
+    let mut pc = made_up();
+    let me = me();
+    // As Windows has it but for the owner, whom a test cannot make the
+    // administrators: the user is not in the list.
+    pc.pc.making = format!("O:{me}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    let new = pc.drive.join("oli");
+    let mut shut = false;
+    let mut step = |step: Step, at: &Path| {
+        if step == Step::Made {
+            // Not even its owner gets in by its name: nobody but SYSTEM and the
+            // administrators is in its list, and the run goes by its handle.
+            shut = std::fs::read_dir(at).is_err() && std::fs::write(at.join("in"), "").is_err();
+            // It is held from the moment it is there.
+            assert!(std::fs::rename(at, pc.root.join("aside")).is_err());
+            assert!(std::fs::remove_dir(at).is_err());
+        }
+        true
+    };
+    let went = give(&ask(&new, Use::Servers, &me), &pc.pc, &|| false, &mut step);
+    assert_eq!(went, Ok(()));
+    assert!(shut);
+    let rights = access_of(&new);
+    let wanted = format!("D:PAI(A;OICI;{MODIFY:#x};;;{me})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    assert_eq!(rights, format!("O:{me}{wanted}"));
+
+    // In a name of other case nothing is made beside it: it is there.
+    let told = Ask {
+        path: &pc.drive.join("OLI"),
+        what: Use::Servers,
+        sid: &me,
+        seen: Some(Seen::New),
+    };
+    let went = give(&told, &pc.pc, &|| false, &mut |_, _| true);
+    assert_eq!(went, Err(Stop::Never(Never::Link)));
+    assert_eq!(std::fs::read_dir(&new).unwrap().count(), 0);
+}
+
+#[test]
+fn only_a_drive_that_keeps_rights_is_asked_about() {
+    let pc = made_up();
+    let folder = open_as_itself(&pc.drive, LOOK).unwrap();
+    assert!(keeps_rights(&folder).unwrap());
+    // What cannot be asked is not taken for a drive that does.
+    let nothing = File::open("NUL").unwrap();
+    assert!(keeps_rights(&nothing).is_err());
+}
+
+#[test]
+fn an_entry_that_was_written_is_taken_out_if_the_new_folder_cannot_be_removed() {
+    let pc = made_up();
+    let me = me();
+    let new = pc.drive.join("new");
+    // Something is put into it as soon as the user is let in.
+    let mut step = |step: Step, at: &Path| {
+        if step == Step::Written {
+            std::fs::write(at.join("theirs.txt"), "theirs").unwrap();
+        }
+        step != Step::Written
+    };
+    let went = give(&ask(&new, Use::Servers, &me), &pc.pc, &|| false, &mut step);
+    assert_eq!(went, Err(Stop::NotPutBack));
+    assert!(new.join("theirs.txt").is_file());
+    // It is left as it was made.
+    assert_eq!(access_of(&new), pc.pc.making);
+}
+
+#[test]
+fn the_marks_of_the_list_are_looked_at_once_it_is_written() {
+    let pc = made_up();
+    let me = me();
+    let marks = |folder: &Path| {
+        let file = open_as_itself(folder, LOOK).unwrap();
+        let kept = Kept::of(&file).unwrap();
+        list_of(kept.get()).unwrap().1
+    };
+    // One that takes over from the folder above, and one that does not.
+    let plain = pc.drive.join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    let own = pc.drive.join("own");
+    folder_with(&own, &format!("D:P(A;OICI;FA;;;{me})"));
+    for folder in [&plain, &own] {
+        let before = marks(folder);
+        // Taken back after the entry was written, and then left in.
+        for stops in [true, false] {
+            let mut step = |step: Step, _: &Path| !(stops && step == Step::Written);
+            let went = give(&ask(folder, Use::Java, &me), &pc.pc, &|| false, &mut step);
+            assert_eq!(went.is_err(), stops);
+            assert_eq!(marks(folder), before, "{folder:?} {stops}");
+        }
+        // Each mark that differs from what was meant is found.
+        let file = open_as_itself(folder, LOOK).unwrap();
+        let kept = Kept::of(&file).unwrap();
+        let (list, control) = list_of(kept.get()).unwrap();
+        assert!(kept_as(&file, list, control));
+        for mark in [SE_DACL_PROTECTED, SE_DACL_AUTO_INHERITED] {
+            assert!(!kept_as(&file, list, control ^ mark), "{mark:#x}");
+        }
+        // Windows drops this one from a list that is written through a handle,
+        // so a folder is not refused for it.
+        let file = open_as_itself(folder, GIVE).unwrap();
+        write(&file, list, control | SE_DACL_DEFAULTED).unwrap();
+        assert_eq!(marks(folder), before);
+        assert!(kept_as(&file, list, control | SE_DACL_DEFAULTED));
+    }
 }

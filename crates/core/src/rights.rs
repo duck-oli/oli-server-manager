@@ -336,7 +336,9 @@ pub fn allow(_paths: &Paths, folder: &Path, what: Use) -> Result<()> {
 }
 
 /// Whether the app can write to the folder that was given: only what the app
-/// itself can do counts, and only in the very folder the user agreed to.
+/// itself can do counts, and only in the very folder the user agreed to. A
+/// folder put there meanwhile misleads this test alone: nothing with rights
+/// follows it.
 fn settled(target: &Path, saw: Seen) -> Result<()> {
     let same = match (saw, identity(target)) {
         (Seen::New, Ok(_)) => true,
@@ -701,6 +703,8 @@ mod tests {
             .map(text)
             .to_vec(),
             parents: vec![text(""), text("Program Files"), text("Program Files (x86)")],
+            profiles: Some(Vec::new()),
+            making: String::new(),
         }
     }
 
