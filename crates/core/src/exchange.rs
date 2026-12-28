@@ -235,15 +235,18 @@ impl<'a> Swap<'a> {
                 false => Recovered::Nothing,
             }),
             Standing::Whole(Some(record)) => {
-                finish(root, &file, record, limit)?;
+                let kept_beside = finish(root, &file, record, limit)?.len();
+                if kept_beside > 0 {
+                    tracing::info!(server = %id, kept_beside, "kept what came and was written since");
+                }
                 nothing(Recovered::Nothing)
             }
             Standing::Open(mut record) => {
                 // Neither started nor removed while its folder is put together.
                 let _kept = may_move()?;
                 let purpose = record.purpose;
-                let kept = take_back(root, &file, &mut record, limit, on_step)?;
-                finish(root, &file, record, limit)?;
+                let mut kept = take_back(root, &file, &mut record, limit, on_step)?;
+                kept.extend(finish(root, &file, record, limit)?);
                 Ok((Recovered::TakenBack(purpose), kept))
             }
         }
@@ -370,7 +373,7 @@ impl Begun<'_> {
         on_step(SwapStep::Swapping);
         let Err(error) = exchange(root, &record, limit, may_go, on_step) else {
             on_step(SwapStep::Tidying);
-            return finish(root, &file, record, limit).map_err(|error| {
+            return finish(root, &file, record, limit).map(drop).map_err(|error| {
                 tracing::warn!(server = %id, kind = error.kind(), "cannot note that all is in its place");
                 unfinished()
             });
@@ -381,7 +384,7 @@ impl Begun<'_> {
                 tracing::warn!(server = %id, "something was kept beside what was taken back at once");
             }
             on_step(SwapStep::Tidying);
-            finish(root, &file, record, limit)
+            finish(root, &file, record, limit).map(drop)
         });
         match back {
             Ok(()) => Err(error),
@@ -450,6 +453,26 @@ pub(crate) fn recorded(state: &Path) -> Vec<String> {
         ids.extend(id.map(String::from));
     }
     ids
+}
+
+/// [`recorded`] for whoever removes the records: all of them, or an error if
+/// they cannot be listed to the last. A list that lacks one would let the
+/// record go by which alone what was put aside is found again.
+pub(crate) fn all_recorded(state: &Path) -> Result<Vec<String>> {
+    let records = state.join(RECORDS);
+    let unlisted = |error| failed(&records, error);
+    let entries = match std::fs::read_dir(&records) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(unlisted(error)),
+    };
+    let mut ids: Vec<String> = Vec::new();
+    for entry in entries {
+        let name = entry.map_err(unlisted)?.file_name();
+        let id = name.to_str().and_then(|name| name.strip_suffix(".json"));
+        ids.extend(id.map(String::from));
+    }
+    Ok(ids)
 }
 
 /// What is exchanged in a server folder, written down before the first of it is.
@@ -1282,6 +1305,41 @@ impl Back<'_> {
         Ok(Some(held))
     }
 
+    /// Looks once more at what came and lies in `new`, right before it goes
+    /// with `.mcsm-restore`: a program that had it open while it was moved
+    /// there can have written to it since it was looked at. Only what is still
+    /// known to be what came goes, and all else is kept beside. A file goes at
+    /// once, as the one that was looked at; a folder is left to `clear`.
+    fn keep_changed(&mut self, units: &[Unit]) -> Result<()> {
+        for unit in units {
+            let Some(comes) = &unit.comes else { continue };
+            let source = path_of(&self.new, comes);
+            let stamp = match open_plain(&source).and_then(|file| stamp_of(&file)) {
+                Ok(stamp) => stamp,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(failed(&source, error)),
+            };
+            if is_known(unit, &source) {
+                if stamp.file.is_none() {
+                    continue;
+                }
+                match patiently(self.limit, || erase(&source, stamp, true)) {
+                    // Written in this very moment.
+                    Err(Error::Changed { .. }) => {}
+                    erased => {
+                        erased?;
+                        reached(Moment::PartCleared);
+                        continue;
+                    }
+                }
+            }
+            let at = unit.came_at().unwrap_or_else(|| unit.at.clone());
+            let _way = (self.way_to(&unit.at, true)?, way(&self.new, comes)?);
+            self.set_beside(&source, &at)?;
+        }
+        Ok(())
+    }
+
     /// Moves what is at `from` to a free name beside the place `at` of the
     /// server folder. Whoever calls holds the folders on the way to both.
     fn set_beside(&mut self, from: &Path, at: &str) -> Result<()> {
@@ -1396,10 +1454,11 @@ fn remove_file(path: &Path) -> Result<()> {
     }
 }
 
-/// Notes that the folder is whole, removes what is left in it and then the record.
+/// Notes that the folder is whole, removes what is left in it and then the record,
+/// and names what it kept beside instead of removing it.
 /// `Ok` also if something of `.mcsm-restore` could not be removed or looked at
 /// yet: the record stays then, so that it goes at the next start of the app.
-fn finish(root: &Path, file: &Path, mut record: Record, limit: Duration) -> Result<()> {
+fn finish(root: &Path, file: &Path, mut record: Record, limit: Duration) -> Result<Vec<String>> {
     if !record.done {
         settle(root)?;
         reached(Moment::Unmarked);
@@ -1407,15 +1466,47 @@ fn finish(root: &Path, file: &Path, mut record: Record, limit: Duration) -> Resu
         write_record(file, &record)?;
         reached(Moment::Marked);
     }
-    if let Err(error) = clear(root, Some(&record), limit) {
+    let (kept, tidied) = keep_changed(root, file, &mut record, limit);
+    let cleared = tidied.and_then(|()| clear(root, Some(&record), limit));
+    if let Err(error) = cleared {
         tracing::warn!(kind = error.kind(), "cannot remove what an exchange left");
-        return Ok(());
+        return Ok(kept);
     }
     reached(Moment::Cleared);
     if let Err(error) = std::fs::remove_file(file) {
         tracing::warn!(kind = %error.kind(), "cannot remove the record of an exchange");
     }
-    Ok(())
+    Ok(kept)
+}
+
+/// [`Back::keep_changed`] for an exchange that is whole, and the places of what
+/// that kept beside. Only while `old` is there, which is the first to go: after
+/// that a folder in `new` may be removed in part, and is what came all the same.
+fn keep_changed(
+    root: &Path,
+    file: &Path,
+    record: &mut Record,
+    limit: Duration,
+) -> (Vec<String>, Result<()>) {
+    let scratch = root.join(RESTORE_DIR);
+    let units = record.units.clone();
+    let held = match is_there(&scratch.join(OLD)) {
+        Ok(true) => hold_scratch(&scratch, record),
+        Ok(false) => return (Vec::new(), Ok(())),
+        Err(error) => Err(error),
+    };
+    let mut back = Back {
+        root,
+        old: scratch.join(OLD),
+        new: scratch.join(NEW),
+        file,
+        kept: Vec::new(),
+        record,
+        limit,
+        on_step: &|_| {},
+    };
+    let tidied = held.and_then(|_held| back.keep_changed(&units));
+    (back.kept, tidied)
 }
 
 /// Has Windows put on the disk all that was moved in the folder. The record is on
@@ -1995,6 +2086,92 @@ mod tests {
             pair("world.edited/region/r.mca", "built"),
         ];
         let mut expected = [before, kept.to_vec()].concat();
+        expected.sort();
+        assert_eq!(all_in(&place.root), expected);
+        assert!(!place.is_unfinished() && !place.has_rest());
+    }
+
+    /// A list that may lack one says nothing to whoever removes the records.
+    #[test]
+    fn the_records_are_listed_whole_or_not_at_all() {
+        let place = Place::new();
+        assert!(all_recorded(&place.state).unwrap().is_empty());
+        let folder = place.state.join(RECORDS);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.json"), "{}").unwrap();
+        assert_eq!(all_recorded(&place.state).unwrap(), ["a"]);
+        {
+            // `FILE_FLAG_BACKUP_SEMANTICS` opens a folder; shared with nobody.
+            let mut options = OpenOptions::new();
+            let options = options.read(true).share_mode(0).custom_flags(0x0200_0000);
+            let _held = options.open(&folder).unwrap();
+            assert!(recorded(&place.state).is_empty());
+            assert!(all_recorded(&place.state).is_err());
+        }
+        assert_eq!(all_recorded(&place.state).unwrap(), ["a"]);
+    }
+
+    /// Two files that came for `a.txt` and `b.txt`, exchanged to the last, with
+    /// the program ended before that is noted.
+    fn two_files_came(place: &Place) {
+        let begun = place.swap().new_folder().unwrap();
+        std::fs::write(begun.folder().join("a.txt"), "a new").unwrap();
+        std::fs::write(begun.folder().join("b.txt"), "b new").unwrap();
+        let unit = |name: &str| Unit::new(name, true, Some(name));
+        ended_before_done(begun, vec![unit("a.txt"), unit("b.txt")]);
+    }
+
+    /// A program that had the file open while it was moved away can write to it
+    /// where it waits to be deleted, after it was looked at there.
+    #[test]
+    fn what_is_written_to_what_came_after_it_was_looked_at_is_kept_beside() {
+        let place = Place::new();
+        let before = place.holds();
+        two_files_came(&place);
+        let waiting = place.root.join(RESTORE_DIR).join(NEW).join("b.txt");
+        // `b.txt` is taken back first: written when the one from before goes
+        // back, which is the next move.
+        let written = Cell::new(false);
+        let on_step = |step| {
+            if step == SwapStep::Moving && waiting.exists() && !written.replace(true) {
+                std::fs::write(&waiting, "b played").unwrap();
+            }
+        };
+        let (told, kept) = place.swap().recover_naming(|| Ok(()), &on_step).unwrap();
+        assert!(written.get());
+        assert_eq!(told, Recovered::TakenBack(Purpose::Restore));
+        assert_eq!(kept, ["b.txt.edited"]);
+        let mut expected = [before, vec![pair("b.txt.edited", "b played")]].concat();
+        expected.sort();
+        assert_eq!(all_in(&place.root), expected);
+        assert!(!place.is_unfinished() && !place.has_rest());
+    }
+
+    /// The same of a unit that a try before this one has taken back already,
+    /// which is passed over now.
+    #[test]
+    fn what_is_written_to_what_came_between_two_tries_is_kept_beside() {
+        let place = Place::new();
+        let before = place.holds();
+        two_files_came(&place);
+        let waiting = place.root.join(RESTORE_DIR).join(NEW).join("b.txt");
+        // Ended when `b.txt` is back and `a.txt` is about to be moved.
+        let moves = Cell::new(0);
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            place.swap().recover(|| Ok(()), &|_| {
+                moves.set(moves.get() + 1);
+                if moves.get() == 3 {
+                    resume_unwind(Box::new(()));
+                }
+            })
+        }));
+        assert!(ended.is_err());
+        assert_eq!(std::fs::read(place.root.join("b.txt")).unwrap(), b"old b");
+        std::fs::write(&waiting, "b played").unwrap();
+
+        let (_, kept) = place.swap().recover_naming(|| Ok(()), &|_| {}).unwrap();
+        assert_eq!(kept, ["b.txt.edited"]);
+        let mut expected = [before, vec![pair("b.txt.edited", "b played")]].concat();
         expected.sort();
         assert_eq!(all_in(&place.root), expected);
         assert!(!place.is_unfinished() && !place.has_rest());

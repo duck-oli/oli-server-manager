@@ -975,6 +975,31 @@ async fn a_server_in_the_folder_of_a_java_is_never_removed() {
     }
 }
 
+/// However they came to lie there: the worlds in them are in no other place.
+#[tokio::test]
+async fn the_backups_of_a_server_in_the_folder_of_a_java_are_never_removed() {
+    for folder in ["mojang-25-jre", "mojang-25-jre.tmp"] {
+        for mark in ["backup.json", "auto/lists/1-1.json", "auto/pieces/0a/0a"] {
+            let world = World::new().await;
+            world.mojang_files("java-runtime-epsilon", None).await;
+            let mark = world.paths.java.join(folder).join("oak").join(mark);
+            write(&mark, b"a backup");
+
+            let result = world.ensure(Mojang, 25, Run).await;
+
+            assert!(
+                matches!(result, Err(Error::HoldsBackups(_))),
+                "{folder}: {result:?}"
+            );
+            assert_eq!(std::fs::read(&mark).unwrap(), b"a backup", "{folder}");
+            assert_eq!(world.java_folder().len(), 1, "nothing half made is left");
+            // Known before the files are downloaded.
+            let asked = world.requests().await;
+            assert!(!asked.iter().any(|at| at.contains("/files/")), "{asked:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn publishing_waits_for_a_scanner_to_let_go() {
     let world = World::new().await;
