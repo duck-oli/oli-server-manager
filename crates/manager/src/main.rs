@@ -579,8 +579,10 @@ fn point_at_the_cpu_curve(model: &Entity<AppModel>, cx: &mut App) {
 /// What a `--demo reach-news*` variant says a start found.
 fn address_news_demo(variant: &str) -> Option<News> {
     let moved = |astray| News::Moved {
+        home: std::net::Ipv4Addr::new(203, 0, 113, 9),
         address: "203.0.113.9".to_string(),
         astray,
+        again: false,
     };
     match variant {
         "reach-news" => Some(moved(None)),

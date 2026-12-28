@@ -31,7 +31,7 @@ use mcsm_ui::{
 
 use crate::{
     address::CopyAddress,
-    app::{AppModel, Content, Instead, Page, Question, ServerItem},
+    app::{AppModel, Content, Instead, Page, Question, ServerItem, one_address},
     downloads,
     eula::{self, eula_dialog},
     pages::{Pages, connection::words_of_astray, settings, subject},
@@ -394,20 +394,26 @@ impl Shell {
                 "취소",
                 Some(("그래도 켜기", BtnStyle::Primary)),
             ),
-            Question::AddressMoved {
-                id,
-                address,
-                astray,
-            } => (
-                format!("'{}' · 접속 주소가 바뀌었습니다", model.name_of(id)),
-                astray
-                    .map(|astray| words_of_astray(astray).to_string())
-                    .into_iter()
-                    .chain([address.clone()])
-                    .collect(),
-                "닫기",
-                Some(("복사", BtnStyle::Primary)),
-            ),
+            Question::AddressMoved { servers, .. } => {
+                // No server is named where it is of more than one.
+                let title = match servers.as_slice() {
+                    [only] => format!("'{}' · 접속 주소가 바뀌었습니다", model.name_of(&only.id)),
+                    _ => "접속 주소가 바뀌었습니다".to_string(),
+                };
+                let astray = servers
+                    .iter()
+                    .filter_map(|server| server.astray)
+                    .map(|astray| words_of_astray(astray).to_string());
+                let addresses = servers.iter().map(|server| server.address.clone());
+                let mut lines: Vec<String> = Vec::new();
+                for line in astray.chain(addresses) {
+                    if !lines.contains(&line) {
+                        lines.push(line);
+                    }
+                }
+                let copy = one_address(servers).map(|_| ("복사", BtnStyle::Primary));
+                (title, lines, "닫기", copy)
+            }
             // With the dialog of its own, whose yes only a press gives.
             Question::Eula { id, .. } => {
                 let refused = answer.clone();

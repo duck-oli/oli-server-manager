@@ -5,6 +5,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    net::Ipv4Addr,
     rc::Rc,
     time::{Duration, SystemTime},
 };
@@ -1348,7 +1349,8 @@ fn two_presses_ask_once(cx: &mut TestAppContext) {
     backend.hold_held();
     let run = launch(cx, backend);
     run.click(cx, "켜기");
-    run.click(cx, "켜기");
+    cx.update(|cx| run.model.update(cx, |model, cx| model.press_start(OAK, cx)));
+    cx.run_until_parked();
     assert_eq!((looks_at_ports(&run), starts(&run)), (1, 0));
     run.backend.release_held();
     cx.run_until_parked();
@@ -1394,6 +1396,90 @@ fn the_button_of_the_home_page_asks_too(cx: &mut TestAppContext) {
     assert_eq!(starts(&run), 0);
 }
 
+#[gpui_kit::test]
+fn the_entry_of_the_server_menu_asks_too(cx: &mut TestAppContext) {
+    let run = launch(cx, off_with_taken_ports());
+    run.step(cx, |window, cx| window.right_click("server-oak", cx));
+    run.click_id(cx, "menu-start");
+    assert!(run.said(cx, ASKS));
+    assert_eq!(starts(&run), 0);
+}
+
+impl Run {
+    /// Whether a window of a question is there or waiting.
+    fn asks_anything(&self, cx: &mut TestAppContext) -> bool {
+        cx.read(|cx| self.model.read(cx).question().is_some())
+    }
+
+    /// The close button of the window.
+    fn close_window(&self, cx: &mut TestAppContext) {
+        let window = self.open(cx);
+        cx.update_window(window, |_, window, cx| {
+            self.model
+                .update(cx, |model, cx| model.close_requested(window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+}
+
+/// The server of the mockup off, with the look at its ports not yet over.
+fn off_and_looking() -> DemoBackend {
+    let backend = agreed();
+    backend.set_state(OAK, RunState::Stopped);
+    backend.hold_held();
+    // A download would keep the app on its own.
+    backend.set_jobs(Vec::new());
+    backend
+}
+
+#[gpui_kit::test]
+fn closing_the_window_during_the_look_does_not_end_the_app(cx: &mut TestAppContext) {
+    let run = launch(cx, off_and_looking());
+    run.click(cx, "켜기");
+    run.close_window(cx);
+    assert_eq!(run.desktop.quits.get(), 0);
+    assert!(cx.read(|cx| run.model.read(cx).window()).is_none());
+    run.backend.release_held();
+    cx.run_until_parked();
+    assert_eq!(starts(&run), 1);
+    assert_eq!(run.desktop.quits.get(), 0);
+}
+
+#[gpui_kit::test]
+fn a_stop_during_the_look_calls_the_start_off(cx: &mut TestAppContext) {
+    let run = launch(cx, off_and_looking());
+    run.click(cx, "켜기");
+    run.click(cx, "끄기");
+    assert!(run.has(cx, "켜기"));
+    run.backend.release_held();
+    cx.run_until_parked();
+    assert_eq!(starts(&run), 0);
+}
+
+#[gpui_kit::test]
+fn a_press_after_a_stop_during_the_look_starts_the_server_once(cx: &mut TestAppContext) {
+    let run = launch(cx, off_and_looking());
+    run.click(cx, "켜기");
+    run.click(cx, "끄기");
+    run.click(cx, "켜기");
+    run.backend.release_held();
+    cx.run_until_parked();
+    assert_eq!(starts(&run), 1);
+}
+
+#[gpui_kit::test]
+fn all_the_same_starts_nothing_once_the_server_came_on(cx: &mut TestAppContext) {
+    let run = launch(cx, off_with_taken_ports());
+    run.click(cx, "켜기");
+    // A schedule was faster than the answer.
+    let since = SystemTime::now();
+    run.set_state(cx, RunState::Running { since });
+    run.answer(cx, "그래도 켜기");
+    assert!(!run.said(cx, ASKS));
+    assert_eq!(starts(&run), 0);
+}
+
 // What a start found of the address
 
 const NEW_ADDRESS: &str = "203.0.113.9:25570";
@@ -1401,10 +1487,25 @@ const MOVED_TITLE: &str = "'참나무 마을' · 접속 주소가 바뀌었습�
 const HOME_TITLE: &str = "이 PC의 주소가 바뀌었습니다";
 const HOME_WHAT: &str = "공유기의 포트포워딩도 고쳐야 합니다";
 
+const MOVED_FOR_SEVERAL: &str = "접속 주소가 바뀌었습니다";
+const NEW_HOME: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 9);
+
+/// News of the address of `NEW_HOME` that was told for no server yet.
 fn moved_news(astray: Option<Astray>) -> News {
+    moved_to(NEW_HOME, NEW_ADDRESS, astray, false)
+}
+
+/// News of `NEW_HOME` as the start of a second server finds it.
+fn moved_again(address: &str) -> News {
+    moved_to(NEW_HOME, address, None, true)
+}
+
+fn moved_to(home: Ipv4Addr, address: &str, astray: Option<Astray>, again: bool) -> News {
     News::Moved {
-        address: NEW_ADDRESS.to_string(),
+        home,
+        address: address.to_string(),
         astray,
+        again,
     }
 }
 
@@ -1462,15 +1563,74 @@ fn a_domain_that_does_not_lead_to_the_new_address_is_said_so(cx: &mut TestAppCon
 fn a_newer_address_takes_the_place_of_one_that_was_not_answered(cx: &mut TestAppContext) {
     let run = launch(cx, agreed());
     run.tell_address(cx, OAK, moved_news(None));
-    let newer = News::Moved {
-        address: "203.0.113.10".to_string(),
-        astray: None,
-    };
+    let newer = Ipv4Addr::new(203, 0, 113, 10);
+    let newer = moved_to(newer, "203.0.113.10", None, false);
     run.tell_address(cx, OAK, newer);
     assert!(run.said(cx, "203.0.113.10"));
     assert!(!run.said(cx, NEW_ADDRESS));
     run.answer(cx, "닫기");
     assert!(!run.said(cx, MOVED_TITLE), "the old one does not come back");
+}
+
+#[gpui_kit::test]
+fn one_change_of_the_address_is_one_window_that_names_no_server(cx: &mut TestAppContext) {
+    let run = launch(cx, agreed());
+    run.tell_address(cx, OAK, moved_news(None));
+    run.tell_address(cx, "lab", moved_again("203.0.113.9"));
+    for text in [MOVED_FOR_SEVERAL, NEW_ADDRESS, "203.0.113.9"] {
+        assert!(run.said(cx, text), "{text}");
+    }
+    assert!(!run.said(cx, MOVED_TITLE));
+    // Which of the two would be copied cannot be told.
+    assert!(!run.has(cx, "복사"));
+    run.answer(cx, "닫기");
+    assert!(!run.said(cx, MOVED_FOR_SEVERAL), "one window, not two");
+}
+
+#[gpui_kit::test]
+fn one_address_for_several_servers_can_be_copied(cx: &mut TestAppContext) {
+    let run = launch(cx, agreed());
+    run.tell_address(cx, OAK, moved_news(None));
+    run.tell_address(cx, "lab", moved_again(NEW_ADDRESS));
+    assert!(run.said(cx, MOVED_FOR_SEVERAL));
+    run.answer(cx, "복사");
+    assert_eq!(run.clipboard(cx).as_deref(), Some(NEW_ADDRESS));
+}
+
+#[gpui_kit::test]
+fn a_domain_of_another_server_is_said_in_the_window_that_is_open(cx: &mut TestAppContext) {
+    let run = launch(cx, agreed());
+    run.tell_address(cx, OAK, moved_news(None));
+    run.tell_address(cx, "lab", moved_news(Some(Astray::Elsewhere)));
+    for text in [MOVED_FOR_SEVERAL, "도메인이 다른 주소를 가리킵니다"] {
+        assert!(run.said(cx, text), "{text}");
+    }
+    run.answer(cx, "닫기");
+    assert!(!run.said(cx, MOVED_FOR_SEVERAL));
+}
+
+#[gpui_kit::test]
+fn a_change_that_was_told_is_no_window_again(cx: &mut TestAppContext) {
+    let run = launch(cx, agreed());
+    run.tell_address(cx, OAK, moved_news(None));
+    run.answer(cx, "닫기");
+    run.tell_address(cx, "lab", moved_again("203.0.113.9"));
+    assert!(!run.asks_anything(cx));
+}
+
+#[gpui_kit::test]
+fn one_change_is_said_once_beside_the_icon_for_all_servers(cx: &mut TestAppContext) {
+    let run = launch(cx, agreed());
+    run.close_window(cx);
+    run.desktop.told.borrow_mut().clear();
+    run.tell_address(cx, OAK, moved_news(None));
+    run.tell_address(cx, "lab", moved_again("203.0.113.9"));
+    assert_eq!(*run.desktop.told.borrow(), [Notification::AddressMoved]);
+    cx.update(|cx| run.model.update(cx, |model, cx| model.show_window(cx)));
+    cx.run_until_parked();
+    assert!(run.said(cx, MOVED_FOR_SEVERAL));
+    run.answer(cx, "닫기");
+    assert!(!run.asks_anything(cx));
 }
 
 #[gpui_kit::test]

@@ -20,6 +20,46 @@ fn written(host: String, port: u16) -> String {
     }
 }
 
+/// What the starts of servers have told the user of, for all servers together,
+/// so that one change of an address is news once.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Told {
+    /// The other address of this PC at home.
+    home: Option<Ipv4Addr>,
+    /// The new address of the home.
+    outside: Option<Ipv4Addr>,
+    /// The new address of the home that a domain did not lead to.
+    astray: Option<Ipv4Addr>,
+}
+
+impl Told {
+    /// Takes note of the address of this PC as a server with `kept` is started.
+    /// Whether it is news that the router leads elsewhere.
+    pub(super) fn at_home(&mut self, kept: &Kept, lan: Ipv4Addr) -> bool {
+        if kept.moved_at_home(Some(lan)) {
+            return self.home.replace(lan) != Some(lan);
+        }
+        // Back where the router sends friends: to go again is news again. Not
+        // so for a server that never connected, which says nothing of that.
+        if kept.inside == Some(lan) && self.home != Some(lan) {
+            self.home = None;
+        }
+        false
+    }
+
+    /// Takes note that `home` is told of as the new address of the home, with a
+    /// domain that does not lead there if `astray`. Whether that was told before.
+    pub(super) fn of_outside(&mut self, home: Ipv4Addr, astray: bool) -> bool {
+        let address = self.outside.replace(home) == Some(home);
+        if !astray {
+            return address;
+        }
+        // The domain is more to say than the address alone.
+        self.astray.replace(home) == Some(home)
+    }
+}
+
 /// Why a domain does not lead to the home.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -103,22 +143,6 @@ impl Kept {
         Some(written(host, self.asked_port(server_port)))
     }
 
-    /// Takes note of the address of this PC at home as the server is started.
-    /// Whether the user is to be told that the router leads elsewhere, which is
-    /// once for each address.
-    pub(super) fn started_at_home(&mut self, lan: Option<Ipv4Addr>) -> bool {
-        // Without a network there is nothing to compare.
-        let Some(lan) = lan else {
-            return false;
-        };
-        if !self.moved_at_home(Some(lan)) {
-            // Back where the router sends friends: to go again is news again.
-            self.told_home = None;
-            return false;
-        }
-        self.told_home.replace(lan) != Some(lan)
-    }
-
     /// Takes note of the address of the home as a start of the server learned
     /// it, and gives what the user is to be told of it. `astray` is why the
     /// domain does not lead there.
@@ -129,7 +153,12 @@ impl Kept {
         server_port: u16,
         now: SystemTime,
     ) -> Option<News> {
-        if self.outside.is_none_or(|before| before == home) {
+        if self.outside? == home {
+            // A domain that was found to lead elsewhere has followed meanwhile.
+            if astray.is_none() && self.astray.is_some() {
+                self.moved = None;
+                self.astray = None;
+            }
             return None;
         }
         self.outside = Some(home);
@@ -141,8 +170,10 @@ impl Kept {
         }
         self.moved = Some(now);
         Some(News::Moved {
+            home,
             address: written(home.to_string(), self.asked_port(server_port)),
             astray,
+            again: false,
         })
     }
 

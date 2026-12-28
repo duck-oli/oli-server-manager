@@ -1469,6 +1469,8 @@ fn points(domain: &str) -> Option<Vec<Ipv4Addr>> {
     match domain {
         "here.example.com" => Some(vec![NEW]),
         "there.example.com" => Some(vec![OLD]),
+        // A name that is there and has no address of that kind.
+        "empty.example.com" => Some(Vec::new()),
         _ => None,
     }
 }
@@ -1569,10 +1571,22 @@ impl Starts {
     }
 }
 
+/// News of the address `NEW` that was told for no server yet.
 fn moved(address: &str, astray: Option<Astray>) -> News {
+    moved_to(NEW, address, astray, false)
+}
+
+/// News of the address `NEW` that another server was told of before.
+fn moved_again(address: &str, astray: Option<Astray>) -> News {
+    moved_to(NEW, address, astray, true)
+}
+
+fn moved_to(home: Ipv4Addr, address: &str, astray: Option<Astray>, again: bool) -> News {
     News::Moved {
+        home,
         address: address.to_string(),
         astray,
+        again,
     }
 }
 
@@ -1667,8 +1681,15 @@ async fn servers_that_start_together_ask_once() {
     starts.checked("a", OLD);
     starts.checked("b", OLD);
     let (a, b) = tokio::join!(starts.look("a"), starts.look_at("b", 25570, LAN));
-    assert_eq!(a, [moved("93.184.216.34", None)]);
-    assert_eq!(b, [moved("93.184.216.34:25570", None)]);
+    // Whichever is first tells of the change.
+    let first = |news: &[News]| matches!(news, [News::Moved { again: false, .. }]);
+    assert_ne!(first(&a), first(&b), "{a:?} {b:?}");
+    let written = |news: &[News]| match news {
+        [News::Moved { address, .. }] => address.clone(),
+        _ => panic!("{news:?}"),
+    };
+    assert_eq!(written(&a), "93.184.216.34");
+    assert_eq!(written(&b), "93.184.216.34:25570");
     assert_eq!(starts.asked().await, ["/"]);
 }
 
@@ -1678,7 +1699,7 @@ async fn one_started_right_after_takes_the_same_answer() {
     starts.checked("a", OLD);
     starts.checked("b", OLD);
     starts.look("a").await;
-    assert_eq!(starts.look("b").await, [moved("93.184.216.34", None)]);
+    assert_eq!(starts.look("b").await, [moved_again("93.184.216.34", None)]);
     assert_eq!(starts.asked().await, ["/"]);
 }
 
@@ -1703,7 +1724,7 @@ async fn a_domain_that_leads_to_the_new_address_is_not_told_of() {
 async fn a_domain_that_does_not_lead_to_the_new_address_is_told_of() {
     for (domain, astray) in [
         ("there.example.com", Astray::Elsewhere),
-        ("gone.example.com", Astray::Unfound),
+        ("empty.example.com", Astray::Elsewhere),
     ] {
         let starts = Starts::new().await;
         starts.checked("a", OLD);
@@ -1721,6 +1742,42 @@ async fn a_domain_that_does_not_lead_to_the_new_address_is_told_of() {
         assert_eq!((kept.outside, kept.astray), (Some(NEW), Some(astray)));
         assert!(kept.moved.is_some());
         assert_eq!(starts.asked().await, ["/"]);
+    }
+}
+
+#[tokio::test]
+async fn a_lookup_without_an_answer_changes_nothing_and_says_nothing() {
+    let starts = Starts::new().await;
+    starts.checked("a", OLD);
+    starts.change("a", |kept| kept.domain = Some("gone.example.com".into()));
+    let before = starts.reach.get("a");
+    assert_eq!(starts.look("a").await, []);
+    // Nor the address outside: the next start is to look again.
+    assert_eq!(starts.reach.get("a"), before);
+}
+
+#[tokio::test]
+async fn a_domain_that_followed_later_is_not_marked_any_more() {
+    for (domain, follows) in [
+        ("here.example.com", true),
+        ("there.example.com", false),
+        ("gone.example.com", false),
+    ] {
+        let starts = Starts::new().await;
+        starts.checked("a", NEW);
+        starts.change("a", |kept| {
+            kept.domain = Some(domain.into());
+            kept.moved = Some(UNIX_EPOCH + seconds(1_798_000_000));
+            kept.astray = Some(Astray::Elsewhere);
+        });
+        let before = starts.reach.get("a");
+        assert_eq!(starts.look("a").await, [], "{domain}");
+        let kept = starts.reach.get("a");
+        if follows {
+            assert_eq!((kept.moved, kept.astray), (None, None), "{domain}");
+        } else {
+            assert_eq!(kept, before, "{domain}");
+        }
     }
 }
 
@@ -1760,7 +1817,8 @@ async fn a_late_answer_is_dropped_when_something_changed_meanwhile() {
 async fn another_address_of_this_pc_is_told_once_without_asking_anyone() {
     let starts = Starts::new().await;
     starts.checked("a", NEW);
-    starts.switch_off();
+    // With no address from before nobody is asked for the one of now.
+    starts.change("a", |kept| kept.outside = None);
     assert_eq!(starts.look("a").await, []);
     let at = |lan| starts.look_at("a", 25565, lan);
     assert_eq!(at(OTHER_LAN).await, [News::Home]);
@@ -1775,6 +1833,44 @@ async fn another_address_of_this_pc_is_told_once_without_asking_anyone() {
 }
 
 #[tokio::test]
+async fn another_address_of_this_pc_is_told_once_for_all_servers() {
+    let starts = Starts::new().await;
+    for id in ["a", "b"] {
+        starts.checked(id, NEW);
+    }
+    assert_eq!(starts.look_at("a", 25565, OTHER_LAN).await, [News::Home]);
+    assert_eq!(starts.look_at("b", 25570, OTHER_LAN).await, []);
+    // Also by an app that was started anew.
+    let starts = Starts {
+        reach: Reach::open(&starts.paths),
+        ..starts
+    };
+    assert_eq!(starts.look_at("b", 25570, OTHER_LAN).await, []);
+    // One that never connected does not take it for gone back.
+    starts.change("b", |kept| kept.inside = None);
+    assert_eq!(starts.look_at("b", 25570, LAN).await, []);
+    assert_eq!(starts.look_at("a", 25565, OTHER_LAN).await, []);
+    // Gone back, as a server that connected there shows, and away again.
+    assert_eq!(starts.look_at("a", 25565, LAN).await, []);
+    assert_eq!(starts.look_at("a", 25565, OTHER_LAN).await, [News::Home]);
+}
+
+#[tokio::test]
+async fn with_the_switch_off_nothing_is_said_of_the_address_of_this_pc() {
+    let starts = Starts::new().await;
+    starts.checked("a", NEW);
+    starts.switch_off();
+    let before = starts.reach.get("a");
+    assert_eq!(starts.look_at("a", 25565, OTHER_LAN).await, []);
+    assert_eq!(starts.reach.get("a"), before);
+    // It is news still when the switch is turned on.
+    let mut settings = starts.store.settings();
+    settings.look_at_address = true;
+    starts.store.save_settings(&settings).unwrap();
+    assert_eq!(starts.look_at("a", 25565, OTHER_LAN).await, [News::Home]);
+}
+
+#[tokio::test]
 async fn another_address_of_this_pc_does_not_wait_for_the_one_outside() {
     let starts = Starts::silent().await;
     starts.checked("a", OLD);
@@ -1784,6 +1880,41 @@ async fn another_address_of_this_pc_does_not_wait_for_the_one_outside() {
     // Told already: only the address outside is news now.
     let told = starts.look_at("a", 25565, OTHER_LAN).await;
     assert_eq!(told, [moved("93.184.216.34", None)]);
+}
+
+#[tokio::test]
+async fn a_change_of_the_address_is_new_once_for_all_servers() {
+    let starts = Starts::new().await;
+    let starts = Starts {
+        lookout: starts.lookout.with_together(Duration::ZERO),
+        ..starts
+    };
+    starts.checked("a", OLD);
+    starts.checked("b", OLD);
+    assert_eq!(starts.look("a").await, [moved("93.184.216.34", None)]);
+    // Also to an app that was started anew.
+    let starts = Starts {
+        reach: Reach::open(&starts.paths),
+        ..starts
+    };
+    assert_eq!(starts.look("b").await, [moved_again("93.184.216.34", None)]);
+    // A domain that does not lead there is more to tell, once.
+    let elsewhere = Some(Astray::Elsewhere);
+    for (id, news) in [
+        ("a", moved("93.184.216.34", elsewhere)),
+        ("b", moved_again("93.184.216.34", elsewhere)),
+    ] {
+        starts.checked(id, OLD);
+        starts.change(id, |kept| kept.domain = Some("there.example.com".into()));
+        assert_eq!(starts.look(id).await, [news], "{id}");
+    }
+    // Another change is news again.
+    starts.server.reset().await;
+    starts.answers(OLD, Duration::ZERO).await;
+    starts.checked("a", NEW);
+    starts.change("a", |kept| kept.domain = None);
+    let told = starts.look("a").await;
+    assert_eq!(told, [moved_to(OLD, "93.184.216.35", None, false)]);
 }
 
 #[test]

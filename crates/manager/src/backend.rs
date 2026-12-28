@@ -9,7 +9,7 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     io::Read as _,
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
@@ -722,6 +722,15 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Whether only this PC can reach the server, which listens at `ip`. A name
+/// that was not looked up is judged by what the settings say of it.
+fn keeps_to_this_pc(store: &Store, id: &str, ip: Option<IpAddr>) -> bool {
+    match ip {
+        Some(ip) => ip.to_canonical().is_loopback(),
+        None => server_of(store, id).is_ok_and(|server| ServerSays::of(&server.dir).only_here),
+    }
+}
+
 fn server_of(store: &Store, id: &str) -> Result<Server> {
     let server = store.servers().into_iter().find_map(|listed| match listed {
         Listed::Ok(server) if server.config.id == id => Some(server),
@@ -1137,6 +1146,7 @@ impl CoreBackend {
             restarted: Mutex::default(),
             restored: watch::Sender::default(),
             seen_to: Mutex::default(),
+            looked_at: Mutex::default(),
             session: Mutex::new(false),
             closing: Mutex::default(),
             turns: Mutex::default(),
@@ -2784,6 +2794,8 @@ struct Joined {
     /// end was seen to: it is backed up by then, if it was to be. Whoever sees to
     /// them has the only sender, so that no one waits for one that has ended.
     seen_to: Mutex<HashMap<String, watch::Receiver<Option<u64>>>>,
+    /// The servers whose runs have the address looked at.
+    looked_at: Mutex<HashSet<String>>,
     /// Windows is ending: no server is started any more, and there is no time
     /// to back up one that stops. Whoever acts on it holds it meanwhile, so
     /// that it is not called off between the look and the deed.
@@ -3200,8 +3212,11 @@ impl Joined {
             // Read here, so that a run that begins right after is one to look at.
             let last = states.borrow().last_run;
             let looked = states.clone();
-            self.runtime
-                .spawn(look_at_runs(self.me.clone(), id.to_string(), looked, last));
+            // It does not end with the one beside it, so one is started once.
+            if locked(&self.looked_at).insert(id.to_string()) {
+                self.runtime
+                    .spawn(look_at_runs(self.me.clone(), id.to_string(), looked, last));
+            }
             self.runtime
                 .spawn(see_to_ends(self.me.clone(), id.to_string(), states, seen));
         }
@@ -3210,14 +3225,16 @@ impl Joined {
     /// Looks once at the address for the run `run` of a server, which has just
     /// begun. The start does not wait for it.
     async fn look_at_address(&self, id: &str, run: u64) {
-        let (supervisor, of) = (self.supervisor.clone(), id.to_string());
+        let (supervisor, store) = (self.supervisor.clone(), self.ctx.store.clone());
+        let of = id.to_string();
         let found = tokio::task::spawn_blocking(move || {
-            let port = supervisor.listening(&of).ok().map(|(port, _)| port);
-            // With 0 Windows picks one at each start, which says nothing here.
-            let port = port.filter(|port| *port > 0).unwrap_or(25565);
-            (port, lan_ip())
+            let (port, ip) = supervisor.listening(&of).ok()?;
+            // With port 0 Windows picks one at each start, so no address can be
+            // given; nor of a server that only this PC can reach.
+            let given = port > 0 && !keeps_to_this_pc(&store, &of, ip);
+            given.then(|| (port, lan_ip()))
         });
-        let Ok((port, lan)) = found.await else {
+        let Ok(Some((port, lan))) = found.await else {
             return;
         };
         let lookout = locked(&self.lookout).clone();
@@ -3556,7 +3573,6 @@ impl Joined {
     }
 }
 
-/// Sees to the end of each run of a server, and tells which was the last.
 /// Has the address looked at for every run of a server that begins after the
 /// run `last`: by hand, by a schedule, by a restart or after a crash. Ends with
 /// the backend.
@@ -3587,6 +3603,7 @@ async fn look_at_runs(
     }
 }
 
+/// Sees to the end of each run of a server, and tells which was the last.
 async fn see_to_ends(
     joined: Weak<Joined>,
     id: String,
@@ -6326,16 +6343,18 @@ mod tests {
             let next = async { tokio::time::timeout(PATIENCE, news.recv()).await };
             runtime.block_on(next).unwrap().unwrap()
         };
-        let told = AddressNews {
+        let told = |again| AddressNews {
             server: "a".to_string(),
             news: News::Moved {
+                home: Ipv4Addr::new(93, 184, 216, 34),
                 address: "93.184.216.34:25570".to_string(),
                 astray: None,
+                again,
             },
         };
         let since = SystemTime::now();
         states.send_replace(snapshot(RunState::Starting { since }, 1));
-        assert_eq!(next(), told);
+        assert_eq!(next(), told(false));
         assert_eq!(requests(&runtime, &ipify), 1);
 
         // Another state of the same run is no start.
@@ -6346,7 +6365,7 @@ mod tests {
         assert_eq!(kept.outside, Some(OLD_HOME), "not looked at again");
         states.send_replace(snapshot(RunState::Stopped, 1));
         states.send_replace(snapshot(RunState::Starting { since }, 2));
-        assert_eq!(next(), told);
+        assert_eq!(next(), told(true));
     }
 
     #[test]
@@ -6365,6 +6384,46 @@ mod tests {
         std::thread::sleep(delay + Duration::from_millis(500));
         assert!(news.try_recv().is_err());
         assert_eq!(backend.ctx.reach.get("a").outside, Some(OLD_HOME));
+    }
+
+    #[test]
+    fn a_server_that_nobody_can_be_given_an_address_of_is_not_looked_at() {
+        for line in [
+            "server-ip=127.0.0.1",
+            "server-ip=localhost",
+            "server-ip=::1",
+            "server-port=0",
+        ] {
+            let (temp, runtime, backend) = core();
+            let ipify = checked_before(&temp, &runtime, &backend, Duration::ZERO);
+            let file = temp.path().join("a").join("server.properties");
+            std::fs::write(file, format!("{line}\n")).unwrap();
+            let states = watch::Sender::new(snapshot(RunState::Stopped, 0));
+            backend.joined.stand_in("a", states.subscribe());
+            backend.joined.follow("a");
+            let mut news = backend.address_news();
+            let since = SystemTime::now();
+            states.send_replace(snapshot(RunState::Starting { since }, 1));
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(requests(&runtime, &ipify), 0, "{line}");
+            assert!(news.try_recv().is_err(), "{line}");
+            assert_eq!(backend.ctx.reach.get("a").outside, Some(OLD_HOME), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_follower_that_is_replaced_leaves_one_that_looks() {
+        let (_temp, _runtime, backend) = core();
+        let states = watch::Sender::new(snapshot(RunState::Stopped, 0));
+        backend.joined.stand_in("a", states.subscribe());
+        let before = states.receiver_count();
+        backend.joined.follow("a");
+        // One that sees to the ends of the runs and one that looks.
+        assert_eq!(states.receiver_count(), before + 2);
+        // As if the first of the two had ended.
+        locked(&backend.joined.seen_to).clear();
+        backend.joined.follow("a");
+        assert_eq!(states.receiver_count(), before + 3);
     }
 
     #[test]

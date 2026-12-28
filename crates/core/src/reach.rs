@@ -22,6 +22,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 pub use firewall::{NotAllowed, Wall};
+use found::Told;
 pub use found::{Astray, Found};
 pub use held::{Held, Holder, Other, held};
 pub use outside::{Answer, Checked, Outside, split_domain};
@@ -35,6 +36,9 @@ use crate::{Error, Result};
 
 /// The folder of the records, below `state`.
 const FOLDER: &str = "connection";
+/// Beside the records, below `state`: what the starts of servers have told the
+/// user of, for all servers together.
+const TOLD: &str = "connection-told.json";
 /// The largest record that is read.
 const MAX_RECORD: u64 = 1 << 20;
 
@@ -96,9 +100,6 @@ pub struct Kept {
     /// last told any more: the look at a start of the server notes it, and a
     /// check that learns the address takes it back.
     pub moved: Option<SystemTime>,
-    /// The other address of this PC at home the user was told of at a start of
-    /// the server, so that it is told once.
-    pub told_home: Option<Ipv4Addr>,
 }
 
 impl Kept {
@@ -142,7 +143,6 @@ impl fmt::Debug for Kept {
             .field("astray", &self.astray)
             .field("shut_here", &self.shut_here)
             .field("moved", &self.moved)
-            .field("told_home", &self.told_home.is_some())
             .finish()
     }
 }
@@ -168,6 +168,7 @@ where
 /// The records of all servers, `state\connection\<id>.json`.
 pub struct Reach {
     dir: PathBuf,
+    told: PathBuf,
     /// Held from reading a record to writing it, so that no change is lost.
     changing: Mutex<()>,
 }
@@ -176,6 +177,7 @@ impl Reach {
     pub fn open(paths: &Paths) -> Arc<Reach> {
         Arc::new(Reach {
             dir: paths.state.join(FOLDER),
+            told: paths.state.join(TOLD),
             changing: Mutex::new(()),
         })
     }
@@ -209,6 +211,25 @@ impl Reach {
         });
         written.unwrap_or_else(|| Err(Error::UnknownServer(id.to_string())))?;
         Ok(kept)
+    }
+
+    /// Changes what the starts of servers have told the user of, and gives what
+    /// `change` says. If that cannot be read or written, news is at worst told
+    /// once more than it should be.
+    fn told<T>(&self, change: impl FnOnce(&mut Told) -> T) -> T {
+        let _changing = self.lock();
+        let bytes = read_up_to(&self.told, MAX_RECORD).ok();
+        let before: Told = bytes.and_then(|bytes| object(&bytes)).unwrap_or_default();
+        let mut told = before.clone();
+        let said = change(&mut told);
+        if told != before {
+            let folder = self.told.parent().map_or(Ok(()), std::fs::create_dir_all);
+            let written = folder.is_ok() && write_json(&self.told, &told).is_ok();
+            if !written {
+                tracing::warn!("cannot keep what was told of an address");
+            }
+        }
+        said
     }
 
     /// Removes what is kept for the server, if anything.

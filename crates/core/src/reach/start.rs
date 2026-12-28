@@ -25,9 +25,13 @@ pub enum News {
     /// The address of the home is another one than friends were told. `address`
     /// is what to give them now, with its port as the page writes it.
     Moved {
+        /// The new address of the home, which tells one change from another.
+        home: Ipv4Addr,
         address: String,
         /// Of a server with a domain: why it does not lead to the new address.
         astray: Option<Astray>,
+        /// The change was told before, at the start of another server.
+        again: bool,
     },
     /// This PC has another address at home than when friends could last
     /// connect, which the router does not know of.
@@ -37,9 +41,10 @@ pub enum News {
 impl fmt::Debug for News {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            News::Moved { astray, .. } => f
+            News::Moved { astray, again, .. } => f
                 .debug_struct("Moved")
                 .field("astray", astray)
+                .field("again", again)
                 .finish_non_exhaustive(),
             News::Home => f.write_str("Home"),
         }
@@ -64,6 +69,9 @@ pub struct Lookout {
     outside: Outside,
     together: Duration,
     asked: Mutex<Arc<Asked>>,
+    /// Held from noting that a change is told to telling it, so that the first
+    /// of servers that start together is the one heard first.
+    telling: tokio::sync::Mutex<()>,
 }
 
 impl Lookout {
@@ -72,6 +80,7 @@ impl Lookout {
             outside,
             together: TOGETHER,
             asked: Mutex::default(),
+            telling: tokio::sync::Mutex::default(),
         }
     }
 
@@ -83,11 +92,12 @@ impl Lookout {
 
     /// Looks once for a server. What is news is kept and then told to `tell`,
     /// what concerns this PC alone first, as that does not wait for anyone.
+    /// With the switch of the settings off nothing is looked at.
     ///
-    /// The address outside is asked for only of a server that was checked once,
-    /// and only with the switch of the settings on. The answer is dropped if the
-    /// record changed meanwhile, the switch was turned off or `goes_on` says
-    /// that the run it is of is over.
+    /// The address outside is asked for only of a server that was checked once.
+    /// The answer is dropped if the record changed meanwhile, the switch was
+    /// turned off or `goes_on` says that the run it is of is over. A domain
+    /// whose lookup gets no answer leaves all as it was.
     pub async fn look(
         &self,
         reach: &Arc<Reach>,
@@ -97,31 +107,43 @@ impl Lookout {
         mut tell: impl FnMut(News),
     ) {
         let Started { id, port, lan } = started;
-        let settings = store.clone();
-        let first = changing(reach, store, id, move |kept| {
-            let home = kept.started_at_home(lan);
-            (home, settings.settings().look_at_address)
-        });
-        let Some((before, (home, asks))) = first.await else {
+        let first = {
+            let (reach, store, id) = (reach.clone(), store.clone(), id.to_string());
+            tokio::task::spawn_blocking(move || {
+                if !store.settings().look_at_address {
+                    return None;
+                }
+                let kept = reach.get(&id);
+                let home = lan.is_some_and(|lan| reach.told(|told| told.at_home(&kept, lan)));
+                Some((kept, home))
+            })
+        };
+        let Ok(Some((before, home))) = first.await else {
             return;
         };
         if home {
             tell(News::Home);
         }
         // Without one from before there is nothing to compare with.
-        if !asks || before.outside.is_none() {
+        if before.outside.is_none() {
             return;
         }
         let Some(address) = self.address().await else {
             return;
         };
-        if before.outside == Some(address) {
+        let same = before.outside == Some(address);
+        // A domain can follow the address some time after it was found not to.
+        let follows = before.domain.is_some() && before.astray.is_some() && before.moved.is_some();
+        if same && !follows {
             return;
         }
         let astray = match &before.domain {
             Some(domain) => {
-                let points = self.outside.points_to(domain).await;
-                Astray::of(points.as_deref(), address)
+                // Without an answer nothing is known: the next start looks again.
+                let Some(points) = self.outside.points_to(domain).await else {
+                    return;
+                };
+                Astray::of(Some(&points), address)
             }
             None => None,
         };
@@ -132,9 +154,18 @@ impl Lookout {
                 .then(|| kept.started_outside(address, astray, port, SystemTime::now()))
                 .flatten()
         });
-        if let Some((_, Some(news))) = last.await {
-            tell(news);
+        let Some((_, Some(mut news))) = last.await else {
+            return;
+        };
+        let _telling = self.telling.lock().await;
+        if let News::Moved { again, .. } = &mut news {
+            let (reach, astray) = (reach.clone(), astray.is_some());
+            let before = tokio::task::spawn_blocking(move || {
+                reach.told(|told| told.of_outside(address, astray))
+            });
+            *again = before.await.unwrap_or_default();
         }
+        tell(news);
     }
 
     /// The address of the home, asked for once by those that ask together. One

@@ -31,6 +31,7 @@ pub use update::Update;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    net::Ipv4Addr,
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -357,6 +358,23 @@ pub struct Stuck {
     pub failed: Option<Notice>,
 }
 
+/// A server of which it is told that the address of the home changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovedServer {
+    pub id: String,
+    /// What to give friends now.
+    pub address: String,
+    /// Of a server with a domain: why it does not lead there.
+    pub astray: Option<Astray>,
+}
+
+/// The address to give, if it is the same for all of them.
+pub(crate) fn one_address(servers: &[MovedServer]) -> Option<&str> {
+    let first = &servers.first()?.address;
+    let same = servers.iter().all(|server| server.address == *first);
+    same.then_some(first.as_str())
+}
+
 /// Something the user has to answer, one at a time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Question {
@@ -382,13 +400,12 @@ pub enum Question {
     Failed { title: String, notices: Vec<Notice> },
     /// Others have ports that the server opens. Yes starts it all the same.
     PortsHeld { id: String, held: Vec<PortHeld> },
-    /// A start found that friends have an address that is not the home's any
-    /// more. Yes copies the one to give them now.
+    /// A start found that friends have an address that is not `home`, the one
+    /// of the home now: one window for all servers this concerns. Yes copies
+    /// the address to give them, where it is the same for all of them.
     AddressMoved {
-        id: String,
-        address: String,
-        /// Of a server with a domain: why it does not lead there.
-        astray: Option<Astray>,
+        home: Ipv4Addr,
+        servers: Vec<MovedServer>,
     },
     /// A server did not start after its contents were to change. Yes does what
     /// `way` says.
@@ -1176,6 +1193,8 @@ impl AppModel {
 
     pub fn stop(&mut self, id: &str, cx: &mut Context<Self>) {
         tracing::info!(server = %id, "stop asked");
+        // Of a start that still looks at the ports there is nothing to stop yet.
+        self.end_look(id, cx);
         let stopped = self.backend.stop(id);
         self.report(stopped, "서버를 끄지 못했습니다", cx);
     }
@@ -1286,13 +1305,14 @@ impl AppModel {
             }
             Question::Minimized | Question::Failed { .. } => {}
             Question::PortsHeld { id, .. } => {
-                if yes {
+                // A schedule can have started it while this was asked.
+                if yes && self.status_of(&id).is_some_and(|state| state.is_off()) {
                     self.start(&id, false, cx);
                 }
             }
-            Question::AddressMoved { address, .. } => {
-                if yes {
-                    cx.write_to_clipboard(ClipboardItem::new_string(address));
+            Question::AddressMoved { servers, .. } => {
+                if let Some(address) = one_address(&servers).filter(|_| yes) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(address.to_string()));
                 }
             }
             Question::NotStarted { id, way, .. } => {
@@ -2160,9 +2180,7 @@ impl AppModel {
         cx: &mut Context<Self>,
     ) {
         let id = id.to_string();
-        *self.starting.entry(id.clone()).or_default() += 1;
-        self.update_live(cx);
-        cx.notify();
+        self.count_start(&id, cx);
         cx.spawn(async move |this, cx| {
             let result = started.await;
             let _ = this.update(cx, |model, cx| {
@@ -2172,6 +2190,22 @@ impl AppModel {
         .detach();
     }
 
+    /// A start of the server is under way from now on: it counts as running.
+    fn count_start(&mut self, id: &str, cx: &mut Context<Self>) {
+        *self.starting.entry(id.to_string()).or_default() += 1;
+        self.update_live(cx);
+        cx.notify();
+    }
+
+    fn uncount_start(&mut self, id: &str) {
+        if let Some(count) = self.starting.get_mut(id) {
+            *count -= 1;
+            if *count == 0 {
+                self.starting.remove(id);
+            }
+        }
+    }
+
     fn started(
         &mut self,
         id: &str,
@@ -2179,12 +2213,7 @@ impl AppModel {
         result: Result<(), StartError>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(count) = self.starting.get_mut(id) {
-            *count -= 1;
-            if *count == 0 {
-                self.starting.remove(id);
-            }
-        }
+        self.uncount_start(id);
         match result {
             Ok(()) | Err(StartError::Other(Error::Cancelled)) => {}
             Err(error) => {

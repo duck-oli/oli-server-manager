@@ -22,7 +22,7 @@ use mcsm_core::{
 };
 use tokio::sync::broadcast::error::RecvError;
 
-use super::{AppModel, Notification, Page, Question};
+use super::{AppModel, MovedServer, Notification, Page, Question};
 use crate::{
     backend::{AddressNews, ConnectionChange},
     messages::{Notice, explain, kind_of},
@@ -100,11 +100,17 @@ impl AppModel {
             return;
         }
         let held = self.backend.ports_held(server);
+        // The start counts from the press on, so that closing the window during
+        // the look does not end the app.
+        self.count_start(server, cx);
         let server = server.to_string();
         cx.spawn(async move |this, cx| {
             let held = held.await;
             let _ = this.update(cx, |model, cx| {
-                model.reach.looking.remove(&server);
+                // A stop meanwhile has called it off.
+                if !model.end_look(&server, cx) {
+                    return;
+                }
                 // A schedule can have been faster, and the server can be gone.
                 let off = model.status_of(&server).is_some_and(|state| state.is_off());
                 if model.quitting() || !off {
@@ -118,6 +124,18 @@ impl AppModel {
             });
         })
         .detach();
+    }
+
+    /// The look at the ports before a start is over, or is called off. Whether
+    /// there was one: its start counts no longer.
+    pub(super) fn end_look(&mut self, server: &str, cx: &mut Context<Self>) -> bool {
+        let looked = self.reach.looking.remove(server);
+        if looked {
+            self.uncount_start(server);
+            self.update_live(cx);
+            cx.notify();
+        }
+        looked
     }
 
     /// Tells the user what the starts of servers find of their addresses, from
@@ -149,17 +167,38 @@ impl AppModel {
             return;
         }
         match news {
-            News::Moved { address, astray } => {
-                // An address that was told before is no use any more.
-                self.questions.retain(|(_, question)| {
-                    !matches!(question, Question::AddressMoved { id, .. } if *id == server)
-                });
-                let question = Question::AddressMoved {
+            News::Moved {
+                home,
+                address,
+                astray,
+                again,
+            } => {
+                let moved = MovedServer {
                     id: server,
                     address,
                     astray,
                 };
-                self.tell_question(Notification::AddressMoved, question, cx);
+                // What names an address the home no longer has is no use.
+                self.questions.retain(|(_, question)| {
+                    !matches!(question, Question::AddressMoved { home: of, .. } if *of != home)
+                });
+                let open = self
+                    .questions
+                    .iter()
+                    .position(|(_, question)| matches!(question, Question::AddressMoved { .. }));
+                match open {
+                    // The same change: one window for all that it concerns.
+                    Some(at) => self.add_to_moved(at, moved, cx),
+                    // Told at the start of another server, and seen to since.
+                    None if again => {}
+                    None => {
+                        let question = Question::AddressMoved {
+                            home,
+                            servers: vec![moved],
+                        };
+                        self.tell_question(Notification::AddressMoved, question, cx);
+                    }
+                }
             }
             // Of this PC and not of one server: said once, however many start.
             News::Home => {
@@ -167,6 +206,18 @@ impl AppModel {
                 let title = "이 PC의 주소가 바뀌었습니다";
                 self.tell(Notification::HomeMoved, title, vec![notice], cx);
             }
+        }
+    }
+
+    /// Puts a server into the window of the address that waits at `at`.
+    fn add_to_moved(&mut self, at: usize, moved: MovedServer, cx: &mut Context<Self>) {
+        // A new number, so that a window that is open is drawn anew.
+        let number = self.number();
+        if let Some((of, Question::AddressMoved { servers, .. })) = self.questions.get_mut(at) {
+            servers.retain(|other| other.id != moved.id);
+            servers.push(moved);
+            *of = number;
+            cx.notify();
         }
     }
 
