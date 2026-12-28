@@ -1705,6 +1705,56 @@ impl DemoBackend {
         demo
     }
 
+    /// The mockup with its first server started half a minute ago: its curves
+    /// have the few steps there have been since.
+    pub fn started_mockup() -> DemoBackend {
+        let demo = DemoBackend::mockup();
+        let since = SystemTime::now() - Duration::from_secs(30);
+        demo.set_state("oak", RunState::Running { since });
+        let mut overview = mockup_overview();
+        overview.history[..56].fill(None);
+        overview.history_run = 2;
+        overview.history_step = 3;
+        overview.marks = vec![Mark {
+            steps_ago: 2,
+            kind: MarkKind::Joined("민들레".to_string()),
+        }];
+        demo.set_overview("oak", overview);
+        demo
+    }
+
+    /// The server is read once more, as for the `reading`th time, and with
+    /// `step_over` a step of ten seconds has passed since the last one.
+    pub fn read_again(&self, id: &str, reading: u32, step_over: bool) {
+        let told = self.with_server_mut(id, |server| server.overview.borrow().clone());
+        let Some(mut overview) = told else { return };
+        // Some value that goes up and down from reading to reading.
+        let wave = |by: u32| reading.wrapping_mul(by) % 17;
+        let net = Net {
+            up: 300_000 + u64::from(wave(7)) * 40_000,
+            down: 50_000 + u64::from(wave(11)) * 8_000,
+        };
+        let usage = Usage {
+            cpu: (14 + 3 * wave(5)) as f32,
+            memory_mb: 3900 + 40 * wave(3),
+            net: Some(net),
+        };
+        if step_over {
+            overview.history.rotate_left(1);
+            overview.history_step += 1;
+            for mark in &mut overview.marks {
+                mark.steps_ago += 1;
+            }
+            overview.marks.retain(|mark| mark.steps_ago < 60);
+        }
+        overview.history[59] = Some(usage);
+        overview.usage = Some(usage);
+        if let NetState::Measuring { rate, .. } = &mut overview.net {
+            *rate = Some(net);
+        }
+        self.set_overview(id, overview);
+    }
+
     /// The mockup with its first server turned off a quarter of an hour ago.
     pub fn stopped_mockup() -> DemoBackend {
         let demo = DemoBackend::mockup();
