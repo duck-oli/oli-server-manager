@@ -407,7 +407,7 @@ impl Drop for World {
 /// does who agrees at once.
 async fn change_of(backups: Arc<Backups>, id: &str, kind: ServerKind) -> Result<()> {
     match backups.can_change_core(id, &wish(kind)).await {
-        CanChange::Yes { seen, .. } => backups.change_core(id, wish(kind), seen).await,
+        CanChange::Yes { seen, .. } => backups.change_core(id, wish(kind), seen, true).await,
         CanChange::No(error) => Err(error),
     }
 }
@@ -1145,7 +1145,7 @@ async fn undoing_brings_back_the_core_and_the_world() {
     assert!(undo.reachable);
     assert_eq!(undo.backup, world.listed("a").await[0].id);
 
-    world.backups().undo_core("a", &undo).await.unwrap();
+    world.backups().undo_core("a", &undo, true).await.unwrap();
 
     let now = all_in(&dir);
     // What the new core brought and the old one did not have stays behind, as
@@ -1194,7 +1194,7 @@ async fn the_undo_is_gone_with_its_backup_and_waits_for_a_drive() {
     let undo = world.backups().undo_of_core("a").expect("it stays");
     assert!(!undo.reachable);
     assert!(world.undo_file("a").exists());
-    assert!(world.backups().undo_core("a", &undo).await.is_err());
+    assert!(world.backups().undo_core("a", &undo, true).await.is_err());
     assert!(world.undo_file("a").exists());
     fs::rename(&away, &home).unwrap();
     assert!(world.backups().undo_of_core("a").unwrap().reachable);
@@ -1442,7 +1442,7 @@ async fn the_undo_takes_only_the_backup_that_was_made_for_it() {
     fs::rename(world.zip("a", &other.info.id), &zip).unwrap();
     let before = all_in(&dir);
 
-    let refused = world.backups().undo_core("a", &undo).await;
+    let refused = world.backups().undo_core("a", &undo, true).await;
 
     assert!(
         matches!(&refused, Err(Error::UnknownBackup(_))),
@@ -1480,7 +1480,7 @@ async fn an_undo_that_was_agreed_to_before_another_change_is_refused() {
     assert!(world.pending_file("a").exists());
     // What the user agreed to waits for its turn.
     let (backups, agreed) = (world.backups().clone(), first.clone());
-    let undoing = tokio::spawn(async move { backups.undo_core("a", &agreed).await });
+    let undoing = tokio::spawn(async move { backups.undo_core("a", &agreed, true).await });
     tokio::time::sleep(WHILE).await;
     assert!(!undoing.is_finished());
 
@@ -1498,7 +1498,7 @@ async fn an_undo_that_was_agreed_to_before_another_change_is_refused() {
     assert_eq!(second.kind, ServerKind::Purpur);
     assert_ne!(second.backup, first.backup);
     assert_eq!(world.listed("a").await.len(), 2);
-    world.backups().undo_core("a", &second).await.unwrap();
+    world.backups().undo_core("a", &second, true).await.unwrap();
     assert_eq!(world.config("a").kind, ServerKind::Purpur);
     assert!(world.backups().undo_of_core("a").is_none());
 }
@@ -1517,7 +1517,7 @@ async fn a_change_that_was_asked_of_a_server_that_is_another_by_now_is_refused()
     let changing = tokio::spawn(async move { change_of(backups, "a", ServerKind::Vanilla).await });
     world.until_stage(Stage::Fetching).await;
     // Meanwhile the change before it is taken back.
-    world.backups().undo_core("a", &undo).await.unwrap();
+    world.backups().undo_core("a", &undo, true).await.unwrap();
     assert_eq!(world.config("a").kind, ServerKind::Paper);
     let before = all_in(&dir);
     *world.offer.0.lock().unwrap() = Mode::Answers;
@@ -1681,7 +1681,7 @@ async fn a_server_that_is_copied_gets_no_other_core_and_not_its_old_one() {
     assert!(is_refused, "{asked:?}");
     let refused = world.change("a", ServerKind::Vanilla).await;
     assert!(matches!(&refused, Err(Error::Changing(_))), "{refused:?}");
-    let refused = world.backups().undo_core("a", &undo).await;
+    let refused = world.backups().undo_core("a", &undo, true).await;
     assert!(matches!(&refused, Err(Error::Changing(_))), "{refused:?}");
     assert_eq!(differing(&all_in(&dir), &before), Vec::<String>::new());
 
@@ -1691,7 +1691,7 @@ async fn a_server_that_is_copied_gets_no_other_core_and_not_its_old_one() {
     assert_eq!(world.config("a").kind, ServerKind::Purpur);
     // What could be taken back still can be.
     assert_eq!(world.backups().undo_of_core("a"), Some(undo.clone()));
-    world.backups().undo_core("a", &undo).await.unwrap();
+    world.backups().undo_core("a", &undo, true).await.unwrap();
     assert_eq!(world.config("a").kind, ServerKind::Paper);
 }
 
@@ -1730,6 +1730,72 @@ async fn a_server_whose_core_is_changed_is_not_copied() {
     let ended = copied(&world, begin_copy(&world, "a")).await;
     assert!(matches!(ended, JobState::Done), "{ended:?}");
     assert_eq!(listed(), 2);
+}
+
+#[tokio::test]
+async fn a_server_is_started_while_the_core_is_fetched_and_stopped_only_if_that_was_said() {
+    let world = World::new();
+    let dir = world.add_fake("a");
+    let backups = world.backups().clone();
+    let asked = backups
+        .can_change_core("a", &wish(ServerKind::Purpur))
+        .await;
+    let CanChange::Yes { seen, .. } = asked else {
+        panic!("{asked:?}");
+    };
+    let before = all_in(&dir);
+
+    // It was off when the user agreed. While the core is got, which can take
+    // long, nothing of the server is held: whoever starts it does not wait.
+    *world.offer.0.lock().unwrap() = Mode::Hangs;
+    let (changes, agreed) = (backups.clone(), seen.clone());
+    let changing = tokio::spawn(async move {
+        let purpur = wish(ServerKind::Purpur);
+        changes.change_core("a", purpur, agreed, false).await
+    });
+    world.until_stage(Stage::Fetching).await;
+    let free = tokio::time::timeout(Duration::from_secs(2), backups.until_free("a"));
+    assert!(free.await.is_ok(), "a start waits for the fetch");
+    world.run("a").await;
+
+    // The button that was pressed did not say that it is stopped.
+    *world.offer.0.lock().unwrap() = Mode::Answers;
+    let refused = changing.await.unwrap();
+    assert!(
+        matches!(&refused, Err(Error::AlreadyRunning(id)) if id == "a"),
+        "{refused:?}"
+    );
+    assert!(matches!(world.state("a"), RunState::Running { .. }));
+    assert_eq!(world.config("a").kind, ServerKind::Paper);
+    let now = all_in(&dir);
+    let server_files = |all: &Snapshot| only(all, &["server.jar", "eula.txt"]);
+    assert_eq!(server_files(&now), server_files(&before));
+    assert!(backups.undo_of_core("a").is_none());
+
+    // One that did stops it, and it is not started afterwards.
+    let asked = backups
+        .can_change_core("a", &wish(ServerKind::Purpur))
+        .await;
+    let CanChange::Yes { seen, .. } = asked else {
+        panic!("{asked:?}");
+    };
+    let purpur = wish(ServerKind::Purpur);
+    backups.change_core("a", purpur, seen, true).await.unwrap();
+    assert_eq!(world.state("a"), RunState::Stopped);
+    assert_eq!(world.config("a").kind, ServerKind::Purpur);
+
+    // From the stop on it is held, as it was.
+    let undo = backups.undo_of_core("a").unwrap();
+    world.run("a").await;
+    let refused = backups.undo_core("a", &undo, false).await;
+    assert!(
+        matches!(&refused, Err(Error::AlreadyRunning(_))),
+        "{refused:?}"
+    );
+    assert_eq!(world.config("a").kind, ServerKind::Purpur);
+    backups.undo_core("a", &undo, true).await.unwrap();
+    assert_eq!(world.state("a"), RunState::Stopped);
+    assert_eq!(world.config("a").kind, ServerKind::Paper);
 }
 
 #[tokio::test]
@@ -1891,7 +1957,7 @@ async fn an_undo_that_cannot_be_struck_off_is_not_offered_again() {
         .unwrap();
 
     // The core is back all the same.
-    world.backups().undo_core("a", &undo).await.unwrap();
+    world.backups().undo_core("a", &undo, true).await.unwrap();
     assert_eq!(world.config("a").kind, ServerKind::Paper);
 
     // What is left says that it is not struck off yet: it is not offered,
@@ -1899,7 +1965,7 @@ async fn an_undo_that_cannot_be_struck_off_is_not_offered_again() {
     assert!(world.undo_file("a").exists());
     assert!(world.pending_file("a").exists());
     assert_eq!(world.backups().undo_of_core("a"), None);
-    let again = world.backups().undo_core("a", &undo).await;
+    let again = world.backups().undo_core("a", &undo, true).await;
     assert!(
         matches!(&again, Err(Error::CoreUnsettled(id)) if id == "a"),
         "{again:?}"
@@ -2040,7 +2106,7 @@ async fn what_the_user_agreed_to_is_the_change_that_is_made() {
     let backed_up = world.listed("a").await.len();
     refused(
         backups
-            .change_core("a", wish(ServerKind::Vanilla), of_paper)
+            .change_core("a", wish(ServerKind::Vanilla), of_paper, true)
             .await,
     );
 
@@ -2048,7 +2114,7 @@ async fn what_the_user_agreed_to_is_the_change_that_is_made() {
     let (to_vanilla, _) = asked(ServerKind::Vanilla).await;
     refused(
         backups
-            .change_core("a", wish(ServerKind::Fabric), to_vanilla)
+            .change_core("a", wish(ServerKind::Fabric), to_vanilla, true)
             .await,
     );
 
@@ -2059,7 +2125,7 @@ async fn what_the_user_agreed_to_is_the_change_that_is_made() {
     write(&dir, "world/level.dat", &level(Some("1.20.1")));
     refused(
         backups
-            .change_core("a", wish(ServerKind::Fabric), seen)
+            .change_core("a", wish(ServerKind::Fabric), seen, true)
             .await,
     );
     // The world was saved by another version of the game since.
@@ -2067,7 +2133,7 @@ async fn what_the_user_agreed_to_is_the_change_that_is_made() {
     write(&dir, "world/level.dat", &level(Some(GAME)));
     refused(
         backups
-            .change_core("a", wish(ServerKind::Vanilla), seen)
+            .change_core("a", wish(ServerKind::Vanilla), seen, true)
             .await,
     );
     let (seen, concerns) = asked(ServerKind::Vanilla).await;
@@ -2075,7 +2141,7 @@ async fn what_the_user_agreed_to_is_the_change_that_is_made() {
     fs::remove_file(dir.join("plugins/essentials.jar")).unwrap();
     refused(
         backups
-            .change_core("a", wish(ServerKind::Vanilla), seen)
+            .change_core("a", wish(ServerKind::Vanilla), seen, true)
             .await,
     );
 
@@ -2091,7 +2157,7 @@ async fn what_the_user_agreed_to_is_the_change_that_is_made() {
     // What is asked and agreed to as it is, is done.
     let (seen, _) = asked(ServerKind::Vanilla).await;
     backups
-        .change_core("a", wish(ServerKind::Vanilla), seen)
+        .change_core("a", wish(ServerKind::Vanilla), seen, true)
         .await
         .unwrap();
     assert_eq!(world.config("a").kind, ServerKind::Vanilla);
@@ -2204,7 +2270,7 @@ fn child() {
         }
         "undo" => {
             let undo = world.backups().undo_of_core("a").unwrap();
-            let undoing = world.backups().undo_core("a", &undo);
+            let undoing = world.backups().undo_core("a", &undo, true);
             runtime.block_on(undoing).unwrap();
         }
         _ => runtime
@@ -2847,7 +2913,7 @@ fn what_came_of_a_change_that_cannot_be_read_is_not_guessed() {
     // nothing begins.
     assert!(world.pending_file("a").exists());
     assert_eq!(world.backups().undo_of_core("a"), None);
-    let undoing = runtime.block_on(world.backups().undo_core("a", &first));
+    let undoing = runtime.block_on(world.backups().undo_core("a", &first, true));
     assert!(
         matches!(&undoing, Err(Error::CoreUnsettled(_))),
         "{undoing:?}"
@@ -2920,7 +2986,7 @@ fn a_change_whose_folder_was_given_up_offers_its_own_backup() {
     assert_ne!(undo.backup, first.backup);
     assert!(!world.pending_file("a").exists());
     runtime
-        .block_on(world.backups().undo_core("a", &undo))
+        .block_on(world.backups().undo_core("a", &undo, true))
         .unwrap();
     assert_eq!(world.config("a").kind, ServerKind::Purpur);
     assert_eq!(world.backups().undo_of_core("a"), None);
