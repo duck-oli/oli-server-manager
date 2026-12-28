@@ -224,6 +224,12 @@ impl Backups {
         self.board.views.subscribe()
     }
 
+    /// The jobs that failed since this was asked last, each of them once: also those
+    /// whose place in [`Self::jobs`] another one has taken since.
+    pub fn take_failed(&self) -> Vec<BackupJob> {
+        std::mem::take(&mut *locked(&self.board.failed))
+    }
+
     /// Asks a job to stop. It counts as active until it has cleaned up.
     pub fn cancel(&self, job: u64) {
         if let Some(cancel) = locked(&self.board.cancels).get(&job) {
@@ -1653,6 +1659,8 @@ struct Board {
     views: watch::Sender<Vec<BackupJob>>,
     cancels: Mutex<HashMap<u64, CancellationToken>>,
     last_id: AtomicU64,
+    /// Those no one has asked for yet.
+    failed: Mutex<Vec<BackupJob>>,
 }
 
 fn is_busy(jobs: &[BackupJob], id: &str) -> bool {
@@ -1751,7 +1759,13 @@ impl Job {
 
     fn finish(&self, state: JobState) {
         locked(&self.board.cancels).remove(&self.id);
-        self.update(|job| job.state = state);
+        self.update(|job| {
+            job.state = state;
+            // Before anyone hears that it is over.
+            if matches!(job.state, JobState::Failed(_)) {
+                locked(&self.board.failed).push(job.clone());
+            }
+        });
     }
 
     fn update(&self, change: impl FnOnce(&mut BackupJob)) {

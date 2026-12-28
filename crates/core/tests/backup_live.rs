@@ -931,6 +931,12 @@ async fn a_server_without_a_world_has_nothing_to_back_up() {
     assert!(matches!(failed, Err(Error::NoWorld)), "{failed:?}");
     // The whole of it can be kept all the same.
     world.backups.manual("a", "").await.unwrap();
+
+    // That it failed is told all the same, and once.
+    let failed = world.backups.take_failed();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(matches!(&failed[0].state, JobState::Failed(why) if matches!(**why, Error::NoWorld)));
+    assert!(world.backups.take_failed().is_empty());
 }
 
 #[tokio::test]

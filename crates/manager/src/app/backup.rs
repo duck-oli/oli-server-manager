@@ -40,8 +40,6 @@ pub enum BackupDemo {
 pub(super) struct BackupState {
     /// What is done with the backups, and what was done last for each server.
     jobs: Vec<BackupJob>,
-    /// The failed ones the user was told of.
-    told: HashSet<u64>,
     /// The backups of the servers a page has asked for.
     overviews: HashMap<String, Overview>,
     /// Why those of a server could not be read.
@@ -189,16 +187,7 @@ impl AppModel {
 
     fn apply_backup_jobs(&mut self, jobs: Vec<BackupJob>, cx: &mut Context<Self>) {
         self.backups.jobs = jobs;
-        let failed: Vec<BackupJob> = self
-            .backups
-            .jobs
-            .iter()
-            .filter(|job| matches!(job.state, JobState::Failed(_)))
-            .filter(|job| !self.backups.told.contains(&job.id))
-            .cloned()
-            .collect();
-        for job in failed {
-            self.backups.told.insert(job.id);
+        for job in self.backend.take_failed_backups() {
             let JobState::Failed(error) = &job.state else {
                 continue;
             };
@@ -217,8 +206,6 @@ impl AppModel {
             };
             self.tell(Notification::BackupFailed, &title, vec![explain(error)], cx);
         }
-        let listed: HashSet<u64> = self.backups.jobs.iter().map(|job| job.id).collect();
-        self.backups.told.retain(|job| listed.contains(job));
         // The end of the app may have waited for one of them.
         self.check_quit(cx);
         cx.notify();

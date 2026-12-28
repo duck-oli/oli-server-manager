@@ -440,6 +440,8 @@ pub trait Backend: 'static {
     /// What is done with the backups. One that has ended is listed until the next
     /// one of its server begins.
     fn backup_jobs(&self) -> watch::Receiver<Vec<BackupJob>>;
+    /// Those that failed since this was asked last, whatever is listed by now.
+    fn take_failed_backups(&self) -> Vec<BackupJob>;
     /// Changes whenever `backups` or `maybe_not_saving` may give something else.
     fn backups_changed(&self) -> watch::Receiver<u64>;
     /// How much is done with the backups, or was asked for and has not begun:
@@ -1530,6 +1532,10 @@ impl Backend for CoreBackend {
 
     fn backup_jobs(&self) -> watch::Receiver<Vec<BackupJob>> {
         self.joined.backups.jobs()
+    }
+
+    fn take_failed_backups(&self) -> Vec<BackupJob> {
+        self.joined.backups.take_failed()
     }
 
     fn backups_changed(&self) -> watch::Receiver<u64> {

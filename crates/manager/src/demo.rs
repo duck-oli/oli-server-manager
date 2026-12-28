@@ -339,6 +339,13 @@ impl DemoBackend {
     }
 }
 
+#[derive(Default)]
+struct FailedBackups {
+    seen: HashSet<u64>,
+    /// Those not asked for yet.
+    fresh: Vec<BackupJob>,
+}
+
 pub struct DemoBackend {
     inner: Arc<Mutex<Inner>>,
     settings: Arc<Mutex<AppSettings>>,
@@ -349,6 +356,7 @@ pub struct DemoBackend {
     running_schedules: watch::Sender<Vec<Running>>,
     told: broadcast::Sender<Told>,
     backup_jobs: watch::Sender<Vec<BackupJob>>,
+    failed_backups: Mutex<FailedBackups>,
     backups_changed: watch::Sender<u64>,
     backup_work: watch::Sender<usize>,
 }
@@ -561,6 +569,7 @@ impl DemoBackend {
             running_schedules: watch::Sender::new(Vec::new()),
             told: broadcast::Sender::new(16),
             backup_jobs: watch::Sender::new(Vec::new()),
+            failed_backups: Mutex::default(),
             backups_changed: watch::Sender::new(0),
             backup_work: watch::Sender::new(0),
         }
@@ -1299,6 +1308,15 @@ impl DemoBackend {
     // Backups
 
     pub fn set_backup_jobs(&self, jobs: Vec<BackupJob>) {
+        let failed = jobs
+            .iter()
+            .filter(|job| matches!(job.state, JobState::Failed(_)));
+        for job in failed {
+            let mut known = self.failed_backups();
+            if known.seen.insert(job.id) {
+                known.fresh.push(job.clone());
+            }
+        }
         self.backup_jobs.send_replace(jobs);
     }
 
@@ -1306,6 +1324,11 @@ impl DemoBackend {
     /// for and has not begun, which is on no list.
     pub fn set_backup_work(&self, work: usize) {
         self.backup_work.send_replace(work);
+    }
+
+    fn failed_backups(&self) -> MutexGuard<'_, FailedBackups> {
+        let failed = self.failed_backups.lock();
+        failed.unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn backup_jobs_now(&self) -> Vec<BackupJob> {
@@ -2687,6 +2710,10 @@ impl Backend for DemoBackend {
 
     fn backup_jobs(&self) -> watch::Receiver<Vec<BackupJob>> {
         self.backup_jobs.subscribe()
+    }
+
+    fn take_failed_backups(&self) -> Vec<BackupJob> {
+        std::mem::take(&mut self.failed_backups().fresh)
     }
 
     fn backups_changed(&self) -> watch::Receiver<u64> {

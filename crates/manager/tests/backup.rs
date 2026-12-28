@@ -283,6 +283,19 @@ fn a_failure_is_told_in_the_tray_only_without_a_window(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn a_failure_is_told_also_if_the_next_backup_has_begun_by_then(cx: &mut TestAppContext) {
+    let run = launch(cx, one_server(), true);
+    // The list of the jobs has only the next one when the screen looks.
+    let first = job(1, Work::Auto, failed(Error::NoWorld));
+    run.backend.set_backup_jobs(vec![first]);
+    run.set_jobs(cx, vec![job(2, Work::Auto, JobState::Active)]);
+    assert!(run.has(cx, "'참나무 마을'을 백업하지 못했습니다"));
+    run.dismiss(cx);
+    run.set_jobs(cx, vec![job(2, Work::Auto, JobState::Done)]);
+    assert_eq!(run.told(cx), None);
+}
+
+#[gpui_kit::test]
 fn what_the_start_of_the_app_found_is_told(cx: &mut TestAppContext) {
     let backend = one_server().with_server("lab", "실험실");
     backend.set_recovered(vec![
