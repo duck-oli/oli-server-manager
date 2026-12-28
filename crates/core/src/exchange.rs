@@ -79,6 +79,12 @@ pub(crate) enum Purpose {
     Core,
 }
 
+impl Purpose {
+    fn is_restore(&self) -> bool {
+        *self == Purpose::Restore
+    }
+}
+
 /// How far an exchange is, told to whoever asked for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SwapStep {
@@ -438,8 +444,10 @@ struct Record {
     /// is in it is not what this record is about.
     id: String,
     /// One that was written before there was anything but a backup to put back
-    /// does not say.
-    #[serde(default)]
+    /// does not say, and neither does one of a backup since: what a record does
+    /// not have is not written either, so that none grows when it is written
+    /// again and is then more than is read.
+    #[serde(default, skip_serializing_if = "Purpose::is_restore")]
     purpose: Purpose,
     /// The folder is whole, with what came or as it was, and all there is left
     /// to do is to remove `.mcsm-restore`.
@@ -462,12 +470,12 @@ pub(crate) struct Unit {
     pub(crate) comes: Option<String>,
     /// Which file or folder that is, by what moving it leaves alone, see
     /// `thing_at`: only that very one is moved out of the way again.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     came: Option<Identity>,
     /// What that held when it was written down, see `holds`. By this it is told
     /// at a later start whether something in it was made or written since. A
     /// record of before this was noted does not say.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     held: Option<String>,
 }
 
@@ -2024,6 +2032,31 @@ mod tests {
         let refused = write_record(&file, &record("world", MAX_RECORD as usize / 4));
         assert!(matches!(refused, Err(Error::Io { .. })));
         assert_eq!(first(&file).as_deref(), Some("world"));
+    }
+
+    #[test]
+    fn a_record_of_an_earlier_build_does_not_grow_when_it_is_written_again() {
+        // As it was written before it was noted what came, what that held and
+        // what the exchange was for.
+        let mark = Uuid::new_v4();
+        let old = format!(
+            r#"{{"schema":1,"id":"{mark}","done":false,"units":[{{"at":"world","was_there":true,"comes":"world"}},{{"at":"b.txt","was_there":true,"comes":null}}],"files":[]}}"#
+        );
+        let mut record = Record::of(old.as_bytes()).unwrap();
+        record.done = true;
+        let again = record.to_bytes(Path::new("a.json")).unwrap();
+        let done = old.replace(r#""done":false"#, r#""done":true"#);
+        assert_eq!(String::from_utf8(again).unwrap(), done);
+
+        // What a record does have is written.
+        let place = Place::new();
+        record.purpose = Purpose::Core;
+        record.units[0].came = Some(thing_at(&place.root).unwrap());
+        record.units[0].held = Some(holds(&place.root).unwrap());
+        let again = record.to_bytes(Path::new("a.json")).unwrap();
+        let read = Record::of(&again).unwrap();
+        assert_eq!(read.purpose, Purpose::Core);
+        assert_eq!(read.units, record.units);
     }
 
     #[test]
