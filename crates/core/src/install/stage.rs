@@ -128,7 +128,7 @@ impl Stage {
         })
     }
 
-    pub(super) fn dir(&self) -> &Path {
+    pub(crate) fn dir(&self) -> &Path {
         self.place.noted.dir()
     }
 
@@ -151,7 +151,7 @@ impl Stage {
     /// Fails if Windows could not start a program with this folder, or that of the
     /// server called `name`, as the current one. `tool` is the file to be started
     /// here, if any, and `server` the one to be started there.
-    pub(super) fn check_length(
+    pub(crate) fn check_length(
         &self,
         store: &Store,
         name: &str,
@@ -172,7 +172,7 @@ impl Stage {
 
     /// Gives the folder, which has its `server.json`, a name of its own beside the
     /// other servers and lists it. If that fails the folder is back, or gone.
-    pub(super) async fn publish(
+    pub(crate) async fn publish(
         &self,
         store: &Store,
         name: &str,
@@ -272,7 +272,7 @@ impl Stage {
 
     /// Removes the folder without holding up the other tasks. It goes on even if
     /// the caller does not wait for it.
-    pub(super) async fn discard(self) {
+    pub(crate) async fn discard(self) {
         let removing = tokio::task::spawn_blocking(move || self.settle());
         if removing.await.is_err() {
             tracing::warn!("removing the folder of an install broke off");

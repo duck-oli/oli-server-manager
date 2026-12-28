@@ -1107,7 +1107,7 @@ fn unzipped(path: &Path, error: ZipError) -> Error {
 }
 
 /// Does the work on a thread of its own, which lets the game go first.
-pub(super) fn in_background<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+pub(crate) fn in_background<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     std::thread::scope(|scope| {
         let thread = scope.spawn(|| {
             give_way();

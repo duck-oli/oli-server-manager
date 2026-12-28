@@ -576,6 +576,8 @@ fn every_error_has_what_and_fix() {
             InstallWarning::NotVerified,
             InstallWarning::NoBackupPlan,
             InstallWarning::OldLog4j,
+            InstallWarning::LinksLeftOut(2),
+            InstallWarning::FilesLeftOut(3),
         ]
         .iter()
         .map(explain_warning),

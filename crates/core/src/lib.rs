@@ -10,6 +10,7 @@ use std::sync::Arc;
 pub mod backup;
 pub mod catalog;
 pub mod config;
+pub mod copy;
 pub mod core_change;
 pub mod cores;
 pub mod error;

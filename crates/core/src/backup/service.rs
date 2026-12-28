@@ -533,6 +533,47 @@ impl Backups {
         self.changed.subscribe()
     }
 
+    /// Has `take` read the files of a server for a copy of it, while they do not
+    /// change, as a whole backup reads them: a server that is off is kept so, and
+    /// one that runs is told not to save, and to save again however this ends.
+    /// `take` is told whether the server runs. It begins anew if the server ended
+    /// meanwhile, and what it has made by then is its own to take away.
+    ///
+    /// Until this ends the server has its turn, so that no backup is put back into
+    /// it. One that has something done with its backups already is not waited for:
+    /// that is [`Error::Changing`]. Once begun it runs to its end, whatever becomes
+    /// of the call.
+    pub(crate) async fn read_for_copy<T: Send + 'static>(
+        self: &Arc<Self>,
+        id: &str,
+        cancel: &CancellationToken,
+        take: impl Fn(&Server, &Worlds, bool, &Progress) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let turn = self.desk(id).turn.clone().try_lock_owned();
+        let turn = turn.map_err(|_| Error::Changing(id.to_string()))?;
+        let copying = self.copying.clone().lock_owned();
+        let Some(copying) = cancel.run_until_cancelled(copying).await else {
+            return Err(Error::Cancelled);
+        };
+        let job = Job::unlisted(cancel.clone());
+        let (this, id) = (self.clone(), id.to_string());
+        blocking(move || {
+            let _turns = (turn, copying);
+            let copying = Copying {
+                reads_back: false,
+                take: &|server, worlds, running, _, p| take(server, worlds, running, p),
+                discard: &|_| Ok(()),
+            };
+            this.copy(&job, &id, &copying)
+        })
+        .await
+    }
+
+    /// What the drive of `dir` has left, `None` if that cannot be told.
+    pub(crate) fn free_at(&self, dir: &Path) -> Option<u64> {
+        (self.options.free_disk)(dir)
+    }
+
     /// Makes an automatic backup now. The caller has the turn of the server and that
     /// of copying.
     pub(super) fn auto_now(&self, job: &Job, id: &str, cause: Cause) -> Result<Auto> {
@@ -1646,6 +1687,19 @@ impl Job {
         Job {
             board: board.clone(),
             id,
+            cancel,
+            shown: Mutex::default(),
+            has_ended: false,
+        }
+    }
+
+    /// A job that the list of the backups does not show, since something else
+    /// does, and that `cancel` stops.
+    fn unlisted(cancel: CancellationToken) -> Job {
+        Job {
+            // One of its own, which nobody watches.
+            board: Arc::default(),
+            id: 0,
             cancel,
             shown: Mutex::default(),
             has_ended: false,

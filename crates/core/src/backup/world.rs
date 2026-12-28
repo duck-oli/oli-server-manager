@@ -108,7 +108,7 @@ pub(super) fn folder_at(root: &Path, at: &str) -> Result<Option<String>> {
 }
 
 /// Whether `path` is `folder` or in it.
-pub(super) fn is_below(path: &str, folder: &str) -> bool {
+pub(crate) fn is_below(path: &str, folder: &str) -> bool {
     path.strip_prefix(folder)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
@@ -135,22 +135,22 @@ fn is_link(kind: FileType) -> bool {
 
 /// The size of a file and when it was last written, as Windows counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Seen {
-    pub(super) size: u64,
-    pub(super) modified: u64,
+pub(crate) struct Seen {
+    pub(crate) size: u64,
+    pub(crate) modified: u64,
 }
 
 /// What is in some folders of a server.
 #[derive(Default)]
-pub(super) struct Walked {
+pub(crate) struct Walked {
     /// The folders and those in them, each before those in it.
-    pub(super) dirs: Vec<String>,
+    pub(crate) dirs: Vec<String>,
     /// The junctions and symbolic links, which are not followed.
-    pub(super) links: Vec<String>,
+    pub(crate) links: Vec<String>,
     /// The files as the folders have them, which can be how they were before.
-    pub(super) files: Vec<(String, Seen)>,
+    pub(crate) files: Vec<(String, Seen)>,
     /// The folders that were there and could not be looked into any more.
-    pub(super) gone: Vec<String>,
+    pub(crate) gone: Vec<String>,
 }
 
 /// Looks through `folders` of the resolved server folder `root`, of which the empty
@@ -160,7 +160,7 @@ pub(super) struct Walked {
 /// server folder: anywhere else such a name is the user's, a file like any other.
 /// A name that Windows would not make again is [`Error::BadName`]: the whole
 /// backup could not be put back for it.
-pub(super) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
+pub(crate) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
     let mut walked = Walked::default();
     for folder in folders {
         let path = path_of(root, folder);

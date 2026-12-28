@@ -76,6 +76,8 @@ pub enum Step {
     /// An installer or BuildTools runs. The other servers skip it.
     Setup,
     Settings,
+    /// The files of the server that is copied are read.
+    Copy,
     Finish,
 }
 
@@ -109,6 +111,10 @@ pub enum InstallWarning {
     NoBackupPlan,
     /// An added server whose build may be from before the hole in Log4j was closed.
     OldLog4j,
+    /// A copy went without this many links, which were not followed.
+    LinksLeftOut(u32),
+    /// A copy went without this many files that the running server kept to itself.
+    FilesLeftOut(u32),
 }
 
 /// What installing takes: a `CoreCtx` without the jobs, which can therefore be
@@ -220,10 +226,6 @@ pub(crate) fn note_core(state: &Path, id: &str, list: &CoreList) -> Result<()> {
 }
 
 /// What the app put into a server as its core, if that is noted and can be read.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "changing the core of a server uses it")
-)]
 pub(crate) fn noted_core(state: &Path, id: &str) -> Option<CoreList> {
     let body = std::fs::read(note_file(state, id).ok()?).ok()?;
     serde_json::from_slice(&body).ok().filter(cores::sound)

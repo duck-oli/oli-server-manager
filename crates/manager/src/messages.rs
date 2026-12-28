@@ -638,6 +638,14 @@ pub fn explain_warning(w: &InstallWarning) -> Notice {
             "오래된 빌드라면 Log4j 보안 구멍이 있을 수 있습니다.",
             "이 버전의 최신 빌드를 쓰세요.",
         ),
+        InstallWarning::LinksLeftOut(count) => Notice::new(
+            format!("링크 {count}개는 따라가지 않고 뺐습니다."),
+            "필요하면 새 서버 폴더에 직접 넣으세요.",
+        ),
+        InstallWarning::FilesLeftOut(count) => Notice::new(
+            format!("서버가 쓰고 있는 파일 {count}개를 뺐습니다."),
+            "모두 담으려면 서버를 끄고 복사하세요.",
+        ),
     }
 }
 
