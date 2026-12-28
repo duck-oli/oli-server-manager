@@ -836,6 +836,17 @@ fn a_start_that_waits_for_another_core_says_so(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_start_while_the_core_is_fetched_waits_for_nothing(cx: &mut TestAppContext) {
+    let run = stopped(cx);
+    run.backend.set_backup_jobs(vec![core_job(Stage::Fetching)]);
+    cx.run_until_parked();
+    run.model
+        .update(cx, |model, cx| model.start(OAK, false, cx));
+    assert!(!run.has(cx, "코어를 바꾼 뒤 켭니다"), "{:?}", run.names(cx));
+    assert!(!cx.read(|cx| run.model.read(cx).waits_for_backup(OAK)));
+}
+
+#[gpui_kit::test]
 fn a_server_that_gets_another_core_is_not_removed_and_says_why(cx: &mut TestAppContext) {
     let run = stopped(cx);
     run.backend.set_backup_jobs(vec![core_job(Stage::Swapping)]);

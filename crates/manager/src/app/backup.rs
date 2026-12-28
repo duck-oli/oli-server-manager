@@ -13,7 +13,7 @@ use std::{
 use gpui_kit::{Context, Task};
 use mcsm_core::{
     Error,
-    backup::{BackupJob, Overview, Tab, What, Work},
+    backup::{BackupJob, Overview, Stage, Tab, What, Work},
     files::RelPath,
     jobs::JobState,
 };
@@ -341,8 +341,11 @@ impl AppModel {
 
     /// Whether the start of a server waits for what is done with its backups.
     pub fn waits_for_backup(&self, id: &str) -> bool {
-        let is_backed_up = self.backup_job_of(id).is_some_and(is_active);
-        self.busy_starting(id) && is_backed_up
+        // No start waits for a core that is only fetched yet.
+        let holds = |job: &BackupJob| {
+            is_active(job) && (job.work, job.stage) != (Work::Core, Stage::Fetching)
+        };
+        self.busy_starting(id) && self.backup_job_of(id).is_some_and(holds)
     }
 
     /// What a server that is started says while it waits for a job of the

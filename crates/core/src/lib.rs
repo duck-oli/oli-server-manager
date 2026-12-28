@@ -39,7 +39,7 @@ pub mod schedule;
 pub mod store;
 pub mod update;
 
-pub use error::{Error, Result};
+pub use error::{Error, Instead, Result};
 
 /// What the parts of the core that do something for the user work with.
 #[derive(Clone)]

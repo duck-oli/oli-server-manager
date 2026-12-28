@@ -37,7 +37,7 @@ const UNUSABLE_FOR: Duration = Duration::from_secs(5 * 60);
 /// How long an answer about the newest version of a file is taken as it is.
 const NEWEST_FOR: Duration = Duration::from_secs(5 * 60);
 /// The end of the name of a file that is off.
-const OFF: &str = ".disabled";
+pub(super) const OFF: &str = ".disabled";
 
 /// A file or folder of a server that is content.
 #[derive(Clone)]
@@ -57,7 +57,7 @@ pub(crate) struct Entry {
 
 impl Entry {
     /// What it is called while it is on.
-    fn name_on(&self) -> &str {
+    pub(super) fn name_on(&self) -> &str {
         match self.folder {
             true => &self.file,
             false => without_off(&self.file).unwrap_or(&self.file),
@@ -167,7 +167,7 @@ impl Contents {
         }
     }
 
-    async fn blocking<T: Send + 'static>(
+    pub(super) async fn blocking<T: Send + 'static>(
         &self,
         work: impl FnOnce(&Contents) -> T + Send + 'static,
     ) -> T {
@@ -214,6 +214,10 @@ impl Contents {
             })
             .collect();
         drop(memory);
+        let waiting = self.waiting_at(id);
+        for (item, entry) in items.iter_mut().zip(entries) {
+            item.waiting = waiting.get(&super::change::key(&entry.path)).cloned();
+        }
         name_needs(&mut items, entries, &record);
         items.sort_by_cached_key(|item| (item.name.to_lowercase(), item.at.clone()));
 
@@ -240,7 +244,7 @@ impl Contents {
                 let file = dir.join(&entry.path);
                 tokio::task::spawn_blocking(move || {
                     // One that cannot be read now is tried again at the next look.
-                    let sha512 = sha512_of(&file, entry.size, entry.modified).ok()?;
+                    let sha512 = sha512_if(&file, entry.size, entry.modified).ok()?;
                     Some((entry.at, Known::new(entry.size, entry.modified, sha512)))
                 })
             })
@@ -542,7 +546,7 @@ impl Contents {
 }
 
 impl Known {
-    fn new(size: u64, modified: i64, sha512: Sha512) -> Known {
+    pub(super) fn new(size: u64, modified: i64, sha512: Sha512) -> Known {
         Known {
             size,
             modified,
@@ -562,12 +566,13 @@ impl Known {
             loaders: Vec::new(),
             published: None,
             terrain: false,
+            before: None,
             later: serde_json::Map::new(),
         }
     }
 
     /// Notes which version of Modrinth's the file is.
-    fn take(&mut self, version: &Version) {
+    pub(super) fn take(&mut self, version: &Version) {
         self.project = Some(version.project.clone());
         self.version = Some(version.id.clone());
         self.number = Some(version.number.clone());
@@ -588,7 +593,7 @@ impl Known {
 }
 
 /// What is noted of the file as it is now.
-fn known<'a>(record: &'a Record, entry: &Entry) -> Option<&'a Known> {
+pub(super) fn known<'a>(record: &'a Record, entry: &Entry) -> Option<&'a Known> {
     let known = record.files.get(&entry.at)?;
     let same = !entry.folder && known.size == entry.size && known.modified == entry.modified;
     same.then_some(known)
@@ -700,8 +705,11 @@ fn item(
         newer: offered.filter(|_| !in_pack),
         fits,
         needed_by: Vec::new(),
+        // Filled in by whoever knows what waits.
         waiting: None,
-        before: None,
+        before: known
+            .and_then(|known| known.before.as_ref())
+            .map(|before| before.number.clone().unwrap_or_else(|| before.file.clone())),
         in_pack,
         makes_terrain: match kind {
             Kind::DataPack => facts.makes_terrain,
@@ -876,30 +884,37 @@ fn holds_pack(dir: &Path) -> bool {
     meta.is_ok_and(|meta| meta.is_file() && !is_link(&meta))
 }
 
-fn ends_in(name: &str, ending: &str) -> bool {
+pub(super) fn ends_in(name: &str, ending: &str) -> bool {
     let end = name.len().checked_sub(ending.len());
     let end = end.and_then(|at| name.get(at..));
     end.is_some_and(|end| end.eq_ignore_ascii_case(ending))
 }
 
 /// The name without the ending of a file that is off, if it has it.
-fn without_off(name: &str) -> Option<&str> {
+pub(super) fn without_off(name: &str) -> Option<&str> {
     ends_in(name, OFF).then(|| &name[..name.len() - OFF.len()])
 }
 
 /// When a file was last written, as Windows counts it.
-fn written(meta: &std::fs::Metadata) -> i64 {
+pub(super) fn written(meta: &std::fs::Metadata) -> i64 {
     use std::os::windows::fs::MetadataExt;
     meta.last_write_time().try_into().unwrap_or(i64::MAX)
 }
 
-fn seconds(time: SystemTime) -> i64 {
+pub(super) fn seconds(time: SystemTime) -> i64 {
     let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
     since.as_secs().try_into().unwrap_or(i64::MAX)
 }
 
-/// The SHA-512 of a file that is no link.
-fn sha512_of(file: &Path, size: u64, modified: i64) -> io::Result<Sha512> {
+/// The SHA-512 of a file that is no link, as long as nobody writes to it.
+pub(super) fn sha512_of(file: &Path) -> io::Result<Sha512> {
+    let opened = open_plain(file)?;
+    let meta = opened.metadata()?;
+    sha512_as(&opened, &opened, meta.len(), written(&meta))
+}
+
+/// The SHA-512 of a file that is no link, if it is of this size and time.
+fn sha512_if(file: &Path, size: u64, modified: i64) -> io::Result<Sha512> {
     let opened = open_plain(file)?;
     sha512_as(&opened, &opened, size, modified)
 }
@@ -988,10 +1003,10 @@ mod tests {
         fs::write(&file, b"twelve bytes").unwrap();
         let meta = fs::metadata(&file).unwrap();
         let (size, modified) = (meta.len(), written(&meta));
-        assert!(sha512_of(&file, size, modified).is_ok());
+        assert!(sha512_if(&file, size, modified).is_ok());
 
-        assert!(sha512_of(&file, size + 1, modified).is_err());
-        assert!(sha512_of(&file, size, modified - 1).is_err());
+        assert!(sha512_if(&file, size + 1, modified).is_err());
+        assert!(sha512_if(&file, size, modified - 1).is_err());
         let opened = open_plain(&file).unwrap();
         let short = (&opened).take(size - 1);
         assert!(sha512_as(&opened, short, size, modified).is_err());

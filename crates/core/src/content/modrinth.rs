@@ -434,7 +434,7 @@ impl Modrinth {
     }
 
     /// Whether a file or an image may be taken from this address.
-    fn is_ours(&self, url: &str) -> bool {
+    pub(crate) fn is_ours(&self, url: &str) -> bool {
         url.starts_with(CDN) || self.also.as_ref().is_some_and(|also| url.starts_with(also))
     }
 }

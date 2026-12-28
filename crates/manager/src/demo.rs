@@ -250,6 +250,8 @@ struct DemoBackups {
     error: Option<Error>,
     recovered: Vec<(String, Result<Vec<String>>)>,
     core_recovered: Vec<(String, Result<Vec<String>>)>,
+    /// What was not changed of the contents before a start, until it is told.
+    content_left: Vec<(String, Vec<String>)>,
     /// What each server can be changed back to.
     undos: HashMap<String, CoreUndo>,
     /// What is said of a change of a core, if not that it can be made with
@@ -1521,6 +1523,11 @@ impl DemoBackend {
         self.lock().backups.core_recovered = recovered;
     }
 
+    /// What was left of the contents of servers when they were started.
+    pub fn set_content_left(&self, left: Vec<(String, Vec<String>)>) {
+        self.lock().backups.content_left = left;
+    }
+
     /// What is said of a change of a core from now on.
     pub fn set_core_answers(&self, answers: impl Fn(&CoreWish) -> CanChange + Send + 'static) {
         self.lock().backups.answers = Some(Box::new(answers));
@@ -2350,6 +2357,14 @@ impl Backend for DemoBackend {
         self.refuses_starts.store(!takes, Ordering::SeqCst);
     }
 
+    fn end_starts_unless(&self, in_the_way: &mut dyn FnMut() -> bool) -> bool {
+        let ends = !in_the_way();
+        if ends {
+            self.take_starts(false);
+        }
+        ends
+    }
+
     fn stop_all(&self, _: Duration) -> Fut<()> {
         self.call(Call::StopAll);
         ready(())
@@ -3107,6 +3122,10 @@ impl Backend for DemoBackend {
 
     fn take_failed_backups(&self) -> Vec<BackupJob> {
         std::mem::take(&mut self.failed_backups().fresh)
+    }
+
+    fn take_content_left(&self) -> Vec<(String, Vec<String>)> {
+        std::mem::take(&mut self.lock().backups.content_left)
     }
 
     fn backups_changed(&self) -> watch::Receiver<u64> {

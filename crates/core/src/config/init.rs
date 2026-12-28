@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use super::properties::DEFAULTS;
 use super::{Properties, SERVER_PROPERTIES, read_file};
+use crate::cores::is_core;
 use crate::http::{Artifact, Hash, Http};
 use crate::install::{log4j_option, remove, remove_patiently, tool, write_log4j_file};
 use crate::java::JavaHome;
@@ -241,11 +242,11 @@ impl Lister<'_> {
                 if ran != Ran::Well {
                     *half = before.as_ref().map(files_in);
                 }
-                if ran == Ran::Ended
-                    && let Some(before) = before
-                {
-                    // Not for `tolerate`: a half-made file must not be published.
-                    undo_run(dir, &before).await?;
+                // Not for `tolerate`: a half-made file must not be published.
+                match (ran, before) {
+                    (Ran::Ended, Some(before)) => undo_run(dir, &before).await?,
+                    (Ran::Failed, Some(before)) => undo_core(dir, &before, config.kind).await?,
+                    _ => {}
                 }
             }
             // It may have been running all the same.
@@ -647,6 +648,21 @@ async fn undo_run(dir: &Path, before: &Tree) -> Result<()> {
             Some(was) => path != list || was == now,
         };
         if !remains {
+            remove_patiently(&dir.join(path)).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Takes back what of its core a run that ended otherwise than with 0 added to
+/// `dir`, where `before` was: it may have ended while it unpacked, and what it
+/// unpacked is half there then. The server unpacks it anew at its first start.
+/// All else stays, as the list it made: some servers end so though all is well.
+async fn undo_core(dir: &Path, before: &Tree, kind: ServerKind) -> Result<()> {
+    let after = tree(dir).map_err(|source| io_error(dir, source))?;
+    for (path, now) in &after {
+        let is_new_file = *now != Found::Folder && !before.contains_key(path);
+        if is_new_file && is_core(kind, &slashed(path)) {
             remove_patiently(&dir.join(path)).await?;
         }
     }

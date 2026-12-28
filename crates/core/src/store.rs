@@ -652,6 +652,13 @@ impl Store {
         (!has_listed(&state.entries, dir)).then(work)
     }
 
+    /// Runs `work` unless a listed server has the id. None gets it until `work`
+    /// is done.
+    pub(crate) fn unless_has<T>(&self, id: &str, work: impl FnOnce() -> T) -> Option<T> {
+        let state = self.lock();
+        (!state.entries.iter().any(|entry| same_id(&entry.id, id))).then(work)
+    }
+
     /// Whether a server could be listed at `dir`, a resolved path that need not
     /// exist: `AlreadyListed`, `Nested` or `BackupFolder` if not.
     pub(crate) fn check_folder(&self, dir: &Path) -> Result<()> {

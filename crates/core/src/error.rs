@@ -8,6 +8,19 @@ use crate::files::LockReason;
 use crate::places::{Kind, Refused};
 use crate::plans::BadSchedule;
 
+/// What helps where the worlds of a backup do not go back alone, see
+/// [`Error::WorldOfOtherKind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Instead {
+    /// All of the server goes back from it.
+    Whole,
+    /// It holds only worlds, and the change of the core since can be taken
+    /// back first.
+    UndoFirst,
+    /// It holds only worlds: they can be exported.
+    Export,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Windows did not say where a user folder is.
@@ -158,6 +171,11 @@ pub enum Error {
     /// The Recycle Bin cannot take it, and nothing is deleted for good.
     #[error("the Recycle Bin cannot take {name}")]
     NoRecycleBin { name: String },
+
+    /// A change of contents that is not the last one of its server any more,
+    /// or of which what went is not kept any more.
+    #[error("that change cannot be taken back any more")]
+    NoSuchChange,
     /// The server folder is no longer the one that was opened.
     #[error("{0} is not the folder that was opened")]
     RootChanged(PathBuf),
@@ -316,7 +334,7 @@ pub enum Error {
     /// cannot be moved to where the kind the server has now looks for them.
     /// Only all of the server goes back from it, with the kind it had.
     #[error("the worlds of the backup are of another kind of server")]
-    WorldOfOtherKind,
+    WorldOfOtherKind(Instead),
     /// Something was being exchanged in the folder of the server when that broke
     /// off, a backup that was put back or another core, and what was there could
     /// not be put back yet. The server is not started as it is.
@@ -391,6 +409,7 @@ impl Error {
             Error::Locked { .. } => "locked",
             Error::Unconfirmed { .. } => "unconfirmed",
             Error::NoRecycleBin { .. } => "no recycle bin",
+            Error::NoSuchChange => "no such change",
             Error::RootChanged(_) => "root changed",
             Error::Changed { .. } => "changed",
             Error::OtherFolder => "other folder",
@@ -433,7 +452,7 @@ impl Error {
             Error::NotSaved(_) => "not saved",
             Error::SavingMayBeOff(_) => "saving may be off",
             Error::NoWorldInBackup => "no world in the backup",
-            Error::WorldOfOtherKind => "world of another kind",
+            Error::WorldOfOtherKind(_) => "world of another kind",
             Error::RestoreUnfinished(_) => "restore unfinished",
             Error::CoreChangeRefused(_) => "core change refused",
             Error::CoreUnsettled(_) => "core unsettled",

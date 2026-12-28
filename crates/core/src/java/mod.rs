@@ -20,6 +20,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::backup::place::holds_backups;
 use crate::http::{Artifact, Fetch, Http};
 use crate::model::{JavaChoice, JavaVendor};
 use crate::paths::{Paths, is_file_name};
@@ -584,7 +585,7 @@ fn relative(name: &str) -> Option<PathBuf> {
 
 /// A path as Windows compares it: in upper case, character by character. A
 /// character whose upper case is more than one stays as it is.
-fn windows_name(path: &Path) -> PathBuf {
+pub(crate) fn windows_name(path: &Path) -> PathBuf {
     let upper = |c: char| {
         let mut upper = c.to_uppercase();
         match (upper.next(), upper.next()) {
@@ -664,11 +665,16 @@ fn remove(path: &Path) -> Result<()> {
     }
 }
 
-/// Fails if a server is in the folder at `dir`, which is to be removed.
+/// Fails if a server is in the folder at `dir`, which is to be removed, or the
+/// backups of one: as for every folder of the app that goes with all in it.
 fn refuse_server(state: &Path, dir: &Path) -> Result<()> {
     if holds_server(state, dir)? {
         log_kept();
         return Err(Error::HoldsServer(dir.to_path_buf()));
+    }
+    if holds_backups(dir)? {
+        tracing::warn!("a folder of a Java stays: the backups of a server are in it");
+        return Err(Error::HoldsBackups(dir.to_path_buf()));
     }
     Ok(())
 }

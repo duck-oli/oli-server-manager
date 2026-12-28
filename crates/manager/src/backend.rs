@@ -324,6 +324,11 @@ pub trait Backend: 'static {
     /// Whether any start is let in from now on, whoever asks for it. If not, those
     /// under way are given up. For the end of the app, from when it is decided.
     fn take_starts(&self, takes: bool);
+    /// `take_starts(false)` for an end of the app that is not decided yet: only
+    /// if nothing is `in_the_way`, which is asked while no start gets past.
+    /// Gives whether starts are taken no more. If they still are, none was
+    /// given up for the asking.
+    fn end_starts_unless(&self, in_the_way: &mut dyn FnMut() -> bool) -> bool;
     /// Tells all servers to stop and waits, at most for `limit`. None is ended.
     /// This is for when Windows ends: none is backed up as it stops, which is
     /// made up for at the next start of the app.
@@ -473,6 +478,10 @@ pub trait Backend: 'static {
     fn backup_jobs(&self) -> watch::Receiver<Vec<BackupJob>>;
     /// Those that failed since this was asked last, whatever is listed by now.
     fn take_failed_backups(&self) -> Vec<BackupJob>;
+    /// The mods, plugins and data packs that were to be changed before a
+    /// server was started and were left as they are, by the id of the server
+    /// and their names, since this was asked last.
+    fn take_content_left(&self) -> Vec<(String, Vec<String>)>;
     /// Changes whenever `backups` or `maybe_not_saving` may give something else.
     fn backups_changed(&self) -> watch::Receiver<u64>;
     /// How much is done with the backups, or was asked for and has not begun:
@@ -803,6 +812,7 @@ impl CoreBackend {
             ready: watch::Sender::new(false),
             recovered: Mutex::default(),
             core_recovered: Mutex::default(),
+            content_left: Mutex::default(),
             restarted: Mutex::default(),
             restored: watch::Sender::default(),
             seen_to: Mutex::default(),
@@ -1107,6 +1117,20 @@ impl Backend for CoreBackend {
                 starts.send_modify(|_| ());
             }
         }
+    }
+
+    fn end_starts_unless(&self, in_the_way: &mut dyn FnMut() -> bool) -> bool {
+        {
+            // Held while it is looked: a start that comes meanwhile waits for
+            // the answer, and one that waits for its turn hears of nothing.
+            let mut closing = locked(&self.joined.closing);
+            if in_the_way() {
+                return false;
+            }
+            *closing = true;
+        }
+        self.take_starts(false);
+        true
     }
 
     fn stop_all(&self, limit: Duration) -> Fut<()> {
@@ -1485,10 +1509,12 @@ impl Backend for CoreBackend {
             },
         );
         let (cores, runtime) = (self.ctx.cores.clone(), self.runtime.clone());
+        let contents = self.ctx.contents.clone();
         Box::pin(async move {
             tidied.await;
             // After that, and waited for by nobody: it can be much to delete.
             expire_cores(&runtime, cores);
+            runtime.spawn_blocking(move || contents.expire());
         })
     }
 
@@ -1679,6 +1705,10 @@ impl Backend for CoreBackend {
 
     fn take_failed_backups(&self) -> Vec<BackupJob> {
         self.joined.backups.take_failed()
+    }
+
+    fn take_content_left(&self) -> Vec<(String, Vec<String>)> {
+        std::mem::take(&mut *locked(&self.joined.content_left))
     }
 
     fn backups_changed(&self) -> watch::Receiver<u64> {
@@ -2123,6 +2153,9 @@ struct Joined {
     recovered: Mutex<Vec<(String, Result<Vec<String>>)>>,
     /// The same of the servers that were getting another core.
     core_recovered: Mutex<Vec<(String, Result<Vec<String>>)>>,
+    /// What was not changed of the contents of a server before a start of
+    /// it, until the window was told.
+    content_left: Mutex<Vec<(String, Vec<String>)>>,
     /// The latest run of each server that was ended to start it again.
     restarted: Mutex<HashMap<String, Restarted>>,
     /// The restores of each server since its latest run began: once one is done, the
@@ -2365,6 +2398,27 @@ impl Joined {
                     let _ = restored.wait_for(over).await;
                     continue;
                 }
+            }
+            // What waits to become of its mods and plugins is done first, on
+            // every way to a start. Nothing but a look for one file if
+            // nothing waits, and never the internet.
+            match self.ctx.contents.apply(&self.backups, id).await {
+                Ok(applied) => {
+                    let did = applied.changed > 0 || !applied.left.is_empty();
+                    if !applied.left.is_empty() {
+                        locked(&self.content_left).push((id.to_string(), applied.left));
+                    }
+                    // That took a while: all is looked at once more.
+                    if did {
+                        continue;
+                    }
+                }
+                // A backup took the folder in between.
+                Err(Error::Changing(_)) if again.after_changing(self.backups.busy(id)) => {
+                    continue;
+                }
+                // It is not started as half of what it is to be.
+                Err(error) => return Err(error.into()),
             }
             match self.supervisor.start(id, ignore_low_memory).await {
                 // A backup took the folder in between.
@@ -2839,10 +2893,18 @@ async fn see_to_ends(
     seen: watch::Sender<Option<u64>>,
 ) {
     let mut last_seen = *seen.borrow();
+    let mut was_on = false;
     loop {
         let now = states.borrow_and_update().clone();
         if let Some(joined) = joined.upgrade() {
             joined.has_begun(&id, now.last_run).await;
+            // The last change of its contents did not keep it from starting.
+            let is_on = matches!(now.state, RunState::Running { .. });
+            if is_on && !was_on {
+                let (contents, id) = (joined.ctx.contents.clone(), id.clone());
+                joined.runtime.spawn_blocking(move || contents.ran(&id));
+            }
+            was_on = is_on;
         }
         if now.state.is_off()
             && now.last_run > last_seen
@@ -4043,6 +4105,68 @@ mod tests {
     }
 
     #[test]
+    fn every_way_to_start_applies_what_waits() {
+        let (temp, runtime, backend) = core();
+        let dir = temp.path().join("a");
+        add(&backend, &dir, "a");
+        started(&backend);
+        let (on, off) = (
+            dir.join("world/datapacks/pack"),
+            dir.join("world/datapacks-disabled/pack"),
+        );
+        let waits = backend.ctx.paths.state.join("content/a.next.json");
+        // A data pack that is a folder waits to be turned off: that takes no
+        // internet and no Recycle Bin.
+        let wait = || {
+            std::fs::create_dir_all(&on).unwrap();
+            std::fs::write(on.join("pack.mcmeta"), "{}").unwrap();
+            let next = serde_json::json!({
+                "schema": 1, "change": "c", "steps": [{
+                    "kind": "datapack", "title": "pack",
+                    "was": { "path": "world/datapacks/pack", "sha512": null },
+                    "then": { "path": "world/datapacks-disabled/pack", "sha512": null },
+                }],
+            });
+            std::fs::create_dir_all(waits.parent().unwrap()).unwrap();
+            std::fs::write(&waits, next.to_string()).unwrap();
+        };
+        let hands: &dyn Hands = &*backend.joined;
+        // By the user, by a restart, by a schedule and after a crash.
+        for way in 0..4 {
+            wait();
+            let started = match way {
+                0 => gpui_kit::block_on(backend.start("a", false)),
+                1 => gpui_kit::block_on(backend.restart("a")),
+                2 => runtime.block_on(hands.start("a", hands.stops("a"))),
+                _ => runtime.block_on(hands.start_after_crash("a", 1, hands.stops("a"))),
+            };
+            // It has nothing to be started with, which is found after that.
+            assert!(
+                matches!(started, Err(StartError::Problems(_))),
+                "{way}: {started:?}"
+            );
+            assert!(off.join("pack.mcmeta").exists(), "{way}");
+            assert!(!on.exists() && !waits.exists(), "{way}");
+            assert!(!dir.join(".mcsm-restore").exists(), "{way}");
+            std::fs::remove_dir_all(&off).unwrap();
+        }
+        assert_eq!(backend.take_content_left(), Vec::new());
+
+        // What cannot be done for what the user did meanwhile is told, and
+        // keeps the server from nothing.
+        wait();
+        std::fs::remove_dir_all(&on).unwrap();
+        let started = gpui_kit::block_on(backend.start("a", false));
+        assert!(
+            matches!(started, Err(StartError::Problems(_))),
+            "{started:?}"
+        );
+        let left = vec![("a".to_string(), vec!["pack".to_string()])];
+        assert_eq!(backend.take_content_left(), left);
+        assert_eq!(backend.take_content_left(), Vec::new());
+    }
+
+    #[test]
     fn a_start_of_a_schedule_is_given_up_for_a_stop_since_it_was_asked_for() {
         let (temp, runtime, backend) = core();
         add(&backend, &temp.path().join("a"), "a");
@@ -4110,6 +4234,43 @@ mod tests {
         let started = gpui_kit::block_on(backend.start("a", false));
         assert!(
             matches!(started, Err(StartError::Problems(_))),
+            "{started:?}"
+        );
+    }
+
+    /// As when a new version of the app is about to take its place, and then
+    /// something is in the way after all.
+    #[test]
+    fn an_end_of_the_app_that_is_not_taken_gives_up_no_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let (backend, is_reached, go_on) = holding_copies(&temp, &runtime);
+        started(&backend);
+        // One that waits for a backup.
+        let backing_up = backend.back_up("a", String::new());
+        is_reached.recv_timeout(PATIENCE).unwrap();
+        let joined = backend.joined.clone();
+        let waiting = runtime.spawn(async move { Hands::start(&*joined, "a", 0).await });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished());
+
+        assert!(!backend.end_starts_unless(&mut || true));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished(), "it still waits for the backup");
+        go_on.send(()).unwrap();
+        gpui_kit::block_on(backing_up).unwrap();
+        // It gets as far as any start of this server: it is not given up.
+        let started = runtime.block_on(waiting).unwrap();
+        assert!(
+            matches!(started, Err(StartError::Problems(_))),
+            "{started:?}"
+        );
+
+        // With nothing in the way it is as when the app ends.
+        assert!(backend.end_starts_unless(&mut || false));
+        let started = gpui_kit::block_on(backend.start("a", false));
+        assert!(
+            matches!(started, Err(StartError::Other(Error::Cancelled))),
             "{started:?}"
         );
     }
