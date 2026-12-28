@@ -24,6 +24,7 @@ use mcsm_core::jobs::{JobState, JobView, Jobs};
 use mcsm_core::model::{LaunchSpec, Server, ServerKind};
 use mcsm_core::paths::Paths;
 use mcsm_core::plans::{AUTO_BACKUP, PlanStore, Plans, Schedule, Step as PlanStep, When};
+use mcsm_core::reach::Kept;
 use mcsm_core::run::{self, RunState, Supervisor};
 use mcsm_core::store::{Listed, Store};
 use mcsm_core::{CoreCtx, Error};
@@ -139,6 +140,7 @@ fn core(paths: &Paths) -> CoreCtx {
         layout: Arc::new(mcsm_core::layout::LayoutStore::open(paths)),
         plans: Arc::new(PlanStore::open(paths)),
         cores: mcsm_core::cores::Cores::open(paths),
+        reach: mcsm_core::reach::Reach::open(paths),
         http,
     }
 }
@@ -1335,4 +1337,20 @@ async fn the_plans_of_a_copy_are_written_down_before_it_is_listed() {
     assert_eq!(plans, Plans::for_new_server());
     // Nothing of them is in its folder.
     assert!(!names(&made.dir).iter().any(|name| name.contains("plans")));
+}
+
+#[tokio::test]
+async fn what_was_found_about_the_connection_does_not_go_along_with_a_copy() {
+    let world = World::new();
+    world.add("a");
+    let reach = world.ctx.reach.clone();
+    reach
+        .change(&world.ctx.store, "a", |kept| {
+            kept.domain = Some("play.example.com".to_string());
+        })
+        .unwrap();
+    // The copy listens at another port: none of it holds for that.
+    let (made, _) = world.copy("a", ALL).await;
+    assert_eq!(reach.get(&made.config.id), Kept::default());
+    assert!(reach.get("a").domain.is_some());
 }

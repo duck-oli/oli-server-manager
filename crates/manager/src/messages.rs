@@ -14,6 +14,7 @@ use mcsm_core::{
     model::JavaVendor,
     places::{self, Kind, Refused, Spot},
     plans::BadSchedule,
+    reach::NotAllowed,
     run::{Problem, StartError},
 };
 use mcsm_ui::bar::format_size;
@@ -562,6 +563,37 @@ pub fn explain(e: &Error) -> Notice {
         Error::BadArchive(name) => Notice::new(
             format!("{}의 압축을 풀 수 없습니다.", file_name(name)),
             "파일을 다시 받거나 다시 압축해 주세요.",
+        ),
+        Error::Firewall(why) => explain_firewall(*why),
+    }
+}
+
+fn explain_firewall(why: NotAllowed) -> Notice {
+    let n = |what: &str, fix: &str| Notice::new(what, fix);
+    match why {
+        NotAllowed::Managed => n(
+            "이 PC의 방화벽은 회사나 학교에서 관리해 규칙을 바꿀 수 없습니다.",
+            "PC를 관리하는 곳에 물어보세요.",
+        ),
+        NotAllowed::AllBlocked => n(
+            "Windows 방화벽이 들어오는 연결을 모두 막고 있습니다.",
+            "Windows 방화벽 설정에서 들어오는 연결을 모두 차단하는 것을 끈 뒤 다시 시도하세요.",
+        ),
+        NotAllowed::OtherRule => n(
+            "Windows 방화벽의 다른 규칙이 이 포트를 막고 있습니다.",
+            "Windows 방화벽의 인바운드 규칙에서 그 규칙을 끈 뒤 다시 시도하세요.",
+        ),
+        NotAllowed::ThisJava => n(
+            "Windows 방화벽에 이 서버의 Java를 막는 규칙이 있습니다.",
+            "막는 규칙을 끄고 허용하세요.",
+        ),
+        NotAllowed::JavaPlace => n(
+            "이 서버의 Java가 있는 곳은 방화벽 규칙에 넣을 수 없습니다.",
+            "이 PC의 드라이브에 있고 폴더 이름에 %가 없는 Java로 바꾼 뒤 다시 시도하세요.",
+        ),
+        NotAllowed::Failed => n(
+            "Windows 방화벽에 규칙을 넣지 못했습니다.",
+            "잠시 뒤 다시 시도하세요.",
         ),
     }
 }

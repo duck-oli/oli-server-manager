@@ -26,6 +26,7 @@ use mcsm_core::{
     model::JavaVendor,
     places::{Kind, Refused, Spot},
     plans::BadSchedule,
+    reach::NotAllowed,
     run::{Orphan, Problem, RunState, StartError},
     store::{AppSettings, CloseBehavior},
 };
@@ -534,6 +535,12 @@ fn every_error() -> Vec<Error> {
         Error::ListUnreadable { file: "ops.json" },
         Error::WorldInUse,
         Error::BadArchive(name()),
+        Error::Firewall(NotAllowed::Managed),
+        Error::Firewall(NotAllowed::AllBlocked),
+        Error::Firewall(NotAllowed::OtherRule),
+        Error::Firewall(NotAllowed::ThisJava),
+        Error::Firewall(NotAllowed::JavaPlace),
+        Error::Firewall(NotAllowed::Failed),
     ]
     .into_iter()
     .chain(

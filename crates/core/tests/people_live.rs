@@ -75,15 +75,22 @@ impl World {
         let http = Arc::new(Http::new(&paths).unwrap());
         let java = JavaStore::new(&paths)
             .with_sources("http://127.0.0.1:9/all.json", "http://127.0.0.1:9/adoptium");
+        let store = Arc::new(Store::open(&paths).unwrap());
+        let modrinth =
+            mcsm_core::content::modrinth::Modrinth::at(http.clone(), "http://127.0.0.1:9".into());
+        let contents =
+            mcsm_core::content::Contents::new(&paths, store.clone(), http.clone(), modrinth);
         let ctx = CoreCtx {
             paths: paths.clone(),
-            store: Arc::new(Store::open(&paths).unwrap()),
+            contents,
+            store,
             java: Arc::new(java),
             catalog: Catalog::open(&paths, http.clone()),
             jobs: Arc::new(Jobs::new()),
             layout: Arc::new(mcsm_core::layout::LayoutStore::open(&paths)),
             plans: Arc::new(PlanStore::open(&paths)),
             cores: mcsm_core::cores::Cores::open(&paths),
+            reach: mcsm_core::reach::Reach::open(&paths),
             http,
         };
         let exe = java_exe(&paths);

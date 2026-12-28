@@ -28,6 +28,7 @@ use crate::import::Seen;
 use crate::install::{HOLDER, forget_core};
 use crate::model::{JavaVendor, Server, ServerConfig};
 use crate::paths::{Paths, simplified};
+use crate::reach::forget_reach;
 use crate::run::{DEFAULT_PORT, Records, can_start_in, listed_port};
 use crate::{Error, Result};
 
@@ -659,6 +660,13 @@ impl Store {
         (!state.entries.iter().any(|entry| same_id(&entry.id, id))).then(work)
     }
 
+    /// Runs `work` if a listed server has the id. It stays listed until `work`
+    /// is done.
+    pub(crate) fn if_listed<T>(&self, id: &str, work: impl FnOnce() -> T) -> Option<T> {
+        let state = self.lock();
+        state.entries.iter().any(|entry| entry.id == id).then(work)
+    }
+
     /// Whether a server could be listed at `dir`, a resolved path that need not
     /// exist: `AlreadyListed`, `Nested` or `BackupFolder` if not.
     pub(crate) fn check_folder(&self, dir: &Path) -> Result<()> {
@@ -976,6 +984,7 @@ impl Store {
         // noted anew.
         let _ = forget_core(&self.paths.state, &removed.id);
         forget_undo(&self.paths.state, &removed.id);
+        forget_reach(&self.paths.state, &removed.id);
         Ok(())
     }
 

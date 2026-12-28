@@ -7,6 +7,7 @@ use crate::config::ParseError;
 use crate::files::LockReason;
 use crate::places::{Kind, Refused};
 use crate::plans::BadSchedule;
+use crate::reach::NotAllowed;
 
 /// What helps where the worlds of a backup do not go back alone, see
 /// [`Error::WorldOfOtherKind`].
@@ -392,6 +393,9 @@ pub enum Error {
     /// is taken in its place.
     #[error("the build the modpack is made for is gone")]
     BuildGone,
+    /// The firewall of Windows was not told to let friends in.
+    #[error("the firewall was not changed: {0:?}")]
+    Firewall(NotAllowed),
 }
 
 impl Error {
@@ -502,6 +506,14 @@ impl Error {
             Error::PackWithoutMods => "pack without mods",
             Error::PackKindUnknown => "pack kind unknown",
             Error::BuildGone => "build gone",
+            Error::Firewall(why) => match why {
+                NotAllowed::Managed => "firewall is managed",
+                NotAllowed::AllBlocked => "firewall blocks all",
+                NotAllowed::OtherRule => "firewall has another rule",
+                NotAllowed::ThisJava => "firewall blocks this java",
+                NotAllowed::JavaPlace => "no firewall rule for this java",
+                NotAllowed::Failed => "firewall",
+            },
         }
     }
 }

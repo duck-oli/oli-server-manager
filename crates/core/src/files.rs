@@ -1236,6 +1236,11 @@ fn go_to(entered: Entered, at: &RelPath) -> Result<Place> {
 pub(crate) struct Reached(Place);
 
 impl Reached {
+    /// The place as Windows names it, for opening what was checked.
+    pub(crate) fn path(&self) -> &Path {
+        &self.0.path
+    }
+
     pub(crate) fn is_file(&self) -> bool {
         self.0.meta.as_ref().is_some_and(Metadata::is_file)
     }
