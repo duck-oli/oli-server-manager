@@ -30,7 +30,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 # Writes what `tracing` records into the log file, without what `may_log` keeps out.
 tracing-subscriber.workspace = true
-windows-sys = { workspace = true, features = ["Wdk_System_Threading", "Win32_Storage_Packaging_Appx", "Win32_System_Diagnostics_Debug", "Win32_System_Environment", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, features = ["Wdk_System_Threading", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_Diagnostics_Debug", "Win32_System_Environment", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_UI_WindowsAndMessaging"] }
 # What an installer says of itself.
 zip.workspace = true
 

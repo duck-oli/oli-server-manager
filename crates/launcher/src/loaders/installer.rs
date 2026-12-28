@@ -273,14 +273,14 @@ fn look(target: &Path, profile: &Profile, id: String, game: String) -> Result<Ma
         if !at.is_file() {
             return Err(Error::BadLoader("a file it names is not there"));
         }
-        if !listed.is_at(&at) {
+        if !listed.is_at(&at).map_err(failed(&at))? {
             return Err(mismatch(&at));
         }
     }
     for library in &profile.libraries {
         if let Some(listed) = library.file()? {
             let at = libraries.join(&listed.path);
-            if at.is_file() && !listed.is_at(&at) {
+            if at.is_file() && !listed.is_at(&at).map_err(failed(&at))? {
                 return Err(mismatch(&at));
             }
         }

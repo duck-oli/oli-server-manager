@@ -2,8 +2,8 @@
 //! launcher needs of one is laid into its folder, as the loader's own installer
 //! would. That is the loader's version folder and its libraries. Nothing there is
 //! written over: a file that is broken is put aside, and one that is as it should be
-//! stays. The version file goes last, so that a break leaves no half loader that
-//! looks whole.
+//! stays. The version file goes last, and a run is noted before its first file, so
+//! that a break leaves no half loader that looks whole.
 //!
 //! Fabric and Quilt hand out that file themselves, and the official launcher fetches
 //! what it names. NeoForge and Forge have an installer, which is run in a folder of
@@ -48,7 +48,7 @@ pub struct Job {
     pub minecraft: PathBuf,
     /// A folder of the app's own, for what is only needed while a loader is made.
     pub tmp: PathBuf,
-    /// A folder of the app's own, where is noted what a finished run has checked.
+    /// A folder of the app's own that is kept, where is noted what a run has checked.
     pub notes: PathBuf,
     pub outside: Arc<dyn Outside>,
     /// The steps, the bytes of each, and what an installer prints. It has to be read

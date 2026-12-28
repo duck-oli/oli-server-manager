@@ -36,9 +36,10 @@ pub enum Error {
     /// This build of Forge can only be set up by hand, in a window of its own.
     #[error("this build of the loader cannot be set up")]
     LoaderTooOld,
-    /// The version file of a loader is in the folder of the official launcher, cannot
-    /// be used and is not one the app laid, or something other than a file is where a
-    /// file of the loader goes. It names that one alone, and nothing of it is touched.
+    /// A file of a loader is in the folder of the official launcher and cannot be
+    /// used, and it is not for the app to take away: it differs and nothing shows
+    /// which is right, it is a version file the app did not lay, no name is left to
+    /// put it aside under, or it is no file at all. It names that one alone.
     #[error("{0} is there and cannot be used")]
     LoaderDiffers(String),
     /// The launcher knows as many managers as it keeps.
