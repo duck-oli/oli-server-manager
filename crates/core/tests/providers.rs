@@ -289,6 +289,14 @@ async fn java_is_8_when_mojang_names_none() {
     assert_eq!(mojang_java(&f, "26.4.1").await.unwrap(), 8);
 }
 
+/// What a server needs of Mojang's answer does not hang on what it says of the game.
+#[tokio::test]
+async fn a_strange_word_on_the_game_does_not_stop_what_a_server_needs() {
+    let body = r#"{"id":"26.4.1","downloads":{"client":"junk"},"javaVersion":{"majorVersion":25}}"#;
+    let f = FixtureFetch::new().with(URL_26_4_1, body);
+    assert_eq!(mojang_java(&f, "26.4.1").await.unwrap(), 25);
+}
+
 #[tokio::test]
 async fn broken_mojang_answers_are_errors() {
     for body in [
