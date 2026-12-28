@@ -235,6 +235,15 @@ struct Seen {
     expires: Option<i64>,
 }
 
+/// Whether a server without accounts has never had this one. For a command about
+/// such a name the game looks it up itself, and can come to another number than
+/// the server makes of the name: that of it in lower case, or of an account.
+pub(super) fn is_new_to_the_game(server_dir: &Path, who: &Account) -> bool {
+    let is_from_names = lists::read(server_dir)
+        .is_ok_and(|lists| Numbers::of(server_dir, lists.online_mode) == Numbers::FromNames);
+    is_from_names && !seen(server_dir).iter().any(|seen| seen.who == *who)
+}
+
 /// What `usercache.json` holds, the oldest first. It is only a note of the
 /// server's: one that cannot be read is as none. The game writes the latest
 /// first, which tells entries of one time apart.

@@ -17,9 +17,9 @@ use mcsm_core::java::JavaStore;
 use mcsm_core::jobs::Jobs;
 use mcsm_core::model::ServerKind;
 use mcsm_core::paths::Paths;
-use mcsm_core::people::Account;
 use mcsm_core::people::lists::{Edit, Undo};
 use mcsm_core::people::live::Told;
+use mcsm_core::people::{Account, offline_uuid};
 use mcsm_core::plans::PlanStore;
 use mcsm_core::run::{Level, Options, RunState, Supervisor};
 use mcsm_core::store::Store;
@@ -1874,4 +1874,105 @@ async fn a_new_run_of_an_arclight_is_asked_again() {
     world.log(NOBODY_THERE);
     world.write(WHITELIST, &listed(STEVE, ""));
     answer(allow).await;
+}
+
+/// A server without accounts that runs, with all its lists empty.
+async fn without_accounts(kind: ServerKind, args: &str, limit: Duration) -> World {
+    let world = World::new(kind, args, limit);
+    world.set("online-mode=false");
+    world.with_lists().await
+}
+
+/// Who has never been on such a server, with the number it makes of the name.
+fn newcomer() -> Account {
+    Account {
+        name: "Nobody".to_string(),
+        uuid: offline_uuid("Nobody"),
+    }
+}
+
+/// A list with the one of this name, by the number of just that spelling.
+fn entry_named(name: &str) -> String {
+    let uuid = offline_uuid(name);
+    format!(r#"[{{"uuid":"{uuid}","name":"{name}","level":4}}]"#)
+}
+
+#[tokio::test]
+async fn a_new_name_the_game_gives_another_number_is_told_apart() {
+    let world = without_accounts(ServerKind::Vanilla, "", LONG).await;
+    let rows = [
+        (Edit::Op(newcomer()), OPS, "deop nobody"),
+        (
+            Edit::Allow(newcomer()),
+            WHITELIST,
+            "whitelist remove nobody",
+        ),
+        (
+            Edit::Ban {
+                who: newcomer(),
+                reason: None,
+            },
+            BANNED,
+            "pardon nobody",
+        ),
+    ];
+    for (at, (edit, file, back)) in rows.into_iter().enumerate() {
+        let asked = world.tell(edit);
+        world.sent(2 * at + 1).await;
+        world.write(file, &entry_named("nobody"));
+        assert_eq!(world.sent(2 * at + 2).await[2 * at + 1], back);
+        world.write(file, "[]");
+        assert_eq!(answer(asked).await, Told::NewName, "{back}");
+    }
+}
+
+#[tokio::test]
+async fn a_new_name_the_server_only_complains_of_is_told_apart() {
+    let world = without_accounts(ServerKind::Fabric, "", SHORT).await;
+    let asked = world.tell(Edit::Allow(newcomer()));
+    world.sent(1).await;
+    world.log("Couldn't find profile with name: Nobody");
+    assert_eq!(answer(asked).await, Told::NewName);
+}
+
+#[tokio::test]
+async fn a_server_that_says_nothing_of_a_new_name_is_only_silent() {
+    let world = without_accounts(ServerKind::Vanilla, "--read-when go", SHORT).await;
+    let told = answer(world.tell(Edit::Op(newcomer()))).await;
+    let silent = Told::NotTaken {
+        said: Vec::new(),
+        sent: true,
+    };
+    assert_eq!(told, silent);
+}
+
+#[tokio::test]
+async fn what_is_not_taken_for_another_reason_stays_as_it_was_told() {
+    let is_not_taken = |told: Told, of: &str| {
+        assert!(
+            matches!(told, Told::NotTaken { sent: true, .. }),
+            "{of}: {told:?}"
+        );
+    };
+    // Paper takes a name as it is typed.
+    let paper = without_accounts(ServerKind::Paper, "", SHORT).await;
+    is_not_taken(answer(paper.tell(Edit::Op(newcomer()))).await, "paper");
+
+    // With accounts the number is not made of the name.
+    let accounts = World::new(ServerKind::Vanilla, "", SHORT)
+        .with_lists()
+        .await;
+    is_not_taken(answer(accounts.tell(Edit::Op(steve()))).await, "accounts");
+
+    // Who has been there the game knows.
+    let seen = without_accounts(ServerKind::Vanilla, "", SHORT).await;
+    seen.write("usercache.json", &entry_named("Nobody"));
+    is_not_taken(answer(seen.tell(Edit::Op(newcomer()))).await, "seen");
+
+    // What it gave to another one is still there: that is not to be hidden.
+    let kept = without_accounts(ServerKind::Vanilla, "", SHORT).await;
+    let asked = kept.tell(Edit::Op(newcomer()));
+    kept.sent(1).await;
+    kept.write(OPS, &entry_named("nobody"));
+    is_not_taken(answer(asked).await, "kept");
 }

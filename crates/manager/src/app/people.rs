@@ -210,6 +210,7 @@ impl Came {
         match self {
             Came::Back(Changed::Done(_)) => None,
             Came::Back(Changed::NotTaken { .. }) => Some("not taken"),
+            Came::Back(Changed::NewName) => Some("new name"),
             Came::NoSuchPlayer => Some("no such player"),
             Came::NoNumber => Some("no number"),
             Came::Failed(error) => Some(kind_of(error)),
@@ -542,6 +543,14 @@ impl AppModel {
         let off = self.view_of(server).is_some_and(|view| view.state.is_off());
         let notices = match came {
             Came::Back(Changed::Done(_)) => return,
+            // In one line: what the server printed tells no one what to do.
+            Came::Back(Changed::NewName) => match kind {
+                Kind::Undo => vec![Notice::new(NEW_NAME, "")],
+                _ => {
+                    title = NEW_NAME;
+                    Vec::new()
+                }
+            },
             Came::Back(Changed::NotTaken { said, sent }) => {
                 let said = said.iter().map(|line| plain(line));
                 let said: Vec<Notice> = said
@@ -601,6 +610,8 @@ impl AppModel {
         self.tell_of_people(server, title, notices, cx);
     }
 }
+
+const NEW_NAME: &str = "처음 들어오는 이름은 서버를 끈 뒤 추가할 수 있습니다";
 
 pub(crate) const NO_SUCH_PLAYER: &str = "그런 이름의 계정이 없습니다";
 

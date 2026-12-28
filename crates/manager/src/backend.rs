@@ -322,6 +322,9 @@ pub enum Changed {
     /// The server did not take it. `said` are the first lines its console had,
     /// and none where nothing was sent to it.
     NotTaken { said: Vec<String>, sent: bool },
+    /// The server did not take a name it has never had. It can be added while
+    /// the server is off.
+    NewName,
 }
 
 /// What the page of the connection shows of a server, read anew each time.
@@ -1027,6 +1030,7 @@ fn changed(told: live::Told) -> Changed {
     match told {
         live::Told::Done(back) => Changed::Done(way_back(back, true)),
         live::Told::NotTaken { said, sent } => Changed::NotTaken { said, sent },
+        live::Told::NewName => Changed::NewName,
     }
 }
 

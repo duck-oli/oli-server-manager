@@ -635,6 +635,40 @@ fn a_server_that_answers_nothing_to_what_was_sent_is_said_to_be_silent(cx: &mut 
 }
 
 #[gpui_kit::test]
+fn a_new_name_that_waits_for_the_server_to_be_off_is_said_in_one_line(cx: &mut TestAppContext) {
+    const WHEN_OFF: &str = "처음 들어오는 이름은 서버를 끈 뒤 추가할 수 있습니다";
+    let run = players(cx);
+    // Given to a typed name, whitelist and OP alike.
+    for tab in ["OP", "화이트리스트"] {
+        run.backend.set_people_new_name();
+        run.click(cx, tab);
+        run.click(
+            cx,
+            if tab == "OP" {
+                "OP 추가"
+            } else {
+                "유저 추가"
+            },
+        );
+        run.fill(cx, NAME, "Nobody");
+        run.answer(cx, "추가");
+        assert!(run.has(cx, WHEN_OFF), "{tab}");
+        assert!(!run.has(cx, "서버가 받아들이지 않았습니다"), "{tab}");
+        assert!(!run.has(cx, "되돌리기"), "{tab}");
+        run.close_dialog(cx);
+    }
+
+    // A way back that needs the name anew.
+    run.click(cx, "모두");
+    run.menu(cx, "Mindeulle");
+    run.click(cx, "OP 빼기");
+    run.backend.set_people_new_name();
+    run.click(cx, "되돌리기");
+    assert!(run.has(cx, "되돌리지 못했습니다"));
+    assert!(run.has(cx, WHEN_OFF));
+}
+
+#[gpui_kit::test]
 fn the_words_of_a_server_are_shown_without_what_colors_or_hides_them(cx: &mut TestAppContext) {
     let run = players(cx);
     run.backend

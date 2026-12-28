@@ -23,6 +23,7 @@ use super::lists::{
     self, Back, Edit, List, Step, Undo, Whom, Written, check, given_reason, holds, is_so, op_level,
     player, time_of, whom_of, written,
 };
+use super::who::is_new_to_the_game;
 use super::{Account, has_control, is_player_name, reason_of};
 use crate::model::ServerKind;
 use crate::ping::Players;
@@ -55,6 +56,10 @@ pub enum Told {
     /// first lines the console had after the command, for the screen only. A
     /// server can say nothing to one that was sent: `sent` tells whether any was.
     NotTaken { said: Vec<String>, sent: bool },
+    /// It is not, for a name a server without accounts has never had: for such
+    /// a one the game took another number, which was taken back, or none at
+    /// all. It can be added while the server is off.
+    NewName,
 }
 
 impl Told {
@@ -588,7 +593,7 @@ impl Asking<'_> {
                 Err(_) if has_sent => return Ok(self.not_taken()),
                 told => told?,
             };
-            if matches!(told, Told::NotTaken { .. }) {
+            if matches!(told, Told::NotTaken { .. } | Told::NewName) {
                 return Ok(told.after(has_sent));
             }
             has_sent |= told != Told::Done(None);
@@ -606,6 +611,14 @@ impl Asking<'_> {
             Whom::Player(_, who) => others(before, who),
             Whom::Address(_) => Vec::new(),
         };
+        // Paper takes a name as it is typed.
+        let is_new = match whom {
+            Whom::Player(_, who) => {
+                !matches!(self.kind, ServerKind::Paper | ServerKind::Purpur)
+                    && is_new_to_the_game(&self.dir, who)
+            }
+            Whom::Address(_) => false,
+        };
         self.tell_command(edit)?;
         let dir = self.dir.clone();
         let look = |_| {
@@ -620,6 +633,8 @@ impl Asking<'_> {
             (!others.is_empty()).then_some(Came::Others(others))
         };
         let came = self.watch(look).await;
+        // Another number, taken back; or nothing, of which the server spoke.
+        let mut was_another = came.is_none() && !self.said.is_empty() && !self.is_over();
         // What it did not give in time, or could not be taken back.
         let is_open = match came {
             Some(Came::Asked(entry)) => {
@@ -628,7 +643,8 @@ impl Asking<'_> {
             }
             Some(Came::Others(others)) => {
                 let backs = removals(whom.list(), others);
-                !self.take_back(backs).await
+                was_another = self.take_back(backs).await;
+                !was_another
             }
             None => true,
         };
@@ -642,7 +658,10 @@ impl Asking<'_> {
                 old,
             });
         }
-        Ok(self.not_taken())
+        Ok(match is_new && was_another {
+            true => Told::NewName,
+            false => self.not_taken(),
+        })
     }
 
     async fn tell_removal(&mut self, edit: &Edit, whom: &Whom, before: &[Written]) -> Result<Told> {
