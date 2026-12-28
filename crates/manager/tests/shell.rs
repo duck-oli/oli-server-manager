@@ -471,6 +471,8 @@ fn every_error() -> Vec<Error> {
         Error::StillRunning,
         Error::NothingToStart,
         Error::NotAServer(path()),
+        Error::NotContent,
+        Error::BadAddress,
         Error::UnsuitableFolder(path()),
         Error::OwnFolder(path()),
         Error::BackupFolder {

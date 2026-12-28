@@ -376,6 +376,14 @@ pub fn explain(e: &Error) -> Notice {
             "이 폴더에서 서버를 찾지 못했습니다.",
             "server.properties나 서버 jar가 있는 폴더를 고르세요.",
         ),
+        Error::NotContent => n(
+            "모드, 플러그인, 데이터팩이 아닙니다.",
+            "jar이나 zip 파일, 데이터팩 폴더를 고르세요.",
+        ),
+        Error::BadAddress => n(
+            "받을 수 없는 주소입니다.",
+            "https로 시작하는 인터넷 주소를 넣으세요.",
+        ),
         Error::UnsuitableFolder(_) => n(
             "이 폴더는 서버로 추가할 수 없습니다.",
             "서버 파일만 들어 있는 폴더를 고르세요.",

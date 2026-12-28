@@ -142,7 +142,7 @@ impl Contents {
         unusable.map_or(Ok(()), Err)
     }
 
-    async fn blocking<T: Send + 'static>(
+    pub(super) async fn blocking<T: Send + 'static>(
         &self,
         work: impl FnOnce(&Contents) -> T + Send + 'static,
     ) -> T {
@@ -492,7 +492,7 @@ impl Known {
 }
 
 /// What is noted of the file as it is now.
-fn known<'a>(record: &'a Record, entry: &Entry) -> Option<&'a Known> {
+pub(super) fn known<'a>(record: &'a Record, entry: &Entry) -> Option<&'a Known> {
     let known = record.files.get(&entry.at)?;
     let same = !entry.folder && known.size == entry.size && known.modified == entry.modified;
     same.then_some(known)
@@ -504,7 +504,7 @@ fn fit_of(server: &Server, kind: Kind) -> Option<Fit> {
 }
 
 /// Whether what a file is made for, as far as told, is what the server takes.
-fn any_fits(loaders: &[impl AsRef<str>], fit: &Fit) -> bool {
+pub(super) fn any_fits(loaders: &[impl AsRef<str>], fit: &Fit) -> bool {
     let mut loaders = loaders.iter().map(AsRef::as_ref).peekable();
     loaders.peek().is_none() || loaders.any(|loader| fit.loaders.contains(&loader))
 }
@@ -618,7 +618,7 @@ fn name_needs(items: &mut [Item], entries: &[Entry], record: &Record) {
 }
 
 /// What the file says of itself, read again only when it changed.
-fn facts_for(held: &Held, server_dir: &Path, entry: &Entry) -> Facts {
+pub(super) fn facts_for(held: &Held, server_dir: &Path, entry: &Entry) -> Facts {
     let file = server_dir.join(&entry.path);
     // A folder is small to read, and does not tell when a file in it changed.
     if entry.folder {
@@ -762,7 +762,7 @@ fn seconds(time: SystemTime) -> i64 {
 }
 
 /// The SHA-512 of a file that is no link.
-fn sha512_of(file: &Path) -> io::Result<Sha512> {
+pub(super) fn sha512_of(file: &Path) -> io::Result<Sha512> {
     let mut opened = open_plain(file)?;
     let meta = opened.metadata()?;
     if is_link(&meta) || !meta.is_file() {
@@ -793,7 +793,7 @@ fn put_off<T>(answer: Result<T>, unusable: &mut Option<Error>) -> Result<Option<
 }
 
 /// A question to Modrinth that is not waited for without end.
-async fn within<T>(question: impl Future<Output = Result<T>>) -> Result<T> {
+pub(super) async fn within<T>(question: impl Future<Output = Result<T>>) -> Result<T> {
     let answered = tokio::time::timeout(QUESTION, question).await;
     answered.unwrap_or(Err(Error::Offline))
 }

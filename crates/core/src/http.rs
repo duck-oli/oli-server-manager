@@ -1,10 +1,13 @@
 //! Requests to the outside and verified downloads.
 
 pub(crate) mod handle;
+mod public;
 
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -17,6 +20,7 @@ use sha2::{Sha256, Sha512};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) use handle::{full_name, long_path};
+pub(crate) use public::may_ask;
 
 use crate::paths::Paths;
 use crate::{APP_ID, Error, Result};
@@ -96,14 +100,13 @@ pub struct Http {
     retry_delays: [Duration; 3],
     max_answer: u64,
     max_file: u64,
+    /// Set when a name was not looked up for where it leads. Only of `for_public`.
+    refused: Option<Arc<AtomicBool>>,
 }
 
 impl Http {
     pub fn new(_paths: &Paths) -> Result<Http> {
-        let client = reqwest::Client::builder()
-            .user_agent(format!("{APP_ID}/{}", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(TIMEOUT)
-            .read_timeout(TIMEOUT)
+        let client = client()
             .redirect(Policy::custom(|attempt| {
                 if may_follow(attempt.previous(), attempt.url()) {
                     attempt.follow()
@@ -118,6 +121,7 @@ impl Http {
             retry_delays: RETRY_DELAYS,
             max_answer: MAX_ANSWER,
             max_file: MAX_FILE,
+            refused: None,
         })
     }
 
@@ -241,7 +245,14 @@ impl Http {
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
-        let response = request.send().await.map_err(request_error)?;
+        let response = request.send().await.map_err(|error| {
+            let refused = self.refused.as_ref();
+            if refused.is_some_and(|refused| refused.load(Ordering::Acquire)) {
+                Error::BadAddress
+            } else {
+                request_error(error)
+            }
+        })?;
         let status = response.status();
         if !status.is_success() {
             return Err(Error::HttpStatus(status.as_u16()));
@@ -280,6 +291,14 @@ impl Fetch for Http {
         let request = self.client.post(url).json(body);
         self.body(url, request, self.max_answer).await
     }
+}
+
+/// A client as every request of the app's is made.
+fn client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent(format!("{APP_ID}/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(TIMEOUT)
+        .read_timeout(TIMEOUT)
 }
 
 /// Whether a request that came by `previous`, the first of all being what was asked
