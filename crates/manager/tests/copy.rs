@@ -2,12 +2,13 @@
 //! backend in memory: nothing here touches the disk, the network or a server.
 
 use std::{
+    cell::Cell,
     rc::Rc,
     time::{Duration, SystemTime},
 };
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Entity, Modifiers, MouseButton, MouseDownEvent,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, Modifiers, MouseButton, MouseDownEvent,
     MouseUpEvent, Pixels, PlatformInput, Point, TestAppContext, VisualTestContext, Window, px,
     size,
     test::{TestQueryExt as _, TestWindowExt as _},
@@ -42,13 +43,21 @@ const PARTS: [&str; 7] = [
     "백업 설정과 예약",
 ];
 const LEFT: &str = "구동기 밖에서 켜져 있습니다";
-const UNFINISHED: &str = "되살리기가 끝나지 않았습니다";
+const UNFINISHED: &str = "되살리기가 중간에 멈췄습니다. 구동기를 다시 켜세요";
+const COPYING: &str = "복사하는 중입니다";
+const FINISHING: &str = "복사를 마치는 중";
+const CANCEL_DOWNLOADS: &str = "받는 중인 파일을 취소하고 끝낼까요?";
 const BACKING_UP: &str = "백업 작업이 끝난 뒤에 복사할 수 있습니다";
 
-struct FakeDesktop;
+#[derive(Default)]
+struct FakeDesktop {
+    quits: Cell<usize>,
+}
 
 impl Desktop for FakeDesktop {
-    fn quit(&self, _: &mut App) {}
+    fn quit(&self, _: &mut App) {
+        self.quits.set(self.quits.get() + 1);
+    }
 
     fn notify(&self, _: Notification) {}
 
@@ -63,6 +72,7 @@ impl Desktop for FakeDesktop {
 
 struct Run {
     backend: Rc<DemoBackend>,
+    desktop: Rc<FakeDesktop>,
     model: Entity<AppModel>,
 }
 
@@ -71,13 +81,18 @@ fn launch(cx: &mut TestAppContext, backend: DemoBackend) -> Run {
     cx.update(mcsm_ui::init);
     cx.update(|cx| cx.set_reduce_motion(true));
     let backend = Rc::new(backend);
+    let desktop = Rc::new(FakeDesktop::default());
     let model = cx.update(|cx| {
-        let model = AppModel::launch(backend.clone(), Rc::new(FakeDesktop), cx);
+        let model = AppModel::launch(backend.clone(), desktop.clone(), cx);
         open_main_window(&model, cx);
         model
     });
     cx.run_until_parked();
-    let run = Run { backend, model };
+    let run = Run {
+        backend,
+        desktop,
+        model,
+    };
     let window = run.open(cx);
     cx.update_window(window, |_, window, _| window.activate_window())
         .unwrap();
@@ -238,6 +253,28 @@ impl Run {
                 .iter()
                 .any(|found| found.focused() == Some(true))
         })
+    }
+
+    fn model<R>(
+        &self,
+        cx: &mut TestAppContext,
+        f: impl FnOnce(&mut AppModel, &mut Context<AppModel>) -> R,
+    ) -> R {
+        let result = cx.update(|cx| self.model.update(cx, f));
+        cx.run_until_parked();
+        result
+    }
+
+    /// [x] of the window.
+    fn close(&self, cx: &mut TestAppContext) {
+        let model = self.model.clone();
+        self.step(cx, |window, cx| {
+            model.update(cx, |model, cx| model.close_requested(window, cx));
+        });
+    }
+
+    fn quits(&self) -> usize {
+        self.desktop.quits.get()
     }
 
     fn copies(&self) -> Vec<CopyRequest> {
@@ -411,10 +448,14 @@ fn the_name_follows_the_rules_and_the_next_free_number(cx: &mut TestAppContext) 
     assert_eq!(run.copies()[0].name, "새 건축");
     assert_eq!(run.copies()[0].from, "build");
 
-    // A copy that is being made has taken its name already.
-    run.right_click(cx, "참나무 마을, 켜짐");
-    run.click_id(cx, "menu-copy");
-    run.copy(cx);
+    // A server that is being made has taken its name already.
+    let mut jobs = run.jobs();
+    let mut coming = jobs[0].clone();
+    coming.id = 7;
+    coming.title = "참나무 마을 (3)".into();
+    jobs.push(coming);
+    run.backend.set_jobs(jobs);
+    cx.run_until_parked();
     run.right_click(cx, "참나무 마을, 켜짐");
     run.click_id(cx, "menu-copy");
     assert_eq!(run.value(cx, "이름"), "참나무 마을 (4)");
@@ -622,6 +663,7 @@ fn the_button_is_off_where_a_copy_cannot_be_made(cx: &mut TestAppContext) {
     assert!(!run.disabled(cx, COPY));
 
     // A restore that left the folder half done.
+    run.backend.set_restore_unfinished(OAK, true);
     let failed = JobState::Failed(std::sync::Arc::new(Error::RestoreUnfinished(OAK.into())));
     run.backend
         .set_backup_jobs(vec![job(Work::Restore, failed)]);
@@ -643,6 +685,254 @@ fn an_unfinished_restore_of_the_last_run_keeps_the_button_off(cx: &mut TestAppCo
     run.click(cx, "설정");
     assert!(run.disabled(cx, COPY));
     assert_eq!(run.description(cx, COPY), UNFINISHED);
+}
+
+/// The state is that of the server as it is now, not of what once failed.
+#[gpui_kit::test]
+fn the_button_comes_back_once_the_folder_is_whole_again(cx: &mut TestAppContext) {
+    let run = settings(cx, DemoBackend::copy_mockup());
+    let restore = |id, state| BackupJob {
+        id,
+        server_id: OAK.into(),
+        work: Work::Restore,
+        stage: Stage::Copying,
+        done: 0,
+        total: None,
+        state,
+    };
+    let failed = |error| JobState::Failed(std::sync::Arc::new(error));
+    let stops_half_done = |cx: &mut TestAppContext, id| {
+        run.backend.set_restore_unfinished(OAK, true);
+        let how = failed(Error::RestoreUnfinished(OAK.into()));
+        run.backend.set_backup_jobs(vec![restore(id, how)]);
+        cx.run_until_parked();
+        run.press(cx, "escape");
+        assert_eq!(run.description(cx, COPY), UNFINISHED);
+    };
+
+    // Another one that fails and leaves the folder as it was changes nothing.
+    stops_half_done(cx, 1);
+    let how = failed(Error::DiskFull { need: None });
+    run.backend.set_backup_jobs(vec![restore(2, how)]);
+    run.backend.set_restore_unfinished(OAK, true);
+    cx.run_until_parked();
+    run.press(cx, "escape");
+    assert_eq!(run.description(cx, COPY), UNFINISHED);
+
+    // One that is done.
+    run.backend
+        .set_backup_jobs(vec![restore(3, JobState::Done)]);
+    run.backend.set_restore_unfinished(OAK, false);
+    cx.run_until_parked();
+    assert!(!run.disabled(cx, COPY));
+
+    // One that failed for something else, but had mended the folder first.
+    stops_half_done(cx, 4);
+    let how = failed(Error::DiskFull { need: None });
+    run.backend.set_backup_jobs(vec![restore(5, how)]);
+    run.backend.set_restore_unfinished(OAK, false);
+    cx.run_until_parked();
+    run.press(cx, "escape");
+    assert!(!run.disabled(cx, COPY));
+}
+
+/// What the start of the app found can be over by the time it is told: a
+/// folder whose record is all that was left of a restore is told of once.
+#[gpui_kit::test]
+fn what_the_start_found_and_the_core_has_forgotten_keeps_nothing_off(cx: &mut TestAppContext) {
+    let demo = DemoBackend::copy_mockup();
+    demo.set_recovered(vec![(
+        OAK.to_string(),
+        Err(Error::RestoreUnfinished(OAK.into())),
+    )]);
+    demo.set_restore_unfinished(OAK, false);
+    let run = launch(cx, demo);
+    run.press(cx, "escape");
+    run.click(cx, "설정");
+    assert!(!run.disabled(cx, COPY));
+}
+
+#[gpui_kit::test]
+fn a_server_that_is_copied_is_neither_copied_again_nor_deleted(cx: &mut TestAppContext) {
+    const REMOVALS: [&str; 2] = ["목록에서 빼기", "휴지통으로 보내기"];
+    let run = asked(cx);
+    run.copy(cx);
+    let job = run.jobs()[0].id;
+    // Running or not, it is the copy that is in the way.
+    for state in [
+        RunState::Running {
+            since: SystemTime::now(),
+        },
+        RunState::Stopped,
+    ] {
+        run.backend.set_state(OAK, state);
+        cx.run_until_parked();
+        assert!(run.disabled(cx, COPY));
+        assert_eq!(run.description(cx, COPY), COPYING);
+        for button in REMOVALS {
+            assert!(run.disabled(cx, button), "{button}");
+            assert_eq!(run.description(cx, button), COPYING);
+        }
+        run.step(cx, |window, cx| window.right_click("server-oak", cx));
+        run.step(cx, |window, _| {
+            for entry in ["menu-copy", "menu-delete"] {
+                let entry = window.find(entry);
+                assert_eq!(entry.disabled(), Some(true));
+                assert_eq!(entry.description(), Some(COPYING));
+            }
+        });
+        run.press(cx, "escape");
+    }
+
+    // Only the one that is read.
+    run.step(cx, |window, cx| window.right_click("server-build", cx));
+    run.step(cx, |window, _| {
+        assert_ne!(window.find("menu-copy").disabled(), Some(true));
+    });
+    run.press(cx, "escape");
+
+    run.backend.finish_job(job, Vec::new());
+    cx.run_until_parked();
+    assert!(!run.disabled(cx, COPY));
+    for button in REMOVALS {
+        assert!(!run.disabled(cx, button), "{button}");
+    }
+}
+
+#[gpui_kit::test]
+fn the_progress_page_speaks_of_a_copy(cx: &mut TestAppContext) {
+    let run = asked(cx);
+    run.copy(cx);
+    let job = run.jobs()[0].id;
+    run.model(cx, |model, cx| model.watch_job(job, cx));
+    assert!(run.shows(cx, "서버를 복사하고 있습니다"));
+    assert!(run.has(cx, "복사 취소"));
+    assert!(!run.has(cx, "만들기 취소"));
+
+    run.backend.fail_job(job, Error::DiskFull { need: None });
+    cx.run_until_parked();
+    assert!(run.shows(cx, "서버를 복사하지 못했습니다"));
+    assert!(!run.shows(cx, "서버를 만들지 못했습니다"));
+
+    run.click(cx, "다시 시도");
+    let again = run.jobs().last().unwrap().id;
+    run.model(cx, |model, cx| model.watch_job(again, cx));
+    run.backend.finish_job(again, Vec::new());
+    cx.run_until_parked();
+    assert!(run.shows(cx, "서버를 복사했습니다"));
+}
+
+/// The same, with every server off and a copy under way.
+fn copying_with_all_off(cx: &mut TestAppContext) -> (Run, u64) {
+    let run = asked(cx);
+    run.copy(cx);
+    for id in run.model(cx, |model, _| model.live()) {
+        run.backend.set_state(&id, RunState::Stopped);
+    }
+    cx.run_until_parked();
+    let job = run.jobs()[0].id;
+    (run, job)
+}
+
+fn cancelled(run: &Run) -> Vec<u64> {
+    let calls = run.backend.calls();
+    let ids = calls.iter().filter_map(|call| match call {
+        Call::CancelJob(id) => Some(*id),
+        _ => None,
+    });
+    ids.collect()
+}
+
+#[gpui_kit::test]
+fn quitting_waits_for_the_copy_as_for_a_backup(cx: &mut TestAppContext) {
+    let (run, job) = copying_with_all_off(cx);
+    run.model(cx, |model, cx| model.quit_from_tray(cx));
+    assert_eq!(run.quits(), 0, "the server is being read");
+    assert!(!run.has(cx, CANCEL_DOWNLOADS));
+    assert!(run.has(cx, FINISHING));
+    // Nothing new is begun meanwhile.
+    let request = run.copies()[0].clone();
+    run.model(cx, |model, cx| model.start(OAK, false, cx));
+    assert_eq!(run.copies(), [request]);
+
+    run.backend.finish_job(job, Vec::new());
+    cx.run_until_parked();
+    assert_eq!(run.quits(), 1);
+    assert_eq!(cancelled(&run), Vec::<u64>::new());
+}
+
+#[gpui_kit::test]
+fn closing_the_window_waits_for_the_copy_as_for_a_backup(cx: &mut TestAppContext) {
+    let (run, job) = copying_with_all_off(cx);
+    run.close(cx);
+    assert_eq!(run.quits(), 0);
+    assert!(!run.has(cx, CANCEL_DOWNLOADS));
+    assert!(run.has(cx, FINISHING));
+    run.backend.finish_job(job, Vec::new());
+    cx.run_until_parked();
+    assert_eq!(run.quits(), 1);
+    assert_eq!(cancelled(&run), Vec::<u64>::new());
+}
+
+#[gpui_kit::test]
+fn cancelling_the_downloads_leaves_the_copy_to_its_end(cx: &mut TestAppContext) {
+    const KEPT: &str = "복사는 마친 뒤에 끝냅니다.";
+    let (run, job) = copying_with_all_off(cx);
+    let mut jobs = run.jobs();
+    let mut download = jobs[0].clone();
+    download.id = 7;
+    download.title = "새 서버".into();
+    download.step = Step::Download;
+    jobs.push(download);
+    run.backend.set_jobs(jobs);
+    cx.run_until_parked();
+
+    run.model(cx, |model, cx| model.quit_from_tray(cx));
+    assert!(run.has(cx, CANCEL_DOWNLOADS));
+    assert!(run.shows(cx, KEPT));
+    run.answer(cx, "취소하고 끝내기");
+    assert_eq!(cancelled(&run), [7]);
+    assert_eq!(run.quits(), 0);
+    assert!(run.has(cx, FINISHING));
+    run.backend.finish_job(job, Vec::new());
+    cx.run_until_parked();
+    assert_eq!(run.quits(), 1);
+}
+
+#[gpui_kit::test]
+fn servers_that_stop_for_the_end_leave_the_copy_to_be_waited_for(cx: &mut TestAppContext) {
+    let run = asked(cx);
+    run.copy(cx);
+    let job = run.jobs()[0].id;
+    run.model(cx, |model, cx| model.quit_from_tray(cx));
+    assert!(run.backend.calls().contains(&Call::Stop(OAK.into())));
+    for id in run.model(cx, |model, _| model.live()) {
+        run.backend.set_state(&id, RunState::Stopped);
+    }
+    cx.run_until_parked();
+    assert_eq!(run.quits(), 0);
+    assert!(run.has(cx, FINISHING));
+    run.backend.finish_job(job, Vec::new());
+    cx.run_until_parked();
+    assert_eq!(run.quits(), 1);
+}
+
+#[gpui_kit::test]
+fn windows_does_not_wait_for_a_copy(cx: &mut TestAppContext) {
+    let run = asked(cx);
+    run.copy(cx);
+    assert!(!run.model(cx, |model, _| model.live()).is_empty());
+    run.model(cx, |model, cx| model.session_ending(cx));
+    for id in run.model(cx, |model, _| model.live()) {
+        run.backend.set_state(&id, RunState::Stopped);
+    }
+    cx.run_until_parked();
+    assert_eq!(run.quits(), 1);
+    assert_eq!(
+        cancelled(&run),
+        Vec::<u64>::new(),
+        "the next start takes away what is left"
+    );
 }
 
 #[gpui_kit::test]

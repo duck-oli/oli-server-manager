@@ -632,7 +632,7 @@ impl AppModel {
             // after them.
             _ if self.session => false,
             Intent::QuitAfterDownloads => self.awaits_downloads(),
-            Intent::Run | Intent::Quit => self.active_jobs() > 0,
+            Intent::Run | Intent::Quit => self.active_downloads().next().is_some(),
         }
     }
 
@@ -743,6 +743,13 @@ impl AppModel {
             .iter()
             .filter(|job| matches!(job.state, JobState::Active))
             .count()
+    }
+
+    /// The jobs that the end of the app offers to cancel.
+    fn active_downloads(&self) -> impl Iterator<Item = &JobView> {
+        self.jobs
+            .iter()
+            .filter(|job| matches!(job.state, JobState::Active) && self.waited_as(job.id).is_none())
     }
 
     /// The dot on the download button.
@@ -1215,15 +1222,11 @@ impl AppModel {
         let told = settings.is_some_and(|s| s.tray_notice_shown);
         let running = self.live().len();
         let keeps = self.backend.schedules_keep_app();
-        match on_close(behavior, running, self.active_jobs(), told, keeps) {
+        let downloads = self.active_downloads().count();
+        match on_close(behavior, running, downloads, told, keeps) {
             CloseAction::HideToTray { notify } => {
                 self.intent = if running == 0 && !keeps {
-                    self.awaited = self
-                        .jobs
-                        .iter()
-                        .filter(|job| matches!(job.state, JobState::Active))
-                        .map(|job| job.id)
-                        .collect();
+                    self.awaited = self.active_downloads().map(|job| job.id).collect();
                     Intent::QuitAfterDownloads
                 } else {
                     Intent::Run
@@ -1268,7 +1271,7 @@ impl AppModel {
     pub fn quit_from_tray(&mut self, cx: &mut Context<Self>) {
         if self.quitting() || self.hold_back(Leave::Quit, cx) {
             self.show_window(cx);
-        } else if self.active_jobs() > 0 {
+        } else if self.active_downloads().next().is_some() {
             self.show_window(cx);
             self.ask(Question::CancelDownloads, cx);
         } else if self.live().is_empty() {
@@ -1342,11 +1345,7 @@ impl AppModel {
         self.intent = Intent::Quit;
         self.keep_overdue_only();
         if cancel_jobs {
-            let active = self
-                .jobs
-                .iter()
-                .filter(|job| matches!(job.state, JobState::Active));
-            for job in active {
+            for job in self.active_downloads() {
                 self.backend.cancel_job(job.id);
             }
         }
@@ -1410,7 +1409,10 @@ impl AppModel {
     }
 
     fn in_the_way(&self) -> bool {
-        !self.live().is_empty() || self.held_by_downloads() || self.held_by_backups()
+        !self.live().is_empty()
+            || self.held_by_downloads()
+            || self.held_by_backups()
+            || self.held_by_work().is_some()
     }
 
     /// Whether a backup holds up the end of the app: one that goes on or was
@@ -1495,7 +1497,7 @@ impl AppModel {
                 }
             }
             Intent::Quit => {
-                if self.live().is_empty() && self.active_jobs() == 0 {
+                if self.live().is_empty() && self.active_downloads().next().is_none() {
                     self.quit(cx);
                 }
             }

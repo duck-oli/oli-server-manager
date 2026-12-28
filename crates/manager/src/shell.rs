@@ -316,12 +316,18 @@ impl Shell {
                 "취소",
                 Some(("그래도 켜기", BtnStyle::Primary)),
             ),
-            Question::CancelDownloads => (
-                "받는 중인 파일을 취소하고 끝낼까요?".to_string(),
-                vec!["새로 만들던 서버는 지웁니다.".to_string()],
-                "계속 받기",
-                Some(("취소하고 끝내기", BtnStyle::Secondary)),
-            ),
+            Question::CancelDownloads => {
+                let mut lines = vec!["새로 만들던 서버는 지웁니다.".to_string()];
+                if model.held_by_work().is_some() {
+                    lines.push("복사는 마친 뒤에 끝냅니다.".to_string());
+                }
+                (
+                    "받는 중인 파일을 취소하고 끝낼까요?".to_string(),
+                    lines,
+                    "계속 받기",
+                    Some(("취소하고 끝내기", BtnStyle::Secondary)),
+                )
+            }
             Question::Orphans(orphans) => {
                 let names = names(&mut orphans.iter().map(|o| o.server_id.as_str()));
                 (
@@ -808,6 +814,8 @@ impl Shell {
             (format!("서버 {live}개를 저장하고 끄는 중"), None)
         } else if model.held_by_backups() {
             ("백업을 마치는 중".to_string(), None)
+        } else if let Some(title) = model.held_by_work() {
+            (title.to_string(), None)
         } else {
             let what = if model.held_by_downloads() {
                 "받던 파일을 정리하는 중"

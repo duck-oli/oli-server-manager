@@ -136,10 +136,13 @@ pub(super) fn view(
 
     let heading = match &job.state {
         JobState::Active if adds => "서버 폴더를 추가하고 있습니다".to_string(),
+        JobState::Active if copy => "서버를 복사하고 있습니다".to_string(),
         JobState::Active => "서버를 만들고 있습니다".to_string(),
         JobState::Done if adds => "서버를 추가했습니다".to_string(),
+        JobState::Done if copy => "서버를 복사했습니다".to_string(),
         JobState::Done => "서버를 다 만들었습니다".to_string(),
         JobState::Failed(_) if adds => "서버를 추가하지 못했습니다".to_string(),
+        JobState::Failed(_) if copy => "서버를 복사하지 못했습니다".to_string(),
         JobState::Failed(_) => "서버를 만들지 못했습니다".to_string(),
         JobState::Cancelled => explain(&Error::Cancelled).what,
     };
@@ -171,10 +174,10 @@ pub(super) fn view(
                 body = body.child(caption("job-slow", SPIGOT_TAKES_LONG));
             }
             let model = page.model.clone();
-            let cancel = if adds {
-                "추가 취소"
-            } else {
-                "만들기 취소"
+            let cancel = match () {
+                () if adds => "추가 취소",
+                () if copy => "복사 취소",
+                () => "만들기 취소",
             };
             actions = actions.child(
                 button("job-cancel", "취소", BtnStyle::Secondary)

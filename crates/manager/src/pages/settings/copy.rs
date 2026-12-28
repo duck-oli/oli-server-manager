@@ -36,7 +36,9 @@ const TITLE: &str = "서버 복사";
 const REMOVING: &str = "서버를 삭제하고 있습니다";
 const CHECKING: &str = "서버가 켜져 있는지 확인하고 있습니다";
 const LEFT: &str = "구동기 밖에서 켜져 있습니다";
-const UNFINISHED: &str = "되살리기가 끝나지 않았습니다";
+const UNFINISHED: &str = "되살리기가 중간에 멈췄습니다. 구동기를 다시 켜세요";
+/// Why a server that is read for a copy is neither copied nor removed.
+pub(super) const COPYING: &str = "복사하는 중입니다";
 const BACKING_UP: &str = "백업 작업이 끝난 뒤에 복사할 수 있습니다";
 const WORLD: &str = "인벤토리와 발전 과제 포함";
 const CONTENT: &str = "모드, 플러그인과 그 설정, 데이터팩";
@@ -76,6 +78,9 @@ pub(crate) fn not_copyable(model: &AppModel, id: &str) -> Option<String> {
     let item = model.servers().iter().find(|item| item.id == id)?;
     if model.removing(id) {
         return Some(REMOVING.to_string());
+    }
+    if model.is_copied(id) {
+        return Some(COPYING.to_string());
     }
     match &item.content {
         Content::Broken(notice) => return Some(notice.what.clone()),

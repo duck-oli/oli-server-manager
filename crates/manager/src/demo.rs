@@ -280,6 +280,8 @@ struct DemoCopying {
     sizes: HashMap<String, CopySizes>,
     /// Holds what is asked of the sizes back.
     held_sizes: Option<watch::Sender<bool>>,
+    /// The servers whose folders a restore left half done.
+    unfinished: HashSet<String>,
 }
 
 impl DemoBackend {
@@ -343,6 +345,19 @@ impl DemoBackend {
     /// The copies that were asked for.
     pub fn copies(&self) -> Vec<CopyRequest> {
         self.lock().copying.asked.clone()
+    }
+
+    /// Whether a restore has left the folder of a server half done, from now
+    /// on. It is a change of the backups.
+    pub fn set_restore_unfinished(&self, id: &str, unfinished: bool) {
+        {
+            let mut inner = self.lock();
+            match unfinished {
+                true => inner.copying.unfinished.insert(id.to_string()),
+                false => inner.copying.unfinished.remove(id),
+            };
+        }
+        self.backups_changed.send_modify(|count| *count += 1);
     }
 
     /// The sizes of a server are not answered until they are let go.
@@ -1417,7 +1432,11 @@ impl DemoBackend {
 
     /// What the app finds of the folders in which a backup was being put back.
     pub fn set_recovered(&self, recovered: Vec<(String, Result<()>)>) {
-        self.lock().backups.recovered = recovered;
+        let mut inner = self.lock();
+        let failed = recovered.iter().filter(|(_, how)| how.is_err());
+        let failed: Vec<String> = failed.map(|(id, _)| id.clone()).collect();
+        inner.copying.unfinished.extend(failed);
+        inner.backups.recovered = recovered;
     }
 
     /// The servers that may not be saving their world.
@@ -2766,6 +2785,10 @@ impl Backend for DemoBackend {
 
     fn maybe_not_saving(&self) -> Fut<Vec<String>> {
         ready(self.lock().backups.not_saving.clone())
+    }
+
+    fn restore_unfinished(&self, id: &str) -> Fut<bool> {
+        ready(self.lock().copying.unfinished.contains(id))
     }
 
     fn backups(&self, id: &str) -> Fut<Result<backup::Overview>> {

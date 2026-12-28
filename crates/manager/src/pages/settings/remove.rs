@@ -17,7 +17,7 @@ use mcsm_ui::{
     tokens::{StyledText as _, color, size, text},
 };
 
-use super::{SettingsPage, run::note};
+use super::{SettingsPage, copy::COPYING, run::note};
 use crate::{
     app::{AppModel, Page},
     backend::BrokenWhy,
@@ -46,6 +46,10 @@ fn unread(error: &Error) -> bool {
 /// Why the server cannot be removed now. No download works on a listed server:
 /// a new one is not listed before it is done.
 pub(crate) fn held(model: &AppModel, id: &str) -> Option<&'static str> {
+    // On or off, it is read to the end first.
+    if model.is_copied(id) {
+        return Some(COPYING);
+    }
     match model.status_of(id) {
         Some(RunState::Left { .. }) => Some(LEFT),
         Some(RunState::Unknown) => Some(CHECKING),

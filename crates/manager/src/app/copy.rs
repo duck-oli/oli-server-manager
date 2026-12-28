@@ -2,7 +2,11 @@
 //! the app knows which of those are copies, and of which server.
 
 use gpui_kit::Context;
-use mcsm_core::{Error, copy::CopyRequest, jobs::JobState};
+use mcsm_core::{
+    Error,
+    copy::CopyRequest,
+    jobs::{JobState, JobView},
+};
 
 use super::AppModel;
 use crate::messages::{Notice, explain, explain_copy};
@@ -44,13 +48,35 @@ impl AppModel {
         }
     }
 
+    /// Whether a server is read for a copy that is being made.
+    pub(crate) fn is_copied(&self, id: &str) -> bool {
+        let read = |job: u64| self.copies.get(&job).is_some_and(|from| from == id);
+        self.downloads()
+            .any(|job| matches!(job.state, JobState::Active) && read(job.id))
+    }
+
     /// Whether the start of a server waits for the copy that reads it.
     pub(crate) fn waits_for_copy(&self, id: &str) -> bool {
-        let read = |job: u64| self.copies.get(&job).is_some_and(|from| from == id);
-        let copied = self
-            .downloads()
-            .any(|job| matches!(job.state, JobState::Active) && read(job.id));
-        self.busy_starting(id) && copied
+        self.busy_starting(id) && self.is_copied(id)
+    }
+
+    /// What the app says while its end waits for this job, as it waits for a
+    /// backup: such a job is neither asked about nor cancelled for the end.
+    /// `None` for a download, which is. Whatever else changes a server as a job
+    /// belongs here too.
+    pub(super) fn waited_as(&self, job: u64) -> Option<&'static str> {
+        self.is_copy(job).then_some("복사를 마치는 중")
+    }
+
+    /// What holds up the end of the app beside downloads and backups. Windows
+    /// does not wait for it: the next start takes away what was left half made.
+    pub(crate) fn held_by_work(&self) -> Option<&'static str> {
+        if self.session {
+            return None;
+        }
+        let active = |job: &&JobView| matches!(job.state, JobState::Active);
+        let mut active = self.downloads().filter(active);
+        active.find_map(|job| self.waited_as(job.id))
     }
 
     /// Why a job failed, in the words that fit what it did.

@@ -442,6 +442,8 @@ pub trait Backend: 'static {
     fn recovered(&self) -> Fut<Vec<(String, Result<()>)>>;
     /// The servers that run and may not be saving their world.
     fn maybe_not_saving(&self) -> Fut<Vec<String>>;
+    /// Whether a restore has left the folder of a server half done, as it is now.
+    fn restore_unfinished(&self, id: &str) -> Fut<bool>;
     fn backups(&self, id: &str) -> Fut<Result<backup::Overview>>;
     /// What is done with the backups. One that has ended is listed until the next
     /// one of its server begins.
@@ -1537,6 +1539,16 @@ impl Backend for CoreBackend {
     fn maybe_not_saving(&self) -> Fut<Vec<String>> {
         let backups = self.joined.backups.clone();
         blocking(&self.runtime, Vec::new, move || backups.maybe_not_saving())
+    }
+
+    fn restore_unfinished(&self, id: &str) -> Fut<bool> {
+        let (backups, id) = (self.joined.backups.clone(), id.to_string());
+        // What cannot be looked at may be half done.
+        blocking(
+            &self.runtime,
+            || true,
+            move || backups.restore_unfinished(&id),
+        )
     }
 
     fn backups(&self, id: &str) -> Fut<Result<backup::Overview>> {
