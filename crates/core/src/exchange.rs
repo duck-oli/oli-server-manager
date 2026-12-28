@@ -1520,11 +1520,16 @@ fn take_back(
     // Only one that is empty: what someone put there since is not the app's.
     for folder in made.iter().rev() {
         let path = path_of(root, folder);
-        match std::fs::remove_dir(&path) {
-            Ok(()) => reached(Moment::MovedBack),
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => {}
-            Err(error) => return Err(failed(&path, error)),
+        // As patiently as all else is moved: whoever looks into what has
+        // just appeared must not leave the server broken off.
+        let removed = patiently(limit, || match std::fs::remove_dir(&path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => Ok(false),
+            Err(error) => Err(failed(&path, error)),
+        })?;
+        if removed {
+            reached(Moment::MovedBack);
         }
     }
     Ok(back.kept)
@@ -3192,6 +3197,45 @@ mod tests {
         expected.push(pair("world/data/minecraft/rules.dat.edited", "mine"));
         expected.sort();
         assert_eq!(server_of(&place), expected);
+        assert!(!place.is_unfinished() && !place.has_rest());
+    }
+
+    #[test]
+    fn a_folder_that_was_made_and_is_held_for_a_moment_is_waited_for() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let place = with_world();
+        let before = server_of(&place);
+        let swap = place.swap();
+        let (begun, units) = moves(&swap);
+        // It ends when the folders are made and nothing is moved yet.
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            begun.run(units, Vec::new(), &free, &|step| {
+                if step == SwapStep::Moving {
+                    resume_unwind(Box::new(()));
+                }
+            })
+        }));
+        assert!(ended.is_err());
+        // Another program looks into one of them, as a virus scanner does
+        // with what has just appeared, and lets nobody remove it meanwhile.
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let mut held = OpenOptions::new();
+        let held = held.read(true).share_mode(3).custom_flags(BACKUP_SEMANTICS);
+        let held = held.open(place.root.join("world/data/minecraft")).unwrap();
+        let looking = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+
+        let patient = Swap {
+            held_limit: Duration::from_secs(5),
+            ..place.swap()
+        };
+        let (told, kept) = patient.recover_naming(|| Ok(()), &|_| {}).unwrap();
+        looking.join().unwrap();
+        assert_eq!(told, Recovered::TakenBack(Purpose::Core));
+        assert_eq!(kept, Vec::<String>::new());
+        assert_eq!(server_of(&place), before);
         assert!(!place.is_unfinished() && !place.has_rest());
     }
 
