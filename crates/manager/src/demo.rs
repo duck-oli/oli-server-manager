@@ -28,7 +28,7 @@ use mcsm_core::{
         worlds::{FoundWorld, PutWorld, World},
     },
     copy::{CopyRequest, CopySizes},
-    core_change::{CanChange, CoreWish, Undo as CoreUndo, Why},
+    core_change::{CanChange, Concern, CoreWish, Undo as CoreUndo, Why},
     files::TextFile,
     import::{Folder, Found, ImportRequest, Seen},
     install::{InstallRequest, InstallWarning, Step},
@@ -38,7 +38,7 @@ use mcsm_core::{
     metrics::{FolderSize, Mark, MarkKind, Net, Overview, Space, Usage},
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
     net_agent::{NetState, NoNet},
-    packs::{PackAbout, PackChanged, PackRequest, PackUndo, Read as PackRead, Source},
+    packs::{CanUpdate, PackAbout, PackChanged, PackRequest, PackUndo, Read as PackRead, Source},
     ping::Players,
     places::Kind,
     plans::{
@@ -83,6 +83,8 @@ pub enum Call {
     UpdatePack(String, bool),
     UndoPack(String, bool),
     ForgetKept(String),
+    /// The server, and the kept file that was read.
+    ReadKept(String, String),
     TakeBackContent(String),
     DropContentWaiting(String),
     /// The server, and the name or address that was looked at.
@@ -3276,8 +3278,18 @@ impl Backend for DemoBackend {
         self.newer_of(id)
     }
 
-    fn update_pack(&self, id: &str, to: Source, may_stop: bool) -> Fut<Result<PackChanged>> {
-        self.updated(id, to, may_stop)
+    fn can_update_pack(&self, id: &str, _: Source) -> Fut<CanUpdate> {
+        self.can_update(id)
+    }
+
+    fn update_pack(
+        &self,
+        id: &str,
+        to: Source,
+        agreed: Vec<Concern>,
+        may_stop: bool,
+    ) -> Fut<Result<PackChanged>> {
+        self.updated(id, to, agreed, may_stop)
     }
 
     fn pack_undo(&self, id: &str) -> Fut<Option<PackUndo>> {

@@ -17,11 +17,12 @@ use mcsm_core::{
         Item, Kind, Sha512,
         modrinth::{Channel, Found, Page, Query, Version, VersionFile, What},
     },
+    core_change::Concern,
     files::{TextEncoding, TextFile},
     install::Step,
     jobs::JobState,
     model::{LaunchSpec, ServerKind},
-    packs::{PackAbout, PackChanged, PackRequest, PackUndo, Read, Source},
+    packs::{CanUpdate, PackAbout, PackChanged, PackRequest, PackUndo, Read, Source},
     provider::GameVersion,
     run::RunState,
 };
@@ -51,6 +52,11 @@ pub(super) struct DemoPacks {
     held_newer: Option<watch::Sender<bool>>,
     held_about: Option<watch::Sender<bool>>,
     held_kept_reads: Option<watch::Sender<bool>>,
+    /// What is said before an update, in place of nothing.
+    concerns: Option<Result<Vec<Concern>>>,
+    held_asks: Option<watch::Sender<bool>>,
+    /// What each update was told the user agreed to.
+    agreed: Vec<Vec<Concern>>,
     /// What the next update answers, in place of the demo's own.
     update: Option<Result<PackChanged>>,
     /// The game version an update leaves the server with.
@@ -330,9 +336,12 @@ fn apply_update(
     {
         packs.newer.remove(id);
     }
-    // What earlier updates set aside stays.
+    // What earlier updates set aside stays. Each is kept under the pack that
+    // was left.
+    let left = packs.undo.get(id).and_then(|undo| undo.number.clone());
+    let left = left.unwrap_or_default();
     let set_aside = changed.settings_kept.iter().chain(&changed.mods_kept);
-    let set_aside: Vec<String> = set_aside.cloned().collect();
+    let set_aside: Vec<String> = set_aside.map(|place| format!("{left}/{place}")).collect();
     if !set_aside.is_empty() {
         let kept = packs.kept.entry(id.to_string()).or_default();
         kept.extend(set_aside);
@@ -449,6 +458,26 @@ impl DemoBackend {
     /// What the next update answers.
     pub fn set_pack_update(&self, changed: Result<PackChanged>) {
         self.lock().packs.update = Some(changed);
+    }
+
+    /// What is to be said before an update, or why there can be none.
+    pub fn set_pack_concerns(&self, concerns: Result<Vec<Concern>>) {
+        self.lock().packs.concerns = Some(concerns);
+    }
+
+    /// What each update was told the user agreed to.
+    pub fn pack_agreed(&self) -> Vec<Vec<Concern>> {
+        self.lock().packs.agreed.clone()
+    }
+
+    pub fn hold_pack_asks(&self) {
+        self.lock().packs.held_asks = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_pack_asks(&self) {
+        if let Some(held) = self.lock().packs.held_asks.take() {
+            held.send_replace(false);
+        }
     }
 
     pub fn hold_pack_updates(&self) {
@@ -594,12 +623,36 @@ impl DemoBackend {
         later(gate, move || Ok(newer))
     }
 
-    pub(super) fn updated(&self, id: &str, to: Source, may_stop: bool) -> Fut<Result<PackChanged>> {
+    pub(super) fn can_update(&self, _: &str) -> Fut<CanUpdate> {
+        let packs = &mut self.lock().packs;
+        let can = match packs.concerns.take() {
+            Some(Err(error)) => CanUpdate::No(error),
+            said => {
+                let concerns = said.and_then(Result::ok).unwrap_or_default();
+                packs.concerns = Some(Ok(concerns.clone()));
+                CanUpdate::Yes {
+                    concerns,
+                    may_exceed: false,
+                }
+            }
+        };
+        let gate = packs.held_asks.as_ref().map(watch::Sender::subscribe);
+        later(gate, move || can)
+    }
+
+    pub(super) fn updated(
+        &self,
+        id: &str,
+        to: Source,
+        agreed: Vec<Concern>,
+        may_stop: bool,
+    ) -> Fut<Result<PackChanged>> {
         self.call(Call::UpdatePack(id.to_string(), may_stop));
         let number = number_of(&to);
         let mut inner = self.lock();
         let packs = &mut inner.packs;
         packs.updates.push((id.to_string(), number, may_stop));
+        packs.agreed.push(agreed);
         let changed = packs.update.take().unwrap_or_else(|| {
             Ok(PackChanged {
                 settings_kept: vec!["config/cobblemon/main.json".to_string()],
@@ -669,6 +722,7 @@ impl DemoBackend {
     }
 
     pub(super) fn kept_text(&self, id: &str, name: &str) -> Fut<Result<TextFile>> {
+        self.call(Call::ReadKept(id.to_string(), name.to_string()));
         let listed = self.kept_of(id).iter().any(|kept| kept == name);
         let text = match listed {
             true => Ok(TextFile {

@@ -52,11 +52,11 @@ const CHANGE_NAME: &str = "서버의 코어 바꾸기";
 const BACKUP_FIRST: &str = "바꾸기 전에 서버 전체를 백업합니다.";
 const BACKUP_NOW: &str = "지금 상태는 먼저 백업합니다.";
 const EXCEEDS_TITLE: &str = "그래도 바꿀까요?";
-const WOULD_EXCEED: &str = "용량 제한을 넘을 수 있습니다.";
+pub(crate) const WOULD_EXCEED: &str = "용량 제한을 넘을 수 있습니다.";
 const PLAYERS_TITLE: &str = "서버를 끄고 바꿀까요?";
 const AWAY: &str = "백업이 있는 드라이브를 확인해 주세요";
-const OLDER: &str = "지금보다 낮은 버전이라 월드가 열리지 않을 수 있습니다.";
-const JAVA: &str = "고른 Java가 새 버전에 맞지 않습니다.";
+pub(crate) const OLDER: &str = "지금보다 낮은 버전이라 월드가 열리지 않을 수 있습니다.";
+pub(crate) const JAVA: &str = "고른 Java가 새 버전에 맞지 않습니다.";
 /// Said of a server that was made of a modpack.
 const PACK_MAY_NOT_FIT: &str = "모드팩과 맞지 않을 수 있습니다.";
 
@@ -1103,7 +1103,7 @@ fn field(name: &'static str, control: impl IntoElement) -> Div {
 }
 
 /// Something to look at before going on.
-fn warning(id: &'static str, said: impl Into<SharedString>) -> Div {
+pub(crate) fn warning(id: &'static str, said: impl Into<SharedString>) -> Div {
     div()
         .text(text::BODY)
         .text_color(color::WAIT)

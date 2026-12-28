@@ -281,6 +281,26 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "content-menu" => DemoBackend::content_menu_mockup(),
         "content-empty" => DemoBackend::content_empty_mockup(),
         "pack-find" | "pack-form" | "pack-update" => DemoBackend::pack_mockup(),
+        // A newer version that is for another mod loader and another Java.
+        "pack-loader" => {
+            let demo = DemoBackend::pack_mockup();
+            demo.set_pack_concerns(Ok(vec![Concern::ContentStops, Concern::JavaDoesNotFit]));
+            demo
+        }
+        // What two updates kept of the user's files.
+        "pack-kept" => {
+            let demo = DemoBackend::pack_mockup();
+            demo.set_pack_kept(
+                "cobble",
+                &[
+                    "1.8.2/config/cobblemon/main.json",
+                    "1.8.3/config/cobblemon/main.json",
+                    "1.8.3/config/waystones-common.toml",
+                    "1.8.3/mods/waystones-mine.jar",
+                ],
+            );
+            demo
+        }
         // As the mockup has it: the server of the pack is off.
         "pack-row" | "pack-open" | "pack-settings" => {
             let demo = DemoBackend::pack_mockup();
@@ -339,7 +359,8 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "pack-find" => Some(PackDemo::Find),
         "pack-form" => Some(PackDemo::Form),
         "pack-open" => Some(PackDemo::Open),
-        "pack-update" => Some(PackDemo::Update),
+        "pack-update" | "pack-loader" => Some(PackDemo::Update),
+        "pack-kept" => Some(PackDemo::Kept),
         "pack-settings" => Some(PackDemo::Settings),
         _ => None,
     };

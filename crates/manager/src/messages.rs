@@ -261,8 +261,8 @@ pub fn explain(e: &Error) -> Notice {
             "모드팩 버전을 다시 고르세요.",
         ),
         Error::PackUnsettled(_) => n(
-            "모드팩은 바뀌었지만 그 기록을 아직 쓰지 못했습니다.",
-            "잠시 뒤 다시 시도하세요. 그때까지 이 서버는 켜거나 바꿀 수 없습니다.",
+            "모드팩은 바뀌었지만 기록하지 못했습니다.",
+            "잠시 뒤 다시 하세요. 그때까지 서버를 켜거나 바꿀 수 없습니다.",
         ),
         // Where a button gives the changes up, it is asked there instead.
         Error::ContentWaits(_) => n(

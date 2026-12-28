@@ -16,7 +16,7 @@ use crate::content::Sha512;
 use crate::content::modrinth::Version;
 use crate::model::ServerKind;
 
-pub use about::{PackAbout, kept_name, pack_about, read_kept};
+pub use about::{PackAbout, pack_about, read_kept};
 pub use make::{PackRequest, memory_for};
 pub(crate) use make::{PackTools, make_from};
 pub use read::read;
