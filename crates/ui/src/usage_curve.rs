@@ -42,8 +42,6 @@ type Say = Rc<dyn Fn(usize) -> SharedString>;
 #[derive(Default)]
 struct Pointed {
     step: Option<usize>,
-    /// The step the curve shows, which can have been chosen elsewhere.
-    shown: Option<usize>,
     by_keys: bool,
     /// What hears of it, as of the last frame.
     handler: Option<HoverHandler>,
@@ -51,9 +49,7 @@ struct Pointed {
     _blur: Option<Subscription>,
 }
 
-/// Points at `step` and tells whoever wants to know, if that is new: another
-/// step than the curve pointed at, or than the one it shows, which can have
-/// been chosen or left elsewhere.
+/// Points at `step` and tells whoever wants to know, if that is new.
 fn point_at(
     pointed: &Entity<Pointed>,
     step: Option<usize>,
@@ -67,13 +63,10 @@ fn point_at(
             return None;
         }
         pointed.by_keys = by_keys && step.is_some();
-        // Leaving is only told by a curve that pointed at something.
-        let is_new = pointed.step != step || (step.is_some() && pointed.shown != step);
-        if !is_new {
+        if pointed.step == step {
             return None;
         }
         pointed.step = step;
-        pointed.shown = step;
         cx.notify();
         pointed.handler.clone()
     });
@@ -183,7 +176,6 @@ pub struct UsageCurve {
     scale: Scale,
     limit: Option<f32>,
     marks: Vec<CurveMark>,
-    hovered: Option<Option<usize>>,
     on_hover: Option<HoverHandler>,
     walk: Option<(SharedString, Say)>,
     moves: Option<(SharedString, u64)>,
@@ -206,7 +198,6 @@ pub fn usage_curve(
         scale: Scale::Percent,
         limit,
         marks,
-        hovered: None,
         on_hover: None,
         walk: None,
         moves: None,
@@ -233,16 +224,9 @@ impl UsageCurve {
         self
     }
 
-    /// Shows this step instead of the one under the mouse, so that several
-    /// curves can show the same one.
-    pub fn hovered(mut self, step: Option<usize>) -> Self {
-        self.hovered = Some(step);
-        self
-    }
-
     /// Lets the keyboard walk the curve: left and right from step to step,
     /// home and end to the ends, escape back to now, each from the step the
-    /// curve shows. It is then read as `name`, with what `say` tells of the
+    /// curve points at. It is then read as `name`, with what `say` tells of the
     /// step that is pointed at.
     pub fn walk(
         mut self,
@@ -382,15 +366,9 @@ impl RenderOnce for UsageCurve {
                 ..Pointed::default()
             }
         });
-        let shown = self.hovered.unwrap_or(pointed.read(cx).step);
-        let shown = shown.filter(|step| *step < STEPS);
-        // Whether others can have chosen what the curve shows.
-        let shared = self.hovered.is_some();
+        let shown = pointed.read(cx).step.filter(|step| *step < STEPS);
         let on_hover = self.on_hover.clone();
-        pointed.update(cx, |pointed, _| {
-            pointed.handler = on_hover;
-            pointed.shown = shown;
-        });
+        pointed.update(cx, |pointed, _| pointed.handler = on_hover);
         let name = match &self.walk {
             Some((name, _)) => name.clone(),
             None => self.spoken().into(),
@@ -500,10 +478,7 @@ impl RenderOnce for UsageCurve {
                         if event.keystroke.modifiers.modified() {
                             return;
                         }
-                        let (now, handler) = {
-                            let pointed = pointed.read(cx);
-                            (pointed.shown, pointed.handler.clone())
-                        };
+                        let now = pointed.read(cx).step;
                         let from = now.unwrap_or(LAST);
                         let to = match event.keystroke.key.as_str() {
                             "left" => Some(from.saturating_sub(1)),
@@ -516,17 +491,6 @@ impl RenderOnce for UsageCurve {
                             _ => return,
                         };
                         cx.stop_propagation();
-                        // The keys go on from what is shown.
-                        pointed.update(cx, |pointed, _| pointed.step = now);
-                        // A step chosen elsewhere is taken over before it is
-                        // left, so that whoever shares it hears of the leaving
-                        // from the curve that has it.
-                        if to.is_none()
-                            && shared
-                            && let (Some(step), Some(handler)) = (now, handler)
-                        {
-                            handler(Some(step), window, cx);
-                        }
                         point_at(&pointed, to, true, window, cx);
                     })
                     .children(focus_mark(&focus, radius::CONTROL, window))
@@ -980,7 +944,8 @@ mod tests {
     use std::cell::RefCell;
 
     use gpui_kit::{
-        AppContext as _, Context, Primitive, Render, TestAppContext, test::TestWindowExt as _,
+        AppContext as _, Context, Modifiers, Primitive, Render, TestAppContext, VisualTestContext,
+        test::TestWindowExt as _,
     };
 
     use super::*;
@@ -1038,6 +1003,16 @@ mod tests {
         widths: impl IntoIterator<Item = f32>,
         curve: impl Fn() -> UsageCurve + 'static,
     ) -> Vec<Painted> {
+        paint_pointed(cx, widths, None, curve)
+    }
+
+    /// The same with the mouse on the step `pointed` of each of them.
+    fn paint_pointed(
+        cx: &mut TestAppContext,
+        widths: impl IntoIterator<Item = f32>,
+        pointed: Option<usize>,
+        curve: impl Fn() -> UsageCurve + 'static,
+    ) -> Vec<Painted> {
         cx.update(crate::init);
         let window = cx.open_window(size(px(800.), px(300.)), |_, _| Page(WIDTH, curve));
         widths
@@ -1049,6 +1024,16 @@ mod tests {
                         cx.notify();
                     })
                     .unwrap();
+                if let Some(step) = pointed {
+                    cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+                        .unwrap();
+                    let at = point(px(width * step as f32 / LAST as f32), px(20.));
+                    VisualTestContext::from_window(window.into(), cx).simulate_mouse_move(
+                        at,
+                        None,
+                        Modifiers::default(),
+                    );
+                }
                 cx.update_window(window.into(), |_, window, cx| {
                     PAINTED.take();
                     window.refresh();
@@ -1175,9 +1160,8 @@ mod tests {
                 "… 외 1개",
             ),
         ] {
-            let painted = paint(cx, move || {
-                usage_curve("cpu", [Some(50.); 60], None, marks.clone()).hovered(shown)
-            });
+            let curve = move || usage_curve("cpu", [Some(50.); 60], None, marks.clone());
+            let painted = paint_pointed(cx, [WIDTH], shown, curve).remove(0);
             let [(name, area, mask)] = &painted.names[..] else {
                 panic!("{:?}", painted.names);
             };
@@ -1197,9 +1181,8 @@ mod tests {
     #[gpui_kit::test]
     fn a_name_that_fits_is_not_shortened(cx: &mut TestAppContext) {
         let marks = vec![mark(30, "민들레 접속"), mark(30, "도토리 접속")];
-        let painted = paint(cx, move || {
-            usage_curve("cpu", [Some(50.); 60], None, marks.clone()).hovered(Some(30))
-        });
+        let curve = move || usage_curve("cpu", [Some(50.); 60], None, marks.clone());
+        let painted = paint_pointed(cx, [WIDTH], Some(30), curve).remove(0);
         assert_eq!(painted.names[0].0, "도토리 접속, 민들레 접속");
     }
 
@@ -1210,8 +1193,7 @@ mod tests {
         marks: &[CurveMark],
     ) -> Vec<Option<(String, f32)>> {
         let marks = marks.to_vec();
-        let curve =
-            move || usage_curve("cpu", [Some(50.); 60], None, marks.clone()).hovered(Some(30));
+        let curve = move || usage_curve("cpu", [Some(50.); 60], None, marks.clone());
         let check = |painted: Painted| {
             assert!(painted.names.len() <= 1, "{:?}", painted.names);
             let (name, area, mask) = painted.names.into_iter().next()?;
@@ -1221,7 +1203,8 @@ mod tests {
             );
             Some((name, area.size.width.into()))
         };
-        paint_in(cx, widths, curve).into_iter().map(check).collect()
+        let painted = paint_pointed(cx, widths, Some(30), curve);
+        painted.into_iter().map(check).collect()
     }
 
     fn only_name(

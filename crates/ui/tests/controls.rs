@@ -1633,53 +1633,6 @@ fn curve_without_keyboard_is_not_a_tab_stop(cx: &mut TestAppContext) {
     });
 }
 
-/// The screen shows the same step on several curves.
-#[gpui_kit::test]
-fn curve_can_show_the_step_of_another_curve(cx: &mut TestAppContext) {
-    let window = open(cx, |_, _| {
-        div()
-            .w(px(590.))
-            .child(usage_curve("memory", [Some(50.); 60], None, vec![]).hovered(Some(30)))
-    });
-    step(cx, window, |window, _| {
-        assert_eq!(painted(window, color::TEXT)[0].center().x, px(300.));
-        assert_eq!(painted(window, color::OVER).len(), 1);
-    });
-}
-
-/// The keys go on from the step the curve shows, wherever it was chosen.
-#[gpui_kit::test]
-fn curve_keys_go_on_from_a_step_of_another_curve(cx: &mut TestAppContext) {
-    let shown: Rc<RefCell<Option<usize>>> = Rc::new(RefCell::new(Some(30)));
-    let seen: Rc<RefCell<Vec<Option<usize>>>> = Rc::default();
-    let window = open(cx, {
-        let (shown, seen) = (shown.clone(), seen.clone());
-        move |_, _| {
-            let (shown_now, seen) = (*shown.borrow(), seen.clone());
-            let shown = shown.clone();
-            div().w(px(590.)).child(
-                usage_curve("cpu", [Some(50.); 60], None, vec![])
-                    .hovered(shown_now)
-                    .walk("CPU", |step| format!("{step}번째").into())
-                    .on_hover(move |step, window, _| {
-                        seen.borrow_mut().push(step);
-                        *shown.borrow_mut() = step;
-                        window.refresh();
-                    }),
-            )
-        }
-    });
-    step(cx, window, |window, cx| window.press("tab", cx));
-    step(cx, window, |window, cx| window.press("left", cx));
-    assert_eq!(seen.borrow().last(), Some(&Some(29)));
-    // Chosen elsewhere again; escape leaves it.
-    *shown.borrow_mut() = Some(10);
-    step(cx, window, |window, _| window.refresh());
-    step(cx, window, |window, cx| window.press("escape", cx));
-    assert_eq!(seen.borrow().last(), Some(&None));
-    assert_eq!(*shown.borrow(), None);
-}
-
 /// A curve can take the height that is left where it is, and is never lower than
 /// the others.
 #[gpui_kit::test]

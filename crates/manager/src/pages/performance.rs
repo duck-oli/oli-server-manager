@@ -252,8 +252,9 @@ pub struct PerformancePage {
     model: Entity<AppModel>,
     /// The server the page shows.
     server: Option<String>,
-    /// The curve that is pointed at, and the step, which all curves show.
-    pointed: Option<(Metric, usize)>,
+    /// The step pointed at on each curve, by [`Metric`]. Only the card of that
+    /// curve tells of it.
+    pointed: [Option<usize>; 3],
 }
 
 impl PerformancePage {
@@ -266,55 +267,49 @@ impl PerformancePage {
         let mut page = PerformancePage {
             model,
             server: None,
-            pointed: None,
+            pointed: [None; 3],
         };
         page.sync(cx);
         page
     }
 
-    /// Lets go of the step pointed at when the curves are others, or are seen
+    /// Lets go of the steps pointed at when the curves are others, or are seen
     /// again.
     fn sync(&mut self, cx: &mut Context<Self>) {
         let model = self.model.read(cx);
         let id = model.selected().map(|item| item.id.clone());
         // The network's curve makes room for the reason why there is none, and
         // one that is gone cannot say that it was left.
-        let gone = self.pointed.is_some_and(|(of, _)| of == Metric::Net)
-            && model
-                .current()
-                .is_some_and(|view| Reading::of(view).unsupported().is_some());
-        if gone || id != self.server || model.page() != Page::Performance {
-            self.pointed = None;
+        let gone = model
+            .current()
+            .is_some_and(|view| Reading::of(view).unsupported().is_some());
+        if gone {
+            self.pointed[Metric::Net as usize] = None;
+        }
+        if id != self.server || model.page() != Page::Performance {
+            self.pointed = [None; 3];
         }
         self.server = id;
     }
 
     /// A curve says which step it points at, or that it points at none.
     fn point(&mut self, metric: Metric, step: Option<usize>, cx: &mut Context<Self>) {
-        match step {
-            Some(step) => self.pointed = Some((metric, step)),
-            // The one that was left may say so after the next one was entered.
-            None if self.pointed.is_some_and(|(of, _)| of == metric) => self.pointed = None,
-            None => return,
-        }
+        self.pointed[metric as usize] = step;
         cx.notify();
     }
 
-    /// The step of the history that the cards tell of, instead of now.
-    fn step(&self) -> Option<usize> {
-        self.pointed.map(|(_, step)| step)
+    /// The step of the history that the card of `metric` tells of, instead of
+    /// now.
+    fn step(&self, metric: Metric) -> Option<usize> {
+        self.pointed[metric as usize]
     }
 
-    /// Makes a curve show the pointed step with the others, and tell of its
-    /// own.
-    fn shared(&self, metric: Metric, curve: UsageCurve, cx: &mut Context<Self>) -> UsageCurve {
+    /// Makes a curve take the height that is left, and tell what it points at.
+    fn pointing(&self, metric: Metric, curve: UsageCurve, cx: &mut Context<Self>) -> UsageCurve {
         let page = cx.entity().downgrade();
-        curve
-            .fill()
-            .hovered(self.step())
-            .on_hover(move |step, _, cx| {
-                let _ = page.update(cx, |page, cx| page.point(metric, step, cx));
-            })
+        curve.fill().on_hover(move |step, _, cx| {
+            let _ = page.update(cx, |page, cx| page.point(metric, step, cx));
+        })
     }
 
     /// The card of CPU or memory.
@@ -339,11 +334,11 @@ impl PerformancePage {
         let history = reading.overview.history;
         let values = history.map(|usage| usage.map(height));
         let now = reading.now(say);
-        let value = match self.step() {
+        let value = match self.step(metric) {
             Some(step) => reading.then(step, |usage| Some(say(usage))),
             None => now.clone(),
         };
-        let note = self.step().map_or_else(|| "최근 10분".into(), when);
+        let note = self.step(metric).map_or_else(|| "최근 10분".into(), when);
 
         let highest = history
             .iter()
@@ -354,7 +349,7 @@ impl PerformancePage {
                 |usage| format!("최고 {}", say(*usage)),
             );
         let name = format!("{} 최근 10분, 지금 {now}, {highest}", metric.title());
-        let chosen = self.step() == Some(LAST);
+        let chosen = self.step(metric) == Some(LAST);
         let spoken = move |step: usize| {
             let value = history[step].map(say);
             say_step(step, chosen, &now, value)
@@ -365,7 +360,7 @@ impl PerformancePage {
         };
         let curve = usage_curve(curve_id(metric, server), values, Some(warn), Vec::new());
         let curve = moving(curve, &reading.overview).walk(name, spoken);
-        let curve = self.shared(metric, curve, cx);
+        let curve = self.pointing(metric, curve, cx);
 
         let (line_id, sentence) = match metric {
             Metric::Cpu => ("cpu-line", highest_line(&history)),
@@ -416,8 +411,8 @@ impl PerformancePage {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let why = reading.unsupported();
-        // Why there are no numbers is said of now, whatever the others show.
-        let past = self.step().filter(|_| why.is_none());
+        // Why there are no numbers is said of now.
+        let past = self.step(Metric::Net).filter(|_| why.is_none());
         let note = match past {
             Some(step) => format!("이 서버, {}", when(step)),
             None => "이 서버".into(),
@@ -495,7 +490,7 @@ impl PerformancePage {
             .scale(scale)
             .walk(name, spoken);
         let curve = moving(curve, &reading.overview);
-        let curve = self.shared(Metric::Net, curve, cx);
+        let curve = self.pointing(Metric::Net, curve, cx);
 
         let sums = match state {
             NetState::Measuring {

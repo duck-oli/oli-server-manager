@@ -507,7 +507,7 @@ impl Gallery {
                     ))
                     .child(titled(
                         "메모리".into(),
-                        usage_curve("memory", memory.map(Some), None, vec![]).hovered(self.step),
+                        usage_curve("memory", memory.map(Some), None, vec![]),
                     )),
             )
             .child(

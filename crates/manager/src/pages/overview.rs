@@ -325,7 +325,6 @@ impl OverviewPage {
             format!("{}-{}", metric.name(), view.overview.history_run),
             view.overview.history_step,
         )
-        .hovered(self.step)
         .walk(name, say)
         .on_hover(move |step, _, cx| {
             let _ = page.update(cx, |page, cx| {
