@@ -2598,3 +2598,58 @@ fn a_folder_of_one_server_is_stepped_over_and_out_of_with_the_keyboard(cx: &mut 
     run.press(cx, "alt-down");
     assert_eq!(run.shape(cx), "b a c");
 }
+
+#[gpui_kit::test]
+fn below_a_head_out_of_view_is_not_before_a_server_out_of_view(cx: &mut TestAppContext) {
+    let ids: Vec<String> = (0..30).map(|n| format!("s{n}")).collect();
+    let mut items = vec![("g", "열림", true, &["a", "b"][..])];
+    items.extend(ids.iter().map(|id| alone(id)));
+    let run = launch(cx, rowed(&items));
+
+    // The head and the first of the folder are scrolled away.
+    let list = run.bounds(cx, "servers");
+    let up = run.bounds(cx, "server-a").bottom() - list.top() + px(1.);
+    run.step(cx, |window, cx| {
+        window.scroll("servers", ScrollDelta::Pixels(point(px(0.), -up)), cx);
+    });
+    let order = run.shape(cx);
+    let to = run.on(cx, "server-b", LOWER);
+    run.hold(cx, "server-b", to);
+    run.let_go(cx, to);
+    assert_eq!(run.shape(cx), order);
+}
+
+#[gpui_kit::test]
+fn a_folder_closed_under_a_drag_takes_no_drop(cx: &mut TestAppContext) {
+    let run = launch(cx, rowed(&[alone("a"), ("g", "열림", true, &["b", "c"])]));
+    let to = run.on(cx, "server-b", UPPER);
+    run.hold(cx, "server-a", to);
+    assert!(marks_seen(&run, cx).is_some());
+    let change = LayoutChange::Open {
+        group: "g".to_string(),
+        open: false,
+    };
+    run.change(cx, change);
+    cx.run_until_parked();
+    assert_eq!(marks_seen(&run, cx), None);
+    run.let_go(cx, to);
+    assert_eq!(run.shape(cx), "a -열림[b c]");
+}
+
+#[gpui_kit::test]
+fn a_drop_whose_mark_is_cut_off_changes_nothing(cx: &mut TestAppContext) {
+    let run = launch(cx, DemoBackend::many());
+    let list = run.bounds(cx, "servers");
+    run.step(cx, |window, cx| {
+        let down = ScrollDelta::Pixels(point(px(0.), px(-10.)));
+        window.scroll("servers", down, cx);
+    });
+    let order = run.layout_servers(cx);
+
+    // Above a tile that is half out of view: none of the bar is in the list.
+    let to = point(list.center().x, list.top() + px(3.));
+    run.hold(cx, "server-s3", to);
+    assert_eq!(marks_seen(&run, cx), None);
+    run.let_go(cx, to);
+    assert_eq!(run.layout_servers(cx), order);
+}

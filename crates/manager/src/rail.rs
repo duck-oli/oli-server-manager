@@ -678,7 +678,8 @@ impl Shell {
         }
         let layout = self.model.read(cx).layout();
         let spot = press.aimed.as_ref().and_then(|aimed| aimed.spot(layout));
-        let Some(spot) = spot.cloned() else {
+        // Only what has its mark on the screen is done.
+        let Some(spot) = spot.filter(|_| self.mark(&press, cx).is_some()).cloned() else {
             return;
         };
         change_if_it_moves(&self.model, dropped(&press.what, spot), cx);
@@ -703,12 +704,14 @@ impl Shell {
         press.scrolled = false;
     }
 
-    /// The mark of what was aimed at, where that is drawn now.
-    fn mark(&self, cx: &App) -> Option<Mark> {
+    /// The mark of what was aimed at, where that is drawn now, if any of it
+    /// is within the list. The painting and the drop both go by this.
+    fn mark(&self, press: &Press, cx: &App) -> Option<Mark> {
         let layout = self.model.read(cx).layout();
-        let spot = self.rail.press.as_ref()?.aimed.as_ref()?.spot(layout)?;
+        let spot = press.aimed.as_ref()?.spot(layout)?;
         let drawn = self.rail.drawn.borrow();
-        mark(&blocks(layout, &drawn, self.rail.scroll.bounds()), spot)
+        let view = self.rail.scroll.bounds();
+        mark(&blocks(layout, &drawn, view), spot).filter(|mark| mark.bounds().intersects(&view))
     }
 
     /// The next frame aims anew, once the tiles have their new places.
@@ -853,7 +856,9 @@ impl Shell {
         let marks = canvas(
             move |_, _, cx| {
                 let shell = shell.read(cx);
-                (shell.mark(cx), shell.rail.scroll.bounds())
+                let press = shell.rail.press.as_ref();
+                let mark = press.and_then(|press| shell.mark(press, cx));
+                (mark, shell.rail.scroll.bounds())
             },
             |_, (mark, view), window, _| {
                 // Cut where the list ends above and below, but not at its sides.
@@ -984,16 +989,17 @@ fn listen(shell: &Entity<Shell>, window: &mut Window) {
 }
 
 fn paint_mark(mark: Option<Mark>, window: &mut Window) {
+    let Some(mark) = mark else {
+        return;
+    };
+    let shown = mark.bounds();
     match mark {
-        None => {}
-        Some(Mark::Bar(at)) => {
-            let bar = Bounds::new(at, extent(size::DROP_BAR.0, size::DROP_BAR.1));
-            window.paint_quad(fill(bar, color::BAR).corner_radii(radius::DROP_BAR));
+        Mark::Bar(_) => {
+            window.paint_quad(fill(shown, color::BAR).corner_radii(radius::DROP_BAR));
         }
-        Some(Mark::Around(tile)) => {
+        Mark::Around(_) => {
             let outside = size::DROP_GAP + size::DROP_LINE;
-            let around = tile.dilate(outside);
-            let line = outline(around, color::BAR, gpui_kit::BorderStyle::Solid)
+            let line = outline(shown, color::BAR, gpui_kit::BorderStyle::Solid)
                 .border_widths(size::DROP_LINE)
                 .corner_radii(radius::SERVER + outside);
             window.paint_quad(line);

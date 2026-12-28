@@ -90,6 +90,16 @@ pub(super) enum Mark {
     Bar(Point<Pixels>),
 }
 
+impl Mark {
+    /// The box it is painted in.
+    pub(super) fn bounds(self) -> Bounds<Pixels> {
+        match self {
+            Mark::Around(tile) => tile.dilate(size::DROP_GAP + size::DROP_LINE),
+            Mark::Bar(at) => Bounds::new(at, extent(size::DROP_BAR.0, size::DROP_BAR.1)),
+        }
+    }
+}
+
 /// A tile dropped between 28% and 72% of the height of another goes into it.
 const INTO: std::ops::RangeInclusive<f32> = 0.28..=0.72;
 
@@ -150,8 +160,9 @@ pub(super) fn aim(blocks: &[Block], held: &Held, y: Pixels) -> Option<Where> {
         } else if INTO.contains(&part) {
             into(tile)
         } else {
-            // Below the middle of the head: before the first of the others.
-            let first = others().next();
+            // Below the middle of the head: before the first of the others
+            // that is in view.
+            let first = others().find(|tile| tile.seen);
             first.map_or_else(|| into(tile), |first| Where::Before(first.id.clone()))
         });
     }
@@ -261,4 +272,30 @@ pub(super) fn one_step(layout: &Layout, held: &Held, up: bool) -> Option<LayoutC
         return Some(dropped(held, spot));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn below_the_head_is_before_a_server_in_view_or_into_the_folder() {
+        let tile = |id: &str, top: f32, seen| Tile {
+            id: id.to_string(),
+            bounds: Bounds::new(point(px(0.), px(top)), extent(px(48.), px(48.))),
+            seen,
+        };
+        let held = Held::Server("b".to_string());
+        let block = |first_seen| Block {
+            tile: tile("g", 0., first_seen),
+            open: Some(Bounds::new(
+                point(px(0.), px(0.)),
+                extent(px(48.), px(160.)),
+            )),
+            inside: vec![tile("a", 56., first_seen), tile("b", 112., true)],
+        };
+        let at = |first_seen| aim(&[block(first_seen)], &held, px(46.));
+        assert_eq!(at(true), Some(Where::Before("a".to_string())));
+        assert_eq!(at(false), Some(Where::Into("g".to_string())));
+    }
 }
