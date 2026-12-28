@@ -10,6 +10,7 @@ use std::sync::Arc;
 pub mod backup;
 pub mod catalog;
 pub mod config;
+pub mod content;
 pub mod copy;
 pub mod core_change;
 pub mod cores;
@@ -52,4 +53,5 @@ pub struct CoreCtx {
     pub layout: Arc<layout::LayoutStore>,
     pub plans: Arc<plans::PlanStore>,
     pub cores: Arc<cores::Cores>,
+    pub contents: Arc<content::Contents>,
 }

@@ -56,7 +56,7 @@ impl Local {
 
     /// The seconds since 1970 began on the same wall. `None` if no calendar has
     /// such a day or no clock such a time.
-    fn since_epoch(&self) -> Option<i64> {
+    pub(crate) fn since_epoch(&self) -> Option<i64> {
         if !(1..=12).contains(&self.month)
             || !(1..=days_in(self.year, self.month)).contains(&self.day)
             || self.hour > 23

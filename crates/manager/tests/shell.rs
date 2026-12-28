@@ -392,6 +392,7 @@ fn every_error() -> Vec<Error> {
         },
         Error::Offline,
         Error::HttpStatus(503),
+        Error::TooManyRequests,
         Error::Request(format!("bad URL {SECRET}")),
         Error::HashMismatch {
             file: "server.jar".into(),

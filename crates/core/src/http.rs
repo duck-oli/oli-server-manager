@@ -12,8 +12,8 @@ use md5::Md5;
 use reqwest::Url;
 use reqwest::redirect::Policy;
 use sha1::Sha1;
-use sha2::Sha256;
 use sha2::digest::DynDigest;
+use sha2::{Sha256, Sha512};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) use handle::{full_name, long_path};
@@ -54,6 +54,7 @@ pub enum Hash {
     Md5(String),
     Sha1(String),
     Sha256(String),
+    Sha512(String),
 }
 
 impl Hash {
@@ -75,6 +76,7 @@ impl Hash {
             Hash::Md5(hex) => (Box::new(Md5::default()), hex),
             Hash::Sha1(hex) => (Box::new(Sha1::default()), hex),
             Hash::Sha256(hex) => (Box::new(Sha256::default()), hex),
+            Hash::Sha512(hex) => (Box::new(Sha512::default()), hex),
         }
     }
 }

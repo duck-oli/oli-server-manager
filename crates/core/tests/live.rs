@@ -175,8 +175,18 @@ impl World {
             asked.fetch_or(kind == ServerKind::Vanilla, Ordering::SeqCst);
             provider(kind, loader)
         });
+        let store = Arc::new(Store::open(&paths).unwrap());
         let ctx = CoreCtx {
-            store: Arc::new(Store::open(&paths).unwrap()),
+            contents: mcsm_core::content::Contents::new(
+                &paths,
+                store.clone(),
+                http.clone(),
+                mcsm_core::content::modrinth::Modrinth::at(
+                    http.clone(),
+                    "http://127.0.0.1:1".into(),
+                ),
+            ),
+            store,
             java: common.java.clone(),
             catalog: Catalog::open(&paths, http.clone()),
             jobs: Arc::new(jobs),

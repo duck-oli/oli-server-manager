@@ -921,7 +921,9 @@ fn published(plan: &InstallPlan) -> Option<String> {
             sha256.as_ref().map(|sha256| format!("{rev} {sha256}"))
         }
         Method::RunJar | Method::Installer { .. } => match &plan.artifact.hash {
-            Some(Hash::Md5(hex) | Hash::Sha1(hex) | Hash::Sha256(hex)) => Some(hex.clone()),
+            Some(Hash::Md5(hex) | Hash::Sha1(hex) | Hash::Sha256(hex) | Hash::Sha512(hex)) => {
+                Some(hex.clone())
+            }
             None => None,
         },
     }

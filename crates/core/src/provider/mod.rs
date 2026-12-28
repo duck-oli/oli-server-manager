@@ -207,7 +207,7 @@ fn version_key(version: &str) -> (Vec<u32>, bool, String, u32) {
 }
 
 /// Whether a version or build id can be put into an address as it is.
-fn is_url_segment(id: &str) -> bool {
+pub(crate) fn is_url_segment(id: &str) -> bool {
     !id.is_empty()
         && !id.starts_with('.')
         && id
