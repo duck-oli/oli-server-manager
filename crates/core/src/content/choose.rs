@@ -50,6 +50,8 @@ pub struct Put {
     pub title: String,
     pub slug: String,
     pub icon: Option<String>,
+    /// Whether its project makes terrain. `None` where Modrinth does not say.
+    pub terrain: Option<bool>,
     /// What it takes the place of.
     pub over: Option<ItemId>,
 }
@@ -362,16 +364,26 @@ impl Contents {
             let puts = updates
                 .into_iter()
                 .map(|(here, version)| {
-                    // One Modrinth lists no more keeps the name it had.
-                    let listed = listed.get(&version.project).cloned();
-                    let listed = listed.unwrap_or_else(|| Project {
+                    let over = Some(here.item.at.clone());
+                    if let Some(listed) = listed.get(&version.project) {
+                        return Put::of(here.kind, version, listed.clone(), over);
+                    }
+                    // One Modrinth lists no more keeps what was noted of it.
+                    let before = Project {
                         id: version.project.clone(),
                         slug: version.project.clone(),
                         title: here.item.name.clone(),
                         icon: here.item.icon.clone(),
                         categories: Vec::new(),
-                    });
-                    Put::of(here.kind, version, listed, Some(here.item.at.clone()))
+                    };
+                    let noted = here.known.as_ref();
+                    let terrain = noted
+                        .filter(|known| known.terrain || known.terrain_told)
+                        .map(|known| known.terrain);
+                    Put {
+                        terrain,
+                        ..Put::of(here.kind, version, before, over)
+                    }
                 })
                 .collect();
             self.with_needs(&look.server, &here, puts, 0).await
@@ -696,12 +708,14 @@ impl Choice {
 
 impl Put {
     fn of(kind: Kind, version: Version, project: Project, over: Option<ItemId>) -> Put {
+        let terrain = Some(project.makes_terrain());
         Put {
             kind,
             version,
             title: project.title,
             slug: project.slug,
             icon: project.icon,
+            terrain,
             over,
         }
     }

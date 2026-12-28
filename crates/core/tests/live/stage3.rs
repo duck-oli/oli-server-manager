@@ -1673,15 +1673,6 @@ async fn terrain_mod_on_a_made_world() {
             trial.note(format!("lines of it: {:?}", &lines[..lines.len().min(5)]));
             trial.stop().await;
         }
-        // For the report: the same file once the app has to ask what it is, as
-        // for one that was put into the folder by hand.
-        contents.forget(&trial.id);
-        contents.recognise(&trial.id).await.unwrap();
-        let item = trial.item(Kind::Mod, "terralith").await;
-        trial.note(format!(
-            "recognised anew from the folder it makes terrain: {:?}",
-            item.map(|item| item.makes_terrain)
-        ));
         trial.end();
     })
     .await;

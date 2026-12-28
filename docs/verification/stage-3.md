@@ -10,22 +10,6 @@ MCSM_ACCEPT_EULA=yes cargo test -p mcsm-core --release --test live -- --ignored 
 - 시험은 `crates/core/tests/live/stage3.rs`에 있고 이름을 정해 하나씩 돌릴 수 있습니다. 받은 파일은 시험끼리 쓰는 캐시 하나에 두고, `MCSM_LIVE_DIR`로 그 위치를 정합니다.
 - 앱의 화면이 아니라 앱의 코어를 부릅니다. 서버를 켜는 순서는 앱과 같습니다(기다리던 것을 적용한 뒤 켜고, 켜지면 알려 줍니다).
 
-## 고쳐야 할 것
-
-**Modrinth에서 넣은 모드에는 “지형을 만드는 모드” 표시가 붙지 않습니다.** 그래서 그런 모드를 끄거나 지울 때 “월드가 이어지지 않을 수 있습니다.”를 묻지 않습니다.
-
-| | |
-|---|---|
-| 한 일 | 월드가 있는 Fabric 26.4.1 서버에 Terralith 3.0.0(Modrinth 분류 `worldgen`)을 앱으로 넣고, Modrinth에 다시 확인 |
-| 기대 | 목록의 Terralith가 지형을 만드는 모드로 표시됨 |
-| 실제 | 표시 없음. 같은 파일을 앱의 기록을 지운 뒤(손으로 넣은 파일처럼) 다시 확인하면 표시가 붙음 |
-| 원인 | 앱으로 넣으면 이름이 바로 적히는데(`content/change.rs`의 `Edit::Put`), 분류는 이름이 없는 파일에만 묻습니다(`content/list.rs`의 `ask_names`) |
-| 로그 | `terralith … terrain false (Modrinth terralith …)`, 서버는 `- terralith 3.0.0+26.4`, `Found new data pack terralith, loading it automatically` |
-
-데이터팩은 월드의 파일에서 지형을 읽으므로 맞게 표시됐습니다. 손으로 넣은 모드와 팩의 모드는 위의 길로 물으므로 해당하지 않는 것으로 보입니다(Terralith를 손으로 넣은 경우만 확인).
-
-시험 `terrain_mod_on_a_made_world`는 이것 때문에 실패합니다.
-
 ## 작은 내용
 
 모드와 플러그인은 “서버가 꺼진 채 넣기 → 켜기 → 켜진 채 업데이트(기다림) → 껐다 켜기 → 되돌리기 → 켜기”를 했습니다. 서버의 로그에 올라온 버전으로 확인했습니다.
@@ -91,9 +75,7 @@ Better than Wolves 서버를 업데이트 전과 뒤에 통째로 백업하고, 
 | 월드를 만들기 전에 Continents를 넣고 켜기 | 새 월드의 `datapack list enabled`에 있음. 지형을 만든다고 표시 |
 | 서버가 켜진 채 Players Drop Heads를 넣기 | 다음 켜기까지 기다림. 그동안 월드에 없음 |
 | 다시 켜기 | 둘 다 켜져 있음 |
-| 월드가 있는 서버에 Terralith(지형 모드)를 넣고 켜기 | 켜짐. 넣을 때의 경고는 없고(아래), 지형 표시는 위의 “고쳐야 할 것” |
-
-**“기존 월드에 추가하기” 경고는 앱에 없습니다.** 설계에는 지형을 만드는 모드를 **끄거나 지울 때** 묻는다고만 되어 있고, 넣을 때의 경고는 설계와 화면 초안에도 없습니다. 이번에도 넣을 때 앱이 지형에 대해 알려 준 것은 없었습니다.
+| 월드가 있는 Fabric 26.4.1 서버에 Terralith(지형 모드)를 넣고 켜기 | 켜짐(`Found new data pack terralith`). Terralith와 같이 들어온 Lithostitched는 지형을 만든다고 표시, Fabric API는 아님(Modrinth 분류 `worldgen`) |
 
 ## 자동 시험이 맡는 것
 
