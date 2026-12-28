@@ -1045,6 +1045,47 @@ async fn a_file_named_as_a_nether_is_none() {
 }
 
 #[tokio::test]
+async fn a_nether_that_the_list_of_worlds_does_not_name_refuses_all_the_same() {
+    let world = World::new();
+    let backups = world.backups();
+    let dir = world.add("a");
+    fs::remove_dir_all(dir.join("world_nether")).unwrap();
+    write(&dir, "world/level.dat", &level(Some("1.20.1")));
+    write(&dir, "world/region/r.0.0.mca", b"then");
+    let vanilla = |config: &mut ServerConfig| config.kind = ServerKind::Vanilla;
+    world.place.ctx.store.change("a", vanilla).unwrap();
+    // A backup from when there was no Nether names only the world. The same
+    // zip with a Nether in it is one whose list is behind its files.
+    let whole = backups.manual("a", "").await.unwrap().info.id;
+    let honest = world.zip("a", &whole);
+    let forged = honest.with_file_name("forged.zip");
+    let mut from = zip::ZipArchive::new(fs::File::open(&honest).unwrap()).unwrap();
+    let mut to = zip::ZipWriter::new(fs::File::create(&forged).unwrap());
+    for at in 0..from.len() {
+        to.raw_copy_file(from.by_index_raw(at).unwrap()).unwrap();
+    }
+    let plain = zip::write::SimpleFileOptions::default();
+    to.start_file("world_nether/DIM-1/region/r.0.0.mca", plain)
+        .unwrap();
+    to.write_all(b"the nether of then").unwrap();
+    to.set_raw_comment(from.comment().to_vec().into()).unwrap();
+    to.finish().unwrap();
+
+    let spigot = |config: &mut ServerConfig| config.kind = ServerKind::Spigot;
+    world.place.ctx.store.change("a", spigot).unwrap();
+    write(&dir, "world/region/r.0.0.mca", b"since");
+    write(&dir, "world_nether/DIM-1/region/r.0.0.mca", b"the nether of now");
+    let before = all_in(&dir);
+    let refused = backups.restore("a", Tab::Manual, "forged.zip", What::World, true);
+    let refused = refused.await;
+    assert!(
+        matches!(refused, Err(Error::WorldOfOtherKind(_))),
+        "{refused:?}"
+    );
+    assert_eq!(all_in(&dir), before);
+}
+
+#[tokio::test]
 async fn a_start_file_that_is_named_in_other_letters_than_the_disk_has_is_in_the_backup() {
     let world = World::new();
     let dir = world.add("a");

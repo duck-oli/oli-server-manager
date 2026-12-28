@@ -665,15 +665,12 @@ fn kinds_refuse(contents: &dyn Contents, now: ServerKind) -> bool {
     let Some(world) = world_path(contents.level_name()) else {
         return false;
     };
-    // In small letters, as Windows takes both spellings for one. Only what
-    // is unpacked counts, by the same rule: what is in a world of the backup.
-    // And only a folder is a Nether or an End, whatever a file is called.
+    // In small letters, as Windows takes both spellings for one. Only a
+    // folder is a Nether or an End, whatever a file is called. The list of
+    // worlds is not asked: one that is behind its files would have the Nether
+    // of now go with none in its place, and to refuse once too often loses
+    // nothing.
     let places = dimension_places(&world);
-    let worlds = contents
-        .worlds()
-        .iter()
-        .filter(|world| !loads_programs(world));
-    let worlds: Vec<String> = worlds.map(|world| world.to_lowercase()).collect();
     let holds = |entry: &Entry| {
         let path = entry.path.to_lowercase();
         let is_in = |place: &String| match path.strip_prefix(&place.to_lowercase()) {
@@ -681,7 +678,7 @@ fn kinds_refuse(contents: &dyn Contents, now: ServerKind) -> bool {
             Some(rest) => rest.starts_with('/'),
             None => false,
         };
-        worlds.iter().any(|world| is_below(&path, world)) && places.iter().any(is_in)
+        places.iter().any(is_in)
     };
     never_tried(then, now) && contents.entries().iter().any(holds)
 }
