@@ -241,8 +241,8 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
     }
 }
 
-/// Forgets what was read of a process. The history of the hour is of the server
-/// and stays.
+/// Forgets what was read of a process. The history stays, which is of the last
+/// run until the next one is told of.
 fn forget_run_readings(overview: &mut Overview) {
     overview.usage = None;
     overview.players = Players::default();

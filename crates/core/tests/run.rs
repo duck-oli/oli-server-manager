@@ -3028,9 +3028,12 @@ async fn usage_is_measured_while_it_runs() {
     assert_eq!(after.usage, None);
     assert!(after.history.iter().any(Option::is_some));
 
+    // The next run begins its curve anew: just started, it has its first step at
+    // most.
     world.start("a").await.unwrap();
     let again = world.supervisor.overview("a").borrow().clone();
-    assert!(again.history.iter().any(Option::is_some));
+    assert!(again.history[..58].iter().all(Option::is_none));
+    assert!(again.history_run > after.history_run);
 }
 
 // How often processor, memory and network are read.

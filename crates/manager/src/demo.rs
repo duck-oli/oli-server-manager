@@ -2030,6 +2030,8 @@ fn mockup_overview() -> Overview {
             pc_memory_free_mb: 5325,
         },
         history,
+        history_run: 1,
+        history_step: 60,
         marks: vec![
             joined(51, "민들레"),
             joined(39, "도토리"),
