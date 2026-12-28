@@ -25,6 +25,7 @@ use crate::files::RelPath;
 use crate::files::handles::{is_link, open_plain};
 use crate::model::{Server, ServerKind};
 use crate::packs::PackNote;
+use crate::web_files::curseforge_page;
 use crate::{Error, Result, exchange, files};
 
 /// How long a question to Modrinth may take as a whole: nothing else limits it.
@@ -845,6 +846,10 @@ fn item(
             .and_then(|known| known.before.as_ref())
             .map(|before| before.number.clone().unwrap_or_else(|| before.file.clone())),
         in_pack,
+        // Looked at again: the record is a file that can say anything.
+        page: known
+            .and_then(|known| known.page.as_deref())
+            .and_then(curseforge_page),
         makes_terrain: match kind {
             Kind::DataPack => facts.makes_terrain,
             Kind::Mod | Kind::Plugin => known.is_some_and(|known| known.terrain),

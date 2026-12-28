@@ -233,6 +233,8 @@ pub struct Item {
     /// The game version it is made for, if that is told and the server's is
     /// not among it.
     pub made_for: Option<String>,
+    /// The page of CurseForge it was downloaded from, if that is told.
+    pub page: Option<String>,
 }
 
 /// Where a file is from, as far as it is known.

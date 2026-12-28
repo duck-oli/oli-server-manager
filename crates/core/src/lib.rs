@@ -39,6 +39,7 @@ pub mod run;
 pub mod schedule;
 pub mod store;
 pub mod update;
+pub mod web_files;
 
 pub use error::{Error, Instead, Result};
 

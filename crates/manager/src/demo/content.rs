@@ -19,6 +19,7 @@ use mcsm_core::{
     },
     files::RelPath,
     model::{ArclightLoader, ServerKind},
+    web_files::WebFile,
 };
 use tokio::sync::watch;
 
@@ -173,8 +174,11 @@ fn carry_out(items: &mut Vec<(Kind, Item)>, edit: Edit) {
     let Some(at) = about(&edit).cloned() else {
         match edit {
             Edit::Put(put) => items.push((put.kind, put_in(put))),
-            Edit::PutFile { name, kind, .. } => {
-                items.push((kind, own(dir_of(kind), &name, &name, None)));
+            Edit::PutFile {
+                name, kind, page, ..
+            } => {
+                let item = own(dir_of(kind), &name, &name, None);
+                items.push((kind, Item { page, ..item }));
             }
             _ => {}
         }
@@ -198,7 +202,8 @@ fn carry_out(items: &mut Vec<(Kind, Item)>, edit: Edit) {
                 *version = put.version.id;
             }
         }
-        Edit::PutFile { name, .. } => {
+        Edit::PutFile { name, page, .. } => {
+            item.page = page;
             item.version = None;
             item.from = From::Own;
             item.file = name;
@@ -237,6 +242,7 @@ fn put_in(put: Put) -> Item {
         waiting: None,
         before: None,
         in_pack: false,
+        page: None,
         makes_terrain: false,
         icon: put.icon,
         beta: put.version.channel != Channel::Release,
@@ -668,6 +674,18 @@ impl DemoBackend {
         demo
     }
 
+    /// The mockup with a file that has just been downloaded from CurseForge.
+    pub fn content_web_mockup() -> DemoBackend {
+        let demo = DemoBackend::content_mockup();
+        demo.set_came(vec![WebFile {
+            path: "ShopKeeper-4.0.jar".into(),
+            name: "ShopKeeper-4.0.jar".to_string(),
+            size: 3 << 20,
+            page: None,
+        }]);
+        demo
+    }
+
     /// The demo of an empty tab: a server of a kind that takes everything, with
     /// nothing in it.
     pub fn content_empty_mockup() -> DemoBackend {
@@ -726,6 +744,7 @@ fn found(dir: &str, name: &str, version: &str, newer: Option<&str>) -> Item {
         waiting: None,
         before: None,
         in_pack: false,
+        page: None,
         makes_terrain: false,
         icon: None,
         beta: false,
@@ -749,6 +768,7 @@ fn own(dir: &str, file: &str, name: &str, version: Option<&str>) -> Item {
         waiting: None,
         before: None,
         in_pack: false,
+        page: None,
         makes_terrain: false,
         icon: None,
         beta: false,

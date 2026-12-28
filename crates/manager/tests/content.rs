@@ -21,6 +21,7 @@ use mcsm_core::{
     core_change::{CoreWish, Seen, Why as WorldWhy},
     model::ServerKind,
     run::{RunState, StartError},
+    web_files::WebFile,
 };
 use mcsm_manager::{
     AppModel, Backend as _, ContentDemo, Desktop, Notification, Page,
@@ -273,6 +274,7 @@ fn own(path: &str, name: &str) -> Item {
         waiting: None,
         before: None,
         in_pack: false,
+        page: None,
         makes_terrain: false,
         icon: None,
         beta: false,
@@ -2845,4 +2847,258 @@ fn a_change_of_the_core_gives_up_what_is_looked_at(cx: &mut TestAppContext) {
     run.backend.release_looks();
     cx.run_until_parked();
     assert!(run.changes().is_empty());
+}
+
+// Files from CurseForge
+
+const PLUGINS_PAGE: &str = "https://www.curseforge.com/minecraft/search?class=bukkit-plugins";
+const DATA_PACKS_PAGE: &str = "https://www.curseforge.com/minecraft/search?class=data-packs";
+const WAITING: &str = "받은 파일을 기다리는 중";
+
+/// A file that has come into the downloads folder.
+fn downloaded(name: &str, page: Option<&str>) -> WebFile {
+    WebFile {
+        path: PathBuf::from(r"D:\받은 것").join(name),
+        name: name.to_string(),
+        size: 3 << 20,
+        page: page.map(str::to_string),
+    }
+}
+
+/// The finding of plugins with CurseForge chosen, on a server whose owner was
+/// told already what their files are.
+fn curseforge(cx: &mut TestAppContext) -> Run {
+    let run = known_owner(cx);
+    run.click(cx, "플러그인 찾기");
+    run.click(cx, "CurseForge");
+    run
+}
+
+impl Run {
+    /// These are in the downloads folder now.
+    fn came(&self, cx: &mut TestAppContext, names: &[&str]) {
+        let files = names.iter().map(|name| downloaded(name, None)).collect();
+        self.backend.set_came(files);
+        cx.run_until_parked();
+    }
+}
+
+#[gpui_kit::test]
+fn curseforge_has_only_the_button_that_opens_its_page(cx: &mut TestAppContext) {
+    let run = finding(cx);
+    assert!(run.has(cx, "플러그인 이름으로 찾기"));
+    run.click(cx, "CurseForge");
+    assert!(run.shows(cx, "CurseForge는 웹 페이지에서 받습니다"));
+    assert!(run.has(cx, "CurseForge 열기"));
+    // Nothing that cannot be used.
+    for gone in ["플러그인 이름으로 찾기", "맞는 것만 보기", "모험", "정렬"] {
+        assert!(!run.has(cx, gone), "{gone}");
+    }
+    // Nothing is opened or watched until it is asked for.
+    assert_eq!(cx.opened_url(), None);
+    assert_eq!(run.backend.watching(), 0);
+    assert!(!run.shows(cx, WAITING));
+
+    run.click(cx, "Modrinth");
+    assert!(run.has(cx, "플러그인 이름으로 찾기"));
+    assert!(run.has(cx, "맞는 것만 보기"));
+    assert!(!run.has(cx, "CurseForge 열기"));
+}
+
+#[gpui_kit::test]
+fn opening_the_page_goes_to_that_of_the_tab_and_waits(cx: &mut TestAppContext) {
+    let run = curseforge(cx);
+    run.click(cx, "CurseForge 열기");
+    assert_eq!(cx.opened_url().as_deref(), Some(PLUGINS_PAGE));
+    assert_eq!(run.backend.watching(), 1);
+    assert!(run.shows(cx, WAITING));
+
+    run.click(cx, "목록으로");
+    run.click(cx, "데이터팩");
+    run.click(cx, "데이터팩 찾기");
+    run.click(cx, "CurseForge");
+    run.click(cx, "CurseForge 열기");
+    assert_eq!(cx.opened_url().as_deref(), Some(DATA_PACKS_PAGE));
+}
+
+#[gpui_kit::test]
+fn a_file_that_came_is_offered_and_goes_in_the_way_of_ones_own(cx: &mut TestAppContext) {
+    let backend = DemoBackend::content_mockup();
+    backend.set_state(OAK, RunState::Stopped);
+    let run = shown(cx, backend);
+    run.click(cx, "플러그인 찾기");
+    run.click(cx, "CurseForge");
+    run.click(cx, "CurseForge 열기");
+    run.came(cx, &["ShopKeeper-4.0.jar"]);
+    assert!(run.shows(cx, "ShopKeeper"));
+    assert!(run.shows(cx, "ShopKeeper-4.0.jar"));
+    assert!(run.shows(cx, "방금 받음"));
+    assert!(!run.shows(cx, WAITING));
+    assert!(run.changes().is_empty(), "nothing goes in unasked");
+
+    run.click(cx, "ShopKeeper-4.0.jar 넣기");
+    assert!(run.shows(
+        cx,
+        "서버에서 실행되는 프로그램입니다. 믿을 수 있는 것만 넣으세요."
+    ));
+    run.answer(cx, "넣기");
+    assert_eq!(run.changes(), [["put ShopKeeper-4.0.jar"]]);
+    assert!(run.shows(cx, "ShopKeeper-4.0을 넣었습니다"));
+    assert!(run.has(cx, "되돌리기"));
+    // Put in, it is not offered again, and CurseForge stays in front.
+    assert!(!run.shows(cx, "방금 받음"));
+    assert!(run.has(cx, "CurseForge 열기"));
+}
+
+#[gpui_kit::test]
+fn a_file_that_is_being_looked_at_can_be_given_up(cx: &mut TestAppContext) {
+    let run = curseforge(cx);
+    run.click(cx, "CurseForge 열기");
+    run.came(cx, &["a.jar", "b.jar"]);
+    run.backend.hold_looks();
+    run.click(cx, "a.jar 넣기");
+    assert!(run.shows(cx, "파일을 확인하는 중"));
+    assert!(run.disabled(cx, "a.jar 넣기") && run.disabled(cx, "b.jar 넣기"));
+    run.click(cx, "파일 확인 취소");
+    run.backend.release_looks();
+    cx.run_until_parked();
+    assert!(run.changes().is_empty());
+    assert!(!run.disabled(cx, "a.jar 넣기"));
+}
+
+#[gpui_kit::test]
+fn a_file_that_does_not_go_in_stays_on_offer(cx: &mut TestAppContext) {
+    let run = curseforge(cx);
+    run.click(cx, "CurseForge 열기");
+    run.came(cx, &["a.jar"]);
+    // What look_at says of it is told, and nothing is guessed.
+    run.backend.fail_look(Error::NotContent);
+    run.click(cx, "a.jar 넣기");
+    assert!(run.shows(cx, "넣지 못했습니다"));
+    assert!(run.changes().is_empty());
+    run.answer(cx, "닫기");
+    assert!(run.has(cx, "a.jar 넣기"));
+
+    run.backend.fail_content_change(Error::NoSuchChange);
+    run.click(cx, "a.jar 넣기");
+    assert_eq!(run.changes().len(), 1);
+    run.answer(cx, "닫기");
+    assert!(run.has(cx, "a.jar 넣기"));
+}
+
+#[gpui_kit::test]
+fn it_is_no_longer_looked_when_the_page_is_left_or_after_half_an_hour(cx: &mut TestAppContext) {
+    let minutes = |m: u64| Duration::from_secs(m * 60);
+    let run = curseforge(cx);
+
+    // Back to the list.
+    run.click(cx, "CurseForge 열기");
+    run.came(cx, &["a.jar"]);
+    run.click(cx, "목록으로");
+    assert_eq!(run.backend.watching(), 0);
+
+    // To Modrinth.
+    run.click(cx, "플러그인 찾기");
+    run.click(cx, "CurseForge");
+    assert!(!run.shows(cx, "a.jar"), "no name is kept of what was seen");
+    run.click(cx, "CurseForge 열기");
+    run.click(cx, "Modrinth");
+    assert_eq!(run.backend.watching(), 0);
+
+    // To another page, and back.
+    run.click(cx, "CurseForge");
+    run.click(cx, "CurseForge 열기");
+    run.came(cx, &["a.jar"]);
+    run.click(cx, "현황");
+    assert_eq!(run.backend.watching(), 0);
+    run.click(cx, "콘텐츠");
+    assert!(run.has(cx, "CurseForge 열기"));
+    assert!(!run.shows(cx, "a.jar") && !run.shows(cx, WAITING));
+
+    // After half an hour.
+    run.backend.set_came(Vec::new());
+    run.click(cx, "CurseForge 열기");
+    run.wait(cx, minutes(29));
+    assert_eq!(run.backend.watching(), 1);
+    assert!(run.shows(cx, WAITING));
+    run.wait(cx, minutes(1));
+    assert_eq!(run.backend.watching(), 0);
+    assert!(!run.shows(cx, WAITING));
+}
+
+#[gpui_kit::test]
+fn the_page_opened_again_is_waited_at_for_half_an_hour_more(cx: &mut TestAppContext) {
+    let minutes = |m: u64| Duration::from_secs(m * 60);
+    let run = curseforge(cx);
+    run.click(cx, "CurseForge 열기");
+    run.wait(cx, minutes(20));
+    run.click(cx, "CurseForge 열기");
+    run.wait(cx, minutes(20));
+    // Watched on, so that what came between the two is not taken to be old.
+    assert_eq!(run.backend.watching(), 1);
+    assert_eq!(run.backend.watches_begun(), 1);
+    run.came(cx, &["a.jar"]);
+    run.wait(cx, minutes(10));
+    assert_eq!(run.backend.watching(), 0);
+    // What came stays on offer, also when the page is opened once more.
+    assert!(run.has(cx, "a.jar 넣기"));
+    run.backend.set_came(Vec::new());
+    run.click(cx, "CurseForge 열기");
+    assert_eq!(run.backend.watches_begun(), 2);
+    assert!(run.has(cx, "a.jar 넣기"));
+}
+
+#[gpui_kit::test]
+fn a_folder_that_cannot_be_watched_still_has_the_page_opened(cx: &mut TestAppContext) {
+    let run = curseforge(cx);
+    run.backend.set_downloads_unwatchable();
+    run.click(cx, "CurseForge 열기");
+    assert_eq!(cx.opened_url().as_deref(), Some(PLUGINS_PAGE));
+    assert!(!run.shows(cx, WAITING), "nothing is waited for in vain");
+}
+
+#[gpui_kit::test]
+fn the_page_a_file_came_from_can_be_looked_at_from_its_line(cx: &mut TestAppContext) {
+    let page = "https://www.curseforge.com/minecraft/bukkit-plugins/shopkeepers";
+    let backend = DemoBackend::content_mockup();
+    // Nothing is there, so that the line of what goes in is one that is seen.
+    backend.set_content(OAK, Vec::new());
+    backend.set_warned(OAK);
+    backend.set_state(OAK, RunState::Stopped);
+    let run = shown(cx, backend);
+    run.click(cx, "플러그인 찾기");
+    run.click(cx, "CurseForge");
+    run.click(cx, "CurseForge 열기");
+    run.backend
+        .set_came(vec![downloaded("Shop.jar", Some(page))]);
+    cx.run_until_parked();
+    run.click(cx, "Shop.jar 넣기");
+    run.click(cx, "목록으로");
+    drop_on(&run, cx, "콘텐츠 종류", &["by-hand.jar"]);
+
+    run.click(cx, "Shop.jar 메뉴");
+    run.click(cx, "CurseForge에서 보기");
+    assert_eq!(cx.opened_url().as_deref(), Some(page));
+    // Only where one is noted.
+    run.click(cx, "by-hand.jar 메뉴");
+    assert!(run.has(cx, "빼기"));
+    assert!(!run.has(cx, "CurseForge에서 보기"));
+}
+
+#[gpui_kit::test]
+fn a_file_from_curseforge_is_put_in_with_the_keyboard_alone(cx: &mut TestAppContext) {
+    let run = known_owner(cx);
+    run.click(cx, "플러그인 찾기");
+    // The choice that is on is the stop of the two.
+    run.tab_to(cx, "Modrinth");
+    run.press(cx, "right");
+    run.tab_to(cx, "CurseForge 열기");
+    run.press(cx, "enter");
+    assert_eq!(cx.opened_url().as_deref(), Some(PLUGINS_PAGE));
+    run.came(cx, &["a.jar"]);
+    run.tab_to(cx, "a.jar 넣기");
+    run.press(cx, "enter");
+    assert_eq!(run.changes(), [["put a.jar"]]);
+    // The button went with its card: the focus is not lost with it.
+    assert!(run.focused(cx, "CurseForge 열기"));
 }

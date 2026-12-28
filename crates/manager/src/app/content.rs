@@ -48,6 +48,8 @@ pub enum ContentDemo {
     Find,
     /// The versions of the first line are listed.
     Versions,
+    /// CurseForge is waited at for what is downloaded.
+    Web,
 }
 
 /// What can be done about a server that did not start after its contents were

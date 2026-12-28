@@ -63,6 +63,7 @@ use mcsm_core::{
     schedule::{Hands, Running, Schedules, Told, WindowsClock},
     store::{AppSettings, Listed, Store, write_atomic},
     update::{Feed, Places, Release, Version},
+    web_files::{self, Watching, WebFile},
 };
 use tokio::{
     runtime::Handle,
@@ -70,6 +71,9 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
+
+/// How often the downloads folder is looked at while it is watched.
+const DOWNLOADS_LOOK: Duration = Duration::from_secs(1);
 
 /// Already runs on tokio, so it is safe to await from GPUI.
 pub type Fut<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
@@ -542,6 +546,12 @@ pub trait Backend: 'static {
     /// Where the settings of a plugin or mod are, if it has made any.
     fn content_settings(&self, id: &str, item: ItemId) -> Fut<Result<Option<Settings>>>;
 
+    // What is downloaded in the browser
+    /// What has come into the user's downloads folder from now on and is whole,
+    /// the last one first: watched until the receiver is dropped. It is closed
+    /// if the folder cannot be watched.
+    fn watch_downloads(&self) -> watch::Receiver<Vec<WebFile>>;
+
     // What the user puts in by hand, and the worlds
     /// Whether what was let go of is a folder.
     fn is_folder(&self, path: PathBuf) -> Fut<bool>;
@@ -771,6 +781,42 @@ fn lies_in_one_drive(dir: &Path, roots: &[PathBuf]) -> bool {
         || parts
             .iter()
             .any(|part| part == "onedrive" || part.starts_with("onedrive - "))
+}
+
+/// Looks at the folder once a second and tells what has come into it, until
+/// nobody listens. Off the threads of the runtime: a drive can be slow or
+/// asleep. Ends at once if the folder cannot be read.
+async fn watch_folder(
+    folder: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+    tell: watch::Sender<Vec<WebFile>>,
+) {
+    let begun = tokio::task::spawn_blocking(|| Watching::begin(&folder()?).ok());
+    let Ok(Some(mut watching)) = begun.await else {
+        // Not the folder: its path has the user's name.
+        tracing::info!("the downloads folder cannot be watched");
+        return;
+    };
+    loop {
+        tokio::select! {
+            () = tell.closed() => return,
+            () = tokio::time::sleep(DOWNLOADS_LOOK) => {}
+        }
+        let looked = tokio::task::spawn_blocking(move || {
+            let found = watching.new_ones();
+            (watching, found)
+        });
+        let Ok((back, found)) = looked.await else {
+            return;
+        };
+        watching = back;
+        tell.send_if_modified(|told| {
+            let other = *told != found;
+            if other {
+                *told = found;
+            }
+            other
+        });
+    }
 }
 
 /// The folder of a listed server, also one that cannot be read.
@@ -1965,6 +2011,13 @@ impl Backend for CoreBackend {
         task(&self.runtime, async move {
             contents.look_at(&id, own, on, cancel).await
         })
+    }
+
+    fn watch_downloads(&self) -> watch::Receiver<Vec<WebFile>> {
+        let (tell, told) = watch::channel(Vec::new());
+        self.runtime
+            .spawn(watch_folder(web_files::downloads_folder, tell));
+        told
     }
 
     fn must_warn(&self, id: &str) -> Fut<bool> {
@@ -5722,5 +5775,40 @@ mod tests {
             "{state:?}"
         );
         assert_eq!(backend.ctx.store.servers().len(), 1);
+    }
+
+    #[test]
+    fn a_watched_folder_tells_what_comes_until_nobody_listens() {
+        let folder = tempfile::tempdir().unwrap();
+        let downloads = folder.path().to_path_buf();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let patience = Duration::from_secs(30);
+            let (tell, mut told) = watch::channel(Vec::new());
+            let watching = tokio::spawn(watch_folder(move || Some(downloads), tell));
+            // Time enough to have begun: what is there by then has not come.
+            tokio::time::sleep(DOWNLOADS_LOOK).await;
+            std::fs::write(folder.path().join("new.jar"), "four").unwrap();
+            let came = tokio::time::timeout(patience, told.changed()).await;
+            came.expect("nothing is told").unwrap();
+            assert_eq!(told.borrow()[0].name, "new.jar");
+
+            drop(told);
+            tokio::time::timeout(patience, watching)
+                .await
+                .expect("it goes on looking")
+                .unwrap();
+
+            // A folder that cannot be read is closed at once.
+            let gone = folder.path().join("no-such-folder");
+            let (tell, mut told) = watch::channel(Vec::new());
+            tokio::spawn(watch_folder(move || Some(gone), tell));
+            let closed = tokio::time::timeout(patience, told.changed()).await;
+            assert!(closed.expect("it is not told").is_err());
+        });
     }
 }

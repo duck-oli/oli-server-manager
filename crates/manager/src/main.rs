@@ -261,10 +261,16 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         | "core-changing"
         | "kept-cores" => DemoBackend::core_mockup(),
         "core" | "core-undo" | "core-left" => DemoBackend::changed_core_mockup(),
-        "content" | "content-waiting" | "content-need" | "content-put" | "content-worlds"
-        | "content-world-use" | "content-find" | "content-versions" => {
-            DemoBackend::content_mockup()
-        }
+        "content"
+        | "content-waiting"
+        | "content-need"
+        | "content-put"
+        | "content-worlds"
+        | "content-world-use"
+        | "content-find"
+        | "content-versions"
+        | "content-web-waiting" => DemoBackend::content_mockup(),
+        "content-web" => DemoBackend::content_web_mockup(),
         // More versions than the window shows at once.
         "content-versions-many" => {
             let demo = DemoBackend::content_mockup();
@@ -314,6 +320,7 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "content-world-use" => Some(ContentDemo::WorldUse),
         "content-find" | "content-find-offline" => Some(ContentDemo::Find),
         "content-versions" | "content-versions-many" => Some(ContentDemo::Versions),
+        "content-web" | "content-web-waiting" => Some(ContentDemo::Web),
         _ => None,
     };
     let schedule_demo = match variant {

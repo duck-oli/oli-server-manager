@@ -48,6 +48,7 @@ use mcsm_core::{
     schedule::{Clock as _, Local, Running, Told, WindowsClock, next as next_schedule},
     store::{AppSettings, CloseBehavior},
     update::Release,
+    web_files::WebFile,
 };
 use tokio::sync::{broadcast, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -3299,6 +3300,10 @@ impl Backend for DemoBackend {
         cancel: CancellationToken,
     ) -> Fut<Result<Looked>> {
         self.looked_at(id, own, on, cancel)
+    }
+
+    fn watch_downloads(&self) -> watch::Receiver<Vec<WebFile>> {
+        self.watch_came()
     }
 
     fn must_warn(&self, id: &str) -> Fut<bool> {

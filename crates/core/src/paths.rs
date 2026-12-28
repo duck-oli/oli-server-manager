@@ -146,7 +146,7 @@ impl Paths {
 }
 
 /// Where Windows has one of its known folders. `None` if this PC has none.
-fn known_folder(id: &GUID) -> Option<PathBuf> {
+pub(crate) fn known_folder(id: &GUID) -> Option<PathBuf> {
     let mut found = std::ptr::null_mut();
     // SAFETY: the id and `found` outlive the call. The folder is not made.
     let result = unsafe {

@@ -18,6 +18,7 @@ use mcsm_core::{
     level::LevelVersion,
     model::ServerKind,
     run::RunState,
+    web_files::WebFile,
 };
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -58,6 +59,11 @@ pub(super) struct DemoOwn {
     use_error: Option<Error>,
     trash_error: Option<Error>,
     put_as_it_is: Option<Why>,
+    /// What has come into the downloads folder, and who watches it.
+    downloads_came: Vec<WebFile>,
+    watchers: Vec<watch::Sender<Vec<WebFile>>>,
+    watches: usize,
+    unwatchable: bool,
 }
 
 /// The name of a file, folder or address as the demo knows it.
@@ -260,6 +266,46 @@ impl DemoBackend {
     /// Something was changed beside the app, and the page hears of it.
     pub fn tell_content_changed(&self) {
         self.lock().content.tell();
+    }
+
+    /// These have come into the downloads folder: whoever watches it now, or
+    /// begins to, is told.
+    pub fn set_came(&self, files: Vec<WebFile>) {
+        let own = &mut self.lock().own;
+        own.downloads_came.clone_from(&files);
+        for watcher in &own.watchers {
+            watcher.send_replace(files.clone());
+        }
+    }
+
+    /// The downloads folder cannot be read.
+    pub fn set_downloads_unwatchable(&self) {
+        self.lock().own.unwatchable = true;
+    }
+
+    /// How many watch the downloads folder now.
+    pub fn watching(&self) -> usize {
+        let watchers = &self.lock().own.watchers;
+        watchers
+            .iter()
+            .filter(|watcher| watcher.receiver_count() > 0)
+            .count()
+    }
+
+    /// How often it was begun to watch it.
+    pub fn watches_begun(&self) -> usize {
+        self.lock().own.watches
+    }
+
+    pub(super) fn watch_came(&self) -> watch::Receiver<Vec<WebFile>> {
+        let own = &mut self.lock().own;
+        own.watches += 1;
+        let (tell, told) = watch::channel(own.downloads_came.clone());
+        // One that is not kept is closed.
+        if !own.unwatchable {
+            own.watchers.push(tell);
+        }
+        told
     }
 
     pub fn fail_world_put(&self, error: Error) {

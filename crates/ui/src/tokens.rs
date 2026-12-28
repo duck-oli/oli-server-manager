@@ -524,6 +524,9 @@ pub mod size {
 
     /// Finding: the card of what narrows a search, the order beside the box, a
     /// card of a result with its picture, and the room between two of them.
+    /// The card with the way to CurseForge.
+    pub const WEB_PAD_X: Pixels = px(20.);
+    pub const WEB_PAD_Y: Pixels = px(18.);
     pub const FOUND_FILTERS: Pixels = px(216.);
     pub const FOUND_SORT: Pixels = px(124.);
     pub const FOUND_GAP: Pixels = px(14.);

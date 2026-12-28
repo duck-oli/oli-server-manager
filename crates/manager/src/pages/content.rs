@@ -8,9 +8,10 @@ mod put;
 mod put_window;
 mod text;
 mod versions;
+pub(crate) mod web;
 mod worlds;
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Entity, ExternalPaths,
@@ -136,6 +137,17 @@ fn can_update(item: &Item) -> bool {
     item.newer.is_some() && item.waiting.is_none()
 }
 
+/// The files that a change takes from where the user has them.
+fn taken_from(edits: &[Edit]) -> Vec<PathBuf> {
+    edits
+        .iter()
+        .filter_map(|edit| match edit {
+            Edit::PutFile { from, .. } => Some(from.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// What a change is about.
 fn about(edits: &[Edit]) -> Vec<ItemId> {
     edits
@@ -228,6 +240,9 @@ impl ContentPage {
                     close_toast(shown, window, cx);
                 }
             }
+        }
+        if !front {
+            self.leave_web(cx);
         }
         let opened = front && (other || !self.shown);
         self.shown = front;
@@ -568,6 +583,7 @@ impl ContentPage {
             close_toast(shown, window, cx);
         }
         self.busy.insert(server.clone(), about(&edits));
+        let from = taken_from(&edits);
         self.working_on(match &said {
             Said::Added { found, .. } => found.clone(),
             _ => None,
@@ -578,7 +594,10 @@ impl ContentPage {
             let _ = page.update_in(cx, |page, window, cx| {
                 page.busy.remove(&server);
                 match made {
-                    Ok(done) => page.done(server, done, said, window, cx),
+                    Ok(done) => {
+                        page.put_from_web(&from, cx);
+                        page.done(server, done, said, window, cx);
+                    }
                     Err(error) => {
                         let title = match said {
                             Said::Updated(..) => "업데이트하지 못했습니다",
@@ -859,6 +878,7 @@ impl ContentPage {
             )
             .reason(none),
         );
+        let downloaded = item.page.clone();
         let web = match &item.from {
             From::Modrinth { slug, .. } => text::page_at(kind, slug),
             From::Own => None,
@@ -869,6 +889,14 @@ impl ContentPage {
                 "Modrinth에서 보기",
                 IconName::Globe,
                 move |_, cx| cx.open_url(&web),
+            ));
+        }
+        if let Some(page) = downloaded {
+            menu = menu.entry(menu_entry(
+                "content-downloaded",
+                "CurseForge에서 보기",
+                IconName::Globe,
+                move |_, cx| cx.open_url(&page),
             ));
         }
         let at = at.clone();
@@ -941,6 +969,13 @@ impl ContentPage {
             ContentDemo::Find => {
                 if let Some(kind) = self.kind(cx) {
                     self.open_finding(kind, window, cx);
+                }
+            }
+            ContentDemo::Web => {
+                if let Some(kind) = self.kind(cx) {
+                    self.open_finding(kind, window, cx);
+                    self.choose_source(true, window, cx);
+                    self.watch_web(cx);
                 }
             }
             ContentDemo::Versions => {
