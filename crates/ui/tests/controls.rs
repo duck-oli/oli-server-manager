@@ -17,9 +17,10 @@ use gpui_kit::{
 use mcsm_ui::{
     Badge, BtnStyle, Chip, CurveMark, Dot, IconName, InputState, RingArc, RingState, Scale,
     Surface, TabItem, WARN_AT, WindowButtons, WindowState, bar, breadcrumb, button, card,
-    choice_chips, controls, dialog, icon_button, link, nav_item, nav_menu, number_input, popover,
-    progress_bar, progress_ring, radio_rows, ring_arc, segmented, select, server_tile, slider,
-    split_bar, status_dot, switch, tabs, text_input, title_bar, title_bar_in, toast,
+    choice_chips, controls, dialog, icon_button, link, moving_bar, nav_item, nav_menu,
+    number_input, popover, progress_bar, progress_ring, radio_rows, ring_arc, segmented, select,
+    server_tile, slider, split_bar, status_dot, switch, tabs, text_input, title_bar, title_bar_in,
+    toast,
     tokens::{self, color, motion, radius, size as sizes},
     usage_curve,
 };
@@ -313,6 +314,50 @@ fn segmented_changes_with_arrow_keys(cx: &mut TestAppContext) {
     });
     step(cx, window, |window, cx| window.press("left", cx));
     assert_eq!(selected.get(), 0);
+}
+
+#[gpui_kit::test]
+fn segmented_with_none_chosen_takes_the_first_from_the_keyboard(cx: &mut TestAppContext) {
+    let selected = Rc::new(Cell::new(None));
+    let window = open(cx, {
+        let selected = selected.clone();
+        move |_, _| {
+            let target = selected.clone();
+            // The index is that of no choice made, which is not to mark the last.
+            segmented("usage", &["CPU", "메모리"], 0)
+                .none_chosen(selected.get().is_none())
+                .on_select(move |ix, _, _| target.set(Some(ix)))
+        }
+    });
+    step(cx, window, |window, cx| {
+        for name in ["CPU", "메모리"] {
+            assert_eq!(window.find_by_label(name).selected(), Some(false), "{name}");
+        }
+        window.press("tab", cx);
+    });
+    step(cx, window, |window, _| {
+        assert_eq!(window.find_by_label("CPU").focused(), Some(true));
+    });
+    step(cx, window, |window, cx| window.press("right", cx));
+    assert_eq!(selected.get(), Some(0));
+}
+
+/// How long something is being done is not always known: the bar then has a
+/// piece that moves along it, which stands where animations are off.
+#[gpui_kit::test]
+fn a_moving_bar_says_no_part_and_stands_still_without_animations(cx: &mut TestAppContext) {
+    let window = open(cx, |_, _| moving_bar("백업 진행".into()));
+    let at = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_millis(300));
+        step(cx, window, |window, _| {
+            assert_eq!(window.find_by_label("백업 진행").numeric_value(), None);
+            window.find("moving-piece").bounds().origin.x
+        })
+    };
+    cx.update(|cx| cx.set_reduce_motion(false));
+    assert_ne!(at(cx), at(cx));
+    cx.update(|cx| cx.set_reduce_motion(true));
+    assert_eq!(at(cx), at(cx));
 }
 
 #[gpui_kit::test]
@@ -892,7 +937,7 @@ fn tokens_hold_the_dimensions_of_design_md() {
             (tokens::CURVE_FILL_OPACITY * 100.).round()
         ),
         format!("CPU가 {WARN_AT}%를 넘은"),
-        format!("바깥 양쪽 {}분", mcsm_ui::BLEND_MINUTES),
+        format!("바깥 양쪽 {}초", (mcsm_ui::BLEND_STEPS * 10.) as u32),
         format!("서버 줄({})", one(sizes::RAIL)),
         format!("높이: 메뉴 {}", one(sizes::NAV_ITEM)),
         format!("런처의 접속 버튼 {}", one(sizes::LAUNCHER_BUTTON)),
@@ -1303,11 +1348,11 @@ fn split_bar_puts_a_large_rest_first() {
     assert!(pieces.is_sorted_by(|a, b| a.0 >= b.0));
 }
 
-/// Sixty values, `at` those minutes and gaps elsewhere.
+/// Sixty values, `at` those steps and gaps elsewhere.
 fn values_at(at: &[(usize, f32)]) -> [Option<f32>; 60] {
     let mut values = [None; 60];
-    for (minute, value) in at {
-        values[*minute] = Some(*value);
+    for (step, value) in at {
+        values[*step] = Some(*value);
     }
     values
 }
@@ -1357,12 +1402,12 @@ fn curve_says_the_value_now_and_the_highest(cx: &mut TestAppContext) {
     });
     step(cx, window, |window, _| {
         for (id, name) in [
-            ("cpu", "최근 1시간, 지금 23, 최고 92"),
-            ("off", "최근 1시간, 지금 값 없음, 최고 40"),
-            ("empty", "최근 1시간, 기록 없음"),
+            ("cpu", "최근 10분, 지금 23, 최고 92"),
+            ("off", "최근 10분, 지금 값 없음, 최고 40"),
+            ("empty", "최근 10분, 기록 없음"),
             (
                 "net",
-                "최근 1시간, 지금 0.6, 최고 2, 둘째 선은 지금 0.1, 최고 0.5",
+                "최근 10분, 지금 0.6, 최고 2, 둘째 선은 지금 0.1, 최고 0.5",
             ),
         ] {
             assert!(window.try_find_by_label(name).is_some(), "{id}: {name}");
@@ -1394,7 +1439,7 @@ fn curve_keeps_odd_values_on_the_scale(cx: &mut TestAppContext) {
     step(cx, window, |window, _| {
         assert!(
             window
-                .try_find_by_label("최근 1시간, 지금 100, 최고 100")
+                .try_find_by_label("최근 10분, 지금 100, 최고 100")
                 .is_some()
         );
         // The dot stays at the top of the curve.
@@ -1429,7 +1474,7 @@ fn curve_ends_in_a_dot_unless_the_server_is_off(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn curve_reports_the_minute_under_the_mouse(cx: &mut TestAppContext) {
+fn curve_reports_the_step_under_the_mouse(cx: &mut TestAppContext) {
     let seen: Rc<RefCell<Vec<Option<usize>>>> = Rc::default();
     let window = open(cx, {
         let seen = seen.clone();
@@ -1437,7 +1482,7 @@ fn curve_reports_the_minute_under_the_mouse(cx: &mut TestAppContext) {
             let seen = seen.clone();
             div().w(px(590.)).child(
                 usage_curve("cpu", [Some(50.); 60], None, vec![])
-                    .on_hover(move |minute, _, _| seen.borrow_mut().push(minute)),
+                    .on_hover(move |step, _, _| seen.borrow_mut().push(step)),
             )
         }
     });
@@ -1448,13 +1493,13 @@ fn curve_reports_the_minute_under_the_mouse(cx: &mut TestAppContext) {
             Modifiers::default(),
         );
         step(cx, window, |window, _| {
-            let minute = (x / 10_f32).round();
+            let at = (x / 10_f32).round();
             let dots = painted(window, color::TEXT);
             assert_eq!(dots.len(), 1);
-            assert_eq!(dots[0].center().x, px(minute * 10.));
+            assert_eq!(dots[0].center().x, px(at * 10.));
             // Now has a dot but no line.
             let lines = painted(window, color::OVER).len();
-            assert_eq!(lines, usize::from(minute < 59.));
+            assert_eq!(lines, usize::from(at < 59.));
         });
     }
     VisualTestContext::from_window(window, cx).simulate_mouse_move(
@@ -1480,8 +1525,8 @@ fn curve_can_be_walked_with_the_keyboard(cx: &mut TestAppContext) {
                 .w(px(590.))
                 .child(
                     usage_curve("cpu", [Some(50.); 60], None, vec![])
-                        .walk("CPU", |minute| format!("{minute}번째").into())
-                        .on_hover(move |minute, _, _| seen.borrow_mut().push(minute)),
+                        .walk("CPU", |step| format!("{step}번째").into())
+                        .on_hover(move |step, _, _| seen.borrow_mut().push(step)),
                 )
                 .child(button("next", "다음", BtnStyle::Secondary))
         }
@@ -1523,11 +1568,7 @@ fn curve_can_be_walked_with_the_keyboard(cx: &mut TestAppContext) {
     step(cx, window, |window, cx| window.press("left", cx));
     assert_eq!(value(cx), "58번째");
     step(cx, window, |window, _| {
-        assert_eq!(
-            painted(window, color::OVER).len(),
-            1,
-            "a line at that minute"
-        );
+        assert_eq!(painted(window, color::OVER).len(), 1, "a line at that step");
     });
     // It goes with the focus.
     step(cx, window, |window, cx| window.press("tab", cx));
@@ -1549,9 +1590,9 @@ fn curve_without_keyboard_is_not_a_tab_stop(cx: &mut TestAppContext) {
     });
 }
 
-/// The screen shows the same minute on several curves.
+/// The screen shows the same step on several curves.
 #[gpui_kit::test]
-fn curve_can_show_the_minute_of_another_curve(cx: &mut TestAppContext) {
+fn curve_can_show_the_step_of_another_curve(cx: &mut TestAppContext) {
     let window = open(cx, |_, _| {
         div()
             .w(px(590.))
@@ -1563,9 +1604,9 @@ fn curve_can_show_the_minute_of_another_curve(cx: &mut TestAppContext) {
     });
 }
 
-/// The keys go on from the minute the curve shows, wherever it was chosen.
+/// The keys go on from the step the curve shows, wherever it was chosen.
 #[gpui_kit::test]
-fn curve_keys_go_on_from_a_minute_of_another_curve(cx: &mut TestAppContext) {
+fn curve_keys_go_on_from_a_step_of_another_curve(cx: &mut TestAppContext) {
     let shown: Rc<RefCell<Option<usize>>> = Rc::new(RefCell::new(Some(30)));
     let seen: Rc<RefCell<Vec<Option<usize>>>> = Rc::default();
     let window = open(cx, {
@@ -1576,10 +1617,10 @@ fn curve_keys_go_on_from_a_minute_of_another_curve(cx: &mut TestAppContext) {
             div().w(px(590.)).child(
                 usage_curve("cpu", [Some(50.); 60], None, vec![])
                     .hovered(shown_now)
-                    .walk("CPU", |minute| format!("{minute}번째").into())
-                    .on_hover(move |minute, window, _| {
-                        seen.borrow_mut().push(minute);
-                        *shown.borrow_mut() = minute;
+                    .walk("CPU", |step| format!("{step}번째").into())
+                    .on_hover(move |step, window, _| {
+                        seen.borrow_mut().push(step);
+                        *shown.borrow_mut() = step;
                         window.refresh();
                     }),
             )
@@ -1630,8 +1671,8 @@ fn curve_can_fill_the_height_that_is_left(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn curve_marks_have_a_dot_each(cx: &mut TestAppContext) {
-    let mark = |minute, label: &str| CurveMark {
-        minute,
+    let mark = |step, label: &str| CurveMark {
+        step,
         label: label.to_owned().into(),
     };
     let window = open(cx, move |_, _| {
@@ -1658,6 +1699,56 @@ fn curve_marks_have_a_dot_each(cx: &mut TestAppContext) {
         assert_eq!(at, vec![px(200.), px(210.), px(590.)]);
         window.hover("cpu", cx);
     });
+}
+
+#[gpui_kit::test]
+fn each_careful_answer_has_its_own_note_of_a_press(cx: &mut TestAppContext) {
+    let (first, firsts) = counter();
+    let window = open(cx, move |_, _| {
+        let first = first.clone();
+        button("ask", "묻기", BtnStyle::Primary).on_click(move |_, window, cx| {
+            let first = first.clone();
+            dialog("지울까요?")
+                .careful_action("빼기", BtnStyle::Secondary, move |_, _| {
+                    first.set(first.get() + 1);
+                    false
+                })
+                .careful_action("지우기", BtnStyle::Danger, |_, _| false)
+                .open(window, cx);
+        })
+    });
+    cx.update(|cx| cx.set_reduce_motion(true));
+    step(cx, window, |window, cx| window.click("ask", cx));
+    cx.executor()
+        .advance_clock(motion::ARM + Duration::from_millis(1));
+    let at = step(cx, window, |window, _| {
+        window.find(("dialog-action", 0usize)).bounds().center()
+    });
+    let mut visual = VisualTestContext::from_window(window, cx);
+    visual.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: at,
+        click_count: 1,
+        ..Default::default()
+    });
+    // Meanwhile a key that was down before comes up on the other answer.
+    // The focus is moved there without a key, which the first one would hear.
+    step(cx, window, |window, cx| window.focus_next(cx));
+    step(cx, window, |window, _| {
+        assert_eq!(window.find(("dialog-action", 1usize)).focused(), Some(true));
+    });
+    visual = VisualTestContext::from_window(window, cx);
+    visual.simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse("enter").unwrap(),
+    });
+    visual.simulate_event(MouseUpEvent {
+        button: MouseButton::Left,
+        position: at,
+        click_count: 1,
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert_eq!(firsts.get(), 1, "a press on one is none on the other");
 }
 
 #[gpui_kit::test]
@@ -1931,4 +2022,50 @@ fn a_click_consents_if_it_began_on_the_button_once_it_was_there(cx: &mut TestApp
     mouse(cx, window, at, true);
     mouse(cx, window, at, false);
     assert_eq!(agreements.get(), 1);
+}
+
+#[gpui_kit::test]
+fn careful_dialog_focuses_cancel_and_ignores_enter_outside_its_button(cx: &mut TestAppContext) {
+    let (ran, runs) = counter();
+    let window = open(cx, move |_, _| {
+        let ran = ran.clone();
+        button("ask", "묻기", BtnStyle::Primary).on_click(move |_, window, cx| {
+            let ran = ran.clone();
+            dialog("되살릴까요?")
+                .text("지금 상태는 먼저 백업합니다.")
+                .careful_action("되살리기", BtnStyle::Primary, move |_, _| {
+                    ran.set(ran.get() + 1);
+                    true
+                })
+                .open(window, cx);
+        })
+    });
+    cx.update(|cx| cx.set_reduce_motion(true));
+
+    step(cx, window, |window, cx| window.click("ask", cx));
+    step(cx, window, |window, _| {
+        assert_eq!(window.find_by_label("취소").focused(), Some(true));
+    });
+    // Enter on cancel closes without running the action.
+    step(cx, window, |window, cx| window.press("enter", cx));
+    assert_eq!(runs.get(), 0);
+
+    // A press that was on its way when the dialog came does not run it.
+    step(cx, window, |window, cx| window.click("ask", cx));
+    step(cx, window, |window, cx| {
+        window.click(("dialog-action", 0usize), cx)
+    });
+    assert_eq!(runs.get(), 0);
+    step(cx, window, |window, cx| window.press("escape", cx));
+    step(cx, window, |window, cx| window.click("ask", cx));
+    cx.executor()
+        .advance_clock(motion::ARM + Duration::from_millis(1));
+
+    // Tabbing to the careful button and pressing Enter runs it.
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, _| {
+        assert_eq!(window.find_by_label("되살리기").focused(), Some(true));
+    });
+    step(cx, window, |window, cx| window.press("enter", cx));
+    assert_eq!(runs.get(), 1);
 }

@@ -390,11 +390,17 @@ impl Slot {
 
     /// The lock on the phase has to be held.
     fn set(&self, state: RunState, run: Option<u64>) {
+        self.publish(state, run, false);
+    }
+
+    /// `killed`: the run that has ended was ended by force.
+    fn publish(&self, state: RunState, run: Option<u64>, killed: bool) {
         self.state.send_modify(|snapshot| {
             *snapshot = RunSnapshot {
                 state,
                 run,
                 last_run: run.or(snapshot.last_run),
+                killed,
             };
         });
         self.changed.notify_all();
@@ -621,7 +627,7 @@ impl Slot {
         } else {
             RunState::Crashed { code, report }
         };
-        self.set(state, None);
+        self.publish(state, None, killed);
         drop(phase);
         ended.cancel();
     }

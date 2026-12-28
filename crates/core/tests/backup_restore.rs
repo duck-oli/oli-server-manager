@@ -1,0 +1,1470 @@
+//! Bringing a backup back into the folder of a server. In place of Java runs
+//! `examples/fake_server.rs`: no real server is ever started.
+
+mod fake;
+// Not all of it is for these tests.
+#[allow(dead_code)]
+mod restore;
+
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use mcsm_core::Error;
+use mcsm_core::backup::place::Home;
+use mcsm_core::backup::service::{Options, Step};
+use mcsm_core::backup::{
+    Auto, BackupInfo, Backups, Cause, EntryKind, Progress, Stage, Tab, What, Work, is_newer, world,
+};
+use mcsm_core::jobs::JobState;
+use mcsm_core::model::{LaunchSpec, Server, ServerConfig, ServerKind};
+use mcsm_core::run::{RunState, StartError};
+use mcsm_core::store::Listed;
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+use zip::write::SimpleFileOptions;
+use zip::{ZipArchive, ZipWriter};
+
+use fake::{config, fake_server, free_port, java_exe};
+use restore::{PATIENCE, Place, Snapshot, all_in, differences, noise, write};
+
+/// How long it is watched that something does not happen.
+const WHILE: Duration = Duration::from_millis(400);
+/// What the app makes in the folder of a server while it puts a backup back.
+const SCRATCH: &str = ".mcsm-restore";
+
+type Hook = Box<dyn FnMut(Step) + Send>;
+
+struct World {
+    place: Place,
+    hook: Arc<Mutex<Option<Hook>>>,
+    /// What the drive of the backups has left.
+    free: Arc<Mutex<Option<u64>>>,
+    servers: Mutex<Vec<PathBuf>>,
+    dir: TempDir,
+}
+
+impl World {
+    fn new() -> World {
+        let dir = tempfile::tempdir().unwrap();
+        let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
+        let free = Arc::new(Mutex::new(Some(1 << 40)));
+        let (hooked, told) = (hook.clone(), free.clone());
+        let backups = dir.path().join("home/MinecraftServers/_backups");
+        let place = Place::open(dir.path(), |options: &mut Options| {
+            options.free_disk = Arc::new(move |dir| match dir.starts_with(&backups) {
+                true => *told.lock().unwrap(),
+                false => Some(1 << 40),
+            });
+            options.on_step = Arc::new(move |step| {
+                // Not kept locked: it can wait, or panic.
+                let hook = hooked.lock().unwrap().take();
+                if let Some(mut hook) = hook {
+                    hook(step);
+                    hooked.lock().unwrap().get_or_insert(hook);
+                }
+            });
+        });
+        World {
+            place,
+            hook,
+            free,
+            servers: Mutex::default(),
+            dir,
+        }
+    }
+
+    fn backups(&self) -> &Arc<Backups> {
+        &self.place.backups
+    }
+
+    /// A server that is off, with what a server has beside its worlds.
+    fn add(&self, id: &str) -> PathBuf {
+        self.add_config(&config(id, ""))
+    }
+
+    fn add_config(&self, config: &ServerConfig) -> PathBuf {
+        let dir = self.place.add(config);
+        write(&dir, "server.jar", b"the jar");
+        write(&dir, "eula.txt", b"eula=false\n");
+        write(&dir, "server.properties", b"motd=oak\n");
+        dir
+    }
+
+    /// A server that can be started: the fake one, which holds nothing of the
+    /// game, so nobody agrees to anything here.
+    fn add_fake(&self, id: &str, jvm_args: &str) -> PathBuf {
+        let exe = java_exe(&self.place.paths);
+        if !exe.exists() {
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            fs::write(exe, fake_server()).unwrap();
+        }
+        let dir = self.place.add(&config(id, jvm_args));
+        self.servers.lock().unwrap().push(dir.clone());
+        fs::write(dir.join("server.jar"), "").unwrap();
+        fs::write(dir.join("eula.txt"), "eula=true\n").unwrap();
+        let settings = format!("server-ip=127.0.0.1\nserver-port={}\n", free_port());
+        fs::write(dir.join("server.properties"), settings).unwrap();
+        dir
+    }
+
+    async fn run(&self, id: &str) {
+        self.place.supervisor.start(id, false).await.unwrap();
+        self.until(id, |state| matches!(state, RunState::Running { .. }))
+            .await;
+    }
+
+    async fn until(&self, id: &str, mut done: impl FnMut(&RunState) -> bool) {
+        let mut state = self.place.supervisor.state(id);
+        let reached = state.wait_for(|now| done(&now.state));
+        tokio::time::timeout(PATIENCE, reached)
+            .await
+            .expect("it does not come to that state")
+            .unwrap();
+    }
+
+    fn state(&self, id: &str) -> RunState {
+        self.place.supervisor.state(id).borrow().state.clone()
+    }
+
+    async fn auto(&self, id: &str) -> BackupInfo {
+        match self.backups().auto(id, Cause::Manual).await.unwrap() {
+            Auto::Made(info) => info,
+            Auto::Nobody => panic!("nobody was there"),
+        }
+    }
+
+    async fn listed(&self, id: &str, tab: Tab) -> Vec<BackupInfo> {
+        let overview = self.backups().overview(id).await.unwrap();
+        match tab {
+            Tab::Auto => overview.auto.backups,
+            Tab::Manual => overview.manual.backups,
+        }
+    }
+
+    fn home(&self, id: &str) -> Home {
+        let dir = self.place.ctx.plans.get(id).unwrap().backup.dir.unwrap();
+        Home::open(&dir, id).unwrap()
+    }
+
+    /// What a backup holds of a file, `None` if it has none there.
+    fn held(&self, id: &str, tab: Tab, backup: &str, path: &str) -> Option<Vec<u8>> {
+        let home = self.home(id);
+        let mut contents = match tab {
+            Tab::Auto => home.auto_contents(backup).unwrap(),
+            Tab::Manual => home.full_contents(backup).unwrap(),
+        };
+        let is_it = |entry: &mcsm_core::backup::Entry| {
+            entry.path == path && matches!(entry.kind, EntryKind::File { .. })
+        };
+        let at = contents.entries().iter().position(is_it)?;
+        let mut bytes = Vec::new();
+        contents.copy(at, &mut bytes).unwrap();
+        Some(bytes)
+    }
+
+    fn server(&self, id: &str) -> Server {
+        let found = self.place.ctx.store.servers().into_iter();
+        let mut servers = found.filter_map(|listed| match listed {
+            Listed::Ok(server) if server.config.id == id => Some(server),
+            _ => None,
+        });
+        servers.next().expect("it is not listed, or broken")
+    }
+
+    fn on_step(&self, hook: impl FnMut(Step) + Send + 'static) {
+        *self.hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    async fn until_stage(&self, stage: Stage) {
+        let mut jobs = self.backups().jobs();
+        let is_there = |job: &mcsm_core::backup::BackupJob| {
+            (job.work, job.stage) == (Work::Restore, stage) && matches!(job.state, JobState::Active)
+        };
+        let reached = jobs.wait_for(|jobs| jobs.iter().any(is_there));
+        let reached = tokio::time::timeout(PATIENCE, reached).await;
+        reached.expect("no job comes to that stage").unwrap();
+    }
+}
+
+impl Drop for World {
+    /// Ends the servers of this test, also when it failed.
+    fn drop(&mut self) {
+        for dir in self.servers.get_mut().unwrap() {
+            let _ = fs::write(dir.join("end-of-test"), "");
+        }
+        let start = Instant::now();
+        let exe = java_exe(&self.place.paths);
+        // The file of a running program cannot be removed.
+        while exe.exists() && fs::remove_file(&exe).is_err() {
+            if start.elapsed() > PATIENCE {
+                assert!(std::thread::panicking(), "a fake server is still running");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// Fails unless the two folders hold the same.
+#[track_caller]
+fn assert_same(now: &Snapshot, expected: &Snapshot) {
+    assert_eq!(differences(now, expected), Vec::<String>::new());
+}
+
+/// Only what is at `folder` and below.
+fn within(all: &Snapshot, folder: &str) -> Snapshot {
+    let below = format!("{folder}/");
+    let inside = all
+        .iter()
+        .filter(|(name, _)| *name == folder || name.starts_with(&below));
+    inside
+        .map(|(name, what)| (name.clone(), what.clone()))
+        .collect()
+}
+
+/// All but what is at `folders` and below.
+fn without(all: &Snapshot, folders: &[&str]) -> Snapshot {
+    let mut rest = all.clone();
+    for folder in folders {
+        for name in within(all, folder).into_keys() {
+            rest.remove(&name);
+        }
+    }
+    rest
+}
+
+/// Keeps every other program from opening the file.
+fn held(path: &Path) -> File {
+    let mut options = OpenOptions::new();
+    options.read(true).share_mode(0).open(path).unwrap()
+}
+
+fn junction(link: &Path, to: &Path) {
+    // `mklink` takes a `/` for the start of an option.
+    let plain = |path: &Path| path.components().collect::<PathBuf>();
+    let made = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([plain(link), plain(to)])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+}
+
+#[tokio::test]
+async fn a_world_goes_back_and_plugins_stay() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", &noise(1, 3000));
+    write(&dir, "world/region/r.0.0.mca", &noise(2, 600_000));
+    write(&dir, "world/playerdata/steve.dat", b"steve");
+    write(&dir, "plugins/Essentials/config.yml", b"then");
+    let backup = world.auto("a").await;
+    let then = within(&all_in(&dir), "world");
+
+    write(&dir, "world/region/r.0.0.mca", &noise(3, 500_000));
+    write(&dir, "world/region/r.0.1.mca", &noise(4, 1000));
+    fs::remove_file(dir.join("world/playerdata/steve.dat")).unwrap();
+    write(&dir, "plugins/Essentials/config.yml", b"now");
+    let changed = all_in(&dir);
+
+    let backups = world.backups();
+    backups
+        .restore("a", Tab::Auto, &backup.id, What::World, true)
+        .await
+        .unwrap();
+
+    let now = all_in(&dir);
+    assert_same(&within(&now, "world"), &then);
+    // All else is as it was, and nothing of the app's is left.
+    assert_same(&without(&now, &["world"]), &without(&changed, &["world"]));
+    assert!(!world.place.record("a").exists());
+
+    // What was there is in a backup of its own, and the one put back is not gone.
+    let listed = world.listed("a", Tab::Auto).await;
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].cause, Cause::BeforeRestore);
+    assert_eq!(listed[1].id, backup.id);
+    let before = world.held("a", Tab::Auto, &listed[0].id, "world/region/r.0.1.mca");
+    assert_eq!(before, Some(noise(4, 1000)));
+    let jobs = backups.jobs().borrow().clone();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].work, Work::Restore);
+    assert!(matches!(jobs[0].state, JobState::Done));
+    assert!(!backups.busy("a"));
+}
+
+#[tokio::test]
+async fn a_world_that_came_later_goes_away_and_is_in_the_backup_before() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    let backup = world.auto("a").await;
+    let then = all_in(&dir);
+    write(&dir, "world_nether/DIM-1/region/r.0.0.mca", &noise(5, 4000));
+    write(&dir, "world_nether/level.dat", b"nether");
+
+    world
+        .backups()
+        .restore("a", Tab::Auto, &backup.id, What::World, true)
+        .await
+        .unwrap();
+
+    assert_same(&all_in(&dir), &then);
+    let listed = world.listed("a", Tab::Auto).await;
+    assert_eq!(listed[0].cause, Cause::BeforeRestore);
+    let before = "world_nether/DIM-1/region/r.0.0.mca";
+    let before = world.held("a", Tab::Auto, &listed[0].id, before);
+    assert_eq!(before, Some(noise(5, 4000)));
+}
+
+#[tokio::test]
+async fn the_whole_server_goes_back_but_for_its_name_memory_and_eula() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "plugins/a.jar", b"plugin");
+    write(&dir, "server.properties", b"motd=then\n");
+    let backup = world.backups().manual("a", "before the update").await;
+    let backup = backup.unwrap().info;
+    let then = all_in(&dir);
+
+    let changed = world.place.ctx.store.change("a", |config| {
+        config.name = "새 이름".to_string();
+        config.memory_mb = 4096;
+        config.color = 3;
+        config.jvm_args = "-Dmine=1".to_string();
+        config.kind = ServerKind::Vanilla;
+        config.game = "26.5".to_string();
+        config.build = "9".to_string();
+        config.java_major = 26;
+        config.launch = LaunchSpec::Jar {
+            file: "new.jar".to_string(),
+        };
+    });
+    changed.unwrap();
+    write(&dir, "eula.txt", b"# read on a later day\neula=false\n");
+    write(&dir, "new.jar", b"the new jar");
+    write(&dir, "server.jar", b"another jar");
+    write(&dir, "server.properties", b"motd=now\n");
+    write(&dir, "logs/latest.log", b"log");
+    write(&dir, "world/level.dat", b"played on");
+    fs::remove_file(dir.join("plugins/a.jar")).unwrap();
+    let eula = fs::read(dir.join("eula.txt")).unwrap();
+
+    world
+        .backups()
+        .restore("a", Tab::Manual, &backup.id, What::Whole, true)
+        .await
+        .unwrap();
+
+    let own = ["server.json", "eula.txt"];
+    let now = all_in(&dir);
+    assert_same(&without(&now, &own), &without(&then, &own));
+    assert_eq!(fs::read(dir.join("eula.txt")).unwrap(), eula);
+    let config = world.server("a").config;
+    // What the user chose for it stays.
+    assert_eq!((config.id.as_str(), config.name.as_str()), ("a", "새 이름"));
+    assert_eq!((config.memory_mb, config.color), (4096, 3));
+    assert_eq!(config.jvm_args, "-Dmine=1");
+    // What it is comes from the backup.
+    assert_eq!(
+        (config.kind, config.game.as_str()),
+        (ServerKind::Paper, "26.4.1")
+    );
+    assert_eq!((config.build.as_str(), config.java_major), ("7", 25));
+    let jar = LaunchSpec::Jar {
+        file: "server.jar".to_string(),
+    };
+    assert_eq!(config.launch, jar);
+    assert!(!world.place.record("a").exists());
+
+    let listed = world.listed("a", Tab::Manual).await;
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].cause, Cause::BeforeRestore);
+    let before = world.held("a", Tab::Manual, &listed[0].id, "new.jar");
+    assert_eq!(before.as_deref(), Some(&b"the new jar"[..]));
+    // No automatic one was made for it.
+    assert!(world.listed("a", Tab::Auto).await.is_empty());
+}
+
+#[tokio::test]
+async fn only_the_worlds_of_a_whole_backup_can_be_put_back() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "plugins/a.jar", b"then");
+    let backup = world.backups().manual("a", "").await.unwrap().info;
+    write(&dir, "world/level.dat", b"played on");
+    write(&dir, "plugins/a.jar", b"now");
+
+    world
+        .backups()
+        .restore("a", Tab::Manual, &backup.id, What::World, true)
+        .await
+        .unwrap();
+
+    assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"level");
+    assert_eq!(fs::read(dir.join("plugins/a.jar")).unwrap(), b"now");
+    // What was there is with the automatic ones then.
+    let listed = world.listed("a", Tab::Auto).await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].cause, Cause::BeforeRestore);
+    assert_eq!(world.listed("a", Tab::Manual).await.len(), 1);
+}
+
+#[tokio::test]
+async fn the_level_name_follows_the_world() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "server.properties", b"level-name=first\nmotd=then\n");
+    write(&dir, "first/level.dat", b"first");
+    let backup = world.auto("a").await;
+    let then = within(&all_in(&dir), "first");
+
+    write(&dir, "server.properties", b"motd=now\nlevel-name=second\n");
+    write(&dir, "second/level.dat", b"second");
+    write(&dir, "first/level.dat", b"left behind");
+
+    world
+        .backups()
+        .restore("a", Tab::Auto, &backup.id, What::World, true)
+        .await
+        .unwrap();
+
+    let now = all_in(&dir);
+    assert_same(&within(&now, "first"), &then);
+    // The world there was is not one of the server any more, and is kept.
+    assert!(!dir.join("second").exists());
+    let listed = world.listed("a", Tab::Auto).await;
+    let before = world.held("a", Tab::Auto, &listed[0].id, "second/level.dat");
+    assert_eq!(before.as_deref(), Some(&b"second"[..]));
+    // Nothing else of the settings is changed.
+    let settings = fs::read_to_string(dir.join("server.properties")).unwrap();
+    assert_eq!(settings, "motd=now\nlevel-name=first\n");
+}
+
+#[tokio::test]
+async fn a_damaged_backup_changes_nothing() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", &noise(1, 3000));
+    write(&dir, "world/region/r.0.0.mca", &noise(2, 600_000));
+    let backup = world.auto("a").await;
+    write(&dir, "world/level.dat", b"played on");
+    let before = all_in(&dir);
+
+    // One piece is not what its name says.
+    let pieces = world.home("a").dir().join("auto").join("pieces");
+    let folder = fs::read_dir(pieces).unwrap().next().unwrap().unwrap();
+    let piece = fs::read_dir(folder.path()).unwrap().next().unwrap();
+    fs::write(piece.unwrap().path(), b"not what it was").unwrap();
+
+    let backups = world.backups();
+    let failed = backups
+        .restore("a", Tab::Auto, &backup.id, What::World, true)
+        .await;
+    assert!(matches!(failed, Err(Error::BackupDamaged(_))), "{failed:?}");
+    assert_same(&all_in(&dir), &before);
+    assert!(!world.place.record("a").exists());
+    // Nothing was backed up for it either.
+    assert_eq!(world.listed("a", Tab::Auto).await.len(), 1);
+    let jobs = backups.jobs().borrow().clone();
+    assert!(matches!(jobs[0].state, JobState::Failed(_)));
+
+    let unknown = backups
+        .restore("a", Tab::Auto, "none", What::World, true)
+        .await;
+    assert!(
+        matches!(unknown, Err(Error::UnknownBackup(_))),
+        "{unknown:?}"
+    );
+    assert_same(&all_in(&dir), &before);
+}
+
+/// The files of the pieces that the automatic backups of a server are made of.
+fn pieces_of(world: &World, id: &str) -> Vec<PathBuf> {
+    let pieces = world.home(id).dir().join("auto").join("pieces");
+    let folders = fs::read_dir(pieces).unwrap().map(|entry| entry.unwrap());
+    let files = folders.flat_map(|folder| fs::read_dir(folder.path()).unwrap());
+    files.map(|entry| entry.unwrap().path()).collect()
+}
+
+#[tokio::test]
+async fn the_backup_before_holds_the_world_whole_whatever_is_stored_of_it() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", &noise(1, 3000));
+    write(&dir, "world/region/r.0.0.mca", &noise(2, 600_000));
+    let older = world.auto("a").await;
+    let before = pieces_of(&world, "a");
+    write(&dir, "world/region/r.0.0.mca", &noise(3, 500_000));
+    world.auto("a").await;
+    let newer = all_in(&dir);
+
+    // A piece that only the newer world uses is not what its name says, as after
+    // a fault of the disk. Its length does not tell.
+    let spoiled = pieces_of(&world, "a");
+    let spoiled = spoiled
+        .iter()
+        .find(|piece| !before.contains(piece))
+        .unwrap();
+    let length = fs::read(spoiled).unwrap().len();
+    fs::write(spoiled, vec![0; length]).unwrap();
+
+    let backups = world.backups();
+    backups
+        .restore("a", Tab::Auto, &older.id, What::World, true)
+        .await
+        .unwrap();
+    let region = fs::read(dir.join("world/region/r.0.0.mca")).unwrap();
+    assert_eq!(region, noise(2, 600_000));
+
+    // The only whole copy of the newer world was the one that went.
+    let listed = world.listed("a", Tab::Auto).await;
+    assert_eq!(listed[0].cause, Cause::BeforeRestore);
+    backups
+        .restore("a", Tab::Auto, &listed[0].id, What::World, true)
+        .await
+        .unwrap();
+    assert_same(&all_in(&dir), &newer);
+}
+
+#[tokio::test]
+async fn a_backup_without_a_level_dat_is_not_put_back_as_a_world() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/region/r.0.0.mca", &noise(2, 5000));
+    let backup = world.auto("a").await;
+    write(&dir, "world/level.dat", b"level");
+    let before = all_in(&dir);
+
+    let failed = world
+        .backups()
+        .restore("a", Tab::Auto, &backup.id, What::World, true)
+        .await;
+    assert!(matches!(failed, Err(Error::NoWorldInBackup)), "{failed:?}");
+    assert_same(&all_in(&dir), &before);
+    assert_eq!(world.listed("a", Tab::Auto).await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_automatic_backup_is_not_put_back_as_a_whole_server() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    let backup = world.auto("a").await;
+    let before = all_in(&dir);
+
+    let failed = world
+        .backups()
+        .restore("a", Tab::Auto, &backup.id, What::Whole, true)
+        .await;
+    assert!(matches!(failed, Err(Error::BadValue { .. })), "{failed:?}");
+    assert_same(&all_in(&dir), &before);
+}
+
+#[tokio::test]
+async fn asking_for_a_backup_of_a_server_that_has_none_makes_no_backup_folder() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    let before = all_in(&dir);
+
+    for (tab, what) in [(Tab::Auto, What::World), (Tab::Manual, What::Whole)] {
+        let failed = world.backups().restore("a", tab, "none", what, true).await;
+        assert!(matches!(failed, Err(Error::UnknownBackup(_))), "{failed:?}");
+    }
+    assert_same(&all_in(&dir), &before);
+    let backups = world.dir.path().join("home/MinecraftServers/_backups");
+    assert!(!backups.exists());
+}
+
+#[tokio::test]
+async fn without_the_backup_before_nothing_is_changed() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", &noise(1, 3000));
+    let backup = world.auto("a").await;
+    write(&dir, "world/level.dat", &noise(2, 4000));
+    let before = all_in(&dir);
+
+    // The drive of the backups is full.
+    *world.free.lock().unwrap() = Some(1000);
+    let failed = world
+        .backups()
+        .restore("a", Tab::Auto, &backup.id, What::World, true)
+        .await;
+    assert!(matches!(failed, Err(Error::NoRoom { .. })), "{failed:?}");
+    assert_same(&all_in(&dir), &before);
+    assert!(!world.place.record("a").exists());
+    assert_eq!(world.listed("a", Tab::Auto).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_file_held_by_another_program_puts_all_back() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "world_nether/level.dat", b"nether");
+    write(&dir, "world_nether/DIM-1/region/r.0.0.mca", &noise(1, 9000));
+    let backup = world.auto("a").await;
+    write(&dir, "world/level.dat", b"played on");
+    write(&dir, "world_nether/DIM-1/region/r.0.0.mca", &noise(2, 9000));
+    let before = all_in(&dir);
+
+    // Once the first world is about to be exchanged, a file of the second is taken.
+    let holding: Arc<Mutex<Vec<File>>> = Arc::default();
+    let (taken, file) = (
+        holding.clone(),
+        dir.join("world_nether/DIM-1/region/r.0.0.mca"),
+    );
+    world.on_step(move |step| {
+        let mut taken = taken.lock().unwrap();
+        if step == Step::Swapping && taken.is_empty() {
+            taken.push(held(&file));
+        }
+    });
+    let failed = world
+        .backups()
+        .restore("a", Tab::Auto, &backup.id, What::World, true)
+        .await;
+    assert!(
+        matches!(&failed, Err(Error::InUse { name }) if name == "world_nether"),
+        "{failed:?}"
+    );
+    assert_eq!(holding.lock().unwrap().len(), 1);
+    holding.lock().unwrap().clear();
+    world.on_step(|_| {});
+
+    // Also the world that was exchanged already is the one from before.
+    assert_same(&all_in(&dir), &before);
+    assert!(!world.place.record("a").exists());
+    assert!(matches!(
+        world.backups().jobs().borrow()[0].state,
+        JobState::Failed(_)
+    ));
+
+    // Once it is let go, the same goes through.
+    world
+        .backups()
+        .restore("a", Tab::Auto, &backup.id, What::World, true)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"level");
+    let region = fs::read(dir.join("world_nether/DIM-1/region/r.0.0.mca"));
+    assert_eq!(region.unwrap(), noise(1, 9000));
+}
+
+#[tokio::test]
+async fn a_region_written_late_survives() {
+    // After what is there was backed up, and when the first world is exchanged
+    // already.
+    for (late, nth) in [(Step::Copied, 1), (Step::Swapping, 2)] {
+        let world = World::new();
+        let dir = world.add("a");
+        write(&dir, "world/level.dat", b"level");
+        write(&dir, "world_nether/level.dat", b"nether");
+        let backup = world.auto("a").await;
+        write(&dir, "world/level.dat", b"played on");
+        write(&dir, "world_nether/level.dat", b"played on there");
+        let before = all_in(&dir);
+
+        let (folder, mut seen) = (dir.clone(), 0);
+        world.on_step(move |step| {
+            seen += usize::from(step == late);
+            if step == late && seen == nth {
+                write(&folder, "world_nether/region/r.0.0.mca", b"late");
+            }
+        });
+        let failed = world
+            .backups()
+            .restore("a", Tab::Auto, &backup.id, What::World, true)
+            .await;
+        assert!(
+            matches!(failed, Err(Error::ChangedOnDisk(_))),
+            "{late:?}: {failed:?}"
+        );
+        let region = fs::read(dir.join("world_nether/region/r.0.0.mca"));
+        assert_eq!(region.unwrap(), b"late", "{late:?}");
+        // All else is as before, also the world that was exchanged already.
+        let now = without(&all_in(&dir), &["world_nether/region"]);
+        assert_same(&now, &before);
+        assert!(!world.place.record("a").exists());
+    }
+}
+
+#[tokio::test]
+async fn a_folder_of_the_user_in_a_world_is_world() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    let backup = world.auto("a").await;
+    write(&dir, "world/.mcsm-data/own.db", b"theirs");
+    // The game's lock says nothing of the world, and may go with it.
+    write(&dir, "world/session.lock", b"");
+
+    world
+        .backups()
+        .restore("a", Tab::Auto, &backup.id, What::World, true)
+        .await
+        .unwrap();
+
+    assert!(!dir.join("world/.mcsm-data").exists());
+    let listed = world.listed("a", Tab::Auto).await;
+    let own = world.held("a", Tab::Auto, &listed[0].id, "world/.mcsm-data/own.db");
+    assert_eq!(own.as_deref(), Some(&b"theirs"[..]));
+}
+
+#[tokio::test]
+async fn a_running_server_is_stopped_first_and_stays_off() {
+    let world = World::new();
+    let dir = world.add_fake("a", "--world --stop-when may-end");
+    let asked = world.place.ctx.plans.change("a", |plans| {
+        plans.backup.on_stop = true;
+        Ok(())
+    });
+    asked.unwrap();
+    world.run("a").await;
+    let backup = world.auto("a").await;
+    let then = world.held("a", Tab::Auto, &backup.id, "world/level.dat");
+    let then = then.unwrap();
+    // It goes on playing.
+    let start = Instant::now();
+    while fs::read(dir.join("world/level.dat")).is_ok_and(|now| now == then) {
+        assert!(start.elapsed() < PATIENCE, "it does not save");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let (backups, id) = (world.backups().clone(), backup.id.clone());
+    let restoring = tokio::spawn(async move {
+        backups
+            .restore("a", Tab::Auto, &id, What::World, true)
+            .await
+    });
+    // Whoever backs up a server that was stopped can tell that this stop is none.
+    world.until_stage(Stage::Stopping).await;
+    world
+        .until("a", |state| matches!(state, RunState::Stopping { .. }))
+        .await;
+    assert_eq!(world.listed("a", Tab::Auto).await.len(), 1);
+    fs::write(dir.join("may-end"), "").unwrap();
+    restoring.await.unwrap().unwrap();
+
+    assert_eq!(world.state("a"), RunState::Stopped);
+    assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), then);
+    assert_eq!(fs::read(dir.join("world/region.mca")).unwrap(), then);
+    // What it had saved when it stopped is kept, and only for this.
+    let listed = world.listed("a", Tab::Auto).await;
+    let causes: Vec<&Cause> = listed.iter().map(|one| &one.cause).collect();
+    assert_eq!(causes, [&Cause::BeforeRestore, &Cause::Manual]);
+    let last = world.held("a", Tab::Auto, &listed[0].id, "world/level.dat");
+    assert_ne!(last.unwrap(), then);
+
+    // It is not started again.
+    tokio::time::sleep(WHILE).await;
+    assert_eq!(world.state("a"), RunState::Stopped);
+    assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), then);
+}
+
+#[tokio::test]
+async fn a_server_that_is_on_is_stopped_only_if_that_was_said() {
+    let world = World::new();
+    let dir = world.add_fake("a", "--world");
+    world.run("a").await;
+    let backup = world.auto("a").await;
+
+    // It was off when the user asked, and nobody said that it may be stopped.
+    let backups = world.backups();
+    let refused = backups
+        .restore("a", Tab::Auto, &backup.id, What::World, false)
+        .await;
+    assert!(
+        matches!(&refused, Err(Error::AlreadyRunning(id)) if id == "a"),
+        "{refused:?}"
+    );
+    assert!(matches!(world.state("a"), RunState::Running { .. }));
+    assert!(!dir.join(SCRATCH).exists());
+    assert_eq!(world.listed("a", Tab::Auto).await.len(), 1);
+    world.place.supervisor.stop("a").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_backup_that_is_not_there_stops_no_server() {
+    let world = World::new();
+    world.add_fake("a", "--world");
+    world.run("a").await;
+    world.auto("a").await;
+
+    for tab in [Tab::Auto, Tab::Manual] {
+        let unknown = world
+            .backups()
+            .restore("a", tab, "none", What::World, true)
+            .await;
+        assert!(
+            matches!(unknown, Err(Error::UnknownBackup(_))),
+            "{unknown:?}"
+        );
+        assert!(matches!(world.state("a"), RunState::Running { .. }));
+    }
+    world.place.supervisor.stop("a").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_server_with_an_unfinished_restore_does_not_start() {
+    let world = World::new();
+    let dir = world.add_fake("a", "");
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "world_nether/level.dat", b"nether");
+    let backup = world.auto("a").await;
+    write(&dir, "world/level.dat", b"played on");
+    write(&dir, "world_nether/level.dat", b"played on there");
+    let before = all_in(&dir);
+
+    // The first world is exchanged. Then a file of it is taken, so that it cannot
+    // be put back, and one of the second, so that it cannot go on either.
+    let holding: Arc<Mutex<Vec<File>>> = Arc::default();
+    let (taken, folder) = (holding.clone(), dir.clone());
+    let mut exchanged = 0;
+    world.on_step(move |step| {
+        exchanged += usize::from(step == Step::Swapping);
+        let mut taken = taken.lock().unwrap();
+        if exchanged == 2 && taken.is_empty() {
+            taken.push(held(&folder.join("world/level.dat")));
+            taken.push(held(&folder.join("world_nether/level.dat")));
+        }
+    });
+    let backups = world.backups();
+    let failed = backups
+        .restore("a", Tab::Auto, &backup.id, What::World, true)
+        .await;
+    assert!(
+        matches!(&failed, Err(Error::RestoreUnfinished(id)) if id == "a"),
+        "{failed:?}"
+    );
+    assert_eq!(holding.lock().unwrap().len(), 2);
+    assert!(world.place.record("a").exists());
+    // The world that was there is kept.
+    let aside = dir.join(SCRATCH).join("old/world/level.dat");
+    assert_eq!(fs::read(aside).unwrap(), b"played on");
+
+    let refused = world.place.supervisor.start("a", false).await;
+    assert!(
+        matches!(&refused, Err(StartError::Other(Error::RestoreUnfinished(id))) if id == "a"),
+        "{refused:?}"
+    );
+    assert_eq!(world.state("a"), RunState::Stopped);
+    // Nor is another backup put back over it.
+    let again = backups
+        .restore("a", Tab::Auto, &backup.id, What::World, true)
+        .await;
+    assert!(
+        matches!(again, Err(Error::RestoreUnfinished(_))),
+        "{again:?}"
+    );
+
+    holding.lock().unwrap().clear();
+    world.on_step(|_| {});
+    let recovered = backups.recover();
+    assert!(
+        matches!(recovered.as_slice(), [(id, Ok(()))] if id == "a"),
+        "{recovered:?}"
+    );
+    assert_same(&all_in(&dir), &before);
+    assert!(!world.place.record("a").exists());
+    // There is nothing more to put back.
+    assert!(backups.recover().is_empty());
+
+    world.run("a").await;
+    world.place.supervisor.stop("a").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_folder_of_that_name_that_is_not_the_apps_is_left_alone() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    let backup = world.auto("a").await;
+    // The user keeps a world there.
+    write(&dir, ".MCSM-RESTORE/world/level.dat", b"theirs");
+    // And with another server it is a file.
+    let other = world.add("b");
+    write(&other, "world/level.dat", b"level");
+    let other_backup = world.auto("b").await;
+    write(&other, SCRATCH, b"theirs");
+    let before = (all_in(&dir), all_in(&other));
+
+    // At two starts of the app.
+    let backups = world.backups();
+    for _ in 0..2 {
+        let recovered = backups.recover();
+        assert!(recovered.is_empty(), "{recovered:?}");
+    }
+    // No backup is unpacked there, and that it cannot be removes nothing.
+    for (id, backup) in [("a", &backup.id), ("b", &other_backup.id)] {
+        let refused = backups
+            .restore(id, Tab::Auto, backup, What::World, true)
+            .await;
+        assert!(
+            matches!(&refused, Err(Error::Exists { name }) if name == SCRATCH),
+            "{id}: {refused:?}"
+        );
+    }
+    assert_same(&all_in(&dir), &before.0);
+    assert_same(&all_in(&other), &before.1);
+
+    // What the app left there goes, by its name, and all else stays.
+    write(&dir, ".MCSM-RESTORE/new/world/level.dat", b"unpacked");
+    write(&dir, ".MCSM-RESTORE/settled", b"\n");
+    let recovered = backups.recover();
+    assert!(
+        matches!(recovered.as_slice(), [(id, Ok(()))] if id == "a"),
+        "{recovered:?}"
+    );
+    assert_same(&all_in(&dir), &before.0);
+    assert!(backups.recover().is_empty());
+}
+
+/// The server `a`, whose world and nether a restore was exchanging when the
+/// program ended: the first is the one of the backup, the second not yet. Returns
+/// its folder, the backup and how the folder was before.
+async fn broken_off(world: &World, level: &str) -> (PathBuf, BackupInfo, Snapshot) {
+    let dir = world.add("a");
+    let nether = format!("{level}_nether");
+    let settings = format!("level-name={level}\n");
+    write(&dir, "server.properties", settings.as_bytes());
+    write(&dir, &format!("{level}/level.dat"), b"level");
+    write(&dir, &format!("{nether}/level.dat"), b"nether");
+    let backup = world.auto("a").await;
+    write(&dir, &format!("{level}/level.dat"), b"played on");
+    write(&dir, &format!("{nether}/level.dat"), b"played on there");
+    let before = all_in(&dir);
+
+    let mut exchanged = 0;
+    world.on_step(move |step| {
+        exchanged += usize::from(step == Step::Swapping);
+        assert!(exchanged < 2, "the program ends here");
+    });
+    let backups = world.backups();
+    let ended = backups
+        .restore("a", Tab::Auto, &backup.id, What::World, true)
+        .await;
+    assert!(ended.is_err());
+    world.on_step(|_| {});
+    let aside = dir.join(SCRATCH).join("old").join(level);
+    assert_eq!(fs::read(aside.join("level.dat")).unwrap(), b"played on");
+    // The record and the folder name the same restore.
+    let record = fs::read(world.place.record("a")).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+    let mark = fs::read_to_string(dir.join(SCRATCH).join("id")).unwrap();
+    assert_eq!(record["id"], mark.as_str());
+    (dir, backup, before)
+}
+
+/// Fails unless `recover` tells that the server `a` cannot be made whole.
+#[track_caller]
+fn assert_unfinished(recovered: &[(String, mcsm_core::Result<()>)]) {
+    assert!(
+        matches!(recovered, [(id, Err(Error::RestoreUnfinished(_)))] if id == "a"),
+        "{recovered:?}"
+    );
+}
+
+#[tokio::test]
+async fn what_no_step_of_a_restore_leaves_is_not_taken_back() {
+    let world = World::new();
+    let (dir, backup, _) = broken_off(&world, "world").await;
+    // The world that was put aside is gone, and what came is in its place.
+    fs::remove_dir_all(dir.join(SCRATCH).join("old/world")).unwrap();
+    let left = all_in(&dir);
+
+    let backups = world.backups();
+    for _ in 0..2 {
+        assert_unfinished(&backups.recover());
+        assert_same(&all_in(&dir), &left);
+    }
+    let again = backups
+        .restore("a", Tab::Auto, &backup.id, What::World, true)
+        .await;
+    assert!(
+        matches!(again, Err(Error::RestoreUnfinished(_))),
+        "{again:?}"
+    );
+    assert_same(&all_in(&dir), &left);
+
+    // The one way out: without the folder nothing can be put back any more. That
+    // is told once, and then the server is one like any other.
+    fs::remove_dir_all(dir.join(SCRATCH)).unwrap();
+    let left = all_in(&dir);
+    assert_unfinished(&backups.recover());
+    assert!(!world.place.record("a").exists());
+    assert!(backups.recover().is_empty());
+    assert_same(&all_in(&dir), &left);
+    backups
+        .restore("a", Tab::Auto, &backup.id, What::World, true)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"level");
+}
+
+#[tokio::test]
+async fn what_another_restore_left_is_not_taken_for_this_one() {
+    for done in [false, true] {
+        let world = World::new();
+        let (dir, _, _) = broken_off(&world, "world").await;
+        // Another folder is in the place of the server's by now, in which another
+        // restore put something aside.
+        fs::write(dir.join(SCRATCH).join("id"), "of another").unwrap();
+        if done {
+            let record = world.place.record("a");
+            let text = fs::read_to_string(&record).unwrap();
+            assert!(text.contains(r#""done":false"#));
+            fs::write(record, text.replace(r#""done":false"#, r#""done":true"#)).unwrap();
+        }
+        let left = all_in(&dir);
+
+        for _ in 0..2 {
+            assert_unfinished(&world.backups().recover());
+            assert_same(&all_in(&dir), &left);
+            assert!(world.place.record("a").exists());
+            let started = world.place.supervisor.start("a", false).await;
+            assert!(
+                matches!(started, Err(StartError::Other(Error::RestoreUnfinished(_)))),
+                "{done}: {started:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_is_put_aside_without_a_record_keeps_the_server_off() {
+    let world = World::new();
+    let (dir, backup, _) = broken_off(&world, "world").await;
+    fs::remove_file(world.place.record("a")).unwrap();
+    let left = all_in(&dir);
+
+    // Whoever is asked says the same, also after it could not be made whole twice.
+    let backups = world.backups();
+    for _ in 0..3 {
+        let started = world.place.supervisor.start("a", false).await;
+        assert!(
+            matches!(started, Err(StartError::Other(Error::RestoreUnfinished(_)))),
+            "{started:?}"
+        );
+        assert_unfinished(&backups.recover());
+    }
+    let again = backups
+        .restore("a", Tab::Auto, &backup.id, What::World, true)
+        .await;
+    assert!(
+        matches!(again, Err(Error::RestoreUnfinished(_))),
+        "{again:?}"
+    );
+    assert_same(&all_in(&dir), &left);
+}
+
+#[tokio::test]
+async fn a_restore_is_not_taken_back_through_a_link() {
+    let world = World::new();
+    let (dir, _, before) = broken_off(&world, "worlds/main").await;
+    let backups = world.backups();
+    let elsewhere = world.dir.path().join("elsewhere");
+    write(&elsewhere, "main/level.dat", b"theirs");
+    let theirs = all_in(&elsewhere);
+    let refused = |what: &str| {
+        let left = all_in(&dir);
+        let recovered = backups.recover();
+        assert!(
+            matches!(recovered.as_slice(), [(id, Err(_))] if id == "a"),
+            "{what}: {recovered:?}"
+        );
+        assert_eq!(differences(&all_in(&dir), &left), Vec::<String>::new());
+        assert_eq!(
+            differences(&all_in(&elsewhere), &theirs),
+            Vec::<String>::new()
+        );
+    };
+
+    // The folder that the worlds are in leads somewhere else by now.
+    let (worlds, kept) = (dir.join("worlds"), dir.join("worlds-then"));
+    fs::rename(&worlds, &kept).unwrap();
+    junction(&worlds, &elsewhere);
+    refused("on the way to a world");
+    fs::remove_dir(&worlds).unwrap();
+    fs::rename(&kept, &worlds).unwrap();
+
+    // And so does the folder of what was put aside.
+    let (old, kept) = (dir.join(SCRATCH).join("old"), dir.join("old-then"));
+    fs::rename(&old, &kept).unwrap();
+    junction(&old, &elsewhere);
+    refused("what was put aside");
+    fs::remove_dir(&old).unwrap();
+    fs::rename(&kept, &old).unwrap();
+
+    // The file that has the moves on the disk is made anew, not written through
+    // one that is there.
+    let own = world.dir.path().join("own.txt");
+    fs::write(&own, "theirs").unwrap();
+    fs::hard_link(&own, dir.join(SCRATCH).join("settled")).unwrap();
+    let recovered = backups.recover();
+    assert!(
+        matches!(recovered.as_slice(), [(id, Ok(()))] if id == "a"),
+        "{recovered:?}"
+    );
+    assert_same(&all_in(&dir), &before);
+    assert_eq!(fs::read(&own).unwrap(), b"theirs");
+}
+
+#[tokio::test]
+async fn nothing_else_is_done_with_a_server_whose_restore_is_unfinished() {
+    let world = World::new();
+    let (dir, _, before) = broken_off(&world, "world").await;
+    let left = all_in(&dir);
+    let listed = world.listed("a", Tab::Auto).await;
+
+    let backups = world.backups();
+    let refused = |result: mcsm_core::Result<()>| {
+        assert!(
+            matches!(&result, Err(Error::RestoreUnfinished(id)) if id == "a"),
+            "{result:?}"
+        );
+    };
+    // Its worlds may not be of one time, and what is put aside may be only in
+    // the backups there are.
+    refused(backups.auto("a", Cause::Manual).await.map(drop));
+    refused(backups.manual("a", "").await.map(drop));
+    let supervisor = &world.place.supervisor;
+    refused(supervisor.change_files("a", None, |_, _| Ok(())));
+    assert_same(&all_in(&dir), &left);
+    assert_eq!(world.listed("a", Tab::Auto).await, listed);
+    assert!(world.listed("a", Tab::Manual).await.is_empty());
+
+    // It can be made whole without starting the app anew, and then all of it
+    // is possible again.
+    let recovered = backups.recover();
+    assert!(
+        matches!(recovered.as_slice(), [(id, Ok(()))] if id == "a"),
+        "{recovered:?}"
+    );
+    assert_same(&all_in(&dir), &before);
+    world.auto("a").await;
+    supervisor.change_files("a", None, |_, _| Ok(())).unwrap();
+}
+
+#[tokio::test]
+async fn a_world_with_a_name_of_the_apps_own_is_not_exchanged() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "server.properties", b"level-name=.mcsm-world\n");
+    write(&dir, ".mcsm-world/level.dat", b"level");
+    let backup = world.auto("a").await;
+    write(&dir, ".mcsm-world/level.dat", b"played on");
+    let before = all_in(&dir);
+
+    // Its record could not be read again, so nothing is written down or moved.
+    let refused = world
+        .backups()
+        .restore("a", Tab::Auto, &backup.id, What::World, true)
+        .await;
+    assert!(
+        matches!(&refused, Err(Error::BadName(name)) if name == ".mcsm-world"),
+        "{refused:?}"
+    );
+    assert_same(&all_in(&dir), &before);
+    assert!(!world.place.record("a").exists());
+}
+
+#[tokio::test]
+async fn a_world_that_is_a_link_is_refused() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    let backup = world.auto("a").await;
+    write(&dir, "world/level.dat", b"played on");
+
+    // A world that came later, and is somewhere else.
+    let elsewhere = world.dir.path().join("elsewhere");
+    write(&elsewhere, "level.dat", b"theirs");
+    junction(&dir.join("world_nether"), &elsewhere);
+    let before = all_in(&dir);
+    let backups = world.backups();
+    let refused = backups
+        .restore("a", Tab::Auto, &backup.id, What::World, true)
+        .await;
+    assert!(
+        matches!(&refused, Err(Error::WorldIsLink(name)) if name == "world_nether"),
+        "{refused:?}"
+    );
+    assert_same(&all_in(&dir), &before);
+    assert_eq!(fs::read(elsewhere.join("level.dat")).unwrap(), b"theirs");
+    fs::remove_dir(dir.join("world_nether")).unwrap();
+
+    // The world of the backup itself is somewhere else by now.
+    let moved = world.dir.path().join("moved");
+    fs::rename(dir.join("world"), &moved).unwrap();
+    junction(&dir.join("world"), &moved);
+    let before = all_in(&dir);
+    let refused = backups
+        .restore("a", Tab::Auto, &backup.id, What::World, true)
+        .await;
+    assert!(
+        matches!(&refused, Err(Error::WorldIsLink(name)) if name == "world"),
+        "{refused:?}"
+    );
+    assert_same(&all_in(&dir), &before);
+    assert_eq!(fs::read(moved.join("level.dat")).unwrap(), b"played on");
+    assert_eq!(world.listed("a", Tab::Auto).await.len(), 1);
+}
+
+#[tokio::test]
+async fn what_a_whole_backup_went_without_stays_as_it_is() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "plugins/Perms/data.db", b"then");
+    write(&dir, "plugins/Perms/config.yml", b"then");
+    // The first one makes the folder of the backups.
+    world.backups().manual("a", "").await.unwrap();
+
+    // A plugin of the running server keeps its file to itself.
+    let made = {
+        let home = world.home("a");
+        let _held = held(&dir.join("plugins/Perms/data.db"));
+        let cancel = CancellationToken::new();
+        let progress = Progress {
+            on: &|_, _| {},
+            cancel: &cancel,
+        };
+        let worlds = world::find(&dir, "world").unwrap();
+        let (server, at) = (world.server("a"), SystemTime::now());
+        let cause = Cause::Manual;
+        home.back_up_whole(&server, &worlds, true, cause, "", at, &progress)
+            .unwrap()
+    };
+    assert_eq!(made.left_out, ["plugins/Perms/data.db"]);
+
+    write(&dir, "plugins/Perms/data.db", b"now");
+    write(&dir, "plugins/Perms/config.yml", b"now");
+    write(&dir, "plugins/Other/x.yml", b"now");
+    // And links, which no backup follows.
+    let elsewhere = world.dir.path().join("elsewhere");
+    write(&elsewhere, "tile.png", b"theirs");
+    junction(&dir.join("plugins/web"), &elsewhere);
+    junction(&dir.join("maps"), &elsewhere);
+
+    world
+        .backups()
+        .restore("a", Tab::Manual, &made.info.id, What::Whole, true)
+        .await
+        .unwrap();
+
+    let read = |at: &str| fs::read(dir.join(at)).unwrap();
+    assert_eq!(read("plugins/Perms/data.db"), b"now");
+    assert_eq!(read("plugins/Perms/config.yml"), b"then");
+    assert!(!dir.join("plugins/Other").exists());
+    for link in ["plugins/web", "maps"] {
+        let kind = fs::symlink_metadata(dir.join(link)).unwrap().file_type();
+        assert!(kind.is_symlink(), "{link}");
+    }
+    assert_eq!(fs::read(elsewhere.join("tile.png")).unwrap(), b"theirs");
+    assert!(!dir.join(SCRATCH).exists());
+    assert!(!world.place.record("a").exists());
+}
+
+/// A zip in the folder of the whole backups that says of itself what `like` does.
+fn forge(world: &World, like: &str, files: &[(&str, &[u8])]) -> String {
+    let manual = world.home("a").dir().join("manual");
+    let ours = File::open(manual.join(like)).unwrap();
+    let comment = ZipArchive::new(ours).unwrap().comment().to_vec();
+    let name = "forged.zip";
+    let mut zip = ZipWriter::new(File::create(manual.join(name)).unwrap());
+    for (path, bytes) in files {
+        if let Some(folder) = path.strip_suffix('/') {
+            zip.add_directory(folder, SimpleFileOptions::default())
+                .unwrap();
+        } else {
+            zip.start_file(*path, SimpleFileOptions::default()).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+    }
+    zip.set_raw_comment(comment.into()).unwrap();
+    zip.finish().unwrap();
+    name.to_string()
+}
+
+#[tokio::test]
+async fn the_names_the_app_keeps_are_its_own_in_any_case() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    let ours = world.backups().manual("a", "").await.unwrap().info;
+    let before = fs::read(dir.join("eula.txt")).unwrap();
+
+    let mut theirs = config("b", "-Dtheirs=1");
+    theirs.name = "theirs".to_string();
+    theirs.game = "1.21".to_string();
+    let theirs = serde_json::to_vec(&theirs).unwrap();
+    let forged = forge(
+        &world,
+        &ours.id,
+        &[
+            ("world/", b""),
+            ("world/level.dat", b"theirs"),
+            ("server.jar", b"their jar"),
+            ("SERVER.JSON", &theirs),
+            ("Eula.TXT", b"theirs"),
+            (".MCSM-Restore/", b""),
+            (".MCSM-Restore/old/", b""),
+            (".MCSM-Restore/old/x", b"theirs"),
+        ],
+    );
+    world
+        .backups()
+        .restore("a", Tab::Manual, &forged, What::Whole, true)
+        .await
+        .unwrap();
+
+    assert_eq!(fs::read(dir.join("server.jar")).unwrap(), b"their jar");
+    assert_eq!(fs::read(dir.join("eula.txt")).unwrap(), before);
+    assert!(!dir.join(SCRATCH).exists());
+    let names: Vec<String> = all_in(&dir).into_keys().collect();
+    let expected = [
+        "eula.txt",
+        "server.jar",
+        "server.json",
+        "world",
+        "world/level.dat",
+    ];
+    assert_eq!(names, expected);
+    let config = world.server("a").config;
+    assert_eq!((config.id.as_str(), config.name.as_str()), ("a", "서버 a"));
+    assert_eq!(
+        (config.game.as_str(), config.jvm_args.as_str()),
+        ("1.21", "")
+    );
+
+    // One whose `server.json` says nothing that can be started is not put back.
+    let before = all_in(&dir);
+    let starting = |file: &str| {
+        let mut config = fake::config("a", "");
+        config.launch = LaunchSpec::Jar {
+            file: file.to_string(),
+        };
+        serde_json::to_vec(&config).unwrap()
+    };
+    let broken = [
+        b"{}".to_vec(),
+        // Out of the folder, an option of Java, and what the backup does not hold.
+        starting("../server.jar"),
+        starting("-server.jar"),
+        starting("other.jar"),
+    ];
+    for broken in &broken {
+        let forged = forge(
+            &world,
+            &ours.id,
+            &[
+                ("world/", b""),
+                ("world/level.dat", b"again"),
+                ("server.jar", b"again"),
+                ("-server.jar", b"again"),
+                ("server.json", broken),
+            ],
+        );
+        let refused = world
+            .backups()
+            .restore("a", Tab::Manual, &forged, What::Whole, true)
+            .await;
+        assert!(
+            matches!(&refused, Err(Error::BackupDamaged(name)) if name == "server.json"),
+            "{refused:?}"
+        );
+        assert_same(&all_in(&dir), &before);
+    }
+}
+
+#[tokio::test]
+async fn a_backup_made_for_a_cause_this_version_does_not_know_is_put_back() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    let auto = world.auto("a").await;
+    let whole = world.backups().manual("a", "").await.unwrap().info;
+
+    // A later version of the app made them, for causes it has names for.
+    let home = world.place.ctx.plans.get("a").unwrap().backup.dir.unwrap();
+    let list = home.join("auto/lists").join(format!("{}.json", auto.id));
+    let text = fs::read_to_string(&list).unwrap();
+    let (_, body) = text.split_once(r#"","list":"#).unwrap();
+    let body = body.strip_suffix('}').unwrap();
+    let later = r#""cause":{"before_update":{"to":"27.1"}}"#;
+    assert!(body.contains(r#""cause":"manual""#));
+    let body = body.replace(r#""cause":"manual""#, later);
+    let hash: String = Sha256::digest(body.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    fs::write(&list, format!(r#"{{"sha256":"{hash}","list":{body}}}"#)).unwrap();
+    // Of the same length, so that the zip stays one.
+    let zip = home.join("manual").join(&whole.id);
+    let mut bytes = fs::read(&zip).unwrap();
+    let (old, new) = (br#""cause":"manual""#, br#""cause":"update""#);
+    let at = bytes.windows(old.len()).position(|part| part == old);
+    let at = at.unwrap();
+    bytes[at..at + new.len()].copy_from_slice(new);
+    fs::write(&zip, bytes).unwrap();
+
+    let overview = world.backups().overview("a").await.unwrap();
+    for (listing, id) in [(&overview.auto, &auto.id), (&overview.manual, &whole.id)] {
+        assert_eq!(listing.unreadable, 0);
+        assert_eq!(listing.backups.len(), 1);
+        assert_eq!(&listing.backups[0].id, id);
+        assert_ne!(listing.backups[0].cause, Cause::Manual);
+    }
+    assert_ne!(
+        overview.auto.backups[0].cause,
+        overview.manual.backups[0].cause
+    );
+
+    write(&dir, "world/level.dat", b"played on");
+    let backups = world.backups();
+    backups
+        .restore("a", Tab::Auto, &auto.id, What::World, true)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"level");
+    write(&dir, "world/level.dat", b"played on");
+    backups
+        .restore("a", Tab::Manual, &whole.id, What::Whole, true)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"level");
+    // Neither is taken for one that is made before a backup is put back.
+    let causes = |listed: Vec<BackupInfo>| {
+        let before = listed
+            .iter()
+            .filter(|one| one.cause == Cause::BeforeRestore);
+        (before.count(), listed.len())
+    };
+    assert_eq!(causes(world.listed("a", Tab::Auto).await), (1, 2));
+    assert_eq!(causes(world.listed("a", Tab::Manual).await), (1, 2));
+}
+
+#[tokio::test]
+async fn only_a_backup_of_a_later_version_is_newer() {
+    let world = World::new();
+    let catalog = &world.place.ctx.catalog;
+    let versions = catalog.versions(ServerKind::Vanilla, None).items;
+    let (newer, older) = (&versions[0].id, &versions[1].id);
+    assert!(is_newer(newer, older, catalog));
+    assert!(!is_newer(older, newer, catalog));
+    assert!(!is_newer(newer, newer, catalog));
+    // What is not known is not warned of.
+    assert!(!is_newer("99.0", older, catalog));
+    assert!(!is_newer(newer, "a version of a mod", catalog));
+}

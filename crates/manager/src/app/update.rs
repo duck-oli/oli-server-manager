@@ -18,6 +18,8 @@ const LOOK_AGAIN: Duration = Duration::from_secs(24 * 3600);
 /// row that has to be so: a server that is restarted is off for a moment.
 const SEE: Duration = Duration::from_millis(500);
 const QUIET: u32 = 5;
+/// A schedule that is due this soon is waited for.
+const SOON: Duration = Duration::from_secs(5 * 60);
 
 /// Where the app is with a new version of itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -212,6 +214,13 @@ impl AppModel {
         }
         if self.active_jobs() > 0 {
             return Some("받고 있는 서버가 끝나면 바꿉니다");
+        }
+        // Also one that a server that has just stopped is about to get.
+        if self.held_by_backups() {
+            return Some("백업이 끝나면 바꿉니다");
+        }
+        if self.schedules_run() || self.backend.schedule_due(SOON) {
+            return Some("예약이 끝나면 바꿉니다");
         }
         if !self.questions.is_empty() || !self.removing.is_empty() || self.leaving.is_some() {
             return Some("하던 일이 끝나면 바꿉니다");

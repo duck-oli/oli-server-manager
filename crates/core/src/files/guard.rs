@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use super::RESTORE_DIR;
 use super::handles::{is_sharing_violation, long_name};
 use crate::config;
 use crate::{Error, Result};
@@ -71,7 +72,8 @@ impl Guards {
     /// The guard of the place `key`. `folder` is where it is, if it is a folder,
     /// whose contents then count too.
     pub(super) fn at(&self, key: &[String], folder: Option<&Path>) -> Guard {
-        if key == [SERVER_FILE] {
+        // Also what is in the folder that a backup is put back from.
+        if key == [SERVER_FILE] || key.first().is_some_and(|first| first == RESTORE_DIR) {
             return Guard::Locked(LockReason::ManagerFile);
         }
         let in_world = self.worlds.iter().any(|world| key.starts_with(world));

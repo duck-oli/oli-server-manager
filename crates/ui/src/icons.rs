@@ -29,6 +29,7 @@ gpui_kit::assets::icon_assets!(
         FileText,
         Upload,
         Link,
+        Lock,
         Pencil,
         ArrowLeft,
         Search,
@@ -36,7 +37,16 @@ gpui_kit::assets::icon_assets!(
         Eye,
         EyeOff,
         ChevronDown,
+        ChevronRight,
+        Play,
+        Ellipsis,
+        MessageSquare,
+        Terminal,
+        Clock,
+        Equal,
         X,
+        House,
+        Users,
     ]
 );
 

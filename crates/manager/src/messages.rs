@@ -11,7 +11,7 @@ use mcsm_core::{
     files::LockReason,
     install::InstallWarning,
     model::JavaVendor,
-    places::{Kind, Refused, Spot},
+    places::{self, Kind, Refused, Spot},
     plans::BadSchedule,
     run::{Problem, StartError},
 };
@@ -31,7 +31,7 @@ pub struct Notice {
 }
 
 impl Notice {
-    fn new(what: impl Into<String>, fix: impl Into<String>) -> Notice {
+    pub(crate) fn new(what: impl Into<String>, fix: impl Into<String>) -> Notice {
         Notice {
             what: what.into(),
             fix: fix.into(),
@@ -104,6 +104,10 @@ pub fn explain(e: &Error) -> Notice {
             ),
             "그 줄을 고친 뒤 다시 시도하세요.",
         ),
+        Error::BadValue { key, .. } if key == "group_name" => n(
+            "폴더 이름으로 쓸 수 없습니다.",
+            "줄 바꿈 없이 64자까지 적어 주세요.",
+        ),
         Error::BadValue { key, .. } => Notice::new(
             format!("{key} 값을 바꿀 수 없습니다."),
             "다른 값을 넣어 주세요.",
@@ -123,7 +127,7 @@ pub fn explain(e: &Error) -> Notice {
         ),
         Error::ConfigExists(_) => n(
             "이 폴더에는 이미 구동기의 서버 정보가 있습니다.",
-            "\"있는 폴더 추가\"로 다시 추가하세요.",
+            "\"서버 불러오기\"로 다시 넣으세요.",
         ),
         Error::Busy(_) => n(
             "서버를 휴지통으로 보내는 중입니다.",
@@ -174,15 +178,15 @@ pub fn explain(e: &Error) -> Notice {
         ),
         Error::Cancelled => n("작업을 취소했습니다.", "필요하면 다시 시도하세요."),
         Error::UnknownVersion(version) => Notice::new(
-            format!("게임 버전 {version}을(를) 찾을 수 없습니다."),
+            format!("버전 {version}을(를) 찾을 수 없습니다."),
             "버전 목록에서 다시 고르세요.",
         ),
         Error::UnknownBuild { game, build } => Notice::new(
-            format!("게임 버전 {game}의 빌드 {build}은(는) 설치할 수 없습니다."),
+            format!("버전 {game}의 빌드 {build}은(는) 설치할 수 없습니다."),
             "다른 빌드를 고르세요.",
         ),
         Error::NoBuild(game) => Notice::new(
-            format!("게임 버전 {game}에는 설치할 수 있는 파일이 없습니다."),
+            format!("버전 {game}에는 설치할 수 있는 파일이 없습니다."),
             "다른 버전을 고르세요.",
         ),
         Error::BadAnswer { .. } => n(
@@ -414,6 +418,11 @@ pub fn explain(e: &Error) -> Notice {
             "서버가 월드를 저장하지 않는 상태일 수 있습니다.",
             "서버를 다시 시작하세요.",
         ),
+        Error::NoWorldInBackup => n("이 백업에는 월드가 없습니다.", "다른 백업을 고르세요."),
+        Error::RestoreUnfinished(_) => n(
+            "되살리기가 중간에 멈춰 서버 폴더를 처음 상태로 돌려놓지 못했습니다.",
+            "서버 폴더를 쓰는 프로그램을 닫고 구동기를 다시 켜세요. 그래도 같으면 서버 폴더의 .mcsm-restore 폴더를 다른 곳으로 옮기세요.",
+        ),
     }
 }
 
@@ -532,11 +541,17 @@ fn explain_place(why: &Refused) -> Notice {
             format!("{} 위치가 {} 위치와 겹칩니다.", spot(*inner), spot(*outer)),
             "서로의 안에 들어가지 않는 폴더를 고르세요.",
         ),
-        Refused::Taken(what) => of(
-            *what,
-            "위치에 구동기가 만든 폴더가 이미 있습니다.",
-            "다른 폴더를 고르세요.",
-        ),
+        Refused::Taken(what) => {
+            let name = match what {
+                Spot::Java => places::JAVA_FOLDER,
+                _ => places::CACHE_FOLDER,
+            };
+            of(
+                *what,
+                &format!("위치에 {name} 폴더가 이미 있습니다."),
+                "다른 폴더를 고르세요.",
+            )
+        }
         Refused::Runs(server) => Notice::new(
             format!("'{server}' 서버가 켜져 있습니다."),
             "서버를 끈 뒤 다시 하세요.",
@@ -757,4 +772,33 @@ pub fn explain_no_address(e: NoAddress) -> &'static str {
 /// What the log gets of an error: never its text, which can hold a path.
 pub fn kind_of(e: &Error) -> &'static str {
     e.kind()
+}
+
+/// Why a step of a schedule failed, from the variant name stored in `RunResult::Failed`.
+pub fn explain_run_failure(kind: &str) -> &'static str {
+    match kind {
+        "NotRunning" => "서버가 꺼져 있음",
+        "RunsElsewhere" | "CannotPauseSaving" => "다른 곳에서 켜져 있음",
+        "CommandsWaiting" => "서버가 명령을 읽지 못함",
+        "ConsoleClosed" => "서버가 명령을 받지 않음",
+        "NoRoom" | "DiskFull" => "디스크 공간 부족",
+        "NoWorld" => "백업할 월드 없음",
+        "WorldIsLink" => "월드가 바로가기임",
+        "WorldChanging" => "월드가 계속 바뀜",
+        "BackupPlace" => "백업 폴더 문제",
+        "BackupDamaged" => "백업 손상",
+        "BackupUnsettled" => "백업 저장 확인 못 함",
+        "NotSaved" => "월드 저장 확인 못 함",
+        "SavingMayBeOff" => "월드 저장이 꺼져 있을 수 있음",
+        "EulaNotAccepted" => "EULA 미동의",
+        "PortBusy" | "PortUsedBy" => "포트 사용 중",
+        "LowMemory" => "메모리 부족",
+        "JavaMissing" | "PlaceAway" => "Java를 찾을 수 없음",
+        "FilesMissing" | "NothingToStart" => "서버 파일 없음",
+        "Log4jFile" => "보안 파일 만들기 실패",
+        "Io" => "파일 읽기/쓰기 실패",
+        "Json" | "BadSchedule" => "예약 파일 오류",
+        "UnknownServer" => "서버를 찾을 수 없음",
+        _ => "오류가 생겼습니다",
+    }
 }

@@ -112,6 +112,11 @@ pub mod radius {
     pub const CHIP: Pixels = px(8.);
     /// The right side of the mark at the edge of the rail.
     pub const RAIL_MARK: Pixels = px(4.);
+    /// An open folder of the row of servers, a server in a closed one, and the
+    /// bar that says where a dragged one would go.
+    pub const FOLDER: Pixels = px(15.);
+    pub const FOLDER_MINI: Pixels = px(4.);
+    pub const DROP_BAR: Pixels = px(2.);
     /// More than half of anything: a circle or a pill.
     pub const ROUND: Pixels = px(999.);
 }
@@ -172,16 +177,45 @@ pub mod size {
     /// Cancel in the list of downloads.
     pub const ICON_BUTTON_TINY: Pixels = px(26.);
 
-    /// The server rail: around its contents and between them.
+    /// The server rail: around its contents, between the tiles of its row,
+    /// between that row and home above and adding below, and between the two
+    /// buttons at the bottom.
     pub const RAIL_PAD_TOP: Pixels = px(8.);
-    pub const RAIL_PAD_BOTTOM: Pixels = px(16.);
-    pub const RAIL_GAP: Pixels = px(12.);
+    pub const RAIL_PAD_BOTTOM: Pixels = px(14.);
+    pub const RAIL_GAP: Pixels = px(10.);
+    pub const RAIL_HOME_BELOW: Pixels = px(14.);
+    pub const RAIL_ADD_ABOVE: Pixels = px(12.);
+    pub const RAIL_FOOT_GAP: Pixels = px(6.);
     /// A server in the rail.
     pub const SERVER_TILE: Pixels = px(42.);
     /// Its state, on a ring of the rail's color, this far past the corner.
     pub const SERVER_DOT: Pixels = px(10.);
     pub const SERVER_DOT_RING: Pixels = px(3.);
     pub const SERVER_DOT_PAST: Pixels = px(3.);
+    /// An open folder of the row: around what is in it, between them, and the
+    /// height of its head.
+    pub const FOLDER_PAD: Pixels = px(3.);
+    pub const FOLDER_PAD_BOTTOM: Pixels = px(5.);
+    pub const FOLDER_GAP: Pixels = px(8.);
+    pub const FOLDER_HEAD: Pixels = px(34.);
+    /// The servers on the tile of a closed folder, two in a line.
+    pub const FOLDER_MINI: Pixels = px(15.);
+    pub const FOLDER_MINI_GAP: Pixels = px(3.);
+    /// While something of the row is dragged: the bar that says where it would
+    /// go, this far above or below a tile, and the line around the tile it
+    /// would go into.
+    pub const DROP_BAR: (Pixels, Pixels) = (px(40.), px(3.));
+    pub const DROP_BAR_ABOVE: Pixels = px(6.);
+    pub const DROP_BAR_BELOW: Pixels = px(3.);
+    pub const DROP_LINE: Pixels = px(2.);
+    pub const DROP_GAP: Pixels = px(3.);
+    /// How far the mouse moves before it drags, how far from the row a drop
+    /// still counts, and how near an end of the row it scrolls, by this much
+    /// each time.
+    pub const DRAG_START: Pixels = px(6.);
+    pub const DRAG_GIVE_UP: Pixels = px(90.);
+    pub const DRAG_SCROLL_NEAR: Pixels = px(24.);
+    pub const DRAG_SCROLL_STEP: Pixels = px(8.);
 
     /// The server name and fold button above the menu, and the room below.
     pub const NAV_HEAD: Pixels = px(42.);
@@ -211,6 +245,7 @@ pub mod size {
     pub const TAB: Pixels = px(34.);
     pub const TAB_PAD: Pixels = px(13.);
     pub const TAB_GAP: Pixels = px(4.);
+    pub const TAB_BADGE_GAP: Pixels = px(7.);
 
     pub const RADIO: Pixels = px(16.);
     pub const RADIO_DOT: Pixels = px(6.);
@@ -370,6 +405,7 @@ pub mod size {
     pub const MENU_ITEM_PAD: Pixels = px(8.);
     pub const MENU_MAX: Pixels = px(296.);
     pub const DIALOG: Pixels = px(430.);
+    pub const DIALOG_WIDE: Pixels = px(500.);
     pub const DIALOG_PAD: Pixels = px(24.);
     pub const DIALOG_GAP: Pixels = px(12.);
     /// Where the list of downloads stands, from the window's edges.
@@ -414,6 +450,73 @@ pub mod size {
     /// The most an installer's lines take before they scroll.
     pub const OUTPUT_LINES: Pixels = px(220.);
 
+    /// The schedules page: cards, rows, steps, and row menu.
+    pub const SCHEDULE_GAP: Pixels = px(10.);
+    pub const SCHEDULE_ROW: Pixels = px(64.);
+    pub const SCHEDULE_PAD_X: Pixels = px(14.);
+    pub const SCHEDULE_ROW_GAP: Pixels = px(12.);
+    pub const SCHEDULE_META_GAP: Pixels = px(16.);
+    pub const SCHEDULE_RUN_GAP: Pixels = px(7.);
+    pub const SCHEDULE_MORE_ABOVE: Pixels = px(10.);
+    pub const SCHEDULE_ONLY_GAP: Pixels = px(10.);
+    pub const SCHEDULE_MENU: Pixels = px(170.);
+    pub const SCHEDULE_DAY_FIELD: Pixels = px(64.);
+    pub const SCHEDULE_DAY_PAD: Pixels = px(9.);
+    pub const STEP_GAP: Pixels = px(6.);
+    pub const STEP_ROW: Pixels = px(52.);
+    pub const STEP_PAD_X: Pixels = px(10.);
+    pub const STEP_GRIP: Pixels = px(20.);
+    pub const STEP_ICON: Pixels = px(32.);
+    pub const STEP_VALUE_HEIGHT: Pixels = px(30.);
+    pub const STEP_VALUE_PAD_X: Pixels = px(10.);
+
+    /// The home page: search bar, folder headings, and server rows.
+    pub const HOME_SEARCH_GAP: Pixels = px(10.);
+    pub const HOME_SEARCH_BELOW: Pixels = px(14.);
+    pub const HOME_GROUP_BELOW: Pixels = px(6.);
+    pub const HOME_GROUP_PAD_X: Pixels = px(4.);
+    pub const HOME_GROUP_ICON: Pixels = px(15.);
+    pub const HOME_LIST_PAD: Pixels = px(6.);
+    pub const HOME_ROW: Pixels = px(54.);
+    pub const HOME_ROW_PAD_X: Pixels = px(10.);
+    pub const HOME_ROW_GAP: Pixels = px(14.);
+    pub const HOME_TILE: Pixels = px(36.);
+    pub const HOME_STATE: Pixels = px(156.);
+    pub const HOME_PLAYERS: Pixels = px(74.);
+    pub const HOME_MEMORY: Pixels = px(84.);
+    pub const HOME_ACTION: Pixels = px(92.);
+    pub const HOME_META_GAP: Pixels = px(7.);
+    pub const HOME_META_ICON: Pixels = px(14.);
+    pub const HOME_EMPTY_PAD_Y: Pixels = px(26.);
+
+    // The menu of the right button, and the field of a name beside a tile
+    pub const CONTEXT_MENU: Pixels = px(188.);
+    pub const CONTEXT_PAD: Pixels = px(6.);
+    pub const CONTEXT_ITEM_PAD: Pixels = px(10.);
+    pub const CONTEXT_ITEM_GAP: Pixels = px(10.);
+    /// Between two groups of entries.
+    pub const CONTEXT_SPLIT: Pixels = px(6.);
+    /// How near the edge of the window it may come.
+    pub const CONTEXT_MARGIN: Pixels = px(8.);
+    /// Between a tile of the rail and the field beside it.
+    pub const BESIDE_GAP: Pixels = px(10.);
+
+    /// The backups page: summary card, usage bar, and backup rows.
+    pub const BACKUP_SUM_PAD_X: Pixels = px(18.);
+    pub const BACKUP_SUM_PAD_Y: Pixels = px(16.);
+    pub const BACKUP_SUM_GAP: Pixels = px(32.);
+    pub const BACKUP_USE_MAX: Pixels = px(220.);
+    pub const BACKUP_BAR_ABOVE: Pixels = px(9.);
+    pub const BACKUP_LIST_PAD: Pixels = px(8.);
+    pub const BACKUP_ROW: Pixels = px(56.);
+    pub const BACKUP_ROW_PAD_X: Pixels = px(10.);
+    pub const BACKUP_ROW_GAP: Pixels = px(14.);
+    pub const BACKUP_SIZE_COL: Pixels = px(76.);
+    pub const BACKUP_ACTIONS_COL: Pixels = px(98.);
+    pub const BACKUP_ACTIONS_GAP: Pixels = px(2.);
+    /// Above and below the rows of the settings of the backups.
+    pub const BACKUP_SETTINGS_PAD: Pixels = px(4.);
+
     /// The keyboard focus mark, and its distance from the control.
     pub const FOCUS_LINE: Pixels = px(2.);
     pub const FOCUS_GAP: Pixels = px(2.);
@@ -429,6 +532,10 @@ pub const POPUP_CAPTION_OPACITY: f32 = 0.75;
 
 /// A disabled control.
 pub const DISABLED_OPACITY: f32 = 0.45;
+
+/// A tile of the rail while it is dragged, and the copy that follows the mouse.
+pub const DRAGGED_OPACITY: f32 = 0.35;
+pub const GHOST_OPACITY: f32 = 0.95;
 
 pub mod motion {
     use std::time::Duration;
@@ -477,6 +584,8 @@ pub mod text {
     pub const SERVER_NAME: TextStyle = style(16., 21., 600.);
     /// The letter on a server of the rail.
     pub const SERVER_LETTER: TextStyle = style(17., 21., 700.);
+    /// The letter of a server on the tile of a closed folder.
+    pub const FOLDER_LETTER: TextStyle = style(8., 15., 700.);
     /// Card titles and the primary button.
     pub const HEADING: TextStyle = style(14., 21., 600.);
     /// Menu items, other buttons, names of settings.

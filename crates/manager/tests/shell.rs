@@ -294,27 +294,43 @@ fn downloading(id: u64, title: &str) -> JobView {
 fn closing_the_window() {
     use {CloseAction::*, CloseBehavior::*};
     assert_eq!(
-        on_close(Background, 1, 0, false),
+        on_close(Background, 1, 0, false, false),
         HideToTray { notify: true }
     );
     assert_eq!(
-        on_close(Background, 2, 0, true),
+        on_close(Background, 2, 0, true, false),
         HideToTray { notify: false }
     );
     assert_eq!(
-        on_close(Background, 0, 1, true),
+        on_close(Background, 0, 1, true, false),
         HideToTray { notify: false }
     ); // finish the download first
-    assert_eq!(on_close(StopServers, 1, 0, false), StopThenQuit);
-    assert_eq!(on_close(StopServers, 1, 1, false), AskCancelDownloads);
-    assert_eq!(on_close(StopServers, 0, 1, false), AskCancelDownloads);
+    assert_eq!(on_close(StopServers, 1, 0, false, false), StopThenQuit);
+    assert_eq!(
+        on_close(StopServers, 1, 1, false, false),
+        AskCancelDownloads
+    );
+    assert_eq!(
+        on_close(StopServers, 0, 1, false, false),
+        AskCancelDownloads
+    );
     for b in [Background, StopServers] {
-        assert_eq!(on_close(b, 0, 0, false), Quit);
+        assert_eq!(on_close(b, 0, 0, false, false), Quit);
     }
     // There is no server to say anything about.
     assert_eq!(
-        on_close(Background, 0, 1, false),
+        on_close(Background, 0, 1, false, false),
         HideToTray { notify: false }
+    );
+    // A schedule may start a server, so the app stays although none is on. What
+    // the user chose for servers that run still holds.
+    for b in [Background, StopServers] {
+        assert_eq!(on_close(b, 0, 0, false, true), HideToTray { notify: false });
+    }
+    assert_eq!(on_close(StopServers, 1, 0, false, true), StopThenQuit);
+    assert_eq!(
+        on_close(Background, 1, 0, false, true),
+        HideToTray { notify: true }
     );
 }
 
@@ -479,6 +495,8 @@ fn every_error() -> Vec<Error> {
         Error::CannotPauseSaving(name()),
         Error::NotSaved(name()),
         Error::SavingMayBeOff(name()),
+        Error::NoWorldInBackup,
+        Error::RestoreUnfinished(name()),
     ]
     .into_iter()
     .chain(
@@ -535,6 +553,14 @@ fn every_problem() -> Vec<Problem> {
         },
         Problem::EulaNotAccepted,
     ]
+}
+
+#[test]
+fn a_folder_that_is_in_the_way_is_named() {
+    for (spot, name) in [(Spot::Java, " java 폴더"), (Spot::Cache, " cache 폴더")] {
+        let notice = explain(&Error::BadPlace(Refused::Taken(spot)));
+        assert!(notice.what.contains(name), "{}", notice.what);
+    }
 }
 
 #[test]
@@ -635,10 +661,10 @@ fn nav_fold_is_remembered(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn later_pages_are_hidden(cx: &mut TestAppContext) {
     let run = launch(cx, three());
-    for name in ["현황", "성능", "파일", "설정"] {
+    for name in ["현황", "성능", "파일", "설정", "백업", "예약"] {
         assert!(run.has(cx, name), "{name}");
     }
-    for name in ["콘텐츠", "백업", "예약", "연결", "런처"] {
+    for name in ["콘텐츠", "연결", "런처"] {
         assert!(!run.has(cx, name), "{name}");
     }
 }
@@ -1758,7 +1784,7 @@ fn a_save_that_hangs_holds_the_end_up_for_two_seconds_at_most(cx: &mut TestAppCo
 /// of it is cut off.
 fn assert_focus_shows(run: &Run, cx: &mut TestAppContext, name: &str) {
     let mut found = false;
-    for _ in 0..24 {
+    for _ in 0..40 {
         run.step(cx, |window, cx| window.press("tab", cx));
         found = run.step(cx, |window, _| {
             window.find_by_label(name).focused() == Some(true)

@@ -228,7 +228,13 @@ impl Run {
     /// Whether the row of this name is one of those chosen.
     fn chosen(&self, cx: &mut TestAppContext, name: &str) -> bool {
         self.step(cx, |window, _| {
-            window.find_by_label(name).selected() == Some(true)
+            window
+                .find_all_by_role(gpui_kit::Role::ListBoxOption)
+                .into_iter()
+                .find(|row| row.label() == Some(name))
+                .unwrap_or_else(|| panic!("no row called {name}"))
+                .selected()
+                == Some(true)
         })
     }
 

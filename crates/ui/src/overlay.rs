@@ -3,22 +3,31 @@
 use std::{cell::Cell, rc::Rc, time::Instant};
 
 use gpui_kit::{
-    Anchor, AnyElement, App, ClickEvent, Context, ElementId, InteractiveElement as _, IntoElement,
-    KeyboardButton, MouseButton, ParentElement as _, Pixels, Render, RenderOnce, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window,
-    base::{Popover, Root, RootPlugin, Selectable, TOP_PRIORITY},
+    Anchor, AnyElement, AnyView, App, ClickEvent, Context, ElementId, EntityId, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, KeyboardButton, MouseButton,
+    ParentElement as _, Pixels, Point, Render, RenderOnce, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window, actions,
+    anchored,
+    base::{Button, Popover, Root, RootPlugin, Selectable, TOP_PRIORITY},
     component::{WindowExt as _, dialog::DialogId},
     deferred, div,
     prelude::FluentBuilder as _,
 };
 
 use crate::{
-    controls::{Btn, BtnStyle, SwitchHandler, button},
-    tokens::{StyledText as _, color, motion, radius, size, text},
+    controls::{Btn, BtnStyle, SwitchHandler, button, tip},
+    icons::{IconName, icon},
+    tokens::{self, StyledText as _, color, motion, radius, size, text},
 };
 
 pub(crate) fn init(cx: &mut App) {
     Root::register_plugin::<ToastHost>(cx, |_, _| ToastHost::default());
+    Root::register_plugin::<LayerHost>(cx, |_, _| LayerHost::default());
+    // Tab is bound for the whole window: the menu has to take it from there.
+    cx.bind_keys([
+        KeyBinding::new("tab", LeaveMenu, Some(MENU_KEYS)),
+        KeyBinding::new("shift-tab", LeaveMenu, Some(MENU_KEYS)),
+    ]);
 }
 
 /// What a press that may answer with consent was made with.
@@ -71,6 +80,7 @@ pub struct Popup<T: Selectable + IntoElement + 'static> {
     anchor: Anchor,
     width: Option<Pixels>,
     open: Option<bool>,
+    menu: bool,
     on_open_change: Option<SwitchHandler>,
 }
 
@@ -92,6 +102,7 @@ where
         anchor: Anchor::TopLeft,
         width: None,
         open: None,
+        menu: false,
         on_open_change: None,
     }
 }
@@ -114,6 +125,12 @@ impl<T: Selectable + IntoElement + 'static> Popup<T> {
         self
     }
 
+    /// Uses compact menu padding and corners, for a list of menu actions.
+    pub fn menu(mut self) -> Self {
+        self.menu = true;
+        self
+    }
+
     pub fn on_open_change(
         mut self,
         handler: impl Fn(bool, &mut Window, &mut App) + 'static,
@@ -125,7 +142,7 @@ impl<T: Selectable + IntoElement + 'static> Popup<T> {
 
 impl<T: Selectable + IntoElement + 'static> RenderOnce for Popup<T> {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        let (content, width) = (self.content, self.width);
+        let (content, width, menu) = (self.content, self.width, self.menu);
         Popover::new(self.id)
             .anchor(self.anchor)
             .offset(size::POPUP_GAP)
@@ -137,8 +154,12 @@ impl<T: Selectable + IntoElement + 'static> RenderOnce for Popup<T> {
             .content(move |_, window, cx| {
                 div()
                     .when_some(width, |this, width| this.w(width))
-                    .p(size::POPUP_PAD)
-                    .rounded(radius::CARD)
+                    .p(if menu {
+                        size::STEP_GAP
+                    } else {
+                        size::POPUP_PAD
+                    })
+                    .rounded(if menu { radius::CONTROL } else { radius::CARD })
                     .bg(color::RAISED)
                     .text(text::BODY)
                     .text_color(color::TEXT)
@@ -169,6 +190,7 @@ pub struct Dialog {
     cancel: SharedString,
     actions: Vec<Action>,
     on_cancel: Option<PlainHandler>,
+    wide: bool,
 }
 
 /// A question in front of the darkened window. Escape and the cancel button
@@ -180,6 +202,7 @@ pub fn dialog(title: impl Into<SharedString>) -> Dialog {
         cancel: "취소".into(),
         actions: Vec::new(),
         on_cancel: None,
+        wide: false,
     }
 }
 
@@ -208,6 +231,11 @@ impl Dialog {
         self
     }
 
+    pub fn title(mut self, title: impl Into<SharedString>) -> Self {
+        self.title = title.into();
+        self
+    }
+
     pub fn cancel_label(mut self, label: impl Into<SharedString>) -> Self {
         self.cancel = label.into();
         self
@@ -215,6 +243,12 @@ impl Dialog {
 
     pub fn on_cancel(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_cancel = Some(Rc::new(handler));
+        self
+    }
+
+    /// Uses [`size::DIALOG_WIDE`] for dialogs with wider controls.
+    pub fn wide(mut self) -> Self {
+        self.wide = true;
         self
     }
 
@@ -235,6 +269,25 @@ impl Dialog {
         self
     }
 
+    /// Adds an answer that loses something, which is given as [`Dialog::consent`]
+    /// is: by a press of its own button that begins once the dialog has been
+    /// there to be seen, so that neither a stray Enter nor the second of a
+    /// double click gives it. The focus starts on the cancel button.
+    pub fn careful_action(
+        mut self,
+        label: impl Into<SharedString>,
+        style: BtnStyle,
+        handler: impl Fn(&mut Window, &mut App) -> bool + 'static,
+    ) -> Self {
+        self.actions.push(Action {
+            label: label.into(),
+            style,
+            handler: Rc::new(handler),
+            consent: true,
+        });
+        self
+    }
+
     /// Adds the answer that agrees to something for the user, which only they
     /// can give: by a press that begins on its own button once the dialog has
     /// been there for [`motion::ARM`]. A click that began and ends on it, or
@@ -243,20 +296,14 @@ impl Dialog {
     /// down before. The focus starts on the cancel button, and the dialog
     /// closes with the answer.
     pub fn consent(
-        mut self,
+        self,
         label: impl Into<SharedString>,
         handler: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
-        self.actions.push(Action {
-            label: label.into(),
-            style: BtnStyle::Primary,
-            handler: Rc::new(move |window, cx| {
-                handler(window, cx);
-                true
-            }),
-            consent: true,
-        });
-        self
+        self.careful_action(label, BtnStyle::Primary, move |window, cx| {
+            handler(window, cx);
+            true
+        })
     }
 
     /// Gives the id to close it by, for when what it asks about is over.
@@ -267,6 +314,7 @@ impl Dialog {
             cancel,
             actions,
             on_cancel,
+            wide,
         } = self;
         // An answer may open the next dialog, so each one closes itself and
         // not whichever is on top.
@@ -280,8 +328,8 @@ impl Dialog {
             }
         };
         let came = cx.background_executor().now();
-        // The press on the consent button that has not been let go yet.
-        let press = Rc::new(Cell::new(None));
+        // Of each answer, the press on it that has not been let go yet.
+        let presses: Vec<Rc<Cell<Option<Press>>>> = actions.iter().map(|_| Rc::default()).collect();
         let cancel_focus = actions
             .iter()
             .any(|action| action.consent)
@@ -318,6 +366,7 @@ impl Dialog {
                 )
                 .children(actions.iter().cloned().enumerate().map(|(ix, action)| {
                     let close = close.clone();
+                    let press = presses[ix].clone();
                     let began = press.clone();
                     let consent = action.consent;
                     let answer = button(("dialog-action", ix), action.label, action.style)
@@ -341,7 +390,7 @@ impl Dialog {
                             }
                         });
                     if consent {
-                        watch_press(answer, press.clone(), came).into_any_element()
+                        watch_press(answer, press, came).into_any_element()
                     } else {
                         answer.into_any_element()
                     }
@@ -359,7 +408,11 @@ impl Dialog {
                 .close_button(false)
                 .overlay_closable(false)
                 .centered()
-                .w(size::DIALOG)
+                .w(if wide {
+                    size::DIALOG_WIDE
+                } else {
+                    size::DIALOG
+                })
                 .p(size::DIALOG_PAD)
                 .border_0()
                 .shadow(Vec::new())
@@ -388,6 +441,348 @@ impl Dialog {
         }
         id
     }
+}
+
+// Menu of the right button
+
+actions!(mcsm_menu, [LeaveMenu]);
+
+const MENU_KEYS: &str = "ContextMenu";
+
+/// One entry of a [`context_menu`].
+#[derive(Clone)]
+pub struct MenuEntry {
+    id: &'static str,
+    label: SharedString,
+    icon: IconName,
+    danger: bool,
+    reason: Option<SharedString>,
+    on_use: PlainHandler,
+}
+
+pub fn menu_entry(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    icon: IconName,
+    on_use: impl Fn(&mut Window, &mut App) + 'static,
+) -> MenuEntry {
+    MenuEntry {
+        id,
+        label: label.into(),
+        icon,
+        danger: false,
+        reason: None,
+        on_use: Rc::new(on_use),
+    }
+}
+
+impl MenuEntry {
+    /// For what takes something away.
+    pub fn danger(mut self) -> Self {
+        self.danger = true;
+        self
+    }
+
+    /// Why it cannot be used now: it is dimmed, and says so under the mouse
+    /// and aloud. `None` leaves it usable.
+    pub fn reason(mut self, reason: Option<impl Into<SharedString>>) -> Self {
+        self.reason = reason.map(Into::into);
+        self
+    }
+}
+
+#[must_use = "call `open` to show the menu"]
+pub struct ContextMenu {
+    name: SharedString,
+    /// `None` parts two groups.
+    lines: Vec<Option<MenuEntry>>,
+}
+
+/// A menu at a place in the window. `name` is read aloud. The arrows move in
+/// it, Escape, Tab and a press elsewhere close it, and the focus goes back to
+/// where it was before an entry is used.
+pub fn context_menu(name: impl Into<SharedString>) -> ContextMenu {
+    ContextMenu {
+        name: name.into(),
+        lines: Vec::new(),
+    }
+}
+
+impl ContextMenu {
+    pub fn entry(mut self, entry: MenuEntry) -> Self {
+        self.lines.push(Some(entry));
+        self
+    }
+
+    pub fn split(mut self) -> Self {
+        self.lines.push(None);
+        self
+    }
+
+    /// Takes the place of what [`open_panel`] or another menu showed.
+    pub fn open(self, at: Point<Pixels>, window: &mut Window, cx: &mut App) {
+        let Some(host) = layer_host(window, cx) else {
+            return;
+        };
+        let before = host.update(cx, |host, cx| host.close(window, cx));
+        let before = before.or_else(|| window.focused(cx));
+        let items: Vec<FocusHandle> = self
+            .lines
+            .iter()
+            .flatten()
+            .map(|_| cx.focus_handle())
+            .collect();
+        let first = self
+            .lines
+            .iter()
+            .flatten()
+            .position(|entry| entry.reason.is_none())
+            .unwrap_or(0);
+        if let Some(focus) = items.get(first) {
+            focus.focus(window, cx);
+        }
+        host.update(cx, |host, cx| {
+            host.menus += 1;
+            host.open = Some(Layer::Menu {
+                name: self.name,
+                lines: self.lines,
+                items,
+                at,
+                before,
+            });
+            cx.notify();
+        });
+        window.refresh();
+    }
+}
+
+/// Shows `view` at a place in the window, above the page. It stays until
+/// [`close_panel`] or a menu, and takes the focus itself.
+pub fn open_panel(view: impl Into<AnyView>, at: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    let Some(host) = layer_host(window, cx) else {
+        return;
+    };
+    let view = view.into();
+    host.update(cx, |host, cx| {
+        host.close(window, cx);
+        host.open = Some(Layer::Panel { view, at });
+        cx.notify();
+    });
+    window.refresh();
+}
+
+/// Takes away the panel that shows the view `of`, if it is still there.
+pub fn close_panel(of: EntityId, window: &mut Window, cx: &mut App) {
+    let Some(host) = layer_host(window, cx) else {
+        return;
+    };
+    host.update(cx, |host, cx| {
+        if matches!(&host.open, Some(Layer::Panel { view, .. }) if view.entity_id() == of) {
+            host.open = None;
+            cx.notify();
+        }
+    });
+    window.refresh();
+}
+
+fn layer_host(window: &Window, cx: &App) -> Option<gpui_kit::Entity<LayerHost>> {
+    Root::read(window, cx).plugin::<LayerHost>()
+}
+
+enum Layer {
+    Menu {
+        name: SharedString,
+        lines: Vec<Option<MenuEntry>>,
+        items: Vec<FocusHandle>,
+        at: Point<Pixels>,
+        /// What had the focus before.
+        before: Option<FocusHandle>,
+    },
+    Panel {
+        view: AnyView,
+        at: Point<Pixels>,
+    },
+}
+
+#[derive(Default)]
+struct LayerHost {
+    open: Option<Layer>,
+    /// How many menus have been opened.
+    menus: usize,
+}
+
+impl LayerHost {
+    /// Takes away what is shown. Gives back where the focus is to go, if it
+    /// was in a menu.
+    fn close(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<FocusHandle> {
+        let open = self.open.take()?;
+        cx.notify();
+        match open {
+            Layer::Menu { items, before, .. } => before.filter(|_| {
+                let focused = window.focused(cx);
+                items.iter().any(|item| focused.as_ref() == Some(item))
+            }),
+            Layer::Panel { .. } => None,
+        }
+    }
+
+    /// Closes the menu and gives the focus back.
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(before) = self.close(window, cx) {
+            before.focus(window, cx);
+        }
+        window.refresh();
+    }
+
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Layer::Menu { items, .. }) = &self.open else {
+            return;
+        };
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            cx.stop_propagation();
+            self.dismiss(window, cx);
+            return;
+        }
+        if event.keystroke.modifiers.modified() || items.is_empty() {
+            return;
+        }
+        let count = items.len();
+        let at = items.iter().position(|item| item.is_focused(window));
+        let target = match key {
+            "down" => at.map_or(0, |at| (at + 1) % count),
+            "up" => at.map_or(count - 1, |at| (at + count - 1) % count),
+            "home" => 0,
+            "end" => count - 1,
+            _ => return,
+        };
+        cx.stop_propagation();
+        items[target].focus(window, cx);
+        window.refresh();
+    }
+}
+
+impl RootPlugin for LayerHost {
+    fn has_open_layers(&self, _: &App) -> bool {
+        self.open.is_some()
+    }
+}
+
+impl Render for LayerHost {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (at, content) = match &self.open {
+            None => return div().into_any_element(),
+            Some(Layer::Panel { view, at }) => (*at, view.clone().into_any_element()),
+            Some(Layer::Menu {
+                name,
+                lines,
+                items,
+                at,
+                ..
+            }) => {
+                let keyboard = window.last_input_was_keyboard();
+                let mut handles = items.iter();
+                let lines: Vec<AnyElement> = lines
+                    .iter()
+                    .map(|line| match line {
+                        None => div().flex_none().h(size::CONTEXT_SPLIT).into_any_element(),
+                        Some(entry) => {
+                            let focus = handles.next().cloned();
+                            let marked =
+                                keyboard && focus.as_ref().is_some_and(|f| f.is_focused(window));
+                            menu_item(entry.clone(), focus, marked, cx).into_any_element()
+                        }
+                    })
+                    .collect();
+                let menu = div()
+                    // Each menu has keys of its own: a press that began on an
+                    // entry of one does nothing on that of another.
+                    .id(("context-menu", self.menus))
+                    .test_support()
+                    .role(Role::Menu)
+                    .aria_label(name.clone())
+                    .occlude()
+                    .w(size::CONTEXT_MENU)
+                    .p(size::CONTEXT_PAD)
+                    .flex()
+                    .flex_col()
+                    .rounded(radius::CONTROL)
+                    .bg(color::RAISED)
+                    .text(text::LABEL)
+                    .text_color(color::TEXT)
+                    .key_context(MENU_KEYS)
+                    // Tab leaves a menu as Escape does: its entries are
+                    // reached by the arrows.
+                    .on_action(cx.listener(|host, _: &LeaveMenu, window, cx| {
+                        host.dismiss(window, cx);
+                    }))
+                    .capture_key_down(cx.listener(Self::on_key))
+                    .on_mouse_down_out(cx.listener(|host, _, window, cx| {
+                        host.dismiss(window, cx);
+                    }))
+                    .children(lines);
+                (*at, menu.into_any_element())
+            }
+        };
+        deferred(
+            anchored()
+                .position(at)
+                .snap_to_window_with_margin(size::CONTEXT_MARGIN)
+                .child(content),
+        )
+        .with_priority(TOP_PRIORITY - 1)
+        .into_any_element()
+    }
+}
+
+fn menu_item(
+    entry: MenuEntry,
+    focus: Option<FocusHandle>,
+    marked: bool,
+    cx: &mut Context<LayerHost>,
+) -> Button {
+    let unusable = entry.reason.is_some();
+    let (front, mark) = if entry.danger {
+        (color::FAIL, color::FAIL)
+    } else {
+        (color::TEXT, color::DIM)
+    };
+    let on_use = entry.on_use;
+    Button::new(entry.id)
+        .role(Role::MenuItem)
+        .accessibility_label(entry.label.clone())
+        .disabled(unusable)
+        .tab_stop(false)
+        .when_some(focus, |this, focus| this.track_focus(&focus))
+        .flex_none()
+        .w_full()
+        .h(size::CONTROL)
+        .px(size::CONTEXT_ITEM_PAD)
+        .justify_start()
+        .gap(size::CONTEXT_ITEM_GAP)
+        .rounded(radius::BADGE)
+        .text_color(front)
+        .when(marked, |this| this.bg(color::OVER))
+        .map(|this| {
+            if unusable {
+                this.opacity(tokens::DISABLED_OPACITY)
+            } else {
+                this.cursor_pointer().hover(|style| style.bg(color::OVER))
+            }
+        })
+        .when_some(entry.reason, |this, reason| {
+            let shown = reason.clone();
+            this.aria_description(reason)
+                .tooltip(move |window, cx| tip(shown.clone(), window, cx))
+        })
+        .child(icon(entry.icon, size::ICON, mark))
+        .child(entry.label)
+        .on_click(cx.listener(move |host, _, window, cx| {
+            host.dismiss(window, cx);
+            // The entry is used with the focus where it was before the menu.
+            let on_use = on_use.clone();
+            window.defer(cx, move |window, cx| on_use(window, cx));
+        }))
 }
 
 // Notice

@@ -11,7 +11,7 @@ use gpui_kit::{
     App, Context, Div, Entity, IntoElement, ParentElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _,
 };
-use mcsm_core::{Error, files::RelPath, run::RunState};
+use mcsm_core::{Error, files::RelPath, jobs::JobState, run::RunState};
 use mcsm_ui::{
     BtnStyle, IconName, button, dialog,
     tokens::{StyledText as _, color, size, text},
@@ -30,6 +30,7 @@ use crate::{
 const RUNNING: &str = "서버를 끈 뒤에 삭제할 수 있습니다";
 const LEFT: &str = "구동기 밖에서 켜져 있어, 서버가 꺼진 뒤에 삭제할 수 있습니다";
 const CHECKING: &str = "서버가 켜져 있는지 확인하고 있습니다";
+const BACKING_UP: &str = "백업 작업이 끝난 뒤에 삭제할 수 있습니다";
 const KEPT: &str = "파일은 그대로 남습니다";
 
 /// Whether the core left the folder alone because of its
@@ -44,11 +45,16 @@ fn unread(error: &Error) -> bool {
 
 /// Why the server cannot be removed now. No download works on a listed server:
 /// a new one is not listed before it is done.
-fn held(model: &AppModel, id: &str) -> Option<&'static str> {
-    match model.status_of(id)? {
-        RunState::Left { .. } => Some(LEFT),
-        RunState::Unknown => Some(CHECKING),
-        state => (!state.is_off()).then_some(RUNNING),
+pub(crate) fn held(model: &AppModel, id: &str) -> Option<&'static str> {
+    match model.status_of(id) {
+        Some(RunState::Left { .. }) => Some(LEFT),
+        Some(RunState::Unknown) => Some(CHECKING),
+        Some(state) if !state.is_off() => Some(RUNNING),
+        // A backup, a restore, an export or a move of the folder needs it.
+        _ => model
+            .backup_job_of(id)
+            .is_some_and(|job| matches!(job.state, JobState::Active))
+            .then_some(BACKING_UP),
     }
 }
 
@@ -56,6 +62,8 @@ fn held(model: &AppModel, id: &str) -> Option<&'static str> {
 /// and a page about it is left. Nothing of another server changes.
 fn gone(model: &Entity<AppModel>, id: &str, cx: &mut App) {
     model.update(cx, |model, cx| {
+        // Its name goes with the list, which is read again below.
+        model.tell_backups_left(id, model.name_of(id), cx);
         let shown = model.selected().is_some_and(|item| item.id == id);
         if shown && model.page().of_a_server() {
             model.set_edited(false);
@@ -84,12 +92,129 @@ fn ask_forget(
         .open(window, cx);
 }
 
-/// Takes the server off the list, and then looks into the folder `anew`, if any, on
-/// the page for adding a server.
-fn forget(model: &Entity<AppModel>, id: String, anew: Option<PathBuf>, cx: &mut App) {
+/// Where a refusal of the bin is shown beside what asked for it. It says
+/// whether it did: if not, a window tells of it.
+pub(crate) type Inline = Rc<dyn Fn(&str, &Notice, &mut App) -> bool>;
+
+/// For what has no place of its own to say it in.
+pub(crate) fn no_inline() -> Inline {
+    Rc::new(|_, _, _| false)
+}
+
+/// Whether the server can be removed now: it is listed, off, and not being
+/// removed already.
+pub(crate) fn removable(model: &AppModel, id: &str) -> bool {
+    let listed = model.servers().iter().any(|item| item.id == id);
+    listed && !model.removing(id) && held(model, id).is_none()
+}
+
+/// Asks about removing the server `id`: from the list only, or with its folder
+/// into the Recycle Bin.
+pub(crate) fn ask_removal(
+    model: &Entity<AppModel>,
+    id: &str,
+    trash: bool,
+    inline: Inline,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let read = model.read(cx);
+    // What cannot be removed now is not asked about.
+    let item = read.servers().iter().find(|item| item.id == id);
+    let Some(item) = item.filter(|_| removable(read, id)) else {
+        return;
+    };
+    let (name, dir, id) = (item.name.clone(), item.dir.clone(), id.to_string());
+    if !trash {
+        ask_forget(model.clone(), id, &name, &dir, window, cx);
+        return;
+    }
+    let model = model.clone();
+    dialog(format!("'{name}'{} 휴지통으로 보낼까요?", object(&name)))
+        .text(format!(
+            "{}\n폴더를 통째로 휴지통에 넣고, 서버 목록에서도 뺍니다.",
+            dir.display()
+        ))
+        .action(
+            "휴지통으로 보내기",
+            BtnStyle::Danger,
+            move |_, cx| {
+                self::trash(&model, id.clone(), inline.clone(), cx);
+                true
+            },
+        )
+        .open(window, cx);
+}
+
+/// Moves the folder of `id` to the Recycle Bin. The core reads the server
+/// first, and leaves a folder it cannot read as this one.
+pub(crate) fn trash(model: &Entity<AppModel>, id: String, inline: Inline, cx: &mut App) {
     let read = model.read(cx);
     // It can have been started since the question came up.
-    if held(read, &id).is_some() {
+    if !removable(read, &id) {
+        return;
+    }
+    let done = read.backend().trash(&id);
+    model.update(cx, |model, cx| model.set_removing(&id, true, cx));
+    let model = model.clone();
+    cx.spawn(async move |cx| {
+        let done = done.await;
+        // Also when the window was closed meanwhile.
+        model.update(cx, |model, cx| model.set_removing(&id, false, cx));
+        cx.update(|cx| match done {
+            Ok(()) => gone(&model, &id, cx),
+            Err(error) if unread(&error) => not_trashed(&model, &id, &error, cx),
+            Err(error) => trash_failed(&model, &id, error, &inline, cx),
+        });
+    })
+    .detach();
+}
+
+fn not_trashed(model: &Entity<AppModel>, id: &str, error: &Error, cx: &mut App) {
+    tracing::warn!(
+        kind = kind_of(error),
+        "a server to be removed cannot be read"
+    );
+    model.update(cx, |model, cx| {
+        let title = format!("{} 휴지통에 넣지 않았습니다", model.quoted(id));
+        let notice = match error {
+            Error::OtherServer(_) => explain(error),
+            _ => Notice {
+                what: "server.json을 읽을 수 없습니다.".into(),
+                fix: "탐색기에서 폴더를 확인해 주세요.".into(),
+            },
+        };
+        model.fail(&title, vec![notice], cx);
+        // The list shows what became of it.
+        model.reload(cx);
+    });
+}
+
+fn trash_failed(model: &Entity<AppModel>, id: &str, error: Error, inline: &Inline, cx: &mut App) {
+    // The reason of the system is not for the screen or the log.
+    tracing::warn!(kind = kind_of(&error), "cannot move a server to the bin");
+    let notice = match error {
+        Error::Trash { .. } => Notice {
+            what: "휴지통에 넣지 못해 아무것도 지우지 않았습니다.".into(),
+            fix: "탐색기에서 폴더를 지워 주세요.".into(),
+        },
+        error => explain(&error),
+    };
+    if inline(id, &notice, cx) {
+        return;
+    }
+    model.update(cx, |model, cx| {
+        let title = format!("{} 삭제하지 못했습니다", model.quoted(id));
+        model.fail(&title, vec![notice], cx);
+    });
+}
+
+/// Takes the server off the list, and then looks into the folder `anew`, if any, on
+/// the page for adding a server.
+pub(crate) fn forget(model: &Entity<AppModel>, id: String, anew: Option<PathBuf>, cx: &mut App) {
+    let read = model.read(cx);
+    // It can have been started since the question came up.
+    if !removable(read, &id) {
         return;
     }
     let done = read.backend().forget(&id);
@@ -123,6 +248,16 @@ fn forget(model: &Entity<AppModel>, id: String, anew: Option<PathBuf>, cx: &mut 
 /// Has the page in front ask about what is not saved, before something else is done.
 pub type AskFirst = Rc<dyn Fn(Left, &mut Window, &mut App)>;
 
+/// What is done once the dialog that asked about leaving is gone, if nothing
+/// is lost by it.
+pub(crate) fn once(then: impl FnOnce(&mut Window, &mut App) + 'static) -> Left {
+    Box::new(move |go, window, cx| {
+        if go {
+            window.defer(cx, then);
+        }
+    })
+}
+
 /// What the card of a server that cannot be read offers.
 pub fn broken_buttons(
     model: &Entity<AppModel>,
@@ -137,14 +272,6 @@ pub fn broken_buttons(
     let why = held(model.read(cx), id);
     let (open, of) = (model.clone(), id.to_string());
     let (ask_before_forget, ask_before_anew) = (ask_first.clone(), ask_first.clone());
-    // Once the dialog that asked is gone.
-    fn once(then: impl FnOnce(&mut Window, &mut App) + 'static) -> Left {
-        Box::new(move |go, window, cx| {
-            if go {
-                window.defer(cx, then);
-            }
-        })
-    }
     let (forgot, id, name) = (model.clone(), id.to_string(), name.to_string());
     div()
         .flex()
@@ -224,95 +351,23 @@ impl SettingsPage {
     }
 
     fn confirm_remove(&mut self, trash: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((id, dir)) = self.server.clone().zip(self.folder(cx)) else {
+        let Some(id) = self.server.clone().filter(|_| self.folder(cx).is_some()) else {
             return;
         };
-        let name = self.model.read(cx).name_of(&id);
-        if !trash {
-            ask_forget(self.model.clone(), id, &name, &dir, window, cx);
-            return;
-        }
         let page = cx.entity().downgrade();
-        dialog(format!("'{name}'{} 휴지통으로 보낼까요?", object(&name)))
-            .text(format!(
-                "{}\n폴더를 통째로 휴지통에 넣고, 서버 목록에서도 뺍니다.",
-                dir.display()
-            ))
-            .action(
-                "휴지통으로 보내기",
-                BtnStyle::Danger,
-                move |_, cx| {
-                    let _ = page.update(cx, |page, cx| page.trash(id.clone(), cx));
-                    true
-                },
-            )
-            .open(window, cx);
-    }
-
-    /// Moves the folder of `id` to the Recycle Bin. The core reads the server
-    /// first, and leaves a folder it cannot read as this one.
-    fn trash(&mut self, id: String, cx: &mut Context<Self>) {
-        let model = self.model.read(cx);
-        // It can have been started since the question came up.
-        if held(model, &id).is_some() {
-            return;
-        }
-        let done = model.backend().trash(&id);
-        self.removal = None;
-        let model = self.model.clone();
-        model.update(cx, |model, cx| model.set_removing(&id, true, cx));
-        cx.spawn(async move |page, cx| {
-            let done = done.await;
-            // Also when the window was closed meanwhile.
-            model.update(cx, |model, cx| model.set_removing(&id, false, cx));
-            let _ = page.update(cx, |page, cx| match done {
-                Ok(()) => gone(&page.model, &id, cx),
-                Err(error) if unread(&error) => page.not_trashed(&id, &error, cx),
-                Err(error) => page.trash_failed(&id, error, cx),
+        // Beside the buttons, while the page still shows that server.
+        let inline: Inline = Rc::new(move |id, notice, cx| {
+            let shown = page.update(cx, |page, cx| {
+                let shown = page.server.as_deref() == Some(id);
+                if shown {
+                    page.removal = Some(notice.clone());
+                    cx.notify();
+                }
+                shown
             });
-        })
-        .detach();
-    }
-
-    fn not_trashed(&mut self, id: &str, error: &Error, cx: &mut Context<Self>) {
-        tracing::warn!(
-            kind = kind_of(error),
-            "a server to be removed cannot be read"
-        );
-        self.model.update(cx, |model, cx| {
-            let title = format!("{} 휴지통에 넣지 않았습니다", model.quoted(id));
-            let notice = match error {
-                Error::OtherServer(_) => explain(error),
-                _ => Notice {
-                    what: "server.json을 읽을 수 없습니다.".into(),
-                    fix: "탐색기에서 폴더를 확인해 주세요.".into(),
-                },
-            };
-            model.fail(&title, vec![notice], cx);
-            // The list shows what became of it.
-            model.reload(cx);
+            shown.unwrap_or_default()
         });
-    }
-
-    fn trash_failed(&mut self, id: &str, error: Error, cx: &mut Context<Self>) {
-        // The reason of the system is not for the screen or the log.
-        tracing::warn!(kind = kind_of(&error), "cannot move a server to the bin");
-        let notice = match error {
-            Error::Trash { .. } => Notice {
-                what: "휴지통에 넣지 못해 아무것도 지우지 않았습니다.".into(),
-                fix: "탐색기에서 폴더를 지워 주세요.".into(),
-            },
-            error => explain(&error),
-        };
-        if self.server.as_deref() == Some(id) {
-            self.removal = Some(notice);
-            cx.notify();
-            return;
-        }
-        self.model.update(cx, |model, cx| {
-            let title = format!("{} 삭제하지 못했습니다", model.quoted(id));
-            model.fail(&title, vec![notice], cx);
-        });
+        ask_removal(&self.model, &id, trash, inline, window, cx);
     }
 
     /// The last line of the tab of the start.

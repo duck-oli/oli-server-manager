@@ -1,0 +1,800 @@
+//! The schedules of a server: listing, templates dialog, inline name and step
+//! editing, time dialog, adding/removing/reordering steps (drag and keyboard),
+//! switching on and off, running now and stopping, and deleting.
+
+mod dialogs;
+mod steps;
+mod text;
+
+use std::{
+    collections::HashSet,
+    time::{Duration, SystemTime},
+};
+
+use gpui_kit::{
+    Anchor, AnyElement, AppContext as _, Context, Div, Entity, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, base::Button,
+    component::input::InputEvent, div,
+};
+use mcsm_core::{
+    plans::{AUTO_BACKUP, RunResult, Schedule, Step},
+    schedule::Running,
+};
+use mcsm_ui::{
+    BtnStyle, Dot, IconName, InputState, Surface, button, card, dialog, focus_mark, icon,
+    icon_button, keyed_focus, popover, status_dot, switch, text_input,
+    tokens::{StyledText as _, color, radius, size, text as text_style},
+    with_scrollbar,
+};
+
+use crate::{
+    app::{
+        AppModel, Page,
+        schedule::{ScheduleDemo, SchedulePatch},
+    },
+    pages::object,
+    shell::line,
+};
+
+use self::text::{format_last, format_relative_time, format_running, format_when, parse_wait};
+
+pub const TITLE: &str = "예약";
+
+/// How often the wait countdown ticks while a schedule is waiting.
+const TICK: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OpenPopover {
+    RowMenu(String),
+    AddStep(String),
+    StepValue(String, usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EditTarget {
+    Name {
+        schedule_id: String,
+        original: String,
+    },
+    StepText {
+        schedule_id: String,
+        index: usize,
+        is_command: bool,
+        original: String,
+    },
+    NewStepText {
+        schedule_id: String,
+        is_command: bool,
+    },
+    CustomWait {
+        schedule_id: String,
+        index: usize,
+        original: u32,
+    },
+}
+
+struct InlineEdit {
+    target: EditTarget,
+    input: Entity<InputState>,
+    error: Option<&'static str>,
+    _heard: Subscription,
+}
+
+impl InlineEdit {
+    fn is_of(&self, id: &str) -> bool {
+        match &self.target {
+            EditTarget::Name { schedule_id, .. }
+            | EditTarget::StepText { schedule_id, .. }
+            | EditTarget::NewStepText { schedule_id, .. }
+            | EditTarget::CustomWait { schedule_id, .. } => schedule_id == id,
+        }
+    }
+}
+
+pub struct SchedulePage {
+    model: Entity<AppModel>,
+    /// The server whose schedules are shown.
+    server: Option<String>,
+    /// Schedule ids whose step list is opened.
+    expanded: HashSet<String>,
+    /// Which popover is currently open on the page.
+    open_popover: Option<OpenPopover>,
+    /// Active inline editor, if any.
+    edit: Option<InlineEdit>,
+    /// Step row to move focus to on the next frame (after Alt+Up / Alt+Down).
+    focus_step: Option<(String, usize)>,
+    /// Sequence number of the last newly added schedule we auto-expanded.
+    seen_added: u64,
+    /// Whether the initial `--demo schedule-*` state has been applied.
+    demo_applied: bool,
+    scroll: ScrollHandle,
+    _tick: Task<()>,
+}
+
+impl SchedulePage {
+    pub fn new(model: Entity<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe_in(&model, window, |page, _, window, cx| page.sync(window, cx))
+            .detach();
+        let tick = cx.spawn(async move |page, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let keep = page.update(cx, |page, cx| {
+                    let model = page.model.read(cx);
+                    let waiting = model.page() == Page::Schedule
+                        && page
+                            .server
+                            .as_deref()
+                            .is_some_and(|id| model.has_waiting_schedule(id));
+                    if waiting {
+                        cx.notify();
+                    }
+                });
+                if keep.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut page = SchedulePage {
+            model,
+            server: None,
+            expanded: HashSet::new(),
+            open_popover: None,
+            edit: None,
+            focus_step: None,
+            seen_added: 0,
+            demo_applied: false,
+            scroll: ScrollHandle::new(),
+            _tick: tick,
+        };
+        page.sync(window, cx);
+        page
+    }
+
+    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        let id = model
+            .selected()
+            .filter(|item| item.view().is_some())
+            .map(|item| item.id.clone());
+        if id != self.server {
+            self.server = id.clone();
+            self.expanded.clear();
+            self.open_popover = None;
+            self.edit = None;
+            self.focus_step = None;
+        }
+        if let Some((seq, server, sched_id)) = model.added_schedule()
+            && seq != self.seen_added
+            && self.server.as_deref() == Some(server)
+        {
+            self.seen_added = seq;
+            self.expanded.insert(sched_id.to_string());
+        }
+        if !self.demo_applied
+            && let Some(demo) = model.schedule_demo()
+            && let Some(server) = self.server.as_deref()
+            && let Some(first) = model.schedules_of(server).and_then(|s| s.first()).cloned()
+        {
+            self.demo_applied = true;
+            self.expanded.insert(first.id.clone());
+            match demo {
+                ScheduleDemo::Open => {}
+                ScheduleDemo::Menu => {
+                    self.open_popover = Some(OpenPopover::AddStep(first.id));
+                }
+                ScheduleDemo::Add => {
+                    cx.defer_in(window, |page, window, cx| {
+                        page.open_add_dialog(window, cx);
+                    });
+                }
+                ScheduleDemo::When => {
+                    cx.defer_in(window, move |page, window, cx| {
+                        page.open_when_dialog(&first, window, cx);
+                    });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Opens the templates dialog (`#add`).
+    fn add_schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_add_dialog(window, cx);
+    }
+
+    fn toggle_expand(&mut self, schedule_id: &str, cx: &mut Context<Self>) {
+        if !self.expanded.remove(schedule_id) {
+            self.expanded.insert(schedule_id.to_string());
+        } else if self.edit.as_ref().is_some_and(|e| e.is_of(schedule_id)) {
+            self.edit = None;
+        }
+        cx.notify();
+    }
+
+    fn patch(&mut self, schedule_id: &str, patch: SchedulePatch, cx: &mut Context<Self>) {
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        self.model.update(cx, |model, cx| {
+            model.patch_schedule(&server, schedule_id, patch, cx);
+        });
+    }
+
+    fn start_edit(
+        &mut self,
+        target: EditTarget,
+        initial: String,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_popover = None;
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(initial)
+                .placeholder(placeholder)
+        });
+        let heard = cx.subscribe_in(&input, window, |page, _, event, window, cx| match event {
+            InputEvent::PressEnter { .. } => page.commit_edit(true, window, cx),
+            InputEvent::Blur => page.commit_edit(false, window, cx),
+            InputEvent::Change => {
+                if let Some(edit) = &mut page.edit
+                    && edit.error.is_some()
+                {
+                    edit.error = None;
+                    cx.notify();
+                }
+            }
+            InputEvent::Focus => cx.notify(),
+        });
+        input.update(cx, |input, cx| input.focus(window, cx));
+        self.edit = Some(InlineEdit {
+            target,
+            input,
+            error: None,
+            _heard: heard,
+        });
+        cx.notify();
+    }
+
+    fn cancel_edit(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.edit = None;
+        cx.notify();
+    }
+
+    fn commit_edit(&mut self, on_enter: bool, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = &self.edit else {
+            return;
+        };
+        let raw = edit.input.read(cx).value().trim().to_string();
+        match &edit.target {
+            EditTarget::CustomWait {
+                schedule_id,
+                index,
+                original,
+            } => match parse_wait(&raw) {
+                Some(seconds) => {
+                    let (schedule_id, index, original) = (schedule_id.clone(), *index, *original);
+                    self.edit = None;
+                    if seconds != original {
+                        self.patch(
+                            &schedule_id,
+                            SchedulePatch::SetStep {
+                                index,
+                                step: Step::Wait { seconds },
+                            },
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                }
+                None => {
+                    if on_enter {
+                        if let Some(edit) = &mut self.edit {
+                            edit.error = Some("1초에서 2시간 사이로 정하세요.");
+                        }
+                    } else {
+                        self.edit = None;
+                    }
+                    cx.notify();
+                }
+            },
+            EditTarget::NewStepText {
+                schedule_id,
+                is_command,
+            } => {
+                let (schedule_id, is_command) = (schedule_id.clone(), *is_command);
+                self.edit = None;
+                if !raw.is_empty() {
+                    let step = if is_command {
+                        Step::Command { text: raw }
+                    } else {
+                        Step::Say { text: raw }
+                    };
+                    self.patch(&schedule_id, SchedulePatch::AddStep(step), cx);
+                }
+                cx.notify();
+            }
+            EditTarget::Name {
+                schedule_id,
+                original,
+            } => {
+                let (schedule_id, original) = (schedule_id.clone(), original.clone());
+                self.edit = None;
+                if raw != original {
+                    self.patch(&schedule_id, SchedulePatch::SetName(raw), cx);
+                }
+                cx.notify();
+            }
+            EditTarget::StepText {
+                schedule_id,
+                index,
+                is_command,
+                original,
+            } => {
+                let (schedule_id, index, is_command, original) =
+                    (schedule_id.clone(), *index, *is_command, original.clone());
+                self.edit = None;
+                if raw != original {
+                    let step = if is_command {
+                        Step::Command { text: raw }
+                    } else {
+                        Step::Say { text: raw }
+                    };
+                    self.patch(&schedule_id, SchedulePatch::SetStep { index, step }, cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn run_now(&mut self, schedule_id: &str, cx: &mut Context<Self>) {
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        self.model
+            .update(cx, |model, cx| model.run_schedule(&server, schedule_id, cx));
+    }
+
+    fn stop_run(&mut self, schedule_id: &str, cx: &mut Context<Self>) {
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        self.model.update(cx, |model, cx| {
+            model.stop_schedule(&server, schedule_id, cx)
+        });
+    }
+
+    fn confirm_delete(
+        &mut self,
+        schedule_id: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        self.open_popover = None;
+        self.edit = None;
+        cx.notify();
+        let model = self.model.clone();
+        let title = format!("'{name}'{} 지울까요?", object(&name));
+        dialog(title)
+            .action("지우기", BtnStyle::Danger, move |_, cx| {
+                model.update(cx, |model, cx| {
+                    model.delete_schedule(&server, &schedule_id, cx);
+                });
+                true
+            })
+            .open(window, cx);
+    }
+
+    fn schedule_card(
+        &mut self,
+        schedule: &Schedule,
+        next_at: Option<SystemTime>,
+        running: Option<&Running>,
+        now: SystemTime,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let open = self.expanded.contains(&schedule.id);
+        let is_auto = schedule.id == AUTO_BACKUP;
+        let sched_id = schedule.id.clone();
+        let name = schedule.name.clone();
+
+        let toggle_id = SharedString::from(format!("schedule-toggle-{sched_id}"));
+        let toggle = icon_button(
+            toggle_id,
+            if open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            },
+            &format!("{name}, 단계 보기"),
+        )
+        .small()
+        .expanded(open)
+        .on_click(cx.listener({
+            let sched_id = sched_id.clone();
+            move |page, _, _, cx| page.toggle_expand(&sched_id, cx)
+        }));
+
+        let when_text = format_when(&schedule.when);
+        let when_id = SharedString::from(format!("schedule-when-{sched_id}"));
+        let when_focus = keyed_focus(&when_id.clone().into(), window, cx);
+        let when_button = Button::new(when_id)
+            .track_focus(&when_focus)
+            .accessibility_label(format!("{name}, {when_text}"))
+            .relative()
+            .rounded(radius::BADGE)
+            .cursor_pointer()
+            .text(text_style::CAPTION)
+            .text_color(color::TEXT)
+            .hover(|style| style.underline())
+            .child(when_text)
+            .children(focus_mark(&when_focus, radius::BADGE, window))
+            .on_click(cx.listener({
+                let schedule = schedule.clone();
+                move |page, _, window, cx| page.open_when_dialog(&schedule, window, cx)
+            }));
+
+        let status_item: Option<AnyElement> = if let Some(run) = running {
+            let text = format_running(run, now);
+            Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(size::SCHEDULE_RUN_GAP)
+                    .text_color(color::WAIT)
+                    .tabular()
+                    .child(status_dot(Dot::Wait))
+                    .child(line(
+                        SharedString::from(format!("schedule-running-{sched_id}")),
+                        text,
+                    ))
+                    .into_any_element(),
+            )
+        } else if schedule.on {
+            next_at.map(|at| {
+                let text = format!("다음 {}", format_relative_time(at, now));
+                line(
+                    SharedString::from(format!("schedule-next-{sched_id}")),
+                    text,
+                )
+                .into_any_element()
+            })
+        } else {
+            None
+        };
+
+        let last_item = schedule.last.as_ref().map(|last| {
+            let failed = matches!(last.result, RunResult::Failed { .. });
+            div()
+                .text_color(if failed { color::FAIL } else { color::DIM })
+                .child(line(
+                    SharedString::from(format!("schedule-last-{sched_id}")),
+                    format_last(last, now),
+                ))
+        });
+
+        let meta = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(size::SCHEDULE_META_GAP)
+            .text(text_style::CAPTION)
+            .text_color(color::DIM)
+            .child(when_button)
+            .children(status_item)
+            .children(last_item);
+
+        let editing_name = self.edit.as_ref().and_then(|edit| match &edit.target {
+            EditTarget::Name { schedule_id, .. } if schedule_id == &sched_id => {
+                Some(edit.input.clone())
+            }
+            _ => None,
+        });
+        let name_el: AnyElement = if let Some(input) = editing_name {
+            div()
+                .w_full()
+                .on_key_down(cx.listener(|page, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                        cx.stop_propagation();
+                        page.cancel_edit(window, cx);
+                    }
+                }))
+                .child(text_input(
+                    &input,
+                    format!("{name}, 이름 입력"),
+                    Surface::Card,
+                ))
+                .into_any_element()
+        } else if open && !is_auto {
+            let name_id = SharedString::from(format!("schedule-name-edit-{sched_id}"));
+            let name_focus = keyed_focus(&name_id.clone().into(), window, cx);
+            Button::new(name_id)
+                .track_focus(&name_focus)
+                .accessibility_label(format!("{name}, 이름 바꾸기"))
+                .relative()
+                .self_start()
+                .max_w_full()
+                .rounded(radius::BADGE)
+                .cursor_pointer()
+                .hover(|style| style.bg(color::RAIL))
+                .child(
+                    div()
+                        .text(text_style::HEADING)
+                        .truncate()
+                        .child(name.clone()),
+                )
+                .children(focus_mark(&name_focus, radius::BADGE, window))
+                .on_click(cx.listener({
+                    let sched_id = sched_id.clone();
+                    let name = name.clone();
+                    move |page, _, window, cx| {
+                        page.start_edit(
+                            EditTarget::Name {
+                                schedule_id: sched_id.clone(),
+                                original: name.clone(),
+                            },
+                            name.clone(),
+                            "예약 이름",
+                            window,
+                            cx,
+                        );
+                    }
+                }))
+                .into_any_element()
+        } else {
+            div()
+                .text(text_style::HEADING)
+                .truncate()
+                .child(name.clone())
+                .into_any_element()
+        };
+
+        let info = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(name_el)
+            .child(meta);
+
+        let page_for_on = cx.entity().downgrade();
+        let on_switch = switch(
+            SharedString::from(format!("schedule-on-{sched_id}")),
+            name.clone(),
+            schedule.on,
+        )
+        .disabled(!schedule.on && schedule.steps.is_empty())
+        .on_change({
+            let sched_id = sched_id.clone();
+            move |on, _, cx| {
+                let _ = page_for_on.update(cx, |page, cx| {
+                    page.patch(&sched_id, SchedulePatch::SetOn(on), cx);
+                });
+            }
+        });
+
+        let run_or_stop: AnyElement = if running.is_some() {
+            button(
+                SharedString::from(format!("schedule-stop-{sched_id}")),
+                "멈추기",
+                BtnStyle::Secondary,
+            )
+            .small()
+            .name(format!("{name}, 멈추기"))
+            .on_click(cx.listener({
+                let sched_id = sched_id.clone();
+                move |page, _, _, cx| page.stop_run(&sched_id, cx)
+            }))
+            .into_any_element()
+        } else {
+            icon_button(
+                SharedString::from(format!("schedule-run-{sched_id}")),
+                IconName::Play,
+                &format!("{name}, 바로 실행"),
+            )
+            .small()
+            .disabled(schedule.steps.is_empty())
+            .on_click(cx.listener({
+                let sched_id = sched_id.clone();
+                move |page, _, _, cx| page.run_now(&sched_id, cx)
+            }))
+            .into_any_element()
+        };
+
+        let menu_open = self.open_popover == Some(OpenPopover::RowMenu(sched_id.clone()));
+        let page_entity = cx.entity().downgrade();
+        let menu_trigger = icon_button(
+            SharedString::from(format!("schedule-menu-{sched_id}")),
+            IconName::Ellipsis,
+            &format!("{name}, 메뉴"),
+        )
+        .small();
+        let delete_id = sched_id.clone();
+        let delete_name = name.clone();
+        let menu = popover(
+            SharedString::from(format!("schedule-menu-pop-{sched_id}")),
+            menu_trigger,
+            move |window, cx| {
+                let page_for_delete = page_entity.clone();
+                let sched_id = delete_id.clone();
+                let name = delete_name.clone();
+                let btn_id = SharedString::from(format!("schedule-delete-{sched_id}"));
+                let focus = keyed_focus(&btn_id.clone().into(), window, cx);
+                div().flex().flex_col().child(
+                    Button::new(btn_id)
+                        .track_focus(&focus)
+                        .accessibility_label(format!("{name}, 지우기"))
+                        .relative()
+                        .w_full()
+                        .h(size::CONTROL)
+                        .px(size::STEP_PAD_X)
+                        .gap(size::SCHEDULE_ONLY_GAP)
+                        .justify_start()
+                        .rounded(radius::TINY)
+                        .cursor_pointer()
+                        .text(text_style::BODY)
+                        .text_color(color::FAIL)
+                        .hover(|s| s.bg(color::FAIL_BG))
+                        .child(icon(IconName::Trash, size::ICON, color::FAIL))
+                        .child("지우기")
+                        .children(focus_mark(&focus, radius::TINY, window))
+                        .on_click(move |_, window, cx| {
+                            let _ = page_for_delete.update(cx, |page, cx| {
+                                page.confirm_delete(sched_id.clone(), name.clone(), window, cx);
+                            });
+                        }),
+                )
+            },
+        )
+        .menu()
+        .anchor(Anchor::TopRight)
+        .width(size::SCHEDULE_MENU)
+        .open(menu_open)
+        .on_open_change({
+            let page_for_menu = cx.entity().downgrade();
+            let sched_id = sched_id.clone();
+            move |opened, _, cx| {
+                let _ = page_for_menu.update(cx, |page, cx| {
+                    let target = OpenPopover::RowMenu(sched_id.clone());
+                    if opened {
+                        page.open_popover = Some(target);
+                    } else if page.open_popover.as_ref() == Some(&target) {
+                        page.open_popover = None;
+                    }
+                    cx.notify();
+                });
+            }
+        });
+
+        let header = div()
+            .min_h(size::SCHEDULE_ROW)
+            .px(size::SCHEDULE_PAD_X)
+            .flex()
+            .items_center()
+            .gap(size::SCHEDULE_ROW_GAP)
+            .child(toggle)
+            .child(info)
+            .child(on_switch)
+            .child(run_or_stop)
+            .child(menu);
+
+        let body = open.then(|| self.schedule_body(schedule, is_auto, window, cx));
+        card().flex_none().child(header).children(body)
+    }
+}
+
+impl Render for SchedulePage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(server) = self.server.clone() else {
+            return div().into_any_element();
+        };
+        let (error, schedules, rows_meta) = {
+            let model = self.model.read(cx);
+            if let Some(notice) = model.schedules_error(&server).cloned() {
+                (Some(notice), None, Vec::new())
+            } else if let Some(list) = model.schedules_of(&server).map(|list| list.to_vec()) {
+                let meta: Vec<_> = list
+                    .iter()
+                    .map(|schedule| {
+                        let next_at = model.schedule_next_of(&server, &schedule.id);
+                        let running = model.running_schedule(&server, &schedule.id).cloned();
+                        (next_at, running)
+                    })
+                    .collect();
+                (None, Some(list), meta)
+            } else {
+                (None, None, Vec::new())
+            }
+        };
+
+        if let Some(notice) = error {
+            return card()
+                .p(size::DIALOG_PAD)
+                .flex()
+                .flex_col()
+                .gap(size::DIALOG_GAP)
+                .child(line("schedule-error-what", notice.what))
+                .child(
+                    div()
+                        .text_color(color::DIM)
+                        .child(line("schedule-error-fix", notice.fix)),
+                )
+                .into_any_element();
+        }
+        let Some(schedules) = schedules else {
+            return div().into_any_element();
+        };
+
+        if schedules.is_empty() {
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(size::DIALOG_PAD)
+                .child(
+                    div()
+                        .text(text_style::SERVER_NAME)
+                        .child(line("schedule-empty", "예약이 없습니다")),
+                )
+                .child(
+                    button("add-schedule", "예약 추가", BtnStyle::Primary)
+                        .icon(IconName::Plus)
+                        .on_click(cx.listener(|page, _, window, cx| page.add_schedule(window, cx))),
+                )
+                .into_any_element();
+        }
+
+        let now = SystemTime::now();
+        let cards: Vec<Div> = schedules
+            .iter()
+            .zip(rows_meta)
+            .map(|(schedule, (next_at, running))| {
+                self.schedule_card(schedule, next_at, running.as_ref(), now, window, cx)
+            })
+            .collect();
+
+        let top = div()
+            .flex()
+            .flex_none()
+            .justify_end()
+            .mb(size::FILE_BAR_BELOW)
+            .child(
+                button("add-schedule", "예약 추가", BtnStyle::Primary)
+                    .icon(IconName::Plus)
+                    .on_click(cx.listener(|page, _, window, cx| page.add_schedule(window, cx))),
+            );
+
+        let list = div()
+            .id("schedule-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .flex()
+            .flex_col()
+            .gap(size::SCHEDULE_GAP)
+            .children(cards);
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(top)
+            .child(
+                with_scrollbar(list, "schedule-bar", &self.scroll, Pixels::ZERO)
+                    .flex_1()
+                    .min_h_0(),
+            )
+            .into_any_element()
+    }
+}

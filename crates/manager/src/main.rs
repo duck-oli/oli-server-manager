@@ -8,6 +8,13 @@
 //! cannot measure the network. `--demo settings` has the settings files of the
 //! first server, and in `--demo settings-stopped` that server is off.
 //!
+//! `--demo many` has thirty servers in folders, and `--demo many-menu`,
+//! `many-rail-menu`, `many-rename`, `many-rail-rename` and `many-delete` show
+//! the menu of one of them, its name being changed and the window for deleting.
+//! `many-rail-folder` has the open folder of the row of servers in view,
+//! `many-folder-rename` changes the name of a folder there, and `many-drag-bar`
+//! and `many-drag-folder` show the two marks of a drag.
+//!
 //! These start on the page for adding a server: `--demo add`; `--demo
 //! installing` and `--demo failed`, where the new server is halfway or cannot
 //! be made; `--demo folder`, which has looked into a folder; and `--demo
@@ -19,7 +26,20 @@
 //!
 //! In `--demo places` the user has Java and the cache kept elsewhere, with `--demo
 //! away` their drive is not there, and in `--demo moving` they are being moved.
+//! `--demo schedule` opens the schedules page, `--demo schedule-running` shows
+//! schedules in progress, and `--demo schedule-open`, `--demo schedule-add`,
+//! `--demo schedule-when`, `--demo schedule-menu` show the opened row, templates
+//! dialog, time dialog, and step menu.
+//! `--demo backup`, `--demo backup-manual`, `--demo backup-running`,
+//! `--demo backup-empty`, and `--demo backup-restore` show the backup page states,
+//! `--demo backup-settings` its settings, and `--demo backup-folder` the question
+//! about a new folder for the backups.
+//! `--demo total` shows the limit of all backups in the app's settings, and
+//! `--demo total-question` what is asked before a limit that deletes some.
 //! `--setup` and `--remove-data` are for the installer, see `installer.rs`.
+//!
+//! `--tray` is how Windows starts the app if the user wants that: without a window,
+//! in the notification area.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -37,7 +57,8 @@ use mcsm_core::{
     places::{self, Kind},
 };
 use mcsm_manager::{
-    AppModel, Backend, CoreBackend, Desktop, Notification, Page,
+    AppModel, Backend, BackupDemo, CoreBackend, Desktop, HomeDemo, Notification, Page,
+    ScheduleDemo, autostart,
     demo::{DEMO_FOLDER, DemoBackend},
     explain, installer,
     logfile::LogFile,
@@ -77,6 +98,14 @@ impl Desktop for Windows {
                 "서버는 계속 켜져 있습니다. 알림 영역의 아이콘으로 다시 엽니다."
             }
             Notification::DownloadFailed => "받지 못한 것이 있습니다. 구동기를 열어 확인해 주세요.",
+            Notification::StaysForSchedules => {
+                "예약이 있어 구동기는 계속 켜져 있습니다. 알림 영역의 아이콘으로 다시 엽니다."
+            }
+            Notification::ScheduleFailed => "예약이 실패했습니다. 구동기를 열어 확인해 주세요.",
+            Notification::CrashLoop => {
+                "서버가 계속 비정상 종료됩니다. 구동기를 열어 확인해 주세요."
+            }
+            Notification::BackupFailed => "백업에 문제가 생겼습니다. 구동기를 열어 확인해 주세요.",
         };
         if let Some(tray) = &self.tray {
             tray.notify(text);
@@ -110,12 +139,15 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let demo = (args.next().as_deref() == Some("--demo")).then(|| args.next().unwrap_or_default());
     let origin = Origin::of(std::env::args().skip(1));
+    let in_tray = autostart::in_tray(std::env::args().skip(1));
     let (events, heard) = unbounded_channel();
 
     // The demo has no servers to guard.
     let instance = if demo.is_none() {
         let wake = events.clone();
-        match single::acquire(APP_ID, move || {
+        // Windows started this one: the user did not ask for a window, also not
+        // for that of the app that is up already.
+        match single::acquire(APP_ID, !in_tray, move || {
             let _ = wake.send(TrayEvent::Open);
         }) {
             Ok(Instance::Second) => {
@@ -139,7 +171,7 @@ fn main() {
     match demo.as_deref() {
         Some(variant) => try_out(variant, events, heard),
         None => {
-            if let (Some(after), Some(guard)) = (real(origin, events, heard), instance) {
+            if let (Some(after), Some(guard)) = (real(origin, in_tray, events, heard), instance) {
                 after.go(guard);
             }
         }
@@ -164,18 +196,92 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "places" => DemoBackend::places_mockup(),
         "away" => DemoBackend::away_mockup(),
         "moving" => DemoBackend::moving_mockup(),
+        "schedule" | "schedule-open" | "schedule-add" | "schedule-when" | "schedule-menu" => {
+            DemoBackend::mockup()
+        }
+        "schedule-running" => DemoBackend::running_schedule_mockup(),
+        "many" | "home" | "home-find" | "home-running" | "many-menu" | "many-rail-menu"
+        | "many-rename" | "many-rail-rename" | "many-delete" | "many-rail-folder"
+        | "many-folder-rename" | "many-drag-bar" | "many-drag-folder" => DemoBackend::many(),
+        "backup" | "backup-manual" | "backup-restore" | "backup-settings" | "backup-folder" => {
+            DemoBackend::mockup()
+        }
+        "backup-running" => DemoBackend::running_backup_mockup(),
+        "backup-empty" => DemoBackend::empty_backup_mockup(),
+        "total" => DemoBackend::total_mockup(),
+        "total-question" => DemoBackend::total_question_mockup(),
         _ => DemoBackend::mockup(),
     };
+    let home_demo = match variant {
+        "home-find" => Some(HomeDemo::Search("생존")),
+        "home-running" => Some(HomeDemo::Running),
+        "many-menu" => Some(HomeDemo::Menu),
+        "many-rail-menu" => Some(HomeDemo::RailMenu),
+        "many-rename" => Some(HomeDemo::Rename),
+        "many-rail-rename" => Some(HomeDemo::RailRename),
+        "many-delete" => Some(HomeDemo::Delete),
+        "many-rail-folder" => Some(HomeDemo::FolderOpen),
+        "many-folder-rename" => Some(HomeDemo::FolderRename),
+        "many-drag-bar" => Some(HomeDemo::DragBar),
+        "many-drag-folder" => Some(HomeDemo::DragFolder),
+        _ => None,
+    };
+    let home = home_demo.is_some() || variant == "home";
     let adding = matches!(
         variant,
         "add" | "installing" | "failed" | "folder" | "saved"
     );
     let folder = matches!(variant, "folder" | "saved");
-    let settings = matches!(variant, "update" | "places" | "moving");
+    let total = matches!(variant, "total" | "total-question");
+    let settings = total || matches!(variant, "update" | "places" | "moving");
+    let schedule_demo = match variant {
+        "schedule-open" => Some(ScheduleDemo::Open),
+        "schedule-add" => Some(ScheduleDemo::Add),
+        "schedule-when" => Some(ScheduleDemo::When),
+        "schedule-menu" => Some(ScheduleDemo::Menu),
+        _ => None,
+    };
+    let schedule = schedule_demo.is_some() || matches!(variant, "schedule" | "schedule-running");
+    let backup_demo = match variant {
+        "backup-manual" => Some(BackupDemo::Manual),
+        "backup-restore" => Some(BackupDemo::Restore),
+        "backup-settings" => Some(BackupDemo::Settings),
+        "backup-folder" => Some(BackupDemo::Folder),
+        _ => None,
+    };
+    let backup =
+        backup_demo.is_some() || matches!(variant, "backup" | "backup-running" | "backup-empty");
     let moving = variant == "moving";
     let first = move |model: &Entity<AppModel>, cx: &mut App| {
+        if home {
+            model.update(cx, |model, cx| {
+                if let Some(demo) = home_demo {
+                    model.set_home_demo(demo, cx);
+                }
+                model.open(Page::Home, cx);
+            });
+        }
         if settings {
             model.update(cx, |model, cx| model.open(Page::AppSettings, cx));
+        }
+        if total {
+            model.update(cx, |model, cx| model.set_total_demo(cx));
+        }
+        if schedule {
+            model.update(cx, |model, cx| {
+                if let Some(demo) = schedule_demo {
+                    model.set_schedule_demo(demo, cx);
+                }
+                model.open(Page::Schedule, cx);
+            });
+        }
+        if backup {
+            model.update(cx, |model, cx| {
+                if let Some(demo) = backup_demo {
+                    model.set_backup_demo(demo, cx);
+                }
+                model.open(Page::Backup, cx);
+            });
         }
         if moving {
             let model = model.clone();
@@ -202,12 +308,13 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
             }
         });
     };
-    run(Rc::new(backend), events, heard, || {}, first);
+    run(Rc::new(backend), false, events, heard, || {}, first);
 }
 
 /// Gives back what is to be done once the app is over, if anything.
 fn real(
     origin: Origin,
+    in_tray: bool,
     events: UnboundedSender<TrayEvent>,
     heard: UnboundedReceiver<TrayEvent>,
 ) -> Option<After> {
@@ -253,7 +360,8 @@ fn real(
         Ok(backend) => {
             let told = backend.armed();
             let first = move |model: &Entity<AppModel>, cx: &mut App| came_up(origin, model, cx);
-            run(Rc::new(backend), events, heard, written.clone(), first);
+            let backend = Rc::new(backend);
+            run(backend, in_tray, events, heard, written.clone(), first);
             armed = told.lock().unwrap_or_else(PoisonError::into_inner).take();
         }
         Err(error) => failed(&error),
@@ -317,6 +425,8 @@ fn log_to(paths: &Paths) -> Option<Arc<LogFile>> {
 
 fn run(
     backend: Rc<dyn Backend>,
+    // Without a window, as long as there is an icon to open one with.
+    in_tray: bool,
     events: UnboundedSender<TrayEvent>,
     mut heard: UnboundedReceiver<TrayEvent>,
     // Writes the rest of the log, before the process may be gone.
@@ -343,8 +453,13 @@ fn run(
             tracing::warn!("cannot show the icon in the notification area");
         }
         let desktop = Rc::new(Windows { tray: tray.clone() });
+        let hidden = in_tray && desktop.has_tray();
         let model = AppModel::launch(backend.clone(), desktop, cx);
-        open_main_window(&model, cx);
+        if hidden {
+            model.update(cx, |model, cx| model.started_hidden(cx));
+        } else {
+            open_main_window(&model, cx);
+        }
         first(&model, cx);
 
         let of = model.clone();

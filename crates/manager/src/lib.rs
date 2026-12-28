@@ -3,6 +3,7 @@
 
 mod address;
 pub mod app;
+pub mod autostart;
 pub mod backend;
 mod command_line;
 pub mod demo;
@@ -16,6 +17,8 @@ pub mod messages;
 pub mod notices;
 mod open;
 pub mod pages;
+mod rail;
+mod server_menu;
 pub mod session;
 mod shell;
 pub mod single;
@@ -24,12 +27,12 @@ pub mod update;
 pub mod win;
 
 pub use app::{
-    AppModel, CloseAction, Content, Desktop, Notification, Page, Question, ServerItem, ServerView,
-    Stuck, Update, on_close, open_main_window,
+    AppModel, BackupDemo, CloseAction, Content, Desktop, HomeDemo, Notification, Page, Question,
+    ScheduleDemo, ServerItem, ServerView, Stuck, Update, on_close, open_main_window,
 };
 pub use backend::{
     Backend, BrokenWhy, CoreBackend, FilesApi, Fut, KeptIn, NoAddress, ParentFolder, Removed,
-    ServerChanges, ServerEntry,
+    ScheduleChange, ServerChanges, ServerEntry, Template,
 };
 pub use lan::lan_address;
 pub use messages::{

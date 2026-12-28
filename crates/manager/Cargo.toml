@@ -12,6 +12,8 @@ driver = ["gpui-kit/driver"]
 update-rehearsal = []
 
 [dependencies]
+# The schedules ask for what they do to a server as a trait with `async fn`.
+async-trait.workspace = true
 gpui-kit.workspace = true
 mcsm-core = { path = "../core" }
 mcsm-ui = { path = "../ui" }

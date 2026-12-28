@@ -34,7 +34,7 @@ const NAME_MAX: usize = 64;
 const ROWS: usize = 6;
 const JAVA_ROW: usize = 2;
 
-fn wrong_name(name: &str) -> Option<&'static str> {
+pub(crate) fn wrong_name(name: &str) -> Option<&'static str> {
     if name.trim().is_empty() {
         Some("이름을 적어 주세요")
     } else if name.trim().chars().count() > NAME_MAX {

@@ -55,6 +55,11 @@ const MAX_SEARCHED: usize = 100_000;
 /// Begins the name of the folder an import copies into first.
 pub(crate) const STAGE_PREFIX: &str = ".mcsm-import-";
 
+/// The folder in a server's in which a backup is unpacked before it is put back,
+/// and what it takes the place of is kept until that is done. It is the app's own,
+/// neither shown nor to be changed from here.
+pub(crate) const RESTORE_DIR: &str = ".mcsm-restore";
+
 /// A place inside a server's folder, with `/` between the names. Empty is the
 /// folder itself.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -240,7 +245,7 @@ impl Drop for Staging {
         };
         // Without a list, that of nowhere: there is none in the folder.
         let state = self.state.as_deref().unwrap_or(dir.path());
-        if !may_remove(state, dir.path(), false) {
+        if !may_remove(state, dir.path()) {
             let _ = dir.keep();
         }
     }
@@ -339,6 +344,9 @@ impl ServerFiles {
             let name = entry.file_name().to_string_lossy().into_owned();
             let mut key = place.key.clone();
             key.push(name.to_lowercase());
+            if is_hidden(&key) {
+                continue;
+            }
             found.push(describe(&guards, &entry.path(), &key, name, &meta));
         }
         found.sort_by_cached_key(|entry| {
@@ -407,6 +415,9 @@ impl ServerFiles {
                 let Ok(at) = at.join(&name) else { continue };
                 let mut key = place.key.clone();
                 key.push(name.to_lowercase());
+                if is_hidden(&key) {
+                    continue;
+                }
                 if key.last().is_some_and(|name| name.contains(&query)) {
                     let described = describe(&guards, &entry.path(), &key, name, &meta);
                     found.push((at.clone(), described));
@@ -1231,6 +1242,11 @@ fn describe(
         guard: guards.at(key, (kind == EntryKind::Dir).then_some(path)),
         name,
     }
+}
+
+/// Whether the place `key`, in lowercase names, is one that is not shown.
+fn is_hidden(key: &[String]) -> bool {
+    key == [RESTORE_DIR]
 }
 
 /// Whether what is at `path` is among the entries that were `shown`, as it was then.

@@ -6,9 +6,15 @@
 //! [`Backend`]; files and the network are not its business. It never ends a
 //! server: [`AppModel::answer`] does, when the user says so.
 
+mod backup;
+mod layout;
 mod places;
+pub(crate) mod schedule;
 mod update;
 
+pub use backup::BackupDemo;
+pub use layout::HomeDemo;
+pub use schedule::ScheduleDemo;
 pub use update::Update;
 
 use std::{
@@ -69,14 +75,17 @@ pub enum Page {
     Performance,
     Files,
     Settings,
+    Backup,
+    Schedule,
     AddServer,
     AppSettings,
+    Home,
 }
 
 impl Page {
     /// Whether the page is about the chosen server.
     pub fn of_a_server(self) -> bool {
-        !matches!(self, Page::AddServer | Page::AppSettings)
+        !matches!(self, Page::AddServer | Page::AppSettings | Page::Home)
     }
 }
 
@@ -109,13 +118,20 @@ pub enum CloseAction {
 
 /// `running` counts the servers that run or are about to, `active_jobs` what
 /// is being downloaded, and `notice_shown` says whether the user was told once
-/// that closing leaves the servers running.
+/// that closing leaves the servers running. `keeps`: the schedules need the app
+/// although no server is on.
 pub fn on_close(
     behavior: CloseBehavior,
     running: usize,
     active_jobs: usize,
     notice_shown: bool,
+    keeps: bool,
 ) -> CloseAction {
+    // A schedule that starts a server is only done by an app that is there,
+    // whatever else goes on.
+    if running == 0 && keeps {
+        return CloseAction::HideToTray { notify: false };
+    }
     if running == 0 && active_jobs == 0 {
         return CloseAction::Quit;
     }
@@ -135,6 +151,14 @@ pub enum Notification {
     StillRunning,
     /// A download failed, so the app stays for the user to see why.
     DownloadFailed,
+    /// The window was closed and the app stays for the schedules.
+    StaysForSchedules,
+    /// A schedule did not get to its end.
+    ScheduleFailed,
+    /// A server crashed so often that it is not started again.
+    CrashLoop,
+    /// A backup failed, or something else about the backups needs the user.
+    BackupFailed,
 }
 
 /// What the model needs of Windows.
@@ -183,6 +207,7 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
         tray_notice_shown,
         look_pace,
         restart_after_crash,
+        backups_limit_gb,
     } = after;
     if *servers_dir != before.servers_dir {
         onto.servers_dir.clone_from(servers_dir);
@@ -204,6 +229,9 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
     }
     if *restart_after_crash != before.restart_after_crash {
         onto.restart_after_crash = *restart_after_crash;
+    }
+    if *backups_limit_gb != before.backups_limit_gb {
+        onto.backups_limit_gb = *backups_limit_gb;
     }
 }
 
@@ -375,8 +403,12 @@ pub struct AppModel {
     window: Option<AnyWindowHandle>,
     /// Watches what the chosen server uses, while a window shows it.
     overview: Option<(String, Task<()>)>,
+    /// Watches running servers shown on the home page.
+    home_overviews: HashMap<String, Task<()>>,
     /// Whether the window was closed to the notification area.
     hidden: bool,
+    /// The window is there but no part of it is shown.
+    minimized: bool,
     saving: Option<Task<()>>,
     /// What was chosen on the page for adding a server.
     add: Entity<AddForm>,
@@ -400,6 +432,14 @@ pub struct AppModel {
     leaving: Option<(u64, Leave)>,
     updates: update::Updates,
     places: places::Places,
+    schedules: schedule::ScheduleState,
+    backups: backup::BackupState,
+    layout: layout::LayoutState,
+    /// How many servers have ended and may still be backed up for that, as far
+    /// as the backend has said.
+    settling: usize,
+    /// Whether it was said that the app stays for the schedules.
+    said_stays: bool,
     /// Whoever changes the files of a server keeps a copy of this meanwhile.
     at_work: Rc<()>,
 }
@@ -453,7 +493,9 @@ impl AppModel {
                 left: false,
                 window: None,
                 overview: None,
+                home_overviews: HashMap::new(),
                 hidden: false,
+                minimized: false,
                 saving: None,
                 add,
                 watching: None,
@@ -466,6 +508,11 @@ impl AppModel {
                 leaving: None,
                 updates: update::Updates::default(),
                 places: places::Places::default(),
+                schedules: schedule::ScheduleState::default(),
+                backups: backup::BackupState::default(),
+                layout: layout::LayoutState::default(),
+                settling: 0,
+                said_stays: false,
                 at_work: Rc::default(),
             };
             model.start_up(cx);
@@ -493,8 +540,12 @@ impl AppModel {
         .detach();
 
         self.reload(cx);
+        self.load_layout(cx);
         self.look_at_places(true, cx);
         self.follow_updates(cx);
+        self.follow_schedules(cx);
+        self.follow_told(cx);
+        self.follow_backups(cx);
 
         let mut jobs = self.backend.jobs();
         let now = jobs.borrow_and_update().clone();
@@ -921,6 +972,10 @@ impl AppModel {
         }
         self.watch_overview(cx);
         self.read_address(cx);
+        self.load_selected_schedules(cx);
+        if self.page == Page::Backup {
+            self.load_selected_backups(cx);
+        }
         cx.notify();
     }
 
@@ -952,7 +1007,15 @@ impl AppModel {
         }
         self.page = page;
         self.watching = None;
+        self.watch_overview(cx);
         self.read_address(cx);
+        if page == Page::Schedule {
+            self.load_selected_schedules(cx);
+        }
+        if page == Page::Backup {
+            self.load_selected_schedules(cx);
+            self.load_selected_backups(cx);
+        }
         cx.notify();
     }
 
@@ -963,6 +1026,7 @@ impl AppModel {
         }
         self.page = Page::AddServer;
         self.watching = Some(id);
+        self.watch_overview(cx);
         cx.notify();
     }
 
@@ -1142,9 +1206,10 @@ impl AppModel {
         let behavior = settings.map(|s| s.close).unwrap_or_default();
         let told = settings.is_some_and(|s| s.tray_notice_shown);
         let running = self.live().len();
-        match on_close(behavior, running, self.active_jobs(), told) {
+        let keeps = self.backend.schedules_keep_app();
+        match on_close(behavior, running, self.active_jobs(), told, keeps) {
             CloseAction::HideToTray { notify } => {
-                self.intent = if running == 0 {
+                self.intent = if running == 0 && !keeps {
                     self.awaited = self
                         .jobs
                         .iter()
@@ -1168,10 +1233,16 @@ impl AppModel {
                     window.remove_window();
                     self.window = None;
                     self.overview = None;
+                    self.home_overviews.clear();
                     self.hidden = true;
+                    // The next window is not the minimized one.
+                    self.minimized = false;
                     if notify {
                         self.desktop.notify(Notification::StillRunning);
                         self.change_settings(|s| s.tray_notice_shown = true, cx);
+                    } else if running == 0 && keeps && !self.said_stays {
+                        self.said_stays = true;
+                        self.desktop.notify(Notification::StaysForSchedules);
                     }
                 }
             }
@@ -1231,6 +1302,12 @@ impl AppModel {
         if self.intent == Intent::QuitAfterDownloads && !self.quit_asked {
             self.intent = Intent::Run;
         }
+    }
+
+    /// The window is minimized, or is seen again.
+    pub(crate) fn window_minimized(&mut self, minimized: bool, cx: &mut Context<Self>) {
+        self.minimized = minimized;
+        self.watch_overview(cx);
     }
 
     /// Opens the window, or brings it forward.
@@ -1304,8 +1381,13 @@ impl AppModel {
         self.leave(cx);
     }
 
+    /// Whether all that the user changed of the settings, the schedules and the
+    /// order of the servers is on the disk.
     fn written(&self) -> bool {
-        self.unsaved.is_empty() && self.changes.is_empty()
+        self.unsaved.is_empty()
+            && self.changes.is_empty()
+            && self.layout.pending.is_empty()
+            && !self.schedules_unsaved()
     }
 
     /// Ends the app, once that is decided, unless something has come up since
@@ -1320,7 +1402,40 @@ impl AppModel {
     }
 
     fn in_the_way(&self) -> bool {
-        !self.live().is_empty() || self.held_by_downloads()
+        !self.live().is_empty() || self.held_by_downloads() || self.held_by_backups()
+    }
+
+    /// Whether a backup holds up the end of the app: one that goes on or was
+    /// asked for, or one that a server that was told to stop may still get. The
+    /// backend is asked itself: what the screen has of it can be behind.
+    pub fn held_by_backups(&self) -> bool {
+        // Windows does not wait for it. What is cut off is made up for or taken
+        // back at the next start.
+        let held = self.settling > 0 || self.backing_up() || self.backups_in_hand();
+        !self.session && held
+    }
+
+    /// A server has ended. Until the backend has seen to that, which may be by
+    /// backing it up, the app does not end.
+    fn settle(&mut self, id: &str, cx: &mut Context<Self>) {
+        let settled = self.backend.settled(id);
+        self.settling += 1;
+        cx.spawn(async move |this, cx| {
+            settled.await;
+            let _ = this.update(cx, |model, cx| {
+                model.settling -= 1;
+                model.check_quit(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The app was started without a window, in the notification area.
+    pub fn started_hidden(&mut self, _: &mut Context<Self>) {
+        self.hidden = true;
+        self.overview = None;
+        self.home_overviews.clear();
     }
 
     /// Whether a download the close of the window waits for goes on.
@@ -1539,6 +1654,8 @@ impl AppModel {
             }
         }
         self.loaded = true;
+        self.sync_layout();
+        self.tell_recovered(Vec::new(), cx);
         self.arrive(cx);
         // This list is the newest, so what it does not have is not there.
         if self.selected().is_none() {
@@ -1546,6 +1663,10 @@ impl AppModel {
         }
         self.watch_overview(cx);
         self.read_address(cx);
+        self.load_selected_schedules(cx);
+        if self.page == Page::Backup {
+            self.load_selected_backups(cx);
+        }
         self.update_live(cx);
         cx.notify();
     }
@@ -1658,9 +1779,41 @@ impl AppModel {
 
     fn watch_overview(&mut self, cx: &mut Context<Self>) {
         // No one sees it while there is no window, and it is read less often then.
+        if self.hidden {
+            self.overview = None;
+            self.home_overviews.clear();
+            return;
+        }
+        if self.page == Page::Home {
+            self.overview = None;
+            let running: HashSet<String> = self
+                .servers
+                .iter()
+                .filter(|item| {
+                    !self.minimized
+                        && item.view().is_some()
+                        && matches!(self.status(item), Some(RunState::Running { .. }))
+                })
+                .map(|item| item.id.clone())
+                .collect();
+            self.home_overviews.retain(|id, _| running.contains(id));
+            for id in running {
+                if self.home_overviews.contains_key(&id) {
+                    continue;
+                }
+                let watch = self.spawn_overview_watch(id.clone(), cx);
+                self.home_overviews.insert(id, watch);
+            }
+            return;
+        }
+        self.home_overviews.clear();
+        if !self.page.of_a_server() {
+            self.overview = None;
+            return;
+        }
         let Some(id) = self
             .selected()
-            .filter(|item| item.view().is_some() && !self.hidden)
+            .filter(|item| item.view().is_some())
             .map(|item| item.id.clone())
         else {
             self.overview = None;
@@ -1669,21 +1822,27 @@ impl AppModel {
         if self.overview.as_ref().is_some_and(|(of, _)| *of == id) {
             return;
         }
+        let watch = self.spawn_overview_watch(id.clone(), cx);
+        self.overview = Some((id, watch));
+    }
+
+    fn spawn_overview_watch(&mut self, id: String, cx: &mut Context<Self>) -> Task<()> {
         // What it was told of before is of then, maybe of another run.
         if let Some(view) = self.view_of(&id) {
             forget_run_readings(&mut view.told);
             view.show_told();
         }
         let overview = self.backend.overview(&id);
-        let of = id.clone();
-        let watch = cx.spawn(async move |this: WeakEntity<AppModel>, cx: &mut AsyncApp| {
+        let of = id;
+        cx.spawn(async move |this: WeakEntity<AppModel>, cx: &mut AsyncApp| {
             let mut overview = overview.await;
             loop {
                 let now = overview.borrow_and_update().clone();
                 let applied = this.update(cx, |model, cx| {
                     // Readings come as often as every second. What a page does not
                     // show, or shows already, is no reason to draw anything anew.
-                    let shows = matches!(model.page, Page::Overview | Page::Performance);
+                    let shows =
+                        matches!(model.page, Page::Overview | Page::Performance | Page::Home);
                     if let Some(view) = model.view_of(&of) {
                         let before = view.overview.clone();
                         view.told = now;
@@ -1697,8 +1856,7 @@ impl AppModel {
                     break;
                 }
             }
-        });
-        self.overview = Some((id, watch));
+        })
     }
 
     fn view_of(&mut self, id: &str) -> Option<&mut ServerView> {
@@ -1749,6 +1907,9 @@ impl AppModel {
         if (other_run || ended) && self.selected.as_deref() == Some(id) {
             self.read_address(cx);
         }
+        if ended {
+            self.settle(id, cx);
+        }
         match state {
             RunState::Stopping {
                 since,
@@ -1768,6 +1929,9 @@ impl AppModel {
                     self.stop(id, cx);
                 }
             }
+        }
+        if self.page == Page::Home {
+            self.watch_overview(cx);
         }
         self.update_live(cx);
         cx.notify();
@@ -1925,6 +2089,9 @@ impl AppModel {
                 }
             }
         }
+        if self.page == Page::Home {
+            self.watch_overview(cx);
+        }
         self.update_live(cx);
         cx.notify();
     }
@@ -1992,6 +2159,32 @@ impl AppModel {
             },
             cx,
         );
+    }
+
+    /// Tells of something that went wrong while no one may be looking: in the
+    /// window if there is one, and else beside the icon in the notification area.
+    /// There it waits for the window to be opened, which this does not do.
+    pub(crate) fn tell(
+        &mut self,
+        notification: Notification,
+        title: &str,
+        notices: Vec<Notice>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.window.is_some() || !self.desktop.has_tray() {
+            self.fail(title, notices, cx);
+            return;
+        }
+        let question = Question::Failed {
+            title: title.to_string(),
+            notices,
+        };
+        if !self.questions.iter().any(|(_, asked)| *asked == question) {
+            let number = self.number();
+            self.questions.push_back((number, question));
+        }
+        self.desktop.notify(notification);
+        cx.notify();
     }
 
     /// A number no question has had.

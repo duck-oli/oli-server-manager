@@ -1,5 +1,5 @@
 //! The settings of the app itself: its version and newer ones, what closing the
-//! window does, how often the servers are read, which Java, where new servers are
+//! window does, what is done for every server, how often the servers are read, which Java, where new servers are
 //! made, where Java and the cache are, and the folder of the logs.
 //!
 //! What is chosen is written at once; the model writes one after the other and
@@ -24,6 +24,10 @@ use mcsm_ui::{
     with_scrollbar,
 };
 
+mod cards;
+
+use cards::{Limit, Total, WithWindows};
+
 use crate::{
     app::{AppModel, Page},
     backend::{Fut, ParentFolder},
@@ -36,7 +40,8 @@ use crate::{
 pub const TITLE: &str = "구동기 설정";
 
 const LOCKED: &str = "이 폴더에는 쓸 수 없습니다. 다른 폴더를 고르세요";
-const ONE_DRIVE: &str = "OneDrive 안의 폴더는 월드가 손상될 수 있어 다른 폴더를 권합니다";
+pub(super) const ONE_DRIVE: &str =
+    "OneDrive 안의 폴더는 월드가 손상될 수 있어 다른 폴더를 권합니다";
 
 const CLOSE: [(CloseBehavior, &str); 2] = [
     (CloseBehavior::Background, "백그라운드에서 계속 실행"),
@@ -61,7 +66,9 @@ const OWN_PLACE: &str = r"%LOCALAPPDATA%\mc-server-manager";
 const MOVES: &str = "바꾸면 받아 둔 것을 옮기고 구동기를 다시 켭니다";
 
 /// The parts of the page, from the top.
-const PARTS: usize = 7;
+const PARTS: usize = 9;
+/// Where the card of the backups is among them.
+const BACKUPS_PART: usize = 3;
 
 pub struct AppSettingsPage {
     model: Entity<AppModel>,
@@ -78,6 +85,11 @@ pub struct AppSettingsPage {
     picked: u64,
     /// Why a folder that was picked was not taken.
     refused: Option<&'static str>,
+    with_windows: WithWindows,
+    limit: Limit,
+    total: Total,
+    /// Whether what `--demo total` shows was done.
+    demo_applied: bool,
     parts: [FocusHandle; PARTS],
     scroll: ScrollHandle,
     focused: Option<usize>,
@@ -87,6 +99,7 @@ impl AppSettingsPage {
     pub fn new(model: Entity<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe_in(&model, window, |page, _, window, cx| page.sync(window, cx))
             .detach();
+        let limit = Limit::new(&model, window, cx);
         let mut page = AppSettingsPage {
             front: false,
             checked: None,
@@ -94,6 +107,10 @@ impl AppSettingsPage {
             checks: 0,
             picked: 0,
             refused: None,
+            with_windows: WithWindows::default(),
+            limit,
+            total: Total::default(),
+            demo_applied: false,
             parts: std::array::from_fn(|_| cx.focus_handle()),
             scroll: ScrollHandle::new(),
             focused: None,
@@ -120,6 +137,7 @@ impl AppSettingsPage {
                 model.update(cx, |model, cx| model.look_at_places(false, cx));
             });
         }
+        self.sync_cards(appeared, window, cx);
         let unknown = dir.filter(|dir| {
             front
                 && self.checked.as_ref().is_none_or(|(of, _)| of != dir)
@@ -487,6 +505,8 @@ impl Render for AppSettingsPage {
         let cards = [
             titled("update", "버전", update::body(&self.model, cx)),
             titled("close", "창을 닫을 때", close),
+            titled("server", "서버", self.server(&settings, cx)),
+            titled("backups", "백업", self.backups(cx)),
             titled("pace", PACE_TITLE, pace),
             titled("vendor", "Java", java),
             titled("folder", "새 서버를 만들 폴더", self.folder(&settings, cx)),

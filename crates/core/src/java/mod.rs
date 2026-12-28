@@ -24,7 +24,7 @@ use crate::http::{Artifact, Fetch, Http};
 use crate::model::{JavaChoice, JavaVendor};
 use crate::paths::{Paths, is_file_name};
 use crate::provider::https;
-use crate::store::{holds_server, log_kept, may_remove};
+use crate::store::{holds_server, log_kept};
 use crate::{Error, Result};
 
 pub(crate) use arg_file::arg_file_words;
@@ -666,7 +666,7 @@ fn remove(path: &Path) -> Result<()> {
 
 /// Fails if a server is in the folder at `dir`, which is to be removed.
 fn refuse_server(state: &Path, dir: &Path) -> Result<()> {
-    if holds_server(state, dir, false)? {
+    if holds_server(state, dir)? {
         log_kept();
         return Err(Error::HoldsServer(dir.to_path_buf()));
     }
@@ -743,7 +743,7 @@ impl Stage {
 
 impl Drop for Stage {
     fn drop(&mut self) {
-        if !may_remove(&self.state, &self.tmp, false) {
+        if refuse_server(&self.state, &self.tmp).is_err() {
             return;
         }
         // What stays is replaced the next time.

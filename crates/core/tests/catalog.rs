@@ -462,6 +462,12 @@ async fn the_log_has_nothing_of_a_broken_answer() {
         .with(MANIFEST, r#"{"versions":"their words"}"#)
         .with(GRAPHQL, r#"{"data":"their words"}"#);
     let catalog = Catalog::open(&paths, Arc::new(source));
+    // Without a subscriber for the other tests' threads, one of them that
+    // reaches a line first can switch it off for this one too.
+    let nowhere = tracing_subscriber::fmt()
+        .with_writer(std::io::sink)
+        .finish();
+    let _ = tracing::subscriber::set_global_default(nowhere);
     let log = Log::default();
     let writer = log.clone();
     let subscriber = tracing_subscriber::fmt()

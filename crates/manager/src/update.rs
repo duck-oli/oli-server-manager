@@ -195,7 +195,7 @@ fn exchange_within(
             std::thread::sleep(Duration::from_millis(200));
         }
         // Nor may one start while it is taken back.
-        match single::acquire(app, || {}) {
+        match single::acquire(app, true, || {}) {
             Ok(Instance::Second) => became = Became::Up,
             Ok(Instance::First(guard)) => again = Some(guard),
             Err(_) => {}
@@ -286,7 +286,7 @@ mod tests {
     const LIMITS: [Duration; 2] = [Duration::from_secs(20), Duration::from_secs(1)];
 
     fn first(app: &str) -> Guard {
-        match single::acquire(app, || {}) {
+        match single::acquire(app, true, || {}) {
             Ok(Instance::First(guard)) => guard,
             _ => panic!("another one runs"),
         }

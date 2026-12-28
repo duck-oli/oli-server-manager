@@ -211,10 +211,10 @@ impl Run {
         cx.run_until_parked();
     }
 
-    /// Goes to "있는 폴더 추가" and chooses `dir`.
+    /// Goes to "서버 불러오기" and chooses `dir`.
     fn add_folder(&self, cx: &mut TestAppContext, dir: &str) {
         self.add_page(cx);
-        self.click(cx, "있는 폴더 추가");
+        self.click(cx, "서버 불러오기");
         self.pick_folder(cx, dir);
     }
 
@@ -376,14 +376,14 @@ fn arclight_asks_for_loader(cx: &mut TestAppContext) {
 fn test_versions_hidden_until_enabled(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::empty_mockup());
     run.add_page(cx);
-    assert_eq!(run.value(cx, "게임 버전"), "26.4.1");
-    run.click(cx, "게임 버전");
+    assert_eq!(run.value(cx, "버전"), "26.4.1");
+    run.click(cx, "버전");
     assert!(run.has(cx, "1.21.11"));
     assert!(!run.has(cx, "26.4-rc-2"));
     run.press(cx, "escape");
 
     run.click(cx, "시험 버전도 보기");
-    run.click(cx, "게임 버전");
+    run.click(cx, "버전");
     assert!(run.has(cx, "26.4-rc-2"));
     assert!(run.has(cx, "1.21.11"));
     run.press(cx, "escape");
@@ -394,7 +394,7 @@ fn test_versions_hidden_until_enabled(cx: &mut TestAppContext) {
     run.click(cx, "빌드");
     assert!(run.has(cx, "89, 시험판"));
     run.press(cx, "escape");
-    run.choose(cx, "게임 버전", "1.20.1");
+    run.choose(cx, "버전", "1.20.1");
     assert!(!run.shows(cx, "시험판"));
 }
 
@@ -406,11 +406,11 @@ fn lists_are_instant(cx: &mut TestAppContext) {
     run.add_page(cx);
     for kind in ["Purpur", "Vanilla", "Paper"] {
         run.click(cx, kind);
-        assert!(!run.value(cx, "게임 버전").is_empty(), "{kind}");
+        assert!(!run.value(cx, "버전").is_empty(), "{kind}");
         assert!(run.shows(cx, "빌드 "), "{kind}");
         assert!(!run.shows(cx, "불러오는 중"), "{kind}");
     }
-    run.choose(cx, "게임 버전", "1.12.2");
+    run.choose(cx, "버전", "1.12.2");
     assert!(run.shows(cx, "빌드 목록을 불러오는 중입니다"));
     assert!(
         run.backend
@@ -424,8 +424,8 @@ fn builds_are_asked_for_once_each(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::empty_mockup());
     run.add_page(cx);
     run.click(cx, "더 보기");
-    run.choose(cx, "게임 버전", "1.20.1");
-    run.choose(cx, "게임 버전", "26.4.1");
+    run.choose(cx, "버전", "1.20.1");
+    run.choose(cx, "버전", "26.4.1");
     run.type_into(cx, "이름", "겨울 서버");
     let asked: Vec<Call> = run
         .backend
@@ -450,11 +450,11 @@ fn a_version_without_a_build_keeps_the_button_off(cx: &mut TestAppContext) {
     let run = launch(cx, demo);
     run.add_page(cx);
     run.type_into(cx, "이름", "겨울 서버");
-    run.choose(cx, "게임 버전", "1.16.5");
+    run.choose(cx, "버전", "1.16.5");
     assert!(run.shows(cx, "이 버전에는 설치할 수 있는 빌드가 없습니다"));
     assert!(run.disabled(cx, "서버 만들기"));
     assert!(!run.has(cx, "빌드 바꾸기"));
-    run.choose(cx, "게임 버전", "1.20.1");
+    run.choose(cx, "버전", "1.20.1");
     assert!(!run.disabled(cx, "서버 만들기"));
 }
 
@@ -463,13 +463,11 @@ fn refresh_keeps_selection(cx: &mut TestAppContext) {
     let demo = DemoBackend::empty_mockup();
     let run = launch_sized(cx, demo, px(940.), px(600.));
     run.add_page(cx);
-    run.choose(cx, "게임 버전", "1.20.1");
+    run.choose(cx, "버전", "1.20.1");
     run.click(cx, "빌드 바꾸기");
     run.choose(cx, "빌드", "132");
     let scrolled = |cx: &mut TestAppContext| {
-        run.step(cx, |window, _| {
-            window.find_by_label("게임 버전").bounds().origin
-        })
+        run.step(cx, |window, _| window.find_by_label("버전").bounds().origin)
     };
     // Down to the end of the form.
     run.step(cx, |window, cx| {
@@ -497,7 +495,7 @@ fn refresh_keeps_selection(cx: &mut TestAppContext) {
     );
     run.backend.catalog_changes();
     cx.run_until_parked();
-    assert_eq!(run.value(cx, "게임 버전"), "1.20.1");
+    assert_eq!(run.value(cx, "버전"), "1.20.1");
     assert_eq!(run.value(cx, "빌드"), "132");
     assert_eq!(scrolled(cx), before);
     assert!(!run.shows(cx, "목록에서 빠져"));
@@ -620,7 +618,7 @@ fn java_8_uses_adoptium(cx: &mut TestAppContext) {
     run.add_page(cx);
     run.click(cx, "더 보기");
     assert_eq!(run.value(cx, "Java"), "자동 (Mojang, Java 25)");
-    run.choose(cx, "게임 버전", "1.16.5");
+    run.choose(cx, "버전", "1.16.5");
     assert_eq!(run.value(cx, "Java"), "자동 (Adoptium, Java 8)");
     assert!(!run.shows(cx, WARNING));
     run.choose(cx, "Java", "Mojang");
@@ -948,7 +946,7 @@ fn failure_keeps_the_form(cx: &mut TestAppContext) {
     let run = launch(cx, DemoBackend::empty_mockup());
     run.add_page(cx);
     run.click(cx, "NeoForge");
-    run.choose(cx, "게임 버전", "1.20.1");
+    run.choose(cx, "버전", "1.20.1");
     run.click(cx, "빌드 바꾸기");
     run.choose(cx, "빌드", "2.0");
     run.type_into(cx, "이름", "모드 서버");
@@ -972,7 +970,7 @@ fn failure_keeps_the_form(cx: &mut TestAppContext) {
     run.click(cx, "자세히 보기");
     run.click(cx, "고쳐서 다시 만들기");
     assert_eq!(run.value(cx, "이름"), "모드 서버");
-    assert_eq!(run.value(cx, "게임 버전"), "1.20.1");
+    assert_eq!(run.value(cx, "버전"), "1.20.1");
     assert_eq!(run.value(cx, "빌드"), "2.0");
     run.make(cx);
     let second = run.installs()[1].clone();
@@ -1007,13 +1005,13 @@ fn what_was_chosen_stays(cx: &mut TestAppContext) {
     let run = launch(cx, demo);
     run.add_page(cx);
     run.click(cx, "Purpur");
-    run.choose(cx, "게임 버전", "1.20.1");
+    run.choose(cx, "버전", "1.20.1");
     run.type_into(cx, "이름", "겨울 서버");
     run.click(cx, "참나무 마을, 꺼짐");
     run.add_page(cx);
     assert_eq!(run.value(cx, "이름"), "겨울 서버");
 
-    assert_eq!(run.value(cx, "게임 버전"), "1.20.1");
+    assert_eq!(run.value(cx, "버전"), "1.20.1");
 
     // Also with the window closed and opened again. With a server running it
     // goes to the notification area.
@@ -1037,7 +1035,7 @@ fn what_was_chosen_stays(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(run.value(cx, "이름"), "겨울 서버");
-    assert_eq!(run.value(cx, "게임 버전"), "1.20.1");
+    assert_eq!(run.value(cx, "버전"), "1.20.1");
 }
 
 #[gpui_kit::test]
@@ -1046,7 +1044,7 @@ fn existing_folder_mode(cx: &mut TestAppContext) {
     run.add_page(cx);
     assert!(run.has(cx, "새로 만들기"));
     assert!(!run.has(cx, "폴더 고르기"));
-    run.click(cx, "있는 폴더 추가");
+    run.click(cx, "서버 불러오기");
     assert!(run.has(cx, "폴더 고르기"));
     // The button says what it does: nothing more is said of the folder.
     assert!(!run.shows(cx, "그대로 씁니다"));
@@ -1111,7 +1109,7 @@ fn found_values_are_filled_in(cx: &mut TestAppContext) {
     demo.set_folder(r"C:\servers\unknown", Ok(Folder::Server(unknown)));
     let run = launch(cx, demo);
     run.add_folder(cx, OLD);
-    assert_eq!(run.value(cx, "게임 버전"), "1.20.1");
+    assert_eq!(run.value(cx, "버전"), "1.20.1");
     assert_eq!(run.value(cx, "실행 파일"), "paper-1.20.1-196.jar");
     assert_eq!(run.value(cx, "이름"), "old");
     assert!(!run.shows(cx, UNSURE) && !run.shows(cx, MISSING));
@@ -1123,7 +1121,7 @@ fn found_values_are_filled_in(cx: &mut TestAppContext) {
     assert!(run.disabled(cx, "이 폴더의 서버 추가"));
     run.click(cx, "Spigot");
     assert!(run.disabled(cx, "이 폴더의 서버 추가"), "and the version");
-    run.choose(cx, "게임 버전", "1.12.2");
+    run.choose(cx, "버전", "1.12.2");
     assert!(!run.shows(cx, MISSING));
     assert!(!run.disabled(cx, "이 폴더의 서버 추가"));
     // More than one file could be it: the first is only a guess.
@@ -1628,7 +1626,7 @@ fn a_build_the_screen_does_not_name_is_not_asked_for(cx: &mut TestAppContext) {
     let run = launch(cx, demo);
     run.add_page(cx);
     run.type_into(cx, "이름", "옛 서버");
-    run.choose(cx, "게임 버전", "1.12.2");
+    run.choose(cx, "버전", "1.12.2");
     assert!(run.shows(cx, "빌드 목록을 불러오는 중입니다"));
     run.make(cx);
     assert_eq!(run.installs()[0].build, None);
@@ -1648,15 +1646,15 @@ fn a_chosen_version_stays_through_a_new_list(cx: &mut TestAppContext) {
     };
     // One that was not chosen follows the list.
     lists(cx, &["26.5", "26.4.1"]);
-    assert_eq!(run.value(cx, "게임 버전"), "26.4.1", "it was shown");
+    assert_eq!(run.value(cx, "버전"), "26.4.1", "it was shown");
 
-    run.choose(cx, "게임 버전", "26.5");
+    run.choose(cx, "버전", "26.5");
     lists(cx, &["26.4.1"]);
-    assert_eq!(run.value(cx, "게임 버전"), "26.5");
+    assert_eq!(run.value(cx, "버전"), "26.5");
     assert!(run.shows(cx, GONE));
     // Another kind has a list of its own.
     run.click(cx, "Vanilla");
-    assert_eq!(run.value(cx, "게임 버전"), "26.4.1");
+    assert_eq!(run.value(cx, "버전"), "26.4.1");
     assert!(!run.shows(cx, GONE));
 }
 
@@ -1681,7 +1679,7 @@ fn java_of_a_folder_is_that_of_the_file_it_was_found_with(cx: &mut TestAppContex
     assert_eq!(run.value(cx, "Java"), "자동");
     run.choose(cx, "실행 파일", "a.jar");
     assert_eq!(run.value(cx, "Java"), "자동 (Mojang, Java 17)");
-    run.choose(cx, "게임 버전", "1.12.2");
+    run.choose(cx, "버전", "1.12.2");
     assert_eq!(run.value(cx, "Java"), "자동");
 }
 
@@ -1860,7 +1858,7 @@ fn the_keyboard_scrolls_what_is_only_read(cx: &mut TestAppContext) {
         panic!("the keyboard does not reach {name}");
     };
     // From above it, so that nothing in it has the focus yet.
-    run.click(cx, "있는 폴더 추가");
+    run.click(cx, "서버 불러오기");
     reach(cx, "저장된 설정");
     run.press(cx, "end");
     assert!(inside(&run, cx, java, Some("add-form")));
@@ -1920,7 +1918,7 @@ fn what_could_not_be_had_can_be_asked_for_again(cx: &mut TestAppContext) {
     demo.fail_builds(true);
     let run = launch(cx, demo);
     run.add_page(cx);
-    run.choose(cx, "게임 버전", "1.12.2");
+    run.choose(cx, "버전", "1.12.2");
     assert!(run.shows(cx, "빌드 목록을 받지 못했습니다"));
     run.backend.fail_builds(false);
     let asked = |run: &Run| {
@@ -1932,7 +1930,7 @@ fn what_could_not_be_had_can_be_asked_for_again(cx: &mut TestAppContext) {
     run.click(cx, "빌드 목록 다시 받기");
     assert_eq!(asked(&run), 2);
     assert!(!run.shows(cx, "빌드 목록을 받지 못했습니다"));
-    assert_eq!(run.value(cx, "게임 버전"), "1.12.2");
+    assert_eq!(run.value(cx, "버전"), "1.12.2");
 
     // A dialog of Windows that did not open says so.
     cx.update(|cx| {
@@ -2107,7 +2105,7 @@ fn an_error_stays_with_the_form_it_came_from(cx: &mut TestAppContext) {
     run.choose(cx, "Java", "이 PC의 Java 고르기");
     cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(r"C:\jdk\notes.txt")]));
     cx.run_until_parked();
-    run.click(cx, "있는 폴더 추가");
+    run.click(cx, "서버 불러오기");
     run.pick_folder(cx, OLD);
     gate.send_replace(false);
     cx.run_until_parked();
@@ -2115,7 +2113,7 @@ fn an_error_stays_with_the_form_it_came_from(cx: &mut TestAppContext) {
     run.click(cx, "새로 만들기");
     assert!(run.shows(cx, NO_JAVA));
     // And looking at the other one does not take it away.
-    run.click(cx, "있는 폴더 추가");
+    run.click(cx, "서버 불러오기");
     run.click(cx, "새로 만들기");
     assert!(run.shows(cx, NO_JAVA));
 }
@@ -2184,9 +2182,9 @@ fn an_old_failure_to_read_builds_leaves_the_shown_one(cx: &mut TestAppContext) {
     run.add_page(cx);
     run.backend.fail_builds(true);
     let gate = run.backend.hold_builds();
-    run.choose(cx, "게임 버전", "1.12.2");
+    run.choose(cx, "버전", "1.12.2");
     run.backend.stop_holding_builds();
-    run.choose(cx, "게임 버전", "1.21.11");
+    run.choose(cx, "버전", "1.21.11");
     assert!(run.shows(cx, "빌드 목록을 받지 못했습니다"));
     gate.send_replace(false);
     cx.run_until_parked();
@@ -2370,7 +2368,7 @@ fn an_orange_word_says_which_row_it_is_about(cx: &mut TestAppContext) {
     run.pick_folder(cx, r"C:\servers\unknown");
     for (id, words) in [
         ("kind-mark", "종류를 찾지 못했습니다. 직접 고르세요"),
-        ("game-mark", "게임 버전을 찾지 못했습니다. 직접 고르세요"),
+        ("game-mark", "버전을 찾지 못했습니다. 직접 고르세요"),
         ("launch-mark", "실행 파일을 찾지 못했습니다. 직접 고르세요"),
     ] {
         assert_eq!(said(cx, id).as_deref(), Some(words), "{id}");

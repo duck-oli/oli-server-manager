@@ -17,10 +17,13 @@ mod live;
 pub mod moment;
 mod pieces;
 pub mod place;
+mod restore;
 pub mod service;
 pub mod world;
 
 pub use pieces::PieceId;
+pub(crate) use restore::is_unfinished;
+pub use restore::{What, is_newer};
 pub use service::{BackupJob, Backups, Overview, Stage, Tab, Work};
 
 /// Why a backup was made.
@@ -39,6 +42,11 @@ pub enum Cause {
     BeforeRestore,
     /// Asked for by the user.
     Manual,
+    /// One that a later version of the app has a name for, as that wrote it. Such
+    /// a backup is listed and put back as any other. Nothing here makes one, and
+    /// it is none of the causes above for whatever is decided by a cause.
+    #[serde(untagged)]
+    Unknown(serde_json::Value),
 }
 
 /// One backup, as it is listed.

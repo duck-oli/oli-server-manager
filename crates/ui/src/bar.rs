@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use gpui_kit::{
     App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, Rgba,
     Role, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
@@ -18,10 +20,14 @@ pub(crate) fn part_of_one(fraction: f32) -> f32 {
     }
 }
 
+/// The part of a moving bar that its piece is.
+const PIECE: f32 = 0.25;
+
 #[derive(IntoElement)]
 pub struct ProgressBar {
     id: ElementId,
-    fraction: f32,
+    /// `None` while no one can tell how much there is to do.
+    fraction: Option<f32>,
     name: SharedString,
     empty: Rgba,
 }
@@ -31,7 +37,18 @@ pub struct ProgressBar {
 pub fn progress_bar(fraction: f32, name: SharedString) -> ProgressBar {
     ProgressBar {
         id: "progress-bar".into(),
-        fraction,
+        fraction: Some(fraction),
+        name,
+        empty: color::RAISED,
+    }
+}
+
+/// Something that goes on, of which no one can tell how far it is: a piece
+/// moves along the bar, and stands where animations are off.
+pub fn moving_bar(name: SharedString) -> ProgressBar {
+    ProgressBar {
+        id: "progress-bar".into(),
+        fraction: None,
         name,
         empty: color::RAISED,
     }
@@ -53,7 +70,10 @@ impl ProgressBar {
 
 impl RenderOnce for ProgressBar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let fraction = part_of_one(self.fraction);
+        let Some(fraction) = self.fraction else {
+            return moving(self.id, self.name, self.empty, window, cx).into_any_element();
+        };
+        let fraction = part_of_one(fraction);
         let shown = transition(
             (self.id.clone(), "fill"),
             fraction,
@@ -78,7 +98,52 @@ impl RenderOnce for ProgressBar {
                         .bg(color::BAR),
                 )
             })
+            .into_any_element()
     }
+}
+
+/// The bar of [`moving_bar`]. Asks for the next frame while its piece moves.
+fn moving(
+    id: ElementId,
+    name: SharedString,
+    empty: Rgba,
+    window: &mut Window,
+    cx: &mut App,
+) -> Progress {
+    let at = if cx.reduce_motion() {
+        0.
+    } else {
+        let now = cx.background_executor().now();
+        let since: Instant = *window
+            .use_keyed_state((id.clone(), "since"), cx, |_, _| now)
+            .read(cx);
+        window.request_animation_frame();
+        let elapsed = now.saturating_duration_since(since).as_secs_f32();
+        // In from the left edge and out past the right one.
+        (elapsed / motion::RING_TURN.as_secs_f32()).fract() * (1. + PIECE) - PIECE
+    };
+    Progress::new(id)
+        .indeterminate(true)
+        .accessibility_label(name)
+        .relative()
+        .overflow_hidden()
+        .w_full()
+        .h(size::BAR)
+        .flex_none()
+        .rounded(radius::BAR)
+        .bg(empty)
+        .child(
+            div()
+                .id("moving-piece")
+                .test_support()
+                .absolute()
+                .top_0()
+                .left(relative(at))
+                .h_full()
+                .w(relative(PIECE))
+                .rounded(radius::BAR)
+                .bg(color::BAR),
+        )
 }
 
 type Piece = (u64, SharedString);
