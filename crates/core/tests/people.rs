@@ -19,6 +19,7 @@ use mcsm_core::paths::Paths;
 use mcsm_core::people::lists::{Ban, Edit, IpBan, List, Lists, Op, edit, holds, read, undo};
 use mcsm_core::people::{
     Account, Found, Names, Person, is_player_name, offline_uuid, people, reason_of,
+    whitelist_by_default,
 };
 use mcsm_core::plans::PlanStore;
 use mcsm_core::run::{Options, RunState, Supervisor};
@@ -185,7 +186,7 @@ fn the_lists_of_a_real_server_are_read() {
             reason: None,
             created,
         }],
-        whitelist_on: true,
+        whitelist_on: Some(true),
         online_mode: false,
         unread: Vec::new(),
     };
@@ -193,7 +194,7 @@ fn the_lists_of_a_real_server_are_read() {
 
     let fresh = read(server(&[]).path()).unwrap();
     assert!(fresh.ops.is_empty() && fresh.whitelist.is_empty() && fresh.unread.is_empty());
-    assert!(!fresh.whitelist_on);
+    assert_eq!(fresh.whitelist_on, None, "nothing says it");
     assert!(fresh.online_mode);
     let empty = server(&[(OPS, "")]);
     assert!(read(empty.path()).unwrap().unread.is_empty());
@@ -203,11 +204,11 @@ fn the_lists_of_a_real_server_are_read() {
 #[test]
 fn the_switches_are_read_as_the_game_reads_them() {
     for (settings, whitelist_on, online_mode) in [
-        ("motd=x\n", false, true),
-        ("white-list=TRUE\nonline-mode=True\n", true, true),
-        ("white-list=false\nonline-mode=FALSE\n", false, false),
-        ("white-list=yes\nonline-mode=yes\n", false, false),
-        ("white-list=\nonline-mode=\n", false, false),
+        ("motd=x\n", None, true),
+        ("white-list=TRUE\nonline-mode=True\n", Some(true), true),
+        ("white-list=false\nonline-mode=FALSE\n", Some(false), false),
+        ("white-list=yes\nonline-mode=yes\n", Some(false), false),
+        ("white-list=\nonline-mode=\n", Some(false), false),
     ] {
         let dir = server(&[(PROPERTIES, settings)]);
         let lists = read(dir.path()).unwrap();
@@ -819,7 +820,6 @@ fn an_edit_that_holds_already_writes_nothing() {
         Edit::Disallow(alex()),
         Edit::Pardon(alex()),
         Edit::PardonIp("203.0.113.8".to_string()),
-        Edit::WhitelistOn(false),
     ] {
         assert!(edit(dir.path(), &change, now()).unwrap().is_none());
     }
@@ -873,7 +873,7 @@ fn the_whitelist_is_switched_and_nothing_else_of_the_settings() {
         text(&dir, PROPERTIES),
         before.replace("white-list=false\r\ne", "white-list=true\r\ne")
     );
-    assert!(read(dir.path()).unwrap().whitelist_on);
+    assert_eq!(read(dir.path()).unwrap().whitelist_on, Some(true));
     assert!(!dir.path().join(WHITELIST).exists());
     undo(dir.path(), &on).unwrap();
     assert_eq!(text(&dir, PROPERTIES), before);
@@ -883,6 +883,49 @@ fn the_whitelist_is_switched_and_nothing_else_of_the_settings() {
     assert_eq!(text(&dir, PROPERTIES), "white-list=false\n");
     undo(dir.path(), &off).unwrap();
     assert_eq!(text(&dir, PROPERTIES), "white-list=true\n");
+}
+
+/// The game has a way of its own for what the file does not say, and it is not
+/// the same in every version. So what is asked for is written, whichever it is.
+#[test]
+fn a_whitelist_the_settings_do_not_name_is_written_either_way() {
+    for settings in [None, Some("motd=x\n")] {
+        for on in [false, true] {
+            let dir = server(&[]);
+            if let Some(settings) = settings {
+                fs::write(dir.path().join(PROPERTIES), settings).unwrap();
+            }
+            let edit = Edit::WhitelistOn(on);
+            assert!(!holds(dir.path(), &edit).unwrap(), "{settings:?} {on}");
+
+            let back = done(&dir, &edit);
+
+            assert_eq!(read(dir.path()).unwrap().whitelist_on, Some(on));
+            assert!(holds(dir.path(), &edit).unwrap());
+            // The way back is to what was in effect, which was not this.
+            undo(dir.path(), &back).unwrap();
+            assert_eq!(read(dir.path()).unwrap().whitelist_on, Some(!on));
+        }
+    }
+}
+
+#[test]
+fn the_game_has_the_whitelist_on_by_itself_since_26_3() {
+    for game in ["26.3", "26.3.1", "26.3-rc-1", "26.4", "26.4.1", "27.1"] {
+        assert!(whitelist_by_default(game), "{game}");
+    }
+    for game in [
+        "26.2",
+        "26.2.1",
+        "26.1.1",
+        "1.21.11",
+        "1.20.1",
+        "1.8.9",
+        "3D Shareware v1.34",
+        "",
+    ] {
+        assert!(!whitelist_by_default(game), "{game}");
+    }
 }
 
 #[test]
@@ -1568,7 +1611,8 @@ fn everyone_is_listed_once_in_order() {
         addresses,
         [("2001:0db8::0001", Some("b")), ("203.0.113.7", None)]
     );
-    assert!(found.whitelist_on && found.online_mode);
+    assert_eq!(found.whitelist_on, Some(true));
+    assert!(found.online_mode);
     assert!(found.unread.is_empty());
 
     fs::write(dir.path().join(OPS), "[").unwrap();

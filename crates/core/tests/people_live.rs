@@ -468,6 +468,8 @@ async fn a_server_that_is_not_of_bukkit_gets_no_prefix() {
 async fn what_is_so_already_is_not_sent() {
     let world = World::running(LONG).await;
     world.write(OPS, &op(4, false));
+    // As a server that runs has it: what the settings do not name is not so yet.
+    world.set("white-list=false");
     for edit in [
         Edit::Op(steve()),
         Edit::Disallow(steve()),

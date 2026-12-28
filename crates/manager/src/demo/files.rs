@@ -335,6 +335,23 @@ impl DemoFiles {
     }
 }
 
+/// The text of `path` in the folder of `id`, if it is one.
+pub(super) fn text_of(trees: &Shared, id: &str, path: &str) -> Option<String> {
+    match &lock(trees).trees.get(id)?.items.get(path)?.kind {
+        Held::Text(text, _) => Some(text.clone()),
+        _ => None,
+    }
+}
+
+/// Writes a text file there, or over it.
+pub(super) fn write_text(trees: &Shared, id: &str, path: &str, text: &str) {
+    let held = Held::Text(text.to_string(), TextEncoding::Utf8);
+    let size = text.len() as u64;
+    let mut trees = lock(trees);
+    let tree = trees.trees.entry(id.to_string()).or_default();
+    tree.put(path, held, size, SystemTime::now());
+}
+
 fn paths(paths: &[RelPath]) -> Vec<String> {
     paths.iter().map(|path| path.as_str().to_string()).collect()
 }
@@ -632,6 +649,11 @@ impl DemoBackend {
             trees: self.trees.clone(),
             state,
         })
+    }
+
+    /// The folders, for what reads and writes them while the state is held.
+    pub(super) fn folders(&self) -> Shared {
+        self.trees.clone()
     }
 
     fn tree<R>(&self, id: &str, f: impl FnOnce(&mut Tree) -> R) -> R {

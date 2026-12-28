@@ -36,7 +36,8 @@
 //! line, `--demo users-notice` what is said after a change, `--demo users-busy`
 //! a change under way, `--demo users-overview` the menu on the overview, and
 //! `--demo users-off`, `-starting`, `-many` and `-unread` how the page looks
-//! then.
+//! then. `--demo users-add`, `-add-wrong`, `-ban-add`, `-ban-ask`, `-op-ask`
+//! and `-w-ask` are the windows of the page.
 //! `--demo schedule` opens the schedules page, `--demo schedule-running` shows
 //! schedules in progress, and `--demo schedule-open`, `--demo schedule-add`,
 //! `--demo schedule-when`, `--demo schedule-menu` show the opened row, templates
@@ -325,6 +326,12 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "users-menu" => Some(PeopleDemo::Menu),
         "users-notice" | "users-busy" => Some(PeopleDemo::Deopped),
         "users-overview" => Some(PeopleDemo::Overview),
+        "users-add" => Some(PeopleDemo::Add),
+        "users-add-wrong" => Some(PeopleDemo::AddWrong),
+        "users-ban-add" => Some(PeopleDemo::AddBan),
+        "users-ban-ask" => Some(PeopleDemo::Ban),
+        "users-op-ask" => Some(PeopleDemo::OpQuestion),
+        "users-w-ask" => Some(PeopleDemo::WhitelistQuestion),
         _ => None,
     };
     let schedule_demo = match variant {

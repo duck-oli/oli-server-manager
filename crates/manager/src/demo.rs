@@ -145,7 +145,8 @@ pub enum Call {
     EditPeople(String, lists::Edit),
     UndoPeople(String, WayBack),
     Kick(String, String),
-    BanWithIp(String, String),
+    /// The server, the name and the reason.
+    BanWithIp(String, String, Option<String>),
     FindPlayer(String, String),
 }
 
@@ -2359,9 +2360,8 @@ impl Backend for DemoBackend {
         self.send_player_away(id, &name)
     }
 
-    fn ban_with_ip(&self, id: &str, who: Account, _: Option<String>) -> Fut<Result<Changed>> {
-        self.call(Call::BanWithIp(id.to_string(), who.name));
-        ready(Ok(Changed::Done(None)))
+    fn ban_with_ip(&self, id: &str, who: Account, reason: Option<String>) -> Fut<Result<Changed>> {
+        self.ban_with_address(id, who, reason)
     }
 
     fn find_player(&self, id: &str, name: String) -> Fut<Result<FoundPlayer>> {

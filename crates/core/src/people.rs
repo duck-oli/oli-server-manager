@@ -67,10 +67,20 @@ pub struct People {
     /// Those who are there first, then the latest.
     pub persons: Vec<Person>,
     pub banned_ips: Vec<IpBan>,
-    pub whitelist_on: bool,
+    /// [`Lists::whitelist_on`](lists::Lists::whitelist_on).
+    pub whitelist_on: Option<bool>,
     pub online_mode: bool,
     /// The lists whose files cannot be read: nobody of them is here.
     pub unread: Vec<List>,
+}
+
+/// Whether a server of this version of the game has the whitelist on where its
+/// settings do not say: it does since 26.3.
+pub fn whitelist_by_default(game: &str) -> bool {
+    let mut parts = game.split(['.', '-']);
+    let mut number = || parts.next().and_then(|part| part.parse::<u32>().ok());
+    let version = number().zip(number());
+    version.is_some_and(|version| version >= (26, 3))
 }
 
 /// Whether this can be the name of a player: one the game gives out, or one of

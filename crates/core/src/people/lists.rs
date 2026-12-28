@@ -128,7 +128,9 @@ pub struct Lists {
     pub whitelist: Vec<Account>,
     pub banned: Vec<Ban>,
     pub banned_ips: Vec<IpBan>,
-    pub whitelist_on: bool,
+    /// What the settings say. `None` if they do not: then the game goes by its
+    /// own way, see [`whitelist_by_default`](super::whitelist_by_default).
+    pub whitelist_on: Option<bool>,
     pub online_mode: bool,
     /// The lists whose files cannot be read. They are empty here.
     pub unread: Vec<List>,
@@ -322,12 +324,13 @@ pub fn read(server_dir: &Path) -> Result<Lists> {
         })
         .collect();
     let online = properties.get("online-mode");
+    let whitelist_on = whitelist_named(server_dir)?;
     Ok(Lists {
         ops,
         whitelist,
         banned,
         banned_ips,
-        whitelist_on: whitelist_on(&properties),
+        whitelist_on,
         online_mode: online.is_none_or(|value| value.eq_ignore_ascii_case("true")),
         unread,
     })
@@ -338,7 +341,7 @@ pub fn holds(server_dir: &Path, edit: &Edit) -> Result<bool> {
     check(edit)?;
     let Some((whom, adds)) = whom_of(edit) else {
         let on = matches!(edit, Edit::WhitelistOn(true));
-        return Ok(whitelist_on(&config::load(server_dir)?) == on);
+        return Ok(whitelist_named(server_dir)? == Some(on));
     };
     let list = whom.list();
     let bytes = bytes_of(server_dir, list)?.unwrap_or_default();
@@ -526,11 +529,13 @@ pub(super) fn check(edit: &Edit) -> Result<()> {
 }
 
 /// Switches the whitelist. How it was is judged on the bytes that are replaced:
-/// what somebody else switched meanwhile is not the app's to undo.
+/// what somebody else switched meanwhile is not the app's to undo. Where nothing
+/// is said of it, what the game would do is not known here: it is written.
 fn switch(server_dir: &Path, on: bool, before_replace: impl FnMut()) -> Result<Option<Undo>> {
     let make = |before: Option<&[u8]>| {
         let mut properties = Properties::of_file(before);
-        if whitelist_on(&properties) == on {
+        let named = before.and_then(|_| whitelist_on(&properties));
+        if named == Some(on) {
             return Ok((None, None));
         }
         properties.set(WHITE_LIST, &on.to_string());
@@ -540,9 +545,17 @@ fn switch(server_dir: &Path, on: bool, before_replace: impl FnMut()) -> Result<O
     rewrite_or_leave(server_dir, SETTINGS, make, before_replace)
 }
 
-fn whitelist_on(properties: &Properties) -> bool {
+/// What a `server.properties` says of the whitelist. Only `true` is on, as the
+/// game reads it.
+fn whitelist_on(properties: &Properties) -> Option<bool> {
     let value = properties.get(WHITE_LIST);
-    value.is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    value.map(|value| value.eq_ignore_ascii_case("true"))
+}
+
+/// [`whitelist_on`] of a server's file, which says nothing if it is not there.
+fn whitelist_named(server_dir: &Path) -> Result<Option<bool>> {
+    let bytes = config::read_file(server_dir, SETTINGS)?;
+    Ok(bytes.and_then(|bytes| whitelist_on(&Properties::parse(&bytes))))
 }
 
 /// The level the server gives whom it makes an operator.

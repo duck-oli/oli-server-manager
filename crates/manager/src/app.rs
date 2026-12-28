@@ -22,7 +22,7 @@ pub use content::{ContentDemo, Instead};
 pub use core_change::{CoreDemo, CoreDone, CoreOp};
 pub use layout::HomeDemo;
 pub use people::PeopleDemo;
-pub(crate) use people::{Act, Doing, Held, Line, Said};
+pub(crate) use people::{Act, Doing, Held, Line, NO_SUCH_PLAYER, Said, no_number_fix};
 pub use schedule::ScheduleDemo;
 pub use update::Update;
 

@@ -8,7 +8,7 @@ use mcsm_core::{
 };
 use mcsm_ui::{IconName, context_menu, menu_entry};
 
-use super::text;
+use super::{add, ban, text};
 use crate::app::{Act, AppModel, Held, Line};
 
 /// Why the line `line` of `server` cannot be changed now.
@@ -61,11 +61,38 @@ pub(crate) fn open(
         name: person.name.clone(),
         uuid,
     });
+    // Rights are only given to a number that can be trusted.
+    let known = who.clone().filter(|_| person.trusted);
+    let no_name =
+        (!is_player_name(&person.name)).then(|| "마인크래프트 이름이 아닙니다".to_string());
+    // An entry that opens a window, which asks before anything is done.
+    let window_of = |id: &'static str, label: &'static str, icon: IconName, list: List| {
+        let (model, server) = (model.clone(), server.to_string());
+        let (name, known) = (person.name.clone(), known.clone());
+        menu_entry(id, label, icon, move |window, cx| {
+            let known = known.clone();
+            match list {
+                List::Ops => add::ask_op(&model, &server, &name, known, window, cx),
+                _ => ban::ask(&model, &server, &name, known, window, cx),
+            }
+        })
+        .reason(reason(Some(list)).or_else(|| no_name.clone()))
+    };
 
     let mut menu = context_menu(person.name.clone());
-    if let Some(who) = who.clone().filter(|_| person.op.is_some()) {
-        let off = entry("people-deop", "OP 빼기", IconName::Shield, Act::Deop(who));
-        menu = menu.entry(off.reason(reason(Some(List::Ops))));
+    match who.clone().filter(|_| person.op.is_some()) {
+        Some(who) => {
+            let off = entry("people-deop", "OP 빼기", IconName::Shield, Act::Deop(who));
+            menu = menu.entry(off.reason(reason(Some(List::Ops))));
+        }
+        None => {
+            menu = menu.entry(window_of(
+                "people-op",
+                "OP 주기",
+                IconName::Shield,
+                List::Ops,
+            ));
+        }
     }
     let list = Some(List::Whitelist);
     match who.clone().filter(|_| person.allowed) {
@@ -82,32 +109,34 @@ pub(crate) fn open(
         None => {
             let act = Act::Allow {
                 name: person.name.clone(),
-                known: who.clone().filter(|_| person.trusted),
+                known: known.clone(),
             };
-            let no_name =
-                (!is_player_name(&person.name)).then(|| "마인크래프트 이름이 아닙니다".to_string());
             let in_list = entry("people-allow", "화이트리스트에 넣기", IconName::Check, act);
-            menu = menu.entry(in_list.reason(reason(list).or(no_name)));
+            menu = menu.entry(in_list.reason(reason(list).or_else(|| no_name.clone())));
         }
     }
 
     let banned = who.filter(|_| person.ban.is_some());
-    if is_there || banned.is_some() {
-        menu = menu.split();
-    }
+    menu = menu.split();
     if is_there {
         let act = Act::Kick(person.name.clone());
         let kick = entry("people-kick", "내보내기", IconName::LogOut, act);
         menu = menu.entry(kick.reason(reason(None)));
     }
-    if let Some(who) = banned {
-        let pardon = entry(
-            "people-pardon",
-            "밴 풀기",
-            IconName::Undo2,
-            Act::Pardon(who),
-        );
-        menu = menu.entry(pardon.reason(reason(Some(List::Banned))));
+    match banned {
+        Some(who) => {
+            let pardon = entry(
+                "people-pardon",
+                "밴 풀기",
+                IconName::Undo2,
+                Act::Pardon(who),
+            );
+            menu = menu.entry(pardon.reason(reason(Some(List::Banned))));
+        }
+        None => {
+            let ban = window_of("people-ban", "밴", IconName::Ban, List::Banned);
+            menu = menu.entry(ban.danger());
+        }
     }
     menu.open(at, window, cx);
 }

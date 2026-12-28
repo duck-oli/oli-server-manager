@@ -3,9 +3,13 @@
 //! it through. The lists are read anew every few seconds while the page is in
 //! front, and every answer is of the server it was asked about.
 
+mod add;
+mod ban;
 pub(crate) mod menu;
 mod row;
 pub(crate) mod text;
+mod whitelist;
+mod window;
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
 
@@ -622,6 +626,12 @@ impl PeoplePage {
                 .detach();
             }
             PeopleDemo::Overview => {}
+            PeopleDemo::Add
+            | PeopleDemo::AddWrong
+            | PeopleDemo::AddBan
+            | PeopleDemo::Ban
+            | PeopleDemo::OpQuestion
+            | PeopleDemo::WhitelistQuestion => self.show_demo_window(demo, window, cx),
         }
     }
 
@@ -651,11 +661,12 @@ impl PeoplePage {
             });
         let search = self.has_search().then(|| {
             div()
-                .w(size::USERS_SEARCH)
-                .flex_none()
+                .w_full()
+                .max_w(size::USERS_SEARCH)
                 .child(text_input(&self.search, "이름 찾기", Surface::Main).icon(IconName::Search))
         });
-        // To the right of the tabs is where what adds to them will stand.
+        let add = self.add_button(cx);
+        // The tabs keep their width, and the search gives way to them.
         div()
             .flex()
             .flex_none()
@@ -663,31 +674,40 @@ impl PeoplePage {
             .gap(size::CONTENT_GAP)
             .min_h(size::CONTROL)
             .mb(size::CONTENT_TABS_BELOW)
-            .child(div().flex_1().min_w_0().child(row))
-            .children(search)
+            .child(div().flex_none().child(row))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .justify_end()
+                    .children(search),
+            )
+            .child(div().flex_none().child(add))
     }
 
-    /// What stands between the tabs and the lines: the files of this tab that
-    /// cannot be read.
-    fn head(&self) -> Vec<AnyElement> {
+    /// What stands between the tabs and the lines: the switch of the whitelist
+    /// in its tab, and the files of the tab that cannot be read.
+    fn head(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let switch = (self.tab() == Tab::Allowed)
+            .then(|| self.whitelist_card(cx))
+            .flatten();
         let lists = self.lists_of(self.tab()).iter();
-        lists
-            .filter(|list| self.is_unread(**list))
-            .map(|list| {
-                card()
-                    .flex()
-                    .flex_none()
-                    .px(size::CONTENT_CARD_PAD_LEFT)
-                    .py(size::CONTENT_CARD_PAD)
-                    .mb(size::CONTENT_GAP)
-                    .text(style::HEADING)
-                    .child(line(
-                        ("user-unread", *list as usize),
-                        text::unreadable(*list),
-                    ))
-                    .into_any_element()
-            })
-            .collect()
+        let unread = lists.filter(|list| self.is_unread(**list)).map(|list| {
+            card()
+                .flex()
+                .flex_none()
+                .px(size::CONTENT_CARD_PAD_LEFT)
+                .py(size::CONTENT_CARD_PAD)
+                .mb(size::CONTENT_GAP)
+                .text(style::HEADING)
+                .child(line(
+                    ("user-unread", *list as usize),
+                    text::unreadable(*list),
+                ))
+                .into_any_element()
+        });
+        switch.into_iter().chain(unread).collect()
     }
 
     fn list(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -803,7 +823,7 @@ impl Render for PeoplePage {
             .flex()
             .flex_col()
             .child(self.tab_bar(cx))
-            .children(self.head())
+            .children(self.head(cx))
             .child(self.list(window, cx))
             .into_any_element()
     }

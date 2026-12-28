@@ -984,7 +984,7 @@ pub(crate) fn read_own(dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
 /// `None` when the file does not exist. No more than the limit is read, so that
 /// a damaged file cannot fill the memory. `name` is the file's place in `dir`. As the
 /// server does, this follows links.
-fn read_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
     read_with(dir, name, |path| File::open(path))
 }
 

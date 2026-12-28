@@ -10,6 +10,7 @@ use std::{
 
 use mcsm_core::{
     Error, Result,
+    config::Properties,
     people::{
         Account, Found, People, Person,
         lists::{Ban, Edit, IpBan, List},
@@ -19,7 +20,7 @@ use mcsm_core::{
 };
 use tokio::sync::watch;
 
-use super::{Call, DemoBackend, Inner, ready};
+use super::{Call, DemoBackend, Inner, files, ready};
 use crate::backend::{Changed, Fut, WayBack};
 
 #[derive(Default)]
@@ -40,6 +41,29 @@ pub(super) struct DemoPeople {
     not_taken: Option<(Vec<String>, bool)>,
     without_way_back: bool,
     found: HashMap<String, Found>,
+    /// Once the searches for players are held, what holds them.
+    held_finds: Option<watch::Sender<bool>>,
+}
+
+/// Where the settings of a demo server keep the switch of the whitelist.
+const SETTINGS: &str = "server.properties";
+const WHITE_LIST: &str = "white-list";
+
+/// What the settings of a demo server say of the whitelist.
+fn whitelist_of(trees: &files::Shared, id: &str) -> Option<bool> {
+    let text = files::text_of(trees, id, SETTINGS)?;
+    let properties = Properties::parse(text.as_bytes());
+    let value = properties.get(WHITE_LIST);
+    value.map(|value| value.eq_ignore_ascii_case("true"))
+}
+
+/// A server without the file gets the basic entries with it, as from the core.
+fn switch_whitelist(trees: &files::Shared, id: &str, on: bool) {
+    let text = files::text_of(trees, id, SETTINGS);
+    let mut properties = Properties::of_file(text.as_deref().map(str::as_bytes));
+    properties.set(WHITE_LIST, &on.to_string());
+    let text = String::from_utf8_lossy(&properties.to_bytes()).into_owned();
+    files::write_text(trees, id, SETTINGS, &text);
 }
 
 /// What is known of the players of a server, without who is there.
@@ -127,7 +151,7 @@ fn apply(known: &mut Known, edit: &Edit) -> Option<Edit> {
 }
 
 /// The people as they are read: those who are there first, then the latest.
-fn read(inner: &Inner, id: &str) -> Result<People> {
+fn read(inner: &Inner, id: &str, trees: &files::Shared) -> Result<People> {
     if inner.people.unreadable.contains(id) {
         return Err(Error::UnknownServer(id.to_string()));
     }
@@ -177,7 +201,7 @@ fn read(inner: &Inner, id: &str) -> Result<People> {
     Ok(People {
         persons,
         banned_ips,
-        whitelist_on: false,
+        whitelist_on: whitelist_of(trees, id),
         online_mode: true,
         unread: known.unread,
     })
@@ -223,7 +247,7 @@ fn after_the_gate<T: Send + 'static>(
 }
 
 /// The change, made or refused as the test or the demo said.
-fn change(inner: &mut Inner, id: &str, edit: &Edit) -> Result<Changed> {
+fn change(inner: &mut Inner, id: &str, edit: &Edit, trees: &files::Shared) -> Result<Changed> {
     if let Some(error) = inner.people.change_error.take() {
         return Err(error);
     }
@@ -231,6 +255,9 @@ fn change(inner: &mut Inner, id: &str, edit: &Edit) -> Result<Changed> {
         return Ok(Changed::NotTaken { said, sent });
     }
     let without = inner.people.without_way_back;
+    if let Edit::WhitelistOn(on) = edit {
+        switch_whitelist(trees, id, *on);
+    }
     let known = inner.people.known.entry(id.to_string()).or_default();
     let back = apply(known, edit);
     Ok(Changed::Done(back.filter(|_| !without).map(WayBack::Demo)))
@@ -248,19 +275,39 @@ impl DemoBackend {
                 waiting
             })
         };
-        let (inner, id) = (self.inner.clone(), id.to_string());
+        let (inner, id, trees) = (self.inner.clone(), id.to_string(), self.folders());
         Box::pin(async move {
             if let Some(mut gate) = gate {
                 let _ = gate.wait_for(|held| !*held).await;
             }
-            read(&locked(&inner), &id)
+            read(&locked(&inner), &id, &trees)
         })
     }
 
     pub(super) fn change_people(&self, id: &str, edit: Edit) -> Fut<Result<Changed>> {
         self.call(Call::EditPeople(id.to_string(), edit.clone()));
-        let id = id.to_string();
-        after_the_gate(self.inner.clone(), move |inner| change(inner, &id, &edit))
+        let (id, trees) = (id.to_string(), self.folders());
+        after_the_gate(self.inner.clone(), move |inner| {
+            change(inner, &id, &edit, &trees)
+        })
+    }
+
+    pub(super) fn ban_with_address(
+        &self,
+        id: &str,
+        who: Account,
+        reason: Option<String>,
+    ) -> Fut<Result<Changed>> {
+        self.call(Call::BanWithIp(
+            id.to_string(),
+            who.name.clone(),
+            reason.clone(),
+        ));
+        let (id, trees) = (id.to_string(), self.folders());
+        let edit = Edit::Ban { who, reason };
+        after_the_gate(self.inner.clone(), move |inner| {
+            change(inner, &id, &edit, &trees)
+        })
     }
 
     pub(super) fn take_back_people(&self, id: &str, way: WayBack) -> Fut<Result<Changed>> {
@@ -268,9 +315,9 @@ impl DemoBackend {
         let WayBack::Demo(edit) = way else {
             return ready(Err(Error::Cancelled));
         };
-        let id = id.to_string();
+        let (id, trees) = (id.to_string(), self.folders());
         after_the_gate(self.inner.clone(), move |inner| {
-            Ok(match change(inner, &id, &edit)? {
+            Ok(match change(inner, &id, &edit, &trees)? {
                 Changed::Done(_) => Changed::Done(None),
                 not_taken => not_taken,
             })
@@ -307,7 +354,28 @@ impl DemoBackend {
                 uuid: offline_uuid(name),
             })
         });
-        ready(Ok(found))
+        let gate = self
+            .lock()
+            .people
+            .held_finds
+            .as_ref()
+            .map(watch::Sender::subscribe);
+        Box::pin(async move {
+            if let Some(mut gate) = gate {
+                let _ = gate.wait_for(|held| !*held).await;
+            }
+            Ok(found)
+        })
+    }
+
+    pub fn hold_player_search(&self) {
+        self.lock().people.held_finds = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_player_search(&self) {
+        if let Some(held) = self.lock().people.held_finds.take() {
+            held.send_replace(false);
+        }
     }
 
     /// What is known of the players of the server. Whether they are there
@@ -479,6 +547,9 @@ impl DemoBackend {
             .map(str::to_string)
             .to_vec();
         demo.set_overview("oak", overview);
+        // The mockup has its switch off, which a server of this version would
+        // not have of itself.
+        switch_whitelist(&demo.folders(), "oak", false);
         demo
     }
 }
