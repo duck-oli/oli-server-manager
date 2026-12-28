@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     content::{ItemId, Kind, Looked, modrinth::What},
-    model::ServerKind,
+    model::{ArclightLoader, ServerKind},
     packs::{Inside, Pack, PackChanged, Read, Source},
     run::RunState,
 };
@@ -695,4 +695,30 @@ fn a_file_the_pack_brought_already_is_asked_about_by_its_name(cx: &mut TestAppCo
         window.dispatch_event(submit.to_platform_input(), cx);
     });
     assert!(run.shows(cx, "Fabric API를 바꿀까요?"));
+}
+
+#[gpui_kit::test]
+fn a_server_pack_that_brings_plugins_too_is_offered_the_loader_of_its_mods(
+    cx: &mut TestAppContext,
+) {
+    let run = finding(cx, DemoBackend::pack_mockup());
+    let mut both = pack("Both", ServerKind::NeoForge, "1.21.1", 2, 10 << 20);
+    both.inside.push(Inside {
+        at: "plugins/two.jar".to_string(),
+        entry: 1,
+        size: 10,
+    });
+    run.backend.set_pack_read(Ok(Read::AskKind(both)));
+    run.pick_file(cx, "D:\\packs\\Both-Server.zip");
+    // Only Arclight loads both, and its loader is that of the mods.
+    assert!(!run.has(cx, "NeoForge"));
+    run.click(cx, "Arclight");
+    run.click(cx, "서버 만들기");
+    run.answer(cx, "동의하고 만들기");
+    let request = run.backend.pack_requests().pop().unwrap();
+    assert_eq!(
+        request.kind,
+        Some((ServerKind::Arclight, "1.21.1".to_string()))
+    );
+    assert_eq!(request.loader, Some(ArclightLoader::NeoForge));
 }

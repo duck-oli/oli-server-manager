@@ -368,6 +368,12 @@ impl PackForm {
                 if kind == Some(ServerKind::NeoForge) && game.as_deref() == Some("1.20.1") {
                     kind = Some(ServerKind::Forge).filter(|kind| kinds.contains(kind));
                 }
+                // Arclight takes the loader that the pack's mods are for.
+                chosen.loader = match pack.kind {
+                    ServerKind::NeoForge if pack.game != "1.20.1" => ArclightLoader::NeoForge,
+                    ServerKind::Fabric | ServerKind::Quilt => ArclightLoader::Fabric,
+                    _ => ArclightLoader::Forge,
+                };
                 chosen.kind = kind;
                 chosen.game = game.take();
                 Look::Read(Box::new(pack), true)
