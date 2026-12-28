@@ -5,7 +5,7 @@
 //! is about are touched: the others stay to the byte, also those the app cannot
 //! make sense of. A file that cannot be read is not written to.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::ops::Range;
 use std::path::Path;
@@ -51,6 +51,33 @@ impl List {
             List::Banned => "banned-players.txt",
             List::BannedIps => "banned-ips.txt",
         }
+    }
+
+    /// Whether an entry is a ban whose time is over. The game takes what it
+    /// cannot read as a time for ever.
+    fn ran_out(self, entry: &Value, now: SystemTime) -> bool {
+        let expires = text(entry, "expires").and_then(time_of);
+        matches!(self, List::Banned | List::BannedIps)
+            && expires.is_some_and(|expires| expires < seconds(now))
+    }
+
+    /// The entries that count: not a ban that ran out, and none of a player or
+    /// an address whose last entry ran out, which is the one the server takes.
+    fn standing(self, entries: &[&RawValue], now: SystemTime) -> Vec<Value> {
+        let known_by = |entry: &Value| match self {
+            List::BannedIps => text(entry, "ip").map(String::from),
+            _ => player(entry).map(|player| player.uuid.to_string()),
+        };
+        let mut entries: Vec<Value> = entries.iter().map(|entry| value(entry)).collect();
+        // A later one takes the place of an earlier one here too.
+        let last: HashMap<String, bool> = entries
+            .iter()
+            .filter_map(|entry| Some((known_by(entry)?, self.ran_out(entry, now))))
+            .collect();
+        entries.retain(|entry| {
+            !self.ran_out(entry, now) && !known_by(entry).is_some_and(|key| last[&key])
+        });
+        entries
     }
 }
 
@@ -216,12 +243,13 @@ impl New<'_> {
 /// The lists of a server as its files have them, whether it runs or not.
 pub fn read(server_dir: &Path) -> Result<Lists> {
     let properties = config::load(server_dir)?;
+    let now = SystemTime::now();
     let mut unread = Vec::new();
     let mut entries = |list| -> Vec<Value> {
         let found = bytes_of(server_dir, list).and_then(|bytes| {
             let bytes = bytes.unwrap_or_default();
             let (_, body) = body_of(list, &bytes)?;
-            Ok(entries_of(list, body)?.into_iter().map(value).collect())
+            Ok(list.standing(&entries_of(list, body)?, now))
         });
         found.unwrap_or_else(|_| {
             unread.push(list);
@@ -267,12 +295,12 @@ pub fn read(server_dir: &Path) -> Result<Lists> {
         banned,
         banned_ips,
         whitelist_on: whitelist_on(&properties),
-        online_mode: !online.is_some_and(|value| value.eq_ignore_ascii_case("false")),
+        online_mode: online.is_none_or(|value| value.eq_ignore_ascii_case("true")),
         unread,
     })
 }
 
-/// Whether the files are already as `edit` would have them.
+/// Whether the server would already find in the files what `edit` asks for.
 pub fn holds(server_dir: &Path, edit: &Edit) -> Result<bool> {
     let (whom, adds) = match edit {
         Edit::WhitelistOn(on) => return Ok(whitelist_on(&config::load(server_dir)?) == *on),
@@ -288,11 +316,11 @@ pub fn holds(server_dir: &Path, edit: &Edit) -> Result<bool> {
     let list = whom.list();
     let bytes = bytes_of(server_dir, list)?.unwrap_or_default();
     let (_, body) = body_of(list, &bytes)?;
-    let mut entries = entries_of(list, body)?.into_iter().map(value);
+    let entries = list.standing(&entries_of(list, body)?, SystemTime::now());
     Ok(if adds {
-        entries.any(|entry| whom.stands_for(&entry))
+        entries.iter().any(|entry| whom.stands_for(entry))
     } else {
-        !entries.any(|entry| whom.is(&entry))
+        !entries.iter().any(|entry| whom.is(entry))
     })
 }
 
@@ -341,7 +369,7 @@ pub fn edit(server_dir: &Path, edit: &Edit, now: SystemTime) -> Result<Option<Un
         }
         Edit::PardonIp(ip) => Step::Remove(Whom::Address(ip.clone())),
     };
-    let back = write(server_dir, &step, || {})?;
+    let back = write(server_dir, &step, now, || {})?;
     Ok(back.map(|step| Undo(Back::List(step))))
 }
 
@@ -350,7 +378,7 @@ pub fn edit(server_dir: &Path, edit: &Edit, now: SystemTime) -> Result<Option<Un
 pub fn undo(server_dir: &Path, undo: &Undo) -> Result<()> {
     match &undo.0 {
         Back::Whitelist(on) => switch(server_dir, *on).map(drop),
-        Back::List(step) => write(server_dir, step, || {}).map(drop),
+        Back::List(step) => write(server_dir, step, SystemTime::now(), || {}).map(drop),
     }
 }
 
@@ -423,17 +451,22 @@ fn op_level(server_dir: &Path) -> Result<u8> {
 /// Does a step to the file of its list and gives the step that takes it back.
 /// `None` if there is nothing to do, and then nothing is written.
 /// `before_replace` is that of [`rewrite`].
-fn write(server_dir: &Path, step: &Step, before_replace: impl FnMut()) -> Result<Option<Step>> {
+fn write(
+    server_dir: &Path,
+    step: &Step,
+    now: SystemTime,
+    before_replace: impl FnMut(),
+) -> Result<Option<Step>> {
     let list = step.whom().list();
     // Looked at first, so that a list that is not there is not made for nothing.
-    if apply(step, bytes_of(server_dir, list)?.as_deref())?.is_none() {
+    if apply(step, bytes_of(server_dir, list)?.as_deref(), now)?.is_none() {
         return Ok(None);
     }
     rewrite(
         server_dir,
         list.file(),
         |before| {
-            Ok(match apply(step, before)? {
+            Ok(match apply(step, before, now)? {
                 Some((after, back)) => (Some(back), after),
                 // Someone else did it meanwhile.
                 None => (None, before.map_or_else(|| b"[]".to_vec(), <[u8]>::to_vec)),
@@ -445,7 +478,7 @@ fn write(server_dir: &Path, step: &Step, before_replace: impl FnMut()) -> Result
 
 /// What a step makes of the bytes of its list, and the step that takes it back.
 /// `None` if there is nothing to do.
-fn apply(step: &Step, bytes: Option<&[u8]>) -> Result<Option<(Vec<u8>, Step)>> {
+fn apply(step: &Step, bytes: Option<&[u8]>, now: SystemTime) -> Result<Option<(Vec<u8>, Step)>> {
     let whom = step.whom();
     let list = whom.list();
     let (mark, body) = body_of(list, bytes.unwrap_or_default())?;
@@ -454,16 +487,20 @@ fn apply(step: &Step, bytes: Option<&[u8]>) -> Result<Option<(Vec<u8>, Step)>> {
     let mut after = body.to_string();
     let back = match step {
         Step::Add(_, fields) => {
-            if entries.iter().any(|entry| whom.stands_for(&value(entry))) {
+            let standing = list.standing(&entries, now);
+            if standing.iter().any(|entry| whom.stands_for(entry)) {
                 return Ok(None);
             }
             after = with(body, &entries, &New::Fields(fields));
             Step::Unadd(whom.clone())
         }
         Step::Remove(_) | Step::Unadd(_) => {
-            let goes = |entry: &&RawValue| match step {
-                Step::Unadd(_) => whom.stands_for(&value(entry)),
-                _ => whom.is(&value(entry)),
+            let goes = |entry: &&RawValue| {
+                let entry = value(entry);
+                match step {
+                    Step::Unadd(_) => whom.stands_for(&entry) && !list.ran_out(&entry, now),
+                    _ => whom.is(&entry),
+                }
             };
             let taken: Vec<String> = entries
                 .iter()
@@ -485,7 +522,8 @@ fn apply(step: &Step, bytes: Option<&[u8]>) -> Result<Option<(Vec<u8>, Step)>> {
             Step::Restore(whom.clone(), taken)
         }
         Step::Restore(_, taken) => {
-            if entries.iter().any(|entry| whom.is(&value(entry))) {
+            let standing = list.standing(&entries, now);
+            if standing.iter().any(|entry| whom.is(entry)) {
                 return Ok(None);
             }
             for entry in taken {
@@ -634,6 +672,45 @@ fn unreadable(list: List) -> Error {
     Error::ListUnreadable { file: list.file() }
 }
 
+/// The seconds since 1970 of a time as the game writes it,
+/// `yyyy-MM-dd HH:mm:ss Z`. `None` for what is none.
+fn time_of(written: &str) -> Option<i64> {
+    let [date, time, zone] = parts(written, ' ')?;
+    let [year, month, day] = parts(date, '-')?;
+    let [hour, minute, second] = parts(time, ':')?;
+    let (east, zone) = match zone.split_at_checked(1)? {
+        ("+", zone) => (1, zone),
+        ("-", zone) => (-1, zone),
+        _ => return None,
+    };
+    let zone = number(zone).filter(|_| zone.len() == 4)?;
+    let month = number(month).filter(|month| (1..=12).contains(month))?;
+    // The count of days of a date, after Howard Hinnant: the reverse of `utc`.
+    let year = number(year)? - i64::from(month <= 2);
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + number(day)? - 1;
+    let year_of_era = year.rem_euclid(400);
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = year.div_euclid(400) * 146_097 + day_of_era - 719_468;
+    let local = days * 86_400 + number(hour)? * 3600 + number(minute)? * 60 + number(second)?;
+    Some(local - east * (zone / 100 * 3600 + zone % 100 * 60))
+}
+
+fn parts<const N: usize>(text: &str, between: char) -> Option<[&str; N]> {
+    let parts: Vec<&str> = text.split(between).collect();
+    parts.try_into().ok()
+}
+
+/// No more than four digits, so that nothing made of them is too large.
+fn number(digits: &str) -> Option<i64> {
+    let fits = digits.len() <= 4 && digits.bytes().all(|byte| byte.is_ascii_digit());
+    digits.parse().ok().filter(|_| fits)
+}
+
+fn seconds(time: SystemTime) -> i64 {
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+}
+
 /// A time as the game writes when a ban was made, in UTC.
 fn utc(time: SystemTime) -> String {
     let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
@@ -692,7 +769,7 @@ mod tests {
             ],
         );
         let mut meanwhile = Some(format!("[{first},{theirs}]"));
-        let back = write(dir.path(), &add, || {
+        let back = write(dir.path(), &add, SystemTime::now(), || {
             if let Some(text) = meanwhile.take() {
                 fs::write(&file, text).unwrap();
             }
@@ -707,7 +784,7 @@ mod tests {
         // Someone else has done it meanwhile: nothing is left to do.
         let remove = Step::Remove(Whom::Player(List::Whitelist, account("first", 1)));
         let mut meanwhile = Some(format!("[{theirs}]"));
-        let back = write(dir.path(), &remove, || {
+        let back = write(dir.path(), &remove, SystemTime::now(), || {
             if let Some(text) = meanwhile.take() {
                 fs::write(&file, text).unwrap();
             }
@@ -715,6 +792,34 @@ mod tests {
         .unwrap();
         assert!(back.is_none());
         assert_eq!(fs::read_to_string(&file).unwrap(), format!("[{theirs}]"));
+    }
+
+    #[test]
+    fn a_time_of_a_ban_is_read_with_its_zone() {
+        // 2026-12-28 12:34:56 UTC.
+        for written in [
+            "2026-12-28 12:34:56 +0000",
+            "2026-12-28 21:34:56 +0900",
+            "2026-12-28 03:34:56 -0900",
+            "2026-12-28 18:04:56 +0530",
+        ] {
+            assert_eq!(time_of(written), Some(1_798_461_296), "{written}");
+        }
+        for seconds in [0, 951_868_799, 1_709_251_200, 1_798_761_599] {
+            let written = utc(UNIX_EPOCH + Duration::from_secs(seconds));
+            assert_eq!(time_of(&written), i64::try_from(seconds).ok(), "{written}");
+        }
+        for none in [
+            "forever",
+            "",
+            "2026-12-28 12:34:56",
+            "2026-12-28 12:34:56 UTC",
+            "2026-13-28 12:34:56 +0000",
+            "2026-12-28 12:34 +0000",
+            "99999999999999999999-01-01 00:00:00 +0000",
+        ] {
+            assert_eq!(time_of(none), None, "{none}");
+        }
     }
 
     #[test]

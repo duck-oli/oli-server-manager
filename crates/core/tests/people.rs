@@ -169,19 +169,12 @@ fn the_lists_of_a_real_server_are_read() {
             level: 4,
         }],
         whitelist: vec![account("Notch", NOTCH)],
-        banned: vec![
-            Ban {
-                who: jeb(),
-                reason: None,
-                created: created.clone(),
-            },
-            // One that ran out is still in the file.
-            Ban {
-                who: account("Notch", NOTCH),
-                reason: Some("griefing".to_string()),
-                created: created.clone(),
-            },
-        ],
+        // Notch's ran out.
+        banned: vec![Ban {
+            who: jeb(),
+            reason: None,
+            created: created.clone(),
+        }],
         banned_ips: vec![IpBan {
             ip: "203.0.113.7".to_string(),
             reason: None,
@@ -197,12 +190,141 @@ fn the_lists_of_a_real_server_are_read() {
     assert!(fresh.ops.is_empty() && fresh.whitelist.is_empty() && fresh.unread.is_empty());
     assert!(!fresh.whitelist_on);
     assert!(fresh.online_mode);
-    let odd = server(&[
-        (PROPERTIES, "white-list=TRUE\nonline-mode=FALSE\n"),
-        (OPS, ""),
-    ]);
-    let odd = read(odd.path()).unwrap();
-    assert!(odd.whitelist_on && !odd.online_mode && odd.unread.is_empty());
+    let empty = server(&[(OPS, "")]);
+    assert!(read(empty.path()).unwrap().unread.is_empty());
+}
+
+/// Only `true` is on, and what is not said is as the game would have it.
+#[test]
+fn the_switches_are_read_as_the_game_reads_them() {
+    for (settings, whitelist_on, online_mode) in [
+        ("motd=x\n", false, true),
+        ("white-list=TRUE\nonline-mode=True\n", true, true),
+        ("white-list=false\nonline-mode=FALSE\n", false, false),
+        ("white-list=yes\nonline-mode=yes\n", false, false),
+        ("white-list=\nonline-mode=\n", false, false),
+    ] {
+        let dir = server(&[(PROPERTIES, settings)]);
+        let lists = read(dir.path()).unwrap();
+        assert_eq!(
+            (lists.whitelist_on, lists.online_mode),
+            (whitelist_on, online_mode),
+            "{settings:?}"
+        );
+    }
+}
+
+const PAST: &str = "2020-01-01 00:00:00 +0900";
+const FUTURE: &str = "2999-01-01 00:00:00 +0000";
+
+/// An entry of a ban that lasts until then: of a player, or else of an address.
+fn ban_until(whom: &str, expires: &str) -> String {
+    let who = match whom {
+        "Alex" => format!("\"uuid\":\"{ALEX}\",\"name\":\"Alex\""),
+        "Notch" => format!("\"uuid\":\"{NOTCH}\",\"name\":\"Notch\""),
+        "jeb_" => format!("\"uuid\":\"{JEB}\",\"name\":\"jeb_\""),
+        ip => format!("\"ip\":\"{ip}\""),
+    };
+    format!("{{{who},\"expires\":\"{expires}\"}}")
+}
+
+#[test]
+fn a_ban_that_ran_out_is_none() {
+    let players = format!(
+        "[{},{},{}]",
+        ban_until("Alex", PAST),
+        ban_until("Notch", FUTURE),
+        // What is no time is for ever.
+        ban_until("jeb_", "someday"),
+    );
+    let addresses = format!(
+        "[{},{}]",
+        ban_until("203.0.113.7", PAST),
+        ban_until("203.0.113.8", FUTURE)
+    );
+    let files = [(BANNED, players.as_str()), (BANNED_IPS, addresses.as_str())];
+    let dir = server(&files);
+    let lists = read(dir.path()).unwrap();
+    let banned: Vec<&str> = lists.banned.iter().map(|ban| &*ban.who.name).collect();
+    assert_eq!(banned, ["Notch", "jeb_"]);
+    let banned: Vec<&str> = lists.banned_ips.iter().map(|ban| &*ban.ip).collect();
+    assert_eq!(banned, ["203.0.113.8"]);
+
+    let ban = |who| Edit::Ban { who, reason: None };
+    let ban_ip = |written| Edit::BanIp {
+        ip: ip(written),
+        reason: None,
+    };
+    for (change, held) in [
+        (ban(alex()), false),
+        (Edit::Pardon(alex()), true),
+        (ban(account("Notch", NOTCH)), true),
+        (ban(jeb()), true),
+        (ban_ip("203.0.113.7"), false),
+        (Edit::PardonIp("203.0.113.7".to_string()), true),
+        (ban_ip("203.0.113.8"), true),
+    ] {
+        assert_eq!(holds(dir.path(), &change).unwrap(), held, "{change:?}");
+    }
+    // One that still runs stays as it is.
+    for change in [ban(account("Notch", NOTCH)), ban_ip("203.0.113.8")] {
+        assert!(edit(dir.path(), &change, now()).unwrap().is_none());
+    }
+
+    // The new one goes to the end: the server takes the last one of a number.
+    let added = [done(&dir, &ban(alex())), done(&dir, &ban_ip("203.0.113.7"))];
+    for (name, before) in files {
+        let after = text(&dir, name);
+        assert!(after.starts_with(before.trim_end_matches(']')), "{after}");
+    }
+    let lists = read(dir.path()).unwrap();
+    assert_eq!(lists.banned.last().unwrap().who, alex());
+    assert_eq!(lists.banned_ips.last().unwrap().ip, "203.0.113.7");
+    // Taking it back leaves what ran out.
+    for added in &added {
+        undo(dir.path(), added).unwrap();
+    }
+    for (name, before) in files {
+        assert_eq!(text(&dir, name), before);
+    }
+
+    // Pardoning takes out all there is of them, also what ran out.
+    done(&dir, &ban(alex()));
+    done(&dir, &Edit::Pardon(alex()));
+    assert!(!text(&dir, BANNED).contains("Alex"));
+    let dir = server(&files);
+    let pardoned = done(&dir, &Edit::PardonIp("203.0.113.7".to_string()));
+    assert!(!text(&dir, BANNED_IPS).contains("203.0.113.7"));
+    undo(dir.path(), &pardoned).unwrap();
+    assert!(text(&dir, BANNED_IPS).contains(&ban_until("203.0.113.7", PAST)));
+}
+
+/// So one for ever that is followed by one that ran out is none for the server.
+#[test]
+fn of_two_bans_of_one_player_the_last_counts() {
+    let ran_out_last = format!(
+        "[{{\"uuid\":\"{ALEX}\",\"name\":\"Alex\"}},{}]",
+        ban_until("Alex", PAST)
+    );
+    let dir = server(&[(BANNED, ran_out_last.as_str())]);
+    let ban = Edit::Ban {
+        who: alex(),
+        reason: None,
+    };
+    assert!(read(dir.path()).unwrap().banned.is_empty());
+    assert!(!holds(dir.path(), &ban).unwrap());
+    done(&dir, &ban);
+    assert!(holds(dir.path(), &ban).unwrap());
+    assert!(!read(dir.path()).unwrap().banned.is_empty());
+
+    let runs_last = format!(
+        "[{},{}]",
+        ban_until("Alex", PAST),
+        ban_until("Alex", FUTURE)
+    );
+    let dir = server(&[(BANNED, runs_last.as_str())]);
+    assert_eq!(read(dir.path()).unwrap().banned.len(), 1);
+    assert!(edit(dir.path(), &ban, now()).unwrap().is_none());
 }
 
 #[test]
@@ -519,11 +641,6 @@ fn an_edit_that_holds_already_writes_nothing() {
         Edit::Ban {
             who: jeb(),
             reason: Some("again".to_string()),
-        },
-        // It ran out, but it is in the file.
-        Edit::Ban {
-            who: account("Notch", NOTCH),
-            reason: None,
         },
         Edit::Pardon(alex()),
         Edit::BanIp {
