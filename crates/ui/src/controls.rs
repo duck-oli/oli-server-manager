@@ -774,6 +774,8 @@ struct Place {
     again: bool,
     /// Those that cannot be chosen; empty if all can.
     blocked: Rc<[bool]>,
+    /// A tab list whose tabs stand one above the other, not side by side.
+    upright: bool,
 }
 
 impl Place {
@@ -793,6 +795,7 @@ impl Place {
             on_select,
             again: false,
             blocked: Rc::default(),
+            upright: false,
         }
     }
 
@@ -868,12 +871,16 @@ impl Place {
     /// Where a key leads. The ends are joined.
     fn after(&self, key: &str, role: Role) -> Option<usize> {
         let last = self.count.checked_sub(1)?;
+        // An upright list has nothing at its sides.
+        if self.upright && matches!(key, "left" | "right") {
+            return None;
+        }
         let Some(current) = self.at() else {
             return matches!(key, "left" | "up" | "right" | "down").then(|| self.first_open());
         };
         let tabs = role == Role::TabList;
         match key {
-            "up" | "down" if tabs => None,
+            "up" | "down" if tabs && !self.upright => None,
             "left" | "up" => Some(current.checked_sub(1).unwrap_or(last)),
             "right" | "down" => Some(if current == last { 0 } else { current + 1 }),
             "home" if tabs => Some(0),
@@ -1272,6 +1279,40 @@ struct TabScroll {
     shown: Option<usize>,
 }
 
+/// The handle of what scrolls a list of tabs. It brings a newly chosen child
+/// into view, but leaves the list where the user scrolled it.
+fn scrolled_to(
+    id: &ElementId,
+    child: Option<usize>,
+    window: &mut Window,
+    cx: &mut App,
+) -> ScrollHandle {
+    let scroll: Entity<TabScroll> =
+        window.use_keyed_state((id.clone(), "scroll"), cx, |_, _| TabScroll {
+            handle: ScrollHandle::new(),
+            shown: None,
+        });
+    scroll.update(cx, |scroll, _| {
+        if scroll.shown != child {
+            scroll.shown = child;
+            if let Some(child) = child {
+                scroll.handle.scroll_to_item(child);
+            }
+        }
+        scroll.handle.clone()
+    })
+}
+
+/// The focus mark of a tab in a list that cuts off what is outside of a tab:
+/// within it, where its place is always kept so that nothing moves. `pad` is
+/// the room at the sides of the tab, the mark's included.
+fn marked_inside<E: Part>(tab: E, pad: Pixels) -> E {
+    tab.border(FOCUS_LINE)
+        .border_color(color::CLEAR)
+        .focus_visible(|style| style.border_color(color::BAR))
+        .px(pad - FOCUS_LINE)
+}
+
 impl RenderOnce for TabRow {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let mut place = Place::new(
@@ -1288,22 +1329,7 @@ impl RenderOnce for TabRow {
         if let Some(focus) = self.focus {
             place.focus = focus.tab_index(0).tab_stop(true);
         }
-        let scroll: Entity<TabScroll> =
-            window.use_keyed_state((self.id.clone(), "scroll"), cx, |_, _| TabScroll {
-                handle: ScrollHandle::new(),
-                shown: None,
-            });
-        // Bring a newly chosen tab into view, but leave the row where the
-        // user scrolled it.
-        let handle = scroll.update(cx, |scroll, _| {
-            if scroll.shown != place.current {
-                scroll.shown = place.current;
-                if let Some(ix) = place.current {
-                    scroll.handle.scroll_to_item(ix);
-                }
-            }
-            scroll.handle.clone()
-        });
+        let handle = scrolled_to(&self.id, place.current, window, cx);
 
         let row = self.items.into_iter().enumerate().map(|(ix, item)| {
             let is_selected = place.current == Some(ix);
@@ -1332,7 +1358,7 @@ impl RenderOnce for TabRow {
                 (None, Some(count)) => Some(SharedString::from(count.clone())),
                 (None, None) => None,
             };
-            place
+            let tab = place
                 .choice(ix.into(), ix, Role::Tab, item.label.clone())
                 .when_some(description, |this, description| {
                     this.aria_description(description)
@@ -1345,12 +1371,6 @@ impl RenderOnce for TabRow {
                 .items_center()
                 .gap(size::TAB_BADGE_GAP)
                 .h(size::TAB)
-                // The row clips what is outside a tab, so the focus mark goes
-                // inside; its place is always kept.
-                .border(FOCUS_LINE)
-                .border_color(color::CLEAR)
-                .focus_visible(|style| style.border_color(color::BAR))
-                .px(size::TAB_PAD - FOCUS_LINE)
                 .rounded(radius::CONTROL)
                 .cursor_pointer()
                 .whitespace_nowrap()
@@ -1364,7 +1384,8 @@ impl RenderOnce for TabRow {
                     }
                 })
                 .child(item.label.clone().test_text(item.label))
-                .children(badge)
+                .children(badge);
+            marked_inside(tab, size::TAB_PAD)
         });
 
         place
@@ -1383,6 +1404,235 @@ impl RenderOnce for TabRow {
                     .track_scroll(&handle)
                     .children(row),
             )
+    }
+}
+
+/// What a line of the [`side_list`] is marked with, at its right end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SideMark {
+    /// Something new to look at.
+    News,
+    /// Something there has to be mended.
+    Wrong,
+}
+
+impl SideMark {
+    fn spoken(self) -> &'static str {
+        match self {
+            Self::News => "새 소식",
+            Self::Wrong => "확인 필요",
+        }
+    }
+
+    fn color(self) -> Rgba {
+        match self {
+            Self::News => color::ACCENT,
+            Self::Wrong => color::FAIL,
+        }
+    }
+}
+
+/// A line of the [`side_list`] that can be chosen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SideItem {
+    title: SharedString,
+    tooltip: Option<SharedString>,
+    mark: Option<SideMark>,
+}
+
+impl SideItem {
+    pub fn new(title: impl Into<SharedString>) -> Self {
+        Self {
+            title: title.into(),
+            tooltip: None,
+            mark: None,
+        }
+    }
+
+    /// Shown under the mouse, such as the name of the file.
+    pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tooltip.into());
+        self
+    }
+
+    pub fn marked(mut self, mark: Option<SideMark>) -> Self {
+        self.mark = mark;
+        self
+    }
+}
+
+/// A line of the [`side_list`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SideRow {
+    Item(SideItem),
+    /// A small title above the items that follow. It cannot be chosen.
+    Heading(SharedString),
+}
+
+#[derive(IntoElement)]
+pub struct SideList {
+    id: ElementId,
+    rows: Vec<SideRow>,
+    selected: usize,
+    none: bool,
+    name: Option<SharedString>,
+    focus: Option<FocusHandle>,
+    on_select: Option<SelectHandler>,
+}
+
+/// The sections of a page, one above the other at its left: [`tabs`] stood on
+/// end, where the up and down arrows choose right away. `selected`, and what is
+/// told of a choice, count the items and no heading. It is as wide as its place
+/// and scrolls where that is not high enough.
+pub fn side_list(id: impl Into<ElementId>, rows: &[SideRow], selected: usize) -> SideList {
+    SideList {
+        id: id.into(),
+        rows: rows.to_vec(),
+        selected,
+        none: false,
+        name: None,
+        focus: None,
+        on_select: None,
+    }
+}
+
+impl SideList {
+    /// Has the chosen item take the focus of this handle, so that it can be
+    /// given to it.
+    pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
+        self
+    }
+
+    /// What the list is of, for a screen reader.
+    pub fn name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Shows none as chosen, as while what a search found is shown. Each of
+    /// them can then be chosen, also the one that was.
+    pub fn none_chosen(mut self, none: bool) -> Self {
+        self.none = none;
+        self
+    }
+
+    pub fn on_select(mut self, handler: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
+        self.on_select = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for SideList {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // Where each item is among the lines, headings included.
+        let lines: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| matches!(row, SideRow::Item(_)))
+            .map(|(line, _)| line)
+            .collect();
+        let mut place = Place::new(
+            &self.id,
+            self.selected,
+            lines.len(),
+            self.on_select,
+            window,
+            cx,
+        );
+        place.upright = true;
+        if self.none {
+            place = place.unset();
+        }
+        if let Some(focus) = self.focus {
+            place.focus = focus.tab_index(0).tab_stop(true);
+        }
+        let chosen = place.current.map(|ix| lines[ix]);
+        let handle = scrolled_to(&self.id, chosen, window, cx);
+
+        let mut items = 0;
+        let rows: Vec<AnyElement> = self
+            .rows
+            .into_iter()
+            .map(|row| match row {
+                SideRow::Heading(title) => div()
+                    .flex_none()
+                    .px(size::SIDE_PAD_X)
+                    .pt(size::SIDE_HEADING_ABOVE)
+                    .pb(size::SIDE_HEADING_BELOW)
+                    .text(text::CAPTION)
+                    .text_color(color::DIM)
+                    .child(title.clone().test_text(title))
+                    .into_any_element(),
+                SideRow::Item(item) => {
+                    let ix = items;
+                    items += 1;
+                    let name = match item.mark {
+                        Some(mark) => format!("{}, {}", item.title, mark.spoken()).into(),
+                        None => item.title.clone(),
+                    };
+                    let line = place
+                        .choice(ix.into(), ix, Role::Tab, name)
+                        .when_some(item.tooltip.clone(), |this, tooltip| {
+                            this.aria_description(tooltip)
+                        })
+                        .when_some(item.tooltip, |this, tooltip| {
+                            this.tooltip(move |window, cx| tip(tooltip.clone(), window, cx))
+                        })
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(size::CONTROL_GAP)
+                        .h(size::SIDE_ROW)
+                        .rounded(radius::CONTROL)
+                        .cursor_pointer()
+                        .text(text::LABEL)
+                        .map(|this| {
+                            if place.current == Some(ix) {
+                                this.bg(color::RAISED).text_color(color::TEXT)
+                            } else {
+                                this.text_color(color::DIM)
+                                    .hover(|style| style.bg(color::CARD).text_color(color::TEXT))
+                            }
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(item.title.clone().test_text(item.title)),
+                        )
+                        .children(item.mark.map(|mark| {
+                            div()
+                                .flex_none()
+                                .size(size::DOT)
+                                .rounded(radius::ROUND)
+                                .bg(mark.color())
+                        }));
+                    marked_inside(line, size::SIDE_PAD_X).into_any_element()
+                }
+            })
+            .collect();
+
+        let scrolled = div()
+            .id("side-scroll")
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(size::SIDE_GAP)
+            .overflow_y_scroll()
+            .track_scroll(&handle)
+            .children(rows);
+        place
+            .row(self.id, Role::TabList)
+            .when_some(self.name, |this, name| this.aria_label(name))
+            .aria_orientation(Orientation::Vertical)
+            .w_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(with_scrollbar(scrolled, "side-bar", &handle, Pixels::ZERO))
     }
 }
 
