@@ -262,6 +262,22 @@ fn session_locks_and_our_own_leftovers_stay_out() {
 }
 
 #[test]
+fn a_folder_named_like_the_level_of_a_world_makes_no_lock_the_games() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    world.write("world/level.dat", b"level");
+    world.write("plugins/a/level.dat/b.yml", b"b");
+    world.write("plugins/a/session.lock", b"theirs");
+    world.write("plugins/b/LEVEL.DAT_OLD/b.yml", b"b");
+    world.write("plugins/b/session.lock", b"theirs");
+    let expected = all_in(&world.server.dir);
+
+    let home = world.home();
+    let made = whole(&world, &home, "", day(0));
+    assert_same(&holds(&home, &made.info.id), &expected);
+}
+
+#[test]
 fn links_are_named_and_left_out() {
     let dir = tempfile::tempdir().unwrap();
     let world = World::at(dir.path());

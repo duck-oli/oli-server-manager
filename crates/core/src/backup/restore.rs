@@ -357,8 +357,8 @@ fn unchanged(from: &Path, root: &Path, at: &str, held: &Held) -> Result<()> {
 }
 
 /// Whether the file at the place `at` is the lock of the game, which the backup
-/// passed over: one that it does not hold, right beside a `level.dat` or
-/// `level.dat_old` that it holds.
+/// passed over: one that it does not hold, right beside a file `level.dat` or
+/// `level.dat_old` that it holds. A folder of such a name is none.
 fn is_game_lock(at: &str, held: &Held) -> bool {
     let (folder, name) = at.rsplit_once('/').unwrap_or(("", at));
     let is_level = |path: &String| {
@@ -368,7 +368,10 @@ fn is_game_lock(at: &str, held: &Held) -> bool {
                 .iter()
                 .any(|level| name.eq_ignore_ascii_case(level))
     };
-    name.eq_ignore_ascii_case(LOCK_FILE) && !held.contains_key(at) && held.keys().any(is_level)
+    let mut files = held.iter().filter(|(_, file)| file.is_some());
+    name.eq_ignore_ascii_case(LOCK_FILE)
+        && !held.contains_key(at)
+        && files.any(|(path, _)| is_level(path))
 }
 
 /// Unpacks the backup into `.mcsm-restore`, which was just made, backs up what is
@@ -806,4 +809,19 @@ fn exchanged(
     within
         .into_iter()
         .try_for_each(|unit| exchanged(root, new, unit, stays, units))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lock_beside_a_folder_named_like_a_level_is_not_the_games() {
+        let file = Some((1, SystemTime::UNIX_EPOCH));
+        let held = |level: Option<(u64, SystemTime)>| {
+            Held::from([("a".to_string(), None), ("a/Level.dat".to_string(), level)])
+        };
+        assert!(is_game_lock("a/session.lock", &held(file)));
+        assert!(!is_game_lock("a/session.lock", &held(None)));
+    }
 }

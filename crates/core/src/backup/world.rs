@@ -155,7 +155,7 @@ pub(super) struct Walked {
 
 /// Looks through `folders` of the resolved server folder `root`, of which the empty
 /// one is the folder itself. Links in them are left out and named, and so are not
-/// the `session.lock` of the game, which is right beside a `level.dat` or
+/// the `session.lock` of the game, which is right beside a file `level.dat` or
 /// `level.dat_old`, and what the app itself is putting together right in the
 /// server folder: anywhere else such a name is the user's, a file like any other.
 /// A name that Windows would not make again is [`Error::NameUnkept`]: the whole
@@ -186,10 +186,12 @@ pub(super) fn walk(root: &Path, folders: &[String]) -> Result<Walked> {
             Err(error) => return Err(unreadable(error)),
         };
         let entries: Vec<DirEntry> = entries.collect::<io::Result<_>>().map_err(unreadable)?;
+        // A file of that name: a folder called so makes no world of the one it
+        // is in.
         let is_level = |name: &str| {
-            entries
-                .iter()
-                .any(|entry| entry.file_name().eq_ignore_ascii_case(name))
+            let is_file = |entry: &DirEntry| entry.file_type().is_ok_and(|kind| kind.is_file());
+            let named = |entry: &&DirEntry| entry.file_name().eq_ignore_ascii_case(name);
+            entries.iter().filter(named).any(is_file)
         };
         let is_world = LEVEL_FILES.into_iter().any(is_level);
         for entry in entries {
