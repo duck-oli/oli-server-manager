@@ -718,6 +718,7 @@ impl CoreBackend {
             ready: watch::Sender::new(false),
             recovered: Mutex::default(),
             restarted: Mutex::default(),
+            restored: Mutex::default(),
             seen_to: Mutex::default(),
             session: Mutex::new(false),
             turns: Mutex::default(),
@@ -1579,8 +1580,12 @@ impl Backend for CoreBackend {
         may_stop: bool,
     ) -> Fut<Result<()>> {
         let (id, backup) = (id.to_string(), backup.to_string());
+        let joined = self.joined.clone();
+        joined.restore_begins(&id);
         self.with_backups(move |backups| async move {
-            backups.restore(&id, tab, &backup, what, may_stop).await
+            let restored = backups.restore(&id, tab, &backup, what, may_stop).await;
+            joined.restore_ended(&id);
+            restored
         })
     }
 
@@ -1787,6 +1792,9 @@ struct Joined {
     recovered: Mutex<Vec<(String, Result<()>)>>,
     /// The latest run of each server that was ended to start it again.
     restarted: Mutex<HashMap<String, Restarted>>,
+    /// The latest run of each server when a backup was asked to be put back into
+    /// it: that server is not started for the end of that run.
+    restored: Mutex<HashMap<String, u64>>,
     /// The servers that were started here, each with the last of its runs whose
     /// end was seen to: it is backed up by then, if it was to be. Whoever sees to
     /// them has the only sender, so that no one waits for one that has ended.
@@ -1920,6 +1928,17 @@ impl Joined {
     /// that has just stopped is owed its backup from that moment, before it is
     /// on any list, and is waited for too.
     async fn start_when_free(&self, id: &str, ignore_low_memory: bool) -> Result<(), StartError> {
+        self.start_for(id, ignore_low_memory, None).await
+    }
+
+    /// `start_when_free`, which is given up if it is for the end of the run
+    /// `crashed` and a restore of the server began since.
+    async fn start_for(
+        &self,
+        id: &str,
+        ignore_low_memory: bool,
+        crashed: Option<u64>,
+    ) -> Result<(), StartError> {
         self.until_ready().await;
         // One start of a server at a time: no other run begins between the
         // look at the one before and the start.
@@ -1936,6 +1955,9 @@ impl Joined {
                 continue;
             }
             self.takes_starts()?;
+            if crashed.is_some() && locked(&self.restored).get(id).copied() == crashed {
+                return Err(Error::Cancelled.into());
+            }
             match self.supervisor.start(id, ignore_low_memory).await {
                 // A backup took the folder in between.
                 Err(StartError::Other(Error::Changing(_)))
@@ -1974,6 +1996,20 @@ impl Joined {
         }
     }
 
+    /// A backup was asked to be put back into a server.
+    fn restore_begins(&self, id: &str) {
+        if let Some(run) = self.state_of(id).borrow().last_run {
+            locked(&self.restored).insert(id.to_string(), run);
+        }
+    }
+
+    /// That is over. If the server is still on, nothing came of it.
+    fn restore_ended(&self, id: &str) {
+        if self.state_of(id).borrow().run.is_some() {
+            locked(&self.restored).remove(id);
+        }
+    }
+
     /// Whether too little memory was accepted for the last run of a server, which
     /// was ended to start it again.
     fn accepted_before(&self, id: &str) -> bool {
@@ -1984,11 +2020,16 @@ impl Joined {
     }
 
     /// Starts a server for whoever is not there to see it. Returns once players can
-    /// join, or it is over.
-    async fn start_unseen(&self, id: &str, ignore_low_memory: bool) -> Result<(), StartError> {
+    /// join, or it is over. `crashed`: as for `start_for`.
+    async fn start_unseen(
+        &self,
+        id: &str,
+        ignore_low_memory: bool,
+        crashed: Option<u64>,
+    ) -> Result<(), StartError> {
         let stops = self.hears_stops(id);
         let before = self.state_of(id).borrow().last_run;
-        let start = self.start_when_free(id, ignore_low_memory);
+        let start = self.start_for(id, ignore_low_memory, crashed);
         unless_stopped(stops, start, self.supervisor.stop(id)).await?;
         // Until players can join, or it is over.
         let mut state = self.state_of(id);
@@ -2234,12 +2275,12 @@ impl Hands for Joined {
     }
 
     async fn start(&self, id: &str) -> Result<(), StartError> {
-        self.start_unseen(id, self.accepted_before(id)).await
+        self.start_unseen(id, self.accepted_before(id), None).await
     }
 
     async fn start_after_crash(&self, id: &str, crashed: u64) -> Result<(), StartError> {
         let accepted = self.supervisor.ignored_low_memory(id, crashed);
-        self.start_unseen(id, accepted).await
+        self.start_unseen(id, accepted, Some(crashed)).await
     }
 
     async fn stop(&self, id: &str, starts_again: bool) -> Result<()> {
@@ -3556,6 +3597,68 @@ mod tests {
         assert!(!asked.is_finished(), "the end of run 1 is not seen to");
         seen.send_replace(Some(1));
         problems(runtime.block_on(asked).unwrap());
+    }
+
+    #[test]
+    fn a_start_after_a_crash_is_given_up_for_a_restore() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let (backend, is_reached, go_on) = holding_copies(&temp, &runtime);
+        started(&backend);
+        let crashed = |run| {
+            let (code, report) = (Some(1), None);
+            snapshot(RunState::Crashed { code, report }, run)
+        };
+        go_on.send(()).unwrap();
+        let cause = Cause::Every { minutes: 180 };
+        let made = gpui_kit::block_on(backend.back_up_auto("a", cause)).unwrap();
+        is_reached.recv_timeout(PATIENCE).unwrap();
+        let Auto::Made(made) = made else {
+            panic!("{made:?}");
+        };
+        let states = watch::Sender::new(crashed(1));
+        backend.joined.stand_in("a", states.subscribe());
+        // Whoever sees to the ends of its runs has seen to all of them.
+        let seen = backend.joined.followed_by("a").unwrap();
+        seen.send_replace(Some(9));
+        let restore = |id: &str| backend.restore_backup("a", Tab::Auto, id, What::World, true);
+        let start = |run| {
+            let joined = backend.joined.clone();
+            runtime.spawn(async move { joined.start_after_crash("a", run).await })
+        };
+        let given_up = |started: Result<(), StartError>| {
+            assert!(
+                matches!(started, Err(StartError::Other(Error::Cancelled))),
+                "{started:?}"
+            );
+        };
+        let goes_on = |started: Result<(), StartError>| {
+            assert!(
+                matches!(started, Err(StartError::Problems(_))),
+                "{started:?}"
+            );
+        };
+
+        // While the start waits, and before it is asked for.
+        let restoring = restore(&made.id);
+        is_reached.recv_timeout(PATIENCE).unwrap();
+        let waiting = start(1);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished(), "it waits for the restore");
+        go_on.send(()).unwrap();
+        gpui_kit::block_on(restoring).unwrap();
+        given_up(runtime.block_on(waiting).unwrap());
+        given_up(runtime.block_on(start(1)).unwrap());
+
+        // That was for this crash, and no later one.
+        states.send_replace(crashed(2));
+        goes_on(runtime.block_on(start(2)).unwrap());
+        // Nor if the server was on, and stayed so because nothing came of it.
+        let since = SystemTime::now();
+        states.send_replace(snapshot(RunState::Running { since }, 3));
+        gpui_kit::block_on(restore("none")).unwrap_err();
+        states.send_replace(crashed(3));
+        goes_on(runtime.block_on(start(3)).unwrap());
     }
 
     #[test]
