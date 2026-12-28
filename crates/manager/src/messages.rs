@@ -808,6 +808,8 @@ pub fn explain_run_failure(kind: &str) -> &'static str {
         "NotSaved" => "월드 저장 확인 못 함",
         "SavingMayBeOff" => "월드 저장이 꺼져 있을 수 있음",
         "RestoreUnfinished" => "되살리기가 끝나지 않음",
+        "NameUnkept" => "백업할 수 없는 이름이 있음",
+        "NamesAlike" => "같은 이름으로 다뤄지는 파일이 있음",
         "EulaNotAccepted" => "EULA 미동의",
         "PortBusy" | "PortUsedBy" => "포트 사용 중",
         "LowMemory" => "메모리 부족",

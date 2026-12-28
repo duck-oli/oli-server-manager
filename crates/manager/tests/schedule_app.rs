@@ -246,6 +246,8 @@ fn a_server_that_is_not_started_after_a_crash_is_told_with_the_reason(cx: &mut T
         ("PortBusy", "포트 사용 중"),
         ("NotRunning", "켜는 중 비정상 종료"),
         ("RestoreUnfinished", "되살리기가 끝나지 않음"),
+        ("NameUnkept", "백업할 수 없는 이름이 있음"),
+        ("NamesAlike", "같은 이름으로 다뤄지는 파일이 있음"),
     ] {
         run.tell(cx, not_revived(kind));
         assert_eq!(run.told(cx), [(title.to_string(), why.to_string())]);
