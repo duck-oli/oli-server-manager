@@ -1074,7 +1074,11 @@ async fn a_nether_that_the_list_of_worlds_does_not_name_refuses_all_the_same() {
     let spigot = |config: &mut ServerConfig| config.kind = ServerKind::Spigot;
     world.place.ctx.store.change("a", spigot).unwrap();
     write(&dir, "world/region/r.0.0.mca", b"since");
-    write(&dir, "world_nether/DIM-1/region/r.0.0.mca", b"the nether of now");
+    write(
+        &dir,
+        "world_nether/DIM-1/region/r.0.0.mca",
+        b"the nether of now",
+    );
     let before = all_in(&dir);
     let refused = backups.restore("a", Tab::Manual, "forged.zip", What::World, true);
     let refused = refused.await;
@@ -1099,6 +1103,34 @@ async fn a_start_file_that_is_named_in_other_letters_than_the_disk_has_is_in_the
     world.place.ctx.store.change("a", named).unwrap();
     world.change("a", ServerKind::Purpur).await.unwrap();
     assert_eq!(world.config("a").kind, ServerKind::Purpur);
+}
+
+#[tokio::test]
+async fn a_start_file_that_is_named_by_its_short_name_has_no_way_back() {
+    let world = World::new();
+    let dir = world.add("a");
+    fs::rename(dir.join("server.jar"), dir.join("the server of old.jar")).unwrap();
+    // A short name is the disk's to give: the same file unpacked elsewhere
+    // can have another, and the server would not find what starts it.
+    let short = "THESER~1.JAR";
+    if !dir.join(short).is_file() {
+        // The disk gives no short names.
+        return;
+    }
+    let named = |config: &mut ServerConfig| {
+        config.launch = LaunchSpec::Jar {
+            file: short.to_string(),
+        }
+    };
+    world.place.ctx.store.change("a", named).unwrap();
+    let before = all_in(&dir);
+    let refused = world.change("a", ServerKind::Purpur).await;
+    assert!(
+        matches!(&refused, Err(Error::CoreChangeRefused(Why::NoWayBack(file))) if file == short),
+        "{refused:?}"
+    );
+    assert_eq!(all_in(&dir), before);
+    assert_eq!(world.config("a").kind, ServerKind::Paper);
 }
 
 #[tokio::test]

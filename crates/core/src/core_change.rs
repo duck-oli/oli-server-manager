@@ -34,8 +34,8 @@ use crate::backup::{Backups, Cause, Stage, Tab, What, Work, is_newer};
 use crate::config::{level_name, load, world_path};
 use crate::cores::{CoreFile, CoreKey, CoreList};
 use crate::exchange::{
-    Outcome, Purpose, Rewritten, SwapStep, Unit, concluded, forget_outcome, in_place, is_open,
-    is_unfinished, is_unknown, read_whole, spot, unwritten,
+    Outcome, Purpose, Rewritten, Spot, SwapStep, Unit, concluded, forget_outcome, in_place,
+    is_open, is_unfinished, is_unknown, read_whole, spot, unwritten,
 };
 use crate::files::handles::{failed, is_link};
 use crate::files::runs_elsewhere;
@@ -1020,8 +1020,12 @@ fn way_back(server: &Server, held: Option<&crate::backup::restore::Held>) -> Res
         let place = world_path(file).filter(|_| !file.starts_with(['-', '@']));
         let place = place.ok_or_else(|| refused(file))?;
         // As the disk spells it, which is how a backup lists it: Windows
-        // starts a file by a name in other letters too.
-        let found = spot(&root, &place).ok().filter(|found| found.is_there);
+        // starts a file by a name in other letters too. Not by another name
+        // altogether, though: a short name is the disk's to give, and what
+        // is unpacked from a backup can get another.
+        let is_named = |found: &Spot| found.at.to_lowercase() == place.to_lowercase();
+        let found = spot(&root, &place).ok();
+        let found = found.filter(|found| found.is_there && is_named(found));
         let is_held = match (held, found) {
             (_, None) => false,
             (Some(held), Some(found)) => held.get(&found.at).is_some_and(Option::is_some),

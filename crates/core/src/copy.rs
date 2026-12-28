@@ -840,7 +840,10 @@ async fn list(
     // listed the folder in the moment it had its name, and then the plans are
     // that server's. If nobody has the id and this fails too, what stays is a
     // small record that nothing reads.
-    if store.unless_has(id, || plans.forget(id)).is_some_and(|gone| gone.is_err()) {
+    if store
+        .unless_has(id, || plans.forget(id))
+        .is_some_and(|gone| gone.is_err())
+    {
         tracing::warn!("the plans of a copy that failed stay");
     }
     Err(error)
