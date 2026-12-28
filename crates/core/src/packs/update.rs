@@ -61,7 +61,7 @@ use crate::{CoreCtx, Error, Result};
 
 /// Where the files of the user's own are kept that a pack took the place of,
 /// among what is noted of the contents of a server.
-const MINE: &str = "mine";
+pub(super) const MINE: &str = "mine";
 /// Where they are put together until the pack has come.
 const MINE_NEXT: &str = "mine-next";
 /// How a mod or plugin is named that is off.
@@ -193,7 +193,7 @@ fn forget_kept_with(
 }
 
 /// A folder beside what is noted of the contents of the server `id`.
-fn side_dir(state: &Path, id: &str, name: &str) -> Option<PathBuf> {
+pub(super) fn side_dir(state: &Path, id: &str, name: &str) -> Option<PathBuf> {
     is_file_name(id).then(|| state.join("content").join(id).join(name))
 }
 

@@ -334,7 +334,9 @@ impl Flow {
             // What was found on the disk counts, also where the list of the
             // page does not have it yet.
             let there = looked.has.clone().map(|at| {
-                let listed = page.lists.iter().find_map(|(kind, list)| {
+                // Also what came with the modpack, which has a list of its own.
+                let mut lists = page.lists.iter().chain(&page.pack.items);
+                let listed = lists.find_map(|(kind, list)| {
                     let item = list.iter().find(|item| item.at == at)?;
                     Some((*kind, item.name.clone()))
                 });

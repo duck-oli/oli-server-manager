@@ -243,6 +243,10 @@ impl AppModel {
             if matches!(**error, Error::RestoreUnfinished(_)) {
                 self.restore_broke_off(&job.server_id, cx);
             }
+            // Asked about by the screens of the pack, in place of saying it.
+            if self.pack_answers(&job, error) {
+                continue;
+            }
             // Told by [`AppModel::restore_backup`], which may ask anew instead.
             if job.work == Work::Restore && matches!(**error, Error::AlreadyRunning(_)) {
                 continue;

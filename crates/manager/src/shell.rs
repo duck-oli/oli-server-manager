@@ -25,7 +25,7 @@ use mcsm_ui::{
 
 use crate::{
     address::CopyAddress,
-    app::{AppModel, Content, Instead, Page, Question, ServerItem},
+    app::{AppModel, Content, Instead, PackChange, Page, Question, ServerItem},
     downloads,
     eula::{self, eula_dialog},
     pages::{Pages, settings, subject},
@@ -378,6 +378,26 @@ impl Shell {
                     BtnStyle::Primary,
                 )),
             ),
+            // What it gives up is lost: Enter alone does not say yes.
+            Question::PackWaits { count, change, .. } => {
+                let many = match count {
+                    0 => String::new(),
+                    count => format!(" {count}개"),
+                };
+                let label = match change {
+                    PackChange::Update(_) => "버리고 업데이트",
+                    PackChange::Undo(_) => "버리고 되돌리기",
+                };
+                let refused = answer.clone();
+                return dialog(format!("다음에 켤 때 바뀔 콘텐츠{many}가 있습니다."))
+                    .cancel_label("취소")
+                    .on_cancel(move |_, cx| refused(false, cx))
+                    .careful_action(label, BtnStyle::Primary, move |_, cx| {
+                        answer(true, cx);
+                        true
+                    })
+                    .open(window, cx);
+            }
             // With the dialog of its own, whose yes only a press gives.
             Question::Eula { id, .. } => {
                 let refused = answer.clone();
@@ -493,7 +513,9 @@ impl Shell {
         let items = MENU.into_iter().enumerate().map(|(ix, (to, icon))| {
             // What of the server's mods and plugins has something newer.
             let updates = match to {
-                Page::Content => model.backend().content_updates(&item.id),
+                Page::Content => {
+                    model.backend().content_updates(&item.id) + model.pack_updates(&item.id)
+                }
                 _ => 0,
             };
             let badge = (updates > 0).then_some(Badge::New(updates as u32));

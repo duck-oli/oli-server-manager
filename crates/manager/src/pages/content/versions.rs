@@ -23,8 +23,10 @@ use super::{ContentPage, text};
 use crate::shell::line;
 
 /// The versions, of which one is chosen.
-struct VersionList {
+pub(super) struct VersionList {
     versions: Vec<Version>,
+    /// What each is called: its number, unless [`VersionList::named`] said else.
+    names: Vec<String>,
     /// The id of the one that is there.
     current: String,
     /// The one that is marked, if any is.
@@ -34,7 +36,7 @@ struct VersionList {
 }
 
 impl VersionList {
-    fn new(versions: Vec<Version>, current: String, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(versions: Vec<Version>, current: String, cx: &mut Context<Self>) -> Self {
         let chosen = versions.iter().position(|version| version.id == current);
         let focus = versions.iter().map(|_| cx.focus_handle()).collect();
         let scroll = ScrollHandle::new();
@@ -43,6 +45,10 @@ impl VersionList {
             scroll.scroll_to_item(ix);
         }
         VersionList {
+            names: versions
+                .iter()
+                .map(|version| version.number.clone())
+                .collect(),
             versions,
             current,
             chosen,
@@ -51,8 +57,14 @@ impl VersionList {
         }
     }
 
+    /// Calls the versions otherwise than by their numbers alone.
+    pub(super) fn named(mut self, names: Vec<String>) -> Self {
+        self.names = names;
+        self
+    }
+
     /// The marked one, if it is another than the one that is there.
-    fn other(&self) -> Option<&Version> {
+    pub(super) fn other(&self) -> Option<&Version> {
         let chosen = self.versions.get(self.chosen?)?;
         (chosen.id != self.current).then_some(chosen)
     }
@@ -114,9 +126,10 @@ impl Render for VersionList {
                     true => "지금 버전".to_string(),
                     false => text::on_day(version.published, now),
                 };
+                let number = self.names[ix].clone();
                 let name = match early {
-                    Some(early) => format!("{} {early}", version.number),
-                    None => version.number.clone(),
+                    Some(early) => format!("{number} {early}"),
+                    None => number.clone(),
                 };
                 let focus = self.focus[ix].clone();
                 let list = cx.entity().downgrade();
@@ -150,7 +163,7 @@ impl Render for VersionList {
                             .items_baseline()
                             .gap(size::CONTROL_GAP)
                             .min_w_0()
-                            .child(div().truncate().child(version.number.clone()))
+                            .child(div().truncate().child(number))
                             .children(early.map(|early| {
                                 div()
                                     .text(style::CAPTION)

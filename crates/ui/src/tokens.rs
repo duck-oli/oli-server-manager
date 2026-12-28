@@ -548,6 +548,16 @@ pub mod size {
     pub const VERSION_ROW: Pixels = px(40.);
     pub const VERSION_GAP: Pixels = px(4.);
     pub const VERSIONS_SEEN: Pixels = px(216.);
+    /// The picture of the chosen modpack.
+    pub const PACK_TILE: Pixels = px(48.);
+    /// The card of a server's pack, how high the list of what is in it can be,
+    /// and the name of a place in the window of what was replaced.
+    pub const PACK_PAD_Y: Pixels = px(8.);
+    pub const PACK_PAD_X: Pixels = px(6.);
+    pub const PACK_INSIDE: Pixels = px(236.);
+    pub const PACK_KEPT_ROW: Pixels = px(44.);
+    /// As much of the list of kept files as is shown without scrolling.
+    pub const PACK_KEPT_LIST: Pixels = px(264.);
     pub const HOME_STATE: Pixels = px(156.);
     pub const HOME_PLAYERS: Pixels = px(74.);
     pub const HOME_MEMORY: Pixels = px(84.);

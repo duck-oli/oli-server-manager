@@ -256,9 +256,10 @@ pub fn explain(e: &Error) -> Notice {
             "모드팩이 정한 빌드를 이제 받을 수 없습니다.",
             "다른 모드팩 버전을 고르세요.",
         ),
+        // Where a button gives the changes up, it is asked there instead.
         Error::ContentWaits(_) => n(
             "다음에 켤 때 바뀔 콘텐츠가 있습니다.",
-            "그 변경을 버린 뒤 다시 하세요.",
+            "서버를 한 번 켠 뒤 다시 하세요.",
         ),
         Error::BadName(_) => n(
             "Windows에서 쓸 수 없는 이름입니다.",

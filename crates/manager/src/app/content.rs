@@ -27,7 +27,7 @@ use crate::messages::{Notice, explain, kind_of};
 /// How often updates are looked for while the app runs.
 const LOOK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// How long the look waits for a server that is starting before it asks again.
-const WHILE_STARTING: Duration = Duration::from_secs(1);
+pub(super) const WHILE_STARTING: Duration = Duration::from_secs(1);
 
 /// What `--demo` has the page of contents do once, for a picture of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +158,13 @@ impl AppModel {
                             "cannot look for updates"
                         );
                     }
+                    // A newer version of its modpack counts on the menu too.
+                    if this
+                        .update(cx, |model, cx| model.read_pack(&server, cx))
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
                 cx.background_executor().timer(LOOK_EVERY).await;
             }
@@ -170,7 +177,7 @@ impl AppModel {
         listed.map(|item| item.id.clone()).collect()
     }
 
-    fn one_is_starting(&self) -> bool {
+    pub(super) fn one_is_starting(&self) -> bool {
         self.servers
             .iter()
             .filter_map(|item| item.view())

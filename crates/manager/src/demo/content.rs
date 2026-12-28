@@ -276,7 +276,7 @@ fn locked(inner: &Arc<std::sync::Mutex<Inner>>) -> MutexGuard<'_, Inner> {
 }
 
 /// `value`, once `gate` says `false` if there is one.
-fn later<T: Send + 'static>(
+pub(super) fn later<T: Send + 'static>(
     gate: Option<watch::Receiver<bool>>,
     value: impl FnOnce() -> T + Send + 'static,
 ) -> Fut<T> {
@@ -312,6 +312,16 @@ impl DemoBackend {
     pub fn set_content(&self, id: &str, items: Vec<(Kind, Item)>) {
         let content = &mut self.lock().content;
         content.folders.entry(id.to_string()).or_default().items = items;
+        content.tell();
+    }
+
+    /// What the server has, as if all of it had come with its pack.
+    pub fn set_in_pack(&self, id: &str) {
+        let content = &mut self.lock().content;
+        if let Some(folder) = content.folders.get_mut(id) {
+            let items = folder.items.iter_mut();
+            items.for_each(|(_, item)| item.in_pack = true);
+        }
         content.tell();
     }
 
@@ -719,7 +729,7 @@ fn newer_version(project: String, newer: &Newer) -> Version {
 
 /// One of the mockup's, of Modrinth with a version, and with a newer one if
 /// there is one.
-fn found(dir: &str, name: &str, version: &str, newer: Option<&str>) -> Item {
+pub(super) fn found(dir: &str, name: &str, version: &str, newer: Option<&str>) -> Item {
     let slug = name.to_lowercase().replace(' ', "-");
     let file = format!("{slug}-{version}.jar");
     Item {
@@ -753,7 +763,7 @@ fn found(dir: &str, name: &str, version: &str, newer: Option<&str>) -> Item {
 }
 
 /// One the user put in by hand.
-fn own(dir: &str, file: &str, name: &str, version: Option<&str>) -> Item {
+pub(super) fn own(dir: &str, file: &str, name: &str, version: Option<&str>) -> Item {
     Item {
         at: ItemId::stand_in(&format!("{dir}/{file}")),
         file: file.to_string(),

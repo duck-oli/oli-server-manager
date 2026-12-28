@@ -149,8 +149,10 @@ Windows 설정의 "설치된 앱"에서 "oli server manager"를 제거합니다.
 | Quilt (`meta.quiltmc.org`, `maven.quiltmc.org`) | Quilt |
 | Forge (`files.minecraftforge.net`, `maven.minecraftforge.net`) | Forge |
 | NeoForge (`maven.neoforged.net`) | NeoForge |
-| GitHub (`api.github.com`, `github.com`) | Arclight, 이 앱의 새 버전 |
-| Modrinth (`api.modrinth.com`, `cdn.modrinth.com`) | 모드, 플러그인, 데이터팩. 찾는 말과 고른 분류, 서버의 종류와 버전, 프로젝트와 버전의 번호, 파일의 해시, 받을 파일과 그림의 주소를 보내고 파일은 보내지 않습니다 |
+| GitHub (`api.github.com`, `github.com`) | Arclight, 이 앱의 새 버전, 모드팩이 이곳에 있다고 적은 파일 |
+| Modrinth (`api.modrinth.com`, `cdn.modrinth.com`) | 모드, 플러그인, 데이터팩, 모드팩. 찾는 말과 고른 분류, 서버의 종류와 버전, 프로젝트와 버전의 번호, 파일의 해시, 받을 파일과 그림의 주소를 보내고 파일은 보내지 않습니다 |
+| GitHub (`raw.githubusercontent.com`) | 모드팩이 이곳에 있다고 적은 파일. 그 파일의 주소를 보냅니다 |
+| GitLab (`gitlab.com`) | 모드팩이 이곳에 있다고 적은 파일. 그 파일의 주소를 보냅니다 |
 
 - 요청에는 앱 이름과 버전(`mc-server-manager/0.2.0`)만 적습니다. 다른 인터넷 요청처럼 받는 쪽은 내 IP 주소를 볼 수 있습니다.
 - CurseForge에는 앱이 아무것도 묻지 않습니다. [CurseForge 열기]를 누르면 기본 브라우저로 그 페이지를 열고, 그 화면에 있는 30분 동안 다운로드 폴더에 새로 생기는 `.jar`, `.zip`, `.mrpack`의 이름만 봅니다. 눌러서 넣은 파일은 위의 Modrinth처럼 해시로 알아봅니다.

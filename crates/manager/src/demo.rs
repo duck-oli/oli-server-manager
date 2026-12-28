@@ -24,11 +24,12 @@ use mcsm_core::{
         ChangeId, Done, Edit, Item as ContentItem, ItemId, Kind as ContentKind, Left, Looked,
         OnBytes, Own, Told as ContentTold,
         choose::Choice,
-        modrinth::{Page as SearchPage, Query, Version},
+        modrinth::{Page as SearchPage, Query, Version, What as SearchWhat},
         worlds::{FoundWorld, PutWorld, World},
     },
     copy::{CopyRequest, CopySizes},
     core_change::{CanChange, CoreWish, Undo as CoreUndo, Why},
+    files::TextFile,
     import::{Folder, Found, ImportRequest, Seen},
     install::{InstallRequest, InstallWarning, Step},
     java::JavaHome,
@@ -37,6 +38,7 @@ use mcsm_core::{
     metrics::{FolderSize, Mark, MarkKind, Net, Overview, Space, Usage},
     model::{ArclightLoader, JavaChoice, JavaVendor, LaunchSpec, Server, ServerConfig, ServerKind},
     net_agent::{NetState, NoNet},
+    packs::{PackAbout, PackChanged, PackRequest, PackUndo, Read as PackRead, Source},
     ping::Players,
     places::Kind,
     plans::{
@@ -66,6 +68,7 @@ mod config;
 mod content;
 mod files;
 mod own;
+mod packs;
 
 pub use config::ConfigCall;
 pub use files::FileCall;
@@ -75,6 +78,12 @@ pub use files::FileCall;
 pub enum Call {
     /// The server and what was asked to become of its contents.
     ChangeContent(String, Vec<String>),
+    /// A server of a modpack, by its name.
+    MakePack(String),
+    /// The server, and whether it may be stopped for it.
+    UpdatePack(String, bool),
+    UndoPack(String, bool),
+    ForgetKept(String),
     TakeBackContent(String),
     DropContentWaiting(String),
     /// The server, and the name or address that was looked at.
@@ -245,6 +254,7 @@ struct Inner {
     copying: DemoCopying,
     content: content::DemoContent,
     own: own::DemoOwn,
+    packs: packs::DemoPacks,
 }
 
 #[derive(Default)]
@@ -3229,6 +3239,9 @@ impl Backend for DemoBackend {
     }
 
     fn search_content(&self, query: Query) -> Fut<Result<SearchPage>> {
+        if matches!(query.what, SearchWhat::Pack { .. }) {
+            return self.packs_searched(query);
+        }
         self.searched(query)
     }
 
@@ -3242,6 +3255,50 @@ impl Backend for DemoBackend {
 
     fn content_icon(&self, url: String) -> Fut<Result<Vec<u8>>> {
         self.icon_of(url)
+    }
+
+    fn modpack_versions(&self, project: &str) -> Fut<Result<Vec<Version>>> {
+        self.versions_of_pack(project)
+    }
+
+    fn look_at_pack(&self, source: Source) -> Fut<Result<PackRead>> {
+        self.pack_looked_at(source)
+    }
+
+    fn make_pack(&self, request: PackRequest) -> u64 {
+        self.made_of_pack(request)
+    }
+
+    fn pack_about(&self, id: &str) -> Fut<Option<PackAbout>> {
+        self.about_of(id)
+    }
+
+    fn newer_pack(&self, id: &str) -> Fut<Result<Option<Version>>> {
+        self.newer_of(id)
+    }
+
+    fn update_pack(&self, id: &str, to: Source, may_stop: bool) -> Fut<Result<PackChanged>> {
+        self.updated(id, to, may_stop)
+    }
+
+    fn pack_undo(&self, id: &str) -> Fut<Option<PackUndo>> {
+        ready(self.undo_of(id))
+    }
+
+    fn undo_pack(&self, id: &str, undo: PackUndo, may_stop: bool) -> Fut<Result<()>> {
+        ready(self.undone(id, undo, may_stop))
+    }
+
+    fn kept_files(&self, id: &str) -> Fut<Vec<String>> {
+        ready(self.kept_of(id))
+    }
+
+    fn forget_kept_files(&self, id: &str) -> Fut<Result<()>> {
+        ready(self.forgot_kept(id))
+    }
+
+    fn read_kept(&self, id: &str, name: &str) -> Fut<Result<TextFile>> {
+        self.kept_text(id, name)
     }
 
     fn choose_content(

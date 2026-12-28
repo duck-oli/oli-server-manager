@@ -16,6 +16,8 @@ use crate::shell::line;
 
 /// The categories of a search, each taken in or left out. It tells [`Narrowed`].
 pub(crate) struct Filters {
+    /// What the part is called, and the id of that line.
+    heading: (&'static str, &'static str),
     /// Each by Modrinth's name and as it is called.
     tags: &'static [(&'static str, &'static str)],
     /// `true` for one that a result has to have, `false` for one it must not.
@@ -28,7 +30,17 @@ impl EventEmitter<Narrowed> for Filters {}
 
 impl Filters {
     pub(crate) fn new(tags: &'static [(&'static str, &'static str)]) -> Self {
+        Filters::titled("found-categories", "분류", tags)
+    }
+
+    /// For another part than the categories that is narrowed the same way.
+    pub(crate) fn titled(
+        id: &'static str,
+        title: &'static str,
+        tags: &'static [(&'static str, &'static str)],
+    ) -> Self {
         Filters {
+            heading: (id, title),
             tags,
             marks: HashMap::new(),
         }
@@ -126,7 +138,7 @@ impl Render for Filters {
         div()
             .flex()
             .flex_col()
-            .child(heading("found-categories", "분류"))
+            .child(heading(self.heading.0, self.heading.1))
             .child(
                 div()
                     .flex()
