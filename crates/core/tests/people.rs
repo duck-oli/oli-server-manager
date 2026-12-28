@@ -988,27 +988,90 @@ async fn a_name_is_found_on_the_disk_first() {
     let mojang = mojang(ResponseTemplate::new(500)).await;
     let used = cache(&[
         ("Notch", NOTCH, FUTURE),
+        ("Notch", JEB, PAST),
         // A name that changed hands: the later end counts, wherever it stands.
-        ("Alex", JEB, "2027-05-01 00:00:00 +0000"),
-        ("Alex", NOTCH, "2027-04-01 00:00:00 +0000"),
+        ("Alex", JEB, "2999-05-01 00:00:00 +0000"),
+        ("Alex", NOTCH, "2999-04-01 00:00:00 +0000"),
     ]);
-    let ops = listed(&[("jeb_", JEB), ("Notch", JEB)]);
-    let banned = listed(&[("Dinnerbone", NOTCH)]);
-    let dir = server(&[
-        (PROPERTIES, ONLINE),
-        (CACHE, &used),
-        (OPS, &ops),
-        (BANNED, &banned),
-    ]);
+    let dir = server(&[(PROPERTIES, ONLINE), (CACHE, &used)]);
     // By the name in any case, and as it is written there.
     assert_eq!(find(&mojang, &dir, "nOTCH").await, found("Notch", NOTCH));
     assert_eq!(find(&mojang, &dir, "alex").await, found("Alex", JEB));
-    assert_eq!(find(&mojang, &dir, "JEB_").await, found("jeb_", JEB));
-    assert_eq!(
-        find(&mojang, &dir, "dinnerbone").await,
-        found("Dinnerbone", NOTCH)
-    );
+
+    // Without accounts, and behind a proxy, the files are believed however old.
+    let number = offline_uuid("Alex").to_string();
+    for (proxy, uuid) in [("false", number.as_str()), ("true", NOTCH)] {
+        let used = cache(&[("Alex", uuid, PAST)]);
+        let ops = listed(&[("jeb_", uuid)]);
+        let banned = listed(&[("Dinnerbone", uuid)]);
+        let proxy = format!("settings:\n  bungeecord: {proxy}\n");
+        let dir = server(&[
+            (PROPERTIES, OFFLINE),
+            ("spigot.yml", &proxy),
+            (CACHE, &used),
+            (OPS, &ops),
+            (BANNED, &banned),
+        ]);
+        for name in ["Alex", "jeb_", "Dinnerbone"] {
+            assert_eq!(find(&mojang, &dir, name).await, found(name, uuid));
+        }
+    }
     assert_eq!(questions(&mojang).await, 0);
+}
+
+/// The number of another account than any the files of these tests have.
+const NEW_HOLDER: &str = "c06f8906-4c8a-4911-9c29-ea1dbd1aab82";
+const NEW_HOLDER_PLAIN: &str = "c06f89064c8a49119c29ea1dbd1aab82";
+
+/// An entry that ran out, or says no time, is of one who may not have the name
+/// any more.
+#[tokio::test]
+async fn with_accounts_an_entry_that_ran_out_is_asked_anew() {
+    let mojang = mojang(answer(NEW_HOLDER_PLAIN, "Notch")).await;
+    let ran_out = cache(&[("Notch", NOTCH, PAST)]);
+    let no_time = cache(&[("Notch", NOTCH, "someday")]);
+    let none = listed(&[("Notch", NOTCH)]);
+    let ops = listed(&[("Notch", NOTCH)]);
+    for (at, used) in [&ran_out, &no_time, &none].into_iter().enumerate() {
+        let dir = server(&[(PROPERTIES, ONLINE), (CACHE, used), (OPS, &ops)]);
+        let found_now = find(&mojang, &dir, "Notch").await;
+        assert_eq!(found_now, found("Notch", NEW_HOLDER), "{used}");
+        assert_eq!(questions(&mojang).await, at + 1);
+    }
+}
+
+#[tokio::test]
+async fn with_accounts_a_name_only_on_a_list_is_asked() {
+    let mojang = mojang(answer(NEW_HOLDER_PLAIN, "Notch")).await;
+    let list = listed(&[("Notch", NOTCH)]);
+    for (at, file) in [OPS, WHITELIST, BANNED].into_iter().enumerate() {
+        let dir = server(&[(PROPERTIES, ONLINE), (file, &list)]);
+        let found_now = find(&mojang, &dir, "Notch").await;
+        assert_eq!(found_now, found("Notch", NEW_HOLDER), "{file}");
+        assert_eq!(questions(&mojang).await, at + 1);
+    }
+}
+
+#[tokio::test]
+async fn without_an_answer_a_number_that_may_have_changed_hands_gets_nothing() {
+    let used = cache(&[("Notch", NOTCH, PAST)]);
+    let list = listed(&[("Notch", NOTCH)]);
+    let dir = server(&[
+        (PROPERTIES, ONLINE),
+        (CACHE, &used),
+        (OPS, &list),
+        (WHITELIST, &list),
+        (BANNED, &list),
+    ]);
+    let broken = mojang(ResponseTemplate::new(500)).await;
+    assert_eq!(find(&broken, &dir, "Notch").await, Found::StartFirst);
+    let nobody = mojang(ResponseTemplate::new(404)).await;
+    assert_eq!(find(&nobody, &dir, "Notch").await, Found::NoSuchPlayer);
+    let gone = names_at(format!("http://127.0.0.1:{}", free_port()));
+    assert_eq!(
+        gone.find(dir.path(), "Notch").await.unwrap(),
+        Found::StartFirst
+    );
 }
 
 #[tokio::test]
@@ -1189,13 +1252,19 @@ async fn behind_a_proxy_only_the_disk_is_asked() {
 #[tokio::test]
 async fn a_bedrock_name_is_only_found_on_the_disk() {
     let mojang = mojang(ResponseTemplate::new(404)).await;
-    let used = cache(&[(".Steve", BEDROCK, FUTURE)]);
+    let used = cache(&[(".Steve", BEDROCK, PAST)]);
+    let allowed = listed(&[(".Kai", BEDROCK)]);
     for settings in [ONLINE, OFFLINE] {
-        let dir = server(&[(PROPERTIES, settings), (CACHE, &used)]);
+        let dir = server(&[
+            (PROPERTIES, settings),
+            (CACHE, &used),
+            (WHITELIST, &allowed),
+        ]);
         assert_eq!(
             find(&mojang, &dir, ".steve").await,
             found(".Steve", BEDROCK)
         );
+        assert_eq!(find(&mojang, &dir, ".kai").await, found(".Kai", BEDROCK));
         assert_eq!(find(&mojang, &dir, ".Alex").await, Found::StartFirst);
     }
     assert_eq!(questions(&mojang).await, 0);

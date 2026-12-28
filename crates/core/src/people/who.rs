@@ -3,7 +3,8 @@
 //! The server goes by the number: whoever has that of an operator is one,
 //! whatever their name. So a number is only taken for a name if it is of the kind
 //! the server now knows its players by, and where neither the files nor anyone
-//! else can tell which it is, the server has to run and tell.
+//! else can tell which it is, the server has to run and tell. An account can give
+//! its name up to another one, so with accounts an old file tells nothing.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -12,6 +13,7 @@ use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use md5::{Digest, Md5};
 use serde::Deserialize;
@@ -81,6 +83,9 @@ impl Names {
 
     /// The player of this name on the server in `server_dir`: as its files have
     /// them, else as Mojang or the server itself would make them.
+    ///
+    /// With accounts the files are only believed for one whom the server itself
+    /// would not ask about anew; any other name is asked of Mojang.
     pub async fn find(&self, server_dir: &Path, name: &str) -> Result<Found> {
         if !is_player_name(name) {
             return Err(Error::BadValue {
@@ -243,11 +248,28 @@ fn seen(server_dir: &Path) -> Vec<Seen> {
 
 /// The player the files of the server have under this name: of `usercache.json`
 /// the latest one, else the one the lists agree on.
+///
+/// With accounts a name may have changed hands since it was written down. There
+/// only an entry of `usercache.json` that has not expired is taken, and no list,
+/// which says no time. Geyser's names are not Mojang's to hand on.
 fn on_disk(server_dir: &Path, lists: &Lists, numbers: Numbers, name: &str) -> Option<Account> {
-    let seen = seen(server_dir);
+    let mut seen = seen(server_dir);
+    let only_fresh = numbers == Numbers::Accounts && !name.starts_with('.');
+    if only_fresh {
+        // A clock that cannot be read leaves nothing fresh.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok();
+        let now = now.and_then(|now| i64::try_from(now.as_secs()).ok());
+        seen.retain(|seen| {
+            let ends = seen.expires.zip(now);
+            ends.is_some_and(|(expires, now)| expires > now)
+        });
+    }
     let cached = of_name(seen.iter().map(|seen| &seen.who), numbers, name);
     if let Some(&latest) = cached.last() {
         return Some(latest.clone());
+    }
+    if only_fresh {
+        return None;
     }
     let listed = lists
         .ops
