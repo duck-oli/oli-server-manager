@@ -1640,31 +1640,101 @@ async fn an_undo_that_cannot_be_struck_off_is_not_offered_again() {
         2,
         "nothing was backed up for it"
     );
-    // A backup that is put back begins no exchange over it either.
+    // A backup that is put back waits for none of this. So that no way back
+    // is offered afterwards that nobody can vouch for, it goes for good.
     let backup = world.listed("a").await[0].id.clone();
-    let restored = world
+    let whole = mcsm_core::backup::What::Whole;
+    world
         .backups()
-        .restore(
-            "a",
-            Tab::Manual,
-            &backup,
-            mcsm_core::backup::What::Whole,
-            true,
-        )
-        .await;
-    assert!(
-        matches!(&restored, Err(Error::CoreUnsettled(_))),
-        "{restored:?}"
-    );
+        .restore("a", Tab::Manual, &backup, whole, true)
+        .await
+        .unwrap();
+    assert_eq!(world.backups().undo_of_core("a"), None);
 
-    // It is tried again with the next job, and at the next start.
+    // What could not be removed then goes with the next job, or at the
+    // next start.
     drop(held);
     world.backups().manual("a", "").await.unwrap();
     assert!(!world.undo_file("a").exists());
     assert!(!world.pending_file("a").exists());
     assert_eq!(world.backups().undo_of_core("a"), None);
+    let kind = match world.config("a").kind {
+        ServerKind::Purpur => ServerKind::Paper,
+        _ => ServerKind::Purpur,
+    };
+    world.keep(ServerKind::Paper, &NEW);
+    world.change("a", kind).await.unwrap();
+    assert!(world.backups().undo_of_core("a").is_some());
+}
+
+#[tokio::test]
+async fn notes_that_nothing_can_read_any_more_go_and_hold_up_nothing() {
+    let world = World::new();
+    world.keep(ServerKind::Vanilla, &NEW);
+    let outcome = |id: &str| {
+        let records = world.place.record(id);
+        records.with_extension("core")
+    };
+
+    // What is pending is no note of this app's any more.
+    world.add("a");
     world.change("a", ServerKind::Purpur).await.unwrap();
     assert!(world.backups().undo_of_core("a").is_some());
+    fs::write(world.pending_file("a"), b"{\"schema\": 1, \"half\"").unwrap();
+    // Nobody knows what it was of: nothing is offered by what is there.
+    assert_eq!(world.backups().undo_of_core("a"), None);
+    // And the next change goes on, with both of them gone.
+    world.change("a", ServerKind::Vanilla).await.unwrap();
+    let undo = world.backups().undo_of_core("a").expect("of this change");
+    assert_eq!(undo.kind, ServerKind::Purpur);
+    assert!(!world.pending_file("a").exists());
+
+    // What came of the last exchange says what nothing writes.
+    world.add("b");
+    world.change("b", ServerKind::Purpur).await.unwrap();
+    fs::copy(world.undo_file("b"), world.pending_file("b")).unwrap();
+    fs::write(outcome("b"), b"half").unwrap();
+    world.backups().manual("b", "").await.unwrap();
+    assert!(!world.undo_file("b").exists(), "both go together");
+    assert!(!world.pending_file("b").exists());
+    assert!(!outcome("b").exists());
+    assert_eq!(world.backups().undo_of_core("b"), None);
+    world.change("b", ServerKind::Vanilla).await.unwrap();
+    assert!(world.backups().undo_of_core("b").is_some());
+}
+
+#[tokio::test]
+async fn a_backup_is_put_back_past_notes_that_cannot_be_read_just_now() {
+    let world = World::new();
+    let dir = world.add_fake_with("a", "--world");
+    world.change("a", ServerKind::Purpur).await.unwrap();
+    let backup = world.listed("a").await[0].id.clone();
+    // Something is pending, and cannot be read just now.
+    fs::copy(world.undo_file("a"), world.pending_file("a")).unwrap();
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(world.pending_file("a"))
+        .unwrap();
+    world.run("a").await;
+
+    let whole = mcsm_core::backup::What::Whole;
+    world
+        .backups()
+        .restore("a", Tab::Manual, &backup, whole, true)
+        .await
+        .unwrap();
+
+    assert_eq!(world.config("a").kind, ServerKind::Paper);
+    assert_eq!(world.state("a"), RunState::Stopped);
+    assert!(dir.join("server.jar").is_file());
+    // The way back went before the exchange began: never only what is
+    // pending, which would offer it again.
+    assert!(!world.undo_file("a").exists());
+    drop(held);
+    world.backups().manual("a", "").await.unwrap();
+    assert!(!world.pending_file("a").exists());
+    assert_eq!(world.backups().undo_of_core("a"), None);
 }
 
 #[tokio::test]
@@ -2211,4 +2281,42 @@ fn find(folder: &Path, name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[test]
+fn a_change_whose_folder_was_given_up_offers_its_own_backup() {
+    // Paper became Purpur, which can be taken back. The change to Vanilla
+    // was broken off in the middle.
+    let root = tempfile::tempdir().unwrap();
+    let world = about_to_change(root.path());
+    let runtime = Runtime::new().unwrap();
+    runtime
+        .block_on(world.change("a", ServerKind::Purpur))
+        .unwrap();
+    let first = world.backups().undo_of_core("a").expect("there is one");
+    let dir = world.place.dir("a");
+    drop(world);
+    assert!(ended(root.path(), "change", Moment::Moved, 2));
+    // The user moves away what was put aside, as the app says to do when a
+    // folder cannot be made whole.
+    let aside = root.path().join("moved-away");
+    fs::rename(dir.join(SCRATCH), &aside).unwrap();
+
+    let world = World::open(root.path().to_path_buf());
+    let recovered = world.backups().recover_telling();
+    assert_eq!(recovered.len(), 1, "{recovered:?}");
+    assert!(recovered[0].2.is_err(), "it is told once that it is lost");
+    assert!(world.backups().recover_telling().is_empty());
+
+    // The folder may hold some of both cores. What mends it is the backup
+    // that was made for this change, not the one of the change before.
+    let undo = world.backups().undo_of_core("a").expect("there is one");
+    assert_eq!(undo.kind, ServerKind::Purpur);
+    assert_ne!(undo.backup, first.backup);
+    assert!(!world.pending_file("a").exists());
+    runtime
+        .block_on(world.backups().undo_core("a", &undo))
+        .unwrap();
+    assert_eq!(world.config("a").kind, ServerKind::Purpur);
+    assert_eq!(world.backups().undo_of_core("a"), None);
 }

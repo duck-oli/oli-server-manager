@@ -15,7 +15,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::future::join;
 use serde::{Deserialize, Serialize};
@@ -35,7 +35,7 @@ use crate::config::{level_name, load, world_path};
 use crate::cores::{CoreFile, CoreKey, CoreList};
 use crate::exchange::{
     Outcome, Purpose, Rewritten, SwapStep, Unit, concluded, forget_outcome, in_place, is_open,
-    is_unfinished, read_whole, spot, unwritten,
+    is_unfinished, is_unknown, read_whole, spot, unwritten,
 };
 use crate::files::handles::{failed, is_link};
 use crate::files::runs_elsewhere;
@@ -63,6 +63,9 @@ const CHUNK: usize = 256 * 1024;
 /// What of a `server.json` says which core the server has. The rest of it is
 /// what the user chose, and stays.
 const OF_THE_CORE: [&str; 6] = ["kind", "loader", "game", "build", "java_major", "launch"];
+/// How long at most a note that something holds is tried again, and how often.
+const HELD_LIMIT: Duration = Duration::from_secs(2);
+const HELD_POLL: Duration = Duration::from_millis(50);
 /// What Forge and NeoForge give to Java, which is the user's to change.
 const JVM_ARGS: &str = "user_jvm_args.txt";
 
@@ -226,8 +229,8 @@ impl Backups {
     /// Then a server that runs is stopped, all of it is backed up, and the
     /// files are exchanged. It is not started afterwards. Whatever goes wrong,
     /// the folder is then as it was, or else [`Error::RestoreUnfinished`] says
-    /// that it is not: the server is not started then until `recover`, or
-    /// asking for this again, has made it so. Once the first file is moved it
+    /// that it is not: the server is not started then until `recover` has
+    /// made it so, at the next start of the app. Once the first file is moved it
     /// goes to its end or back, whoever stops it.
     ///
     /// `seen` is what [`Self::can_change_core`] gave with its yes, to which
@@ -306,6 +309,11 @@ impl Backups {
         let Some(_turn) = self.turn_now(id) else {
             return Some(undo(false));
         };
+        // Nor what a job wrote down and could not settle since it was looked
+        // for above.
+        if may_be_there(&pending_file(state, id)?) {
+            return None;
+        }
         let is_it = |now: UndoNote| (now.backup, now.at) == (note.backup.clone(), note.at);
         if read_undo(&file).is_some_and(is_it) {
             forget_undo(state, id);
@@ -712,55 +720,136 @@ pub(crate) fn settle(this: &Backups, id: &str) -> Result<()> {
     let (Some(pending), Some(undo)) = (pending_file(state, id), undo_file(state, id)) else {
         return Ok(());
     };
+    let limit = this.options.held_limit.min(HELD_LIMIT);
     let unsettled = |error: Error| {
         tracing::warn!(server = %id, kind = error.kind(), "what is noted of a core is not settled");
         Error::CoreUnsettled(id.to_string())
     };
-    let Some(note) = read_note(&pending).map_err(unsettled)? else {
-        return Ok(());
+    let note = match read_note(&pending) {
+        Ok(None) => return Ok(()),
+        Ok(Some(note)) => note,
+        // No later try reads it: nobody will know what it was of, so no way
+        // back is offered by what is there.
+        Err(error) if is_damaged(&error) => {
+            return drop_both(state, id, limit).map_err(unsettled);
+        }
+        Err(error) => return Err(unsettled(error)),
     };
     // While the folder is between the two, nothing tells which it will be.
     if is_open(state, id) {
         return Err(Error::RestoreUnfinished(id.to_string()));
     }
     let exchange = note.doing.as_ref().map(|doing| doing.exchange.as_str());
-    let said = concluded(state, id).map_err(unsettled)?;
-    let said = said.filter(|(mark, _)| Some(mark.as_str()) == exchange);
-    // One of which nothing is said never got to its first file.
-    let came = matches!(said, Some((_, Outcome::Came)));
+    let said = match concluded(state, id) {
+        Ok(said) => said,
+        Err(error) if is_damaged(&error) => {
+            drop_both(state, id, limit).map_err(unsettled)?;
+            forget_outcome(state, id);
+            return Ok(());
+        }
+        Err(error) => return Err(unsettled(error)),
+    };
+    let said = said.filter(|(mark, _)| is_unknown(mark) || Some(mark.as_str()) == exchange);
     let takes_back = note.doing.as_ref().is_some_and(|doing| doing.undo);
     let step = || reached(Moment::Settling);
-    let done = match (came, takes_back) {
-        (false, _) => Ok(()),
+    let becomes_undo = || {
+        let renamed = || std::fs::rename(&pending, &undo).map_err(|error| failed(&undo, error));
+        patiently(limit, renamed)
+    };
+    let done = match (said.as_ref().map(|(_, outcome)| *outcome), takes_back) {
+        // One of which nothing is said never got to its first file.
+        (None | Some(Outcome::TakenBack), _) => Ok(()),
         // The way back of the change that came is the one to offer.
-        (true, false) => note_core(state, id, &note.comes).and_then(|()| {
+        (Some(Outcome::Came), false) => note_core(state, id, &note.comes).and_then(|()| {
             step();
-            std::fs::rename(&pending, &undo).map_err(|error| failed(&undo, error))
+            becomes_undo()
         }),
+        // The folder may hold some of both cores. The backup that was made
+        // for this change is the one that mends it: not the one before it.
+        // Which files are the app's nobody knows, so that stays as noted.
+        (Some(Outcome::Lost), false) => becomes_undo(),
+        // The same of a change that was being taken back: its backup mends
+        // the folder still.
+        (Some(Outcome::Lost), true) => Ok(()),
         // The files of the core are those from before again, and the way
         // back is taken: it goes before what says that it was.
-        (true, true) => {
+        (Some(Outcome::Came), true) => {
             let noted = match &note.core {
                 Some(list) => note_core(state, id, list),
-                None => {
-                    forget_core(state, id);
-                    Ok(())
-                }
+                None => forget_core(state, id),
             };
             noted.and_then(|()| {
                 step();
-                removed(&undo)
+                patiently(limit, || removed(&undo))
             })
         }
     };
     done.map_err(unsettled)?;
     step();
-    removed(&pending).map_err(unsettled)?;
+    patiently(limit, || removed(&pending)).map_err(unsettled)?;
     step();
     if said.is_some() {
         forget_outcome(state, id);
     }
     Ok(())
+}
+
+/// [`settle`] for a backup that is put back, which waits for nothing that is
+/// noted of the core. If the notes cannot be settled now, the way back goes
+/// with what is pending: the exchange that follows takes away what tells how
+/// the last change ended, and the next `settle` would offer the way back of
+/// the change before it. A folder that is still between two is left to
+/// whoever takes that back.
+pub(crate) fn settle_or_drop(this: &Backups, id: &str) {
+    let state = &this.ctx.paths.state;
+    if !matches!(settle(this, id), Err(Error::CoreUnsettled(_))) {
+        return;
+    }
+    let limit = this.options.held_limit.min(HELD_LIMIT);
+    if drop_both(state, id, limit).is_ok() {
+        return;
+    }
+    // The way back could not go: what is pending is made one that nothing
+    // reads, by which both go the next time.
+    tracing::warn!(server = %id, "the way back of a core stays to be removed");
+    if let Some(pending) = pending_file(state, id) {
+        let _ = std::fs::write(pending, b"");
+    }
+}
+
+/// Removes the way back of a change and then what is pending, never the
+/// second alone: nothing is offered by a note that nobody can vouch for.
+fn drop_both(state: &Path, id: &str, limit: Duration) -> Result<()> {
+    let (Some(pending), Some(undo)) = (pending_file(state, id), undo_file(state, id)) else {
+        return Ok(());
+    };
+    patiently(limit, || removed(&undo))?;
+    patiently(limit, || removed(&pending))
+}
+
+/// Whether a note could be read and says what nothing writes: no later try
+/// mends that.
+fn is_damaged(error: &Error) -> bool {
+    matches!(error, Error::Io { source, .. } if source.kind() == ErrorKind::InvalidData)
+}
+
+/// Tries `work` again for a while as long as something holds the file it is
+/// about, as a virus scanner does with what was just written.
+fn patiently(limit: Duration, mut work: impl FnMut() -> Result<()>) -> Result<()> {
+    let end = Instant::now() + limit;
+    loop {
+        let is_held = |error: &Error| match error {
+            Error::InUse { .. } => true,
+            Error::Io { source, .. } => source.kind() == ErrorKind::PermissionDenied,
+            _ => false,
+        };
+        match work() {
+            Err(error) if is_held(&error) && Instant::now() < end => {
+                std::thread::sleep(HELD_POLL);
+            }
+            done => return done,
+        }
+    }
 }
 
 /// [`settle`] for every server, when the app starts: none has a job yet. One

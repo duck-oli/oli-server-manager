@@ -1480,9 +1480,9 @@ mod tests {
         note_core(&state, "b", &stray).unwrap();
         assert_eq!(noted_core(&state, "b"), None);
 
-        forget_core(&state, "a");
+        forget_core(&state, "a").unwrap();
         assert_eq!(noted_core(&state, "a"), None);
-        forget_core(&state, "a");
+        forget_core(&state, "a").unwrap();
     }
 
     /// Which places of a new server's folder each kind fills, to decide

@@ -99,13 +99,15 @@ pub(crate) fn noted_core(state: &Path, id: &str) -> Option<CoreList> {
 }
 
 /// Removes that note, for a server that is in the list no more.
-pub(crate) fn forget_core(state: &Path, id: &str) {
+pub(crate) fn forget_core(state: &Path, id: &str) -> Result<()> {
     let Ok(file) = note_file(state, id) else {
-        return;
+        return Ok(());
     };
-    if let Err(error) = std::fs::remove_file(file)
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        tracing::warn!(server = id, kind = ?error.kind(), "the note of a core stays");
+    match std::fs::remove_file(&file) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            tracing::warn!(server = id, kind = ?error.kind(), "the note of a core stays");
+            Err(file_error(&file, error))
+        }
+        _ => Ok(()),
     }
 }

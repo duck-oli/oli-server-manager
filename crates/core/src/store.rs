@@ -838,7 +838,9 @@ impl Store {
         self.save_list(state, entries)?;
         // A folder that is added again may have another core by then, and is
         // not offered the change of this one to take back.
-        forget_core(&self.paths.state, &removed.id);
+        // It was told, and a folder that is added again under that id is
+        // noted anew.
+        let _ = forget_core(&self.paths.state, &removed.id);
         forget_undo(&self.paths.state, &removed.id);
         Ok(())
     }

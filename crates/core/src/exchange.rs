@@ -218,6 +218,9 @@ impl<'a> Swap<'a> {
             Standing::Unknown => Err(unfinished()),
             // Told this once. Keeping the server from starting would gain nothing.
             Standing::Lost => {
+                // Before the record goes that says so: whoever asked for
+                // another core knows that its folder may be between the two.
+                conclude_lost(self.state, id, &file)?;
                 std::fs::remove_file(&file).map_err(|error| failed(&file, error))?;
                 Err(unfinished())
             }
@@ -488,10 +491,16 @@ pub(crate) enum Outcome {
     Came,
     /// The folder is as it was before.
     TakenBack,
+    /// Nobody knows: what was put aside is gone, and the record was given
+    /// up. The folder may hold some of both.
+    Lost,
 }
 
 const CAME: &str = "came";
 const BACK: &str = "back";
+const LOST: &str = "lost";
+/// In the place of the mark of an exchange whose record cannot be read.
+const UNKNOWN: &str = "?";
 
 /// Writes down what came of the exchange of `record`, before the record says
 /// that the folder is whole: from then on nothing else tells which of the two
@@ -506,19 +515,41 @@ fn conclude(state: &Path, id: &str, record: &Record, outcome: Outcome) -> Result
     let word = match outcome {
         Outcome::Came => CAME,
         Outcome::TakenBack => BACK,
+        Outcome::Lost => LOST,
     };
+    say(state, &file, &format!("{} {word}", record.id))?;
+    reached(Moment::Concluded);
+    Ok(())
+}
+
+/// Writes down that the exchange of the record at `record` is given up as
+/// lost, if it was for another core as far as anything says. With its mark,
+/// or [`UNKNOWN`] if the record cannot be read.
+fn conclude_lost(state: &Path, id: &str, record: &Path) -> Result<()> {
+    let record = read_record(record, id).ok().flatten();
+    let purpose = record.as_ref().map(|record| record.purpose);
+    let Some(file) = intent_file(state, id) else {
+        return Ok(());
+    };
+    if purpose.unwrap_or_else(|| intended(state, id)) != Purpose::Core {
+        return Ok(());
+    }
+    let mark = record.map_or(UNKNOWN.to_string(), |record| record.id);
+    say(state, &file, &format!("{mark} {LOST}"))
+}
+
+/// Puts `said` into the note at `file`, on the disk when this returns.
+fn say(state: &Path, file: &Path, said: &str) -> Result<()> {
     let folder = state.join(RECORDS);
     std::fs::create_dir_all(&folder).map_err(|error| failed(&folder, error))?;
     let io = |source| Error::Io {
-        path: file.clone(),
+        path: file.to_path_buf(),
         source,
     };
-    let staged = stage(&file, format!("{} {word}", record.id).as_bytes())?;
+    let staged = stage(file, said.as_bytes())?;
     let written = staged.as_file().try_clone().map_err(io)?;
-    persist(staged, &file).map_err(io)?;
-    written.sync_all().map_err(io)?;
-    reached(Moment::Concluded);
-    Ok(())
+    persist(staged, file).map_err(io)?;
+    written.sync_all().map_err(io)
 }
 
 /// What came of the last exchange for another core in the folder of the
@@ -527,7 +558,9 @@ fn conclude(state: &Path, id: &str, record: &Record, outcome: Outcome) -> Result
 /// the server is open this does not hold yet.
 ///
 /// A note that cannot be read, or says what nothing writes, is an error: it
-/// may say what nobody may guess.
+/// may say what nobody may guess. The second, which no later try mends, is
+/// one of "invalid data". The mark of an exchange that was given up with a
+/// record nobody could read is [`is_unknown`].
 pub(crate) fn concluded(state: &Path, id: &str) -> Result<Option<(String, Outcome)>> {
     let Some(file) = intent_file(state, id) else {
         return Ok(None);
@@ -547,9 +580,16 @@ pub(crate) fn concluded(state: &Path, id: &str) -> Result<Option<(String, Outcom
     let outcome = match word {
         CAME => Outcome::Came,
         BACK => Outcome::TakenBack,
+        LOST => Outcome::Lost,
         _ => return Err(unsound()),
     };
     Ok(Some((mark.to_string(), outcome)))
+}
+
+/// Whether this is in the place of the mark of an exchange that nobody could
+/// read the record of: it may be any.
+pub(crate) fn is_unknown(mark: &str) -> bool {
+    mark == UNKNOWN
 }
 
 /// Takes away what [`concluded`] tells, once it is of no use any more.

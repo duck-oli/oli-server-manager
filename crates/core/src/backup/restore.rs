@@ -118,6 +118,9 @@ pub(crate) fn restore(
         Tab::Auto => home.auto_contents(backup).map(drop)?,
         Tab::Manual => asked.is_the_one(&*home.full_contents(backup)?)?,
     }
+    // Before the server is stopped: a backup is put back whatever is noted
+    // of the core, but not past a note that would offer an older way back.
+    crate::core_change::settle_or_drop(this, id);
     let _kept = stopped(this, job, id, may_stop)?;
     job.stage(Stage::Waiting);
     let unfinished = || Error::RestoreUnfinished(id.to_string());
@@ -126,9 +129,9 @@ pub(crate) fn restore(
         tracing::warn!(server = %id, kind = error.kind(), "cannot take back what was broken off");
         unfinished()
     })?;
-    // Nor over what the last change of the core left to be noted: the next
-    // exchange takes away what tells how that ended.
-    crate::core_change::settle(this, id)?;
+    // Once more for what was taken back just now: the next exchange takes
+    // away what tells how that ended.
+    crate::core_change::settle_or_drop(this, id);
     this.ctx.store.with_server(id, |server| {
         refuse_running(this, server)?;
         let root = resolved(&server.dir)?;
