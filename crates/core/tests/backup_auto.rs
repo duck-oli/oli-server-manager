@@ -1200,7 +1200,10 @@ fn the_newest_of_a_server_that_ended_in_order_stays_too() {
         clean("b", 1),
         unclean("c", 2),
         unclean("d", 3),
+        unclean("e", 4),
+        unclean("f", 5),
     ];
+    // Three of those that may be half written, as if there were no older one.
     assert_eq!(gone(&once), ["a", "c"]);
     let since = [clean("a", 0), unclean("b", 1), clean("c", 2)];
     assert_eq!(gone(&since), ["a", "b"]);

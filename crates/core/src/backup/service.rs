@@ -517,6 +517,7 @@ impl Backups {
     ) -> Result<()> {
         let (server, backup) = (id.to_string(), backup.to_string());
         self.run(id, Work::Restore, move |this, job| {
+            let is_bad = tab == Tab::Auto && !this.is_clean(&server, &backup);
             restore::restore(
                 this,
                 job,
@@ -527,9 +528,24 @@ impl Backups {
                     what,
                 },
                 may_stop,
-            )
+            )?;
+            this.supervisor.has_other_world(&server, is_bad);
+            Ok(())
         })
         .await
+    }
+
+    /// Whether the server had ended in order, or ran, when an automatic backup was
+    /// made of it.
+    fn is_clean(&self, id: &str, backup: &str) -> bool {
+        let all = || {
+            let Some(dir) = self.ctx.plans.get(id)?.backup.dir else {
+                return Ok(Vec::new());
+            };
+            self.open(id, &dir)?.weigh_readable()
+        };
+        let mut all = all().unwrap_or_default().into_iter();
+        !all.any(|one| one.id == backup && !one.clean)
     }
 
     /// Once when the app starts, before anything is done with a server: makes every
@@ -554,8 +570,8 @@ impl Backups {
     }
 
     /// Makes an automatic backup now. The caller has the turn of the server and that
-    /// of copying. If it is not `clean` the server did not end in order; that of a
-    /// run of now is known here.
+    /// of copying. If it is not `clean` the server did not end in order, which is known
+    /// here of its last run.
     pub(super) fn auto_now(&self, job: &Job, id: &str, cause: Cause, clean: bool) -> Result<Auto> {
         let home = self.home(id)?;
         if matches!(cause, Cause::Every { .. }) && self.is_nobody_new(id, &home)? {
@@ -574,8 +590,7 @@ impl Backups {
             &Copying {
                 reads_back: false,
                 take: &|server, worlds, running, at, p| {
-                    let ended = self.supervisor.state(id).borrow().clone();
-                    let is_bad = ended.killed || matches!(ended.state, RunState::Crashed { .. });
+                    let is_bad = self.supervisor.ended_badly(id);
                     home.back_up_with(
                         server,
                         worlds,

@@ -7,6 +7,7 @@ mod args;
 mod commands;
 mod console;
 mod counter;
+mod ends;
 mod log;
 mod meter;
 mod net;
@@ -34,6 +35,7 @@ use crate::net_agent::{NetAgent, NoNet};
 use crate::store::{Listed, Pace};
 use crate::{CoreCtx, Error, Result};
 
+use ends::Ends;
 use preflight::{AtStart, Inspected, inspect, is_free, next_listening};
 pub(crate) use preflight::{DEFAULT_PORT, can_start_in, listed_port};
 use process::{Record, time, warn};
@@ -230,9 +232,10 @@ impl Supervisor {
 
     pub fn with_options(ctx: CoreCtx, options: Options) -> Arc<Supervisor> {
         let store = ctx.store.clone();
+        let ends = Ends::open(ctx.paths.state.join("not-ended.json"));
         let supervisor = Arc::new(Supervisor {
             ctx,
-            shared: Arc::new(Shared::new(store, options)),
+            shared: Arc::new(Shared::new(store, ends, options)),
             slots: Mutex::default(),
             left: Mutex::default(),
         });
@@ -464,6 +467,17 @@ impl Supervisor {
     /// A backup of the server was made, whole or automatic.
     pub(crate) fn mark_backup(&self, id: &str, manual: bool) {
         self.slot(id).meter.backed_up(manual);
+    }
+
+    /// Whether the world of a server may be half written: its last run did not end in
+    /// order, whatever was done with the server since, or has not ended.
+    pub(crate) fn ended_badly(&self, id: &str) -> bool {
+        self.shared.ends.is_bad(id)
+    }
+
+    /// Another world was put in the place of that of a server that is off.
+    pub(crate) fn has_other_world(&self, id: &str, is_bad: bool) {
+        self.slot(id).has_other_world(is_bad);
     }
 
     /// How often processor, memory and network of the servers are read.

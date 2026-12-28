@@ -4003,11 +4003,11 @@ mod tests {
         end(2, 1, (true, false));
         assert_eq!(count(), 2, "and the good one before is not pushed out");
         end(6, 1, (true, false));
-        assert_eq!(count(), 2, "nor by a second one, but the first goes");
+        assert_eq!(count(), 3, "nor by a second one");
         end(7, 1, (false, false));
-        assert_eq!(count(), 2, "it crashed");
+        assert_eq!(count(), 3, "it crashed");
         end(8, 1, (true, true));
-        assert_eq!(count(), 2, "it was ended by force");
+        assert_eq!(count(), 3, "it was ended by force");
         end(9, 0, (true, false));
         assert_eq!(count(), 1, "tidied as ever");
     }
