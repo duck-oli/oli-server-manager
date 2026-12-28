@@ -1759,3 +1759,237 @@ fn a_folder_of_another_program_among_the_programs_is_not_taken() {
     std::fs::write(programs.join("held").join("more.txt"), "more").unwrap();
     wanting(programs.join("held")).unwrap();
 }
+
+/// A stand-in drive with what Windows uses on it, as the folders of Windows are
+/// named to the checks.
+fn a_pc(home: &mut Home) -> PathBuf {
+    let drive = testing::stand_in(home.root.path(), &mut home.base);
+    home.base
+        .protected
+        .locked
+        .extend(["Windows", "Program Files", "ProgramData"].map(|name| drive.join(name)));
+    drive
+}
+
+/// What the installer asks about the one folder `one`, before an installation.
+fn setup_of(home: &Home, one: &Path) -> (Spots, Spots) {
+    let present = Spots {
+        program: Some(PathBuf::new()),
+        ..home.spots()
+    };
+    (present, in_one_folder(one, "oli server manager").unwrap())
+}
+
+fn setup_check(home: &Home, one: &Path) -> Result<()> {
+    let (present, wanted) = setup_of(home, one);
+    check(&home.base, &present, &wanted)
+}
+
+/// The program as the installer lays it into the one folder.
+fn lay_program(one: &Path) {
+    std::fs::create_dir_all(one.join("app")).unwrap();
+    std::fs::write(one.join("app").join(crate::update::EXE), "the app").unwrap();
+}
+
+#[test]
+fn the_one_folder_of_the_installer_says_that_rights_are_needed() {
+    let mut home = Home::new();
+    let drive = a_pc(&mut home);
+    let programs = drive.join("Program Files");
+    let _locked = Locked::new(&drive);
+    // Missing or empty, right among the programs or right on the drive.
+    for one in [
+        programs.join("oli"),
+        programs.join("empty"),
+        drive.join("oli"),
+        drive.join("empty"),
+    ] {
+        let told = setup_check(&home, &one);
+        assert!(
+            matches!(
+                &told,
+                Err(Error::NeedsRights { folder, what: Use::Program }) if *folder == one
+            ),
+            "{told:?}"
+        );
+    }
+    assert!(!programs.join("oli").exists() && !drive.join("oli").exists());
+}
+
+#[test]
+fn the_one_folder_that_is_given_takes_every_place_also_a_second_time() {
+    let mut home = Home::new();
+    let drive = a_pc(&mut home);
+    let one = drive.join("Program Files").join("oli");
+    std::fs::create_dir(&one).unwrap();
+    // As the run with rights leaves it: the user may change what is in the folder
+    // and nothing above it.
+    let _locked = Locked::new(&drive);
+    let _given = Locked::to(&one, "(OI)(CI)M");
+
+    setup_check(&home, &one).unwrap();
+    let (_, wanted) = setup_of(&home, &one);
+    take(&home.base, &wanted).unwrap();
+    let paths = home.paths();
+    paths.present().unwrap();
+    assert_eq!(paths.java, one.join("java"));
+    assert_eq!(paths.cache, one.join("cache").join("cache"));
+    let settings = Store::open(&paths).unwrap().settings();
+    assert_eq!(settings.servers_dir, one.join("servers"));
+
+    // Installed again over it, with the registration lost: the program and the
+    // folders of the app are there by now.
+    lay_program(&one);
+    std::fs::create_dir(one.join("servers")).unwrap();
+    setup_check(&home, &one).unwrap();
+    take(&home.base, &wanted).unwrap();
+
+    // And where the app is asked to keep Java there again, after it was elsewhere.
+    change(&home.base, Kind::Java, &home.place("java")).unwrap();
+    change(&home.base, Kind::Cache, &home.place("cache")).unwrap();
+    let before = home.spots();
+    let back = Spots {
+        java: one.clone(),
+        cache: one.clone(),
+        ..before.clone()
+    };
+    check(&home.base, &before, &back).unwrap();
+}
+
+#[test]
+fn what_stays_after_a_removal_does_not_keep_the_app_from_coming_back() {
+    let mut home = Home::new();
+    let drive = a_pc(&mut home);
+    let one = drive.join("Program Files").join("oli");
+    // The worlds of the user, in the folder the app made for them.
+    std::fs::create_dir_all(one.join("servers").join("oak").join("world")).unwrap();
+    let _locked = Locked::new(&drive);
+    let _given = Locked::to(&one, "(OI)(CI)M");
+
+    setup_check(&home, &one).unwrap();
+    let (_, wanted) = setup_of(&home, &one);
+    take(&home.base, &wanted).unwrap();
+    assert!(one.join("servers").join("oak").join("world").is_dir());
+}
+
+#[test]
+fn a_folder_of_another_program_is_not_taken_for_the_one_folder() {
+    let mut home = Home::new();
+    let drive = a_pc(&mut home);
+    let programs = drive.join("Program Files");
+    // One with names like the app's own and something else in it, one with a
+    // program of its own in `app`, and a link.
+    std::fs::create_dir_all(programs.join("mixed").join("servers")).unwrap();
+    std::fs::write(programs.join("mixed").join("theirs.txt"), "theirs").unwrap();
+    std::fs::create_dir_all(programs.join("theirs").join("app")).unwrap();
+    std::fs::write(programs.join(r"theirs\app\theirs.exe"), "theirs").unwrap();
+    crate::install::private::tests::junction(&programs.join("linked"), &drive.join("empty"));
+    let others = [
+        programs.join("Other"),
+        programs.join("mixed"),
+        programs.join("theirs"),
+    ];
+    let deeper = programs.join("Other").join("oli");
+    // All of it can be written to, as by an administrator.
+    for one in others.iter().chain([&deeper, &programs.join("linked")]) {
+        assert_eq!(
+            refused(setup_check(&home, one)),
+            Refused::Locked(Spot::Program),
+            "{}",
+            one.display()
+        );
+    }
+    let _locked = Locked::new(&drive);
+    let filled = others.iter().map(|one| (one, Never::OthersFiles));
+    for (one, why) in filled.chain([(&deeper, Never::Deeper)]) {
+        let told = setup_check(&home, one);
+        assert!(
+            matches!(told, Err(Error::NoRights(told)) if told == why),
+            "{}: {told:?}",
+            one.display()
+        );
+    }
+}
+
+#[test]
+fn a_one_folder_that_is_windows_own_is_never_given() {
+    let mut home = Home::new();
+    let drive = a_pc(&mut home);
+    // What is Windows' own is named although it can be written to, and nothing is
+    // tried there; the rest of what can be written to stays refused as it was.
+    for one in [drive.join(r"Windows\oli"), drive.join("Program Files")] {
+        let told = setup_check(&home, &one);
+        assert!(
+            matches!(told, Err(Error::NoRights(Never::System))),
+            "{}: {told:?}",
+            one.display()
+        );
+    }
+    assert_eq!(
+        refused(setup_check(&home, &drive.join(r"ProgramData\oli"))),
+        Refused::Locked(Spot::Program)
+    );
+    let _locked = Locked::new(&drive);
+    for (one, why) in [
+        (drive.join(r"Windows\oli"), Never::System),
+        (drive.join(r"ProgramData\oli"), Never::Deeper),
+        (drive.join(r"Users\me\oli"), Never::Deeper),
+    ] {
+        let told = setup_check(&home, &one);
+        assert!(
+            matches!(told, Err(Error::NoRights(told)) if told == why),
+            "{}: {told:?}",
+            one.display()
+        );
+    }
+}
+
+#[test]
+fn a_new_one_folder_right_below_a_drive_is_for_this_user_alone() {
+    let mut home = Home::new();
+    let drive = a_pc(&mut home);
+    let elsewhere = home.place("downloads");
+    // The top of a drive takes folders from a user, but no files.
+    let _locked = Locked::to(&drive, "(RX,AD)");
+    let one = drive.join("oli");
+    let (present, mut wanted) = setup_of(&home, &one);
+    // Nothing else of the app is to be in it, so only the program brings it.
+    wanted.java.clone_from(&elsewhere);
+    wanted.cache.clone_from(&elsewhere);
+
+    check(&home.base, &present, &wanted).unwrap();
+    take(&home.base, &wanted).unwrap();
+
+    assert!(is_as_new(&one), "{}", access_of(&one));
+}
+
+/// What the run with rights leaves the user with is enough for what comes after:
+/// the folder above lets nothing of the user's be changed.
+#[test]
+fn in_a_folder_that_was_given_the_app_is_updated_and_the_folder_removed() {
+    use crate::update::{Places, Release};
+
+    let temp = tempfile::tempdir().unwrap();
+    let drive = testing::drive(temp.path());
+    let one = drive.join("Program Files").join("oli");
+    lay_program(&one);
+    let _locked = Locked::new(&drive);
+    let _given = Locked::to(&one, "(OI)(CI)M");
+
+    let app = one.join("app");
+    let places = Places::of(&app.join(crate::update::EXE));
+    let mut new = app.join(crate::update::EXE).into_os_string();
+    new.push(".update-new");
+    std::fs::write(new, "newer").unwrap();
+    let release = Release::made_up("9.0.0".parse().unwrap(), b"newer");
+    places.swap(&release).unwrap();
+    assert_eq!(std::fs::read(places.exe()).unwrap(), b"newer");
+    assert!(places.clean_old());
+
+    std::fs::remove_file(places.exe()).unwrap();
+    std::fs::remove_dir(&app).unwrap();
+    std::fs::remove_dir(&one).unwrap();
+    assert!(!one.exists());
+    // What the folder above lets the user do is nothing.
+    assert!(std::fs::create_dir(&one).is_err());
+}

@@ -328,6 +328,21 @@ pub(crate) fn is_among_programs(paths: &Paths, folder: &Path) -> bool {
     })
 }
 
+/// Whether `folder`, which need not be there, lies right in one of the two folders
+/// of the programs: no deeper, and with no link on the way.
+pub(crate) fn is_right_among_programs(paths: &Paths, folder: &Path) -> bool {
+    Spot::of(folder).is_some_and(|spot| {
+        // With more than the folder itself missing, it lies deeper.
+        let here = spot.is_there() || spot.full.parent() == Some(spot.above.as_path());
+        let there = pc_of(paths, &spot.target).zip(spot.target.to_str());
+        !spot.linked
+            && here
+            && there.is_some_and(|(pc, target)| {
+                policy::is_among_programs(target, &pc) && policy::place(target, &pc).is_ok()
+            })
+    })
+}
+
 /// Makes the folder `folder`, where none is. Right below a drive it is made as
 /// [`make_private`] makes one: every account of the PC could change it otherwise.
 pub(crate) fn make_folder(paths: &Paths, folder: &Path) -> std::io::Result<()> {
