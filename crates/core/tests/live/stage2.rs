@@ -87,9 +87,17 @@ impl Hands for Joined {
         }
     }
 
+    async fn start_after_crash(&self, id: &str, _crashed: u64) -> Result<(), StartError> {
+        self.start(id).await
+    }
+
     async fn stop(&self, id: &str, _starts_again: bool) -> mcsm_core::Result<()> {
         self.world.supervisor.stop(id).await
     }
+
+    /// The manager then makes the backup of a stop that is owed. These trials
+    /// look at no restart that does not come.
+    fn restart_over(&self, _id: &str) {}
 
     async fn backup(&self, id: &str, cause: Cause) -> mcsm_core::Result<Auto> {
         self.backups.auto(id, cause).await
@@ -108,9 +116,6 @@ struct Rig {
     told: Mutex<broadcast::Receiver<Told>>,
     working: JoinHandle<()>,
     wrong: Mutex<Vec<String>>,
-    /// A backup of the running server has failed: those that trial 2 needs are
-    /// then made with the server off, so that restoring is still tried.
-    cannot_while_on: AtomicBool,
 }
 
 impl Rig {
@@ -143,7 +148,6 @@ impl Rig {
             told,
             working,
             wrong: Mutex::default(),
-            cannot_while_on: AtomicBool::new(false),
         }
     }
 
@@ -392,25 +396,10 @@ impl Rig {
         info
     }
 
-    /// A backup for the restoring to put back.
+    /// A backup of the running server for the restoring to put back.
     async fn back_up(&self, tab: Tab) -> BackupInfo {
-        if !self.cannot_while_on.load(Ordering::SeqCst) {
-            match self.try_back_up(tab).await {
-                Ok(info) => return info,
-                Err(error) => {
-                    self.check(
-                        false,
-                        format!("a {tab:?} backup of the running server is made: {error:?}"),
-                    );
-                    self.cannot_while_on.store(true, Ordering::SeqCst);
-                }
-            }
-        }
-        self.note("the server is stopped for this backup");
-        self.world.stop(&self.id).await;
-        let info = self.try_back_up(tab).await.unwrap();
-        self.start().await;
-        info
+        let made = self.try_back_up(tab).await;
+        made.unwrap_or_else(|error| panic!("no {tab:?} backup to put back: {error:?}"))
     }
 
     /// Trial 1: a backup of each kind while the server is on.
@@ -420,7 +409,6 @@ impl Rig {
             let from = SystemTime::now();
             let made = self.try_back_up(tab).await;
             if let Err(error) = &made {
-                self.cannot_while_on.store(true, Ordering::SeqCst);
                 self.check(
                     false,
                     format!("a {tab:?} backup of the running server is made: {error:?}"),
@@ -1057,7 +1045,7 @@ async fn paper_newest_under_autosave() {
     under_autosave("stage2-autosave", None).await;
 }
 
-/// The same with a version of before the game's own answers got a word in front.
+/// The same with an older Paper, which keeps its interval in `bukkit.yml`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "downloads and runs a real server"]
 async fn paper_1_20_1_under_autosave() {
