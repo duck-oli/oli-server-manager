@@ -6,7 +6,11 @@
 use std::{collections::HashMap, time::Duration};
 
 use gpui_kit::Context;
-use mcsm_core::{content::ChangeId, files::RelPath, run::RunState};
+use mcsm_core::{
+    content::{ChangeId, Left},
+    files::RelPath,
+    run::RunState,
+};
 
 use super::{AppModel, Notification, Page, Question};
 use crate::messages::{Notice, explain, kind_of};
@@ -180,14 +184,15 @@ impl AppModel {
     pub(crate) fn tell_content_left(
         &mut self,
         server: &str,
-        left: Vec<String>,
+        left: Vec<Left>,
         cx: &mut Context<Self>,
     ) {
         if left.is_empty() {
             return;
         }
         let title = format!("'{}'에서 바꾸지 않은 것이 있습니다", self.name_of(server));
-        let notice = Notice::new(left.join(", "), "파일이 바뀌었는지 확인하세요.");
+        let names: Vec<String> = left.into_iter().map(|left| left.title).collect();
+        let notice = Notice::new(names.join(", "), "파일이 바뀌었는지 확인하세요.");
         self.tell(Notification::ContentLeft, &title, vec![notice], cx);
     }
 

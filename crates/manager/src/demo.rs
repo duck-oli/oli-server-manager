@@ -21,7 +21,7 @@ use mcsm_core::{
     catalog::Cached,
     config::{Change, ConfigFile, Document},
     content::{
-        ChangeId, Done, Edit, Item as ContentItem, ItemId, Kind as ContentKind,
+        ChangeId, Done, Edit, Item as ContentItem, ItemId, Kind as ContentKind, Left,
         Told as ContentTold, choose::Choice,
     },
     copy::{CopyRequest, CopySizes},
@@ -261,7 +261,7 @@ struct DemoBackups {
     recovered: Vec<(String, Result<Vec<String>>)>,
     core_recovered: Vec<(String, Result<Vec<String>>)>,
     /// What was not changed of the contents before a start, until it is told.
-    content_left: Vec<(String, Vec<String>)>,
+    content_left: Vec<(String, Vec<Left>)>,
     /// What each server can be changed back to.
     undos: HashMap<String, CoreUndo>,
     /// What is said of a change of a core, if not that it can be made with
@@ -1538,7 +1538,7 @@ impl DemoBackend {
     }
 
     /// What was left of the contents of servers when they were started.
-    pub fn set_content_left(&self, left: Vec<(String, Vec<String>)>) {
+    pub fn set_content_left(&self, left: Vec<(String, Vec<Left>)>) {
         self.lock().backups.content_left = left;
     }
 
@@ -3138,7 +3138,7 @@ impl Backend for DemoBackend {
         std::mem::take(&mut self.failed_backups().fresh)
     }
 
-    fn take_content_left(&self) -> Vec<(String, Vec<String>)> {
+    fn take_content_left(&self) -> Vec<(String, Vec<Left>)> {
         std::mem::take(&mut self.lock().backups.content_left)
     }
 

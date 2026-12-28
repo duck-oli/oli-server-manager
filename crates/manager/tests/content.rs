@@ -11,7 +11,7 @@ use gpui_kit::{
 };
 use mcsm_core::{
     Error,
-    content::{From, Item, ItemId, Kind},
+    content::{From, Item, ItemId, Kind, Left, Why},
     model::ServerKind,
     run::{RunState, StartError},
 };
@@ -557,7 +557,12 @@ fn what_a_start_left_as_it_was_is_told_once(cx: &mut TestAppContext) {
     backend.set_state(OAK, RunState::Stopped);
     backend.set_content_left(vec![(
         OAK.to_string(),
-        vec!["Vault".to_string(), "LuckPerms".to_string()],
+        ["Vault", "LuckPerms"]
+            .map(|title| Left {
+                title: title.to_string(),
+                why: Why::Changed,
+            })
+            .to_vec(),
     )]);
     let run = launch(cx, backend);
 

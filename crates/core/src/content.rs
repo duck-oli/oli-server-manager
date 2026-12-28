@@ -28,7 +28,7 @@ use crate::paths::{Paths, is_file_name};
 use crate::store::{Store, read_json, write_json};
 
 pub(crate) use change::copy_notes;
-pub use change::{Applied, Bin, ChangeId, Done, Edit, Told};
+pub use change::{Applied, Bin, ChangeId, Done, Edit, Left, Told, Why};
 
 use change::{Before, Next};
 pub use own::{Looked, Own};
@@ -350,8 +350,6 @@ pub struct Contents {
     http: Arc<Http>,
     /// In place of the Recycle Bin, for tests.
     bin: Mutex<Option<Bin>>,
-    /// Where downloads are kept until they are put in.
-    cache: PathBuf,
     modrinth: Modrinth,
     servers: Mutex<HashMap<String, Arc<Held>>>,
     /// Held while a record is written or removed, so that a late write does not
@@ -434,7 +432,6 @@ impl Contents {
             store,
             http,
             bin: Mutex::default(),
-            cache: paths.cache.clone(),
             modrinth,
             servers: Mutex::default(),
             writing: Mutex::default(),
@@ -509,17 +506,17 @@ impl Contents {
         })
     }
 
-    /// Writes the record as it is in memory now. A failure is only logged: the
-    /// list goes by what is in memory.
-    fn save(&self, id: &str, held: &Held) {
+    /// Writes the record as it is in memory now, and tells whether it is
+    /// written. A failure is only logged: the list goes by what is in memory.
+    fn save(&self, id: &str, held: &Held) -> bool {
         let _writing = lock(&self.writing);
         // Not for a server that was taken off the list meanwhile.
         if !self.store.ids().iter().any(|listed| listed == id) {
-            return;
+            return false;
         }
         let record = lock(&held.memory).record.clone();
         let (Some(record), Some(file)) = (record, self.record_file(id)) else {
-            return;
+            return false;
         };
         let made = file.parent().map_or(Ok(()), std::fs::create_dir_all);
         let written = made
@@ -528,10 +525,11 @@ impl Contents {
                 source,
             })
             .and_then(|()| write_json(&file, &record));
-        if let Err(error) = written {
-            let why = kind_of(&error);
+        if let Err(error) = &written {
+            let why = kind_of(error);
             tracing::warn!(server = id, "the record of content was not written: {why}");
         }
+        written.is_ok()
     }
 }
 

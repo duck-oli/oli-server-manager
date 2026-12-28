@@ -112,7 +112,7 @@ impl Contents {
                 (dir, name, true)
             }
             Own::Url(address) => {
-                let (download, name) = self.fetch(&address, &on, &cancel).await?;
+                let (download, name) = self.fetch_own(&address, &on, &cancel).await?;
                 let file = download.file.clone();
                 fetched = Some(download);
                 (file, name, false)
@@ -202,7 +202,7 @@ impl Contents {
 
     /// Downloads what is at the address into the cache, under a name of the app's
     /// own. With it comes the name the address gives it.
-    async fn fetch(
+    async fn fetch_own(
         &self,
         address: &str,
         on: &OnBytes,
@@ -216,7 +216,7 @@ impl Contents {
         let name = name_at(&url)?;
         let http = self.http.for_public(trusted)?;
 
-        let dir = self.cache.join("content");
+        let dir = self.blocking(|contents| contents.cache_dir()).await?;
         let file = dir.join(format!("own-{}", Uuid::new_v4().simple()));
         self.blocking(move |_| {
             fs::create_dir_all(&dir).map_err(|source| Error::Io { path: dir, source })
