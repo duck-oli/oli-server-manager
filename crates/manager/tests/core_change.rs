@@ -295,6 +295,7 @@ fn concerns_of(wish: &CoreWish) -> CanChange {
     CanChange::Yes {
         concerns,
         may_exceed: false,
+        seen: CoreSeen::stand_in(0),
     }
 }
 
@@ -386,6 +387,8 @@ fn an_answer_for_an_older_choice_is_dropped(cx: &mut TestAppContext) {
     run.click(cx, CHANGE);
     // Nothing can be agreed to before the answer is there.
     assert!(run.disabled(cx, "바꾸기"));
+    // What the second answer is given of is not what the first one was.
+    run.backend.outdate_core_answers();
     run.click(cx, "Vanilla");
     let asked = run.asked();
     assert_eq!(asked, 2, "once at the start, once for the kind");
@@ -403,7 +406,7 @@ fn an_answer_for_an_older_choice_is_dropped(cx: &mut TestAppContext) {
     let changes = run.changes();
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].0.kind, ServerKind::Vanilla);
-    assert_eq!(changes[0].1, CoreSeen(2));
+    assert_eq!(changes[0].1, CoreSeen::stand_in(1));
 }
 
 #[gpui_kit::test]
@@ -414,6 +417,7 @@ fn a_refused_change_says_why_and_cannot_be_pressed(cx: &mut TestAppContext) {
         _ => CanChange::Yes {
             concerns: Vec::new(),
             may_exceed: false,
+            seen: CoreSeen::stand_in(0),
         },
     });
     run.click(cx, CHANGE);
@@ -449,6 +453,7 @@ fn a_running_server_is_asked_about_first(cx: &mut TestAppContext) {
     run.backend.set_core_answers(|_| CanChange::Yes {
         concerns: Vec::new(),
         may_exceed: true,
+        seen: CoreSeen::stand_in(0),
     });
     run.click(cx, CHANGE);
     run.answer(cx, "끄고 바꾸기");
@@ -638,13 +643,19 @@ fn a_server_that_is_another_by_now_is_asked_about_anew(cx: &mut TestAppContext) 
     let run = stopped(cx);
     run.click(cx, CHANGE);
     let asked = run.asked();
-    run.backend
-        .fail_next_backup(Error::Changing(OAK.to_string()));
+    // The server changes under the window, which goes on showing its answer.
+    run.backend.outdate_core_answers();
     run.answer(cx, "바꾸기");
     assert_eq!(run.changes().len(), 1);
     assert!(run.has(cx, "코어 바꾸기"), "the window is there again");
     assert_eq!(run.asked(), asked + 1);
     assert_eq!(run.value(cx, "빌드"), "95 (최신)");
+
+    // What it is given of now is handed on, and that goes through.
+    run.click(cx, "Purpur");
+    run.answer(cx, "바꾸기");
+    assert_eq!(run.changes()[1].1, CoreSeen::stand_in(1));
+    assert!(!run.has(cx, "코어 바꾸기"), "{:?}", run.names(cx));
 }
 
 #[gpui_kit::test]

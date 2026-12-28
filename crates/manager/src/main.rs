@@ -68,8 +68,8 @@ use mcsm_core::{
     places::{self, Kind},
 };
 use mcsm_manager::{
-    AppModel, Backend, BackupDemo, CoreBackend, CoreDemo, Desktop, HomeDemo, Notification, Page,
-    ScheduleDemo, autostart,
+    AppModel, Backend, BackupDemo, CoreBackend, CoreDemo, CoreSeen, Desktop, HomeDemo,
+    Notification, Page, ScheduleDemo, autostart,
     demo::{DEMO_FOLDER, DemoBackend},
     explain, installer,
     logfile::LogFile,
@@ -347,6 +347,8 @@ fn core_demo(variant: &str, backend: &DemoBackend) -> Option<CoreDemo> {
         backend.set_core_answers(move |_| CanChange::Yes {
             concerns: vec![concern],
             may_exceed: false,
+            // The demo puts its own in.
+            seen: CoreSeen::stand_in(0),
         });
     };
     match variant {

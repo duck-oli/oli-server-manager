@@ -283,6 +283,10 @@ pub trait FilesApi: Send + Sync {
     fn write_text(&self, path: RelPath, original: TextFile, text: String) -> Fut<Result<TextFile>>;
 }
 
+/// What a yes to a change of a core was given of, which [`Backend::change_core`]
+/// takes back.
+pub use mcsm_core::core_change::Seen as CoreSeen;
+
 pub trait Backend: 'static {
     /// Every listed server, also those that cannot be read.
     fn servers(&self) -> Fut<Vec<ServerEntry>>;
@@ -493,17 +497,20 @@ pub trait Backend: 'static {
 
     // The core of a server
     /// Whether the core of a server can be changed to this, and what is to
-    /// be said first. Nothing is changed for it. With the answer comes what
-    /// it was given of, which `change_core` takes back.
-    fn can_change_core(&self, id: &str, wish: CoreWish) -> Fut<(CanChange, CoreSeen)>;
+    /// be said first. Nothing is changed for it. A yes comes with what was
+    /// looked at, for `change_core`.
+    fn can_change_core(&self, id: &str, wish: CoreWish) -> Fut<CanChange>;
     /// The kinds that the server cannot be changed to at all, as its world is,
     /// with why. Reads the disk.
     fn refused_core_kinds(&self, id: &str) -> Fut<Vec<(ServerKind, Error)>>;
     /// Changes the core after a backup of all of the server, which is stopped
     /// for it if it runs and is not started afterwards. It is among
     /// [`Backend::backup_jobs`], by which it is stopped while that can be.
-    /// `seen` came with the answer the user agreed to: if that is not how the
-    /// server is any more it is `Error::Changing`, with nothing stopped.
+    ///
+    /// `seen` is what the yes of `can_change_core` came with, to which the
+    /// user agreed. If the server is another by now, or there is something
+    /// else to say of the change, it is `Error::Changing` and nothing is
+    /// done: it is asked and confirmed anew.
     fn change_core(&self, id: &str, wish: CoreWish, seen: CoreSeen) -> Fut<Result<()>>;
     /// The core the server had before its last change, while that can be
     /// taken back.
@@ -521,13 +528,6 @@ pub trait Backend: 'static {
     fn layout(&self) -> Fut<Layout>;
     fn change_layout(&self, change: LayoutChange) -> Fut<Result<Layout>>;
 }
-
-/// What the core saw of a server when it said that its core can be changed: its
-/// core, the version of its world and what is to be said first. A stand-in of
-/// this app until the core gives it with its answer; [`CoreBackend`] has
-/// nothing to hand on until then.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CoreSeen(pub u64);
 
 /// The error of a task that broke off.
 fn broke_off() -> Error {
@@ -1721,12 +1721,12 @@ impl Backend for CoreBackend {
 
     // The core of a server
 
-    fn can_change_core(&self, id: &str, wish: CoreWish) -> Fut<(CanChange, CoreSeen)> {
+    fn can_change_core(&self, id: &str, wish: CoreWish) -> Fut<CanChange> {
         let id = id.to_string();
         let asked = self.with_backups(move |backups| async move {
             Ok(backups.can_change_core(&id, &wish).await)
         });
-        Box::pin(async move { (asked.await.unwrap_or_else(CanChange::No), CoreSeen(0)) })
+        Box::pin(async move { asked.await.unwrap_or_else(CanChange::No) })
     }
 
     fn refused_core_kinds(&self, id: &str) -> Fut<Vec<(ServerKind, Error)>> {
@@ -1756,9 +1756,9 @@ impl Backend for CoreBackend {
         })
     }
 
-    fn change_core(&self, id: &str, wish: CoreWish, _seen: CoreSeen) -> Fut<Result<()>> {
+    fn change_core(&self, id: &str, wish: CoreWish, seen: CoreSeen) -> Fut<Result<()>> {
         let id = id.to_string();
-        self.with_backups(move |backups| async move { backups.change_core(&id, wish).await })
+        self.with_backups(move |backups| async move { backups.change_core(&id, wish, seen).await })
     }
 
     fn undo_of_core(&self, id: &str) -> Fut<Option<CoreUndo>> {
@@ -2181,9 +2181,13 @@ impl Joined {
             return;
         }
         if self.backups.stopped_by_job(id, run).is_some() {
+            // Owed from now on, before anything is waited for: if the app
+            // ends meanwhile, its next start makes up for it.
+            self.note(id, true).await;
             // What it comes to is known once that job is over.
             self.backups.until_free(id).await;
             if self.backups.stopped_by_job(id, run) == Some(true) {
+                self.note(id, false).await;
                 return;
             }
         }
@@ -3337,6 +3341,62 @@ mod tests {
             let seen_to = joined.until_seen_to("a", 8);
             tokio::time::timeout(PATIENCE, seen_to).await.unwrap();
         });
+    }
+
+    #[test]
+    fn a_run_that_a_job_stopped_is_backed_up_unless_the_job_did() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let backend = CoreBackend::open(&paths_in(&temp), runtime.handle().clone()).unwrap();
+        add_with_world(&backend, &temp.path().join("a"), "a", true);
+        started(&backend);
+        let states = watch::Sender::new(RunSnapshot::STOPPED);
+        let seen = watch::Sender::new(None);
+        let joined = backend.joined.clone();
+        runtime.spawn(see_to_ends(
+            Arc::downgrade(&joined),
+            "a".to_string(),
+            states.subscribe(),
+            seen.clone(),
+        ));
+        let run = |number: u64| {
+            states.send_replace(RunSnapshot {
+                state: RunState::Running {
+                    since: SystemTime::now(),
+                },
+                run: Some(number),
+                last_run: Some(number),
+                killed: false,
+            });
+            states.send_replace(RunSnapshot {
+                state: RunState::Stopped,
+                run: None,
+                last_run: Some(number),
+                killed: false,
+            });
+            until("its end is seen to", || *seen.borrow() == Some(number));
+        };
+        let note = backend.ctx.paths.state.join(NOTE_FILE);
+
+        // The job that stopped it has backed it up: nothing is owed.
+        joined.backups.say_stopped_by_job("a", 1, true);
+        run(1);
+        assert!(automatic(&backend, "a").is_empty());
+        assert!(!note.exists(), "it is taken off the note again");
+
+        // It made no backup after all: the one for the stop is made.
+        joined.backups.say_stopped_by_job("a", 2, false);
+        run(2);
+        assert_eq!(automatic(&backend, "a").len(), 1);
+        assert_eq!(automatic(&backend, "a")[0].cause, Cause::OnStop);
+        assert!(!note.exists());
+
+        // Windows ends while that job goes on: the backup is owed from
+        // before anything is waited for, so the next start makes it.
+        joined.backups.say_stopped_by_job("a", 3, false);
+        *locked(&joined.session) = true;
+        run(3);
+        assert_eq!(read_note(&note), ["a"]);
     }
 
     #[test]

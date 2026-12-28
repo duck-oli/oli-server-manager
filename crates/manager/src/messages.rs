@@ -446,6 +446,10 @@ pub fn explain(e: &Error) -> Notice {
                 "인터넷 연결을 확인하고 버전 목록을 새로 받은 뒤 다시 시도하세요.",
             ),
         },
+        Error::CoreUnsettled(_) => n(
+            "지난 코어 바꾸기의 기록을 읽지 못해 마무리하지 못했습니다.",
+            "구동기를 다시 켜면 다시 시도합니다. 그때까지 이 서버의 코어는 바꾸거나 되돌릴 수 없습니다.",
+        ),
         // The core is downloaded anew instead, so this is not seen.
         Error::CoreDamaged => n("보관한 코어가 손상되었습니다.", "다시 시도하세요."),
         Error::BadLevelFile(_) => n(

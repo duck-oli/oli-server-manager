@@ -241,8 +241,9 @@ struct DemoBackups {
     /// What is said of a change of a core, if not that it can be made with
     /// nothing to tell.
     answers: Option<CoreAnswers>,
-    /// Numbers what each answer was given of.
-    seen: u64,
+    /// How often a core was changed or changed back: what was asked before
+    /// the last time is not what is there.
+    core_changes: u64,
     /// The answers that are held back, oldest first, once they are.
     held_core_answers: Option<VecDeque<watch::Sender<bool>>>,
     /// Holds back the end of a change and of an undo.
@@ -1381,6 +1382,11 @@ impl DemoBackend {
         if let Some(gate) = held.and_then(|held| held.remove(which)) {
             gate.send_replace(false);
         }
+    }
+
+    /// Makes what was answered so far not be of the server as it is any more.
+    pub fn outdate_core_answers(&self) {
+        self.lock().backups.core_changes += 1;
     }
 
     /// From now on a change of a core and its undo do not end until let go.
@@ -2747,20 +2753,23 @@ impl Backend for DemoBackend {
         ready(std::mem::take(&mut self.lock().backups.core_recovered))
     }
 
-    fn can_change_core(&self, id: &str, wish: CoreWish) -> Fut<(CanChange, CoreSeen)> {
+    fn can_change_core(&self, id: &str, wish: CoreWish) -> Fut<CanChange> {
         self.call(Call::CanChangeCore(id.to_string(), wish.clone()));
         let mut inner = self.lock();
         let backups = &mut inner.backups;
-        let answer = match (backups.error.take(), &backups.answers) {
+        let mut answer = match (backups.error.take(), &backups.answers) {
             (Some(error), _) => CanChange::No(error),
             (None, Some(answers)) => answers(&wish),
             (None, None) => CanChange::Yes {
                 concerns: Vec::new(),
                 may_exceed: false,
+                seen: CoreSeen::stand_in(backups.core_changes),
             },
         };
-        backups.seen += 1;
-        let answer = (answer, CoreSeen(backups.seen));
+        // Whatever a test has set, it is said of the server as it is now.
+        if let CanChange::Yes { seen, .. } = &mut answer {
+            *seen = CoreSeen::stand_in(backups.core_changes);
+        }
         let gate = backups.held_core_answers.as_mut().map(|held| {
             let gate = watch::Sender::new(true);
             held.push_back(gate.clone());
@@ -2781,11 +2790,16 @@ impl Backend for DemoBackend {
     }
 
     fn change_core(&self, id: &str, wish: CoreWish, seen: CoreSeen) -> Fut<Result<()>> {
-        self.call(Call::ChangeCore(id.to_string(), wish.clone(), seen));
+        self.call(Call::ChangeCore(id.to_string(), wish.clone(), seen.clone()));
         let mut inner = self.lock();
         if let Some(error) = inner.backups.error.take() {
             return ready(Err(error));
         }
+        // Only the server that the user was told of.
+        if seen != CoreSeen::stand_in(inner.backups.core_changes) {
+            return ready(Err(Error::Changing(id.to_string())));
+        }
+        inner.backups.core_changes += 1;
         let Some(server) = inner.servers.iter_mut().find(|one| one.config.id == id) else {
             return ready(Err(Error::UnknownServer(id.to_string())));
         };
@@ -2825,6 +2839,7 @@ impl Backend for DemoBackend {
         let Some(undo) = inner.backups.undos.remove(id) else {
             return ready(Err(Error::Changing(id.to_string())));
         };
+        inner.backups.core_changes += 1;
         if let Some(server) = inner.servers.iter_mut().find(|one| one.config.id == id) {
             server.config.kind = undo.kind;
             server.config.loader = undo.loader;

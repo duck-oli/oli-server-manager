@@ -192,7 +192,7 @@ impl SettingsPage {
                 game: config.game,
                 build: None,
             },
-            seen: CoreSeen(0),
+            seen: CoreSeen::stand_in(0),
             may_exceed: false,
         })
     }
@@ -572,7 +572,7 @@ impl CoreWindow {
             .backend()
             .can_change_core(&self.server, wish);
         cx.spawn(async move |window, cx| {
-            let (answer, seen) = answer.await;
+            let answer = answer.await;
             let _ = window.update(cx, |window, cx| {
                 // Another choice was made meanwhile.
                 if window.asked != asked {
@@ -582,6 +582,7 @@ impl CoreWindow {
                     CanChange::Yes {
                         concerns,
                         may_exceed,
+                        seen,
                     } => Answer::Yes {
                         concerns,
                         may_exceed,
@@ -623,7 +624,9 @@ impl CoreWindow {
     fn agreed(&self, cx: &App) -> Option<Agreed> {
         let wish = self.chosen(cx)?;
         let Answer::Yes {
-            may_exceed, seen, ..
+            may_exceed,
+            ref seen,
+            ..
         } = self.answer
         else {
             return None;
@@ -638,7 +641,7 @@ impl CoreWindow {
         ready.then(|| Agreed {
             server: self.server.clone(),
             wish,
-            seen,
+            seen: seen.clone(),
             may_exceed,
         })
     }
