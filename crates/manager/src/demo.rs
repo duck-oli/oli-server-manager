@@ -2129,6 +2129,14 @@ impl Backend for DemoBackend {
         self.refuses_starts.store(!takes, Ordering::SeqCst);
     }
 
+    fn end_starts_unless(&self, in_the_way: &mut dyn FnMut() -> bool) -> bool {
+        let ends = !in_the_way();
+        if ends {
+            self.take_starts(false);
+        }
+        ends
+    }
+
     fn stop_all(&self, _: Duration) -> Fut<()> {
         self.call(Call::StopAll);
         ready(())

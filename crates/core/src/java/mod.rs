@@ -20,11 +20,11 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::backup::place::holds_backups;
 use crate::http::{Artifact, Fetch, Http};
 use crate::model::{JavaChoice, JavaVendor};
 use crate::paths::{Paths, is_file_name};
 use crate::provider::https;
-use crate::backup::place::holds_backups;
 use crate::store::{holds_server, log_kept};
 use crate::{Error, Result};
 
