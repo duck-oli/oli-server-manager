@@ -127,6 +127,7 @@ pub(super) fn view(
     window: &mut Window,
     cx: &mut Context<AddServerPage>,
 ) -> AnyElement {
+    let copy = page.model.read(cx).is_copy(job.id);
     let form = page.form.read(cx);
     let adds = form.adds_folder(job.id);
     let can_restore = form.can_restore(job.id);
@@ -160,7 +161,10 @@ pub(super) fn view(
             body = body.child(value("job-doing", doing(job)).text_color(color::DIM));
             if let Some(total) = job.total.filter(|total| *total > 0) {
                 let done = job.done as f32 / total as f32;
-                let name = format!("{title} 받는 중");
+                let name = match job.step {
+                    Step::Copy => format!("{title} 복사하는 중"),
+                    _ => format!("{title} 받는 중"),
+                };
                 body = body.child(progress_bar(done, name.into()).id("job-bar"));
             }
             if spigot && matches!(job.step, Step::Java | Step::Download | Step::Setup) {
@@ -196,7 +200,7 @@ pub(super) fn view(
         JobState::Failed(_) | JobState::Cancelled => {
             body = body.children(warnings(job));
             if let JobState::Failed(error) = &job.state {
-                let notice = explain(error);
+                let notice = page.model.read(cx).job_failure(job.id, error);
                 body = body
                     .child(value("job-what", notice.what).text_color(color::FAIL))
                     .child(value("job-fix", notice.fix).text_color(color::DIM));
@@ -230,8 +234,8 @@ pub(super) fn view(
         }
     }
 
-    // Adding a folder runs no installer.
-    if !adds {
+    // Adding a folder runs no installer, and copying a server none either.
+    if !adds && !copy {
         let open = page.output_open;
         let shown = cx.entity();
         let label = if open {

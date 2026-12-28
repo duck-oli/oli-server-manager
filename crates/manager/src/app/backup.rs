@@ -53,6 +53,8 @@ pub(super) struct BackupState {
     /// What the start of the app found, until the servers are listed with their
     /// names.
     recovered: Vec<(String, mcsm_core::Result<()>)>,
+    /// The servers whose folders a restore left half done.
+    unfinished: HashSet<String>,
     /// Optional demo mode for `--demo backup-*`.
     demo: Option<BackupDemo>,
     /// For `--demo total` and `--demo total-question`.
@@ -144,6 +146,9 @@ impl AppModel {
                     "백업 화면에서 다시 되살릴 수 있습니다.",
                 ),
                 Err(error) => {
+                    if !id.is_empty() {
+                        self.backups.unfinished.insert(id.clone());
+                    }
                     tracing::warn!(server = %id, kind = kind_of(&error), "a folder is not whole");
                     // Whatever was in the way, the server is not started as it is.
                     explain(&Error::RestoreUnfinished(id))
@@ -197,6 +202,9 @@ impl AppModel {
                 continue;
             };
             tracing::warn!(server = %job.server_id, kind = kind_of(error), "a backup job failed");
+            if matches!(**error, Error::RestoreUnfinished(_)) {
+                self.backups.unfinished.insert(job.server_id.clone());
+            }
             // Told by [`AppModel::restore_backup`], which may ask anew instead.
             if job.work == Work::Restore && matches!(**error, Error::AlreadyRunning(_)) {
                 continue;
@@ -223,6 +231,12 @@ impl AppModel {
     /// What is done with the backups now, and what was done last for each server.
     pub fn backup_jobs(&self) -> &[BackupJob] {
         &self.backups.jobs
+    }
+
+    /// Whether a restore of this run or the last left the server's folder half
+    /// done. It is put right when the app is started again.
+    pub(crate) fn restore_unfinished(&self, id: &str) -> bool {
+        self.backups.unfinished.contains(id)
     }
 
     /// What is done with the backups of a server now, or else what was done last.

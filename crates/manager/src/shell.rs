@@ -146,6 +146,13 @@ impl Shell {
         cx.observe_in(&model, window, |shell, _, window, cx| {
             shell.ask(window, cx);
             shell.ask_to_leave(window, cx);
+            if shell
+                .model
+                .update(cx, |model, _| model.take_downloads_wanted())
+                && !shell.downloads_open
+            {
+                shell.toggle_downloads(window, cx);
+            }
             cx.notify();
         })
         .detach();
@@ -557,6 +564,9 @@ impl Shell {
                 let text: SharedString = match state {
                     RunState::Starting { .. } if model.waits_for_backup(id) => {
                         "백업이 끝나면 켭니다".into()
+                    }
+                    RunState::Starting { .. } if model.waits_for_copy(id) => {
+                        "복사가 끝나면 켭니다".into()
                     }
                     RunState::Running { since } => format!("{word}, {}", lasting(*since)).into(),
                     RunState::Stopping { .. } => format!("{word}, 월드 저장하고 있습니다").into(),

@@ -7,7 +7,7 @@ use gpui_kit::{
     AnyElement, AppContext as _, Context, Div, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, ParentElement as _, Pixels, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
-    component::input::InputEvent, div,
+    component::input::InputEvent, div, prelude::FluentBuilder as _,
 };
 use mcsm_core::{
     files::RelPath,
@@ -20,7 +20,7 @@ use mcsm_ui::{
     with_scrollbar,
 };
 
-use super::SettingsPage;
+use super::{SettingsPage, copy::not_copyable};
 use crate::{
     backend::ServerChanges,
     open::Place,
@@ -29,7 +29,7 @@ use crate::{
 };
 
 /// The longest name a server is given here.
-const NAME_MAX: usize = 64;
+pub(super) const NAME_MAX: usize = 64;
 /// The lines of the card, in their order.
 const ROWS: usize = 6;
 const JAVA_ROW: usize = 2;
@@ -377,6 +377,12 @@ impl SettingsPage {
         });
 
         let id = self.server.clone().unwrap_or_default();
+        let copy_why = not_copyable(self.model.read(cx), &id);
+        let copy = button("copy-server", "서버 복사", BtnStyle::Secondary)
+            .icon(IconName::Copy)
+            .disabled(copy_why.is_some())
+            .when_some(copy_why.clone(), |button, why| button.reason(why))
+            .on_click(cx.listener(|page, _, window, cx| page.ask_copy(window, cx)));
         let open = button("open-folder", "열기", BtnStyle::Secondary)
             .icon(IconName::FolderOpen)
             .name("서버 폴더 열기")
@@ -404,8 +410,11 @@ impl SettingsPage {
             row(
                 &rows[4],
                 "서버 폴더",
-                vec![note("server-folder", dir.display().to_string())],
-                narrow().items_start().child(open),
+                std::iter::once(note("server-folder", dir.display().to_string()))
+                    // Why the server cannot be copied, if it cannot.
+                    .chain(copy_why.map(|why| note("copy-note", why)))
+                    .collect(),
+                narrow().flex_row().items_start().child(copy).child(open),
             ),
             div().child(
                 div()

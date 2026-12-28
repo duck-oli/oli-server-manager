@@ -7,6 +7,7 @@
 //! server: [`AppModel::answer`] does, when the user says so.
 
 mod backup;
+mod copy;
 mod layout;
 mod places;
 pub(crate) mod schedule;
@@ -416,6 +417,10 @@ pub struct AppModel {
     watching: Option<u64>,
     /// The finished jobs whose server a list read since has, or never will.
     arrived: HashSet<u64>,
+    /// The jobs that copy a server, and which one each reads.
+    copies: HashMap<u64, String>,
+    /// The list of downloads is to be opened once, for `--demo`.
+    downloads_wanted: bool,
     /// The servers that are being taken off the list or recycled now.
     removing: HashSet<String>,
     /// Where friends join a server, as it was last read.
@@ -500,6 +505,8 @@ impl AppModel {
                 add,
                 watching: None,
                 arrived: HashSet::new(),
+                copies: HashMap::new(),
+                downloads_wanted: false,
                 removing: HashSet::new(),
                 address: None,
                 addresses_asked: 0,
@@ -1116,6 +1123,7 @@ impl AppModel {
             return;
         };
         self.retried.insert(id);
+        self.copy_tried_again(id, again);
         self.add.update(cx, |form, _| form.retried(id, again));
         if self.watching == Some(id) {
             self.watching = Some(again);
@@ -1467,7 +1475,7 @@ impl AppModel {
                     if let JobState::Failed(error) = &job.state
                         && self.awaited.contains(&job.id)
                     {
-                        let notice = explain(error);
+                        let notice = self.job_failure(job.id, error);
                         if !failed.contains(&notice) {
                             failed.push(notice);
                         }
@@ -1684,7 +1692,8 @@ impl AppModel {
     }
 
     fn show_arrived(&mut self, cx: &mut Context<Self>) {
-        let Some(job) = self.watching() else {
+        // A copy opens no server by itself.
+        let Some(job) = self.watching().filter(|job| !self.is_copy(job.id)) else {
             return;
         };
         let listed = job
@@ -1957,6 +1966,7 @@ impl AppModel {
                 self.seen.remove(&gone.id);
                 self.retried.remove(&gone.id);
                 self.arrived.remove(&gone.id);
+                self.copies.remove(&gone.id);
             }
         }
         self.jobs = jobs;

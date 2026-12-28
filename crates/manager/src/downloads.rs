@@ -80,7 +80,7 @@ pub(crate) fn doing(job: &JobView) -> String {
         Step::Kept => "보관한 코어를 쓰는 중",
         Step::Setup => "설치하는 중",
         Step::Settings => "설정 목록을 만드는 중",
-        Step::Copy => "서버를 복사하는 중",
+        Step::Copy => "복사하는 중",
         Step::Finish => "마무리하는 중",
     };
     match job.total {
@@ -168,7 +168,7 @@ fn backup_entry(shell: &Shell, job: &BackupJob, cx: &mut Context<Shell>) -> AnyE
 }
 
 /// The second line of an entry: what it does, or how it ended.
-fn second_lines(job: &JobView) -> Vec<String> {
+fn second_lines(model: &AppModel, job: &JobView) -> Vec<String> {
     let mut lines = match &job.state {
         JobState::Active => vec![doing(job)],
         JobState::Done => {
@@ -180,7 +180,7 @@ fn second_lines(job: &JobView) -> Vec<String> {
             lines
         }
         JobState::Failed(error) => {
-            let notice = explain(error);
+            let notice = model.job_failure(job.id, error);
             vec![notice.what, notice.fix]
         }
         JobState::Cancelled => vec![explain(&Error::Cancelled).what],
@@ -204,7 +204,7 @@ fn second_line(ix: usize, job: u64, text_: String) -> impl IntoElement {
 fn entry(shell: &Shell, job: &JobView, window: &mut Window, cx: &mut Context<Shell>) -> AnyElement {
     let id = job.id;
     let title: SharedString = job.title.clone().into();
-    let lines = second_lines(job);
+    let lines = second_lines(shell.model().read(cx), job);
     let text_block = div()
         .flex_1()
         .min_w_0()
@@ -228,6 +228,10 @@ fn entry(shell: &Shell, job: &JobView, window: &mut Window, cx: &mut Context<She
                 .total
                 .filter(|total| *total > 0)
                 .map(|total| job.done as f32 / total as f32);
+            let bar = match job.step {
+                Step::Copy => format!("{title} 복사하는 중"),
+                _ => format!("{title} 받는 중"),
+            };
             row.child(text_block)
                 .child(
                     icon_button(
@@ -242,7 +246,7 @@ fn entry(shell: &Shell, job: &JobView, window: &mut Window, cx: &mut Context<She
                     }),
                 )
                 .into_any_element()
-                .pipe_bar(fraction.map(|f| (f, format!("{title} 받는 중"), id)))
+                .pipe_bar(fraction.map(|f| (f, bar, id)))
         }
         JobState::Done => match shell.model().read(cx).leads_to(job) {
             // The whole entry leads to the server that was made.

@@ -34,6 +34,12 @@
 //! `--demo backup-empty`, and `--demo backup-restore` show the backup page states,
 //! `--demo backup-settings` its settings, and `--demo backup-folder` the question
 //! about a new folder for the backups.
+//! `--demo copy` opens the window for copying a server, `--demo copy-world` with
+//! the world left out, and `--demo copy-eula` shows the question of the EULA.
+//! `--demo copy-running` and `--demo copy-done` show a copy among the
+//! downloads, `--demo copy-refused` a server that cannot be copied, and
+//! `--demo copy-menu` the menu of a server.
+//!
 //! `--demo total` shows the limit of all backups in the app's settings, and
 //! `--demo total-question` what is asked before a limit that deletes some.
 //! `--setup` and `--remove-data` are for the installer, see `installer.rs`.
@@ -64,6 +70,7 @@ use mcsm_manager::{
     logfile::LogFile,
     messages::kind_of,
     open_main_window,
+    pages::settings::{CopyDemo, show_copy_demo},
     session::SessionStop,
     single::{self, Instance},
     tray::{Tray, TrayEvent},
@@ -210,13 +217,18 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
         "backup-empty" => DemoBackend::empty_backup_mockup(),
         "total" => DemoBackend::total_mockup(),
         "total-question" => DemoBackend::total_question_mockup(),
+        "copy" | "copy-world" | "copy-eula" => DemoBackend::copy_mockup(),
+        "copy-running" => DemoBackend::copy_running_mockup(),
+        "copy-done" => DemoBackend::copy_done_mockup(),
+        "copy-refused" => DemoBackend::copy_refused_mockup(),
+        "copy-menu" => DemoBackend::many(),
         _ => DemoBackend::mockup(),
     };
     let home_demo = match variant {
         "home-find" => Some(HomeDemo::Search("생존")),
         "home-running" => Some(HomeDemo::Running),
         "many-menu" => Some(HomeDemo::Menu),
-        "many-rail-menu" => Some(HomeDemo::RailMenu),
+        "many-rail-menu" | "copy-menu" => Some(HomeDemo::RailMenu),
         "many-rename" => Some(HomeDemo::Rename),
         "many-rail-rename" => Some(HomeDemo::RailRename),
         "many-delete" => Some(HomeDemo::Delete),
@@ -252,7 +264,35 @@ fn try_out(variant: &str, events: UnboundedSender<TrayEvent>, heard: UnboundedRe
     let backup =
         backup_demo.is_some() || matches!(variant, "backup" | "backup-running" | "backup-empty");
     let moving = variant == "moving";
+    let copy = variant == "copy-refused";
+    let copy_demo = match variant {
+        "copy" => Some(CopyDemo::Open),
+        "copy-world" => Some(CopyDemo::WorldOut),
+        "copy-eula" => Some(CopyDemo::Eula),
+        "copy-running" | "copy-done" => Some(CopyDemo::Downloads),
+        _ => None,
+    };
     let first = move |model: &Entity<AppModel>, cx: &mut App| {
+        if copy || copy_demo.is_some() {
+            model.update(cx, |model, cx| model.open(Page::Settings, cx));
+        }
+        if let Some(demo) = copy_demo {
+            let model = model.clone();
+            // Once the lists are read.
+            cx.spawn(async move |cx| {
+                let short = Duration::from_millis(500);
+                cx.background_executor().timer(short).await;
+                cx.update(|cx| {
+                    let Some(window) = model.read(cx).window() else {
+                        return;
+                    };
+                    let _ = window.update(cx, |_, window, cx| {
+                        show_copy_demo(&model, demo, window, cx);
+                    });
+                });
+            })
+            .detach();
+        }
         if home {
             model.update(cx, |model, cx| {
                 if let Some(demo) = home_demo {

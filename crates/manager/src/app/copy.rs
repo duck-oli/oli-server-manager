@@ -1,0 +1,64 @@
+//! The copies of servers that are made. They are jobs among the downloads; only
+//! the app knows which of those are copies, and of which server.
+
+use gpui_kit::Context;
+use mcsm_core::{Error, copy::CopyRequest, jobs::JobState};
+
+use super::AppModel;
+use crate::messages::{Notice, explain, explain_copy};
+
+impl AppModel {
+    /// Copies a server into a new one. The new one is neither opened nor
+    /// started when it is there.
+    pub(crate) fn copy_server(&mut self, request: CopyRequest, cx: &mut Context<Self>) {
+        if self.quitting() {
+            return;
+        }
+        let from = request.from.clone();
+        tracing::info!(server = %from, "copy asked");
+        let job = self.backend.copy_server(request);
+        self.copies.insert(job, from);
+        cx.notify();
+    }
+
+    /// Has the list of downloads opened, for `--demo`.
+    pub(crate) fn want_downloads(&mut self, cx: &mut Context<Self>) {
+        self.downloads_wanted = true;
+        cx.notify();
+    }
+
+    /// Whether [`AppModel::want_downloads`] was asked since this was last.
+    pub(crate) fn take_downloads_wanted(&mut self) -> bool {
+        std::mem::take(&mut self.downloads_wanted)
+    }
+
+    /// Whether this job is the copy of a server.
+    pub(crate) fn is_copy(&self, job: u64) -> bool {
+        self.copies.contains_key(&job)
+    }
+
+    /// A job was started once more: the new one is a copy if that was.
+    pub(super) fn copy_tried_again(&mut self, job: u64, again: u64) {
+        if let Some(from) = self.copies.get(&job).cloned() {
+            self.copies.insert(again, from);
+        }
+    }
+
+    /// Whether the start of a server waits for the copy that reads it.
+    pub(crate) fn waits_for_copy(&self, id: &str) -> bool {
+        let read = |job: u64| self.copies.get(&job).is_some_and(|from| from == id);
+        let copied = self
+            .downloads()
+            .any(|job| matches!(job.state, JobState::Active) && read(job.id));
+        self.busy_starting(id) && copied
+    }
+
+    /// Why a job failed, in the words that fit what it did.
+    pub(crate) fn job_failure(&self, job: u64, error: &Error) -> Notice {
+        if self.is_copy(job) {
+            explain_copy(error)
+        } else {
+            explain(error)
+        }
+    }
+}

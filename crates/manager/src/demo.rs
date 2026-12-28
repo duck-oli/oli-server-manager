@@ -17,6 +17,7 @@ use mcsm_core::{
     backup::{self, Auto, BackupInfo, BackupJob, Cause, Tab, What, full::FullMade},
     catalog::Cached,
     config::{Change, ConfigFile, Document},
+    copy::{CopyRequest, CopySizes},
     import::{Folder, Found, ImportRequest, Seen},
     install::{InstallRequest, InstallWarning, Step},
     java::JavaHome,
@@ -115,6 +116,8 @@ pub enum Call {
     // Layout
     ChangeLayout(LayoutChange),
     TotalBackupDeletes(u32),
+    // Copies, by the server that is copied.
+    Copy(String),
 }
 
 struct DemoServer {
@@ -205,6 +208,7 @@ struct Inner {
     layout: DemoLayout,
     overview_calls: Vec<String>,
     cards: DemoCards,
+    copying: DemoCopying,
 }
 
 #[derive(Default)]
@@ -268,7 +272,90 @@ struct DemoCards {
     held_deletes: VecDeque<watch::Sender<bool>>,
 }
 
+#[derive(Default)]
+struct DemoCopying {
+    /// The copies that were asked for.
+    asked: Vec<CopyRequest>,
+    /// What there is to copy of a server.
+    sizes: HashMap<String, CopySizes>,
+    /// Holds what is asked of the sizes back.
+    held_sizes: Option<watch::Sender<bool>>,
+}
+
 impl DemoBackend {
+    /// The mockup with nothing under way and a world of the size the mockup of
+    /// the copy says, for `--demo copy`.
+    pub fn copy_mockup() -> DemoBackend {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let demo = DemoBackend::mockup();
+        demo.set_jobs(Vec::new());
+        let sizes = CopySizes {
+            world: 12 * GIB / 5,
+            all: 3 * GIB,
+        };
+        for id in demo.server_ids() {
+            demo.lock().copying.sizes.insert(id, sizes);
+        }
+        demo
+    }
+
+    /// The same with a copy halfway, for `--demo copy-running`.
+    pub fn copy_running_mockup() -> DemoBackend {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let demo = DemoBackend::copy_mockup();
+        let id = demo.add_job("참나무 마을 (2)");
+        demo.update_job(id, |job| {
+            job.step = Step::Copy;
+            job.done = 6 * GIB / 5;
+            job.total = Some(12 * GIB / 5);
+        });
+        demo
+    }
+
+    /// The same with a copy that ended without some links and files, for
+    /// `--demo copy-done`.
+    pub fn copy_done_mockup() -> DemoBackend {
+        let demo = DemoBackend::copy_mockup();
+        let id = demo.add_job("참나무 마을 (2)");
+        demo.finish_job(
+            id,
+            vec![
+                InstallWarning::LinksLeftOut(2),
+                InstallWarning::FilesLeftOut(1),
+            ],
+        );
+        demo
+    }
+
+    /// The same with a first server that cannot be copied, for
+    /// `--demo copy-refused`.
+    pub fn copy_refused_mockup() -> DemoBackend {
+        let demo = DemoBackend::copy_mockup();
+        demo.set_state(
+            "oak",
+            RunState::Left {
+                since: SystemTime::now(),
+            },
+        );
+        demo
+    }
+
+    /// The copies that were asked for.
+    pub fn copies(&self) -> Vec<CopyRequest> {
+        self.lock().copying.asked.clone()
+    }
+
+    /// The sizes of a server are not answered until they are let go.
+    pub fn hold_copy_sizes(&self) {
+        self.lock().copying.held_sizes = Some(watch::Sender::new(true));
+    }
+
+    pub fn release_copy_sizes(&self) {
+        if let Some(held) = self.lock().copying.held_sizes.take() {
+            held.send_replace(false);
+        }
+    }
+
     /// Whether Windows starts the app is not answered until it is let go.
     pub fn hold_autostart(&self) {
         self.lock().cards.held_autostart = Some(watch::Sender::new(true));
@@ -2274,6 +2361,22 @@ impl Backend for DemoBackend {
         self.call(Call::ClearFinishedJobs);
         self.jobs
             .send_modify(|jobs| jobs.retain(|job| matches!(job.state, JobState::Active)));
+    }
+
+    fn copy_server(&self, request: CopyRequest) -> u64 {
+        self.call(Call::Copy(request.from.clone()));
+        let id = self.add_job(&request.name);
+        self.update_job(id, |job| job.step = Step::Copy);
+        self.lock().copying.asked.push(request);
+        id
+    }
+
+    fn copy_sizes(&self, id: &str) -> Fut<Result<CopySizes>> {
+        let none = CopySizes { world: 0, all: 0 };
+        let inner = self.lock();
+        let sizes = inner.copying.sizes.get(id).copied().unwrap_or(none);
+        let held = inner.copying.held_sizes.as_ref();
+        past(held.map(watch::Sender::subscribe), Ok(sizes))
     }
 
     fn config_files(&self, id: &str) -> Fut<Vec<ConfigFile>> {
