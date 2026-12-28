@@ -27,8 +27,10 @@ use crate::model::{ArclightLoader, ServerKind};
 use crate::paths::{Paths, is_file_name};
 use crate::store::{Store, read_json, write_json};
 
-pub(crate) use change::copy_notes;
+#[doc(hidden)]
+pub use change::folder_id;
 pub use change::{Applied, Bin, ChangeId, Done, Edit, Left, Told, Why};
+pub(crate) use change::{copy_notes, drop_notes};
 
 use change::{Before, Next};
 pub use own::{Looked, Own};
@@ -509,14 +511,27 @@ impl Contents {
     /// Writes the record as it is in memory now, and tells whether it is
     /// written. A failure is only logged: the list goes by what is in memory.
     fn save(&self, id: &str, held: &Held) -> bool {
+        match self.try_save(id, held) {
+            Ok(written) => written,
+            Err(error) => {
+                let why = kind_of(&error);
+                tracing::warn!(server = id, "the record of content was not written: {why}");
+                false
+            }
+        }
+    }
+
+    /// Writes the record as it is in memory now. `Ok(false)` where there is
+    /// none to write: for a server that was taken off the list.
+    fn try_save(&self, id: &str, held: &Held) -> crate::Result<bool> {
         let _writing = lock(&self.writing);
         // Not for a server that was taken off the list meanwhile.
         if !self.store.ids().iter().any(|listed| listed == id) {
-            return false;
+            return Ok(false);
         }
         let record = lock(&held.memory).record.clone();
         let (Some(record), Some(file)) = (record, self.record_file(id)) else {
-            return false;
+            return Ok(false);
         };
         let made = file.parent().map_or(Ok(()), std::fs::create_dir_all);
         let written = made
@@ -525,11 +540,7 @@ impl Contents {
                 source,
             })
             .and_then(|()| write_json(&file, &record));
-        if let Err(error) = &written {
-            let why = kind_of(error);
-            tracing::warn!(server = id, "the record of content was not written: {why}");
-        }
-        written.is_ok()
+        written.map(|()| true)
     }
 }
 
