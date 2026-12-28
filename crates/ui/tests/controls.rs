@@ -1741,14 +1741,18 @@ impl Told {
 struct Moving {
     window: AnyWindowHandle,
     told: Rc<RefCell<Told>>,
+    /// How often it was drawn.
+    frames: Rc<Cell<usize>>,
 }
 
 /// A curve ten pixels a step wide that moves.
 fn moving(cx: &mut TestAppContext, told: Told) -> Moving {
     let told = Rc::new(RefCell::new(told));
+    let frames = Rc::new(Cell::new(0));
     let window = open(cx, {
-        let told = told.clone();
+        let (told, frames) = (told.clone(), frames.clone());
         move |_, _| {
+            frames.set(frames.get() + 1);
             let told = told.borrow().clone();
             let marks = told.mark.map(|step| CurveMark {
                 step,
@@ -1759,7 +1763,11 @@ fn moving(cx: &mut TestAppContext, told: Told) -> Moving {
             div().w(px(590.)).children(told.drawn.then_some(curve))
         }
     });
-    Moving { window, told }
+    Moving {
+        window,
+        told,
+        frames,
+    }
 }
 
 impl Moving {
@@ -1962,14 +1970,51 @@ fn curve_does_not_move_over_a_gap(cx: &mut TestAppContext) {
     let curve = moving(cx, told);
     curve.tell(cx, |told| told.step_on(80.));
     assert_eq!(curve.dot(cx), Some(80.));
-    curve.tell(cx, |mut told| {
-        told.values.rotate_left(1);
-        told.values[59] = None;
-        told.step += 1;
-        told
-    });
-    curve.wait(cx, 100);
-    assert_eq!(curve.dot(cx), None);
+    // A step without a value: no dot on it, from the very first frame on.
+    for steps in [1, 2] {
+        let curve = moving(cx, Told::flat(20.));
+        curve.tell(cx, |mut told| {
+            for _ in 0..steps {
+                told.values.rotate_left(1);
+                told.values[59] = None;
+                told.step += 1;
+            }
+            told.values[58] = Some(20.);
+            told
+        });
+        for time in [0, 50, 100, 200, 300] {
+            assert_eq!(curve.dot(cx), None, "{steps} steps, {time} ms");
+            curve.wait(cx, 50);
+        }
+    }
+}
+
+/// A fast screen does not make it draw more often than it can be seen to move.
+#[gpui_kit::test]
+fn curve_moves_at_about_sixty_frames_a_second(cx: &mut TestAppContext) {
+    // Of a screen: the time between two of its refreshes, and the fewest and the
+    // most frames in the 600 ms of a movement.
+    for (refresh, few, many) in [(16_667, 33, 37), (6_944, 30, 46), (4_167, 34, 50)] {
+        let curve = moving(cx, Told::flat(20.));
+        curve.tell(cx, |told| told.last(Some(80.)));
+        let before = curve.frames.get();
+        let mut passed = 0;
+        while passed < 600_000 {
+            cx.executor().advance_clock(Duration::from_micros(refresh));
+            passed += refresh;
+            cx.update_window(curve.window, |_, window, cx| window.simulate_next_frame(cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
+        let frames = curve.frames.get() - before;
+        assert!(
+            (few..=many).contains(&frames),
+            "{frames} frames at {refresh} us"
+        );
+        // It has come to its end all the same.
+        assert_eq!(curve.dot(cx), Some(80.));
+        assert!(!curve.asks_for_frames(cx));
+    }
 }
 
 #[gpui_kit::test]
