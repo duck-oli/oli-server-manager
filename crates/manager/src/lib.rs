@@ -4,6 +4,7 @@
 mod address;
 pub mod app;
 pub mod autostart;
+pub mod awake;
 pub mod backend;
 mod command_line;
 pub mod demo;

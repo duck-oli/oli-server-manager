@@ -114,6 +114,7 @@ use mcsm_core::{
 use mcsm_manager::{
     AppModel, Backend, BackupDemo, ContentDemo, CoreBackend, CoreDemo, CoreSeen, Desktop, HomeDemo,
     Notification, PackDemo, Page, ParentFolder, PeopleDemo, ReachDemo, ScheduleDemo, autostart,
+    awake::Awake,
     demo::{DEMO_FOLDER, DemoBackend, RightsAnswer},
     explain, installer,
     logfile::LogFile,
@@ -141,6 +142,7 @@ const WINDOW_LIMIT: Duration = Duration::from_secs(30);
 
 struct Windows {
     tray: Option<Rc<Tray>>,
+    awake: Awake,
 }
 
 impl Desktop for Windows {
@@ -182,6 +184,10 @@ impl Desktop for Windows {
         if let Some(tray) = &self.tray {
             tray.set_live(servers);
         }
+    }
+
+    fn keep_awake(&self, on: bool) {
+        self.awake.set(on);
     }
 
     fn has_tray(&self) -> bool {
@@ -1083,7 +1089,10 @@ fn run(
         {
             tracing::warn!("cannot show the icon in the notification area");
         }
-        let desktop = Rc::new(Windows { tray: tray.clone() });
+        let desktop = Rc::new(Windows {
+            tray: tray.clone(),
+            awake: Awake::new(),
+        });
         let hidden = in_tray && desktop.has_tray();
         let model = AppModel::launch(backend.clone(), desktop, cx);
         if hidden {

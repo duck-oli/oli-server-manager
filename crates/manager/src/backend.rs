@@ -1528,6 +1528,7 @@ impl Backend for CoreBackend {
             backups_limit_gb: None,
             asked_outside: false,
             look_at_address: true,
+            keep_awake: true,
         };
         blocking(&self.runtime, broke, move || store.settings())
     }

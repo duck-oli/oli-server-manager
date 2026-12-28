@@ -143,6 +143,9 @@ pub struct AppSettings {
     /// Whether the address friends use is looked at when a server is started.
     #[serde(default = "yes")]
     pub look_at_address: bool,
+    /// Whether the PC is kept from going to sleep while a server runs.
+    #[serde(default = "yes")]
+    pub keep_awake: bool,
 }
 
 fn yes() -> bool {
@@ -407,6 +410,7 @@ impl Store {
             backups_limit_gb: None,
             asked_outside: false,
             look_at_address: true,
+            keep_awake: true,
         });
         if settings.servers_dir.as_os_str().is_empty() {
             settings.servers_dir = paths.servers.clone();
@@ -2034,6 +2038,26 @@ mod tests {
         store.save_settings(&settings).unwrap();
         assert_eq!(store.settings(), settings);
         assert_eq!(Store::open(&paths).unwrap().settings(), settings);
+    }
+
+    #[test]
+    fn the_pc_is_kept_awake_unless_that_was_switched_off() {
+        let (_tmp, paths) = sandbox();
+        std::fs::create_dir_all(&paths.state).unwrap();
+        std::fs::write(paths.state.join(SETTINGS_FILE), "{}").unwrap();
+        let store = Store::open(&paths).unwrap();
+        let mut settings = store.settings();
+        assert!(settings.keep_awake, "a file of before has no such entry");
+
+        settings.keep_awake = false;
+        store.save_settings(&settings).unwrap();
+        assert!(!Store::open(&paths).unwrap().settings().keep_awake);
+
+        std::fs::remove_file(paths.state.join(SETTINGS_FILE)).unwrap();
+        assert!(
+            Store::open(&paths).unwrap().settings().keep_awake,
+            "no file yet"
+        );
     }
 
     #[test]

@@ -206,6 +206,9 @@ pub trait Desktop: 'static {
     fn notify(&self, notice: Notification);
     /// How many servers run or are about to, for when Windows shuts down.
     fn set_live(&self, servers: usize);
+    /// Whether the PC is to be kept from going to sleep by itself. Told only when
+    /// that changes. A desktop with nothing to keep awake leaves it.
+    fn keep_awake(&self, _on: bool) {}
     /// Whether there is an icon in the notification area to come back with.
     fn has_tray(&self) -> bool;
     fn minimize(&self, window: &mut Window);
@@ -259,6 +262,7 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
         backups_limit_gb,
         asked_outside,
         look_at_address,
+        keep_awake,
     } = after;
     if *servers_dir != before.servers_dir {
         onto.servers_dir.clone_from(servers_dir);
@@ -289,6 +293,9 @@ fn carry(onto: &mut AppSettings, before: &AppSettings, after: &AppSettings) {
     }
     if *look_at_address != before.look_at_address {
         onto.look_at_address = *look_at_address;
+    }
+    if *keep_awake != before.keep_awake {
+        onto.keep_awake = *keep_awake;
     }
 }
 
@@ -460,6 +467,8 @@ type SettingsChange = Box<dyn FnOnce(&mut AppSettings)>;
 pub struct AppModel {
     backend: Rc<dyn Backend>,
     desktop: Rc<dyn Desktop>,
+    /// What the desktop was last told of keeping the PC awake.
+    awake: bool,
     servers: Vec<ServerItem>,
     /// Whether the list has been read.
     loaded: bool,
@@ -589,6 +598,7 @@ impl AppModel {
             let mut model = AppModel {
                 backend,
                 desktop,
+                awake: false,
                 servers: Vec::new(),
                 loaded: false,
                 lists_asked: 0,
@@ -1210,6 +1220,7 @@ impl AppModel {
                 change(settings);
                 let after = settings.clone();
                 self.save_settings(before, after, cx);
+                self.keep_awake();
                 cx.notify();
             }
             None => self.changes.push(Box::new(change)),
@@ -1745,6 +1756,7 @@ impl AppModel {
         }
         self.folded = None;
         self.settings = Some(settings);
+        self.keep_awake();
         // The end of the app may have waited for this.
         if self.quit_asked && self.written() {
             self.leave(cx);
@@ -1786,6 +1798,7 @@ impl AppModel {
                                 carry(&mut shown, before, after);
                             }
                             model.settings = Some(shown);
+                            model.keep_awake();
                         }
                         model.fail("설정을 저장하지 못했습니다", vec![explain(&error)], cx);
                         cx.notify();
@@ -2261,7 +2274,17 @@ impl AppModel {
     fn update_live(&mut self, cx: &mut Context<Self>) {
         self.settle_unread(cx);
         self.desktop.set_live(self.live().len());
+        self.keep_awake();
         self.check_quit(cx);
+    }
+
+    /// Keeps the PC awake while a server is in use, unless that is switched off.
+    fn keep_awake(&mut self) {
+        let wanted = self.settings.as_ref().is_some_and(|s| s.keep_awake);
+        let on = wanted && self.servers.iter().any(|item| self.in_use(item));
+        if std::mem::replace(&mut self.awake, on) != on {
+            self.desktop.keep_awake(on);
+        }
     }
 
     // Starting
