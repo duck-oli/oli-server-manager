@@ -679,6 +679,24 @@ async fn a_backup_that_was_unpacked_beside_its_zip_is_added_once_it_is_moved_awa
 }
 
 #[tokio::test]
+async fn a_folder_with_a_listed_id_in_other_letters_gets_an_id_of_its_own() {
+    let world = World::new().await;
+    let (dir, req) = paper_folder(&world, "a");
+    let listed = world.import(req).await.0.unwrap().config.id;
+    // As somebody could give it back who has had the folder of the server.
+    let copy = world.folder("copy", &[]);
+    let text = std::fs::read_to_string(dir.join("server.json")).unwrap();
+    let other = listed.to_uppercase();
+    assert_ne!(other, listed);
+    std::fs::write(copy.join("server.json"), text.replace(&listed, &other)).unwrap();
+
+    let added = world.ctx.store.relist(&copy, &seen(&copy)).unwrap();
+    // Or both would share the plans and the records that are named after it.
+    assert!(!added.config.id.eq_ignore_ascii_case(&listed), "{added:?}");
+    assert_eq!(world.ctx.store.servers().len(), 2);
+}
+
+#[tokio::test]
 async fn relist_writes_nothing_when_it_is_refused() {
     let world = World::new().await;
     let (dir, req) = paper_folder(&world, "a");

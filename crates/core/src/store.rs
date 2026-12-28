@@ -474,7 +474,11 @@ impl Store {
         let bytes = crate::import::read_config(&dir)?
             .ok_or_else(|| io_error(&file)(ErrorKind::NotFound.into()))?;
         let config: ServerConfig = parse_json(&file, &bytes)?;
-        if state.entries.iter().any(|entry| entry.id == config.id) {
+        if state
+            .entries
+            .iter()
+            .any(|entry| same_id(&entry.id, &config.id))
+        {
             return Err(Error::AlreadyListed(config.id));
         }
         check_not_ours(&self.paths, &dir)?;
@@ -535,7 +539,11 @@ impl Store {
             if !can_start_in(&dir, &config.launch) {
                 return Err(Error::PathTooLong(dir.clone()));
             }
-            let listed = self.lock().entries.iter().any(|e| e.id == config.id);
+            let listed = self
+                .lock()
+                .entries
+                .iter()
+                .any(|e| same_id(&e.id, &config.id));
             let id = Uuid::new_v4().to_string();
             // A server runs that has this id, and none in this folder.
             let elsewhere =
@@ -1172,6 +1180,13 @@ impl Place {
                     .any(|folder| disk.identity(folder) == Some(wanted))
             })
     }
+}
+
+/// Whether two ids are one where it counts: the plans and the records of a
+/// server are in files named after its id, and Windows finds a file by its name
+/// in any case of letters.
+fn same_id(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
 }
 
 /// Whether this can be an id of the app's own, and not a text that someone wrote.
@@ -1975,6 +1990,9 @@ mod tests {
 
         let same_id = with_config(&tmp.path().join("b"), "a");
         assert!(matches!(same_id, Err(Error::AlreadyListed(_))));
+        // The files that are named after an id are the same ones for Windows.
+        let other_case = with_config(&tmp.path().join("c"), "A");
+        assert!(matches!(other_case, Err(Error::AlreadyListed(_))));
         let same_dir = with_config(&listed, "b");
         assert!(matches!(same_dir, Err(Error::AlreadyListed(_))));
         let inside = with_config(&listed.join("sub"), "b");
