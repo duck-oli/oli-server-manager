@@ -2795,6 +2795,119 @@ fn taking_back_a_change_that_was_begun_does_not_do_the_rest_of_it() {
     assert!(!world.waits_file().exists());
 }
 
+/// A server whose plugins a child is about to change, with a record of its
+/// contents already: one of them was put in before.
+fn before_a_child(runtime: &Runtime, root: &Path, cdn: &str) -> PathBuf {
+    let world = World::open(root, cdn);
+    let dir = world.add(ID);
+    for (file, bytes) in before_the_change() {
+        write(&dir, &format!("plugins/{file}"), &bytes);
+    }
+    fs::remove_file(dir.join("plugins/beta.jar")).unwrap();
+    let beta = plugin(cdn, "beta", "1", "beta.jar", b"beta");
+    runtime.block_on(world.change(vec![beta])).unwrap();
+    dir.join("plugins")
+}
+
+/// Has a child change the plugins and end at `when`.
+fn child_ends_at(root: &Path, cdn: &str, when: &str) {
+    let ended = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child", "--ignored"])
+        .env(WHERE, root)
+        .env(CDN, cdn)
+        .env(WHEN, when)
+        .output()
+        .unwrap();
+    assert_eq!(ended.status.code(), Some(ENDED as i32), "{ended:?}");
+}
+
+/// The change that is written down as waiting.
+fn waiting_change(world: &World) -> (ChangeId, serde_json::Value) {
+    let waits: serde_json::Value =
+        serde_json::from_slice(&fs::read(world.waits_file()).unwrap()).unwrap();
+    let change = serde_json::from_value(waits["change"].clone()).unwrap();
+    (change, waits)
+}
+
+/// The app ends after the exchange of a change and before that is noted.
+/// While the record cannot be written, taking the change back is refused:
+/// nobody is told that it is taken back with nothing turned back.
+#[test]
+fn taking_back_what_was_begun_waits_for_a_record_that_can_be_written() {
+    let runtime = Runtime::new().unwrap();
+    let files = runtime.block_on(cdn(&[
+        ("alpha-2.jar", b"alpha two"),
+        ("beta.jar", b"beta"),
+        ("new.jar", b"new"),
+    ]));
+    let cdn = files.uri();
+    let root = tempfile::tempdir().unwrap();
+    let plugins = before_a_child(&runtime, root.path(), &cdn);
+    child_ends_at(root.path(), &cdn, "ContentSwapped 1");
+
+    let world = World::open(root.path(), NOWHERE);
+    for (id, taken_back) in world.backups.recover() {
+        taken_back.unwrap_or_else(|error| panic!("{id}: {error:?}"));
+    }
+    let (change, _) = waiting_change(&world);
+    let record = world.paths.state.join("content").join(format!("{ID}.json"));
+    let reading = held(&record);
+    let refused = world.contents.take_back(&world.backups, ID, change.clone());
+    let refused = runtime.block_on(refused);
+    assert!(refused.is_err(), "{refused:?}");
+    // What came is in, and what was not done yet is not done.
+    let mut exchanged = after_the_change();
+    exchanged.insert("gamma.jar".to_string(), b"gamma".to_vec());
+    assert_eq!(files_below(&plugins), exchanged);
+    assert!(world.bin().is_empty());
+
+    drop(reading);
+    let told = world.contents.take_back(&world.backups, ID, change);
+    assert_eq!(runtime.block_on(told).unwrap(), Told::Now);
+    assert_eq!(files_below(&plugins), before_the_change());
+    assert!(!world.waits_file().exists());
+}
+
+/// The app ends when a change is begun and nothing is moved. At the next
+/// start the exchange fails with the folder as it was: nothing of the change
+/// is begun then, so what the user does by hand is not the doing of the app.
+#[test]
+fn what_was_begun_before_a_break_is_not_begun_after_an_exchange_that_fails() {
+    let runtime = Runtime::new().unwrap();
+    let files = runtime.block_on(cdn(&[
+        ("alpha-2.jar", b"alpha two"),
+        ("beta.jar", b"beta"),
+        ("new.jar", b"new"),
+    ]));
+    let cdn = files.uri();
+    let root = tempfile::tempdir().unwrap();
+    let plugins = before_a_child(&runtime, root.path(), &cdn);
+    child_ends_at(root.path(), &cdn, "ContentBegun 1");
+
+    let world = World::open(root.path(), NOWHERE);
+    for (id, taken_back) in world.backups.recover() {
+        taken_back.unwrap_or_else(|error| panic!("{id}: {error:?}"));
+    }
+    let reading = held(&plugins.join("alpha-1.jar"));
+    let refused = runtime.block_on(world.contents.apply(&world.backups, ID));
+    assert!(matches!(refused, Err(Error::InUse { .. })), "{refused:?}");
+    drop(reading);
+    assert_eq!(files_below(&plugins), before_the_change());
+    let (_, waits) = waiting_change(&world);
+    let steps = waits["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 4);
+    assert!(
+        steps.iter().all(|step| step.get("begun").is_none()),
+        "{steps:?}"
+    );
+
+    fs::remove_file(plugins.join("gamma.jar")).unwrap();
+    let applied = runtime.block_on(world.apply());
+    assert_eq!((applied.changed, applied.left), (3, Vec::new()));
+    assert_eq!(files_below(&plugins), after_the_change());
+    assert!(world.bin().is_empty());
+}
+
 /// Where the mark of an exchange is changed, for the test below.
 static OTHER_MARK: Mutex<Option<PathBuf>> = Mutex::new(None);
 

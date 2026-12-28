@@ -459,6 +459,10 @@ impl Contents {
         });
         if begun.await? {
             self.apply_or_give_up(backups, id, true).await?;
+            // What was done of it is in the record before it is turned back.
+            // While the record cannot be written this is refused, to be
+            // tried again: nothing is told as taken back that is not.
+            self.settle(backups, id).await?;
             let (of, kept, asked) = (id.to_string(), held.clone(), change.clone());
             let done = self.blocking(move |contents| {
                 let mut memory = lock(&kept.memory);

@@ -1296,6 +1296,28 @@ async fn a_copy_opens_the_world_it_holds() {
 }
 
 #[tokio::test]
+async fn a_copy_without_contents_does_not_ask_for_the_server_again_at_its_end() {
+    let world = World::new();
+    world.add("a");
+    let gate = world.hold(Step::Copying);
+    let job = world.begin(world.request("a", NONE));
+    gate.wait().await;
+    // Taken off the list as soon as it is read: until then it is held.
+    let store = world.ctx.store.clone();
+    let forgotten = std::thread::spawn(move || {
+        let start = Instant::now();
+        while store.forget("a").is_err() {
+            assert!(start.elapsed() < PATIENCE, "it is never let go");
+            std::thread::yield_now();
+        }
+    });
+    gate.open();
+    let ended = world.ended(job).await;
+    forgotten.join().unwrap();
+    assert!(matches!(ended.state, JobState::Done), "{:?}", ended.state);
+}
+
+#[tokio::test]
 async fn the_plans_of_a_copy_are_written_down_before_it_is_listed() {
     let world = World::new();
     world.add("a");
