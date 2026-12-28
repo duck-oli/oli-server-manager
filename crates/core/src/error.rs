@@ -408,6 +408,13 @@ pub enum Error {
     /// a virus scanner guards it.
     #[error("the rights of a folder were not changed")]
     RightsNotTaken,
+    /// As [`Error::RightsNotTaken`], and what was begun could not be taken back:
+    /// a new folder is left, or an entry in the list of one that was there.
+    #[error("the rights of a folder were not put back")]
+    RightsNotPutBack,
+    /// The user said no when Windows asked about a folder.
+    #[error("rights for a folder were not allowed")]
+    RightsDeclined,
 }
 
 impl Error {
@@ -529,6 +536,8 @@ impl Error {
             Error::NeedsRights { .. } => "needs rights",
             Error::NoRights(_) => "no rights",
             Error::RightsNotTaken => "rights not taken",
+            Error::RightsNotPutBack => "rights not put back",
+            Error::RightsDeclined => "rights declined",
         }
     }
 }

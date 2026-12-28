@@ -15,6 +15,7 @@ use mcsm_core::{
     places::{self, Kind, Refused, Spot},
     plans::BadSchedule,
     reach::NotAllowed,
+    rights::Never,
     run::{Problem, StartError},
 };
 use mcsm_ui::bar::format_size;
@@ -566,12 +567,16 @@ pub fn explain(e: &Error) -> Notice {
         ),
         Error::Firewall(why) => explain_firewall(*why),
         // The three of the design, word for word.
-        Error::NeedsRights { .. } => n(
+        Error::NeedsRights { .. } | Error::RightsDeclined => n(
             "관리자 권한을 허용하지 않아 이 폴더를 쓸 수 없습니다.",
             "다시 시도하거나 다른 폴더를 고르세요.",
         ),
+        Error::NoRights(Never::Server) => n(
+            "이 폴더에는 쓸 수 없습니다.",
+            "서버를 다른 폴더로 옮긴 뒤 불러오세요.",
+        ),
         Error::NoRights(_) => n("Windows가 쓰는 폴더입니다.", "다른 폴더를 고르세요."),
-        Error::RightsNotTaken => n(
+        Error::RightsNotTaken | Error::RightsNotPutBack => n(
             "이 폴더의 권한을 바꾸지 못했습니다.",
             "다른 폴더를 고르세요.",
         ),

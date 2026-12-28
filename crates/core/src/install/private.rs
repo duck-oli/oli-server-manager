@@ -344,7 +344,7 @@ fn open_attributes(path: &Path) -> io::Result<File> {
 /// # Safety
 ///
 /// `text` must end in a zero and be allocated with `LocalAlloc`. It is freed.
-unsafe fn taken_text(text: *mut u16) -> String {
+pub(crate) unsafe fn taken_text(text: *mut u16) -> String {
     // SAFETY: as the caller promises.
     unsafe {
         let length = (0..).take_while(|&at| *text.add(at) != 0).count();

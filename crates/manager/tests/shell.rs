@@ -552,7 +552,11 @@ fn every_error() -> Vec<Error> {
         Error::NoRights(Never::OthersFiles),
         Error::NoRights(Never::Link),
         Error::NoRights(Never::NotThisPc),
+        Error::NoRights(Never::Deeper),
+        Error::NoRights(Never::Server),
         Error::RightsNotTaken,
+        Error::RightsNotPutBack,
+        Error::RightsDeclined,
     ]
     .into_iter()
     .chain(
@@ -640,6 +644,7 @@ fn what_is_said_about_the_rights_of_a_folder_is_the_table_of_the_design() {
         Never::OthersFiles,
         Never::Link,
         Never::NotThisPc,
+        Never::Deeper,
     ] {
         assert_eq!(
             said(Error::NoRights(why)),
@@ -647,9 +652,22 @@ fn what_is_said_about_the_rights_of_a_folder_is_the_table_of_the_design() {
         );
     }
     assert_eq!(
-        said(Error::RightsNotTaken),
-        "이 폴더의 권한을 바꾸지 못했습니다. 다른 폴더를 고르세요."
+        said(Error::NoRights(Never::Server)),
+        "이 폴더에는 쓸 수 없습니다. 서버를 다른 폴더로 옮긴 뒤 불러오세요."
     );
+    // What the run could not take back is told by the same words.
+    for error in [Error::RightsNotTaken, Error::RightsNotPutBack] {
+        assert_eq!(
+            said(error),
+            "이 폴더의 권한을 바꾸지 못했습니다. 다른 폴더를 고르세요."
+        );
+    }
+    // A no to Windows is not any stop of a piece of work.
+    assert_eq!(
+        said(Error::RightsDeclined),
+        "관리자 권한을 허용하지 않아 이 폴더를 쓸 수 없습니다. 다시 시도하거나 다른 폴더를 고르세요."
+    );
+    assert_ne!(said(Error::RightsDeclined), said(Error::Cancelled));
 }
 
 #[test]

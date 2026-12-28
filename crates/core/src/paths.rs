@@ -258,7 +258,7 @@ pub(crate) fn simplified(path: PathBuf) -> PathBuf {
 }
 
 /// Whether Windows reads this name, before any extension, as a device.
-fn is_device(stem: &str) -> bool {
+pub(crate) fn is_device(stem: &str) -> bool {
     let stem = stem.trim_end().to_ascii_uppercase();
     if matches!(
         stem.as_str(),

@@ -10,7 +10,7 @@ use windows_sys::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABL
 use super::wide;
 use crate::Error;
 use crate::files::handles::{Identity, id_of, open_held, open_still};
-use crate::paths::simplified;
+use crate::paths::{is_device, simplified};
 
 /// A file and every folder above it, held: none of them can be renamed, deleted or
 /// made a link, and the file not be written to, until this is dropped.
@@ -69,8 +69,12 @@ pub(crate) fn resolved(path: &Path) -> Option<PathBuf> {
     on_local_drive(&real).then_some(real)
 }
 
+/// The most a path in the plain spelling may have, in units of UTF-16: beyond it
+/// Windows takes a path only in another spelling.
+const MAX_PLAIN_PATH: usize = 259;
+
 /// Whether this is a full path on a drive with a letter, in the one plain
-/// spelling.
+/// spelling: one that Windows reads as it is written, wherever it is handed to.
 pub(crate) fn is_plain_path(path: &Path) -> bool {
     let Some(text) = path.to_str() else {
         return false;
@@ -84,6 +88,7 @@ pub(crate) fn is_plain_path(path: &Path) -> bool {
         && parts.next() == Some(Component::RootDir)
         && parts.all(|part| matches!(part, Component::Normal(_)))
         && text.get(2..3) == Some("\\")
+        && text.encode_utf16().count() <= MAX_PLAIN_PATH
         && text.get(3..).is_some_and(|names| {
             names.split('\\').all(|name| {
                 // `:` leads into a stream.
@@ -91,6 +96,8 @@ pub(crate) fn is_plain_path(path: &Path) -> bool {
                     && !name.ends_with(['.', ' '])
                     && !name.contains([':', '"', '/', '<', '>', '|', '?', '*'])
                     && !name.chars().any(char::is_control)
+                    // Before any ending, such a name is a device and no file.
+                    && !is_device(name.split('.').next().unwrap_or(name))
             })
         })
 }
@@ -114,6 +121,34 @@ pub(crate) fn on_local_drive(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plain_path_names_no_device_and_is_no_longer_than_windows_takes() {
+        for path in [
+            r"C:\con",
+            r"C:\CON\java.exe",
+            r"C:\Java\nul",
+            r"C:\Java\NUL.txt",
+            r"C:\Java\aux.d\java.exe",
+            r"C:\com1\java.exe",
+            r"C:\Java\LPT9.exe",
+            r"C:\Java\conin$",
+        ] {
+            assert!(!is_plain_path(Path::new(path)), "{path}");
+        }
+        for path in [
+            r"C:\console\java.exe",
+            r"C:\Java\com10",
+            r"C:\nullable\a.con",
+        ] {
+            assert!(is_plain_path(Path::new(path)), "{path}");
+        }
+        let long = |length: usize| format!(r"C:\{}", "가".repeat(length - 3));
+        assert!(is_plain_path(Path::new(&long(259))));
+        assert!(!is_plain_path(Path::new(&long(260))));
+        let deep = format!(r"C:{}", r"\twenty letters long".repeat(13));
+        assert!(!is_plain_path(Path::new(&deep)), "{}", deep.len());
+    }
 
     #[test]
     fn only_a_full_path_on_a_drive_of_this_pc_is_opened() {

@@ -1,16 +1,21 @@
 //! Rights for one folder the user chose, where only an administrator may write.
 //!
 //! The app starts itself once more with administrator rights, see `elevated`, and
-//! that run makes the folder, if it is not there, and lets the user who asked
-//! write and delete in it. It does nothing else. The app, its servers and their
-//! mods go on without such rights.
+//! that run makes the folder, if it is not there, and lets the user who sits at
+//! the app write and delete in it. It does nothing else, and only for a folder
+//! with nothing in it that lies right on a drive of this PC or right in one of
+//! the two folders of the programs. The app, its servers and their mods go on
+//! without such rights.
 //!
 //! Any program of the user can start that run too, with the same question of
-//! Windows. So it believes nothing it is given: which folder may be given it tells
-//! from the path, from what Windows says about this PC and from what it finds
-//! there itself, see `policy` and `grant`. It reads no settings and writes no log.
+//! Windows, which names the app and not the folder. So the run believes nothing
+//! it is given: where a folder may be given it tells from the path and from what
+//! Windows says about this PC, to whom from who is logged on, and the folder
+//! itself has to be the one the app saw: see `policy` and `grant`. It reads no
+//! settings and writes no log.
 
 mod grant;
+mod list;
 mod policy;
 
 use std::ffi::OsString;
@@ -20,36 +25,38 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use self::grant::{Ask, Stop};
+use self::policy::{Pc, Seen};
 use crate::elevated::place::{is_plain_path, on_local_drive, resolved};
 use crate::elevated::{self, Ended};
-use crate::files::handles::is_link;
+use crate::files::handles::{identity, is_link};
 use crate::install::private;
 use crate::paths::Paths;
 use crate::places::can_write;
 use crate::{Error, Result};
 
 /// What the app is started with to give a folder: this, what the folder is for,
-/// the SID of the user and the path. Nothing else is taken.
+/// the SID of the user, what the app saw of the folder, and its path. Nothing
+/// else is taken.
 const ALLOW: &str = "--allow-folder";
-/// How long the run may go on giving rights. A folder that is new or empty takes
-/// an instant; a server that is brought in can have some hundred thousand files.
-/// What was begun is put back after that.
-const DEADLINE: Duration = Duration::from_secs(120);
-/// How long the app waits for its end: for the same time again, in which the run
-/// puts back what it did, and so that it hears how it went.
-const WAIT: Duration = Duration::from_secs(270);
+/// How long the run may go on. It makes one folder or writes one list, which
+/// takes an instant: after this time it changes nothing any more.
+const DEADLINE: Duration = Duration::from_secs(30);
+/// How long the app waits for its end: longer, so that it hears how it went.
+const WAIT: Duration = Duration::from_secs(60);
 /// What the run ends with if it gave nothing and it is not for one of [`Never`].
 /// Apart from 1 and 101, with which a program ends that broke, and from the codes
 /// of the firewall.
 const FAILED: i32 = 26;
+/// And if it could not take back what it had begun.
+const NOT_PUT_BACK: i32 = 29;
 
 /// What a folder is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Use {
     /// New servers are made in it.
     Servers,
-    /// It holds a server that is brought in. Only this one is given with files
-    /// in it.
+    /// It holds a server that is brought in. Such a folder is never given, as
+    /// none is with anything in it: this says so in words of its own.
     Import,
     Backups,
     Java,
@@ -92,25 +99,33 @@ pub enum Never {
     /// Windows uses it: its own folder with all in it, and the folders that the
     /// programs, their data and the users are in.
     System,
-    /// It is in the folder of another user, or another user made it.
+    /// Another user of the PC made it.
     OtherUser,
-    /// It has files in it that are not a server being brought in, or it would be
-    /// in the folder of another program.
+    /// It has something in it, or a file is in its place.
     OthersFiles,
     /// There is a link on the way to it, or it is one.
     Link,
     /// Not on a drive of this PC.
     NotThisPc,
+    /// It is in a folder that is there and cannot be written to. Only a folder
+    /// right on a drive or right among the programs is given: deeper, it could
+    /// be where a program of another account loads from.
+    Deeper,
+    /// It holds a server that is to be brought in, and cannot be written to: the
+    /// server has to be moved first.
+    Server,
 }
 
 impl Never {
-    const ALL: [Never; 6] = [
+    const ALL: [Never; 8] = [
         Never::Drive,
         Never::System,
         Never::OtherUser,
         Never::OthersFiles,
         Never::Link,
         Never::NotThisPc,
+        Never::Deeper,
+        Never::Server,
     ];
 
     /// What the run with administrator rights ends with.
@@ -122,6 +137,8 @@ impl Never {
             Never::OthersFiles => 23,
             Never::Link => 24,
             Never::NotThisPc => 25,
+            Never::Deeper => 27,
+            Never::Server => 28,
         }
     }
 
@@ -181,9 +198,14 @@ impl Spot {
         })
     }
 
+    /// Whether the folder that was asked for is there.
+    fn is_there(&self) -> bool {
+        self.full == self.above
+    }
+
     /// Whether the user can write in the folder as it is, or make it.
     fn is_writable(&self) -> bool {
-        if self.full == self.above {
+        if self.is_there() {
             can_write(&self.full)
         } else {
             can_make_folder(&self.above)
@@ -212,6 +234,11 @@ fn can_make_folder(folder: &Path) -> bool {
 /// `paths` is not looked at: no folder counts as the app's own for this, since the
 /// run with rights could not tell that by itself.
 pub fn need(_paths: &Paths, folder: &Path, what: Use) -> Need {
+    need_on(folder, what, grant::this_pc)
+}
+
+/// `pc` says what Windows has where: the tests have a PC of their own.
+fn need_on(folder: &Path, what: Use, pc: impl Fn(&Path) -> Option<Pc>) -> Need {
     let Some(spot) = Spot::of(folder) else {
         // A share can still be one the user writes to.
         return if writable_elsewhere(folder) {
@@ -220,30 +247,51 @@ pub fn need(_paths: &Paths, folder: &Path, what: Use) -> Need {
             Need::Never(Never::NotThisPc)
         };
     };
+    match seen(&spot, what, pc) {
+        Ok(None) => Need::Nothing,
+        Ok(Some(_)) => Need::Rights,
+        Err(why) => Need::Never(why),
+    }
+}
+
+/// What the app sees of the folder that would be given, if it takes rights to
+/// use it; `None` if it takes none.
+fn seen(spot: &Spot, what: Use, pc: impl Fn(&Path) -> Option<Pc>) -> Result<Option<Seen>, Never> {
     let sid = grant::own_sid();
-    let ask = sid.as_deref().map(|sid| Ask {
-        path: &spot.target,
-        what,
-        sid,
+    let asked = pc(&spot.target).zip(sid.as_deref()).map(|(pc, sid)| {
+        let ask = Ask {
+            path: &spot.target,
+            what,
+            sid,
+            seen: None,
+        };
+        (ask, pc)
     });
     // Nothing is tried in a folder of Windows, whoever the user is.
-    let place = ask.as_ref().map(grant::place);
+    let place = asked.as_ref().map(|(ask, pc)| grant::place(ask, pc));
     if let Some(Err(Stop::Never(why @ (Never::Drive | Never::System)))) = place {
-        return Need::Never(why);
+        return Err(why);
     }
     if spot.is_writable() {
-        return Need::Nothing;
+        return Ok(None);
     }
     if spot.linked {
-        return Need::Never(Never::Link);
+        return Err(Never::Link);
     }
     if !is_plain_path(&spot.target) {
-        return Need::Never(Never::NotThisPc);
+        return Err(Never::NotThisPc);
     }
-    match ask.as_ref().map(grant::look) {
-        Some(Err(Stop::Never(why))) => Need::Never(why),
-        // What cannot be seen from here the run with rights looks at.
-        _ => Need::Rights,
+    // A server that is there is not given wherever it is: moving it helps.
+    let holds_nothing =
+        || std::fs::read_dir(&spot.target).is_ok_and(|mut entries| entries.next().is_none());
+    if what == Use::Import && spot.is_there() && !holds_nothing() {
+        return Err(Never::Server);
+    }
+    match asked.as_ref().map(|(ask, pc)| grant::look(ask, pc)) {
+        Some(Ok(seen)) => Ok(Some(seen)),
+        Some(Err(Stop::Never(why))) => Err(why),
+        // It cannot be seen that nothing is in it.
+        _ => Err(Never::OthersFiles),
     }
 }
 
@@ -263,26 +311,54 @@ fn writable_elsewhere(folder: &Path) -> bool {
 /// one. Windows asks for it, and this waits for the end: not for the thread that
 /// draws.
 ///
-/// `Error::Cancelled` if the user said no to Windows, `Error::NoRights` for a
-/// folder that is never given, and `Error::RightsNotTaken` if the folder still
+/// `Error::RightsDeclined` if the user said no to Windows, `Error::NoRights` for
+/// a folder that is never given, and `Error::RightsNotTaken` if the folder still
 /// cannot be written to afterwards, as when a virus scanner guards it.
-pub fn allow(paths: &Paths, folder: &Path, what: Use) -> Result<()> {
-    match need(paths, folder, what) {
-        Need::Nothing => return Ok(()),
-        Need::Never(why) => return Err(Error::NoRights(why)),
-        Need::Rights => {}
-    }
+///
+/// What the run did is not taken back once it has ended: that would take a
+/// second question of Windows. So a folder that was there keeps the entry the
+/// user agreed to, also when the app cannot write to it after all. Only a folder
+/// the run made new, with nothing in it, is removed again by the app, which tries
+/// that once. If the run itself could not take back what it had begun, that is
+/// `Error::RightsNotPutBack`.
+pub fn allow(_paths: &Paths, folder: &Path, what: Use) -> Result<()> {
     let spot = Spot::of(folder).ok_or(Error::NoRights(Never::NotThisPc))?;
+    let saw = match seen(&spot, what, grant::this_pc) {
+        Ok(None) => return Ok(()),
+        Ok(Some(saw)) => saw,
+        Err(why) => return Err(Error::NoRights(why)),
+    };
     let target = spot.target.to_str().ok_or(Error::RightsNotTaken)?;
     // The user who asks, also when another one agrees as the administrator.
     let sid = grant::own_sid().ok_or(Error::RightsNotTaken)?;
-    came_to(elevated::run(&command_line(what, &sid, target), WAIT))?;
-    // Only what the app itself can do counts.
-    if Spot::of(folder).is_some_and(|spot| spot.is_writable()) {
+    came_to(elevated::run(&command_line(what, &sid, saw, target), WAIT))?;
+    settled(&spot.target, saw)
+}
+
+/// Whether the app can write to the folder that was given: only what the app
+/// itself can do counts, and only in the very folder the user agreed to.
+fn settled(target: &Path, saw: Seen) -> Result<()> {
+    let same = match (saw, identity(target)) {
+        (Seen::New, Ok(_)) => true,
+        (Seen::There(volume, file), Ok(now)) => (now.0, now.1) == (volume, file),
+        (_, Err(_)) => false,
+    };
+    if same && can_write(target) {
         Ok(())
+    } else if same {
+        Err(not_taken(target, saw))
     } else {
         Err(Error::RightsNotTaken)
     }
+}
+
+/// The folder cannot be written to after all. One that the run made is removed
+/// again, if nothing is in it: tried once, and by Windows only for an empty one.
+fn not_taken(target: &Path, saw: Seen) -> Error {
+    if saw == Seen::New {
+        let _ = std::fs::remove_dir(target);
+    }
+    Error::RightsNotTaken
 }
 
 /// Makes `folder`, which must not be there, so that only this user, SYSTEM and
@@ -309,7 +385,10 @@ pub fn make_private(folder: &Path) -> Result<()> {
 pub(crate) fn answer(args: &[OsString]) -> Option<i32> {
     let start = Instant::now();
     answer_with(args, |ask| {
-        grant::give(ask, &|| start.elapsed() > DEADLINE, &mut |_, _| true)
+        // Of this PC, and of no other: nothing that is handed in says where a
+        // folder may be given.
+        let pc = grant::this_pc(ask.path).ok_or(Stop::Never(Never::NotThisPc))?;
+        grant::give(ask, &pc, &|| start.elapsed() > DEADLINE, &mut |_, _| true)
     })
 }
 
@@ -319,10 +398,11 @@ fn answer_with(args: &[OsString], work: impl FnOnce(&Ask) -> Result<(), Stop>) -
         return None;
     }
     let done = match asked(rest) {
-        Some((what, sid, path)) => work(&Ask {
+        Some((what, sid, seen, path)) => work(&Ask {
             path: &path,
             what,
             sid,
+            seen: Some(seen),
         }),
         None => Err(Stop::Failed),
     };
@@ -330,36 +410,39 @@ fn answer_with(args: &[OsString], work: impl FnOnce(&Ask) -> Result<(), Stop>) -
         Ok(()) => 0,
         Err(Stop::Never(why)) => why.code(),
         Err(Stop::Failed) => FAILED,
+        Err(Stop::NotPutBack) => NOT_PUT_BACK,
     })
 }
 
 /// What is asked for, if every part of it is as it should be.
-fn asked(args: &[OsString]) -> Option<(Use, &str, PathBuf)> {
-    let [what, sid, path] = args else {
+fn asked(args: &[OsString]) -> Option<(Use, &str, Seen, PathBuf)> {
+    let [what, sid, seen, path] = args else {
         return None;
     };
     let what = what.to_str()?;
     let what = Use::ALL.into_iter().find(|known| known.word() == what)?;
     let sid = sid.to_str().filter(|sid| policy::is_user_sid(sid))?;
+    let seen = Seen::of_word(seen.to_str()?)?;
     let path = PathBuf::from(path);
-    is_plain_path(&path).then_some((what, sid, path))
+    is_plain_path(&path).then_some((what, sid, seen, path))
 }
 
 /// What follows the name of the program. Between quotes only a quote and the
 /// backslashes before one mean something else than themselves, and the path is a
 /// plain one: it holds no quote and does not end in a backslash.
-fn command_line(what: Use, sid: &str, folder: &str) -> String {
-    format!("{ALLOW} {} {sid} \"{folder}\"", what.word())
+fn command_line(what: Use, sid: &str, seen: Seen, folder: &str) -> String {
+    format!("{ALLOW} {} {sid} {} \"{folder}\"", what.word(), seen.word())
 }
 
 fn came_to(ended: Ended) -> Result<()> {
     match ended {
         Ended::Code(0) => Ok(()),
+        Ended::Code(NOT_PUT_BACK) => Err(Error::RightsNotPutBack),
         Ended::Code(code) => Err(match Never::of_code(code) {
             Some(why) => Error::NoRights(why),
             None => Error::RightsNotTaken,
         }),
-        Ended::Cancelled => Err(Error::Cancelled),
+        Ended::Cancelled => Err(Error::RightsDeclined),
         Ended::NotStarted | Ended::NoAnswer => Err(Error::RightsNotTaken),
     }
 }
@@ -368,6 +451,7 @@ fn came_to(ended: Ended) -> Result<()> {
 mod tests {
     use super::*;
     use crate::elevated::tests::taken_apart;
+    use crate::files::handles::identity;
 
     const ME: &str = "S-1-5-21-1-2-3-1001";
 
@@ -375,30 +459,73 @@ mod tests {
     fn what_is_asked_for_arrives_as_it_was_sent() {
         for folder in [
             r"C:\Program Files\oli",
-            r"D:\내 서버 (25)\a 'x' & ^ $(a) %PATH%",
-            r"C:\a  b\--allow-folder\import",
+            r"D:\내 서버 (25) 'x' & ^ $(a) %PATH%",
+            r"C:\--allow-folder",
         ] {
             for what in Use::ALL {
-                let args = taken_apart(&command_line(what, ME, folder));
-                let mut got = None;
-                let code = answer_with(&args, |ask| {
-                    got = Some((ask.path.to_path_buf(), ask.what, ask.sid.to_string()));
-                    Ok(())
-                });
-                assert_eq!(code, Some(0));
-                assert_eq!(got, Some((folder.into(), what, ME.to_string())));
+                for seen in [
+                    Seen::New,
+                    Seen::There(0xfeed_0001, u64::MAX),
+                    Seen::There(0, 1),
+                ] {
+                    let args = taken_apart(&command_line(what, ME, seen, folder));
+                    let mut got = None;
+                    let code = answer_with(&args, |ask| {
+                        got = Some((
+                            ask.path.to_path_buf(),
+                            ask.what,
+                            ask.sid.to_string(),
+                            ask.seen,
+                        ));
+                        Ok(())
+                    });
+                    assert_eq!(code, Some(0));
+                    assert_eq!(got, Some((folder.into(), what, ME.to_string(), Some(seen))));
+                }
             }
         }
     }
 
     #[test]
+    fn what_the_app_saw_is_taken_in_one_spelling_only() {
+        let refused = |seen: &str| {
+            let args = [ALLOW, "servers", ME, seen, r"C:\new"].map(OsString::from);
+            let code = answer_with(&args, |_| panic!("{seen} was taken"));
+            assert_eq!(code, Some(FAILED), "{seen}");
+        };
+        for seen in [
+            "",
+            "NEW",
+            "new ",
+            "old",
+            "0",
+            "feed0001-ffffffffffffffff-",
+            "feed0001ffffffffffffffff",
+            "feed001-ffffffffffffffff",
+            "feed0001-fffffffffffffff",
+            "FEED0001-ffffffffffffffff",
+            "feed0001-0xffffffffffffff",
+            "+eed0001-ffffffffffffffff",
+            "feed0001-ffffffffffffffff-1",
+        ] {
+            refused(seen);
+        }
+    }
+
+    #[test]
     fn why_nothing_was_given_comes_back_through_the_exit_code() {
-        let args = [ALLOW, "servers", ME, r"C:\new"].map(OsString::from);
+        let args = [ALLOW, "servers", ME, "new", r"C:\new"].map(OsString::from);
         for why in Never::ALL {
             let code = answer_with(&args, |_| Err(Stop::Never(why))).unwrap();
             let told = came_to(Ended::Code(code));
             assert!(matches!(told, Err(Error::NoRights(told)) if told == why));
         }
+        // What the run began and could not take back is told apart.
+        let code = answer_with(&args, |_| Err(Stop::NotPutBack)).unwrap();
+        assert!(matches!(
+            came_to(Ended::Code(code)),
+            Err(Error::RightsNotPutBack)
+        ));
         let code = answer_with(&args, |_| Err(Stop::Failed)).unwrap();
         // With a code of its own, a broken program's or the firewall's.
         for code in [code, 1, 101, 15, -1_073_741_819] {
@@ -408,7 +535,11 @@ mod tests {
         for ended in [Ended::NotStarted, Ended::NoAnswer] {
             assert!(matches!(came_to(ended), Err(Error::RightsNotTaken)));
         }
-        assert!(matches!(came_to(Ended::Cancelled), Err(Error::Cancelled)));
+        // The user said no to Windows: not any stop of a piece of work.
+        assert!(matches!(
+            came_to(Ended::Cancelled),
+            Err(Error::RightsDeclined)
+        ));
         assert!(came_to(Ended::Code(0)).is_ok());
     }
 
@@ -460,5 +591,213 @@ mod tests {
         }
         assert!(Spot::of(Path::new(r"\\pc\share\new")).is_none());
         assert!(Spot::of(Path::new(r"new")).is_some_and(|spot| spot.full.is_absolute()));
+    }
+
+    #[test]
+    fn the_last_test_is_on_the_folder_that_was_given() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = |name: &str| {
+            let folder = temp.path().join(name);
+            std::fs::create_dir(&folder).unwrap();
+            folder
+        };
+        let seen = |folder: &Path| {
+            let (volume, file, _) = identity(folder).unwrap();
+            Seen::There(volume, file)
+        };
+        // The one the app saw, or the one the run made.
+        let there = folder("there");
+        assert!(settled(&there, seen(&there)).is_ok());
+        assert!(settled(&folder("made"), Seen::New).is_ok());
+        // Another one in its place is not what the user agreed to.
+        let other = folder("other");
+        let told = settled(&other, seen(&there));
+        assert!(matches!(told, Err(Error::RightsNotTaken)));
+        assert!(other.is_dir());
+        let told = settled(&temp.path().join("gone"), seen(&there));
+        assert!(matches!(told, Err(Error::RightsNotTaken)));
+    }
+
+    #[test]
+    fn a_new_folder_the_app_still_cannot_write_to_is_removed_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = |name: &str| {
+            let folder = temp.path().join(name);
+            std::fs::create_dir(&folder).unwrap();
+            folder
+        };
+        // The run made it, and it is of no use.
+        let made = folder("made");
+        assert!(matches!(not_taken(&made, Seen::New), Error::RightsNotTaken));
+        assert!(!made.exists());
+        // One that was there keeps the rights the user agreed to, and stays.
+        let there = folder("there");
+        let told = not_taken(&there, Seen::There(1, 2));
+        assert!(matches!(told, Error::RightsNotTaken));
+        assert!(there.is_dir());
+        // And nothing goes that has something in it by now.
+        let used = folder("used");
+        std::fs::write(used.join("theirs.txt"), "theirs").unwrap();
+        assert!(matches!(not_taken(&used, Seen::New), Error::RightsNotTaken));
+        assert!(used.join("theirs.txt").is_file());
+    }
+
+    /// Gives the folders back to the temporary folder they are in, which removes
+    /// them.
+    struct Unlocked(PathBuf);
+
+    impl Drop for Unlocked {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("icacls")
+                .arg(&self.0)
+                .args(["/reset", "/T", "/Q"])
+                .output();
+        }
+    }
+
+    /// Lets the user only read `folder` and what is in it, as where rights are
+    /// needed.
+    fn lock(folder: &Path) {
+        let me = grant::own_sid().unwrap();
+        let done = std::process::Command::new("icacls")
+            .arg(folder)
+            .args([
+                "/inheritance:r",
+                "/grant:r",
+                &format!("*{me}:(OI)(CI)RX"),
+                "/Q",
+            ])
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+    }
+
+    /// A PC that is none: a folder that stands for a drive, with what Windows has
+    /// on one, in a temporary folder.
+    fn made_up(drive: &Path) -> Pc {
+        for folder in [
+            r"Windows\System32",
+            r"Program Files\Other",
+            r"Program Files\empty",
+            "Program Files (x86)",
+            "ProgramData",
+            r"Users\me",
+            "empty",
+            r"brought\world",
+        ] {
+            std::fs::create_dir_all(drive.join(folder)).unwrap();
+        }
+        std::fs::write(drive.join(r"Program Files\Other\theirs.dll"), "theirs").unwrap();
+        std::fs::write(drive.join(r"brought\server.properties"), "motd=a").unwrap();
+        let text = |name: &str| drive.join(name).to_str().unwrap().to_string();
+        Pc {
+            windows: text("Windows"),
+            own: [
+                "Program Files",
+                "Program Files (x86)",
+                "ProgramData",
+                "Users",
+            ]
+            .map(text)
+            .to_vec(),
+            parents: vec![text(""), text("Program Files"), text("Program Files (x86)")],
+        }
+    }
+
+    /// The short name Windows has for a folder, if the drive keeps such names.
+    fn short_name(folder: &Path) -> Option<PathBuf> {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let long: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+        let mut short = [0u16; 1024];
+        // SAFETY: the path ends in a zero and the buffer has the length given.
+        let length =
+            unsafe { GetShortPathNameW(long.as_ptr(), short.as_mut_ptr(), short.len() as u32) };
+        let short = PathBuf::from(OsString::from_wide(&short[..length as usize]));
+        (length > 0 && short != folder).then_some(short)
+    }
+
+    #[test]
+    fn what_belongs_to_windows_or_to_somebody_else_is_never_given() {
+        let temp = tempfile::tempdir().unwrap();
+        let drive = resolved(temp.path()).unwrap().join("drive");
+        let pc = made_up(&drive);
+        let _unlocked = Unlocked(drive.clone());
+        let need = |folder: &Path, what| need_on(folder, what, |_| Some(pc.clone()));
+        let at = |below: &str| drive.join(below);
+        let text = |below: &str| at(below).to_str().unwrap().to_string();
+
+        // Before anything is tried there, although all of it could be written to,
+        // and in any spelling.
+        let mut spelled = vec![
+            text("Windows"),
+            text(r"Windows\new"),
+            text(r"Windows\System32\new\deeper"),
+            text("Program Files"),
+            text("Program Files (x86)"),
+            text("ProgramData"),
+            text("Users"),
+            text("WINDOWS"),
+            text(r"windows\NEW"),
+            text("Windows."),
+            text(r"Windows\"),
+            text(r"Windows\.\new"),
+            text(r"Windows\System32\..\new"),
+            text("Windows").replace('\\', "/"),
+            format!(r"\\?\{}", text("Windows")),
+            format!(r"\\?\{}", text(r"Windows\new")),
+        ];
+        // By its short name it is the same folder.
+        spelled.extend(short_name(&at("Program Files")).map(|short| short.display().to_string()));
+        for folder in spelled {
+            for what in Use::ALL {
+                let told = need(Path::new(&folder), what);
+                assert_eq!(told, Need::Never(Never::System), "{folder}");
+            }
+        }
+        assert_eq!(std::fs::read_dir(at("Windows")).unwrap().count(), 1);
+
+        // Where the user can write, nothing is needed, wherever it is.
+        for folder in [
+            r"Users\me\new",
+            r"Program Files\Other\new",
+            "brought",
+            "new",
+        ] {
+            assert_eq!(need(&at(folder), Use::Servers), Need::Nothing);
+        }
+        // Where not, only a folder right on the drive or among the programs is to
+        // be had, and only one with nothing in it.
+        lock(&drive);
+        for (folder, told) in [
+            ("oli", Need::Rights),
+            (r"oli\servers\new", Need::Rights),
+            ("empty", Need::Rights),
+            (r"Program Files\oli", Need::Rights),
+            (r"Program Files\oli\java", Need::Rights),
+            (r"Program Files\empty", Need::Rights),
+            (r"Program Files (x86)\oli", Need::Rights),
+            (r"empty\new", Need::Never(Never::Deeper)),
+            (r"Program Files\Other\new", Need::Never(Never::Deeper)),
+            (r"Program Files\empty\new", Need::Never(Never::Deeper)),
+            (r"ProgramData\new", Need::Never(Never::Deeper)),
+            (r"Users\me\new", Need::Never(Never::Deeper)),
+            (r"Users\gone\new", Need::Never(Never::Deeper)),
+            (r"brought\world", Need::Never(Never::Deeper)),
+            ("brought", Need::Never(Never::OthersFiles)),
+            (r"Program Files\Other", Need::Never(Never::OthersFiles)),
+        ] {
+            for what in [Use::Servers, Use::Backups, Use::Java, Use::Program] {
+                assert_eq!(need(&at(folder), what), told, "{folder}");
+            }
+        }
+        // A server that is brought in from there has to be moved first.
+        for folder in ["brought", r"Program Files\Other"] {
+            let told = need(&at(folder), Use::Import);
+            assert_eq!(told, Need::Never(Never::Server), "{folder}");
+        }
+        assert_eq!(need(&at("empty"), Use::Import), Need::Rights);
+        assert!(!at("oli").exists() && !at(r"Program Files\oli").exists());
     }
 }
