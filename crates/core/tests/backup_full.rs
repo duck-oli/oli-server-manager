@@ -20,6 +20,9 @@ use mcsm_core::backup::{Cause, Contents, Entry, EntryKind, Progress};
 use mcsm_core::schedule::{Clock, WindowsClock};
 use mcsm_core::{Error, Result};
 use tokio_util::sync::CancellationToken;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
@@ -514,7 +517,13 @@ fn only_a_log_in_the_logs_folder_may_grow_while_it_is_read() {
         let world = World::at(dir.path());
         world.write(at, &noise(1, 3 * PIECE));
         let home = world.home();
-        let failed = while_appended_to(&world.path(at), || whole_while(&world, &home, false));
+        // It grows each time a part of it was read, between the two looks at it:
+        // no other thread has to get its turn for that.
+        let file = OpenOptions::new().append(true).open(world.path(at));
+        let file = std::sync::Mutex::new(file.unwrap());
+        let grow = |_: u64, _: u64| file.lock().unwrap().write_all(&[7; 64]).unwrap();
+        let cancel = CancellationToken::new();
+        let failed = whole_with(&world, &home, "", day(0), &grow, &cancel);
         assert!(
             matches!(&failed, Err(Error::WorldChanging(name)) if name == at),
             "{at}: {:?}",
@@ -595,19 +604,30 @@ fn stopping_ends_the_tries_to_replace_a_file_another_holds() {
         .unwrap();
     let cancel = CancellationToken::new();
     let later = cancel.clone();
-    let stop = move |_: u64, _: u64| {
-        let later = later.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            later.cancel();
-        });
-    };
+    // The tries end after two seconds. So that the stop comes before that
+    // however busy the PC is, the thread that gives it is there from the first
+    // and goes before all others once it is told.
+    let (tell, told) = std::sync::mpsc::channel::<()>();
+    let (ready, is_ready) = std::sync::mpsc::channel::<()>();
+    let stopper = std::thread::spawn(move || {
+        // SAFETY: the handle always stands for the thread that uses it.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+        ready.send(()).unwrap();
+        told.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        later.cancel();
+    });
+    is_ready.recv().unwrap();
+    let tell = std::sync::Mutex::new(tell);
+    // With nothing to pack the only notice comes when all is done.
+    let stop = move |_: u64, _: u64| tell.lock().unwrap().send(()).unwrap();
     let progress = Progress {
         on: &stop,
         cancel: &cancel,
     };
     let stopped = export(&mut Made::files([]), &to, &progress);
     assert!(matches!(stopped, Err(Error::Cancelled)), "{stopped:?}");
+    stopper.join().unwrap();
     drop(held);
     assert_eq!(fs::read(&to).unwrap(), b"old");
     assert_eq!(files_in(dir.path()), ["chosen.zip"]);
