@@ -835,6 +835,99 @@ async fn files_of_an_unknown_kind_of_version_alone_are_no_bad_answer() {
 }
 
 #[tokio::test]
+async fn a_file_name_windows_forbids_is_no_fault_of_the_answer() {
+    let (server, modrinth, _dir) = setup().await;
+    let named = |id: &str, name: &str| {
+        let mut version = version_json(id, "2026-12-04T00:00:00Z");
+        version["files"] = json!([file_json(name, 1, true)]);
+        version
+    };
+    let mut attached = named("attached", "mod.jar");
+    attached["files"] = json!([
+        file_json("mod.jar", 1, true),
+        file_json("aux.txt", 2, false)
+    ]);
+    let listed = json!([
+        named("colon", "mod:1.21.jar"),
+        named("device", "CON.jar"),
+        named("dot", "mod.jar."),
+        named("long", &format!("{}.jar", "a".repeat(252))),
+        attached,
+    ]);
+    answer(&server, "GET", "/v2/versions", listed.clone()).await;
+    answer(&server, "GET", "/v2/project/P7dR8mSH/version", listed).await;
+    for at in ["/v2/version_files", "/v2/version_files/update"] {
+        // The second question has nothing but such a file.
+        let known = |request: &Request| {
+            let first = sent(request)["hashes"][0].as_str().unwrap().to_string();
+            let mut version = version_json("one", "2026-12-04T00:00:00Z");
+            if first == hash(500).hex() {
+                version["files"][0]["filename"] = json!("CON.jar");
+            }
+            ResponseTemplate::new(200).set_body_json(json!({ first: version }))
+        };
+        Mock::given(method("POST"))
+            .and(path(at))
+            .respond_with(known)
+            .mount(&server)
+            .await;
+    }
+    let one = ["one".to_string()];
+    let files: Vec<Sha512> = (0..501).map(hash).collect();
+
+    assert_eq!(modrinth.by_ids(&one).await.unwrap(), []);
+    assert_eq!(modrinth.versions("P7dR8mSH", &fabric()).await.unwrap(), []);
+    for found in [
+        modrinth.by_hashes(&files).await.unwrap(),
+        modrinth.newest(&files, &fabric(), false).await.unwrap(),
+    ] {
+        assert_eq!(found.keys().collect::<Vec<_>>(), [&hash(0)]);
+    }
+}
+
+#[tokio::test]
+async fn what_is_left_out_without_fault_has_to_be_in_order_all_the_same() {
+    let (server, modrinth, _dir) = setup().await;
+    let mut nightly = version_json("nightly", "2026-12-04T00:00:00Z");
+    nightly["version_type"] = json!("nightly");
+    let mut dated = version_json("dated", "yesterday");
+    dated["version_type"] = json!("nightly");
+    let mut away = version_json("away", "2026-12-04T00:00:00Z");
+    away["files"] = json!([file_json("CON.jar", 1, true)]);
+    away["files"][0]["url"] = json!("https://example.com/CON.jar");
+    let bare = json!({ "version_type": "nightly" });
+    for (id, version) in [("bare", bare), ("dated", dated), ("away", away)] {
+        answer(
+            &server,
+            "GET",
+            &format!("/v2/project/{id}/version"),
+            json!([version]),
+        )
+        .await;
+    }
+    answer(
+        &server,
+        "POST",
+        "/v2/version_files",
+        json!({ "not a hash": nightly }),
+    )
+    .await;
+
+    let mut results = Vec::new();
+    for id in ["bare", "dated", "away"] {
+        results.push(modrinth.versions(id, &fabric()).await.map(drop));
+    }
+    results.push(modrinth.by_hashes(&[hash(1)]).await.map(drop));
+
+    for (asked, result) in results.into_iter().enumerate() {
+        assert!(
+            matches!(result, Err(Error::BadAnswer { .. })),
+            "{asked}: {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn only_the_files_that_were_asked_about_are_taken() {
     let (server, modrinth, _dir) = setup().await;
     let version = version_json("one", "2026-12-04T00:00:00Z");

@@ -226,7 +226,7 @@ impl Modrinth {
         let url = self.address(&["search"], &pairs)?;
         let answer: SearchAnswer = self.get(&url).await?;
         Ok(Page {
-            hits: usable(&url, answer.hits, |hit| self.found(shaped(hit)?))?,
+            hits: usable(&url, answer.hits, |hit| self.found(shaped(hit)?).map(Some))?,
             total: answer.total_hits,
         })
     }
@@ -293,7 +293,9 @@ impl Modrinth {
         for ids in ids.chunks(IDS) {
             let url = self.address(&["projects"], &[("ids", json!(ids).to_string())])?;
             let listed: Vec<Value> = self.get(&url).await?;
-            all.extend(usable(&url, listed, |row| self.project(shaped(row)?))?);
+            all.extend(usable(&url, listed, |row| {
+                self.project(shaped(row)?).map(Some)
+            })?);
         }
         Ok(all)
     }
@@ -319,8 +321,7 @@ impl Modrinth {
 
     /// The versions of the list that is the whole answer at `url`.
     async fn version_list(&self, url: &str) -> Result<Vec<Version>> {
-        let mut listed: Vec<Value> = self.get(url).await?;
-        listed.retain(|row| !of_unknown_channel(row));
+        let listed: Vec<Value> = self.get(url).await?;
         usable(url, listed, |row| self.version(shaped(row)?))
     }
 
@@ -339,12 +340,12 @@ impl Modrinth {
             body["hashes"] = files.iter().map(Sha512::hex).collect();
             body["algorithm"] = "sha512".into();
             let answer = self.fetch.post_json(&url, &body).await.map_err(busy)?;
-            let mut found: HashMap<String, Value> =
+            let found: HashMap<String, Value> =
                 serde_json::from_slice(&answer).map_err(|error| bad_answer(&url, error))?;
-            found.retain(|_, row| !of_unknown_channel(row));
             all.extend(usable(&url, found, |(hash, row)| {
                 let hash = Sha512::from_hex(&hash).filter(|hash| files.contains(hash))?;
-                Some((hash, self.version(shaped(row)?)?))
+                let version = self.version(shaped(row)?)?;
+                Some(version.map(|version| (hash, version)))
             })?);
         }
         Ok(all)
@@ -381,24 +382,32 @@ impl Modrinth {
         })
     }
 
-    /// `None` for a version the app cannot take as it is: a kind it does not
-    /// know, or a file that is not to be downloaded or kept.
-    fn version(&self, raw: RawVersion) -> Option<Version> {
-        let channel = channel(&raw.version_type)?;
+    /// `None` for a version that is not what Modrinth says its versions are.
+    /// `Some(None)` for one that is in order but not for the app to take: of a
+    /// kind it does not know, or with a file whose name cannot be kept here.
+    fn version(&self, raw: RawVersion) -> Option<Option<Version>> {
         if !(is_id(&raw.id) && is_id(&raw.project_id)) {
             return None;
         }
+        let published = moment(&raw.date_published)?;
         let mut listed = raw.files;
         // Stable: without a primary one the order stays.
         listed.sort_by_key(|file| !file.primary);
-        let files: Option<Vec<VersionFile>> =
-            listed.into_iter().map(|file| self.file(file)).collect();
-        Some(Version {
+        let files: Vec<VersionFile> = listed
+            .into_iter()
+            .map(|file| self.file(file))
+            .collect::<Option<_>>()?;
+        // Only now: what fails the checks above is at fault whatever else it is.
+        let kept = files.iter().all(|file| is_file_name(&file.name));
+        let Some(channel) = channel(&raw.version_type).filter(|_| kept) else {
+            return Some(None);
+        };
+        Some(Some(Version {
             id: raw.id,
             project: raw.project_id,
             number: raw.version_number,
             channel,
-            published: moment(&raw.date_published)?,
+            published,
             games: raw.game_versions,
             loaders: raw.loaders,
             environment: raw.environment,
@@ -408,16 +417,16 @@ impl Modrinth {
                 .into_iter()
                 .filter_map(need)
                 .collect(),
-            files: files?,
-        })
+            files,
+        }))
     }
 
+    /// Its name is for `version` to check.
     fn file(&self, raw: RawFile) -> Option<VersionFile> {
-        let usable = is_file_name(&raw.filename) && self.is_ours(&raw.url);
         Some(VersionFile {
             sha512: Sha512::from_hex(&raw.hashes.sha512)?,
-            name: usable.then_some(raw.filename)?,
-            url: raw.url,
+            url: Some(raw.url).filter(|url| self.is_ours(url))?,
+            name: raw.filename,
             size: raw.size,
         })
     }
@@ -436,24 +445,28 @@ fn busy(error: Error) -> Error {
     }
 }
 
-/// What `read` makes of the entries of a list in the answer at `url`. An entry
-/// it makes nothing of is left out, but a list of which that is all of them is a
-/// `BadAnswer`, as with the providers: it must not pass for an empty one.
+/// What `read` takes from a list in the answer at `url`. It gives `None` for an
+/// entry that is not what Modrinth says it is, and `Some(None)` for one that is
+/// in order but not to be taken. Both are left out, but a list from which nothing
+/// is taken and in which something was at fault is a `BadAnswer`, as with the
+/// providers: it must not pass for an empty one.
 fn usable<E, T>(
     url: &str,
     list: impl IntoIterator<Item = E>,
-    read: impl FnMut(E) -> Option<T>,
+    read: impl FnMut(E) -> Option<Option<T>>,
 ) -> Result<Vec<T>> {
-    let mut listed = false;
-    let usable: Vec<T> = list
+    let mut at_fault = false;
+    let taken: Vec<T> = list
         .into_iter()
-        .inspect(|_| listed = true)
-        .filter_map(read)
+        .map(read)
+        .inspect(|entry| at_fault |= entry.is_none())
+        .flatten()
+        .flatten()
         .collect();
-    if listed && usable.is_empty() {
+    if at_fault && taken.is_empty() {
         return Err(bad_answer(url, "no usable entries"));
     }
-    Ok(usable)
+    Ok(taken)
 }
 
 /// An entry that has the shape of `T`.
@@ -469,13 +482,6 @@ fn channel(version_type: &str) -> Option<Channel> {
         "alpha" => Some(Channel::Alpha),
         _ => None,
     }
-}
-
-/// A version the app leaves out for its kind alone, which is no fault of the
-/// answer it is in.
-fn of_unknown_channel(row: &Value) -> bool {
-    let word = row.get("version_type").and_then(Value::as_str);
-    word.is_some_and(|word| channel(word).is_none())
 }
 
 /// Every facet has to hold, one of the values in it.
