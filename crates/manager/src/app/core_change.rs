@@ -86,19 +86,20 @@ impl AppModel {
     }
 
     /// Changes the core of a server as `wish`, which the user agreed to with
-    /// the answer that came with `seen`.
+    /// the answer that came with `seen`. It `may_stop` the server if the
+    /// button that was pressed said so.
     pub(crate) fn change_core(
         &mut self,
         id: &str,
-        wish: CoreWish,
-        seen: CoreSeen,
+        (wish, seen): (CoreWish, CoreSeen),
+        may_stop: bool,
         cx: &mut Context<Self>,
     ) -> Task<CoreDone> {
         if self.quitting() || self.cores.ops.contains_key(id) {
             return Task::ready(CoreDone::Failed);
         }
         tracing::info!(server = %id, kind = ?wish.kind, game = %wish.game, "a change of the core is asked");
-        let done = self.backend.change_core(id, wish, seen);
+        let done = self.backend.change_core(id, wish, seen, may_stop);
         self.cores.ops.insert(id.to_string(), CoreOp::Change);
         cx.notify();
         let id = id.to_string();
@@ -143,10 +144,12 @@ impl AppModel {
     }
 
     /// Changes the core of a server back, as the user agreed to with `undo`.
+    /// It `may_stop` the server if the button that was pressed said so.
     pub(crate) fn undo_core(
         &mut self,
         id: &str,
         undo: Undo,
+        may_stop: bool,
         cx: &mut Context<Self>,
     ) -> Task<CoreDone> {
         if self.quitting() || self.cores.ops.contains_key(id) {
@@ -156,7 +159,7 @@ impl AppModel {
         // Those that failed before are told of already.
         let jobs = self.backend.backup_jobs();
         let before: Vec<u64> = jobs.borrow().iter().map(|job| job.id).collect();
-        let done = self.backend.undo_core(id, undo);
+        let done = self.backend.undo_core(id, undo, may_stop);
         self.cores.ops.insert(id.to_string(), CoreOp::Undo);
         cx.notify();
         let id = id.to_string();

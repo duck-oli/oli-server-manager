@@ -540,6 +540,52 @@ fn a_running_server_with_no_one_on_it_is_not_asked_about(cx: &mut TestAppContext
     assert_eq!(run.changes().len(), 1);
 }
 
+/// Whether each change and undo that was asked for may stop the server.
+fn may_stop(run: &Run) -> Vec<bool> {
+    let calls = run.backend.calls().into_iter();
+    let said = calls.filter_map(|call| match call {
+        Call::CoreMayStop(_, may_stop) => Some(may_stop),
+        _ => None,
+    });
+    said.collect()
+}
+
+#[gpui_kit::test]
+fn the_server_is_stopped_only_if_the_button_that_was_pressed_said_so(cx: &mut TestAppContext) {
+    // It is on, and both buttons say that it is stopped.
+    let demo = DemoBackend::changed_core_mockup();
+    demo.set_overview(OAK, Default::default());
+    let run = settings_of(cx, demo);
+    run.click(cx, CHANGE);
+    run.answer(cx, "끄고 바꾸기");
+    cx.run_until_parked();
+    assert_eq!(may_stop(&run), [true]);
+
+    let demo = DemoBackend::changed_core_mockup();
+    let run = settings_of(cx, demo);
+    run.click(cx, UNDO);
+    run.answer(cx, "끄고 되돌리기");
+    cx.run_until_parked();
+    assert_eq!(may_stop(&run), [true]);
+
+    // It is off: whoever starts it before its turn comes keeps it on.
+    let demo = DemoBackend::changed_core_mockup();
+    demo.set_state(OAK, RunState::Stopped);
+    let run = settings_of(cx, demo);
+    run.click(cx, CHANGE);
+    run.answer(cx, "바꾸기");
+    cx.run_until_parked();
+    assert_eq!(may_stop(&run), [false]);
+
+    let demo = DemoBackend::changed_core_mockup();
+    demo.set_state(OAK, RunState::Stopped);
+    let run = settings_of(cx, demo);
+    run.click(cx, UNDO);
+    run.answer(cx, "되돌리기");
+    cx.run_until_parked();
+    assert_eq!(may_stop(&run), [false]);
+}
+
 #[gpui_kit::test]
 fn undoing_asks_and_the_button_goes_after(cx: &mut TestAppContext) {
     let demo = DemoBackend::core_mockup();

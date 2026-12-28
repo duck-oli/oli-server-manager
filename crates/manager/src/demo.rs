@@ -124,6 +124,9 @@ pub enum Call {
     CanChangeCore(String, CoreWish),
     ChangeCore(String, CoreWish, CoreSeen),
     UndoCore(String),
+    /// Whether the change or the undo that was asked just before may stop
+    /// the server.
+    CoreMayStop(String, bool),
     EmptyCores,
     // Copies, by the server that is copied.
     Copy(String),
@@ -2990,8 +2993,15 @@ impl Backend for DemoBackend {
         )
     }
 
-    fn change_core(&self, id: &str, wish: CoreWish, seen: CoreSeen) -> Fut<Result<()>> {
+    fn change_core(
+        &self,
+        id: &str,
+        wish: CoreWish,
+        seen: CoreSeen,
+        may_stop: bool,
+    ) -> Fut<Result<()>> {
         self.call(Call::ChangeCore(id.to_string(), wish.clone(), seen.clone()));
+        self.call(Call::CoreMayStop(id.to_string(), may_stop));
         let mut inner = self.lock();
         let held = inner.backups.held_core_change.as_ref();
         let gate = held.map(watch::Sender::subscribe);
@@ -3036,8 +3046,9 @@ impl Backend for DemoBackend {
         past(gate, undo)
     }
 
-    fn undo_core(&self, id: &str, agreed: CoreUndo) -> Fut<Result<()>> {
+    fn undo_core(&self, id: &str, agreed: CoreUndo, may_stop: bool) -> Fut<Result<()>> {
         self.call(Call::UndoCore(id.to_string()));
+        self.call(Call::CoreMayStop(id.to_string(), may_stop));
         let mut inner = self.lock();
         if let Some(error) = inner.backups.error.take() {
             let held = inner.backups.held_core_change.as_ref();

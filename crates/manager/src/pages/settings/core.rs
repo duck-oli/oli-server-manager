@@ -391,7 +391,12 @@ impl SettingsPage {
         let said = format!("{} {game}{} 바꿨습니다", kind_name(wish.kind), toward(game));
         let model = self.model.clone();
         let asked = wish.clone();
-        let done = model.update(cx, |model, cx| model.change_core(&server, asked, seen, cx));
+        // What the button said when it was pressed: it reads at each draw
+        // whether the server is on.
+        let done = model.update(cx, |model, cx| {
+            let may_stop = is_running(model, &server);
+            model.change_core(&server, (asked, seen), may_stop, cx)
+        });
         cx.spawn_in(window, async move |page, cx| match done.await {
             CoreDone::Changed => {
                 let _ = cx.update(|window, cx| toast(said).show(window, cx));
@@ -443,8 +448,10 @@ impl SettingsPage {
                 lines(said)
             })
             .live_action(button_, BtnStyle::Primary, move |window, cx| {
-                let done =
-                    done_model.update(cx, |model, cx| model.undo_core(&server, undo.clone(), cx));
+                let done = done_model.update(cx, |model, cx| {
+                    let may_stop = is_running(model, &server);
+                    model.undo_core(&server, undo.clone(), may_stop, cx)
+                });
                 let said = said.clone();
                 window
                     .spawn(cx, async move |cx| {
