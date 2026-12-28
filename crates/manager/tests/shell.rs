@@ -440,6 +440,7 @@ fn every_error() -> Vec<Error> {
         },
         Error::Unconfirmed { name: name() },
         Error::NoRecycleBin { name: name() },
+        Error::NoSuchChange,
         Error::RootChanged(path()),
         Error::Changed { name: name() },
         Error::OtherFolder,

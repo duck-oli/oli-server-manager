@@ -273,6 +273,38 @@ impl Backups {
         jobs.any(|job| job.server_id == id && job.work == Work::Core)
     }
 
+    /// Whether a backup is being put back into the server or it is getting
+    /// another core, or is about to, or it is read for a copy: its contents
+    /// are not changed then.
+    pub(crate) fn exchanges(&self, id: &str) -> bool {
+        let jobs = self.board.views.borrow();
+        let is_one = |job: &BackupJob| {
+            job.server_id == id
+                && matches!(job.state, JobState::Active)
+                && matches!(job.work, Work::Restore | Work::Core)
+        };
+        jobs.iter().any(is_one) || self.is_copied(id)
+    }
+
+    /// Runs `work` once it is the turn of the server, as no job that is
+    /// listed: whoever asked shows it. Nothing else is done with the backups
+    /// of the server or exchanged in its folder meanwhile.
+    pub(crate) async fn in_turn<T: Send + 'static>(
+        self: &Arc<Self>,
+        id: &str,
+        work: impl FnOnce(&Backups) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let turn = self.desk(id).turn.clone().lock_owned().await;
+        let this = self.clone();
+        blocking(move || {
+            let _turn = turn;
+            let done = work(&this);
+            this.has_changed();
+            done
+        })
+        .await
+    }
+
     /// Whether a restore has left the folder of this server between how it was
     /// and a backup, as it is now. This reads the disk.
     pub fn restore_unfinished(&self, id: &str) -> bool {

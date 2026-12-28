@@ -1,5 +1,6 @@
 //! What is put into a server from outside: mods, plugins, data packs and worlds.
 
+mod change;
 pub mod choose;
 pub mod facts;
 mod list;
@@ -23,6 +24,10 @@ use crate::model::{ArclightLoader, ServerKind};
 use crate::paths::{Paths, is_file_name};
 use crate::store::{Store, read_json, write_json};
 
+pub(crate) use change::copy_notes;
+pub use change::{Applied, Bin, ChangeId, Done, Edit, Told};
+
+use change::{Before, Next};
 use facts::Facts;
 use modrinth::{Channel, Modrinth, Need, Version};
 
@@ -246,6 +251,8 @@ pub(crate) struct Record {
     pub(crate) files: BTreeMap<String, Known>,
     /// The user was told once that a file of their own is a program.
     pub(crate) warned_of_own: bool,
+    /// What was changed last, for taking it back: a `LastChange`, as this
+    /// version of the app writes it. What a later one wrote stays as it is.
     pub(crate) last_change: Option<Value>,
     pub(crate) pack: Option<Value>,
     #[serde(flatten)]
@@ -296,6 +303,9 @@ pub(crate) struct Known {
     /// Modrinth says that its project makes terrain.
     #[serde(default)]
     pub(crate) terrain: bool,
+    /// The file that was in its place before, which is kept for a while.
+    #[serde(default, deserialize_with = "if_understood")]
+    pub(crate) before: Option<Before>,
     #[serde(flatten)]
     pub(crate) later: Map<String, Value>,
 }
@@ -318,9 +328,12 @@ pub struct Contents {
     me: Weak<Contents>,
     /// Where the records of the app are.
     state: PathBuf,
+    /// For where the cache is, which the user can move.
+    paths: Paths,
     store: Arc<Store>,
-    #[expect(dead_code, reason = "files are downloaded with it once they can be")]
     http: Arc<Http>,
+    /// In place of the Recycle Bin, for tests.
+    bin: Mutex<Option<Bin>>,
     modrinth: Modrinth,
     servers: Mutex<HashMap<String, Arc<Held>>>,
     /// Held while a record is written or removed, so that a late write does not
@@ -334,6 +347,11 @@ pub struct Contents {
 struct Held {
     /// Held by whoever asks Modrinth about it, so that nothing is asked twice.
     asking: tokio::sync::Mutex<()>,
+    /// Held by whoever writes down what waits, or does it.
+    changing: tokio::sync::Mutex<()>,
+    /// What waits for the next start, once it was read: `Some(None)` is
+    /// nothing.
+    next: Mutex<Option<Option<Next>>>,
     memory: Mutex<Memory>,
     /// How many updates the last look found, apart so that it is told at once.
     updates: Mutex<HashMap<Kind, usize>>,
@@ -369,8 +387,10 @@ impl Contents {
         Arc::new_cyclic(|me| Contents {
             me: me.clone(),
             state: paths.state.clone(),
+            paths: paths.clone(),
             store,
             http,
+            bin: Mutex::default(),
             modrinth,
             servers: Mutex::default(),
             writing: Mutex::default(),
@@ -404,6 +424,7 @@ impl Contents {
                 error.kind()
             );
         }
+        self.forget_changes(id);
         self.tell();
     }
 

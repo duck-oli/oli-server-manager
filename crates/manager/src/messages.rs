@@ -294,6 +294,10 @@ pub fn explain(e: &Error) -> Notice {
             format!("{}은(는) 휴지통으로 보낼 수 없습니다.", file_name(name)),
             "완전히 지우려면 확인 창에서 다시 고르세요.",
         ),
+        Error::NoSuchChange => n(
+            "이제 되돌릴 수 없습니다.",
+            "필요한 버전을 다시 넣어 주세요.",
+        ),
         Error::RootChanged(_) => n(
             "서버 폴더가 다른 것으로 바뀌었습니다.",
             "화면을 다시 열어 주세요.",
