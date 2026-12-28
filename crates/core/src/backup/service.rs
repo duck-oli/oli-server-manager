@@ -871,6 +871,17 @@ impl Backups {
             },
         )?;
         self.supervisor.mark_backup(id, true);
+        // What is noted of the contents is of this moment too, and comes
+        // back with the backup.
+        let there = home.full_listing().ok();
+        let there = there.map(|all| {
+            all.backups
+                .into_iter()
+                .map(|one| one.id)
+                .collect::<Vec<_>>()
+        });
+        let contents = &self.ctx.contents;
+        contents.note_at_backup(id, &made.info.id, there.as_deref());
         if matches!(
             cause,
             Cause::BeforeRestore | Cause::BeforeCoreChange | Cause::BeforePack
@@ -2335,6 +2346,7 @@ fn again(error: &Error) -> Error {
         Error::CoreChangeRefused(why) => Error::CoreChangeRefused(why.clone()),
         Error::CoreUnsettled(id) => Error::CoreUnsettled(id.clone()),
         Error::ContentWaits(id) => Error::ContentWaits(id.clone()),
+        Error::PackUnsettled(id) => Error::PackUnsettled(id.clone()),
         Error::BadPack => Error::BadPack,
         Error::PackWithoutMods => Error::PackWithoutMods,
         Error::BuildGone => Error::BuildGone,

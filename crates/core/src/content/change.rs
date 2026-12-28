@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -424,12 +425,14 @@ impl Contents {
         cancel: CancellationToken,
     ) -> Result<Done> {
         self.refuse_exchanged(backups, id).await?;
+        // What is asked for is asked of the contents as they are now.
+        let since = self.held(id).exchanged.load(Ordering::SeqCst);
         let of = id.to_string();
         let (drafts, fetches) = self
             .blocking(move |contents| contents.drafts(&of, edits))
             .await?;
         self.fetch(fetches, &on, &cancel).await?;
-        self.note_and_do(backups, id, drafts, false).await
+        self.note_and_do(backups, id, drafts, Some(since)).await
     }
 
     /// Takes a change back: what it put in goes, and what it took away comes
@@ -509,7 +512,7 @@ impl Contents {
         let drafts = self
             .blocking(move |contents| contents.drafts_back(&of, &change))
             .await?;
-        let done = self.note_and_do(backups, id, drafts, true).await?;
+        let done = self.note_and_do(backups, id, drafts, None).await?;
         Ok(done.told)
     }
 
@@ -606,6 +609,13 @@ impl Contents {
         }
     }
 
+    /// Says that the folder of the server is exchanged as a whole from now
+    /// on: what was asked of its contents before, and is still being
+    /// fetched, was asked of other files and is not done.
+    pub(crate) fn exchanges_now(&self, id: &str) {
+        self.held(id).exchanged.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// Has `bin` take what is taken out, in place of the Recycle Bin.
     #[doc(hidden)]
     pub fn trash_with(&self, bin: Bin) {
@@ -627,27 +637,38 @@ impl Contents {
             .collect()
     }
 
-    /// Removes what waits for a server that is no longer listed, and what was
-    /// kept of it.
+    /// Removes what waits for a server that is no longer listed, and what the
+    /// app kept of it for its own use: the files that others took the place
+    /// of, and what was noted with its backups. What else is in its folder
+    /// here is the user's, such as the files of theirs that an update of a
+    /// modpack took the place of: that stays, and the folder with it.
     pub(super) fn forget_changes(&self, id: &str) {
         if let Some(file) = self.next_file(id) {
             let _ = std::fs::remove_file(file);
         }
-        if let Some(folder) = self.old_dir(id).as_deref().and_then(Path::parent) {
-            let _ = std::fs::remove_dir_all(folder);
+        let Some(old) = self.old_dir(id) else {
+            return;
+        };
+        let _ = std::fs::remove_dir_all(&old);
+        if let Some(folder) = old.parent() {
+            let _ = std::fs::remove_dir_all(folder.join(crate::content::AT_BACKUPS));
+            // Only one that holds nothing more goes.
+            let _ = std::fs::remove_dir(folder);
         }
     }
 
     /// Fails while something else is exchanged in the folder of the server,
     /// or was when the app ended.
     async fn refuse_exchanged(self: &Arc<Self>, backups: &Arc<Backups>, id: &str) -> Result<()> {
-        let (backups, of) = (backups.clone(), id.to_string());
+        let (keeper, of) = (backups.clone(), id.to_string());
         let unfinished =
-            self.blocking(move |_| backups.exchanges(&of) || backups.restore_unfinished(&of));
-        match unfinished.await {
-            true => Err(Error::Changing(id.to_string())),
-            false => Ok(()),
+            self.blocking(move |_| keeper.exchanges(&of) || keeper.restore_unfinished(&of));
+        if unfinished.await {
+            return Err(Error::Changing(id.to_string()));
         }
+        // Not by what is noted of another modpack than the folder has.
+        let (keeper, of) = (backups.clone(), id.to_string());
+        self.blocking(move |_| keeper.settle_pack(&of)).await
     }
 
     /// Brings to an end what was begun, or is done and only to be noted,
@@ -681,14 +702,21 @@ impl Contents {
         backups: &Arc<Backups>,
         id: &str,
         drafts: Vec<Draft>,
-        undo: bool,
+        since: Option<u64>,
     ) -> Result<Done> {
+        // Taking a change back is asked of the contents as they are.
+        let undo = since.is_none();
         // What was begun before is brought to an end first.
         let mut left = self.settle(backups, id).await?;
         let held = self.held(id);
         let change = ChangeId::new();
         let noted = {
             let _changing = held.changing.lock().await;
+            // The folder was exchanged as a whole since this was begun, as
+            // by an update of its modpack: it was asked of other files.
+            if since.is_some_and(|since| since != held.exchanged.load(Ordering::SeqCst)) {
+                return Err(Error::Changing(id.to_string()));
+            }
             let (of, kept, change) = (id.to_string(), held.clone(), change.clone());
             self.blocking(move |contents| contents.note(&of, &kept, drafts, change, undo))
                 .await?

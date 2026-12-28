@@ -379,6 +379,7 @@ fn every_error() -> Vec<Error> {
         Error::PackKindUnknown,
         Error::BuildGone,
         Error::ContentWaits(name()),
+        Error::PackUnsettled(name()),
         Error::OtherServer(path()),
         Error::AlreadyListed(name()),
         Error::Nested {

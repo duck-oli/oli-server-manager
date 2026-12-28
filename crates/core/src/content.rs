@@ -182,6 +182,10 @@ impl<'de> Deserialize<'de> for Sha512 {
 /// Told how far a transfer is: the bytes done, and all of them if known.
 pub type OnBytes = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
 
+/// The folder among what is noted of the contents of a server in which it is
+/// kept what was noted when each of its whole backups was made.
+pub(crate) const AT_BACKUPS: &str = "backups";
+
 /// Names one mod, plugin or data pack of a server: where its file is below the
 /// server's folder while it is on, such as `mods/a.jar`, so that it keeps the
 /// name while it is off. An off one whose place another file has is named by
@@ -435,6 +439,9 @@ struct Held {
     memory: Mutex<Memory>,
     /// How many updates the last look found, apart so that it is told at once.
     updates: Mutex<HashMap<Kind, usize>>,
+    /// How often the folder of the server was exchanged as a whole, or was
+    /// about to be: what was looked at before is of other files.
+    exchanged: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
@@ -530,6 +537,7 @@ impl Contents {
             );
         }
         self.forget_changes(id);
+        self.unmark_restored(id);
         self.tell();
     }
 
@@ -567,11 +575,98 @@ impl Contents {
     /// can be put there again.
     pub(crate) fn replace_record(&self, id: &str, record: Record) -> crate::Result<()> {
         let held = self.held(id);
+        held.exchanged
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         lock(&held.memory).record = Some(record);
         lock(&held.updates).clear();
         let written = self.try_save(id, &held).map(drop);
         self.tell();
         written
+    }
+
+    /// Where it is kept what was noted of the contents when the whole backup
+    /// `backup` of a server was made.
+    fn at_backup(&self, id: &str, backup: &str) -> Option<PathBuf> {
+        let name = format!("{backup}.json");
+        let is_named = is_file_name(id) && is_file_name(&name);
+        is_named.then(|| {
+            self.state
+                .join("content")
+                .join(id)
+                .join(AT_BACKUPS)
+                .join(name)
+        })
+    }
+
+    /// Notes what is noted of the contents of a server now as that of the
+    /// moment its whole backup `backup` is of, so that it comes back with
+    /// the backup. `there` are the whole backups the server has: what was
+    /// noted with others is removed. It only helps: a backup without it is
+    /// put back all the same.
+    pub(crate) fn note_at_backup(&self, id: &str, backup: &str, there: Option<&[String]>) {
+        let Some(file) = self.at_backup(id, backup) else {
+            return;
+        };
+        let record = self.record_now(id);
+        let written = file.parent().map_or(Ok(()), |folder| {
+            std::fs::create_dir_all(folder)
+                .map_err(|error| crate::files::handles::failed(folder, error))
+        });
+        if let Err(error) = written.and_then(|()| write_json(&file, &record)) {
+            tracing::warn!(
+                server = id,
+                kind = error.kind(),
+                "what is noted of the contents is not kept with the backup"
+            );
+        }
+        let (Some(there), Some(folder)) = (there, file.parent()) else {
+            return;
+        };
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let of = name.strip_suffix(".json").unwrap_or(&name);
+            if !there.iter().any(|backup| backup == of) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// What was noted of the contents of a server when its whole backup
+    /// `backup` was made, if that was kept and can be read.
+    pub(crate) fn noted_at_backup(&self, id: &str, backup: &str) -> Option<Record> {
+        read_json(&self.at_backup(id, backup)?).ok().flatten()
+    }
+
+    /// Where it is written down that a whole backup is being put back into a
+    /// server, until what is noted of its contents is of that backup.
+    fn restored_file(&self, id: &str) -> Option<PathBuf> {
+        let name = format!("{id}.restored");
+        is_file_name(&name).then(|| self.state.join("content").join(name))
+    }
+
+    /// Writes down that a whole backup is put back into the server from now
+    /// on: until [`Self::unmark_restored`], what is noted of its contents may
+    /// be of other files than it has.
+    pub(crate) fn mark_restored(&self, id: &str) -> crate::Result<()> {
+        let file = self.restored_file(id);
+        let file = file.ok_or_else(|| crate::Error::BadName(id.to_string()))?;
+        if let Some(folder) = file.parent() {
+            std::fs::create_dir_all(folder)
+                .map_err(|error| crate::files::handles::failed(folder, error))?;
+        }
+        std::fs::write(&file, b"").map_err(|error| crate::files::handles::failed(&file, error))
+    }
+
+    pub(crate) fn is_marked_restored(&self, id: &str) -> bool {
+        let file = self.restored_file(id);
+        file.is_some_and(|file| std::fs::symlink_metadata(file).is_ok())
+    }
+
+    pub(crate) fn unmark_restored(&self, id: &str) {
+        if let Some(file) = self.restored_file(id) {
+            let _ = std::fs::remove_file(file);
+        }
     }
 
     /// The versions of a modpack of Modrinth's for these loaders, whatever

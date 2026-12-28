@@ -1431,9 +1431,12 @@ impl Backend for CoreBackend {
     fn forget(&self, id: &str) -> Fut<Result<()>> {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
         let (files, backups) = (self.files.clone(), self.joined.backups.clone());
-        let contents = self.ctx.contents.clone();
+        let (contents, ctx) = (self.ctx.contents.clone(), self.ctx.clone());
         result(&self.runtime, move || {
             left_by_backups(&backups, &id)?;
+            // The files of the user's own that the app kept stay with the
+            // server, or go with it.
+            mcsm_core::packs::kept_go_with_server(&ctx, &id);
             store.forget(&id)?;
             open_anew(&files, &id);
             contents.forget(&id);
@@ -1444,9 +1447,12 @@ impl Backend for CoreBackend {
     fn trash(&self, id: &str) -> Fut<Result<()>> {
         let (store, id) = (self.ctx.store.clone(), id.to_string());
         let (files, backups) = (self.files.clone(), self.joined.backups.clone());
-        let contents = self.ctx.contents.clone();
+        let (contents, ctx) = (self.ctx.contents.clone(), self.ctx.clone());
         result(&self.runtime, move || {
             left_by_backups(&backups, &id)?;
+            // The files of the user's own that the app kept stay with the
+            // server, or go with it.
+            mcsm_core::packs::kept_go_with_server(&ctx, &id);
             store.trash(&id)?;
             open_anew(&files, &id);
             contents.forget(&id);

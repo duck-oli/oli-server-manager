@@ -144,7 +144,7 @@ pub(crate) fn restore(
     drop(contents);
     // Before the server is stopped: a backup is put back whatever is noted
     // of the core, but not past a note that would offer an older way back.
-    crate::core_change::settle_or_drop(this, id);
+    crate::core_change::settle_or_drop(this, id)?;
     let _kept = stopped(this, job, id, may_stop)?;
     job.stage(Stage::Waiting);
     // From before it is looked at what goes until all is over nobody writes
@@ -164,8 +164,11 @@ pub(crate) fn restore(
     }
     // Once more for what was taken back just now: the next exchange takes
     // away what tells how that ended.
-    crate::core_change::settle_or_drop(this, id);
-    this.ctx.store.with_server(id, |server| {
+    crate::core_change::settle_or_drop(this, id)?;
+    // All of the folder is another's once this is done, and so is what is
+    // noted of its contents. A change that is taken back sees to that itself.
+    let whole = (tab, what) == (Tab::Manual, What::Whole) && asked.of_core.is_none();
+    let done = this.ctx.store.with_server(id, |server| {
         refuse_running(this, server)?;
         let root = resolved(&server.dir)?;
         let swap = swap_in(this, id, &root);
@@ -174,6 +177,9 @@ pub(crate) fn restore(
         let prepared = prepared.and_then(|prepared| {
             if let Some(of_core) = &asked.of_core {
                 (of_core.begun)(begun.mark())?;
+            }
+            if whole {
+                this.ctx.contents.mark_restored(id)?;
             }
             reached(Moment::Unrecorded);
             job.check()?;
@@ -184,6 +190,7 @@ pub(crate) fn restore(
             Err(error) => {
                 // Nothing of the server was touched.
                 begun.discard();
+                this.ctx.contents.unmark_restored(id);
                 return Err(error);
             }
         };
@@ -195,7 +202,17 @@ pub(crate) fn restore(
             step => told(this, step),
         };
         begun.run(units, files, &may_go, &on_step)
-    })
+    });
+    if whole {
+        match &done {
+            Ok(()) => crate::packs::after_restore(this, id, Some(backup)),
+            // The folder is as it was, and so is what is noted of it.
+            Err(_) if !this.restore_unfinished(id) => this.ctx.contents.unmark_restored(id),
+            // Which of the two it will be is seen when it is whole again.
+            Err(_) => {}
+        }
+    }
+    done
 }
 
 /// What is exchanged in the folder `root` of the server `id`.
@@ -261,8 +278,7 @@ pub(super) fn recover(this: &Backups) -> Vec<(String, TakenBack, Result<Vec<Stri
                 told.push((id, TakenBack::CoreChange, Ok(kept)));
             }
             Ok((Recovered::TakenBack(Purpose::Pack), kept)) => {
-                let kept_beside = kept.len();
-                tracing::info!(server = %id, kept_beside, "took back a change of the modpack that was not finished");
+                tracing::info!(server = %id, "took back a change of the modpack that was not finished");
                 told.push((id, TakenBack::PackChange, Ok(kept)));
             }
             // Nothing of the server had been touched for it, and the user was

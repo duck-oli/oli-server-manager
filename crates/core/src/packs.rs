@@ -18,8 +18,11 @@ use crate::model::ServerKind;
 pub use make::{PackRequest, memory_for};
 pub(crate) use make::{PackTools, make_from};
 pub use read::read;
-pub use update::{PackChanged, PackUndo, forget_kept_settings, kept_settings};
-pub(crate) use update::{keep_mine, unkeep};
+pub use update::{
+    CanUpdate, PackChanged, PackUndo, WITH_SERVER, forget_kept_settings, kept_go_with_server,
+    kept_settings,
+};
+pub(crate) use update::{Kept, after_restore, keep_mine, mend_restored, unkeep};
 
 /// Where a modpack is had from.
 #[derive(Debug, Clone, PartialEq, Eq)]

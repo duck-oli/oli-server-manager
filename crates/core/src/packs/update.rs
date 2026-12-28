@@ -28,7 +28,7 @@ use std::time::SystemTime;
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
-use super::archive::{check_place, hold, open_file};
+use super::archive::{Zip, check_place, hold, open_file};
 use super::make::{
     AT_ONCE, CORE, PACK_NAME, check_free, copy_in, drive_of, said_in, sha512_of as sha512_in,
 };
@@ -46,26 +46,26 @@ use crate::content::facts::facts_of;
 use crate::content::modrinth::{Channel, Version};
 use crate::content::{Kind, Record, Sha512, fit};
 use crate::core_change::{
-    Had, PackPending, PackSide, can_start, copy_core, fetched, forget_pending, is_whole,
-    note_pack_pending, pack_undone, planned, refuse_folders, rewritten, same_drive, settle,
-    way_back,
+    Concern, CoreWish, Had, PackPending, PackSide, can_start, copy_core, fetched, forget_pending,
+    is_whole, note_pack_pending, pack_undone, planned, refuse_folders, rewritten, same_drive,
+    settle, way_back,
 };
 use crate::cores::{CoreList, is_core};
 use crate::exchange::{
     MAX_SETTINGS, PROPERTIES_FILE, Purpose, Rewritten, SwapStep, Unit, is_unfinished, read_whole,
     spot, unwritten,
 };
-use crate::files::handles::{failed, is_link, open_plain};
+use crate::files::handles::{failed, is_link, move_new, open_plain};
 use crate::install::{CoreWant, Stage as Folder, Tools, launch_files, noted_core};
 use crate::java::windows_name;
-use crate::model::{ArclightLoader, Server, ServerConfig, ServerKind};
-use crate::paths::is_file_name;
+use crate::model::{ArclightLoader, JavaChoice, Server, ServerConfig, ServerKind};
+use crate::paths::{is_file_name, is_stored_name};
 use crate::{CoreCtx, Error, Result};
 
-use jars::{Jar, jar_slot, jars_in};
+use jars::{JARS, Jar, jar_slot, jars_in};
+pub(crate) use kept::{Kept, adopt_left, keep_mine, unkeep};
 use kept::{Mine, copy_checked, sha512_of};
-pub use kept::{forget_kept_settings, kept_settings};
-pub(crate) use kept::{keep_mine, unkeep};
+pub use kept::{WITH_SERVER, forget_kept_settings, kept_go_with_server, kept_settings};
 
 /// The setting that names the world, which an update never changes.
 const LEVEL_NAME: &str = "level-name";
@@ -83,6 +83,21 @@ pub struct PackChanged {
     /// Mods of the user's own that are for another loader than the server has
     /// now, and are turned off so that it starts.
     pub mods_off: Vec<String>,
+}
+
+/// Whether the modpack of a server can be updated as it is wished.
+#[derive(Debug)]
+pub enum CanUpdate {
+    Yes {
+        /// What the user should know first, as with a change of the core:
+        /// the version is older than the one there is, or the Java that
+        /// the user chose is not the one the core of the new pack runs with.
+        concerns: Vec<Concern>,
+        /// The backup that is made first is likely to take more than the
+        /// backups may.
+        may_exceed: bool,
+    },
+    No(Error),
 }
 
 /// The modpack a server had before its last update, which it can go back to.
@@ -160,21 +175,36 @@ impl Backups {
             return Ok(None);
         };
         let contents = &self.ctx.contents;
+        // The loader of the server itself, and no other whose mods it also
+        // loads: a pack for another one would give the server another core.
         let loaders = fit(config.kind, config.loader, &config.game, Kind::Mod);
-        let loaders = loaders.map_or_else(Vec::new, |fit| fit.loaders);
-        let all = contents.pack_versions(&project, loaders).await?;
+        let Some(own) = loaders.and_then(|fit| fit.loaders.first().copied()) else {
+            return Ok(None);
+        };
+        // What the answer holds is not taken for what was asked for.
+        let is_ours = |version: &Version| version.project == project;
+        let all = contents.pack_versions(&project, vec![own]).await?;
+        let all: Vec<Version> = all.into_iter().filter(is_ours).collect();
         let now = match all.iter().find(|version| version.id == has) {
             Some(now) => Some(now.clone()),
             // It is for other loaders than the server has by now, or gone.
-            None => contents.versions_by_id(&[has]).await?.into_iter().next(),
+            None => {
+                let found = contents.versions_by_id(std::slice::from_ref(&has)).await?;
+                let mut found = found.into_iter();
+                found.find(|version| version.id == has && is_ours(version))
+            }
         };
         let Some(now) = now else {
             return Ok(None);
         };
-        let catalog = &self.ctx.catalog;
-        let is_older = |game: &String| crate::backup::is_newer(&config.game, game, catalog);
+        // The newest first, read once.
+        let games = self.ctx.catalog.versions(ServerKind::Vanilla, None).items;
+        let place = |game: &str| games.iter().position(|version| version.id == game);
+        let has_game = place(&config.game);
+        let is_older = |game: &String| matches!((has_game, place(game)), (Some(has), Some(game)) if has < game);
         let newer = all.into_iter().find(|version| {
             version.published > now.published
+                && version.loaders.iter().any(|loader| loader == own)
                 && (version.channel == Channel::Release || now.channel != Channel::Release)
                 && version.environment.as_deref() != Some("client_only")
                 && version.main_file().is_some()
@@ -182,6 +212,32 @@ impl Backups {
                 && !(!version.games.is_empty() && version.games.iter().all(is_older))
         });
         Ok(newer)
+    }
+
+    /// Whether the modpack of a server can be updated to the version `to` of
+    /// it, and what is to be said first. The file of the pack is had for
+    /// it, which tells the core it is for; nothing else is downloaded, and
+    /// nothing is changed or stopped.
+    pub async fn can_update_pack(self: &Arc<Self>, id: &str, to: &Source) -> CanUpdate {
+        let (this, server) = (self.clone(), id.to_string());
+        let looked = match blocking(move || this.look_at_pack(&server)).await {
+            Ok(looked) => looked,
+            Err(error) => return CanUpdate::No(error),
+        };
+        let cancel = CancellationToken::new();
+        let opened = match opened(self, &looked, to, &cancel).await {
+            Ok(opened) => opened,
+            Err(error) => return CanUpdate::No(error),
+        };
+        let (config, wish) = (&looked.config, &opened.wish);
+        let build = opened.pack.build.as_ref();
+        let concerns = concerns_of(self, config, wish, build, opened.names_other).await;
+        // What cannot be told is not warned of.
+        let may_exceed = self.manual_would_exceed(id).await.unwrap_or(false);
+        CanUpdate::Yes {
+            concerns,
+            may_exceed,
+        }
     }
 
     /// Exchanges the modpack of a server for the version `to` of it: the mods
@@ -205,12 +261,21 @@ impl Backups {
     /// that is [`Error::AlreadyRunning`], and nothing is changed.
     /// [`Error::Changing`] if the server has another pack or core by the time
     /// its turn comes.
+    ///
+    /// `agreed` is what [`Self::can_update_pack`] told as its concerns and
+    /// the user agreed to. If there is another to be said of the pack once it
+    /// is read, nothing is downloaded, stopped or changed, and it is
+    /// [`Error::Changing`]. [`Error::PackUnsettled`] if the pack is there and
+    /// what is noted of it could not be written: that is done before anything
+    /// else is changed in the server, and nothing was lost.
     pub async fn update_pack(
         self: &Arc<Self>,
         id: &str,
         to: Source,
+        agreed: &[Concern],
         may_stop: bool,
     ) -> Result<PackChanged> {
+        let agreed = agreed.to_vec();
         let (this, server) = (self.clone(), id.to_string());
         // Before anything is asked of anyone.
         let looked = blocking(move || this.look_at_pack(&server)).await?;
@@ -218,7 +283,7 @@ impl Backups {
         self.run_after(
             id,
             Work::Pack,
-            |cancel, shows| fetch(this, looked, to, cancel, shows),
+            |cancel, shows| fetch(this, looked, to, agreed, cancel, shows),
             move |this, job, had| updated(this, job, &server, had, may_stop),
         )
         .await
@@ -247,6 +312,9 @@ impl Backups {
     /// `undo` is what [`Self::undo_of_pack`] told and the user agreed to. If
     /// that is not what can be taken back when its turn comes, nothing is
     /// done and it is [`Error::Changing`], as while the server is copied.
+    /// [`Error::ContentWaits`], before anything is stopped, if something
+    /// waits to be done with the contents at the next start: that is of the
+    /// new pack. [`Error::PackUnsettled`] as with [`Self::update_pack`].
     pub async fn undo_pack(
         self: &Arc<Self>,
         id: &str,
@@ -256,6 +324,9 @@ impl Backups {
         if self.is_copied(id) {
             return Err(Error::Changing(id.to_string()));
         }
+        // Not over what waits for the next start, which is of the new pack.
+        let (this, server) = (self.clone(), id.to_string());
+        blocking(move || this.ctx.contents.hold_for_exchange(&server).map(drop)).await?;
         let (server, backup, at) = (id.to_string(), undo.backup.clone(), undo.at);
         self.run(id, Work::Restore, move |this, job| {
             pack_undone(this, job, &server, (&backup, at), may_stop)
@@ -274,6 +345,7 @@ impl Backups {
         let turn = self.turn_now(id);
         let turn = turn.ok_or_else(|| Error::Changing(id.to_string()))?;
         settle(self, id)?;
+        mend_restored(self, id);
         drop(turn);
         let state = &self.ctx.paths.state;
         let contents = &self.ctx.contents;
@@ -296,6 +368,71 @@ impl Backups {
             })
         })
     }
+}
+
+/// Brings what is noted of the contents of a server up to the whole backup
+/// that was put back into it just now, and removes the way back of the last
+/// update of its modpack: the folder is of another moment. With `backup`
+/// the folder is known to be the one of that backup, and what was noted when
+/// it was made is what is noted again. Without it, or for a backup that
+/// nothing was noted with, the pack no longer counts as its own what is not
+/// there as the pack has it: what is on the disk is the user's in doubt.
+pub(crate) fn after_restore(this: &Backups, id: &str, backup: Option<&str>) {
+    let contents = &this.ctx.contents;
+    let Some(dir) = this.ctx.store.dir(id) else {
+        return;
+    };
+    let noted = backup.and_then(|backup| contents.noted_at_backup(id, backup));
+    let mut record = match noted {
+        Some(record) => record,
+        None => claiming_what_is_there(contents.record_now(id), &dir),
+    };
+    // What the last change kept to be taken back is of other files.
+    record.last_change = None;
+    if let Err(error) = contents.replace_record(id, record) {
+        // Tried again before anything else is done with the contents.
+        tracing::warn!(
+            server = id,
+            kind = error.kind(),
+            "what is noted of the contents stays"
+        );
+        return;
+    }
+    crate::core_change::forget_pack_undo(&this.ctx.paths.state, id);
+    contents.unmark_restored(id);
+}
+
+/// [`after_restore`] for a whole backup of which it was not noted to its end
+/// that it was put back: nobody knows any more whether it came. Only for
+/// whoever has the turn of the server.
+pub(crate) fn mend_restored(this: &Backups, id: &str) {
+    if this.ctx.contents.is_marked_restored(id) && !this.restore_unfinished(id) {
+        after_restore(this, id, None);
+    }
+}
+
+/// The record without what its modpack no longer has in the folder `dir` as
+/// the pack brought it, on or off.
+fn claiming_what_is_there(mut record: Record, dir: &Path) -> Record {
+    let Some(mut note) = pack_of(&record) else {
+        return record;
+    };
+    let is_there = |at: &str, sha512: &Sha512| {
+        let turned = jar_slot(at).map(|(folder, name, on)| match on {
+            true => format!("{folder}/{name}{}", jars::OFF),
+            false => format!("{folder}/{name}"),
+        });
+        let places = [Some(at.to_string()), turned];
+        check_place(at).is_ok()
+            && places
+                .iter()
+                .flatten()
+                .any(|place| sha512_of(&path_of(dir, place)).is_ok_and(|has| has == *sha512))
+    };
+    note.files.retain(|at, sha512| is_there(at, sha512));
+    note.projects.retain(|at, _| note.files.contains_key(at));
+    record.pack = serde_json::to_value(&note).ok();
+    record
 }
 
 /// The modpack that is noted of a server.
@@ -366,20 +503,29 @@ impl Count {
     }
 }
 
-/// Has the new pack, all of it, and the core it names if that is another.
-/// Nothing of the server is touched.
-async fn fetch(
-    this: Arc<Backups>,
-    looked: Looked,
-    to: Source,
-    cancel: CancellationToken,
-    shows: Shows,
-) -> Result<Fetched> {
-    let tools = Tools::from(&this.ctx);
-    tools.paths.present()?;
+/// A new pack that is read: its file is held open, and it is known which
+/// core it is for.
+struct Opened {
+    pack: Pack,
+    zip: Zip,
+    wish: Wish,
+    /// Whether that is another core than the server has.
+    names_other: bool,
+}
+
+/// Has the file of the new pack and reads it. Nothing else is downloaded, and
+/// nothing of the server is touched. A server that could not be started with
+/// the core it names, or whose world cannot go along, is refused.
+async fn opened(
+    this: &Arc<Backups>,
+    looked: &Looked,
+    to: &Source,
+    cancel: &CancellationToken,
+) -> Result<Opened> {
     let contents = this.ctx.contents.clone();
     let free = this.options.free_disk.clone();
     let id = looked.config.id.clone();
+    let cancel = cancel.clone();
 
     // The file of the pack: the user's, or Modrinth's in the cache.
     let (file, cached) = match &to {
@@ -441,7 +587,7 @@ async fn fetch(
             Ok((found, zip))
         }
     });
-    let (found, mut zip) = read.await?;
+    let (found, zip) = read.await?;
     let config = &looked.config;
     let pack = match found {
         Read::Pack(pack) => pack,
@@ -480,6 +626,76 @@ async fn fetch(
             })
         })
         .await?;
+    }
+    Ok(Opened {
+        pack,
+        zip,
+        wish,
+        names_other,
+    })
+}
+
+/// What the user should know before the modpack of a server is updated to
+/// one for the core that is wished, as before a change of the core: the
+/// version is older than the one there is, or the Java that the user chose
+/// is not the one the new core runs with. What cannot be told is not warned
+/// of.
+async fn concerns_of(
+    this: &Arc<Backups>,
+    config: &ServerConfig,
+    wish: &Wish,
+    build: Option<&String>,
+    names_other: bool,
+) -> Vec<Concern> {
+    let mut concerns = Vec::new();
+    if !names_other {
+        return concerns;
+    }
+    if crate::backup::is_newer(&config.game, &wish.game, &this.ctx.catalog) {
+        concerns.push(Concern::OlderVersion);
+    }
+    let core = CoreWish {
+        kind: wish.kind,
+        loader: wish.loader,
+        game: wish.game.clone(),
+        build: build.cloned(),
+    };
+    if let JavaChoice::Custom { path } = &config.java
+        && !this.java_fits(path, &core).await
+    {
+        concerns.push(Concern::JavaDoesNotFit);
+    }
+    concerns
+}
+
+/// Has the new pack, all of it, and the core it names if that is another.
+/// Nothing of the server is touched.
+async fn fetch(
+    this: Arc<Backups>,
+    looked: Looked,
+    to: Source,
+    agreed: Vec<Concern>,
+    cancel: CancellationToken,
+    shows: Shows,
+) -> Result<Fetched> {
+    let tools = Tools::from(&this.ctx);
+    tools.paths.present()?;
+    let contents = this.ctx.contents.clone();
+    let id = looked.config.id.clone();
+
+    let opened = opened(&this, &looked, &to, &cancel).await?;
+    let Opened {
+        pack,
+        mut zip,
+        wish,
+        names_other,
+    } = opened;
+    let config = &looked.config;
+    // What is to be said of it first was said, or nothing is done: before
+    // anything is downloaded, and long before the server is stopped.
+    let concerns = concerns_of(&this, config, &wish, pack.build.as_ref(), names_other).await;
+    if concerns.iter().any(|concern| !agreed.contains(concern)) {
+        return Err(Error::Changing(id.clone()));
     }
 
     let places = [looked.beside.clone(), Some(looked.servers.clone())];
@@ -764,7 +980,8 @@ fn updated(
         // It has another core or pack by now than the one this was had for.
         let core = |config: &ServerConfig| {
             let core = (config.kind, config.loader, config.game.clone());
-            (core, config.build.clone(), config.launch.clone())
+            let java = config.java.clone();
+            (core, config.build.clone(), config.launch.clone(), java)
         };
         let record = contents.record_now(id);
         if core(&server.config) != core(&had.looked.config)
@@ -777,7 +994,8 @@ fn updated(
             refuse_folders(&resolved(&server.dir)?, &ready.list)?;
             can_start(server, &ready.launch)?;
         }
-        check_rooms(this, server, &had)
+        let copies = check_kept_room(this, server, &had)?;
+        check_rooms(this, server, &had, copies)
     })?;
     drop(contents.hold_for_exchange(id)?);
     job.check()?;
@@ -787,6 +1005,7 @@ fn updated(
     // into the folder for the user, and nothing is asked of its contents.
     let _alone = this.ctx.store.reserve_exchange(id, || job.check())?;
     let _unchanged = contents.hold_for_exchange(id)?;
+    contents.exchanges_now(id);
     // Not over an exchange that was broken off: what that put aside would be
     // lost.
     let (_, kept) = recover_one(this, id).map_err(|error| {
@@ -794,8 +1013,7 @@ fn updated(
         Error::RestoreUnfinished(id.to_string())
     })?;
     if !kept.is_empty() {
-        let kept_beside = kept.len();
-        tracing::info!(server = %id, kept_beside, "took back what was broken off before the modpack is updated");
+        tracing::info!(server = %id, "took back what was broken off before the modpack is updated");
     }
     settle(this, id)?;
     let noted = noted_core(state, id);
@@ -808,23 +1026,81 @@ fn updated(
     drop(had);
     // Whatever came of it: the notes say so before the turn is given up. If
     // they cannot, that is seen to before anything else of the kind begins.
-    let _ = settle(this, id);
+    let settled = settle(this, id);
     let changed = done?;
-    tracing::info!(
-        server = %id,
-        settings_kept = changed.settings_kept.len(),
-        mods_kept = changed.mods_kept.len(),
-        mods_off = changed.mods_off.len(),
-        "the modpack is updated"
-    );
+    // The pack is there, and what is noted of the contents is still of the
+    // old one: that is told, and seen to before anything else is done.
+    if settled.is_err() {
+        return Err(Error::PackUnsettled(id.to_string()));
+    }
+    tracing::info!(server = %id, "the modpack is updated");
     Ok(changed)
+}
+
+/// Fails unless the drive of the app's records has room for the files of the
+/// user's own that the new pack may take the place of, which are kept there:
+/// every file that is kept by the table of [`decide`] as it is now, and at
+/// most every mod and plugin that the old pack did not bring. Gives how much mods of the user's
+/// own take that are copied in the folder of the server to be turned off,
+/// which is at most all of them, if the pack comes with another core.
+fn check_kept_room(this: &Backups, server: &Server, had: &Fetched) -> Result<u64> {
+    let root = &server.dir;
+    let size_at = |file: PathBuf| {
+        let found = std::fs::symlink_metadata(file).ok();
+        found
+            .filter(|found| found.is_file())
+            .map_or(0, |found| found.len())
+    };
+    let old = &had.looked.note.files;
+    let noted: HashMap<String, Sha512> = old
+        .iter()
+        .map(|(at, sha512)| (at.to_lowercase(), *sha512))
+        .collect();
+    let mut files = 0u64;
+    for (at, new) in had.files.iter().filter(|(at, _)| jar_slot(at).is_none()) {
+        let file = path_of(root, at);
+        // What cannot be read here is looked at again once it is stopped.
+        let Ok(has) = sha512_of(&file) else {
+            continue;
+        };
+        let was = noted.get(&at.to_lowercase()).copied();
+        if decide(was, Some(has), Some(*new)) == Decision::TakeAndKeepMine {
+            files = files.saturating_add(size_at(file));
+        }
+    }
+    let key = |folder: &str, name: &str| format!("{folder}/{name}").to_lowercase();
+    let of_pack = had.looked.note.files.keys();
+    let of_pack = of_pack.filter_map(|at| jar_slot(at).map(|(folder, name, _)| key(folder, name)));
+    let of_pack: HashSet<String> = of_pack.collect();
+    let mut own = 0u64;
+    for folder in JARS {
+        for entry in std::fs::read_dir(root.join(folder))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let at = format!("{folder}/{name}");
+            let slot = jar_slot(&at);
+            if slot.is_some_and(|(folder, name, _)| !of_pack.contains(&key(folder, name))) {
+                own = own.saturating_add(size_at(entry.path()));
+            }
+        }
+    }
+    let kept = files.saturating_add(own);
+    if kept > 0 {
+        let records = this.ctx.paths.state.join("content");
+        check_free(&*this.options.free_disk, &records, kept)?;
+    }
+    Ok(if had.core.is_some() { own } else { 0 })
 }
 
 /// Fails unless there is room for the backup, and for the new pack and core in
 /// the folder of the server. What is put aside takes none: it is only renamed.
-fn check_rooms(this: &Backups, server: &Server, had: &Fetched) -> Result<()> {
+fn check_rooms(this: &Backups, server: &Server, had: &Fetched, copies: u64) -> Result<()> {
     let core = had.core.iter().flat_map(|had| &had.ready.list.files);
     let comes = core.fold(had.bytes, |sum, file| sum.saturating_add(file.size));
+    let comes = comes.saturating_add(copies);
     let whole = whole_bytes(server)?;
     let home = this.home(&server.config.id)?;
     let root = resolved(&server.dir)?;
@@ -865,8 +1141,9 @@ fn exchanged(
     way_back(server, Some(&held))?;
     job.check()?;
 
-    // What an earlier try set aside is of no update any more.
-    unkeep(state, id);
+    // What an earlier try set aside and nobody settled may be all there is
+    // of it.
+    adopt_left(state, id);
     let begun = swap_in(this, id, &root).new_folder(Purpose::Pack)?;
     let prepared = || {
         job.stage(Stage::Copying);
@@ -969,7 +1246,7 @@ struct Laid {
     after: Record,
     /// The files of the user's own that are set aside, as they are named
     /// there.
-    kept: Vec<String>,
+    kept: Vec<Kept>,
     changed: PackChanged,
 }
 
@@ -1047,10 +1324,15 @@ impl Laying<'_> {
         let mut mine = Mine::new(state, id)?;
         let mut changed = PackChanged::default();
         let mut came = Vec::new();
+        // The files of the new pack, by their places there, that the user has
+        // of their own with the very bytes: they are not noted as the pack's.
+        let mut users: HashSet<String> = HashSet::new();
 
         // Mods and plugins: those of the pack are exchanged for those of the
         // new one, and what is the user's own stays unless the pack brings it.
         let mut disk = jars_in(self.root, &before, self.job)?;
+        // What is in a world or a place of the core is left, as what comes.
+        disk.retain(|jar| !is_left(&jar.place(true)));
         // By the place while it is on and whether the pack had it on: a pack
         // can bring a jar off, and one of a name both on and off.
         let slot = |jar: &Jar, on: bool| (jar.key(), on);
@@ -1123,9 +1405,13 @@ impl Laying<'_> {
                 let is_it = jar.key() == new.key() && jar.sha512 == new.sha512;
                 is_it && !gone.contains(at) && !taken.contains(at)
             });
-            if let Some((at, _)) = there {
-                // The very file under its name, the pack's or the user's, on
-                // or off as it is.
+            if let Some((at, jar)) = there {
+                // The very file under its name, on or off as it is. One that
+                // the user put there stays theirs: it is not the pack's
+                // because the pack has the same.
+                if !is_packs(jar) {
+                    users.insert(from.clone());
+                }
                 taken.insert(at);
                 continue;
             }
@@ -1264,6 +1550,11 @@ impl Laying<'_> {
                 new.map(|(_, sha512)| *sha512),
             );
             match decide(was, has, new) {
+                // A file of the user's that is as the pack brings it stays
+                // theirs.
+                Decision::Nothing if was.is_none() && has.is_some() && new.is_some() => {
+                    users.insert(at.clone());
+                }
                 Decision::Keep | Decision::Nothing => {}
                 Decision::Remove => places.goes(&found.at),
                 decision => {
@@ -1289,7 +1580,7 @@ impl Laying<'_> {
         note.files = had
             .files
             .iter()
-            .filter(|(at, _)| !in_core(at))
+            .filter(|(at, _)| !in_core(at) && !users.contains(*at))
             .map(|(at, sha512)| (at.clone(), *sha512))
             .collect();
         let in_cores = had.files.keys().filter(|at| in_core(at)).cloned();
@@ -1363,7 +1654,14 @@ impl Laying<'_> {
         let unread = |error| failed(self.root, error);
         for entry in std::fs::read_dir(self.root).map_err(unread)? {
             let entry = entry.map_err(unread)?;
-            let holds_world = entry.path().join("level.dat").exists();
+            let marker = entry.path().join("level.dat");
+            let holds_world = match std::fs::symlink_metadata(&marker) {
+                Ok(_) => true,
+                Err(error) if error.kind() == ErrorKind::NotFound => false,
+                // Nobody knows whether it is one: nothing is done over that.
+                Err(error) if error.kind() == ErrorKind::NotADirectory => false,
+                Err(error) => return Err(failed(&marker, error)),
+            };
             if let Ok(name) = entry.file_name().into_string()
                 && holds_world
             {

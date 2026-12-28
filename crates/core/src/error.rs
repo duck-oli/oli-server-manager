@@ -394,6 +394,11 @@ pub enum Error {
     /// waits is given up first, which is the user's to say.
     #[error("a change of the contents of server {0} waits")]
     ContentWaits(String),
+    /// The modpack of the server was updated, or an update was taken back,
+    /// and the folder is whole, but what the app notes of it could not be
+    /// written yet. Nothing else is changed in the server before it is.
+    #[error("what is noted of the modpack of {0} is not settled")]
+    PackUnsettled(String),
 }
 
 impl Error {
@@ -504,6 +509,7 @@ impl Error {
             Error::PackKindUnknown => "pack kind unknown",
             Error::BuildGone => "build gone",
             Error::ContentWaits(_) => "content waits",
+            Error::PackUnsettled(_) => "pack unsettled",
         }
     }
 }
