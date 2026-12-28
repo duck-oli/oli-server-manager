@@ -32,6 +32,16 @@ pub enum Error {
     /// All is ready, but Windows did not open the official launcher.
     #[error("the official launcher could not be opened")]
     NotOpened,
+    /// This build of Forge can only be set up by hand, in a window of its own.
+    #[error("this build of the loader cannot be set up")]
+    LoaderTooOld,
+    /// A file the loader needs is in the folder of the official launcher with other
+    /// contents, and what is there is not written over. It names that file alone.
+    #[error("{0} is there with other contents")]
+    LoaderDiffers(String),
+    /// What the publisher of a loader gave is not what such a thing is.
+    #[error("the loader is not what it should be: {0}")]
+    BadLoader(&'static str),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

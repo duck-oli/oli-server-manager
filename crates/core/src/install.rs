@@ -49,6 +49,8 @@ pub use log4j::{Log4jFix, log4j_fix, may_have_log4j_hole};
 pub(crate) use log4j::{log4j_option, write_log4j_file};
 pub use stage::clean_leftovers;
 pub(crate) use stage::{Stage, remove, remove_patiently};
+// For the mod loaders of the launcher, which run installers too.
+pub use tool::{command as java_command, run_command};
 pub use workshop::build_dir;
 
 /// How many colors `DESIGN.md` has for the tiles of servers.

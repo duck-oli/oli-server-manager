@@ -8,14 +8,21 @@ publish = false
 # What starts the game is put in place as a trait with `async fn`.
 async-trait.workspace = true
 mcsm-core = { path = "../core" }
+# The loader a server runs, and what a name from outside may be.
+mcsm-link = { path = "../link" }
 # Tells where in a text a value stands, so that all around it stays as it is.
 serde_json = { workspace = true, features = ["raw_value"] }
 serde.workspace = true
+# The folder a loader is made in.
+tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["process", "rt", "sync"] }
+tokio-util.workspace = true
 tracing.workspace = true
 windows-sys = { workspace = true, features = ["Wdk_System_Threading", "Win32_Storage_Packaging_Appx", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_UI_WindowsAndMessaging"] }
+# What an installer says of itself.
+zip.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
+sha1.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
