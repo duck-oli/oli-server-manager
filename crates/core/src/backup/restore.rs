@@ -25,8 +25,8 @@ use super::{Auto, Cause, Contents, Entry, EntryKind};
 use crate::catalog::Catalog;
 use crate::config::{level_name, load, world_path};
 use crate::exchange::{
-    MAX_SETTINGS, PROPERTIES_FILE, Purpose, Rewritten, Spot, Swap, SwapStep, Unit, in_place,
-    is_own, is_there, last, name_of, read_whole, recorded, spot, unwritten,
+    MAX_SETTINGS, PROPERTIES_FILE, Purpose, Recovered, Rewritten, Spot, Swap, SwapStep, Unit,
+    in_place, is_own, is_there, last, name_of, read_whole, recorded, spot, unwritten,
 };
 use crate::files::handles::{failed, hold, is_link};
 use crate::files::{RESTORE_DIR, runs_elsewhere};
@@ -117,8 +117,8 @@ pub(super) fn restore(
         refuse_running(this, server)?;
         let root = resolved(&server.dir)?;
         let swap = swap_in(this, id, &root);
-        let new = swap.new_folder()?;
-        let prepared = prepared(this, job, &home, server, &root, &new, &asked);
+        let begun = swap.new_folder()?;
+        let prepared = prepared(this, job, &home, server, &root, begun.folder(), &asked);
         let prepared = prepared.and_then(|prepared| {
             reached(Moment::Unrecorded);
             job.check()?;
@@ -128,7 +128,7 @@ pub(super) fn restore(
             Ok(prepared) => prepared,
             Err(error) => {
                 // Nothing of the server was touched.
-                swap.discard();
+                begun.discard();
                 return Err(error);
             }
         };
@@ -139,7 +139,7 @@ pub(super) fn restore(
             SwapStep::Tidying => job.stage(Stage::Tidying),
             step => told(this, step),
         };
-        swap.run(Purpose::Restore, units, files, &may_go, &on_step)
+        begun.run(Purpose::Restore, units, files, &may_go, &on_step)
     })
 }
 
@@ -183,11 +183,12 @@ pub(super) fn recover(this: &Backups) -> Vec<(String, Result<()>)> {
             continue;
         }
         match recover_one(this, &id) {
-            Ok(Some(_)) => {
+            // Also if only what was unpacked was left, as it was told before.
+            Ok(Recovered::Tidied | Recovered::TakenBack(_)) => {
                 tracing::info!(server = %id, "took back a backup that was put back in part");
                 told.push((id, Ok(())));
             }
-            Ok(None) => {}
+            Ok(Recovered::Nothing) => {}
             Err(error) => {
                 tracing::warn!(server = %id, kind = error.kind(), "cannot take back what was broken off");
                 told.push((id, Err(error)));
@@ -198,12 +199,11 @@ pub(super) fn recover(this: &Backups) -> Vec<(String, Result<()>)> {
 }
 
 /// Makes the folder of a server whole again, by the record and by what
-/// `.mcsm-restore` says of itself. Tells what was broken off if something was
-/// taken back, and `None` if the folder was whole.
-fn recover_one(this: &Backups, id: &str) -> Result<Option<Purpose>> {
+/// `.mcsm-restore` says of itself, and tells what that took.
+fn recover_one(this: &Backups, id: &str) -> Result<Recovered> {
     // What cannot be the name of a record has none.
     if !is_file_name(id) {
-        return Ok(None);
+        return Ok(Recovered::Nothing);
     }
     this.ctx.store.with_server(id, |server| {
         let root = resolved(&server.dir)?;
