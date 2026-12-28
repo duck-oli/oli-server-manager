@@ -1403,12 +1403,9 @@ const WRITERS_LIMIT: Duration = if cfg!(test) {
     Duration::from_secs(30)
 };
 
-/// `write_atomic` that asks `check` before every try, see `persist_if`.
-pub(crate) fn write_atomic_if(
-    path: &Path,
-    bytes: &[u8],
-    check: impl FnMut() -> Result<()>,
-) -> Result<()> {
+/// `write_atomic` that asks `check` before every try, and replaces nothing once it
+/// fails.
+pub fn write_atomic_if(path: &Path, bytes: &[u8], check: impl FnMut() -> Result<()>) -> Result<()> {
     persist_if(stage(path, bytes)?, path, check).map_err(io_error(path))?
 }
 
@@ -1470,7 +1467,7 @@ pub(crate) fn stage(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
 }
 
 /// All of a file that is no longer than `limit`.
-pub(crate) fn read_up_to(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+pub fn read_up_to(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {

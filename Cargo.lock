@@ -4425,6 +4425,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mcsm-launcher"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "mcsm-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "mcsm-manager"
 version = "0.2.0"
 dependencies = [

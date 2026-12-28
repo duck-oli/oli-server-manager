@@ -1,0 +1,143 @@
+//! Starting the game. The rest of the launcher does not know how that is done: now
+//! the official launcher does it, and one day the app itself will.
+
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use async_trait::async_trait;
+
+use crate::Result;
+
+mod official;
+mod pc;
+mod profiles;
+
+pub use official::Official;
+pub use pc::{Installed, Pc, Running, ThisPc};
+
+/// How much of the end of a log is looked through for the end of the game.
+const TAIL: u64 = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Launch {
+    /// The number of the game, or the id of a loader's version, which is among the
+    /// versions of the official launcher already.
+    pub version: String,
+    pub game_dir: PathBuf,
+    /// The server that is joined right away.
+    pub address: SocketAddr,
+    pub memory_mb: u32,
+    /// Options for Java that were looked through already: none runs a program.
+    pub jvm: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ready {
+    Yes,
+    NoLauncher,
+    /// It has its list of installations in memory and writes it when it closes.
+    LauncherOpen,
+    GameOpen,
+}
+
+#[async_trait]
+pub trait Start: Send + Sync {
+    /// Whether [`Start::start`] would go now. Looks at the processes of the PC.
+    fn ready(&self) -> Ready;
+    async fn start(&self, launch: &Launch) -> Result<Started>;
+}
+
+/// How far the game is, as the files in its folder tell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Game {
+    /// It has written nothing yet.
+    Waiting,
+    Running,
+    Ended,
+    /// It ended with an error, and this is its report.
+    Crashed(PathBuf),
+}
+
+/// A game that is about to begin.
+#[derive(Debug)]
+pub struct Started {
+    /// Options for Java that could not be passed on whole, so not at all.
+    pub left_out: Vec<String>,
+    game_dir: PathBuf,
+    /// The crash reports from before.
+    reports: HashSet<OsString>,
+    /// The log from before.
+    log: Option<(SystemTime, u64)>,
+}
+
+impl Started {
+    /// To be made before the game can begin.
+    fn new(game_dir: &Path, left_out: Vec<String>) -> Started {
+        Started {
+            left_out,
+            game_dir: game_dir.to_path_buf(),
+            reports: reports(game_dir).into_iter().collect(),
+            log: open_log(game_dir).map(|(_, state)| state),
+        }
+    }
+
+    /// Looks into the folder of the game. A game that was ended from outside leaves
+    /// no sign there and stays `Running`: [`Start::ready`] tells of that.
+    pub fn game(&self) -> Game {
+        let mut new = reports(&self.game_dir);
+        new.retain(|name| !self.reports.contains(name));
+        // Their names begin with the time.
+        if let Some(name) = new.into_iter().max() {
+            return Game::Crashed(self.game_dir.join("crash-reports").join(name));
+        }
+        match open_log(&self.game_dir) {
+            Some((file, state)) if Some(state) != self.log => {
+                if says_the_end(file, state.1) {
+                    Game::Ended
+                } else {
+                    Game::Running
+                }
+            }
+            _ => Game::Waiting,
+        }
+    }
+}
+
+fn reports(game_dir: &Path) -> Vec<OsString> {
+    let Ok(found) = std::fs::read_dir(game_dir.join("crash-reports")) else {
+        return Vec::new();
+    };
+    found
+        .flatten()
+        .map(|entry| entry.file_name())
+        .filter(|name| Path::new(name).extension().is_some_and(|it| it == "txt"))
+        .collect()
+}
+
+/// The log of the game with its time and length. Asked of the open file, as the
+/// folder tells them late while the game writes.
+fn open_log(game_dir: &Path) -> Option<(File, (SystemTime, u64))> {
+    let file = File::open(game_dir.join("logs").join("latest.log")).ok()?;
+    let meta = file.metadata().ok()?;
+    let state = (meta.modified().ok()?, meta.len());
+    Some((file, state))
+}
+
+/// Whether the game has said in its log that it stops.
+fn says_the_end(mut log: File, length: u64) -> bool {
+    let mut tail = Vec::new();
+    let read = log
+        .seek(SeekFrom::Start(length.saturating_sub(TAIL)))
+        .and_then(|_| log.take(TAIL).read_to_end(&mut tail));
+    // After the first `]: `, as what others chat stands further behind.
+    read.is_ok()
+        && String::from_utf8_lossy(&tail).lines().any(|line| {
+            line.split_once("]: ")
+                .is_some_and(|(_, said)| said.trim_end() == "Stopping!")
+        })
+}

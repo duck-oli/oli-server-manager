@@ -1,0 +1,21 @@
+[package]
+name = "mcsm-launcher"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+# What starts the game is put in place as a trait with `async fn`.
+async-trait.workspace = true
+mcsm-core = { path = "../core" }
+# Tells where in a text a value stands, so that all around it stays as it is.
+serde_json = { workspace = true, features = ["raw_value"] }
+serde.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Storage_Packaging_Appx", "Win32_System_RemoteDesktop", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }

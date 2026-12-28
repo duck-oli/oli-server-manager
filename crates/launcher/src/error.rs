@@ -1,0 +1,33 @@
+//! What can go wrong. The wording shown to the user lives with the screens.
+
+use crate::start::Ready;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// A file could not be read or written.
+    #[error(transparent)]
+    Core(#[from] mcsm_core::Error),
+    /// The game cannot be started now, and nothing was changed.
+    #[error("the game cannot be started now: {0:?}")]
+    NotReady(Ready),
+    /// The official launcher has no list of installations yet: it was never
+    /// opened.
+    #[error("the official launcher was never opened")]
+    NeverOpened,
+    /// A list of installations is not as the official launcher writes it, so it
+    /// is left alone.
+    #[error("{0} is not a list of installations that can be changed")]
+    StrangeProfiles(&'static str),
+    /// Neither a version of the game nor a loader that was made ready, or the file
+    /// of the loader is not what it should be.
+    #[error("there is no such version to start")]
+    NoVersion,
+    /// The folder of the game has a name that cannot be written down.
+    #[error("the folder of the game cannot be written down")]
+    BadFolder,
+    /// All is ready, but Windows did not open the official launcher.
+    #[error("the official launcher could not be opened")]
+    NotOpened,
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
