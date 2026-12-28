@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::ERROR_UNTRUSTED_MOUNT_POINT;
 
 use crate::backup::place::{find_backups, holds_backups};
+use crate::exchange::recorded;
 use crate::files::handles::{
     Identity, Stamp, erase_resolved, hold, id_of, is_at, is_link, keeps_id_on_rename,
     locate_directory, move_new,
@@ -1395,7 +1396,8 @@ fn to_remove(base: &Paths, what: Removal) -> Result<(Vec<RemovalTarget>, bool)> 
     Ok((plan, lost))
 }
 
-/// Fails if something of `what` must not be removed now: a server runs, or is in it.
+/// Fails if something of `what` must not be removed now: a server runs, or is in it,
+/// or the records are to go while a restore is unfinished.
 pub fn check_removal(base: &Paths, what: Removal) -> Result<()> {
     check_removal_plan(base, &to_remove(base, what)?.0)
 }
@@ -1406,6 +1408,14 @@ fn check_removal_plan(base: &Paths, folders: &[RemovalTarget]) -> Result<()> {
     }
     if let Some(server) = running(base)? {
         return Err(Error::BadPlace(Refused::Runs(server)));
+    }
+    // What a restore that was cut off has put aside is found again only by its
+    // record, which is in the state: that stays until the app has finished it.
+    let state = base.app.join("state");
+    if folders.iter().any(|target| target.path == state)
+        && let Some(id) = recorded(&state).into_iter().next()
+    {
+        return Err(Error::RestoreUnfinished(id));
     }
     for target in folders {
         if target

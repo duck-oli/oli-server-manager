@@ -1533,3 +1533,43 @@ fn no_folder_of_the_app_is_moved_into_a_backup_folder_chosen_meanwhile() {
     }
     assert_eq!(std::fs::read_dir(&place).unwrap().count(), 0);
 }
+
+/// What a restore that was cut off has put aside is found again only by its
+/// record: without it the server does not start, and the world is not put back.
+#[test]
+fn the_records_stay_while_a_restore_is_unfinished() {
+    let home = Home::new();
+    home.fill(&home.base.java);
+    let record = home.base.state.join("restoring").join("a.json");
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(&record, "{}").unwrap();
+    std::fs::write(home.base.state.join("servers.json"), "[]").unwrap();
+    let records = |downloads: bool| Removal {
+        downloads,
+        records: true,
+    };
+    let unfinished = |result: Result<()>| {
+        assert!(
+            matches!(&result, Err(Error::RestoreUnfinished(id)) if id == "a"),
+            "{result:?}"
+        );
+    };
+    for downloads in [false, true] {
+        unfinished(check_removal(&home.base, records(downloads)));
+        unfinished(remove(&home.base, records(downloads)).map(drop));
+    }
+    assert!(record.is_file());
+    assert!(home.base.state.join("servers.json").is_file());
+    assert!(is_full(&home.base.java));
+
+    // What was downloaded can go all the same, and all of it once that is done.
+    let downloads = Removal {
+        downloads: true,
+        records: false,
+    };
+    assert!(remove(&home.base, downloads).unwrap());
+    assert!(record.is_file());
+    std::fs::remove_file(&record).unwrap();
+    assert!(remove(&home.base, records(true)).unwrap());
+    assert!(!home.base.state.exists());
+}
