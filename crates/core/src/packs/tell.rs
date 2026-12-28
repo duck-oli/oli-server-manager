@@ -1,11 +1,13 @@
 //! What server a server pack is for: by what `import` knows a server folder by,
-//! by the names of installers, and by the `variables.txt` of ServerPackCreator.
-//! Nothing of the pack is run.
+//! by the names of installers, by the `variables.txt` of ServerPackCreator and by
+//! the `manifest.json` of CurseForge. Nothing of the pack is run.
 
 use std::path::Path;
 
+use serde_json::Value;
+
 use super::archive::{Listed, Zip, check_place, extract, read_entry};
-use super::read::version;
+use super::read::{MANIFEST, MAX_INDEX, version};
 use crate::content::{Tab, tabs};
 use crate::http::write_error_to_error;
 use crate::import::{script_names, told};
@@ -46,9 +48,7 @@ struct Said {
     /// those that Paper and its forks write.
     purpur: bool,
     paper: bool,
-    /// The loader version of `variables.txt`.
-    declared_build: Option<String>,
-    /// Whether `variables.txt` names a loader the app has not.
+    /// Whether the variables or the list name a loader the app has not.
     unknown_loader: bool,
 }
 
@@ -68,6 +68,12 @@ pub(super) fn tell(zip: &mut Zip, files: &[(&str, &Listed)]) -> Result<Told> {
     {
         let bytes = read_entry(zip, entry.index, entry.size, MAX_SCRIPT)?;
         variables(&String::from_utf8_lossy(&bytes), &mut said);
+    }
+    // One that cannot be read says nothing of the server.
+    if let Some((_, entry)) = found(MANIFEST)
+        && let Ok(bytes) = read_entry(zip, entry.index, entry.size, MAX_INDEX)
+    {
+        manifest(&bytes, &mut said);
     }
     said.purpur = found("purpur.yml").is_some();
     said.paper = found("paper.yml").is_some() || found("config/paper-global.yml").is_some();
@@ -108,9 +114,10 @@ fn settle(mut said: Said) -> Told {
         differ |= said.purpur && kind != ServerKind::Purpur;
         differ |= said.paper && !matches!(kind, ServerKind::Paper | ServerKind::Purpur);
     }
-    // A version of NeoForge is for one game, and the provider goes by the version.
+    // A version of NeoForge is for one game, and the provider goes by the version:
+    // the one that would be used has to fit, wherever it and the game are from.
     if all.kind == Some(ServerKind::NeoForge)
-        && let Some(build) = &said.declared_build
+        && let Some(build) = &all.build
     {
         differ |= neoforge_game(build) != all.game;
     }
@@ -187,14 +194,15 @@ fn is_looked_at(at: &str) -> Option<bool> {
             Some(false)
         }
         [folder, name] if is(folder, &["config"]) && is(name, &["paper-global.yml"]) => Some(false),
-        [
-            "libraries",
-            "net",
-            "neoforged" | "minecraftforge",
-            _,
-            _,
-            "win_args.txt",
-        ] => Some(false),
+        // In any case, as Windows finds them.
+        [libraries, net, group, _, _, name]
+            if is(libraries, &["libraries"])
+                && is(net, &["net"])
+                && is(group, &["neoforged", "minecraftforge"])
+                && is(name, &["win_args.txt"]) =>
+        {
+            Some(false)
+        }
         _ => None,
     }
 }
@@ -315,6 +323,54 @@ fn installer(name: &str) -> Option<Claim> {
     }))
 }
 
+/// The mod loader of this name, in any case.
+fn loader_named(name: &str) -> Option<ServerKind> {
+    [
+        ("forge", ServerKind::Forge),
+        ("neoforge", ServerKind::NeoForge),
+        ("fabric", ServerKind::Fabric),
+        ("quilt", ServerKind::Quilt),
+    ]
+    .into_iter()
+    .find_map(|(known, kind)| name.eq_ignore_ascii_case(known).then_some(kind))
+}
+
+/// Takes what the `manifest.json` of CurseForge says of the server: the game and
+/// the primary mod loader, such as `forge-47.2.0`. It only has to agree with the
+/// rest, so it makes no server by itself.
+fn manifest(bytes: &[u8], said: &mut Said) {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let Ok(json) = serde_json::from_slice::<Value>(bytes) else {
+        return;
+    };
+    let minecraft = &json["minecraft"];
+    let loaders = minecraft["modLoaders"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    // The one that is marked, or the only one.
+    let primary = loaders
+        .iter()
+        .find(|loader| loader["primary"] == true)
+        .or(match loaders {
+            [only] => Some(only),
+            _ => None,
+        });
+    let id = primary.and_then(|loader| loader["id"].as_str());
+    let id = id.filter(|id| !id.is_empty());
+    let (name, build) = match id.map(|id| id.split_once('-').unwrap_or((id, ""))) {
+        Some((name, build)) => (Some(name), number(build)),
+        None => (None, None),
+    };
+    let kind = name.and_then(loader_named);
+    said.unknown_loader |= name.is_some() && kind.is_none();
+    said.claims.push(Claim {
+        kind,
+        game: minecraft["version"].as_str().and_then(number),
+        build,
+        whole: false,
+    });
+}
+
 /// Takes what the `variables.txt` of ServerPackCreator says: lines of `KEY=value`,
 /// the value in quotes or not. Each of them counts, whatever the others are.
 fn variables(text: &str, said: &mut Said) {
@@ -335,20 +391,10 @@ fn variables(text: &str, said: &mut Said) {
         found.filter(|value| !value.is_empty())
     };
     let loader = value("MODLOADER");
-    let kind = loader.and_then(|loader| {
-        [
-            ("forge", ServerKind::Forge),
-            ("neoforge", ServerKind::NeoForge),
-            ("fabric", ServerKind::Fabric),
-            ("quilt", ServerKind::Quilt),
-        ]
-        .into_iter()
-        .find_map(|(name, kind)| loader.eq_ignore_ascii_case(name).then_some(kind))
-    });
+    let kind = loader.and_then(loader_named);
     let game = value("MINECRAFT_VERSION").and_then(number);
     let build = value("MODLOADER_VERSION").and_then(number);
-    said.unknown_loader = loader.is_some() && kind.is_none();
-    said.declared_build.clone_from(&build);
+    said.unknown_loader |= loader.is_some() && kind.is_none();
     said.claims.push(Claim {
         whole: kind.is_some() && game.is_some() && build.is_some(),
         kind,

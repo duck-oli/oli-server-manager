@@ -754,9 +754,12 @@ pub(crate) fn script_names(script: &str) -> Vec<(ServerKind, Option<String>, Opt
                 .split(['/', '\\'])
                 .filter(|part| !matches!(*part, "" | "."))
                 .collect();
-            let [above @ .., build, "win_args.txt"] = &parts[..] else {
+            let [above @ .., build, name] = &parts[..] else {
                 return None;
             };
+            if !name.eq_ignore_ascii_case("win_args.txt") {
+                return None;
+            }
             let above = above.join("/");
             let (root, kind) = LIBRARIES
                 .into_iter()

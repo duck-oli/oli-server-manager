@@ -1312,3 +1312,119 @@ fn a_pack_with_plugins_for_a_server_that_takes_none_is_asked_about() {
         assert_eq!(pack.build, None);
     }
 }
+
+#[test]
+fn a_neoforge_build_that_would_be_used_has_to_be_of_the_game() {
+    let args: &[u8] = b"--launchTarget neoforgeserver";
+    let server = vanilla("1.21.1");
+    // The provider cannot read which game these are for, or reads another one.
+    for build in ["0.25w14craftmine.3-beta", "21.4.0"] {
+        let installed = format!("libraries/net/neoforged/neoforge/{build}/win_args.txt");
+        let files: [(&str, &[u8]); 2] = [(&installed, args), ("server.jar", &server)];
+        let Read::AskKind(pack) = server_pack(&files) else {
+            panic!("{build} is not asked about: {:?}", server_pack(&files));
+        };
+        assert_eq!(
+            (pack.kind, pack.build),
+            (ServerKind::NeoForge, None),
+            "{build}"
+        );
+    }
+    // NeoForge for 1.20.1 has versions the provider goes by no more.
+    let old = "libraries/net/neoforged/forge/1.20.1-47.1.106/win_args.txt";
+    not_told(&[(old, args)], ServerKind::NeoForge, "1.20.1");
+}
+
+/// The list that a pack of CurseForge's has of itself.
+fn manifest(game: &str, loaders: &str) -> Vec<u8> {
+    format!(
+        r#"{{"manifestType":"minecraftModpack",
+            "minecraft":{{"version":"{game}","modLoaders":[{loaders}]}}}}"#
+    )
+    .into_bytes()
+}
+
+#[test]
+fn the_list_of_curseforge_beside_the_mods_has_to_agree() {
+    let loader = |id: &str| format!(r#"{{"id":"{id}","primary":true}}"#);
+    let forge = manifest("1.20.1", &loader("forge-47.2.0"));
+    let with_mark = [&b"\xEF\xBB\xBF"[..], &forge].concat();
+    let second = manifest(
+        "1.20.1",
+        r#"{"id":"fabric-0.15.0","primary":false},{"id":"forge-47.2.0","primary":true}"#,
+    );
+    let alone = manifest("1.20.1", r#"{"id":"forge-47.2.0"}"#);
+    for listed in [&forge, &with_mark, &second, &alone] {
+        told(
+            &[FORGE, ("manifest.json", listed)],
+            ServerKind::Forge,
+            "1.20.1",
+            Some("47.2.0"),
+        );
+    }
+    for listed in [
+        manifest("1.21.1", &loader("forge-47.2.0")),
+        // The game alone.
+        manifest("1.21.1", ""),
+        manifest("1.20.1", &loader("forge-47.3.0")),
+        manifest("1.20.1", &loader("fabric-0.15.0")),
+        manifest("1.20.1", &loader("liteloader-1.0")),
+    ] {
+        not_told(
+            &[FORGE, ("manifest.json", &listed)],
+            ServerKind::Forge,
+            "1.20.1",
+        );
+    }
+    // It only has to agree: by itself it makes no server.
+    let server = vanilla("1.20.1");
+    not_told(&[("manifest.json", &forge)], ServerKind::Forge, "1.20.1");
+    not_told(
+        &[("manifest.json", &forge), ("server.jar", &server)],
+        ServerKind::Forge,
+        "1.20.1",
+    );
+    // What cannot be read, or says nothing of this, does not differ.
+    let long = [&forge[..], &vec![b' '; 16 << 20]].concat();
+    for listed in [
+        &b"not json"[..],
+        br#"{"name":"a"}"#,
+        br#"{"minecraft":{"version":7,"modLoaders":"forge"}}"#,
+        &long,
+    ] {
+        told(
+            &[FORGE, ("manifest.json", listed)],
+            ServerKind::Forge,
+            "1.20.1",
+            Some("47.2.0"),
+        );
+    }
+    // The game of a version of NeoForge holds for what it says too.
+    let neoforge = manifest("1.21.1", &loader("neoforge-21.4.0"));
+    not_told(
+        &[("manifest.json", &neoforge)],
+        ServerKind::NeoForge,
+        "1.21.1",
+    );
+}
+
+#[test]
+fn the_files_of_arguments_are_known_in_any_case() {
+    let run = b"java @libraries/net/minecraftforge/forge/1.20.1-47.3.0/WIN_ARGS.TXT %*\r\n";
+    not_told(&[FORGE, ("run.bat", run)], ServerKind::Forge, "1.20.1");
+}
+
+#[test]
+fn the_libraries_are_looked_into_in_any_case() {
+    let args: &[u8] = b"--launchTarget forgeserver";
+    let other = "libraries/net/minecraftforge/forge/1.20.1-47.3.0/Win_Args.txt";
+    not_told(&[FORGE, (other, args)], ServerKind::Forge, "1.20.1");
+    // And so are its folders.
+    let spelled = "Libraries/Net/minecraftforge/Forge/1.20.1-47.2.0/WIN_ARGS.TXT";
+    told(
+        &[(spelled, args)],
+        ServerKind::Forge,
+        "1.20.1",
+        Some("47.2.0"),
+    );
+}

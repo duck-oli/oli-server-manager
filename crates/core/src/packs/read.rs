@@ -31,7 +31,7 @@ use crate::{Error, Result};
 /// The list of a pack of Modrinth's.
 const INDEX: &str = "modrinth.index.json";
 /// The list of a pack of CurseForge's.
-const MANIFEST: &str = "manifest.json";
+pub(super) const MANIFEST: &str = "manifest.json";
 const SETTINGS: &str = "server.properties";
 /// What is laid over the downloads, in this order. `client-overrides` is not.
 const LAYERS: [&str; 2] = ["overrides/", "server-overrides/"];
@@ -50,7 +50,7 @@ const LOADERS: [(&str, ServerKind); 4] = [
     ("neoforge", ServerKind::NeoForge),
 ];
 
-const MAX_INDEX: u64 = 16 << 20;
+pub(super) const MAX_INDEX: u64 = 16 << 20;
 /// The longest `server.properties`, which is read whole.
 const MAX_SETTINGS: u64 = 1 << 20;
 const MAX_VERSION: usize = 64;
