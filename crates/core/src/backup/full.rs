@@ -355,7 +355,7 @@ impl Home {
     /// Holds the `manual` folder, so that it stays the plain folder it is: through
     /// a link, what is written and removed here would be somewhere else. `None`
     /// if it is not there.
-    fn hold_manual(&self) -> Result<Option<File>> {
+    pub(super) fn hold_manual(&self) -> Result<Option<File>> {
         match hold(&self.manual()) {
             Ok(held) => Ok(Some(held)),
             Err(Error::Link { .. }) => Err(Error::BackupPlace(BadPlace::Link)),

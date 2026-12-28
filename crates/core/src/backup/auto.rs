@@ -305,7 +305,49 @@ impl Named {
     }
 }
 
+/// A list, or the mark of one that is kept, to take along to another folder.
+pub(super) struct ToMove {
+    pub(super) source: PathBuf,
+    /// The name it has there, as the app writes it.
+    pub(super) name: String,
+    pub(super) bytes: u64,
+    pub(super) is_mark: bool,
+}
+
 impl Home {
+    /// The lists and the marks to take along to another folder: all that reading
+    /// finds here, in whatever letters its ending is. Fails rather than leave a
+    /// backup behind: if a list cannot be read, or two files would be one there.
+    pub(super) fn lists_to_move(&self) -> Result<Vec<ToMove>> {
+        let readable = self.scan(|_, _| {})?.readable;
+        let mut found = Vec::new();
+        let mut names = HashSet::new();
+        for (source, bytes) in pieces::entries(&self.lists_dir())? {
+            let file_name = source.file_name().unwrap_or_default();
+            let damaged = || Error::BackupDamaged(file_name.to_string_lossy().into_owned());
+            let (name, is_mark) = match Named::of(file_name) {
+                Named::List(id) if readable.iter().any(|head| head.id == id) => {
+                    (format!("{id}.json"), false)
+                }
+                Named::List(_) => return Err(damaged()),
+                // It says all it has to say by being there, and is made anew.
+                Named::Mark(_) if bytes != 0 || !is_mark(&source) => return Err(damaged()),
+                Named::Mark(id) => (format!("{id}.keep"), true),
+                Named::Unfinished | Named::Unknown => continue,
+            };
+            if !names.insert(name.to_lowercase()) {
+                return Err(damaged());
+            }
+            found.push(ToMove {
+                source,
+                name,
+                bytes,
+                is_mark,
+            });
+        }
+        Ok(found)
+    }
+
     /// Makes an automatic backup of `worlds`, as `world::find` gives them.
     ///
     /// The caller has stopped the server from saving, or keeps it from starting.
@@ -348,6 +390,9 @@ impl Home {
             .ok_or(Error::BackupPlace(BadPlace::Missing))?;
         let root = world::resolved(&server.dir)?;
         let main = world::folder_at(&root, &worlds.level_name)?.ok_or(Error::NoWorld)?;
+        if world::loads_programs(&main) {
+            return Err(Error::WorldLoadsPrograms(main));
+        }
         let at = to_millis(at);
         let mut used = HashSet::new();
         let Lists {
@@ -505,13 +550,20 @@ impl Home {
     }
 
     /// Those whose list can be read, without their pieces: for what is decided by
-    /// their age alone.
+    /// their age alone. The last of those that were made before a backup was put
+    /// back counts as kept, as in `weight`: it stays however old it is.
     pub fn weigh_readable(&self) -> Result<Vec<Weighed>> {
         let heads = self.scan(|_, _| {})?.readable;
         let weighed = heads
             .iter()
             .map(|head| head.weighed(self.is_kept(&head.id)));
-        Ok(weighed.collect())
+        let mut all: Vec<Weighed> = weighed.collect();
+        let is_before = |at: &usize| heads[*at].cause == Cause::BeforeRestore;
+        let before_restore: Vec<usize> = (0..all.len()).filter(is_before).collect();
+        for at in last_before_restore(&all, &before_restore) {
+            all[at].kept = true;
+        }
+        Ok(all)
     }
 
     /// What a limit of the room decides by. `None` while a list cannot be read:
@@ -558,14 +610,8 @@ impl Home {
         if lists.unreadable > 0 {
             return Ok(None);
         }
-        let spared = [
-            before_restore
-                .iter()
-                .max_by_key(|at| (all[**at].number, later(&all[**at]))),
-            before_restore.iter().max_by_key(|at| later(&all[**at])),
-        ];
-        for at in spared.into_iter().flatten() {
-            all[*at].kept = true;
+        for at in last_before_restore(&all, &before_restore) {
+            all[at].kept = true;
         }
         // The pieces of those that stay for another reason than their mark are
         // not known to stay yet: these few are read once more. The one that is
@@ -858,6 +904,18 @@ impl Home {
     }
 }
 
+/// Which of `all` is the last of those at `before_restore`, which were made
+/// before a backup was put back: the one with the highest number and the one
+/// with the latest time, as either may be it.
+fn last_before_restore(all: &[Weighed], before_restore: &[usize]) -> Vec<usize> {
+    let by_number = |at: &&usize| (all[**at].number, later(&all[**at]));
+    let spared = [
+        before_restore.iter().max_by_key(by_number),
+        before_restore.iter().max_by_key(|at| later(&all[**at])),
+    ];
+    spared.into_iter().flatten().copied().collect()
+}
+
 /// Who uses a piece.
 struct Use {
     /// What it takes on the disk.
@@ -896,6 +954,27 @@ fn free_id(at: u64, ids: &[String]) -> Result<String> {
         name: format!("{moment}{last}"),
     })?;
     Ok(format!("{moment}{number}"))
+}
+
+/// Whether an empty file that is no link is at `path`, as a mark is.
+pub(super) fn is_mark(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| keep_marker(&meta))
+}
+
+/// All of the list at `path` as it is on the disk, to be written somewhere else:
+/// no more than a list is, and only what is one. `name` is its file's.
+pub(super) fn list_to_move(path: &Path, name: &str) -> Result<Vec<u8>> {
+    list_within(path, name, MAX_LIST)
+}
+
+fn list_within(path: &Path, name: &str, limit: u64) -> Result<Vec<u8>> {
+    let damaged = || Error::BackupDamaged(name.to_string());
+    let bytes = match pieces::read_within(path, limit) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::FileTooLarge => return Err(damaged()),
+        Err(error) => return Err(failed(path, error)),
+    };
+    List::from_bytes(&bytes).map(|_| bytes).ok_or_else(damaged)
 }
 
 fn read_list(path: &Path, id: &str) -> Result<List> {
@@ -1455,6 +1534,9 @@ mod tests {
         let path = home.list_path(id);
         let length = std::fs::metadata(&path).unwrap().len();
         assert!(read_list_within(&path, id, length).is_ok());
+        assert!(list_within(&path, "a.json", length).is_ok());
+        let unmoved = list_within(&path, "a.json", length - 1);
+        assert!(matches!(unmoved, Err(Error::BackupDamaged(_))));
         let refused = read_list_within(&path, id, length - 1).map(drop);
         assert!(
             matches!(&refused, Err(Error::BackupDamaged(name)) if *name == format!("{id}.json")),

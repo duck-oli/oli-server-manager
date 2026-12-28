@@ -15,16 +15,17 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::auto::{locked, name_of};
+use super::auto::{ToMove, is_mark, list_to_move, locked};
 use super::full::{self, FullMade, in_background, part_in};
 use super::keep::{Weighed, Weight, made, over_all, too_old};
 use super::live::{Follow, Marks, POLL};
-use super::pieces::{self, PieceFile, UNFINISHED, hold_folder, remove_held, unwritten};
+use super::pieces::{self, PieceFile, UNFINISHED, hold_folder, remove_seen, unwritten};
 use super::place::{self, BadPlace, Home, RECORD};
 use super::restore::{self, Asked, What};
 use super::world::{self, Worlds, path_of, resolved, walk};
-use super::{Auto, Cause, EntryKind, Listing, Progress};
+use super::{Auto, BackupInfo, Cause, EntryKind, Listing, Progress};
 use crate::config::{level_name, load};
+use crate::files::handles::{Identity, id_of, identity};
 use crate::files::{RelPath, runs_elsewhere};
 use crate::install::pings;
 use crate::jobs::JobState;
@@ -565,6 +566,9 @@ impl Backups {
         }
         self.ctx.store.with_server(id, |server| {
             let worlds = self.worlds_of(server)?;
+            if world::loads_programs(&worlds.level_name) {
+                return Err(Error::WorldLoadsPrograms(worlds.level_name));
+            }
             if worlds.folders.is_empty() {
                 return Err(Error::NoWorld);
             }
@@ -947,7 +951,13 @@ impl Backups {
         let desk = self.desk(id);
         // Whoever reads the new plan waits here and gets this one.
         let mut kept = locked(&desk.home);
-        self.write_plan(id, plan, Some(&new.dir))?;
+        // Checked once more against the folders of the app as they are chosen
+        // by now, and published before another can be: the app removes and
+        // moves its own with all that is in them.
+        crate::places::at_present(&self.ctx.paths, |now| {
+            place::check_published(now, &self.ctx.store.dirs(), &new.dir)?;
+            self.write_plan(id, plan, Some(&new.dir))
+        })?;
         let home = new.home.take().expect("it is taken only here");
         *kept = Arc::downgrade(&home);
         Ok(home)
@@ -995,8 +1005,9 @@ impl Backups {
         // What no backup uses need not go along.
         sweep(&from);
         // The folders of both places stay what they are until all is moved.
-        let held = from.hold_auto()?.unwrap_or_default();
-        let parts = Parts::of(&from)?;
+        let mut held = from.hold_auto()?.unwrap_or_default();
+        held.extend(from.hold_manual()?);
+        let mut parts = Parts::of(&from)?;
         self.check_room(to, parts.bytes())?;
         job.stage(Stage::Copying);
         in_background(|| parts.copy(&from, &mut new, job))?;
@@ -1415,41 +1426,33 @@ struct Parts {
     /// The whole backups that are of the server.
     zips: Vec<(String, u64)>,
     /// The lists and the marks of those that are kept.
-    lists: Vec<(String, u64)>,
+    lists: Vec<ToMove>,
+    /// Which file each of them was when it was copied: only that one is removed.
+    seen: HashMap<PathBuf, Identity>,
 }
 
 impl Parts {
     /// Fails if a backup of ours there cannot be read: it would be left behind.
     fn of(home: &Home) -> Result<Parts> {
-        let readable = home.auto_listing()?.backups;
-        let lists: Vec<(String, u64)> = pieces::entries(&lists_of(home.dir()))?
-            .into_iter()
-            .map(|(path, bytes)| (name_of(&path), bytes))
-            .filter(|(name, _)| is_list_or_mark(name))
-            .collect();
-        let is_unread = |(name, _): &&(String, u64)| {
-            let id = name.strip_suffix(".json");
-            id.is_some_and(|id| !readable.iter().any(|one| one.id == id))
-        };
-        if let Some((name, _)) = lists.iter().find(is_unread) {
-            return Err(Error::BackupDamaged(name.clone()));
-        }
         Ok(Parts {
-            pieces: pieces::look(&pieces_of(home.dir()))?.pieces,
+            lists: home.lists_to_move()?,
+            pieces: pieces::look_to_move(&pieces_of(home.dir()))?.pieces,
             zips: home.full_to_move()?,
-            lists,
+            seen: HashMap::new(),
         })
     }
 
     fn bytes(&self) -> u64 {
         let pieces = self.pieces.iter().map(|piece| piece.bytes);
-        let others = self.zips.iter().chain(&self.lists).map(|(_, bytes)| *bytes);
-        pieces.chain(others).sum()
+        let zips = self.zips.iter().map(|(_, bytes)| *bytes);
+        let lists = self.lists.iter().map(|list| list.bytes);
+        pieces.chain(zips).chain(lists).sum()
     }
 
     /// Copies all of it. The lists come last: one that is there has its pieces.
-    fn copy(&self, from: &Home, new: &mut NewHome, job: &Job) -> Result<()> {
+    fn copy(&mut self, from: &Home, new: &mut NewHome, job: &Job) -> Result<()> {
         let to = new.dir.clone();
+        let mut seen = HashMap::new();
         let total = 2 * self.bytes();
         let mut done = 0;
         let mut count = |bytes: u64| {
@@ -1458,15 +1461,18 @@ impl Parts {
         };
         for piece in &self.pieces {
             job.check()?;
-            let name = name_of(&piece.path);
+            // As the app names it, whatever letters it has here.
+            let name = piece.id.to_string();
             let folder = pieces_of(&to).join(&name[..2]);
             let target = folder.join(&name);
             // From when they were here before.
             let is_there = matches!(pieces::read(&pieces_of(&to), piece.id), Ok(Some(_)));
+            let unread = |error| unwritten(&piece.path, error);
+            let file = File::open(&piece.path).map_err(unread)?;
+            seen.insert(piece.path.clone(), id_of(&file).map_err(unread)?);
             if !is_there {
                 // No more than a piece is, whatever has its name.
-                let bytes = pieces::read_within(&piece.path, pieces::PIECE as u64 + 1)
-                    .map_err(|error| unwritten(&piece.path, error))?;
+                let bytes = pieces::read_open(file, pieces::PIECE as u64 + 1).map_err(unread)?;
                 new.make_folder(&folder)?;
                 self.put(&target, &bytes, new)?;
             }
@@ -1476,6 +1482,9 @@ impl Parts {
             let folder = to.join("manual");
             new.make_folder(&folder)?;
             let (source, target) = (from.dir().join("manual").join(name), folder.join(name));
+            let unread = |error| unwritten(&source, error);
+            let mut reader = File::open(&source).map_err(unread)?;
+            seen.insert(source.clone(), id_of(&reader).map_err(unread)?);
             if is_there(&target) {
                 if !is_same_file(&source, &target)? {
                     return Err(Error::Exists { name: name.clone() });
@@ -1483,8 +1492,6 @@ impl Parts {
                 count(std::fs::metadata(&target).map_or(0, |meta| meta.len()));
                 continue;
             }
-            let unread = |error| unwritten(&source, error);
-            let mut reader = File::open(&source).map_err(unread)?;
             let mut part = part_in(&folder, UNFINISHED)?;
             let mut buffer = vec![0; CHUNK];
             loop {
@@ -1504,22 +1511,36 @@ impl Parts {
             new.files.push(target);
         }
         // The marks before the lists they are for.
-        let is_list = |name: &str| name.ends_with(".json");
-        let marks = self.lists.iter().filter(|(name, _)| !is_list(name));
-        let lists = self.lists.iter().filter(|(name, _)| is_list(name));
-        for (name, bytes) in marks.chain(lists) {
+        let marks = self.lists.iter().filter(|list| list.is_mark);
+        let lists = self.lists.iter().filter(|list| !list.is_mark);
+        for list in marks.chain(lists) {
             job.check()?;
             let folder = lists_of(&to);
             new.make_folder(&folder)?;
-            let (source, target) = (lists_of(from.dir()).join(name), folder.join(name));
-            if !is_there(&target) {
-                let bytes = std::fs::read(&source).map_err(|error| unwritten(&source, error))?;
+            let (source, target) = (&list.source, folder.join(&list.name));
+            seen.insert(source.clone(), identity(source)?);
+            if list.is_mark {
+                // Made anew: what the one here holds is not read.
+                match is_there(&target) {
+                    true if !is_mark(&target) => {
+                        let name = list.name.clone();
+                        return Err(Error::Exists { name });
+                    }
+                    true => {}
+                    false => self.put(&target, b"", new)?,
+                }
+            } else if !is_there(&target) {
+                // No more than a list is, and only what is one, whatever has
+                // become of the file since it was looked at.
+                let bytes = list_to_move(source, &list.name)?;
                 self.put(&target, &bytes, new)?;
-            } else if !is_same_file(&source, &target)? {
-                return Err(Error::Exists { name: name.clone() });
+            } else if !is_same_file(source, &target)? {
+                let name = list.name.clone();
+                return Err(Error::Exists { name });
             }
-            count(*bytes);
+            count(list.bytes);
         }
+        self.seen = seen;
         Ok(())
     }
 
@@ -1555,13 +1576,23 @@ impl Parts {
             done += bytes;
             job.show(done, total, false);
         }
-        for (name, _) in &self.lists {
-            let [old, copied] = [from.dir(), home.dir()].map(|dir| lists_of(dir).join(name));
-            if !is_same_file(&old, &copied)? {
-                return Err(Error::BackupDamaged(name.clone()));
+        for list in &self.lists {
+            let copied = lists_of(home.dir()).join(&list.name);
+            let arrived = match list.is_mark {
+                true => is_mark(&copied),
+                false => is_same_file(&list.source, &copied)?,
+            };
+            if !arrived {
+                return Err(Error::BackupDamaged(list.name.clone()));
             }
         }
-        Ok(())
+        // Every backup that was read here is read there, kept as it was.
+        let (here, there) = (from.auto_listing()?, home.auto_listing()?);
+        let arrived = |one: &BackupInfo| there.backups.contains(one);
+        match here.backups.iter().find(|one| !arrived(one)) {
+            Some(one) => Err(Error::BackupDamaged(one.id.clone())),
+            None => Ok(()),
+        }
     }
 
     /// Removes it from the folder it was in, and the folder's record if nothing of
@@ -1572,11 +1603,7 @@ impl Parts {
         let dir = from.dir().to_path_buf();
         let (lists, pieces, manual) = (lists_of(&dir), pieces_of(&dir), dir.join("manual"));
         // The lists first, so that none is there without its pieces.
-        let mut files: Vec<PathBuf> = self
-            .lists
-            .iter()
-            .map(|(name, _)| lists.join(name))
-            .collect();
+        let mut files: Vec<PathBuf> = self.lists.into_iter().map(|list| list.source).collect();
         let mut folders = HashSet::new();
         for piece in self.pieces {
             folders.extend(piece.path.parent().map(Path::to_path_buf));
@@ -1584,8 +1611,17 @@ impl Parts {
         }
         files.extend(self.zips.iter().map(|(name, _)| manual.join(name)));
         let mut left = 0;
-        // Each from its folder, which is held meanwhile.
-        remove_held(files.into_iter(), |_, gone| left += usize::from(!gone));
+        // Each from its folder, which is held meanwhile, and only the file that
+        // was copied: what another put in its place stays.
+        let seen = self.seen;
+        let files = files.into_iter().filter_map(|file| {
+            let id = seen.get(&file).copied();
+            left += usize::from(id.is_none());
+            Some((file, id?))
+        });
+        let mut stayed = 0;
+        remove_seen(files, |_, gone| stayed += usize::from(!gone));
+        left += stayed;
         // A folder that is held cannot be removed.
         drop(held);
         if left > 0 {
@@ -1619,14 +1655,6 @@ impl Parts {
             let _ = std::fs::remove_dir(dir);
         }
     }
-}
-
-/// Whether a file among the lists has a name the app gives there.
-fn is_list_or_mark(name: &str) -> bool {
-    let id = name.strip_suffix(".json").or(name.strip_suffix(".keep"));
-    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    id.and_then(|id| id.split_once('-'))
-        .is_some_and(|(at, number)| at.len() >= 13 && is_number(at) && is_number(number))
 }
 
 fn is_there(path: &Path) -> bool {
@@ -1834,6 +1862,7 @@ fn again(error: &Error) -> Error {
         Error::BadName(name) => Error::BadName(name.clone()),
         Error::NameUnkept(name) => Error::NameUnkept(name.clone()),
         Error::NamesAlike(name) => Error::NamesAlike(name.clone()),
+        Error::WorldLoadsPrograms(name) => Error::WorldLoadsPrograms(name.clone()),
         Error::InUse { name } => Error::InUse { name: name.clone() },
         Error::Exists { name } => Error::Exists { name: name.clone() },
         Error::Link { name } => Error::Link { name: name.clone() },

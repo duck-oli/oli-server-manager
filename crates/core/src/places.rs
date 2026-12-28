@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::ERROR_UNTRUSTED_MOUNT_POINT;
 
-use crate::backup::place::find_backups;
+use crate::backup::place::{find_backups, holds_backups};
+use crate::exchange::recorded;
 use crate::files::handles::{
     Identity, Stamp, erase_resolved, hold, id_of, is_at, is_link, keeps_id_on_rename,
     locate_directory, move_new,
@@ -589,6 +590,7 @@ fn erase(app: &Path, owned: &Owned) -> Result<()> {
             log_kept();
             return Err(Error::HoldsServer(path.to_path_buf()));
         }
+        refuse_backups(&real, path)?;
         match erase_resolved(
             &real,
             Stamp {
@@ -602,6 +604,24 @@ fn erase(app: &Path, owned: &Owned) -> Result<()> {
             erased => return erased,
         }
     }
+}
+
+/// Fails if the backups of a server are in the folder of the app at `real`,
+/// which is to go with all in it and is written `path`.
+fn refuse_backups(real: &Path, path: &Path) -> Result<()> {
+    if holds_backups(real)? {
+        tracing::warn!("a folder of the app stays: the backups of a server are in it");
+        return Err(Error::HoldsBackups(path.to_path_buf()));
+    }
+    Ok(())
+}
+
+/// Runs `then` with the paths as the folders of the app are chosen right now,
+/// which is not what the app started with once one was changed. No folder of
+/// the app is chosen, moved or removed meanwhile.
+pub(crate) fn at_present<T>(paths: &Paths, then: impl FnOnce(&Paths) -> Result<T>) -> Result<T> {
+    let _turn = turn();
+    then(&paths.with(&Chosen::read(&paths.app)?))
 }
 
 fn is_a_link(path: &Path) -> bool {
@@ -750,15 +770,28 @@ pub fn change(paths: &Paths, kind: Kind, parent: &Path) -> Result<()> {
         |owned| Ok(vec![owned]),
     )?;
     for root in &leaves {
-        if let Ok(real) = root.verify()
-            && holds_server(&app.join("state"), &real)?
-        {
-            log_kept();
-            return Err(Error::HoldsServer(root.path.clone()));
+        if let Ok(real) = root.verify() {
+            if holds_server(&app.join("state"), &real)? {
+                log_kept();
+                return Err(Error::HoldsServer(root.path.clone()));
+            }
+            refuse_backups(&real, &root.path)?;
         }
     }
     let comes_to = to.as_deref().map(|parent| folder(kind, parent));
     let comes = roots(app, kind, comes_to.as_deref());
+    // As the backup folders are chosen now, which may be otherwise than when
+    // this place was asked for: a plan is written while no folder is taken.
+    let servers = Spots::present(paths).servers;
+    for root in comes.iter().filter(|root| !root.starts_with(app)) {
+        match find_backups(paths, &servers, root, |_| true) {
+            None => {}
+            Some(Relation::Within) => {
+                return Err(Error::BadPlace(Refused::Nested(Spot::Backups, kind.into())));
+            }
+            Some(_) => return Err(Error::BadPlace(Refused::Nested(kind.into(), Spot::Backups))),
+        }
+    }
     // It cannot be moved into itself.
     let into = |_, relation| relation == Relation::Around;
     let leaving: Vec<&Path> = source_roots.iter().map(PathBuf::as_path).collect();
@@ -1363,7 +1396,8 @@ fn to_remove(base: &Paths, what: Removal) -> Result<(Vec<RemovalTarget>, bool)> 
     Ok((plan, lost))
 }
 
-/// Fails if something of `what` must not be removed now: a server runs, or is in it.
+/// Fails if something of `what` must not be removed now: a server runs, or is in it,
+/// or the records are to go while a restore is unfinished.
 pub fn check_removal(base: &Paths, what: Removal) -> Result<()> {
     check_removal_plan(base, &to_remove(base, what)?.0)
 }
@@ -1375,14 +1409,24 @@ fn check_removal_plan(base: &Paths, folders: &[RemovalTarget]) -> Result<()> {
     if let Some(server) = running(base)? {
         return Err(Error::BadPlace(Refused::Runs(server)));
     }
+    // What a restore that was cut off has put aside is found again only by its
+    // record, which is in the state: that stays until the app has finished it.
+    let state = base.app.join("state");
+    if folders.iter().any(|target| target.path == state)
+        && let Some(id) = recorded(&state).into_iter().next()
+    {
+        return Err(Error::RestoreUnfinished(id));
+    }
     for target in folders {
         if target
             .owned
             .as_ref()
             .is_some_and(|owned| owned.verify().is_ok())
-            && holds_server(&base.state, &target.path)?
         {
-            return Err(Error::HoldsServer(target.path.clone()));
+            if holds_server(&base.state, &target.path)? {
+                return Err(Error::HoldsServer(target.path.clone()));
+            }
+            refuse_backups(&target.path, &target.path)?;
         }
     }
     Ok(())

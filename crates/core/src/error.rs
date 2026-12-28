@@ -133,6 +133,10 @@ pub enum Error {
     /// for one, so that a backup could not put both back.
     #[error("{0:?} and another name are one to the app")]
     NamesAlike(String),
+    /// A folder a server loads programs from, named as the world it opens: putting
+    /// back worlds would bring programs with them.
+    #[error("{0:?} holds programs of the server and is no world")]
+    WorldLoadsPrograms(String),
     /// The server folder itself can be neither renamed nor trashed.
     #[error("the server folder itself cannot be changed")]
     RootFolder,
@@ -244,6 +248,10 @@ pub enum Error {
     /// it stays.
     #[error("there is a server in {0}, which was to be removed")]
     HoldsServer(PathBuf),
+    /// Something of the app's that was to be removed or moved has the backups of
+    /// a server in it by now, so it stays.
+    #[error("there are backups in {0}, which was to be removed")]
+    HoldsBackups(PathBuf),
     /// The folder of the app's that is not there, such as while its drive is away.
     #[error("the folder for {0:?} is not there")]
     PlaceAway(Kind),
@@ -349,6 +357,7 @@ impl Error {
             Error::BadName(_) => "bad name",
             Error::NameUnkept(_) => "name unkept",
             Error::NamesAlike(_) => "names alike",
+            Error::WorldLoadsPrograms(_) => "world loads programs",
             Error::RootFolder => "root folder",
             Error::Link { .. } => "link",
             Error::Exists { .. } => "exists",
@@ -378,6 +387,7 @@ impl Error {
             Error::BackupFolder { .. } => "backup folder",
             Error::OwnFolder(_) => "own folder",
             Error::HoldsServer(_) => "holds a server",
+            Error::HoldsBackups(_) => "holds backups",
             Error::PlaceAway(_) => "place away",
             Error::PlacesDamaged => "places damaged",
             Error::BadPlace(_) => "bad place",

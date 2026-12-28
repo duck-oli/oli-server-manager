@@ -2099,3 +2099,116 @@ async fn only_a_backup_of_a_later_version_is_newer() {
     assert!(!is_newer("99.0", older, catalog));
     assert!(!is_newer(newer, "a version of a mod", catalog));
 }
+
+/// Gives the list of an automatic backup other contents, with their hash.
+fn forge_list(world: &World, backup: &str, from: &str, to: &str) {
+    let list = world.home("a").dir().join("auto/lists");
+    let list = list.join(format!("{backup}.json"));
+    let text = fs::read_to_string(&list).unwrap();
+    let (_, body) = text.split_once(r#"","list":"#).unwrap();
+    let body = body.strip_suffix('}').unwrap();
+    assert!(body.contains(from), "{body}");
+    let body = body.replace(from, to);
+    let hash: String = Sha256::digest(body.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    fs::write(&list, format!(r#"{{"sha256":"{hash}","list":{body}}}"#)).unwrap();
+}
+
+/// A `level.dat` makes no world of a folder the server loads programs from:
+/// putting back worlds would bring the programs with them.
+#[tokio::test]
+async fn a_folder_the_server_loads_programs_from_is_no_world() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "maps/level.dat", b"another");
+    for folder in ["Plugins", "mods", "config", "libraries", "versions"] {
+        write(&dir, &format!("{folder}/level.dat"), b"by accident");
+        write(&dir, &format!("{folder}/a.jar"), b"a program");
+    }
+
+    let auto = world.auto("a").await;
+    let held = |path: &str| world.held("a", Tab::Auto, &auto.id, path);
+    assert_eq!(held("world/level.dat").as_deref(), Some(&b"level"[..]));
+    assert_eq!(held("maps/level.dat").as_deref(), Some(&b"another"[..]));
+    for folder in ["Plugins", "mods", "config", "libraries", "versions"] {
+        assert_eq!(held(&format!("{folder}/a.jar")), None, "{folder}");
+        assert_eq!(held(&format!("{folder}/level.dat")), None, "{folder}");
+    }
+
+    // A whole backup holds them, and gives none of them out as a world.
+    let whole = world.backups().manual("a", "").await.unwrap().info;
+    for folder in ["Plugins", "mods"] {
+        fs::remove_dir_all(dir.join(folder)).unwrap();
+    }
+    world
+        .backups()
+        .restore("a", Tab::Manual, &whole.id, What::World, true)
+        .await
+        .unwrap();
+    assert!(!dir.join("Plugins").exists());
+    assert!(!dir.join("mods").exists());
+    assert!(dir.join("maps/level.dat").exists());
+}
+
+#[tokio::test]
+async fn a_level_name_that_is_a_folder_of_programs_is_told() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "server.properties", b"level-name=Plugins\n");
+    write(&dir, "plugins/level.dat", b"level");
+    write(&dir, "plugins/a.jar", b"a program");
+
+    let failed = world.backups().auto("a", Cause::Manual).await;
+    assert!(
+        matches!(&failed, Err(Error::WorldLoadsPrograms(name)) if name == "Plugins"),
+        "{failed:?}"
+    );
+    // The whole server is still backed up.
+    world.backups().manual("a", "").await.unwrap();
+}
+
+/// A backup that someone else made, or changed, names what it likes as a world.
+#[tokio::test]
+async fn a_backup_puts_no_world_where_the_server_loads_programs_from() {
+    let world = World::new();
+    let dir = world.add("a");
+    write(&dir, "world/level.dat", b"level");
+    write(&dir, "plugind/level.dat", b"a level");
+    write(&dir, "plugind/a.jar", b"a program");
+    let backup = world.auto("a").await;
+    forge_list(&world, &backup.id, "plugind", "Plugins");
+    fs::remove_dir_all(dir.join("plugind")).unwrap();
+    write(&dir, "world/level.dat", b"played on");
+
+    // It is left out, and the world goes back without it.
+    world
+        .backups()
+        .restore("a", Tab::Auto, &backup.id, What::World, true)
+        .await
+        .unwrap();
+    assert!(!dir.join("Plugins").exists());
+    assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"level");
+
+    // The world the server is to open cannot be left out.
+    forge_list(
+        &world,
+        &backup.id,
+        r#""level_name":"world""#,
+        r#""level_name":"mods""#,
+    );
+    forge_list(&world, &backup.id, r#""world""#, r#""mods""#);
+    forge_list(&world, &backup.id, r#""world/"#, r#""mods/"#);
+    let before = all_in(&dir);
+    let failed = world
+        .backups()
+        .restore("a", Tab::Auto, &backup.id, What::World, true)
+        .await;
+    assert!(
+        matches!(&failed, Err(Error::WorldLoadsPrograms(name)) if name == "mods"),
+        "{failed:?}"
+    );
+    assert_same(&all_in(&dir), &before);
+}

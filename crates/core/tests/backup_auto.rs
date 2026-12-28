@@ -1468,3 +1468,34 @@ fn how_long_two_gigabytes_take() {
     home.sweep().unwrap();
     println!("swept: {:.2?}", start.elapsed());
 }
+
+/// The world as it was before a backup was put back is only in the last one
+/// from before a restore: it stays however old it is, like the newest.
+#[test]
+fn the_last_one_from_before_a_restore_is_never_too_old() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = World::at(dir.path());
+    let home = world.home();
+    world.write("world/level.dat", b"level");
+    let worlds = world::find(&world.server.dir, "world").unwrap();
+    let cancel = CancellationToken::new();
+    let progress = Progress {
+        on: &|_, _| {},
+        cancel: &cancel,
+    };
+    let make = |cause: Cause, at: SystemTime| {
+        let made = home.back_up(&world.server, &worlds, cause, at, &progress);
+        made.unwrap().info.id
+    };
+    let first = make(Cause::Manual, day(0));
+    let before = make(Cause::BeforeRestore, day(1));
+    let last_before = make(Cause::BeforeRestore, day(2));
+    let newest = make(Cause::Manual, day(40));
+
+    let old = too_old(&home.weigh_readable().unwrap(), day(41), 7);
+    assert_eq!(old, [first, before]);
+    let weighed = home.weigh_readable().unwrap();
+    let kept = |id: &String| weighed.iter().find(|one| one.id == *id).unwrap().kept;
+    assert!(kept(&last_before));
+    assert!(!kept(&newest));
+}

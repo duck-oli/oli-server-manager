@@ -19,6 +19,30 @@ pub(super) const LEVEL_FILES: [&str; 2] = ["level.dat", "level.dat_old"];
 /// Begins the names of what the app itself puts together in a server folder.
 const OWN_PREFIX: &str = ".mcsm-";
 
+/// The folders right in a server folder that a server loads programs or their
+/// settings from. None is a world, whatever is in it: what is put back as a world
+/// would run with the next start.
+const PROGRAM_FOLDERS: [&str; 10] = [
+    "plugins",
+    "mods",
+    "coremods",
+    "libraries",
+    "versions",
+    "cache",
+    "config",
+    "bundler",
+    ".fabric",
+    ".quilt",
+];
+
+/// Whether the place `at` is such a folder or in one, in whatever letters.
+pub(super) fn loads_programs(at: &str) -> bool {
+    let first = at.split('/').next().unwrap_or(at);
+    PROGRAM_FOLDERS
+        .iter()
+        .any(|folder| first.eq_ignore_ascii_case(folder))
+}
+
 /// The worlds of a server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Worlds {
@@ -30,7 +54,8 @@ pub struct Worlds {
 }
 
 /// The world that `level_name` names, the ones a server puts beside it, and every
-/// other folder right in the server folder that has a `level.dat`.
+/// other folder right in the server folder that has a `level.dat`. A folder the
+/// server loads programs from is none, also when `level_name` names it.
 ///
 /// [`Error::WorldIsLink`] if one of them is a link: leaving it out would look like
 /// a whole backup. [`Error::BadName`] if `level_name` leads out of the folder.
@@ -40,14 +65,15 @@ pub fn find(server_dir: &Path, level_name: &str) -> Result<Worlds> {
     let root = resolved(server_dir)?;
     let mut folders = Vec::new();
     for suffix in ["", "_nether", "_the_end"] {
-        folders.extend(folder_at(&root, &format!("{level_name}{suffix}"))?);
+        let folder = folder_at(&root, &format!("{level_name}{suffix}"))?;
+        folders.extend(folder.filter(|folder| !loads_programs(folder)));
     }
     let unreadable = |error| failed(&root, error);
     for entry in std::fs::read_dir(&root).map_err(unreadable)? {
         let entry = entry.map_err(unreadable)?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let kind = entry.file_type().map_err(unreadable)?;
-        if name.starts_with(OWN_PREFIX) || kind.is_file() {
+        if name.starts_with(OWN_PREFIX) || kind.is_file() || loads_programs(&name) {
             continue;
         }
         let level = entry.path().join("level.dat");

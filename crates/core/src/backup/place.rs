@@ -115,6 +115,54 @@ pub(crate) fn find_backups(
     find_related(dir, &dirs, 1, counts).map(|(_, relation)| relation)
 }
 
+/// Whether the backups of a server are in the folder at `tree`, or in one in it:
+/// the record of their home, or the folders the app makes for the automatic
+/// ones. Asked before the app removes or moves a folder of its own with all
+/// that is in it: the worlds in them may be in no other place. No link is
+/// followed. An error means that it cannot be told, and that nothing is to be
+/// removed for now.
+pub(crate) fn holds_backups(tree: &Path) -> Result<bool> {
+    let unread = |folder: &Path| {
+        let folder = folder.to_path_buf();
+        move |source| Error::Io {
+            path: folder,
+            source,
+        }
+    };
+    let root = long_path(tree).map_err(unread(tree))?;
+    if !std::fs::symlink_metadata(&root).is_ok_and(|found| found.is_dir()) {
+        return Ok(false);
+    }
+    let mut left = vec![root];
+    while let Some(folder) = left.pop() {
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(unread(&folder)(error)),
+        };
+        let in_auto = folder
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("auto"));
+        for entry in entries {
+            let entry = entry.map_err(unread(&folder))?;
+            let name = entry.file_name();
+            // The entry's own type: a link is no folder.
+            if entry.file_type().map_err(unread(&folder))?.is_dir() {
+                let of_auto = ["lists", "pieces"]
+                    .iter()
+                    .any(|part| name.eq_ignore_ascii_case(part));
+                if in_auto && of_auto {
+                    return Ok(true);
+                }
+                left.push(entry.path());
+            } else if name.eq_ignore_ascii_case(RECORD) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether `dir`, which need not be there yet, may be chosen for backups. What
 /// it leads to counts as much as how it is written. Nothing is made.
 ///
@@ -130,6 +178,12 @@ pub fn check(paths: &Paths, servers: &[PathBuf], dir: &Path) -> Result<()> {
 /// the app has named, right in the folders it has made.
 pub(super) fn check_used(paths: &Paths, servers: &[PathBuf], dir: &Path) -> Result<()> {
     check_for(paths, servers, dir, false)
+}
+
+/// `check` for a folder whose home is made and is about to be named in the plan
+/// of its server, with the `paths` of that moment.
+pub(super) fn check_published(paths: &Paths, servers: &[PathBuf], dir: &Path) -> Result<()> {
+    check_for(paths, servers, dir, true)
 }
 
 fn check_for(paths: &Paths, servers: &[PathBuf], dir: &Path, chosen: bool) -> Result<()> {

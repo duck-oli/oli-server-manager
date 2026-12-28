@@ -1626,3 +1626,176 @@ async fn only_a_listed_whole_backup_has_a_place_to_be_shown() {
         assert!(matches!(shown, Err(Error::UnknownBackup(_))), "{unlisted}");
     }
 }
+
+/// What an archive or a tool that syncs made of the names: Windows finds a file
+/// in whatever letters, and so the backups are read.
+#[tokio::test]
+async fn a_move_takes_along_what_is_named_in_other_letters() {
+    let world = World::new();
+    let dir = world.add_off("a");
+    let first = world.make("a", EVERY).await;
+    fs::write(dir.join("world/region"), noise(7, 700_000)).unwrap();
+    let second = world.make("a", EVERY).await;
+    world.backups.keep("a", &first.id, true).await.unwrap();
+    let old = world.plan("a").dir.unwrap();
+    let lists = old.join("auto/lists");
+    let upper = |path: PathBuf| {
+        let name = path.file_name().unwrap().to_str().unwrap().to_uppercase();
+        fs::rename(&path, path.with_file_name(name)).unwrap();
+    };
+    upper(lists.join(format!("{}.json", first.id)));
+    upper(lists.join(format!("{}.keep", first.id)));
+    for shard in fs::read_dir(old.join("auto/pieces")).unwrap() {
+        let shard = shard.unwrap().path();
+        for piece in fs::read_dir(&shard).unwrap() {
+            upper(piece.unwrap().path());
+        }
+        upper(shard);
+    }
+    let before = world.backups.overview("a").await.unwrap().auto;
+    assert_eq!(before.backups.len(), 2);
+    assert_eq!(before.unreadable, 0);
+
+    let new = world.dir.path().join("other");
+    let plan = BackupPlan {
+        dir: Some(new.clone()),
+        ..world.plan("a")
+    };
+    world.backups.set_plan("a", plan, true).await.unwrap();
+
+    let now = world.backups.overview("a").await.unwrap().auto;
+    assert_eq!(now.backups, before.backups);
+    assert_eq!(now.unreadable, 0);
+    assert!(now.backups.iter().any(|one| one.id == first.id && one.kept));
+    // Each can be read to its end there.
+    let home = Home::open(&new, "a").unwrap();
+    for id in [&first.id, &second.id] {
+        let mut contents = home.auto_contents(id).unwrap();
+        for entry in 0..contents.entries().len() {
+            contents.copy(entry, &mut std::io::sink()).unwrap();
+        }
+    }
+    // And nothing of them is left behind.
+    assert!(!old.join("auto").exists());
+}
+
+/// A mark says that a backup is kept by being there: it holds nothing, and
+/// whatever one holds is not read.
+#[tokio::test]
+async fn a_mark_that_holds_something_is_not_taken_along() {
+    let world = World::new();
+    world.add_off("a");
+    let first = world.make("a", EVERY).await;
+    world.backups.keep("a", &first.id, true).await.unwrap();
+    let old = world.plan("a").dir.unwrap();
+    let mark = old.join("auto/lists").join(format!("{}.keep", first.id));
+    let new = world.dir.path().join("other");
+    let plan = BackupPlan {
+        dir: Some(new.clone()),
+        ..world.plan("a")
+    };
+
+    fs::write(&mark, "not ours").unwrap();
+    let (before, there) = (world.plan("a"), all_in(&old));
+    let failed = world.backups.set_plan("a", plan.clone(), true).await;
+    assert!(
+        matches!(&failed, Err(Error::BackupDamaged(name)) if name.ends_with(".keep")),
+        "{failed:?}"
+    );
+    assert_eq!(world.plan("a"), before);
+    assert_eq!(all_in(&old), there);
+    assert!(!new.exists());
+
+    // An empty one is made anew there.
+    fs::write(&mark, "").unwrap();
+    world.backups.set_plan("a", plan, true).await.unwrap();
+    let moved = new.join("auto/lists").join(format!("{}.keep", first.id));
+    assert_eq!(fs::read(moved).unwrap(), b"");
+    assert!(world.listing("a").await.backups[0].kept);
+}
+
+/// Another program can write to the old place while the backups move: what it
+/// puts where a backup was is not that backup, and is not removed for it.
+#[tokio::test]
+async fn only_what_was_copied_is_removed_at_the_old_place() {
+    let world = World::new();
+    world.add_off("a");
+    world.make("a", EVERY).await;
+    let whole = world.backups.manual("a", "all").await.unwrap().info;
+    let old = world.plan("a").dir.unwrap();
+    let new = world.dir.path().join("other");
+    let zip = old.join("manual").join(&whole.id);
+    let shard = fs::read_dir(old.join("auto/pieces")).unwrap().next();
+    let piece = fs::read_dir(shard.unwrap().unwrap().path()).unwrap().next();
+    let piece = piece.unwrap().unwrap().path();
+    let loose = Arc::new(Mutex::new(false));
+    let (manual, replaced, found) = (
+        old.join("manual"),
+        [zip.clone(), piece.clone()],
+        loose.clone(),
+    );
+    world.on_step(move |step| {
+        if step != Step::Moved {
+            return;
+        }
+        let aside = manual.with_extension("aside");
+        if fs::rename(&manual, &aside).is_ok() {
+            fs::rename(&aside, &manual).unwrap();
+            *found.lock().unwrap() = true;
+        }
+        for file in &replaced {
+            fs::remove_file(file).unwrap();
+            fs::write(file, "mine").unwrap();
+        }
+    });
+    let plan = BackupPlan {
+        dir: Some(new.clone()),
+        ..world.plan("a")
+    };
+    world.backups.set_plan("a", plan, true).await.unwrap();
+
+    assert!(
+        !*loose.lock().unwrap(),
+        "the old folder of the whole backups was not held"
+    );
+    assert_eq!(fs::read(&zip).unwrap(), b"mine");
+    assert_eq!(fs::read(&piece).unwrap(), b"mine");
+    // The backups themselves are at the new place.
+    let overview = world.backups.overview("a").await.unwrap();
+    assert_eq!(overview.auto.backups.len(), 1);
+    assert_eq!(overview.manual.backups.len(), 1);
+}
+
+/// The folders of the app are chosen in another place than those of the
+/// backups: what was free when a folder was asked for may be the app's by the
+/// time the backups are there.
+#[tokio::test]
+async fn a_folder_the_app_took_meanwhile_gets_no_backups() {
+    let world = World::new();
+    world.add_off("a");
+    world.make("a", EVERY).await;
+    let old = world.plan("a").dir.unwrap();
+    let new = world.dir.path().join("other");
+    let (paths, taken) = (world.paths.clone(), new.clone());
+    world.on_step(move |step| {
+        if step == Step::Moved {
+            mcsm_core::places::change(&paths, mcsm_core::places::Kind::Cache, &taken).unwrap();
+        }
+    });
+    let (before, there) = (world.plan("a"), all_in(&old));
+    let plan = BackupPlan {
+        dir: Some(new.clone()),
+        ..world.plan("a")
+    };
+    let failed = world.backups.set_plan("a", plan, true).await;
+    assert!(
+        matches!(failed, Err(Error::BackupPlace(BadPlace::AppFolder))),
+        "{failed:?}"
+    );
+    assert_eq!(world.plan("a"), before);
+    assert_eq!(all_in(&old), there);
+    assert_eq!(world.listing("a").await.backups.len(), 1);
+    // Nothing of the backups is left where the app keeps its own.
+    assert!(!new.join("backup.json").exists());
+    assert!(!new.join("auto").exists());
+}
