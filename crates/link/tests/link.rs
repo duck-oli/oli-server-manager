@@ -651,6 +651,28 @@ async fn a_slow_reader_holds_up_nobody_else() {
 }
 
 #[tokio::test]
+async fn what_a_server_does_not_read_is_not_held_without_end() {
+    // It takes connections, and never reads.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let door = TestDoor::with(vec![tcp(port)]);
+    let host = open(&door).await;
+    let stranger = Stranger::inside(&host, &door).await;
+    let ask = Ask::Game {
+        id: "one".into(),
+        port,
+    };
+    let (mut send, _recv) = stranger.say(&ask.frame().unwrap()).await;
+    let _unread = listener.accept().await.unwrap();
+    let mut sent = 0;
+    let piece = vec![0; 64 << 10];
+    while let Ok(wrote) = timeout(Duration::from_millis(500), send.write(&piece)).await {
+        sent += wrote.unwrap();
+        assert!(sent < 16 << 20, "{sent}");
+    }
+}
+
+#[tokio::test]
 async fn a_friend_has_a_hundred_streams() {
     let door = TestDoor::with(vec![]);
     let host = open(&door).await;
@@ -785,7 +807,11 @@ async fn nothing_is_left_of_what_has_ended() {
     friend.close().await;
     let at = host.port();
     host.close().await;
-    assert!(std::net::UdpSocket::bind(("127.0.0.1", at)).is_ok());
+    // iroh lets go of its socket in a task of its own, right after.
+    wait("the port is still held", || {
+        std::net::UdpSocket::bind(("127.0.0.1", at)).is_ok()
+    })
+    .await;
     assert_eq!(Arc::strong_count(&door), 1);
     drop(game);
     wait("a task is still there", || {

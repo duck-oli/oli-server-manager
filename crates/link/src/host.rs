@@ -170,7 +170,7 @@ impl Host {
     }
 
     /// Takes leave of every friend, so that they know at once, and leaves no port
-    /// open.
+    /// open: iroh lets go of its own a moment after this returns.
     pub async fn close(mut self) {
         self.stop.cancel();
         while self.tasks.join_next().await.is_some() {}
