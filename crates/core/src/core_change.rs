@@ -1019,16 +1019,14 @@ fn way_back(server: &Server, held: Option<&crate::backup::restore::Held>) -> Res
         // Java reads a name that starts so as something else.
         let place = world_path(file).filter(|_| !file.starts_with(['-', '@']));
         let place = place.ok_or_else(|| refused(file))?;
-        let is_held = match held {
-            Some(held) => {
-                let is_it = |(at, file): (&String, &Option<_>)| {
-                    file.is_some() && at.eq_ignore_ascii_case(&place)
-                };
-                held.iter().any(is_it)
-            }
-            None => {
-                let found = spot(&root, &place).ok().filter(|found| found.is_there);
-                let found = found.and_then(|found| found_at(&root, &found.at).ok());
+        // As the disk spells it, which is how a backup lists it: Windows
+        // starts a file by a name in other letters too.
+        let found = spot(&root, &place).ok().filter(|found| found.is_there);
+        let is_held = match (held, found) {
+            (_, None) => false,
+            (Some(held), Some(found)) => held.get(&found.at).is_some_and(Option::is_some),
+            (None, Some(found)) => {
+                let found = found_at(&root, &found.at).ok();
                 found.is_some_and(|found| found.is_file() && !is_link(&found))
             }
         };
