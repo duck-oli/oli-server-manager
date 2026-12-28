@@ -568,11 +568,8 @@ impl Shell {
             server.as_ref().map(|(id, state)| {
                 let (word, dot) = state_word(Some(state));
                 let text: SharedString = match state {
-                    RunState::Starting { .. } if model.waits_for_backup(id) => {
-                        "백업이 끝나면 켭니다".into()
-                    }
-                    RunState::Starting { .. } if model.waits_for_copy(id) => {
-                        "복사가 끝나면 켭니다".into()
+                    RunState::Starting { .. } if model.waits_as(id).is_some() => {
+                        model.waits_as(id).unwrap_or_default().into()
                     }
                     RunState::Running { since } => format!("{word}, {}", lasting(*since)).into(),
                     RunState::Stopping { .. } => format!("{word}, 월드 저장하고 있습니다").into(),

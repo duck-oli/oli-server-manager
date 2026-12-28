@@ -43,7 +43,7 @@ const PARTS: [&str; 7] = [
     "백업 설정과 예약",
 ];
 const LEFT: &str = "구동기 밖에서 켜져 있습니다";
-const UNFINISHED: &str = "되살리기가 중간에 멈췄습니다. 구동기를 다시 켜세요";
+const UNFINISHED: &str = "하던 일이 중간에 멈췄습니다. 구동기를 다시 켜세요";
 const COPYING: &str = "복사하는 중입니다";
 const FINISHING: &str = "복사를 마치는 중";
 const CANCEL_DOWNLOADS: &str = "받는 중인 파일을 취소하고 끝낼까요?";

@@ -345,6 +345,25 @@ impl AppModel {
         self.busy_starting(id) && is_backed_up
     }
 
+    /// What a server that is started says while it waits for a job of the
+    /// backups or for a copy, `None` if it waits for neither.
+    pub(crate) fn waits_as(&self, id: &str) -> Option<&'static str> {
+        if self.waits_for_backup(id) {
+            let work = self.backup_job_of(id).map(|job| job.work);
+            return Some(match work {
+                Some(Work::Core) => "코어를 바꾼 뒤 켭니다",
+                _ => "백업이 끝나면 켭니다",
+            });
+        }
+        self.waits_for_copy(id).then_some("복사가 끝나면 켭니다")
+    }
+
+    /// Whether a server gets another core, from when that is fetched.
+    pub(crate) fn changes_core(&self) -> bool {
+        let of_core = |job: &BackupJob| job.work == Work::Core && is_active(job);
+        self.backups.jobs.iter().any(of_core)
+    }
+
     /// The backups of a server, once [`AppModel::load_backups`] has read them.
     pub fn backups_of(&self, id: &str) -> Option<&Overview> {
         self.backups.overviews.get(id)

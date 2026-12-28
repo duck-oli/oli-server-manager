@@ -78,7 +78,12 @@ impl AppModel {
         match job {
             Waited::Download(job) => self.is_copy(job).then_some("복사를 마치는 중"),
             // Among the jobs of the backups, and none of them.
-            Waited::Backup(job) => (job.work == Work::Core).then_some("코어를 바꾸는 중"),
+            Waited::Backup(job) => match job.work {
+                Work::Core => Some("코어를 바꾸는 중"),
+                // Also a change of the core that is taken back.
+                Work::Restore => Some("백업을 되살리는 중"),
+                _ => None,
+            },
         }
     }
 

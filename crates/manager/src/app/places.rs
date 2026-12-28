@@ -84,6 +84,10 @@ impl AppModel {
         if self.active_jobs() > 0 {
             return Some("받고 있는 서버가 끝나면 바꿀 수 있습니다");
         }
+        // Its core is fetched into the cache, with the Java that is there.
+        if self.changes_core() {
+            return Some("코어 바꾸기가 끝나면 바꿀 수 있습니다");
+        }
         if matches!(
             self.update_state(),
             Update::Fetching(..) | Update::Waiting(_)

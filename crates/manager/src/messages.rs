@@ -80,12 +80,13 @@ pub fn taken_back(kept: &[String]) -> Notice {
 /// The same of a change of the core that was broken off, with the same words
 /// for what was kept beside.
 pub fn core_taken_back(kept: &[String]) -> Notice {
-    let mut what = "코어 바꾸기를 끝내지 못해 처음 상태로 돌려놓았습니다.".to_string();
+    // Also of one that was being taken back: that is as before it as well.
+    let mut what = "코어를 바꾸다 멈춰 하기 전으로 돌려놓았습니다.".to_string();
     if !kept.is_empty() {
         let names = list(kept);
         what.push_str(&format!(" 그 뒤에 바뀐 것은 {names}로 남겨 두었습니다."));
     }
-    Notice::new(what, "서버 설정에서 다시 바꿀 수 있습니다.")
+    Notice::new(what, "서버 설정에서 다시 할 수 있습니다.")
 }
 
 pub fn explain(e: &Error) -> Notice {
