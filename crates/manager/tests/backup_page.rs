@@ -1765,3 +1765,87 @@ fn the_app_does_not_end_while_a_plan_waits_to_be_written(cx: &mut TestAppContext
         .count();
     assert_eq!(written, 2);
 }
+
+/// The settings of a server with a limit of 30 GB, with the counting of what
+/// would go held back.
+fn counting(cx: &mut TestAppContext) -> Run {
+    let backend = backend_with_backups();
+    let mut plans = plans_in(r"D:\old");
+    plans.backup.limit_gb = Some(30);
+    backend.set_plans(OAK, plans);
+    let run = launch(cx, backend);
+    run.open_settings(cx);
+    run.backend.hold_backup_answers();
+    run
+}
+
+/// Lets the count end, and gives the last plan that was saved.
+fn counted(run: &Run, cx: &mut TestAppContext) -> BackupPlan {
+    run.backend.release_backup_answers();
+    cx.run_until_parked();
+    run.saved_plans().pop().expect("a plan was saved").0
+}
+
+#[gpui_kit::test]
+fn a_looser_choice_of_days_holds_over_a_count_under_way(cx: &mut TestAppContext) {
+    let run = counting(cx);
+    let never = "안 지움, 오래된 자동 백업 지우기";
+    run.click(cx, "7일, 오래된 자동 백업 지우기");
+    run.click(cx, never);
+    assert_eq!(counted(&run, cx).keep_days, None);
+    assert!(run.checked(cx, never));
+}
+
+#[gpui_kit::test]
+fn the_days_that_are_on_chosen_again_hold_over_a_count_under_way(cx: &mut TestAppContext) {
+    let run = counting(cx);
+    let saved = "14일, 오래된 자동 백업 지우기";
+    run.click(cx, "7일, 오래된 자동 백업 지우기");
+    run.click(cx, saved);
+    assert_eq!(counted(&run, cx).keep_days, Some(14));
+    assert!(run.checked(cx, saved));
+}
+
+#[gpui_kit::test]
+fn a_looser_limit_holds_over_a_count_under_way(cx: &mut TestAppContext) {
+    let run = counting(cx);
+    run.type_in(cx, "전체 용량 제한, GB", "5");
+    run.press(cx, "enter");
+    run.type_in(cx, "전체 용량 제한, GB", "40");
+    run.press(cx, "enter");
+    assert_eq!(counted(&run, cx).limit_gb, Some(40));
+    assert_eq!(run.value(cx, "전체 용량 제한, GB"), "40");
+}
+
+/// The number that was typed is not shown as if it were the limit: the field
+/// keeps the one there was.
+#[gpui_kit::test]
+fn a_limit_switched_off_stays_off_whatever_a_count_says(cx: &mut TestAppContext) {
+    let run = counting(cx);
+    run.backend.set_plan_deletes(3);
+    run.type_in(cx, "전체 용량 제한, GB", "5");
+
+    // With the mouse the field is left, which begins the count, as the switch
+    // is pressed, and the switch changes as it is let go.
+    let at = run.step(cx, |window, _| {
+        let switch = window.find_by_label("전체 용량 제한 켜기");
+        switch.bounds().center()
+    });
+    let window = run.open(cx);
+    let mut visual = VisualTestContext::from_window(window, cx);
+    visual.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    run.step(cx, |_, _| ());
+    let counts = run.backend.calls();
+    let counts = counts
+        .iter()
+        .filter(|call| matches!(call, Call::BackupPlanDeletes(..)))
+        .count();
+    assert_eq!(counts, 1, "the press leaves the field");
+    visual.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(counted(&run, cx).limit_gb, None);
+    assert!(!run.shows(cx, "지워집니다"));
+    assert!(!run.checked(cx, "전체 용량 제한 켜기"));
+    assert_eq!(run.value(cx, "전체 용량 제한, GB"), "30");
+}

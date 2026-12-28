@@ -141,6 +141,9 @@ impl BackupPage {
         let Some(mut plan) = self.plan_without_folder(&server, cx) else {
             return;
         };
+        // The last choice holds: it overtakes a count that is under way, also
+        // where it asks nothing itself.
+        let asked = self.next_question();
         if !change.keeps_less(&plan) {
             self.save(&server, change, cx);
             return;
@@ -151,16 +154,18 @@ impl BackupPage {
             .read(cx)
             .backend()
             .backup_plan_deletes(&server, plan);
-        let asked = self.next_question();
         cx.spawn_in(window, async move |page, cx| {
             let count = count.await;
             let _ = page.update_in(cx, |page, window, cx| {
                 if page.server.as_deref() != Some(server.as_str()) {
                     return;
                 }
-                // Another question has overtaken this one: nothing is saved.
+                // Overtaken: nothing of it is saved. Switched off, the number
+                // in the field only waits for the switch, and stays.
                 if page.asked != asked {
-                    page.put_back(window, cx);
+                    if page.limit_is_on(&server, cx) {
+                        page.put_back(window, cx);
+                    }
                     return;
                 }
                 match count {
@@ -227,16 +232,16 @@ impl BackupPage {
         let Some(gb) = self.typed_limit(cx) else {
             return;
         };
-        let on = self
-            .model
-            .read(cx)
-            .backup_plan_of(&server)
-            .is_some_and(|plan| plan.limit_gb.is_some());
         // While the limit is off, the number waits for the switch.
-        if on {
+        if self.limit_is_on(&server, cx) {
             self.limit.shown = typed;
             self.change_plan(server, Change::Limit(Some(gb)), window, cx);
         }
+    }
+
+    fn limit_is_on(&self, server: &str, cx: &Context<Self>) -> bool {
+        let plan = self.model.read(cx).backup_plan_of(server);
+        plan.is_some_and(|plan| plan.limit_gb.is_some())
     }
 
     /// The limit that is in the field. What is none is said at the field.
@@ -566,6 +571,7 @@ impl BackupPage {
             days.unwrap_or_default(),
         )
         .none_chosen(days.is_none())
+        .told_again()
         .of("오래된 자동 백업 지우기")
         .on_select(move |ix, window, cx| {
             let Some((_, days)) = KEEP_DAYS.get(ix) else {
@@ -597,8 +603,11 @@ impl BackupPage {
                 if on && limit.is_none() {
                     return;
                 }
-                if let Some(gb) = limit {
-                    page.limit.shown = gb.to_string();
+                match limit {
+                    Some(gb) => page.limit.shown = gb.to_string(),
+                    // The field keeps the number that was saved, not one that
+                    // is still being counted.
+                    None => page.put_back(window, cx),
                 }
                 page.change_plan(of.clone(), Change::Limit(limit), window, cx);
             });
