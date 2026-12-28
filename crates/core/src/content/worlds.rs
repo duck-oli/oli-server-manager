@@ -294,23 +294,41 @@ fn opened(server_dir: &Path, level_names: &[String]) -> Result<Vec<PathBuf>> {
 
 /// Where what is `written` as a `level-name` really is, if anything is there.
 fn real_place(server_dir: &Path, written: &str) -> Result<Option<PathBuf>> {
-    let path = match world_path(written) {
+    let path = written_path(server_dir, written);
+    match std::fs::canonicalize(&path) {
+        Ok(real) => Ok(Some(real)),
+        Err(error) if is_nothing(&error) => Ok(None),
+        Err(error) => Err(failed(&path, error)),
+    }
+}
+
+/// Whether the folder of the world `level` is there. What cannot be looked at
+/// may be it: that is an error.
+fn is_made(server_dir: &Path, level: &str) -> Result<bool> {
+    let path = written_path(server_dir, level);
+    match std::fs::symlink_metadata(&path) {
+        // A link is there, wherever it leads: a backup says that it takes none.
+        Ok(meta) => Ok(!meta.is_file()),
+        Err(error) if is_nothing(&error) => Ok(false),
+        Err(error) => Err(failed(&path, error)),
+    }
+}
+
+/// The path of what is `written` as a `level-name`.
+fn written_path(server_dir: &Path, written: &str) -> PathBuf {
+    match world_path(written) {
         Some(place) => path_of(server_dir, &place),
         // It leads elsewhere, maybe back.
         None => server_dir.join(written),
-    };
-    match std::fs::canonicalize(&path) {
-        Ok(real) => Ok(Some(real)),
-        Err(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename
-            ) =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(failed(&path, error)),
     }
+}
+
+/// Whether `error` says that there is nothing at a place.
+fn is_nothing(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename
+    )
 }
 
 /// Whether the folder `key`, its name in small letters, belongs to the world
@@ -380,16 +398,20 @@ fn change_world(this: &Backups, job: &Job, id: &str, name: &str, may_stop: bool)
     let _stopped = stopped(this, job, id, may_stop)?;
     let _kept = this.ctx.store.reserve_change(id)?;
     job.stage(Stage::Waiting);
-    // A world that is not made yet has nothing to lose.
+    // The backup is to hold the world that ran, or else the one the settings
+    // name. Only one that was never made has nothing to lose.
     let has_world = this.ctx.store.with_server(id, |server| {
         refuse_running(this, server)?;
         let level = match &ran {
             Some(level) => level.clone(),
             None => level_name(&load(&server.dir)?).to_string(),
         };
-        let beside = ["", BESIDE[0].0, BESIDE[1].0];
-        let is_there = |suffix: &&str| server.dir.join(format!("{level}{suffix}")).is_dir();
-        Ok(!loads_programs(&level) && beside.iter().any(is_there))
+        let is_made = is_made(&server.dir, &level)?;
+        // The server ran with it: it is gone, which is not that there was none.
+        if !is_made && ran.is_some() {
+            return Err(Error::NoWorld);
+        }
+        Ok(is_made)
     })?;
     if has_world {
         this.auto_of_world(job, id, Cause::BeforeWorld, true, ran.as_deref())?;

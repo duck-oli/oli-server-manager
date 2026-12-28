@@ -1164,3 +1164,142 @@ async fn what_is_logged_of_a_world_that_stays_in_the_bin_names_neither_it_nor_a_
     assert!(log.contains("srv-7"), "{log}");
     assert!(!log.contains("secretsauce"), "{log}");
 }
+
+/// Runs `program`, which is to succeed.
+fn command(program: &str, args: &[&str]) {
+    let done = Command::new(program).args(args).output().unwrap();
+    assert!(done.status.success(), "{program} {args:?}: {done:?}");
+}
+
+/// While it lives nobody can look at what is in the folder, or at it.
+struct Shut(String);
+
+impl Shut {
+    fn new(folder: &Path) -> Shut {
+        let folder = folder.to_str().unwrap().replace('/', "\\");
+        command("icacls", &[&folder, "/deny", "*S-1-1-0:(OI)(CI)(F)"]);
+        Shut(folder)
+    }
+}
+
+impl Drop for Shut {
+    fn drop(&mut self) {
+        command("icacls", &[&self.0, "/remove:d", "*S-1-1-0"]);
+    }
+}
+
+/// The settings of the server in `dir` still name `world`, and nothing was
+/// backed up.
+async fn assert_unchanged(sandbox: &Sandbox, dir: &Path, world: &str) {
+    let named = format!("level-name={world}\n");
+    assert!(settings(dir).contains(&named), "{}", settings(dir));
+    assert!(sandbox.auto_backups("a").await.is_empty());
+}
+
+/// A server that can be started, with another world it could be given.
+fn with_another(sandbox: &Sandbox) -> PathBuf {
+    let dir = sandbox.add_fake("a");
+    write(&dir, "other/level.dat", &level_dat("1.21.4"));
+    dir
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_world_is_not_changed_when_that_of_the_running_server_is_gone() {
+    let sandbox = Sandbox::new();
+    let dir = with_another(&sandbox);
+    // The fake one writes to `world`, whatever it is told.
+    names_world(&dir, "ghost");
+    sandbox.run("a", &dir).await;
+    let used = sandbox.place.backups.use_world("a", "other", true).await;
+    assert!(matches!(used, Err(Error::NoWorld)), "{used:?}");
+    assert_unchanged(&sandbox, &dir, "ghost").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_world_is_not_changed_when_the_one_that_ran_cannot_be_looked_at() {
+    let sandbox = Sandbox::new();
+    let dir = with_another(&sandbox);
+    write(&dir, "maps/inner/level.dat", &level_dat("1.21.4"));
+    names_world(&dir, "maps/inner");
+    sandbox.run("a", &dir).await;
+    // By now the settings name one that can be looked at.
+    names_world(&dir, "world");
+    let shut = Shut::new(&dir.join("maps"));
+    let used = sandbox.place.backups.use_world("a", "other", true).await;
+    drop(shut);
+    assert!(
+        matches!(used, Err(Error::Io { .. } | Error::InUse { .. })),
+        "{used:?}"
+    );
+    assert_unchanged(&sandbox, &dir, "world").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_world_is_not_changed_when_the_one_named_can_be_in_no_backup() {
+    let sandbox = Sandbox::new();
+    let dir = with_another(&sandbox);
+    // Off, and what the settings name is there, but never in a backup.
+    write(&dir, "plugins/level.dat", &level_dat("1.21.4"));
+    names_world(&dir, "plugins");
+    let used = sandbox.place.backups.use_world("a", "other", false).await;
+    assert!(
+        matches!(used, Err(Error::WorldLoadsPrograms(_))),
+        "{used:?}"
+    );
+    assert_unchanged(&sandbox, &dir, "plugins").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_below_a_session_lock_is_no_world() {
+    let sandbox = Sandbox::new();
+    let level = level_dat("1.21.4");
+    let entries: [(&str, &[u8]); 3] = [
+        ("session.lock/inside/level.dat", &level),
+        ("a/Session.Lock/level.dat", &level),
+        ("world/level.dat", &level),
+    ];
+    let zip = sandbox.zip("locked.zip", &entries);
+    let folder = sandbox.outside().join("locked");
+    for (name, bytes) in entries {
+        write(&folder, name, bytes);
+    }
+    let dir = sandbox.add("a", ServerKind::Paper);
+    let expected = vec![found("world", "world", level.len(), "1.21.4")];
+    for source in [&zip, &folder] {
+        assert_eq!(said(worlds_in(source).unwrap()), expected);
+        let put = sandbox.put("a", source, "session.lock/inside").await;
+        assert!(matches!(put, Err(Error::Changed { .. })), "{put:?}");
+    }
+    assert!(!dir.join("inside").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_names_of_a_folder_that_differ_only_in_letters_are_refused() {
+    let sandbox = Sandbox::new();
+    let dir = sandbox.add("a", ServerKind::Paper);
+    let level = level_dat("1.21.4");
+    let before = all_in(&dir);
+    let twins: [[&str; 2]; 2] = [
+        ["world/level.dat", "World/level.dat"],
+        ["world/region/a.mca", "world/Region/b.mca"],
+    ];
+    for (number, names) in twins.into_iter().enumerate() {
+        let folder = sandbox.outside().join(format!("twins{number}"));
+        fs::create_dir(&folder).unwrap();
+        // As a folder of the Linux that Windows runs has it.
+        let written = folder.to_str().unwrap().replace('/', "\\");
+        command(
+            "fsutil",
+            &["file", "setCaseSensitiveInfo", &written, "enable"],
+        );
+        write(&folder, "world/level.dat", &level);
+        for name in names {
+            write(&folder, name, &level);
+        }
+        let listed = worlds_in(&folder);
+        assert!(matches!(listed, Err(Error::NamesAlike(_))), "{listed:?}");
+        let put = sandbox.put("a", &folder, "world").await;
+        assert!(matches!(put, Err(Error::NamesAlike(_))), "{put:?}");
+    }
+    assert_eq!(differences(&all_in(&dir), &before), Vec::<String>::new());
+}

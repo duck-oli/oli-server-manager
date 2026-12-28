@@ -31,6 +31,8 @@ const MAX_BYTES: u64 = 500 << 30;
 /// More than is read of a `level.dat` in a zip.
 const MAX_LEVEL: u64 = 16 * 1024 * 1024;
 const CHUNK: usize = 256 * 1024;
+/// The bit of an entry of a zip that says that its name is UTF-8.
+const UTF8_MARK: u16 = 1 << 11;
 
 /// What is in the folder or zip that a world is taken from.
 pub(super) struct Source {
@@ -174,12 +176,8 @@ impl Source {
             let ItemKind::File(size) = item.kind else {
                 continue;
             };
-            let mut ups = above(&item.path).chain([""]);
-            let Some((folder, number)) = ups.find_map(|folder| Some((folder, of.get(folder)?)))
-            else {
-                continue;
-            };
-            if !is_locked(&item.path[folder.len()..]) {
+            let mut up = above(&item.path).chain([""]);
+            if let Some(number) = up.find_map(|folder| of.get(folder)) {
                 found[*number].size += size;
             }
         }
@@ -205,8 +203,8 @@ impl Source {
     }
 
     /// Writes the world and what is beside it into the empty folder `to`, as
-    /// [`STAGED`] and beside that, and without the locks. No more than `room`
-    /// bytes are written, and of a zip no more of a file than it says it is.
+    /// [`STAGED`] and beside that. No more than `room` bytes are written, and of
+    /// a zip no more of a file than it says it is.
     pub(super) fn unpack(
         &mut self,
         world: &Spotted,
@@ -238,9 +236,6 @@ impl Source {
             let Some((suffix, below)) = within else {
                 continue;
             };
-            if is_locked(below) {
-                continue;
-            }
             let mut target = to.join(format!("{STAGED}{suffix}"));
             target.extend(below.split('/').filter(|name| !name.is_empty()));
             let size = match item.kind {
@@ -331,8 +326,8 @@ fn written<R: Read>(entry: &zip::read::ZipFile<'_, R>) -> Option<SystemTime> {
     ))
 }
 
-/// Whether a path in a world is what the game locks it by, or is in that,
-/// whether it is a file or a folder.
+/// Whether a path is what the game locks a world by, or is below that, whether
+/// it is a file or a folder. Nothing of it is taken or looked at.
 fn is_locked(below: &str) -> bool {
     below
         .split('/')
@@ -367,11 +362,39 @@ fn open_unlinked(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-/// The name of an entry of a zip. One that is not UTF-8 is in the code page
-/// `code_page`, as programs of Windows write it, such as 949 in Korea.
-fn decoded(name: &[u8], code_page: u32) -> Option<String> {
+/// Takes into `places` the file or folder at `path`, and each folder it is in:
+/// how it is spelled and whether it is a file, by its name in small letters. Two
+/// that Windows takes for one are an error.
+fn take_places(
+    places: &mut HashMap<String, (String, bool)>,
+    path: &str,
+    is_dir: bool,
+) -> Result<()> {
+    let own = (!is_dir).then_some((path, true));
+    let folders = above(path).chain(is_dir.then_some(path));
+    for (place, is_file) in own.into_iter().chain(folders.map(|folder| (folder, false))) {
+        match places.get(&place.to_lowercase()) {
+            Some((spelled, file)) if spelled.as_str() != place || *file || is_file => {
+                return Err(Error::NamesAlike(place.to_string()));
+            }
+            Some(_) => {}
+            None => {
+                places.insert(place.to_lowercase(), (place.to_string(), is_file));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The name of an entry of a zip. One that is not UTF-8 and not `marked` to be
+/// it is in the code page `code_page`, as programs of Windows write it, such as
+/// 949 in Korea.
+fn decoded(name: &[u8], marked: bool, code_page: u32) -> Option<String> {
     if let Ok(name) = std::str::from_utf8(name) {
         return Some(name.to_string());
+    }
+    if marked {
+        return None;
     }
     let length = i32::try_from(name.len()).ok()?;
     // No code page makes more of a name than it has bytes.
@@ -407,6 +430,7 @@ fn above(path: &str) -> impl Iterator<Item = &str> {
 /// All that is in the folder `root`, links not followed.
 fn walked(root: &Path, cancel: &CancellationToken) -> Result<Vec<Item>> {
     let mut items = Vec::new();
+    let mut places = HashMap::new();
     let mut left = vec![String::new()];
     while let Some(at) = left.pop() {
         if cancel.is_cancelled() {
@@ -421,7 +445,7 @@ fn walked(root: &Path, cancel: &CancellationToken) -> Result<Vec<Item>> {
                 .to_str()
                 .ok_or_else(|| Error::BadName(name.to_string_lossy().into_owned()))?;
             let kind = entry.file_type().map_err(unread)?;
-            if kind.is_dir() && is_own(name) {
+            if (kind.is_dir() && is_own(name)) || is_locked(name) {
                 continue;
             }
             let path = match at.as_str() {
@@ -439,6 +463,9 @@ fn walked(root: &Path, cancel: &CancellationToken) -> Result<Vec<Item>> {
             } else {
                 ItemKind::File(entry.metadata().map_err(unread)?.len())
             };
+            // A folder of the Linux that Windows runs can keep apart what
+            // differs only in letters.
+            take_places(&mut places, &path, kind == ItemKind::Dir)?;
             if items.len() == MAX_ENTRIES {
                 return Err(Error::BadArchive(name.to_string()));
             }
@@ -466,13 +493,12 @@ fn entries(zip: &mut ZipArchive<BufReader<File>>, id: &str, code_page: u32) -> R
     }
     let mut items = Vec::new();
     let mut bytes = 0u64;
-    // How each place is spelled, and whether a file is there, by its name in
-    // small letters.
-    let mut places: HashMap<String, (String, bool)> = HashMap::new();
+    let mut places = HashMap::new();
     for number in 0..zip.len() {
         let entry = zip.by_index_raw(number).map_err(|_| damaged())?;
         let raw = entry.name_raw();
-        let name = decoded(raw, code_page)
+        let marked = entry.flags().as_u16() & UTF8_MARK != 0;
+        let name = decoded(raw, marked, code_page)
             .ok_or_else(|| Error::BadName(String::from_utf8_lossy(raw).into_owned()))?;
         // Windows PowerShell writes one so. Every check comes after this.
         let name = name.replace('\\', "/");
@@ -501,21 +527,12 @@ fn entries(zip: &mut ZipArchive<BufReader<File>>, id: &str, code_page: u32) -> R
             ItemKind::File(entry.size())
         };
         // As Windows takes them: none lands on another.
-        let own = (!is_dir).then_some((path, true));
-        let folders = above(path).chain(is_dir.then_some(path));
-        for (place, is_file) in own.into_iter().chain(folders.map(|folder| (folder, false))) {
-            match places.get(&place.to_lowercase()) {
-                Some((spelled, file)) if spelled.as_str() != place || *file || is_file => {
-                    return Err(Error::NamesAlike(place.to_string()));
-                }
-                Some(_) => {}
-                None => {
-                    places.insert(place.to_lowercase(), (place.to_string(), is_file));
-                }
-            }
-        }
+        take_places(&mut places, path, is_dir)?;
         if places.len() > MAX_ENTRIES {
             return Err(damaged());
+        }
+        if is_locked(path) {
+            continue;
         }
         items.push(Item {
             path: path.to_string(),
@@ -576,5 +593,31 @@ mod tests {
             paths,
             ["\u{c6d4}\u{b4dc}/level.dat", "\u{b124}\u{b354}/level.dat"]
         );
+    }
+
+    #[test]
+    fn a_name_that_is_marked_as_utf8_and_is_none_refuses_the_zip() {
+        // The writer marks a name that is not ASCII. What Windows in Korea
+        // writes, of the same length, is put in its place.
+        let marked = "\u{e9}\u{e9}";
+        let in_949: &[u8] = &[0xBF, 0xF9, 0xB5, 0xE5];
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let name = format!("{marked}/level.dat");
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"x").unwrap();
+        let mut bytes = zip.finish().unwrap().into_inner();
+        let found: Vec<usize> = (0..bytes.len() - in_949.len())
+            .filter(|at| bytes[*at..].starts_with(marked.as_bytes()))
+            .collect();
+        assert_eq!(found.len(), 2);
+        for at in found {
+            bytes[at..at + in_949.len()].copy_from_slice(in_949);
+        }
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&bytes).unwrap();
+        let mut zip = ZipArchive::new(BufReader::new(file)).unwrap();
+        let paths = entries(&mut zip, "x", 949)
+            .map(|items| items.into_iter().map(|item| item.path).collect::<Vec<_>>());
+        assert!(matches!(paths, Err(Error::BadName(_))), "{paths:?}");
     }
 }
